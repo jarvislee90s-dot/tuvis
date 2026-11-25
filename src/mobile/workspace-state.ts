@@ -1,0 +1,199 @@
+// T05：工作区选择、草稿与阅读状态的分离。
+//
+// 远程 Web 的一个「配对主机」内，会话详情可能因返回看板 / 切换会话而卸载。草稿、
+// 阅读锚点、预览目标与文件筛选属于**会话**，不属于某个展示宿主；布局（T06）只改变
+// 这些状态的呈现位置。故这里提供一个纯数据层 + 极薄订阅 store：
+//
+// - key = `<主机 scope>|<agentType>:<id>`（sessionIdentityKey 同口径，跨工具 id 撞车不会串）
+// - 状态全部可序列化（preview 不含 DOM/React 对象），本任务只保存在内存里，
+//   不做 localStorage 跨刷新持久化
+// - get 返回稳定快照（useSyncExternalStore 前提）；update 不可变、按 key 通知，
+//   A 的写入不会改变或唤醒 B
+//
+// 预览目标失效校验也放在这里（纯函数）：文件/子 agent 名单变化后，调用方拿当前
+// 名单验证存下来的目标；目标不存在 → 回到文件列表并带 stale 原因，绝不让无效目标
+// 继续指向已不存在的文件。
+import { sessionIdentityKey } from "./board-logic";
+import type { Session } from "@/types/session";
+
+/** 预览布局三态（与 PreviewModeSwitcher 的 PreviewMode 同构；此处独立声明避免
+ *  数据层依赖 UI 组件，两者由类型检查保持一致） */
+export type WorkspacePreviewMode = "split" | "split-h" | "fullscreen";
+
+/** 预览 sheet 内选中态（可序列化）：none = 看板态；file/subagent = 二级内容 */
+export type WorkspacePreviewOpen =
+  { kind: "none" } | { kind: "file"; path: string } | { kind: "subagent"; id: string };
+
+/** 预览区可持久化的最小状态（SessionDetail.PreviewState 的同形物）：
+ *  - sheet：当前看板（文件 / 子 Agent）；
+ *  - open：sheet 内选中态；
+ *  - mode：布局（分屏 / 全屏）；
+ *  - backToList：open 项来源（从看板进入 → 内容页头显示返回按钮）；
+ *  - openSeq：显式打开计数（FilePreview 刷新键；数字，保留跨挂载语义）。 */
+export interface SerializablePreview {
+  sheet: "files" | "subagents";
+  open: WorkspacePreviewOpen;
+  mode: WorkspacePreviewMode;
+  backToList: boolean;
+  openSeq: number;
+}
+
+/** 单个会话的工作区状态（按 workspaceKey 存取） */
+export interface WorkspaceState {
+  /** 输入框草稿（MessageComposer / ZcodeControlPanel 共用同一字段） */
+  draft: string;
+  /** 消息区滚动位置（px）；followBottom=false 时返回会话按此恢复阅读锚点 */
+  scrollTop: number;
+  /** 离开/刷新前是否贴底；true = 返回时仍跟随最新消息 */
+  followBottom: boolean;
+  /** 预览目标；null = 预览未打开 */
+  preview: SerializablePreview | null;
+  /** 是否已由本会话决定过预览开合：false = 首次进入按方向给默认布局；
+   *  true = 即使 preview 为 null 也尊重「用户关掉了预览」。 */
+  previewInitialized: boolean;
+  /** 文件面板追溯档位（200 / 500 / 1000） */
+  fileScope: number;
+  /** 竖屏（split）文件区占比 */
+  fileRatioV: number;
+  /** 横屏（split-h）文件区占比 */
+  fileRatioH: number;
+}
+
+/** 文件面板默认追溯档位（与详情页默认 limit 同标尺） */
+export const WORKSPACE_DEFAULT_FILE_SCOPE = 200;
+/** 分栏默认比例（对半分，与旧版 h-1/2 / w-1/2 观感一致） */
+export const WORKSPACE_DEFAULT_FILE_RATIO = 0.5;
+
+/** 新会话的默认工作区状态（纯函数，每次返回新对象） */
+export function createWorkspaceState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
+  return {
+    draft: "",
+    scrollTop: 0,
+    followBottom: true,
+    preview: null,
+    previewInitialized: false,
+    fileScope: WORKSPACE_DEFAULT_FILE_SCOPE,
+    fileRatioV: WORKSPACE_DEFAULT_FILE_RATIO,
+    fileRatioH: WORKSPACE_DEFAULT_FILE_RATIO,
+    ...overrides,
+  };
+}
+
+/** 无选中会话时 useSyncExternalStore 的稳定空快照（模块级冻结单例） */
+export const EMPTY_WORKSPACE_STATE: WorkspaceState = Object.freeze(createWorkspaceState());
+
+/** 工作区状态键：配对外层主机/来源 scope + 工具内唯一会话身份。
+ *  scope 由 App 用 window.location.origin 计算（一个 origin = 一个配对主机）。 */
+export function workspaceKey(scope: string, session: Pick<Session, "agentType" | "id">): string {
+  return `${scope}|${sessionIdentityKey(session)}`;
+}
+
+// ============================================================
+// 预览目标有效性（纯函数）
+// ============================================================
+
+export type PreviewStaleReason = "file-missing" | "subagent-missing";
+
+export interface PreviewValidation {
+  /** 校验后的预览：目标有效时原样返回（引用不变），失效时退回文件列表 */
+  preview: SerializablePreview | null;
+  /** 是否发生了「目标已失效」的回退（调用方据此显示可见原因） */
+  stale: boolean;
+  /** stale=true 时的原因；否则 null */
+  reason: PreviewStaleReason | null;
+}
+
+/**
+ * 用当前文件路径 / 子 agent id 名单校验存下来的预览目标。
+ * 目标不存在时：sheet 收回 files、open 收回 none、backToList=true（回到本会话
+ * 文件列表的语义），并返回 stale 原因。绝不保留指向已消失对象的 target。
+ */
+export function validatePreview(
+  preview: SerializablePreview | null,
+  filePaths: Iterable<string>,
+  subagentIds: Iterable<string>
+): PreviewValidation {
+  if (preview === null) return { preview: null, stale: false, reason: null };
+  if (preview.open.kind === "none") return { preview, stale: false, reason: null };
+
+  const exists =
+    preview.open.kind === "file"
+      ? new Set(filePaths).has(preview.open.path)
+      : new Set(subagentIds).has(preview.open.id);
+  if (exists) return { preview, stale: false, reason: null };
+
+  return {
+    preview: {
+      ...preview,
+      sheet: "files",
+      open: { kind: "none" },
+      backToList: true,
+    },
+    stale: true,
+    reason: preview.open.kind === "file" ? "file-missing" : "subagent-missing",
+  };
+}
+
+// ============================================================
+// 极薄订阅 store（useSyncExternalStore 友好）
+// ============================================================
+
+export interface WorkspaceStore {
+  /** 读该 key 的当前快照；未知 key 落默认状态并缓存（同 key 反复读引用稳定） */
+  get(key: string): WorkspaceState;
+  /** 不可变合并；无实际变化时保持快照引用且不通知 */
+  update(key: string, patch: Partial<WorkspaceState>): void;
+  /** 订阅该 key 的变化；返回退订函数 */
+  subscribe(key: string, listener: () => void): () => void;
+  /** 丢弃该 key 全部状态（回到默认）；若有人订阅仍会收到一次通知 */
+  drop(key: string): void;
+}
+
+/** 创建一个独立的工作区 store。App 只建一个实例并在 Board/Detail 切换间持有。 */
+export function createWorkspaceStore(): WorkspaceStore {
+  const states = new Map<string, WorkspaceState>();
+  const listeners = new Map<string, Set<() => void>>();
+
+  const get = (key: string): WorkspaceState => {
+    let state = states.get(key);
+    if (state === undefined) {
+      state = createWorkspaceState();
+      states.set(key, state);
+    }
+    return state;
+  };
+
+  const notify = (key: string) => {
+    for (const listener of listeners.get(key) ?? []) listener();
+  };
+
+  const update = (key: string, patch: Partial<WorkspaceState>) => {
+    const current = get(key);
+    const keys = Object.keys(patch) as Array<keyof WorkspaceState>;
+    if (keys.length === 0) return;
+    // 同值更新不换引用、不通知：滚动/布局 effect 会频繁回写，避免无谓重渲染
+    if (keys.every((field) => Object.is(current[field], patch[field]))) return;
+    states.set(key, { ...current, ...patch });
+    notify(key);
+  };
+
+  const subscribe = (key: string, listener: () => void): (() => void) => {
+    let set = listeners.get(key);
+    if (set === undefined) {
+      set = new Set();
+      listeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+    };
+  };
+
+  const drop = (key: string): void => {
+    if (!states.has(key)) return;
+    states.delete(key);
+    notify(key);
+  };
+
+  return { get, update, subscribe, drop };
+}

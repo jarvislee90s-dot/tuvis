@@ -63,6 +63,11 @@ import { ApiError, fetchZcodeControl, postZcodeTakeover, uploadAttachment } from
 interface ZcodeControlPanelProps {
   /** 会话原 ID（服务端按它绑定 ZCode 会话；手机不自报 workspace） */
   sessionId: string;
+  /** T05：受控草稿（缺省时面板自持，与旧行为一致）。传入后草稿归会话工作区，
+   *  返回看板 / 切换 A→B→A 可恢复。 */
+  draftText?: string;
+  /** T05：草稿写回（与 MessageComposer 同签名，支持函数式更新） */
+  onDraftTextChange?: (value: import("react").SetStateAction<string>) => void;
 }
 
 /** 附件存储说明段落的 DOM id（aria-controls 的锚点；面板内唯一）。 */
@@ -122,7 +127,11 @@ function actionGateReason(
   return null;
 }
 
-export default function ZcodeControlPanel({ sessionId }: ZcodeControlPanelProps) {
+export default function ZcodeControlPanel({
+  sessionId,
+  draftText,
+  onDraftTextChange,
+}: ZcodeControlPanelProps) {
   const {
     connection,
     session,
@@ -134,7 +143,11 @@ export default function ZcodeControlPanel({ sessionId }: ZcodeControlPanelProps)
     refresh,
     refreshLocalQueue,
   } = useZcodeControl(sessionId);
-  const [draft, setDraft] = useState("");
+  // T05：可选受控草稿——父层（SessionDetail）传入会话工作区草稿时由它持有；
+  // 未传时沿用面板内部 state，既有用法零变化。
+  const [localDraft, setLocalDraft] = useState("");
+  const draft = draftText ?? localDraft;
+  const setDraft = onDraftTextChange ?? setLocalDraft;
   /**
    * `inputRouting.mode="choice"` + 非空队列：发送前必须让用户显式选择旧队列处置
    * （保留/清空/取消）。默认焦点在「保留」，清空是破坏性操作绝不默认。
@@ -159,6 +172,16 @@ export default function ZcodeControlPanel({ sessionId }: ZcodeControlPanelProps)
   const submittedDraftRef = useRef<string | null>(null);
   /** 草稿即时值（effect 之外也要读最新值，避免闭包拿到旧草稿）。 */
   const draftRef = useRef(draft);
+  /** 最新写回口（受控时父层回调可能随渲染换身份；ref 保持 updateDraft 自身稳定，
+   *  避免下方「换会话清草稿」effect 因回调身份变化反复清稿）。 */
+  const setDraftRef = useRef(setDraft);
+  useEffect(() => {
+    setDraftRef.current = setDraft;
+  }, [setDraft]);
+  // 受控值可能由父层恢复（返回会话）：ref 与草稿保持同值
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
   // 三轮 C：附件态（与 MessageComposer 同一上传管线/条目形状/引用约定）。
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   // 渲染期写 ref 被 react-hooks 规则禁止：同步镜像改在 effect（发送读 refs 语义不变）。
@@ -231,7 +254,7 @@ export default function ZcodeControlPanel({ sessionId }: ZcodeControlPanelProps)
    */
   const updateDraft = useCallback((text: string) => {
     draftRef.current = text;
-    setDraft(text);
+    setDraftRef.current(text);
   }, []);
 
   // 「已恢复」只对**本次**恢复有效：队列再次被暂停（回合停止/出错）→ 立即收回这句话，
@@ -267,45 +290,52 @@ export default function ZcodeControlPanel({ sessionId }: ZcodeControlPanelProps)
   }, [heldQueuePrompt]);
 
   // 换会话清旧回执与旧草稿：上一次会话的受理状态不得贴到新会话。
+  // T05：受控草稿在挂载时可能带着会话工作区恢复的内容——首次挂载不是「换会话」，
+  // 不得清稿（旧实现只清内部空 state，清一次无害；受控后清掉就是丢恢复）。
+  const previousSessionIdRef = useRef(sessionId);
   useEffect(() => {
-    setReceipt(null);
-    updateDraft("");
-    submittedDraftRef.current = null;
-    // 切会话：旧会话的 choice 选择器不得留下（期望 IDs 属于旧队列）。
-    setHeldQueuePrompt(false);
-    setHeldQueueChanged(false);
-    // W4：队列动作的在途标识/结果/恢复确认/冲突对话/剪贴板兜底都不跨会话。
-    setQueueBusyItemId(null);
-    setQueueBusyResume(false);
-    setQueueNotice(null);
-    setResumeConfirmed(false);
-    setLocalQueueBusy(false);
-    setLocalQueueNotice(null);
-    setLocalQueueError(null);
-    setPriorityPrompt(null);
-    setEditConflict(null);
-    setEditPreflight(null);
-    setQueueRecovery(null);
-    editedFromRef.current = null;
-    setCopyFallback(null);
-    setCopyDone(false);
-    // 三轮 C：附件与在途上传不跨会话残留。
-    setAttachments([]);
-    submittedAttachmentIdsRef.current = null;
-    // 附件说明的展开态同样不跨会话残留（说明属当前会话的附件管线）。
-    setAttachHintOpen(false);
-    // 切组选择不跨会话残留（旧会话的 interaction id 在新会话没有意义）。
-    setPendingTabId(null);
-    setPendingProvider(null);
-    setPendingModel(null);
-    // 抢回面同样不跨会话残留（T8）。
-    setTakeoverBusy(false);
-    setTakeoverStillConflict(false);
-    setTakeoverError(null);
-    takeoverInFlightRef.current = false;
+    const changed = previousSessionIdRef.current !== sessionId;
+    previousSessionIdRef.current = sessionId;
+    if (changed) {
+      setReceipt(null);
+      updateDraft("");
+      submittedDraftRef.current = null;
+      // 切会话：旧会话的 choice 选择器不得留下（期望 IDs 属于旧队列）。
+      setHeldQueuePrompt(false);
+      setHeldQueueChanged(false);
+      // W4：队列动作的在途标识/结果/恢复确认/冲突对话/剪贴板兜底都不跨会话。
+      setQueueBusyItemId(null);
+      setQueueBusyResume(false);
+      setQueueNotice(null);
+      setResumeConfirmed(false);
+      setLocalQueueBusy(false);
+      setLocalQueueNotice(null);
+      setLocalQueueError(null);
+      setPriorityPrompt(null);
+      setEditConflict(null);
+      setEditPreflight(null);
+      setQueueRecovery(null);
+      editedFromRef.current = null;
+      setCopyFallback(null);
+      setCopyDone(false);
+      // 三轮 C：附件与在途上传不跨会话残留。
+      setAttachments([]);
+      submittedAttachmentIdsRef.current = null;
+      // 附件说明的展开态同样不跨会话残留（说明属当前会话的附件管线）。
+      setAttachHintOpen(false);
+      // 切组选择不跨会话残留（旧会话的 interaction id 在新会话没有意义）。
+      setPendingTabId(null);
+      setPendingProvider(null);
+      setPendingModel(null);
+      // 抢回面同样不跨会话残留（T8）。
+      setTakeoverBusy(false);
+      setTakeoverStillConflict(false);
+      setTakeoverError(null);
+      takeoverInFlightRef.current = false;
+    }
     // 三轮评审 P2-1：实际挂载点（SessionDetail）以会话 id 为 **key**——切会话 =
-    // 卸载整个组件，本 effect 体不会执行；卸载必须与换 sessionId 同语义。cleanup
-    // 在卸载与依赖变更两条路径都取消在途上传（防旧会话附件继续传输落盘）。
+    // 卸载整个组件；卸载必须与换 sessionId 同语义。cleanup 在卸载与依赖变更两条
+    // 路径都取消在途上传（防旧会话附件继续传输落盘）。
     return () => {
       for (const ctrl of uploadCtrlsRef.current.values()) ctrl.abort();
       uploadCtrlsRef.current.clear();

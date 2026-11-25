@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { memo, useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "sonner";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
@@ -6,6 +6,13 @@ import Board from "./Board";
 import PairPage from "./PairPage";
 import SessionDetail from "./SessionDetail";
 import type { ArchivedSession } from "./api";
+import {
+  EMPTY_WORKSPACE_STATE,
+  createWorkspaceStore,
+  workspaceKey,
+  type WorkspaceState,
+  type WorkspaceStore,
+} from "./workspace-state";
 import type { Session } from "@/types/session";
 
 /** Session 字段全为原始值（string|number|boolean|null）→ 逐字段浅比较即全等。
@@ -16,6 +23,11 @@ function shallowEqualSession(a: Session, b: Session): boolean {
   if (keys.length !== Object.keys(b).length) return false;
   return keys.every((k) => a[k] === b[k]);
 }
+
+/** T05：工作区快照每次草稿/滚动写回都会让 App 重渲染；Board 常驻 hidden 挂载，
+ *  但不应跟着详情页的输入逐键重渲染。Board 的入参全部由 App 稳定持有，memo 后
+ *  父层状态变化不会触碰它（Board 自身 SSE/轮询仍照常更新自己）。 */
+const BoardView = memo(Board);
 
 // 配对状态机（轮询全部由 Board 自持，App 只持状态标记）：
 // - null  探测中：首帧即出配对页（沿用 Task 5 不闪白口径），Board 在底下挂载完成首次探测；
@@ -37,6 +49,41 @@ export default function App() {
   // 归档会话（历史页 → 归档详情）。激活回执（onActivated）一次清两级——乐观回看板
   const [historyOpen, setHistoryOpen] = useState(false);
   const [archiveSelected, setArchiveSelected] = useState<ArchivedSession | null>(null);
+  // ===== T05：会话级工作区状态（草稿 / 阅读锚点 / 预览目标 / 文件筛选） =====
+  // store 生命周期 = App 生命周期：返回看板、切 A→B→A、打开/关闭局部预览都不销毁
+  // 会话状态；键按「配对主机 origin + 工具:会话」隔离，A 与 B 绝不共享。
+  const workspaceStoreRef = useRef<WorkspaceStore | null>(null);
+  if (workspaceStoreRef.current === null) {
+    workspaceStoreRef.current = createWorkspaceStore();
+  }
+  const workspaceStore = workspaceStoreRef.current;
+  /** 主机归属：一个远程 origin = 一个配对主机（T05 只要求内存态，不做跨刷新持久化） */
+  const workspaceScope = typeof window === "undefined" ? "server" : window.location.origin;
+  const activeWorkspaceKey = selected === null ? null : workspaceKey(workspaceScope, selected);
+  const subscribeWorkspace = useCallback(
+    (onChange: () => void) => {
+      if (activeWorkspaceKey === null) return () => {};
+      return workspaceStore.subscribe(activeWorkspaceKey, onChange);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
+  const getWorkspaceSnapshot = useCallback(() => {
+    if (activeWorkspaceKey === null) return EMPTY_WORKSPACE_STATE;
+    return workspaceStore.get(activeWorkspaceKey);
+  }, [activeWorkspaceKey, workspaceStore]);
+  // 未选中会话时返回模块级冻结空快照（引用稳定，避免 useSyncExternalStore 循环）
+  const workspaceSnapshot = useSyncExternalStore(
+    subscribeWorkspace,
+    getWorkspaceSnapshot,
+    getWorkspaceSnapshot
+  );
+  const updateWorkspace = useCallback(
+    (patch: Partial<WorkspaceState>) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.update(activeWorkspaceKey, patch);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => setPaired(true), []);
@@ -55,6 +102,8 @@ export default function App() {
   // 返回看板：清空选中即可——Board 全程常驻挂载（仅 hidden 类切换），会话数据与
   // 滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）
   const onBackToBoard = useCallback(() => setSelected(null), []);
+  // 历史入口回调稳定化（BoardView 是 memo 边界，内联函数会破坏 memo 收益）
+  const onOpenHistory = useCallback(() => setHistoryOpen(true), []);
 
   return (
     <>
@@ -62,16 +111,27 @@ export default function App() {
           （hidden 而非卸载：会话数据与轮询保持，返回免重拉） */}
       {paired !== false && (
         <div className={paired === true && !selected && !historyOpen ? "contents" : "hidden"}>
-          <Board
+          <BoardView
             onPaired={onPaired}
             onUnpaired={onUnpaired}
             onOpenSession={setSelected}
-            onOpenHistory={() => setHistoryOpen(true)}
+            onOpenHistory={onOpenHistory}
             onSessionsChanged={handleSessionsChanged}
           />
         </div>
       )}
-      {paired === true && selected && <SessionDetail session={selected} onBack={onBackToBoard} />}
+      {paired === true && selected && activeWorkspaceKey !== null && (
+        <SessionDetail
+          // T05：工作区键同时作 React key——切会话时详情页局部状态（展开/滚动 DOM 等）
+          // 干净重挂，会话级状态由 App 的 store 恢复
+          key={activeWorkspaceKey}
+          session={selected}
+          onBack={onBackToBoard}
+          workspaceKey={activeWorkspaceKey}
+          workspace={workspaceSnapshot}
+          onWorkspaceChange={updateWorkspace}
+        />
+      )}
       {paired === true && historyOpen && !archiveSelected && (
         <ArchiveBoard
           onBack={() => setHistoryOpen(false)}

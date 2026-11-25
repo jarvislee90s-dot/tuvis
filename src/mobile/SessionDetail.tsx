@@ -14,7 +14,7 @@
 //   刷新会话内容（F6 评审裁决：hidden 暂停、恢复可见立即补刷，页头刷新按钮保留）。
 //   轮询刷新仅在「贴底」（距底 <120px）时自动跟随落底，上翻阅读历史不被动拽回
 //   （P2-B 评审修复）；首次加载与手动刷新仍无条件落底。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode, Ref } from "react";
 import {
   ArrowDownToLine,
@@ -73,6 +73,14 @@ import useCodexThread from "./useCodexThread";
 import useDelayedUnsupported from "./useDelayedUnsupported";
 import { useViewportKind } from "./useViewportKind";
 import type { ViewportKind } from "./viewport";
+import {
+  createWorkspaceStore,
+  validatePreview,
+  workspaceKey,
+  type SerializablePreview,
+  type WorkspaceState,
+  type WorkspaceStore,
+} from "./workspace-state";
 import useArtifactJump, {
   ARTIFACT_JUMP_MAX_PAGES,
   type ArtifactJumpFailure,
@@ -136,6 +144,14 @@ interface SessionDetailProps {
   session: Session;
   /** 返回看板 */
   onBack: () => void;
+  /** T05：工作区状态键（`<主机 scope>|<agentType>:<id>`）。App 持有唯一 store；
+   *  缺省时本组件内建临时 store（独立渲染 / 既有测试路径），状态仍按会话身份隔离
+   *  但不跨组件卸载存活。 */
+  workspaceKey?: string;
+  /** T05：当前会话的工作区快照（草稿 / 阅读锚点 / 预览目标 / 文件筛选 / 比例） */
+  workspace?: WorkspaceState;
+  /** T05：写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离） */
+  onWorkspaceChange?: (patch: Partial<WorkspaceState>) => void;
 }
 
 /** 预览区状态（T1 sheet 化，2026-10-09：原 list/file/subagent 三形联合的等价重构
@@ -146,17 +162,14 @@ interface SessionDetailProps {
  *    不活跃=定格快照）；
  *  - mode：预览布局三态（唯一切换器在顶栏 sheet bar，S5 裁决）；
  *  - backToList：open 项来源标记（从看板进入 → 内容页头显示返回按钮，
- *    从消息正文链接 / chip 直达进入 → 无返回按钮，既有行为不变） */
-type PreviewState = {
-  sheet: "files" | "subagents";
-  open: { kind: "none" } | { kind: "file"; path: string } | { kind: "subagent"; id: string };
-  mode: PreviewMode;
-  backToList: boolean;
-  /** 显式打开计数（Task 6）：每次用户显式打开文件 +1，作为 FilePreview 的刷新键
-   *  ——同一路径内容已变、预览仍开着时再点一次也会重读当前文件。宽窄屏/布局切换
-   *  不是新的打开，不递增。 */
-  openSeq: number;
-};
+ *    从消息正文链接 / chip 直达进入 → 无返回按钮，既有行为不变）；
+ *  - openSeq：显式打开计数（Task 6）——同一路径内容已变、预览仍开着时再点一次
+ *    也会重读当前文件。宽窄屏/布局切换不是新的打开，不递增。
+ *
+ *  T05：结构原样提升到 workspace-state 的 SerializablePreview（全部字段可序列化），
+ *  本页只保留同形别名——预览目标跨「返回看板 / 切会话」存活。
+ */
+type PreviewState = SerializablePreview;
 
 /** 该方向的**默认布局**（2026-10-27 用户裁决 U2/U3）：
  *  - 横屏（宽 > 高 × 1.2）→ 左消息 + 右文件窗格，即 files sheet 看板态 + 左右分屏；
@@ -173,9 +186,6 @@ function defaultPreviewFor(kind: ViewportKind): PreviewState | null {
     openSeq: 0,
   };
 }
-
-/** 面板默认追溯档位（首屏数据源，与详情页默认 limit 同标尺） */
-const FILE_DEFAULT_SCOPE = 200;
 
 /** 字号档位（2026-09-16 用户裁决）：只作用于消息正文与文件预览内容，
  *  UI 与页头不受影响（mobile.css 的 [data-font-scale] 变量覆写） */
@@ -413,7 +423,52 @@ function groupCodexQuestions(questions: CodexAsyncQuestionView[]): CodexQuestion
   });
 }
 
-export default function SessionDetail({ session, onBack }: SessionDetailProps) {
+export default function SessionDetail({
+  session,
+  onBack,
+  workspaceKey: workspaceKeyProp,
+  workspace,
+  onWorkspaceChange,
+}: SessionDetailProps) {
+  // ===== T05：会话级工作区状态（不属于本展示宿主） =====
+  // 生产路径：App 持唯一 store，按 `<origin>|<agentType>:<id>` 订阅后把快照与写回
+  // 回调传入本组件——返回看板 / 切换 A→B→A 不丢草稿、阅读锚点、预览目标与筛选。
+  // 独立渲染路径（既有测试 / 组件单测）：内建一个临时 store，仍按会话身份隔离，
+  // 但不跨卸载存活（与旧行为一致的兜底；生产不依赖此分支）。
+  const fallbackStoreRef = useRef<WorkspaceStore | null>(null);
+  if (fallbackStoreRef.current === null) {
+    fallbackStoreRef.current = createWorkspaceStore();
+  }
+  const fallbackStore = fallbackStoreRef.current;
+  const fallbackWorkspaceKey = workspaceKey("local", session);
+  const activeWorkspaceKey = workspaceKeyProp ?? fallbackWorkspaceKey;
+  const fallbackSnapshot = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => fallbackStore.subscribe(fallbackWorkspaceKey, onChange),
+      [fallbackStore, fallbackWorkspaceKey]
+    ),
+    useCallback(
+      () => fallbackStore.get(fallbackWorkspaceKey),
+      [fallbackStore, fallbackWorkspaceKey]
+    )
+  );
+  const workspaceState: WorkspaceState = workspace ?? fallbackSnapshot;
+  const fallbackUpdateWorkspace = useCallback(
+    (patch: Partial<WorkspaceState>) => fallbackStore.update(fallbackWorkspaceKey, patch),
+    [fallbackStore, fallbackWorkspaceKey]
+  );
+  const updateWorkspace = onWorkspaceChange ?? fallbackUpdateWorkspace;
+  /** 最新写回口（滚动节流计时器 / 卸载 flush 用，避免闭包拿到旧 key 的回调） */
+  const updateWorkspaceRef = useRef(updateWorkspace);
+  useEffect(() => {
+    updateWorkspaceRef.current = updateWorkspace;
+  }, [updateWorkspace]);
+  /** 最近一次渲染读到的会话工作区快照（key 切换时重新取初值用） */
+  const workspaceStateRef = useRef(workspaceState);
+  useEffect(() => {
+    workspaceStateRef.current = workspaceState;
+  }, [workspaceState]);
+
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   // ===== Codex Desktop IPC 投影（A snapshot）=====
   // 仅 Codex 会话订阅（其余工具 enabled=false 零开销）。可用性按服务端数据渲染：
@@ -516,8 +571,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   //    同款节奏）。
   const [sendInfoTick, setSendInfoTick] = useState(0);
   // 草稿正文和待回填队列归详情页持有，布局切换重挂 composer 不丢稿、不重放。
+  // T05 起**草稿正文归会话工作区**（workspaceState.draft）：返回看板 / 切 A→B→A
+  // 由 App 持有的 store 恢复；这里不再维护 per-session 的本地 map。
   const [editDrafts, setEditDrafts] = useState<ComposerDraftRequest[]>([]);
-  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({});
   const editDraft = editDrafts.find((draft) => draft.sessionId === session.id);
   const enqueueEditDraft = useCallback((draft: ComposerDraftRequest) => {
     setEditDrafts((current) => [...current, draft]);
@@ -530,14 +586,19 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
     },
     [session.id]
   );
+  /** 草稿即时值：事件里可能同拍连续两次函数式更新（队列「追加」等），
+   *  读 store 快照会拿到上一渲染值——ref 保证函数式更新基于最新草稿。 */
+  const draftRef = useRef(workspaceState.draft);
+  useEffect(() => {
+    draftRef.current = workspaceState.draft;
+  }, [workspaceState.draft]);
   const changeDraftText = useCallback(
     (value: import("react").SetStateAction<string>) => {
-      setComposerDrafts((current) => ({
-        ...current,
-        [session.id]: typeof value === "function" ? value(current[session.id] ?? "") : value,
-      }));
+      const next = typeof value === "function" ? value(draftRef.current) : value;
+      draftRef.current = next;
+      updateWorkspace({ draft: next });
     },
-    [session.id]
+    [updateWorkspace]
   );
   const bumpSendInfo = useCallback(() => setSendInfoTick((t) => t + 1), []);
   // R02：消息进入 codex 队列后也必须重拉 send-info——空暂停在发送前自隐，
@@ -1035,8 +1096,14 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 失败静默保留上一份（不闪断），首拉失败维持 null（卡区/chip 不渲染）
   const [subagentList, setSubagentList] = useState<SubagentView[] | null>(null);
   const subagentTick = session.status === "finished" ? 0 : refreshTick;
-  // 追溯档位（M3+ 用户裁决 3）：面板三档 200/500/1000，切档重拉
-  const [fileScope, setFileScope] = useState<number>(FILE_DEFAULT_SCOPE);
+  // 追溯档位（M3+ 用户裁决 3）：面板三档 200/500/1000，切档重拉。
+  // T05 起初值来自会话工作区（切会话 / 离开返回保留用户选过的档位）
+  const [fileScope, setFileScope] = useState<number>(() => workspaceState.fileScope);
+  /** 当前文件拉取完成的「会话身份|档位」标记：预览目标校验只认**本会话本档位**
+   *  的成功载荷（拉取失败/旧会话残留不得误判目标已失效） */
+  const [filesLoadedFor, setFilesLoadedFor] = useState<string | null>(null);
+  /** 子 agent 名单成功拉取的会话身份（null = 尚未成功拉过） */
+  const [subagentLoadedFor, setSubagentLoadedFor] = useState<string | null>(null);
   // 初值 true（2026-10-27 横竖屏自适应配套）：横屏进详情会**立即挂载文件看板**，
   // 初值 false 会先闪一帧「该范围内未发现文件」（FilePanel 的 panel-empty 判据是
   // entries 为空 ∧ 非 loading）。下方拉取 effect 挂载即置 true、finally 置 false，
@@ -1081,10 +1148,28 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 方向判定（2026-10-27 用户裁决 U1：宽 > 高 × 1.2 = 横屏，其余竖屏）：默认布局与
   // 分辨率变化时的重置都以它为唯一依据；变化监听见下方「方向变化」effect
   const viewportKind = useViewportKind();
-  // 预览态初值按当前方向给默认（U2/U3）：横屏 = 右栏文件看板 + 左右分屏；竖屏 = null = 聊天框。
-  // 用 lazy initializer 而非「先 null 再 effect 补齐」——后者会先画一帧纯聊天再弹出右栏
+  // 预览态初值（T05）：优先恢复会话工作区里的目标；该会话从未决定过预览开合时
+  // 才按当前方向给默认（横屏 = 右栏文件看板 + 左右分屏；竖屏 = null = 聊天框）。
+  // previewInitialized 区分「用户主动关掉预览」（preview=null 且 initialized=true）
+  // 与「首次进入」——前者返回会话时保持关闭，不被默认布局重新撑开。
   const [preview, setPreview] = useState<PreviewState | null>(() =>
-    defaultPreviewFor(viewportKind)
+    workspaceState.previewInitialized ? workspaceState.preview : defaultPreviewFor(viewportKind)
+  );
+  /** 预览目标已失效的可见原因（T05）：校验发现文件/子 agent 不存在时置位，
+   *  面板已退回文件列表；用户关闭提示或打开新目标即清除。 */
+  const [previewStale, setPreviewStale] = useState(false);
+  /** 用户是否已对预览做过明确选择（开/关/切 sheet/切布局）。false 时写回的
+   *  previewInitialized 也是 false——首次进入按方向给默认布局，方向变化后重新
+   *  计算；只有用户动作才把「当前开合」固定到会话上。 */
+  const previewTouchedRef = useRef(workspaceState.previewInitialized);
+  /** T05：是否还需要对**从会话工作区恢复的预览目标**做有效性校验。
+   *  只校验「返回会话时恢复的目标」——用户当场打开的目标可能来自消息正文链接 /
+   *  计划文件（不在 /session-files 表里），不能按文件表判死。首次挂载若恢复了
+   *  具体目标则置 true；任何用户显式开/关/切目标后置 false。 */
+  const previewValidationPendingRef = useRef(
+    workspaceState.previewInitialized &&
+      workspaceState.preview !== null &&
+      workspaceState.preview.open.kind !== "none"
   );
   /** Task 7：定位动作在窄屏关闭的全屏预览快照——失败/结束后可原样返回；
    *  宽屏分屏下预览仍在，快照为 null（不需要返回入口）。 */
@@ -1092,14 +1177,27 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   /** Task 7：命中高亮的计时器与已标记 DOM 节点（清理时逐个摘属性）。 */
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpHighlightNodesRef = useRef<HTMLElement[]>([]);
-  // 文件栏占比（可拖分隔条，需求 2026-09-16）：两形态各自保留用户拖出的比例，
-  // 初值 0.5（对半分，与旧版 h-1/2 / w-1/2 观感一致）
-  const [fileRatioV, setFileRatioV] = useState(0.5);
-  const [fileRatioH, setFileRatioH] = useState(0.5);
+  // 文件栏占比（可拖分隔条，需求 2026-09-16）：两形态各自保留用户拖出的比例。
+  // T05 起初值来自会话工作区（默认 0.5，与旧版 h-1/2 / w-1/2 观感一致）
+  const [fileRatioV, setFileRatioV] = useState(() => workspaceState.fileRatioV);
+  const [fileRatioH, setFileRatioH] = useState(() => workspaceState.fileRatioH);
   // 分屏容器 ref：拖动换算的尺寸来源（SplitHandle 内取 getBoundingClientRect）
   const splitRef = useRef<HTMLDivElement>(null);
   // 消息区 ref（滚动到底 / 加载更早的位置锚定）
   const messageAreaRef = useRef<HTMLDivElement>(null);
+  /** T05：挂载时从会话工作区取一次阅读锚点（后续 effect 只读 ref，避免滚动写回
+   *  自身触发 effect 重跑把用户又拽回锚点） */
+  const initialScrollRef = useRef({
+    scrollTop: workspaceState.scrollTop,
+    followBottom: workspaceState.followBottom,
+  });
+  /** 首次消息落地是否已做过「恢复锚点 / 落底」对齐（每会话每挂载只做一次） */
+  const restoredScrollRef = useRef(false);
+  /** 最近一次滚动采样（滚动节流写回 + 卸载/返回看板 flush 共用） */
+  const lastScrollPosRef = useRef<{ scrollTop: number; followBottom: boolean } | null>(null);
+  /** 滚动写回节流（250ms；滚动本身不因节流丢最后位置——卸载/返回时 flush） */
+  const scrollWriteAtRef = useRef(0);
+  const scrollWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 待回补的滚动锚（加载更早前记录；非 null 表示下次数据落地要做位置补偿）
   const pendingScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   // 「跳到最新」按钮显隐（2026-09-20）：距底超过阈值才出现。由滚动容器的
@@ -1112,6 +1210,35 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 轮询 tick 刷新前采样贴底状态写入；手动刷新（retry）置 true 无条件落底；
   // 初值 true 使首次加载落底。ref 而非 state：纯信号不驱动渲染
   const pollFollowRef = useRef(true);
+  // T05：工作区 key 变化（父层未通过 key 强制重挂时）重新取该会话的初值——
+  // 生产路径 App 会给 SessionDetail 加 key，实际以重挂为主；这里作为同实例
+  // 切会话的纵深防线，保证 A 的预览/档位/阅读锚点不会留在 B 上。
+  const previousWorkspaceKeyRef = useRef(activeWorkspaceKey);
+  useEffect(() => {
+    if (previousWorkspaceKeyRef.current === activeWorkspaceKey) return;
+    previousWorkspaceKeyRef.current = activeWorkspaceKey;
+    const next = workspaceStateRef.current;
+    setPreview(next.previewInitialized ? next.preview : defaultPreviewFor(viewportKind));
+    setFileScope(next.fileScope);
+    setFileRatioV(next.fileRatioV);
+    setFileRatioH(next.fileRatioH);
+    setPreviewStale(false);
+    previewValidationPendingRef.current =
+      next.previewInitialized && next.preview !== null && next.preview.open.kind !== "none";
+    previewTouchedRef.current = next.previewInitialized;
+    draftRef.current = next.draft;
+    restoredScrollRef.current = false;
+    initialScrollRef.current = {
+      scrollTop: next.scrollTop,
+      followBottom: next.followBottom,
+    };
+    lastScrollPosRef.current = null;
+    pollFollowRef.current = true;
+    if (scrollWriteTimerRef.current !== null) {
+      clearTimeout(scrollWriteTimerRef.current);
+      scrollWriteTimerRef.current = null;
+    }
+  }, [activeWorkspaceKey, viewportKind]);
   // 当前形态对应的占比与写回口（横向/纵向各记一份，来回切换不丢用户拖出的比例）
   const fileRatio = preview?.mode === "split-h" ? fileRatioH : fileRatioV;
   const setFileRatio = preview?.mode === "split-h" ? setFileRatioH : setFileRatioV;
@@ -1228,11 +1355,14 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   useEffect(() => {
     let alive = true;
     setFileLoading(true);
+    setFilesLoadedFor(null);
     fetchSessionFiles(session.agentType, session.id, fileScope)
       .then((pg) => {
         if (!alive) return;
         setFileEntries(pg.files);
         setFileTruncated(pg.truncated);
+        // 成功载荷标记（预览校验只认本会话本档位的成功拉取；静默失败不改标记）
+        setFilesLoadedFor(`${session.agentType}:${session.id}|${fileScope}`);
       })
       .finally(() => {
         if (alive) setFileLoading(false);
@@ -1252,7 +1382,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
     let alive = true;
     fetchSessionSubagents(session.agentType, session.id)
       .then((v) => {
-        if (alive) setSubagentList(v);
+        if (!alive) return;
+        setSubagentList(v);
+        setSubagentLoadedFor(`${session.agentType}:${session.id}`);
       })
       .catch(() => {
         /* 静默：保留上一份；首拉失败维持 null */
@@ -1264,6 +1396,63 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
 
   // 链接化 Set（派生自面板条目，单一数据源）：正文路径匹配用
   const files = useMemo(() => new Set(fileEntries.map((e) => e.path)), [fileEntries]);
+  /** 子 agent id 名单（预览目标校验用；与列表渲染同一份数据） */
+  const subagentIds = useMemo(() => (subagentList ?? []).map((s) => s.id), [subagentList]);
+  /** 本会话稳定身份（文件成功标记/子 agent 成功标记用同一口径） */
+  const currentSessionIdentity = `${session.agentType}:${session.id}`;
+
+  // ===== T05：会话级工作区状态写回 =====
+  // 文件档位 / 分隔比例：局部 state 保留即时交互，任何变化写回会话工作区
+  // （同值写回由 store 去重，不引发重渲染）
+  useEffect(() => {
+    updateWorkspace({ fileScope });
+  }, [fileScope, updateWorkspace]);
+  useEffect(() => {
+    updateWorkspace({ fileRatioV });
+  }, [fileRatioV, updateWorkspace]);
+  useEffect(() => {
+    updateWorkspace({ fileRatioH });
+  }, [fileRatioH, updateWorkspace]);
+  // 预览目标：每次开/关/切 sheet/换布局都写回（含 preview=null 的「主动关闭」；
+  // previewInitialized 由 previewTouchedRef 决定——默认布局不算用户选择，
+  // 返回会话时按当前方向重新给默认；用户动作过则固定保留当前开合）
+  useEffect(() => {
+    updateWorkspace({ preview, previewInitialized: previewTouchedRef.current });
+  }, [preview, updateWorkspace]);
+  // 预览目标有效性（T05）：文件/子 agent 名单**本会话成功落地**后校验存下来的
+  // 目标；目标已消失 → 退回文件列表并显示可见原因（绝不继续指向不存在的对象）。
+  // 失败/旧会话载荷不参与校验（filesLoadedFor / subagentLoadedFor 双门）。
+  useEffect(() => {
+    if (!previewValidationPendingRef.current) return;
+    if (preview === null || preview.open.kind === "none") return;
+    if (preview.open.kind === "file") {
+      if (filesLoadedFor !== `${currentSessionIdentity}|${fileScope}`) return;
+    } else if (subagentLoadedFor !== currentSessionIdentity || subagentList === null) {
+      return;
+    }
+    const result = validatePreview(preview, files, subagentIds);
+    // 校验完成（有效或失效）即结束本会话的恢复校验；后续用户动作不再进入此门
+    previewValidationPendingRef.current = false;
+    if (result.stale) {
+      // 回退是明确的状态变化：固定到会话上（下次返回仍显示文件列表 + 原因）
+      previewTouchedRef.current = true;
+      setPreview(result.preview);
+      setPreviewStale(true);
+    }
+  }, [
+    preview,
+    files,
+    subagentIds,
+    filesLoadedFor,
+    subagentLoadedFor,
+    currentSessionIdentity,
+    fileScope,
+    subagentList,
+  ]);
+  // 换会话（或换工作区 key）时清掉上一会话的失效提示
+  useEffect(() => {
+    setPreviewStale(false);
+  }, [activeWorkspaceKey]);
 
   // 总结模式下的「最后 assistant 总结」：倒数第一条 assistant
   const lastAssistantSeq = useMemo(() => {
@@ -1333,6 +1522,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 正文进入 → files sheet 选中该文件，backToList=false（无返回列表按钮，既有行为不变）
   const openFile = useCallback(
     (path: string) => {
+      setPreviewStale(false);
+      previewValidationPendingRef.current = false;
+      previewTouchedRef.current = true;
       setPreview((p) => ({
         sheet: "files",
         open: { kind: "file", path },
@@ -1342,20 +1534,26 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [defaultPreviewMode]
+    [defaultPreviewMode, setPreviewStale]
   );
 
   // 从文件看板进入单文件预览（M3+）：backToList=true → 预览页头显示返回按钮；
   // 布局沿用当前 mode（往返保持，用户裁决「布局保持」）
-  const openFileFromList = useCallback((path: string) => {
-    setPreview((p) => ({
-      sheet: "files",
-      open: { kind: "file", path },
-      mode: p?.mode ?? "fullscreen",
-      backToList: true,
-      openSeq: (p?.openSeq ?? 0) + 1,
-    }));
-  }, []);
+  const openFileFromList = useCallback(
+    (path: string) => {
+      setPreviewStale(false);
+      previewValidationPendingRef.current = false;
+      previewTouchedRef.current = true;
+      setPreview((p) => ({
+        sheet: "files",
+        open: { kind: "file", path },
+        mode: p?.mode ?? "fullscreen",
+        backToList: true,
+        openSeq: (p?.openSeq ?? 0) + 1,
+      }));
+    },
+    [setPreviewStale]
+  );
 
   // chip 直达子 agent 详情（观察台 §二.4）：切到 subagents sheet 并选中该 agent。
   // 2026-10-09 sheet 两层级导航裁决：子 Agent sheet 不做预览区内分屏，清单与详情
@@ -1364,6 +1562,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 忽略 mode 恒单栏）
   const openSubagent = useCallback(
     (id: string) => {
+      setPreviewStale(false);
+      previewValidationPendingRef.current = false;
+      previewTouchedRef.current = true;
       setPreview((p) => ({
         sheet: "subagents",
         open: { kind: "subagent", id },
@@ -1372,29 +1573,41 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
         openSeq: p?.openSeq ?? 0,
       }));
     },
-    [defaultPreviewMode]
+    [defaultPreviewMode, setPreviewStale]
   );
 
   // 清单看板点卡进入（观察台 §二.5）：沿用当前 mode（往返保持，openFileFromList 同款）
-  const openSubagentFromList = useCallback((id: string) => {
-    setPreview((p) => ({
-      sheet: "subagents",
-      open: { kind: "subagent", id },
-      mode: p?.mode ?? "fullscreen",
-      backToList: true,
-      openSeq: p?.openSeq ?? 0,
-    }));
-  }, []);
+  const openSubagentFromList = useCallback(
+    (id: string) => {
+      setPreviewStale(false);
+      previewValidationPendingRef.current = false;
+      previewTouchedRef.current = true;
+      setPreview((p) => ({
+        sheet: "subagents",
+        open: { kind: "subagent", id },
+        mode: p?.mode ?? "fullscreen",
+        backToList: true,
+        openSeq: p?.openSeq ?? 0,
+      }));
+    },
+    [setPreviewStale]
+  );
 
   // 顶栏 sheet 钮切换（T1 sheet 化）：两看板平级互切；跨 sheet 的选中态不携带
   // （file 选中在 subagents sheet 无从显示，反之亦然）→ 一并收回看板态
-  const switchSheet = useCallback((sheet: "files" | "subagents") => {
-    setPreview((p) =>
-      p === null || p.sheet === sheet
-        ? p
-        : { ...p, sheet, open: { kind: "none" }, backToList: false }
-    );
-  }, []);
+  const switchSheet = useCallback(
+    (sheet: "files" | "subagents") => {
+      setPreviewStale(false);
+      previewValidationPendingRef.current = false;
+      previewTouchedRef.current = true;
+      setPreview((p) =>
+        p === null || p.sheet === sheet
+          ? p
+          : { ...p, sheet, open: { kind: "none" }, backToList: false }
+      );
+    },
+    [setPreviewStale]
+  );
 
   // 页头面板入口（M3+）：默认布局见 defaultPreviewMode（横屏恒 split-h；竖屏沿用
   // ≥768px 口径）。2026-10-27 起横屏进详情时面板本就开着，此钮即「收起右栏」。
@@ -1402,6 +1615,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 不算——那是从看板或正文进入的下一层）；再点收回（ZCode 式排版，2026-09-16 用户裁决）
   const panelOpen = preview !== null && preview.sheet === "files" && preview.open.kind === "none";
   const togglePanel = useCallback(() => {
+    setPreviewStale(false);
+    previewValidationPendingRef.current = false;
+    previewTouchedRef.current = true;
     setPreview((p) =>
       p !== null && p.sheet === "files" && p.open.kind === "none"
         ? null
@@ -1413,13 +1629,21 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
             openSeq: p?.openSeq ?? 0,
           }
     );
-  }, [defaultPreviewMode]);
+  }, [defaultPreviewMode, setPreviewStale]);
 
-  const closePreview = useCallback(() => setPreview(null), []);
+  const closePreview = useCallback(() => {
+    setPreviewStale(false);
+    previewValidationPendingRef.current = false;
+    previewTouchedRef.current = true;
+    setPreview(null);
+  }, [setPreviewStale]);
 
   /** 文件池入口（Task 6：fileChange chip 超限汇总行）：已开着文件面板则保持，
    *  否则切到文件面板（沿用当前布局口径；文件选中态收回一级看板）。 */
   const showFilePanel = useCallback(() => {
+    setPreviewStale(false);
+    previewValidationPendingRef.current = false;
+    previewTouchedRef.current = true;
     setPreview((p) =>
       p !== null && p.sheet === "files" && p.open.kind === "none"
         ? p
@@ -1431,15 +1655,18 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
             openSeq: p?.openSeq ?? 0,
           }
     );
-  }, [defaultPreviewMode]);
+  }, [defaultPreviewMode, setPreviewStale]);
 
   // 从二级内容（文件预览 / 子 agent 详情）返回所在 sheet 的看板态（保持当前布局 mode）
   const backToBoard = useCallback(() => {
+    previewValidationPendingRef.current = false;
+    previewTouchedRef.current = true;
     setPreview((p) => (p ? { ...p, open: { kind: "none" }, backToList: false } : p));
   }, []);
 
   // 布局切换（顶栏 sheet bar 唯一实例，S5 裁决——预览组件内部的切换器已删）
   const changePreviewMode = useCallback((mode: PreviewMode) => {
+    previewTouchedRef.current = true;
     setPreview((p) => (p ? { ...p, mode } : p));
   }, []);
 
@@ -1465,6 +1692,8 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
       const current = preview;
       if (current?.mode === "fullscreen") {
         setJumpReturnPreview(current);
+        previewValidationPendingRef.current = false;
+        previewTouchedRef.current = true;
         setPreview(null);
       } else {
         setJumpReturnPreview(null);
@@ -1502,6 +1731,7 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   /** 返回定位前被关闭的全屏预览（失败/结束后仍能回到原文件预览）。 */
   const returnToJumpPreview = useCallback(() => {
     if (jumpReturnPreview === null) return;
+    previewTouchedRef.current = true;
     setPreview(jumpReturnPreview);
     setJumpReturnPreview(null);
   }, [jumpReturnPreview]);
@@ -1752,6 +1982,9 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // P2-B：轮询刷新（F6）数据落地时，仅在刷新前采样为贴底（距底 <120px）才
   // 跟随落底——上翻阅读历史时不被每 10s 拽回底部；首次加载与手动刷新
   // （pollFollowRef 初值 true / retry 置 true）仍无条件落底。
+  // T05：挂载后首次数据落地时，若会话工作区记录了「读历史」（followBottom=false），
+  // 恢复 scrollTop 而非落底；贴底会话仍按既有行为落底。只在首次做一次（ref 门），
+  // 后续轮询/翻页仍走 P2-B 采样语义。
   // 依赖 messages（而非 limit）：只在数据真正落地后执行一次对齐
   useEffect(() => {
     const el = messageAreaRef.current;
@@ -1763,6 +1996,18 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
       el.scrollTop = pending.prevTop + Math.max(0, inserted);
       pendingScrollRef.current = null;
       return;
+    }
+    if (!restoredScrollRef.current) {
+      restoredScrollRef.current = true;
+      const initial = initialScrollRef.current;
+      if (!initial.followBottom) {
+        // 会话工作区记录了历史阅读位置：恢复锚点，并保持「不跟随轮询落底」
+        el.scrollTop = initial.scrollTop;
+        pollFollowRef.current = false;
+        setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > JUMP_SHOW_THRESHOLD_PX);
+        setShowJumpTop(el.scrollTop > JUMP_SHOW_THRESHOLD_PX);
+        return;
+      }
     }
     if (!pollFollowRef.current) return; // P2-B：上翻阅读中的轮询刷新不动滚动位置
     el.scrollTop = el.scrollHeight; // 首次（或手动刷新后）落到底部
@@ -1819,12 +2064,51 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 轮询跟随（P2-B 采样语义不变——跳底本就是「我要贴底」的明确意图）。
   // 「跳到顶部」（2026-09-20 归档对齐批）：距顶超阈值时显示，点击落 0——
   // 上滑离开顶部后一键回顶，不触碰轮询跟随语义（落顶即视为上翻阅读中）
+  //
+  // T05：滚动位置 / 是否贴底写回会话工作区。滚动事件高频，写回节流 250ms；
+  // 节流只影响中间态，**最后位置**由「重新挂载 / 返回看板 / 卸载」的 flush 保证。
+  const flushScrollPosition = useCallback(() => {
+    if (scrollWriteTimerRef.current !== null) {
+      clearTimeout(scrollWriteTimerRef.current);
+      scrollWriteTimerRef.current = null;
+    }
+    const pos = lastScrollPosRef.current;
+    if (pos === null) return;
+    scrollWriteAtRef.current = Date.now();
+    updateWorkspaceRef.current({ scrollTop: pos.scrollTop, followBottom: pos.followBottom });
+  }, []);
+
   const handleAreaScroll = useCallback(() => {
     const el = messageAreaRef.current;
     if (!el) return;
     setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > JUMP_SHOW_THRESHOLD_PX);
     setShowJumpTop(el.scrollTop > JUMP_SHOW_THRESHOLD_PX);
+
+    const pos = { scrollTop: el.scrollTop, followBottom: isNearBottom(el) };
+    lastScrollPosRef.current = pos;
+    const now = Date.now();
+    const elapsed = now - scrollWriteAtRef.current;
+    if (elapsed >= 250) {
+      scrollWriteAtRef.current = now;
+      updateWorkspaceRef.current(pos);
+    } else if (scrollWriteTimerRef.current === null) {
+      scrollWriteTimerRef.current = setTimeout(() => {
+        scrollWriteTimerRef.current = null;
+        const latest = lastScrollPosRef.current;
+        if (latest === null) return;
+        scrollWriteAtRef.current = Date.now();
+        updateWorkspaceRef.current(latest);
+      }, 250 - elapsed);
+    }
   }, []);
+
+  // 卸载（返回看板 / 切会话）时把最后阅读位置 flush 掉——节流窗口内的滚动不丢
+  useEffect(
+    () => () => {
+      flushScrollPosition();
+    },
+    [flushScrollPosition]
+  );
 
   const jumpToLatest = useCallback(() => {
     const el = messageAreaRef.current;
@@ -1832,14 +2116,24 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
     pollFollowRef.current = true;
     el.scrollTop = el.scrollHeight;
     setShowJump(false);
-  }, []);
+    lastScrollPosRef.current = { scrollTop: el.scrollTop, followBottom: true };
+    flushScrollPosition();
+  }, [flushScrollPosition]);
 
   const jumpToTop = useCallback(() => {
     const el = messageAreaRef.current;
     if (!el) return;
     el.scrollTop = 0;
     setShowJumpTop(false);
-  }, []);
+    lastScrollPosRef.current = { scrollTop: 0, followBottom: isNearBottom(el) };
+    flushScrollPosition();
+  }, [flushScrollPosition]);
+
+  /** T05：返回看板前把最后阅读位置写回（节流窗口内的滚动不丢） */
+  const handleBack = useCallback(() => {
+    flushScrollPosition();
+    onBack();
+  }, [flushScrollPosition, onBack]);
 
   // 书签条（两个布局分支共用同一份 JSX）。processToggle：过程一键折叠开关
   // （2026-09-20）——运行态与总结态都可用（与 summary-banner 的差别就在不看 isSummary）；
@@ -2294,12 +2588,17 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // 两处布局分支（分屏对话列 / 正文列）共用同一份选择逻辑，钥匙前缀互异。
   const composerArea =
     session.agentType === "zcode" ? (
-      <ZcodeControlPanel key={`zcode-composer-${session.id}`} sessionId={session.id} />
+      <ZcodeControlPanel
+        key={`zcode-composer-${session.id}`}
+        sessionId={session.id}
+        draftText={workspaceState.draft}
+        onDraftTextChange={changeDraftText}
+      />
     ) : (
       <MessageComposer
         editDraft={editDraft}
         onEditDraftConsumed={consumeEditDraft}
-        draftText={composerDrafts[session.id] ?? ""}
+        draftText={workspaceState.draft}
         onDraftTextChange={changeDraftText}
         key={`composer-${session.id}`}
         session={session}
@@ -2579,6 +2878,26 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
   // Task 7：当前打开文件路径（闭包里 TS 不保留 preview.open 的属性路径收窄）
   const openFilePath = preview?.open.kind === "file" ? preview.open.path : null;
 
+  // T05：原预览目标已失效的可见原因（回退到文件列表后显示；可手动关闭）。
+  // 文案走 i18n；面板本体已回到 files sheet 看板态，用户可直接选当前会话的文件。
+  const previewStaleBanner = previewStale ? (
+    <div
+      data-testid="preview-stale-notice"
+      role="status"
+      className="flex shrink-0 items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+    >
+      <span className="min-w-0 flex-1">{i18n.t("mobile.detail.previewStaleTarget")}</span>
+      <button
+        type="button"
+        data-testid="preview-stale-dismiss"
+        onClick={() => setPreviewStale(false)}
+        className="shrink-0 rounded-full bg-[var(--cb)] px-2 py-0.5 text-[var(--tx)]"
+      >
+        {i18n.t("mobile.detail.previewStaleDismiss")}
+      </button>
+    </div>
+  ) : null;
+
   // 顶栏 sheet bar（审查 S5 唯一实例裁决）：sheet 两钮 + 布局切换器 + 关闭。
   // 原 FilePanel / FilePreview / SubagentDetail 内部的切换器/关闭钮全部不再渲染。
   // split/split-h 时位于预览窗格顶部、fullscreen 时位于浮层顶部——同一份 JSX
@@ -2717,7 +3036,7 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
           type="button"
           data-testid="detail-back"
           aria-label={i18n.t("mobile.detail.backToBoard")}
-          onClick={onBack}
+          onClick={handleBack}
           className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
         >
           <ArrowLeft size={18} />
@@ -2862,6 +3181,7 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
                 窗格内部两个 sheet 均为**两层级导航**（2026-10-09 用户裁决：看板与
                 详情/预览互斥单栏，不做窗格内分屏——46/54 双栏太窄） */}
               {sheetBar}
+              {previewStaleBanner}
               {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
                 open 命中 → 详情/预览（二级），页头返回钮回看板 */}
               {preview.open.kind === "none" ? (
@@ -2918,6 +3238,7 @@ export default function SessionDetail({ session, onBack }: SessionDetailProps) {
             className="flex min-h-0 flex-1 flex-col"
           >
             {sheetBar}
+            {previewStaleBanner}
             {preview.open.kind === "none" ? (
               <div
                 data-testid="sheet-board"

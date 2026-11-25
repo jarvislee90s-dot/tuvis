@@ -3080,6 +3080,8 @@
       "tabSubagents_one": "◉ Subagents ({{count}})",
       "tabSubagents_other": "◉ Subagents ({{count}})",
       "closePreview": "Close preview",
+      "previewStaleTarget": "The previous preview target is no longer available — showing the file list",
+      "previewStaleDismiss": "Got it",
       "selectLeft": "Select an item on the left to view",
       "noSubagents": "No subagents",
       "noMessages": "No messages",

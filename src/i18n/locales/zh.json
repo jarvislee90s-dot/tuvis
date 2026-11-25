@@ -3080,6 +3080,8 @@
       "tabSubagents_one": "◉ 子 Agent ({{count}})",
       "tabSubagents_other": "◉ 子 Agent ({{count}})",
       "closePreview": "关闭预览",
+      "previewStaleTarget": "原预览目标已失效，已返回文件列表",
+      "previewStaleDismiss": "知道了",
       "selectLeft": "选择左侧项目查看",
       "noSubagents": "暂无子 Agent",
       "noMessages": "暂无消息",

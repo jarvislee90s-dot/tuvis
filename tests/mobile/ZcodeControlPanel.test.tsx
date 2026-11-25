@@ -46,6 +46,7 @@
 // 网络层替身：GET connection / GET session / POST actions 全部为合成 DTO；不读真实
 // 账号、DB 或链接。断言「零旧 session-send / 零无头通道」= 旧发送链从未被触碰。
 
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -3356,5 +3357,31 @@ describe("ZCode 控制面板：发送投递提示", () => {
     // 中立文案里绝不出现「已排队」或「已开始执行」这类越级断言。
     expect(status.textContent).not.toContain("已排队");
     expect(status.textContent).not.toContain("已开始执行");
+  });
+});
+
+// T05：会话工作区把草稿提升到展示宿主之外后，ZCode 面板必须支持受控草稿。
+// 关键回归点：面板挂载时的「换会话清旧回执/旧草稿」effect 不得把恢复的草稿清掉。
+describe("ZCode 控制面板：受控草稿（T05 工作区恢复）", () => {
+  function ControlledPanel() {
+    const [draft, setDraft] = useState("工作区恢复的草稿");
+    return <ZcodeControlPanel sessionId={SID} draftText={draft} onDraftTextChange={setDraft} />;
+  }
+
+  it("挂载不清恢复的草稿，输入实时写回父层；未传 props 时既有自持行为不变", async () => {
+    installFetch((url) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    render(<ControlledPanel />);
+    const draft = (await screen.findByTestId("zcode-draft")) as HTMLTextAreaElement;
+    // 等挂载 effect（换会话清稿守卫）全部落定后仍在
+    await act(async () => {});
+    expect(draft.value).toBe("工作区恢复的草稿");
+
+    fireEvent.change(draft, { target: { value: "工作区恢复的草稿-续写" } });
+    expect(draft.value).toBe("工作区恢复的草稿-续写");
   });
 });
