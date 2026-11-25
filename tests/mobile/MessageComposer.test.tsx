@@ -329,6 +329,14 @@ function queueListCalls(): number {
   }).length;
 }
 
+/** POST /session-queue/jump|retract 调用数（D23：没有用户点击时必须恒 0） */
+function queueActionResultCalls(): number {
+  return fetchMock.mock.calls.filter((c: unknown[]) => {
+    const u = String(c[0]);
+    return u.includes("/session-queue/jump") || u.includes("/session-queue/retract");
+  }).length;
+}
+
 /** POST /session-question/answer 的调用（丁T6：composer 转向 freeText 的出口） */
 function answerCalls(): Array<Array<unknown>> {
   return fetchMock.mock.calls.filter((c: unknown[]) =>
@@ -530,6 +538,100 @@ describe("MessageComposer：排队轮询（3s 定时器，unmount 清理）", ()
       await vi.advanceTimersByTimeAsync(9000);
     });
     expect(queueListCalls()).toBe(before);
+  });
+});
+
+// ==== D23（T13-T，2026-11-26）：通用队列逐项状态 + 绝不自动派发 ====
+describe("MessageComposer：D23 队列逐项状态与无自动派发", () => {
+  it("逐条呈现「待发送」状态；3s 轮询 9 秒只读列表，绝不自动发送/插队/撤回", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1 }),
+      queueItem({ id: 8, position: 2, content: "第二条 [mobile 测试机]" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+
+    // 挂载拉取后两行都在：逐项状态 = 待发送（行 data-state + 可见状态词）
+    for (const id of [7, 8]) {
+      expect(screen.getByTestId(`queue-row-${id}`).getAttribute("data-state")).toBe("pending");
+      expect(screen.getByTestId(`queue-state-${id}`).getAttribute("data-state")).toBe("pending");
+      expect(screen.getByTestId(`queue-state-${id}`).textContent).toBe("待发送");
+    }
+    // 挂载/首帧没有任何派发动作
+    expect(sendCalls()).toHaveLength(0);
+    expect(queueActionResultCalls()).toBe(0);
+
+    // 3 个轮询周期（3s × 3）：只发生 GET /session-queue，绝无 POST 派发/撤回
+    const listBefore = queueListCalls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(queueListCalls()).toBe(listBefore + 3);
+    expect(queueActionResultCalls()).toBe(0);
+    expect(sendCalls()).toHaveLength(0);
+    // 队列行与逐项状态保持（浏览器不擅自派发下一条）
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-8").textContent).toBe("待发送");
+  });
+
+  it("逐项动作只作用于所点条目：插队送达后另一条保持待发，不串联派发下一条", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1 }),
+      queueItem({ id: 8, position: 2, content: "第二条 [mobile 测试机]" }),
+    ];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    await screen.findByTestId("queue-row-7");
+
+    // 两个条目各自一个「立即发送」按钮：点第一条
+    const jumps = screen.getAllByTestId("queue-jump");
+    expect(jumps).toHaveLength(2);
+    fireEvent.click(jumps[0]);
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+
+    // 只发一次 jump，目标恰是 itemId=7；没有对第 8 条的自动/连锁动作
+    const jumpReqs = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-queue/jump")
+    );
+    expect(jumpReqs).toHaveLength(1);
+    expect(JSON.parse(String((jumpReqs[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      itemId: 7,
+    });
+    expect(queueActionResultCalls()).toBe(1);
+    expect(sendCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-8").textContent).toBe("待发送");
+  });
+
+  it("仅浏览器离线（队列轮询网络失败）：不触发任何派发/撤回/发送，既有行保留为待发送", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    // fake timers 下不用 findBy（waitFor 依赖真实定时器）：挂载拉取落地后直接断言
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+
+    // 断网：之后每次队列拉取都 reject（组件应静默保留下一次自愈）
+    routes.queueReject = true;
+    const listBefore = queueListCalls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(queueListCalls()).toBe(listBefore + 3); // 轮询仍在尝试（如实重试）
+    expect(queueActionResultCalls()).toBe(0); // 但绝不自动派发/撤回
+    expect(sendCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-state-7").textContent).toBe("待发送");
   });
 });
 

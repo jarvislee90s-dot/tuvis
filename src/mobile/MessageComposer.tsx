@@ -57,6 +57,18 @@
 //   普通消息的屏读守卫不在本任务范围，见未覆盖面申报）。
 //   探针失败（网络异常）→ 按「不在场」放行（能力缺失不阻断，与后端
 //   `blocks_control_injection` 同裁决）；代价是弱网下退化为无分流，如实申报。
+//
+// - **D23 逐回合派发（T13-T，2026-11-26）**：本组件的通用队列视图**只读**——
+//   3s 轮询仅 GET /session-queue，挂载/回执/定时器都不自动派发任何条目（派发权在
+//   服务端 `inject::queue::flush_one_auto` 的逐回合闸门：一个自然终态只派一条）。
+//   逐项状态按接口契约如实呈现「待发送」（/session-queue 只返回 pending 行；
+//   sent/failed/unknown 不在契约内，不伪造状态、不提供重试）。
+//   **未迁移到共享 `QueuedMessageActions`（迁移缺口登记）**：共享组件要求宿主提供
+//   `steer: native|interrupt|unsupported` 路径与 `running` 回合态，并按 pending/
+//   sent/failed/unknown 四态渲染；通用终端队列的宿主契约只有裸 `queueJump`（不是
+//   已验证的原生 steer）且本组件拿不到回合运行态/逐项终态，直接换组件会改写
+//   立即发送/撤回/编辑的既有边界。本批保留 legacy 列表，共享组件的生产接线留给
+//   按来源核验的后续批次（与 CodexQueuePanel 的 T12 迁移边界同一处置）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
@@ -1859,7 +1871,11 @@ export default function MessageComposer({
       {/* D8 多列队列表（验收问题 #6）：完整 /session-queue 渲染——逐条预览 + 位次 +
           立即发送/修改/撤回三钮（按条 id，不限本端发送的条目）；「排队中 第 N 位」
           chip 已由本列表取代。位次沿用 position=0 容忍口径（并发消费窗口值 →
-          「排队中」不带数字） */}
+          「排队中」不带数字）。
+          D23（T13-T）：逐项状态只呈现**待发送**（/session-queue 只返回 pending 行；
+          sent/failed/unknown 不在该接口契约内，如实收窄不伪造）。本列表没有任何
+          定时器驱动的派发动作——3s 轮询只读 /session-queue；派发权只在服务端
+          逐回合闸门（inject::queue::flush_one_auto），浏览器不擅自派发下一条。 */}
       {queueItems.length > 0 && (
         <div className="mb-2" data-testid="queue-list">
           <ul className="space-y-1">
@@ -1867,6 +1883,7 @@ export default function MessageComposer({
               <li
                 key={item.id}
                 data-testid={`queue-row-${item.id}`}
+                data-state="pending"
                 className="flex flex-wrap items-center gap-1.5 rounded-lg bg-amber-500/10 px-2 py-1 dark:bg-amber-400/10"
               >
                 <span
@@ -1876,6 +1893,16 @@ export default function MessageComposer({
                   {item.position >= 1
                     ? i18n.t("mobile.codex.queue.position", { n: item.position })
                     : i18n.t("mobile.composer.queuedNoPosition")}
+                </span>
+                {/* 逐项状态（D23/T13-T）：通用队列接口只返回待发行——状态词与共享
+                    QueuedMessageActions 的 pending 词同一 i18n 键（单一措辞出口）。
+                    未迁移到共享组件的原因见文件头 D23 段「迁移缺口登记」。 */}
+                <span
+                  data-testid={`queue-state-${item.id}`}
+                  data-state="pending"
+                  className="shrink-0 text-[10px] text-amber-700/80 dark:text-amber-300/80"
+                >
+                  {i18n.t("mobile.composer.queue.statePending")}
                 </span>
                 <span
                   className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"

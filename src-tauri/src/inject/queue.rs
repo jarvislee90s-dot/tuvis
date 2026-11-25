@@ -2,6 +2,19 @@
 //! （红·等待 / 绿·完成空闲——agent 把光标交回输入框的任何时刻）逐条 flush；
 //! 一次一条，等下一可输入态 = 单会话串行。红·中断（快照中会话消失）不 flush，挂起明示。
 //!
+//! ## D23 逐回合派发（T13-T，2026-11-26）
+//! 「一次一条」只保证单次调用领一条，挡不住**多唤醒路径复用同一自然终态**
+//! （重复跃迁事件 / 60s 扫表 / 启动对账 / 迟到回执）把后继也派出去。本模块维护
+//! 每会话的[逐回合派发闸门](TerminalGate)：派发一条后必须先观察到该条开启的回合
+//! **运行中**，再回到可输入态，才算下一个自然终态、才自动派下一条。要点：
+//! - 自动接力入口是 [`flush_one_auto`]（事件臂 / 扫表 / 启动对账）；[`flush_one`]
+//!   与 jump 是**显式动作**，不受闸门限制，但同样消费当前终态；
+//! - 编号选项对话框（审批/问答/计划批准）在场时 `Waiting` **不是**自然终态——
+//!   自动接力经 `RemoteState.dialog_probe` 复用控制类注入的同一屏读结论；
+//! - 失败/中止的自动派发尝试同样消费终态（一次终态只给一次自动派发尝试）；
+//! - 未知状态串不触发任何接力；闸门是进程内状态，真进程重启后由启动对账按当时
+//!   快照重新判定（通用终端无宿主级回合 id 的已知边界，报告如实申报）。
+//!
 //! ## A1 分层写入确认（M9R Task 5）
 //! 注入成功 ≠ 已送达：[`try_flush`] 在注入 Ok 后按直发/插队分派确认
 //! （实现全在 `super::confirm`，本模块只接线）——直发以会话文件戳命中定
@@ -14,36 +27,23 @@
 //! - 快照复核与注入**零 DB 锁**：`(st.session_source)()` 的生产实现（scan_bus 共享快照）
 //!   内部会锁同一把全局 DB（unread / agent_tool 等 DAO）——锁内调用即自锁死锁。
 //!
-//! ## 已知缺口：队列放行路径**无对话框在场守卫**（丁T3 F4-3 登记，本批不做）
+//! ## 对话框在场守卫：自动接力已收口，显式路径仍是已知缺口（T13-T 更新）
 //!
-//! **缺口内容**：丁T3 §2.7 的「对话框在场 = 控制类注入红线」只落在
-//! `remote::api::session_mode_switch`（模式切换的两路）——**本模块的 flush 路径
-//! 与 `remote::api::session_queue_jump`（立即发送）都没有屏读守卫**。两条路径都在
-//! 会话回到可输入态时投递（[`is_input_ready`] 含 `Waiting`），而**对话框在场时状态
-//! 同样可能是 Waiting** → 排队中的普通消息会被打进对话框：
+//! **已收口（D23，T13-T）**：自动接力（[`flush_one_auto`]：跃迁事件臂 / 60s 扫表 /
+//! 启动对账）在投递前经 `RemoteState.dialog_probe` 判编号选项对话框在场；在场 →
+//! 不投递且**不消费队首**（`Deferred`，等对话框被处理后的下一个可输入态）。屏读
+//! 不可用（非 Windows / 读屏失败）按「能力缺失不阻断」维持既有状态触发口径——
+//! 该平台上的在场检测**未验**，不宣称合规。
 //!
-//! - `flush_one` / [`try_flush`]（跳转变闲事件臂放行、60s 周期兜底放行、端点直发）；
-//! - `session_queue_jump`（用户点「立即发送」——插队语义，jump=true）；
-//! - 前端 `MessageComposer.handleJump` 也不经 `probeCardPresence`（只覆盖了
-//!   `handleSend` 的直发路径）。
+//! **仍开放（不在 T13-T 范围，未扩大也不缩小既有行为）**：
+//! - `remote::api::session_send` 的显式直发（用户点发送——前端 `handleSend` 已有
+//!   `probeCardPresence` 前置闸，后端 flush 路径未加屏读门）；
+//! - `remote::api::session_queue_jump`（用户点「立即发送」——插队语义，jump=true）；
+//! - 前端 `MessageComposer.handleJump` 不经 `probeCardPresence`（只覆盖 `handleSend`）。
 //!
-//! **后果面**：与问题 6 同源（自由文本被 TUI 读成选项）——多选对话框下 Enter =
-//! 切换高亮项；审批对话框下可能被读成选项（kimi 误批准）。区别是这条路径的触发
-//! 条件是「先入队，等终端恰好进入对话框态」——比 T3 修掉的「当场直发」概率低，
-//! 但同样可达（实机 17:36-38 的审计表里就有排队项落进待决对话框的痕迹形态）。
-//!
-//! **为什么本批不做（不越任务书）**：T3 任务书把守卫圈在「控制类注入（模式切换 /
-//! 斜杠命令）」——队列放行是**用户消息**路径，把它一并加守卫会改动 flush 主链路的
-//! 行为（投递前多一次阻塞屏读、失败/降级语义要重新定义、`queueOnly` 与「修改重发」
-//! 的排期语义都会受影响），属独立一条安全线，应单独立项而不是夹带。
-//!
-//! **下批收口点（三处，按依赖序）**：
-//! 1. `try_flush` / `flush_one`：注入前经 `RemoteState.dialog_probe` 判在场，在场 →
-//!    不投递且**不消费队首**（行保持 pending，等对话框被处理后的下一个可输入态
-//!    ——复用既有 `Deferred` 语义即可，不需新 FlushOutcome 变体）；需先定义「连续
-//!    N 次被守卫拦住」的可见性（否则队列静默卡住）；
-//! 2. `session_queue_jump`：同门（jump 是插队，绕过 is_running 但不该绕过对话框）；
-//! 3. 前端 `handleJump`：与 `handleSend` 共用 `probeCardPresence`（提示条 + 拦截回执）。
+//! **后果面**（窗口收窄但未消除）：排队中的普通消息仍可能在显式插队/直发时被打进
+//! 待决对话框（多选 Enter = 切换高亮项；审批框可能被读成选项）。显式路径的收口
+//! 需要独立的交互语义（二次确认/拒绝文案/回执），不夹带在逐回合派发里。
 //!
 //! 测试策略（零接触真实 ~/.tuvis）：`flush_one` 的 DB 依赖经 `RemoteState.store`
 //! （生产 = `DeviceStore::Global` 即全局 DB 同锁同连接；测试 = 内存库，端点测试
@@ -62,7 +62,11 @@ pub fn is_running(status: &SessionStatus) -> bool {
     )
 }
 
-/// 可输入三态（红·等待 / 绿·完成空闲）：flush 逐条消费队首
+/// 可输入三态（红·等待 / 绿·完成空闲）：flush 逐条消费队首。
+///
+/// **D23 注意**：`Waiting` 也覆盖「终端停在审批/问答/计划批准对话框」——
+/// 那不是自然终态。自动接力（[`flush_one_auto`]）在投递前另做对话框在场判定；
+/// 本分类函数本身只回答「状态是否允许接管输入行」，不单独构成合规声明。
 pub fn is_input_ready(status: &SessionStatus) -> bool {
     matches!(
         status,
@@ -79,6 +83,156 @@ fn status_from_wire(s: &str) -> Option<SessionStatus> {
 /// 跃迁事件的 to（wire 字符串形态）是否可输入态；未知串保守判否（不触发 flush）
 fn is_input_ready_str(wire: &str) -> bool {
     status_from_wire(wire).is_some_and(|s| is_input_ready(&s))
+}
+
+/// 跃迁事件的 to（wire 字符串形态）是否运行中三态（D23：观察到该条开启的回合）
+fn is_running_str(wire: &str) -> bool {
+    status_from_wire(wire).is_some_and(|s| is_running(&s))
+}
+
+// ===== D23（T13-T，2026-11-26）：通用终端逐回合派发闸门 =====
+//
+// 通用终端没有宿主级回合 id，唯一可用的「自然终态」证据是会话状态边沿：一次派发
+// 之后必须先观察到**运行中**（该条开启的回合确实起跑），再回到**可输入态**，才算
+// 下一个自然终态。基线的队首逐项领取只保证「一次调用一条」，挡不住多唤醒路径
+// （重复跃迁事件 / 60s 扫表 / 启动对账 / 迟到回执）把**同一个终态**复用成第二次
+// 派发——A 的自然终态派 B 后，扫表看到状态仍是 Waiting（B 的回合还没被扫描到），
+// 就会把 C 也派出去。本闸门补上「本终态已消费」的记忆。
+//
+// 状态机（每会话一条）：
+// - [`TerminalGate::ReadyForTerminal`]：无在途接力等待 → 下一次可输入态可自动派一条；
+// - [`TerminalGate::AwaitingTurnStart`]：已在某个终态上派发过一条 → 直到观察到
+//   运行中之前，**任何自动唤醒路径都不得再派**（D23 同一终态只派一条）；
+// - [`TerminalGate::AwaitingTerminal`]：已观察到派发条开启的回合运行过 → 下一次
+//   可输入态是该回合的自然终态 → 自动派下一条，且只派一条。
+//
+// **显式动作不受闸门限制**：用户点发送（session-send 直发）与插队（jump）是显式
+// 意图，不是「自动接力」；它们照旧派发，但**同样把当前终态标记为已消费**，避免其
+// 后的自动接力在同一终态上再派后继。失败/中止的派发尝试也算消费终态（一次自然
+// 终态只给一次自动派发尝试），后继等下一条终态或用户显式动作。
+//
+// **作用域**：闸门按「队列库 × 会话」隔离。生产 = `DeviceStore::Global`（进程
+// 唯一队列库）；测试 = 每个 `DeviceStore::memory()` 独立。内存库条目持 `Weak`
+// 存活检查——库释放后地址被新库复用也不会继承上一代闸门（否则同 session id 的
+// 测试会互相串扰）。闸门是**进程内**状态：进程重启后启动对账按当前状态快照重新
+// 判定（见 [`reconcile_once`] 的执行注）。
+
+/// D23 逐回合派发闸门状态（见上注）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TerminalGate {
+    /// 无在途接力等待：下一次可输入态可自动派一条
+    #[default]
+    ReadyForTerminal,
+    /// 已在某个终态上派发过一条，等待观察到该条开启的回合（运行中）
+    AwaitingTurnStart,
+    /// 已观察到派发条开启的回合运行过；下一次可输入态 = 该回合自然终态
+    AwaitingTerminal,
+}
+
+/// 闸门作用域：生产全局库（key 0）/ 测试内存库（以 Arc 地址为 key，`Weak` 判存活）
+#[derive(Clone)]
+enum GateScope {
+    Global,
+    Owned(std::sync::Weak<std::sync::Mutex<rusqlite::Connection>>),
+}
+
+impl GateScope {
+    fn of(store: &crate::remote::pairing::DeviceStore) -> Self {
+        match store {
+            crate::remote::pairing::DeviceStore::Global => Self::Global,
+            crate::remote::pairing::DeviceStore::Owned(arc) => {
+                Self::Owned(std::sync::Arc::downgrade(arc))
+            }
+        }
+    }
+
+    fn key(&self) -> usize {
+        match self {
+            Self::Global => 0,
+            Self::Owned(weak) => weak.as_ptr() as usize,
+        }
+    }
+
+    /// 作用域仍存活（Global 恒活；内存库随 DeviceStore 的 Arc 存活）
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Owned(weak) => weak.strong_count() > 0,
+        }
+    }
+}
+
+/// 闸门条目（作用域 + 状态）
+struct GateEntry {
+    scope: GateScope,
+    state: TerminalGate,
+}
+
+/// 进程级闸门表（key = (队列库作用域, session_id)）
+static TERMINAL_GATES: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<(usize, String), GateEntry>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 在「队列库 × 会话」作用域上读改写闸门（短临界区，锁内无 IO/无 DB 锁）
+fn with_terminal_gate<R>(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    f: impl FnOnce(&mut TerminalGate) -> R,
+) -> R {
+    let scope = GateScope::of(&st.store);
+    let key = (scope.key(), session_id.to_string());
+    let mut gates = TERMINAL_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    // 清掉已释放作用域的旧条目（内存库地址可能被新库复用——Weak 存活检查
+    // 保证复用不会继承上一代闸门）
+    gates.retain(|_, entry| entry.scope.is_alive());
+    let entry = gates.entry(key).or_insert_with(|| GateEntry {
+        scope,
+        state: TerminalGate::default(),
+    });
+    f(&mut entry.state)
+}
+
+/// 观察到该会话运行中（D23：派发条开启的回合已起跑）——`AwaitingTurnStart` →
+/// `AwaitingTerminal`；其余状态不变（尚未派发时观察到的运行中不构成任何终态）
+fn note_turn_running(st: &crate::remote::server::RemoteState, session_id: &str) {
+    with_terminal_gate(st, session_id, |gate| {
+        if matches!(gate, TerminalGate::AwaitingTurnStart) {
+            *gate = TerminalGate::AwaitingTerminal;
+        }
+    });
+}
+
+/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并返回 true；
+/// 同一终态已消费（`AwaitingTurnStart`）→ false（不消费队首、不投递）。
+fn claim_terminal_for_auto(st: &crate::remote::server::RemoteState, session_id: &str) -> bool {
+    with_terminal_gate(st, session_id, |gate| match gate {
+        TerminalGate::AwaitingTurnStart => false,
+        TerminalGate::ReadyForTerminal | TerminalGate::AwaitingTerminal => {
+            *gate = TerminalGate::AwaitingTurnStart;
+            true
+        }
+    })
+}
+
+/// 显式派发（用户发送 / 插队）占位：不受闸门限制，但同样把当前终态标记为已消费，
+/// 其后的自动接力必须等这条开启的回合自然结束。
+fn note_dispatch_started(st: &crate::remote::server::RemoteState, session_id: &str) {
+    with_terminal_gate(st, session_id, |gate| {
+        *gate = TerminalGate::AwaitingTurnStart;
+    });
+}
+
+/// D23：编号选项对话框（审批/问答/计划批准）在场时，Waiting **不是**自然终态——
+/// 自由文本会被 TUI 读成对话框按键（多选 Enter = 切高亮、审批框可能误批准）。
+/// 判据复用控制类注入的同一屏读结论（[`crate::inject::dialog::blocks_control_injection`]），
+/// 不另立读屏规则；`None`（非 Windows 无屏读 / 读屏失败 / 确实不在场）按
+/// 「能力缺失不阻断」维持既有状态触发口径。
+fn dialog_blocks_auto_relay(
+    st: &crate::remote::server::RemoteState,
+    session: &crate::session::Session,
+) -> bool {
+    let probe = (st.dialog_probe)(session.id.as_str(), session.pid);
+    crate::inject::dialog::blocks_control_injection(probe.as_deref())
 }
 
 /// 单次投递结论（[`try_flush`] 的产出，[`settle`] 按此落账；P1-4 起同时是投递内核
@@ -144,7 +298,7 @@ pub(crate) fn try_flush(
     item: &QueueRow,
     jump: bool,
 ) -> FlushOutcome {
-    try_flush_with(st, item, jump, None, TurnStopMode::Production)
+    try_flush_with(st, item, jump, None, TurnStopMode::Production, false)
 }
 
 /// 变体：直发确认轮询窗可覆盖（质量评审 Important 1——测试小超时入口，保持套件
@@ -156,6 +310,7 @@ pub(crate) fn try_flush_with(
     jump: bool,
     confirm_timeout_override: Option<u64>,
     turn_stop_mode: TurnStopMode,
+    auto_relay: bool,
 ) -> FlushOutcome {
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
@@ -167,8 +322,13 @@ pub(crate) fn try_flush_with(
     else {
         return FlushOutcome::Suspended;
     };
-    if is_running(&session.status) && !jump {
-        return FlushOutcome::Deferred;
+    if is_running(&session.status) {
+        // D23：观察到该条开启的回合运行中（自动/显式都记）——这是「派发条确实开了
+        // 新回合」的证据；自动接力的下一个自然终态据此放行
+        note_turn_running(st, &item.session_id);
+        if !jump {
+            return FlushOutcome::Deferred;
+        }
     }
     // ===== 无头**投递侧重判**（缺口收口点）=====
     //
@@ -194,6 +354,36 @@ pub(crate) fn try_flush_with(
             session.pid
         );
         return FlushOutcome::Deferred;
+    }
+    // ===== D23 逐回合派发闸门（T13-T）=====
+    //
+    // 自动接力（跃迁事件臂 / 60s 扫表 / 启动对账）只消费一次「自然终态」：
+    // 1) 对话框在场（编号选项 = 审批/问答/计划批准）→ Waiting 不是自然终态，不投递
+    //    不消费队首（等对话框被处理后的下一个可输入观察；复用 Deferred 语义）；
+    // 2) 同一终态已派发过一条（闸门 AwaitingTurnStart）→ 不投递不消费队首，等观察
+    //    到该条开启的回合（运行中）后再等其自然终态。
+    //
+    // 显式动作（用户发送/插队）**不受闸门限制**（用户意图 ≠ 自动接力），但同样
+    // 占位当前终态，防止其后的自动唤醒路径在同一终态上再派后继。
+    if auto_relay {
+        if dialog_blocks_auto_relay(st, &session) {
+            log::info!(
+                "D23 自动接力：编号选项对话框在场（会话 {}，pid {}）——Waiting 不是自然终态，\
+                 本轮不投递不消费队首",
+                item.session_id,
+                session.pid
+            );
+            return FlushOutcome::Deferred;
+        }
+        if !claim_terminal_for_auto(st, &item.session_id) {
+            log::debug!(
+                "D23 自动接力：当前自然终态已派发过一条（会话 {}）——等其开启的回合结束再派后继",
+                item.session_id
+            );
+            return FlushOutcome::Deferred;
+        }
+    } else {
+        note_dispatch_started(st, &item.session_id);
     }
     let spec = crate::inject::families::family_for(&item.agent_type)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
@@ -583,9 +773,15 @@ pub(crate) fn settle(
     }
 }
 
-/// 单次投递内核（循环与端点共用）：jump=true 越过「仍在运行」复核（裁决 12 插队语义），
-/// 但仍要求快照中会话存在（红·中断挂起，W2）。成功/失败都写审计（DB + events::audit
-/// 日志并行）。
+/// 单次投递内核（显式路径：端点直发 / 插队复用）：jump=true 越过「仍在运行」复核
+/// （裁决 12 插队语义），但仍要求快照中会话存在（红·中断挂起，W2）。成功/失败都写
+/// 审计（DB + events::audit 日志并行）。
+///
+/// **显式 vs 自动（D23）**：本入口是**用户显式发送**的语义——不受逐回合派发闸门
+/// 限制（用户意图 ≠ 自动接力），但派出后会占位当前自然终态，防止其后的自动唤醒
+/// 路径在同一终态上再派后继。自动接力（事件臂 / 扫表 / 启动对账）走
+/// [`flush_one_auto`]。
+///
 /// 返回值（Task 6 P1-4 终态：Result → [`FlushOutcome`] 五态上抛，端点按态精确映射
 /// delivered/submitted/queued/failed）：
 /// - `Sent` = 已发出（行已 mark_sent）；
@@ -593,8 +789,8 @@ pub(crate) fn settle(
 ///   消费退出 pending——防 flush 循环重投 = 双发；中性非失败，端点按 submitted 回执）；
 /// - `Failed(e)` = 注入失败原因（行已 mark_failed 退出 pending——失败不留残留，重试安全，W1）；
 /// - `Suspended` = 快照中无此会话（行保持 pending 等会话回来）；
-/// - `Deferred` = 仍在运行非插队 / 无 pending（行保持 pending 等下个跃迁，**非失败**——
-///   端点按 queued 回执，挂起项由 flush 循环/对账接力）。
+/// - `Deferred` = 仍在运行非插队 / 无 pending / 自动闸门未放行（行保持 pending 等下个
+///   跃迁，**非失败**——端点按 queued 回执，挂起项由 flush 循环/对账接力）。
 ///
 /// DB 依赖经 `st.store`：生产 `DeviceStore::Global`（即全局 DB 同锁同连接），
 /// 测试注入内存库（端点测试零接触真实 ~/.tuvis）。
@@ -619,7 +815,19 @@ pub(crate) fn flush_one_with(
         jump,
         confirm_timeout_override,
         TurnStopMode::Production,
+        false,
     )
+}
+
+/// **D23 自动接力入口**（跃迁事件臂 / 60s 扫表 / 启动对账共用）：与 [`flush_one`]
+/// 的唯一差别 = 受 [逐回合派发闸门](TerminalGate) 约束——同一自然终态派过一条后，
+/// 直到观察到该条开启的回合运行过并再次回到可输入态之前，返回 `Deferred`（不投递
+/// 不消费队首）。会话快照运行中时记录「回合已起跑」证据后同样 `Deferred`。
+pub(crate) fn flush_one_auto(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+) -> FlushOutcome {
+    flush_one_full(st, session_id, false, None, TurnStopMode::Production, true)
 }
 
 /// 变体（测试专属）：**等回合停的屏源可脚本化**。生产路径一律走
@@ -632,16 +840,20 @@ pub(crate) fn flush_one_scripted(
     jump: bool,
     turn_stop_mode: TurnStopMode,
 ) -> FlushOutcome {
-    flush_one_full(st, session_id, jump, None, turn_stop_mode)
+    flush_one_full(st, session_id, jump, None, turn_stop_mode, false)
 }
 
-/// [`flush_one`] 的完整形态（三参数全开；上面三个入口都是它的薄壳）。
+/// [`flush_one`] 的完整形态（参数全开；上面各入口都是它的薄壳）。
+///
+/// `auto_relay`：true = 自动接力（受 D23 逐回合派发闸门约束）；false = 用户显式
+/// 发送/插队（不受闸门限制，但占位当前终态）。
 pub(crate) fn flush_one_full(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
     jump: bool,
     confirm_timeout_override: Option<u64>,
     turn_stop_mode: TurnStopMode,
+    auto_relay: bool,
 ) -> FlushOutcome {
     // 1) 取队首：短临界区，临界区内只做 SQL（M4 死锁教训；DeviceStore::with 即锁语义）
     let pending = st
@@ -653,7 +865,14 @@ pub(crate) fn flush_one_full(
     };
     // 3+4) 快照复核 + 注入 + 确认：零 DB 锁（session_source 生产实现内部会锁同一把
     //      全局 DB，锁内调用即自锁死锁——见模块头锁纪律）
-    let outcome = try_flush_with(st, &item, jump, confirm_timeout_override, turn_stop_mode);
+    let outcome = try_flush_with(
+        st,
+        &item,
+        jump,
+        confirm_timeout_override,
+        turn_stop_mode,
+        auto_relay,
+    );
     // 5) 落账：再次短临界区（mark + 审计双通道，锁内只 SQL）。settle 的 Err 与
     //    Failed(e) 同源同因（只在 Failed 分支产生），随 outcome 原样上抛不丢
     let _ = st
@@ -686,7 +905,7 @@ pub(crate) fn flush_given_with(
     jump: bool,
     turn_stop_mode: TurnStopMode,
 ) -> FlushOutcome {
-    let outcome = try_flush_with(st, item, jump, None, turn_stop_mode);
+    let outcome = try_flush_with(st, item, jump, None, turn_stop_mode, false);
     // settle 的 Err 与 Failed(e) 同源同因，随 outcome 上抛（见 flush_one_with 同注）
     let _ = st
         .store
@@ -722,10 +941,16 @@ pub(crate) fn flush_given_if_pending(
 /// 启动对账补投内核（P2-5，[`spawn_flush_loop`] 启动时与周期兜底共用）：取 distinct
 /// pending 会话列表（短临界区只 SQL，口径同源 [`inject_queue::pending_session_ids_conn`]）
 /// → 逐会话取 in-flight 守卫（与 flush 循环事件臂/端点直发/插队互斥，防双投）→
-/// [`flush_one`] 常规路径补投。调用方保证运行于 spawn_blocking（flush_one 内的
+/// [`flush_one_auto`] 常规路径补投。调用方保证运行于 spawn_blocking（flush_one 内的
 /// session_source 是同步阻塞调用）。结果处置与 flush 循环事件臂同口径：
 /// Sent 静默 / Failed(e) log::warn / 其余（Submitted 已投递未确认已落账、
 /// Deferred/Suspended 不消费不落账）静默。
+///
+/// **D23（T13-T）**：本内核同时是「启动对账」与「60s 扫表」的执行体，一律走自动
+/// 接力闸门——同一自然终态已派发过一条时 Deferred，不会因重启对账/周期扫表把后继
+/// 提前派出。闸门是进程内状态：**真进程重启后**首个对账按当时的会话状态快照重新
+/// 判定（运行中 → 等；可输入且无对话框 → 视作当前自然终态派一条）。这一点是通用
+/// 终端没有宿主级回合 id 的已知边界：重启前的终态消费记忆不跨进程，如实申报。
 ///
 /// 守卫生命周期核对（Critical 1 同审）：守卫在本函数体内、与 [`flush_one`] 同栈同
 /// 生命周期——本函数整体跑在调用方的 spawn_blocking 阻塞段里（abort 只取消调用方
@@ -740,7 +965,7 @@ pub(crate) fn reconcile_once(state: &std::sync::Arc<crate::remote::server::Remot
         let Some(_guard) = try_acquire_inflight(&sid) else {
             continue;
         };
-        match flush_one(state, &sid, false) {
+        match flush_one_auto(state, &sid) {
             FlushOutcome::Sent => {}
             FlushOutcome::Failed(e) => log::warn!("对账补投失败（会话 {sid}）: {e}"),
             // Submitted（D7/T3）：已投递未确认，settle 已按 unconfirmed 落账——
@@ -838,9 +1063,12 @@ pub(crate) fn abort_flush_loop() {
 }
 
 /// flush 循环（`tokio::select!` 双臂，M9R Task 6 队列生命周期）：
-/// - **事件臂**：订阅跃迁事件 → to 为可输入态的会话 → 单次投递内核（常规路径，jump=false）；
+/// - **事件臂**：订阅跃迁事件 → to 为可输入态的会话 → 单次投递内核（**D23 自动
+///   接力入口** [`flush_one_auto`]，受逐回合派发闸门约束；to 为运行中三态时只记
+///   「回合已起跑」证据，不投递）；
 /// - **周期臂**（灰2）：60s 一跳 `sweep_if_pending`（纯 SQL 计数门控，0 直接跳过——
-///   守宪法扫描预算），兜底跃迁事件丢失 / 事件臂 Lagged 丢最旧后的残留 pending；
+///   守宪法扫描预算），兜底跃迁事件丢失 / 事件臂 Lagged 丢最旧后的残留 pending
+///   （同样走自动接力闸门：同一自然终态不会因扫表重复派发）；
 /// - **启动对账**（P2-5）：订阅建立后、进入 loop 前立即 `reconcile_once` 一次——
 ///   主场景是进程重启后的遗留 pending 补投（兜底窗口 = 进程崩溃/强杀发生在「注入成功
 ///   后、落账前」→ 重启后 at-least-once 重投；裁决 19 停服冻结期堆积与 stop→start
@@ -890,13 +1118,27 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
                             continue;
                         }
                         Ok(ev) => {
+                            // D23（T13-T）：运行中跃迁 = 该条开启的回合已起跑，记入
+                            // 自动接力闸门（AwaitingTurnStart → AwaitingTerminal），
+                            // 让「该回合的自然终态」成为下一个可派发窗口
+                            if is_running_str(&ev.to) {
+                                note_turn_running(&state, &ev.session_id);
+                                continue;
+                            }
                             if !is_input_ready_str(&ev.to) {
                                 continue;
                             }
                             // 追记 2：把通道里已就绪的积压一次排空，按会话去重后逐会话一次投递
                             let mut batch = vec![ev.session_id];
                             while let Ok(more) = rx.try_recv() {
-                                if is_input_ready_str(&more.to) && !batch.contains(&more.session_id) {
+                                if is_running_str(&more.to) {
+                                    // 最新观测是运行中 → 本拍不派发该会话（把已入批的
+                                    // 会话撤下）；运行证据照样记账，下一条终态再接力
+                                    note_turn_running(&state, &more.session_id);
+                                    batch.retain(|sid| sid != &more.session_id);
+                                } else if is_input_ready_str(&more.to)
+                                    && !batch.contains(&more.session_id)
+                                {
                                     batch.push(more.session_id);
                                 }
                             }
@@ -916,7 +1158,8 @@ pub fn spawn_flush_loop(state: std::sync::Arc<crate::remote::server::RemoteState
                                         // 跃迁事件/周期兜底自会再触发
                                         return FlushOutcome::Deferred;
                                     };
-                                    flush_one(&st, &sid_blocking, false)
+                                    // D23：自动接力闸门入口（同一自然终态只派一条）
+                                    flush_one_auto(&st, &sid_blocking)
                                 })
                                 .await
                                 {
@@ -1130,23 +1373,57 @@ mod tests {
         injector: std::sync::Arc<dyn Injector>,
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
     ) -> crate::remote::server::RemoteState {
+        state_full(
+            live_sessions(sessions),
+            injector,
+            confirm_probe,
+            std::sync::Arc::new(|_, _| None),
+        )
+    }
+
+    /// 活体会话表（D23 状态边沿向量：同一测试内改状态，验证自然终态/运行中的边沿）
+    type LiveSessions = std::sync::Arc<std::sync::Mutex<Vec<Session>>>;
+
+    fn live_sessions(sessions: Vec<Session>) -> LiveSessions {
+        std::sync::Arc::new(std::sync::Mutex::new(sessions))
+    }
+
+    /// 取活体快照（锁内 clone；session_source / fresh_session_source 共用）
+    fn snapshot_of(sessions: &LiveSessions) -> crate::session::SessionsResponse {
+        let list = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::session::SessionsResponse {
+            total_count: list.len(),
+            waiting_count: 0,
+            sessions: list,
+        }
+    }
+
+    /// 改某会话状态（D23 边沿向量驱动；找不到即测试夹具错误，直接 panic）
+    fn set_status(sessions: &LiveSessions, id: &str, status: SessionStatus) {
+        let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = list.iter_mut().find(|s| s.id == id) else {
+            panic!("会话夹具不存在：{id}")
+        };
+        session.status = status;
+    }
+
+    /// 完整测试态：会话快照**活体可变**（D23 状态边沿）且对话框探针可注入
+    /// （D23「等待审批/问答不是自然终态」的屏读证据面）。其余字段与
+    /// [`state_with_probe`] 同形。
+    fn state_full(
+        sessions: LiveSessions,
+        injector: std::sync::Arc<dyn Injector>,
+        confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
+        dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+    ) -> crate::remote::server::RemoteState {
+        let session_src = sessions.clone();
+        let fresh_src = sessions.clone();
         crate::remote::server::RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
             subagent_message_source: std::collections::HashMap::new(),
-            session_source: Box::new({
-                let sessions = sessions.clone();
-                move || crate::session::SessionsResponse {
-                    sessions: sessions.clone(),
-                    total_count: sessions.len(),
-                    waiting_count: 0,
-                }
-            }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
-            }),
+            session_source: Box::new(move || snapshot_of(&session_src)),
+            fresh_session_source: Box::new(move || snapshot_of(&fresh_src)),
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::Value::Null),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
@@ -1170,9 +1447,10 @@ mod tests {
             pairing_counter: Box::new(Vec::new),
             injector,
             confirm_probe,
-            // 丁T3：对话框在场探针缝——本模块测试不触控制类注入守卫（恒 None =
-            // 无法判定；语义见 remote::server::DialogProbeFn）
-            dialog_probe: std::sync::Arc::new(|_, _| None),
+            // 丁T3：对话框在场探针缝——缺省恒 None（= 无法判定/不在场，能力缺失不
+            // 阻断）；D23 用例可注入确认在场（编号选项表）验证「等待审批不是自然
+            // 终态」。语义见 remote::server::DialogProbeFn
+            dialog_probe,
             screen_probe: std::sync::Arc::new(|_, _| None),
             capability_table: crate::inject::capability::new_table(),
             // R5 一键 resume spawn 缝（Task 11）：flush 路径不消费，注 no-op 桩（零真开窗）
@@ -2405,5 +2683,477 @@ mod tests {
         let ops2 = inj2.ops();
         assert_eq!(ops2.len(), 1, "非 claude 不得注入 Esc：{ops2:?}");
         assert!(ops2[0].starts_with("text:"));
+    }
+
+    // ==== D23（T13-T，2026-11-26）：通用终端逐回合派发 ====
+    //
+    // 共同顺序向量：A 运行中入队 B、C → A 的单一自然终态只派 B → 重复跃迁事件 /
+    // 60s 扫表 / 启动对账 / 迟到回执都不派 C → B 开启的回合自然终态才派 C。
+    // 断言**实际出站调用与正文**（不是「队列行消失」）。
+
+    /// 同一自然终态被多个唤醒路径（直接再触发 / 60s 扫表 / 启动对账）重复使用时，
+    /// 通用队列不得把后继 C 也派出去。
+    ///
+    /// 基线缺陷：`flush_one` 每次只领一条（队首逐项领取已在基线），但**没有
+    /// 「本终态已派发过」的记忆**——A 的自然终态（Waiting）先派 B；随后同一
+    /// Waiting 上的扫表/对账会再次取队首 C 并注入，违反 D23「等其开启的回合结束
+    /// 再派下一条」。本测是实现前先红的回归锁（红灯证据：C 被重复唤醒派出）。
+    #[test]
+    fn d23_same_terminal_repeated_wakes_do_not_relay_follower() {
+        let fake = FakeInjector::ok();
+        let st = std::sync::Arc::new(state_with(
+            vec![sess("s-d23red", SessionStatus::Waiting, 82)],
+            fake.clone(),
+        ));
+        st.store.with(|c| {
+            enq(c, "s-d23red", "B 首条");
+            enq(c, "s-d23red", "C 次条");
+        });
+
+        // 单一自然终态：队首 B 派出（恰一条）
+        assert_eq!(flush_one(&st, "s-d23red", false), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(82u32, "B 首条".to_string())],
+            "自然终态第一拍只派队首一条"
+        );
+
+        // 重复唤醒：同一终态上的扫表 + 启动对账（均走 reconcile → flush_one）
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(82u32, "B 首条".to_string())],
+            "同一自然终态的重复唤醒不得派发后继 C（D23 逐回合派发）"
+        );
+    }
+
+    /// 完整 D23 顺序向量（状态边沿 + 多唤醒路径 + 迟到回执）：
+    /// A 运行中入队 B/C → A 的单一自然终态只派 B → 重复触发 / 60s 扫表 / 启动对账 /
+    /// 迟到回执都不派 C → B 开启的回合自然终态才派 C 一次。
+    ///
+    /// `Waiting` 在本向量里充当「A 回合自然结束、agent 把光标交回输入框」的可输入
+    /// 态（对话框在场时由 `dialog_probe` 拦下，见专测）。
+    #[test]
+    fn d23_terminal_vector_relays_one_item_per_natural_turn() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-d23vec", SessionStatus::Processing, 90)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        let (b_id, _c_id) = st
+            .store
+            .with(|c| (enq(c, "s-d23vec", "B 首条"), enq(c, "s-d23vec", "C 次条")));
+
+        // A 仍在运行：自动接力不投递（运行中三态都不是自然终态）
+        for status in [
+            SessionStatus::Processing,
+            SessionStatus::Thinking,
+            SessionStatus::Compacting,
+        ] {
+            set_status(&live, "s-d23vec", status.clone());
+            assert_eq!(
+                flush_one_auto(&st, "s-d23vec"),
+                FlushOutcome::Deferred,
+                "{status:?} 是运行中，不是自然终态"
+            );
+        }
+        assert!(fake.recorded().is_empty(), "运行中零出站");
+
+        // A 的单一自然终态 → 只派队首 B（实际出站调用 + 正文）
+        set_status(&live, "s-d23vec", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(90u32, "B 首条".to_string())],
+            "单一自然终态只派队首一条"
+        );
+
+        // 重复跃迁事件（同状态再次触发）+ 60s 扫表 + 启动对账 + 迟到回执：
+        // 都不得派 C
+        assert_eq!(
+            flush_one_auto(&st, "s-d23vec"),
+            FlushOutcome::Deferred,
+            "重复终态事件不得派后继"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        let b_item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, b_id))
+            .expect("已派发行仍可取（审计痕迹）");
+        assert_eq!(
+            flush_given_if_pending(&st, &b_item, false),
+            FlushOutcome::Deferred,
+            "迟到回执/迟到唤醒对已派发行只作废，不得重投也不得派后继"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(90u32, "B 首条".to_string())],
+            "C 不得被任何重复唤醒路径派出"
+        );
+
+        // B 开启的回合起跑（运行中观察）
+        set_status(&live, "s-d23vec", SessionStatus::Processing);
+        assert_eq!(
+            flush_one_auto(&st, "s-d23vec"),
+            FlushOutcome::Deferred,
+            "B 回合运行中不派后继"
+        );
+        assert_eq!(fake.recorded().len(), 1, "运行中零出站");
+
+        // B 回合的自然终态 → 才派 C 一次
+        set_status(&live, "s-d23vec", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(90u32, "B 首条".to_string()), (90u32, "C 次条".to_string()),],
+            "B 的回合自然结束后才派 C（逐回合一条）"
+        );
+
+        // 收尾：队列空 + 同一终态再唤醒零出站
+        assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Deferred);
+        sweep_if_pending(&st);
+        assert_eq!(fake.recorded().len(), 2, "收尾不得多派");
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 2, "恰两条 flush 审计（B、C 各一）");
+        assert!(audits
+            .iter()
+            .all(|a| a.action == "flush" && a.result == "ok"));
+    }
+
+    /// 状态边沿矩阵：派发后 **任何可输入态**（Waiting / Idle / Finished）都不是新的
+    /// 自然终态——直到观察到该条开启的回合（运行中）后再回到可输入态。
+    /// 同时钉住：运行中三态的任一观察都足以构成「回合已起跑」证据。
+    #[test]
+    fn d23_all_input_ready_states_share_one_terminal_budget() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-d23edges", SessionStatus::Waiting, 83)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        st.store.with(|c| {
+            enq(c, "s-d23edges", "B 首条");
+            enq(c, "s-d23edges", "C 次条");
+        });
+
+        // 首个自然终态派 B
+        assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Sent);
+        assert_eq!(fake.recorded().len(), 1);
+
+        // 同一终态预算内：Waiting / Idle / Finished 都不得再派
+        for status in [
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Finished,
+        ] {
+            set_status(&live, "s-d23edges", status.clone());
+            assert_eq!(
+                flush_one_auto(&st, "s-d23edges"),
+                FlushOutcome::Deferred,
+                "{status:?} 不得在 B 回合未观察时派 C"
+            );
+        }
+        assert_eq!(fake.recorded().len(), 1, "零额外出站");
+
+        // 任一运行中观察 = 回合已起跑 → 其后的可输入态才是新自然终态
+        set_status(&live, "s-d23edges", SessionStatus::Thinking);
+        assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23edges", SessionStatus::Finished);
+        assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(83u32, "B 首条".to_string()), (83u32, "C 次条".to_string()),]
+        );
+    }
+
+    /// **等待审批/问答不是自然终态**：`Waiting` + 屏读确认编号选项对话框在场时，
+    /// 自动接力不投递、不消费队首；对话框被处理后（同状态）才按自然终态派一条。
+    /// 判据复用控制类注入的同一屏读结论（不重定义读屏规则）。
+    #[test]
+    fn d23_pending_dialog_is_not_natural_terminal() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-d23dlg", SessionStatus::Waiting, 84)]);
+        let present = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let probed: std::sync::Arc<std::sync::Mutex<Vec<(String, u32)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dialog: std::sync::Arc<crate::remote::server::DialogProbeFn> = {
+            let present = present.clone();
+            let probed = probed.clone();
+            std::sync::Arc::new(move |sid: &str, pid: u32| {
+                probed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((sid.to_string(), pid));
+                if *present.lock().unwrap_or_else(|e| e.into_inner()) {
+                    Some(vec![
+                        crate::inject::dialog::DialogOption {
+                            number: 1,
+                            label: "允许".into(),
+                            highlighted: true,
+                        },
+                        crate::inject::dialog::DialogOption {
+                            number: 2,
+                            label: "拒绝".into(),
+                            highlighted: false,
+                        },
+                    ])
+                } else {
+                    None
+                }
+            })
+        };
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            dialog,
+        ));
+        st.store.with(|c| {
+            enq(c, "s-d23dlg", "B 首条");
+            enq(c, "s-d23dlg", "C 次条");
+        });
+
+        // 审批框在场：Waiting 不是自然终态
+        assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
+        assert!(fake.recorded().is_empty(), "对话框在场零出站");
+        assert_eq!(
+            st.store
+                .with(|c| inject_queue::pending_for_session_conn(c, "s-d23dlg").len()),
+            2,
+            "行保持 pending（不消费队首，等对话框处理后的可输入态）"
+        );
+        assert_eq!(
+            *probed.lock().unwrap(),
+            vec![("s-d23dlg".to_string(), 84)],
+            "对话框探针必须按 (session_id, pid) 查询"
+        );
+
+        // 用户处理完对话框（屏上无编号选项簇）→ 同一 Waiting 才是自然终态
+        *present.lock().unwrap() = false;
+        assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(84u32, "B 首条".to_string())]);
+
+        // 后继仍被逐回合闸门挡住
+        assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
+        assert_eq!(fake.recorded().len(), 1);
+    }
+
+    /// 显式插队（jump）也占位当前终态：插队条开启的回合自然结束前，自动接力不得
+    /// 派队首；该回合起跑并结束后才按 FIFO 派下一条。
+    #[test]
+    fn d23_manual_jump_consumes_terminal_until_its_turn_ends() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-d23jmp", SessionStatus::Processing, 85)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        let (_b_id, c_id) = st
+            .store
+            .with(|c| (enq(c, "s-d23jmp", "B 首条"), enq(c, "s-d23jmp", "C 次条")));
+        let c_item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, c_id))
+            .expect("插队目标行必须可取");
+
+        // 用户显式点名插队 C（非队首）：照发
+        assert_eq!(
+            flush_given_if_pending(st.as_ref(), &c_item, true),
+            FlushOutcome::Sent
+        );
+        assert_eq!(fake.recorded(), vec![(85u32, "C 次条".to_string())]);
+
+        // 被插队打断的旧回合结束：同一拍不得自动派 B（C 开启的新回合未观察）
+        set_status(&live, "s-d23jmp", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Deferred);
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert_eq!(fake.recorded().len(), 1, "同一终态零额外出站");
+
+        // C 开启的回合起跑并自然结束 → 自动派队首 B
+        set_status(&live, "s-d23jmp", SessionStatus::Thinking);
+        assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23jmp", SessionStatus::Idle);
+        assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(85u32, "C 次条".to_string()), (85u32, "B 首条".to_string()),],
+            "插队条回合结束后按 FIFO 接力队首"
+        );
+        // 审计：jump(C) + flush(B)
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        let actions: Vec<&str> = audits.iter().map(|a| a.action.as_str()).collect();
+        assert!(
+            actions.contains(&"jump") && actions.contains(&"flush"),
+            "{actions:?}"
+        );
+    }
+
+    /// 当前目标变化（队列行 tool 与快照会话 tool 不再匹配）→ 挂起，零出站、行保持
+    /// pending——不得向撞 id 的其它工具会话注入。
+    #[test]
+    fn d23_changed_target_identity_suspends_without_outbound() {
+        let fake = FakeInjector::ok();
+        let mut target = sess("s-d23tgt", SessionStatus::Waiting, 86);
+        target.agent_type = AgentType::Codex; // 队列行是 claude，快照会话已变 codex
+        let st = std::sync::Arc::new(state_full(
+            live_sessions(vec![target]),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        st.store.with(|c| enq(c, "s-d23tgt", "B 首条"));
+
+        assert_eq!(flush_one_auto(&st, "s-d23tgt"), FlushOutcome::Suspended);
+        assert!(
+            fake.recorded().is_empty(),
+            "目标身份变化零出站（不投错会话）"
+        );
+        assert_eq!(
+            st.store
+                .with(|c| inject_queue::pending_for_session_conn(c, "s-d23tgt").len()),
+            1,
+            "挂起行保持 pending"
+        );
+    }
+
+    /// 失败的一次自动派发也算消费终态：失败条目退出 pending（不自动重发），但后继
+    /// 不得借同一终态的重复唤醒派出；下一次自然终态才尝试后继。
+    #[test]
+    fn d23_failed_attempt_consumes_terminal_without_relay() {
+        let fake = FakeInjector::failing("定位终端失败：pid 不存在");
+        let live = live_sessions(vec![sess("s-d23fail", SessionStatus::Waiting, 87)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        st.store.with(|c| {
+            enq(c, "s-d23fail", "B 首条");
+            enq(c, "s-d23fail", "C 次条");
+        });
+
+        assert!(matches!(
+            flush_one_auto(&st, "s-d23fail"),
+            FlushOutcome::Failed(_)
+        ));
+        assert_eq!(
+            fake.recorded(),
+            vec![(87u32, "B 首条".to_string())],
+            "失败尝试确有出站调用（B）"
+        );
+        // 同一终态的重复唤醒：零额外出站
+        assert_eq!(flush_one_auto(&st, "s-d23fail"), FlushOutcome::Deferred);
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert_eq!(
+            fake.recorded().len(),
+            1,
+            "失败尝试后同一终态不得派后继（不借轮询自动重试/接力）"
+        );
+
+        // 下一次自然终态：才尝试 C（仍失败，出站正文=C）
+        set_status(&live, "s-d23fail", SessionStatus::Processing);
+        assert_eq!(flush_one_auto(&st, "s-d23fail"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23fail", SessionStatus::Waiting);
+        assert!(matches!(
+            flush_one_auto(&st, "s-d23fail"),
+            FlushOutcome::Failed(_)
+        ));
+        assert_eq!(
+            fake.recorded(),
+            vec![(87u32, "B 首条".to_string()), (87u32, "C 次条".to_string()),],
+            "后继只在下一次自然终态被尝试一次"
+        );
+    }
+
+    /// 显式发送（session-send 入队后直发）不是自动接力：不受闸门限制（D23 非运行
+    /// 主按钮 = 发送），但同样消费当前终态——其后的自动唤醒不得在同一终态派后继。
+    #[test]
+    fn d23_explicit_send_bypasses_gate_but_consumes_terminal() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-d23exp", SessionStatus::Waiting, 88)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        st.store.with(|c| {
+            enq(c, "s-d23exp", "B 首条");
+            enq(c, "s-d23exp", "C 次条");
+            enq(c, "s-d23exp", "D 三条");
+        });
+
+        // 首个自然终态自动派 B
+        assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Sent);
+        // 用户显式发送 → 现有语义是「入队后直发队首」：派 C，不受自动闸门限制
+        assert_eq!(flush_one(&st, "s-d23exp", false), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(88u32, "B 首条".to_string()), (88u32, "C 次条".to_string()),]
+        );
+        // 但显式派发同样消费当前终态：自动唤醒不得在同拍派 D
+        assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Deferred);
+        sweep_if_pending(&st);
+        assert_eq!(fake.recorded().len(), 2, "同一终态零额外出站");
+        // 下一回合自然结束后才自动派 D
+        set_status(&live, "s-d23exp", SessionStatus::Processing);
+        assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23exp", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Sent);
+        assert_eq!(fake.recorded().len(), 3);
+        assert_eq!(fake.recorded()[2].1, "D 三条");
+    }
+
+    /// 只有发送能力、打断未验证的来源（kimi = QueueOnly）：逐回合自动接力同样
+    /// 生效，但**绝不新增终止/控制键**（出站只有正文）。不扩大发送/终止能力。
+    #[test]
+    fn d23_kimi_auto_relay_is_send_only() {
+        let inj = FakeInjector::ok();
+        let live = live_sessions(vec![sess_kimi("s-d23km", SessionStatus::Processing, 89)]);
+        let st = std::sync::Arc::new(state_full(
+            live.clone(),
+            inj.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        ));
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(c, "s-d23km", "kimi", "dev-1", "测试设备", "B 首条", 1000);
+            inject_queue::enqueue_conn(c, "s-d23km", "kimi", "dev-1", "测试设备", "C 次条", 1000);
+        });
+
+        // kimi 运行中不派（黄态）；自然终态 → 只正文投递 B
+        assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23km", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
+        assert_eq!(
+            inj.ops(),
+            vec!["text:B 首条".to_string()],
+            "kimi 自动接力不得注入 Esc/Tab 等控制键（打断未验证）"
+        );
+        // 同一终态零额外出站
+        assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Deferred);
+        // 下一回合自然终态 → 正文投递 C
+        set_status(&live, "s-d23km", SessionStatus::Processing);
+        assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Deferred);
+        set_status(&live, "s-d23km", SessionStatus::Waiting);
+        assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
+        assert_eq!(
+            inj.ops(),
+            vec!["text:B 首条".to_string(), "text:C 次条".to_string()],
+            "全程零控制键（kimi 仅发送能力，不新增终止路径）"
+        );
     }
 }
