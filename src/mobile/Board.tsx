@@ -21,6 +21,7 @@ import i18n from "@/i18n";
 import type { UiLanguage } from "@/i18n/language-prefs";
 import {
   STATUS_COLOR_KIND,
+  STATUS_DOT_COLOR,
   STATUS_LABEL_KEYS,
   TOOL_BRAND_COLORS,
   TOOL_BRAND_COLORS_DARK,
@@ -662,7 +663,10 @@ export default function Board({
   // T03 投影：工具过滤（既有）→ 排序/分组纯函数。排序/密度切换只重算这份内存视图，
   // 不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
   const filteredSessions = data ? filterByAgent(data.sessions, filter) : [];
-  const boardView = projectBoardView(filteredSessions, viewMode);
+  // 投影不读 i18n：文案由 Board 按当前语言传入（语言切换触发重渲染 → 重新投影）
+  const boardView = projectBoardView(filteredSessions, viewMode, {
+    ungrouped: i18n.t("mobile.board.ungrouped"),
+  });
   // 语言按钮可达名/悬浮提示（g4）：描述「点下去切到什么」的动作（随当前语言翻转），
   // 文案出自 mobile.language.* 双语键；当前语言另有按钮内短码可见
   const langToggleLabel = i18n.t(
@@ -732,14 +736,19 @@ export default function Board({
   }, [chipsSignature]);
 
   // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
-  // 状态徽标：等待与未读可同时出现；紧凑列表用行内小徽标替代独立状态行。
-  const renderStatusBadge = (s: Session, compact = false) => (
+  const sessionTitle = (s: Session) => s.title ?? i18n.t("mobile.board.untitled");
+  const statusText = (s: Session) =>
+    `${i18n.t(STATUS_LABEL_KEYS[s.status])}${s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}`;
+  // 主按钮可达名：标题 + 状态（紧凑行不显示完整状态文字，靠这里与 title 提供）
+  const openSessionLabel = (s: Session) =>
+    i18n.t("mobile.board.openSessionAria", { title: sessionTitle(s), status: statusText(s) });
+
+  // 完整卡片的状态行：文字徽标 + 未读后缀（等待与未读可同时出现）
+  const renderStatusBadge = (s: Session) => (
     <span
-      className={`${
-        compact ? "inline-flex shrink-0" : "mt-2 inline-flex"
-      } items-center gap-1.5 rounded-full font-medium ${
-        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2.5 py-0.5 text-[11px]"
-      } ${BADGE_CLASS[STATUS_COLOR_KIND[s.status]]}`}
+      className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+        BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
+      }`}
     >
       <span
         className={`h-1.5 w-1.5 rounded-full bg-current ${
@@ -751,10 +760,10 @@ export default function Board({
     </span>
   );
 
-  // 关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀进历史）；
-  // APP=软归档（任意状态可归档、不自动回归，可从历史页移回）。
-  // stopPropagation 防触发整行/整卡点击进详情。
-  const renderCloseAction = (s: Session, iconSize: number) => {
+  // 关闭/归档开关（体验批二）：CLI=关闭终端（硬杀进历史）；APP=软归档
+  // （任意状态可归档、不自动回归，可从历史页移回）。
+  // 与主按钮是兄弟节点（不嵌套 button）；命中区 32px 起，触屏指针 44px。
+  const renderCloseAction = (s: Session) => {
     const label = i18n.t(
       s.form === "cli" ? "mobile.board.closeTerminalAria" : "mobile.board.archiveAria"
     );
@@ -768,17 +777,19 @@ export default function Board({
           e.stopPropagation();
           handleCardClose(s);
         }}
-        className="shrink-0 rounded-full p-1 text-[var(--mut)] transition-opacity hover:opacity-70"
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--mut)] transition-opacity hover:opacity-70 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
       >
-        {s.form === "cli" ? <Power size={iconSize} /> : <Archive size={iconSize} />}
+        {s.form === "cli" ? <Power size={14} /> : <Archive size={14} />}
       </button>
     );
   };
 
-  // 完整卡片 = 原四行结构（工具行 / 会话名 / 最新消息 / 状态），品牌点缀与操作原样保留
+  // 完整卡片 = 原四行结构（工具行 / 会话名 / 最新消息 / 状态）。
+  // 主内容是真 button（键盘可打开），关闭/归档是绝对定位的兄弟 button。
   const renderSessionCard = (s: Session) => {
     const edge =
       theme === "dark" ? TOOL_BRAND_COLORS_DARK[s.agentType] : TOOL_BRAND_COLORS[s.agentType];
+    const title = sessionTitle(s);
     return (
       <li
         key={`${s.agentType}-${s.id}`}
@@ -811,64 +822,120 @@ export default function Board({
             style={{ background: edge }}
           />
         )}
-        <div className="flex items-center gap-2">
-          {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
-          <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
-          <span className="shrink-0 text-sm font-semibold">
-            {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
+        <button
+          type="button"
+          data-testid={`session-open-${s.agentType}-${s.id}`}
+          onClick={
+            onOpenSession
+              ? (e) => {
+                  e.stopPropagation();
+                  onOpenSession(s);
+                }
+              : undefined
+          }
+          disabled={!onOpenSession}
+          className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
+        >
+          <span className="flex items-center gap-2 pr-9">
+            {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
+            <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
+            <span className="shrink-0 text-sm font-semibold">
+              {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
+            </span>
+            <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
+            <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
+              {formatRelativeTime(s.lastActivityAt, now)}
+            </span>
           </span>
-          <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
-          <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
-            {formatRelativeTime(s.lastActivityAt, now)}
+          {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
+          <span className="mt-1 block truncate text-sm font-semibold" title={title}>
+            {title}
           </span>
-          {renderCloseAction(s, 13)}
-        </div>
-        <p className="mt-1 truncate text-sm font-semibold">
-          {s.title ?? i18n.t("mobile.board.untitled")}
-        </p>
-        {s.lastMessage && (
-          <p className="mt-0.5 truncate text-xs text-[var(--mut)]">{s.lastMessage}</p>
-        )}
-        {renderStatusBadge(s)}
+          {s.lastMessage && (
+            <span className="mt-0.5 block truncate text-xs text-[var(--mut)]">{s.lastMessage}</span>
+          )}
+          {renderStatusBadge(s)}
+        </button>
+        <span className="absolute top-2 right-2">{renderCloseAction(s)}</span>
       </li>
     );
   };
 
-  // 紧凑一行：项目排序时项目名在组标题（showProject=false），其余排序在副行显示项目。
-  // 行内保留状态+未读徽标、时间与关闭/归档操作；等待与未读可同时呈现。
+  // 紧凑一行：主按钮承载工具/会话名/行内状态/时间；关闭/归档是兄弟按钮。
+  // 项目排序时项目名在组标题（showProject=false），其余排序在副行显示项目。
+  // 行内状态只用彩点 + 未读小标（完整状态文字放进主按钮可达名与 title），
+  // 避免 320px 下状态徽标吃掉会话标题宽度。
   const renderCompactRow = (s: Session, showProject: boolean) => {
     const tool = i18n.t(TOOL_LABEL_KEYS[s.agentType]);
     const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
+    const title = sessionTitle(s);
+    const openLabel = openSessionLabel(s);
     return (
       <li
         key={`${s.agentType}-${s.id}`}
         data-testid={`session-${s.agentType}-${s.id}`}
         data-session-key={boardSessionKey(s)}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
-        className={`flex items-center gap-2 border-b border-[var(--stroke-subtle)] px-2.5 py-2 last:border-b-0 ${
+        className={`flex items-center gap-0.5 border-b border-[var(--stroke-subtle)] px-0.5 py-0.5 last:border-b-0 ${
           onOpenSession ? "cursor-pointer" : ""
         }`}
       >
-        <ToolIcon toolId={s.agentType} size={16} className="shrink-0" />
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium">
-            {s.title ?? i18n.t("mobile.board.untitled")}
-          </p>
-          <p className="truncate text-[11px] text-[var(--mut)]">{meta}</p>
-        </div>
-        {renderStatusBadge(s, true)}
-        <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
-          {formatRelativeTime(s.lastActivityAt, now)}
-        </span>
-        {renderCloseAction(s, 12)}
+        <button
+          type="button"
+          data-testid={`session-open-${s.agentType}-${s.id}`}
+          onClick={
+            onOpenSession
+              ? (e) => {
+                  e.stopPropagation();
+                  onOpenSession(s);
+                }
+              : undefined
+          }
+          disabled={!onOpenSession}
+          aria-label={openLabel}
+          title={openLabel}
+          className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left ${
+            onOpenSession ? "cursor-pointer" : ""
+          }`}
+        >
+          <ToolIcon toolId={s.agentType} size={16} className="shrink-0" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium" title={title}>
+              {title}
+            </span>
+            <span className="block truncate text-[11px] text-[var(--mut)]">{meta}</span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1" title={statusText(s)}>
+            <span
+              className={`h-2 w-2 rounded-full ${STATUS_DOT_COLOR[s.status]} ${
+                s.status === "waiting" ? "animate-pulse" : ""
+              }`}
+            />
+            {s.unread && (
+              <span className="rounded-full border border-[var(--stroke-subtle)] px-1 text-[10px] font-medium text-[var(--mut)]">
+                {i18n.t("mobile.board.unreadBadge")}
+              </span>
+            )}
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
+            {formatRelativeTime(s.lastActivityAt, now)}
+          </span>
+        </button>
+        {renderCloseAction(s)}
       </li>
     );
   };
 
-  // 项目组：标题可折叠（aria-expanded + 明确的收起/展开可达名），折叠只影响本地渲染
+  // 项目组：标题可折叠（aria-expanded + 明确的收起/展开可达名），折叠只影响本地渲染。
+  // 组标题重名时（同名不同目录）补完整路径：视觉截断、title 暴露全路径，
+  // 收起/展开可达名也带路径，读屏器与悬停都能区分两组。
   const renderProjectGroup = (section: (typeof boardView.sections)[number]) => {
     const collapsed = collapsedProjects.has(section.key);
     const label = section.label ?? i18n.t("mobile.board.ungrouped");
+    const pathSuffix = section.labelCollision && section.projectPath ? section.projectPath : null;
+    const displayLabel = pathSuffix
+      ? i18n.t("mobile.board.projectWithPath", { project: label, path: pathSuffix })
+      : label;
     const testKey = section.projectPath ?? "ungrouped";
     return (
       <section key={section.key} data-testid={`project-group-${testKey}`}>
@@ -878,7 +945,7 @@ export default function Board({
           aria-expanded={!collapsed}
           aria-label={i18n.t(
             collapsed ? "mobile.board.expandProjectAria" : "mobile.board.collapseProjectAria",
-            { project: label }
+            { project: displayLabel }
           )}
           onClick={() => toggleProjectCollapsed(section.key)}
           className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left"
@@ -891,8 +958,19 @@ export default function Board({
             }`}
           />
           <Folder size={13} aria-hidden="true" className="shrink-0 text-[var(--mut)]" />
-          <span className="truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
-          <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
+            {pathSuffix && (
+              <span
+                data-testid="project-group-path"
+                className="block truncate text-[10px] text-[var(--mut)]"
+                title={pathSuffix}
+              >
+                {pathSuffix}
+              </span>
+            )}
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
             {section.sessions.length}
           </span>
         </button>

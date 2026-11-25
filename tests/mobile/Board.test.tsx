@@ -1622,10 +1622,12 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
     expect(statusRow.textContent).toContain("Claude");
     expect(statusRow.textContent).toContain("alpha");
 
-    // 等待与未读可同时呈现
+    // 等待与未读可同时呈现：紧凑行只用状态点 + 未读小标，完整状态文字进入可达名/title
     const unreadWaitingRow = screen.getByTestId("session-kimi-e");
-    expect(unreadWaitingRow.textContent).toContain("等待操作");
     expect(unreadWaitingRow.textContent).toContain("未读");
+    const unreadOpen = within(unreadWaitingRow).getByTestId("session-open-kimi-e");
+    expect(unreadOpen.getAttribute("aria-label")).toContain("等待操作");
+    expect(unreadOpen.getAttribute("aria-label")).toContain("未读");
   });
 
   it("项目组可折叠：aria-expanded 切换、组内行退出/恢复 DOM，且会话不重不漏", async () => {
@@ -1651,6 +1653,95 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
     expect(new Set(keysInDom()).size).toBe(5);
     // 同名不同目录仍是独立组（组标题都叫 alpha，key 不同）
     expect(screen.getByTestId("project-group-/other/alpha")).toBeInTheDocument();
+  });
+
+  it("同名项目组补完整路径：视觉可截断、title 与收起/展开可达名带全路径", async () => {
+    await renderWith(VIEW_SESSIONS);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+
+    const alphaToggle = screen.getByTestId("project-group-toggle-/work/alpha");
+    const otherToggle = screen.getByTestId("project-group-toggle-/other/alpha");
+    const betaToggle = screen.getByTestId("project-group-toggle-/work/beta");
+
+    // 两个 alpha 组都补路径：可见副行、title 全路径、可达名含路径
+    for (const [toggle, path] of [
+      [alphaToggle, "/work/alpha"],
+      [otherToggle, "/other/alpha"],
+    ] as const) {
+      const pathNode = within(toggle).getByTestId("project-group-path");
+      expect(pathNode.textContent).toBe(path);
+      expect(pathNode).toHaveAttribute("title", path);
+      expect(toggle.getAttribute("aria-label")).toContain(path);
+      expect(toggle.getAttribute("aria-label")).toContain("alpha");
+    }
+
+    // 不重名的 beta 组保持紧凑标签，不额外显示路径
+    expect(within(betaToggle).queryByTestId("project-group-path")).toBeNull();
+    expect(betaToggle.getAttribute("aria-label")).not.toContain("/work/beta");
+  });
+
+  it("两种密度的会话主区都是真按钮：可聚焦点击打开；关闭按钮为兄弟节点", async () => {
+    const onOpenSession = vi.fn();
+    installSse(sessionsWith([A]));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => (url === "/m/api/v1/host" ? okHost(["claude"]) : okSessions(0)))
+    );
+    render(
+      <Board
+        onPaired={vi.fn()}
+        onUnpaired={vi.fn()}
+        onOpenSession={onOpenSession}
+        onOpenHistory={vi.fn()}
+      />
+    );
+    await advance(0);
+
+    // 完整卡片：主区 = 真 button，可 Tab 聚焦；关闭按钮在 button 之外
+    const fullOpen = screen.getByTestId("session-open-claude-a");
+    expect(fullOpen.tagName).toBe("BUTTON");
+    expect((fullOpen as HTMLButtonElement).tabIndex).toBe(0);
+    expect(fullOpen).not.toBeDisabled();
+    expect(fullOpen.textContent).toContain("Old waiting A");
+    expect(fullOpen.textContent).toContain("等待操作");
+    expect(fullOpen.contains(screen.getByTestId("card-close-a"))).toBe(false);
+    fireEvent.click(fullOpen);
+    expect(onOpenSession).toHaveBeenCalledWith(A);
+
+    // 紧凑行：同一结构（主按钮 + 兄弟关闭按钮）
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    const compactOpen = screen.getByTestId("session-open-claude-a");
+    expect(compactOpen.tagName).toBe("BUTTON");
+    expect((compactOpen as HTMLButtonElement).tabIndex).toBe(0);
+    expect(compactOpen.contains(screen.getByTestId("card-close-a"))).toBe(false);
+    fireEvent.click(compactOpen);
+    expect(onOpenSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("紧凑行 320 可读性：状态点+未读小标替代文字徽标，关闭命中区 ≥32px", async () => {
+    await renderWith(VIEW_SESSIONS);
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+
+    const row = screen.getByTestId("session-kimi-e");
+    const open = within(row).getByTestId("session-open-kimi-e");
+    // 会话标题仍是主文本，完整标题在 title 里可查看
+    expect(row.textContent).toContain("No valid path E");
+    expect(within(open).getByText("No valid path E")).toHaveAttribute("title", "No valid path E");
+    // 可见 = 状态彩点 + 未读小标；完整状态文字不再占行宽，但在可达名/title 中
+    expect(open.textContent).not.toContain("等待操作");
+    expect(open.textContent).toContain("未读");
+    expect(open.getAttribute("aria-label")).toContain("等待操作");
+    expect(open.getAttribute("title")).toContain("等待操作");
+    const statusDot = open.querySelector("span.animate-pulse");
+    expect(statusDot?.className).toContain("bg-red-500");
+
+    // 关闭/归档命中区 32px，触屏指针 44px
+    const close = screen.getByTestId("card-close-e");
+    expect(close.className).toContain("h-8");
+    expect(close.className).toContain("w-8");
+    expect(close.className).toContain("pointer:coarse");
+    expect(close.className).toContain("h-11");
+    expect(close.className).toContain("w-11");
   });
 
   it("切换排序/密度不触发额外网络读取、不改变 lastActivityAt、不重连 SSE", async () => {

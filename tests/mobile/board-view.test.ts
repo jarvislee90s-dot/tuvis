@@ -1,5 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import i18n from "@/i18n";
+import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BOARD_VIEW,
   normalizeProjectPath,
@@ -7,14 +6,10 @@ import {
   projectGroupLabel,
   sessionIdentityKey,
   type BoardView,
+  type BoardViewLabels,
   type BoardViewMode,
 } from "@/mobile/board-view";
 import type { Session } from "@/types/session";
-
-// 组标题「未归类」经 i18n 现取：本文件锁中文值（board-logic.test 同款）
-beforeAll(async () => {
-  await i18n.changeLanguage("zh");
-});
 
 // 会话夹具：仅 board-view 消费的字段有语义，其余给合法默认值
 function makeSession(
@@ -90,6 +85,13 @@ const E = makeSession({
 });
 const FIXTURES: Session[] = [B, D, A, E, C];
 
+// 投影不读 i18n：显示文案由调用方传入（Board 侧传当前语言的「未归类」）
+const LABELS: BoardViewLabels = { ungrouped: "未归类" };
+
+function project(sessions: Session[], viewMode: BoardViewMode): BoardView {
+  return projectBoardView(sessions, viewMode, LABELS);
+}
+
 function mode(
   sort: BoardViewMode["sort"],
   density: BoardViewMode["density"] = "full"
@@ -119,7 +121,7 @@ describe("board-view 默认值与稳定身份", () => {
 
 describe("board-view 时间排序", () => {
   it("严格按 lastActivityAt 降序：较新的空闲 B 排在较旧的等待 A 之前", () => {
-    const view = projectBoardView(FIXTURES, mode("time"));
+    const view = project(FIXTURES, mode("time"));
     expect(flatIds(view)).toEqual(["b", "c", "a", "d", "e"]);
     expect(view.sections).toHaveLength(1);
     expect(view.sections[0].label).toBeNull();
@@ -143,7 +145,7 @@ describe("board-view 时间排序", () => {
     });
     const badZ = makeSession({ id: "bad-z", agentType: "claude", lastActivityAt: "not-a-date" });
     const badA = makeSession({ id: "bad-a", agentType: "codex", lastActivityAt: "" });
-    const view = projectBoardView([badA, oldValid, badZ, newValid], mode("time"));
+    const view = project([badA, oldValid, badZ, newValid], mode("time"));
     expect(flatKeys(view)).toEqual([
       "codex:new-valid",
       "claude:old-valid",
@@ -157,14 +159,14 @@ describe("board-view 时间排序", () => {
     const claudeZ = makeSession({ id: "z", agentType: "claude", lastActivityAt: t });
     const codexA = makeSession({ id: "a", agentType: "codex", lastActivityAt: t });
     const claudeA = makeSession({ id: "a", agentType: "claude", lastActivityAt: t });
-    const view = projectBoardView([codexA, claudeZ, claudeA], mode("time"));
+    const view = project([codexA, claudeZ, claudeA], mode("time"));
     expect(flatKeys(view)).toEqual(["claude:a", "claude:z", "codex:a"]);
   });
 });
 
 describe("board-view 状态排序", () => {
   it("等待优先于运行与空闲：旧的等待 A 排在新的空闲 B 之前", () => {
-    const view = projectBoardView(FIXTURES, mode("status"));
+    const view = project(FIXTURES, mode("status"));
     // 等待：A(10:00) → E(08:00)；空闲：B(12:00) → C(11:00) → D(09:00)
     expect(flatIds(view)).toEqual(["a", "e", "b", "c", "d"]);
     expect(view.sections).toHaveLength(1);
@@ -196,17 +198,14 @@ describe("board-view 状态排序", () => {
       status: "idle",
       lastActivityAt: "invalid",
     });
-    const view = projectBoardView(
-      [idleInvalid, idleValid, waitingInvalid, waitingValid],
-      mode("status")
-    );
+    const view = project([idleInvalid, idleValid, waitingInvalid, waitingValid], mode("status"));
     expect(flatIds(view)).toEqual(["w-valid", "w-invalid", "i-valid", "i-invalid"]);
   });
 });
 
 describe("board-view 项目分组", () => {
   it("按归一化完整目录分组：同目录跨工具 C 与 A 同组，同名异目录 D 独立成组", () => {
-    const view = projectBoardView(FIXTURES, mode("project"));
+    const view = project(FIXTURES, mode("project"));
     expect(view.sections.map((section) => section.projectPath)).toEqual([
       "/work/beta",
       "/work/alpha",
@@ -218,7 +217,14 @@ describe("board-view 项目分组", () => {
       "beta",
       "alpha",
       "alpha",
-      i18n.t("mobile.board.ungrouped"),
+      "未归类",
+    ]);
+    // 同名组必须可区分：两个 alpha 组标记 collision，渲染层补完整路径
+    expect(view.sections.map((section) => section.labelCollision)).toEqual([
+      false,
+      true,
+      true,
+      false,
     ]);
     // 组按组内最新活动降序：B(12:00) → alpha 组(11:00) → D(09:00) → 未归类
     expect(view.sections[1].sessions.map((session) => session.id)).toEqual(["c", "a"]);
@@ -226,6 +232,11 @@ describe("board-view 项目分组", () => {
     // 未归类恒在最后
     expect(view.sections[3].sessions.map((session) => session.id)).toEqual(["e"]);
     expect(flatIds(view)).toEqual(["b", "c", "a", "d", "e"]);
+  });
+
+  it("labels 由调用方提供：投影本身不依赖当前语言", () => {
+    const view = projectBoardView(FIXTURES, mode("project"), { ungrouped: "No project" });
+    expect(view.sections[3].label).toBe("No project");
   });
 
   it("无效项目路径（空白 / 点号）合并为一个「未归类」组，即使其活动时间最新也排最后", () => {
@@ -248,7 +259,7 @@ describe("board-view 项目分组", () => {
       projectPath: "/work/older",
       projectName: "older",
     });
-    const view = projectBoardView([blank, dot, older], mode("project"));
+    const view = project([blank, dot, older], mode("project"));
     expect(view.sections.map((section) => section.projectPath)).toEqual(["/work/older", null]);
     const ungrouped = view.sections[1];
     expect(ungrouped.label).toBe("未归类");
@@ -278,7 +289,7 @@ describe("board-view 项目分组", () => {
       projectPath: "/work/bad",
       projectName: "bad",
     });
-    const view = projectBoardView([zeta, bad, alpha], mode("project"));
+    const view = project([zeta, bad, alpha], mode("project"));
     expect(view.sections.map((section) => section.projectPath)).toEqual([
       "/work/alpha",
       "/work/zeta",
@@ -306,7 +317,7 @@ describe("board-view 项目分组", () => {
       lastActivityAt: "2026-11-21T12:00:00Z",
       projectPath: "/work/shared",
     });
-    const view = projectBoardView([waitingOld, idleNew], mode("project"));
+    const view = project([waitingOld, idleNew], mode("project"));
     expect(view.sections[0].sessions.map((session) => session.id)).toEqual([
       "idle-new",
       "waiting-old",
@@ -336,7 +347,7 @@ describe("board-view 归一化与不变量", () => {
     const expected = new Set(FIXTURES.map(sessionIdentityKey));
     for (const sort of ["time", "project", "status"] as const) {
       for (const density of ["full", "compact"] as const) {
-        const view = projectBoardView(FIXTURES, { sort, density });
+        const view = project(FIXTURES, { sort, density });
         const keys = flatKeys(view);
         expect(view.density).toBe(density);
         expect(keys).toHaveLength(FIXTURES.length);
@@ -350,11 +361,11 @@ describe("board-view 归一化与不变量", () => {
     const inputOrder = [...FIXTURES];
     const times = FIXTURES.map((session) => session.lastActivityAt);
     for (const sort of ["time", "project", "status"] as const) {
-      projectBoardView(FIXTURES, mode(sort));
+      project(FIXTURES, mode(sort));
     }
     expect(FIXTURES.map((session) => session.id)).toEqual(inputOrder.map((session) => session.id));
     expect(FIXTURES.map((session) => session.lastActivityAt)).toEqual(times);
-    const view = projectBoardView(FIXTURES, mode("time"));
+    const view = project(FIXTURES, mode("time"));
     expect(view.sections[0].sessions[0]).toBe(B);
     expect(view.sections[0].sessions[0].lastActivityAt).toBe(B.lastActivityAt);
   });

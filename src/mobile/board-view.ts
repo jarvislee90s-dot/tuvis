@@ -1,12 +1,13 @@
-// 移动看板视图投影（T03）：排序 / 项目分组 —— 纯函数层，零 React
+// 移动看板视图投影（T03）：排序 / 项目分组 —— 纯函数层，零 React、零 i18n 依赖
 // 职责边界：
 // - 本模块只消费「已按工具过滤」的会话快照，产出一份可直接渲染的分组视图；
 // - 三种排序互斥：time（严格最近活动）/ status（沿用 board-logic.sortSessions 优先级）/
 //   project（按完整项目目录分组，组间最新活动倒序，组内最近活动倒序）；
 // - 密度只是随模式透传（渲染层决定四行卡片或一行紧凑列表），不影响分组与排序；
+// - 展示文案由调用方经 labels 传入（「未归类」等），投影本身不读 i18n——语言切换由
+//   渲染层重新投影，T04 缓存时也不会冻结某个语言的标签；
 // - T04 的置顶与手动组序在此模型上追加：置顶区可置于 sections 之前，手动组序可重排
 //   sections（每个 section 带稳定 key / projectPath / latestActivityMs）。
-import i18n from "@/i18n";
 import { sessionIdentityKey, sortSessions } from "./board-logic";
 import type { Session } from "@/types/session";
 
@@ -19,6 +20,12 @@ export type BoardDensity = "full" | "compact";
 export interface BoardViewMode {
   sort: BoardSort;
   density: BoardDensity;
+}
+
+/** 投影所需的显示文案：由渲染层按当前语言提供（本模块不读 i18n） */
+export interface BoardViewLabels {
+  /** 缺少有效项目路径时的分组标题，如「未归类」 */
+  ungrouped: string;
 }
 
 /** 首次使用的看板呈现：按时间 + 完整卡片（T03 不做偏好持久化，T04 接管） */
@@ -35,6 +42,8 @@ export interface BoardSection {
   sessions: Session[];
   /** 段内最新有效活动（epoch ms）；全部无效时为 null（T04 新组插入排序会用到） */
   latestActivityMs: number | null;
+  /** 渲染出的组标题是否与别的组重名（重名时渲染层需要补完整路径以便区分） */
+  labelCollision: boolean;
 }
 
 /** 看板投影结果（渲染层唯一消费入口）。 */
@@ -49,8 +58,10 @@ export interface BoardView {
 /** 未归类段的内部 key（不暴露给用户；group 身份以 projectPath=null 表达） */
 const UNGROUPED_SECTION_KEY = "__tuvis_ungrouped__";
 
-/** 归一化项目路径：去首尾空白；空白与 "." 视为无效；统一分隔符并去掉尾分隔符。
- *  返回 null 表示「未归类」。完整路径作为分组键——同名不同目录不会误并。 */
+/** 归一化项目路径：去首尾空白；空白与 "."（含 "./"）视为无效；统一分隔符并去掉尾分隔符。
+ *  返回 null 表示「未归类」。完整路径作为分组键——同名不同目录不会误并。
+ *  已知边界（有意不过度归一化）：大小写差异（大小写不敏感文件系统上的同一目录）不合并；
+ *  内部重复分隔符（`/work//alpha`）与 `..` 不折叠——留给宿主提供规范路径。 */
 export function normalizeProjectPath(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -128,8 +139,13 @@ function compareGroupOrder(a: BoardSection, b: BoardSection): number {
  *  - status：沿用 sortSessions 的「等待 → 运行 → 空闲」优先级，同级时间降序，单一列表；
  *  - project：按归一化完整目录分组；组间最新活动降序（无效组垫底，同值按目录键升序），
  *    组内时间降序；缺有效路径的会话合并为「未归类」，恒排最后。
- *  入参不被修改，返回的 Session 仍是原对象引用（T04 置顶去重与选择身份共用）。 */
-export function projectBoardView(sessions: Session[], mode: BoardViewMode): BoardView {
+ *  入参不被修改，返回的 Session 仍是原对象引用（T04 置顶去重与选择身份共用）。
+ *  labels 由渲染层按当前语言提供，本函数不读 i18n。 */
+export function projectBoardView(
+  sessions: Session[],
+  mode: BoardViewMode,
+  labels: BoardViewLabels
+): BoardView {
   if (mode.sort !== "project") {
     const ordered =
       mode.sort === "status" ? sortSessions(sessions) : [...sessions].sort(compareActivityDesc);
@@ -143,6 +159,7 @@ export function projectBoardView(sessions: Session[], mode: BoardViewMode): Boar
           projectPath: null,
           sessions: ordered,
           latestActivityMs: latestActivity(ordered),
+          labelCollision: false,
         },
       ],
       sessionCount: sessions.length,
@@ -171,6 +188,7 @@ export function projectBoardView(sessions: Session[], mode: BoardViewMode): Boar
       projectPath,
       sessions: ordered,
       latestActivityMs: latestActivity(ordered),
+      labelCollision: false,
     });
   }
   sections.sort(compareGroupOrder);
@@ -179,11 +197,23 @@ export function projectBoardView(sessions: Session[], mode: BoardViewMode): Boar
     const ordered = [...ungrouped].sort(compareActivityDesc);
     sections.push({
       key: UNGROUPED_SECTION_KEY,
-      label: i18n.t("mobile.board.ungrouped"),
+      label: labels.ungrouped,
       projectPath: null,
       sessions: ordered,
       latestActivityMs: latestActivity(ordered),
+      labelCollision: false,
     });
+  }
+
+  // 同名组检测：渲染出的标题重名时标记，渲染层补完整路径（规范 §2.2「同名时提供可查看的路径」）。
+  // 「未归类」也参与计数：若真实目录恰好同名，目录组会补路径以示区分。
+  const labelCounts = new Map<string, number>();
+  for (const section of sections) {
+    const label = section.label ?? "";
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
+  for (const section of sections) {
+    section.labelCollision = (labelCounts.get(section.label ?? "") ?? 0) > 1;
   }
 
   return { sort: "project", density: mode.density, sections, sessionCount: sessions.length };
