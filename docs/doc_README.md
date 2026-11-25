@@ -25,6 +25,7 @@
 - [探测与取证](engineering/evidence/)：脱敏的 probe/复探证据。
 - [WorkBuddy 5.9.3 证据](engineering/evidence/2026-10-30-workbuddy-5.9.3/evidence.md)：真机核算、心跳/DB/TPS 探针。
 - [验收](engineering/acceptance/)：最终验收；`history/` 为历史验收材料。
+- [远程 Web 工作区改版整机验收](engineering/acceptance/remote-web-ui-rework.md)：T00–T17 逐任务矩阵、组合用例、浏览器/尺寸证据与未验清单。
 - [Codex B1.1 验收收口](engineering/acceptance/2026-11-05-codex-b1-1-acceptance.md)：生产 Store 窗口证据、自动检查结果与后续阶段边界。
 - [WorkBuddy 5.9.3 验收清单](engineering/acceptance/2026-10-30-workbuddy-5.9.3-acceptance.md)。
 - [架构](engineering/architecture/)：ADR、设计、线稿。

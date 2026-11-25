@@ -5,6 +5,8 @@ node_modules/
 dist/
 # M2 移动看板构建产物（dist-mobile/.gitkeep 为 rust-embed 占位，已强制入库）
 dist-mobile/
+# T17 开发组件样板构建产物（仅本地，pnpm dev:gallery / vite build --config vite.config.gallery.ts）
+dist-gallery/
 src-tauri/target/
 src-tauri/gen/
 

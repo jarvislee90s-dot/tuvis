@@ -15,6 +15,7 @@ export default tseslint.config(
       "scripts/zcode-bridge-probe/**/*.ts",
       "vite.config.ts",
       "vite.config.mobile.ts",
+      "vite.config.gallery.ts",
     ],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: {
