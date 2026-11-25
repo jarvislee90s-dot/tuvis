@@ -2348,7 +2348,19 @@
       "composerQueueTitle": "队列逐项动作",
       "composerQueueHint": "仅待发条目可插队／撤回／编辑；已送达、失败、未知只显示状态。插队与取回编辑会先要求确认。",
       "composerLastAction": "最近动作：{{action}}",
-      "composerLastActionNone": "最近动作：无"
+      "composerLastActionNone": "最近动作：无",
+      "turnActivityTitle": "外层执行段与内层工具详情",
+      "turnActivityHint": "合成样例：外层执行段默认收起，内层工具详情逐项展开；审批占位与最终正文始终在外层之外。",
+      "turnActivitySynthetic": "合成样例，非真实来源",
+      "turnActivitySyntheticNote": "仅验证组件契约；产品接入保持逐工具折叠，直到来源满足稳定回合身份、可靠终态与内容归属。",
+      "turnActivityUser": "合成用户消息",
+      "turnActivityPlan": "合成计划正文",
+      "turnActivityThinking": "合成思考过程",
+      "turnActivityToolCall": "合成工具调用",
+      "turnActivityApproval": "合成审批占位（真实审批卡在消息流之外）",
+      "turnActivityFinal": "合成最终正文",
+      "turnActivityUnknownTitle": "身份不可靠时的降级",
+      "turnActivityUnknownHint": "缺少回合标识时保持原消息顺序和逐条工具折叠。"
     },
     "common": {
       "listSep": "、"
@@ -2364,6 +2376,21 @@
       "earlierReplies": "更早的回复",
       "plan": "计划",
       "collapsed": "已折叠消息"
+    },
+    "turnActivity": {
+      "activity": "执行活动",
+      "running": "执行中",
+      "worked": "已工作",
+      "toolCalls": "工具调用 {{count}}",
+      "toolResults": "工具结果 {{count}}",
+      "thinking": "思考 {{count}}",
+      "durationSeconds": "{{seconds}} 秒",
+      "durationMinutes": "{{minutes}} 分 {{seconds}} 秒",
+      "expandAll": "展开全部执行段",
+      "collapseAll": "收起全部执行段",
+      "statusFailed": "回合失败",
+      "statusInterrupted": "回合已中断",
+      "statusCancelled": "回合已取消"
     },
     "resume": {
       "unsupportedTool": "该工具 resume 命令待查证，暂不支持一键打开",

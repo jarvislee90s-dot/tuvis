@@ -2348,7 +2348,19 @@
       "composerQueueTitle": "Queue item actions",
       "composerQueueHint": "Only pending items can steer / withdraw / edit; delivered, failed and unknown items are status-only. Steering and recall ask for confirmation first.",
       "composerLastAction": "Last action: {{action}}",
-      "composerLastActionNone": "Last action: none"
+      "composerLastActionNone": "Last action: none",
+      "turnActivityTitle": "Outer work segments and inner tool details",
+      "turnActivityHint": "Synthetic sample: outer work segments start collapsed and inner tool details open one by one; the approval placeholder and final body always stay outside the outer fold.",
+      "turnActivitySynthetic": "Synthetic sample, not a real source",
+      "turnActivitySyntheticNote": "Component contract only. Product integration keeps per-tool folding until a source provides stable turn identity, reliable terminal status and sufficient content ownership.",
+      "turnActivityUser": "Synthetic user message",
+      "turnActivityPlan": "Synthetic plan body",
+      "turnActivityThinking": "Synthetic thinking process",
+      "turnActivityToolCall": "Synthetic tool call",
+      "turnActivityApproval": "Synthetic approval placeholder (real approval cards live outside the message stream)",
+      "turnActivityFinal": "Synthetic final body",
+      "turnActivityUnknownTitle": "Fallback when identity is unreliable",
+      "turnActivityUnknownHint": "Without a turn id, keep the original message order and per-tool folding."
     },
     "common": {
       "listSep": ", "
@@ -2364,6 +2376,21 @@
       "earlierReplies": "Earlier replies",
       "plan": "Plan",
       "collapsed": "Folded message"
+    },
+    "turnActivity": {
+      "activity": "Execution activity",
+      "running": "Running",
+      "worked": "Worked",
+      "toolCalls": "Tool calls {{count}}",
+      "toolResults": "Tool results {{count}}",
+      "thinking": "Thinking {{count}}",
+      "durationSeconds": "{{seconds}}s",
+      "durationMinutes": "{{minutes}}m {{seconds}}s",
+      "expandAll": "Expand all execution segments",
+      "collapseAll": "Collapse all execution segments",
+      "statusFailed": "Turn failed",
+      "statusInterrupted": "Turn interrupted",
+      "statusCancelled": "Turn cancelled"
     },
     "resume": {
       "unsupportedTool": "This tool's resume command is not verified yet — one-click open is not supported",
