@@ -34,6 +34,8 @@ import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
+/** jsdom 的 innerWidth 是档位回退口径：每个用例后恢复，避免跨用例污染。 */
+const originalInnerWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
 
 beforeAll(async () => {
   unpinZh = await pinZhNavigator();
@@ -52,6 +54,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  if (originalInnerWidth) Object.defineProperty(window, "innerWidth", originalInnerWidth);
 });
 
 // ============================================================
@@ -217,7 +220,6 @@ function chooseLayout(layout: string): void {
 describe("T17 组合：出发为甲、档位默认、六组合往返、设置返回保持会话/草稿/文件", () => {
   it("1440 宽：首页甲 → 选会话进入甲乙丙 → 甲/乙/丙手选 → 设置往返不丢会话、草稿与文件", async () => {
     // jsdom 无布局：innerWidth 是档位回退口径（1440 = 三栏档）
-    const descriptor = Object.getOwnPropertyDescriptor(window, "innerWidth");
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
 
     const calls: string[] = [];
@@ -282,17 +284,23 @@ describe("T17 组合：出发为甲、档位默认、六组合往返、设置返
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
     expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(false);
     expect(screen.getByTestId("workspace-bar").textContent).toContain("proj-验收");
+    expect(screen.getByTestId("workspace-bar").textContent).toContain("整机验收会话");
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
       "T17 验收草稿"
     );
     expect(screen.getByTestId("preview-shell").getAttribute("data-open")).toBe("file");
+    // 具体文件路径：设置往返后恢复的预览仍是同一个文件（请求 URL 可核）
+    const fileRequests = calls.filter((url) => url.startsWith("/m/api/v1/file?"));
+    expect(
+      fileRequests.some(
+        (url) => new URLSearchParams(url.split("?")[1]).get("path") === "/tmp/proj-t17/a.txt"
+      )
+    ).toBe(true);
     expect(currentLayout()).toBe("abc");
     // 打开/关闭设置不重拉消息（外壳常驻挂载）
     expect(calls.filter((url) => url.includes("/session-messages")).length).toBe(
       messagesBeforeSettings
     );
-
-    if (descriptor) Object.defineProperty(window, "innerWidth", descriptor);
   });
 });
 
@@ -766,25 +774,38 @@ describe("T17 回合折叠：未知身份与无证据一律降级为逐条", () 
 // ============================================================
 
 describe("T17 开发组件样板", () => {
-  it("四个区块都由生产组件/样例渲染，且样板自身不发任何 API 请求", () => {
+  it("样板区块复用生产组件/样例（表面样例复用生产 CSS），且自身不发任何 API 请求", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     const view = render(<RemoteUiGallery />);
 
     expect(screen.getByTestId("gallery-surfaces")).toBeTruthy();
     expect(view.container.querySelector("#remote-ui-gallery")).toBeTruthy();
-    // 表面角色来自 SurfaceExamples（生产 mobile.css 类）
+    // 表面角色来自 SurfaceExamples（dev 样例，只复用生产 mobile.css 类）
     expect(screen.getByTestId("gallery-surfaces").querySelector(".surface-board")).toBeTruthy();
     // 发送主位四态 + 队列逐项动作
     expect(screen.getByTestId("gallery-composer")).toBeTruthy();
     expect(screen.getByTestId("dev-primary-idle-empty")).toBeDisabled();
     expect(screen.getByTestId("queue-item-pending-a")).toBeTruthy();
-    // 问答骨架
+    // §8.5 追加：发送在途、原生插队、逐回合接力
+    expect(screen.getByTestId("gallery-composer-states")).toBeTruthy();
+    expect(screen.getByTestId("gallery-primary-sending").textContent).toContain("发送中");
+    expect(screen.getByTestId("gallery-native-steer").textContent).toContain("原生插队");
+    expect(screen.getByTestId("gallery-relay-sample").textContent).toContain("队首");
+    // 问答骨架 + §8.5 追加：自由作答、Review/确认、失败、未知、成功
     expect(screen.getByTestId("gallery-questions")).toBeTruthy();
     expect(screen.getByTestId("gallery-question-single")).toBeTruthy();
     expect(screen.getByTestId("gallery-choice-radio-marker").dataset.marker).toBe("radio");
     expect(screen.getByTestId("gallery-choice-checkbox-marker").dataset.marker).toBe("checkbox");
     expect(screen.getByTestId("gallery-question-readonly")).toBeTruthy();
+    expect(screen.getByTestId("gallery-question-freetext-input")).toBeTruthy();
+    expect(screen.getByTestId("gallery-question-freetext-send")).toBeTruthy();
+    expect(screen.getByTestId("gallery-review-submit")).toBeTruthy();
+    expect(screen.getByTestId("gallery-review-back")).toBeTruthy();
+    expect(screen.getByTestId("gallery-review-cancel")).toBeTruthy();
+    expect(screen.getByTestId("gallery-question-failure-status").dataset.tone).toBe("error");
+    expect(screen.getByTestId("gallery-question-unknown-status").dataset.tone).toBe("warning");
+    expect(screen.getByTestId("gallery-question-success-status").dataset.tone).toBe("success");
     // 回合活动样例明确标注合成
     expect(screen.getByTestId("gallery-turn-activity")).toBeTruthy();
     expect(screen.getByTestId("turn-activity-synthetic-badge")).toBeTruthy();

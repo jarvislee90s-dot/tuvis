@@ -36,12 +36,45 @@ export interface GalleryCopy {
   navHost: string;
   navSteps: string;
   navReadonly: string;
+  composerStates: string;
+  sendingTitle: string;
+  sendingHint: string;
+  nativeSteerTitle: string;
+  nativeSteerHint: string;
+  nativeSteerPreview: string;
+  relayTitle: string;
+  relayState: string;
+  relaySent: string;
+  relayNext: string;
+  relayHint: string;
+  freetextTitle: string;
+  freetextPrompt: string;
+  freetextLabel: string;
+  freetextPlaceholder: string;
+  freetextSend: string;
+  freetextWaiting: string;
+  reviewTitle: string;
+  reviewHint: string;
+  reviewAnswer1: string;
+  reviewAnswer2: string;
+  reviewSubmit: string;
+  reviewBack: string;
+  reviewCancel: string;
+  failureTitle: string;
+  failureText: string;
+  failureHint: string;
+  unknownTitle: string;
+  unknownText: string;
+  unknownHint: string;
+  successTitle: string;
+  successText: string;
+  successHint: string;
 }
 
 export const GALLERY_COPY: Record<"zh" | "en", GalleryCopy> = {
   zh: {
     title: "远程 UI 组件样板",
-    hint: "仅本地开发：全部区块复用生产组件与 mobile.css；固定静态夹具，不接 API。",
+    hint: "仅本地开发：区块复用生产组件或生产 CSS；固定静态夹具，不接 API。",
     surfaces: "表面与主题角色",
     composer: "发送／终止主位与队列",
     questions: "问答卡骨架与导航",
@@ -70,10 +103,46 @@ export const GALLERY_COPY: Record<"zh" | "en", GalleryCopy> = {
     navHost: "宿主逐题：只显示上一题／下一题",
     navSteps: "长题组：题号可直接跳转",
     navReadonly: "已答历史：无任何按钮",
+    composerStates: "发送在途、原生插队与逐回合接力",
+    sendingTitle: "发送在途",
+    sendingHint:
+      "HTTP 投递中：主位保持唯一，标签切换为「发送中…」；入队、插队与撤回由来源在途闸保护。",
+    nativeSteerTitle: "原生插队（steer）",
+    nativeSteerHint:
+      "宿主已验证原生 steer：点击「插队」直接送入当前回合，不先打断，也不弹确认；未验证来源必须禁用并说明。",
+    nativeSteerPreview: "插队：把这条送入当前回合",
+    relayTitle: "自然结束后的逐回合接力",
+    relayState: "上一回合自然结束，当前可接收普通消息",
+    relaySent: "已送达：第一条（上一回合）",
+    relayNext: "待接力：队首一条",
+    relayHint:
+      "只自动派发队首一条；等该条开启的回合自然结束再派下一条。审批、答题、失败或断连不构成接力。",
+    freetextTitle: "自由作答",
+    freetextPrompt: "补充说明（可选）",
+    freetextLabel: "作为回答发送",
+    freetextPlaceholder: "输入自由作答内容",
+    freetextSend: "作为回答发送",
+    freetextWaiting: "等待终端回执…",
+    reviewTitle: "Review / 确认",
+    reviewHint: "终端 Review 页为准；核对答案后再提交，未确认前不显示已提交。",
+    reviewAnswer1: "1. 选择执行方式 → 先查看计划",
+    reviewAnswer2: "2. 补充说明 → 已填写自由作答",
+    reviewSubmit: "提交回答",
+    reviewBack: "返回上一题",
+    reviewCancel: "取消并中断",
+    failureTitle: "答题失败",
+    failureText: "写入终端失败：提交阶段未通过屏读核对。",
+    failureHint: "保留原题与已填内容；可在终端重试或重新核对，不假装成功。",
+    unknownTitle: "结果未知",
+    unknownText: "回执未知：不能确认终端是否已收到。",
+    unknownHint: "不自动重发、不假装成功；保留当前状态，等待下一次核对。",
+    successTitle: "已提交",
+    successText: "已提交并完成屏读核对。",
+    successHint: "历史回看只显示结果，不再提供提交动作。",
   },
   en: {
     title: "Remote UI component gallery",
-    hint: "Local development only: every section reuses production components and mobile.css with fixed static fixtures; no API calls.",
+    hint: "Local development only: sections reuse production components or production CSS with fixed static fixtures; no API calls.",
     surfaces: "Surfaces and theme roles",
     composer: "Send / stop primary and queue",
     questions: "Question card skeleton and navigation",
@@ -103,6 +172,45 @@ export const GALLERY_COPY: Record<"zh" | "en", GalleryCopy> = {
     navHost: "Host-stepped: previous / next only",
     navSteps: "Long group: jump directly by question number",
     navReadonly: "Answered history: no buttons",
+    composerStates: "Sending, native steer and per-turn relay",
+    sendingTitle: "Sending in flight",
+    sendingHint:
+      "HTTP delivery in flight: the primary stays single, its label switches to “Sending…”, and enqueue/steer/withdraw actions are gated by the source.",
+    nativeSteerTitle: "Native steer",
+    nativeSteerHint:
+      "The host has verified native steer: “Steer” sends the selected item into the current turn directly, without interrupting first or asking for confirmation. Unverified sources must keep it disabled with a reason.",
+    nativeSteerPreview: "Steer: send this item into the current turn",
+    relayTitle: "Per-turn relay after a natural end",
+    relayState: "The previous turn ended naturally; the session can accept a normal message",
+    relaySent: "Delivered: item 1 (previous turn)",
+    relayNext: "Next relay: queue head",
+    relayHint:
+      "Only the queue head is auto-dispatched; wait for the turn it opens to end naturally before the next one. Approval, questions, failure or disconnect do not count as a natural handoff.",
+    freetextTitle: "Free-text answer",
+    freetextPrompt: "Additional note (optional)",
+    freetextLabel: "Send as answer",
+    freetextPlaceholder: "Type a free-text answer",
+    freetextSend: "Send as answer",
+    freetextWaiting: "Waiting for terminal receipt…",
+    reviewTitle: "Review / confirm",
+    reviewHint:
+      "The terminal Review screen is authoritative; confirm only after checking the answers. Nothing is shown as submitted before confirmation.",
+    reviewAnswer1: "1. Execution mode → review the plan first",
+    reviewAnswer2: "2. Additional note → free-text answer provided",
+    reviewSubmit: "Submit answers",
+    reviewBack: "Back to previous question",
+    reviewCancel: "Cancel and interrupt",
+    failureTitle: "Answer failed",
+    failureText: "Terminal write failed: the submit stage did not pass screen verification.",
+    failureHint:
+      "The question and entered answers are kept; retry in the terminal or recheck. Never fake success.",
+    unknownTitle: "Unknown result",
+    unknownText: "Receipt unknown: the terminal may or may not have received it.",
+    unknownHint:
+      "Never resend automatically or fake success; keep the current state and wait for the next recheck.",
+    successTitle: "Submitted",
+    successText: "Submitted and verified against the screen.",
+    successHint: "History view shows the result only; no submit action.",
   },
 };
 

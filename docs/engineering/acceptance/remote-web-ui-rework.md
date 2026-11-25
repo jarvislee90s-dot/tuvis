@@ -24,6 +24,16 @@
 | 开发样板入口 | `src/mobile/dev/gallery.html` + `gallery-main.tsx` + `vite.config.gallery.ts`（仅本地） |
 | 截图证据 | `.superpowers/sdd/2026-11-25-remote-web-ui-rework-implementation/evidence/t17-*.png` |
 
+### 1.1 独立复验（协调会话派发，非执行者自验）
+
+| 角色 | 结论 | 记录位置 |
+| --- | --- | --- |
+| 独立代码 reviewer | **Needs fixes**：验收/交接完整性（样板缺 §8.5 状态、独立复验未入档、状态口径与证据表述需纠正）；本轮 fix round 1 逐项修复 | SDD ledger `progress.md` + `task-17-report.md` §12 |
+| 独立 ui-worker 视觉验收 | **PASS WITH UNVERIFIED**：无阻塞产品缺陷；未验项与截图差异见其回传记录 | 同上 |
+
+> 上表是协调会话派发的独立复验结果，**不是执行者自评**。`PASS WITH UNVERIFIED`
+> 仅表示无阻塞产品缺陷，不表示全设备矩阵通过；未验项仍按 §5.3 / §7 登记。
+
 ## 2. 逐任务矩阵（T00–T17）
 
 > 状态口径：**通过** = 该任务交付范围内可在本环境验证的项目全部通过且有独立
@@ -39,7 +49,7 @@
 | T03 看板排序/密度/项目组 | `d34cc9b5` → `d9e0e55f`（`1f2c7f95..d9e0e55f`） | 定向 110；移动 85 文件 / 1750 例；i18n/build/format/lint 绿 | review：Needs fixes（同名项目组路径、紧凑行键盘可达）→ ADDRESSED；视觉：NEEDS FIX（真实 360 复核）→ PASS | 同名组显示完整路径；主行改真实 button；紧凑状态点/未读标记；关闭目标 32/44px | 通过 |
 | T04 置顶/项目序/偏好 | `d6354918` → `6f0ad311`（`d9e0e55f..6f0ad311`） | 19 偏好 + 6 Board 用例；浏览器实测置顶/筛选/项目移动持久化与刷新恢复 | 视觉 PASS；review 七项 ADDRESSED（指针捕获/取消、按主机指纹分槽、coarse 右内边距、晚到 host 合并等） | `6f0ad311` 加固拖拽生命周期与偏好隔离 | 通过（同名/同平台主机共用指纹、重命名主机不迁移为既有残留） |
 | T05 工作区状态 | `82dc3f9c` → `34d49c15`（`6f0ad311..34d49c15`） | 移动 88 文件 / 1798 例；A→B→A 草稿/滚动/预览恢复、B 活跃期零 A 请求实测 | review：Important（文件表失败冒充空表、直达链接误判失效）→ ADDRESSED；scoped re-review 无新增 Critical/Important | `34d49c15` 增加 `degraded` 与来源判定；预览校验用例 | 通过 |
-| T06 六种布局 | `80eb1be2` → `a220e5e8`（`34d49c15..a220e5e8`） | 布局 24/24；定向 139/214；移动 89 文件 / 1836 例；1440 六组合与 360 跨档实测 | 视觉：NEEDS FIX（窄看板头、菜单透出）→ 修复后 PASS；scoped re-review 全部 ADDRESSED | 紧凑看板头、可聚焦菜单、隐藏乙的注意力入口、1199/1200 边界测量 | 通过（真实 320 下的甲乙/甲乙丙、可用宽度仍为未验） |
+| T06 六种布局 | `80eb1be2` → `a220e5e8`（`34d49c15..a220e5e8`） | 布局 24/24；定向 139/214；移动 89 文件 / 1836 例；1440 六组合与 360 跨档实测 | 视觉：NEEDS FIX（窄看板头、菜单透出）→ 修复后 PASS；scoped re-review 全部 ADDRESSED | 紧凑看板头、可聚焦菜单、隐藏乙的注意力入口、1199/1200 边界测量 | 部分未验（真实 320 下的甲乙/甲乙丙、最低可用宽度未验） |
 | T07 远程设置 | `08a02363` → `6169be2b`（`a220e5e8..6169be2b`） | 360 浅深 + 1440 设置实测；焦点/inert/返回实测 | 视觉 PASS；review 六项 ADDRESSED（403 保留镜像、焦点管理、legacy owner、响应式 ui-config） | `6169be2b` 修复镜像被 403 清空与模态焦点 | 通过 |
 | T08 会话选项 | `f1bdb956` → `ca8e71b7` → `0efc844c`（`6169be2b..0efc844c`） | 定向 206；移动 91 文件 / 1870 例；1440/360 工具带与 Sheet；CDP coarse 44px | 视觉：NEEDS FIX（宽屏原因仅 title、命中区偏小）→ PASS；code review 两轮：unknown 回执/伪当前值/可用性重算/Sheet 草稿回退 → ADDRESSED | 可见原因、coarse 44px、刷新期间禁 Apply 并重播未触碰字段 | 部分未验（ZCode 槽 `refreshing` 未透传为已知残留；320 真机触屏未验） |
 | T09 新建会话 | `66940bd9` → `e71daf99`（`0efc844c..e71daf99`） | 新建/看板 121；移动 91 文件 / 1901 例；360 表单/核对、1440 居中核对截图 | 视觉：NEEDS FIX（工作区顶栏遮 Sheet）→ 修复；code review 五 findings ADDRESSED | Sheet z-[70]、未知结果先回看板、toolBlocked 核对门、origin 收紧 | 部分未验（真实 Windows 主机创建轨迹未执行；进度态仅 mock；模态焦点未 trap） |
@@ -49,9 +59,9 @@
 | T13-Z ZCode D23 | `115d4b95` → `5e7cf7fc`（`8ab3f237..5e7cf7fc`） | `cargo zcode_control` 894、全量 6240、前端 31；jump preflight 与服务端镜像 | review 六项 ADDRESSED；真实 ZCode 宿主 terminal/steer 未验 | 前置校验 send/control/primaryTurn/pending，安全默认，删死键 | 待裁决（`failed`/`cancelled` 的 `result_type` 展示口径需用户决定；双队列同一项未证） |
 | T13-T 终端门/新来源 | `0ccb3d12`（`5e7cf7fc..0ccb3d12`） | Rust 6251 passed / 0 failed / 48 ignored；`inject::queue` 44；前端 105 | review Approved，无 Important | 三态 TerminalGate、事件/扫描/启动对账共用、显式发送/跳转旁路 | 部分未验（真实宿主 terminal/stop、macOS 对话框探测、显式停止与自然结束在 Waiting 上不可区分、真实进程重启门记忆、显式路径对话框缺口） |
 | T14 问答骨架/导航 | `98463816` → `a66e7cda`（`ed6574c9..a66e7cda`，含 T13 穿插提交） | 定向 126 + 64；移动 95 文件 / 1990 例；视觉 Q1/Q2 PASS；全量 skin/320 矩阵留 T17 | code review 全部 findings ADDRESSED；视觉 Q1/Q2 PASS | 题号/进度恢复、紧凑进度本地化、Paging 提示、Pending 前进门、静态提示 role、坏载荷回退 | 部分未验（完整六皮肤/320 的真实题卡矩阵未执行；T17 仅覆盖共享骨架样板） |
-| T15 回合事实 | `8567e2f2` → `13428bf8`（`a66e7cda..13428bf8`） | 证据文档 `remote-web-turn-grouping.md`；Rust `codex_desktop_ipc` 108 / lib 557 / content 59 / remote 360+97；前端 55；fmt/check/clippy 绿；`build:mobile`/i18n 绿 | review：Needs fixes（steering 证据表述、turnStatus 预算、计数/术语/行号）→ 修复后 scoped re-review 全部 ADDRESSED | 可选 `turnStatus`（仅无歧义、逐消息、不进指纹/token、双向兼容）；16 KiB 摘要预算 | 部分未验（无真实宿主；终止/失败/插话/子代理/重启样本全缺；**结论：本轮没有来源同时满足稳定回合身份 + 可靠终态 + 足够内容归属**） |
+| T15 回合事实 | `8567e2f2` → `13428bf8`（`a66e7cda..13428bf8`） | 证据文档 `remote-web-turn-grouping.md`；Rust `codex_desktop_ipc` 108 / lib 559 passed + 2 ignored（修复轮）/ content 59 / remote 360+97；前端 55；fmt/check/clippy 绿；`build:mobile`/i18n 绿 | review：Needs fixes（steering 证据表述、turnStatus 预算、计数/术语/行号）→ 修复后 scoped re-review 全部 ADDRESSED | 可选 `turnStatus`（仅无歧义、逐消息、不进指纹/token、双向兼容）；16 KiB 摘要预算 | 部分未验（无真实宿主；终止/失败/插话/子代理/重启样本全缺；**结论：本轮没有来源同时满足稳定回合身份 + 可靠终态 + 足够内容归属**） |
 | T16 外层折叠组件 | `4983e787` → `881306b8`（`13428bf8..881306b8`） | 初始 25 T16 / 132 focused / 移动 97 文件 2015 例；修复轮增加状态新鲜度与时长归属用例 | 初始 code review 进行中；修复轮 `881306b8` 已提交（终态以最新消息为准、时长只在最后段显示一次）；**截至本验收 progress.md 未回填最终 review 结论** | 状态新鲜度权威、时长去重、计数复数文案、稳定状态键 | 部分未验（产品外层折叠按 T15 结论保持关闭；无真实来源/时长样本；review 结论待回填） |
-| T17 整机验收 | 本文件所在提交（`881306b8..HEAD`） | 定向组合 12/12；全量 `pnpm check` / `pnpm test` 264 文件 3632 passed / 5 skipped / `pnpm build:mobile` / `check:i18n` 3472 键；Rust fmt/check/clippy 绿，全量 `cargo test --features marker-helper -j 2` 55 个测试目标 6257 passed / 0 failed / 48 ignored（exit 0）；grep 证明 `dist-mobile` 无 gallery 符号与额外入口 | 本任务不派独立子代理；组合用例与浏览器矩阵由执行者完成，原设计会话仍需集中设计与代码 review | 见 §3/§4；修复仅限 T17 样板与验收文档 | 部分未验（真机/宿主/PWA/减少透明度/完整设备矩阵见 §5） |
+| T17 整机验收 | 本文件所在提交（T17 代码 `1e4cb6d6` + 状态校正 `a00e7619` + fix round 1 提交） | 定向组合 12/12；全量 `pnpm check` / `pnpm test` 264 文件 3632 passed / 5 skipped / `pnpm build:mobile` / `check:i18n` 3472 键；Rust fmt/check/clippy 绿，全量 `cargo test --features marker-helper -j 2` 55 个测试目标 6257 passed / 0 failed / 48 ignored（exit 0）；grep 证明 `dist-mobile` 无 gallery 专属符号与额外入口（T01 `mobile.devSample.*` 文案仍随全量 locale 打包，属预期） | **协调会话派发的独立复验**：code review = Needs fixes（本 fix round 修复验收/交接完整性）；ui-worker 视觉 = PASS WITH UNVERIFIED（无阻塞产品缺陷）；非自验，见 §1.1 | 见 §3/§4；fix round 1 补齐 §8.5 状态、独立复验记录、状态/计数/截图口径 | 部分未验（真机/宿主/PWA/减少透明度/完整设备矩阵见 §5） |
 
 ## 3. 组合用例（`tests/mobile/RemoteUiReworkAcceptance.test.tsx`）
 
@@ -62,7 +72,7 @@
 | --- | --- |
 | 配对 → 甲 → 档位默认 | 已配对首屏 `workspace-grid data-layout=a`；1440 选会话后 `data-layout=abc`、乙/丙同时可见 |
 | 甲/乙/丙手选 | 依次点布局控件后 `data-layout` = `a`/`b`/`c`，对应 pane 的 `hidden` 属性与之一致 |
-| 设置往返 | 打开设置后 `workspace-shell[inert]` 且 `session-detail` 仍挂载；关闭后同一 `proj-验收` 会话、草稿 `T17 验收草稿`、`preview-shell data-open=file` 与 `abc` 布局全部保留；设置开关不增加 `/session-messages` 请求 |
+| 设置往返 | 打开设置后 `workspace-shell[inert]` 且 `session-detail` 仍挂载；关闭后同一 `proj-验收 · 整机验收会话`、草稿 `T17 验收草稿`、`preview-shell data-open=file`、具体文件路径 `/tmp/proj-t17/a.txt`（`/file?path=` 请求可核）与 `abc` 布局全部保留；设置开关不增加 `/session-messages` 请求 |
 | 会话选项三例 | 可编辑字段有 `session-option-select-mode`；只读字段只有值说明、无选择器；unsupported 字段在工具带与 Sheet 中均不渲染任何控件；打开面板不触发 `onApply` |
 | 历史只读 | 归档详情只渲染历史消息 + 恢复入口；查看期间请求列表中没有 `/session-open` |
 | 新建身份 | done 未上板不跳；同名旧 id 不跳；精确 `claude + sess-new-t17` 出现才 `onOpenSession` 一次并 `onClose` |
@@ -72,7 +82,8 @@
 | 回合未知 | 缺 `turnId` 的消息零 `[data-turn-id]` 外层段，过程条目保留逐工具折叠并可展开 |
 | 无证据不折叠 | 有 `turnId` 但窗口首条不是 `user` → 不产生外层段，即使 `turnStatus=completed` 也不显示「已工作」 |
 | 样板文案双语 | `GALLERY_COPY.zh` / `GALLERY_COPY.en` 键集完全一致且无空值 |
-| 样板区块/隔离 | 四个样板区块均渲染生产组件；样板零 fetch；`main.tsx`/`App.tsx`/`mobile.html`/`vite.config.mobile.ts` 均不含样板引用 |
+| 样板 §8.5 状态 | 发送在途主位（`发送中…`）、原生插队、逐回合接力（sent+pending 队列）；问答自由作答输入/发送、Review/确认三键、失败/未知/成功状态位均可见；零 fetch |
+| 样板区块/隔离 | 表面区块为 dev 样例（只复用生产 CSS）；其余区块为生产组件/样例；样板零 fetch；`main.tsx`/`App.tsx`/`mobile.html`/`vite.config.mobile.ts` 均不含样板引用 |
 
 ## 4. 开发组件样板与生产隔离
 
@@ -82,10 +93,14 @@
   `surface-*` / `frosted-*` / `message-body` / `ui-*` 类。
 - **发送/终止主位与队列**：直接渲染 `ComposerSamples`（T11），四态主位 + 待发/送达/
   失败/未知队列行；点击只更新样板日志。
+- **发送在途、原生插队与逐回合接力**：`ComposerPrimaryAction` 的 `sendBusy`（发送中…）、
+  `QueuedMessageActions` 的 `steer="native"`（直达无确认）与「上一回合自然结束 → 队首
+  一条接力」的 sent+pending 队列样例；全部静态回调，不派发、不请求。
 - **问答卡骨架与导航**：用生产 `InteractiveCard` / `QuestionChoiceRow` /
   `QuestionNavigation` / `QuestionProgress` / `QuestionStatus` 组合静态夹具；单选
   圆形、多选方形、题号进度、宿主逐题、长题组跳题、已答历史只读、等待/历史状态位；
-  不接答题、提交或屏读链路。
+  追加**自由作答输入 + 发送**、**Review/确认（提交/返回/取消）**、**失败**、**未知**、
+  **已提交成功**五个静态状态；不接答题、提交或屏读链路。
 - **外层执行段**：直接渲染 `TurnActivitySamples`（T16），页面带「合成样例，非真实来源」
   徽标；不宣称任何来源已启用外层折叠。
 - **六种工作区布局不在样板重画**：甲/乙/丙、甲乙、乙丙、甲乙丙以生产应用为唯一参考。
@@ -110,9 +125,11 @@
 
 - 文件清单只有 `mobile.html` + 单个 `assets/mobile-*.js` + 单个 CSS + 既有 PWA 图标/
   manifest；没有第二个 HTML 或 gallery chunk。
-- `grep -ro` 统计：`RemoteUiGallery` 0、`remote-ui-gallery` 0、`gallery-lang` 0、
-  `devGallery` 0、`gallery-skin` 0、`gallery-surfaces` 0。
-- 桌面 `pnpm build` 的 `dist/` 同样 0 命中。
+- `grep -ro` 统计：**gallery 专属**符号/文案 `RemoteUiGallery` 0、`remote-ui-gallery` 0、
+  `gallery-lang` 0、`devGallery` 0、`gallery-skin` 0、`gallery-surfaces` 0。
+  `dist-mobile` 仍包含 T01/T11/T16 已交付的 `mobile.devSample.*` 文案键（全量 locale
+  打包的既有机制，**属预期**，不是 gallery 入口或组件）。
+- 桌面 `pnpm build` 的 `dist/` 同样 0 命中 gallery 专属符号/文案。
 
 ## 5. 浏览器 / 尺寸矩阵（实际执行）
 
@@ -124,10 +141,14 @@ host/会话/消息/文件）。截图均为脱敏合成数据，不来自真实�
 
 | 视口（CSS px） | 浅色 | 深色 | 备注 |
 | --- | --- | --- | --- |
-| 320 × 900 | `t17-gallery-320-light.png` | `t17-gallery-320-dark.png` | 单栏重排基准；控件换行，无横向溢出（实测 `scrollWidth=320`） |
-| 360 × 900 | `t17-gallery-360-light.png` | `t17-gallery-360-dark.png` | 手机常用宽度 |
-| 720 × 900 | `t17-gallery-720-light.png` | `t17-gallery-720-dark.png` | 组件可用宽度；问答卡单列 |
-| 1440 × 900 | `t17-gallery-1440-light.png` | `t17-gallery-1440-dark.png` | 桌面；问答卡双列 |
+| 320 × 900 | `t17-gallery-320-light.png` | `t17-gallery-320-dark.png` | 单栏重排基准；全页截图实际 320×5509（隐藏滚动条，无横向溢出） |
+| 360 × 900 | `t17-gallery-360-light.png` | `t17-gallery-360-dark.png` | 手机常用宽度；fix round 1 重拍为真实全页 360×5313 |
+| 720 × 900 | `t17-gallery-720-light.png` | `t17-gallery-720-dark.png` | 组件可用宽度；问答卡单列；全页 720×4869 |
+| 1440 × 900 | `t17-gallery-1440-light.png` | `t17-gallery-1440-dark.png` | 桌面；问答卡双列；全页 1440×3903 |
+
+> fix round 1 补拍说明：此前 `t17-gallery-360-light.png` 曾被一次控制器截图覆盖为
+> 1503×907；本轮全部主矩阵截图均在隐藏滚动条后重拍，宽度与视口 CSS px 精确一致，
+> 并包含新增的 §8.5 状态。
 
 六套皮肤（360 宽，逐皮肤切换后截图）：
 `t17-skin-360-lpaper.png`、`t17-skin-360-lpure.png`、`t17-skin-360-lmist.png`、
@@ -141,7 +162,7 @@ host/会话/消息/文件）。截图均为脱敏合成数据，不来自真实�
 | --- | --- | --- | --- |
 | 1440 × 900 | 首页甲（浅） | `仅看板`；两卡按时间排序；Codex 等待/未读、Claude 运行中 | `t17-prod-1440-light-board.png` |
 | 1440 × 900 | 选会话后甲乙丙（浅） | 生产布局控件显示「看板＋对话＋详情」；文件面板默认展开 | `t17-prod-1440-light-abc.png` |
-| 1440 × 900 | 甲乙丙（深） | 冷石墨整体、正文/看板/详情分层可读 | `t17-prod-1440-dark-abc.png` |
+| 1440 × 900 | 甲乙丙（深） | 默认 `npaper` 暖棕纸感整体；正文/看板/详情分层可读 | `t17-prod-1440-dark-abc.png` |
 | 360 × 800 | 首页甲（浅） | 单栏看板，头部新建/历史可达 | `t17-prod-360-light-board.png` |
 | 360 × 800 | 选会话后乙（浅） | 跨档自动落入乙；输入区主位发送（空稿禁用） | `t17-prod-360-light-b.png` |
 | 360 × 800 | 首页甲（深） | 深色看板与状态色可辨 | `t17-prod-360-dark-board.png` |
@@ -177,12 +198,17 @@ host/会话/消息/文件）。截图均为脱敏合成数据，不来自真实�
 | `pnpm test` | **264 文件 / 3632 passed / 5 skipped**（35.37s） |
 | `pnpm build:mobile` | 通过（单个 `mobile-*.js`；仅有既有 >500kB chunk 提示） |
 | `pnpm check:i18n` | 通过（3472 键对齐） |
-| `grep -ro "RemoteUiGallery\|devGallery\|gallery-*" dist-mobile` | 0 命中；无第二入口 |
+| `grep -ro "RemoteUiGallery\|devGallery\|gallery-*" dist-mobile` | gallery 专属符号/文案 0 命中；无第二入口；`mobile.devSample.*` 仍存在（预期，全量 locale） |
 | `cargo fmt --check` | 通过 |
 | `cargo check` | 通过 |
 | `cargo clippy -- -D warnings` | 通过 |
 | `cargo test --features marker-helper -j 2` | 通过：55 个测试目标 / **6257 passed / 0 failed / 48 ignored**，exit 0（第二次全量运行）。第一次全量在 `adapter::scan_bus::tests::mutation_timeout_requests_followup_action_scan` 出现 1 次时序失败（5088 passed / 1 failed）；该用例单独重跑通过（0.53s），第二次全量全绿。按「非本任务代码、非稳定失败」记录，不据此宣称该用例无时序风险。 |
 | `pnpm exec vite build --config vite.config.gallery.ts` | 通过（`dist-gallery` 仅样板 HTML + 单 JS + 单 CSS；`publicDir:false`） |
+
+> fix round 1 重跑（2026-11-26）：`pnpm test tests/mobile/RemoteUiReworkAcceptance.test.tsx` 12 passed；
+> `pnpm check` exit 0；`pnpm test` 264 文件 / 3632 passed / 5 skipped；`pnpm build:mobile`
+> exit 0 且 `dist-mobile` gallery 专属符号/文案 0 命中（`devSample` 文案 2 处为预期）；
+> `pnpm check:i18n` 3472 键；gallery build exit 0。截图重拍尺寸见 §5.1。
 
 > T17 自身没有 Rust 差异；Rust 门禁覆盖的是本分支 T12/T13/T15 已交付的 Rust 代码
 > 与并发落地的 T15 修复 `13428bf8`。全量 Rust 结果以本任务报告 `task-17-report.md`
