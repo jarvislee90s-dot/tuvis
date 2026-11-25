@@ -2338,7 +2338,17 @@
       "tabDay": "Day",
       "tabNight": "Night",
       "statusTitle": "Status semantics",
-      "statusFailed": "Failed"
+      "statusFailed": "Failed",
+      "composerPrimaryTitle": "Send / stop primary",
+      "composerPrimaryHint": "Four-state truth table: idle+empty disables send, idle+draft sends, running+empty stops, running+draft enqueues. Clicks only update this sample log.",
+      "composerStateIdleEmpty": "Idle · empty draft",
+      "composerStateIdleDraft": "Idle · draft",
+      "composerStateRunningEmpty": "Running · empty draft",
+      "composerStateRunningDraft": "Running · draft",
+      "composerQueueTitle": "Queue item actions",
+      "composerQueueHint": "Only pending items can steer / withdraw / edit; delivered, failed and unknown items are status-only. Steering and recall ask for confirmation first.",
+      "composerLastAction": "Last action: {{action}}",
+      "composerLastActionNone": "Last action: none"
     },
     "common": {
       "listSep": ", "

@@ -2338,7 +2338,17 @@
       "tabDay": "白天",
       "tabNight": "夜间",
       "statusTitle": "状态语义",
-      "statusFailed": "失败"
+      "statusFailed": "失败",
+      "composerPrimaryTitle": "发送／终止主位",
+      "composerPrimaryHint": "四态真值表：空闲空稿禁用发送、空闲草稿发送、运行空稿终止、运行草稿发送入队。点击只更新本样板日志。",
+      "composerStateIdleEmpty": "空闲 · 空草稿",
+      "composerStateIdleDraft": "空闲 · 有草稿",
+      "composerStateRunningEmpty": "运行中 · 空草稿",
+      "composerStateRunningDraft": "运行中 · 有草稿",
+      "composerQueueTitle": "队列逐项动作",
+      "composerQueueHint": "仅待发条目可插队／撤回／编辑；已送达、失败、未知只显示状态。插队与取回编辑会先要求确认。",
+      "composerLastAction": "最近动作：{{action}}",
+      "composerLastActionNone": "最近动作：无"
     },
     "common": {
       "listSep": "、"

@@ -21,6 +21,7 @@ import ComposerPrimaryAction, {
   type PrimaryActionResult,
 } from "@/mobile/ComposerPrimaryAction";
 import QueuedMessageActions, { type QueuedMessageItem } from "@/mobile/QueuedMessageActions";
+import ComposerSamples from "@/mobile/dev/ComposerSamples";
 import i18n from "@/i18n";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -476,6 +477,50 @@ describe("QueuedMessageActions：浏览器不擅自派发下一条", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 开发样板：T17 接入前的生产组件复合样例
+// ---------------------------------------------------------------------------
+
+describe("ComposerSamples 开发样板", () => {
+  it("四态主位 + 待发/送达/失败/未知队列行均用生产组件渲染", () => {
+    render(<ComposerSamples />);
+
+    expect(screen.getByTestId("dev-primary-idle-empty")).toBeDisabled();
+    expect(screen.getByTestId("dev-primary-idle-draft")).toBeEnabled();
+    const runningEmpty = screen.getByTestId("dev-primary-running-empty");
+    expect(runningEmpty.dataset.primaryMode).toBe("stop");
+    expect(runningEmpty).toBeEnabled();
+    const runningDraft = screen.getByTestId("dev-primary-running-draft");
+    expect(runningDraft.dataset.primaryMode).toBe("send");
+    expect(runningDraft).toBeEnabled();
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(4);
+
+    expect(screen.getByTestId("queue-item-pending-a").querySelectorAll("button")).toHaveLength(3);
+    expect(screen.getByTestId("queue-item-sent-c").querySelectorAll("button")).toHaveLength(0);
+    expect(screen.getByTestId("queue-item-failed-d").querySelectorAll("button")).toHaveLength(0);
+    expect(screen.getByTestId("queue-item-unknown-e").querySelectorAll("button")).toHaveLength(0);
+    expect(screen.getByTestId("composer-sample-log").textContent).toContain("无");
+  });
+
+  it("样板回调只更新本页日志：主位与队列插队确认均不产生外部动作", () => {
+    render(<ComposerSamples />);
+
+    fireEvent.click(screen.getByTestId("dev-primary-idle-draft"));
+    expect(screen.getByTestId("composer-sample-log").textContent).toContain("send:idle-draft");
+
+    fireEvent.click(screen.getByTestId("queue-steer-pending-a"));
+    // 打断降级路径先确认，点击入口本身不派发。
+    expect(screen.getByTestId("composer-sample-log").textContent).not.toContain("steer:");
+    fireEvent.click(screen.getByTestId("queue-confirm-yes-pending-a"));
+    expect(screen.getByTestId("composer-sample-log").textContent).toContain("steer:pending-a");
+  });
+
+  it("样板不进入生产移动入口", () => {
+    const mainSource = readFileSync(resolve(__dirname, "../../src/mobile/main.tsx"), "utf8");
+    expect(mainSource).not.toContain("ComposerSamples");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 源级共享视觉契约（320 CSS px / coarse pointer）
 // ---------------------------------------------------------------------------
 
@@ -496,9 +541,15 @@ describe("共享队列样式：320 CSS px 可换行、触屏 44px 命中", () =>
     expect(rule(".queue-confirm")).toMatch(/flex-wrap:\s*wrap/);
   });
 
-  it("coarse pointer 下队列动作与确认按钮至少 44px", () => {
+  it("coarse pointer 下主位、队列动作与确认按钮至少 44×44", () => {
     const coarse = css.slice(css.indexOf("@media (pointer: coarse)"));
-    expect(coarse).toMatch(/\.queue-actions button[^{]*\{[^}]*min-height:\s*44px/);
-    expect(coarse).toMatch(/\.queue-confirm button[^{]*\{[^}]*min-height:\s*44px/);
+    expect(coarse).toMatch(/\.composer-primary[^{]*\{[^}]*min-height:\s*44px/);
+    expect(coarse).toMatch(/\.composer-primary[^{]*\{[^}]*min-width:\s*44px/);
+    for (const selector of [".queue-actions button", ".queue-confirm button"]) {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      expect(coarse).toMatch(new RegExp(`${escaped}[^{]*\\{[^}]*min-height:\\s*44px`));
+      expect(coarse).toMatch(new RegExp(`${escaped}[^{]*\\{[^}]*min-width:\\s*44px`));
+      expect(coarse).toMatch(new RegExp(`${escaped}[^{]*\\{[^}]*padding-inline:\\s*10px`));
+    }
   });
 });
