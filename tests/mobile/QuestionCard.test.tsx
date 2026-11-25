@@ -155,6 +155,8 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     );
     expect(screen.getByTestId("question-option-1").textContent).toContain("Start a task");
     expect(screen.getByTestId("question-option-2").textContent).toContain("Nothing yet");
+    // 单题（1/1）不渲染无信息量的进度条（T14 复审 Minor 8）
+    expect(screen.queryByTestId("question-step-progress")).toBeNull();
     // 自由文本入口：**freeText !== true 的工具**渲染「去终端作答」引导文案
     // （丁T5 §2.8 降级：序列未定案不假装能发），且**不渲染输入框**
     expect(screen.getByTestId("question-freeform-hint").textContent).toContain(
@@ -420,6 +422,17 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     // **可重试**：不置终态（提交钮仍在，按钮未锁死）
     expect(screen.queryByTestId("question-sent")).toBeNull();
     expect(screen.getByTestId("question-submit")).toBeTruthy();
+  });
+
+  it("畸形失败回执缺 error：显示本地化通用失败文案，不渲染 undefined（T14 复审 Minor 11）", async () => {
+    installFetch();
+    routes.question = singleQuestionInfo();
+    routes.answer = { status: "failed" };
+    render(<QuestionCard session={{ id: "sess-malformed" }} />);
+    fireEvent.click(await screen.findByTestId("question-option-0"));
+    const error = await screen.findByTestId("question-error");
+    expect(error.textContent).toContain("提交失败");
+    expect(error.textContent).not.toContain("undefined");
   });
 
   it("阶段机走完但未见终态回执：如实提示「请到终端确认结果」（不谎报完成）", async () => {

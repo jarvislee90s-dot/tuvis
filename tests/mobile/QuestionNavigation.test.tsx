@@ -150,22 +150,41 @@ describe("QuestionProgress：题号与进度语义", () => {
     expect(el.textContent).toContain("2 / 4");
   });
 
-  it("compact 格式保留既有协议卡文案（1／2）", () => {
+  it("compact 格式使用本地化文案（zh 保留既有 1／2 形态）", () => {
     render(<QuestionProgress current={1} total={2} format="compact" testId="qp" />);
+    expect(screen.getByTestId("qp")).toHaveTextContent("第 1／2 题");
     expect(screen.getByTestId("qp")).toHaveTextContent("1／2");
   });
 
-  it("单题显示单题标记，不报假题号", () => {
-    render(<QuestionProgress current={1} total={1} testId="qp" />);
-    expect(screen.getByTestId("qp").textContent).toContain("单题");
+  it("compact 格式英文侧同为本地化文案（不回落硬编码）", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      render(<QuestionProgress current={1} total={2} format="compact" testId="qp" />);
+      expect(screen.getByTestId("qp")).toHaveTextContent("Question 1 of 2");
+      expect(screen.getByTestId("qp")).not.toHaveTextContent("／");
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("单题（1/1）不渲染进度条", () => {
+    const { container } = render(<QuestionProgress current={1} total={1} testId="qp" />);
+    expect(screen.queryByTestId("qp")).toBeNull();
+    expect(container.querySelector('[role="progressbar"]')).toBeNull();
   });
 });
 
 describe("QuestionStatus：等待/失败/历史共用反馈位", () => {
-  it("等待为 status，失败为 alert，历史为只读说明", () => {
+  it("只有实际反馈进 live region；静态说明是普通段落", () => {
     const { rerender } = render(
       <QuestionStatus tone="waiting" testId="qs">
         正在等待确认
+      </QuestionStatus>
+    );
+    expect(screen.getByTestId("qs").getAttribute("role")).toBe("status");
+    rerender(
+      <QuestionStatus tone="success" testId="qs">
+        已发送
       </QuestionStatus>
     );
     expect(screen.getByTestId("qs").getAttribute("role")).toBe("status");
@@ -175,12 +194,20 @@ describe("QuestionStatus：等待/失败/历史共用反馈位", () => {
       </QuestionStatus>
     );
     expect(screen.getByTestId("qs").getAttribute("role")).toBe("alert");
+    // 静态说明（历史/弱提示）不进 live region，避免读屏把常驻文案当状态播报
     rerender(
       <QuestionStatus tone="history" testId="qs">
         历史答案（只读）
       </QuestionStatus>
     );
     expect(screen.getByTestId("qs").getAttribute("data-tone")).toBe("history");
+    expect(screen.getByTestId("qs").getAttribute("role")).toBeNull();
+    rerender(
+      <QuestionStatus tone="muted" testId="qs">
+        该工具的远程作答尚未实测，请在终端完成作答
+      </QuestionStatus>
+    );
+    expect(screen.getByTestId("qs").getAttribute("role")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
   });
 });
@@ -304,6 +331,12 @@ describe("协议整组：短题组默认纵排", () => {
     const stack = screen.getByTestId("codex-async-stack");
     expect(within(stack).getByText("问题1")).toBeTruthy();
     expect(within(stack).getByText("问题2")).toBeTruthy();
+    // 纵排仍显示题号与进度（spec §8.2/§8.5）：每题「第 N 题」+ 组级已答进度
+    expect(screen.getByTestId("codex-async-item-index-0").textContent).toContain("第 1 题");
+    expect(screen.getByTestId("codex-async-item-index-1").textContent).toContain("第 2 题");
+    expect(screen.getByTestId("codex-async-progress").textContent).toContain("已答 0／2 题");
+    // 纵排没有翻页，不显示「翻题只保存本页草稿」提示
+    expect(screen.queryByText(/翻题只保存/)).toBeNull();
     const item0 = screen.getByTestId("codex-async-item-0");
     const item1 = screen.getByTestId("codex-async-item-1");
 
@@ -311,7 +344,9 @@ describe("协议整组：短题组默认纵排", () => {
     expect(within(item0).getByRole("button", { name: "甲" }).getAttribute("aria-pressed")).toBe(
       "true"
     );
+    expect(screen.getByTestId("codex-async-progress").textContent).toContain("已答 1／2 题");
     fireEvent.click(within(item1).getByRole("button", { name: "乙" }));
+    expect(screen.getByTestId("codex-async-progress").textContent).toContain("已答 2／2 题");
 
     const submit = screen.getByTestId("codex-async-submit") as HTMLButtonElement;
     expect(submit.disabled).toBe(false);

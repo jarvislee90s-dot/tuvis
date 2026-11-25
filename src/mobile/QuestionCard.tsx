@@ -865,7 +865,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             typeof res.error === "string" &&
             (res.error.includes("备注文本") || res.error.includes("备注态意外关闭"));
           if (!silentReconcile) {
-            setError(formatInvokeError(res.error, i18n.t));
+            // **畸形失败回执兜底**（T14 复审 Minor 11）：`status:"failed"` 却缺
+            // `error` 字段时不能把 `undefined` 直接渲染进卡面；给本地化通用失败文案。
+            // 正常回执仍走 `formatInvokeError`（既有码→文案单点）。
+            setError(
+              typeof res.error === "string" && res.error.trim() !== ""
+                ? formatInvokeError(res.error, i18n.t)
+                : i18n.t("mobile.question.answerFailedGeneric")
+            );
           }
           if (res.aborted === true && res.stage) {
             if (!silentReconcile) {
@@ -1507,7 +1514,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
       }
       footer={singleFooter}
     >
-      <QuestionProgress current={1} total={1} testId="question-step-progress" className="mt-1" />
+      {/* T14：单题（1/1）不渲染无信息量的进度条（复审 Minor 8）。 */}
       {/* T04（spec §3.3）：题干文字跟随字号档位（与异步题卡同口径） */}
       <div data-font-scale={fontScale}>
         <p data-testid="question-text" className="mt-1 text-sm text-[var(--tx)]">

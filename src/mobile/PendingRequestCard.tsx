@@ -717,6 +717,9 @@ export default function PendingRequestCard({
                       : undefined
                   }
                   onSelect={(next) => setQuestionIndex(Math.min(questionCount - 1, next))}
+                  // 逐题门控：当前题未答时只许回看/停留，禁止点题号向前跳
+                  // （与 Next 的 currentAnswered 禁用同口径，T14 复审 Minor 5）。
+                  canSelect={(next) => next <= safeIndex || currentAnswered}
                   nextDisabled={!currentAnswered}
                   prevLabel={i18n.t("mobile.codex.pending.prev")}
                   nextLabel={i18n.t("mobile.codex.pending.next")}
@@ -957,6 +960,10 @@ export default function PendingRequestCard({
               </p>
               <div className="mt-1 flex flex-col gap-1">
                 {q.options.map((o, i) => (
+                  // Named exception（T14 复审）：Codex pending 的选项必须是原生
+                  // radio/checkbox（键盘语义、读屏与既有测试的 `.type/.checked`
+                  // 契约都依赖它），因此保留 bespoke 原生输入行，不复用
+                  // QuestionChoiceRow 的 button 行；视觉 token 已对齐共享卡面。
                   <label
                     key={`${o.label}-${i}`}
                     className={`flex min-h-11 items-start gap-2 rounded-lg px-2.5 py-1.5 text-xs focus-within:ring-2 focus-within:ring-[var(--btnp)] ${

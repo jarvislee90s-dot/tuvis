@@ -2552,9 +2552,10 @@
       "navStepAria": "Question {{index}}",
       "navReadonly": "Question {{current}} of {{total}} (read-only)",
       "stepProgress": "Question {{current}} of {{total}}",
-      "singleStep": "Single question",
+      "stepCompact": "Question {{current}} of {{total}}",
       "ariaSingle": "Single choice",
-      "ariaMulti": "Multiple choice"
+      "ariaMulti": "Multiple choice",
+      "answerFailedGeneric": "Submission failed — retry; if it keeps failing, check the terminal"
     },
     "pair": {
       "title": "Tuvis Remote Access",
@@ -2700,7 +2701,6 @@
         "writeLocked": "Desktop connection interrupted — answering is disabled for now",
         "submitting": "Submitting…",
         "verifying": "Verifying the previous submission. You can submit again once verification allows it.",
-        "progress": "Question {{current}} / {{total}}",
         "prev": "Previous",
         "next": "Next",
         "submitAll": "Submit all answers ({{count}})",
@@ -2884,6 +2884,8 @@
         "groupDone": "This group is complete",
         "groupHint": "{{total}} questions; switching only keeps drafts locally — nothing is sent until the final click.",
         "stackAllVisible": "Whole group in one view — every question can be answered here",
+        "stackProgress": "{{answered}} of {{total}} answered",
+        "itemIndex": "Question {{index}}",
         "queuePausedNote": "The earlier message queue is paused; this answer is not affected.",
         "historyTitle": "{{count}} historical question(s) to review",
         "historyUnconfirmed": "Cannot confirm whether it was answered (no auto-resend)",

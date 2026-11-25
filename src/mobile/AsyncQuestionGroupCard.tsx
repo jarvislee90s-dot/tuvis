@@ -67,7 +67,9 @@ type VerifyResult =
   | { kind: "view"; view: CodexActionVerifyView };
 
 /** T14：纵排整组时每题独立的长题干收纳。三行 clamp 恒开，展开入口只由实测
- *  溢出驱动（与单题 current 分支同一判据：scrollHeight > clientHeight）。 */
+ *  溢出驱动（与单题 current 分支同一判据：scrollHeight > clientHeight）。
+ *  Named exception（T14 复审）：与 current 分支的 titleRef 测量逻辑重复——栈内每题
+ *  需要独立 hooks，抽共享 hook 留待后续，本轮不做大重构。 */
 function AsyncStackQuestionTitle({ text, fontScale }: { text: string; fontScale: number }) {
   const ref = useRef<HTMLParagraphElement | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -723,6 +725,8 @@ export default function AsyncQuestionGroupCard({
   // 更长题组沿用逐题视图并追加题号导航（题目多到不易浏览）。单题保持逐题视图。
   const stackMode = live.length >= 2 && live.length <= 3;
   const longMode = live.length > 3;
+  /** 纵排可见进度：已答题数 / 总题数（spec §8.2「多题显示题号或进度」）。 */
+  const liveAnsweredCount = live.filter((q) => answerFor(q).length > 0).length;
   const note =
     error ??
     (phase === "unknown"
@@ -857,6 +861,14 @@ export default function AsyncQuestionGroupCard({
       title={
         <>
           {i18n.t("mobile.codex.async.title")}
+          {stackMode && (
+            <span className="ml-2 text-xs text-[var(--mut)]" data-testid="codex-async-progress">
+              {i18n.t("mobile.codex.async.stackProgress", {
+                answered: liveAnsweredCount,
+                total: live.length,
+              })}
+            </span>
+          )}
           {live.length > 1 && !stackMode && (
             <span className="ml-2 text-xs text-[var(--mut)]" data-testid="codex-async-progress">
               {i18n.t("mobile.codex.async.progress", {
@@ -953,8 +965,9 @@ export default function AsyncQuestionGroupCard({
               {i18n.t("mobile.codex.async.archiveGroup")}
             </button>
           )}
-          {/* T04：翻页/翻题说明只对多题组有意义——单题不显示多余翻页说明（spec §3.1）。 */}
-          {live.length > 1 && (
+          {/* T04：翻页/翻题说明只对多题逐题视图有意义——单题与纵排整组不显示
+              （纵排没有翻页，T14 复审 Minor 4）。 */}
+          {live.length > 1 && !stackMode && (
             <p className="mt-2 text-[10px] text-[var(--mut)]">
               {i18n.t("mobile.codex.async.groupHint", { total: members.length })}
             </p>
@@ -1078,6 +1091,12 @@ export default function AsyncQuestionGroupCard({
                 data-testid={`codex-async-item-${qi}`}
                 className="space-y-1.5 rounded-lg border border-[var(--bd)]/60 px-2 py-1.5"
               >
+                <p
+                  data-testid={`codex-async-item-index-${qi}`}
+                  className="text-[11px] font-medium text-[var(--mut)]"
+                >
+                  {i18n.t("mobile.codex.async.itemIndex", { index: qi + 1 })}
+                </p>
                 {renderLiveFields(q, true, qi)}
               </div>
             );

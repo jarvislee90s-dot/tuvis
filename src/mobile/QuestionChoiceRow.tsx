@@ -92,7 +92,10 @@ export default function QuestionChoiceRow({
         </span>
       )}
       {/* 题号：终端按数字选行，保留可见序号便于与终端对照（radio/checkbox 形态
-          下不抢选择标记的位置，排在其后、弱化显示） */}
+          下不抢选择标记的位置，排在其后、弱化显示）。
+          Named exception（T14 复审）：radio/checkbox 标记 + 题号 + 多选 `[✓]/[ ]`
+          字形构成三个左指示——分别服务选择语义、终端行号对照与既有字形契约；
+          合并会破坏既有测试/终端对照，本轮不重构。 */}
       {markerKind !== "number" && (
         <span aria-hidden="true" className="mt-0.5 font-mono text-[10px] text-[var(--mut)]">
           {index + 1}

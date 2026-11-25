@@ -2552,9 +2552,10 @@
       "navStepAria": "第 {{index}} 题",
       "navReadonly": "第 {{current}} / {{total}} 题（只读）",
       "stepProgress": "第 {{current}} / {{total}} 题",
-      "singleStep": "单题",
+      "stepCompact": "第 {{current}}／{{total}} 题",
       "ariaSingle": "单选",
-      "ariaMulti": "多选"
+      "ariaMulti": "多选",
+      "answerFailedGeneric": "提交失败，请重试；若持续失败请到终端查看"
     },
     "pair": {
       "title": "兔维斯 远程接入",
@@ -2700,7 +2701,6 @@
         "writeLocked": "桌面端连接中断，暂时不能应答",
         "submitting": "提交中…",
         "verifying": "上次提交的结果核对中，暂时不能再次提交",
-        "progress": "第 {{current}}／{{total}} 题",
         "prev": "上一题",
         "next": "下一题",
         "submitAll": "提交全部答案（{{count}} 题）",
@@ -2884,6 +2884,8 @@
         "groupDone": "本组已完成",
         "groupHint": "共 {{total}} 题；翻题只保存本页草稿，最后一次点击才提交。",
         "stackAllVisible": "整组纵排：全部题目可直接作答",
+        "stackProgress": "已答 {{answered}}／{{total}} 题",
+        "itemIndex": "第 {{index}} 题",
         "queuePausedNote": "此前的消息队列已暂停；不影响本次答题。",
         "historyTitle": "历史待核对 {{count}} 题",
         "historyUnconfirmed": "无法确认是否已回答（不会自动重发）",

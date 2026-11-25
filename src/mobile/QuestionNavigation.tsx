@@ -26,13 +26,19 @@ export interface QuestionNavigationProps {
   onNext?: () => void;
   /** steps 模式跳题（宿主确实支持任意切题时才传） */
   onSelect?: (index: number) => void;
+  /** steps 每格是否可选（如协议逐题：当前题未答时禁止向前跳，只许回看） */
+  canSelect?: (index: number) => boolean;
   /** 等待回执 / 已提交：所有导航动作一起禁用 */
   disabled?: boolean;
   /** 只禁用上一题（例如宿主停在首题） */
   prevDisabled?: boolean;
   /** 只禁用下一题（例如当前题未作答，宿主不允许前进） */
   nextDisabled?: boolean;
-  /** 已答历史：只作静态指示，不提供任何按钮 */
+  /**
+   * 已答历史：只作静态指示，不提供任何按钮。
+   * Named exception（T14 复审）：当前生产调用方尚未接入（协议历史使用独立只读列表，
+   * 终端历史由 `available=false` 自隐）；保留给后续历史查看入口。
+   */
   readOnly?: boolean;
   /** 覆盖「是否显示上一题」；默认 current > 0 */
   showPrev?: boolean;
@@ -58,6 +64,7 @@ export default function QuestionNavigation({
   onPrev,
   onNext,
   onSelect,
+  canSelect,
   disabled = false,
   prevDisabled = false,
   nextDisabled = false,
@@ -124,7 +131,7 @@ export default function QuestionNavigation({
               data-current={i === current ? "true" : undefined}
               aria-label={i18n.t("mobile.question.navStepAria", { index: i + 1 })}
               aria-current={i === current ? "step" : undefined}
-              disabled={disabled || onSelect === undefined}
+              disabled={disabled || onSelect === undefined || (canSelect ? !canSelect(i) : false)}
               onClick={() => onSelect?.(i)}
               className={`inline-flex min-h-11 min-w-11 items-center justify-center rounded-full px-1.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--btnp)] disabled:opacity-40 ${
                 i === current
@@ -176,7 +183,8 @@ export interface QuestionProgressProps {
   className?: string;
 }
 
-/** 题号 / 进度（统一卡头）。progressbar 语义供辅助技术读取当前题。 */
+/** 题号 / 进度（统一卡头）。progressbar 语义供辅助技术读取当前题。
+ *  单题（1/1）不渲染——「单题」进度条没有信息量（T14 复审 Minor 8）。 */
 export function QuestionProgress({
   current,
   total,
@@ -184,12 +192,11 @@ export function QuestionProgress({
   testId = "question-step-progress",
   className = "",
 }: QuestionProgressProps) {
+  if (total <= 1) return null;
   const label =
-    total <= 1
-      ? i18n.t("mobile.question.singleStep")
-      : format === "compact"
-        ? `${current}／${total}`
-        : i18n.t("mobile.question.stepProgress", { current, total });
+    format === "compact"
+      ? i18n.t("mobile.question.stepCompact", { current, total })
+      : i18n.t("mobile.question.stepProgress", { current, total });
   return (
     <div
       data-testid={testId}
@@ -238,7 +245,9 @@ const STATUS_CLASS: Record<QuestionStatusTone, string> = {
   muted: "text-[var(--mut)]",
 };
 
-/** 等待 / 失败 / 历史说明的统一反馈位（同一位置，不来回跳）。 */
+/** 等待 / 失败 / 历史说明的统一反馈位（同一位置，不来回跳）。
+ *  只有**实际反馈**（等待回执/失败/成功）进 live region；静态说明（muted/history）
+ *  是普通段落，避免读屏把常驻文案当状态播报（T14 复审 Minor 9）。 */
 export function QuestionStatus({
   tone,
   children,
@@ -246,7 +255,12 @@ export function QuestionStatus({
   className = "",
   dataAttributes,
 }: QuestionStatusProps) {
-  const role = tone === "error" ? "alert" : tone === "history" ? "note" : "status";
+  const role =
+    tone === "error"
+      ? "alert"
+      : tone === "waiting" || tone === "warning" || tone === "success"
+        ? "status"
+        : undefined;
   return (
     <p
       data-testid={testId}
