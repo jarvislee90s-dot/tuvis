@@ -79,10 +79,14 @@ interface Routes {
   statusReject?: boolean;
   /** POST /session-create 网络层异常（ApiError 分診测试用） */
   createReject?: boolean;
+  /** POST /session-create 挂起（不返回）——双击/连按确认只发一次请求的回归锁 */
+  createPending?: boolean;
 }
 
 let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
+/** createPending 时挂起请求的收敛器（测试末尾手动 resolve，避免悬挂 promise） */
+let resolvePendingCreate: ((r: Response) => void) | null = null;
 
 function installFetch() {
   fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -96,6 +100,11 @@ function installFetch() {
     }
     if (url.includes("/session-create")) {
       if (routes.createReject) throw new TypeError("network down");
+      if (routes.createPending) {
+        return new Promise<Response>((resolve) => {
+          resolvePendingCreate = resolve;
+        });
+      }
       if (routes.createStatus) {
         return new Response(JSON.stringify(routes.createBody ?? {}), {
           status: routes.createStatus,
@@ -136,7 +145,13 @@ function statusCalls(): number {
   return fetchMock.mock.calls.filter(([u]) => String(u).includes("/session-create/status")).length;
 }
 
-/** 挂载 → 选工具 claude → 手填路径 → 提交（进度态/错误分診测试的公共前导） */
+/** POST /session-create 的次数（重复确认/停止跟踪回归锁用） */
+function createCalls(): number {
+  return fetchMock.mock.calls.filter(([u]) => String(u) === "/m/api/v1/session-create").length;
+}
+
+/** 挂载 → 选工具 claude → 手填路径 → 检查并继续 → 启动会话
+ *  （进度态/错误分診测试的公共前导；核对页本身不发起网络） */
 async function submitWithManualPath(first?: string) {
   render(
     <CreateSessionSheet
@@ -156,6 +171,7 @@ async function submitWithManualPath(first?: string) {
     fireEvent.change(screen.getByTestId("create-first-message"), { target: { value: first } });
   }
   fireEvent.click(screen.getByTestId("create-submit"));
+  fireEvent.click(screen.getByTestId("create-confirm"));
   await advance(0); // 提交落地 + 首拍轮询（挂入即拍）
 }
 
@@ -164,6 +180,7 @@ beforeEach(() => {
   // 固定时钟：目录候选的相对时长断言（1 天前）可确定
   vi.setSystemTime(new Date("2026-10-02T10:00:00Z"));
   routes = {};
+  resolvePendingCreate = null;
 });
 afterEach(() => {
   cleanup();
@@ -326,8 +343,214 @@ describe("CreateSessionSheet 表单", () => {
     fireEvent.click(screen.getByTestId("create-cancel"));
     fireEvent.change(screen.getByTestId("create-first-message"), { target: { value: "" } });
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(createBody()).toEqual({ tool: "claude", projectPath: "E:\\proj\\alpha" });
+  });
+});
+
+// ==== 核对页（填写 → 核对 → 进度；核对不发起网络）====
+describe("CreateSessionSheet 核对页", () => {
+  it("四家工具准入：未启用/未安装均置灰，不可选中也不可提交；仅可用工具能进入核对页", async () => {
+    installFetch();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex"])}
+        installedTools={new Set(["claude", "kimi"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    expect(screen.getByTestId("create-tool-claude")).toBeEnabled();
+    expect(screen.getByTestId("create-tool-codex")).toBeDisabled();
+    expect(screen.getByTestId("create-tool-codex").textContent).toContain("未安装");
+    expect(screen.getByTestId("create-tool-kimi")).toBeDisabled();
+    expect(screen.getByTestId("create-tool-kimi").textContent).toContain("未启用");
+    expect(screen.getByTestId("create-tool-opencode")).toBeDisabled();
+    expect(screen.getByTestId("create-tool-opencode").textContent).toContain("未安装");
+
+    // 置灰工具点击无效：无可用工具 → 主按钮禁用，不进入核对页
+    fireEvent.click(screen.getByTestId("create-tool-codex"));
+    fireEvent.click(screen.getByTestId("create-tool-kimi"));
+    fireEvent.click(screen.getByTestId("create-tool-opencode"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    expect(screen.getByTestId("create-submit")).toBeDisabled();
+    expect(screen.queryByTestId("create-review")).not.toBeInTheDocument();
+
+    // 唯一可用工具 → 可进入核对页
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.getByTestId("create-review")).toBeInTheDocument();
+  });
+
+  it("准入名单晚到导致已选工具失效：主按钮禁用，不能进入核对页", async () => {
+    installFetch();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-codex"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    expect(screen.getByTestId("create-submit")).toBeEnabled();
+
+    // 主机载荷落地后 codex 不在受管名单：已选工具不可提交
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("create-submit")).toBeDisabled();
+    expect(screen.queryByTestId("create-review")).not.toBeInTheDocument();
+  });
+
+  it("核对页集中显示主机、工具、完整目录与实际首句；确认前零网络请求", async () => {
+    installFetch();
+    const longPath = `E:\\proj\\${"very-long-segment\\".repeat(12)}alpha`;
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), { target: { value: longPath } });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "  帮我跑一遍测试  " },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+
+    expect(screen.getByTestId("create-review")).toBeInTheDocument();
+    expect(screen.getByTestId("create-review-host").textContent).toBe("JARVIS-Win");
+    expect(screen.getByTestId("create-review-tool").textContent).toBe("Claude");
+    // 完整目录：逐字渲染，非截断单行
+    expect(screen.getByTestId("create-review-path").textContent).toBe(longPath);
+    expect(screen.getByTestId("create-review-path").className).not.toContain("truncate");
+    expect(screen.getByTestId("create-review-path").className).toContain("break-all");
+    // 实际将发送的首句 = trim 后原文
+    expect(screen.getByTestId("create-review-first-message").textContent).toBe("帮我跑一遍测试");
+    // 核对页说明只使用这台已配对主机
+    expect(screen.getByTestId("create-review-host-note").textContent).toContain(
+      "只会在已配对主机「JARVIS-Win」上启动会话"
+    );
+    expect(createCalls()).toBe(0);
+  });
+
+  it("主机名未知 → 核对页显示中性「已配对主机」，不编造名称", async () => {
+    installFetch();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName={null}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+
+    expect(screen.getByTestId("create-review-host").textContent).toBe("已配对主机");
+    expect(screen.getByTestId("create-review-host-note").textContent).toContain("已配对主机");
+  });
+
+  it("留空首句 → 核对页显示默认 hi；创建请求仍省略 firstMessage（后端同缺省值）", async () => {
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.getByTestId("create-review-first-message").textContent).toBe("hi");
+    expect(screen.getByTestId("create-review-default-first")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(createBody()).toEqual({ tool: "claude", projectPath: "E:\\proj\\alpha" });
+  });
+
+  it("返回编辑：工具/目录/首句原样保留，返回期间零创建请求；再次核对值不变", async () => {
+    installFetch();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "保留这句" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+
+    fireEvent.click(screen.getByTestId("create-review-back"));
+    expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.getByTestId("create-tool-claude")).toHaveAttribute("aria-pressed", "true");
+    expect((screen.getByTestId("create-manual-input") as HTMLInputElement).value).toBe(
+      "E:\\proj\\alpha"
+    );
+    expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe("保留这句");
+    expect(createCalls()).toBe(0);
+
+    fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.getByTestId("create-review-path").textContent).toBe("E:\\proj\\alpha");
+    expect(screen.getByTestId("create-review-first-message").textContent).toBe("保留这句");
+    expect(createCalls()).toBe(0);
+  });
+
+  it("服务端 400/409 拒绝回到表单保留草稿并显示可读原因（核对不是终态）", async () => {
+    routes.createStatus = 400;
+    routes.createBody = { reasonCode: "blacklisted" };
+    installFetch();
+    await submitWithManualPath("第一句");
+    expect(screen.getByTestId("create-error").textContent).toBe("路径命中危险目录黑名单");
+    // 回到表单（可改可再审），草稿保留
+    expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe("第一句");
   });
 });
 
@@ -533,6 +756,64 @@ describe("CreateSessionSheet 进度轮询", () => {
     expect(screen.getByTestId("create-phase").textContent).toBe("处置弹窗");
   });
 
+  it("四相进度按真实状态标「完成/当前/待进行」；done 时四相全完成", async () => {
+    routes.status = { phase: "injecting_first", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await submitWithManualPath();
+    const stepState = (p: string) =>
+      screen.getByTestId(`create-phase-step-${p}`).getAttribute("data-state");
+    expect(stepState("opening_terminal")).toBe("done");
+    expect(stepState("dialog_handling")).toBe("done");
+    expect(stepState("injecting_first")).toBe("current");
+    expect(stepState("waiting_materialize")).toBe("pending");
+    expect(screen.getByTestId("create-phase-step-injecting_first")).toHaveAttribute(
+      "aria-current",
+      "step"
+    );
+
+    // 相变：等待上板 → 前三相完成，第四相当前
+    routes.status = {
+      phase: "waiting_materialize",
+      detail: null,
+      sessionId: null,
+      spawnedPid: null,
+    };
+    await advance(2000);
+    expect(stepState("opening_terminal")).toBe("done");
+    expect(stepState("dialog_handling")).toBe("done");
+    expect(stepState("injecting_first")).toBe("done");
+    expect(stepState("waiting_materialize")).toBe("current");
+
+    // done：四相全完成
+    routes.status = { phase: "done", detail: null, sessionId: null, spawnedPid: 1 };
+    await advance(2000);
+    for (const p of [
+      "opening_terminal",
+      "dialog_handling",
+      "injecting_first",
+      "waiting_materialize",
+    ]) {
+      expect(stepState(p)).toBe("done");
+    }
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument(); // 不伪造百分比
+  });
+
+  it("轮询未回包时不发明进度：四相全为待进行", async () => {
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    routes.statusReject = true;
+    installFetch();
+    await submitWithManualPath();
+    expect(screen.getByTestId("create-phase").textContent).toBe("正在获取进度…");
+    for (const p of [
+      "opening_terminal",
+      "dialog_handling",
+      "injecting_first",
+      "waiting_materialize",
+    ]) {
+      expect(screen.getByTestId(`create-phase-step-${p}`)).toHaveAttribute("data-state", "pending");
+    }
+  });
+
   it("detail 有值即展示——done 相也展示（codex hooks 信任提示挂在 done.detail，C10 交接）", async () => {
     routes.status = {
       phase: "done",
@@ -681,6 +962,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
       target: { value: "E:\\proj\\alpha" },
     });
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(screen.getByTestId("create-phase").textContent).toBe("等待上板");
 
@@ -696,6 +978,116 @@ describe("CreateSessionSheet 终态与跳转", () => {
         enabledTools={new Set(["claude"])}
         installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
         boardSessions={[boardSession({ id: "s9", agentType: "claude" })]}
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).toHaveBeenCalledTimes(1);
+    expect(onOpenSession.mock.calls[0][0]).toMatchObject({ id: "s9", agentType: "claude" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 快照继续更新也不重复跳转（一次性闩）
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({ id: "s9", agentType: "claude" }),
+          boardSession({ id: "s10", agentType: "claude" }),
+        ]}
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("完整创建轨迹：真实相序 → done 未上板 → 同名旧项 → 正确身份才跳转一次", async () => {
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    const onOpenSession = vi.fn();
+    const onClose = vi.fn();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
+
+    // 真实相序推进：注入首句 → 等待上板
+    routes.status = { phase: "injecting_first", detail: null, sessionId: null, spawnedPid: null };
+    await advance(2000);
+    expect(screen.getByTestId("create-phase").textContent).toBe("注入首句");
+    expect(screen.getByTestId("create-phase-step-dialog_handling")).toHaveAttribute(
+      "data-state",
+      "done"
+    );
+    routes.status = {
+      phase: "waiting_materialize",
+      detail: null,
+      sessionId: null,
+      spawnedPid: null,
+    };
+    await advance(2000);
+
+    // done + sessionId，但快照还没有新卡：不跳
+    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    await advance(2000);
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    // 同名旧项（id 不同）：仍不跳
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({
+            id: "old",
+            agentType: "claude",
+            projectName: "alpha",
+            title: "alpha",
+          }),
+        ]}
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).not.toHaveBeenCalled();
+
+    // 正确身份（agentType + id）出现 → 只跳一次并关闭
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({
+            id: "old",
+            agentType: "claude",
+            projectName: "alpha",
+            title: "alpha",
+          }),
+          boardSession({ id: "s9", agentType: "claude" }),
+        ]}
+        hostName="JARVIS-Win"
         onOpenSession={onOpenSession}
         onClose={onClose}
       />
@@ -726,6 +1118,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
       target: { value: "E:\\proj\\alpha" },
     });
     fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
 
@@ -745,6 +1138,173 @@ describe("CreateSessionSheet 终态与跳转", () => {
     );
     await advance(0);
     expect(onOpenSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("连续两次确认/Enter：只发出一次 /session-create POST", async () => {
+    routes.createPending = true;
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+
+    // 第一次确认：请求挂起（提交中）；第二次点按钮 + 表单提交（Enter 等价）均被闩住
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    fireEvent.submit(screen.getByTestId("create-review-form"));
+    await advance(0);
+    expect(createCalls()).toBe(1);
+
+    // 收敛挂起请求 → 正常进入进度态
+    await act(async () => {
+      resolvePendingCreate?.(
+        new Response(JSON.stringify({ taskId: 1, hasActiveSession: false }), { status: 200 })
+      );
+    });
+    await advance(0);
+    expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
+  });
+
+  it("停止跟踪：不发任何主机取消请求，如实告知主机继续，且不自动再建", async () => {
+    routes.status = { phase: "dialog_handling", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await submitWithManualPath();
+    expect(createCalls()).toBe(1);
+    const callsBefore = fetchMock.mock.calls.length;
+
+    fireEvent.click(screen.getByTestId("create-cancel"));
+    // 0 个新增请求（无取消端点可调；也不允许重发创建）
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+    expect(createCalls()).toBe(1);
+    const urls = fetchMock.mock.calls.map(([u]) => String(u));
+    expect(urls.some((u) => /cancel|abort|delete/i.test(u))).toBe(false);
+    const methods = fetchMock.mock.calls.map(([, init]) =>
+      String((init as RequestInit | undefined)?.method ?? "GET").toUpperCase()
+    );
+    expect(methods.every((m) => m === "GET" || m === "POST")).toBe(true);
+
+    const notice = screen.getByTestId("create-notice").textContent ?? "";
+    expect(notice).toContain("主机侧创建仍将继续");
+    expect(notice).not.toContain("已取消主机任务");
+
+    // 停止跟踪后不自动再建：时间推进也不会产生新 POST
+    await advance(10_000);
+    expect(createCalls()).toBe(1);
+  });
+
+  it("done+sessionId 但看板只有同名旧项/同 id 异工具 → 不跳转，提供返回看板查看", async () => {
+    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    installFetch();
+    const onOpenSession = vi.fn();
+    const onClose = vi.fn();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({
+            id: "old-session-id",
+            agentType: "claude",
+            projectName: "alpha",
+            title: "alpha",
+          }),
+          boardSession({ id: "s9", agentType: "codex" }),
+        ]}
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+
+    fireEvent.click(screen.getByTestId("create-check-board"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("未知结果（404 no_task）：保留草稿并提供「返回看板查看」+「返回重试」", async () => {
+    routes.statusStatus = 404;
+    installFetch();
+    const onClose = vi.fn();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "第一句" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(screen.getByTestId("create-error").textContent).toBe(
+      "任务已失效（主机可能重启），请重试"
+    );
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+    expect(screen.getByTestId("create-retry")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("create-check-board"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("创建请求只发往当前站点：全部相对 /m/api/v1 路径，请求体不含主机覆盖字段", async () => {
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    await submitWithManualPath("核对一致");
+    const urls = fetchMock.mock.calls.map(([u]) => String(u));
+    expect(urls.every((u) => u.startsWith("/"))).toBe(true);
+    expect(urls.some((u) => u.includes("/m/api/v1/session-create"))).toBe(true);
+    expect(createBody()).toEqual({
+      tool: "claude",
+      projectPath: "E:\\proj\\alpha",
+      firstMessage: "核对一致",
+    });
   });
 
   it("轮询中取消：回表单 + 如实提示「主机侧创建仍将继续」，轮询停止", async () => {

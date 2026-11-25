@@ -1,14 +1,12 @@
-// 新建会话 UI（Phase C C11）：表单（工具四选 + 目录候选/手填 + 首句）→ 提交 →
-// 2s 轮询进度 → done 看板见新卡后复用既有导航跳详情。全屏浮层形态对齐
-// FilePreview 全屏态（fixed inset-0 z-50）；文案走 mobile.create.* 双语键
-// （语言自适应 M5，语言切换随 Board 重渲染即时生效）。数据源三方法均为 C10
-// 客户端（api.ts「Phase C C10」段）：
-// fetchCreateProjects(7) / createSession（400/409 走返回值，非异常）/
-// fetchCreateStatus（404 走类型化 no_task）。样式消费 mobile.css 语义 token
-// （--pg/--cbg/--cb/--tx/--mut/--bub/--btnp/--btnpt/--rr/--font-ui）：日/夜与
-// 六皮肤/字体/圆角随桌面外观配置器生效；状态语义色（红/黄/绿/sky）按仓内
-// 「状态色不随皮肤」口径保留裸 Tailwind 色。
+// 新建会话 UI（T09：填写 → 核对 → 进度）。表单（工具四选 + 目录候选/手填 + 首句）
+// 只做本地校验，「检查并继续」进入核对页且**不发网络**；核对页集中显示目标主机、
+// 工具、完整目录与实际首句（留空 = 默认 hi），唯一创建请求由「启动会话」发出。
+// 成功后 2s 轮询进度；done 且看板出现同一身份（agentType + sessionId）的真实
+// Session 才复用既有导航跳详情——同名旧项/未上板一律不跳，如实提示回看板查看。
+// 样式消费 mobile.css 语义 token：手机全屏单列，≥sm 收敛为居中聚焦面板（max-w
+// 510px，操作区在滚动区外，窄屏不遮确认/无横向滚动）。
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import i18n from "@/i18n";
 import {
   ApiError,
@@ -39,6 +37,18 @@ const CREATE_STALLED_HINT_MS = 120_000;
  *  （不伪造 Session 字段强行跳转——快照没有就不装作有） */
 const WAIT_BOARD_MS = 15_000;
 
+/** 四个真实进度相（顺序 = 用户可见步骤顺序；只按状态回执点亮相，不造百分比） */
+const CREATE_PHASE_ORDER = [
+  "opening_terminal",
+  "dialog_handling",
+  "injecting_first",
+  "waiting_materialize",
+] as const;
+
+type CreatePhaseStep = (typeof CREATE_PHASE_ORDER)[number];
+type CreateStep = "form" | "review";
+type PhaseStepState = "done" | "current" | "pending";
+
 /** 任务相 → 用户可读文案的 i18n 键（六值全覆盖；wire 未知值回落原串展示——
  *  不渲染 undefined，formatTransition 同口径；文案渲染期经 createPhaseLabel 现取，
  *  语言切换即时生效） */
@@ -55,6 +65,18 @@ const CREATE_PHASE_LABEL_KEYS: Record<string, string> = {
 export function createPhaseLabel(phase: string): string {
   const key = CREATE_PHASE_LABEL_KEYS[phase];
   return key !== undefined ? i18n.t(key) : phase;
+}
+
+/** 步骤状态派生（只按真实状态回执）：done = 四相全完成；未知/未回包 = 全待进行；
+ *  其余按相序标「之前完成 / 当前 / 之后待进行」。绝不按时间估进度。 */
+export function phaseStepState(step: CreatePhaseStep, phase: string | null): PhaseStepState {
+  if (phase === "done") return "done";
+  const stepIndex = CREATE_PHASE_ORDER.indexOf(step);
+  const currentIndex = phase === null ? -1 : CREATE_PHASE_ORDER.indexOf(phase as CreatePhaseStep);
+  if (currentIndex < 0) return "pending";
+  if (stepIndex < currentIndex) return "done";
+  if (stepIndex === currentIndex) return "current";
+  return "pending";
 }
 
 /** POST /session-create 400 的 reasonCode → 分诊文案的 i18n 键（后端
@@ -78,7 +100,7 @@ function createRejectLabel(reasonCode: string): string | null {
   return key !== undefined ? i18n.t(key) : null;
 }
 
-/** 黄字（表单与回执共用文案，≥1 语义）的 i18n 键：选中/创建的工具在该目录已有
+/** 黄字（表单/核对共用文案，≥1 语义）的 i18n 键：选中/创建的工具在该目录已有
  *  活跃会话，多实例下后续消息路由可能混淆——只提示不拦截（与配对不确定信号分层） */
 const ACTIVE_HINT_KEY = "mobile.create.activeHint";
 
@@ -140,6 +162,66 @@ function RecentProjectChips({
   );
 }
 
+/** 黄字提示块（表单/核对/进度回执共用，文案唯一出处） */
+function ActiveHint() {
+  return (
+    <p
+      data-testid="create-active-hint"
+      className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+    >
+      {i18n.t(ACTIVE_HINT_KEY)}
+    </p>
+  );
+}
+
+/** 四相进度条：仅按真实状态回执标 done/current/pending；不显示百分比、不计时推算 */
+function PhaseSteps({ phase }: { phase: string | null }) {
+  const dotCls = (state: PhaseStepState) =>
+    state === "done"
+      ? "border-green-600 bg-green-600 text-white dark:border-green-400 dark:bg-green-400 dark:text-black"
+      : state === "current"
+        ? "border-[var(--btnp)] bg-[var(--btnp)] text-[var(--btnpt)]"
+        : "border-[var(--cb)] bg-[var(--cbg)] text-[var(--mut)]";
+  return (
+    <ol
+      data-testid="create-phase-steps"
+      aria-label={i18n.t("mobile.create.phaseStepsAria")}
+      className="mb-4 space-y-1.5"
+    >
+      {CREATE_PHASE_ORDER.map((p, i) => {
+        const state = phaseStepState(p, phase);
+        return (
+          <li
+            key={p}
+            data-testid={`create-phase-step-${p}`}
+            data-state={state}
+            aria-current={state === "current" ? "step" : undefined}
+            className="flex items-center gap-2 text-xs"
+          >
+            <span
+              aria-hidden
+              className={`flex h-5 w-5 flex-none items-center justify-center rounded-full border text-[10px] ${dotCls(state)}`}
+            >
+              {state === "done" ? "✓" : i + 1}
+            </span>
+            <span
+              className={
+                state === "current"
+                  ? "font-medium text-[var(--tx)]"
+                  : state === "done"
+                    ? "text-[var(--tx)]"
+                    : "text-[var(--mut)]"
+              }
+            >
+              {createPhaseLabel(p)}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 interface CreateSessionSheetProps {
   /** P8d 受管工具名单（Board host 载荷透传）：null = host 未到（不猜全量，
    *  四工具全可点——对齐 Board chips 的竞态口径） */
@@ -151,6 +233,9 @@ interface CreateSessionSheetProps {
   /** 看板快照（Board data.sessions）：done 后等新卡上板再跳转的数据源；
    *  Board 的 SSE/轮询驱动它更新，本组件零额外轮询 */
   boardSessions: Session[];
+  /** 当前已配对主机名（Board host 载荷透传，不二次拉取）：核对页目标主机展示。
+   *  null/缺席 = 未知 → 显示中性「已配对主机」，不编造名称 */
+  hostName?: string | null;
   /** 既有导航复用（App.setSelected）：done + 看板见新卡时以真实 Session 调用，
    *  不新造路由。缺省（Board 测试等旧用法）时只关闭不跳转 */
   onOpenSession?: (session: Session) => void;
@@ -161,10 +246,13 @@ export default function CreateSessionSheet({
   enabledTools,
   installedTools,
   boardSessions,
+  hostName,
   onOpenSession,
   onClose,
 }: CreateSessionSheetProps) {
-  // ---- 表单态（重试/取消回表单时全部保留——重填成本高的项不清） ----
+  // ---- 步骤（填写 / 核对）：进度态由 taskId !== null 判定，不占 step ----
+  const [step, setStep] = useState<CreateStep>("form");
+  // ---- 表单态（重试/取消/返回编辑时全部保留——重填成本高的项不清） ----
   const [tool, setTool] = useState<AgentType | null>(null);
   // null = 候选拉取中；[] + projectsFailed = 拉取失败/403（静默降级手填，不阻塞表单）
   const [projects, setProjects] = useState<CreateProjectView[] | null>(null);
@@ -173,15 +261,16 @@ export default function CreateSessionSheet({
   const [manualMode, setManualMode] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [firstMessage, setFirstMessage] = useState("");
+  // 提交中（仅核对页「启动会话」期间）：同步闩 createInFlightRef 防双击/Enter 重复请求
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  // 中性提示（取消跟踪等），与红色错误分列——用户须能区分「出错」与「如实告知」
+  // 中性提示（停止跟踪等），与红色错误分列——用户须能区分「出错」与「如实告知」
   const [notice, setNotice] = useState<string | null>(null);
   // 相对时长基准时钟：面板为瞬态界面，挂载时取一次即可（react-hooks/purity：
   // 禁止渲染期直接调 Date.now，Board 同模式）
   const [now] = useState(() => Date.now());
 
-  // ---- 进度态（taskId 非 null 即进度视图；终态/取消/失效回表单 = 置 null） ----
+  // ---- 进度态（taskId 非 null 即进度视图；终态/停止跟踪/失效回表单 = 置 null） ----
   const [taskId, setTaskId] = useState<number | null>(null);
   const [receiptYellow, setReceiptYellow] = useState(false); // 回执 hasActiveSession 黄字
   const [phase, setPhase] = useState<string | null>(null);
@@ -199,6 +288,8 @@ export default function CreateSessionSheet({
   const startedAtRef = useRef<number | null>(null);
   // 跳转一次性闩：防 boardSessions 每拍更新期间重复触发 onOpenSession
   const navigatedRef = useRef(false);
+  // 创建请求同步闩（状态更新是异步的，双击/Enter 在同一拍内必须先靠 ref 挡住）
+  const createInFlightRef = useRef(false);
 
   const effectivePath = manualMode ? manualPath.trim() : selectedPath;
   // 表单黄字数据源：仅候选路径有 activeTools；手填路径无数据 → 不显示（计划权威）
@@ -208,7 +299,19 @@ export default function CreateSessionSheet({
       : undefined;
   const formYellow =
     tool !== null && activeProject !== undefined && activeProject.activeTools.includes(tool);
-  const canSubmit = tool !== null && !!effectivePath && !submitting;
+  // 准入复核：选中的工具可能在 host 名单晚到后失效（名单 null = 未知不猜）
+  const toolBlocked =
+    tool !== null &&
+    ((enabledTools !== null && !enabledTools.has(tool)) ||
+      (installedTools !== null && !installedTools.has(tool)));
+  const canSubmit = tool !== null && !toolBlocked && !!effectivePath && !submitting;
+  // 核对页展示的实际首句：留空 → 后端缺省 hi（本地显式展示，不让默认值隐形）
+  const outgoingFirstMessage = firstMessage.trim() || "hi";
+  // 核对页只在有效路径时可达（handleReview 已拦截空路径）；TS 收窄用
+  const reviewPath = effectivePath ?? "";
+  const reviewHostName = hostName?.trim()
+    ? hostName.trim()
+    : i18n.t("mobile.create.reviewHostUnknown");
 
   // 挂载拉目录候选（days=7 计划权威）。失败口径：403（null）/网络异常/非 2xx
   // 一律静默降级为手填 + 灰字提示，不阻塞表单（fetchCreateProjects 文档约定）
@@ -245,14 +348,50 @@ export default function CreateSessionSheet({
     [manualMode]
   );
 
-  const handleSubmit = useCallback(async () => {
-    if (tool === null || !effectivePath) return;
+  /** 表单 → 核对：只做本地校验，不发网络。字段问题用既有可读错误拦住，核对页
+   *  永远不承载非法表单（工具不可用 / 路径空 / 首句超长） */
+  const handleReview = useCallback(() => {
+    if (submitting) return;
+    if (tool === null || toolBlocked) {
+      setFormError(i18n.t("mobile.create.rejectToolUnavailable"));
+      return;
+    }
+    if (!effectivePath) {
+      setFormError(i18n.t("mobile.create.rejectEmpty"));
+      return;
+    }
     // 首句预检（评审修复⑥）：与后端 MAX_SEND_CHARS 同标尺（10k）——后端超长回裸
     // bad_request（无 reasonCode），预检给可读提示且免一次必然失败的往返
     if (firstMessage.trim().length > 10000) {
       setFormError(i18n.t("mobile.create.firstMessageTooLong"));
       return;
     }
+    setFormError(null);
+    setNotice(null);
+    setStep("review");
+  }, [submitting, tool, toolBlocked, effectivePath, firstMessage]);
+
+  /** 核对 → 创建：**唯一** POST /session-create 出口。ref + state 双闩保证
+   *  连点/Enter 只发一次；400/409/网络异常回表单保留草稿并显示可读原因 */
+  const handleCreate = useCallback(async () => {
+    if (createInFlightRef.current || submitting) return;
+    // 复核核对期间可能变化的准入/路径（host 名单晚到、用户开新页签等），不合法回表单
+    if (tool === null || toolBlocked) {
+      setStep("form");
+      setFormError(i18n.t("mobile.create.rejectToolUnavailable"));
+      return;
+    }
+    if (!effectivePath) {
+      setStep("form");
+      setFormError(i18n.t("mobile.create.rejectEmpty"));
+      return;
+    }
+    if (firstMessage.trim().length > 10000) {
+      setStep("form");
+      setFormError(i18n.t("mobile.create.firstMessageTooLong"));
+      return;
+    }
+    createInFlightRef.current = true;
     setSubmitting(true);
     setFormError(null);
     setNotice(null);
@@ -260,11 +399,13 @@ export default function CreateSessionSheet({
       const r = await createSession({
         tool,
         projectPath: effectivePath,
-        // 首句留空 → 省键（JSON.stringify 跳过 undefined），后端缺省探针 hi
+        // 首句留空 → 省键（JSON.stringify 跳过 undefined），后端缺省探针 hi；
+        // 核对页显式展示同一缺省值，保证「所见 = 实际发送」
         ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}),
       });
       if ("kind" in r) {
-        // 400/409 是类型化返回值（业务流，非异常）——分診文案后留在表单可改可重试
+        // 400/409 是类型化返回值（业务流，非异常）——分診文案后回表单可改可重试
+        setStep("form");
         if (r.kind === "conflict") {
           setFormError(i18n.t("mobile.create.conflictTaskActive"));
         } else {
@@ -295,15 +436,18 @@ export default function CreateSessionSheet({
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) {
         // 评审修复④：设备失效在本面板可辨（cookie 判废）——如实指向重新配对
+        setStep("form");
         setFormError(i18n.t("mobile.create.deviceInvalid"));
       } else {
         // ApiError（5xx/网络）：通用文案（Board 会话通道会统一判废 403 会话态）
+        setStep("form");
         setFormError(i18n.t("mobile.create.createRequestFailed"));
       }
     } finally {
+      createInFlightRef.current = false;
       setSubmitting(false);
     }
-  }, [tool, effectivePath, firstMessage]);
+  }, [submitting, tool, toolBlocked, effectivePath, firstMessage]);
 
   // 进度轮询（2s，挂入即拍）：终态（done/failed）与失效（no_task）即停；
   // 单拍网络异常不终止——任务在主机侧继续跑，兔维斯 重启会以 404 no_task 判定，
@@ -353,9 +497,9 @@ export default function CreateSessionSheet({
     };
   }, [taskId]);
 
-  // done + sessionId → 看板快照见新卡才跳：以快照里的真实 Session 对象复用既有
-  // 导航（onOpenSession = App.setSelected），不新造路由、不伪造字段。快照未到时
-  // 等 Board 的 SSE/轮询把 boardSessions 推新（本组件零额外轮询），至多 WAIT_BOARD_MS
+  // done + sessionId → 看板快照见**同一身份**（agentType + id）才跳：以快照里的真实
+  // Session 对象复用既有导航（onOpenSession = App.setSelected），不新造路由、不伪造
+  // 字段、不拿同名旧项顶替。快照未到时等 Board 的 SSE/轮询推进，至多 WAIT_BOARD_MS
   useEffect(() => {
     if (phase !== "done" || sessionId === null || navigatedRef.current) return;
     const hit = boardSessions.find((s) => s.agentType === tool && s.id === sessionId);
@@ -373,8 +517,10 @@ export default function CreateSessionSheet({
     return () => clearTimeout(t);
   }, [phase, sessionId]);
 
-  /** 终态/失效/取消 → 回表单（已填项保留）；msg 为中性提示（取消跟踪用） */
+  /** 终态/失效/停止跟踪 → 回表单（已填项保留）；msg 为中性提示（停止跟踪用）。
+   *  停止跟踪只关本地视图，主机侧创建继续（无取消 API，也不宣称已取消） */
   const backToForm = useCallback((msg?: string) => {
+    setStep("form");
     setTaskId(null);
     setPhase(null);
     setDetail(null);
@@ -390,375 +536,498 @@ export default function CreateSessionSheet({
     }
   }, []);
 
-  const activeHint = (
-    <p
-      data-testid="create-active-hint"
-      className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
-    >
-      {i18n.t(ACTIVE_HINT_KEY)}
-    </p>
-  );
+  // ---- 页脚操作区（滚动区外：桌面聚焦面板/窄屏都不被内容遮挡） ----
+  const secondaryBtnCls =
+    "min-w-[8rem] flex-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm disabled:opacity-40";
+  const primaryBtnCls =
+    "min-w-[8rem] flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40";
+  let footer: ReactNode;
+  if (taskId === null) {
+    footer =
+      step === "form" ? (
+        <button
+          type="button"
+          data-testid="create-submit"
+          disabled={!canSubmit}
+          onClick={handleReview}
+          className="w-full rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
+        >
+          {i18n.t("mobile.create.checkAndContinue")}
+        </button>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-testid="create-review-back"
+            disabled={submitting}
+            onClick={() => setStep("form")}
+            className={secondaryBtnCls}
+          >
+            {i18n.t("mobile.create.backToEdit")}
+          </button>
+          <button
+            type="submit"
+            form="create-review-form"
+            data-testid="create-confirm"
+            disabled={submitting}
+            className={primaryBtnCls}
+          >
+            {i18n.t(submitting ? "mobile.create.startingCreate" : "mobile.create.confirmCreate")}
+          </button>
+        </div>
+      );
+  } else if (deviceInvalid || noTask) {
+    footer = (
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="create-retry"
+          onClick={() => backToForm()}
+          className={primaryBtnCls}
+        >
+          {i18n.t("mobile.create.backRetry")}
+        </button>
+        <button
+          type="button"
+          data-testid="create-check-board"
+          onClick={onClose}
+          className={secondaryBtnCls}
+        >
+          {i18n.t("mobile.create.checkBoard")}
+        </button>
+      </div>
+    );
+  } else if (phase === "failed") {
+    footer = (
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="create-retry"
+          onClick={() => backToForm()}
+          className={primaryBtnCls}
+        >
+          {i18n.t("mobile.create.retry")}
+        </button>
+        <button type="button" onClick={onClose} className={secondaryBtnCls}>
+          {i18n.t("mobile.create.close")}
+        </button>
+      </div>
+    );
+  } else if (phase === "done") {
+    footer = (
+      <button
+        type="button"
+        data-testid="create-check-board"
+        onClick={onClose}
+        className="w-full rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)]"
+      >
+        {i18n.t("mobile.create.checkBoard")}
+      </button>
+    );
+  } else {
+    footer = (
+      <button
+        type="button"
+        data-testid="create-cancel"
+        onClick={() => backToForm(i18n.t("mobile.create.cancelledNotice"))}
+        className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
+      >
+        {i18n.t("mobile.create.cancelTracking")}
+      </button>
+    );
+  }
 
   return (
     <div
       data-testid="create-sheet"
-      className="fixed inset-0 z-50 flex flex-col bg-[var(--pg)] [font-family:var(--font-ui)] text-[var(--tx)]"
+      className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/35 [font-family:var(--font-ui)] text-[var(--tx)] sm:items-center sm:p-4"
     >
-      <header className="flex items-center justify-between border-b border-[var(--cb)] px-4 py-3">
-        <h2 className="text-base font-semibold">{i18n.t("mobile.create.title")}</h2>
-        <button
-          type="button"
-          data-testid="create-close"
-          aria-label={i18n.t("mobile.create.close")}
-          onClick={onClose}
-          className="rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)]"
-        >
-          ✕
-        </button>
-      </header>
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        {taskId === null ? (
-          <>
-            {/* 最近项目快捷 chips：页面最顶的加速器行（进度态不渲染；候选为空
-                整节不渲染——候选区已有加载/空态文案，chips 再占位属重复） */}
-            {projects !== null && projects.length > 0 && (
-              <RecentProjectChips
-                projects={projects.slice(0, CREATE_RECENT_CHIPS_MAX)}
-                selectedPath={selectedPath}
-                manualMode={manualMode}
-                onPick={pickRecent}
-              />
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="create-sheet-title"
+        className="flex h-full w-full min-w-0 flex-col bg-[var(--pg)] sm:h-auto sm:max-h-[calc(100vh-2rem)] sm:max-w-[510px] sm:overflow-hidden sm:rounded-2xl sm:border sm:border-[var(--cb)] sm:bg-[var(--surface-overlay)] sm:shadow-xl"
+      >
+        <header className="flex flex-none items-center justify-between border-b border-[var(--cb)] px-4 py-3">
+          <h2 id="create-sheet-title" className="text-base font-semibold">
+            {i18n.t(
+              taskId === null && step === "review"
+                ? "mobile.create.reviewTitle"
+                : "mobile.create.title"
             )}
-            {notice && (
-              <p
-                data-testid="create-notice"
-                className="mb-3 rounded-[var(--rr)] bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-400"
-              >
-                {notice}
-              </p>
-            )}
-            {formError && (
-              <p
-                data-testid="create-error"
-                className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
-              >
-                {formError}
-              </p>
-            )}
-
-            {/* 工具四选：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
-                同源）；安装探测之外置灰标「未安装」（host.installedTools，P1-9）——
-                两名单分列，文案可辨（服务端 400 tool_unavailable 兜底统一覆盖） */}
-            <section className="mb-4">
-              <h3 className="mb-2 text-sm font-medium">{i18n.t("mobile.create.sectionTools")}</h3>
-              <div className="flex flex-wrap gap-2">
-                {CREATE_TOOLS.map((t) => {
-                  const notEnabled = enabledTools !== null && !enabledTools.has(t);
-                  const notInstalled = installedTools !== null && !installedTools.has(t);
-                  const disabled = notEnabled || notInstalled;
-                  const disabledLabel = notInstalled
-                    ? i18n.t("mobile.create.notInstalled")
-                    : i18n.t("mobile.create.notEnabled");
-                  const selected = tool === t;
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      data-testid={`create-tool-${t}`}
-                      disabled={disabled}
-                      aria-pressed={selected}
-                      onClick={() => setTool(t)}
-                      className={
-                        selected
-                          ? "rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
-                          : disabled
-                            ? "rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--mut)] opacity-50"
-                            : "rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--mut)]"
-                      }
-                    >
-                      {toolLabel(t)}
-                      {disabled && <span className="ml-1">{disabledLabel}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* 目录：候选列表（path + 相对活跃时间 + 工具名）或手填切换。
-                候选是「后端已滤除不可用路径」的短名单（CreateProjectView 契约） */}
-            <section className="mb-4">
-              <h3 className="mb-2 text-sm font-medium">{i18n.t("mobile.create.sectionDir")}</h3>
-              {projects === null ? (
-                <p className="text-xs text-[var(--mut)]">{i18n.t("mobile.create.dirLoading")}</p>
-              ) : projects.length > 0 ? (
-                <ul data-testid="create-project-list" className="mb-2 space-y-1">
-                  {projects.map((p, i) => (
-                    <li key={p.path}>
-                      <button
-                        type="button"
-                        data-testid={`create-project-${i}`}
-                        aria-pressed={!manualMode && selectedPath === p.path}
-                        onClick={() => {
-                          setManualMode(false);
-                          setSelectedPath(p.path);
-                        }}
-                        className={`w-full rounded-[var(--rr)] border px-3 py-2 text-left ${
-                          !manualMode && selectedPath === p.path
-                            ? "border-[var(--btnp)] bg-[var(--bub)]"
-                            : "border-[var(--cb)] bg-[var(--cbg)]"
-                        }`}
-                      >
-                        <span className="block truncate text-sm">{p.path}</span>
-                        <span className="block text-xs text-[var(--mut)]">
-                          {formatRelativeTime(p.lastActiveAt, now)} ·{" "}
-                          {p.tools.map((t) => toolLabel(t)).join(i18n.t("mobile.common.listSep"))}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mb-2 text-xs text-[var(--mut)]">
-                  {projectsFailed
-                    ? i18n.t("mobile.create.dirUnavailable")
-                    : i18n.t("mobile.create.dirEmpty")}
+          </h2>
+          <button
+            type="button"
+            data-testid="create-close"
+            aria-label={i18n.t("mobile.create.close")}
+            onClick={onClose}
+            className="rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)]"
+          >
+            ✕
+          </button>
+        </header>
+        <div data-testid="create-body" className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          {taskId === null ? (
+            step === "review" ? (
+              // ---- 核对：主机 / 工具 / 完整目录 / 实际首句；确认前零网络 ----
+              <div data-testid="create-review">
+                <p
+                  data-testid="create-review-host-note"
+                  className="mb-4 rounded-[var(--rr)] bg-[var(--control-fill)] px-3 py-2 text-xs text-[var(--mut)]"
+                >
+                  {hostName?.trim()
+                    ? i18n.t("mobile.create.reviewHostNote", { host: reviewHostName })
+                    : i18n.t("mobile.create.reviewHostNoteUnknown")}
                 </p>
-              )}
-              <button
-                type="button"
-                data-testid="create-manual-toggle"
-                aria-pressed={manualMode}
-                onClick={() => setManualMode((v) => !v)}
-                className={`rounded-full px-3 py-1 text-xs ${
-                  manualMode
-                    ? "bg-[var(--btnp)] text-[var(--btnpt)]"
-                    : "bg-[var(--cb)] text-[var(--mut)]"
-                }`}
-              >
-                {i18n.t("mobile.create.manualInput")}
-              </button>
-              {manualMode && (
-                <>
-                  <input
-                    type="text"
-                    data-testid="create-manual-input"
-                    value={manualPath}
-                    onChange={(e) => setManualPath(e.target.value)}
-                    placeholder="X:\path\to\project"
-                    className="mt-2 w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
-                  />
-                  {needsWindowsFormHint(manualPath) && (
-                    <p
-                      data-testid="create-win-hint"
-                      className="mt-1 text-xs text-amber-600 dark:text-amber-400"
+                <form
+                  id="create-review-form"
+                  data-testid="create-review-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleCreate();
+                  }}
+                  className="space-y-3"
+                >
+                  <div>
+                    <div className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.reviewHostLabel")}
+                    </div>
+                    <div
+                      data-testid="create-review-host"
+                      className="mt-0.5 text-sm font-medium break-all"
                     >
-                      {i18n.t("mobile.create.winFormHint")}
+                      {reviewHostName}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.reviewToolLabel")}
+                    </div>
+                    <div data-testid="create-review-tool" className="mt-0.5 text-sm font-medium">
+                      {tool !== null ? toolLabel(tool) : ""}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.reviewDirLabel")}
+                    </div>
+                    {/* 完整目录逐字展示（可选中/换行，绝不只给截断单行） */}
+                    <div
+                      data-testid="create-review-path"
+                      title={reviewPath}
+                      className="mt-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 [font-family:var(--font-mono)] text-xs break-all whitespace-pre-wrap select-all"
+                    >
+                      {reviewPath}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.reviewFirstMessageLabel")}
+                    </div>
+                    <div
+                      data-testid="create-review-first-message"
+                      className="mt-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm break-all whitespace-pre-wrap select-all"
+                    >
+                      {outgoingFirstMessage}
+                    </div>
+                    {firstMessage.trim() === "" && (
+                      <p
+                        data-testid="create-review-default-first"
+                        className="mt-1 text-xs text-[var(--mut)]"
+                      >
+                        {i18n.t("mobile.create.reviewDefaultFirst")}
+                      </p>
+                    )}
+                  </div>
+                </form>
+                {formYellow && (
+                  <div className="mt-3">
+                    <ActiveHint />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                {/* 最近项目快捷 chips：页面最顶的加速器行（进度态不渲染；候选为空
+                    整节不渲染——候选区已有加载/空态文案，chips 再占位属重复） */}
+                {projects !== null && projects.length > 0 && (
+                  <RecentProjectChips
+                    projects={projects.slice(0, CREATE_RECENT_CHIPS_MAX)}
+                    selectedPath={selectedPath}
+                    manualMode={manualMode}
+                    onPick={pickRecent}
+                  />
+                )}
+                {notice && (
+                  <p
+                    data-testid="create-notice"
+                    className="mb-3 rounded-[var(--rr)] bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-400"
+                  >
+                    {notice}
+                  </p>
+                )}
+                {formError && (
+                  <p
+                    data-testid="create-error"
+                    className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
+                  >
+                    {formError}
+                  </p>
+                )}
+
+                {/* 工具四选：受管名单之外置灰标「未启用」（host.enabledTools，Board P8d
+                    同源）；安装探测之外置灰标「未安装」（host.installedTools，P1-9）——
+                    两名单分列，文案可辨（服务端 400 tool_unavailable 兜底统一覆盖） */}
+                <section className="mb-4">
+                  <h3 className="mb-2 text-sm font-medium">
+                    {i18n.t("mobile.create.sectionTools")}
+                  </h3>
+                  <div className="flex flex-wrap gap-2">
+                    {CREATE_TOOLS.map((t) => {
+                      const notEnabled = enabledTools !== null && !enabledTools.has(t);
+                      const notInstalled = installedTools !== null && !installedTools.has(t);
+                      const disabled = notEnabled || notInstalled;
+                      const disabledLabel = notInstalled
+                        ? i18n.t("mobile.create.notInstalled")
+                        : i18n.t("mobile.create.notEnabled");
+                      const selected = tool === t;
+                      return (
+                        <button
+                          key={t}
+                          type="button"
+                          data-testid={`create-tool-${t}`}
+                          disabled={disabled}
+                          aria-pressed={selected}
+                          onClick={() => setTool(t)}
+                          className={
+                            selected
+                              ? "rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
+                              : disabled
+                                ? "rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--mut)] opacity-50"
+                                : "rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--mut)]"
+                          }
+                        >
+                          {toolLabel(t)}
+                          {disabled && <span className="ml-1">{disabledLabel}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* 目录：候选列表（path + 相对活跃时间 + 工具名）或手填切换。
+                    候选是「后端已滤除不可用路径」的短名单（CreateProjectView 契约） */}
+                <section className="mb-4">
+                  <h3 className="mb-2 text-sm font-medium">{i18n.t("mobile.create.sectionDir")}</h3>
+                  {projects === null ? (
+                    <p className="text-xs text-[var(--mut)]">
+                      {i18n.t("mobile.create.dirLoading")}
+                    </p>
+                  ) : projects.length > 0 ? (
+                    <ul data-testid="create-project-list" className="mb-2 space-y-1">
+                      {projects.map((p, i) => (
+                        <li key={p.path}>
+                          <button
+                            type="button"
+                            data-testid={`create-project-${i}`}
+                            aria-pressed={!manualMode && selectedPath === p.path}
+                            onClick={() => {
+                              setManualMode(false);
+                              setSelectedPath(p.path);
+                            }}
+                            className={`w-full rounded-[var(--rr)] border px-3 py-2 text-left ${
+                              !manualMode && selectedPath === p.path
+                                ? "border-[var(--btnp)] bg-[var(--bub)]"
+                                : "border-[var(--cb)] bg-[var(--cbg)]"
+                            }`}
+                          >
+                            <span className="block truncate text-sm">{p.path}</span>
+                            <span className="block text-xs text-[var(--mut)]">
+                              {formatRelativeTime(p.lastActiveAt, now)} ·{" "}
+                              {p.tools
+                                .map((t) => toolLabel(t))
+                                .join(i18n.t("mobile.common.listSep"))}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mb-2 text-xs text-[var(--mut)]">
+                      {projectsFailed
+                        ? i18n.t("mobile.create.dirUnavailable")
+                        : i18n.t("mobile.create.dirEmpty")}
                     </p>
                   )}
-                </>
-              )}
-              {!manualMode && selectedPath !== null && (
-                <p data-testid="create-selected-path" className="mt-1 text-xs text-[var(--mut)]">
-                  {i18n.t("mobile.create.selectedPath", { path: selectedPath })}
-                </p>
-              )}
-            </section>
+                  <button
+                    type="button"
+                    data-testid="create-manual-toggle"
+                    aria-pressed={manualMode}
+                    onClick={() => setManualMode((v) => !v)}
+                    className={`rounded-full px-3 py-1 text-xs ${
+                      manualMode
+                        ? "bg-[var(--btnp)] text-[var(--btnpt)]"
+                        : "bg-[var(--cb)] text-[var(--mut)]"
+                    }`}
+                  >
+                    {i18n.t("mobile.create.manualInput")}
+                  </button>
+                  {manualMode && (
+                    <>
+                      <input
+                        type="text"
+                        data-testid="create-manual-input"
+                        value={manualPath}
+                        onChange={(e) => setManualPath(e.target.value)}
+                        placeholder="X:\path\to\project"
+                        className="mt-2 w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
+                      />
+                      {needsWindowsFormHint(manualPath) && (
+                        <p
+                          data-testid="create-win-hint"
+                          className="mt-1 text-xs text-amber-600 dark:text-amber-400"
+                        >
+                          {i18n.t("mobile.create.winFormHint")}
+                        </p>
+                      )}
+                    </>
+                  )}
+                  {!manualMode && selectedPath !== null && (
+                    <p
+                      data-testid="create-selected-path"
+                      className="mt-1 text-xs break-all text-[var(--mut)]"
+                    >
+                      {i18n.t("mobile.create.selectedPath", { path: selectedPath })}
+                    </p>
+                  )}
+                </section>
 
-            {/* 首句：占位 hi；留空提交 → 请求体省 firstMessage 键（后端缺省探针 hi） */}
-            <section className="mb-4">
-              <h3 className="mb-2 text-sm font-medium">
-                {i18n.t("mobile.create.sectionFirstMessage")}
-              </h3>
-              <input
-                type="text"
-                data-testid="create-first-message"
-                placeholder="hi"
-                value={firstMessage}
-                onChange={(e) => setFirstMessage(e.target.value)}
-                className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
-              />
-              <p className="mt-1 text-xs text-[var(--mut)]">
-                {i18n.t("mobile.create.firstMessageHint")}
-              </p>
-            </section>
+                {/* 首句：占位 hi；留空 → 核对页显式展示默认 hi、请求体省键 */}
+                <section className="mb-4">
+                  <h3 className="mb-2 text-sm font-medium">
+                    {i18n.t("mobile.create.sectionFirstMessage")}
+                  </h3>
+                  <input
+                    type="text"
+                    data-testid="create-first-message"
+                    placeholder="hi"
+                    value={firstMessage}
+                    onChange={(e) => setFirstMessage(e.target.value)}
+                    className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)]"
+                  />
+                  <p className="mt-1 text-xs text-[var(--mut)]">
+                    {i18n.t("mobile.create.firstMessageHint")}
+                  </p>
+                </section>
 
-            {formYellow && activeHint}
-
-            <button
-              type="button"
-              data-testid="create-submit"
-              disabled={!canSubmit}
-              onClick={() => void handleSubmit()}
-              className="w-full rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t(submitting ? "mobile.create.submitting" : "mobile.create.submit")}
-            </button>
-          </>
-        ) : deviceInvalid ? (
-          // 评审修复④：进度轮询/提交遇 403 = 设备 cookie 判废——停拍并如实指向
-          // 重新配对（与 no_task 的「主机重启」语义分列）
-          <>
+                {formYellow && <ActiveHint />}
+              </>
+            )
+          ) : deviceInvalid ? (
+            // 评审修复④：进度轮询/提交遇 403 = 设备 cookie 判废——停拍并如实指向
+            // 重新配对（与 no_task 的「主机重启」语义分列）
             <p
               data-testid="create-error"
-              className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
+              className="rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
             >
               {i18n.t("mobile.create.deviceInvalid")}
             </p>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                data-testid="create-retry"
-                onClick={() => backToForm()}
-                className="flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)]"
-              >
-                {i18n.t("mobile.create.backRetry")}
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
-              >
-                {i18n.t("mobile.create.close")}
-              </button>
-            </div>
-          </>
-        ) : noTask ? (
-          // 404 no_task：兔维斯 重启丢内存任务簿（或 taskId 非法）——如实告知 + 回表单重试
-          <>
+          ) : noTask ? (
+            // 404 no_task：兔维斯 重启丢内存任务簿（或 taskId 非法）——如实告知；
+            // 页脚保留「返回重试」（草稿可用）与「返回看板查看」（回查真实结果）
             <p
               data-testid="create-error"
-              className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
+              className="rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
             >
               {i18n.t("mobile.create.taskStale")}
             </p>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                data-testid="create-retry"
-                onClick={() => backToForm()}
-                className="flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)]"
+          ) : phase === "failed" ? (
+            // 失败：后端 detail 即分阶段中文现场（api.rs fail_create_task 逐码产出中文，
+            // 终端窗口保留时附「保留供查看现场」减压指引）——展示原文，不二次转译
+            <>
+              <p
+                data-testid="create-phase"
+                className="mb-2 text-sm font-medium text-red-600 dark:text-red-400"
               >
-                {i18n.t("mobile.create.backRetry")}
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
-              >
-                {i18n.t("mobile.create.close")}
-              </button>
-            </div>
-          </>
-        ) : phase === "failed" ? (
-          // 失败：后端 detail 即分阶段中文现场（api.rs fail_create_task 逐码产出中文，
-          // 终端窗口保留时附「保留供查看现场」减压指引）——展示原文，不二次转译
-          <>
-            <p
-              data-testid="create-phase"
-              className="mb-2 text-sm font-medium text-red-600 dark:text-red-400"
-            >
-              {createPhaseLabel("failed")}
-            </p>
-            <p
-              data-testid="create-detail"
-              className="mb-4 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
-            >
-              {detail ?? i18n.t("mobile.create.failedFallback")}
-            </p>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                data-testid="create-retry"
-                onClick={() => backToForm()}
-                className="flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)]"
-              >
-                {i18n.t("mobile.create.retry")}
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
-              >
-                {i18n.t("mobile.create.close")}
-              </button>
-            </div>
-          </>
-        ) : phase === "done" ? (
-          // 完成：sessionId 在场 → 等看板见新卡自动跳（导航 effect）；不在场/超时 →
-          // 如实提示去看板查看。detail（codex hooks 信任提示）在 done 相也要展示
-          <>
-            <p
-              data-testid="create-phase"
-              className="mb-2 text-sm font-medium text-green-600 dark:text-green-400"
-            >
-              {createPhaseLabel("done")}
-            </p>
-            {detail && (
+                {createPhaseLabel("failed")}
+              </p>
               <p
                 data-testid="create-detail"
-                className="mb-3 rounded-[var(--rr)] bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-400"
+                className="rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
               >
-                {detail}
+                {detail ?? i18n.t("mobile.create.failedFallback")}
               </p>
-            )}
-            {sessionId === null ? (
-              <p className="text-sm text-[var(--mut)]">{i18n.t("mobile.create.createdGoBoard")}</p>
-            ) : waitHint ? (
-              <>
+            </>
+          ) : phase === "done" ? (
+            // 完成：sessionId 在场 → 等看板见**同一身份**的新卡自动跳（导航 effect）；
+            // 不在场/超时 → 如实提示去看板查看（页脚提供「返回看板查看」），不伪造跳转
+            <>
+              <p
+                data-testid="create-phase"
+                className="mb-2 text-sm font-medium text-green-600 dark:text-green-400"
+              >
+                {createPhaseLabel("done")}
+              </p>
+              <PhaseSteps phase="done" />
+              {detail && (
+                <p
+                  data-testid="create-detail"
+                  className="mb-3 rounded-[var(--rr)] bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-400"
+                >
+                  {detail}
+                </p>
+              )}
+              {sessionId === null ? (
+                <p className="text-sm text-[var(--mut)]">
+                  {i18n.t("mobile.create.createdGoBoard")}
+                </p>
+              ) : waitHint ? (
                 <p
                   data-testid="create-wait-hint"
-                  className="mb-3 text-sm text-amber-600 dark:text-amber-400"
+                  className="text-sm text-amber-600 dark:text-amber-400"
                 >
                   {i18n.t("mobile.create.waitHint")}
                 </p>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
+              ) : (
+                <p className="text-sm text-[var(--mut)]">
+                  {i18n.t("mobile.create.waitingAutoOpen")}
+                </p>
+              )}
+            </>
+          ) : (
+            // 进行中：四相进度条（只按真实回执点亮）+ detail + 如实说明停止跟踪语义
+            <>
+              {receiptYellow && <ActiveHint />}
+              <p data-testid="create-phase" className="mb-3 text-sm font-medium">
+                {phase === null
+                  ? i18n.t("mobile.create.phaseFetchingProgress")
+                  : createPhaseLabel(phase)}
+              </p>
+              <PhaseSteps phase={phase} />
+              {detail && (
+                <p data-testid="create-detail" className="mb-3 text-xs text-[var(--mut)]">
+                  {detail}
+                </p>
+              )}
+              {stalledHint && (
+                <p
+                  data-testid="create-stalled-hint"
+                  className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
                 >
-                  {i18n.t("mobile.create.close")}
-                </button>
-              </>
-            ) : (
-              <p className="text-sm text-[var(--mut)]">{i18n.t("mobile.create.waitingAutoOpen")}</p>
-            )}
-          </>
-        ) : (
-          // 进行中：相名中文映射 + detail（有值即展示）+ 可取消（如实告知后端继续跑）
-          <>
-            {receiptYellow && activeHint}
-            <p data-testid="create-phase" className="mb-2 text-sm font-medium">
-              {phase === null
-                ? i18n.t("mobile.create.phaseFetchingProgress")
-                : createPhaseLabel(phase)}
-            </p>
-            {detail && (
-              <p data-testid="create-detail" className="mb-3 text-xs text-[var(--mut)]">
-                {detail}
-              </p>
-            )}
-            {stalledHint && (
-              <p
-                data-testid="create-stalled-hint"
-                className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
-              >
-                {i18n.t("mobile.create.stalledHint")}
-              </p>
-            )}
-            <button
-              type="button"
-              data-testid="create-cancel"
-              onClick={() => backToForm(i18n.t("mobile.create.cancelledNotice"))}
-              className="w-full rounded-[var(--rr)] border border-[var(--cb)] bg-[var(--cbg)] px-3 py-2 text-sm"
-            >
-              {i18n.t("mobile.create.cancelTracking")}
-            </button>
-            <p className="mt-2 text-xs text-[var(--mut)]">
-              {i18n.t("mobile.create.cancelFootnote")}
-            </p>
-          </>
-        )}
-      </div>
+                  {i18n.t("mobile.create.stalledHint")}
+                </p>
+              )}
+              <p className="text-xs text-[var(--mut)]">{i18n.t("mobile.create.cancelFootnote")}</p>
+            </>
+          )}
+        </div>
+        <footer
+          data-testid="create-footer"
+          className="flex-none border-t border-[var(--cb)] px-4 py-3"
+        >
+          {footer}
+        </footer>
+      </section>
     </div>
   );
 }

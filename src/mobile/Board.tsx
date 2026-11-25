@@ -1704,6 +1704,7 @@ export default function Board({
           enabledTools={enabledTools}
           installedTools={installedTools}
           boardSessions={data?.sessions ?? []}
+          hostName={host?.name ?? null}
           onOpenSession={onOpenSession}
           onClose={() => setCreateOpen(false)}
         />
