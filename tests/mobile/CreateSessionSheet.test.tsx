@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Board from "@/mobile/Board";
+import App from "@/mobile/App";
 import CreateSessionSheet from "@/mobile/CreateSessionSheet";
 import { MockEventSource } from "./eventSourceMock";
 import type { CreateProjectView } from "@/mobile/api";
@@ -416,6 +417,50 @@ describe("CreateSessionSheet 核对页", () => {
     );
     expect(screen.getByTestId("create-submit")).toBeDisabled();
     expect(screen.queryByTestId("create-review")).not.toBeInTheDocument();
+  });
+
+  it("核对期间 host 名单晚到导致工具失效：启动钮立即禁用并给出原因，不发送请求", async () => {
+    installFetch();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.getByTestId("create-confirm")).toBeEnabled();
+
+    // host 载荷晚到：claude 不在受管名单 → 核对页启动钮必须同步禁用并说明
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["codex"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("create-review-tool-warning").textContent).toBe("工具未启用或未安装");
+    expect(screen.getByTestId("create-confirm")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(createCalls()).toBe(0);
+
+    // 返回编辑仍可用（草稿在，工具选择保留）
+    fireEvent.click(screen.getByTestId("create-review-back"));
+    expect(screen.getByTestId("create-tool-claude")).toHaveAttribute("aria-pressed", "true");
+    expect((screen.getByTestId("create-manual-input") as HTMLInputElement).value).toBe(
+      "E:\\proj\\alpha"
+    );
   });
 
   it("核对页集中显示主机、工具、完整目录与实际首句；确认前零网络请求", async () => {
@@ -880,19 +925,27 @@ describe("CreateSessionSheet 进度轮询", () => {
     expect(screen.queryByTestId("create-stalled-hint")).not.toBeInTheDocument();
   });
 
-  it("404 no_task →「任务已失效（主机可能重启），请重试」，停轮询，返回重试保留已填项", async () => {
+  it("404 no_task → 错误文案不引导重试；「返回看板查看」为主操作，返回重试保留工具/路径/首句", async () => {
     routes.statusStatus = 404;
     installFetch();
     await submitWithManualPath("第一句");
     expect(screen.getByTestId("create-error").textContent).toBe(
-      "任务已失效（主机可能重启），请重试"
+      "任务已失效（主机可能重启），请返回看板确认结果"
     );
+    // 未知结果优先回看板：主操作在 DOM 前且为主按钮；重试退居次要
+    const check = screen.getByTestId("create-check-board");
+    const retry = screen.getByTestId("create-retry");
+    expect(check.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(check.className).toContain("bg-[var(--btnp)]");
+    expect(retry.className).toContain("border-[var(--cb)]");
+
     const calls = statusCalls();
     await advance(6000);
     expect(statusCalls()).toBe(calls); // 停轮询
 
     fireEvent.click(screen.getByTestId("create-retry"));
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.getByTestId("create-tool-claude")).toHaveAttribute("aria-pressed", "true");
     expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe("第一句");
     expect((screen.getByTestId("create-manual-input") as HTMLInputElement).value).toBe(
       "E:\\proj\\alpha"
@@ -904,6 +957,12 @@ describe("CreateSessionSheet 进度轮询", () => {
     installFetch();
     await submitWithManualPath("第一句");
     expect(screen.getByTestId("create-error").textContent).toBe("设备已失效，请重新配对");
+    // 同未知结果口径：先回看板（主），重试保留为次要
+    const check = screen.getByTestId("create-check-board");
+    const retry = screen.getByTestId("create-retry");
+    expect(check.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(check.className).toContain("bg-[var(--btnp)]");
+    expect(retry.className).toContain("border-[var(--cb)]");
     const calls = statusCalls();
     await advance(6000);
     expect(statusCalls()).toBe(calls); // 停拍：403 空转无意义
@@ -1284,7 +1343,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(screen.getByTestId("create-error").textContent).toBe(
-      "任务已失效（主机可能重启），请重试"
+      "任务已失效（主机可能重启），请返回看板确认结果"
     );
     expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
     expect(screen.getByTestId("create-retry")).toBeInTheDocument();
@@ -1293,18 +1352,54 @@ describe("CreateSessionSheet 终态与跳转", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("创建请求只发往当前站点：全部相对 /m/api/v1 路径，请求体不含主机覆盖字段", async () => {
+  it("创建请求只发往当前站点：全部 /m/api/v1/ 相对路径，拒绝 //，请求体不含主机覆盖字段", async () => {
     routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
     installFetch();
     await submitWithManualPath("核对一致");
     const urls = fetchMock.mock.calls.map(([u]) => String(u));
-    expect(urls.every((u) => u.startsWith("/"))).toBe(true);
+    // 只允许同源绝对路径：必须带 /m/api/v1/ 前缀，且不得出现协议相对 // 或外部 host
+    expect(urls.every((u) => u.startsWith("/m/api/v1/"))).toBe(true);
+    expect(urls.every((u) => !u.includes("//"))).toBe(true);
     expect(urls.some((u) => u.includes("/m/api/v1/session-create"))).toBe(true);
     expect(createBody()).toEqual({
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
       firstMessage: "核对一致",
     });
+  });
+
+  it("关闭进度面板后重开：不自动再建，重开是全新填写页", async () => {
+    routes.status = { phase: "dialog_handling", detail: null, sessionId: null, spawnedPid: null };
+    installFetch();
+    const props = {
+      enabledTools: new Set(["claude", "codex", "kimi", "opencode"]),
+      installedTools: new Set(["claude", "codex", "kimi", "opencode"]),
+      boardSessions: [] as Session[],
+      hostName: "JARVIS-Win",
+      onClose: vi.fn(),
+    };
+    render(<CreateSessionSheet {...props} />);
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(createCalls()).toBe(1);
+    expect(screen.getByTestId("create-phase").textContent).toBe("处置弹窗");
+
+    // 关闭面板（卸载）后再打开：挂载本身不得触发创建，而是全新表单
+    cleanup();
+    await advance(10_000);
+    render(<CreateSessionSheet {...props} />);
+    await advance(0);
+    expect(createCalls()).toBe(1);
+    expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-review")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-phase")).not.toBeInTheDocument();
   });
 
   it("轮询中取消：回表单 + 如实提示「主机侧创建仍将继续」，轮询停止", async () => {
@@ -1369,5 +1464,89 @@ describe("Board 新建会话入口", () => {
 
     fireEvent.click(screen.getByTestId("create-close"));
     expect(screen.queryByTestId("create-sheet")).not.toBeInTheDocument();
+  });
+
+  it("面板层级高于工作区顶栏：360 宽下表单/核对页标题与关闭钮均可见可点", async () => {
+    class ScriptedEventSource extends MockEventSource {
+      constructor(url: string) {
+        super(url);
+        setTimeout(
+          () => this.emit("snapshot", { sessions: [], totalCount: 0, waitingCount: 0 }),
+          0
+        );
+      }
+    }
+    vi.stubGlobal("EventSource", ScriptedEventSource);
+    const f = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/m/api/v1/host") {
+        return new Response(
+          JSON.stringify({
+            host: {
+              name: "JARVIS-Win",
+              platform: "windows",
+              version: "0.5.0",
+              bootId: "boot-1",
+            },
+            enabledTools: ["claude", "codex", "kimi", "opencode"],
+            installedTools: ["claude", "codex", "kimi", "opencode"],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/create-projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ sessions: [], totalCount: 0, waitingCount: 0 }), {
+        status: 200,
+      });
+    });
+    vi.stubGlobal("fetch", f);
+
+    // 360 CSS px 窄屏（T09 fix round 1 的复查视口）；jsdom 无布局，层级以类名/顺序断言
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 360 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+
+    try {
+      // 用真实 App 外壳（含 T06 工作区顶栏），而非裸 Board：层级回归必须覆盖顶栏
+      render(<App />);
+      await advance(0);
+      await advance(0);
+      expect(screen.getByTestId("workspace-bar")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("create-open"));
+      await advance(0);
+
+      const sheet = screen.getByTestId("create-sheet");
+      const bar = screen.getByTestId("workspace-bar");
+      // 层级回归锁：T06 顶栏 z-[60]，T09 面板必须 z-[70]；未改回 z-50
+      const zOf = (el: HTMLElement) => Number(/z-\[(\d+)\]/.exec(el.className)?.[1]);
+      expect(zOf(bar)).toBe(60);
+      expect(zOf(sheet)).toBe(70);
+      expect(zOf(sheet)).toBeGreaterThan(zOf(bar));
+      // 顶栏先于面板挂载（面板在 Board 内，DOM 顺序在顶栏之后）
+      expect(bar.compareDocumentPosition(sheet) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      // 表单态：标题与关闭钮可见可点
+      expect(screen.getByRole("heading", { name: "新建会话" })).toBeVisible();
+      expect(screen.getByTestId("create-close")).toBeVisible();
+      expect(screen.getByTestId("create-close")).toBeEnabled();
+
+      // 核对态：标题与关闭钮同样在顶栏之上/可点
+      fireEvent.click(screen.getByTestId("create-tool-claude"));
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), {
+        target: { value: "E:\\proj\\alpha" },
+      });
+      fireEvent.click(screen.getByTestId("create-submit"));
+      expect(screen.getByRole("heading", { name: "核对新建会话" })).toBeVisible();
+      expect(screen.getByTestId("create-close")).toBeVisible();
+      fireEvent.click(screen.getByTestId("create-close"));
+      expect(screen.queryByTestId("create-sheet")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
+    }
   });
 });

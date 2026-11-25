@@ -305,6 +305,8 @@ export default function CreateSessionSheet({
     ((enabledTools !== null && !enabledTools.has(tool)) ||
       (installedTools !== null && !installedTools.has(tool)));
   const canSubmit = tool !== null && !toolBlocked && !!effectivePath && !submitting;
+  // 核对页的启动闸：host 名单晚到导致已选工具失效时，确认按钮必须立刻禁用并说明原因
+  const reviewToolUnavailable = tool === null || toolBlocked;
   // 核对页展示的实际首句：留空 → 后端缺省 hi（本地显式展示，不让默认值隐形）
   const outgoingFirstMessage = firstMessage.trim() || "hi";
   // 核对页只在有效路径时可达（handleReview 已拦截空路径）；TS 收窄用
@@ -569,7 +571,7 @@ export default function CreateSessionSheet({
             type="submit"
             form="create-review-form"
             data-testid="create-confirm"
-            disabled={submitting}
+            disabled={submitting || reviewToolUnavailable}
             className={primaryBtnCls}
           >
             {i18n.t(submitting ? "mobile.create.startingCreate" : "mobile.create.confirmCreate")}
@@ -577,23 +579,24 @@ export default function CreateSessionSheet({
         </div>
       );
   } else if (deviceInvalid || noTask) {
+    // 未知结果（404/设备失效）优先回看板核对真实结果；重试退居次要，不引导重复启动
     footer = (
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          data-testid="create-retry"
-          onClick={() => backToForm()}
+          data-testid="create-check-board"
+          onClick={onClose}
           className={primaryBtnCls}
         >
-          {i18n.t("mobile.create.backRetry")}
+          {i18n.t("mobile.create.checkBoard")}
         </button>
         <button
           type="button"
-          data-testid="create-check-board"
-          onClick={onClose}
+          data-testid="create-retry"
+          onClick={() => backToForm()}
           className={secondaryBtnCls}
         >
-          {i18n.t("mobile.create.checkBoard")}
+          {i18n.t("mobile.create.backRetry")}
         </button>
       </div>
     );
@@ -640,7 +643,9 @@ export default function CreateSessionSheet({
   return (
     <div
       data-testid="create-sheet"
-      className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/35 [font-family:var(--font-ui)] text-[var(--tx)] sm:items-center sm:p-4"
+      // T09 fix round 1：必须高于 T06 工作区顶栏（z-[60]）——否则 360/桌面顶栏会盖住
+      // 本面板自己的标题与关闭钮。z-[70] 同时高于 Board/SessionDetail 的 z-50 浮层。
+      className="fixed inset-0 z-[70] flex items-stretch justify-center bg-black/35 [font-family:var(--font-ui)] text-[var(--tx)] sm:items-center sm:p-4"
     >
       <section
         role="dialog"
@@ -679,6 +684,14 @@ export default function CreateSessionSheet({
                     ? i18n.t("mobile.create.reviewHostNote", { host: reviewHostName })
                     : i18n.t("mobile.create.reviewHostNoteUnknown")}
                 </p>
+                {reviewToolUnavailable && (
+                  <p
+                    data-testid="create-review-tool-warning"
+                    className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
+                  >
+                    {i18n.t("mobile.create.rejectToolUnavailable")}
+                  </p>
+                )}
                 <form
                   id="create-review-form"
                   data-testid="create-review-form"

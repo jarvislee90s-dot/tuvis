@@ -3226,7 +3226,7 @@
       "deviceInvalid": "设备已失效，请重新配对",
       "createRequestFailed": "创建请求失败（网络或服务异常），请稍后重试",
       "backRetry": "返回重试",
-      "taskStale": "任务已失效（主机可能重启），请重试",
+      "taskStale": "任务已失效（主机可能重启），请返回看板确认结果",
       "failedFallback": "创建失败，请重试",
       "retry": "重试",
       "createdGoBoard": "会话已创建，请到看板查看",

@@ -3226,7 +3226,7 @@
       "deviceInvalid": "Device session expired — please pair again",
       "createRequestFailed": "The creation request failed (network or service error) — try again later",
       "backRetry": "Back and retry",
-      "taskStale": "The task is no longer valid (the host may have restarted) — please retry",
+      "taskStale": "The task is no longer valid (the host may have restarted) — check the board for the result",
       "failedFallback": "Creation failed — please retry",
       "retry": "Retry",
       "createdGoBoard": "Session created — see the board",
