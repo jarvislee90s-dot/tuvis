@@ -11,6 +11,7 @@ import {
   type ConnectionView,
   type EditResult,
   type LocalQueueView,
+  type PendingView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
@@ -777,6 +778,97 @@ it("idle_jump_is_disabled_when_host_send_capability_is_not_confirmed", async () 
   );
   expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
     i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("jump_is_disabled_when_running_but_host_send_capability_is_not_confirmed", async () => {
+  // 终止后仍要发送所选项：send 未开闸时 stop 路径也不得给入口。
+  const closed = sessionWith({
+    control: { activeWorks: [{ kind: "primaryTurn", foregroundExecutionId: "E1" }] },
+    capabilities: { ...session().capabilities, send: flag(false), interrupt: flag(true) },
+  });
+  const { calls } = installQueueServer({ session: closed });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+    "unsupported"
+  );
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("jump_is_disabled_when_control_is_not_loaded", async () => {
+  // control=null 不是“空闲”：无法判断当前回合，必须与 service 一样拒绝。
+  const noControl = sessionWith({ control: null });
+  const { calls } = installQueueServer({ session: noControl });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+    "unsupported"
+  );
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpControlUnavailable")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("jump_is_disabled_while_a_pending_question_or_approval_exists", async () => {
+  const pending: PendingView = {
+    interactionId: "pi-approval",
+    kind: "permission",
+    anchorRowId: null,
+    toolCallId: null,
+    createdAt: null,
+    summary: "synthetic approval",
+    toolName: "Bash",
+    schemaInteraction: null,
+    sensitive: false,
+    autoResolution: false,
+    autoResolutionState: null,
+    questions: [],
+    options: [],
+    detail: null,
+    detailTruncated: false,
+  };
+  const gated = sessionWith({ pending: [pending] });
+  const { calls } = installQueueServer({ session: gated });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+    "unsupported"
+  );
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpPending")
   );
   const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
     name: "插队",

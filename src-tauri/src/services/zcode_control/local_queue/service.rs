@@ -500,9 +500,13 @@ impl ZcodeQueueService {
             return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
         }
         if !works.is_empty() {
+            // 与手动停止路径（`authorize_stop` / `running_primary_turn`）同口径：
+            // 只允许把**唯一 primaryTurn** 当作插队的终止目标；子工作/其他 kind
+            // 即使 id 匹配也不得标记 stop_claimed（绝不猜停别的执行）。
             let expected = match (&cmd.expected_execution_id, cmd.confirm_stop) {
                 (Some(id), true)
                     if works.len() == 1
+                        && works[0].kind == "primaryTurn"
                         && works[0].foreground_execution_id.as_ref() == Some(id) =>
                 {
                     id
@@ -8498,8 +8502,72 @@ mod tests {
         assert_eq!(queued_previews(&view), vec!["B", "C"]);
     }
 
-    /// 降级插队必须先确认宿主终止能力：interrupt 未开闸时零 stop / 零 send，
-    /// 条目与失败原因保留供核对。
+    /// 单个活动工作但不是 primaryTurn：即使执行 id 匹配也不得标记 stop_claimed /
+    /// 调用 stop（与手动停止路径同口径），条目保留。
+    #[tokio::test]
+    async fn d23_jump_never_stops_non_primary_work() {
+        let fake = d23_fake();
+        *fake.busy.lock().unwrap() = true;
+        let host = D23TurnHost::new(fake.clone());
+        host.set_turn(
+            vec![ActiveWork {
+                source_command_id: Some("sub-input".into()),
+                kind: "subAgent".into(),
+                foreground_execution_id: Some("A".into()),
+            }],
+            1,
+        );
+        let db = DeviceStore::memory();
+        let store = SqlLocalQueueStore::new(db.clone());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        let c = enqueue_text(&svc, &key, "C").await;
+        let error = svc
+            .prioritize(
+                &actor,
+                super::super::types::PriorityCommand {
+                    request_id: "jump-sub-agent".into(),
+                    item_id: c.item_id,
+                    expected_version: c.item_version,
+                    confirm_stop: true,
+                    expected_execution_id: Some("A".into()),
+                    held_queue: None,
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert!(
+            host.stops.lock().unwrap().is_empty(),
+            "非 primaryTurn 不得发起 stop"
+        );
+        assert!(fake.sent.lock().unwrap().is_empty());
+        let stop_claimed: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT stop_claimed FROM zcode_queue_operations WHERE request_id='jump-sub-agent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(stop_claimed, 0, "非 primaryTurn 不得标记 stop_claimed");
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+    }
+
     #[tokio::test]
     async fn d23_jump_requires_confirmed_interrupt_capability_before_stop() {
         let fake = d23_fake();

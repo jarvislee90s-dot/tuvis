@@ -46,6 +46,7 @@ describe("ZcodeLocalQueuePanel", () => {
       <ZcodeLocalQueuePanel
         view={view()}
         busy={false}
+        jump="interrupt"
         onPrioritize={noop}
         onEdit={noop}
         onRetract={noop}
@@ -66,11 +67,34 @@ describe("ZcodeLocalQueuePanel", () => {
     expect(within(rows[1]).getByText("第 2 条")).toBeVisible();
   });
 
+  it("default_jump_is_safe_unsupported", () => {
+    // 缺省不得宣称宿主已验证插队：忘记传 jump = 插队禁用 + 明确原因。
+    render(
+      <ZcodeLocalQueuePanel
+        view={view()}
+        busy={false}
+        onPrioritize={noop}
+        onEdit={noop}
+        onRetract={noop}
+        onResume={noop}
+      />
+    );
+    const panel = screen.getByTestId("zcode-local-queue");
+    expect(panel.getAttribute("data-jump-path")).toBe("unsupported");
+    expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toBeVisible();
+    const row = screen.getAllByTestId("zcode-local-item")[0];
+    expect(within(row).getByRole("button", { name: "插队" })).toBeDisabled();
+    // 撤回/编辑不依赖 jump，仍可用。
+    expect(within(row).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(row).getByRole("button", { name: "撤回" })).toBeEnabled();
+  });
+
   it("paused_queue_shows_resume_and_keeps_all_rows", () => {
     render(
       <ZcodeLocalQueuePanel
         view={view({ autoDrain: false, pauseReason: "manual_stop" })}
         busy={false}
+        jump="interrupt"
         onPrioritize={noop}
         onEdit={noop}
         onRetract={noop}

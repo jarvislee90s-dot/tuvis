@@ -15,6 +15,8 @@ export interface ZcodeLocalQueuePanelProps {
    * - `send` = 当前空闲，插队等价于只把所选项提前发送；
    * - `unsupported` = 能力未开闸或目标歧义：入口禁用并给出原因，绝不试发/错停。
    * ZCode 没有原生 steer 证据，因此不会出现 `native`。
+   *
+   * **缺省为 `unsupported`**：忘记传 = 安全禁用，绝不默认宣称宿主已验证插队路径。
    */
   jump?: ZcodeLocalQueueJumpPath;
   /** `jump === "unsupported"` 时的可见原因（父面板按宿主矩阵/暂停屏障计算）。 */
@@ -33,7 +35,7 @@ export default function ZcodeLocalQueuePanel({
   view,
   busy,
   reviewRequired = false,
-  jump = "interrupt",
+  jump = "unsupported",
   jumpBlockedReason = null,
   onPrioritize,
   onEdit,

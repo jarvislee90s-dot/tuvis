@@ -512,37 +512,51 @@ export default function ZcodeControlPanel({
   /** 官方新鲜 control 判定「运行中」（不看看板颜色、不猜本地忙态）。 */
   const running = stopTargets.length > 0;
   /**
-   * T13-Z / D23：本地待发「插队」入口的宿主证据门。
-   * - 空闲（无 activeWorks）→ 只提前发送所选项，需要 send 能力；
-   * - 有活动回合 → 必须能唯一锁定 primaryTurn 且 interrupt 能力已开闸，
-   *   才允许「终止当前回合后只发所选项」；多候选/能力未开闸一律 unsupported，
-   *   入口禁用并给出原因（绝不猜停其他会话/回合）。
+   * T13-Z / D23：本地待发「插队」入口的宿主证据门，与服务端
+   * `prioritize_inner` 的 fresh preflight 同口径：
+   * - 投影未就绪 / control 缺失 → 无法判定当前回合（unsupported）；
+   * - pending 非空（问题/审批）→ 不是可普通发送的空档（unsupported）；
+   * - send 能力未开闸 → 直接发送与「终止后发送」都不可行（unsupported）；
+   * - 空闲（无 activeWorks）→ 只提前发送所选项（send 路径）；
+   * - 有活动工作 → 必须恰好 1 个 primaryTurn、stop 目标唯一、interrupt 已开闸，
+   *   才允许「终止当前回合后只发所选项」（interrupt 路径）；其余 unsupported。
    * 这里只做入口门；服务端 `prioritize` 仍会用新鲜视图复核同一组能力。
    */
   const activeWorkCount = session?.control?.activeWorks.length ?? 0;
+  const localQueueJumpBlocked: "control" | "pending" | "send" | "target" | "interrupt" | null =
+    session === null || !session.ready || session.control === null
+      ? "control"
+      : session.pending.length > 0
+        ? "pending"
+        : !session.capabilities.send.enabled
+          ? "send"
+          : activeWorkCount === 0
+            ? null
+            : activeWorkCount === 1 && stopTarget !== null && session.capabilities.interrupt.enabled
+              ? null
+              : activeWorkCount > 1 || stopTarget === null
+                ? "target"
+                : "interrupt";
   const localQueueJumpPath: ZcodeLocalQueueJumpPath =
-    activeWorkCount === 0
-      ? session !== null && session.capabilities.send.enabled
-        ? "send"
-        : "unsupported"
-      : activeWorkCount === 1 &&
-          stopTarget !== null &&
-          session !== null &&
-          session.capabilities.interrupt.enabled
-        ? "interrupt"
-        : "unsupported";
+    localQueueJumpBlocked !== null ? "unsupported" : activeWorkCount === 0 ? "send" : "interrupt";
   const localQueueJumpBlockedReason =
-    localQueueJumpPath !== "unsupported"
-      ? null
-      : activeWorkCount > 0
-        ? activeWorkCount > 1 || stopTarget === null
-          ? i18n.t("mobile.zcodeControl.localQueueJumpTargetAmbiguous")
-          : i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable")
-        : i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable");
+    localQueueJumpBlocked === "control"
+      ? i18n.t("mobile.zcodeControl.localQueueJumpControlUnavailable")
+      : localQueueJumpBlocked === "pending"
+        ? i18n.t("mobile.zcodeControl.localQueueJumpPending")
+        : localQueueJumpBlocked === "send"
+          ? i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
+          : localQueueJumpBlocked === "target"
+            ? i18n.t("mobile.zcodeControl.localQueueJumpTargetAmbiguous")
+            : localQueueJumpBlocked === "interrupt"
+              ? i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable")
+              : null;
   const localQueueJumpErrorCode: ZcodeErrorCode =
-    activeWorkCount > 0 && (activeWorkCount > 1 || stopTarget === null)
+    localQueueJumpBlocked === "target"
       ? "target_ambiguous"
-      : "needs_evidence";
+      : localQueueJumpBlocked === "control" || localQueueJumpBlocked === "pending"
+        ? "not_ready"
+        : "needs_evidence";
   /** 运行时/本地已有待发/队列暂停：普通发送先进入 Tuvis 待发，不直接抢上游。 */
   const sendUsesOutbox =
     running ||
