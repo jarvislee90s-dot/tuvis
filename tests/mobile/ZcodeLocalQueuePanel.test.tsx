@@ -41,7 +41,7 @@ const view = (overrides: Partial<LocalQueueView> = {}): LocalQueueView => ({
 const noop = vi.fn();
 
 describe("ZcodeLocalQueuePanel", () => {
-  it("local_queue_has_index_preview_and_three_buttons", () => {
+  it("local_queue_has_index_preview_and_three_shared_action_labels", () => {
     render(
       <ZcodeLocalQueuePanel
         view={view()}
@@ -54,10 +54,14 @@ describe("ZcodeLocalQueuePanel", () => {
     );
     const rows = screen.getAllByTestId("zcode-local-item");
     expect(rows).toHaveLength(2);
+    expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+      "interrupt"
+    );
     expect(within(rows[0]).getByText("第 1 条")).toBeVisible();
     expect(within(rows[0]).getByText("第一条")).toBeVisible();
+    // 共享队列词汇（T11）：插队 / 撤回 / 编辑。
     expect(within(rows[0]).getByRole("button", { name: "插队" })).toBeEnabled();
-    expect(within(rows[0]).getByRole("button", { name: "再编辑" })).toBeEnabled();
+    expect(within(rows[0]).getByRole("button", { name: "编辑" })).toBeEnabled();
     expect(within(rows[0]).getByRole("button", { name: "撤回" })).toBeEnabled();
     expect(within(rows[1]).getByText("第 2 条")).toBeVisible();
   });
@@ -118,8 +122,102 @@ describe("ZcodeLocalQueuePanel", () => {
     );
     expect(screen.getByTestId("zcode-local-item")).toBeVisible();
     expect(screen.getByTestId("zcode-local-item-state").getAttribute("data-state")).toBe("unknown");
-    expect(screen.getByRole("button", { name: "再编辑" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "插队" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "编辑" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "撤回" })).toBeDisabled();
+  });
+
+  it("dispatching_and_failed_rows_are_state_only", () => {
+    render(
+      <ZcodeLocalQueuePanel
+        view={view({
+          items: [
+            {
+              itemId: "sending-1",
+              itemVersion: 3,
+              state: "dispatching",
+              position: 0,
+              textPreview: "发送中",
+              hasAttachments: false,
+            },
+            {
+              itemId: "failed-1",
+              itemVersion: 2,
+              state: "failed",
+              position: 0,
+              textPreview: "已失败",
+              hasAttachments: false,
+            },
+          ],
+        })}
+        busy={false}
+        onPrioritize={noop}
+        onEdit={noop}
+        onRetract={noop}
+        onResume={noop}
+      />
+    );
+    const rows = screen.getAllByTestId("zcode-local-item");
+    expect(rows).toHaveLength(2);
+    const states = screen
+      .getAllByTestId("zcode-local-item-state")
+      .map((node) => node.getAttribute("data-state"));
+    expect(states).toEqual(["dispatching", "failed"]);
+    // 未待发条目只呈现状态：任何逐项写入口都不得出现为可用。
+    for (const row of rows) {
+      for (const button of within(row).getAllByRole("button")) expect(button).toBeDisabled();
+    }
+  });
+
+  it("unsupported_jump_disables_only_the_steer_entry_with_visible_reason", () => {
+    const reason = i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable");
+    render(
+      <ZcodeLocalQueuePanel
+        view={view()}
+        busy={false}
+        jump="unsupported"
+        jumpBlockedReason={reason}
+        onPrioritize={noop}
+        onEdit={noop}
+        onRetract={noop}
+        onResume={noop}
+      />
+    );
+    expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+      "unsupported"
+    );
+    const blocked = screen.getByTestId("zcode-local-queue-jump-blocked");
+    expect(blocked).toHaveTextContent(reason);
+    const rows = screen.getAllByTestId("zcode-local-item");
+    const steer = within(rows[0]).getByRole("button", { name: "插队" });
+    expect(steer).toBeDisabled();
+    expect(steer.getAttribute("title")).toBe(reason);
+    // 撤回/编辑不受插队能力门影响（它们不终止任何回合）。
+    expect(within(rows[0]).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(rows[0]).getByRole("button", { name: "撤回" })).toBeEnabled();
+  });
+
+  it("review_required_blocks_jump_but_keeps_edit_and_retract", () => {
+    render(
+      <ZcodeLocalQueuePanel
+        view={view()}
+        busy={false}
+        reviewRequired
+        onPrioritize={noop}
+        onEdit={noop}
+        onRetract={noop}
+        onResume={noop}
+      />
+    );
+    expect(screen.getByTestId("zcode-local-queue-review-required")).toBeVisible();
+    const row = screen.getAllByTestId("zcode-local-item")[0];
+    const steer = within(row).getByRole("button", { name: "插队" });
+    expect(steer).toBeDisabled();
+    expect(steer.getAttribute("title")).toBe(
+      i18n.t("mobile.zcodeControl.localQueueReviewRequired")
+    );
+    expect(within(row).getByRole("button", { name: "编辑" })).toBeEnabled();
+    expect(within(row).getByRole("button", { name: "撤回" })).toBeEnabled();
   });
 
   it("recoverable_edit_has_explicit_recover_button", () => {

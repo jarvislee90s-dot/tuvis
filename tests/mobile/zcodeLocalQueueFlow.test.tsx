@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, afterAll, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
   ZCODE_ACTIONS_PATH,
@@ -246,7 +247,7 @@ it("edit_preflight_cancel_keeps_queue_item_and_creates_no_snapshot", async () =>
   const row = screen.getByTestId("zcode-local-item");
   const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
   fireEvent.change(draft, { target: { value: "续写内容" } });
-  fireEvent.click(within(row).getByRole("button", { name: "再编辑" }));
+  fireEvent.click(within(row).getByRole("button", { name: "编辑" }));
   await waitFor(() => expect(screen.getByTestId("zcode-edit-preflight-dialog")).toBeVisible());
   expect(draft).toHaveValue("续写内容");
   expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/edit`)).toHaveLength(0);
@@ -298,7 +299,7 @@ it("request_time_conflict_cancel_does_not_delete_recovery_snapshot", async () =>
   render(<ZcodeControlPanel sessionId={SID} />);
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "再编辑" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "编辑" })
   );
   await waitFor(() => expect(calls).toContain(`${ZCODE_LOCAL_QUEUE_PATH}/edit`));
   fireEvent.change(screen.getByTestId("zcode-draft"), { target: { value: "等待时续写" } });
@@ -521,7 +522,7 @@ it("replace_during_edit_waits_for_a_stable_draft_and_reasks", async () => {
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
   fireEvent.change(screen.getByTestId("zcode-draft"), { target: { value: "已有草稿" } });
   fireEvent.click(
-    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "再编辑" })
+    within(screen.getByTestId("zcode-local-item")).getByRole("button", { name: "编辑" })
   );
   await waitFor(() => expect(screen.getByTestId("zcode-edit-preflight-dialog")).toBeVisible());
   fireEvent.click(screen.getByTestId("zcode-edit-preflight-replace"));
@@ -665,4 +666,231 @@ it("confirm_keeps_reviewed_state_and_shows_reason_when_resume_is_rejected", asyn
   await act(async () => {});
   expect(acks).toHaveLength(1);
   expect(resumes).toHaveLength(1);
+});
+
+// ==== T13-Z / D23：插队入口的宿主证据门、逐项归属与两条队列身份分离 ====
+
+const sessionWith = (overrides: Partial<SessionView> = {}): SessionView => ({
+  ...session(),
+  ...overrides,
+});
+
+const twoQueued = (): LocalQueueView =>
+  queueWith({
+    version: 3,
+    items: [queuedItem(), queuedItem({ itemId: "item-2", position: 2, textPreview: "第二条" })],
+  });
+
+it("jump_body_names_only_the_selected_item_and_uses_the_local_endpoint", async () => {
+  const { calls } = installQueueServer({ initial: twoQueued() });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(2));
+  const rows = screen.getAllByTestId("zcode-local-item");
+  fireEvent.click(within(rows[1]).getByRole("button", { name: "插队" }));
+  expect(screen.getByTestId("zcode-priority-dialog")).toBeVisible();
+  fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
+  await waitFor(() =>
+    expect(
+      calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)
+    ).toHaveLength(1)
+  );
+  const posts = calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`);
+  expect(posts).toHaveLength(1);
+  const body = JSON.parse(posts[0].body!) as Record<string, unknown>;
+  expect(body).toMatchObject({
+    itemId: "item-2",
+    expectedVersion: 1,
+    confirmStop: true,
+    expectedExecutionId: "E1",
+  });
+  // 绝不携带第二条/整队列：一次插队只对应所选条目。
+  expect(JSON.stringify(body)).not.toContain("item-1");
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("jump_with_multiple_running_turns_is_disabled_with_zero_post", async () => {
+  const ambiguous = sessionWith({
+    control: {
+      // 唯一 primaryTurn + 另一个活动工作：仍是多活动回合，停止目标不唯一，
+      // 面板必须与 Rust `works.len() == 1` 同口径地拒绝插队。
+      activeWorks: [
+        { kind: "primaryTurn", foregroundExecutionId: "E1" },
+        { kind: "subAgent", foregroundExecutionId: "E2" },
+      ],
+    },
+  });
+  const { calls } = installQueueServer({ session: ambiguous });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  const panel = screen.getByTestId("zcode-local-queue");
+  expect(panel.getAttribute("data-jump-path")).toBe("unsupported");
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpTargetAmbiguous")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("jump_is_disabled_when_host_interrupt_capability_is_not_confirmed", async () => {
+  const closed = sessionWith({
+    capabilities: { ...session().capabilities, interrupt: flag(false) },
+  });
+  const { calls } = installQueueServer({ session: closed });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+    "unsupported"
+  );
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("idle_jump_is_disabled_when_host_send_capability_is_not_confirmed", async () => {
+  const closed = sessionWith({
+    control: { activeWorks: [] },
+    capabilities: { ...session().capabilities, send: flag(false) },
+  });
+  const { calls } = installQueueServer({ session: closed });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  expect(screen.getByTestId("zcode-local-queue").getAttribute("data-jump-path")).toBe(
+    "unsupported"
+  );
+  expect(screen.getByTestId("zcode-local-queue-jump-blocked")).toHaveTextContent(
+    i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable")
+  );
+  const steer = within(screen.getByTestId("zcode-local-item")).getByRole("button", {
+    name: "插队",
+  });
+  expect(steer).toBeDisabled();
+  fireEvent.click(steer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    0
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("late_prioritize_receipt_stays_with_the_clicked_item_and_never_repeats", async () => {
+  let release!: (response: Response) => void;
+  const gate = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const queue = twoQueued();
+  const calls: { url: string; body?: string }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: init?.body === undefined ? undefined : String(init.body) });
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(session());
+      if (url.startsWith(`${ZCODE_LOCAL_QUEUE_PATH}?`)) return json(queue);
+      if (url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`) {
+        await gate;
+        return json({ requestId: "priority", state: "completed", receipt: null });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    })
+  );
+
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getAllByTestId("zcode-local-item")).toHaveLength(2));
+  const rows = screen.getAllByTestId("zcode-local-item");
+  fireEvent.click(within(rows[1]).getByRole("button", { name: "插队" }));
+  fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
+  await waitFor(() =>
+    expect(
+      calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)
+    ).toHaveLength(1)
+  );
+  // 在途单写槽：另一条的插队入口禁用，点击不得产生第二个 POST。
+  const otherSteer = within(rows[0]).getByRole("button", { name: "插队" });
+  expect(otherSteer).toBeDisabled();
+  fireEvent.click(otherSteer);
+  await act(async () => {});
+  expect(calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)).toHaveLength(
+    1
+  );
+
+  // 迟到回执只落在所点条目：提示“已处理所选待发项”，不重发、不串到另一条。
+  await act(async () => {
+    release(json({ requestId: "priority", state: "completed", receipt: null }));
+    await Promise.resolve();
+  });
+  await waitFor(() =>
+    expect(screen.getByTestId("zcode-local-queue-notice").getAttribute("data-state")).toBe(
+      "priority_done"
+    )
+  );
+  const posts = calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`);
+  expect(posts).toHaveLength(1);
+  expect((JSON.parse(posts[0].body!) as { itemId: string }).itemId).toBe("item-2");
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+});
+
+it("local_and_host_queues_render_and_act_separately", async () => {
+  const hostQueue = {
+    known: true,
+    paused: false,
+    items: [
+      {
+        inputId: "h1",
+        text: "宿主队列",
+        position: 0,
+        kind: "sendText",
+        dispatchState: "queued",
+        hasAttachments: false,
+      },
+    ],
+    availability: { known: true, queueEditAllowed: true, sendQueuedNowAllowed: false },
+  };
+  const withHost = sessionWith({
+    queue: hostQueue,
+    capabilities: { ...session().capabilities, queueEdit: flag(true) },
+  });
+  const { calls } = installQueueServer({
+    session: withHost,
+    initial: queueWith({ items: [queuedItem({ textPreview: "本地待发" })] }),
+  });
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
+  fireEvent.click(screen.getByTestId("zcode-queue-toggle"));
+  await waitFor(() => expect(screen.getByTestId("zcode-queue-row-h1")).toBeVisible());
+  // 身份分离：本机条目只出现在 Tuvis 待发面板，宿主条目只出现在官方队列面板。
+  const localPanel = screen.getByTestId("zcode-local-queue");
+  expect(within(localPanel).getByText("本地待发")).toBeVisible();
+  expect(within(localPanel).queryByText("宿主队列")).toBeNull();
+  const hostPanel = screen.getByTestId("zcode-queue");
+  expect(within(hostPanel).getByText("宿主队列")).toBeVisible();
+  expect(within(hostPanel).queryByText("本地待发")).toBeNull();
+  // 本地插队只走本地端点，不借官方 /actions；宿主队列的撤回入口不出现第二条同项操作。
+  fireEvent.click(within(localPanel).getByRole("button", { name: "插队" }));
+  fireEvent.click(screen.getByTestId("zcode-priority-confirm"));
+  await waitFor(() =>
+    expect(
+      calls.filter((call) => call.url === `${ZCODE_LOCAL_QUEUE_PATH}/prioritize`)
+    ).toHaveLength(1)
+  );
+  expect(calls.filter((call) => call.url === ZCODE_ACTIONS_PATH)).toHaveLength(0);
+  expect(within(hostPanel).getByTestId("zcode-queue-delete-h1")).toBeVisible();
 });

@@ -1,5 +1,5 @@
 // Tuvis 本地待发队列（Q6）：只展示本设备可见项，所有写动作由父面板编排。
-// 默认展开；每行是「第 N 条 | 20 字素摘要 | 插队 / 再编辑 / 撤回」。
+// 默认展开；每行是「第 N 条 | 20 字素摘要 | 插队 / 编辑 / 撤回」。
 import i18n from "@/i18n";
 import type { LocalQueueView } from "@/lib/api/zcodeControl";
 import { zcodeQueuePreview } from "./zcode-local-queue-state";
@@ -9,6 +9,16 @@ export interface ZcodeLocalQueuePanelProps {
   busy: boolean;
   /** 仍有未人工核对的投递/停止结果：继续队列与插队都必须先核对（Task A）。 */
   reviewRequired?: boolean;
+  /**
+   * 宿主已验证的插队路径（T13-Z / D23）：
+   * - `interrupt` = 已验证「先终止当前回合，再只发送所选项」的降级路径；
+   * - `send` = 当前空闲，插队等价于只把所选项提前发送；
+   * - `unsupported` = 能力未开闸或目标歧义：入口禁用并给出原因，绝不试发/错停。
+   * ZCode 没有原生 steer 证据，因此不会出现 `native`。
+   */
+  jump?: ZcodeLocalQueueJumpPath;
+  /** `jump === "unsupported"` 时的可见原因（父面板按宿主矩阵/暂停屏障计算）。 */
+  jumpBlockedReason?: string | null;
   onPrioritize: (itemId: string, expectedVersion: number) => void;
   onEdit: (itemId: string, expectedVersion: number) => void;
   onRetract: (itemId: string, expectedVersion: number) => void;
@@ -16,10 +26,15 @@ export interface ZcodeLocalQueuePanelProps {
   onRecoverEdit?: (requestId: string) => void;
 }
 
+/** ZCode 本地待发可用的插队路径（与共享队列词汇的 steer 三态同构）。 */
+export type ZcodeLocalQueueJumpPath = "interrupt" | "send" | "unsupported";
+
 export default function ZcodeLocalQueuePanel({
   view,
   busy,
   reviewRequired = false,
+  jump = "interrupt",
+  jumpBlockedReason = null,
   onPrioritize,
   onEdit,
   onRetract,
@@ -40,6 +55,7 @@ export default function ZcodeLocalQueuePanel({
       data-testid="zcode-local-queue"
       data-version={view.version}
       data-auto-drain={view.autoDrain ? "true" : "false"}
+      data-jump-path={jump}
       className="mb-2 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -76,12 +92,29 @@ export default function ZcodeLocalQueuePanel({
           {i18n.t("mobile.zcodeControl.localQueuePaused")}
         </p>
       )}
+      {jump === "unsupported" && visible.some((item) => item.state === "queued") && (
+        // 已确认宿主动作不支持/目标歧义时，入口禁用并把原因说在列表上方一次；
+        // 绝不把「点了才知道不行」留给用户，也绝不猜停其他回合。
+        <p
+          data-testid="zcode-local-queue-jump-blocked"
+          data-jump-path="unsupported"
+          className="mt-1 text-[11px] text-[var(--mut)]"
+        >
+          {jumpBlockedReason ?? i18n.t("mobile.composer.queue.steerUnsupportedHint")}
+        </p>
+      )}
       {visible.length > 0 && (
         <ul className="mt-1 divide-y divide-[var(--cb)]">
           {visible.map((item) => {
             const writable = !busy && item.state === "queued";
             // 插队会改变派发顺序：未核对 barrier 存在时必须先在“待核对结果”里核对。
-            const canPrioritize = writable && !reviewRequired;
+            // 宿主能力未开闸/目标歧义（jump="unsupported"）时入口禁用并给出原因。
+            const canPrioritize = writable && !reviewRequired && jump !== "unsupported";
+            const prioritizeReason = reviewRequired
+              ? i18n.t("mobile.zcodeControl.localQueueReviewRequired")
+              : jump === "unsupported"
+                ? (jumpBlockedReason ?? i18n.t("mobile.composer.queue.steerUnsupportedHint"))
+                : undefined;
             return (
               <li
                 key={item.itemId}
@@ -126,10 +159,11 @@ export default function ZcodeLocalQueuePanel({
                 <button
                   type="button"
                   disabled={!canPrioritize}
+                  title={prioritizeReason}
                   onClick={() => onPrioritize(item.itemId, item.itemVersion)}
                   className="shrink-0 rounded-full border border-[var(--cb)] px-2 py-0.5 text-[11px] text-[var(--tx)] disabled:opacity-40"
                 >
-                  {i18n.t("mobile.zcodeControl.localQueuePrioritize")}
+                  {i18n.t("mobile.composer.queue.steer")}
                 </button>
                 <button
                   type="button"
@@ -137,7 +171,7 @@ export default function ZcodeLocalQueuePanel({
                   onClick={() => onEdit(item.itemId, item.itemVersion)}
                   className="shrink-0 rounded-full border border-[var(--cb)] px-2 py-0.5 text-[11px] text-[var(--tx)] disabled:opacity-40"
                 >
-                  {i18n.t("mobile.zcodeControl.localQueueEdit")}
+                  {i18n.t("mobile.composer.queue.edit")}
                 </button>
                 <button
                   type="button"
@@ -145,7 +179,7 @@ export default function ZcodeLocalQueuePanel({
                   onClick={() => onRetract(item.itemId, item.itemVersion)}
                   className="shrink-0 rounded-full border border-[var(--cb)] px-2 py-0.5 text-[11px] text-[var(--tx)] disabled:opacity-40"
                 >
-                  {i18n.t("mobile.zcodeControl.localQueueRetract")}
+                  {i18n.t("mobile.composer.queue.retract")}
                 </button>
               </li>
             );

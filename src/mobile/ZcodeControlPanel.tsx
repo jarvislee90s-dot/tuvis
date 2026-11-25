@@ -40,7 +40,7 @@ import {
   ZcodeControlApiError,
 } from "@/lib/api/zcodeControl";
 import useZcodeControl from "./useZcodeControl";
-import ZcodeLocalQueuePanel from "./ZcodeLocalQueuePanel";
+import ZcodeLocalQueuePanel, { type ZcodeLocalQueueJumpPath } from "./ZcodeLocalQueuePanel";
 import { zcodeQueuePreview } from "./zcode-local-queue-state";
 import { resolveModelChoice } from "./zcode-selection-state";
 import { newActionId } from "./codexIpcApi";
@@ -52,8 +52,8 @@ import ZcodePendingCard, {
 } from "./ZcodePendingCard";
 import ZcodeQueuePanel, { dispatchWritable } from "./ZcodeQueuePanel";
 import { deriveZcodePrimaryAction } from "./zcode-primary-action";
-// T11：共享发送／终止主位（视觉与结构单点；来源仍保留自己的能力门与旧降级，
-// D23 逐来源核验后由 T13-Z 收敛）
+// T11：共享发送／终止主位（视觉与结构单点；ZCode 的 send/stop 能力门仍在
+// deriveZcodePrimaryAction；D23 队列收敛见下方本地待发插队能力门）
 import ComposerPrimaryAction, { type PrimaryActionResult } from "./ComposerPrimaryAction";
 import {
   attachmentMarkup,
@@ -511,6 +511,38 @@ export default function ZcodeControlPanel({
   const stopTarget = stopTargets.length === 1 ? stopTargets[0].foregroundExecutionId : null;
   /** 官方新鲜 control 判定「运行中」（不看看板颜色、不猜本地忙态）。 */
   const running = stopTargets.length > 0;
+  /**
+   * T13-Z / D23：本地待发「插队」入口的宿主证据门。
+   * - 空闲（无 activeWorks）→ 只提前发送所选项，需要 send 能力；
+   * - 有活动回合 → 必须能唯一锁定 primaryTurn 且 interrupt 能力已开闸，
+   *   才允许「终止当前回合后只发所选项」；多候选/能力未开闸一律 unsupported，
+   *   入口禁用并给出原因（绝不猜停其他会话/回合）。
+   * 这里只做入口门；服务端 `prioritize` 仍会用新鲜视图复核同一组能力。
+   */
+  const activeWorkCount = session?.control?.activeWorks.length ?? 0;
+  const localQueueJumpPath: ZcodeLocalQueueJumpPath =
+    activeWorkCount === 0
+      ? session !== null && session.capabilities.send.enabled
+        ? "send"
+        : "unsupported"
+      : activeWorkCount === 1 &&
+          stopTarget !== null &&
+          session !== null &&
+          session.capabilities.interrupt.enabled
+        ? "interrupt"
+        : "unsupported";
+  const localQueueJumpBlockedReason =
+    localQueueJumpPath !== "unsupported"
+      ? null
+      : activeWorkCount > 0
+        ? activeWorkCount > 1 || stopTarget === null
+          ? i18n.t("mobile.zcodeControl.localQueueJumpTargetAmbiguous")
+          : i18n.t("mobile.zcodeControl.localQueueJumpInterruptUnavailable")
+        : i18n.t("mobile.zcodeControl.localQueueJumpSendUnavailable");
+  const localQueueJumpErrorCode: ZcodeErrorCode =
+    activeWorkCount > 0 && (activeWorkCount > 1 || stopTarget === null)
+      ? "target_ambiguous"
+      : "needs_evidence";
   /** 运行时/本地已有待发/队列暂停：普通发送先进入 Tuvis 待发，不直接抢上游。 */
   const sendUsesOutbox =
     running ||
@@ -591,8 +623,9 @@ export default function ZcodeControlPanel({
               : null));
 
   /**
-   * T11：主位共享组件的动作视图。**不改变** ZCode 既有的 send/stop 决策（来源尚未
-   * 按 D23 逐来源核验，T13-Z 负责收敛）：
+   * T11：主位共享组件的动作视图。**不改变** ZCode 既有的 send/stop 决策
+   * （主位在 T13-Z 保持运行中空框=终止、非空=入队；本地队列插队的宿主证据门
+   * 由 `localQueueJumpPath` 单独负责）：
    * - send/stop 可用态直接映射；
    * - disabled 时保留既有语义位：运行空框且终止不可执行 → 回落「发送」禁用位
    *   （不给不可执行的终止承诺）；终止在途（busy + stopIntent + stopAllowed）→
@@ -1255,6 +1288,11 @@ export default function ZcodeControlPanel({
 
   const handleLocalPrioritize = (itemId: string, version: number) => {
     if (!localQueueWritable || localQueueReviewRequired || inFlightRef.current) return;
+    // 宿主未开闸/目标歧义：入口本应禁用；这里再守一层，零 POST 并如实说明原因。
+    if (localQueueJumpPath === "unsupported") {
+      setLocalQueueError(localQueueJumpErrorCode);
+      return;
+    }
     if (!running) {
       runPriority(itemId, version, null);
       return;
@@ -1997,6 +2035,8 @@ export default function ZcodeControlPanel({
       <ZcodeLocalQueuePanel
         view={localQueue}
         reviewRequired={localQueueReviewRequired}
+        jump={localQueueJumpPath}
+        jumpBlockedReason={localQueueJumpBlockedReason}
         busy={
           busy ||
           !localQueueWritable ||
