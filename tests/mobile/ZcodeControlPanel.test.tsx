@@ -2042,6 +2042,84 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     await act(async () => {});
     expect(postedActions()).toHaveLength(1);
   });
+  it("T08 会话选项槽：换 provider 更新模型目录，并按一组提交完整 selection", async () => {
+    const selection = {
+      provider: "a",
+      model: "m1",
+      thought: "high",
+      models: [
+        { modelId: "m1", thoughtLevels: ["high", "low"] },
+        { modelId: "m2", thoughtLevels: ["low"] },
+      ],
+      providers: [
+        {
+          providerId: "a",
+          label: "Provider A",
+          models: [
+            { modelId: "m1", thoughtLevels: ["high", "low"] },
+            { modelId: "m2", thoughtLevels: ["low"] },
+          ],
+          available: true,
+          availabilityKnown: true,
+        },
+        {
+          providerId: "b",
+          label: "Provider B",
+          models: [
+            { modelId: "m3", thoughtLevels: ["medium"] },
+            { modelId: "m4", thoughtLevels: ["high", "low"] },
+          ],
+          available: true,
+          availabilityKnown: true,
+        },
+      ],
+      mode: { effectiveMode: "build" as const },
+    };
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+        return json(sessionView({ capabilities: capabilities(), selection }));
+      }
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        return json(receipt(body.actionId, "confirmed"));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    render(<ZcodeControlPanel sessionId={SID} />);
+
+    fireEvent.click(await screen.findByTestId("session-option-trigger-zcode.provider"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const provider = within(sheet).getByTestId(
+      "session-option-select-zcode.provider"
+    ) as HTMLSelectElement;
+    const model = within(sheet).getByTestId(
+      "session-option-select-zcode.model"
+    ) as HTMLSelectElement;
+    const thought = within(sheet).getByTestId(
+      "session-option-select-zcode.thought"
+    ) as HTMLSelectElement;
+    expect([...model.options].map((item) => item.value)).toEqual(["m1", "m2"]);
+
+    fireEvent.change(provider, { target: { value: "b" } });
+    await waitFor(() => expect([...model.options].map((item) => item.value)).toEqual(["m3", "m4"]));
+    expect(model.value).toBe("m3");
+    expect(thought.value).toBe("medium");
+
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    expect(postedActions()[0].action).toEqual({
+      kind: "selection",
+      sessionId: SID,
+      generation: GEN,
+      provider: "b",
+      model: "m3",
+      thought: "medium",
+    });
+    // 只改选项：绝不发消息/入队/终止
+    expect(postedActions().some(({ action }) => action.kind === "send")).toBe(false);
+    expect(legacySendCalls()).toBe(0);
+  });
 });
 
 /** 按点路径读取语言包字符串（缺键 → undefined）。 */

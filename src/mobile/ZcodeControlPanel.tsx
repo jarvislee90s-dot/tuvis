@@ -59,10 +59,22 @@ import {
   type PendingAttachment,
 } from "./attachments";
 import { ApiError, fetchZcodeControl, postZcodeTakeover, uploadAttachment } from "./api";
+// T08：共享会话选项槽（ZCode 的协作模式独立于 provider/model/thought）
+import SessionOptionsSlot, {
+  ZCODE_OPTION_KEYS,
+  projectZcodeOptions,
+  reduceZcodeDraft,
+  resolveZcodeSelection,
+  zcodeChoicesFor,
+  type SessionOptionChange,
+  type SessionOptionWriteOutcome,
+} from "./SessionOptions";
 
 interface ZcodeControlPanelBaseProps {
   /** 会话原 ID（服务端按它绑定 ZCode 会话；手机不自报 workspace） */
   sessionId: string;
+  /** T08：会话选项 Sheet 的会话归属展示（缺省用会话 ID）；只作展示。 */
+  sessionLabel?: string;
   /** T06 修复：发送/队列被阻断、发送失败或结果未知时上报 true，供工作区在乙隐藏
    *  时强调「进入对话」入口。未提供时行为不变。 */
   onAttentionChange?: (attention: boolean) => void;
@@ -140,6 +152,7 @@ function actionGateReason(
 
 export default function ZcodeControlPanel({
   sessionId,
+  sessionLabel,
   draftText,
   onDraftTextChange,
   onAttentionChange,
@@ -1587,6 +1600,137 @@ export default function ZcodeControlPanel({
     );
   };
 
+  // ==== T08：共享会话选项槽（协作模式独立；provider/model/thought 一组确认）====
+  const zcodeOptionProjection = projectZcodeOptions(selection, {
+    selectionEnabled,
+    selectionReason: zcodeReasonText(selectionReason),
+    modeEnabled,
+    modeReason: session?.capabilities.mode?.reasonCode
+      ? zcodeReasonText(session.capabilities.mode.reasonCode)
+      : null,
+    blockedReason: gateReason === null ? null : zcodeReasonText(gateReason),
+  });
+
+  const receiptOutcomes = (
+    keys: readonly string[],
+    receipt: ActionReceipt
+  ): SessionOptionWriteOutcome[] => {
+    const state: SessionOptionWriteOutcome["state"] =
+      receipt.state === "confirmed" || receipt.state === "noop"
+        ? "confirmed"
+        : receipt.state === "accepted"
+          ? "accepted"
+          : "failed";
+    const message = state === "failed" ? zcodeReasonText(receipt.reasonCode ?? "unknown") : null;
+    return keys.map((key) => ({ key, state, message }));
+  };
+
+  /** 槽位 Apply：selection 三元组一次提交；协作模式独立提交。两者都不发消息。 */
+  const applyZcodeOptions = async (
+    changes: readonly SessionOptionChange[]
+  ): Promise<readonly SessionOptionWriteOutcome[]> => {
+    if (session === null || selection === null) {
+      return changes.map((change) => ({
+        key: change.key,
+        state: "failed",
+        message: zcodeReasonText(gateReason ?? "not_ready"),
+      }));
+    }
+    const outcomes: SessionOptionWriteOutcome[] = [];
+    const valueOf = (key: string) => changes.find((change) => change.key === key)?.value;
+    const selectionKeys = changes
+      .map((change) => change.key)
+      .filter(
+        (key) =>
+          key === ZCODE_OPTION_KEYS.provider ||
+          key === ZCODE_OPTION_KEYS.model ||
+          key === ZCODE_OPTION_KEYS.thought
+      );
+    if (selectionKeys.length > 0) {
+      // 缺省值必须取**当前生效组合**（不含旧工具带里尚未确认的 pending 值）：
+      // 槽位只负责自己这一组字段，不得替另一个入口提交未确认的待选。
+      const baseProvider = selection.provider;
+      const baseModels =
+        selection.providers?.find((group) => group.providerId === baseProvider)?.models ??
+        selection.models;
+      const baseModel =
+        baseModels.find((model) => model.modelId === selection.model) ?? baseModels[0] ?? null;
+      const baseThought =
+        selection.thought !== null && baseModel?.thoughtLevels.includes(selection.thought)
+          ? selection.thought
+          : (baseModel?.thoughtLevels[0] ?? "");
+      const draft = {
+        [ZCODE_OPTION_KEYS.provider]: valueOf(ZCODE_OPTION_KEYS.provider) ?? baseProvider,
+        [ZCODE_OPTION_KEYS.model]: valueOf(ZCODE_OPTION_KEYS.model) ?? selection.model,
+        [ZCODE_OPTION_KEYS.thought]: valueOf(ZCODE_OPTION_KEYS.thought) ?? baseThought,
+      };
+      const resolved = resolveZcodeSelection(selection, draft);
+      if (resolved === null) {
+        outcomes.push(
+          ...selectionKeys.map((key) => ({
+            key,
+            state: "failed" as const,
+            message: zcodeReasonText("not_ready"),
+          }))
+        );
+      } else {
+        try {
+          const receipt = await runAction({
+            kind: "selection",
+            sessionId,
+            generation: session.generation,
+            ...(providerGroups.length === 0 ? {} : { provider: resolved.provider }),
+            model: resolved.model,
+            thought: resolved.thought,
+          });
+          outcomes.push(...receiptOutcomes(selectionKeys, receipt));
+        } catch (error) {
+          const message =
+            error instanceof ZcodeControlApiError
+              ? zcodeReasonText(queueErrorCode(error))
+              : i18n.t("mobile.zcodeControl.reasonUnknown");
+          outcomes.push(
+            ...selectionKeys.map((key) => ({
+              key,
+              state: "failed" as const,
+              message,
+            }))
+          );
+        }
+      }
+    }
+
+    const modeValue = valueOf(ZCODE_OPTION_KEYS.collaboration);
+    if (modeValue !== undefined && modeValue !== "edit") {
+      try {
+        const receipt = await runAction({
+          kind: "mode",
+          sessionId,
+          generation: session.generation,
+          mode: modeValue as CollaborationMode,
+          confirmFullAccess: modeValue === "yolo",
+        });
+        outcomes.push(...receiptOutcomes([ZCODE_OPTION_KEYS.collaboration], receipt));
+      } catch (error) {
+        const message =
+          error instanceof ZcodeControlApiError
+            ? zcodeReasonText(queueErrorCode(error))
+            : i18n.t("mobile.zcodeControl.reasonUnknown");
+        outcomes.push({
+          key: ZCODE_OPTION_KEYS.collaboration,
+          state: "failed",
+          message,
+        });
+      }
+    }
+
+    // 回读证实：有受理/生效就走既有权威 GET 刷新；失败保留已知值。
+    if (outcomes.some((outcome) => outcome.state !== "failed")) {
+      void refresh();
+    }
+    return outcomes;
+  };
+
   return (
     <div
       data-testid="zcode-control-panel"
@@ -2305,7 +2449,21 @@ export default function ZcodeControlPanel({
           )}
         </p>
       )}
-      <div className="flex items-end gap-2">
+      <textarea
+        ref={draftInputRef}
+        data-testid="zcode-draft"
+        aria-label={i18n.t("mobile.zcodeControl.draftAria")}
+        value={draft}
+        rows={2}
+        onChange={(e) => updateDraft(e.target.value)}
+        onPaste={handleZcodePaste}
+        placeholder={i18n.t("mobile.zcodeControl.draftPlaceholder")}
+        className="min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none"
+      />
+      <div
+        data-testid="zcode-composer-toolbar"
+        className="composer-toolbar mt-1 flex items-center gap-2"
+      >
         {/* 附件入口：＋选文件 + ？知情披露（存储说明）。与 MessageComposer 同款竖排
             （＋在上、？在下）：横向位紧张时竖排更省宽（2026-10-04 用户裁决口径）。
             ？只切换说明，**不**碰文件选择器 / 上传 / 发送（问号不是动作入口）。 */}
@@ -2345,38 +2503,50 @@ export default function ZcodeControlPanel({
             ?
           </button>
         </span>
-        <textarea
-          ref={draftInputRef}
-          data-testid="zcode-draft"
-          aria-label={i18n.t("mobile.zcodeControl.draftAria")}
-          value={draft}
-          rows={2}
-          onChange={(e) => updateDraft(e.target.value)}
-          onPaste={handleZcodePaste}
-          placeholder={i18n.t("mobile.zcodeControl.draftPlaceholder")}
-          className="min-h-0 flex-1 resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none"
+        <SessionOptionsSlot
+          sessionId={sessionId}
+          toolLabel="ZCode"
+          sessionLabel={sessionLabel ?? sessionId}
+          options={zcodeOptionProjection}
+          busy={submitting}
+          onApply={applyZcodeOptions}
+          onRecheck={async () => {
+            await refresh();
+          }}
+          reduceDraft={(currentDraft, key, value) =>
+            selection === null
+              ? { draft: { ...currentDraft, [key]: value }, notice: null }
+              : reduceZcodeDraft(selection, currentDraft, key, value)
+          }
+          choicesFor={(option, currentDraft) =>
+            selection === null
+              ? option.choices
+              : (zcodeChoicesFor(selection, option.key, currentDraft) ?? option.choices)
+          }
         />
-        <button
-          type="button"
-          data-testid="zcode-send"
-          // 主按钮唯一动作（send / stop / disabled）：由纯函数推导，UI 不另做判断。
-          data-primary-action={primaryAction}
-          // 主按钮所处的语义位（stop = 运行中且无内容且可执行 → 此按钮代表打断；send = 发送）。
-          // 与 action 分离：stop 在途时 action 已 disabled，但语义位仍是 stop；多目标歧义/
-          // 能力关闭则回落 send，不再给不可执行的「打断」承诺。
-          data-primary-mode={stopSlot ? "stop" : "send"}
-          disabled={primaryAction === "disabled"}
-          onClick={() => void handlePrimaryAction()}
-          className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
-        >
-          {i18n.t(
-            stopSlot
-              ? "mobile.zcodeControl.interrupt"
-              : submitting
-                ? "mobile.zcodeControl.sending"
-                : "mobile.zcodeControl.send"
-          )}
-        </button>
+        <span className="ml-auto flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            data-testid="zcode-send"
+            // 主按钮唯一动作（send / stop / disabled）：由纯函数推导，UI 不另做判断。
+            data-primary-action={primaryAction}
+            // 主按钮所处的语义位（stop = 运行中且无内容且可执行 → 此按钮代表打断；send = 发送）。
+            // 与 action 分离：stop 在途时 action 已 disabled，但语义位仍是 stop；多目标歧义/
+            // 能力关闭则回落 send，不再给不可执行的「打断」承诺。
+            data-primary-mode={stopSlot ? "stop" : "send"}
+            disabled={primaryAction === "disabled"}
+            onClick={() => void handlePrimaryAction()}
+            className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
+          >
+            {i18n.t(
+              stopSlot
+                ? "mobile.zcodeControl.interrupt"
+                : submitting
+                  ? "mobile.zcodeControl.sending"
+                  : "mobile.zcodeControl.send"
+            )}
+          </button>
+        </span>
       </div>
       {/* 主按钮旁的说明（删除独立打断行后，原因不再消失）：
           - `zcode-send-reason`：冻结码原因（为什么不发/不打断）；

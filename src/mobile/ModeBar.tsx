@@ -217,7 +217,7 @@ export default function ModeBar({ session }: { session: { id: string } }) {
  * 到 T4 后它就变成**永不执行的死代码**——本仓既往的口径漂移大多源于这种「过渡期硬
  * 编码」。过渡期的正确做法是**如实告知**：旧后端 + codex 时 ModeBar 只回显不给切换
  * 入口，用户在终端操作或升级后端即可。 */
-function modeGroups(view: SessionModeView): ModeGroupView[] {
+export function modeGroups(view: SessionModeView): ModeGroupView[] {
   if (view.groups !== undefined && view.groups.length > 0) return view.groups;
   // 旧后端回落：单轴 + 顶层 current。tiers 空（旧后端不下发档位表）——
   // `slashCommand` 的旧后端（codex）因此失去逐档按钮（见上方如实边界）。

@@ -103,6 +103,8 @@ import type { CodexTurnControl } from "./useCodexTurnControl";
 import { previewBody, stripMobileSignature } from "./messagePreview";
 // S5：统一报告入口（R5 前身）——payload 只含安全引用
 import { reportIssue, reportIssueSummary, type ReportIssueRef } from "@/lib/reportIssue";
+// T08：会话选项槽（终端来源：fetchSessionMode / sessionModeSwitch，仅改选项）
+import { TerminalSessionOptions } from "./SessionOptions";
 
 export interface ComposerDraftRequest {
   sessionId: string;
@@ -132,7 +134,16 @@ interface MessageComposerProps {
    *  关闭/重开自动适配）——事件驱动重拉，不做时刻轮询、不引 Tauri channel。 */
   refreshSendInfoSignal?: number;
   /** 会话（本组件只消费 id；结构化类型，完整 Session 可直接传入） */
-  session: { id: string };
+  session: {
+    id: string;
+    /** T08：会话选项 Sheet 的工具/会话归属展示（缺省按 /session-mode 的 tool 回退） */
+    agentType?: string;
+    title?: string | null;
+    projectName?: string;
+  };
+  /** T08：是否在输入区工具带挂载「会话选项」槽（生产入口由 SessionDetail 开启；
+   *  缺省 false 保持旧嵌入方零新增请求/零布局变化）。 */
+  showSessionOptions?: boolean;
   /** H12：Desktop(App) 形态禁用终端审批/问答探针（App 发送期间零 TUI 请求）。 */
   disableTerminalProbes?: boolean;
   /** T05：页面共享停止控制器（SessionDetail 持有单例，composer/队列面板共用——
@@ -340,6 +351,7 @@ export default function MessageComposer({
   onEditDraftConsumed,
   draftText,
   onDraftTextChange,
+  showSessionOptions = false,
 }: MessageComposerProps) {
   // 可用性：sendInfo=null 且未就绪 → 不渲染（加载中 / 拉取失败 / 403）
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
@@ -1994,7 +2006,34 @@ export default function MessageComposer({
           <ChannelBwNote channel={channel} testId="composer-bw-note" className="mt-1" />
         </div>
       )}
-      <div className="flex items-end gap-2">
+      <textarea
+        ref={inputRef}
+        data-testid="composer-input"
+        aria-label={i18n.t("mobile.composer.inputAria")}
+        value={text}
+        maxLength={MAX_SEND_CHARS}
+        onChange={(e) => {
+          // Q2：用户编辑即前移草稿版本（在途人工继续的迟到入队不得代清新草稿）
+          draftVersionRef.current += 1;
+          setText(e.target.value.slice(0, MAX_SEND_CHARS));
+        }}
+        onPaste={handlePaste}
+        rows={2}
+        disabled={!injectable}
+        placeholder={
+          !injectable
+            ? i18n.t("mobile.composer.sendDisabledFallback")
+            : cardPresence === "questionFreeText"
+              ? i18n.t(QUESTION_FREETEXT_PLACEHOLDER)
+              : cardPresence === "questionBlocked"
+                ? i18n.t("mobile.composer.placeholderBlocked")
+                : cardPresence === "approve"
+                  ? i18n.t(APPROVE_PRESENT_RECEIPT)
+                  : i18n.t("mobile.composer.placeholder")
+        }
+        className="min-h-0 w-full resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
+      />
+      <div data-testid="composer-toolbar" className="composer-toolbar mt-1 flex items-center gap-2">
         {/* 附件入口（2026-09-20）：+ 选择文件；「?」知情披露（存储到用户项目目录）。
             2026-10-04 用户裁决：两钮横排占横向空间 → 改上下竖排（+ 大在上、? 小在下） */}
         <span className="flex shrink-0 flex-col items-center gap-0.5">
@@ -2037,74 +2076,52 @@ export default function MessageComposer({
             <CircleHelp size={10} />
           </button>
         </span>
-        <textarea
-          ref={inputRef}
-          data-testid="composer-input"
-          aria-label={i18n.t("mobile.composer.inputAria")}
-          value={text}
-          maxLength={MAX_SEND_CHARS}
-          onChange={(e) => {
-            // Q2：用户编辑即前移草稿版本（在途人工继续的迟到入队不得代清新草稿）
-            draftVersionRef.current += 1;
-            setText(e.target.value.slice(0, MAX_SEND_CHARS));
-          }}
-          onPaste={handlePaste}
-          rows={2}
-          disabled={!injectable}
-          placeholder={
-            !injectable
-              ? i18n.t("mobile.composer.sendDisabledFallback")
-              : cardPresence === "questionFreeText"
-                ? i18n.t(QUESTION_FREETEXT_PLACEHOLDER)
-                : cardPresence === "questionBlocked"
-                  ? i18n.t("mobile.composer.placeholderBlocked")
-                  : cardPresence === "approve"
-                    ? i18n.t(APPROVE_PRESENT_RECEIPT)
-                    : i18n.t("mobile.composer.placeholder")
-          }
-          className="min-h-0 flex-1 resize-none rounded-lg border border-[var(--cb)] px-3 py-2 text-sm text-[var(--tx)] placeholder:text-[var(--mut)] focus:ring-2 focus:ring-[var(--btnp)] focus:outline-none disabled:opacity-50"
-        />
-        {stopAsPrimary ? (
-          // T05：运行中 + 空稿 + 有可确认停止目标 → 主按钮 = 停止（点击才调既有
-          // 定向打断；stopping 期间禁用——30 秒预算内不重按，双击 = 双发破坏性指令）
-          <button
-            type="button"
-            data-testid="composer-stop"
-            disabled={turnControl?.stopping === true}
-            onClick={handleStopTurn}
-            className="shrink-0 rounded-full bg-red-500/15 px-4 py-2 text-sm text-red-700 disabled:opacity-40 dark:text-red-300"
-          >
-            {i18n.t(
-              turnControl?.stopping ? "mobile.composer.stopStopping" : "mobile.composer.stop"
-            )}
-          </button>
-        ) : (
-          <button
-            type="button"
-            data-testid="composer-send"
-            disabled={!canSend}
-            onClick={handleSend}
-            className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
-          >
-            {i18n.t(sending ? "mobile.composer.sending" : "mobile.composer.send")}
-          </button>
+        {showSessionOptions && (
+          <TerminalSessionOptions session={session} disabled={disableTerminalProbes} />
         )}
-        {stopCompact && (
-          // T05：已有草稿时主按钮保持发送，停止收进紧凑入口（spec §5：已有草稿时
-          // 另在紧凑菜单保留停止入口）——同一控制器，互斥闸防双发
-          <button
-            type="button"
-            data-testid="composer-stop-compact"
-            aria-label={i18n.t("mobile.composer.stopCompactAria")}
-            disabled={turnControl?.stopping === true}
-            onClick={handleStopTurn}
-            className="shrink-0 rounded-full border border-red-500/40 px-2 py-1 text-xs text-red-700 disabled:opacity-40 dark:text-red-300"
-          >
-            {i18n.t(
-              turnControl?.stopping ? "mobile.composer.stopStopping" : "mobile.composer.stop"
-            )}
-          </button>
-        )}
+        <span className="ml-auto flex shrink-0 items-center gap-2">
+          {stopAsPrimary ? (
+            // T05：运行中 + 空稿 + 有可确认停止目标 → 主按钮 = 停止（点击才调既有
+            // 定向打断；stopping 期间禁用——30 秒预算内不重按，双击 = 双发破坏性指令）
+            <button
+              type="button"
+              data-testid="composer-stop"
+              disabled={turnControl?.stopping === true}
+              onClick={handleStopTurn}
+              className="shrink-0 rounded-full bg-red-500/15 px-4 py-2 text-sm text-red-700 disabled:opacity-40 dark:text-red-300"
+            >
+              {i18n.t(
+                turnControl?.stopping ? "mobile.composer.stopStopping" : "mobile.composer.stop"
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="composer-send"
+              disabled={!canSend}
+              onClick={handleSend}
+              className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
+            >
+              {i18n.t(sending ? "mobile.composer.sending" : "mobile.composer.send")}
+            </button>
+          )}
+          {stopCompact && (
+            // T05：已有草稿时主按钮保持发送，停止收进紧凑入口（spec §5：已有草稿时
+            // 另在紧凑菜单保留停止入口）——同一控制器，互斥闸防双发
+            <button
+              type="button"
+              data-testid="composer-stop-compact"
+              aria-label={i18n.t("mobile.composer.stopCompactAria")}
+              disabled={turnControl?.stopping === true}
+              onClick={handleStopTurn}
+              className="shrink-0 rounded-full border border-red-500/40 px-2 py-1 text-xs text-red-700 disabled:opacity-40 dark:text-red-300"
+            >
+              {i18n.t(
+                turnControl?.stopping ? "mobile.composer.stopStopping" : "mobile.composer.stop"
+              )}
+            </button>
+          )}
+        </span>
       </div>
       {/* T05：就近短状态（spec §5 最后行）。仅运行中且不可执行停止时出现一次；
           停止结果（不确定/无回合/失败）复用队列面板既有键，同一事实不两套措辞 */}

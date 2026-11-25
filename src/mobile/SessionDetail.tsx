@@ -2737,6 +2737,7 @@ export default function SessionDetail({
       <ZcodeControlPanel
         key={`zcode-composer-${session.id}`}
         sessionId={session.id}
+        sessionLabel={session.title ?? session.projectName}
         draftText={workspaceState.draft}
         onDraftTextChange={changeDraftText}
         onAttentionChange={setConversationAttention}
@@ -2755,6 +2756,7 @@ export default function SessionDetail({
         refreshSendInfoSignal={sendInfoTick}
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}
+        showSessionOptions
       />
     );
 

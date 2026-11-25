@@ -776,3 +776,284 @@ html[data-radius="22"] {
 .workspace-grid[data-layout="abc"] > .workspace-pane-board {
   border-right: 1px solid var(--stroke);
 }
+
+/* ============================================================
+ * T08 · 会话选项（宽屏短标签 / 窄屏摘要 / 底部 Sheet）
+ * 布局按乙的可用宽度（容器查询）切换，不按工具名称或视口宽度切换。
+ * ============================================================ */
+.session-options {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.session-options-wide {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.session-options-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 3px 7px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  background: var(--control-fill);
+  color: var(--tx);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.session-options-trigger small {
+  color: var(--mut);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.session-options-trigger-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-options-readonly,
+.session-options-unavailable {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-inline-start: 1px solid var(--line);
+  color: var(--mut);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-options-unavailable {
+  color: var(--warn, #b45309);
+}
+.session-options-summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 35px;
+  padding: 3px 8px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  background: var(--control-fill);
+  color: var(--tx);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.session-options-summary-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-options-widened {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--warn, #b45309) 14%, transparent);
+  color: var(--warn, #b45309);
+  font-size: 10px;
+}
+.session-options-icon-button {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--mut);
+}
+.session-options-icon-button:hover {
+  background: var(--control-hover);
+}
+.composer-toolbar {
+  container-type: inline-size;
+}
+@container (max-width: 520px) {
+  .session-options-wide {
+    display: none;
+  }
+  .session-options-summary {
+    flex: 1 1 auto;
+  }
+}
+@container (min-width: 521px) {
+  .session-options-summary {
+    display: none;
+  }
+}
+
+/* 面板：桌面居中，手机/窄屏贴底；字段区独立滚动，底部操作行不参与滚动。 */
+.session-options-overlay {
+  position: fixed;
+  z-index: 60;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 14px;
+  background: color-mix(in srgb, var(--surface-canvas) 55%, #0003);
+}
+.session-options-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 520px);
+  max-height: min(88dvh, 680px);
+  min-width: 0;
+  border: 1px solid var(--control-edge);
+  border-top-color: var(--glass-edge, var(--control-edge));
+  border-radius: 16px;
+  background: var(--surface-overlay);
+  box-shadow: var(--sh);
+  overflow: hidden;
+  outline: none;
+}
+.session-options-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--control-fill);
+}
+.session-options-head h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.session-options-identity {
+  flex: none;
+  margin: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--mut);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.session-options-fields {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px;
+  display: grid;
+  gap: 12px;
+}
+.session-options-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+}
+.session-options-field-label {
+  font-weight: 650;
+}
+.session-options-field select {
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--control-edge);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--control-fill);
+  color: var(--tx);
+  font-size: 13px;
+}
+.session-options-readonly-value {
+  color: var(--tx);
+  font-weight: 600;
+}
+.session-options-note {
+  margin: 0;
+  color: var(--mut);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.session-options-warning {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: var(--warn, #b45309);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.session-options-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.session-options-widen {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn, #b45309) 45%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn, #b45309) 7%, transparent);
+}
+.session-options-widen-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.session-options-foot {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--control-fill);
+}
+.session-options-primary,
+.session-options-quiet {
+  min-height: 38px;
+  padding: 6px 14px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  font-size: 13px;
+}
+.session-options-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+.session-options-primary:disabled {
+  opacity: 0.45;
+}
+.session-options-quiet {
+  background: var(--control-fill);
+  color: var(--tx);
+}
+.session-options-quiet:disabled {
+  opacity: 0.45;
+}
+@media (max-width: 560px), (pointer: coarse) {
+  .session-options-overlay {
+    place-items: end center;
+    padding: 0;
+  }
+  .session-options-sheet {
+    width: 100%;
+    max-height: min(92dvh, 760px);
+    border-radius: 16px 16px 0 0;
+  }
+  .session-options-primary,
+  .session-options-quiet {
+    min-height: 44px;
+  }
+}
