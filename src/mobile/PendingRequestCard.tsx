@@ -22,6 +22,7 @@
 // 换卡之前秘密也不残留在 DOM。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
+import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import i18n from "@/i18n";
 import {
   codexCapabilityTier,
@@ -687,6 +688,157 @@ export default function PendingRequestCard({
             : "mobile.codex.pending.titleUnsupported";
   const tone = request.kind === "user_input" ? "question" : operable ? "approve" : "neutral";
   const toneStyle = toneTokens(tone);
+  /** T14：等待回执 / 失败 / 结果未知共用同一底部反馈位。 */
+  const noteTone: "error" | "warning" | "muted" =
+    error !== null
+      ? "error"
+      : receipt?.delivery === "unknown_delivery" || verifying || outcomeUnknown
+        ? "warning"
+        : "muted";
+  /** 导航保持可用：写锁/提交中/核对中都不挡本地回看翻页（既有 M5 语义）；
+   *  是否允许「前进」由当前题是否已答单独门控。 */
+  const actionRow =
+    operable || (isInput && onLocalSkip) ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {operable &&
+          (isInput ? (
+            <>
+              {multiQuestion && (
+                <QuestionNavigation
+                  current={safeIndex}
+                  total={questionCount}
+                  mode={questionCount > 3 ? "steps" : "host"}
+                  onPrev={
+                    safeIndex > 0 ? () => setQuestionIndex(Math.max(0, safeIndex - 1)) : undefined
+                  }
+                  onNext={
+                    safeIndex < questionCount - 1
+                      ? () => setQuestionIndex(safeIndex + 1)
+                      : undefined
+                  }
+                  onSelect={(next) => setQuestionIndex(Math.min(questionCount - 1, next))}
+                  nextDisabled={!currentAnswered}
+                  prevLabel={i18n.t("mobile.codex.pending.prev")}
+                  nextLabel={i18n.t("mobile.codex.pending.next")}
+                  prevTestId="codex-pending-prev"
+                  nextTestId="codex-pending-next"
+                  stepTestIdPrefix="codex-pending-step"
+                  className="w-full"
+                />
+              )}
+              {(!multiQuestion || safeIndex === questionCount - 1) && (
+                <button
+                  type="button"
+                  data-testid="codex-pending-submit"
+                  disabled={disabled || !canSubmitCurrentPage}
+                  onClick={() => {
+                    void respond("answer");
+                  }}
+                  className="rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
+                >
+                  {multiQuestion
+                    ? i18n.t("mobile.codex.pending.submitAll", { count: questionCount })
+                    : i18n.t("mobile.codex.pending.submit")}
+                </button>
+              )}
+              {multiQuestion && (
+                <span className="text-[10px] text-[var(--mut)]">
+                  {i18n.t("mobile.codex.pending.groupHint")}
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              {showApprove && (
+                <button
+                  type="button"
+                  data-testid="codex-pending-approve"
+                  disabled={disabled}
+                  onClick={() => {
+                    void respond("approve");
+                  }}
+                  className="rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
+                >
+                  {i18n.t("mobile.codex.pending.approve")}
+                </button>
+              )}
+              {showDecline && (
+                <button
+                  type="button"
+                  data-testid="codex-pending-reject"
+                  disabled={disabled}
+                  onClick={() => {
+                    void respond("reject");
+                  }}
+                  className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
+                >
+                  {i18n.t("mobile.codex.pending.reject")}
+                </button>
+              )}
+              {/* 未知 build（无真机审批证据）只给「终止本轮」：cancel 语义 = 拒绝并立即
+                中断，与服务端 allowedDecisions 一一对应 */}
+              {showCancel && (
+                <button
+                  type="button"
+                  data-testid="codex-pending-cancel-turn"
+                  disabled={disabled}
+                  onClick={() => {
+                    // R08：终止本轮必须发 cancel（后端 Reject→decline、Cancel→
+                    // interrupt 语义）；发 reject 只会拒绝请求、回合继续。
+                    void respond("cancel");
+                  }}
+                  className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
+                >
+                  {i18n.t("mobile.codex.pending.cancelTurn")}
+                </button>
+              )}
+            </>
+          ))}
+        {isInput && onLocalSkip && (
+          <button
+            type="button"
+            data-testid="codex-pending-local-skip"
+            onClick={onLocalSkip}
+            className="rounded-full border border-[var(--bd)] px-3 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t("mobile.codex.pending.localSkip")}
+          </button>
+        )}
+      </div>
+    ) : undefined;
+  /** 底注：回执分诊 / 错误。unknown 文案指向 Desktop 核对——本组件**没有**
+      任何「重试」按钮（S5 红线，PendingRequestCard.test 逐字锁定）。
+      R12：核对中/结果未知（网络异常后的只读核对）也在此如实呈现 */
+  const footer = (
+    <>
+      {isInput && busy && !verifying && (
+        <QuestionStatus tone="waiting" testId="codex-pending-submitting">
+          {i18n.t("mobile.codex.pending.submitting")}
+        </QuestionStatus>
+      )}
+      {(receipt !== null || error !== null || verifying || outcomeUnknown) && (
+        <QuestionStatus tone={noteTone} testId="codex-pending-note" className="mt-2">
+          {error !== null
+            ? error
+            : receipt !== null
+              ? receiptCopy(receipt)
+              : verifying
+                ? i18n.t("mobile.codex.pending.verifying")
+                : i18n.t("mobile.codex.pending.unknownDelivery")}
+        </QuestionStatus>
+      )}
+      {outcomeUnknown && !verifying && hasActionAnchor && (
+        <button
+          type="button"
+          data-testid="codex-pending-verify"
+          onClick={() => void reverify()}
+          className="mt-1 text-xs text-[var(--mut)] underline"
+        >
+          {i18n.t("mobile.codex.pending.verify")}
+        </button>
+      )}
+    </>
+  );
 
   return (
     <InteractiveCard
@@ -700,6 +852,8 @@ export default function PendingRequestCard({
           {request.requestKey} · Desktop
         </span>
       }
+      actions={actionRow}
+      footer={footer}
     >
       {/* 主体：命令 / 权限摘要 / 逐题作答 */}
       {request.command && (
@@ -771,12 +925,13 @@ export default function PendingRequestCard({
       )}
 
       {multiQuestion && operable && (
-        <p data-testid="codex-pending-progress" className="mt-2 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.codex.pending.progress", {
-            current: safeIndex + 1,
-            total: questionCount,
-          })}
-        </p>
+        <QuestionProgress
+          current={safeIndex + 1}
+          total={questionCount}
+          format="compact"
+          testId="codex-pending-progress"
+          className="mt-2"
+        />
       )}
       {isInput &&
         operable &&
@@ -804,20 +959,19 @@ export default function PendingRequestCard({
                 {q.options.map((o, i) => (
                   <label
                     key={`${o.label}-${i}`}
-                    className={`flex items-start gap-2 rounded-lg px-2.5 py-1.5 text-xs ${toneStyle.action}`}
+                    className={`flex min-h-11 items-start gap-2 rounded-lg px-2.5 py-1.5 text-xs focus-within:ring-2 focus-within:ring-[var(--btnp)] ${
+                      sel.includes(o.label)
+                        ? "bg-[var(--btnp)]/15 ring-1 ring-[var(--btnp)]"
+                        : "bg-[var(--btnp)]/5 hover:bg-[var(--btnp)]/10"
+                    }`}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-semibold ${toneStyle.badge} ${toneStyle.title}`}
-                    >
-                      {i + 1}
-                    </span>
                     <input
                       type={multi ? "checkbox" : "radio"}
                       name={`codex-q-${q.id}`}
                       data-testid={`codex-q-${q.id}-opt-${i}`}
                       checked={sel.includes(o.label)}
                       disabled={disabled}
+                      className="mt-1 h-3.5 w-3.5 shrink-0 accent-[var(--btnp)]"
                       onChange={() => {
                         // R14：单值策略 = 选中即替换；多值策略 = 切换且不超上限。
                         markSecretDraft(q);
@@ -839,10 +993,18 @@ export default function PendingRequestCard({
                         });
                       }}
                     />
-                    <span>
-                      {o.label}
+                    <span
+                      aria-hidden="true"
+                      className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-semibold ${toneStyle.badge} ${toneStyle.title}`}
+                    >
+                      {i + 1}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block font-medium text-[var(--tx)]">{o.label}</span>
                       {o.description && (
-                        <span className="text-[var(--mut)]">（{o.description}）</span>
+                        <span className="mt-0.5 block text-[10px] text-[var(--mut)]">
+                          {o.description}
+                        </span>
                       )}
                     </span>
                   </label>
@@ -898,11 +1060,6 @@ export default function PendingRequestCard({
             {i18n.t("mobile.codex.pending.incomplete", { n: unanswered.length })}
           </p>
         )}
-      {isInput && busy && !verifying && (
-        <p role="status" className="mt-1 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.codex.pending.submitting")}
-        </p>
-      )}
       {writeLocked && operable && (
         <p
           data-testid="codex-pending-writelocked"
@@ -910,151 +1067,6 @@ export default function PendingRequestCard({
         >
           {i18n.t("mobile.codex.pending.writeLocked")}
         </p>
-      )}
-
-      {/* 动作区：command/permissions 两按钮；user_input 提交；unsupported 无按钮 */}
-      {(operable || (isInput && onLocalSkip)) && (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          {operable &&
-            (isInput ? (
-              <>
-                {multiQuestion && safeIndex > 0 && (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-prev"
-                    onClick={() => setQuestionIndex((value) => Math.max(0, value - 1))}
-                    className="rounded-full border border-[var(--bd)] px-3 py-0.5 text-xs"
-                  >
-                    {i18n.t("mobile.codex.pending.prev")}
-                  </button>
-                )}
-                {multiQuestion && safeIndex < questionCount - 1 ? (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-next"
-                    disabled={!currentAnswered}
-                    onClick={() => {
-                      if (currentAnswered) {
-                        setQuestionIndex(Math.min(questionCount - 1, safeIndex + 1));
-                      }
-                    }}
-                    className="rounded-full bg-[var(--btnp)] px-3 py-0.5 text-xs text-[var(--btnpt)] disabled:opacity-40"
-                  >
-                    {i18n.t("mobile.codex.pending.next")}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-submit"
-                    disabled={disabled || !canSubmitCurrentPage}
-                    onClick={() => {
-                      void respond("answer");
-                    }}
-                    className="rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
-                  >
-                    {multiQuestion
-                      ? i18n.t("mobile.codex.pending.submitAll", { count: questionCount })
-                      : i18n.t("mobile.codex.pending.submit")}
-                  </button>
-                )}
-                {multiQuestion && (
-                  <span className="text-[10px] text-[var(--mut)]">
-                    {i18n.t("mobile.codex.pending.groupHint")}
-                  </span>
-                )}
-              </>
-            ) : (
-              <>
-                {showApprove && (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-approve"
-                    disabled={disabled}
-                    onClick={() => {
-                      void respond("approve");
-                    }}
-                    className="rounded-full bg-emerald-500/15 px-3 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
-                  >
-                    {i18n.t("mobile.codex.pending.approve")}
-                  </button>
-                )}
-                {showDecline && (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-reject"
-                    disabled={disabled}
-                    onClick={() => {
-                      void respond("reject");
-                    }}
-                    className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
-                  >
-                    {i18n.t("mobile.codex.pending.reject")}
-                  </button>
-                )}
-                {/* 未知 build（无真机审批证据）只给「终止本轮」：cancel 语义 = 拒绝并立即
-                  中断，与服务端 allowedDecisions 一一对应 */}
-                {showCancel && (
-                  <button
-                    type="button"
-                    data-testid="codex-pending-cancel-turn"
-                    disabled={disabled}
-                    onClick={() => {
-                      // R08：终止本轮必须发 cancel（后端 Reject→decline、Cancel→
-                      // interrupt 语义）；发 reject 只会拒绝请求、回合继续。
-                      void respond("cancel");
-                    }}
-                    className="rounded-full bg-rose-500/15 px-3 py-0.5 text-xs text-rose-800 disabled:opacity-40 dark:bg-rose-400/15 dark:text-rose-300"
-                  >
-                    {i18n.t("mobile.codex.pending.cancelTurn")}
-                  </button>
-                )}
-              </>
-            ))}
-          {isInput && onLocalSkip && (
-            <button
-              type="button"
-              data-testid="codex-pending-local-skip"
-              onClick={onLocalSkip}
-              className="rounded-full border border-[var(--bd)] px-3 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t("mobile.codex.pending.localSkip")}
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* 底注：回执分诊 / 错误。unknown 文案指向 Desktop 核对——本组件**没有**
-          任何「重试」按钮（S5 红线，PendingRequestCard.test 逐字锁定）。
-          R12：核对中/结果未知（网络异常后的只读核对）也在此如实呈现 */}
-      {(receipt !== null || error !== null || verifying || outcomeUnknown) && (
-        <p
-          data-testid="codex-pending-note"
-          className={`mt-1 text-xs ${
-            error !== null
-              ? "text-rose-700 dark:text-rose-300"
-              : receipt?.delivery === "unknown_delivery" || verifying || outcomeUnknown
-                ? "text-amber-700 dark:text-amber-400"
-                : "text-slate-600 dark:text-slate-300"
-          }`}
-        >
-          {error !== null
-            ? error
-            : receipt !== null
-              ? receiptCopy(receipt)
-              : verifying
-                ? i18n.t("mobile.codex.pending.verifying")
-                : i18n.t("mobile.codex.pending.unknownDelivery")}
-        </p>
-      )}
-      {outcomeUnknown && !verifying && hasActionAnchor && (
-        <button
-          type="button"
-          data-testid="codex-pending-verify"
-          onClick={() => void reverify()}
-          className="mt-1 text-xs text-[var(--mut)] underline"
-        >
-          {i18n.t("mobile.codex.pending.verify")}
-        </button>
       )}
     </InteractiveCard>
   );

@@ -65,6 +65,7 @@ import i18n from "@/i18n";
 import { formatInvokeError } from "@/lib/invokeError";
 import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
+import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import {
   ApiError,
   fetchSessionQuestion,
@@ -945,9 +946,9 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             ))}
           </ol>
         </div>
-        <p data-testid="question-tool-readonly-hint" className="mt-1.5 text-xs text-[var(--tx)]">
+        <QuestionStatus tone="history" testId="question-tool-readonly-hint" className="mt-1.5">
           {i18n.t("mobile.question.toolReadonlyHint")}
-        </p>
+        </QuestionStatus>
       </InteractiveCard>
     );
   }
@@ -1120,9 +1121,9 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               </li>
             ))}
           </ol>
-          <p data-testid="question-readonly-hint" className="mt-1.5 text-xs text-[var(--tx)]">
+          <QuestionStatus tone="history" testId="question-readonly-hint" className="mt-1.5">
             {i18n.t("mobile.question.answerInTerminal")}
-          </p>
+          </QuestionStatus>
         </InteractiveCard>
       );
     }
@@ -1131,35 +1132,75 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
 
     const multiFooter = (
       <>
+        {busy && inProgress !== null && (
+          <QuestionStatus
+            tone="waiting"
+            testId="question-progress"
+            dataAttributes={{ stage: inProgress }}
+            className="mt-1.5 font-medium"
+          >
+            {questionStageProgress(inProgress)}
+          </QuestionStatus>
+        )}
         {error !== null && (
-          <p data-testid="question-error" className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+          <QuestionStatus tone="error" testId="question-error">
             {error}
-          </p>
+          </QuestionStatus>
         )}
         {abortedStage !== null && (
-          <p
-            data-testid="question-aborted"
-            className="mt-1 text-xs text-amber-700 dark:text-amber-400"
-          >
+          <QuestionStatus tone="warning" testId="question-aborted">
             {i18n.t("mobile.question.stuckAtStage", {
               stage:
                 abortedStage in QUESTION_STAGE_LABEL_KEYS
                   ? questionStageLabel(abortedStage)
                   : abortedStage,
             })}
-          </p>
+          </QuestionStatus>
         )}
         {sent && (
-          <p
-            data-testid="question-sent"
-            className="mt-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400"
-          >
+          <QuestionStatus tone="success" testId="question-sent">
             {i18n.t("mobile.question.keySent")}
-          </p>
+          </QuestionStatus>
         )}
       </>
     );
     if (mqIndex >= questions.length) {
+      const confirmFooter = (
+        <>
+          {multiFooter}
+          {!sent && (
+            <div className="mt-2 space-y-1.5">
+              <button
+                type="button"
+                data-testid="question-confirm-submit"
+                disabled={busy}
+                onClick={() => handleAnswer("submit")}
+                className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.submitAnswers")}
+              </button>
+              <button
+                type="button"
+                data-testid="question-confirm-back"
+                disabled={busy}
+                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
+                className="w-full rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.backToPrev")}
+              </button>
+              <button
+                type="button"
+                data-testid="question-confirm-cancel"
+                disabled={busy}
+                onClick={() => handleAnswer("cancel")}
+                className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-xs text-[var(--mut)] hover:bg-[var(--cb)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.question.cancelInterrupt")}
+              </button>
+            </div>
+          )}
+        </>
+      );
       return (
         <InteractiveCard
           tone="question"
@@ -1167,8 +1208,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           mode="multi-confirm"
           pulsing={false}
           title={i18n.t("mobile.question.countConfirm", { count: questions.length })}
-          footer={multiFooter}
+          footer={confirmFooter}
         >
+          <QuestionProgress
+            current={questions.length}
+            total={questions.length}
+            testId="question-step-progress"
+            className="mt-1"
+          />
           <p data-testid="question-confirm-hint" className="mt-1 text-xs text-[var(--tx)]">
             {i18n.t("mobile.question.confirmHint")}
           </p>
@@ -1225,37 +1272,6 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               {i18n.t("mobile.question.reviewAuthoritative")}
             </p>
           </div>
-          {!sent && (
-            <div className="mt-2 space-y-1.5">
-              <button
-                type="button"
-                data-testid="question-confirm-submit"
-                disabled={busy}
-                onClick={() => handleAnswer("submit")}
-                className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.submitAnswers")}
-              </button>
-              <button
-                type="button"
-                data-testid="question-confirm-back"
-                disabled={busy}
-                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
-                className="w-full rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.backToPrev")}
-              </button>
-              <button
-                type="button"
-                data-testid="question-confirm-cancel"
-                disabled={busy}
-                onClick={() => handleAnswer("cancel")}
-                className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-xs text-[var(--mut)] hover:bg-[var(--cb)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.cancelInterrupt")}
-              </button>
-            </div>
-          )}
         </InteractiveCard>
       );
     }
@@ -1266,6 +1282,41 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     // toggle 双 enter 语义编排定案）；kimi/codex 多选形态未取证，两旗皆缺 → 不渲染。
     const multiFreeTextEnabled =
       info.freeText === true && (info.navBoth === true || info.multiFreeText === true);
+    // T14：题目导航进统一底部位。终端只能按宿主契约顺序 advance——**不提供直接
+    // 跳题按钮**（mode 默认 host）；advance 能力位缺失时保留终端引导、不假装能发。
+    const multiCurrentFooter = (
+      <>
+        {multiFooter}
+        {!sent && info.advance === true && (
+          <QuestionNavigation
+            current={mqIndex}
+            total={questions.length}
+            showPrev={mqIndex > 0}
+            onPrev={
+              mqIndex > 0
+                ? () => handleAnswer("advance", undefined, undefined, undefined, "prev")
+                : undefined
+            }
+            onNext={() => handleAnswer("advance", undefined, undefined, undefined, "next")}
+            disabled={busy}
+            prevLabel={i18n.t("mobile.question.prev")}
+            nextLabel={i18n.t("mobile.question.next")}
+            nextSuffix={
+              mqIndex < questions.length - 1 ? "" : i18n.t("mobile.question.nextConfirmSuffix")
+            }
+            prevTestId="question-nav-prev"
+            nextTestId="question-multi-advance"
+          />
+        )}
+        {!sent && info.advance !== true && (
+          <QuestionStatus tone="muted" testId="question-multi-advance-unavailable" className="mt-2">
+            {q.multiSelect
+              ? i18n.t("mobile.question.advanceUnavailableMulti")
+              : i18n.t("mobile.question.advanceUnavailable")}
+          </QuestionStatus>
+        )}
+      </>
+    );
     return (
       <InteractiveCard
         tone="question"
@@ -1273,8 +1324,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
         mode="multi"
         pulsing={false}
         title={i18n.t("mobile.question.countAt", { count: questions.length, index: mqIndex + 1 })}
-        footer={multiFooter}
+        footer={multiCurrentFooter}
       >
+        <QuestionProgress
+          current={mqIndex + 1}
+          total={questions.length}
+          testId="question-step-progress"
+          className="mt-1"
+        />
         {/* T04（spec §3.3）：题干文字跟随字号档位（与异步题卡同口径） */}
         <div data-font-scale={fontScale}>
           <p data-testid="question-multi-current" className="mt-1 text-xs text-[var(--tx)]">
@@ -1314,83 +1371,26 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             const selectedHere = !q.multiSelect && mqSelected[mqIndex] === i;
             const activeHere = checkedHere || selectedHere;
             return (
-              <button
+              <QuestionChoiceRow
                 key={`mq-${mqIndex}-${i}`}
-                type="button"
-                data-testid={`question-multi-option-${i}`}
-                data-checked={activeHere ? "true" : undefined}
+                index={i}
+                label={o.label}
+                description={o.description}
+                checked={activeHere}
+                multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
                 disabled={busy || sent}
+                testId={`question-multi-option-${i}`}
                 onClick={() =>
                   handleAnswer(q.multiSelect ? "toggle" : "select", i, undefined, mqIndex)
                 }
-                className={`w-full rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--btnp)]/20 disabled:opacity-40 dark:hover:bg-[var(--btnp)] ${
-                  activeHere
-                    ? "bg-[var(--btnp)]/25 text-[var(--tx)]"
-                    : "bg-[var(--btnp)]/10 text-[var(--tx)]"
-                }`}
-              >
-                <span className="mr-1.5 rounded bg-[var(--btnp)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--btnpt)]">
-                  {i + 1}
-                </span>
-                {q.multiSelect && (
-                  <span className="mr-1 font-mono text-[10px]">{checkedHere ? "[✓]" : "[ ]"}</span>
-                )}
-                {o.label}
-                {!q.multiSelect && selectedHere && (
-                  <span className="ml-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                    ✓
-                  </span>
-                )}
-                {o.description !== "" && (
-                  <span className="ml-1 text-[10px] text-[var(--mut)]">{o.description}</span>
-                )}
-              </button>
+              />
             );
           })}
         </div>
-        {/* **◀/→ 切题导航**（2026-10-02 ←/→ 双向；2026-10-05 opencode 接入）：
-            prev/next 都发方向语义——claude=←/→ 方向键；opencode=tab 前向循环
-            （next=tab×1；prev=tab×(总页数-1) 前向循环等效回退，全部已验证键）。
-            第 1 题隐藏上一题、确认页隐藏下一题。`advance` 旗标未下发的工具
-            （kimi/codex 切页键未验）不渲染按钮、改渲染终端引导——不假装能发。 */}
-        {!sent && info.advance === true && (
-          <div className="mt-2 flex gap-1.5">
-            {mqIndex > 0 && (
-              <button
-                type="button"
-                data-testid="question-nav-prev"
-                disabled={busy}
-                onClick={() => handleAnswer("advance", undefined, undefined, undefined, "prev")}
-                className="flex-1 rounded-full bg-[var(--btnp)]/10 px-3 py-1.5 text-xs text-[var(--tx)] hover:bg-[var(--btnp)]/20 disabled:opacity-40"
-              >
-                {i18n.t("mobile.question.prev")}
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="question-multi-advance"
-              disabled={busy}
-              onClick={() => handleAnswer("advance", undefined, undefined, undefined, "next")}
-              className="flex-1 rounded-full bg-[var(--btnp)] px-3 py-1.5 text-xs font-medium text-[var(--btnpt)] hover:bg-[var(--btnp)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.question.next")}
-              {mqIndex < questions.length - 1 ? "" : i18n.t("mobile.question.nextConfirmSuffix")}
-            </button>
-          </div>
-        )}
         {/* **多选自由作答**（2026-10-02）：内联编辑编排——打字 → 屏读核验勾选保持 →
             零后续键（回车会取消勾选）。发送后卡面记录文本，切题时终端自然保存。 */}
         {multiFreeTextEnabled && !sent && renderMultiFreeText(mqIndex)}
-        {!sent && info.advance !== true && (
-          <p
-            data-testid="question-multi-advance-unavailable"
-            className="mt-2 text-xs text-[var(--mut)]"
-          >
-            {q.multiSelect
-              ? i18n.t("mobile.question.advanceUnavailableMulti")
-              : i18n.t("mobile.question.advanceUnavailable")}
-          </p>
-        )}
       </InteractiveCard>
     );
   }
@@ -1415,6 +1415,79 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     info.freeText === true &&
     q.multiSelect &&
     (info.navBoth === true || info.multiFreeText === true);
+  // T14：进行中 / 失败 / 中止 / 已发送与确认动作统一放进底部位——反馈不再散落在
+  // 题干与选项之间；自由输入仍紧随选项（spec §8.5）。
+  const singleFooter = (
+    <>
+      {busy && inProgress !== null && (
+        <QuestionStatus
+          tone="waiting"
+          testId="question-progress"
+          dataAttributes={{ stage: inProgress }}
+          className="mt-1.5 font-medium"
+        >
+          <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
+          {questionStageProgress(inProgress)}
+        </QuestionStatus>
+      )}
+      {error !== null && (
+        <QuestionStatus tone="error" testId="question-error">
+          {/* 中止（阶段机）时把「卡在哪一段」放在原因之前——用户第一眼要知道停在哪 */}
+          {abortedStage !== null && (
+            <span data-testid="question-aborted-stage" className="font-medium">
+              {i18n.t("mobile.question.abortedAt", { stage: questionStageLabel(abortedStage) })}
+            </span>
+          )}
+          {error}
+        </QuestionStatus>
+      )}
+      {abortedStage !== null && (
+        <QuestionStatus tone="warning" testId="question-aborted-hint">
+          {i18n.t("mobile.question.abortedHint")}
+        </QuestionStatus>
+      )}
+      {sent && (
+        <>
+          <QuestionStatus tone="success" testId="question-sent" className="font-medium">
+            {/* 阶段机动作走完整条闭环 → 追加「已走完提交闭环」；单键动作与走完整条的
+                都保留「已发送按键」这句主文案（既有用例与用户习惯都认它）。 */}
+            {i18n.t("mobile.question.keySent")}
+            {verified !== null && i18n.t("mobile.question.closureDone")}
+          </QuestionStatus>
+          {/* **终态回执核验**的三态（丁T5）：true 不额外提示；false/未核验要如实说 */}
+          {verified === false && (
+            <QuestionStatus tone="warning" testId="question-verified-unseen">
+              {i18n.t("mobile.question.verifiedUnseen")}
+            </QuestionStatus>
+          )}
+        </>
+      )}
+      {!sent && (
+        <div className="mt-2 space-y-1.5">
+          {q.multiSelect && (
+            <button
+              type="button"
+              data-testid="question-submit"
+              disabled={busy || checked.size === 0}
+              onClick={() => handleAnswer("submit")}
+              className="w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.submitChecked")}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="question-cancel"
+            disabled={busy}
+            onClick={() => handleAnswer("cancel")}
+            className="w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--mut)] disabled:opacity-40"
+          >
+            {i18n.t("mobile.question.cancelInterrupt")}
+          </button>
+        </div>
+      )}
+    </>
+  );
 
   return (
     <InteractiveCard
@@ -1432,63 +1505,15 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           </span>
         ) : null
       }
+      footer={singleFooter}
     >
+      <QuestionProgress current={1} total={1} testId="question-step-progress" className="mt-1" />
       {/* T04（spec §3.3）：题干文字跟随字号档位（与异步题卡同口径） */}
       <div data-font-scale={fontScale}>
         <p data-testid="question-text" className="mt-1 text-sm text-[var(--tx)]">
           {q.question}
         </p>
       </div>
-      {/* **进行中态**（丁T5 §2.3）——替代「已发送按键」：提交/自由作答的整条闭环是
-          一次同步请求，期间显示「正在做什么」（段名文案），请求返回后本块消失。 */}
-      {busy && inProgress !== null && (
-        <p
-          data-testid="question-progress"
-          data-stage={inProgress}
-          className="mt-1.5 text-xs font-medium text-[var(--tx)]"
-        >
-          <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
-          {questionStageProgress(inProgress)}
-        </p>
-      )}
-      {error !== null && (
-        <p data-testid="question-error" className="mt-1 text-xs text-rose-600 dark:text-rose-400">
-          {/* 中止（阶段机）时把「卡在哪一段」放在原因之前——用户第一眼要知道停在哪 */}
-          {abortedStage !== null && (
-            <span data-testid="question-aborted-stage" className="font-medium">
-              {i18n.t("mobile.question.abortedAt", { stage: questionStageLabel(abortedStage) })}
-            </span>
-          )}
-          {error}
-        </p>
-      )}
-      {abortedStage !== null && (
-        <p
-          data-testid="question-aborted-hint"
-          className="mt-1 text-xs text-amber-700 dark:text-amber-400"
-        >
-          {i18n.t("mobile.question.abortedHint")}
-        </p>
-      )}
-      {sent && (
-        <div className="mt-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-          <p data-testid="question-sent">
-            {/* 阶段机动作走完整条闭环 → 追加「已走完提交闭环」；单键动作与走完整条的
-                都保留「已发送按键」这句主文案（既有用例与用户习惯都认它）。 */}
-            {i18n.t("mobile.question.keySent")}
-            {verified !== null && i18n.t("mobile.question.closureDone")}
-          </p>
-          {/* **终态回执核验**的三态（丁T5）：true 不额外提示；false/未核验要如实说 */}
-          {verified === false && (
-            <p
-              data-testid="question-verified-unseen"
-              className="mt-1 text-amber-700 dark:text-amber-400"
-            >
-              {i18n.t("mobile.question.verifiedUnseen")}
-            </p>
-          )}
-        </div>
-      )}
       {!sent && (
         <>
           {/* T04（spec §3.3）：选项文字跟随字号档位；按钮 padding 保持 px 不缩放点击面积 */}
@@ -1501,32 +1526,13 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 description={o.description}
                 checked={q.multiSelect && checked.has(i)}
                 multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
                 disabled={busy}
                 testId={`question-option-${i}`}
                 onClick={() => handleAnswer(q.multiSelect ? "toggle" : "select", i)}
               />
             ))}
           </div>
-          {q.multiSelect && (
-            <button
-              type="button"
-              data-testid="question-submit"
-              disabled={busy || checked.size === 0}
-              onClick={() => handleAnswer("submit")}
-              className="mt-2 w-full rounded-full bg-[var(--btnp)] px-3 py-1.5 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40"
-            >
-              {i18n.t("mobile.question.submitChecked")}
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="question-cancel"
-            disabled={busy}
-            onClick={() => handleAnswer("cancel")}
-            className="mt-1.5 w-full rounded-full bg-[var(--cb)] px-3 py-1.5 text-sm text-[var(--mut)] disabled:opacity-40"
-          >
-            {i18n.t("mobile.question.cancelInterrupt")}
-          </button>
           {/* ===== 丁T5 §2.4：卡内自由作答输入框（入口 1；仅单题卡，本分支恒单题）===== */}
           {info.screen?.noteText != null && info.screen.noteText !== "" && (
             // **终端 notes 行屏读回显**（2026-10-10 用户指令：note 位置但凡有输入，
@@ -1623,14 +1629,14 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           ) : multiFreeTextEnabled ? (
             renderMultiFreeText(0)
           ) : (
-            <p data-testid="question-freeform-hint" className="mt-1.5 text-xs text-[var(--mut)]">
+            <QuestionStatus tone="muted" testId="question-freeform-hint" className="mt-1.5">
               {/* 降级文案**说清是哪种限制**（两种成因用户动作相同——都去终端——但原因
                   不同，写清楚能少一次困惑）：① 多选题 → 「多选卡」限制（复评 F6-3，
                   题目形态维度）；② 工具未定案 → 「该工具尚未实测」（§2.8，工具维度）。 */}
               {q.multiSelect
                 ? i18n.t("mobile.question.freeformUnavailableMulti")
                 : i18n.t("mobile.question.freeformUnavailableTool")}
-            </p>
+            </QuestionStatus>
           )}
         </>
       )}

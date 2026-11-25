@@ -2547,7 +2547,14 @@
       "answerNoQuestion": "No question is waiting for an answer right now",
       "answerMultiQuestions": "Multiple questions — please answer in the terminal",
       "answerToolReadonly": "Remote answering is not verified for this tool yet — please answer in the terminal",
-      "answerBadIndex": "Invalid option index — refresh and try again"
+      "answerBadIndex": "Invalid option index — refresh and try again",
+      "navAria": "Question navigation",
+      "navStepAria": "Question {{index}}",
+      "navReadonly": "Question {{current}} of {{total}} (read-only)",
+      "stepProgress": "Question {{current}} of {{total}}",
+      "singleStep": "Single question",
+      "ariaSingle": "Single choice",
+      "ariaMulti": "Multiple choice"
     },
     "pair": {
       "title": "Tuvis Remote Access",
@@ -2876,6 +2883,7 @@
         "submitFailed": "Submit failed: {{message}}",
         "groupDone": "This group is complete",
         "groupHint": "{{total}} questions; switching only keeps drafts locally — nothing is sent until the final click.",
+        "stackAllVisible": "Whole group in one view — every question can be answered here",
         "queuePausedNote": "The earlier message queue is paused; this answer is not affected.",
         "historyTitle": "{{count}} historical question(s) to review",
         "historyUnconfirmed": "Cannot confirm whether it was answered (no auto-resend)",

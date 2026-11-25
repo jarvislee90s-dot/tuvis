@@ -2547,7 +2547,14 @@
       "answerNoQuestion": "当前没有待回答的问题",
       "answerMultiQuestions": "多个问题请回到终端完成作答",
       "answerToolReadonly": "该工具的远程作答尚未实测，请在终端完成作答",
-      "answerBadIndex": "选项序号无效，请刷新后重试"
+      "answerBadIndex": "选项序号无效，请刷新后重试",
+      "navAria": "题目导航",
+      "navStepAria": "第 {{index}} 题",
+      "navReadonly": "第 {{current}} / {{total}} 题（只读）",
+      "stepProgress": "第 {{current}} / {{total}} 题",
+      "singleStep": "单题",
+      "ariaSingle": "单选",
+      "ariaMulti": "多选"
     },
     "pair": {
       "title": "兔维斯 远程接入",
@@ -2876,6 +2883,7 @@
         "submitFailed": "提交失败：{{message}}",
         "groupDone": "本组已完成",
         "groupHint": "共 {{total}} 题；翻题只保存本页草稿，最后一次点击才提交。",
+        "stackAllVisible": "整组纵排：全部题目可直接作答",
         "queuePausedNote": "此前的消息队列已暂停；不影响本次答题。",
         "historyTitle": "历史待核对 {{count}} 题",
         "historyUnconfirmed": "无法确认是否已回答（不会自动重发）",
