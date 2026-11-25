@@ -42,7 +42,8 @@ export function collapsedLabel(m: { kind: string; toolName?: string | null }): s
 //   user（回合起点），才折叠。缺身份/混身份/窗口从回合中间开始 → 整段降级为
 //   逐条消息，保持原顺序与逐工具折叠（不猜）。
 // - 终态只做白名单：completed / failed / interrupted / cancelled / inProgress
-//   原样识别；未知值、缺值、同回合冲突一律 null（不伪造成成功）。
+//   原样识别；以同回合**可见窗口内最新一条消息**的 turnStatus 为权威（旧缓存
+//   inProgress 不压过新 failed）；最新缺值/未知 → null（不回溯旧值、不猜）。
 // - 时长只接受调用方显式提供的可靠值；绝不按 ts 或当前时间推算，缺失即省略。
 //
 // 状态键（Task 16 决策）：sessionId + turnId + 段序号；内层条目 = 段键 + 条目序号。
@@ -108,7 +109,7 @@ export interface TurnActivitySegmentRow<M extends TurnActivityMessage> {
   /** 1 起，仅统计本回合在可见窗口内成功投影的执行段。 */
   segmentIndex: number;
   messages: readonly M[];
-  /** 白名单终态；缺值/冲突/未知 → null。 */
+  /** 白名单终态；以同回合最新可见消息为权威；最新缺值/未知 → null。 */
   status: TurnActivityStatus | null;
   /** 调用方显式提供的可靠时长；缺失/非法 → null（绝不用当前时间补）。 */
   durationMs: number | null;
