@@ -1563,9 +1563,17 @@ impl ActionStore {
     }
 
     /// 该 Thread 全部在册屏障的 action_id（队列视图 `blockedActionIds`——人工解除
-    /// 端点的靶向清单，前端按钮据此逐个 force-continue）。
+    /// 端点的靶向清单，前端按钮据此逐个解除）。
     pub fn barrier_action_ids(&self, key: &ThreadKey) -> Result<Vec<String>, StoreError> {
         self.with(|c| dao::barrier_action_ids_conn(c, &key.thread_id).map_err(db_err))
+    }
+
+    /// D23（2026-11-26 复审裁决）：自动接力未决未知闸——本 Thread 是否有「普通
+    /// 发送的 unknown、无回合身份、保守屏障在册且未人工解除」的行。`true` 时
+    /// `flush_thread` 必须停在队首之前（不得跳过它派后继）；手动发送/插队与
+    /// 其它 Thread 不受影响。详见 [`dao::unresolved_unknown_without_turn_conn`]。
+    pub fn has_unresolved_unknown_without_turn(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+        self.with(|c| dao::unresolved_unknown_without_turn_conn(c, &key.thread_id).map_err(db_err))
     }
 
     // ---- S2：打断后队列持久暂停 + 一次性越队授权 ----

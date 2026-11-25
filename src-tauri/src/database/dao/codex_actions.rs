@@ -2082,6 +2082,29 @@ pub(crate) fn force_release_barrier_conn(
     Ok(ForceReleaseRow::Released(released))
 }
 
+/// D23（2026-11-26 复审裁决）：自动接力的**未决未知闸**——本 Thread 是否存在
+/// 「普通发送的 unknown、无回合身份、保守屏障在册且未经人工解除」的行。
+///
+/// 该形态是 `turn_bindings`（P6）主动过滤掉的：无 turn 身份的 unknown 不能被
+/// 重建为「在飞回合」，否则线程会被**永久**冻结（连新消息也发不出去）。但 D23
+/// 要求「未知不得继续自动发送」——因此自动接力必须单独查这一读者，停在队首
+/// 之前；手动发送/插队与其它 Thread 不走本闸（P6/P11 liveness 保留）。
+/// 用户经既有 force-continue（`force_release_barrier_conn`）清屏障后本闸解除。
+pub(crate) fn unresolved_unknown_without_turn_conn(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_actions \
+ WHERE thread_id = ?1 AND kind = 'send' AND route = 'desktop_ipc' \
+ AND state = 'unknown' AND COALESCE(compat_outstanding, 0) = 1 \
+ AND (compat_turn_id IS NULL OR compat_turn_id = '') \
+ AND barrier_force_released_at IS NULL)",
+        [thread_id],
+        |r| r.get(0),
+    )
+}
+
 /// 该 Thread 全部在册屏障的 action_id（seq 序；队列视图 `blockedActionIds`——
 /// 人工解除端点的靶向清单，前端按钮据此逐个解除）。
 ///

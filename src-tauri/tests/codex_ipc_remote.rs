@@ -4325,12 +4325,21 @@ async fn p2_native_unknown_without_evidence_stays_frozen() {
         store.has_compat_fence(&f.thread_key()).unwrap(),
         "证据不足必须保持屏障（该条仍是未知、不被自动重发）"
     );
-    // P11（2026-10-31 用户裁决：「不能卡我其他流程」）：屏障只保护它自己那一行。
-    // 队列里那条内容完全不同的「排队消息」必须能正常接力——旧断言要求「零接力帧」
-    // 正是实机上「空闲也不发、队列永久停摆」的来源。
-    assert!(
-        count_start_turn_frames(&mut peer).await > 0,
-        "屏障不得冻结队列里其它消息的接力"
+    // D23（2026-11-26 复审裁决）：unknown 无回合身份且屏障未解除 → 本线程**自动
+    // 接力**必须停住（不得跳过它派后继）。P6/P11 的 liveness 保留给手动动作
+    //（`p2_unknown_residue_allows_explicit_prioritize`）与其它 Thread。
+    assert_eq!(
+        count_start_turn_frames(&mut peer).await,
+        0,
+        "未决 unknown 未解除前不得自动接力队列里的其它消息"
+    );
+    assert_eq!(
+        store
+            .next_queued(&f.thread_key())
+            .unwrap()
+            .map(|q| q.ctx.action_id),
+        Some("act-p2-q2".to_string()),
+        "排队消息保持 queued，等用户核对/解除"
     );
     f.state.codex_control.stop();
 }

@@ -786,23 +786,38 @@ async fn restart_reserved_becomes_unknown() {
         !head.client_message_id.is_empty(),
         "恢复保留账本持久化的原 client_message_id"
     );
-    // P11（2026-10-31 用户裁决：「不能卡我其他流程」）：屏障**只保护它自己那一行**
-    // ——`act-a` 是终态 unknown，本就不在队列里，永不会被重发；`act-b` 内容完全不同，
-    // 必须能正常接力。
-    // 变更说明：旧断言要求「整队冻结」，那是把单条疑点放大成整个会话停摆（实机
-    // 表现为空闲也不发）。现改为验证真正要守的不变量：**act-a 不被重发**。
-    let relayed = h.router.flush_thread(&h.key).await;
+    // D23（2026-11-26 复审裁决）：act-a 是未决 unknown（无回合身份、保守屏障
+    // 未解除）——自动接力必须停在 act-b 之前，零出站。这不是把 act-a 重发（它
+    // 不在队列、永不自动重发），而是「未知不得继续发送」；手动动作与其它线程
+    // 不走本闸（P6/P11 liveness）。
     assert!(
-        relayed.is_some(),
-        "历史 unknown 不得冻结队列接力（它自己不在队列、不可能被重发）"
+        h.router.flush_thread(&h.key).await.is_none(),
+        "未决 unknown 后本线程自动接力必须停住"
     );
+    assert_eq!(h.state_of("act-a"), ActionState::Unknown);
+    assert_eq!(h.state_of("act-b"), ActionState::Queued);
+    assert_eq!(h.dispatch.send_count(), 0, "未决 unknown 后零自动出站");
+
+    // 用户经既有 force-continue 解除 act-a 的保守屏障（核对后确认继续队列）。
+    match h.store.force_release_barrier("act-a", "dev-1").unwrap() {
+        BarrierRelease::Released { .. } | BarrierRelease::AlreadyReleased { .. } => {}
+        other => panic!("未决 unknown 应可人工解除：{other:?}"),
+    }
     assert_eq!(
         h.state_of("act-a"),
         ActionState::Unknown,
-        "act-a 仍是 unknown，绝不因接力被重发或改状态"
+        "人工解除只清屏障，不重写原 Unknown 事实"
     );
+    // 下一次自然事件恢复接力：派出的是队列里那条 act-b，不是 act-a。
+    let relayed = h
+        .router
+        .flush_thread(&h.key)
+        .await
+        .expect("解除未决 unknown 后应恢复接力");
+    assert!(matches!(relayed, RouterOutcome::Completed(_)));
     let sent = h.dispatch.recorded_composed();
     assert_eq!(sent, vec!["第二条"], "派出的是队列里那条 act-b，不是 act-a");
+    assert_eq!(h.state_of("act-b"), ActionState::Accepted);
 
     // 多轮对账仍不解锁"无 turn 身份"的保守屏障本身（C1.2 不变）
     for _ in 0..3 {
@@ -5542,7 +5557,9 @@ async fn d23_relay_claims_one_item_per_natural_turn() {
 }
 
 /// D23 接力不借用异步问答的 `steer` 语义：答案/审批/失败/断连/未知都不算自然
-/// 终态。这里用「B 派发结果未知」验证：C 永远留队，重启后也不拆发/重试。
+/// 终态。B 派发结果未知（无回合身份）→ C 留队；重启后 P6 不再把 B 重建为在飞
+/// 限制，但自动接力仍必须停住——不得因为「簿记里没有 B」就把 C 发出去。用户经
+/// 既有 force-continue（清保守屏障）确认后，下一次自然事件才恢复接力。
 #[tokio::test]
 async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
     let mut h = harness_with(FakeDispatch::new(DispatchOutcome {
@@ -5574,11 +5591,69 @@ async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
         assert!(h.router.flush_thread(&h.key).await.is_none());
     }
     assert_eq!(h.dispatch.send_count(), 1);
-    // 重启：P6 只重建「有回合身份」的限制——无 turn 身份的 B 不再冒充在飞回合，
-    // 但 B 本体已是 unknown 终态、永不在队列，绝不重发；后续若接力只能是 C 自己的
-    // 正文（不能把 B 拆出/再拼接）。
+
+    // 重启：P6 只重建「有回合身份」的限制——无 turn 身份的 B 不再冒充在飞回合；
+    // 但 D23 的自动接力必须停在未决 unknown 之前：C 仍 queued、零出站。
     h.restart();
-    let _ = h.router.flush_thread(&h.key).await;
+    assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
+    assert_eq!(h.state_of("unk-c"), ActionState::Queued);
+    for _ in 0..3 {
+        assert!(!h
+            .router
+            .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+        h.router.converge_with_ledger();
+        assert!(
+            h.router.flush_thread(&h.key).await.is_none(),
+            "重启后未决 unknown 不得让自动接力越过它派 C"
+        );
+    }
+    assert_eq!(h.dispatch.send_count(), 0, "重启后零出站");
+    assert_eq!(
+        h.store.barrier_action_ids(&h.key).unwrap(),
+        vec!["unk-b".to_string()],
+        "既有用户出口：队列视图会列出 B 供 force-continue 核对"
+    );
+
+    // 用户经既有 force-continue 路径解除 B 的保守屏障（不重写 B 的 Unknown 事实）。
+    match h.store.force_release_barrier("unk-b", "dev-1").unwrap() {
+        BarrierRelease::Released { .. } | BarrierRelease::AlreadyReleased { .. } => {}
+        other => panic!("force-continue 应可解除未决 unknown：{other:?}"),
+    }
+    assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
+    assert!(h.store.barrier_action_ids(&h.key).unwrap().is_empty());
+
+    // 用户解除未知后，审批/问答 pending 与显式停止仍独立地不是自然终态：
+    // C 在这三种窗口内都必须保持 queued（不能因为 B 已解除就把 C 发出去）。
+    h.dispatch.set_send_gate(SendGate::NativePending);
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "审批/问答 pending 不得接力 C"
+    );
+    assert_eq!(h.state_of("unk-c"), ActionState::Queued);
+    h.dispatch.set_send_gate(SendGate::Clear);
+    h.store
+        .set_queue_pause(
+            &h.key,
+            "interrupt_accepted",
+            "post-unknown-stop",
+            Some("turn-stop"),
+        )
+        .unwrap();
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "显式停止在途不得接力 C"
+    );
+    assert_eq!(h.state_of("unk-c"), ActionState::Queued);
+    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+
+    // 下一次自然事件（fresh idle 投影 + flush）恢复逐回合接力：恰好派 C 一次。
+    let _ = h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle"));
+    let out_c = h.router.flush_thread(&h.key).await.expect("C 应可接力");
+    assert_eq!(completed(out_c).delivery, Delivery::Accepted);
+    assert_eq!(h.dispatch.recorded_composed(), vec!["C 正文"]);
+    assert_eq!(h.state_of("unk-c"), ActionState::Accepted);
     assert!(
         h.dispatch
             .recorded_composed()
@@ -5586,7 +5661,75 @@ async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
             .all(|body| body != "B 正文"),
         "未知 B 不得被重发或拆发"
     );
-    assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
+}
+
+/// D23：审批 pending、问答 pending、显式停止在途都不是「自然终态」，自动接力
+/// 必须停在队首之前；这些闸解除后也只恢复一条（C 继续等 B 的回合终态）。
+#[tokio::test]
+async fn d23_pending_approval_question_and_stop_are_not_natural_terminal() {
+    let h = harness_with(FakeDispatch::accepted_turn("turn-a", None));
+    completed(
+        h.router
+            .send(
+                h.ctx("gate-a", ActionKind::Send),
+                "A 正文".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    for (id, text) in [("gate-b", "B 正文"), ("gate-c", "C 正文")] {
+        queued(
+            h.router
+                .send(h.ctx(id, ActionKind::Send), text.into(), true, false)
+                .await,
+        );
+    }
+    h.dispatch.set_terminal_turn("turn-a");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+    assert_eq!(h.dispatch.send_count(), 1, "前置：只有 A 出站");
+
+    // 审批 pending / 问答 pending 同属 NativePending（写出前冻结）。
+    for _ in 0..2 {
+        h.dispatch.set_send_gate(SendGate::NativePending);
+        assert!(h.router.flush_thread(&h.key).await.is_none());
+        assert_eq!(h.state_of("gate-b"), ActionState::Queued);
+        assert_eq!(h.state_of("gate-c"), ActionState::Queued);
+        assert_eq!(h.dispatch.send_count(), 1, "审批/问答 pending 零出站");
+    }
+
+    // 显式停止在途（有目标回合绑定，不允许被陈旧清理误删）。
+    h.dispatch.set_send_gate(SendGate::Clear);
+    h.store
+        .set_queue_pause(
+            &h.key,
+            "interrupt_accepted",
+            "stop-token",
+            Some("turn-stop"),
+        )
+        .unwrap();
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.state_of("gate-b"), ActionState::Queued);
+    assert_eq!(h.state_of("gate-c"), ActionState::Queued);
+    assert_eq!(h.dispatch.send_count(), 1, "停止在途零出站");
+    assert!(h.store.queue_pause(&h.key).unwrap().is_some(), "暂停保持");
+
+    // 闸解除 → 只恢复一条（B），C 继续等 B 开启的回合终态。
+    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("env-b".into()),
+        turn_id: Some("turn-b".into()),
+        reason_code: None,
+        revision: None,
+    });
+    let out = h.router.flush_thread(&h.key).await.expect("B 应可接力");
+    assert_eq!(completed(out).turn_id.as_deref(), Some("turn-b"));
+    assert_eq!(h.dispatch.recorded_composed(), vec!["A 正文", "B 正文"]);
+    assert_eq!(h.state_of("gate-c"), ActionState::Queued);
+    assert!(h.router.flush_thread(&h.key).await.is_none());
 }
 
 /// 老版本已派合发批次（DAO 历史事实）：leader 与其成员共享同一 start-turn 与同一
@@ -6674,20 +6817,14 @@ async fn p9b_release_clears_all_terminal_accepted_barriers_on_thread() {
     );
 }
 
-/// P11（2026-10-31 用户裁决）：「哪怕它都发送出去了也无所谓，不能卡我其他流程」。
-///
-/// 现状：`flush_thread` 只要发现有未清屏障就整队不接力。但屏障只可能挂在**终态**
-/// 动作上（unknown/accepted）——`next_queued` 只取 `state='queued'`，所以那条可疑
-/// 消息**永远不会**从队列里被重发。这道门防不住它（它不在队列），却冻结了队列里
-/// 所有**内容完全不同**的消息。
-///
-/// 契约：残留屏障不再冻结队列接力；真实安全由 `send_gate`（实时看桌面忙/待审批）
-/// 与 `is_turn_active`（有界、靠终态证据释放）承担。屏障本身保留在账本里，
-/// 该条仍标记为未知、不被重发。
+/// D23（2026-11-26 复审裁决）：本线程存在未决 unknown（无回合身份）时，**自动
+/// 接力**必须停在队首之前——不得跳过它去派后继；P6/P11 的 liveness 保留给
+/// **手动动作**（撤回/插队/新发送）与**其它线程**，不冻结全局。
 #[tokio::test]
-async fn p11_residual_barrier_does_not_freeze_queue_relay() {
+async fn d23_unresolved_unknown_blocks_own_thread_auto_relay_only() {
+    use multi_agents_manager_lib::services::codex_control::{Deadline, PrioritizeOutcome};
     let h = harness();
-    // 一条历史 unknown（终态、屏障在册、不在队列）
+    // 一条历史 unknown（终态、保守屏障在册、不在队列）
     seed_unknown_with_text(&h, "legacy-unknown", "老消息");
     assert!(h.store.has_compat_fence(&h.key).unwrap(), "前置：屏障在册");
     // 队列里另有一条完全不同的消息
@@ -6704,19 +6841,62 @@ async fn p11_residual_barrier_does_not_freeze_queue_relay() {
     );
     h.dispatch.set_busy(false);
 
-    let out = h.router.flush_thread(&h.key).await;
+    // 自动接力：本线程被未决 unknown 拦住，零出站、队首原样留队。
     assert!(
-        out.is_some(),
-        "历史 unknown 不得冻结队列接力（它自己不在队列、永不会被重发）"
+        h.router.flush_thread(&h.key).await.is_none(),
+        "未决 unknown 必须停住本线程自动接力（不得跳过它派后继）"
     );
+    assert_eq!(h.dispatch.send_count(), 0, "自动接力零出站");
+    assert_eq!(h.state_of("q-fresh"), ActionState::Queued);
+
+    // 手动动作不受影响：用户显式插队只派所选项（既有 takeover 路径）。
+    let lock = h
+        .router
+        .thread_dispatch_lock(&h.key)
+        .try_lock_owned()
+        .unwrap();
+    let receipt = match h
+        .router
+        .prioritize_queued("q-fresh", &h.key, Deadline::none(), lock)
+        .await
+    {
+        PrioritizeOutcome::Completed(r) => r,
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    assert_eq!(receipt.delivery, Delivery::Accepted, "{receipt:?}");
     assert_eq!(
         h.dispatch.recorded_composed(),
         vec!["新消息"],
-        "接力的必须是队列里那条新消息"
+        "手动插队只派选中项"
     );
     assert_eq!(
         h.state_of("legacy-unknown"),
         ActionState::Unknown,
         "那条老记录状态不变、不被重发"
     );
+
+    // 其它线程不受本线程未决 unknown 影响：独立 Thread 的自动接力照常。
+    let other = ThreadKey {
+        host_id: "local".into(),
+        thread_id: "d23-other-thread".into(),
+    };
+    let other_ctx = ActionContext {
+        action_id: "other-q".into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: other.clone(),
+    };
+    queued(
+        h.router
+            .send(other_ctx, "别的线程".into(), true, false)
+            .await,
+    );
+    let out = h
+        .router
+        .flush_thread(&other)
+        .await
+        .expect("其它线程应照常接力");
+    assert_eq!(completed(out).delivery, Delivery::Accepted);
+    assert_eq!(h.dispatch.recorded_composed(), vec!["新消息", "别的线程"]);
 }

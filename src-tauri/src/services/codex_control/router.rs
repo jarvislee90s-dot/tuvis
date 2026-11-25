@@ -3239,6 +3239,21 @@ impl CodexControlRouter {
                     return None;
                 }
             };
+            // D23（2026-11-26 复审裁决）：本 Thread 存在**未决 unknown**（无回合
+            // 身份、保守屏障在册且未经人工解除）→ 自动接力停在这里，不得跳过它去
+            // 派后继。该 unknown 不在 queued（永不自动重发），但它证明上一回合可能
+            // 已写出；D23「未知不得继续发送」要求后继也不能自动接力。P6/P11 的
+            // liveness 保持在**手动**动作（新发送/插队/撤回）与**其它 Thread**：
+            // 它们不走本闸。用户经既有 force-continue 清屏障后，下一次自然事件
+            // （释放/对账/空闲帧）恢复接力。读失败按未决处理（保守零投递）。
+            match self.store.has_unresolved_unknown_without_turn(key) {
+                Ok(false) => {}
+                Ok(true) => return None,
+                Err(e) => {
+                    log::error!("codex_control: 未决 unknown 读取失败（保守停止接力）err={e}");
+                    return None;
+                }
+            }
             match self
                 .dispatch_head(&head, false, Deadline::none(), &mut lease)
                 .await
