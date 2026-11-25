@@ -1,0 +1,285 @@
+// T04 看板个人偏好：版本化 localStorage 记录 + 配对主机隔离 + 置顶/项目组序纯函数
+//
+// 职责边界：
+// - 只存当前浏览器的个人偏好（排序/密度/置顶时刻/项目手动组序），绝不改宿主数据；
+// - 记录带 hostFingerprint（`${host.name}|${host.platform}`）：localStorage 本身按
+//   配对端点隔离，而指纹再挡「同一端点换了主机」——指纹不一致时只读默认值且禁止
+//   写入，避免把两台主机的置顶/组序混存；bootId 每次进程启动都会变，不作为身份；
+// - 损坏 JSON / 存储不可用一律回退内存默认值，交互在本次会话内继续工作，不抛错；
+// - 写入只由用户动作（置顶切换、组序移动、排序/密度切换）触发，渲染本身不写盘。
+import { sessionIdentityKey } from "./board-logic";
+import {
+  DEFAULT_BOARD_VIEW,
+  normalizeProjectPath,
+  type BoardDensity,
+  type BoardSort,
+  type BoardViewMode,
+} from "./board-view";
+import type { Session } from "@/types/session";
+
+/** localStorage 键：v1 版本化；换 schema 时升 v2 而不是原地改语义 */
+export const BOARD_PREFERENCES_STORAGE_KEY = "tuvis.mobile.board-prefs.v1";
+export const BOARD_PREFERENCES_VERSION = 1 as const;
+
+/** 一条看板偏好记录（落盘 JSON 与内存状态同形）。 */
+export interface BoardPreferences {
+  version: typeof BOARD_PREFERENCES_VERSION;
+  /** `${host.name}|${host.platform}`；空串 = 主机未知（仅内存态，不落盘） */
+  hostFingerprint: string;
+  view: BoardViewMode;
+  /** 稳定会话身份（`agentType:id`）→ 置顶时刻 epoch ms */
+  pinned: Record<string, number>;
+  /** 归一化完整项目目录的手动组序（不含「未归类」） */
+  projectOrder: string[];
+}
+
+/** 存储最小接口（localStorage 同构；测试可注入内存/抛错实现）。 */
+export interface BoardPreferencesStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface BoardPreferencesLoad {
+  preferences: BoardPreferences;
+  /** 当前主机指纹是否已确认且没有「属于别的主机」的记录挡路 → 允许后续写盘 */
+  canPersist: boolean;
+}
+
+/** 配对主机指纹：name + platform；不含 bootId（每次应用重启都会变）。 */
+export function boardHostFingerprint(host: { name: string; platform: string }): string {
+  return `${host.name}|${host.platform}`;
+}
+
+/** 首次/主机未知时的内存默认值：与 T03 默认一致（按时间 + 完整卡片）。 */
+export function createDefaultBoardPreferences(hostFingerprint = ""): BoardPreferences {
+  return {
+    version: BOARD_PREFERENCES_VERSION,
+    hostFingerprint,
+    view: { ...DEFAULT_BOARD_VIEW },
+    pinned: {},
+    projectOrder: [],
+  };
+}
+
+const SORTS: readonly BoardSort[] = ["time", "project", "status"];
+const DENSITIES: readonly BoardDensity[] = ["full", "compact"];
+
+function isSort(value: unknown): value is BoardSort {
+  return typeof value === "string" && (SORTS as readonly string[]).includes(value);
+}
+
+function isDensity(value: unknown): value is BoardDensity {
+  return typeof value === "string" && (DENSITIES as readonly string[]).includes(value);
+}
+
+function sanitizeView(value: unknown): BoardViewMode | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const view = value as Record<string, unknown>;
+  if (!isSort(view.sort) || !isDensity(view.density)) return null;
+  return { sort: view.sort, density: view.density };
+}
+
+/** 置顶记录清洗：只保留有限数值；非对象整体视为损坏。 */
+function sanitizePinned(value: unknown): Record<string, number> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const pinned: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "" || typeof raw !== "number" || !Number.isFinite(raw)) continue;
+    pinned[key] = raw;
+  }
+  return pinned;
+}
+
+/** 组序清洗：归一化完整目录、去空、去重（保持首次出现次序）。 */
+function sanitizeProjectOrder(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set<string>();
+  const order: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "string") continue;
+    const path = normalizeProjectPath(raw);
+    if (path === null || seen.has(path)) continue;
+    seen.add(path);
+    order.push(path);
+  }
+  return order;
+}
+
+/** 解析落盘 JSON；版本/字段非法 → null（调用方按「无有效记录」处理）。 */
+function parseStoredPreferences(raw: string): BoardPreferences | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== BOARD_PREFERENCES_VERSION) return null;
+  if (typeof record.hostFingerprint !== "string" || record.hostFingerprint === "") return null;
+  const view = sanitizeView(record.view);
+  const pinned = sanitizePinned(record.pinned);
+  const projectOrder = sanitizeProjectOrder(record.projectOrder);
+  if (!view || !pinned || !projectOrder) return null;
+  return {
+    version: BOARD_PREFERENCES_VERSION,
+    hostFingerprint: record.hostFingerprint,
+    view,
+    pinned,
+    projectOrder,
+  };
+}
+
+function defaultStorage(): BoardPreferencesStorage | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 读偏好（仅在 /host 载荷到达后由 Board 调用）：
+ * - 主机指纹缺失 → 内存默认值，禁止写盘（不知道这是哪台主机，不混存）；
+ * - 无记录 → 默认值，允许写盘（主机已知）；
+ * - 损坏 JSON/版本不符 → 默认值，允许写盘（下次用户动作写回干净记录）；
+ * - 记录指纹与当前主机不同 → 默认值，**禁止写盘**（保护另一主机的记录）；
+ * - 指纹一致 → 应用记录。
+ */
+export function loadBoardPreferences(
+  hostFingerprint: string | null | undefined,
+  storage?: BoardPreferencesStorage
+): BoardPreferencesLoad {
+  const fingerprint = typeof hostFingerprint === "string" ? hostFingerprint.trim() : "";
+  if (fingerprint === "") {
+    return { preferences: createDefaultBoardPreferences(""), canPersist: false };
+  }
+  const defaults = createDefaultBoardPreferences(fingerprint);
+  const store = storage ?? defaultStorage();
+  if (!store) return { preferences: defaults, canPersist: false };
+
+  let raw: string | null;
+  try {
+    raw = store.getItem(BOARD_PREFERENCES_STORAGE_KEY);
+  } catch {
+    return { preferences: defaults, canPersist: false };
+  }
+  if (raw === null || raw === "") return { preferences: defaults, canPersist: true };
+
+  const parsed = parseStoredPreferences(raw);
+  if (parsed === null) return { preferences: defaults, canPersist: true };
+  if (parsed.hostFingerprint !== fingerprint) {
+    return { preferences: defaults, canPersist: false };
+  }
+  return { preferences: parsed, canPersist: true };
+}
+
+/**
+ * 写偏好：调用方只在用户动作后调用。指纹缺失、记录指纹与当前主机不一致、
+ * 已有记录明确属于别的主机、或存储抛错时返回 false（不写、不抛）。
+ * 返回 true 表示确实落盘。
+ */
+export function saveBoardPreferences(
+  hostFingerprint: string | null | undefined,
+  preferences: BoardPreferences,
+  storage?: BoardPreferencesStorage
+): boolean {
+  const fingerprint = typeof hostFingerprint === "string" ? hostFingerprint.trim() : "";
+  if (fingerprint === "" || preferences.hostFingerprint !== fingerprint) return false;
+  const view = sanitizeView(preferences.view);
+  const pinned = sanitizePinned(preferences.pinned);
+  const projectOrder = sanitizeProjectOrder(preferences.projectOrder);
+  if (!view || !pinned || !projectOrder) return false;
+
+  const store = storage ?? defaultStorage();
+  if (!store) return false;
+
+  // 防混存双保险：即使调用方误传了当前指纹，只要磁盘上已有明确属于别的主机的
+  // 有效记录，就拒绝覆盖（损坏/无记录不挡——那是本主机可重新开始的账）。
+  try {
+    const raw = store.getItem(BOARD_PREFERENCES_STORAGE_KEY);
+    if (raw !== null && raw !== "") {
+      const existing = parseStoredPreferences(raw);
+      if (existing !== null && existing.hostFingerprint !== fingerprint) return false;
+    }
+  } catch {
+    return false;
+  }
+
+  const payload: BoardPreferences = {
+    version: BOARD_PREFERENCES_VERSION,
+    hostFingerprint: fingerprint,
+    view,
+    pinned,
+    projectOrder,
+  };
+  try {
+    store.setItem(BOARD_PREFERENCES_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 该会话当前是否置顶（身份口径与看板/归档一致：`agentType:id`）。 */
+export function isSessionPinned(
+  pinned: Readonly<Record<string, number>>,
+  session: Pick<Session, "agentType" | "id">
+): boolean {
+  return Object.prototype.hasOwnProperty.call(pinned, sessionIdentityKey(session));
+}
+
+/** 置顶/取消置顶：返回新记录（不改入参）。置顶时刻由调用方传事件时刻。 */
+export function togglePinnedSession(
+  pinned: Readonly<Record<string, number>>,
+  session: Pick<Session, "agentType" | "id">,
+  pinnedAtMs: number
+): Record<string, number> {
+  const key = sessionIdentityKey(session);
+  const next = { ...pinned };
+  if (Object.prototype.hasOwnProperty.call(next, key)) delete next[key];
+  else next[key] = pinnedAtMs;
+  return next;
+}
+
+/** 合并保存次序与当前可见组：保存过的组保持原样，新出现的可见组追加在后。 */
+function mergeProjectOrder(
+  projectOrder: readonly string[],
+  visibleProjectPaths: readonly string[]
+): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const path = normalizeProjectPath(raw);
+    if (path === null || seen.has(path)) return;
+    seen.add(path);
+    merged.push(path);
+  };
+  for (const path of projectOrder) push(path);
+  for (const path of visibleProjectPaths) push(path);
+  return merged;
+}
+
+/**
+ * 把整个项目组移动到目标组的位置（键盘上移/下移与拖拽共用）。
+ * `visibleProjectPaths` = 当前工具筛选/折叠下仍显示的组（显示顺序）；保存过但
+ * 当前不可见的组会保留在原槽位（相对顺序不变），新组首次移动时并入完整顺序。
+ */
+export function moveProjectGroupTo(
+  projectOrder: readonly string[],
+  visibleProjectPaths: readonly string[],
+  movedPath: string,
+  targetPath: string
+): string[] {
+  const merged = mergeProjectOrder(projectOrder, visibleProjectPaths);
+  const moved = normalizeProjectPath(movedPath);
+  const target = normalizeProjectPath(targetPath);
+  if (moved === null || target === null || moved === target) return merged;
+  const from = merged.indexOf(moved);
+  const to = merged.indexOf(target);
+  if (from === -1 || to === -1) return merged;
+  const next = [...merged];
+  next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
+}

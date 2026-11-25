@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Folder,
+  GripVertical,
   Languages,
   Moon,
+  Pin,
   Power,
   Sun,
   Volume2,
@@ -36,12 +40,21 @@ import {
   type ToolFilter,
 } from "./board-logic";
 import {
-  DEFAULT_BOARD_VIEW,
   projectBoardView,
   type BoardDensity,
   type BoardSort,
   type BoardViewMode,
 } from "./board-view";
+import {
+  boardHostFingerprint,
+  createDefaultBoardPreferences,
+  isSessionPinned,
+  loadBoardPreferences,
+  moveProjectGroupTo,
+  saveBoardPreferences,
+  togglePinnedSession,
+  type BoardPreferences,
+} from "./board-preferences";
 import { ToolIcon } from "@/components/common/ToolIcon";
 import {
   directionKey,
@@ -205,9 +218,21 @@ export default function Board({
   // PATH 探测）。null = host 未到（与 enabledTools 同竞态口径，不猜）
   const [installedTools, setInstalledTools] = useState<Set<string> | null>(null);
   const [filter, setFilter] = useState<ToolFilter>("all");
-  // T03 看板呈现模式：排序与密度互相独立；首用默认「按时间 + 完整卡片」。
-  // 本任务只做会话内本地状态（不落盘）；T04 接浏览器偏好持久化与置顶/组序。
-  const [viewMode, setViewMode] = useState<BoardViewMode>(DEFAULT_BOARD_VIEW);
+  // T04 看板个人偏好：排序 / 密度 / 置顶记录 / 项目手动组序收在一条版本化记录里。
+  // 初始为内存默认值（时间 + 完整卡片）；/host 载荷到达且主机指纹与存储记录一致时
+  // 才应用磁盘值（见 host effect）。persistFingerprintRef = null 表示本会话暂不落盘
+  // （主机未知、指纹不一致或存储不可用），此时用户动作仍即时生效、刷新后丢弃。
+  const [preferences, setPreferences] = useState<BoardPreferences>(() =>
+    createDefaultBoardPreferences()
+  );
+  const preferencesRef = useRef(preferences);
+  const persistFingerprintRef = useRef<string | null>(null);
+  // 项目组拖拽态（指针位置判定目标组；拖拽只改本地组序，不触碰会话数据）
+  const [projectDrag, setProjectDrag] = useState<{
+    path: string;
+    targetPath: string | null;
+  } | null>(null);
+  const projectDragRef = useRef<{ path: string; targetPath: string | null } | null>(null);
   // 项目组折叠：本地视图状态（不入库、不影响数据与筛选）。key = 归一化完整目录。
   const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
   // P8e 多行折叠：chips 内容超一行时折叠为一行 + 展开/收起按钮（无溢出无按钮）。
@@ -285,6 +310,17 @@ export default function Board({
     aliveRef.current = true;
     onPaired(); // 首拍成功（首拍 = 探测）：通知 App 配对仍有效，只发一次
   }, [onPaired]);
+
+  /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
+   *  同步落盘。渲染/投影本身不调用本函数——仅渲染不产生写盘。 */
+  const commitPreferences = useCallback((updater: (prev: BoardPreferences) => BoardPreferences) => {
+    const next = updater(preferencesRef.current);
+    if (next === preferencesRef.current) return;
+    preferencesRef.current = next;
+    setPreferences(next);
+    const fingerprint = persistFingerprintRef.current;
+    if (fingerprint !== null) saveBoardPreferences(fingerprint, next);
+  }, []);
 
   const commitData = useCallback((snapshot: SessionsResponse, clearError = false) => {
     const visible = applyPendingArchives(snapshot, pendingArchivesRef.current);
@@ -650,6 +686,13 @@ export default function Board({
           // 缺字段（旧版后端）透传 null——「不猜」契约：null = 名单未知（四工具全可
           // 点），不得当空集（会误显全灰「未安装」）
           setInstalledTools(payload.installedTools ? new Set(payload.installedTools) : null);
+          // T04 偏好装载：只在 /host 成功后按指纹应用；指纹缺失/不一致/存储不可用
+          // → 内存默认值且 persistFingerprintRef 保持 null（不混存、不写盘）
+          const fingerprint = boardHostFingerprint(payload.host);
+          const loaded = loadBoardPreferences(fingerprint);
+          persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
+          preferencesRef.current = loaded.preferences;
+          setPreferences(loaded.preferences);
         }
       })
       .catch(() => {
@@ -660,13 +703,85 @@ export default function Board({
     };
   }, []);
 
-  // T03 投影：工具过滤（既有）→ 排序/分组纯函数。排序/密度切换只重算这份内存视图，
-  // 不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
+  // T03/T04 投影：工具过滤（既有）→ 排序/分组/置顶纯函数。排序/密度/置顶/组序切换
+  // 只重算这份内存视图，不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
   const filteredSessions = data ? filterByAgent(data.sessions, filter) : [];
   // 投影不读 i18n：文案由 Board 按当前语言传入（语言切换触发重渲染 → 重新投影）
-  const boardView = projectBoardView(filteredSessions, viewMode, {
-    ungrouped: i18n.t("mobile.board.ungrouped"),
+  const boardView = projectBoardView(
+    filteredSessions,
+    preferences.view,
+    {
+      ungrouped: i18n.t("mobile.board.ungrouped"),
+    },
+    { pinned: preferences.pinned, projectOrder: preferences.projectOrder }
+  );
+  // 当前可见项目组（项目排序用；键盘上移/下移与拖拽都以可见邻居为目标，
+  // 保存过但被筛选隐藏的组由 moveProjectGroupTo 保留原槽位）
+  const visibleProjectPaths = boardView.sections.flatMap((section) =>
+    section.projectPath === null ? [] : [section.projectPath]
+  );
+
+  /** 排序/密度切换：两项互不影响，任一改动都即时落偏好（宿主已知时）。 */
+  const updateView = (patch: Partial<BoardViewMode>) => {
+    commitPreferences((prev) => ({ ...prev, view: { ...prev.view, ...patch } }));
+  };
+
+  /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。 */
+  const togglePin = (session: Session) => {
+    commitPreferences((prev) => ({
+      ...prev,
+      pinned: togglePinnedSession(prev.pinned, session, Date.now()),
+    }));
+  };
+
+  /** 项目整组移动：把 moved 放到 target 的槽位；未显示组保持相对顺序。
+   *  拖拽回调（window 监听）经 ref 取最新实现，避免可见组数组每次渲染换引用
+   *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。 */
+  const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
+  const moveProjectGroup = (movedPath: string, targetPath: string) => {
+    commitPreferences((prev) => ({
+      ...prev,
+      projectOrder: moveProjectGroupTo(
+        prev.projectOrder,
+        visibleProjectPaths,
+        movedPath,
+        targetPath
+      ),
+    }));
+  };
+  useEffect(() => {
+    moveProjectGroupRef.current = moveProjectGroup;
   });
+
+  // 指针拖拽（鼠标 + 触屏）：拖动期间监听 window；目标组用 elementFromPoint 判定
+  // （触屏指针被隐式捕获在把手上，pointerenter 不可靠）。松手才提交一次组序。
+  useEffect(() => {
+    const onMove = (event: PointerEvent) => {
+      const drag = projectDragRef.current;
+      if (!drag || typeof document.elementFromPoint !== "function") return;
+      const element = document.elementFromPoint(event.clientX, event.clientY);
+      const group = element?.closest?.("[data-project-path]") as HTMLElement | null;
+      const path = group?.dataset.projectPath;
+      if (!path || path === drag.path || path === drag.targetPath) return;
+      drag.targetPath = path;
+      setProjectDrag({ path: drag.path, targetPath: path });
+    };
+    const finish = () => {
+      const drag = projectDragRef.current;
+      if (!drag) return;
+      projectDragRef.current = null;
+      setProjectDrag(null);
+      if (drag.targetPath !== null) moveProjectGroupRef.current(drag.path, drag.targetPath);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, []);
   // 语言按钮可达名/悬浮提示（g4）：描述「点下去切到什么」的动作（随当前语言翻转），
   // 文案出自 mobile.language.* 双语键；当前语言另有按钮内短码可见
   const langToggleLabel = i18n.t(
@@ -760,6 +875,35 @@ export default function Board({
     </span>
   );
 
+  // 置顶开关（T04）：与主按钮是兄弟节点（不嵌套 button），可达名带会话标题；
+  // aria-pressed 表达置顶态。命中区与关闭按钮同规格（32px / 触屏 44px）。
+  const renderPinAction = (s: Session) => {
+    const pinned = isSessionPinned(preferences.pinned, s);
+    const label = i18n.t(pinned ? "mobile.board.unpinAria" : "mobile.board.pinAria", {
+      title: sessionTitle(s),
+    });
+    return (
+      <button
+        type="button"
+        data-testid={`pin-${s.agentType}-${s.id}`}
+        aria-label={label}
+        aria-pressed={pinned}
+        title={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          togglePin(s);
+        }}
+        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 ${
+          pinned
+            ? "bg-[var(--selected)] text-[var(--accent-label)]"
+            : "text-[var(--mut)] hover:opacity-70"
+        }`}
+      >
+        <Pin size={14} aria-hidden="true" className={pinned ? "fill-current" : ""} />
+      </button>
+    );
+  };
+
   // 关闭/归档开关（体验批二）：CLI=关闭终端（硬杀进历史）；APP=软归档
   // （任意状态可归档、不自动回归，可从历史页移回）。
   // 与主按钮是兄弟节点（不嵌套 button）；命中区 32px 起，触屏指针 44px。
@@ -836,7 +980,7 @@ export default function Board({
           disabled={!onOpenSession}
           className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
         >
-          <span className="flex items-center gap-2 pr-9">
+          <span className="flex items-center gap-2 pr-[4.5rem]">
             {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
             <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
             <span className="shrink-0 text-sm font-semibold">
@@ -856,7 +1000,10 @@ export default function Board({
           )}
           {renderStatusBadge(s)}
         </button>
-        <span className="absolute top-2 right-2">{renderCloseAction(s)}</span>
+        <span className="absolute top-2 right-2 flex items-center gap-0.5">
+          {renderPinAction(s)}
+          {renderCloseAction(s)}
+        </span>
       </li>
     );
   };
@@ -921,6 +1068,7 @@ export default function Board({
             {formatRelativeTime(s.lastActivityAt, now)}
           </span>
         </button>
+        {renderPinAction(s)}
         {renderCloseAction(s)}
       </li>
     );
@@ -929,6 +1077,8 @@ export default function Board({
   // 项目组：标题可折叠（aria-expanded + 明确的收起/展开可达名），折叠只影响本地渲染。
   // 组标题重名时（同名不同目录）补完整路径：视觉截断、title 暴露全路径，
   // 收起/展开可达名也带路径，读屏器与悬停都能区分两组。
+  // T04 组级操作：拖拽把手（整组移动）+ 键盘上移/下移按钮；长项目名在 toggle 内
+  // truncate，把手与移动按钮 shrink-0，320px 下不会被挤出屏。未归类组恒最后，不给移序。
   const renderProjectGroup = (section: (typeof boardView.sections)[number]) => {
     const collapsed = collapsedProjects.has(section.key);
     const label = section.label ?? i18n.t("mobile.board.ungrouped");
@@ -937,45 +1087,119 @@ export default function Board({
       ? i18n.t("mobile.board.projectWithPath", { project: label, path: pathSuffix })
       : label;
     const testKey = section.projectPath ?? "ungrouped";
+    const projectSections = boardView.sections.filter((item) => item.projectPath !== null);
+    const sectionIndex =
+      section.projectPath === null
+        ? -1
+        : projectSections.findIndex((item) => item.key === section.key);
+    const previousPath = sectionIndex > 0 ? projectSections[sectionIndex - 1].projectPath : null;
+    const nextPath =
+      sectionIndex >= 0 && sectionIndex < projectSections.length - 1
+        ? projectSections[sectionIndex + 1].projectPath
+        : null;
+    const isDragging = projectDrag?.path === section.projectPath;
+    const isDropTarget = projectDrag?.targetPath === section.projectPath && !isDragging;
+    const dragLabel = i18n.t("mobile.board.dragProjectAria", { project: displayLabel });
+    const moveUpLabel = i18n.t("mobile.board.moveProjectUpAria", { project: displayLabel });
+    const moveDownLabel = i18n.t("mobile.board.moveProjectDownAria", { project: displayLabel });
     return (
-      <section key={section.key} data-testid={`project-group-${testKey}`}>
-        <button
-          type="button"
-          data-testid={`project-group-toggle-${testKey}`}
-          aria-expanded={!collapsed}
-          aria-label={i18n.t(
-            collapsed ? "mobile.board.expandProjectAria" : "mobile.board.collapseProjectAria",
-            { project: displayLabel }
+      <section
+        key={section.key}
+        data-testid={`project-group-${testKey}`}
+        data-project-path={section.projectPath ?? undefined}
+        data-dragging={isDragging ? "true" : undefined}
+        data-drop-target={isDropTarget ? "true" : undefined}
+        className={`rounded-lg ${
+          isDropTarget ? "bg-[var(--selected)] ring-1 ring-[var(--accent-edge)]" : ""
+        } ${isDragging ? "opacity-60" : ""}`}
+      >
+        <div className="flex items-center gap-0.5">
+          {section.projectPath !== null && (
+            <button
+              type="button"
+              data-testid={`project-drag-${testKey}`}
+              aria-label={dragLabel}
+              title={dragLabel}
+              onPointerDown={(e) => {
+                if (e.pointerType === "mouse" && e.button !== 0) return;
+                projectDragRef.current = { path: section.projectPath as string, targetPath: null };
+                setProjectDrag({ path: section.projectPath as string, targetPath: null });
+                e.preventDefault();
+              }}
+              className="flex h-7 w-7 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+            >
+              <GripVertical size={13} aria-hidden="true" />
+            </button>
           )}
-          onClick={() => toggleProjectCollapsed(section.key)}
-          className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left"
-        >
-          <ChevronRight
-            size={13}
-            aria-hidden="true"
-            className={`shrink-0 text-[var(--mut)] transition-transform ${
-              collapsed ? "" : "rotate-90"
-            }`}
-          />
-          <Folder size={13} aria-hidden="true" className="shrink-0 text-[var(--mut)]" />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
-            {pathSuffix && (
-              <span
-                data-testid="project-group-path"
-                className="block truncate text-[10px] text-[var(--mut)]"
-                title={pathSuffix}
-              >
-                {pathSuffix}
-              </span>
+          <button
+            type="button"
+            data-testid={`project-group-toggle-${testKey}`}
+            aria-expanded={!collapsed}
+            aria-label={i18n.t(
+              collapsed ? "mobile.board.expandProjectAria" : "mobile.board.collapseProjectAria",
+              { project: displayLabel }
             )}
-          </span>
-          <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
-            {section.sessions.length}
-          </span>
-        </button>
+            onClick={() => toggleProjectCollapsed(section.key)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left"
+          >
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              className={`shrink-0 text-[var(--mut)] transition-transform ${
+                collapsed ? "" : "rotate-90"
+              }`}
+            />
+            <Folder size={13} aria-hidden="true" className="shrink-0 text-[var(--mut)]" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
+              {pathSuffix && (
+                <span
+                  data-testid="project-group-path"
+                  className="block truncate text-[10px] text-[var(--mut)]"
+                  title={pathSuffix}
+                >
+                  {pathSuffix}
+                </span>
+              )}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
+              {section.sessions.length}
+            </span>
+          </button>
+          {section.projectPath !== null && (
+            <span className="flex shrink-0 items-center">
+              <button
+                type="button"
+                data-testid={`project-move-up-${testKey}`}
+                aria-label={moveUpLabel}
+                title={moveUpLabel}
+                disabled={previousPath === null}
+                onClick={() => {
+                  if (previousPath !== null)
+                    moveProjectGroup(section.projectPath as string, previousPath);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] disabled:opacity-30 disabled:hover:bg-transparent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              >
+                <ChevronUp size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-testid={`project-move-down-${testKey}`}
+                aria-label={moveDownLabel}
+                title={moveDownLabel}
+                disabled={nextPath === null}
+                onClick={() => {
+                  if (nextPath !== null) moveProjectGroup(section.projectPath as string, nextPath);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] disabled:opacity-30 disabled:hover:bg-transparent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              >
+                <ChevronDown size={13} aria-hidden="true" />
+              </button>
+            </span>
+          )}
+        </div>
         {!collapsed &&
-          (viewMode.density === "full" ? (
+          (preferences.view.density === "full" ? (
             <ul className="mt-1.5 space-y-2.5" data-density="full">
               {section.sessions.map(renderSessionCard)}
             </ul>
@@ -991,27 +1215,72 @@ export default function Board({
     );
   };
 
-  const renderBoardSections = () => {
-    if (viewMode.sort === "project") {
-      return (
-        <div className="space-y-2" data-testid="project-groups">
-          {boardView.sections.map(renderProjectGroup)}
+  // 置顶区（规范 §2.2）：三种排序 / 两种密度共享，位于主体之前；无匹配不渲染。
+  // 项目排序时位于项目组之外，紧凑行仍显示项目来源（showProject=true）。
+  const renderPinnedSection = () => {
+    const pinned = boardView.pinned;
+    if (!pinned) return null;
+    return (
+      <section
+        data-testid="pinned-section"
+        aria-label={i18n.t("mobile.board.pinnedSection")}
+        className="mb-2"
+      >
+        <div className="flex items-center gap-1.5 px-1.5 py-1">
+          <Pin size={13} aria-hidden="true" className="shrink-0 text-[var(--accent-label)]" />
+          <span className="text-xs font-semibold text-[var(--mut)]">
+            {i18n.t("mobile.board.pinnedSection")}
+          </span>
         </div>
+        {preferences.view.density === "full" ? (
+          <ul className="space-y-2.5" data-density="full">
+            {pinned.sessions.map(renderSessionCard)}
+          </ul>
+        ) : (
+          <ul
+            className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+            data-density="compact"
+          >
+            {pinned.sessions.map((s) => renderCompactRow(s, true))}
+          </ul>
+        )}
+      </section>
+    );
+  };
+
+  const renderBoardSections = () => {
+    const pinnedSection = renderPinnedSection();
+    if (preferences.view.sort === "project") {
+      return (
+        <>
+          {pinnedSection}
+          {boardView.sections.length > 0 && (
+            <div className="space-y-2" data-testid="project-groups">
+              {boardView.sections.map(renderProjectGroup)}
+            </div>
+          )}
+        </>
       );
     }
     const visible = boardView.sections[0]?.sessions ?? [];
-    return viewMode.density === "full" ? (
-      <ul className="space-y-2.5" data-testid="board-list" data-density="full">
-        {visible.map(renderSessionCard)}
-      </ul>
-    ) : (
-      <ul
-        className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
-        data-testid="board-list"
-        data-density="compact"
-      >
-        {visible.map((s) => renderCompactRow(s, true))}
-      </ul>
+    return (
+      <>
+        {pinnedSection}
+        {visible.length > 0 &&
+          (preferences.view.density === "full" ? (
+            <ul className="space-y-2.5" data-testid="board-list" data-density="full">
+              {visible.map(renderSessionCard)}
+            </ul>
+          ) : (
+            <ul
+              className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+              data-testid="board-list"
+              data-density="compact"
+            >
+              {visible.map((s) => renderCompactRow(s, true))}
+            </ul>
+          ))}
+      </>
     );
   };
 
@@ -1171,8 +1440,8 @@ export default function Board({
       </div>
 
       {/* T03 两个独立分段控件（工具 chips 行之下、列表之上）：排序与密度互不影响，
-          切换只改本地视图状态；当前工具过滤、会话选中与滚动容器均保留。
-          role=group + aria-label 给读屏器提供「这一组按钮在控制什么」，
+          切换只改本地视图状态（T04：同时写入浏览器偏好）；当前工具过滤、会话选中与
+          滚动容器均保留。role=group + aria-label 给读屏器提供「这一组按钮在控制什么」，
           aria-pressed 表达当前选中（T01 .ui-tab 提供选中底/边/字重与键盘焦点）。 */}
       <div className="mb-3 flex flex-wrap items-center gap-2" data-testid="board-view-controls">
         <div
@@ -1185,8 +1454,8 @@ export default function Board({
               key={sort}
               type="button"
               data-testid={`board-sort-${sort}`}
-              aria-pressed={viewMode.sort === sort}
-              onClick={() => setViewMode((prev) => ({ ...prev, sort }))}
+              aria-pressed={preferences.view.sort === sort}
+              onClick={() => updateView({ sort })}
               className="ui-tab"
             >
               {i18n.t(SORT_LABEL_KEYS[sort])}
@@ -1203,8 +1472,8 @@ export default function Board({
               key={density}
               type="button"
               data-testid={`board-density-${density}`}
-              aria-pressed={viewMode.density === density}
-              onClick={() => setViewMode((prev) => ({ ...prev, density }))}
+              aria-pressed={preferences.view.density === density}
+              onClick={() => updateView({ density })}
               className="ui-tab"
             >
               {i18n.t(DENSITY_LABEL_KEYS[density])}

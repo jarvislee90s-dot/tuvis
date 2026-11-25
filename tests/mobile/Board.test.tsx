@@ -131,6 +131,9 @@ async function failSse(times: number) {
 beforeEach(() => {
   vi.useFakeTimers();
   MockEventSource.reset();
+  // T04 起排序/密度/置顶/组序会写入浏览器偏好；用例间清掉，避免上一条用例的
+  // 用户动作（如切紧凑）污染下一条的默认呈现断言。
+  localStorage.removeItem("tuvis.mobile.board-prefs.v1");
 });
 afterEach(() => {
   cleanup();
@@ -1783,5 +1786,255 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
     expect(screen.getByTestId("board-view-controls")).toBeInTheDocument();
     expect(screen.getByText("暂无会话")).toBeInTheDocument();
     expect(screen.queryByTestId("board-list")).not.toBeInTheDocument();
+  });
+});
+
+// ==== T04：置顶 / 项目手动组序 / 浏览器偏好 ====
+// 偏好真实写入 localStorage（key = tuvis.mobile.board-prefs.v1），因此每条用例前
+// 由上方的全局 beforeEach 清空；主机指纹由 okHost 的 JARVIS-Mac|macos 决定。
+describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => {
+  const PREFS_KEY = "tuvis.mobile.board-prefs.v1";
+
+  const A = chipSession({
+    id: "a",
+    agentType: "claude",
+    status: "waiting",
+    lastActivityAt: "2026-11-20T10:00:00Z",
+    projectName: "alpha",
+    projectPath: "/work/alpha",
+    title: "Old waiting A",
+    lastMessage: "waiting preview",
+  });
+  const B = chipSession({
+    id: "b",
+    agentType: "codex",
+    status: "idle",
+    lastActivityAt: "2026-11-20T12:00:00Z",
+    projectName: "beta",
+    projectPath: "/work/beta",
+    title: "New idle B",
+    lastMessage: "idle preview",
+  });
+  const C = chipSession({
+    id: "c",
+    agentType: "codex",
+    status: "idle",
+    lastActivityAt: "2026-11-20T11:00:00Z",
+    projectName: "alpha",
+    projectPath: "/work/alpha/",
+    title: "Same dir C",
+  });
+  const D = chipSession({
+    id: "d",
+    agentType: "opencode",
+    status: "idle",
+    lastActivityAt: "2026-11-20T09:00:00Z",
+    projectName: "alpha",
+    projectPath: "/other/alpha",
+    title: "Same name D",
+  });
+  const E = chipSession({
+    id: "e",
+    agentType: "kimi",
+    status: "waiting",
+    lastActivityAt: "2026-11-20T08:00:00Z",
+    projectName: "misc",
+    projectPath: "   ",
+    title: "No valid path E",
+  });
+  const VIEW_SESSIONS: Session[] = [B, D, A, E, C];
+
+  async function renderT04(sessions: Session[] = VIEW_SESSIONS) {
+    installSse(sessionsWith(sessions));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude", "codex", "opencode", "kimi"]) : okSessions(0)
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+  }
+
+  function storedPreferences(): Record<string, unknown> | null {
+    const raw = localStorage.getItem(PREFS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+  }
+
+  function groupOrder(): string[] {
+    return Array.from(document.querySelectorAll("section[data-project-path]")).map(
+      (el) => el.getAttribute("data-project-path") ?? ""
+    );
+  }
+
+  /** DOM 顺序的稳定会话 key（卡片与紧凑行共用 data-session-key） */
+  function keysInDom(): string[] {
+    return Array.from(document.querySelectorAll("[data-session-key]")).map(
+      (el) => el.getAttribute("data-session-key") ?? ""
+    );
+  }
+
+  it("置顶按钮 aria-pressed/可达名含标题；置顶后只在置顶区出现（六种呈现均去重）", async () => {
+    await renderT04();
+    const pinB = screen.getByTestId("pin-codex-b");
+    expect(pinB).toHaveAttribute("aria-pressed", "false");
+    expect(pinB.getAttribute("aria-label")).toContain("New idle B");
+    expect(pinB.getAttribute("aria-label")).toContain("置顶");
+
+    fireEvent.click(pinB);
+    const pinned = screen.getByTestId("pinned-section");
+    expect(within(pinned).getByTestId("session-codex-b")).toBeInTheDocument();
+    expect(screen.getByTestId("pin-codex-b")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("pin-codex-b").getAttribute("aria-label")).toContain("取消置顶");
+    expect(keysInDom()).toHaveLength(5);
+    expect(new Set(keysInDom()).size).toBe(5);
+    expect(keysInDom().filter((key) => key === "codex:b")).toHaveLength(1);
+
+    for (const sort of ["project", "status", "time"] as const) {
+      for (const density of ["compact", "full"] as const) {
+        fireEvent.click(screen.getByTestId(`board-sort-${sort}`));
+        fireEvent.click(screen.getByTestId(`board-density-${density}`));
+        const section = screen.getByTestId("pinned-section");
+        expect(within(section).getByTestId("session-codex-b")).toBeInTheDocument();
+        const keys = keysInDom();
+        expect(keys).toHaveLength(5);
+        expect(new Set(keys).size).toBe(5);
+        expect(keys.filter((key) => key === "codex:b")).toHaveLength(1);
+      }
+    }
+
+    // 取消置顶：回到按时间的正常位置（B 12:00 首位），置顶区消失
+    fireEvent.click(screen.getByTestId("board-sort-time"));
+    fireEvent.click(screen.getByTestId("board-density-full"));
+    fireEvent.click(screen.getByTestId("pin-codex-b"));
+    expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
+    expect(keysInDom()).toEqual(["codex:b", "codex:c", "claude:a", "opencode:d", "kimi:e"]);
+  });
+
+  it("排序/密度/置顶/组序动作才写偏好：初次渲染不写，动作后立即落盘", async () => {
+    await renderT04();
+    expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    let stored = storedPreferences();
+    expect(stored?.version).toBe(1);
+    expect(stored?.hostFingerprint).toBe("JARVIS-Mac|macos");
+    expect(stored?.view).toEqual({ sort: "project", density: "full" });
+
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    stored = storedPreferences();
+    expect(stored?.view).toEqual({ sort: "project", density: "compact" });
+
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    stored = storedPreferences();
+    expect(stored?.pinned).toEqual({ "claude:a": expect.any(Number) });
+
+    // alpha 组下移一位（可见邻居 = other/alpha）：只改整组顺序，组内/会话数据不动
+    fireEvent.click(screen.getByTestId("project-move-down-/work/alpha"));
+    stored = storedPreferences();
+    expect(stored?.projectOrder).toEqual(["/work/beta", "/other/alpha", "/work/alpha"]);
+  });
+
+  it("键盘移动命令可达且生效：上移/下移、边界禁用、未归类无移序入口", async () => {
+    await renderT04();
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(groupOrder()).toEqual(["/work/beta", "/work/alpha", "/other/alpha"]);
+
+    const up = screen.getByTestId("project-move-up-/work/alpha");
+    expect(up.getAttribute("aria-label")).toContain("上移项目");
+    expect(up.getAttribute("aria-label")).toContain("alpha");
+    fireEvent.click(up);
+    expect(groupOrder()).toEqual(["/work/alpha", "/work/beta", "/other/alpha"]);
+    expect((storedPreferences()?.projectOrder as string[] | undefined)?.slice(0, 2)).toEqual([
+      "/work/alpha",
+      "/work/beta",
+    ]);
+
+    const down = screen.getByTestId("project-move-down-/work/alpha");
+    expect(down.getAttribute("aria-label")).toContain("下移项目");
+    fireEvent.click(down);
+    expect(groupOrder()).toEqual(["/work/beta", "/work/alpha", "/other/alpha"]);
+
+    // 边界：首个项目组不能上移，最后一个项目组不能下移
+    expect(screen.getByTestId("project-move-up-/work/beta")).toBeDisabled();
+    expect(screen.getByTestId("project-move-down-/other/alpha")).toBeDisabled();
+    // 未归类组恒最后且不提供拖拽/移序入口（本次夹具 E 路径无效）
+    expect(screen.getByTestId("project-group-ungrouped")).toBeInTheDocument();
+    expect(screen.queryByTestId("project-drag-ungrouped")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("project-move-up-ungrouped")).not.toBeInTheDocument();
+  });
+
+  it("长项目名截断且不挤走组操作：toggle 可收缩、操作控件 shrink-0", async () => {
+    const longName = "very-long-project-directory-name-that-must-not-push-controls-off-screen";
+    const longSession = chipSession({
+      id: "long",
+      agentType: "claude",
+      status: "idle",
+      lastActivityAt: "2026-11-22T00:00:00Z",
+      projectName: longName,
+      projectPath: `/work/${longName}`,
+      title: "Long project session",
+    });
+    await renderT04([longSession]);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+
+    const toggle = screen.getByTestId(`project-group-toggle-/work/${longName}`);
+    expect(toggle.className).toContain("min-w-0");
+    const label = within(toggle).getByText(longName);
+    expect(label.className).toContain("truncate");
+    const dragHandle = screen.getByTestId(`project-drag-/work/${longName}`);
+    expect(dragHandle.className).toContain("shrink-0");
+    expect(dragHandle.getAttribute("aria-label")).toContain(longName);
+  });
+
+  it("指针拖拽整组：拖动把手到目标组，松手后组序与偏好一起更新", async () => {
+    await renderT04();
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+
+    const target = screen.getByTestId("project-group-/other/alpha");
+    const originalElementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = () => target;
+    try {
+      const handle = screen.getByTestId("project-drag-/work/alpha");
+      fireEvent.pointerDown(handle, { button: 0, clientX: 1, clientY: 1, pointerType: "mouse" });
+      expect(screen.getByTestId("project-group-/work/alpha")).toHaveAttribute(
+        "data-dragging",
+        "true"
+      );
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 20 });
+      expect(target).toHaveAttribute("data-drop-target", "true");
+      fireEvent.pointerUp(window);
+    } finally {
+      if (originalElementFromPoint) document.elementFromPoint = originalElementFromPoint;
+      else delete (document as Partial<Document>).elementFromPoint;
+    }
+
+    expect(groupOrder()).toEqual(["/work/beta", "/other/alpha", "/work/alpha"]);
+    expect((storedPreferences()?.projectOrder as string[] | undefined) ?? []).toEqual([
+      "/work/beta",
+      "/other/alpha",
+      "/work/alpha",
+    ]);
+  });
+
+  it("不同主机指纹的记录不应用也不覆盖：当前主机保持默认且动作不写盘", async () => {
+    const foreign = JSON.stringify({
+      version: 1,
+      hostFingerprint: "OTHER-Mac|macos",
+      view: { sort: "status", density: "compact" },
+      pinned: { "codex:b": 42 },
+      projectOrder: ["/work/beta"],
+    });
+    localStorage.setItem(PREFS_KEY, foreign);
+    await renderT04();
+
+    expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-full")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pin-codex-b")).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    fireEvent.click(screen.getByTestId("pin-codex-b"));
+    expect(localStorage.getItem(PREFS_KEY)).toBe(foreign);
   });
 });

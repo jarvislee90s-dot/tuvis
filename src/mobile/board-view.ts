@@ -51,12 +51,24 @@ export interface BoardView {
   sort: BoardSort;
   density: BoardDensity;
   sections: BoardSection[];
-  /** 入参会话总数（= 各 section 会话数之和；去重/遗漏回归用） */
+  /** 置顶区（T04）：置顶且符合当前工具筛选的活动会话，按置顶时间倒序；
+   *  无匹配时为 null（不渲染）。主体 sections 已剔除这些会话。 */
+  pinned: BoardSection | null;
+  /** 入参会话总数（= 置顶区 + 各 section 会话数之和；去重/遗漏回归用） */
   sessionCount: number;
 }
 
+/** 置顶段内部 key（不暴露给用户；排序/项目顺序均不作用于置顶区） */
+export const PINNED_SECTION_KEY = "__tuvis_pinned__";
+
 /** 未归类段的内部 key（不暴露给用户；group 身份以 projectPath=null 表达） */
 const UNGROUPED_SECTION_KEY = "__tuvis_ungrouped__";
+
+/** T04 看板投影偏好：置顶记录（稳定身份 → 置顶时刻）与项目手动组序（归一化完整目录）。 */
+export interface BoardViewProjectionOptions {
+  pinned?: Readonly<Record<string, number>>;
+  projectOrder?: readonly string[];
+}
 
 /** 归一化项目路径：去首尾空白；空白与 "."（含 "./"）视为无效；统一分隔符并去掉尾分隔符。
  *  返回 null 表示「未归类」。完整路径作为分组键——同名不同目录不会误并。
@@ -134,21 +146,98 @@ function compareGroupOrder(a: BoardSection, b: BoardSection): number {
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
+/** 置顶记录里该会话的置顶时刻；无记录 / 非法值 → null（不参与置顶） */
+function pinnedAt(
+  pinned: Readonly<Record<string, number>>,
+  session: Pick<Session, "agentType" | "id">
+): number | null {
+  const value = pinned[sessionIdentityKey(session)];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** 置顶区：置顶时刻倒序；同刻按稳定身份升序（活动/状态变化不参与排序）。 */
+function buildPinnedSection(
+  sessions: Session[],
+  pinned: Readonly<Record<string, number>>
+): BoardSection | null {
+  if (sessions.length === 0) return null;
+  const ordered = [...sessions].sort((a, b) => {
+    const ta = pinnedAt(pinned, a) ?? 0;
+    const tb = pinnedAt(pinned, b) ?? 0;
+    if (ta !== tb) return tb - ta;
+    return compareSessionIdentity(a, b);
+  });
+  return {
+    key: PINNED_SECTION_KEY,
+    label: null,
+    projectPath: null,
+    sessions: ordered,
+    latestActivityMs: latestActivity(ordered),
+    labelCollision: false,
+  };
+}
+
+/** 应用项目手动组序（仅 project 排序）：保存过的组按保存次序排在前；未保存的组
+ *  接在其后按最近活动降序（既有 compareGroupOrder）；未归类恒最后。
+ *  保存了但当前不存在的路径自然被忽略——筛选期间未显示组的相对顺序保留在记录里。 */
+export function applyProjectOrder(
+  sections: BoardSection[],
+  projectOrder: readonly string[] | undefined
+): BoardSection[] {
+  if (!projectOrder || projectOrder.length === 0) return sections;
+  const orderIndex = new Map<string, number>();
+  for (const [index, raw] of projectOrder.entries()) {
+    const path = normalizeProjectPath(raw);
+    if (path !== null && !orderIndex.has(path)) orderIndex.set(path, index);
+  }
+  if (orderIndex.size === 0) return sections;
+
+  const grouped: BoardSection[] = [];
+  const ungrouped: BoardSection[] = [];
+  for (const section of sections) {
+    if (section.projectPath === null) ungrouped.push(section);
+    else grouped.push(section);
+  }
+  grouped.sort((a, b) => {
+    const ia = orderIndex.get(a.projectPath as string);
+    const ib = orderIndex.get(b.projectPath as string);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    return compareGroupOrder(a, b);
+  });
+  return [...grouped, ...ungrouped];
+}
+
 /** 看板投影：把已过滤会话按当前模式排成可渲染的分组/列表。
+ *  - pinned（T04）：命中置顶记录的会话先抽入置顶区（置顶时刻倒序），主体不再重复；
+ *    工具过滤在调用前完成，因此被筛掉的置顶会话只是不进本视图，记录本身不受影响；
  *  - time：严格 lastActivityAt 降序（无效末尾，同值按稳定身份升序），单一列表；
  *  - status：沿用 sortSessions 的「等待 → 运行 → 空闲」优先级，同级时间降序，单一列表；
- *  - project：按归一化完整目录分组；组间最新活动降序（无效组垫底，同值按目录键升序），
- *    组内时间降序；缺有效路径的会话合并为「未归类」，恒排最后。
+ *  - project：按归一化完整目录分组；组间默认最新活动降序（无效组垫底，同值按目录键升序），
+ *    传入 projectOrder 时保存过的组按手动次序在前；组内时间降序；缺有效路径的会话合并为
+ *    「未归类」，恒排最后。
  *  入参不被修改，返回的 Session 仍是原对象引用（T04 置顶去重与选择身份共用）。
  *  labels 由渲染层按当前语言提供，本函数不读 i18n。 */
 export function projectBoardView(
   sessions: Session[],
   mode: BoardViewMode,
-  labels: BoardViewLabels
+  labels: BoardViewLabels,
+  options: BoardViewProjectionOptions = {}
 ): BoardView {
+  // 置顶先分区：主体排序/分组只看未置顶会话，置顶记录里缺失的会话不影响记录本身
+  const pinnedRecord = options.pinned ?? {};
+  const pinnedSessions: Session[] = [];
+  const rest: Session[] = [];
+  for (const session of sessions) {
+    if (pinnedAt(pinnedRecord, session) === null) rest.push(session);
+    else pinnedSessions.push(session);
+  }
+  const pinnedSection = buildPinnedSection(pinnedSessions, pinnedRecord);
+
   if (mode.sort !== "project") {
     const ordered =
-      mode.sort === "status" ? sortSessions(sessions) : [...sessions].sort(compareActivityDesc);
+      mode.sort === "status" ? sortSessions(rest) : [...rest].sort(compareActivityDesc);
     return {
       sort: mode.sort,
       density: mode.density,
@@ -162,13 +251,14 @@ export function projectBoardView(
           labelCollision: false,
         },
       ],
+      pinned: pinnedSection,
       sessionCount: sessions.length,
     };
   }
 
   const buckets = new Map<string, Session[]>();
   const ungrouped: Session[] = [];
-  for (const session of sessions) {
+  for (const session of rest) {
     const projectPath = normalizeProjectPath(session.projectPath);
     if (projectPath === null) {
       ungrouped.push(session);
@@ -205,16 +295,24 @@ export function projectBoardView(
     });
   }
 
+  const orderedSections = applyProjectOrder(sections, options.projectOrder);
+
   // 同名组检测：渲染出的标题重名时标记，渲染层补完整路径（规范 §2.2「同名时提供可查看的路径」）。
   // 「未归类」也参与计数：若真实目录恰好同名，目录组会补路径以示区分。
   const labelCounts = new Map<string, number>();
-  for (const section of sections) {
+  for (const section of orderedSections) {
     const label = section.label ?? "";
     labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
   }
-  for (const section of sections) {
+  for (const section of orderedSections) {
     section.labelCollision = (labelCounts.get(section.label ?? "") ?? 0) > 1;
   }
 
-  return { sort: "project", density: mode.density, sections, sessionCount: sessions.length };
+  return {
+    sort: "project",
+    density: mode.density,
+    sections: orderedSections,
+    pinned: pinnedSection,
+    sessionCount: sessions.length,
+  };
 }

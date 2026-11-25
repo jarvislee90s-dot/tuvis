@@ -1,0 +1,500 @@
+import { describe, expect, it } from "vitest";
+import {
+  BOARD_PREFERENCES_STORAGE_KEY,
+  BOARD_PREFERENCES_VERSION,
+  boardHostFingerprint,
+  createDefaultBoardPreferences,
+  isSessionPinned,
+  loadBoardPreferences,
+  moveProjectGroupTo,
+  saveBoardPreferences,
+  togglePinnedSession,
+  type BoardPreferences,
+  type BoardPreferencesStorage,
+} from "@/mobile/board-preferences";
+import {
+  DEFAULT_BOARD_VIEW,
+  projectBoardView,
+  sessionIdentityKey,
+  type BoardView,
+  type BoardViewLabels,
+  type BoardViewMode,
+} from "@/mobile/board-view";
+import { filterByAgent } from "@/mobile/board-logic";
+import type { Session } from "@/types/session";
+
+// 会话夹具：仅看板投影消费的字段有语义，其余给合法默认值
+function makeSession(
+  overrides: Partial<Session> & Pick<Session, "id" | "agentType" | "lastActivityAt">
+): Session {
+  return {
+    projectName: "proj",
+    projectPath: "/tmp/proj",
+    title: null,
+    gitBranch: null,
+    githubUrl: null,
+    status: "idle",
+    lastMessage: null,
+    lastMessageRole: null,
+    lastMessageSubagentReport: false,
+    pid: 1,
+    cpuUsage: 0,
+    activeSubagentCount: 0,
+    form: "cli",
+    jumpSupported: false,
+    unread: false,
+    flapFromSubagentActivity: false,
+    ...overrides,
+  };
+}
+
+const A = makeSession({
+  id: "a",
+  agentType: "claude",
+  status: "waiting",
+  lastActivityAt: "2026-11-20T10:00:00Z",
+  projectName: "alpha",
+  projectPath: "/work/alpha",
+  title: "Old waiting A",
+});
+const B = makeSession({
+  id: "b",
+  agentType: "codex",
+  status: "idle",
+  lastActivityAt: "2026-11-20T12:00:00Z",
+  projectName: "beta",
+  projectPath: "/work/beta",
+  title: "New idle B",
+});
+const C = makeSession({
+  id: "c",
+  agentType: "codex",
+  status: "idle",
+  lastActivityAt: "2026-11-20T11:00:00Z",
+  projectName: "alpha",
+  projectPath: "/work/alpha/",
+  title: "Same dir C",
+});
+const D = makeSession({
+  id: "d",
+  agentType: "opencode",
+  status: "idle",
+  lastActivityAt: "2026-11-20T09:00:00Z",
+  projectName: "alpha",
+  projectPath: "/other/alpha",
+  title: "Same name D",
+});
+const E = makeSession({
+  id: "e",
+  agentType: "kimi",
+  status: "waiting",
+  lastActivityAt: "2026-11-20T08:00:00Z",
+  projectName: "misc",
+  projectPath: "   ",
+  title: "No valid path E",
+});
+const FIXTURES: Session[] = [B, D, A, E, C];
+
+const LABELS: BoardViewLabels = { ungrouped: "未归类" };
+
+function mode(sort: BoardViewMode["sort"], density: BoardViewMode["density"] = "full") {
+  return { sort, density } as const;
+}
+
+function view(
+  sessions: Session[],
+  viewMode: BoardViewMode,
+  options: Parameters<typeof projectBoardView>[3] = {}
+): BoardView {
+  return projectBoardView(sessions, viewMode, LABELS, options);
+}
+
+/** 摊平置顶区 + 主体区（用于唯一性与完整覆盖断言） */
+function flatKeys(projection: BoardView): string[] {
+  const pinned = projection.pinned?.sessions.map(sessionIdentityKey) ?? [];
+  return [...pinned, ...projection.sections.flatMap((s) => s.sessions.map(sessionIdentityKey))];
+}
+
+function bodyKeys(projection: BoardView): string[] {
+  return projection.sections.flatMap((section) => section.sessions.map((session) => session.id));
+}
+
+interface MemoryStorage extends BoardPreferencesStorage {
+  read(key: string): string | null;
+  snapshot(): Record<string, string>;
+}
+
+function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
+  const values = new Map(Object.entries(initial));
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => {
+      values.set(key, value);
+    },
+    read: (key) => values.get(key) ?? null,
+    snapshot: () => Object.fromEntries(values),
+  };
+}
+
+const HOST = "JARVIS-Mac|macos";
+const OTHER_HOST = "OTHER-Mac|macos";
+
+function prefsWith(overrides: Partial<BoardPreferences>): BoardPreferences {
+  return { ...createDefaultBoardPreferences(HOST), ...overrides };
+}
+
+describe("board-preferences 版本化载荷与存储", () => {
+  it("默认载荷：version=1、view 默认时间+完整、pinned/projectOrder 为空", () => {
+    const defaults = createDefaultBoardPreferences(HOST);
+    expect(defaults).toEqual({
+      version: BOARD_PREFERENCES_VERSION,
+      hostFingerprint: HOST,
+      view: DEFAULT_BOARD_VIEW,
+      pinned: {},
+      projectOrder: [],
+    });
+    expect(BOARD_PREFERENCES_STORAGE_KEY).toBe("tuvis.mobile.board-prefs.v1");
+  });
+
+  it("主机指纹 = name|platform（bootId 不参与，重启不换隔离域）", () => {
+    expect(boardHostFingerprint({ name: "JARVIS-Mac", platform: "macos" })).toBe(
+      "JARVIS-Mac|macos"
+    );
+    expect(boardHostFingerprint({ name: "WIN-BOX", platform: "windows" })).toBe("WIN-BOX|windows");
+  });
+
+  it("保存后按 key 落 JSON：字段齐全、项目路径归一化并去重", () => {
+    const storage = memoryStorage();
+    const prefs = prefsWith({
+      view: { sort: "project", density: "compact" },
+      pinned: { "claude:a": 1700000000000 },
+      projectOrder: [" /work/alpha/ ", "/work/alpha", "/work/beta", "   "],
+    });
+    expect(saveBoardPreferences(HOST, prefs, storage)).toBe(true);
+
+    const raw = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+    expect(raw).not.toBeNull();
+    const parsed = JSON.parse(raw as string) as BoardPreferences;
+    expect(parsed.version).toBe(1);
+    expect(parsed.hostFingerprint).toBe(HOST);
+    expect(parsed.view).toEqual({ sort: "project", density: "compact" });
+    expect(parsed.pinned).toEqual({ "claude:a": 1700000000000 });
+    expect(parsed.projectOrder).toEqual(["/work/alpha", "/work/beta"]);
+  });
+
+  it("读回后保留全部字段；非法置顶值被剔除、非法版本按无记录处理", () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      HOST,
+      prefsWith({ pinned: { "claude:a": 1 }, projectOrder: ["/work/alpha"] }),
+      storage
+    );
+    const loaded = loadBoardPreferences(HOST, storage);
+    expect(loaded.canPersist).toBe(true);
+    expect(loaded.preferences.pinned).toEqual({ "claude:a": 1 });
+    expect(loaded.preferences.projectOrder).toEqual(["/work/alpha"]);
+
+    storage.setItem(
+      BOARD_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        hostFingerprint: HOST,
+        view: { sort: "status", density: "compact" },
+        pinned: {},
+        projectOrder: [],
+      })
+    );
+    const legacy = loadBoardPreferences(HOST, storage);
+    expect(legacy.canPersist).toBe(true);
+    expect(legacy.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+
+    storage.setItem(
+      BOARD_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        hostFingerprint: HOST,
+        view: { sort: "time", density: "full" },
+        pinned: { "claude:a": "not-a-number", "codex:b": 42 },
+        projectOrder: ["/work/alpha"],
+      })
+    );
+    expect(loadBoardPreferences(HOST, storage).preferences.pinned).toEqual({ "codex:b": 42 });
+  });
+});
+
+describe("置顶投影：三种排序 × 两种密度", () => {
+  const PINNED = { "claude:a": 1000, "codex:b": 2000 };
+
+  it("置顶会话只在置顶区出现一次，区外主体去除；六种呈现一致", () => {
+    for (const sort of ["time", "project", "status"] as const) {
+      for (const density of ["full", "compact"] as const) {
+        const projection = view(FIXTURES, mode(sort, density), { pinned: PINNED });
+        expect(projection.pinned).not.toBeNull();
+        // 区内按置顶时间倒序：B(2000) → A(1000)
+        expect(projection.pinned?.sessions.map((s) => s.id)).toEqual(["b", "a"]);
+        // 主体区不得再出现置顶会话
+        expect(bodyKeys(projection)).toEqual(expect.not.arrayContaining(["b", "a"]));
+        // 不重不漏：置顶 + 主体 = 输入全集
+        const keys = flatKeys(projection);
+        expect(keys).toHaveLength(FIXTURES.length);
+        expect(new Set(keys).size).toBe(FIXTURES.length);
+        expect(projection.sessionCount).toBe(FIXTURES.length);
+      }
+    }
+  });
+
+  it("活动时间与状态变化不改变置顶区内顺序（仍按置顶时间）", () => {
+    const mutated = FIXTURES.map((session) => {
+      if (session.id === "a") {
+        return {
+          ...session,
+          status: "processing" as const,
+          lastActivityAt: "2026-11-21T23:59:00Z",
+        };
+      }
+      if (session.id === "b") {
+        return { ...session, status: "waiting" as const, lastActivityAt: "2026-01-01T00:00:00Z" };
+      }
+      return session;
+    });
+    for (const sort of ["time", "project", "status"] as const) {
+      const projection = view(mutated, mode(sort), { pinned: PINNED });
+      expect(projection.pinned?.sessions.map((s) => s.id)).toEqual(["b", "a"]);
+    }
+  });
+
+  it("取消置顶后立即回到正常排序位置", () => {
+    // 只留 B 置顶：A 回到时间排序主体（C 11:00 → A 10:00 → D 09:00 → E 08:00）
+    const projection = view(FIXTURES, mode("time"), { pinned: { "codex:b": 2000 } });
+    expect(projection.pinned?.sessions.map((s) => s.id)).toEqual(["b"]);
+    expect(bodyKeys(projection)).toEqual(["c", "a", "d", "e"]);
+
+    // 全部取消：置顶区不渲染，回到 T03 原排序
+    const unpinned = view(FIXTURES, mode("time"));
+    expect(unpinned.pinned).toBeNull();
+    expect(bodyKeys(unpinned)).toEqual(["b", "c", "a", "d", "e"]);
+  });
+
+  it("项目排序：整组会话都置顶时该组从主体消失，置顶区位于项目组之外", () => {
+    // B 是 beta 组唯一会话 → beta 组整体进入置顶区
+    const projection = view(FIXTURES, mode("project"), { pinned: { "codex:b": 2000 } });
+    expect(projection.pinned?.sessions.map((s) => s.id)).toEqual(["b"]);
+    expect(projection.sections.some((section) => section.projectPath === "/work/beta")).toBe(false);
+    expect(projection.sections.map((section) => section.projectPath)).toEqual([
+      "/work/alpha",
+      "/other/alpha",
+      null,
+    ]);
+  });
+});
+
+describe("置顶记录与筛选/暂时缺失", () => {
+  it("工具筛选排除置顶会话时不丢置顶记录，筛选回全量后恢复置顶", () => {
+    const prefs = prefsWith({ pinned: { "claude:a": 1000 } });
+    const codexOnly = filterByAgent(FIXTURES, "codex");
+    const filtered = view(codexOnly, mode("time"), { pinned: prefs.pinned });
+    expect(filtered.pinned).toBeNull();
+    expect(bodyKeys(filtered)).not.toContain("a");
+    // 记录本身未被删除（纯函数不改入参）
+    expect(prefs.pinned).toEqual({ "claude:a": 1000 });
+
+    const restored = view(FIXTURES, mode("time"), { pinned: prefs.pinned });
+    expect(restored.pinned?.sessions.map((s) => s.id)).toEqual(["a"]);
+  });
+
+  it("暂时离线/快照缺失不删除置顶记录；重新出现后仍置顶", () => {
+    const prefs = prefsWith({ pinned: { "claude:a": 1000 } });
+    const withoutA = FIXTURES.filter((session) => session.id !== "a");
+    const missing = view(withoutA, mode("time"), { pinned: prefs.pinned });
+    expect(missing.pinned).toBeNull();
+    // 存储层往返也不会清理「当前快照里不存在」的置顶
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, prefs, storage);
+    expect(loadBoardPreferences(HOST, storage).preferences.pinned).toEqual({ "claude:a": 1000 });
+
+    const reappeared = view(FIXTURES, mode("time"), {
+      pinned: loadBoardPreferences(HOST, storage).preferences.pinned,
+    });
+    expect(reappeared.pinned?.sessions.map((s) => s.id)).toEqual(["a"]);
+  });
+
+  it("置顶开关是纯函数：置顶写入 inspection 时间，再点取消并返回新记录", () => {
+    const first = togglePinnedSession({}, A, 1234);
+    expect(first).toEqual({ "claude:a": 1234 });
+    expect(isSessionPinned(first, A)).toBe(true);
+    expect(isSessionPinned(first, B)).toBe(false);
+    const second = togglePinnedSession(first, A, 5678);
+    expect(second).toEqual({});
+    // 入参未被修改
+    expect(first).toEqual({ "claude:a": 1234 });
+  });
+});
+
+describe("项目手动组序", () => {
+  it("保存后按顺序重排：未保存的新组排在已保存组之后，未归类恒最后", () => {
+    const saved = view(FIXTURES, mode("project"), {
+      projectOrder: ["/other/alpha", "/work/alpha"],
+    });
+    expect(saved.sections.map((section) => section.projectPath)).toEqual([
+      "/other/alpha",
+      "/work/alpha",
+      "/work/beta",
+      null,
+    ]);
+
+    // 新组（活动时间最新）也不得插到已保存组之前
+    const zeta = makeSession({
+      id: "z",
+      agentType: "claude",
+      lastActivityAt: "2026-11-22T00:00:00Z",
+      projectPath: "/work/zeta",
+      projectName: "zeta",
+    });
+    const withNew = view([...FIXTURES, zeta], mode("project"), {
+      projectOrder: ["/work/alpha"],
+    });
+    expect(withNew.sections.map((section) => section.projectPath)).toEqual([
+      "/work/alpha",
+      "/work/zeta",
+      "/work/beta",
+      "/other/alpha",
+      null,
+    ]);
+  });
+
+  it("切换工具筛选保持已保存组的相对顺序；刷新后从存储恢复", () => {
+    const prefs = prefsWith({
+      view: { sort: "project", density: "full" },
+      projectOrder: ["/other/alpha", "/work/alpha", "/work/beta"],
+    });
+    const codexOnly = filterByAgent(FIXTURES, "codex"); // B(/work/beta) + C(/work/alpha)
+    const filtered = view(codexOnly, mode("project"), { projectOrder: prefs.projectOrder });
+    expect(filtered.sections.map((section) => section.projectPath)).toEqual([
+      "/work/alpha",
+      "/work/beta",
+    ]);
+
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, prefs, storage);
+    const reloaded = loadBoardPreferences(HOST, storage);
+    const afterReload = view(FIXTURES, reloaded.preferences.view, {
+      projectOrder: reloaded.preferences.projectOrder,
+    });
+    expect(afterReload.sections.map((section) => section.projectPath)).toEqual([
+      "/other/alpha",
+      "/work/alpha",
+      "/work/beta",
+      null,
+    ]);
+  });
+
+  it("移动整组：按可见邻居换位，未显示组保持既有相对位置", () => {
+    expect(
+      moveProjectGroupTo(
+        [],
+        ["/work/beta", "/work/alpha", "/other/alpha"],
+        "/other/alpha",
+        "/work/beta"
+      )
+    ).toEqual(["/other/alpha", "/work/beta", "/work/alpha"]);
+
+    // B 组当前被筛选隐藏，仍在完整顺序中保留原槽位
+    expect(moveProjectGroupTo(["/a", "/b", "/c"], ["/a", "/c"], "/c", "/a")).toEqual([
+      "/c",
+      "/a",
+      "/b",
+    ]);
+    expect(moveProjectGroupTo(["/a", "/b", "/c", "/d"], ["/a", "/c", "/d"], "/d", "/c")).toEqual([
+      "/a",
+      "/b",
+      "/d",
+      "/c",
+    ]);
+
+    // 新组首次移动时并入完整顺序
+    expect(moveProjectGroupTo(["/a"], ["/a", "/b"], "/b", "/a")).toEqual(["/b", "/a"]);
+    // 目标不可见/原地移动：不产生新顺序
+    expect(moveProjectGroupTo(["/a", "/b"], ["/a", "/b"], "/a", "/missing")).toEqual(["/a", "/b"]);
+    expect(moveProjectGroupTo(["/a", "/b"], ["/a", "/b"], "/a", "/a")).toEqual(["/a", "/b"]);
+  });
+});
+
+describe("存储隔离：存储不可用与不同配对主机", () => {
+  it("存储不可用（读写均抛）→ 内存默认值、可继续置顶，不崩溃", () => {
+    const broken: BoardPreferencesStorage = {
+      getItem: () => {
+        throw new Error("storage denied");
+      },
+      setItem: () => {
+        throw new Error("storage denied");
+      },
+    };
+    const loaded = loadBoardPreferences(HOST, broken);
+    expect(loaded.canPersist).toBe(false);
+    expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+    expect(loaded.preferences.pinned).toEqual({});
+    expect(saveBoardPreferences(HOST, loaded.preferences, broken)).toBe(false);
+    // 会话内交互仍可用（置顶只依赖内存记录）
+    const pinned = togglePinnedSession(loaded.preferences.pinned, A, 9);
+    expect(pinned).toEqual({ "claude:a": 9 });
+  });
+
+  it("不同主机指纹：读默认值且禁止持久化，绝不覆盖另一主机的记录", () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      OTHER_HOST,
+      {
+        ...createDefaultBoardPreferences(OTHER_HOST),
+        view: { sort: "status", density: "compact" },
+        pinned: { "codex:b": 777 },
+      },
+      storage
+    );
+    const before = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+
+    const loaded = loadBoardPreferences(HOST, storage);
+    expect(loaded.canPersist).toBe(false);
+    expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+    expect(loaded.preferences.pinned).toEqual({});
+
+    // 双重保险：即使调用方误用，保存也会拒绝覆盖别的主机记录
+    expect(saveBoardPreferences(HOST, loaded.preferences, storage)).toBe(false);
+    expect(storage.read(BOARD_PREFERENCES_STORAGE_KEY)).toBe(before);
+  });
+
+  it("主机载荷缺席：不读不写，使用内存默认值", () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      HOST,
+      { ...createDefaultBoardPreferences(HOST), pinned: { "claude:a": 1 } },
+      storage
+    );
+    const before = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+
+    const loaded = loadBoardPreferences(null, storage);
+    expect(loaded.canPersist).toBe(false);
+    expect(loaded.preferences.pinned).toEqual({});
+    expect(saveBoardPreferences(null, loaded.preferences, storage)).toBe(false);
+    expect(storage.read(BOARD_PREFERENCES_STORAGE_KEY)).toBe(before);
+  });
+
+  it("损坏的 JSON → 内存默认值且不崩溃；下次用户动作可写回干净记录", () => {
+    const storage = memoryStorage({ [BOARD_PREFERENCES_STORAGE_KEY]: "{ not-json" });
+    const loaded = loadBoardPreferences(HOST, storage);
+    expect(loaded.canPersist).toBe(true);
+    expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+
+    expect(
+      saveBoardPreferences(HOST, { ...loaded.preferences, pinned: { "claude:a": 3 } }, storage)
+    ).toBe(true);
+    expect(loadBoardPreferences(HOST, storage).preferences.pinned).toEqual({ "claude:a": 3 });
+  });
+
+  it("无历史记录：使用默认值但允许在主机已知时开始持久化", () => {
+    const storage = memoryStorage();
+    const loaded = loadBoardPreferences(HOST, storage);
+    expect(loaded.canPersist).toBe(true);
+    expect(loaded.preferences.hostFingerprint).toBe(HOST);
+    expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+  });
+});
