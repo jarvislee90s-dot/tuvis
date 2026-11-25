@@ -19,6 +19,7 @@ export interface GalleryCopy {
   skinDefault: string;
   language: string;
   questionStatic: string;
+  questionCompositionNote: string;
   singleTitle: string;
   singlePrompt: string;
   optionA: string;
@@ -86,6 +87,8 @@ export const GALLERY_COPY: Record<"zh" | "en", GalleryCopy> = {
     skinDefault: "跟随默认纸感对",
     language: "语言",
     questionStatic: "静态夹具：只展示骨架与导航，不含答题、提交或屏读链路。",
+    questionCompositionNote:
+      "自由作答 / Review / 失败 / 未知 / 成功为组合样例（复用生产组件与 CSS 类），不是生产 QuestionCard 内部实现；真实提交链路以生产卡为准。",
     singleTitle: "单选 · 等待回执",
     singlePrompt: "选择要执行的处理方式",
     optionA: "立即执行",
@@ -155,6 +158,8 @@ export const GALLERY_COPY: Record<"zh" | "en", GalleryCopy> = {
     language: "Language",
     questionStatic:
       "Static fixture: skeleton and navigation only; no answering, submission or screen-read chain.",
+    questionCompositionNote:
+      "Free-text / Review / failure / unknown / success are composition samples reusing production components and CSS classes, not the internal production QuestionCard implementation; the real submit chain remains owned by the production card.",
     singleTitle: "Single choice · waiting for receipt",
     singlePrompt: "Choose how to proceed",
     optionA: "Run now",

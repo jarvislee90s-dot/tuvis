@@ -792,6 +792,8 @@ describe("T17 开发组件样板", () => {
     expect(screen.getByTestId("gallery-primary-sending").textContent).toContain("发送中");
     expect(screen.getByTestId("gallery-native-steer").textContent).toContain("原生插队");
     expect(screen.getByTestId("gallery-relay-sample").textContent).toContain("队首");
+    // 接力发生在回合自然结束后：此时没有可插队的当前回合
+    expect(screen.getByTestId("queue-steer-gallery-relay-next")).toBeDisabled();
     // 问答骨架 + §8.5 追加：自由作答、Review/确认、失败、未知、成功
     expect(screen.getByTestId("gallery-questions")).toBeTruthy();
     expect(screen.getByTestId("gallery-question-single")).toBeTruthy();
@@ -800,6 +802,9 @@ describe("T17 开发组件样板", () => {
     expect(screen.getByTestId("gallery-question-readonly")).toBeTruthy();
     expect(screen.getByTestId("gallery-question-freetext-input")).toBeTruthy();
     expect(screen.getByTestId("gallery-question-freetext-send")).toBeTruthy();
+    expect(screen.getByTestId("gallery-question-composition-note").textContent).toContain(
+      "组合样例"
+    );
     expect(screen.getByTestId("gallery-review-submit")).toBeTruthy();
     expect(screen.getByTestId("gallery-review-back")).toBeTruthy();
     expect(screen.getByTestId("gallery-review-cancel")).toBeTruthy();

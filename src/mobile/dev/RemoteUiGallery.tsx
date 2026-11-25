@@ -201,7 +201,7 @@ function ComposerStateSamples({ copy }: { copy: GalleryCopy }) {
           <QueuedMessageActions
             items={relayItems}
             steer="native"
-            running
+            running={false}
             hasDraft={false}
             onSteer={noop}
             onRetract={noop}
@@ -471,6 +471,12 @@ export default function RemoteUiGallery() {
           <div className="space-y-1 px-2">
             <h2 className="text-sm font-semibold">{copy.questions}</h2>
             <p className="text-xs text-[var(--mut)]">{copy.questionStatic}</p>
+            <p
+              data-testid="gallery-question-composition-note"
+              className="text-xs text-[var(--mut)]"
+            >
+              {copy.questionCompositionNote}
+            </p>
           </div>
           <div className="space-y-3 px-2">
             <QuestionSkeletonSamples copy={copy} />

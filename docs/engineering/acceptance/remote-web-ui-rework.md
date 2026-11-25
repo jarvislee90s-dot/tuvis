@@ -60,8 +60,8 @@
 | T13-T 终端门/新来源 | `0ccb3d12`（`5e7cf7fc..0ccb3d12`） | Rust 6251 passed / 0 failed / 48 ignored；`inject::queue` 44；前端 105 | review Approved，无 Important | 三态 TerminalGate、事件/扫描/启动对账共用、显式发送/跳转旁路 | 部分未验（真实宿主 terminal/stop、macOS 对话框探测、显式停止与自然结束在 Waiting 上不可区分、真实进程重启门记忆、显式路径对话框缺口） |
 | T14 问答骨架/导航 | `98463816` → `a66e7cda`（`ed6574c9..a66e7cda`，含 T13 穿插提交） | 定向 126 + 64；移动 95 文件 / 1990 例；视觉 Q1/Q2 PASS；全量 skin/320 矩阵留 T17 | code review 全部 findings ADDRESSED；视觉 Q1/Q2 PASS | 题号/进度恢复、紧凑进度本地化、Paging 提示、Pending 前进门、静态提示 role、坏载荷回退 | 部分未验（完整六皮肤/320 的真实题卡矩阵未执行；T17 仅覆盖共享骨架样板） |
 | T15 回合事实 | `8567e2f2` → `13428bf8`（`a66e7cda..13428bf8`） | 证据文档 `remote-web-turn-grouping.md`；Rust `codex_desktop_ipc` 108 / lib 559 passed + 2 ignored（修复轮）/ content 59 / remote 360+97；前端 55；fmt/check/clippy 绿；`build:mobile`/i18n 绿 | review：Needs fixes（steering 证据表述、turnStatus 预算、计数/术语/行号）→ 修复后 scoped re-review 全部 ADDRESSED | 可选 `turnStatus`（仅无歧义、逐消息、不进指纹/token、双向兼容）；16 KiB 摘要预算 | 部分未验（无真实宿主；终止/失败/插话/子代理/重启样本全缺；**结论：本轮没有来源同时满足稳定回合身份 + 可靠终态 + 足够内容归属**） |
-| T16 外层折叠组件 | `4983e787` → `881306b8`（`13428bf8..881306b8`） | 初始 25 T16 / 132 focused / 移动 97 文件 2015 例；修复轮增加状态新鲜度与时长归属用例 | 初始 code review 进行中；修复轮 `881306b8` 已提交（终态以最新消息为准、时长只在最后段显示一次）；**截至本验收 progress.md 未回填最终 review 结论** | 状态新鲜度权威、时长去重、计数复数文案、稳定状态键 | 部分未验（产品外层折叠按 T15 结论保持关闭；无真实来源/时长样本；review 结论待回填） |
-| T17 整机验收 | 本文件所在提交（T17 代码 `1e4cb6d6` + 状态校正 `a00e7619` + fix round 1 提交） | 定向组合 12/12；全量 `pnpm check` / `pnpm test` 264 文件 3632 passed / 5 skipped / `pnpm build:mobile` / `check:i18n` 3472 键；Rust fmt/check/clippy 绿，全量 `cargo test --features marker-helper -j 2` 55 个测试目标 6257 passed / 0 failed / 48 ignored（exit 0）；grep 证明 `dist-mobile` 无 gallery 专属符号与额外入口（T01 `mobile.devSample.*` 文案仍随全量 locale 打包，属预期） | **协调会话派发的独立复验**：code review = Needs fixes（本 fix round 修复验收/交接完整性）；ui-worker 视觉 = PASS WITH UNVERIFIED（无阻塞产品缺陷）；非自验，见 §1.1 | 见 §3/§4；fix round 1 补齐 §8.5 状态、独立复验记录、状态/计数/截图口径 | 部分未验（真机/宿主/PWA/减少透明度/完整设备矩阵见 §5） |
+| T16 外层折叠组件 | `4983e787` → `881306b8`（`13428bf8..c8360d7f`） | 初始 25 T16 / 132 focused / 移动 97 文件 2015 例；修复轮增加状态新鲜度与时长归属用例 | 修复轮 `881306b8`（终态以最新消息为准、时长只在最后段显示一次）+ `c8360d7f` 注释对齐；scoped re-review APPROVED（ledger：Task 16 complete, review clean） | 状态新鲜度权威、时长去重、计数复数文案、稳定状态键 | 部分未验（产品外层折叠按 T15 结论保持关闭；无真实来源/时长样本） |
+| T17 整机验收 | T17 代码 `1e4cb6d6` + 状态校正 `a00e7619` + fix round 1 `617025a2`（本文件随 bookkeeping 提交落盘） | 定向组合 12/12；全量 `pnpm check` / `pnpm test` 264 文件 3632 passed / 5 skipped / `pnpm build:mobile` / `check:i18n` 3472 键；Rust fmt/check/clippy 绿，全量 `cargo test --features marker-helper -j 2` 55 个测试目标 6257 passed / 0 failed / 48 ignored（exit 0）；grep 证明 `dist-mobile` 无 gallery 专属符号与额外入口（T01 `mobile.devSample.*` 文案仍随全量 locale 打包，属预期） | **协调会话派发的独立复验**：code review = Needs fixes（本 fix round 修复验收/交接完整性）；ui-worker 视觉 = PASS WITH UNVERIFIED（无阻塞产品缺陷）；非自验，见 §1.1 | 见 §3/§4；fix round 1 补齐 §8.5 状态、独立复验记录、状态/计数/截图口径 | 部分未验（真机/宿主/PWA/减少透明度/完整设备矩阵见 §5） |
 
 ## 3. 组合用例（`tests/mobile/RemoteUiReworkAcceptance.test.tsx`）
 
@@ -95,12 +95,15 @@
   失败/未知队列行；点击只更新样板日志。
 - **发送在途、原生插队与逐回合接力**：`ComposerPrimaryAction` 的 `sendBusy`（发送中…）、
   `QueuedMessageActions` 的 `steer="native"`（直达无确认）与「上一回合自然结束 → 队首
-  一条接力」的 sent+pending 队列样例；全部静态回调，不派发、不请求。
+  一条接力」的 sent+pending 队列样例（`running=false`，自然结束后没有当前回合可插队，
+  插队入口禁用）；全部静态回调，不派发、不请求。
 - **问答卡骨架与导航**：用生产 `InteractiveCard` / `QuestionChoiceRow` /
   `QuestionNavigation` / `QuestionProgress` / `QuestionStatus` 组合静态夹具；单选
   圆形、多选方形、题号进度、宿主逐题、长题组跳题、已答历史只读、等待/历史状态位；
   追加**自由作答输入 + 发送**、**Review/确认（提交/返回/取消）**、**失败**、**未知**、
-  **已提交成功**五个静态状态；不接答题、提交或屏读链路。
+  **已提交成功**五个静态状态；这些新状态是组合样例（复用生产组件与 CSS 类），
+  不是生产 `QuestionCard` 的内部实现，真实提交链路以生产卡为准；不接答题、提交
+  或屏读链路。
 - **外层执行段**：直接渲染 `TurnActivitySamples`（T16），页面带「合成样例，非真实来源」
   徽标；不宣称任何来源已启用外层折叠。
 - **六种工作区布局不在样板重画**：甲/乙/丙、甲乙、乙丙、甲乙丙以生产应用为唯一参考。
@@ -141,10 +144,10 @@ host/会话/消息/文件）。截图均为脱敏合成数据，不来自真实�
 
 | 视口（CSS px） | 浅色 | 深色 | 备注 |
 | --- | --- | --- | --- |
-| 320 × 900 | `t17-gallery-320-light.png` | `t17-gallery-320-dark.png` | 单栏重排基准；全页截图实际 320×5509（隐藏滚动条，无横向溢出） |
-| 360 × 900 | `t17-gallery-360-light.png` | `t17-gallery-360-dark.png` | 手机常用宽度；fix round 1 重拍为真实全页 360×5313 |
-| 720 × 900 | `t17-gallery-720-light.png` | `t17-gallery-720-dark.png` | 组件可用宽度；问答卡单列；全页 720×4869 |
-| 1440 × 900 | `t17-gallery-1440-light.png` | `t17-gallery-1440-dark.png` | 桌面；问答卡双列；全页 1440×3903 |
+| 320 × 900 | `t17-gallery-320-light.png` | `t17-gallery-320-dark.png` | 单栏重排基准；全页截图实际 320×5561（隐藏滚动条，无横向溢出） |
+| 360 × 900 | `t17-gallery-360-light.png` | `t17-gallery-360-dark.png` | 手机常用宽度；fix round 1 重拍为真实全页 360×5365 |
+| 720 × 900 | `t17-gallery-720-light.png` | `t17-gallery-720-dark.png` | 组件可用宽度；问答卡单列；全页 720×4905 |
+| 1440 × 900 | `t17-gallery-1440-light.png` | `t17-gallery-1440-dark.png` | 桌面；问答卡双列；全页 1440×3923 |
 
 > fix round 1 补拍说明：此前 `t17-gallery-360-light.png` 曾被一次控制器截图覆盖为
 > 1503×907；本轮全部主矩阵截图均在隐藏滚动条后重拍，宽度与视口 CSS px 精确一致，
@@ -230,7 +233,8 @@ host/会话/消息/文件）。截图均为脱敏合成数据，不来自真实�
    折叠；T16 组件只被测试与 dev 样板消费。
 5. **T16 已知边界**：回合起点判定依赖可见窗口首条 `user`（窗口从插话开始会误判）；
    终态严格性可能让部分历史窗口失去「已工作」；未知身份的内层开合仍按 `seq` 存；
-   组件内存态在布局卸载后丢失；没有真实时长来源；独立 review 最终结论待回填。
+   组件内存态在布局卸载后丢失；没有真实时长来源。T16 review 已 clean
+   （`8567e2f2..c8360d7f`）；产品外层折叠按 T15 结论保持关闭。
 6. **T09/T10 真机项**：Windows 新建轨迹、真实主机恢复/信任提示；T09 模态焦点未 trap。
 7. **T08/T11 残留**：ZCode 槽 `refreshing` 未透传；队列逐项动作未接入生产入口；
    真实触屏 44px 只在 CDP 模拟下验证。
