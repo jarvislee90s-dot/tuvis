@@ -49,7 +49,7 @@
   --surface-overlay: color-mix(in srgb, var(--cbg) 94%, #ffffff);
   --surface-tint: var(--bub);
   --stroke: var(--cb);
-  --stroke-subtle: color-mix(in srgb, var(--cb) 62%, transparent);
+  --stroke-subtle: color-mix(in srgb, var(--stroke) 62%, transparent);
 
   /* 交互强调：默认蓝紫，与昼夜底色独立；首批不开放 DIY 强调色 */
   --accent: #4263dc;
@@ -100,7 +100,7 @@
   --surface-overlay: color-mix(in srgb, var(--cbg) 94%, #ffffff);
   --surface-tint: var(--bub);
   --stroke: var(--cb);
-  --stroke-subtle: color-mix(in srgb, var(--cb) 62%, transparent);
+  --stroke-subtle: color-mix(in srgb, var(--stroke) 62%, transparent);
 
   --accent: #9aa7ff;
   --accent-ink: #141a36;
@@ -125,15 +125,16 @@
   --glass-shade: rgb(5 8 18 / 0.42);
 }
 
-/* 白天备选皮肤（仅非 .dark 生效） */
+/* 白天备选皮肤（仅非 .dark 生效）
+ * lpure = 浅白蓝参考对（与 demo/remote-ui-sheets.js 的 lpure 逐值对齐） */
 html[data-skin="lpure"] {
-  --pg: #ffffff;
+  --pg: #eef1f8;
   --cbg: #ffffff;
-  --cb: #e3e3e1;
-  --tx: #141414;
-  --mut: #8f8f8b;
+  --cb: #d9dee9;
+  --tx: #202735;
+  --mut: #596477;
   --sh: none;
-  --bub: #f0f0ee;
+  --bub: #eef2fb;
 }
 html[data-skin="lmist"] {
   --pg: #eff3f2;
@@ -145,15 +146,16 @@ html[data-skin="lmist"] {
   --bub: #e2ebe8;
 }
 
-/* 夜间备选皮肤（仅 .dark 生效） */
+/* 夜间备选皮肤（仅 .dark 生效）
+ * npure = 深靛石墨参考对（与 demo/remote-ui-sheets.js 的 npure 逐值对齐） */
 html.dark[data-skin="npure"] {
-  --pg: #0a0a0a;
-  --cbg: #1c1c1c;
-  --cb: #4d4d4d;
-  --tx: #f5f5f5;
-  --mut: #9a9a9a;
+  --pg: #1f2129;
+  --cbg: #282b36;
+  --cb: #454b60;
+  --tx: #f0f1f5;
+  --mut: #b8bccb;
   --sh: none;
-  --bub: #2e2e2e;
+  --bub: #32374b;
   --btnp: #f5f5f5;
   --btnpt: #111111;
 }
@@ -347,12 +349,18 @@ html[data-radius="22"] {
   color: var(--status-danger);
 }
 
-/* 不支持 backdrop-filter 的 WebView：磨砂退回不透明浮层面 */
+/* 不支持 backdrop-filter 的 WebView：磨砂退回不透明浮层面并停用 blur */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :root,
   .dark {
     --glass: var(--surface-overlay);
     --glass-strong: var(--surface-overlay);
+  }
+  .frosted-bar,
+  .frosted-composer,
+  .frosted-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 
@@ -382,6 +390,14 @@ html[data-radius="22"] {
   }
   .ui-tab[aria-pressed="true"] {
     box-shadow: inset 0 -3px 0 var(--accent);
+  }
+}
+
+/* 触屏指针：共享按钮与页签至少 44px 高，消费方仍可按自身布局加宽 */
+@media (pointer: coarse) {
+  .ui-button,
+  .ui-tab {
+    min-height: 44px;
   }
 }
 

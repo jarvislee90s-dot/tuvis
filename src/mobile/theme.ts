@@ -74,7 +74,7 @@ export const DAY_SKINS = ["lpaper", "lpure", "lmist"] as const;
 export const NIGHT_SKINS = ["npaper", "npure", "ndeep"] as const;
 export type DaySkin = (typeof DAY_SKINS)[number];
 export type NightSkin = (typeof NIGHT_SKINS)[number];
-export const PRODUCTION_SKINS: readonly string[] = [...DAY_SKINS, ...NIGHT_SKINS];
+export const PRODUCTION_SKINS: readonly (DaySkin | NightSkin)[] = [...DAY_SKINS, ...NIGHT_SKINS];
 
 const UI_KEY = "mam-ui-config";
 

@@ -1,9 +1,9 @@
 // 开发样板：表面与共享交互样式（T01，2026-11-25）
 //
 // 用途：T17 接入本地开发组件样板入口，供浅深、六皮肤、降低透明度与键盘焦点对照。
-// 边界：只消费生产 mobile.css 导出的角色变量与共享类（surface-* / frosted-* /
-// message-body / ui-*），内容全部为静态样例；不接 API、不读写 localStorage、
-// 不设置 data-skin，也不被生产入口 src/mobile/main.tsx / App.tsx 引用。
+// 边界：只消费生产 mobile.css 导出的角色变量、基色变量与共享类（surface-* /
+// frosted-* / message-body / ui-*），内容全部为静态样例；不接 API、不读写
+// localStorage、不设置 data-skin，也不被生产入口 src/mobile/main.tsx / App.tsx 引用。
 import { useTranslation } from "react-i18next";
 
 export default function SurfaceExamples() {

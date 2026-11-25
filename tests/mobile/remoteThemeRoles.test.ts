@@ -30,9 +30,14 @@ function escapeRe(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** 取选择器对应的声明块（[^{}]* 允许选择器跨行，如 a,\nb {） */
+/**
+ * 取选择器对应的声明块。
+ * 选择器必须从行首开始（允许前置空白），避免把文件顶部的
+ * `@custom-variant dark (&:where(.dark, .dark *))` 误当成 `.dark` 规则；
+ * 选择器列表允许跨行（如 `.ui-button:focus-visible,\n.ui-tab:focus-visible {`）。
+ */
 function cssRule(selector: string): string {
-  const re = new RegExp(`[^{}]*${escapeRe(selector)}[^{}]*\\{([\\s\\S]*?)\\}`);
+  const re = new RegExp(`(?:^|\\n)\\s*${escapeRe(selector)}[^{}]*\\{([\\s\\S]*?)\\}`);
   const match = css.match(re);
   if (!match) throw new Error(`mobile.css 缺少规则块：${selector}`);
   return match[1];
@@ -43,6 +48,106 @@ function cssValue(block: string, name: string): string {
   const match = block.match(new RegExp(`(?:^|\\n)\\s*${escapeRe(name)}\\s*:\\s*([^;]+);`));
   if (!match) throw new Error(`CSS 块缺少变量：${name}`);
   return match[1].trim();
+}
+
+/** 取 at-rule 条件块正文（按大括号配平，嵌套规则不会截断；空/缺块直接失败） */
+function cssAtRuleBlock(marker: string): string {
+  const start = css.indexOf(marker);
+  if (start < 0) throw new Error(`mobile.css 缺少条件块：${marker}`);
+  const open = css.indexOf("{", start);
+  if (open < 0) throw new Error(`条件块缺少左大括号：${marker}`);
+  let depth = 0;
+  for (let i = open; i < css.length; i += 1) {
+    if (css[i] === "{") depth += 1;
+    else if (css[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return css.slice(open + 1, i);
+    }
+  }
+  throw new Error(`条件块未闭合：${marker}`);
+}
+
+// ---------------------------------------------------------------------------
+// 皮肤基色与颜色混合解析（用于验证表面层次方向，而不是只查 var 名字存在）
+// ---------------------------------------------------------------------------
+
+const SKIN_BASE_VARS = ["--pg", "--cbg", "--cb", "--tx", "--mut", "--bub"] as const;
+
+/** 解析某套皮肤生效的基色：默认对取 :root/.dark，备选皮肤再叠加 data-skin 覆写 */
+function skinPalette(skin: string): Record<string, string> {
+  const dark = skin.startsWith("n");
+  const values: Record<string, string> = {};
+  const base = cssRule(dark ? ".dark" : ":root");
+  for (const name of SKIN_BASE_VARS) values[name] = cssValue(base, name);
+  if (skin !== "lpaper" && skin !== "npaper") {
+    const selector = dark ? `html.dark[data-skin="${skin}"]` : `html[data-skin="${skin}"]`;
+    const override = cssRule(selector);
+    for (const name of SKIN_BASE_VARS) {
+      const match = override.match(new RegExp(`(?:^|\\n)\\s*${escapeRe(name)}\\s*:\\s*([^;]+);`));
+      if (match) values[name] = match[1].trim();
+    }
+  }
+  return values;
+}
+
+interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+function parseHexColor(value: string): Rgb {
+  const match = value.trim().match(/^#([0-9a-f]{6})$/i);
+  if (!match) throw new Error(`不是六位十六进制颜色：${value}`);
+  const n = Number.parseInt(match[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+/** 解析 color-mix(in srgb, <base> <weight>%, <target>) */
+function parseColorMix(value: string): { base: string; baseWeight: number; target: string } {
+  const match = value
+    .trim()
+    .match(
+      /^color-mix\(\s*in srgb\s*,\s*(var\(--[a-z-]+\)|#[0-9a-f]{6})\s+([\d.]+)%\s*,\s*(var\(--[a-z-]+\)|#[0-9a-f]{6})\s*\)$/i
+    );
+  if (!match) throw new Error(`无法解析 color-mix：${value}`);
+  return { base: match[1], baseWeight: Number(match[2]), target: match[3] };
+}
+
+/** 把角色声明解析成颜色（支持 var(--name) / color-mix / 字面 hex） */
+function resolveColor(value: string, palette: Record<string, string>): Rgb {
+  const trimmed = value.trim();
+  const varMatch = trimmed.match(/^var\((--[a-z-]+)\)$/);
+  if (varMatch) {
+    const raw = palette[varMatch[1]];
+    if (!raw) throw new Error(`基色表缺少 ${varMatch[1]}`);
+    return parseHexColor(raw);
+  }
+  if (trimmed.startsWith("color-mix")) {
+    const mix = parseColorMix(trimmed);
+    const base = resolveColor(mix.base, palette);
+    const target = resolveColor(mix.target, palette);
+    const weight = mix.baseWeight / 100;
+    return {
+      r: base.r * weight + target.r * (1 - weight),
+      g: base.g * weight + target.g * (1 - weight),
+      b: base.b * weight + target.b * (1 - weight),
+    };
+  }
+  return parseHexColor(trimmed);
+}
+
+function relativeLuminance(color: Rgb): number {
+  const channel = (v: number) => {
+    const n = v / 255;
+    return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+}
+
+function normalizeHex(value: string | undefined): string {
+  if (!value) throw new Error("缺少 hex 颜色");
+  return value.trim().toLowerCase();
 }
 
 beforeEach(() => {
@@ -94,6 +199,10 @@ describe("T01 语义角色", () => {
       for (const role of SEMANTIC_ROLES) {
         expect(cssValue(block, role), `${selector} 缺少 ${role}`).not.toBe("");
       }
+      // 高对比只改 --stroke 时，细描边必须跟着走，而不是留在旧 --cb
+      expect(cssValue(block, "--stroke-subtle"), `${selector} 细描边应跟随 --stroke`).toContain(
+        "var(--stroke)"
+      );
     }
   });
 
@@ -122,6 +231,91 @@ describe("T01 语义角色", () => {
     }
     const cssSkins = [...new Set([...css.matchAll(/\[data-skin="([^"]+)"\]/g)].map((m) => m[1]))];
     expect(cssSkins.sort()).toEqual([...explicitSkinSelectors].sort());
+  });
+
+  it("参考皮肤对 lpure/npure 与 demo 皮肤表逐值对齐，默认 lpaper/npaper 不被改动", () => {
+    // 判定依据：demo/remote-ui-sheets.js 的 skins 表。lpure = 浅白蓝参考，
+    // npure = 深靛石墨参考；两者是既有六皮肤中的备选对，不是新增皮肤。
+    const reference: Record<string, Record<string, string>> = {
+      lpure: {
+        "--pg": "#eef1f8",
+        "--cbg": "#ffffff",
+        "--cb": "#d9dee9",
+        "--tx": "#202735",
+        "--mut": "#596477",
+        "--bub": "#eef2fb",
+      },
+      npure: {
+        "--pg": "#1f2129",
+        "--cbg": "#282b36",
+        "--cb": "#454b60",
+        "--tx": "#f0f1f5",
+        "--mut": "#b8bccb",
+        "--bub": "#32374b",
+      },
+    };
+    for (const [skin, expected] of Object.entries(reference)) {
+      const palette = skinPalette(skin);
+      for (const [name, value] of Object.entries(expected)) {
+        expect(normalizeHex(palette[name]), `${skin} ${name}`).toBe(value);
+      }
+    }
+
+    // 默认暖纸对保持原值（裁决：不重调 lpaper/npaper）
+    expect(normalizeHex(skinPalette("lpaper")["--pg"])).toBe("#f8f3e9");
+    expect(normalizeHex(skinPalette("lpaper")["--cbg"])).toBe("#fffdf8");
+    expect(normalizeHex(skinPalette("npaper")["--pg"])).toBe("#271d0f");
+    expect(normalizeHex(skinPalette("npaper")["--cbg"])).toBe("#3a2c1a");
+  });
+
+  it("表面层次方向与顺序：board 最暗、detail 居中、conversation 最亮、overlay 不暗于对话", () => {
+    for (const skin of PRODUCTION_SKINS) {
+      const dark = skin.startsWith("n");
+      const roles = cssRule(dark ? ".dark" : ":root");
+      const palette = skinPalette(skin);
+      const board = relativeLuminance(resolveColor(cssValue(roles, "--surface-board"), palette));
+      const detail = relativeLuminance(resolveColor(cssValue(roles, "--surface-detail"), palette));
+      const conversation = relativeLuminance(
+        resolveColor(cssValue(roles, "--surface-conversation"), palette)
+      );
+      const overlay = relativeLuminance(
+        resolveColor(cssValue(roles, "--surface-overlay"), palette)
+      );
+
+      expect(board, `${skin}: 看板应比对话暗一档`).toBeLessThan(conversation);
+      expect(detail, `${skin}: 详情应比看板亮`).toBeGreaterThan(board);
+      expect(detail, `${skin}: 详情应比对话暗`).toBeLessThan(conversation);
+      expect(overlay, `${skin}: 浮层不应比对话暗`).toBeGreaterThanOrEqual(conversation);
+    }
+  });
+
+  it("表面 mix 方向明确：浅色向 ink 压暗、夜间向黑压暗、浮层向白提亮", () => {
+    const root = cssRule(":root");
+    const dark = cssRule(".dark");
+    const rootBoard = parseColorMix(cssValue(root, "--surface-board"));
+    const rootDetail = parseColorMix(cssValue(root, "--surface-detail"));
+    const darkBoard = parseColorMix(cssValue(dark, "--surface-board"));
+    const darkDetail = parseColorMix(cssValue(dark, "--surface-detail"));
+
+    expect(rootBoard.base).toBe("var(--cbg)");
+    expect(rootBoard.target).toBe("var(--tx)");
+    expect(rootDetail.base).toBe("var(--cbg)");
+    expect(rootDetail.target).toBe("var(--tx)");
+    expect(rootBoard.baseWeight).toBeLessThan(rootDetail.baseWeight); // 看板掺入更多 ink
+    expect(rootDetail.baseWeight).toBeLessThan(100);
+
+    expect(darkBoard.base).toBe("var(--cbg)");
+    expect(darkBoard.target).toBe("#000000");
+    expect(darkDetail.base).toBe("var(--cbg)");
+    expect(darkDetail.target).toBe("#000000");
+    expect(darkBoard.baseWeight).toBeLessThan(darkDetail.baseWeight); // 看板掺入更多黑
+    expect(darkDetail.baseWeight).toBeLessThan(100);
+
+    for (const block of [root, dark]) {
+      const overlay = parseColorMix(cssValue(block, "--surface-overlay"));
+      expect(overlay.base).toBe("var(--cbg)");
+      expect(overlay.target).toBe("#ffffff");
+    }
   });
 
   it("交互强调与错误/待操作语义分离：状态色不引用 --accent", () => {
@@ -196,16 +390,42 @@ describe("T01 共享交互样式", () => {
       expect(cssValue(rule, "background"), `${selector} 应使用磨砂底色`).toContain("var(--glass");
       expect(cssValue(rule, "backdrop-filter"), `${selector} 应有磨砂`).toContain("blur(");
     }
+  });
 
-    // 不可回退的磨砂不合格：降透明与 WebView 不支持 blur 时都要退回不透明浮层面
-    const reduceIndex = css.indexOf("@media (prefers-reduced-transparency: reduce)");
-    expect(reduceIndex, "缺少 prefers-reduced-transparency 回退").toBeGreaterThan(-1);
-    const reduceTail = css.slice(reduceIndex);
-    expect(reduceTail).toContain("--glass: var(--surface-overlay)");
-    expect(reduceTail).toContain("--glass-strong: var(--surface-overlay)");
-    expect(reduceTail).toContain("backdrop-filter: none");
-    expect(css).toContain("@supports not");
-    expect(css).toContain("--glass: var(--surface-overlay)");
+  it("磨砂回退块各自完整：不支持 blur 与降低透明度都必须不透明化并停用 blur", () => {
+    for (const marker of [
+      "@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)))",
+      "@media (prefers-reduced-transparency: reduce)",
+    ]) {
+      const block = cssAtRuleBlock(marker);
+      expect(block.trim(), `${marker} 不得是空块`).not.toBe("");
+      expect(block, `${marker} 缺少普通磨砂不透明化`).toContain("--glass: var(--surface-overlay)");
+      expect(block, `${marker} 缺少强磨砂不透明化`).toContain(
+        "--glass-strong: var(--surface-overlay)"
+      );
+      for (const selector of [".frosted-bar", ".frosted-composer", ".frosted-overlay"]) {
+        expect(block, `${marker} 未覆盖 ${selector}`).toContain(selector);
+      }
+      expect(block, `${marker} 未停用 -webkit blur`).toMatch(/-webkit-backdrop-filter:\s*none/);
+      expect(block, `${marker} 未停用标准 blur`).toMatch(/(?:^|\n)\s*backdrop-filter:\s*none;/);
+    }
+  });
+
+  it("高对比偏好加强按钮描边与页签选中标记", () => {
+    const block = cssAtRuleBlock("@media (prefers-contrast: more)");
+    expect(block.trim(), "高对比块不得是空块").not.toBe("");
+    expect(block).toContain("--stroke:");
+    expect(block).toContain(".ui-button");
+    expect(block).toMatch(/border-width:\s*2px/);
+    expect(block).toContain('.ui-tab[aria-pressed="true"]');
+    expect(block).toMatch(/box-shadow:\s*inset 0 -3px 0 var\(--accent\)/);
+  });
+
+  it("触屏指针下按钮与页签至少 44px 高", () => {
+    const block = cssAtRuleBlock("@media (pointer: coarse)");
+    expect(block).toContain(".ui-button");
+    expect(block).toContain(".ui-tab");
+    expect(block).toMatch(/min-height:\s*44px/);
   });
 });
 
@@ -277,6 +497,36 @@ describe("T01 生产入口边界", () => {
     expect(appearance).toContain('const ACCENTS = ["edge", "top", "tint", "none"];');
     // 生产样式不挂 data-accent（蓝/橙/石墨切换只留在 demo/开发样板）
     expect(css).not.toContain("data-accent");
+  });
+
+  it("桌面预览 SKINS 六皮肤基色与 mobile.css 同源（含 lpure/npure 参考对）", () => {
+    const appearance = readFileSync(
+      resolve(__dirname, "../../src/components/settings/RemoteAppearanceSection.tsx"),
+      "utf8"
+    );
+    const skinBlock = appearance.slice(
+      appearance.indexOf("const SKINS"),
+      appearance.indexOf("const FONTS")
+    );
+    for (const skin of PRODUCTION_SKINS) {
+      const start = skinBlock.indexOf(`  ${skin}: {`);
+      expect(start, `桌面预览缺少 ${skin}`).toBeGreaterThan(-1);
+      const one = skinBlock.slice(start, skinBlock.indexOf("  },", start));
+      const preview: Record<string, string | undefined> = {
+        "--pg": one.match(/pg:\s*"([^"]+)"/)?.[1],
+        "--cbg": one.match(/cbg:\s*"([^"]+)"/)?.[1],
+        "--cb": one.match(/cb:\s*"([^"]+)"/)?.[1],
+        "--tx": one.match(/tx:\s*"([^"]+)"/)?.[1],
+        "--mut": one.match(/mut:\s*"([^"]+)"/)?.[1],
+        "--bub": one.match(/bub:\s*"([^"]+)"/)?.[1],
+      };
+      const palette = skinPalette(skin);
+      for (const name of SKIN_BASE_VARS) {
+        expect(normalizeHex(preview[name]), `${skin} ${name} 与 mobile.css 不一致`).toBe(
+          normalizeHex(palette[name])
+        );
+      }
+    }
   });
 
   it("生产移动入口不引用 dev 样板", () => {
