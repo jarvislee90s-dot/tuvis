@@ -3269,7 +3269,17 @@
       "planFileLabel": "计划文件",
       "openPlan": "查看计划",
       "toolCall": "调用 {{name}}",
-      "toolCallGeneric": "工具调用"
+      "toolCallGeneric": "工具调用",
+      "copy": "复制",
+      "copyPrompt": "复制提示词",
+      "copyCode": "复制代码",
+      "copyPlan": "复制计划",
+      "copied": "已复制",
+      "copyFailed": "复制失败，请手动选择文本",
+      "promptLabel": "可复制提示词",
+      "codeLabel": "可复制代码",
+      "plainLabel": "可复制文本",
+      "tableRegion": "表格，可横向滚动"
     },
     "split": {
       "handleAria": "拖动调整分屏比例"

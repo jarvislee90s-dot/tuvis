@@ -3269,7 +3269,17 @@
       "planFileLabel": "Plan file",
       "openPlan": "View plan",
       "toolCall": "Call {{name}}",
-      "toolCallGeneric": "Tool call"
+      "toolCallGeneric": "Tool call",
+      "copy": "Copy",
+      "copyPrompt": "Copy prompt",
+      "copyCode": "Copy code",
+      "copyPlan": "Copy plan",
+      "copied": "Copied",
+      "copyFailed": "Copy failed. Select the text manually.",
+      "promptLabel": "Copyable prompt",
+      "codeLabel": "Copyable code",
+      "plainLabel": "Copyable text",
+      "tableRegion": "Table, horizontally scrollable"
     },
     "split": {
       "handleAria": "Drag to adjust the split ratio"

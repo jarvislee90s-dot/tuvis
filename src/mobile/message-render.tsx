@@ -2,13 +2,14 @@
 // 子 agent 详情共用同一套视觉与交互（spec §三.5「不另造一套」）。纯搬家零语义
 // 变化——renderBody 的 per-kind 分支（markdown/plan 卡/工具参数升格）注释随代码
 // 一并迁来，原样保留。
-import { useCallback } from "react";
+import { Children, isValidElement, useCallback, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import rehypeHighlight from "rehype-highlight";
 import { unified } from "unified";
 import i18n from "@/i18n";
+import { CopyableTextBlock, CopyButton, reactTextContent } from "./CopyableTextBlock";
 import type { SessionMessage } from "./api";
 
 /** 已知路径按长度降序（最长优先替换：路径互为前缀时不被短路径截断）。
@@ -132,6 +133,12 @@ export function extractPlanBody(toolArgs: string): string | null {
   }
 }
 
+/** ReactMarkdown 的 code 元素属性：rehype-highlight 会附加 hljs / language-* 类。 */
+interface CodeElementProps {
+  className?: unknown;
+  children?: ReactNode;
+}
+
 /** 消息渲染器集合（SessionDetail 与 SubagentDetail 共用）。
  *  openFile：正文路径点击回调（两页各自的预览入口）；files：已知路径集（链接化）。 */
 export function useMessageRenderers({
@@ -175,6 +182,34 @@ export function useMessageRenderers({
               </a>
             );
           },
+          // fence → 共用可复制块：info string 为 prompt 的是提示词（纯文本），
+          // 其余（含无语言标记的缩进代码）一律代码块。复制文本按渲染后的逐字
+          // 文本提取（rehype-highlight 的 span 只影响显示，不影响文本）。
+          pre: ({ children }) => {
+            const codeElement = Children.toArray(children).find((child) => isValidElement(child));
+            if (!isValidElement<CodeElementProps>(codeElement)) {
+              return <pre className="overflow-x-auto">{children}</pre>;
+            }
+            const className =
+              typeof codeElement.props.className === "string" ? codeElement.props.className : "";
+            const kind = /(^|\s)language-prompt(\s|$)/.test(className) ? "prompt" : "code";
+            return (
+              <CopyableTextBlock kind={kind} text={reactTextContent(codeElement.props.children)} />
+            );
+          },
+          // 表格进入自己的滚动区（窄屏 320px 下页面不横向溢出）；region + 可聚焦
+          // 让键盘用户也能滚动长表。
+          table: ({ children }) => (
+            <div
+              data-testid="markdown-table-scroll"
+              role="region"
+              aria-label={i18n.t("mobile.msgRender.tableRegion")}
+              tabIndex={0}
+              className="max-w-full overflow-x-auto"
+            >
+              <table>{children}</table>
+            </div>
+          ),
         }}
       >
         {text}
@@ -234,9 +269,12 @@ export function useMessageRenderers({
               data-testid={`plan-${m.seq}`}
               className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
             >
-              <p className="mb-1 text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
-                {i18n.t("mobile.msgRender.planLabel")}
-              </p>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                  {i18n.t("mobile.msgRender.planLabel")}
+                </p>
+                <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copyPlan")} />
+              </div>
               {/* 丁T5 修复（问题 11 的真实断点）：计划卡此前**漏挂** `.md-body` 排版层
                   ——Tailwind v4 preflight 把 h1-h6 的字号/字重与 ul/ol 的 list-style
                   全部重置（见 mobile.css 排版层注释），故计划正文里的 `###` 小标题与
@@ -312,9 +350,12 @@ export function useMessageRenderers({
                   data-testid={`tool-args-${m.seq}`}
                   className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
                 >
-                  <p className="mb-1 text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
-                    {i18n.t("mobile.msgRender.planLabel")}
-                  </p>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                      {i18n.t("mobile.msgRender.planLabel")}
+                    </p>
+                    <CopyButton text={planBody} label={i18n.t("mobile.msgRender.copyPlan")} />
+                  </div>
                   {/* 丁T5 复评 F6-1：本支（**工具参数升格**——claude 的 ExitPlanMode 走这
                       里，任务书问题 11 点名的路径）与上面的 `case "plan"` 是同一缺陷的
                       两半：都漏挂 `.md-body`，故 `###` 标题与 `-` 列表被 preflight 拍平。
