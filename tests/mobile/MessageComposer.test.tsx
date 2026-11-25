@@ -2356,6 +2356,44 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     expect(interruptBodies()).toEqual([]);
   });
 
+  it("shared_primary_slot：每个状态只渲染一个主位，图标/标签/可访问名称/回调同步", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    render(<StopHarness projection={activeStopProjection()} />);
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+
+    const primaryCount = () => document.querySelectorAll("[data-primary-action]").length;
+    const primary = () => document.querySelector("[data-primary-action]") as HTMLButtonElement;
+
+    // 运行 + 空：主位 = 终止（唯一；发送主位不并存）
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("stop");
+    expect(primary().dataset.primaryIcon).toBe("stop");
+    expect(primary().getAttribute("aria-label")).toBe("停止");
+    expect(primary().textContent).toBe("停止");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+
+    // 输入草稿 → 主位切回发送，紧凑终止入口仅作为非主位出现
+    fireEvent.change(input, { target: { value: "运行中排队一条" } });
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("send");
+    expect(primary().dataset.primaryIcon).toBe("send");
+    expect(primary().getAttribute("aria-label")).toBe("发送");
+    expect(primary().textContent).toBe("发送");
+    expect(screen.getByTestId("composer-stop-compact")).toBeTruthy();
+    expect(screen.getByTestId("composer-stop-compact").getAttribute("data-primary-action")).toBe(
+      null
+    );
+
+    // 清空草稿 → 再次只剩终止主位
+    fireEvent.change(input, { target: { value: "" } });
+    expect(primaryCount()).toBe(1);
+    expect(primary().dataset.primaryMode).toBe("stop");
+    expect(screen.queryByTestId("composer-send")).toBeNull();
+    expect(screen.queryByTestId("composer-stop-compact")).toBeNull();
+    expect(interruptBodies()).toEqual([]);
+  });
+
   // ---- 不可执行停止的三种就近短状态（spec §5 最后行）----
 
   it("table_unexecutable_no_stop：stale / 无 activeTurnId / interrupt 不允许 → 不提供可执行停止，就近显示短状态", async () => {
@@ -2367,6 +2405,11 @@ describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", ()
     expect(screen.queryByTestId("composer-stop")).toBeNull();
     expect(screen.getByTestId("composer-stop-unavailable")).toBeTruthy();
     expect(screen.getByTestId("composer-send")).toBeDisabled(); // 空稿 → 既有禁用规则
+    // T11：来源未完成 D23 终止核验 → 保留旧降级（唯一主位是禁用的发送，不是
+    // 不可执行的终止）；共享真值表的「禁用终止」在组件用例与 T17 样板中覆盖。
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+    expect(screen.getByTestId("composer-send").dataset.primaryMode).toBe("send");
+    expect(screen.getByTestId("composer-send").dataset.primaryReason).toBe("stop_unavailable");
     r1.unmount();
     // ② 无目标（activeTurnId 缺失 = 目标不明）
     const r2 = render(<StopHarness projection={activeStopProjection({ activeTurnId: null })} />);

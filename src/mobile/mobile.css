@@ -356,6 +356,97 @@ html[data-radius="22"] {
   color: var(--status-danger);
 }
 
+/* T11：共享发送／终止主位与队列逐项动作。
+ * 主位沿用 ui-button 的 T01 语义色；终止位只走 danger 角色，绝不引用 accent。
+ * 队列行与动作组允许换行（320 CSS px 不横向溢出），触屏命中在文件末尾的
+ * coarse pointer 媒体查询里统一抬到 44px。 */
+.composer-primary {
+  min-width: 66px;
+}
+.queue-sheet {
+  margin-bottom: 7px;
+  border: 1px solid var(--control-edge);
+  border-inline-start: 3px solid var(--accent-edge);
+  border-radius: 11px;
+  background: var(--glass-strong);
+  overflow: hidden;
+}
+.queue-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 9px;
+  background: var(--control-fill);
+  color: var(--accent-label);
+  font-size: 11px;
+}
+.queue-count {
+  background: var(--selected);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.queue-sheet ol {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 170px;
+  overflow: auto;
+}
+.queue-sheet li {
+  border-top: 1px solid var(--stroke-subtle);
+  padding: 2px 8px 5px;
+}
+.queue-row,
+.queue-actions,
+.queue-confirm {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.queue-index {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--selected);
+  color: var(--accent-label);
+  font: 11px/1 var(--font-mono);
+}
+.queue-message {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.queue-actions {
+  margin-left: auto;
+}
+.queue-actions button,
+.queue-confirm button {
+  min-height: 28px;
+  padding: 3px 7px;
+}
+.queue-hint {
+  display: block;
+  padding-left: 23px;
+  color: var(--mut);
+  font-size: 10px;
+}
+.queue-confirm {
+  border-top: 1px solid var(--stroke-subtle);
+  color: var(--status-warn);
+  font-size: 11px;
+}
+.queue-state {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+}
+
 /* 不支持 backdrop-filter 的 WebView：磨砂退回不透明浮层面并停用 blur */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :root,
@@ -1088,5 +1179,12 @@ html[data-radius="22"] {
   .composer-toolbar [data-testid="zcode-send"] {
     min-height: 44px;
     padding-block: 10px;
+  }
+  .composer-primary {
+    min-height: 44px;
+  }
+  .queue-actions button,
+  .queue-confirm button {
+    min-height: 44px;
   }
 }

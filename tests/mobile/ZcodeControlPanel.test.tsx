@@ -1049,6 +1049,34 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     expect(postedActions()).toHaveLength(0);
   });
 
+  it("T11 共享主位：每状态只一个主按钮，图标/标签/可访问名称随动作位同步", async () => {
+    installRunning(runningSession());
+    render(<ZcodeControlPanel sessionId={SID} />);
+
+    const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
+    await waitFor(() => expect(primary.getAttribute("data-primary-action")).toBe("stop"));
+    // 唯一主位：共享组件只渲染一个带 data-primary-action 的按钮。
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+    expect(primary.dataset.primaryMode).toBe("stop");
+    expect(primary.dataset.primaryIcon).toBe("stop");
+    expect(primary.getAttribute("aria-label")).toBe("打断");
+    expect(primary.textContent).toBe("打断");
+
+    const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
+    fireEvent.change(draft, { target: { value: "共享主位切回发送" } });
+    await waitFor(() => expect(primary.getAttribute("data-primary-action")).toBe("send"));
+    expect(document.querySelectorAll("[data-primary-action]")).toHaveLength(1);
+    expect(primary.dataset.primaryMode).toBe("send");
+    expect(primary.dataset.primaryIcon).toBe("send");
+    expect(primary.getAttribute("aria-label")).toBe("发送");
+    expect(primary.textContent).toBe("发送");
+
+    fireEvent.change(draft, { target: { value: "" } });
+    await waitFor(() => expect(primary.getAttribute("data-primary-action")).toBe("stop"));
+    expect(primary.dataset.primaryIcon).toBe("stop");
+    expect(primary.textContent).toBe("打断");
+  });
+
   it("运行中但无唯一守卫（多目标）→ 主按钮禁用并带可见原因", async () => {
     // 两个 primaryTurn：打断目标不唯一 → 绝不随取第一个（旧的 target_ambiguous 口径）。
     installRunning(
@@ -1089,6 +1117,8 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
     await waitFor(() => expect(primary).toBeDisabled());
     expect(primary.getAttribute("data-primary-mode")).toBe("send");
+    expect(primary.dataset.primaryIcon).toBe("send");
+    expect(primary.getAttribute("aria-label")).toBe("发送");
     expect(primary.textContent).toBe("发送");
     const reason = await screen.findByTestId("zcode-send-reason");
     await waitFor(() => expect(reason).toHaveAttribute("data-reason-code", "needs_evidence"));

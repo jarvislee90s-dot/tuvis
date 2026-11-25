@@ -52,6 +52,9 @@ import ZcodePendingCard, {
 } from "./ZcodePendingCard";
 import ZcodeQueuePanel, { dispatchWritable } from "./ZcodeQueuePanel";
 import { deriveZcodePrimaryAction } from "./zcode-primary-action";
+// T11：共享发送／终止主位（视觉与结构单点；来源仍保留自己的能力门与旧降级，
+// D23 逐来源核验后由 T13-Z 收敛）
+import ComposerPrimaryAction, { type PrimaryActionResult } from "./ComposerPrimaryAction";
 import {
   attachmentMarkup,
   isImageFile,
@@ -586,6 +589,25 @@ export default function ZcodeControlPanel({
             : session !== null && !session.capabilities.send.enabled
               ? (session.capabilities.send.reasonCode ?? "not_ready")
               : null));
+
+  /**
+   * T11：主位共享组件的动作视图。**不改变** ZCode 既有的 send/stop 决策（来源尚未
+   * 按 D23 逐来源核验，T13-Z 负责收敛）：
+   * - send/stop 可用态直接映射；
+   * - disabled 时保留既有语义位：运行空框且终止不可执行 → 回落「发送」禁用位
+   *   （不给不可执行的终止承诺）；终止在途（busy + stopIntent + stopAllowed）→
+   *   保持「打断」语义位但禁用（防双发）。
+   */
+  const primaryView: PrimaryActionResult =
+    primaryAction === "send"
+      ? { kind: "send", enabled: true }
+      : primaryAction === "stop"
+        ? { kind: "stop", enabled: true }
+        : {
+            kind: stopSlot ? "stop" : "send",
+            enabled: false,
+            reason: stopSlot ? "stop_unavailable" : "send_unavailable",
+          };
 
   /** T06 修复：ZCode 写面的**已证实**失败/结果未知 → 工作区注意力。
    *  能力/连接档位（not_ready 等）尚未逐码分类，暂不冒充「需要处理」——工作区仍
@@ -2550,27 +2572,20 @@ export default function ZcodeControlPanel({
           }
         />
         <span className="ml-auto flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            data-testid="zcode-send"
-            // 主按钮唯一动作（send / stop / disabled）：由纯函数推导，UI 不另做判断。
-            data-primary-action={primaryAction}
-            // 主按钮所处的语义位（stop = 运行中且无内容且可执行 → 此按钮代表打断；send = 发送）。
-            // 与 action 分离：stop 在途时 action 已 disabled，但语义位仍是 stop；多目标歧义/
-            // 能力关闭则回落 send，不再给不可执行的「打断」承诺。
-            data-primary-mode={stopSlot ? "stop" : "send"}
-            disabled={primaryAction === "disabled"}
-            onClick={() => void handlePrimaryAction()}
-            className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
-          >
-            {i18n.t(
-              stopSlot
-                ? "mobile.zcodeControl.interrupt"
-                : submitting
-                  ? "mobile.zcodeControl.sending"
-                  : "mobile.zcodeControl.send"
-            )}
-          </button>
+          {/* T11：唯一主位（发送／打断共用）——图标、标签、可访问名称与回调由
+              ComposerPrimaryAction 按 kind 同步；zcode-send 锚点保持不变。 */}
+          <ComposerPrimaryAction
+            action={primaryView}
+            onSend={() => void handlePrimaryAction()}
+            onStop={() => void handlePrimaryAction()}
+            sendBusy={submitting}
+            stopBusy={submitting}
+            testId="zcode-send"
+            sendLabel={i18n.t("mobile.zcodeControl.send")}
+            sendingLabel={i18n.t("mobile.zcodeControl.sending")}
+            stopLabel={i18n.t("mobile.zcodeControl.interrupt")}
+            stoppingLabel={i18n.t("mobile.zcodeControl.interrupt")}
+          />
         </span>
       </div>
       {/* 主按钮旁的说明（删除独立打断行后，原因不再消失）：

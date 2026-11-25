@@ -105,6 +105,11 @@ import { previewBody, stripMobileSignature } from "./messagePreview";
 import { reportIssue, reportIssueSummary, type ReportIssueRef } from "@/lib/reportIssue";
 // T08：会话选项槽（终端来源：fetchSessionMode / sessionModeSwitch，仅改选项）
 import { TerminalSessionOptions } from "./SessionOptions";
+// T11：共享发送／终止主位（视觉与结构单点；发送/终止门仍由本组件提供）
+import ComposerPrimaryAction, {
+  derivePrimaryAction,
+  type PrimaryActionResult,
+} from "./ComposerPrimaryAction";
 
 export interface ComposerDraftRequest {
   sessionId: string;
@@ -1534,19 +1539,33 @@ export default function MessageComposer({
     text.trim().length > 0 &&
     !attachments.some((a) => a.status === "uploading");
 
-  // ===== T05：composer 主按钮按状态切换（spec §5 状态表）=====
+  // ===== T05/T11：composer 主按钮按状态切换（spec §5 状态表 / §8.2 D23）=====
   // - 「模型回合运行中」（控制器的新鲜投影事实）与「HTTP 投递中」（sending）是
-  //   **两个状态**：停止按钮的可用性只看回合运行态 + canStop，**绝不看 sending/busy**；
-  // - 运行中 + 无文字且无附件 + 有可确认停止目标 → 主按钮 = 停止（`composer-stop`）；
-  // - 运行中 + 有文字或附件 → 主按钮 = 发送（沿用既有提交规则）；**附件也算草稿**，
-  //   有附件时绝不因文字为空回落到停止（spec：有附件不能误触停止）；已有草稿时另在
-  //   紧凑入口（`composer-stop-compact`）保留停止；
-  // - 空闲/无内容 → 既有发送按钮及其禁用规则不变；断链/目标不明/能力不足 → 不提供
-  //   可执行的停止，就近显示短状态（`composer-stop-unavailable`）。
-  // - Enter 不映射停止：textarea 无 Enter 处理（多行原样上行），空 Enter 零动作。
-  const stopReady = turnControl?.canStop === true && turnControl.turnRunning;
+  //   **两个状态**：主位的可用性只看回合运行态 + canStop + 既有发送闸，**绝不看
+  //   sending/busy 决定 kind**（sending/busy 已包含在 canSend 内，只影响发送位）；
+  // - 运行中 + 无文字且无附件 + 有可确认停止目标 → 主位 = 终止（`composer-stop`）；
+  // - 运行中 + 有文字或附件 → 主位 = 发送（沿用既有提交规则）；**附件也算草稿**，
+  //   有附件时绝不因文字为空回落到终止；已有草稿时另在紧凑入口
+  //   （`composer-stop-compact`）保留停止；
+  // - 空闲/无内容 → 既有发送主位及其禁用规则不变；
+  // - 断链/目标不明/能力不足（turnRunning 但 canStop=false）→ 本来源（通用终端）
+  //   的终止能力尚未按 D23 逐来源核验（T13-T 负责取证），故保留旧降级：主位回落
+  //   禁用的发送，并在就近短状态（`composer-stop-unavailable`）说明原因。T13-T
+  //   核验通过后应移除该降级，直接使用共享真值表的「禁用的终止主位」。
+  const turnRunning = turnControl?.turnRunning === true;
+  const stopReady = turnControl?.canStop === true && turnRunning;
   const hasDraft = text.trim().length > 0 || attachments.length > 0;
-  const stopAsPrimary = stopReady && !hasDraft;
+  const derivedPrimary = derivePrimaryAction({
+    running: turnRunning,
+    hasDraft,
+    canSend,
+    // stopping 期间主位仍是终止语义，但按钮禁用（禁止双发破坏性指令）
+    canStop: stopReady && turnControl?.stopping !== true,
+  });
+  const primaryAction: PrimaryActionResult =
+    turnRunning && !stopReady && !hasDraft
+      ? { kind: "send", enabled: false, reason: "stop_unavailable" }
+      : derivedPrimary;
   const stopCompact = stopReady && hasDraft;
 
   /** 停止（用户点击才发起；控制器内部冻结点击时刻目标 + 多入口互斥）。
@@ -2080,33 +2099,23 @@ export default function MessageComposer({
           <TerminalSessionOptions session={session} disabled={disableTerminalProbes} />
         )}
         <span className="ml-auto flex shrink-0 items-center gap-2">
-          {stopAsPrimary ? (
-            // T05：运行中 + 空稿 + 有可确认停止目标 → 主按钮 = 停止（点击才调既有
-            // 定向打断；stopping 期间禁用——30 秒预算内不重按，双击 = 双发破坏性指令）
-            <button
-              type="button"
-              data-testid="composer-stop"
-              disabled={turnControl?.stopping === true}
-              onClick={handleStopTurn}
-              className="shrink-0 rounded-full bg-red-500/15 px-4 py-2 text-sm text-red-700 disabled:opacity-40 dark:text-red-300"
-            >
-              {i18n.t(
-                turnControl?.stopping ? "mobile.composer.stopStopping" : "mobile.composer.stop"
-              )}
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="composer-send"
-              disabled={!canSend}
-              onClick={handleSend}
-              className="shrink-0 rounded-full bg-[var(--btnp)]/10 px-4 py-2 text-sm text-[var(--tx)] disabled:opacity-40"
-            >
-              {i18n.t(sending ? "mobile.composer.sending" : "mobile.composer.send")}
-            </button>
-          )}
+          {/* T11：唯一主位（发送／终止共用）——图标、标签、可访问名称与回调由
+              ComposerPrimaryAction 按 kind 同步；保留既有 testid 供既有自动化/
+              回归用例定位。 */}
+          <ComposerPrimaryAction
+            action={primaryAction}
+            onSend={() => void handleSend()}
+            onStop={handleStopTurn}
+            sendBusy={sending}
+            stopBusy={turnControl?.stopping === true}
+            testId={primaryAction.kind === "stop" ? "composer-stop" : "composer-send"}
+            sendLabel={i18n.t("mobile.composer.send")}
+            sendingLabel={i18n.t("mobile.composer.sending")}
+            stopLabel={i18n.t("mobile.composer.stop")}
+            stoppingLabel={i18n.t("mobile.composer.stopStopping")}
+          />
           {stopCompact && (
-            // T05：已有草稿时主按钮保持发送，停止收进紧凑入口（spec §5：已有草稿时
+            // T05：已有草稿时主位保持发送，停止收进紧凑入口（spec §5：已有草稿时
             // 另在紧凑菜单保留停止入口）——同一控制器，互斥闸防双发
             <button
               type="button"
