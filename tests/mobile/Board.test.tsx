@@ -2273,3 +2273,48 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(prefWrites).toHaveLength(0);
   });
 });
+
+// T06 修复：窄甲栏（ab/abc 或手机单栏）的紧凑页头——按看板自身栏宽触发，
+// 不按视口宽度；标题单行、新建/历史图标化、计数隐藏、声音/主题/语言仍可达。
+describe("Board 窄栏紧凑页头", () => {
+  it("栏宽 < 480 收为图标页头并保留 aria-label；变宽后恢复文字", async () => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 330,
+    });
+    installSse(okSessions(1));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 403 }))
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("true");
+    const create = screen.getByTestId("create-open");
+    expect(create.getAttribute("aria-label")).toBe("新建会话");
+    expect(create.getAttribute("title")).toBe("新建会话");
+    const history = screen.getByTestId("history-open");
+    expect(history.getAttribute("aria-label")).toBe("历史会话");
+    expect(history.getAttribute("title")).toBe("历史会话");
+    // 计数隐藏，但三个图标操作仍在
+    expect(screen.queryByText("1 个会话")).toBeNull();
+    expect(screen.getByTestId("sound-toggle")).toBeTruthy();
+    expect(screen.getByTestId("theme-toggle")).toBeTruthy();
+    expect(screen.getByTestId("language-toggle")).toBeTruthy();
+
+    // 变宽（视口 1024）：恢复文字标签与计数
+    await act(async () => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: 1024,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
+    expect(screen.getByTestId("create-open").textContent).toContain("新建");
+    expect(screen.getByText("1 个会话")).toBeTruthy();
+  });
+});

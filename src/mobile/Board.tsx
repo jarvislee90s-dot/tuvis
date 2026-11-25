@@ -9,6 +9,7 @@ import {
   Languages,
   Moon,
   Pin,
+  Plus,
   Power,
   Sun,
   Volume2,
@@ -184,6 +185,10 @@ function restoreArchivedSession(snapshot: SessionsResponse, session: Session): S
 // 本组件只负责**何时响**：见 handleTransition 的转绿过滤 + 5 秒同色去重，
 // 口径照抄桌面 hooks/useNotification（currColor === "green" + lastNotified）。
 
+/** T06 修复：看板自身栏宽低于该值时收为紧凑页头（ab/abc 的窄甲栏同样适用）。
+ *  以栏宽而非视口宽度判定——桌面宽窗里的甲乙/甲乙丙同样可能只有 ~330px 甲栏。 */
+export const BOARD_COMPACT_HEADER_WIDTH_PX = 480;
+
 interface BoardProps {
   /** 首次成功拉到数据时回调（一次）：探测成功信号，App 由此把 paired null→true（已配对设备免重配） */
   onPaired: () => void;
@@ -222,6 +227,41 @@ export default function Board({
   // 失败口径（与轮询不同）：拉取失败 / 403 一律静默降级为不显示——设备有效性只以
   // 会话拉取的 403 为准，品牌行只是展示层，不参与配对状态机
   const [host, setHost] = useState<HostPayload["host"] | null>(null);
+  // T06 修复：看板栏宽 → 紧凑页头。ResizeObserver 量自身栏宽（不是视口）：
+  // 甲乙/甲乙丙里甲栏可能只有 300~350px；jsdom / 无布局环境回退 innerWidth。
+  const boardRootRef = useRef<HTMLDivElement>(null);
+  const [compactHeader, setCompactHeader] = useState(false);
+  const applyBoardWidth = useCallback((width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    setCompactHeader(width < BOARD_COMPACT_HEADER_WIDTH_PX);
+  }, []);
+  useEffect(() => {
+    const el = boardRootRef.current;
+    const read = () => {
+      const width =
+        el !== null && el.clientWidth > 0
+          ? el.clientWidth
+          : typeof window === "undefined"
+            ? 0
+            : window.innerWidth;
+      applyBoardWidth(width);
+    };
+    read();
+    const Observer = typeof ResizeObserver !== "undefined" ? ResizeObserver : null;
+    const observer =
+      Observer !== null && el !== null
+        ? new Observer((entries) => {
+            const width = entries[0]?.contentRect.width;
+            if (width !== undefined) applyBoardWidth(width);
+          })
+        : null;
+    if (el !== null) observer?.observe(el);
+    window.addEventListener("resize", read);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", read);
+    };
+  }, [applyBoardWidth]);
   // P8d 受管工具名单：与 host 同源一次拉取（enabledTools 来自后端 dao::agent_tool）。
   // null = host 未到（竞态窗口）：chips 只显示「全部」，不猜全量八工具
   const [enabledTools, setEnabledTools] = useState<Set<string> | null>(null);
@@ -1385,7 +1425,12 @@ export default function Board({
   };
 
   return (
-    <div className="surface-board min-h-screen px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]">
+    <div
+      ref={boardRootRef}
+      data-testid="board-root"
+      data-compact-header={compactHeader ? "true" : "false"}
+      className="surface-board min-h-screen px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]"
+    >
       {/* 品牌行（P8a+P8b 常驻改）：logo + Tuvis 常驻（不随 host 拉取成败进退）；
           版本号与本机名仍依赖 host，未拉到时静默隐藏。
           logo 双份随主题切换（亮色用浅底版、暗色用深底版，dark: 变体与全站约定一致） */}
@@ -1393,7 +1438,7 @@ export default function Board({
         <img src={logoLight} alt="" className="h-7 w-7 rounded-lg dark:hidden" />
         <img src={logoDark} alt="" className="hidden h-7 w-7 rounded-lg dark:block" />
         <span className="text-lg font-bold">Tuvis</span>
-        {host && (
+        {!compactHeader && host && (
           <>
             <span className="font-mono text-xs text-[var(--mut)]">v{host.version}</span>
             <span className="ml-auto text-sm">{host.name}</span>
@@ -1402,32 +1447,77 @@ export default function Board({
       </header>
       {/* 标题行右端常驻 P8f 主题切换 + 提示音开关（不随 host 拉取成败进退）：
           图标 + 可达名描述「点下去切到什么」，aria-label 供测试与无障碍精确定位。
-          会话计数在窄屏会让位（主题/音效两个按钮优先）——计数是信息、按钮是操作 */}
-      <header className="mb-3 flex items-baseline justify-between">
-        <h1 className="text-lg font-semibold text-[var(--tx)]">{i18n.t("mobile.board.title")}</h1>
-        <span className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="create-open"
-            onClick={() => setCreateOpen(true)}
-            className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-            aria-label={i18n.t("mobile.board.createAria")}
-          >
-            {i18n.t("mobile.board.create")}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenHistory}
-            className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-            aria-label={i18n.t("mobile.board.historyAria")}
-          >
-            {i18n.t("mobile.board.history")}
-          </button>
-          <span className="hidden text-xs text-[var(--mut)] sm:inline">
-            {data
-              ? i18n.t("mobile.board.sessionCount", { count: data.totalCount })
-              : i18n.t("mobile.board.loading")}
-          </span>
+          栏宽 < 480 时收为紧凑页头：标题单行、新建/历史只留图标、隐藏计数，
+          声音/主题/语言三个图标保持可达（ab/abc 的窄甲栏同样适用）。 */}
+      <header
+        className={
+          compactHeader
+            ? "mb-2 flex items-center justify-between gap-2"
+            : "mb-3 flex items-baseline justify-between"
+        }
+      >
+        <h1
+          className={
+            compactHeader
+              ? "min-w-0 truncate text-base font-semibold whitespace-nowrap text-[var(--tx)]"
+              : "text-lg font-semibold text-[var(--tx)]"
+          }
+        >
+          {i18n.t("mobile.board.title")}
+        </h1>
+        <span className={`flex shrink-0 items-center ${compactHeader ? "gap-1" : "gap-2"}`}>
+          {compactHeader ? (
+            <>
+              <button
+                type="button"
+                data-testid="create-open"
+                onClick={() => setCreateOpen(true)}
+                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+                aria-label={i18n.t("mobile.board.createAria")}
+                title={i18n.t("mobile.board.createAria")}
+              >
+                <Plus size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-testid="history-open"
+                onClick={onOpenHistory}
+                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+                aria-label={i18n.t("mobile.board.historyAria")}
+                title={i18n.t("mobile.board.historyAria")}
+              >
+                <Archive size={15} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid="create-open"
+                onClick={() => setCreateOpen(true)}
+                className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
+                aria-label={i18n.t("mobile.board.createAria")}
+              >
+                {i18n.t("mobile.board.create")}
+              </button>
+              <button
+                type="button"
+                data-testid="history-open"
+                onClick={onOpenHistory}
+                className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
+                aria-label={i18n.t("mobile.board.historyAria")}
+              >
+                {i18n.t("mobile.board.history")}
+              </button>
+            </>
+          )}
+          {!compactHeader && (
+            <span className="hidden text-xs text-[var(--mut)] sm:inline">
+              {data
+                ? i18n.t("mobile.board.sessionCount", { count: data.totalCount })
+                : i18n.t("mobile.board.loading")}
+            </span>
+          )}
           <button
             type="button"
             data-testid="sound-toggle"

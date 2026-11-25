@@ -267,8 +267,10 @@ function installSse(snapshot: SessionsResponse) {
   vi.stubGlobal("EventSource", ScriptedEventSource);
 }
 
-/** T06 外壳的确定性 fetch 分路（看板 + 详情 + 预览 + 问答/审批探测）。 */
-function installFetch() {
+/** T06 外壳的确定性 fetch 分路（看板 + 详情 + 预览 + 问答/审批探测）。
+ *  injectable=false 用于验证发送阻断上报（工作区注意力入口）。 */
+function installFetch(options: { injectable?: boolean } = {}) {
+  const injectable = options.injectable ?? true;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -343,7 +345,13 @@ function installFetch() {
       }
       if (url.pathname.endsWith("/session-send-info")) {
         return new Response(
-          JSON.stringify({ injectable: true, channels: ["tmux"], visibility: "realtime" }),
+          JSON.stringify({
+            injectable,
+            channels: ["tmux"],
+            visibility: "realtime",
+            reason: injectable ? null : "终端当前不可注入",
+            reasonCode: injectable ? null : "capability_unavailable",
+          }),
           { status: 200 }
         );
       }
@@ -389,6 +397,45 @@ function setViewportWidth(width: number) {
   });
 }
 
+/** 可控 ResizeObserver：测试直接送 contentRect.width，锁定「按实测内容宽度分档」
+ *  与「RO 回调即时接管」两条契约（不依赖 jsdom 的布局引擎）。 */
+class ControlledResizeObserver {
+  static instances: ControlledResizeObserver[] = [];
+  private readonly callback: ResizeObserverCallback;
+  readonly targets: Element[] = [];
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    ControlledResizeObserver.instances.push(this);
+  }
+
+  observe(target: Element) {
+    this.targets.push(target);
+  }
+  unobserve() {}
+  disconnect() {}
+
+  trigger(width: number) {
+    this.callback(
+      [{ contentRect: { width } } as ResizeObserverEntry],
+      this as unknown as ResizeObserver
+    );
+  }
+}
+
+function triggerObservedWidth(width: number) {
+  act(() => {
+    for (const observer of ControlledResizeObserver.instances) observer.trigger(width);
+  });
+}
+
+/** 只给观察指定元素的 observer 送宽度（用来模拟「视口很宽、甲栏很窄」）。 */
+function triggerObservedWidthFor(target: Element, width: number) {
+  const observer = ControlledResizeObserver.instances.find((item) => item.targets.includes(target));
+  expect(observer).toBeDefined();
+  act(() => observer?.trigger(width));
+}
+
 function openSession(projectName: string) {
   const text = screen.getByText(projectName);
   const card = text.closest("li");
@@ -428,6 +475,8 @@ describe("App 工作区外壳：六种组合从统一控件可达", () => {
     render(<App />);
 
     expect(await screen.findByText("proj-a")).toBeTruthy();
+    // 首页顶栏品牌只出现一次（不再重复「远程工作区」）
+    expect(screen.getAllByText("远程工作区")).toHaveLength(1);
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     // 三栏档选中会话 → 默认甲乙丙
@@ -471,6 +520,162 @@ describe("App 工作区外壳：六种组合从统一控件可达", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
     setViewportWidth(1000);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+  });
+});
+
+describe("App 工作区外壳：布局菜单可读性与键盘焦点", () => {
+  it("不透明面板 + 高度上限；打开聚焦当前项，Escape 关闭并把焦点还给触发钮", async () => {
+    setViewportWidth(1400);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("layout-control"));
+    const menu = screen.getByTestId("layout-menu");
+    expect(menu.getAttribute("role")).toBe("dialog");
+    // 不透明承载面 + 面板内滚动，360px 下不让下层正文透出/菜单被截断
+    expect(menu.className).toContain("bg-[var(--cbg)]");
+    expect(menu.className).toContain("max-h-[min(70vh,28rem)]");
+    expect(menu.className).toContain("overflow-y-auto");
+    // 打开即聚焦当前组合
+    expect(document.activeElement).toBe(screen.getByTestId("layout-option-abc"));
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("layout-menu")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("layout-control"));
+  });
+});
+
+describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () => {
+  it("手动甲乙后按 contentRect 即时接管：1199→乙丙、1200→甲乙丙、880→乙丙、879→乙", async () => {
+    ControlledResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    setViewportWidth(1440);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
+
+    chooseLayout("ab");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+
+    // 1199 = 双栏档：跨档接管为乙丙（不等 rAF / 旧 clientWidth）
+    triggerObservedWidth(1199);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    // 1200 = 三栏档：重新跨档 → 新档默认甲乙丙
+    triggerObservedWidth(1200);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+    // 880 仍是双栏档 → 乙丙；879 进入单栏档 → 乙
+    triggerObservedWidth(880);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    triggerObservedWidth(879);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("1");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
+  });
+
+  it("甲乙/甲乙丙里甲栏很窄时按自身栏宽收紧凑页头（视口仍宽）", async () => {
+    ControlledResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    setViewportWidth(1400);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+
+    const boardRoot = screen.getByTestId("board-root");
+    triggerObservedWidthFor(boardRoot, 330);
+    expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("true");
+    expect(screen.getByTestId("create-open").getAttribute("aria-label")).toBe("新建会话");
+    expect(screen.getByTestId("history-open").getAttribute("aria-label")).toBe("历史会话");
+    // 视口与三栏布局不受甲栏紧凑页头影响
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+
+    triggerObservedWidthFor(boardRoot, 900);
+    expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+  });
+});
+
+describe("App 工作区外壳：自动乙丙不继承上下参数", () => {
+  it("手选乙丙上下 → 返回看板 → 重新选会话，自动乙丙回到并排", async () => {
+    setViewportWidth(1000);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("false");
+
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-stacked"));
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("true");
+
+    // 回看板再选同一会话：自动档进入乙丙，不得继承上次手选的上下
+    fireEvent.click(screen.getByTestId("detail-back"));
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("false");
+    expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("side");
+  });
+});
+
+describe("App 工作区外壳：乙隐藏时的进入对话入口", () => {
+  it("中性状态：顶栏常驻进入对话钮，不显示阻断横幅", async () => {
+    setViewportWidth(320);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    chooseLayout("c");
+    expect(await screen.findByTestId("file-panel")).toBeTruthy();
+    expect(screen.getByTestId("pane-conversation").hidden).toBe(true);
+    expect(screen.getByTestId("open-conversation").getAttribute("aria-label")).toBe("进入对话");
+    expect(screen.queryByTestId("open-conversation-badge")).toBeNull();
+    expect(screen.queryByTestId("waiting-hint")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("open-conversation"));
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
+    expectPanes({ a: false, b: true, c: false });
+  });
+
+  it("发送区不可注入：上报注意力并在乙隐藏时强调提示", async () => {
+    setViewportWidth(320);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch({ injectable: false });
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    // 等 send-info 落地（不可注入原因可见）
+    expect(await screen.findByTestId("send-disabled-reason")).toBeTruthy();
+    chooseLayout("c");
+    expect(await screen.findByTestId("file-panel")).toBeTruthy();
+    const hint = await screen.findByTestId("waiting-hint");
+    expect(hint.getAttribute("data-attention-source")).toBe("composer");
+    expect(hint.textContent).toContain("发送需要你处理");
+    expect(screen.getByTestId("open-conversation-badge")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("waiting-enter"));
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
+    expect(screen.queryByTestId("waiting-hint")).toBeNull();
   });
 });
 
@@ -536,6 +741,9 @@ describe("App 工作区外壳：不可用组合显示可见原因", () => {
     fireEvent.click(screen.getByTestId("layout-control"));
     expect((screen.getByTestId("layout-option-ab") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("layout-reason-ab").textContent).toBe("需双栏空间");
+    // 禁用原因用固定高对比色，不靠整体 opacity 变淡
+    expect(screen.getByTestId("layout-reason-ab").className).toContain("text-[var(--status-warn)]");
+    expect(screen.getByTestId("layout-option-ab").className).not.toContain("opacity-50");
     expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("layout-reason-abc").textContent).toBe("需三栏空间");
     // 乙布局不含丙：全屏阅读入口禁用并给出「需先显示详情栏」
@@ -582,11 +790,10 @@ describe("App 工作区外壳：唯一 SessionDetail 与 T05 状态保持", () =
     area.scrollTop = 1500;
     fireEvent.scroll(area);
 
+    // 任务书指定顺序：ab → abc → b 不丢草稿与对话滚动
     chooseLayout("ab");
-    chooseLayout("c");
     chooseLayout("abc");
     chooseLayout("b");
-    chooseLayout("abc");
 
     expect(screen.getAllByTestId("session-detail")).toHaveLength(1);
     expect(screen.getByTestId("session-detail")).toBe(detailNode);
@@ -600,6 +807,48 @@ describe("App 工作区外壳：唯一 SessionDetail 与 T05 状态保持", () =
     chooseLayout("abc");
     expect(screen.getByTestId("pane-conversation").hidden).toBe(false);
     expect((screen.getByTestId("message-area") as HTMLDivElement).scrollTop).toBe(1500);
+  });
+
+  it("丙隐藏→再显示 / 全屏进入→退出：预览节点与文件阅读位置保持不变", async () => {
+    setViewportWidth(1400);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession("proj-a");
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    // 打开具体文件预览
+    fireEvent.click(await screen.findByTestId("file-row-0-open"));
+    expect(await screen.findByTestId("file-preview")).toBeTruthy();
+    const filePreview = screen.getByTestId("file-preview");
+    const previewContent = screen.getByTestId("preview-content");
+    Object.defineProperty(previewContent, "scrollHeight", { value: 4000, configurable: true });
+    Object.defineProperty(previewContent, "clientHeight", { value: 800, configurable: true });
+    previewContent.scrollTop = 640;
+    fireEvent.scroll(previewContent);
+
+    // 丙因布局隐藏（乙）→ 再显示：同一 FilePreview 节点，内部滚动不变
+    chooseLayout("b");
+    expect(screen.getByTestId("pane-detail").hidden).toBe(true);
+    expect(screen.getByTestId("file-preview")).toBe(filePreview);
+    expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
+    chooseLayout("abc");
+    expect(screen.getByTestId("pane-detail").hidden).toBe(false);
+    expect(screen.getByTestId("file-preview")).toBe(filePreview);
+    expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
+
+    // 全屏进入/退出共用同一丙子树：节点身份与阅读位置都不重建
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    expect(screen.getByTestId("pane-detail").className).toContain("fixed");
+    expect(screen.getByTestId("file-preview")).toBe(filePreview);
+    expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
+    expect(screen.getByTestId("file-preview")).toBe(filePreview);
+    expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
   });
 });
 
@@ -656,13 +905,17 @@ describe("App 工作区外壳：乙隐藏时的待处理入口", () => {
     expect(await screen.findByText("proj-wait")).toBeTruthy();
     openSession("proj-wait");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
-    // 默认乙：乙可见时没有提示
+    // 默认乙：乙可见时没有提示，也没有乙隐藏入口
     expect(screen.queryByTestId("waiting-hint")).toBeNull();
+    expect(screen.queryByTestId("open-conversation")).toBeNull();
 
     chooseLayout("c");
     expect(screen.getByTestId("pane-conversation").hidden).toBe(true);
     const hint = await screen.findByTestId("waiting-hint");
+    expect(hint.getAttribute("data-attention-source")).toBe("waiting");
     expect(hint.textContent).toContain("等待你处理");
+    expect(screen.getByTestId("open-conversation-badge")).toBeTruthy();
+    expect(screen.getByTestId("open-conversation").getAttribute("aria-label")).toBe("进入对话");
     fireEvent.click(screen.getByTestId("waiting-enter"));
     expectPanes({ a: false, b: true, c: false });
     expect(screen.queryByTestId("waiting-hint")).toBeNull();

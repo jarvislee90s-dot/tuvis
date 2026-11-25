@@ -3120,6 +3120,7 @@
       "reasonNeedsThreePane": "需三栏空间",
       "reasonNeedsDetail": "需先显示详情栏",
       "waitingHint": "当前会话正在等待你处理（批准或答题）",
+      "blockedHint": "对话发送需要你处理（当前不可发送或结果待确认）",
       "waitingEnter": "进入对话",
       "backToConversation": "返回对话"
     },

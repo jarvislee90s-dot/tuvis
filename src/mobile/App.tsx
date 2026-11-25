@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Toaster } from "sonner";
-import { ArrowLeft, Check, ChevronDown, PanelLeft } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft } from "lucide-react";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
 import Board from "./Board";
@@ -119,8 +119,11 @@ export default function App() {
     fullscreenReturn: null,
   }));
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  /** T06 修复：发送区阻断/失败/结果未知（由 SessionDetail 的 composer 上报） */
+  const [conversationAttention, setConversationAttention] = useState(false);
   const workspaceGridRef = useRef<HTMLDivElement>(null);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
+  const layoutTriggerRef = useRef<HTMLButtonElement>(null);
   /** ResizeObserver / window resize 回调读取最新选中态（回调本身保持稳定） */
   const selectedRef = useRef<Session | null>(selected);
   useEffect(() => {
@@ -164,17 +167,24 @@ export default function App() {
   );
 
   // ===== T06：容器宽度 → 自动档位 =====
-  // 量实际工作区容器宽度（ResizeObserver）；jsdom / 无布局环境回退 window.innerWidth。
-  // 跨档才重算布局：同档缩放保留手选，跨档由新档默认接管（全屏阅读保持丙）。
-  const measureTier = useCallback(() => {
+  // 量**实际工作区内容宽度**：ResizeObserver 直接消费 entry.contentRect.width，
+  // window.resize 回退 documentElement.clientWidth（不含滚动条），无布局环境再回退
+  // innerWidth。跨档才重算布局：同档缩放保留手选，跨档由新档默认接管（全屏保持丙）。
+  const readWorkspaceWidth = useCallback((): number => {
     const el = workspaceGridRef.current;
-    const measured =
-      el !== null && el.clientWidth > 0
-        ? el.clientWidth
-        : typeof window === "undefined"
-          ? 0
-          : window.innerWidth;
-    const next = resolveWidthTier(measured);
+    if (el !== null && el.clientWidth > 0) return el.clientWidth;
+    if (typeof document !== "undefined") {
+      const viewportWidth = document.documentElement.clientWidth;
+      if (viewportWidth > 0) return viewportWidth;
+    }
+    return typeof window === "undefined" ? 0 : window.innerWidth;
+  }, []);
+
+  /** 应用一次实测宽度。0 / 非有限值（隐藏容器、旧内核）不参与判定，避免把 0
+   *  误读成单栏档导致布局抖动。 */
+  const applyWorkspaceWidth = useCallback((width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    const next = resolveWidthTier(width);
     setLayoutState((prev) => {
       if (prev.tier === next) return prev;
       const resolved = resolveResizeLayout(
@@ -185,39 +195,59 @@ export default function App() {
       );
       // 跨档自动接管时「乙丙上下」回到外侧默认（上下是乙丙的呈现参数，不跨档继承）；
       // 同档缩放 / 手选甲 / 全屏阅读保持参数，退出全屏时再按档位决定是否恢复。
+      // 自动档进入乙丙时同样不继承上下参数（manual=false 的组合没有上下含义）。
       const takeover = !prev.fullscreen && prev.layout !== "a";
+      const autoBc = resolved.layout === "bc" && !resolved.manual;
       return {
         ...prev,
         tier: next,
         layout: resolved.layout,
         manual: resolved.manual,
-        bcStacked: takeover ? false : prev.bcStacked,
+        bcStacked: takeover || autoBc ? false : prev.bcStacked,
       };
     });
   }, []);
+
+  const measureTier = useCallback(() => {
+    applyWorkspaceWidth(readWorkspaceWidth());
+  }, [applyWorkspaceWidth, readWorkspaceWidth]);
 
   useEffect(() => {
     const el = workspaceGridRef.current;
     measureTier();
     const Observer = typeof ResizeObserver !== "undefined" ? ResizeObserver : null;
-    const observer = Observer !== null && el !== null ? new Observer(measureTier) : null;
+    const observer =
+      Observer !== null && el !== null
+        ? new Observer((entries) => {
+            const entry = entries[0];
+            // RO 的 contentRect 就是工作区内容宽度：直接消费，避免回调里再读一次
+            // 尚未落定的 clientWidth（跨档接管必须即时，不允许吃到旧宽度）。
+            if (entry !== undefined) applyWorkspaceWidth(entry.contentRect.width);
+          })
+        : null;
     if (el !== null) observer?.observe(el);
     window.addEventListener("resize", measureTier);
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", measureTier);
     };
-  }, [measureTier, paired]);
+  }, [applyWorkspaceWidth, measureTier, paired]);
 
-  // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）
+  /** 关闭布局菜单；restoreFocus=true 时把焦点送回触发按钮（Escape / 选择项）。 */
+  const closeLayoutMenu = useCallback((restoreFocus = false) => {
+    setLayoutMenuOpen(false);
+    if (restoreFocus) layoutTriggerRef.current?.focus();
+  }, []);
+
+  // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）；Escape 焦点归位
   useEffect(() => {
     if (!layoutMenuOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const menu = layoutMenuRef.current;
-      if (menu !== null && !menu.contains(event.target as Node)) setLayoutMenuOpen(false);
+      if (menu !== null && !menu.contains(event.target as Node)) closeLayoutMenu(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setLayoutMenuOpen(false);
+      if (event.key === "Escape") closeLayoutMenu(true);
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -225,10 +255,22 @@ export default function App() {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [layoutMenuOpen]);
+  }, [closeLayoutMenu, layoutMenuOpen]);
+
+  // 菜单打开时把焦点放到当前组合（键盘/读屏用户不必从头 Tab）
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    const currentId =
+      layoutState.layout === "bc" && layoutState.manual && layoutState.bcStacked
+        ? "layout-option-stacked"
+        : `layout-option-${layoutState.layout}`;
+    layoutMenuRef.current?.querySelector<HTMLElement>(`[data-testid="${currentId}"]`)?.focus();
+  }, [layoutMenuOpen, layoutState.layout, layoutState.manual, layoutState.bcStacked]);
 
   // ===== T06：布局状态机动作 =====
   const hasSelection = selected !== null;
+  /** 乙丙上下只在「同档 + 用户手选乙丙」时有效：自动档进入乙丙一律回到外侧并排 */
+  const stackedActive = layoutState.layout === "bc" && layoutState.manual && layoutState.bcStacked;
 
   // 语言切换时 App 顶栏与布局菜单的 i18n 文案需即时刷新：App 是无父级订阅者的
   // 顶层组件，Board 内的切换只重渲染 Board；这里订阅 languageChanged 触发重渲染。
@@ -242,18 +284,22 @@ export default function App() {
   );
 
   /** 用户手选六种组合之一（跨档规则由宽度变化路径处理；手选本身固定当前档） */
-  const chooseLayout = useCallback((layout: WorkspaceLayout) => {
-    setLayoutState((prev) => ({
-      ...prev,
-      layout,
-      manual: true,
-      // 乙丙上下只是乙丙的呈现参数：选普通乙丙即回左右并排
-      bcStacked: layout === "bc" ? false : prev.bcStacked,
-      fullscreen: false,
-      fullscreenReturn: null,
-    }));
-    setLayoutMenuOpen(false);
-  }, []);
+  const chooseLayout = useCallback(
+    (layout: WorkspaceLayout) => {
+      setLayoutState((prev) => ({
+        ...prev,
+        layout,
+        manual: true,
+        // 乙丙上下只是乙丙的呈现参数：只有「乙丙上下」动作保留 true；用户改选
+        // 任何其他组合即结束该手选，之后回到乙丙按外侧并排。
+        bcStacked: false,
+        fullscreen: false,
+        fullscreenReturn: null,
+      }));
+      closeLayoutMenu(true);
+    },
+    [closeLayoutMenu]
+  );
 
   /** 乙丙上下（选中即进入乙丙组合的上下排布） */
   const chooseStacked = useCallback(() => {
@@ -269,12 +315,12 @@ export default function App() {
       fullscreen: false,
       fullscreenReturn: null,
     }));
-    setLayoutMenuOpen(false);
-  }, [hasSelection, layoutState.tier]);
+    closeLayoutMenu(true);
+  }, [closeLayoutMenu, hasSelection, layoutState.tier]);
 
   /** 进入/退出全屏阅读：进入时记录原布局，退出按「原档恢复 / 跨档取默认」 */
   const toggleFullscreen = useCallback(() => {
-    setLayoutMenuOpen(false);
+    if (layoutMenuOpen) closeLayoutMenu(true);
     setLayoutState((prev) => {
       if (prev.fullscreen) {
         const returned = prev.fullscreenReturn;
@@ -303,7 +349,7 @@ export default function App() {
         manual: false,
       };
     });
-  }, []);
+  }, [closeLayoutMenu, layoutMenuOpen]);
 
   /** 乙隐藏时的待处理提示入口：确保对话（乙）可见 */
   const showConversation = useCallback(() => {
@@ -338,12 +384,15 @@ export default function App() {
   /** 选中会话：从首页/手选甲进入 → 按当前档位给默认组合；工作区内换会话保留手选 */
   const handleOpenSession = useCallback((session: Session) => {
     setSelected(session);
+    setConversationAttention(false);
     setLayoutState((prev) => {
       if (prev.layout !== "a") return prev;
       return {
         ...prev,
         layout: resolveAutoLayout(prev.tier, true),
         manual: false,
+        // 自动档进入乙丙不继承上一会话手选的「上下」
+        bcStacked: false,
         fullscreen: false,
         fullscreenReturn: null,
       };
@@ -369,10 +418,12 @@ export default function App() {
   // 会话数据与滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）
   const onBackToBoard = useCallback(() => {
     setSelected(null);
+    setConversationAttention(false);
     setLayoutState((prev) => ({
       ...prev,
       layout: "a",
       manual: false,
+      bcStacked: false,
       fullscreen: false,
       fullscreenReturn: null,
     }));
@@ -380,7 +431,7 @@ export default function App() {
   /** 工作区返回（统一返回路径）：全屏 → 退出全屏；丙 → 乙；其余 → 看板（甲）。
    *  手机因此保留 丙 → 乙 → 甲 的逐级返回，桌面/首页仍是一步回看板。 */
   const handleWorkspaceBack = useCallback(() => {
-    setLayoutMenuOpen(false);
+    closeLayoutMenu(false);
     if (layoutState.fullscreen) {
       toggleFullscreen();
       return;
@@ -390,7 +441,13 @@ export default function App() {
       return;
     }
     onBackToBoard();
-  }, [layoutState.fullscreen, layoutState.layout, onBackToBoard, toggleFullscreen]);
+  }, [
+    closeLayoutMenu,
+    layoutState.fullscreen,
+    layoutState.layout,
+    onBackToBoard,
+    toggleFullscreen,
+  ]);
   // 历史入口回调稳定化（BoardView 是 memo 边界，内联函数会破坏 memo 收益）
   const onOpenHistory = useCallback(() => {
     setLayoutMenuOpen(false);
@@ -403,16 +460,14 @@ export default function App() {
     return {
       conversation: layoutIncludes(layoutState.layout, "b"),
       detail: layoutIncludes(layoutState.layout, "c"),
-      arrangement: layoutState.layout === "bc" && layoutState.bcStacked ? "stacked" : "side",
+      arrangement: stackedActive ? "stacked" : "side",
       fullscreen: layoutState.fullscreen,
     };
-  }, [hasSelection, layoutState.layout, layoutState.bcStacked, layoutState.fullscreen]);
+  }, [hasSelection, layoutState.layout, layoutState.fullscreen, stackedActive]);
 
   const currentLayoutLabel =
     layoutLabel(layoutState.layout) +
-    (layoutState.layout === "bc" && layoutState.bcStacked
-      ? i18n.t("mobile.workspace.stackedSuffix")
-      : "");
+    (stackedActive ? i18n.t("mobile.workspace.stackedSuffix") : "");
 
   const backLabel = layoutState.fullscreen
     ? i18n.t("mobile.workspace.exitFullscreen")
@@ -421,9 +476,12 @@ export default function App() {
       : i18n.t("mobile.detail.backToBoard");
 
   const bHidden = hasSelection && !layoutIncludes(layoutState.layout, "b");
-  // 等待批准/答题的最低判据 = session.status waiting（问答/审批卡的可用性由后端载荷
-  // 决定，App 层不猜）。乙隐藏时给出可发现入口，用户操作前保持当前布局。
-  const waitingHintVisible = bHidden && selected !== null && selected.status === "waiting";
+  // 乙隐藏时的注意力：等待批准/答题，或对话发送区上报的阻断/失败/结果未知。
+  // 注意入口本身无条件存在（顶栏 chat 钮）；这里只决定是否强调 + 横幅说明。
+  const attentionActive =
+    bHidden && selected !== null && (selected.status === "waiting" || conversationAttention);
+  const attentionReason =
+    selected !== null && selected.status === "waiting" ? "waiting" : "composer";
 
   const options = layoutOptions(layoutState.tier, hasSelection);
   const stackedAvailable = hasSelection && layoutState.tier >= 2;
@@ -464,13 +522,15 @@ export default function App() {
                 {i18n.t("mobile.workspace.barTitle")}
               </span>
             )}
-            <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
-              {hasSelection && selected !== null
-                ? selected.title
+            {hasSelection && selected !== null ? (
+              <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
+                {selected.title
                   ? `${selected.projectName} · ${selected.title}`
-                  : selected.projectName
-                : i18n.t("mobile.workspace.barTitle")}
-            </span>
+                  : selected.projectName}
+              </span>
+            ) : (
+              <span className="min-w-0 flex-1" />
+            )}
             {hasSelection && selected !== null && (
               <span
                 data-testid="workspace-status-dot"
@@ -482,13 +542,42 @@ export default function App() {
                 }`}
               />
             )}
+            {/* 乙隐藏时的常驻入口：无论是否已证明阻断，用户都能一步回到对话；
+                有等待/发送阻断时加重强调并带角标。 */}
+            {bHidden && (
+              <button
+                type="button"
+                data-testid="open-conversation"
+                aria-label={i18n.t("mobile.workspace.waitingEnter")}
+                title={i18n.t("mobile.workspace.waitingEnter")}
+                onClick={showConversation}
+                className={`relative flex shrink-0 items-center gap-1 rounded-full px-1.5 py-1 ${
+                  attentionActive
+                    ? "border border-[var(--danger-edge)] bg-[var(--danger-fill)] text-[var(--status-waiting)]"
+                    : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+                }`}
+              >
+                <MessageSquare size={16} aria-hidden="true" />
+                <span className="hidden text-xs sm:inline">
+                  {i18n.t("mobile.workspace.waitingEnter")}
+                </span>
+                {attentionActive && (
+                  <span
+                    data-testid="open-conversation-badge"
+                    aria-hidden="true"
+                    className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--status-waiting)] ring-2 ring-[var(--cbg)]"
+                  />
+                )}
+              </button>
+            )}
             {/* 统一布局控件：六种可读组合 + 乙丙上下 + 全屏阅读。任一单栏都从同一
                 入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件，仍可达。 */}
             <div ref={layoutMenuRef} className="relative shrink-0">
               <button
+                ref={layoutTriggerRef}
                 type="button"
                 data-testid="layout-control"
-                aria-haspopup="true"
+                aria-haspopup="dialog"
                 aria-expanded={layoutMenuOpen}
                 aria-label={i18n.t("mobile.workspace.layoutAria")}
                 onClick={() => setLayoutMenuOpen((open) => !open)}
@@ -501,14 +590,15 @@ export default function App() {
               {layoutMenuOpen && (
                 <div
                   data-testid="layout-menu"
-                  role="group"
+                  role="dialog"
+                  aria-modal="false"
                   aria-label={i18n.t("mobile.workspace.layoutAria")}
-                  className="frosted-overlay absolute top-full right-0 z-50 mt-1 w-[min(17rem,calc(100vw-1.5rem))] rounded-xl p-1.5"
+                  className="absolute top-full right-0 z-50 mt-1 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
                 >
                   {options.map((option) => {
                     const pressed =
                       option.layout === layoutState.layout &&
-                      !(option.layout === "bc" && layoutState.bcStacked);
+                      !(option.layout === "bc" && stackedActive);
                     return (
                       <button
                         key={option.layout}
@@ -521,7 +611,7 @@ export default function App() {
                           pressed
                             ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
                             : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                        } disabled:opacity-50`}
+                        } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
                       >
                         <span className="min-w-0 flex-1 truncate">
                           {layoutLabel(option.layout)}
@@ -529,7 +619,7 @@ export default function App() {
                         {option.reason !== null && (
                           <span
                             data-testid={`layout-reason-${option.layout}`}
-                            className="shrink-0 text-[10px] text-[var(--mut)]"
+                            className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
                           >
                             {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
                           </span>
@@ -542,14 +632,14 @@ export default function App() {
                   <button
                     type="button"
                     data-testid="layout-option-stacked"
-                    aria-pressed={layoutState.layout === "bc" && layoutState.bcStacked}
+                    aria-pressed={stackedActive}
                     disabled={!stackedAvailable}
                     onClick={chooseStacked}
                     className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                      layoutState.layout === "bc" && layoutState.bcStacked
+                      stackedActive
                         ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
                         : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    } disabled:opacity-50`}
+                    } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
                   >
                     <span className="min-w-0 flex-1 truncate">
                       {i18n.t("mobile.workspace.layoutStacked")}
@@ -557,7 +647,7 @@ export default function App() {
                     {!stackedAvailable && (
                       <span
                         data-testid="layout-reason-stacked"
-                        className="shrink-0 text-[10px] text-[var(--mut)]"
+                        className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
                       >
                         {i18n.t(
                           hasSelection
@@ -566,9 +656,7 @@ export default function App() {
                         )}
                       </span>
                     )}
-                    {layoutState.layout === "bc" && layoutState.bcStacked && (
-                      <Check size={13} aria-hidden="true" />
-                    )}
+                    {stackedActive && <Check size={13} aria-hidden="true" />}
                   </button>
                   <button
                     type="button"
@@ -580,7 +668,7 @@ export default function App() {
                       layoutState.fullscreen
                         ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
                         : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    } disabled:opacity-50`}
+                    } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
                   >
                     <span className="min-w-0 flex-1 truncate">
                       {i18n.t(
@@ -592,7 +680,7 @@ export default function App() {
                     {!fullscreenAvailable && (
                       <span
                         data-testid="layout-reason-fullscreen"
-                        className="shrink-0 text-[10px] text-[var(--mut)]"
+                        className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
                       >
                         {i18n.t(
                           hasSelection
@@ -607,14 +695,22 @@ export default function App() {
               )}
             </div>
           </header>
-          {/* 乙隐藏且会话等待批准/答题：可发现状态提示 + 回到对话的入口 */}
-          {waitingHintVisible && (
+          {/* 乙隐藏且有需要处理的事项（等待批准/答题，或发送阻断/失败/结果未知）：
+              可发现状态提示 + 回到对话的入口。中性状态只保留顶栏 chat 钮。 */}
+          {attentionActive && (
             <div
               data-testid="waiting-hint"
+              data-attention-source={attentionReason}
               role="status"
               className="relative z-[60] flex shrink-0 items-center gap-2 border-b border-[var(--danger-edge)] bg-[var(--danger-fill)] px-3 py-1.5 text-xs text-[var(--status-waiting)]"
             >
-              <span className="min-w-0 flex-1">{i18n.t("mobile.workspace.waitingHint")}</span>
+              <span className="min-w-0 flex-1">
+                {i18n.t(
+                  attentionReason === "waiting"
+                    ? "mobile.workspace.waitingHint"
+                    : "mobile.workspace.blockedHint"
+                )}
+              </span>
               <button
                 type="button"
                 data-testid="waiting-enter"
@@ -630,7 +726,7 @@ export default function App() {
             data-testid="workspace-grid"
             data-layout={layoutState.layout}
             data-tier={layoutState.tier}
-            data-bc-stacked={layoutState.bcStacked ? "true" : "false"}
+            data-bc-stacked={stackedActive ? "true" : "false"}
             className="workspace-grid"
           >
             {/* 甲：看板（常驻挂载，hidden 只切换可见性） */}
@@ -667,6 +763,7 @@ export default function App() {
                   presentation={presentation}
                   onRequestDetail={requestDetail}
                   onRequestConversation={showConversation}
+                  onConversationAttentionChange={setConversationAttention}
                   onHideDetail={hideDetail}
                   onExitFullscreen={toggleFullscreen}
                 />

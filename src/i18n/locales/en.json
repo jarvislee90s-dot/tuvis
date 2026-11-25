@@ -3120,6 +3120,7 @@
       "reasonNeedsThreePane": "Needs three-pane width",
       "reasonNeedsDetail": "Show the details pane first",
       "waitingHint": "This session is waiting for you (approval or question)",
+      "blockedHint": "The conversation needs your attention (sending blocked or unconfirmed)",
       "waitingEnter": "Open conversation",
       "backToConversation": "Back to conversation"
     },

@@ -63,6 +63,9 @@ import { ApiError, fetchZcodeControl, postZcodeTakeover, uploadAttachment } from
 interface ZcodeControlPanelBaseProps {
   /** 会话原 ID（服务端按它绑定 ZCode 会话；手机不自报 workspace） */
   sessionId: string;
+  /** T06 修复：发送/队列被阻断、发送失败或结果未知时上报 true，供工作区在乙隐藏
+   *  时强调「进入对话」入口。未提供时行为不变。 */
+  onAttentionChange?: (attention: boolean) => void;
 }
 
 /** T05：受控草稿只能是「值 + 写回」成对出现（union 拒绝半套 props）；
@@ -139,6 +142,7 @@ export default function ZcodeControlPanel({
   sessionId,
   draftText,
   onDraftTextChange,
+  onAttentionChange,
 }: ZcodeControlPanelProps) {
   const {
     connection,
@@ -542,6 +546,15 @@ export default function ZcodeControlPanel({
             : session !== null && !session.capabilities.send.enabled
               ? (session.capabilities.send.reasonCode ?? "not_ready")
               : null));
+
+  /** T06 修复：ZCode 写面的**已证实**失败/结果未知 → 工作区注意力。
+   *  能力/连接档位（not_ready 等）尚未逐码分类，暂不冒充「需要处理」——工作区仍
+   *  保留中性的「进入对话」入口；该分类登记为 T11 依赖（见 task-6 修复报告）。 */
+  const zcodeAttention =
+    reason !== null || queueNotice?.state === "error" || queueNotice?.state === "uncertain";
+  useEffect(() => {
+    onAttentionChange?.(zcodeAttention);
+  }, [zcodeAttention, onAttentionChange]);
 
   /**
    * 附件闸提示（既有提示，R5 保留）：上传中/失败条目在列 → 提示「等上传完成再发送」

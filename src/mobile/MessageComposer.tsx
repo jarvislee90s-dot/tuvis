@@ -123,6 +123,10 @@ interface MessageComposerProps {
    *  判据：injectable=true，或 reasonCode 非两能力码（native_pending 等非能力
    *  拒绝不算「不能发送」的能力结论）。拉取失败不回调（横幅维持原状，不猜）。 */
   onSendGate?: (attemptable: boolean) => void;
+  /** T06 修复：发送区当前是否处于「需要用户处理」的阻断态（不可注入 / 发送失败 /
+   *  结果未知 / 被分流拦截）。工作区据此在乙隐藏时强调「进入对话」入口；未提供时
+   *  行为不变。sendInfo 尚未就绪或拉取失败时不猜测阻断（回调 false）。 */
+  onAttentionChange?: (attention: boolean) => void;
   /** F8：send-info 外部刷新信号（单调递增 tick；0 = 尚无信号不拉）。触发源 =
    *  同页打断受理/恢复队列（队列暂停态可能翻转）与投影能力档位翻转（设置页
    *  关闭/重开自动适配）——事件驱动重拉，不做时刻轮询、不引 Tauri channel。 */
@@ -328,6 +332,7 @@ export default function MessageComposer({
   session,
   onQueueChanged,
   onSendGate,
+  onAttentionChange,
   refreshSendInfoSignal = 0,
   disableTerminalProbes = false,
   turnControl,
@@ -691,6 +696,22 @@ export default function MessageComposer({
   // A5：ZCode 会话的只读控制面已迁移到 ZcodeControlPanel（SessionDetail 的 ZCode
   // 挂载点不再走本组件）——本组件保留的是非 ZCode 会话的既有终端注入路径。
   const injectable = sendInfo !== null && sendInfo.injectable;
+
+  /** T06 修复：发送阻断/失败/结果未知的统一上报（只消费既有状态机，不新增判定）。
+   *  - sendInfo 无法注入（含 queue_paused / 审批卡占用等操作层拒绝）→ 需要处理；
+   *  - 回执 failed / blocked / codexUnknown / Desktop unknown_delivery / headless
+   *    failed → 需要处理；
+   *  - sendInfo 未就绪或拉取失败 → 不猜阻断（工作区仍保留中性的「进入对话」入口）。 */
+  const composerAttention =
+    (infoReady && sendInfo !== null && !sendInfo.injectable) ||
+    receipt?.kind === "failed" ||
+    receipt?.kind === "blocked" ||
+    receipt?.kind === "codexUnknown" ||
+    (receipt?.kind === "headless" && receipt.status === "failed") ||
+    (receipt?.kind === "codex" && receipt.receipt.delivery === "unknown_delivery");
+  useEffect(() => {
+    onAttentionChange?.(composerAttention);
+  }, [composerAttention, onAttentionChange]);
 
   /** S5：发送静态门的「可尝试」判据（send-info 展示面单点的消费；不复刻能力策略
    *  ——只区分「两能力码拒绝」与「其余一切」）。native_pending / queue_paused 等

@@ -171,6 +171,9 @@ interface SessionDetailBaseProps {
   onRequestConversation?: () => void;
   /** T06：主动收起丙（关预览/文件面板）；外壳据此回到不含丙的组合 */
   onHideDetail?: () => void;
+  /** T06 修复：对话/发送区是否需要用户处理（不可注入、发送失败或结果未知）。
+   *  外壳据此在乙隐藏时强调「进入对话」入口；可选，缺省不改变既有行为。 */
+  onConversationAttentionChange?: (attention: boolean) => void;
   /** T06：退出全屏阅读（全屏态关闭钮；与布局控件同一状态） */
   onExitFullscreen?: () => void;
 }
@@ -467,6 +470,7 @@ export default function SessionDetail({
   onRequestDetail,
   onRequestConversation,
   onHideDetail,
+  onConversationAttentionChange,
   onExitFullscreen,
 }: SessionDetailProps) {
   // ===== T05：会话级工作区状态（不属于本展示宿主） =====
@@ -1132,6 +1136,17 @@ export default function SessionDetail({
   useEffect(() => {
     setPlanFeedbackActive(false);
   }, [session.id]);
+  /** T06 修复：发送区是否需要用户处理（由 MessageComposer / ZcodeControlPanel
+   *  的既有阻断态上报）。乙隐藏时工作区据此强调「进入对话」入口。 */
+  const [conversationAttention, setConversationAttention] = useState(false);
+  // 换会话不沿用上一会话的注意力态（生产路径以 key 重挂为主，这里作纵深防线）
+  useEffect(() => {
+    setConversationAttention(false);
+  }, [session.id]);
+  // 上报给工作区外壳（可选回调；独立渲染路径无订阅者时零行为）
+  useEffect(() => {
+    onConversationAttentionChange?.(conversationAttention);
+  }, [conversationAttention, onConversationAttentionChange]);
   // 该会话涉及的文件（/session-files 提取结果，M3+）：一份数据两用——
   // fileEntries 驱动文件面板列表，派生 Set 驱动正文路径链接化
   const [fileEntries, setFileEntries] = useState<SessionFileEntry[]>([]);
@@ -2708,6 +2723,7 @@ export default function SessionDetail({
         sessionId={session.id}
         draftText={workspaceState.draft}
         onDraftTextChange={changeDraftText}
+        onAttentionChange={setConversationAttention}
       />
     ) : (
       <MessageComposer
@@ -2719,6 +2735,7 @@ export default function SessionDetail({
         session={session}
         onQueueChanged={bumpQueue}
         onSendGate={setCodexSendGate}
+        onAttentionChange={setConversationAttention}
         refreshSendInfoSignal={sendInfoTick}
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}

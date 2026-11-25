@@ -749,9 +749,10 @@ html[data-radius="22"] {
 }
 .workspace-grid[data-layout="ab"],
 .workspace-grid[data-layout="abc"] {
-  /* 甲约 23%（最小 220px）：与 demo 的 .85fr / (1.8+1.15)fr 比例同源；
-     余下全部给乙丙外壳（乙丙内部再按用户拖出的比例分）。 */
-  grid-template-columns: minmax(220px, 0.3fr) minmax(0, 1fr);
+  /* 甲约 23%（最小 240px，与 demo 的甲栏下限一致）：余下全部给乙丙外壳
+     （乙丙内部再按用户拖出的比例分）。窄甲栏由 Board 自己的 ResizeObserver
+     切紧凑页头，不依赖视口宽度。 */
+  grid-template-columns: minmax(240px, 0.3fr) minmax(0, 1fr);
 }
 .workspace-pane {
   display: flex;
