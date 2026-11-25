@@ -3241,7 +3241,7 @@ impl CodexControlRouter {
             };
             // D23（2026-11-26 复审裁决）：队首自身仍带未解屏障（queued+barrier 的
             // 人工/异常中间态）→ 停在这条上，**不再跳过它**去派后继。旧 P11 的
-            // skip 语义只保留给手动动作/兼容读取；自动接力必须等用户撤回/核对。
+            // skip 语义已删除；自动接力必须等用户撤回/核对。
             if head.has_compat_barrier {
                 log::info!(
                     "codex_control: 队首自身带未解屏障，自动接力停住 action={}",
