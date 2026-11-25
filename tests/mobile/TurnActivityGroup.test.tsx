@@ -7,8 +7,8 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import i18n from "@/i18n";
-import TurnActivityGroup, { type TurnActivityMessage } from "@/mobile/TurnActivityGroup";
-import { turnActivitySegmentKey } from "@/mobile/message-fold";
+import TurnActivityGroup from "@/mobile/TurnActivityGroup";
+import { turnActivitySegmentKey, type TurnActivityMessage } from "@/mobile/message-fold";
 import TurnActivitySamples from "@/mobile/dev/TurnActivitySamples";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -182,6 +182,41 @@ describe("TurnActivityGroup：主序列（SYNTHETIC）", () => {
     // 审批 / 最终正文不受内层开合影响。
     expect(screen.getByText("需审批卡片")).toBeTruthy();
     expect(screen.getByText("最终正文")).toBeTruthy();
+  });
+
+  it("wire collapsed=false 的内层条目在展开外层后默认展开", () => {
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        kind: "user",
+        role: "user",
+        content: "折叠默认用户",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 1,
+        kind: "tool-result",
+        content: "默认展开的工具结果",
+        collapsed: false,
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 2,
+        kind: "assistant",
+        content: "折叠默认正文",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+    ];
+
+    render(groupElement(messages));
+    fireEvent.click(segmentToggle("turn-1", 1));
+
+    const entry = screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0");
+    expect(entry.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("默认展开的工具结果")).toBeTruthy();
   });
 
   it("完成后默认仍收起；手动展开不被完成状态重置；最终正文始终可读", () => {
@@ -481,6 +516,33 @@ describe("TurnActivityGroup：分段边界与降级（SYNTHETIC）", () => {
     expect(screen.getByTestId("turn-activity-message-toggle-1")).toBeTruthy();
     expect(screen.getByTestId("turn-activity-message-toggle-2")).toBeTruthy();
   });
+
+  it("窗口从回合中间开始且最新状态 failed：阻断行可见，执行条目逐条降级", () => {
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        kind: "thinking",
+        content: "中途思考",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 1,
+        kind: "tool-call",
+        toolName: "Bash",
+        content: "中途工具",
+        turnId: "turn-1",
+        turnStatus: "failed",
+      }),
+    ];
+
+    render(groupElement(messages));
+
+    expect(screen.getByTestId("turn-activity-status-turn-1").textContent).toContain("回合失败");
+    expect(segmentToggles()).toHaveLength(0);
+    expect(screen.getByTestId("turn-activity-message-toggle-0")).toBeTruthy();
+    expect(screen.getByTestId("turn-activity-message-toggle-1")).toBeTruthy();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -616,10 +678,140 @@ describe("TurnActivityGroup：摘要与批量操作（SYNTHETIC）", () => {
     expect(screen.queryByText(/已工作/)).toBeNull();
     expect(screen.getByText("时长正文")).toBeTruthy();
   });
+
+  it("旧缓存 inProgress 不压过最新 failed：阻断行仍可见", () => {
+    const mixed = completedTurn.map((m, index) => ({
+      ...m,
+      turnStatus: index === completedTurn.length - 1 ? "failed" : "inProgress",
+    }));
+    render(groupElement(mixed));
+
+    expect(screen.getByTestId("turn-activity-status-turn-1").textContent).toContain("回合失败");
+    expect(segmentToggle("turn-1", 1).textContent).not.toContain("已工作");
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("最新 inProgress 取代旧 failed：不报阻断，也不声称完成", () => {
+    const mixed = completedTurn.map((m, index) => ({
+      ...m,
+      turnStatus: index === completedTurn.length - 1 ? "inProgress" : "failed",
+    }));
+    render(groupElement(mixed));
+
+    expect(screen.queryByTestId("turn-activity-status-turn-1")).toBeNull();
+    const toggle = segmentToggle("turn-1", 1);
+    expect(toggle.textContent).toContain("执行中");
+    expect(toggle.textContent).not.toContain("已工作");
+  });
+
+  it("多段完成回合的时长只在最后一个执行段展示一次", () => {
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        kind: "user",
+        role: "user",
+        content: "多段用户",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 1,
+        kind: "tool-call",
+        toolName: "Bash",
+        content: "多段工具一",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 2,
+        kind: "user",
+        role: "user",
+        content: "多段插话",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 3,
+        kind: "tool-call",
+        toolName: "Read",
+        content: "多段工具二",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 4,
+        kind: "assistant",
+        content: "多段正文",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+    ];
+
+    render(groupElement(messages, { "turn-1": 65000 }));
+
+    expect(segmentToggles()).toHaveLength(2);
+    expect(screen.queryByTestId("turn-activity-duration-turn-1-1")).toBeNull();
+    expect(screen.getByTestId("turn-activity-duration-turn-1-2").textContent).toBe("1 分 5 秒");
+  });
 });
 
 // ---------------------------------------------------------------------------
-// 5. 开发样板：明确标注合成数据
+// 5. 英文复数（M5 补齐）
+// ---------------------------------------------------------------------------
+
+describe("TurnActivityGroup：英文计数复数（SYNTHETIC）", () => {
+  it("英文摘要使用单复数形式", async () => {
+    await i18n.changeLanguage("en");
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        kind: "user",
+        role: "user",
+        content: "plural user",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 1,
+        kind: "tool-call",
+        toolName: "Bash",
+        content: "plural tool one",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 2,
+        kind: "tool-call",
+        toolName: "Read",
+        content: "plural tool two",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 3,
+        kind: "thinking",
+        content: "plural thinking",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 4,
+        kind: "assistant",
+        content: "plural final",
+        turnId: "turn-1",
+        turnStatus: "inProgress",
+      }),
+    ];
+
+    render(groupElement(messages));
+    const text = segmentToggle("turn-1", 1).textContent ?? "";
+    expect(text).toContain("2 tool calls");
+    expect(text).toContain("1 thinking block");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. 开发样板：明确标注合成数据
 // ---------------------------------------------------------------------------
 
 describe("TurnActivitySamples：开发样板", () => {

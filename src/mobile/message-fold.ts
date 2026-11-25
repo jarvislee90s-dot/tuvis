@@ -112,6 +112,8 @@ export interface TurnActivitySegmentRow<M extends TurnActivityMessage> {
   status: TurnActivityStatus | null;
   /** 调用方显式提供的可靠时长；缺失/非法 → null（绝不用当前时间补）。 */
   durationMs: number | null;
+  /** 该回合在可见窗口内的最后一个执行段：回合级时长只在它上面展示一次。 */
+  isLastSegmentOfTurn: boolean;
   counts: TurnActivityCounts;
 }
 
@@ -126,10 +128,13 @@ export interface TurnActivityStatusRow {
 export type TurnActivityRow<M extends TurnActivityMessage> =
   TurnActivityMessageRow<M> | TurnActivitySegmentRow<M> | TurnActivityStatusRow;
 
-/** 可靠时长来源：显式按回合提供；Map 或普通对象均可。 */
+/** 可靠时长来源：显式按回合提供；Map（或任何带 get 的只读映射）或普通对象均可。 */
+export interface TurnActivityDurationLookup {
+  get(turnId: string): number | null | undefined;
+}
+
 export type TurnActivityDurationSource =
-  | ReadonlyMap<string, number | null | undefined>
-  | Readonly<Record<string, number | null | undefined>>;
+  TurnActivityDurationLookup | Readonly<Record<string, number | null | undefined>>;
 
 export interface TurnActivityProjectionOptions {
   durationByTurn?: TurnActivityDurationSource;
@@ -174,7 +179,7 @@ function turnStatusOf(message: TurnActivityMessage): TurnActivityStatus | "unkno
   return TURN_ACTIVITY_STATUS_SET.has(raw) ? (raw as TurnActivityStatus) : "unknown";
 }
 
-/** 每个 turnId 在可见窗口中的首条位置、是否以 user 开头、以及唯一终态。 */
+/** 每个 turnId 在可见窗口中的首条位置、是否以 user 开头、以及最新终态。 */
 interface TurnInfo {
   firstIndex: number;
   anchored: boolean;
@@ -183,8 +188,12 @@ interface TurnInfo {
 
 /**
  * 按 turnId 汇总可见消息（允许其他回合/子代理条目穿插）。
- * 终态严格：该 turnId 的**每条**消息都必须带同一个白名单状态，否则 null。
- * 这样缺值、未知值、同回合状态冲突都不会被误报成 completed。
+ *
+ * 终态新鲜度规则（T16 修复轮 1）：输入序是旧 → 新；同一 turnId 的**最后一条**
+ * 消息是该回合最新投影，其 `turnStatus` 为权威值。不得让更早缓存的
+ * `inProgress` 压过更新的 `failed` / `interrupted` / `cancelled`；反之若最新消息
+ * 是 `inProgress`，也不因为更早的失败值而报阻断。最新消息缺值/未知 → null
+ * （不回溯旧值、不声称 completed；宁可省略阻断行也不误报）。
  */
 function deriveTurnInfo<M extends TurnActivityMessage>(
   messages: readonly M[]
@@ -207,25 +216,14 @@ function deriveTurnInfo<M extends TurnActivityMessage>(
   for (const turnId of turnOrder) {
     const indices = indicesByTurn.get(turnId) ?? [];
     const firstIndex = indices[0] ?? 0;
-    let status: TurnActivityStatus | null = null;
-    let ambiguous = false;
-    for (const index of indices) {
-      const candidate = turnStatusOf(messages[index]);
-      if (candidate === null || candidate === "unknown") {
-        ambiguous = true;
-        break;
-      }
-      if (status === null) {
-        status = candidate;
-      } else if (status !== candidate) {
-        ambiguous = true;
-        break;
-      }
-    }
+    const newestIndex = indices[indices.length - 1] ?? 0;
+    // 只认最新一条的状态：旧缓存可能滞后，不能覆盖更新的事实。
+    const newestStatus = turnStatusOf(messages[newestIndex]);
+    const status = newestStatus === null || newestStatus === "unknown" ? null : newestStatus;
     info.set(turnId, {
       firstIndex,
       anchored: messages[firstIndex]?.kind === "user",
-      status: ambiguous ? null : status,
+      status,
     });
   }
   return info;
@@ -258,9 +256,11 @@ function lookupDuration(
   turnId: string
 ): number | null {
   if (source === undefined) return null;
+  // Duck-typing 而非 instanceof Map：跨 realm / 自定义只读映射也应可用。
+  const lookup = source as Partial<TurnActivityDurationLookup>;
   const value =
-    source instanceof Map
-      ? source.get(turnId)
+    typeof lookup.get === "function"
+      ? lookup.get(turnId)
       : (source as Readonly<Record<string, number | null | undefined>>)[turnId];
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
   return value;
@@ -336,6 +336,7 @@ export function projectTurnActivity<M extends TurnActivityMessage>(
         messages: run,
         status: runTurnInfo.status,
         durationMs: lookupDuration(options.durationByTurn, runTurnId),
+        isLastSegmentOfTurn: false,
         counts: countActivity(run),
       });
     } else {
@@ -353,9 +354,20 @@ export function projectTurnActivity<M extends TurnActivityMessage>(
     index = end;
   }
 
+  // 回合级时长的展示位置：标出每个回合在可见窗口内的最后一个执行段。
+  const lastSegmentKeyByTurn = new Map<string, string>();
+  for (const row of rows) {
+    if (row.type === "segment") lastSegmentKeyByTurn.set(row.turnId, row.key);
+  }
+  const finalizedRows: TurnActivityRow<M>[] = rows.map((row) =>
+    row.type === "segment"
+      ? { ...row, isLastSegmentOfTurn: lastSegmentKeyByTurn.get(row.turnId) === row.key }
+      : row
+  );
+
   return {
     sessionId,
-    rows,
-    hasSegments: rows.some((row) => row.type === "segment"),
+    rows: finalizedRows,
+    hasSegments: finalizedRows.some((row) => row.type === "segment"),
   };
 }

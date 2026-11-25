@@ -168,16 +168,29 @@ describe("projectTurnActivity：状态白名单（SYNTHETIC）", () => {
     }
   });
 
-  it("缺值 / 未知值 / 同回合冲突一律 null，不伪造成成功", () => {
-    const cases: (string | null | undefined)[][] = [
-      ["completed", "completed", "completed", undefined],
-      ["completed", "completed", "completed", ""],
-      ["completed", "completed", "completed", "done"],
-      ["completed", "completed", "inProgress", "completed"],
-      [undefined, undefined, undefined, undefined],
-    ];
-    for (const statuses of cases) {
-      const projection = projectTurnActivity("sess-1", turn(statuses));
+  it("最新消息状态权威：旧 inProgress 不压过新 failed（反之亦然）", () => {
+    const newestFailed = projectTurnActivity(
+      "sess-1",
+      turn(["inProgress", "inProgress", "inProgress", "failed"])
+    );
+    expect(statusOf(newestFailed, 2).status).toBe("failed");
+    expect(statusRows(newestFailed)).toHaveLength(1);
+    expect(newestFailed.rows[0].type).toBe("status");
+
+    const newestInProgress = projectTurnActivity(
+      "sess-1",
+      turn(["failed", "failed", "failed", "inProgress"])
+    );
+    expect(statusOf(newestInProgress, 1).status).toBe("inProgress");
+    expect(statusRows(newestInProgress)).toHaveLength(0);
+  });
+
+  it("最新状态缺值 / 未知 → null：不回溯旧 failed，也不声称完成", () => {
+    for (const newest of [undefined, "", "done"] as const) {
+      const projection = projectTurnActivity(
+        "sess-1",
+        turn(["failed", "failed", "failed", newest])
+      );
       expect(statusOf(projection, 1).status).toBeNull();
       expect(statusRows(projection)).toHaveLength(0);
     }
@@ -228,6 +241,21 @@ describe("projectTurnActivity：身份不可靠时的降级（SYNTHETIC）", () 
     const projection = projectTurnActivity("sess-1", messages);
 
     expect(projection.hasSegments).toBe(false);
+    expect(perToolRowsOf(projection).map((row) => row.message.seq)).toEqual([0, 1]);
+  });
+
+  it("窗口从回合中间开始且最新状态 failed：阻断行仍可见，执行条目逐条降级", () => {
+    const messages = [
+      m(0, "thinking", { turnId: "turn-1", turnStatus: "inProgress" }),
+      m(1, "tool-call", { toolName: "Bash", turnId: "turn-1", turnStatus: "failed" }),
+    ];
+    const projection = projectTurnActivity("sess-1", messages);
+
+    expect(projection.hasSegments).toBe(false);
+    expect(projection.rows[0].type).toBe("status");
+    const first = projection.rows[0];
+    if (first.type !== "status") throw new Error("expected status row");
+    expect(first.status).toBe("failed");
     expect(perToolRowsOf(projection).map((row) => row.message.seq)).toEqual([0, 1]);
   });
 
@@ -302,5 +330,35 @@ describe("projectTurnActivity：计数与时长（SYNTHETIC）", () => {
       ).toBeNull();
     }
     expect(statusOf(projectTurnActivity("sess-1", messages), 1).durationMs).toBeNull();
+  });
+
+  it("时长来源支持任何带 get 的只读映射（非仅原生 Map）", () => {
+    const messages = [
+      m(0, "user", { turnId: "turn-1", turnStatus: "completed" }),
+      m(1, "tool-call", { toolName: "Bash", turnId: "turn-1", turnStatus: "completed" }),
+      m(2, "assistant", { turnId: "turn-1", turnStatus: "completed" }),
+    ];
+    const lookup = { get: (turnId: string) => (turnId === "turn-1" ? 4321 : undefined) };
+    const projection = projectTurnActivity("sess-1", messages, { durationByTurn: lookup });
+    expect(statusOf(projection, 1).durationMs).toBe(4321);
+  });
+
+  it("回合级时长只标记最后一个执行段（多段回合不重复展示）", () => {
+    const messages = [
+      m(0, "user", { turnId: "turn-1", turnStatus: "completed" }),
+      m(1, "tool-call", { toolName: "Bash", turnId: "turn-1", turnStatus: "completed" }),
+      m(2, "user", { turnId: "turn-1", turnStatus: "completed" }),
+      m(3, "tool-call", { toolName: "Read", turnId: "turn-1", turnStatus: "completed" }),
+      m(4, "assistant", { turnId: "turn-1", turnStatus: "completed" }),
+    ];
+    const projection = projectTurnActivity("sess-1", messages, {
+      durationByTurn: { "turn-1": 65000 },
+    });
+    const segments = segmentsOf(projection);
+    expect(segments).toHaveLength(2);
+    expect(segments[0].durationMs).toBe(65000);
+    expect(segments[0].isLastSegmentOfTurn).toBe(false);
+    expect(segments[1].durationMs).toBe(65000);
+    expect(segments[1].isLastSegmentOfTurn).toBe(true);
   });
 });

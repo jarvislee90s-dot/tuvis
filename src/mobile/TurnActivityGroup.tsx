@@ -258,14 +258,16 @@ export default function TurnActivityGroup<M extends TurnActivityMessage>({
               >
                 {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className="min-w-0 flex-1 truncate">{segmentSummary(row)}</span>
-                {row.status === "completed" && row.durationMs !== null && (
-                  <span
-                    data-testid={`turn-activity-duration-${row.turnId}-${row.segmentIndex}`}
-                    className="shrink-0"
-                  >
-                    {formatDuration(row.durationMs)}
-                  </span>
-                )}
+                {row.status === "completed" &&
+                  row.durationMs !== null &&
+                  row.isLastSegmentOfTurn && (
+                    <span
+                      data-testid={`turn-activity-duration-${row.turnId}-${row.segmentIndex}`}
+                      className="shrink-0"
+                    >
+                      {formatDuration(row.durationMs)}
+                    </span>
+                  )}
               </button>
               {open && (
                 <div
