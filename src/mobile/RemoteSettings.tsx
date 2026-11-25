@@ -7,7 +7,7 @@
 //
 // 所有权边界：本页任何操作都不调用 Tauri invoke / 网络接口，不写桌面
 // remote_ui_config；只写 remote-preferences 中按配对 origin 隔离的记录。
-import { useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowLeft, Check } from "lucide-react";
 import i18n from "@/i18n";
 import {
@@ -21,7 +21,9 @@ import { SKIN_SWATCHES } from "./skin-swatches";
 import {
   applyTheme,
   currentUiConfig,
+  currentUiConfigRevision,
   currentUiConfigSource,
+  subscribeUiConfig,
   type UiConfig,
   type UiConfigSource,
 } from "./theme";
@@ -91,11 +93,19 @@ function Row(props: { title: string; detail?: string; children: ReactNode }) {
 }
 
 export default function RemoteSettings({ onBack }: { onBack: () => void }) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  // 打开即把焦点移入页面层（aria-modal 的前提）；关闭后的焦点归还由 App 负责
+  useEffect(() => {
+    backRef.current?.focus();
+  }, []);
+
   const preferences = useSyncExternalStore(
     subscribeRemotePreferences,
     currentRemotePreferences,
     currentRemotePreferences
   );
+  // UiConfig 晚到（/ui-config 异步响应）时摘要/来源即时刷新，无需重开设置
+  useSyncExternalStore(subscribeUiConfig, currentUiConfigRevision, currentUiConfigRevision);
   const config = currentUiConfig() ?? DEFAULT_UI_CONFIG;
   const source = currentUiConfigSource();
 
@@ -151,6 +161,7 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
     >
       <div className="mx-auto flex min-h-full w-full max-w-[43rem] flex-col px-4 pt-3 pb-8">
         <button
+          ref={backRef}
           type="button"
           data-testid="remote-settings-back"
           onClick={onBack}

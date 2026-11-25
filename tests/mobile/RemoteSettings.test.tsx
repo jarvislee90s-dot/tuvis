@@ -14,7 +14,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import RemoteSettings from "@/mobile/RemoteSettings";
-import { applyInitialTheme, applyInitialUiConfig, applyUiConfig } from "@/mobile/theme";
+import {
+  applyInitialTheme,
+  applyInitialUiConfig,
+  applyUiConfig,
+  currentUiConfigSource,
+  resetUiConfigForTests,
+} from "@/mobile/theme";
 import {
   currentRemotePreferences,
   remotePreferencesKey,
@@ -59,7 +65,7 @@ beforeEach(() => {
   localStorage.clear();
   // 每次重设 scope 也会清掉模块内偏好快照（生产 scope = window.location.origin）
   setRemotePreferencesScope("https://scope-a.example");
-  applyUiConfig(null);
+  resetUiConfigForTests();
   document.documentElement.classList.remove("dark");
   installMatchMedia(false);
   // 镜像生产挂载序：main.tsx 在 React 挂载前应用初始主题（DOM 类与偏好初值一致）
@@ -103,6 +109,35 @@ describe("T07 远程本地偏好记录", () => {
     localStorage.setItem("mam-mobile-sound", "on");
     expect(currentRemotePreferences()).toEqual({
       version: 1,
+      theme: "light",
+      fontScale: 1.25,
+      sound: false,
+    });
+  });
+
+  it("首次写入任意字段即归属当前 scope：仅改字号也不让下一主机继承旧值", () => {
+    localStorage.setItem("tuvis-theme", "light");
+    localStorage.setItem("mam-mobile-sound", "off");
+    // 首次动作只改字号（不碰 theme/sound）
+    updateRemotePreferences({ fontScale: 1.25 });
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toEqual({
+      version: 1,
+      theme: "light",
+      fontScale: 1.25,
+      sound: false,
+    });
+
+    setRemotePreferencesScope("https://host-b.example");
+    // 另一主机：旧 key 已被 A 认领，不得把 light/off 迁移过来
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+
+    setRemotePreferencesScope("https://scope-a.example");
+    expect(currentRemotePreferences()).toMatchObject({
       theme: "light",
       fontScale: 1.25,
       sound: false,
@@ -295,8 +330,9 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     expect(screen.getByTestId("skin-sample-day").textContent).toContain("极简纯白");
     unmount();
 
-    // 无配置：回退默认皮肤，来源必须写「使用默认皮肤」
+    // 无配置（全新页面）：回退默认皮肤，来源必须写「使用默认皮肤」
     localStorage.removeItem("mam-ui-config");
+    resetUiConfigForTests();
     applyUiConfig(null);
     render(<RemoteSettings onBack={vi.fn()} />);
     expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用默认皮肤");
@@ -306,6 +342,54 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     );
     expect(screen.getByTestId("skin-sample-day").textContent).toContain("暖白纸感");
     expect(screen.getByTestId("skin-sample-night").textContent).toContain("暖黑纸感");
+  });
+
+  it("镜像已应用后 /ui-config 返回 null（403）：保留镜像皮肤并如实标为最近收到的设置", () => {
+    localStorage.setItem(
+      "mam-ui-config",
+      JSON.stringify({
+        daySkin: "lmist",
+        nightSkin: "ndeep",
+        font: "round",
+        radius: 18,
+        accent: "top",
+      })
+    );
+    applyInitialUiConfig();
+    expect(currentUiConfigSource()).toBe("mirror");
+
+    // main.tsx：fetchUiConfig 403 → applyUiConfig(null)。不得清空显示，也不得冒充「使用主机下发」
+    applyUiConfig(null);
+    expect(currentUiConfigSource()).toBe("mirror");
+
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("host-appearance-source").textContent).toContain(
+      "使用最近收到的设置"
+    );
+    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lmist");
+    expect(screen.getByTestId("skin-sample-night").getAttribute("data-skin-key")).toBe("ndeep");
+    expect(screen.getByTestId("host-appearance-summary").textContent).toContain("18px");
+  });
+
+  it("设置页打开后收到主机 UiConfig：摘要/来源即时更新，无需重开", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用默认皮肤");
+    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lpaper");
+
+    act(() => {
+      applyUiConfig({
+        daySkin: "lpure",
+        nightSkin: "npure",
+        font: "serif",
+        radius: 22,
+        accent: "tint",
+      });
+    });
+
+    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用主机下发");
+    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lpure");
+    expect(screen.getByTestId("skin-sample-night").getAttribute("data-skin-key")).toBe("npure");
+    expect(screen.getByTestId("host-appearance-summary").textContent).toContain("22px");
   });
 });
 
@@ -351,7 +435,6 @@ function installSse(snapshot: SessionsResponse) {
 
 interface AppFetchCounters {
   messageReads: number;
-  uiConfigReads: number;
 }
 
 function installAppFetch(counters: AppFetchCounters) {
@@ -359,19 +442,6 @@ function installAppFetch(counters: AppFetchCounters) {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/m/api/v1/ui-config")) {
-        counters.uiConfigReads += 1;
-        return new Response(
-          JSON.stringify({
-            daySkin: "lpaper",
-            nightSkin: "npaper",
-            font: "std",
-            radius: 12,
-            accent: "edge",
-          }),
-          { status: 200 }
-        );
-      }
       if (url.pathname.endsWith("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
@@ -462,7 +532,7 @@ async function openSettings() {
 
 describe("T07 App 集成：设置页面层", () => {
   it("关闭设置后恢复同一会话、草稿、滚动、文件筛选与预览目标；Board 常驻未卸载", async () => {
-    const counters: AppFetchCounters = { messageReads: 0, uiConfigReads: 0 };
+    const counters: AppFetchCounters = { messageReads: 0 };
     installSse(sessionsPayload());
     installAppFetch(counters);
     render(<App />);
@@ -519,13 +589,12 @@ describe("T07 App 集成：设置页面层", () => {
     fireEvent.click(screen.getByTestId("preview-back-list"));
     expect(await screen.findByTestId("file-scope-select")).toHaveValue("500");
 
-    // 设置期间不重拉消息，也不触发主机 ui-config 拉取
+    // 设置期间不重拉消息
     expect(counters.messageReads).toBe(messageReadsBeforeSettings);
-    expect(counters.uiConfigReads).toBe(0);
   });
 
   it("看板顶栏主题/提示音与设置页双向同值（本地偏好单一来源）", async () => {
-    const counters: AppFetchCounters = { messageReads: 0, uiConfigReads: 0 };
+    const counters: AppFetchCounters = { messageReads: 0 };
     installSse(sessionsPayload());
     installAppFetch(counters);
     render(<App />);
@@ -552,8 +621,33 @@ describe("T07 App 集成：设置页面层", () => {
     expect(screen.getByTestId("sound-toggle").getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("设置页打开时焦点进入返回按钮、背景 inert；关闭后焦点回到触发按钮", async () => {
+    const counters: AppFetchCounters = { messageReads: 0 };
+    installSse(sessionsPayload());
+    installAppFetch(counters);
+    render(<App />);
+
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    const trigger = screen.getByTestId("settings-open") as HTMLButtonElement;
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const page = await screen.findByTestId("remote-settings-page");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("remote-settings-back"))
+    );
+    // 背景工作区仍挂载，但整体 inert；设置页是它的兄弟层而非子节点
+    expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(true);
+    expect(page.closest('[data-testid="workspace-shell"]')).toBeNull();
+
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("设置选中字号与详情快捷字号共用同一偏好（双向即时）", async () => {
-    const counters: AppFetchCounters = { messageReads: 0, uiConfigReads: 0 };
+    const counters: AppFetchCounters = { messageReads: 0 };
     installSse(sessionsPayload());
     installAppFetch(counters);
     render(<App />);
@@ -607,7 +701,7 @@ describe("T07 App 集成：设置页面层", () => {
       });
     };
     vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
-    const counters: AppFetchCounters = { messageReads: 0, uiConfigReads: 0 };
+    const counters: AppFetchCounters = { messageReads: 0 };
     installSse(sessionsPayload());
     installAppFetch(counters);
     render(<App />);

@@ -10,7 +10,10 @@ import { persistedRemotePreferences, updateRemotePreferences } from "./remote-pr
 
 export type Theme = "light" | "dark";
 
-/** 持久化 key：须与 mobile.html 防闪白内联脚本读取的 key 严格一致（同一字符串常量两处使用） */
+/** 持久化 key：须与 mobile.html 防闪白内联脚本读取的 key 严格一致（同一字符串常量两处使用）。
+ *  已知限制（T07）：该 key 与 mam-ui-config 都是全局镜像而非按配对主机隔离；同一浏览器
+ *  切换到另一台主机时，首帧防闪脚本可能沿用上一主机的主题/皮肤，main.tsx 随后按当前
+ *  origin 的偏好记录与三级外观回退立即校正（本任务只记录，不改防闪脚本）。 */
 const KEY = "tuvis-theme";
 
 /** 系统是否浅色偏好：matchMedia 缺失（jsdom / 旧 WebView）或抛错时按非浅色处理（回退 dark） */
@@ -75,12 +78,41 @@ export const PRODUCTION_SKINS: readonly (DaySkin | NightSkin)[] = [...DAY_SKINS,
 
 const UI_KEY = "mam-ui-config";
 
-/** 配置来源：host = 本会话服务器下发；mirror = localStorage 最近镜像；default = 无配置 */
+/** 配置来源：host = 本会话服务器下发；mirror = 最近收到/镜像配置；default = 无配置 */
 export type UiConfigSource = "host" | "mirror" | "default";
 
 // 当前生效配置（null = 无配置 → data 属性缺省 = mobile.css 默认纸感对/标准/12px）
 let activeUiConfig: UiConfig | null = null;
 let activeUiConfigSource: UiConfigSource = "default";
+
+/** UiConfig 变化订阅（设置页摘要需在 /ui-config 晚到后即时刷新，无需重开页面） */
+const uiConfigListeners = new Set<() => void>();
+let uiConfigRevision = 0;
+
+function notifyUiConfigChange(): void {
+  uiConfigRevision += 1;
+  for (const listener of [...uiConfigListeners]) listener();
+}
+
+/** useSyncExternalStore 的 subscribe：配置应用/来源变化时通知 */
+export function subscribeUiConfig(listener: () => void): () => void {
+  uiConfigListeners.add(listener);
+  return () => {
+    uiConfigListeners.delete(listener);
+  };
+}
+
+/** useSyncExternalStore 的 getSnapshot：版本号（primitive，引用天然稳定） */
+export function currentUiConfigRevision(): number {
+  return uiConfigRevision;
+}
+
+/** 测试隔离：清空模块内 active 配置与来源（生产不调用；DOM data 属性由调用方自理） */
+export function resetUiConfigForTests(): void {
+  activeUiConfig = null;
+  activeUiConfigSource = "default";
+  notifyUiConfigChange();
+}
 
 /** 按当前日夜模式把配置写到 documentElement 的 data 属性。日夜切换（toggleTheme）
  *  后必须重跑——白天/夜间用的是配置里的两张不同皮肤表 */
@@ -114,12 +146,15 @@ function readSavedUiConfig(): UiConfig | null {
 }
 
 /** 应用配置（服务器值或镜像）：写镜像 + 记 active + 按当前模式设属性。幂等。
- *  cfg=null（服务器 403/失败回退口径）：清 active、保留现状属性——不闪变不假清。
+ *  cfg=null（服务器 403/失败回退口径）：**不闪变不假清**——若本会话已应用过
+ *  host/mirror 配置，保留同一 active 配置并把来源降为 mirror（屏幕继续用镜像
+ *  皮肤，设置页也如实显示「使用最近收到的设置」）；只有从未取得任何配置时才落
+ *  default。DOM data 属性一律保持现状。
  *  T07：内部区分来源（host / mirror），公开 applyUiConfig 语义不变（服务器值 = host）。 */
 function applyUiConfigInternal(cfg: UiConfig | null, source: UiConfigSource): void {
   if (!cfg) {
-    activeUiConfig = null;
-    activeUiConfigSource = "default";
+    activeUiConfigSource = activeUiConfig !== null ? "mirror" : "default";
+    notifyUiConfigChange();
     return;
   }
   activeUiConfig = cfg;
@@ -130,6 +165,7 @@ function applyUiConfigInternal(cfg: UiConfig | null, source: UiConfigSource): vo
     // 隐私模式/配额：持久化放弃，本会话仍生效（与主题 toggle 同口径）
   }
   applyUiAttrs(document.documentElement.classList.contains("dark"));
+  notifyUiConfigChange();
 }
 
 /** 应用配置（服务器下发）：语义与旧版一致（写镜像 + 记 active + 按模式设属性） */

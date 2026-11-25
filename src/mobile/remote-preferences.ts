@@ -236,7 +236,11 @@ export function updateRemotePreferences(
     if (patch.sound !== undefined) {
       localStorage.setItem(LEGACY_SOUND_KEY, next.sound ? "on" : "off");
     }
-    if (patch.theme !== undefined || patch.sound !== undefined) {
+    // 首次写入任一字段（含仅字号）即把旧 key 归属到当前 scope：迁移来的
+    // theme/sound 初值随本次记录一起归属于本主机，下一主机不得再继承。
+    // 已被其他 scope 认领时不抢占。
+    const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+    if (legacyOwner === null || legacyOwner === scope) {
       localStorage.setItem(LEGACY_OWNER_KEY, scope);
     }
   } catch {

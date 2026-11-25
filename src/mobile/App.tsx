@@ -127,6 +127,8 @@ export default function App() {
   const workspaceGridRef = useRef<HTMLDivElement>(null);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
   const layoutTriggerRef = useRef<HTMLButtonElement>(null);
+  /** T07：设置入口（关闭设置时焦点归位） */
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   /** ResizeObserver / window resize 回调读取最新选中态（回调本身保持稳定） */
   const selectedRef = useRef<Session | null>(selected);
   useEffect(() => {
@@ -248,6 +250,18 @@ export default function App() {
     setSettingsOpen(true);
   }, []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  // 关闭设置后把焦点还给入口按钮（打开时的初始焦点由 RemoteSettings 自己负责）
+  const settingsWasOpenRef = useRef(false);
+  useEffect(() => {
+    if (settingsOpen) {
+      settingsWasOpenRef.current = true;
+      return;
+    }
+    if (settingsWasOpenRef.current) {
+      settingsWasOpenRef.current = false;
+      settingsTriggerRef.current?.focus();
+    }
+  }, [settingsOpen]);
 
   // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）；Escape 焦点归位
   useEffect(() => {
@@ -506,6 +520,8 @@ export default function App() {
         <div
           data-testid="workspace-shell"
           data-lang={language}
+          // T07：设置页打开时背景保持挂载但不可交互（inert），关闭即移除
+          inert={settingsOpen || undefined}
           className={
             paired === true && !historyOpen
               ? "flex h-dvh flex-col bg-[var(--pg)] [font-family:var(--font-ui)] text-[var(--tx)]"
@@ -706,6 +722,7 @@ export default function App() {
             </div>
             {/* T07：独立远程设置入口（工作区顶栏常驻，页面层可返回同一工作区） */}
             <button
+              ref={settingsTriggerRef}
               type="button"
               data-testid="settings-open"
               aria-label={i18n.t("mobile.remoteSettings.openAria")}
@@ -717,9 +734,6 @@ export default function App() {
               <span className="hidden sm:inline">{i18n.t("mobile.remoteSettings.open")}</span>
             </button>
           </header>
-          {/* T07：设置页面层覆盖在工作区上；Board / SessionDetail 保持挂载，
-              因此返回时草稿、滚动、筛选与预览目标天然保留。 */}
-          {settingsOpen && <RemoteSettings onBack={closeSettings} />}
           {/* 乙隐藏且有需要处理的事项（等待批准/答题，或发送阻断/失败/结果未知）：
               可发现状态提示 + 回到对话的入口。中性状态只保留顶栏 chat 钮。 */}
           {attentionActive && (
@@ -797,6 +811,9 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* T07：设置页面层是工作区外壳的兄弟层——外壳整体 inert 但仍挂载，
+          Board / SessionDetail 的草稿、滚动、筛选与预览目标不丢失。 */}
+      {paired === true && settingsOpen && <RemoteSettings onBack={closeSettings} />}
       {paired === true && historyOpen && !archiveSelected && (
         <ArchiveBoard
           onBack={() => setHistoryOpen(false)}
