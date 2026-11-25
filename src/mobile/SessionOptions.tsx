@@ -14,7 +14,7 @@
 //   里也不渲染）。
 // - **回执如实**：只有 confirmed 才显示「已生效」；accepted/unknown/failed 保留
 //   最后已知真实值，并给出重新核对入口。迟到的旧会话写入结果不得贴到新会话。
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, SlidersHorizontal } from "lucide-react";
 import i18n from "@/i18n";
@@ -88,6 +88,10 @@ export interface SessionOptionsSlotProps {
     option: SessionOption,
     draft: Readonly<Record<string, string>>
   ) => readonly SessionOptionChoice[];
+  /** 面板打开时通知来源重读权威值（终端：重拉 /session-mode）。 */
+  onOpen?: () => void | Promise<void>;
+  /** 按当前草案重算字段：可用性与候选值随 provider/model 联动。 */
+  optionsForDraft?: (draft: Readonly<Record<string, string>>) => readonly SessionOption[];
   className?: string;
 }
 
@@ -182,9 +186,10 @@ export function projectTerminalModeOptions(
         reason: blockedReason,
       };
     }
-    // 旧后端（tiers 为空）只有回显、没有逐档目标——如实只读，不伪造按钮。
+    // 旧后端（tiers 为空）只有回显、没有逐档目标；只有一个可选档也不足以构成
+    // 有意义的切换（与 ZCode 的 choices.length < 2 同口径）——如实只读。
     const knownCurrent = choices.some((choice) => choice.value === group.current);
-    if (choices.length === 0 || !knownCurrent) {
+    if (choices.length < 2 || !knownCurrent) {
       return {
         key: group.id,
         label: group.label,
@@ -212,10 +217,14 @@ interface ZcodeCatalog {
   thought: string;
 }
 
-/** 从 selection + 本地草案解析当前合法组合（只从宿主目录取值）。 */
+/** 从 selection + 本地草案解析当前合法组合（只从宿主目录取值）。
+ *
+ * `fillDefaults` 只用于**草案编辑**（provider 变化后为模型/强度挑宿主首项）；
+ * 提交前 [[resolveZcodeSelection]] 用 `false`——宿主没给确认值时不替用户默认。 */
 function resolveZcodeCatalog(
   selection: SelectionView,
-  draft: Readonly<Record<string, string>>
+  draft: Readonly<Record<string, string>>,
+  fillDefaults = true
 ): ZcodeCatalog {
   const providers = selection.providers ?? [];
   const providerId = draft[ZCODE_OPTION_KEYS.provider] ?? selection.provider;
@@ -224,19 +233,23 @@ function resolveZcodeCatalog(
     group?.models ??
     (providerId === selection.provider ? selection.models : ([] as typeof selection.models));
   const preferredModel = draft[ZCODE_OPTION_KEYS.model] ?? selection.model;
-  const model =
-    models.find((candidate) => candidate.modelId === preferredModel) ??
-    (providerId === selection.provider
-      ? models.find((candidate) => candidate.modelId === selection.model)
-      : undefined) ??
-    models[0] ??
-    null;
+  const exact = models.find((candidate) => candidate.modelId === preferredModel);
+  const defaultModel = fillDefaults
+    ? ((providerId === selection.provider
+        ? models.find((candidate) => candidate.modelId === selection.model)
+        : undefined) ??
+      models[0] ??
+      null)
+    : null;
+  const model = exact ?? defaultModel;
   const levels = model?.thoughtLevels ?? [];
   const preferredThought = draft[ZCODE_OPTION_KEYS.thought] ?? selection.thought;
   const thought =
     preferredThought !== null && levels.includes(preferredThought)
       ? preferredThought
-      : (levels[0] ?? "");
+      : fillDefaults
+        ? (levels[0] ?? "")
+        : "";
   return {
     provider: providerId,
     models,
@@ -305,7 +318,7 @@ export function resolveZcodeSelection(
   selection: SelectionView,
   draft: Readonly<Record<string, string>>
 ): { provider: string; model: string; thought: string } | null {
-  const catalog = resolveZcodeCatalog(selection, draft);
+  const catalog = resolveZcodeCatalog(selection, draft, false);
   if (catalog.model === "" || catalog.thought === "") return null;
   return { provider: catalog.provider, model: catalog.model, thought: catalog.thought };
 }
@@ -332,7 +345,13 @@ export function zcodeChoicesFor(
   return null;
 }
 
-/** ZCode 字段投影：协作模式独立于 provider/model/thought；能力关闭 → unavailable。 */
+/** ZCode 字段投影：协作模式独立于 provider/model/thought；能力关闭 → unavailable。
+ *
+ * `context.draft` 用于 Sheet 内的关联重算：provider 变化后模型目录/可用性必须随之
+ * 重算，模型变化后思考档位同理。字段的 `current` 始终是**宿主确认的当前值**（不是
+ * 草案值），草案只影响 choices/availability；这样 Apply 的变更判定不会把草案当已生效。
+ * 宿主没有给出确认的当前 model/thought 时，绝不用目录首项冒充当前值：字段标为
+ * `unavailable` 并说明需在主机重新选择。 */
 export function projectZcodeOptions(
   selection: SelectionView | null,
   context: {
@@ -341,19 +360,23 @@ export function projectZcodeOptions(
     modeEnabled: boolean;
     modeReason?: string | null;
     blockedReason?: string | null;
+    draft?: Readonly<Record<string, string>>;
   }
 ): SessionOption[] {
   if (selection === null) return [];
   const options: SessionOption[] = [];
   const blockedReason = context.blockedReason ?? null;
+  const draft = context.draft ?? {};
+  const hasDraft = context.draft !== undefined;
+  const disabledReason =
+    blockedReason ?? context.selectionReason ?? i18n.t("mobile.sessionOptions.unavailable");
 
   const modeView = selection.mode ?? null;
   if (modeView !== null) {
     const effectiveMode = modeView.effectiveMode ?? null;
     const current = effectiveMode === null ? null : i18n.t(ZCODE_MODE_LABEL_KEYS[effectiveMode]);
-    const targets = [...ZCODE_TARGET_MODES];
-    if (effectiveMode === "edit") targets.push("edit");
-    const choices = targets.map((mode) => ({
+    // 兼容读值 edit 不作为可选目标（与旧工具栏的 disabled option 同义）。
+    const choices = ZCODE_TARGET_MODES.map((mode) => ({
       value: mode,
       label: i18n.t(ZCODE_MODE_LABEL_KEYS[mode]),
     }));
@@ -365,6 +388,15 @@ export function projectZcodeOptions(
         availability: "unavailable",
         choices,
         reason: context.modeReason ?? i18n.t("mobile.sessionOptions.unknownValue"),
+      });
+    } else if (effectiveMode === "edit") {
+      options.push({
+        key: ZCODE_OPTION_KEYS.collaboration,
+        label: i18n.t("mobile.zcodeControl.modeAria"),
+        current,
+        availability: "readOnly",
+        choices,
+        reason: i18n.t("mobile.sessionOptions.editReadOnlyReason"),
       });
     } else if (!context.modeEnabled || blockedReason !== null) {
       options.push({
@@ -387,29 +419,41 @@ export function projectZcodeOptions(
   }
 
   const providers = selection.providers ?? [];
-  const providerGroup = providers.find((candidate) => candidate.providerId === selection.provider);
-  const models = providerGroup?.models ?? selection.models;
-  const modelChoice =
-    models.find((candidate) => candidate.modelId === selection.model) ?? models[0] ?? null;
-  const levels = modelChoice?.thoughtLevels ?? [];
-  const thought = levels.includes(selection.thought ?? "")
-    ? selection.thought
-    : (levels[0] ?? null);
-  const disabledReason =
-    blockedReason ?? context.selectionReason ?? i18n.t("mobile.sessionOptions.unavailable");
+  const actualProviderGroup = providers.find(
+    (candidate) => candidate.providerId === selection.provider
+  );
+  const actualModels = actualProviderGroup?.models ?? selection.models;
+  const actualModel =
+    actualModels.find((candidate) => candidate.modelId === selection.model) ?? null;
+  const actualLevels = actualModel?.thoughtLevels ?? [];
+  const actualThought =
+    selection.thought !== null && actualLevels.includes(selection.thought)
+      ? selection.thought
+      : null;
 
-  const selectionAvailability = (
-    current: string | null,
-    choices: readonly SessionOptionChoice[]
+  // 草案侧：provider/model/thought 的当前合法组合（决定 choices 与 availability）。
+  const draftProvider = draft[ZCODE_OPTION_KEYS.provider] ?? selection.provider;
+  const draftProviderGroup = providers.find((candidate) => candidate.providerId === draftProvider);
+  const draftModels =
+    draftProviderGroup?.models ??
+    (draftProvider === selection.provider ? selection.models : ([] as typeof selection.models));
+  const draftModelId = draft[ZCODE_OPTION_KEYS.model] ?? selection.model;
+  const draftModel = draftModels.find((candidate) => candidate.modelId === draftModelId) ?? null;
+  const draftLevels = draftModel?.thoughtLevels ?? [];
+  const draftThought = draft[ZCODE_OPTION_KEYS.thought] ?? selection.thought;
+  const draftThoughtValid =
+    draftThought !== null && draftThought !== undefined && draftLevels.includes(draftThought);
+
+  const availabilityFor = (
+    valid: boolean,
+    choices: readonly SessionOptionChoice[],
+    missingReason: string
   ): Pick<SessionOption, "availability" | "reason"> => {
-    if (current === null) {
-      return {
-        availability: "unavailable",
-        reason: i18n.t("mobile.sessionOptions.unknownValue"),
-      };
-    }
     if (!context.selectionEnabled) {
       return { availability: "unavailable", reason: disabledReason };
+    }
+    if (!valid) {
+      return { availability: "unavailable", reason: missingReason };
     }
     if (choices.length < 2) {
       return {
@@ -421,7 +465,9 @@ export function projectZcodeOptions(
   };
 
   if (providers.length > 0) {
-    const current = providerGroup?.label ?? selection.provider;
+    const current = hasDraft
+      ? (draftProviderGroup?.label ?? draftProvider)
+      : (actualProviderGroup?.label ?? selection.provider);
     const choices = providers.map((group) => ({
       value: group.providerId,
       label: group.label,
@@ -432,7 +478,7 @@ export function projectZcodeOptions(
       current,
       choices,
       ...(choices.some((choice) => choice.value === selection.provider)
-        ? selectionAvailability(current, choices)
+        ? availabilityFor(true, choices, i18n.t("mobile.sessionOptions.unknownValue"))
         : {
             availability: "unavailable" as const,
             reason: i18n.t("mobile.sessionOptions.unknownValue"),
@@ -440,43 +486,57 @@ export function projectZcodeOptions(
     });
   }
 
-  const modelChoices = models.map((model) => ({
+  const modelChoices = draftModels.map((model) => ({
     value: model.modelId,
     label: model.modelId,
   }));
   options.push({
     key: ZCODE_OPTION_KEYS.model,
     label: i18n.t("mobile.zcodeControl.modelAria"),
-    current: modelChoice?.modelId ?? null,
+    current: hasDraft ? (draftModel?.modelId ?? null) : (actualModel?.modelId ?? null),
     choices: modelChoices,
-    ...selectionAvailability(modelChoice?.modelId ?? null, modelChoices),
+    ...availabilityFor(
+      draftModel !== null,
+      modelChoices,
+      i18n.t("mobile.sessionOptions.missingModel")
+    ),
   });
 
-  if (levels.length > 0) {
-    const thoughtChoices = levels.map((level) => ({ value: level, label: level }));
+  if (draftLevels.length > 0) {
+    const thoughtChoices = draftLevels.map((level) => ({ value: level, label: level }));
     options.push({
       key: ZCODE_OPTION_KEYS.thought,
       label: i18n.t("mobile.zcodeControl.thoughtAria"),
-      current: thought,
+      current: hasDraft ? (draftThoughtValid ? draftThought : null) : actualThought,
       choices: thoughtChoices,
-      ...selectionAvailability(thought, thoughtChoices),
+      ...availabilityFor(
+        draftThoughtValid,
+        thoughtChoices,
+        i18n.t("mobile.sessionOptions.missingThought")
+      ),
     });
   }
 
   return options;
 }
 
-/** 一次 Apply 只提交真正偏离已知当前值的字段。 */
+/** 一次 Apply 只提交真正偏离**宿主已确认当前值**的字段。
+ *
+ * 基线取自已落地投影（不是草案投影）：provider 变化后模型目录换组，草案里的
+ * model 值可能不在新 choices 里，仍必须与旧当前值比较得出「已改动」。
+ * `readOnly` 字段也要纳入：关联归约可能把它们改成合法的新目录值（例如换模型后
+ * 强度只有一档 → 字段只读但草案值已随宿主目录更新），提交三元组时必须带上。 */
 function collectChanges(
   options: readonly SessionOption[],
-  draft: Readonly<Record<string, string>>
+  draft: Readonly<Record<string, string>>,
+  baseline: ReadonlyMap<string, string>
 ): SessionOptionChange[] {
   const changes: SessionOptionChange[] = [];
   for (const option of options) {
-    if (option.availability !== "editable") continue;
-    const current = currentChoiceValue(option);
+    if (option.availability !== "editable" && option.availability !== "readOnly") continue;
+    const current = baseline.get(option.key) ?? null;
     const value = draft[option.key];
-    if (current !== null && value !== undefined && value !== current) {
+    if (value !== undefined && (current === null || value !== current)) {
       changes.push({ key: option.key, value });
     }
   }
@@ -532,10 +592,10 @@ function summarizeOptions(options: readonly SessionOption[]): SummaryView {
   const widened =
     widenedOption === undefined || widenedOption.current === null
       ? null
-      : `${widenedOption.label}：${widenedOption.current}`;
-  const ariaSummary = [ariaParts.join("，"), widened === null ? "" : widened]
+      : `${widenedOption.label}: ${widenedOption.current}`;
+  const ariaSummary = [ariaParts.join(", "), widened === null ? "" : widened]
     .filter(Boolean)
-    .join("，");
+    .join(", ");
   return {
     text: textParts.join(" · ") || i18n.t("mobile.sessionOptions.summaryFallback"),
     aria: i18n.t("mobile.sessionOptions.summaryAria", {
@@ -582,6 +642,8 @@ export default function SessionOptionsSlot({
   onRecheck,
   reduceDraft,
   choicesFor,
+  onOpen,
+  optionsForDraft,
   className,
 }: SessionOptionsSlotProps) {
   const [open, setOpen] = useState(false);
@@ -597,8 +659,11 @@ export default function SessionOptionsSlot({
   const [keyboardOffset, setKeyboardOffset] = useState(0);
   const triggerRef = useRef<HTMLElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
+  const widenRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef(sessionId);
   const previousSessionRef = useRef(sessionId);
+  const titleId = useId();
+  const widenTitleId = useId();
 
   useLayoutEffect(() => {
     sessionRef.current = sessionId;
@@ -615,6 +680,16 @@ export default function SessionOptionsSlot({
     setApplying(false);
     setRechecking(false);
   }, [sessionId]);
+
+  /** 宿主已确认当前值（基线）：用于 Apply 的变更判定与失败回退。 */
+  const baselineValues = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const option of options) {
+      const value = currentChoiceValue(option);
+      if (value !== null) map.set(option.key, value);
+    }
+    return map;
+  }, [options]);
 
   // 没有合法当前值的字段一律降级为只读：绝不渲染一个「打开就默认第一项」的伪选择器。
   const normalized = useMemo(
@@ -635,25 +710,32 @@ export default function SessionOptionsSlot({
     () => normalized.filter((option) => option.availability !== "unsupported"),
     [normalized]
   );
-  const editable = useMemo(
+  const baseEditable = useMemo(
     () => visible.filter((option) => option.availability === "editable"),
     [visible]
   );
   const summary = summarizeOptions(visible);
 
-  const optionsByKey = useMemo(
-    () => new Map(visible.map((option) => [option.key, option])),
-    [visible]
+  /** Sheet 内字段按当前草案重算（provider→model→thought 的可用性联动）。
+   *  没有 `optionsForDraft` 的来源直接用已落地投影。 */
+  const sheetOptions = useMemo(() => {
+    if (optionsForDraft === undefined) return visible;
+    return optionsForDraft(draft).filter((option) => option.availability !== "unsupported");
+  }, [draft, optionsForDraft, visible]);
+  const sheetByKey = useMemo(
+    () => new Map(sheetOptions.map((option) => [option.key, option])),
+    [sheetOptions]
   );
 
   const openSheet = (key: string | null, trigger: HTMLElement) => {
     triggerRef.current = trigger;
-    setDraft(initialDraft(editable));
+    setDraft(initialDraft(baseEditable));
     setOutcomes([]);
     setPendingWiden(null);
     setNotice(null);
     setFocusKey(key);
     setOpen(true);
+    if (onOpen !== undefined) void onOpen();
   };
 
   const closeSheet = () => {
@@ -698,6 +780,11 @@ export default function SessionOptionsSlot({
     sheet.focus();
   }, [open, focusKey]);
 
+  // 二次确认出现时把焦点移进确认块，键盘用户立即知道需要再次确认。
+  useEffect(() => {
+    if (pendingWiden !== null) widenRef.current?.focus();
+  }, [pendingWiden]);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -707,15 +794,23 @@ export default function SessionOptionsSlot({
         return;
       }
       if (event.key !== "Tab" || sheetRef.current === null) return;
-      const focusables = Array.from(
+      const candidates = Array.from(
         sheetRef.current.querySelectorAll<HTMLElement>(
           "button:not(:disabled), select, input, textarea, [tabindex]:not([tabindex='-1'])"
         )
-      ).filter((element) => element.getClientRects().length > 0);
+      ).filter(
+        (element) =>
+          !element.hasAttribute("hidden") && element.getAttribute("aria-hidden") !== "true"
+      );
+      // jsdom 没有布局，getClientRects() 恒空；真实浏览器优先用可见性过滤。
+      const laidOut = candidates.filter((element) => element.getClientRects().length > 0);
+      const focusables = laidOut.length > 0 ? laidOut : candidates;
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      const onDialogContainer =
+        document.activeElement === sheetRef.current || document.activeElement === widenRef.current;
+      if (event.shiftKey && (onDialogContainer || document.activeElement === first)) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -746,8 +841,7 @@ export default function SessionOptionsSlot({
           setDraft((previous) => {
             const next = { ...previous };
             for (const outcome of needsReset) {
-              const option = optionsByKey.get(outcome.key);
-              const current = option === undefined ? null : currentChoiceValue(option);
+              const current = baselineValues.get(outcome.key) ?? null;
               if (current !== null) next[outcome.key] = current;
             }
             return next;
@@ -768,8 +862,7 @@ export default function SessionOptionsSlot({
         setDraft((previous) => {
           const next = { ...previous };
           for (const change of changes) {
-            const option = optionsByKey.get(change.key);
-            const current = option === undefined ? null : currentChoiceValue(option);
+            const current = baselineValues.get(change.key) ?? null;
             if (current !== null) next[change.key] = current;
           }
           return next;
@@ -778,14 +871,14 @@ export default function SessionOptionsSlot({
         if (sessionRef.current === requestSession) setApplying(false);
       }
     },
-    [onApply, optionsByKey, sessionId]
+    [baselineValues, onApply, sessionId]
   );
 
   const handleApply = () => {
-    const changes = collectChanges(editable, draft);
+    const changes = collectChanges(sheetOptions, draft, baselineValues);
     if (changes.length === 0) return;
     const widening = changes.find((change) => {
-      const option = optionsByKey.get(change.key);
+      const option = sheetByKey.get(change.key);
       return option !== undefined && isWideningValue(option, change.value);
     });
     if (widening !== undefined && pendingWiden === null) {
@@ -822,8 +915,8 @@ export default function SessionOptionsSlot({
 
   if (visible.length === 0) return null;
 
-  const changes = collectChanges(editable, draft);
-  const widenOption = pendingWiden === null ? null : (optionsByKey.get(pendingWiden.key) ?? null);
+  const changes = collectChanges(sheetOptions, draft, baselineValues);
+  const widenOption = pendingWiden === null ? null : (sheetByKey.get(pendingWiden.key) ?? null);
   const hasOutcomes = outcomes.length > 0;
   const badOutcome = outcomes.find(
     (outcome) => outcome.state === "failed" || outcome.state === "unknown"
@@ -844,13 +937,13 @@ export default function SessionOptionsSlot({
         ref={sheetRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="session-options-title"
+        aria-labelledby={titleId}
         data-testid="session-options-sheet"
         tabIndex={-1}
         className="session-options-sheet"
       >
         <header className="session-options-head">
-          <h2 id="session-options-title">{i18n.t("mobile.sessionOptions.title")}</h2>
+          <h2 id={titleId}>{i18n.t("mobile.sessionOptions.title")}</h2>
           <button
             type="button"
             data-testid="session-options-close-icon"
@@ -865,7 +958,7 @@ export default function SessionOptionsSlot({
           {toolLabel} · {sessionLabel}
         </p>
         <div className="session-options-fields">
-          {visible.map((option) => {
+          {sheetOptions.map((option) => {
             const outcome = outcomes.find((item) => item.key === option.key);
             if (option.availability === "editable") {
               const choices = choicesFor?.(option, draft) ?? option.choices;
@@ -949,12 +1042,14 @@ export default function SessionOptionsSlot({
           )}
           {pendingWiden !== null && widenOption !== null && (
             <div
+              ref={widenRef}
               role="alertdialog"
-              aria-labelledby="session-options-widen-title"
+              aria-labelledby={widenTitleId}
               data-testid="session-options-widen-confirm"
+              tabIndex={-1}
               className="session-options-widen"
             >
-              <p id="session-options-widen-title" className="session-options-warning">
+              <p id={widenTitleId} className="session-options-warning">
                 <AlertTriangle size={14} aria-hidden="true" />
                 {i18n.t("mobile.sessionOptions.widenTitle")}
               </p>
@@ -970,7 +1065,9 @@ export default function SessionOptionsSlot({
                   type="button"
                   data-testid="session-options-widen-confirm-yes"
                   disabled={applying || busy}
-                  onClick={() => void applyChanges(collectChanges(editable, draft))}
+                  onClick={() =>
+                    void applyChanges(collectChanges(sheetOptions, draft, baselineValues))
+                  }
                   className="session-options-primary"
                 >
                   {i18n.t("mobile.sessionOptions.widenConfirm")}
@@ -1114,11 +1211,16 @@ export default function SessionOptionsSlot({
               className="session-options-unavailable"
             >
               <AlertTriangle size={12} aria-hidden="true" />
-              {option.label} {option.current ?? "—"}
+              <span className="session-options-unavailable-label">
+                {option.label} {option.current ?? "—"}
+              </span>
+              <span className="session-options-unavailable-reason">
+                {option.reason ?? i18n.t("mobile.sessionOptions.unavailable")}
+              </span>
             </span>
           );
         })}
-        {editable.length === 0 && (
+        {baseEditable.length === 0 && (
           <button
             type="button"
             data-testid="session-options-open"
@@ -1170,21 +1272,34 @@ export function TerminalSessionOptions({
   const [busy, setBusy] = useState(false);
   const aliveRef = useRef(true);
   const sessionRef = useRef(session.id);
+  /** 读取轮次：打开面板/重新核对可能并发触发 GET，最新一轮胜出（慢的旧响应不得覆盖）。 */
+  const readSeqRef = useRef(0);
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
   }, [session.id]);
 
-  const load = useCallback(async () => {
-    try {
-      const next = await fetchSessionMode(session.id);
-      if (aliveRef.current && sessionRef.current === session.id) setView(next);
-    } catch {
-      if (aliveRef.current && sessionRef.current === session.id) setView(null);
-    } finally {
-      if (aliveRef.current && sessionRef.current === session.id) setReady(true);
-    }
-  }, [session.id]);
+  const load = useCallback(
+    async (keepOnError = false) => {
+      const seq = ++readSeqRef.current;
+      try {
+        const next = await fetchSessionMode(session.id);
+        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+          setView(next);
+        }
+      } catch {
+        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+          // 刷新失败保留上一次可用视图；只有首次加载失败才隐藏（避免面板被临时断网关掉）。
+          if (!keepOnError) setView(null);
+        }
+      } finally {
+        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+          setReady(true);
+        }
+      }
+    },
+    [session.id]
+  );
 
   useEffect(() => {
     aliveRef.current = true;
@@ -1252,7 +1367,7 @@ export function TerminalSessionOptions({
           if (!aliveRef.current || sessionRef.current !== requestSession) return [];
           outcomes.push({
             key: change.key,
-            state: "failed",
+            state: classifyTerminalModeWriteError(error),
             message: terminalModeErrorText(error),
           });
         }
@@ -1277,9 +1392,7 @@ export function TerminalSessionOptions({
   };
 
   const handleRecheck = async () => {
-    const requestSession = session.id;
-    const next = await fetchSessionMode(requestSession);
-    if (aliveRef.current && sessionRef.current === requestSession) setView(next);
+    await load(true);
   };
 
   return (
@@ -1291,9 +1404,38 @@ export function TerminalSessionOptions({
       busy={busy}
       onApply={handleApply}
       onRecheck={handleRecheck}
+      onOpen={() => load(true)}
       className="composer-session-options"
     />
   );
+}
+
+/**
+ * 终端模式写入异常的确定度（T08 fix 1）：
+ * - 网络层（status=null）/ 5xx / 无法识别的 4xx：按键**可能已经送达** → `unknown`；
+ * - 后端明确拒绝（no_session / no_mechanism / blocked_by_dialog / blocked_by_question /
+ *   app_form_pending）：`failed`。
+ * 只有明确拒绝才显示「修改失败」，未知态必须显示「结果未知」并提供重新核对。
+ */
+export function classifyTerminalModeWriteError(error: unknown): "failed" | "unknown" {
+  if (error instanceof ApiError) {
+    if (error.status === null || error.status >= 500) return "unknown";
+    if (error.status >= 400) {
+      const code = error.data?.error;
+      if (
+        code === "no_session" ||
+        code === "no_mechanism" ||
+        code === "blocked_by_dialog" ||
+        code === "blocked_by_question" ||
+        code === "app_form_pending"
+      ) {
+        return "failed";
+      }
+      return "unknown";
+    }
+    return "unknown";
+  }
+  return "unknown";
 }
 
 /** 终端模式写入失败的本地化文案（与 ModeBar 同一套冻结码语义）。 */

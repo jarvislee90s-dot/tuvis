@@ -65,7 +65,6 @@ import SessionOptionsSlot, {
   projectZcodeOptions,
   reduceZcodeDraft,
   resolveZcodeSelection,
-  zcodeChoicesFor,
   type SessionOptionChange,
   type SessionOptionWriteOutcome,
 } from "./SessionOptions";
@@ -122,6 +121,34 @@ function queueErrorCode(error: unknown): ZcodeErrorCode | "unknown" {
     return error.code ?? (error.status === null ? "offline" : "unknown");
   }
   return "unknown";
+}
+
+/**
+ * 会话选项写入异常的**确定度**分类（T08 fix 1）：
+ * - 本地同帧闸 `zcode_action_busy`：请求根本没发出 → `failed`（可安全重试）；
+ * - 传输层失败（status=null）/ 5xx：结果未知，可能已在宿主生效 → `unknown`；
+ * - 4xx 明确拒绝：`failed`（服务端未受理）。
+ * 未知态绝不显示成「修改失败」，避免用户重试造成双写。
+ */
+export function zcodeOptionWriteState(error: unknown): "failed" | "unknown" {
+  if (error instanceof Error && error.message === "zcode_action_busy") return "failed";
+  if (error instanceof ZcodeControlApiError) {
+    if (error.status === null || error.status >= 500) return "unknown";
+    if (error.status >= 400) return "failed";
+    return "unknown";
+  }
+  return "unknown";
+}
+
+/** 会话选项写入异常的可见文案（busy 单独说清「另一操作进行中」）。 */
+export function zcodeOptionErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message === "zcode_action_busy") {
+    return i18n.t("mobile.sessionOptions.actionBusy");
+  }
+  if (error instanceof ZcodeControlApiError) {
+    return zcodeReasonText(queueErrorCode(error));
+  }
+  return i18n.t("mobile.zcodeControl.reasonUnknown");
 }
 
 /**
@@ -1601,7 +1628,7 @@ export default function ZcodeControlPanel({
   };
 
   // ==== T08：共享会话选项槽（协作模式独立；provider/model/thought 一组确认）====
-  const zcodeOptionProjection = projectZcodeOptions(selection, {
+  const zcodeOptionContext = {
     selectionEnabled,
     selectionReason: zcodeReasonText(selectionReason),
     modeEnabled,
@@ -1609,7 +1636,8 @@ export default function ZcodeControlPanel({
       ? zcodeReasonText(session.capabilities.mode.reasonCode)
       : null,
     blockedReason: gateReason === null ? null : zcodeReasonText(gateReason),
-  });
+  };
+  const zcodeOptionProjection = projectZcodeOptions(selection, zcodeOptionContext);
 
   const receiptOutcomes = (
     keys: readonly string[],
@@ -1620,8 +1648,13 @@ export default function ZcodeControlPanel({
         ? "confirmed"
         : receipt.state === "accepted"
           ? "accepted"
-          : "failed";
-    const message = state === "failed" ? zcodeReasonText(receipt.reasonCode ?? "unknown") : null;
+          : receipt.state === "unknown"
+            ? "unknown"
+            : "failed";
+    const message =
+      state === "failed" || state === "unknown"
+        ? zcodeReasonText(receipt.reasonCode ?? "unknown")
+        : null;
     return keys.map((key) => ({ key, state, message }));
   };
 
@@ -1685,14 +1718,12 @@ export default function ZcodeControlPanel({
           });
           outcomes.push(...receiptOutcomes(selectionKeys, receipt));
         } catch (error) {
-          const message =
-            error instanceof ZcodeControlApiError
-              ? zcodeReasonText(queueErrorCode(error))
-              : i18n.t("mobile.zcodeControl.reasonUnknown");
+          const state = zcodeOptionWriteState(error);
+          const message = zcodeOptionErrorMessage(error);
           outcomes.push(
             ...selectionKeys.map((key) => ({
               key,
-              state: "failed" as const,
+              state,
               message,
             }))
           );
@@ -1712,14 +1743,10 @@ export default function ZcodeControlPanel({
         });
         outcomes.push(...receiptOutcomes([ZCODE_OPTION_KEYS.collaboration], receipt));
       } catch (error) {
-        const message =
-          error instanceof ZcodeControlApiError
-            ? zcodeReasonText(queueErrorCode(error))
-            : i18n.t("mobile.zcodeControl.reasonUnknown");
         outcomes.push({
           key: ZCODE_OPTION_KEYS.collaboration,
-          state: "failed",
-          message,
+          state: zcodeOptionWriteState(error),
+          message: zcodeOptionErrorMessage(error),
         });
       }
     }
@@ -2513,15 +2540,13 @@ export default function ZcodeControlPanel({
           onRecheck={async () => {
             await refresh();
           }}
+          optionsForDraft={(draft) =>
+            projectZcodeOptions(selection, { ...zcodeOptionContext, draft })
+          }
           reduceDraft={(currentDraft, key, value) =>
             selection === null
               ? { draft: { ...currentDraft, [key]: value }, notice: null }
               : reduceZcodeDraft(selection, currentDraft, key, value)
-          }
-          choicesFor={(option, currentDraft) =>
-            selection === null
-              ? option.choices
-              : (zcodeChoicesFor(selection, option.key, currentDraft) ?? option.choices)
           }
         />
         <span className="ml-auto flex shrink-0 items-center gap-2">

@@ -16,7 +16,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
 import SessionOptionsSlot, {
+  TerminalSessionOptions,
   ZCODE_OPTION_KEYS,
+  classifyTerminalModeWriteError,
   projectTerminalModeOptions,
   projectZcodeOptions,
   reduceZcodeDraft,
@@ -25,7 +27,7 @@ import SessionOptionsSlot, {
   type SessionOptionChange,
   type SessionOptionWriteOutcome,
 } from "@/mobile/SessionOptions";
-import type { SessionModeView } from "@/mobile/api";
+import { ApiError, type SessionModeView } from "@/mobile/api";
 import type { SelectionView } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -117,6 +119,49 @@ function codexView(
           { mode: "default", label: "默认", selectable: true },
           { mode: "acceptEdits", label: "自动审批", selectable: true },
           { mode: "bypass", label: "完全信任", selectable: true },
+        ],
+        legacy: [],
+      },
+    ],
+  };
+}
+
+/** Kimi 二维视图：权限组使用 kimi 自己的标签（总是询问/按需询问/永不询问）。 */
+function kimiTwoAxis(): SessionModeView {
+  return {
+    tool: "kimi",
+    current: "default",
+    currentLabel: "默认",
+    readback: true,
+    switchKind: "slashCommand",
+    structure: "twoAxis",
+    groups: [
+      {
+        id: "mode",
+        label: "模式",
+        step: false,
+        readback: true,
+        layout: "tiers",
+        current: "default",
+        currentLabel: "默认",
+        tiers: [
+          { mode: "default", label: "默认", selectable: true },
+          { mode: "plan", label: "计划", selectable: true },
+        ],
+        legacy: [],
+      },
+      {
+        id: "permission",
+        label: "权限",
+        step: false,
+        readback: true,
+        layout: "tiers",
+        current: "default",
+        currentLabel: "总是询问",
+        tiers: [
+          { mode: "default", label: "总是询问", selectable: true },
+          { mode: "acceptEdits", label: "按需询问", selectable: true },
+          { mode: "bypass", label: "永不询问", selectable: true },
         ],
         legacy: [],
       },
@@ -286,6 +331,101 @@ describe("SessionOptions：字段投影与可用性", () => {
     expect(options[0].availability).toBe("editable");
   });
 
+  it("Kimi 权限字段使用工具自己的标签，不被通用档名覆盖", () => {
+    const options = projectTerminalModeOptions(kimiTwoAxis());
+    expect(options.map((item) => item.key)).toEqual(["mode", "permission"]);
+    const permission = options.find((item) => item.key === "permission")!;
+    expect(permission.label).toBe("权限");
+    expect(permission.choices.map((choice) => choice.label)).toEqual([
+      "总是询问",
+      "按需询问",
+      "永不询问",
+    ]);
+    expect(permission.choices.map((choice) => choice.value)).toEqual([
+      "default",
+      "acceptEdits",
+      "bypass",
+    ]);
+    expect(permission.current).toBe("总是询问");
+  });
+
+  it("终端组只有一个可选档 → readOnly（不渲染无意义的单一选择器）", () => {
+    const view = codexView();
+    view.groups![0].tiers = [{ mode: "plan", label: "计划", selectable: true }];
+    const mode = projectTerminalModeOptions(view).find((item) => item.key === "mode")!;
+    expect(mode.availability).toBe("readOnly");
+    expect(mode.reason).toBeTruthy();
+  });
+
+  it("ZCode 宿主未提供当前 thought 时，不把目录首档冒充当前值", () => {
+    const selection = zcodeSelection();
+    selection.thought = null;
+    const options = projectZcodeOptions(selection, {
+      selectionEnabled: true,
+      modeEnabled: true,
+    });
+    const thought = options.find((item) => item.key === ZCODE_OPTION_KEYS.thought)!;
+    expect(thought.current).toBeNull();
+    expect(thought.availability).toBe("unavailable");
+    expect(thought.reason).toBeTruthy();
+
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="ZCode"
+        sessionLabel="对照两套布局"
+        options={options}
+        onApply={vi.fn(async () => [])}
+      />
+    );
+    // 摘要不得把目录首档 high/low 当成当前设置
+    const summary = screen.getByTestId("session-options-summary");
+    expect(summary).not.toHaveTextContent("high");
+    expect(summary).not.toHaveTextContent("low");
+  });
+
+  it("ZCode 宿主目录不含当前 model 时，不把目录首模型冒充当前值", () => {
+    const selection = zcodeSelection();
+    selection.model = "missing-model";
+    const options = projectZcodeOptions(selection, {
+      selectionEnabled: true,
+      modeEnabled: true,
+    });
+    const model = options.find((item) => item.key === ZCODE_OPTION_KEYS.model)!;
+    expect(model.current).toBeNull();
+    expect(model.availability).toBe("unavailable");
+    expect(model.reason).toBeTruthy();
+    // 实际目录里没有当前模型 → 思考档位也无法确认，字段不出现
+    expect(options.some((item) => item.key === ZCODE_OPTION_KEYS.thought)).toBe(false);
+
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="ZCode"
+        sessionLabel="对照两套布局"
+        options={options}
+        onApply={vi.fn(async () => [])}
+      />
+    );
+    const summary = screen.getByTestId("session-options-summary");
+    expect(summary).not.toHaveTextContent("m1");
+    expect(summary).not.toHaveTextContent("m2");
+  });
+
+  it("ZCode 当前协作模式为兼容读值 edit → readOnly，且 edit 不作为可选目标", () => {
+    const selection = zcodeSelection();
+    selection.mode = { effectiveMode: "edit" };
+    const options = projectZcodeOptions(selection, {
+      selectionEnabled: true,
+      modeEnabled: true,
+    });
+    const collaboration = options.find((item) => item.key === ZCODE_OPTION_KEYS.collaboration)!;
+    expect(collaboration.current).toBe("自动编辑");
+    expect(collaboration.availability).toBe("readOnly");
+    expect(collaboration.choices.map((choice) => choice.value)).not.toContain("edit");
+    expect(collaboration.reason).toBeTruthy();
+  });
+
   it("工具不支持模式切换 → 不产生任何字段（不占工具带）", () => {
     const view: SessionModeView = {
       tool: "workbuddy",
@@ -449,6 +589,107 @@ describe("SessionOptions：ZCode 关联选择", () => {
       ])
     );
   });
+
+  it("单模型 provider → 多模型 provider：同一 Sheet 内模型/强度可用性随草案重算", async () => {
+    const selection: SelectionView = {
+      provider: "a",
+      model: "m1",
+      thought: "low",
+      models: [{ modelId: "m1", thoughtLevels: ["high", "low"] }],
+      providers: [
+        {
+          providerId: "a",
+          label: "Provider A",
+          models: [{ modelId: "m1", thoughtLevels: ["high", "low"] }],
+          available: true,
+          availabilityKnown: true,
+        },
+        {
+          providerId: "b",
+          label: "Provider B",
+          models: [
+            { modelId: "m3", thoughtLevels: ["medium"] },
+            { modelId: "m4", thoughtLevels: ["high", "low"] },
+          ],
+          available: true,
+          availabilityKnown: true,
+        },
+      ],
+      mode: { effectiveMode: "build" },
+    };
+    const context = { selectionEnabled: true, modeEnabled: true };
+    const options = projectZcodeOptions(selection, context);
+    const onApply = vi.fn(async (changes: readonly SessionOptionChange[]) =>
+      changes.map<SessionOptionWriteOutcome>((change) => ({
+        key: change.key,
+        state: "confirmed",
+      }))
+    );
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="ZCode"
+        sessionLabel="对照两套布局"
+        options={options}
+        optionsForDraft={(draft) => projectZcodeOptions(selection, { ...context, draft })}
+        reduceDraft={(draft, key, value) => reduceZcodeDraft(selection, draft, key, value)}
+        onApply={onApply}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId(`session-option-trigger-${ZCODE_OPTION_KEYS.provider}`));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 当前 provider 只有 1 个模型 → 模型字段只读
+    expect(
+      within(sheet).queryByTestId(`session-option-select-${ZCODE_OPTION_KEYS.model}`)
+    ).toBeNull();
+    expect(
+      within(sheet).getByTestId(`session-option-readonly-${ZCODE_OPTION_KEYS.model}`)
+    ).toHaveTextContent("m1");
+    expect(
+      (
+        within(sheet).getByTestId(
+          `session-option-select-${ZCODE_OPTION_KEYS.thought}`
+        ) as HTMLSelectElement
+      ).value
+    ).toBe("low");
+
+    const provider = within(sheet).getByTestId(
+      `session-option-select-${ZCODE_OPTION_KEYS.provider}`
+    ) as HTMLSelectElement;
+    fireEvent.change(provider, { target: { value: "b" } });
+
+    const model = (await within(sheet).findByTestId(
+      `session-option-select-${ZCODE_OPTION_KEYS.model}`
+    )) as HTMLSelectElement;
+    expect([...model.options].map((item) => item.value)).toEqual(["m3", "m4"]);
+    expect(model.value).toBe("m3");
+    // 新 provider 首个模型只有 1 个强度 → 强度字段变为只读，目录值已更新
+    expect(
+      within(sheet).queryByTestId(`session-option-select-${ZCODE_OPTION_KEYS.thought}`)
+    ).toBeNull();
+    expect(
+      within(sheet).getByTestId(`session-option-readonly-${ZCODE_OPTION_KEYS.thought}`)
+    ).toHaveTextContent("medium");
+
+    fireEvent.change(model, { target: { value: "m4" } });
+    const thought = (await within(sheet).findByTestId(
+      `session-option-select-${ZCODE_OPTION_KEYS.thought}`
+    )) as HTMLSelectElement;
+    expect([...thought.options].map((item) => item.value)).toEqual(["high", "low"]);
+    expect(thought.value).toBe("high");
+
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+    const changes = onApply.mock.calls[0][0] as readonly SessionOptionChange[];
+    expect(new Map(changes.map((change) => [change.key, change.value]))).toEqual(
+      new Map([
+        [ZCODE_OPTION_KEYS.provider, "b"],
+        [ZCODE_OPTION_KEYS.model, "m4"],
+        [ZCODE_OPTION_KEYS.thought, "high"],
+      ])
+    );
+  });
 });
 
 describe("SessionOptions：工具带与 Sheet", () => {
@@ -465,6 +706,9 @@ describe("SessionOptions：工具带与 Sheet", () => {
 
     expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
     expect(screen.getByTestId("session-option-readonly-legacy")).toHaveTextContent("仅展示");
+    expect(screen.getByTestId("session-option-unavailable-permission")).toHaveTextContent(
+      "终端有待答的问题"
+    );
     expect(screen.getByTestId("session-option-unavailable-permission")).toHaveAttribute(
       "title",
       "终端有待答的问题"
@@ -551,6 +795,8 @@ describe("SessionOptions：工具带与 Sheet", () => {
     expect(confirm).toHaveTextContent("修复登录");
     expect(confirm).toHaveTextContent("权限");
     expect(confirm).toHaveTextContent("完全信任");
+    // 二次确认出现时焦点进入确认块
+    expect(document.activeElement).toBe(confirm);
 
     fireEvent.click(within(confirm).getByTestId("session-options-widen-confirm-yes"));
     await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
@@ -669,6 +915,47 @@ describe("SessionOptions：工具带与 Sheet", () => {
     expect(screen.getByTestId("harness-queue")).toHaveTextContent("1");
   });
 
+  it("Escape 关闭面板并把焦点还给触发点", async () => {
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="Codex"
+        sessionLabel="修复登录"
+        options={fourStateOptions()}
+        onApply={vi.fn(async () => [])}
+      />
+    );
+    const trigger = screen.getByTestId("session-option-trigger-mode");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(sheet.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("session-options-sheet")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("面板容器聚焦时 Shift+Tab 回到最后一个可聚焦控件（焦点陷阱）", async () => {
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="Codex"
+        sessionLabel="修复登录"
+        options={fourStateOptions()}
+        onApply={vi.fn(async () => [])}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 摘要打开时无指定字段 → 焦点落在对话框容器
+    expect(document.activeElement).toBe(sheet);
+
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).not.toBe(sheet);
+    expect(sheet.contains(document.activeElement)).toBe(true);
+  });
+
   it("没有可编辑字段时仍可打开面板查看只读/不可用原因", async () => {
     const options = fourStateOptions().filter((item) => item.availability !== "editable");
     render(
@@ -684,6 +971,99 @@ describe("SessionOptions：工具带与 Sheet", () => {
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(sheet).toBeVisible();
     expect(within(sheet).getByTestId("session-option-readonly-legacy")).toBeVisible();
+  });
+});
+
+// ==== 终端适配器：权威重读、未知 vs 明确失败（T08 fix round 1）====
+describe("SessionOptions：终端适配器", () => {
+  it("打开面板时重拉 /session-mode，并把变更后的当前值反映到摘要", async () => {
+    let modeGets = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        return json({ status: "key_sent", verified: true, hint: "已切换" });
+      }
+      if (url.includes("/session-mode")) {
+        modeGets += 1;
+        return json(codexView({ modeCurrent: modeGets === 1 ? "plan" : "default" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    expect(await screen.findByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(modeGets).toBe(1);
+
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    await waitFor(() => expect(modeGets).toBe(2));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作")
+    );
+  });
+
+  it("网络层错误（可能已送达）→ 结果未知，不显示为修改失败", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new TypeError("network down");
+      if (url.includes("/session-mode")) return json(codexView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("结果未知");
+    expect(status).not.toHaveTextContent("修改失败");
+    // 已知真实值保留
+    expect(
+      (within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value
+    ).toBe("plan");
+  });
+
+  it("后端明确 409 拒绝 → 修改失败并显示原因", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        return new Response(
+          JSON.stringify({ error: "blocked_by_dialog", reason: "终端有待决对话框" }),
+          { status: 409 }
+        );
+      }
+      if (url.includes("/session-mode")) return json(codexView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("修改失败");
+    expect(status).toHaveTextContent("终端有待决对话框");
+  });
+
+  it("终端写入错误分类：网络/5xx 为未知，明确拒绝为失败", () => {
+    expect(classifyTerminalModeWriteError(new ApiError(null, "network down"))).toBe("unknown");
+    expect(classifyTerminalModeWriteError(new ApiError(503, "server error"))).toBe("unknown");
+    expect(
+      classifyTerminalModeWriteError(
+        new ApiError(409, "blocked", { error: "blocked_by_dialog", reason: "终端有待决对话框" })
+      )
+    ).toBe("failed");
+    expect(classifyTerminalModeWriteError(new TypeError("unexpected"))).toBe("unknown");
   });
 });
 

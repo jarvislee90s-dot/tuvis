@@ -52,13 +52,18 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import i18n from "@/i18n";
 import enLocale from "@/i18n/locales/en.json";
 import zhLocale from "@/i18n/locales/zh.json";
-import ZcodeControlPanel, { ZCODE_REASON_KEYS } from "@/mobile/ZcodeControlPanel";
+import ZcodeControlPanel, {
+  ZCODE_REASON_KEYS,
+  zcodeOptionErrorMessage,
+  zcodeOptionWriteState,
+} from "@/mobile/ZcodeControlPanel";
 import {
   ZCODE_ACTIONS_PATH,
   ZCODE_CONNECTION_PATH,
   ZCODE_ERROR_CODES,
   ZCODE_LOCAL_QUEUE_PATH,
   ZCODE_SESSION_PATH,
+  ZcodeControlApiError,
   type ActionReceipt,
   type ActionState,
   type CapabilityView,
@@ -2042,23 +2047,17 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     await act(async () => {});
     expect(postedActions()).toHaveLength(1);
   });
-  it("T08 会话选项槽：换 provider 更新模型目录，并按一组提交完整 selection", async () => {
+  it("T08 会话选项槽：单模型 provider → 多模型 provider 时目录与可用性联动", async () => {
     const selection = {
       provider: "a",
       model: "m1",
-      thought: "high",
-      models: [
-        { modelId: "m1", thoughtLevels: ["high", "low"] },
-        { modelId: "m2", thoughtLevels: ["low"] },
-      ],
+      thought: "low",
+      models: [{ modelId: "m1", thoughtLevels: ["high", "low"] }],
       providers: [
         {
           providerId: "a",
           label: "Provider A",
-          models: [
-            { modelId: "m1", thoughtLevels: ["high", "low"] },
-            { modelId: "m2", thoughtLevels: ["low"] },
-          ],
+          models: [{ modelId: "m1", thoughtLevels: ["high", "low"] }],
           available: true,
           availabilityKnown: true,
         },
@@ -2093,18 +2092,33 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     const provider = within(sheet).getByTestId(
       "session-option-select-zcode.provider"
     ) as HTMLSelectElement;
-    const model = within(sheet).getByTestId(
-      "session-option-select-zcode.model"
-    ) as HTMLSelectElement;
-    const thought = within(sheet).getByTestId(
-      "session-option-select-zcode.thought"
-    ) as HTMLSelectElement;
-    expect([...model.options].map((item) => item.value)).toEqual(["m1", "m2"]);
+    // 当前 provider 只有 1 个模型 → 模型字段只读，不出现伪选择器
+    expect(within(sheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
+    expect(within(sheet).getByTestId("session-option-readonly-zcode.model")).toHaveTextContent(
+      "m1"
+    );
+    expect(
+      (within(sheet).getByTestId("session-option-select-zcode.thought") as HTMLSelectElement).value
+    ).toBe("low");
 
     fireEvent.change(provider, { target: { value: "b" } });
+    const model = (await within(sheet).findByTestId(
+      "session-option-select-zcode.model"
+    )) as HTMLSelectElement;
     await waitFor(() => expect([...model.options].map((item) => item.value)).toEqual(["m3", "m4"]));
     expect(model.value).toBe("m3");
-    expect(thought.value).toBe("medium");
+    // 新 provider 的首个模型只有 1 个强度 → 强度字段回退为只读；目录值已更新
+    expect(within(sheet).queryByTestId("session-option-select-zcode.thought")).toBeNull();
+    expect(within(sheet).getByTestId("session-option-readonly-zcode.thought")).toHaveTextContent(
+      "medium"
+    );
+
+    fireEvent.change(model, { target: { value: "m4" } });
+    const thought = (await within(sheet).findByTestId(
+      "session-option-select-zcode.thought"
+    )) as HTMLSelectElement;
+    expect([...thought.options].map((item) => item.value)).toEqual(["high", "low"]);
+    expect(thought.value).toBe("high");
 
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(postedActions()).toHaveLength(1));
@@ -2113,12 +2127,68 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
       sessionId: SID,
       generation: GEN,
       provider: "b",
-      model: "m3",
-      thought: "medium",
+      model: "m4",
+      thought: "high",
     });
     // 只改选项：绝不发消息/入队/终止
     expect(postedActions().some(({ action }) => action.kind === "send")).toBe(false);
     expect(legacySendCalls()).toBe(0);
+  });
+
+  it("T08 未知回执：保留已知值并显示「结果未知」，不显示为「修改失败」", async () => {
+    const selection = {
+      provider: "zai",
+      model: "m1",
+      thought: "high",
+      models: [
+        { modelId: "m1", thoughtLevels: ["high", "low"] },
+        { modelId: "m2", thoughtLevels: ["low"] },
+      ],
+    };
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+        return json(sessionView({ capabilities: capabilities(), selection }));
+      }
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        return json(receipt(body.actionId, "unknown"));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    render(<ZcodeControlPanel sessionId={SID} />);
+
+    fireEvent.click(await screen.findByTestId("session-option-trigger-zcode.model"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.model"), {
+      target: { value: "m2" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("结果未知");
+    expect(status).not.toHaveTextContent("修改失败");
+    // 回退到最后已知值
+    expect(
+      (within(sheet).getByTestId("session-option-select-zcode.model") as HTMLSelectElement).value
+    ).toBe("m1");
+    expect(postedActions()).toHaveLength(1);
+  });
+
+  it("T08 同帧 busy / 网络错误：busy 明确提示，网络/5xx 归为未知", () => {
+    const busy = new Error("zcode_action_busy");
+    expect(zcodeOptionWriteState(busy)).toBe("failed");
+    expect(zcodeOptionErrorMessage(busy)).toBe("另一操作进行中，请稍后再试");
+
+    expect(zcodeOptionWriteState(new ZcodeControlApiError(null, null, "network down"))).toBe(
+      "unknown"
+    );
+    expect(zcodeOptionWriteState(new ZcodeControlApiError(503, "unknown", "server error"))).toBe(
+      "unknown"
+    );
+    expect(zcodeOptionWriteState(new ZcodeControlApiError(409, "invalid_action", "rejected"))).toBe(
+      "failed"
+    );
   });
 });
 

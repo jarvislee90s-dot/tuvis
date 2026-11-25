@@ -836,6 +836,16 @@ html[data-radius="22"] {
 .session-options-unavailable {
   color: var(--warn, #b45309);
 }
+.session-options-unavailable-label {
+  flex: none;
+}
+.session-options-unavailable-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--warn, #b45309);
+  font-size: 10px;
+}
 .session-options-summary {
   display: flex;
   align-items: center;
@@ -1055,5 +1065,28 @@ html[data-radius="22"] {
   .session-options-primary,
   .session-options-quiet {
     min-height: 44px;
+  }
+}
+
+/* T08 fix：触摸设备（coarse pointer）的常驻输入区控件统一 44px 命中基线。
+ * 这里只放大命中盒，不改变视觉层级或动作顺序。 */
+@media (pointer: coarse) {
+  .composer-toolbar .session-options-trigger,
+  .composer-toolbar .session-options-summary,
+  .composer-toolbar .session-options-icon-button,
+  .composer-toolbar [data-testid="attach-add"],
+  .composer-toolbar [data-testid="zcode-attach"] {
+    min-height: 44px;
+  }
+  .composer-toolbar [data-testid="attach-add"],
+  .composer-toolbar [data-testid="zcode-attach"] {
+    min-width: 44px;
+    justify-content: center;
+  }
+  .composer-toolbar [data-testid="composer-send"],
+  .composer-toolbar [data-testid="composer-stop"],
+  .composer-toolbar [data-testid="zcode-send"] {
+    min-height: 44px;
+    padding-block: 10px;
   }
 }
