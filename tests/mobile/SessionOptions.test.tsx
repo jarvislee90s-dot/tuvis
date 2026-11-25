@@ -803,6 +803,32 @@ describe("SessionOptions：工具带与 Sheet", () => {
     expect(onApply.mock.calls[0][0]).toEqual([{ key: "permission", value: "bypass" }]);
   });
 
+  it("取消放宽确认后焦点回到权限字段控件，而不是掉到 body", async () => {
+    render(
+      <SessionOptionsSlot
+        sessionId={SID}
+        toolLabel="Codex"
+        sessionLabel="修复登录"
+        options={projectTerminalModeOptions(codexView())}
+        onApply={vi.fn(async () => [])}
+      />
+    );
+    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const permissionSelect = within(sheet).getByTestId(
+      "session-option-select-permission"
+    ) as HTMLSelectElement;
+    fireEvent.change(permissionSelect, { target: { value: "bypass" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-widen-confirm");
+
+    fireEvent.click(within(sheet).getByTestId("session-options-widen-confirm-no"));
+    await waitFor(() =>
+      expect(within(sheet).queryByTestId("session-options-widen-confirm")).toBeNull()
+    );
+    expect(document.activeElement).toBe(permissionSelect);
+  });
+
   it("写入未知：保留最后已知值，显示未知状态并提供重新核对", async () => {
     const onApply = vi.fn(async (changes: readonly SessionOptionChange[]) =>
       changes.map<SessionOptionWriteOutcome>((change) => ({
@@ -830,6 +856,11 @@ describe("SessionOptions：工具带与 Sheet", () => {
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     const status = await within(sheet).findByTestId("session-options-status");
     expect(status).toHaveTextContent("结果未知");
+    // 字段级未知态用中性色，不再渲染成失败的红字
+    const fieldUnknown = sheet.querySelector('[data-field-state="unknown"]');
+    expect(fieldUnknown).not.toBeNull();
+    expect(fieldUnknown!.className).not.toContain("rose");
+    expect(fieldUnknown!.className).toContain("mut");
     // 面板字段回退到已知真实值
     expect(
       (within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value
@@ -1000,6 +1031,68 @@ describe("SessionOptions：终端适配器", () => {
     await waitFor(() =>
       expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作")
     );
+  });
+
+  it("refetch 返回宿主新值 B 时重播未动过的草案；用户选 C 后只发送 C", async () => {
+    const secondRead = deferred<Response>();
+    let modeGets = 0;
+    const switchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json({ status: "key_sent", verified: true, hint: "已切换" });
+      }
+      if (url.includes("/session-mode")) {
+        modeGets += 1;
+        if (modeGets === 1) return json(codexView({ permissionCurrent: "readOnly" }));
+        if (modeGets === 2) return secondRead.promise;
+        return json(codexView({ permissionCurrent: "default" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-permission"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(modeGets).toBe(2));
+    // 重读在途：不允许用旧草案 Apply
+    const beforeRefetch = within(sheet).getByTestId(
+      "session-option-select-permission"
+    ) as HTMLSelectElement;
+    expect(beforeRefetch).toBeDisabled();
+    expect(beforeRefetch.value).toBe("readOnly");
+    expect(within(sheet).getByTestId("session-options-apply")).toBeDisabled();
+
+    await act(async () => {
+      secondRead.resolve(json(codexView({ permissionCurrent: "default" })));
+    });
+    // 宿主已从 A(readOnly) 变成 B(default)：草案重播为 B，不是 A
+    await waitFor(() =>
+      expect(
+        (within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement).value
+      ).toBe("default")
+    );
+    expect(
+      (within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement).disabled
+    ).toBe(false);
+    // 未动过的字段 = 无变更，Apply 不会把 B 改回 A
+    expect(within(sheet).getByTestId("session-options-apply")).toBeDisabled();
+
+    // 用户主动选 C(acceptEdits) → 只发送 C
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "acceptEdits" },
+    });
+    expect(within(sheet).getByTestId("session-options-apply")).not.toBeDisabled();
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(switchBodies).toHaveLength(1));
+    expect(switchBodies[0]).toMatchObject({
+      sessionId: SID,
+      target: "acceptEdits",
+      group: "permission",
+    });
+    expect(switchBodies.some((body) => body.target === "readOnly")).toBe(false);
   });
 
   it("网络层错误（可能已送达）→ 结果未知，不显示为修改失败", async () => {

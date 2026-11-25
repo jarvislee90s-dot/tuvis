@@ -72,6 +72,8 @@ export interface SessionOptionsSlotProps {
   options: readonly SessionOption[];
   /** 调用方写入在途（例如同一面板的另一个 POST）；应用按钮一并禁用。 */
   busy?: boolean;
+  /** 打开面板触发的权威重读在途：期间不允许用旧草案 Apply。 */
+  refreshing?: boolean;
   onApply: (
     changes: readonly SessionOptionChange[]
   ) => Promise<readonly SessionOptionWriteOutcome[]> | readonly SessionOptionWriteOutcome[];
@@ -624,6 +626,14 @@ function FieldStatus({ outcome }: { outcome: SessionOptionWriteOutcome | undefin
       </span>
     );
   }
+  if (outcome.state === "unknown") {
+    // 未知不是失败：用中性说明，与权威状态行的「结果未知 + 重新核对」同口径。
+    return (
+      <span data-field-state="unknown" className="text-[11px] text-[var(--mut)]">
+        {i18n.t("mobile.sessionOptions.writeUnknown")}
+      </span>
+    );
+  }
   return (
     <span data-field-state={outcome.state} className="text-[11px] text-rose-600 dark:text-rose-400">
       {outcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown")}
@@ -638,6 +648,7 @@ export default function SessionOptionsSlot({
   sessionLabel,
   options,
   busy = false,
+  refreshing = false,
   onApply,
   onRecheck,
   reduceDraft,
@@ -662,6 +673,11 @@ export default function SessionOptionsSlot({
   const widenRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef(sessionId);
   const previousSessionRef = useRef(sessionId);
+  /** 本次 Sheet 内被用户直接改过的字段（关联归约自动带出的字段不在此列，
+   *  由「草案是否仍等于旧基线」判定保护）。 */
+  const touchedKeysRef = useRef(new Set<string>());
+  /** 打开 Sheet 时的宿主基线：重读返回后用它判断哪些字段「未被用户动过」。 */
+  const baselineAtOpenRef = useRef<Map<string, string> | null>(null);
   const titleId = useId();
   const widenTitleId = useId();
 
@@ -679,6 +695,8 @@ export default function SessionOptionsSlot({
     setNotice(null);
     setApplying(false);
     setRechecking(false);
+    touchedKeysRef.current = new Set();
+    baselineAtOpenRef.current = null;
   }, [sessionId]);
 
   /** 宿主已确认当前值（基线）：用于 Apply 的变更判定与失败回退。 */
@@ -727,8 +745,43 @@ export default function SessionOptionsSlot({
     [sheetOptions]
   );
 
+  const formDisabled = applying || busy || refreshing;
+
+  /** 权威重读返回后重播未动过的字段：宿主当前值从 A 变成 B 时，旧草案 A 必须
+   *  换成 B，否则 Apply 会被误当成「用户想改回 A」。用户直接改过的字段（touched）
+   *  或草案已不等于打开时基线的字段（关联归约带出）保持用户选择。 */
+  useLayoutEffect(() => {
+    if (!open) return;
+    const previous = baselineAtOpenRef.current;
+    if (previous === null) return;
+    let changed = false;
+    const next = { ...draft };
+    for (const option of visible) {
+      if (option.availability === "unavailable") continue;
+      if (touchedKeysRef.current.has(option.key)) continue;
+      const oldValue = previous.get(option.key) ?? null;
+      const newValue = currentChoiceValue(option);
+      const draftValue = next[option.key];
+      const untouched = draftValue === undefined || (oldValue !== null && draftValue === oldValue);
+      if (!untouched) continue;
+      if (newValue === null) {
+        if (draftValue !== undefined) {
+          delete next[option.key];
+          changed = true;
+        }
+      } else if (draftValue !== newValue) {
+        next[option.key] = newValue;
+        changed = true;
+      }
+    }
+    baselineAtOpenRef.current = new Map(baselineValues);
+    if (changed) setDraft(next);
+  }, [baselineValues, draft, open, visible]);
+
   const openSheet = (key: string | null, trigger: HTMLElement) => {
     triggerRef.current = trigger;
+    touchedKeysRef.current = new Set();
+    baselineAtOpenRef.current = new Map(baselineValues);
     setDraft(initialDraft(baseEditable));
     setOutcomes([]);
     setPendingWiden(null);
@@ -742,6 +795,8 @@ export default function SessionOptionsSlot({
     const trigger = triggerRef.current;
     setOpen(false);
     setPendingWiden(null);
+    touchedKeysRef.current = new Set();
+    baselineAtOpenRef.current = null;
     // 关闭即回到触发点：面板卸载不重挂对话，草稿/队列由父层原样保留。
     if (trigger?.isConnected) trigger.focus();
   };
@@ -881,11 +936,28 @@ export default function SessionOptionsSlot({
       const option = sheetByKey.get(change.key);
       return option !== undefined && isWideningValue(option, change.value);
     });
-    if (widening !== undefined && pendingWiden === null) {
-      setPendingWiden(widening);
+    if (widening !== undefined) {
+      // 放宽权限只能经确认块里的按钮放行；重复点底部 Apply 只把焦点送回确认块。
+      if (pendingWiden === null) setPendingWiden(widening);
+      else widenRef.current?.focus();
       return;
     }
     void applyChanges(changes);
+  };
+
+  /** 取消放宽确认：确认块随即卸载，必须先把焦点还给打开它的字段控件，
+   *  否则焦点会掉到 body，焦点陷阱失效。 */
+  const cancelWiden = () => {
+    const key = pendingWiden?.key;
+    const fieldControl =
+      key === undefined
+        ? null
+        : sheetRef.current?.querySelector<HTMLElement>(`[data-option-key="${key}"] select`);
+    const fallback = sheetRef.current?.querySelector<HTMLElement>(
+      '[data-testid="session-options-apply"]'
+    );
+    (fieldControl ?? fallback ?? null)?.focus();
+    setPendingWiden(null);
   };
 
   const handleRecheck = async () => {
@@ -978,9 +1050,10 @@ export default function SessionOptionsSlot({
                     data-testid={`session-option-select-${option.key}`}
                     aria-label={option.label}
                     value={value}
-                    disabled={applying || busy}
+                    disabled={formDisabled}
                     onChange={(event) => {
                       const nextValue = event.target.value;
+                      touchedKeysRef.current.add(option.key);
                       setPendingWiden(null);
                       setOutcomes([]);
                       setNotice(null);
@@ -1064,7 +1137,7 @@ export default function SessionOptionsSlot({
                 <button
                   type="button"
                   data-testid="session-options-widen-confirm-yes"
-                  disabled={applying || busy}
+                  disabled={formDisabled}
                   onClick={() =>
                     void applyChanges(collectChanges(sheetOptions, draft, baselineValues))
                   }
@@ -1075,7 +1148,7 @@ export default function SessionOptionsSlot({
                 <button
                   type="button"
                   data-testid="session-options-widen-confirm-no"
-                  onClick={() => setPendingWiden(null)}
+                  onClick={cancelWiden}
                   className="session-options-quiet"
                 >
                   {i18n.t("mobile.sessionOptions.widenBack")}
@@ -1098,7 +1171,7 @@ export default function SessionOptionsSlot({
                     <button
                       type="button"
                       data-testid="session-options-recheck"
-                      disabled={rechecking}
+                      disabled={rechecking || refreshing}
                       onClick={() => void handleRecheck()}
                       className="session-options-quiet"
                     >
@@ -1119,7 +1192,7 @@ export default function SessionOptionsSlot({
                     <button
                       type="button"
                       data-testid="session-options-recheck"
-                      disabled={rechecking}
+                      disabled={rechecking || refreshing}
                       onClick={() => void handleRecheck()}
                       className="session-options-quiet"
                     >
@@ -1151,7 +1224,7 @@ export default function SessionOptionsSlot({
           <button
             type="button"
             data-testid="session-options-apply"
-            disabled={applying || busy || changes.length === 0}
+            disabled={formDisabled || changes.length === 0}
             onClick={handleApply}
             className="session-options-primary"
           >
@@ -1270,10 +1343,13 @@ export function TerminalSessionOptions({
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const aliveRef = useRef(true);
   const sessionRef = useRef(session.id);
   /** 读取轮次：打开面板/重新核对可能并发触发 GET，最新一轮胜出（慢的旧响应不得覆盖）。 */
   const readSeqRef = useRef(0);
+  /** 刷新轮次：并发 onOpen 时只有最后一轮结束时才撤掉 refreshing。 */
+  const refreshSeqRef = useRef(0);
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
@@ -1300,6 +1376,17 @@ export function TerminalSessionOptions({
     },
     [session.id]
   );
+
+  /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。 */
+  const refreshOptions = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
+    if (aliveRef.current) setRefreshing(true);
+    try {
+      await load(true);
+    } finally {
+      if (aliveRef.current && refreshSeqRef.current === seq) setRefreshing(false);
+    }
+  }, [load]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -1391,10 +1478,6 @@ export function TerminalSessionOptions({
     }
   };
 
-  const handleRecheck = async () => {
-    await load(true);
-  };
-
   return (
     <SessionOptionsSlot
       sessionId={session.id}
@@ -1402,9 +1485,10 @@ export function TerminalSessionOptions({
       sessionLabel={sessionLabel}
       options={options}
       busy={busy}
+      refreshing={refreshing}
       onApply={handleApply}
-      onRecheck={handleRecheck}
-      onOpen={() => load(true)}
+      onRecheck={refreshOptions}
+      onOpen={refreshOptions}
       className="composer-session-options"
     />
   );
