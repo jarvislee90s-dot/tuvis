@@ -3231,7 +3231,7 @@ impl CodexControlRouter {
             return None;
         }
         loop {
-            let head = match self.store.next_queued_skip_barriered(key) {
+            let head = match self.store.next_queued(key) {
                 Ok(Some(h)) => h,
                 Ok(None) => return None,
                 Err(e) => {
@@ -3239,6 +3239,16 @@ impl CodexControlRouter {
                     return None;
                 }
             };
+            // D23（2026-11-26 复审裁决）：队首自身仍带未解屏障（queued+barrier 的
+            // 人工/异常中间态）→ 停在这条上，**不再跳过它**去派后继。旧 P11 的
+            // skip 语义只保留给手动动作/兼容读取；自动接力必须等用户撤回/核对。
+            if head.has_compat_barrier {
+                log::info!(
+                    "codex_control: 队首自身带未解屏障，自动接力停住 action={}",
+                    head.ctx.action_id
+                );
+                return None;
+            }
             // D23（2026-11-26 复审裁决）：本 Thread 存在**未决 unknown**（无回合
             // 身份、保守屏障在册且未经人工解除）→ 自动接力停在这里，不得跳过它去
             // 派后继。该 unknown 不在 queued（永不自动重发），但它证明上一回合可能

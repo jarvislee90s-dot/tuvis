@@ -164,6 +164,10 @@ pub struct QueuedAction {
     /// 签名冻结值：Some(true)=已签名，Some(false)=裸正文，None=旧行。
     pub signature_applied: Option<bool>,
     pub client_message_id: String,
+    /// D23（2026-11-26 复审裁决）：该 queued 行自身仍带未解屏障
+    /// （`compat_outstanding=1`；正常队列行恒为 false，属人工/异常中间态）。
+    /// 自动接力遇到它为 true 时**停在队首**，不再像旧 P11 那样跳过它派后继。
+    pub has_compat_barrier: bool,
 }
 
 /// 动作账本（包装 `DeviceStore`；生产 = 全局库，测试 = 内存库注入）。
@@ -490,15 +494,11 @@ impl ActionStore {
         })
     }
 
-    /// P11（2026-10-31 用户裁决）：接力用的队首——**跳过自身带屏障的行**。
-    ///
-    /// 屏障标记的是「这条动作投递结果不明，别自动重发它」。它保护的始终是那一行；
-    /// 旧实现把「有未清屏障」当成整队停摆，导致一条历史 unknown 让整个会话队列
-    /// 永久冻结（实机：空闲也不发）。这里改为只跳过带屏障的那一条，队列其余消息
-    /// 照常接力。
-    ///
-    /// 注意：终态行（unknown/accepted）本就不在 `state='queued'` 里，天然被排除；
-    /// 本变体额外覆盖「queued 状态下被人工/异常置了屏障」的形态。
+    /// **旧 P11 语义（2026-10-31）——D23 复审后自动接力不再使用本方法**：越过
+    /// 自身带屏障的 queued 行去取后续消息。2026-11-26 复审裁决要求自动接力在
+    /// 未决/带屏障的队首处**停住**（不得跳过它派后继），`flush_thread` 因此改为
+    /// `next_queued` + [`QueuedAction::has_compat_barrier`] 显式判定。本方法保留
+    /// 只为兼容读取/历史回归对照，不参与生产调度。
     pub fn next_queued_skip_barriered(
         &self,
         key: &ThreadKey,
@@ -2049,6 +2049,7 @@ fn queued_action_of(row: dao::ActionRow) -> Result<QueuedAction, StoreError> {
         raw_text: row.queued_text.unwrap_or_default(),
         signature_applied: row.signature_applied,
         client_message_id: row.client_message_id,
+        has_compat_barrier: row.compat_outstanding,
     })
 }
 

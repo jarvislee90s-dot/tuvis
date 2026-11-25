@@ -5732,6 +5732,37 @@ async fn d23_pending_approval_question_and_stop_are_not_natural_terminal() {
     assert!(h.router.flush_thread(&h.key).await.is_none());
 }
 
+/// D23（2026-11-26 复审裁决）：队首自身带未解屏障（queued + compat_outstanding=1
+/// 的人工/异常中间态）时，自动接力必须**停在它上面**，不得像旧 P11 那样跳过它
+/// 派后继；用户撤回该条后，下一次自然事件才派后续。
+#[tokio::test]
+async fn d23_barriered_queued_head_is_not_skipped_for_later_items() {
+    let h = harness();
+    for id in ["head-q1", "head-q2"] {
+        queued(
+            h.router
+                .send(h.ctx(id, ActionKind::Send), id.into(), true, false)
+                .await,
+        );
+    }
+    h.store
+        .set_compat_fence("head-q1", None, None)
+        .expect("set head fence");
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "带屏障的队首不得被跳过"
+    );
+    assert_eq!(h.dispatch.send_count(), 0, "队首未解屏障时零出站");
+    assert_eq!(h.state_of("head-q1"), ActionState::Queued);
+    assert_eq!(h.state_of("head-q2"), ActionState::Queued);
+
+    // 用户撤回带屏障的队首（queued 可撤）→ 下一次自然事件只派 q2。
+    assert!(h.store.retract("head-q1", "dev-1").unwrap());
+    let out = h.router.flush_thread(&h.key).await.expect("q2 应可接力");
+    assert_eq!(completed(out).delivery, Delivery::Accepted);
+    assert_eq!(h.dispatch.recorded_composed(), vec!["head-q2"]);
+}
+
 /// 老版本已派合发批次（DAO 历史事实）：leader 与其成员共享同一 start-turn 与同一
 /// Turn 屏障。晚回执把整批收敛为 accepted 后：不得拆批重发任何成员，canonical
 /// 映射与冻结正文仍可读，flush 不得把成员当作新的待发项。
