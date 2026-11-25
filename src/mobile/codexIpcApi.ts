@@ -284,7 +284,9 @@ export interface ProjectedMessage {
   /** **兼容扩展（T15）**：Desktop canonical Turn 的原始状态标量（如 completed /
    *  failed / interrupted / cancelled / inProgress）。仅在该回合无歧义时由服务端
    *  下发；缺省（旧载荷/缺状态/多副本冲突）→ undefined。**不是终态或成功承诺**：
-   *  消费方必须按白名单自行判定，未知值不得当作 completed。 */
+   *  消费方必须按白名单自行判定，未知值不得当作 completed。超长畸形值服务端会
+   *  换成 `sha256:<hex>` 摘要（按未知处理）。该字段不参与历史 token，缓存页可能
+   *  保留旧状态——T16 消费时必须限定当前尾窗/新鲜帧，不得把缓存值当实时终态。 */
   turnStatus?: string | null;
   /** 结构化附件；旧载荷缺省 → []。 */
   artifacts?: ProjectedArtifact[];

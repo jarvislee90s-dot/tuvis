@@ -2866,7 +2866,13 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
     let view = HistoryView::new(state);
     let turns = view.turns();
     // T15：回合状态在整条 canonical 序列上只判一次（键迁移副本冲突 → 不猜）。
-    let turn_statuses = unambiguous_turn_statuses(&turns);
+    // 与 `kind` / `turn_id` 同一有界纪律：超长 status 不是业务语义，投影前换成稳定
+    // 摘要（≤ 16 KiB 的常规值原样保留）——否则单条畸形状态会被复制到每条消息，
+    // 直接击穿尾窗/历史页预算。
+    let turn_statuses: HashMap<&str, String> = unambiguous_turn_statuses(&turns)
+        .into_iter()
+        .map(|(turn_id, status)| (turn_id, bounded_id(status)))
+        .collect();
     let cwd = state.get("cwd").and_then(Value::as_str);
     // 先确认正式用户项：键迁移双引用窗口里旧副本的开场后备不得先于新副本输出。
     let has_formal_user: HashSet<&str> = turns
@@ -2903,7 +2909,7 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                         text: text.clone(),
                         ts: None,
                         turn_id: Some(bounded_id(turn.turn_id)),
-                        turn_status: turn_statuses.get(turn.turn_id).map(|s| (*s).to_string()),
+                        turn_status: turn_statuses.get(turn.turn_id).cloned(),
                         artifacts: batch.artifacts,
                         omitted_artifact_count: batch.omitted,
                         turn_image_count: 0,
@@ -2999,7 +3005,7 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                 text,
                 ts: obj.get("ts").and_then(Value::as_i64),
                 turn_id: Some(bounded_id(turn.turn_id)),
-                turn_status: turn_statuses.get(turn.turn_id).map(|s| (*s).to_string()),
+                turn_status: turn_statuses.get(turn.turn_id).cloned(),
                 artifacts: batch.artifacts,
                 omitted_artifact_count: batch.omitted,
                 turn_image_count: 0,
@@ -6560,6 +6566,106 @@ mod tests {
         assert!(p.truncated);
         assert_eq!(p.messages[0].id, "i100", "保留尾窗（最新 500 条）");
         assert_eq!(p.messages[499].id, "i599");
+    }
+
+    /// T15 修复轮：`turnStatus` 是逐消息复制的字段，必须先按 `bounded_id` 有界化
+    /// 再进入尾窗/历史页预算。16 MiB 畸形状态必须变成稳定摘要，不能把 1 MiB 尾窗
+    /// 或 1 MiB 历史页撑爆；常规短状态（completed）原样保留。
+    #[test]
+    fn oversized_turn_status_is_bounded_before_tail_and_page_budgets() {
+        fn state_with_status(status: &str, message_count: usize) -> Value {
+            let items: Vec<Value> = (0..message_count)
+                .map(|i| {
+                    serde_json::json!({
+                        "type": "userMessage", "id": format!("m{i}"),
+                        "content": [{ "type": "text", "text": format!("text-{i}") }]
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "turns": [], "requests": [],
+                "turnHistory": { "kind": "canonical", "history": {
+                    "isComplete": true,
+                    "entitiesByKey": {
+                        "turn:short": { "turnId": "short", "status": "completed", "items": [
+                            { "type": "userMessage", "id": "short-1",
+                              "content": [{ "type": "text", "text": "ok" }] }
+                        ]},
+                        "turn:huge": { "turnId": "huge", "status": status, "items": items }
+                    },
+                    "islands": [{ "entries": [
+                        { "key": "turn:short", "value": "turn:short" },
+                        { "key": "turn:huge", "value": "turn:huge" }
+                    ]}]
+                }}
+            })
+        }
+
+        // 1) 纯投影 + 尾窗：16 MiB 状态（mirror 预算本身会拒收该 raw，但投影器必须
+        //    在任何入口先有界化，不能把该值复制进消息）。
+        let huge = "x".repeat(16 * 1024 * 1024);
+        let all = project_full_messages(&state_with_status(&huge, MESSAGES_PAGE_LIMIT + 10));
+        assert_eq!(all.len(), MESSAGES_PAGE_LIMIT + 11);
+        let short = all
+            .iter()
+            .find(|m| m.id == "short-1")
+            .expect("short message");
+        assert_eq!(
+            short.turn_status.as_deref(),
+            Some("completed"),
+            "常规短状态原样保留"
+        );
+        let huge_statuses: Vec<&str> = all
+            .iter()
+            .filter(|m| m.turn_id.as_deref() == Some("huge"))
+            .filter_map(|m| m.turn_status.as_deref())
+            .collect();
+        assert_eq!(huge_statuses.len(), MESSAGES_PAGE_LIMIT + 10);
+        assert!(huge_statuses.iter().all(|s| s.starts_with("sha256:")));
+        assert!(huge_statuses
+            .iter()
+            .all(|s| s.len() == "sha256:".len() + 64));
+        assert!(huge_statuses.iter().all(|s| !s.contains("xxxx")));
+
+        let (tail, truncated) = bound_messages(all.clone());
+        assert!(!truncated, "有界状态不应造成尾窗丢消息");
+        let tail_bytes = serde_json::to_vec(&tail).expect("tail json").len();
+        assert!(
+            tail_bytes <= PROJECTION_TAIL_BYTES,
+            "尾窗字节 {tail_bytes} 必须落在 {PROJECTION_TAIL_BYTES} 内"
+        );
+
+        // 2) 实际历史页路径：1 MiB 畸形状态（低于 mirror 单线程预算，可进入
+        //    messages_page），页预算仍由有界状态守住。
+        let page_status = "y".repeat(1024 * 1024);
+        let mut m = ThreadMirror::new(key());
+        m.apply(
+            &lease(),
+            &serde_json::json!({
+                "type": "snapshot", "revision": 1,
+                "conversationState": state_with_status(&page_status, MESSAGES_PAGE_LIMIT + 10)
+            }),
+        )
+        .expect("snapshot");
+        let p = m.project(caps());
+        let bounded = |s: &str| s == "completed" || s.len() == "sha256:".len() + 64;
+        assert!(p
+            .messages
+            .iter()
+            .all(|msg| msg.turn_status.as_deref().is_some_and(bounded)));
+        let cursor = p.messages.last().expect("last message").id.clone();
+        let page = m.messages_page(Some(cursor.as_str()), &p.history_token, MESSAGES_PAGE_LIMIT);
+        assert_eq!(page.status, MessagesPageStatus::Ready);
+        assert_eq!(page.messages.len(), MESSAGES_PAGE_LIMIT);
+        let page_bytes = serde_json::to_vec(&page.messages).expect("page json").len();
+        assert!(
+            page_bytes <= MESSAGES_PAGE_BYTES,
+            "历史页字节 {page_bytes} 必须落在 {MESSAGES_PAGE_BYTES} 内"
+        );
+        assert!(page
+            .messages
+            .iter()
+            .all(|msg| msg.turn_status.as_deref().is_some_and(bounded)));
     }
 
     #[test]

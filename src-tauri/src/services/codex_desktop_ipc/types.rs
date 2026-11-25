@@ -783,8 +783,11 @@ pub struct ProjectedMessage {
     ///
     /// **不是生命周期承诺**：本字段不表示"成功/终态"，消费方必须自行白名单；
     /// 未知值原样透出，绝不映射为 completed。旧载荷缺字段 → None（兼容）。
+    /// 超长畸形状态不原样下发：投影前按 `bounded_id` 纪律换成 `sha256:<hex>`
+    /// 稳定摘要（常规短值原样保留），避免单条元数据击穿尾窗/历史页预算。
     /// 本字段**不参与**内容指纹与历史页 token（`mirror::fingerprint_message`）——
-    /// 回合从 inProgress 转终态不得使已翻出的历史页失效。
+    /// 回合从 inProgress 转终态不得使已翻出的历史页失效；客户端缓存页可能因此
+    /// 保留旧状态（T16 消费时必须定义新鲜度规则）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_status: Option<String>,
     /// 结构化附件（每消息 ≤128；省略见 `omitted_artifact_count`）。

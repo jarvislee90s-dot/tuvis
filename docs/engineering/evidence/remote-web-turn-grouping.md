@@ -13,13 +13,18 @@
 
 | 来源                                                                   | 会话身份 | 回合稳定标识                              | 活动归属                  | 内容类别                                              | 真实终态                                                         | 可选耗时                                         | 外层折叠启用结论                                                |
 | ---------------------------------------------------------------------- | -------- | ----------------------------------------- | ------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------------- |
-| Codex Desktop（canonical 投影）                                        | 可       | 可（`turnId`）                            | 可（item 内联在 Turn 内） | **部分**（正文可；执行项内容/插话/计划/子代理不完整） | 源可证；T15 前 Web 投影漏字段，T15 以可选 `turnStatus` 补齐      | 源有字段；语义/覆盖未验，未投影                  | **不启用产品外层折叠**：身份与终态够，内容归属证据不够；见 §2.7 |
+| Codex Desktop（canonical 投影）                                        | 可       | 可（`turnId`）                            | 可（item 内联在 Turn 内） | **部分**（正文可；执行项内容/插话/计划/子代理不完整） | 源可证；T15 前 Web 投影漏字段，T15 以可选 `turnStatus` 补齐      | 源有字段；语义/覆盖未验，未投影                  | **不启用产品外层折叠**：身份与终态够；**内容覆盖不足**；见 §2.7 |
 | ZCode（本地库正文）                                                    | 可       | **不可**（无回合 ID；`seq` 只是页内序号） | 只能按连续条目猜连续段    | 可（文本/思考/工具调用；无工具结果/计划）             | **不可**（尾部倒扫是启发式；官方终态在另一条链路且不可回连正文） | 无可靠来源（part 时间戳不可靠；model-io 非常驻） | **不启用**：缺回合身份、缺可回连终态；见 §3.6                   |
 | 通用消息源（八工具统一 `SessionMessage`，含 Codex CLI / ZCode 正文页） | 会话可   | **无**                                    | 无                        | 有（按 kind）                                         | 无（`SessionMessage` 无终态）                                    | 仅 `ts`，非回合耗时                              | **不启用**；`seq` 不得当身份，见 §4                             |
 
-一句话：**本轮没有任何来源同时满足「稳定回合身份 + 可靠终态 + 足够内容归属」**。
+一句话：**本轮没有任何来源同时满足「稳定回合身份 + 可靠终态 + 足够内容覆盖」**。
 T16 应按计划只交付共享样板/组件与样例，产品继续沿用逐条（逐工具）折叠；等
 Codex 执行项投影与真机采样补齐、或 ZCode 出现可回连的回合身份后，再逐来源开闸。
+
+> 术语区分：**活动归属**只回答「消息/事件能否机械地归到某回合」（有稳定 `turnId`
+> 即算，本文件对 Codex 判“可”）；**内容覆盖**回答「该回合的执行项、插话、计划、
+> 子代理是否被投影并可见」（本文件判“部分/不足”）。前者可靠不等于后者完整，
+> T16 不应把“内容覆盖不足”误读成“turnId 分组不可靠”。
 
 ---
 
@@ -29,16 +34,19 @@ Codex 执行项投影与真机采样补齐、或 ZCode 出现可回连的回合�
 
 1. **会话身份稳定性**：同一会话在历史页、实时流、重连/重启后是否同一身份。
 2. **回合稳定标识**：是否存在与消息顺序、分页窗口、重连无关的回合 ID。
-3. **活动归属**：一条消息/工具事件能否不靠猜地归到某个回合。
-4. **内容类别**：用户、助手、计划、工具调用、工具结果、子代理是否可区分。
+3. **活动归属**：一条消息/工具事件能否**机械地**归到某个回合（例如消息带稳定
+   `turnId`）。只判定归属，不判定该回合的执行项/插话内容是否被投影出来。
+4. **内容类别/覆盖**：用户、助手、计划、工具调用、工具结果、子代理是否可区分，
+   且是否真正进入 Web 投影可见（与“活动归属”分开：归属可、覆盖仍可能不足）。
 5. **真实终态**：completed / failed / interrupted / cancelled / 等待用户 /
    未知，是否有来源事实而不是 UI 推断。
 6. **可选耗时**：是否有可靠的回合开始/结束/时长，且完成后不再增长。
 
 ### 1.2 外层工作段折叠的门槛（spec §4 / §5）
 
-规格要求接入方必须提供 **可稳定关联的回合身份 + 可靠终态 + 足够的内容归属证据**
-才能对相应来源启用外层折叠；缺证据时保留该来源现有逐条渲染与逐工具折叠。
+规格要求接入方必须提供 **可稳定关联的回合身份 + 可靠终态 + 足够的内容覆盖证据**
+（执行项/插话/计划/子代理真正可见）才能对相应来源启用外层折叠；缺证据时保留该
+来源现有逐条渲染与逐工具折叠。
 [规格 §4](../specs/2026-11-22-remote-web-workspace-ui-design.md#L125-L141) ·
 [规格 §5](../specs/2026-11-22-remote-web-workspace-ui-design.md#L141-L151)
 
@@ -89,14 +97,18 @@ Codex Desktop 的真实读链不是公开 App Server 协议，而是 Desktop IPC
 
 ### 2.2 六个事实逐项
 
-| 事实            | 来源字段/路径                                                                                                                             | 兔维斯读取（代码）                                                               | Web 投影（T15 前）                                                              | 结论                                                                              |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| 1. 会话身份     | `ThreadKey{hostId,threadId}`；`threadId` 是 Desktop conversation id                                                                       | `types.rs`；镜像绑定 lease                                                       | `ThreadProjection.threadId`                                                     | **可**。金样重放快照后 id/顺序不变                                                |
-| 2. 回合稳定标识 | Turn 实体 `turnId` 字段（map key 不可解析，`tail:` 键尾 UUID 可与实体不同）                                                               | `HistoryView::turns()` 按 `entries[].value` → 实体 `turnId` 认领                 | `ProjectedMessage.turnId`                                                       | **可**。尾窗与历史页共用同一个完整 canonical 投影器；分页只切消息，不重编号       |
-| 3. 活动归属     | 每个 Turn 的 `items[]` 内联对象                                                                                                           | `project_full_messages` 逐 Turn 遍历                                             | 每条消息带 `turnId`                                                             | **可**。item 不跨 Turn 共享；同 turnId 多副本冲突时状态判定放弃（不猜）           |
-| 4. 内容类别     | item `type`：`userMessage` / `agentMessage` / `reasoning` / `error` / `commandExecution` / `imageGeneration` / `fileChange` / `imageView` | `kind` 保留原始 type；role 映射见右                                              | `role` + `kind` 原样下发；`commandExecution` 等未知项落 `[unsupported item: …]` | **部分**。用户/助手/错误可；执行项参数/结果、插话、计划、子代理不完整             |
-| 5. 真实终态     | Turn 实体 `status`：`inProgress` / `completed` / `failed` / `interrupted` / `cancelled`                                                   | `HistoryView::turn_status`；`turn_is_terminal` 只认 completed/failed/interrupted | T15 前只有线程级 `runtimeStatus` 与 `activeTurnId`，**无逐回合状态**            | **源可证；T15 以可选 `turnStatus` 补齐**（见 §2.6）。未知/冲突为 Null，不映射成功 |
-| 6. 可选耗时     | Turn 实体 `durationMs`、`turnStartedAtMs`、`finalAssistantStartedAtMs`、`firstTurnWorkItemStartedAtMs`、`agentMessageCompletedAtMsById`   | 目前仅作为“非正文元数据”列入 observation 忽略表                                  | 未投影                                                                          | **有源字段；语义/覆盖未验，暂不投影**。T16 可继续省略时长                         |
+| 事实            | 来源字段/路径                                                                                                                             | 兔维斯读取（代码）                                                               | Web 投影（T15 前）                                                              | 结论                                                                                    |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| 1. 会话身份     | `ThreadKey{hostId,threadId}`；`threadId` 是 Desktop conversation id                                                                       | `types.rs`；镜像绑定 lease                                                       | `ThreadProjection.threadId`                                                     | **可**。金样重放快照后 id/顺序不变                                                      |
+| 2. 回合稳定标识 | Turn 实体 `turnId` 字段（map key 不可解析，`tail:` 键尾 UUID 可与实体不同）                                                               | `HistoryView::turns()` 按 `entries[].value` → 实体 `turnId` 认领                 | `ProjectedMessage.turnId`                                                       | **可**。尾窗与历史页共用同一个完整 canonical 投影器；分页只切消息，不重编号             |
+| 3. 活动归属     | 每个 Turn 的 `items[]` 内联对象                                                                                                           | `project_full_messages` 逐 Turn 遍历                                             | 每条消息带 `turnId`                                                             | **可（仅指机械归属）**。item 不跨 Turn 共享；同 turnId 多副本冲突时状态判定放弃（不猜） |
+| 4. 内容类别     | item `type`：`userMessage` / `agentMessage` / `reasoning` / `error` / `commandExecution` / `imageGeneration` / `fileChange` / `imageView` | `kind` 保留原始 type；role 映射见右                                              | `role` + `kind` 原样下发；`commandExecution` 等未知项落 `[unsupported item: …]` | **部分（内容覆盖不足）**。用户/助手/错误可；执行项参数/结果、插话、计划、子代理不完整   |
+| 5. 真实终态     | Turn 实体 `status`：`inProgress` / `completed` / `failed` / `interrupted` / `cancelled`                                                   | `HistoryView::turn_status`；`turn_is_terminal` 只认 completed/failed/interrupted | T15 前只有线程级 `runtimeStatus` 与 `activeTurnId`，**无逐回合状态**            | **源可证；T15 以可选 `turnStatus` 补齐**（见 §2.6）。未知/冲突为 Null，不映射成功       |
+| 6. 可选耗时     | Turn 实体 `durationMs`、`turnStartedAtMs`、`finalAssistantStartedAtMs`、`firstTurnWorkItemStartedAtMs`、`agentMessageCompletedAtMsById`   | 目前仅作为“非正文元数据”列入 observation 忽略表                                  | 未投影                                                                          | **有源字段；语义/覆盖未验，暂不投影**。T16 可继续省略时长                               |
+
+> 口径：第 3 行的“可”只表示**消息能机械归到回合**（`turnId` 稳定），不表示第 4 行
+> 的执行项/插话/计划/子代理已经以可用形态显示。Codex 的 `turnId` 分组本身可靠；
+> 外层折叠不启用的原因是**内容覆盖不足**，不是归属不可靠。
 
 代码证据：
 
@@ -107,7 +119,7 @@ Codex Desktop 的真实读链不是公开 App Server 协议，而是 Desktop IPC
 - 同 turnId 多副本的状态歧义处理：[history_view.rs](../../../src-tauri/src/services/codex_desktop_ipc/history_view.rs#L202-L230)
 - 单一完整投影器（尾窗/历史页共用）：[project_full_messages](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2865-L2870)、
   [messages_page](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2160-L2185)
-- item 类别映射：[mirror.rs](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2945-L2982)
+- item 类别映射：[mirror.rs](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2953-L2991)
 - 终态门：[turn_is_terminal](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L1634-L1645)
 - 线程级状态：[runtime_status](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2751-L2782)
 - 耗时字段的实机存在：[observation.rs](../../../src-tauri/src/services/codex_desktop_ipc/observation.rs#L958-L974)
@@ -116,27 +128,27 @@ Codex Desktop 的真实读链不是公开 App Server 协议，而是 Desktop IPC
 
 ### 2.3 采样覆盖（8 类场景）
 
-| 场景                   | 证据状态                       | 说明                                                                                                                                                                                      |
-| ---------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 正常结束               | **仓内 OBSERVED**              | `canonical-before/after-load` 的 3 个 Turn 均为 `completed`；Windows 4894 快照同构；T15 新增金样测试断言逐消息 `turnStatus=completed` 且重放不丢                                          |
-| 终止（stop/interrupt） | 仅代码/测试，**未验真机样本**  | `turn_is_terminal` 认 `interrupted`；镜像测试与打包产物静态证据存在；仓内无 OBSERVED interrupted 金样                                                                                     |
-| 失败                   | 仅代码路径，**未验真机样本**   | `runtime_status` 会把 `failed` Turn 计入 failed；仓内无 OBSERVED failed 金样                                                                                                              |
-| 等待用户（审批/问答）  | **部分 OBSERVED**              | Windows 6573 有真实 command approval 闭环；但 pending 卡在 Web DTO 里**没有 turnId**，不能归到回合；Turn 也没有“waiting”状态值                                                            |
-| 同一回合插话           | 仅静态，**未验**               | macOS followup 的静态证据记录 `steeringUserMessage` / `steered` item 类型；而 `mirror` 不认识它们，会显示 `[unsupported item: …]`；`thread-follower-steer-turn` 方法也不在 profile 方法表 |
-| 子代理                 | **未验**                       | 仓内 canonical 金样没有子代理 item；公开 App Server 有 collab 相关概念，但不能证明 Desktop canonical 形态                                                                                 |
-| 历史页重排             | 结构性验证，**真机未重启复核** | `messages_page` 复用同一完整投影器，游标是消息 id；T15 新增“尾窗与历史页身份/状态一致”和“状态迁移不让 token 失效”用例；现有分页测试覆盖不重复/不跳过                                      |
-| 实时重连               | 结构性验证，**真机未验**       | SSE snapshot/GET 都来自同一镜像；金样重放快照 id 稳定；`useCodexThread` 有 SSE→poll 降级与代际守卫；Desktop 重启恢复未实测（夹具 README 已申报）                                          |
+| 场景                   | 证据状态                       | 说明                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 正常结束               | **仓内 OBSERVED**              | `canonical-before/after-load` 的 3 个 Turn 均为 `completed`；Windows 4894 快照同构；T15 新增金样测试断言逐消息 `turnStatus=completed` 且重放不丢                                                                                                                                                                                                                                                                  |
+| 终止（stop/interrupt） | 仅代码/测试，**未验真机样本**  | `turn_is_terminal` 认 `interrupted`；镜像测试与打包产物静态证据存在；仓内无 OBSERVED interrupted 金样                                                                                                                                                                                                                                                                                                             |
+| 失败                   | 仅代码路径，**未验真机样本**   | `runtime_status` 会把 `failed` Turn 计入 failed；仓内无 OBSERVED failed 金样                                                                                                                                                                                                                                                                                                                                      |
+| 等待用户（审批/问答）  | **部分 OBSERVED**              | Windows 6573 有真实 command approval 闭环；但 pending 卡在 Web DTO 里**没有 turnId**，不能归到回合；Turn 也没有“waiting”状态值                                                                                                                                                                                                                                                                                    |
+| 同一回合插话           | 代码已接入；**真机未验**       | 方法/字段已接入：`thread-follower-steer-turn` 在 profile 方法表（`profile.rs:120`），adapter 的 `AsyncAnswerRoute::ActiveSteer` 分支派发（`adapter.rs:7896-7955`）；`steeringUserMessage` 在答案关联路径被识别（`mirror.rs:1278`、`async_question.rs:435`）。真实缺口仅是**正文渲染**：`project_full_messages` 没有 steering 分支，落入 `other` 的 `[unsupported item: steeringUserMessage]`；队列 steer 行为未验 |
+| 子代理                 | **未验**                       | 仓内 canonical 金样没有子代理 item；公开 App Server 有 collab 相关概念，但不能证明 Desktop canonical 形态                                                                                                                                                                                                                                                                                                         |
+| 历史页重排             | 结构性验证，**真机未重启复核** | `messages_page` 复用同一完整投影器，游标是消息 id；T15 新增“尾窗与历史页身份/状态一致”和“状态迁移不让 token 失效”用例；现有分页测试覆盖不重复/不跳过                                                                                                                                                                                                                                                              |
+| 实时重连               | 结构性验证，**真机未验**       | SSE snapshot/GET 都来自同一镜像；金样重放快照 id 稳定；`useCodexThread` 有 SSE→poll 降级与代际守卫；Desktop 重启恢复未实测（夹具 README 已申报）                                                                                                                                                                                                                                                                  |
 
 插话证据：[f03-answer-route-static.json](../../../src-tauri/tests/fixtures/codex-desktop-ipc/observed/20261026-macos-followup/f03-answer-route-static.json#L1-L45)
 
 ### 2.4 公开协议 vs 兔维斯实际投影
 
-| 面       | 公开协议/文档                                                                                             | 兔维斯实际                                                                                                                        |
-| -------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| 回合事件 | Codex App Server 文档有 `turn/started`、`turn/completed`、`item/*`，可区分完成/中止/失败                  | Desktop IPC 读的是 `conversationState.turnHistory`，不是这组事件；不能把 App Server 枚举当 Desktop canonical 字段证据             |
-| 计划     | 公开协议有 `turn/plan/updated` 与 Plan 文本 item                                                          | Desktop canonical 金样未出现 plan item；`content.rs` 的 `<proposed_plan>` 升格只服务 Codex rollout（CLI）线路，不服务 Desktop IPC |
-| 插话     | Desktop 打包产物有 `thread-follower-steer-turn` 方法，乐观条目带 `targetTurnId` / `targetTurnStartedAtMs` | Web 投影未实现该 item 类型与方法；`profile.rs` 方法表缺该方法                                                                     |
-| 版本     | 公开文档不绑定 Desktop build                                                                              | 仓内只对上述 build 有实机/静态证据；未知 build 走证据/探测，不猜                                                                  |
+| 面       | 公开协议/文档                                                                                                                            | 兔维斯实际                                                                                                                        |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 回合事件 | Codex App Server 文档有 `turn/started`、`turn/completed`、`item/*`，可区分完成/中止/失败                                                 | Desktop IPC 读的是 `conversationState.turnHistory`，不是这组事件；不能把 App Server 枚举当 Desktop canonical 字段证据             |
+| 计划     | 公开协议有 `turn/plan/updated` 与 Plan 文本 item                                                                                         | Desktop canonical 金样未出现 plan item；`content.rs` 的 `<proposed_plan>` 升格只服务 Codex rollout（CLI）线路，不服务 Desktop IPC |
+| 插话     | Desktop 打包产物有 `thread-follower-steer-turn` 方法，乐观条目带 `targetTurnId` / `targetTurnStartedAtMs`；该方法已在 profile 表并可派发 | 答案关联路径识别 `steeringUserMessage`；**正文投影**未渲染 steering item（落 `[unsupported item]`）；队列 steer 行为未验          |
+| 版本     | 公开文档不绑定 Desktop build                                                                                                             | 仓内只对上述 build 有实机/静态证据；未知 build 走证据/探测，不猜                                                                  |
 
 公开 App Server 记录：[调研 §1](../../engineering/evidence/2026-11-22-remote-web-ui-research.md#L53)
 （本机无法重新拉取上游链接，行号引用以仓内记录为准）。
@@ -146,8 +158,12 @@ Codex Desktop 的真实读链不是公开 App Server 协议，而是 Desktop IPC
 1. **执行项内容没有真正投影**：`commandExecution` 只落成
    `[unsupported item: commandExecution]` 的系统文本，参数/输出/item 状态都不在
    Web DTO；`fileChange` / `imageView` / `imageGeneration` 只出附件卡片。
-   [mirror.rs](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2972-L2982)
-2. **插话 item 不识别**：`steeringUserMessage` / `steered` → `[unsupported item]`。
+   [mirror.rs 类别映射](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2953-L2991) ·
+   [unsupported 分支](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2986-L2989)
+2. **插话 item 未渲染（不是完全不识别）**：`steeringUserMessage` 已在答案关联路径
+   识别（`mirror.rs:1278`、`async_question.rs:435`），steer 方法也在 profile/派发链
+   （`profile.rs:120`、`adapter.rs:7896-7955`）；但 `project_full_messages` 没有 steering
+   渲染分支，正文仍落 `[unsupported item: steeringUserMessage]`。队列 steer 行为未验。
 3. **计划/子代理未验**：canonical 层没有仓内样本；不能从公开协议补。
 4. **等待用户卡不带回合归属**：`PendingView` 没有 `turnId`（虽然 pending 原始
    params 里有 `turnId`/`itemId`，投影没下发）。
@@ -173,9 +189,19 @@ camelCase，`serde(default, skip_serializing_if = "Option::is_none")`）。
   缺 `status` → `None`。[unambiguous_turn_statuses](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2836-L2863)
 - 原样标量：`completed` / `failed` / `interrupted` / `cancelled` / `inProgress`
   都原样透出；**不映射成成功/失败**。未知值原样，消费方必须白名单。
+- **有界化**：与 `kind` / `turnId` 同一纪律，超长 `status` 在投影前经 `bounded_id`
+  换成 `sha256:<hex>` 稳定摘要（常规短值原样），避免单个畸形状态被逐消息复制后
+  击穿尾窗/历史页预算。16 MiB 畸形状态用例见
+  `oversized_turn_status_is_bounded_before_tail_and_page_budgets`。
 - **不进入内容指纹/历史页 token**：[fingerprint_message](../../../src-tauri/src/services/codex_desktop_ipc/mirror.rs#L2629-L2646)
   没有该字段。因此回合从 `inProgress` 转终态不会让已翻出的历史页失效。
 - 旧载荷缺字段 → `None`；旧客户端结构体（不认识该字段）反序列化新载荷仍成功。
+  **说明**：这两个方向只是 serde 向后兼容性证据，不构成产品行为或真机证据，也
+  不参与启用结论。
+- **T16 新鲜度警告**：正因为状态不进入历史 token，客户端缓存的更早历史页与
+  retained 消息可能保留旧的 `turnStatus`（例如仍是 `inProgress`），直到被新页/
+  尾窗覆盖。当前无消费者；T16 若读取，必须限定“当前尾窗中同 id 的最新值”或等价
+  新鲜度规则，不得把缓存状态当实时终态。
 
 **红灯/绿灯证据**：
 
@@ -185,13 +211,15 @@ camelCase，`serde(default, skip_serializing_if = "Option::is_none")`）。
   失败于断言 `left: Null, right: String("completed")`（`tests/codex_desktop_ipc.rs`）。
 - 绿灯：实现后同一用例通过；另加：
   - `turn_status_field_is_backward_compatible_in_both_directions`（旧载荷 → None；
-    旧客户端忽略新字段）；
+    旧客户端忽略新字段；**仅 serde 兼容性证据，不计入产品验收**）；
   - `turn_identity_and_status_agree_between_tail_and_history_page`（尾窗/历史页
     同一消息的 `turnId`/`turnStatus` 一致；重复取页不重复）；
   - `turn_status_transition_does_not_invalidate_history_pages`（inProgress →
     completed，旧 token 仍能读同一页，同一消息读到新状态）；
   - `observed_golden_turn_status_is_projected_and_survives_reload`（真实金样
-    3 个 completed Turn；load-complete-history 重放后不丢/不变）。
+    3 个 completed Turn；load-complete-history 重放后不丢/不变）；
+  - `oversized_turn_status_is_bounded_before_tail_and_page_budgets`（16 MiB 畸形
+    状态有界为摘要；尾窗/历史页均落在各自 1 MiB 预算内）。
 - 前端兼容：`tests/mobile/codexIpcApi.test.tsx` 新增 `turnStatus` 归一化用例；
   缺省/空串/脏类型不产生任何终态结论（`undefined`，不是 `null`，也不是成功）。
 
@@ -199,15 +227,17 @@ camelCase，`serde(default, skip_serializing_if = "Option::is_none")`）。
 
 ### 2.7 启用结论（Codex Desktop）
 
-- **身份**：满足。`threadId` + `turnId` 稳定，尾窗/历史页/重放快照一致。
+- **身份/活动归属**：满足。`threadId` + `turnId` 稳定，尾窗/历史页/重放快照一致；
+  每条消息都能机械归到回合。**这不表示执行项已经可见**。
 - **终态**：源满足，T15 后 Web 投影也可见（原始状态；消费方白名单）。
-- **内容归属**：**不满足**。执行项（工具调用参数/结果）没有真正投影；插话、计划、
-  子代理未验；等待用户卡不归属回合。把这些条目折进外层会让用户看不到本来就不
-  可见的内容，违反「无法可靠归属时保留原顺序/原逐工具折叠」。
+- **内容覆盖**：**不足**。执行项（工具调用参数/结果）没有真正投影；插话 item
+  没有渲染分支；计划、子代理未验；等待用户卡不归属回合。把这些条目折进外层会让
+  用户看不到本来就不完整的内容，违反「无法可靠归属时保留原顺序/原逐工具折叠」。
+  注意：问题不是 `turnId` 分组不可靠，而是**被分组的执行内容覆盖不足**。
 - **结论**：Codex Desktop **本轮不启用产品外层折叠**。T16 可用 T15 的
   `turnId` + `turnStatus` 做共享组件和样例，但产品折叠仍按逐条/逐来源降级。
-  若后续要启用，至少先补齐：执行项结构化投影、插话 item、等待卡回合归属，
-  以及终止/失败/子代理/重启的真机样本。
+  若后续要启用，至少先补齐：执行项结构化投影、插话 item 正文渲染、等待卡回合
+  归属，以及终止/失败/子代理/重启的真机样本。
 
 ---
 
@@ -343,10 +373,16 @@ T16 对 ZCode 继续沿用现有逐条折叠（`SessionMessage.kind` + `collapse
 
 1. 执行项结构化投影（至少 `commandExecution` 的参数/结果/状态，或明确产品只
    展示占位摘要的裁决）；
-2. 插话 item（`steeringUserMessage` / `steered`）的类别与归属；
+2. 插话 item 的正文渲染（`thread-follower-steer-turn` 方法、答案关联识别与派发
+   已存在，缺的是 `project_full_messages` 的展示分支）；
 3. 等待用户卡片的 `turnId` 归属；
 4. 终止/失败/子代理/Desktop 重启的真机样本；
 5. 再决定 `durationMs` 是否可靠到可以展示。
+
+**T16 新鲜度注意**：`turnStatus` 被有意排除在历史页 token/内容指纹之外，因此
+客户端缓存页与 retained 消息可能保留旧状态（例如 `inProgress`）直到被新页/尾窗
+覆盖。当前没有消费者；T16 若读取，只能以“当前尾窗中同 id 的最新值/新鲜帧”为准，
+不得把缓存值当实时终态，也不得据此伪造“已工作/已完成”。
 
 ---
 
@@ -354,14 +390,14 @@ T16 对 ZCode 继续沿用现有逐条折叠（`SessionMessage.kind` + `collapse
 
 ### 6.1 Codex Desktop
 
-| 样本                                       | 路径                                                                                                         | 用途                                                       |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| canonical 金样（加载前）                   | `src-tauri/tests/fixtures/codex-desktop-ipc/observed/canonical-before-load.sanitized.json`                   | 3 Turn、11 item、全部 completed；T15 `turnStatus` 金样测试 |
-| canonical 金样（load-complete-history 后） | `.../canonical-after-load.sanitized.json`                                                                    | 重放快照 id/顺序/状态稳定                                  |
-| Windows 4894 快照                          | `.../windows-4894-snapshot.sanitized.json`                                                                   | 10 Turn、commandExecution、itemsPagination                 |
-| Windows 6573 审批                          | `.../windows-6573-pending-command.sanitized.json`、`.../windows-6573-command-approval-accept.sanitized.json` | 等待用户/审批闭环（但 pending 无回合归属投影）             |
-| 插话静态证据                               | `.../observed/20261026-macos-followup/f03-answer-route-static.json`                                          | `steeringUserMessage`/`steered`、`targetTurnId`            |
-| 金样来源与缺口                             | `.../observed/README.md`                                                                                     | 版本、采集方式、未验项                                     |
+| 样本                                       | 路径                                                                                                         | 用途                                                                                                    |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| canonical 金样（加载前）                   | `src-tauri/tests/fixtures/codex-desktop-ipc/observed/canonical-before-load.sanitized.json`                   | 3 Turn、11 item、全部 completed；T15 `turnStatus` 金样测试                                              |
+| canonical 金样（load-complete-history 后） | `.../canonical-after-load.sanitized.json`                                                                    | 重放快照 id/顺序/状态稳定                                                                               |
+| Windows 4894 快照                          | `.../windows-4894-snapshot.sanitized.json`                                                                   | 10 Turn、commandExecution、itemsPagination                                                              |
+| Windows 6573 审批                          | `.../windows-6573-pending-command.sanitized.json`、`.../windows-6573-command-approval-accept.sanitized.json` | 等待用户/审批闭环（但 pending 无回合归属投影）                                                          |
+| 插话静态证据                               | `.../observed/20261026-macos-followup/f03-answer-route-static.json`                                          | `steeringUserMessage`/`steered`、`targetTurnId`（该文件写于方法表接入前，当前 profile 已含 steer 方法） |
+| 金样来源与缺口                             | `.../observed/README.md`                                                                                     | 版本、采集方式、未验项                                                                                  |
 
 ### 6.2 ZCode
 
@@ -391,7 +427,7 @@ T16 对 ZCode 继续沿用现有逐条折叠（`SessionMessage.kind` + `collapse
 | `cargo test --test codex_desktop_ipc turn_status_is_projected_per_message_and_never_guessed`（实现前） | **红灯**：`left: Null, right: String("completed")` |
 | 同上（实现后）                                                                                         | 通过                                               |
 | `cargo test --test codex_desktop_ipc`                                                                  | 108 passed                                         |
-| `cargo test --lib codex_desktop_ipc`                                                                   | 557 passed, 2 ignored                              |
+| `cargo test --lib codex_desktop_ipc`                                                                   | 559 passed, 2 ignored                              |
 | `cargo test --lib remote::content`                                                                     | 59 passed                                          |
 | `cargo test --test codex_ipc_remote --test codex_control_remote`                                       | 360 + 97 passed                                    |
 | `cargo fmt --check`                                                                                    | 通过                                               |
