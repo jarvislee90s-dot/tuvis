@@ -29,6 +29,12 @@
 //   否则「空队列时发送 codex_queued」面板仍自隐、SSE 推进后队位不刷新（新入队
 //   消息在当前详情页不可见不可撤，违反宪法 F2.2）。同会话密集触发去抖合并为
 //   一次重拉；重拉带请求序号 + 会话哨兵，旧会话/过期响应一律不回灌。
+// - **T12/D23 迁移边界（2026-11-26）**：本面板**未**切换为共享
+//   `QueuedMessageActions`——Codex 的插队必须携带「确认点击时刻冻结的
+//   expectedTurnId + confirmInterrupt」宿主契约，并与暂停恢复/人工解除/在途停止
+//   共用同一状态机；直接换共用组件会丢失两段确认与暂停语义（宿主契约变更不在
+//   T12 范围）。D23 的「每回合只派一条」已在服务端 router/flush 生效；共享组件
+//   的生产接线留给后续按来源核验的批次（T17 验收面）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {

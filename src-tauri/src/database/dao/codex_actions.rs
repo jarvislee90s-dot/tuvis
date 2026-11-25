@@ -2572,7 +2572,9 @@ pub(crate) fn finish_and_settle_claim_conn(
     Ok(())
 }
 
-/// 同线程 FIFO 原子冻结；只领取同一设备的连续普通消息，设备权限沿用 canonical 复核。
+/// **历史兼容（D23 起新自动派发不再调用）**：同线程 FIFO 原子冻结；只领取同一
+/// 设备的连续普通消息，设备权限沿用 canonical 复核。保留用于旧版本已写下的合发
+/// 批次事实、迟到回执与人工继续的整批核对；新接力走单条 `reserve_conn`。
 pub(crate) fn reserve_send_batch_conn(
     conn: &Connection,
     action_id: &str,

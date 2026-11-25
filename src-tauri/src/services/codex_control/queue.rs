@@ -554,7 +554,9 @@ impl ActionStore {
         })
     }
 
-    /// 自然空闲/明确恢复时一次原子领取并冻结普通消息批次。
+    /// **历史兼容（D23 起新自动派发不再调用）**：旧版本自然空闲/明确恢复时一次
+    /// 原子领取并冻结普通消息批次。保留该入口只为旧版本已写下的合发批次事实、
+    /// 回执核对与回归取证；新接力每回合只走单条 [`Self::reserve`]。
     pub fn reserve_send_batch(&self, action_id: &str) -> Result<Option<String>, StoreError> {
         self.with(|c| dao::reserve_send_batch_conn(c, action_id, now_ms()).map_err(db_err))
     }

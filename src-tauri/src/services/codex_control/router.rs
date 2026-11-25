@@ -561,7 +561,7 @@ pub enum PriorityTestPoint {
     IntentRegistered,
     /// flush 已取得原 guard（让位判定点；壳期只观测不让位）。
     FlushLocked,
-    /// 普通 dispatch fresh await 之后、reserve / batch reserve 之前。
+    /// 普通 dispatch fresh await 之后、reserve 之前。
     BeforeReserve,
     /// 观察到同动作原意图（短锁释放后）。
     ReplayObserved,
@@ -3176,9 +3176,15 @@ impl CodexControlRouter {
     }
 
     /// 空闲接力（hub 在空闲事件 / 周期对账时调用）。
+    /// **D23（MASTER-PLAN 2026-11-25）**：每次调用最多领取并派发**一条** queued
+    /// 消息（非批次 reserve）。派发成功即返回，不再在同一调用里抢下一条；后继
+    /// 消息只能在该条开启的 Turn 终态证据（`release_turn_if_complete`）释放顺序
+    /// 限制后，由下一次事件/对账触发的接力领取。这样「A 自然终态 → 只派 B →
+    /// 等 B 的回合终态 → 才派 C」不会因重复终态/空闲帧/重启被跳过或合发。
     /// 未取得可派发队首返回 None：**队列暂停（S2）**、Turn 顺序限制在册、忙态/
     /// pending/状态不可确认（S2 同步守卫）、fence 在册、队列空、在飞派发占锁
-    /// （try-lock 让路不等待）、队首被拒/被撤时跳过继续。
+    /// （try-lock 让路不等待）、队首被拒/被撤时跳过继续（拒发/撤回是零投递，
+    /// 继续看下一条；成功派发则立即返回）。
     /// **R6.3：本方法不再无条件清顺序限制**——释放只经 [`Self::release_turn_if_complete`]
     /// （hub 在投影/对账驱动时先调用它）。
     /// **S2：暂停的旧队列不接力**——打断后「不在打断后突然自动发送」，恢复只经
@@ -3234,7 +3240,7 @@ impl CodexControlRouter {
                 }
             };
             match self
-                .dispatch_head_mode(&head, false, Deadline::none(), true, &mut lease)
+                .dispatch_head(&head, false, Deadline::none(), &mut lease)
                 .await
             {
                 HeadOutcome::Terminal(o) => return Some(o),
@@ -3254,6 +3260,9 @@ impl CodexControlRouter {
 
     /// 队首派发（S2 写出前第二道门：新鲜守卫 → reserve → 设备复核 →【越队授权
     /// 消费】→ compose 恰好一次 → A 路独立任务派发 → 任务内自结算落账）。
+    /// **D23（MASTER-PLAN 2026-11-25）**：自动接力每次只领取**一条** queued 行
+    ///（非批次 reserve）——这条动作开启的回合终态前，后继消息保持 queued；旧版
+    /// 合发批次只作为历史账本事实保留，不再由本路径产生。
     /// R9.2：派发在独立 tokio 任务内持有至落账，HTTP 等待者断开不影响落账。
     /// **S3 预算语义**（设计 §5.2/§5.3）：
     /// * `front`（前台预算）只约束**等待**：写前门到期 → Busy（零投递留队，零写入
@@ -3271,18 +3280,6 @@ impl CodexControlRouter {
         head: &QueuedAction,
         grant_consume: bool,
         front: Deadline,
-        lease: &mut Option<WriterLease>,
-    ) -> HeadOutcome {
-        self.dispatch_head_mode(head, grant_consume, front, false, lease)
-            .await
-    }
-
-    async fn dispatch_head_mode(
-        &self,
-        head: &QueuedAction,
-        grant_consume: bool,
-        front: Deadline,
-        batch: bool,
         lease: &mut Option<WriterLease>,
     ) -> HeadOutcome {
         // S2 写出前门（设计 §4.2「真正写出前都须核验……无待处理原生请求」）：以
@@ -3305,7 +3302,7 @@ impl CodexControlRouter {
             // 不再误报 busy_before_write）；零投递、原项留队不变。
             return HeadOutcome::Busy(send_gate_blocked_reason(gate_state));
         }
-        // Task7 观测：fresh await 之后、reserve / batch reserve 之前（让位判定点）。
+        // Task7 观测：fresh await 之后、reserve 之前（让位判定点）。
         #[cfg(debug_assertions)]
         self.notify_priority_point(
             PriorityTestPoint::BeforeReserve,
@@ -3314,24 +3311,16 @@ impl CodexControlRouter {
         );
         // Task7：reserve 前让位（fresh await 期间意图可能新登记）——任何有效意图
         // 在册 → Busy（零 mutation 留队；flush 每轮经此复查；动作相等不是豁免
-        // 凭证——意图动作只经接管路径派发，不得被 batch 夹带）。
+        // 凭证——意图动作只经接管路径派发）。
         if self.priority_intent_yields(&head.ctx.key) {
             return HeadOutcome::Busy(BUSY_BEFORE_WRITE_REASON);
         }
-        let mut batch_wire = None;
-        let reserved = if batch {
-            self.store
-                .reserve_send_batch(&head.ctx.action_id)
-                .map(|wire| {
-                    let ok = wire.is_some();
-                    batch_wire = wire;
-                    ok
-                })
-        } else {
-            self.store
-                .reserve(&head.ctx.action_id, ControlRoute::DesktopIpc)
-        };
-        match reserved {
+        // D23：只领取这一条（CAS queued→reserved）——不再 reserve 整批。后继
+        // queued 行必须等本条开启的 Turn 终态后才可能被下一次接力领取。
+        match self
+            .store
+            .reserve(&head.ctx.action_id, ControlRoute::DesktopIpc)
+        {
             Ok(true) => {}
             Ok(false) => {
                 return HeadOutcome::Lost(not_sent_receipt(
@@ -3345,13 +3334,12 @@ impl CodexControlRouter {
                 return HeadOutcome::DbBlocked;
             }
         }
-        // Task5：reserve 已定（通用 reserve / batch reserve）——设备复核、授权消费、
-        // compose、派发与自结算全部走 post-reserve 共享主体（无接管预约上下文）。
+        // Task5：reserve 已定——设备复核、授权消费、compose、派发与自结算全部走
+        // post-reserve 共享主体（无接管预约上下文）。
         self.dispatch_head_reserved(
             head,
             front,
             grant_consume,
-            batch_wire,
             lease,
             ReservationIntent {
                 reservation: None,
@@ -3575,7 +3563,6 @@ impl CodexControlRouter {
             head,
             front,
             false,
-            None,
             lease,
             ReservationIntent {
                 reservation: Some(&reservation),
@@ -3585,19 +3572,18 @@ impl CodexControlRouter {
         .await
     }
 
-    /// Task5：post-reserve 共享主体（通用 reserve / batch reserve / 接管事务三路
-    /// 共用）：设备复核 →【越队授权消费——接管路径跳过：事务内已完成】→ compose
-    /// 恰好一次 → book 登记（普通路径 mark；接管路径按旧 action+owner 条件接管，
-    /// 拒绝 = 零投递终态收尾，见上）→ A 路独立任务派发（串行租约随任务持有到
-    /// settle，生产伴随缝再共享进 Frame 钩子链）→ 任务内自结算落账。`reservation`
-    /// = 接管预约证明（Some 时不得再走通用 reserve/consume；调用方已保证目标
-    /// 一致，此处仍防御绑定）。
+    /// Task5：post-reserve 共享主体（通用 reserve / 接管事务两路共用）：设备复核 →
+    /// 【越队授权消费——接管路径跳过：事务内已完成】→ compose 恰好一次 → book
+    /// 登记（普通路径 mark；接管路径按旧 action+owner 条件接管，拒绝 = 零投递终态
+    /// 收尾，见上）→ A 路独立任务派发（串行租约随任务持有到 settle，生产伴随缝再
+    /// 共享进 Frame 钩子链）→ 任务内自结算落账。`reservation` = 接管预约证明
+    ///（Some 时不得再走通用 reserve/consume；调用方已保证目标一致，此处仍防御
+    /// 绑定）。D23 起本主体不再接受批次正文——每条动作只携带自己的冻结 wire。
     async fn dispatch_head_reserved(
         &self,
         head: &QueuedAction,
         front: Deadline,
         grant_consume: bool,
-        batch_wire: Option<String>,
         lease: &mut Option<WriterLease>,
         ctx: ReservationIntent<'_>,
     ) -> HeadOutcome {
@@ -3643,10 +3629,12 @@ impl CodexControlRouter {
         // 最终 wire 文本：新行在登记时已冻结（`raw_text` 即 wire）；旧行按升级前
         // 语义（恒带签名）在此组装一次。两条路径都把同一份 wire 交给 A 路与
         // `wire_text_hash`，不在多个异步阶段各自重读设置或二次拼接。
-        let wire = batch_wire.unwrap_or_else(|| match head.signature_applied {
+        // D23：本动作只发自己的正文，不读取任何批次拼接文本（旧批次历史仍由
+        // DAO/回执侧 `canonical_batch_action_id`/`batch_wire_text` 只读核对）。
+        let wire = match head.signature_applied {
             Some(_) => head.raw_text.clone(),
             None => compose_injection_flagged(&head.ctx.device_name, &head.raw_text, true),
-        });
+        };
         // R6.3：顺序限制自派发起生效（turn 身份回执后补绑；此间 flush 不放行）。
         // Task1：持有本次登记的 owner 身份并交予派发任务——自结算的 bind/forget
         // 只对该身份生效，旧代际收尾不得清新登记的占位。

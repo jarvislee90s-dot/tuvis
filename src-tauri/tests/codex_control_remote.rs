@@ -819,8 +819,9 @@ async fn restart_reserved_becomes_unknown() {
 // 计划场景 3：忙态 FIFO + 审批不堵
 // ============================================================
 
-/// active 时连续 a/b 两条消息落 SQLite FIFO，idle 后按序合为一回合；
-/// 期间审批能取得短 action 锁响应原 Turn（不等待 Turn 结束）。
+/// active 时连续 a/b 两条消息落 SQLite FIFO；D23 起 idle 后只派 a 一条，b 等 a
+/// 开启的 Turn 自然终态后作为下一条普通消息派出（不再合为一回合）。期间审批能
+/// 取得短 action 锁响应原 Turn（不等待 Turn 结束）。
 #[tokio::test]
 async fn busy_fifo_allows_pending_response() {
     let h = harness();
@@ -846,7 +847,7 @@ async fn busy_fifo_allows_pending_response() {
     assert_eq!(rappr.delivery, Delivery::Accepted);
     assert_eq!(h.dispatch.respond_count(), 1, "审批不等待 Turn/队列");
 
-    // idle 后合并 a/b
+    // idle 后 D23：只派队首 a；b 仍在队列，不得合发。
     h.dispatch.set_busy(false);
     let out_a = h.router.flush_thread(&h.key).await.expect("a dispatchable");
     assert_eq!(completed(out_a).delivery, Delivery::Accepted);
@@ -854,27 +855,34 @@ async fn busy_fifo_allows_pending_response() {
         let sends = h.dispatch.sends.lock().unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].action_id, "fifo-a");
+        assert_eq!(sends[0].composed, "消息甲");
     }
-    // b 与 a 同批受理；批次 Turn 未终态时不再开启回合
-    assert_eq!(h.state_of("fifo-b"), ActionState::Accepted);
+    assert_eq!(h.state_of("fifo-b"), ActionState::Queued, "b 等 a 回合结束");
     assert!(
         h.router.flush_thread(&h.key).await.is_none(),
         "Turn 顺序限制未释放前不接力"
     );
 
     // turn a 终态（fresh idle 投影事件 + 绑定 turn 终态证据）→ 释放顺序限制 → flush
-    // 本批次不再重复派发（R6.3：释放由完成证据驱动；C1：证据 = 绑定
-    // turnId 本身以终态在场）
+    // 派发 b 的独立新回合（不回填到 a 的回合，也不与 a 拼接）。
     h.dispatch.set_terminal_turn("turn-1");
     assert!(
         h.router
             .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")),
         "fresh idle 投影 + 绑定 turn 终态证据应释放顺序限制"
     );
-    assert!(h.router.flush_thread(&h.key).await.is_none());
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("env-2".into()),
+        turn_id: Some("turn-2".into()),
+        reason_code: None,
+        revision: None,
+    });
+    let out_b = h.router.flush_thread(&h.key).await.expect("b dispatchable");
+    assert_eq!(completed(out_b).turn_id.as_deref(), Some("turn-2"));
     let sends = h.dispatch.sends.lock().unwrap();
-    assert_eq!(sends.len(), 1);
-    assert_eq!(sends[0].composed, "消息甲\n\n消息乙");
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].composed, "消息乙", "b 只发自己的原正文");
 }
 
 // ============================================================
@@ -2780,14 +2788,14 @@ async fn queue_pause_blocks_flush_and_survives_restart() {
         "重启后仍冻结"
     );
 
-    // 用户显式「继续发送」→ 恢复 FIFO 接力
+    // 用户显式「继续发送」→ 恢复 FIFO 接力（D23：本次只派队首一条）
     assert!(h.store.clear_queue_pause(&h.key).expect("resume"));
     let out = h.router.flush_thread(&h.key).await.expect("resumed relay");
     assert_eq!(completed(out).action_id, a, "恢复后按 FIFO 派发队首");
     assert_eq!(
         h.state_of(&b),
-        ActionState::Accepted,
-        "明确恢复合并发送第二条"
+        ActionState::Queued,
+        "D23：恢复后只派队首，第二条等该条开启的回合自然终态"
     );
 }
 
@@ -3258,18 +3266,21 @@ async fn bypass_grant_consumed_then_busy_requeue_keeps_fifo_order() {
     assert_eq!(byp2, "byp-2");
     assert_eq!(h.state_of("byp-2"), ActionState::Queued);
 
-    // ⑤ 写前忙解除 + 显式恢复队列 → 回队动作按 FIFO 排在旧队列之后派发
-    //    （byp-2 不凭「曾经越队」二次插队——一次授权只买一次插队）
+    // ⑤ 写前忙解除 + 显式恢复队列 → D23 只派 FIFO 队首 old-a；byp-2 不凭「曾经
+    //    越队」二次插队（一次授权只买一次插队），仍排在 old-b 之后待发。
     h.dispatch.set_busy_before_write(false);
     assert!(h.store.clear_queue_pause(&h.key).expect("resume"));
-    let out = h.router.flush_thread(&h.key).await.expect("恢复后批次接力");
+    let out = h.router.flush_thread(&h.key).await.expect("恢复后接力队首");
     assert_eq!(completed(out).delivery, Delivery::Accepted);
-    assert_eq!(
-        h.dispatch.recorded_composed(),
-        vec!["旧一\n\n旧二\n\n第二条越队也撞写前忙"]
-    );
+    assert_eq!(h.dispatch.recorded_composed(), vec!["旧一"]);
     assert_eq!(h.state_of("byp-1"), ActionState::Rejected);
-    assert_eq!(h.state_of("byp-2"), ActionState::Accepted);
+    assert_eq!(h.state_of("old-a"), ActionState::Accepted);
+    assert_eq!(h.state_of("old-b"), ActionState::Queued);
+    assert_eq!(h.state_of("byp-2"), ActionState::Queued);
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "old-a 开启的回合未终态前不接力"
+    );
 }
 
 #[tokio::test]
@@ -5374,9 +5385,284 @@ async fn f08p_t04_zero_front_budget_means_zero_dispatch() {
     );
 }
 
-/// 自然空闲接力必须把冻结正文按 FIFO 合为一次 start-turn。
+// ============================================================
+// T12 · D23：自动接力每回合只领取一条
+// ============================================================
+
+/// D23（MASTER-PLAN 2026-11-25）：当前回合自然结束且可收后，自动接力**只派队首
+/// 一条**；随后必须等该条开启的新回合自然终态，才允许派下一条。重复终态/空闲
+/// 快照/周期对账/重启/旧回执迟到都不得越过 B 的新回合去派 C。断言出站次数与正文
+/// （不以列表行/状态消失为判据），并断言没有产生任何新的合发批次事实。
 #[tokio::test]
-async fn idle_flush_batches_frozen_fifo_texts() {
+async fn d23_relay_claims_one_item_per_natural_turn() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("turn-a", None));
+    // A 回合运行中：已受理且账本绑定 turn-a（book 在册）。
+    let ra = completed(
+        h.router
+            .send(
+                h.ctx("d23-a", ActionKind::Send),
+                "A 正文".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    assert_eq!(ra.delivery, Delivery::Accepted);
+    assert_eq!(ra.turn_id.as_deref(), Some("turn-a"));
+    assert_eq!(h.dispatch.send_count(), 1);
+
+    // A 运行期间普通发送 B、C：入队，不打断 A，也不产生任何出站。
+    for (id, text) in [("d23-b", "B 正文"), ("d23-c", "C 正文")] {
+        let (qid, _) = queued(
+            h.router
+                .send(h.ctx(id, ActionKind::Send), text.into(), false, false)
+                .await,
+        );
+        assert_eq!(qid, id);
+        assert_eq!(h.state_of(id), ActionState::Queued);
+    }
+    assert_eq!(h.dispatch.send_count(), 1, "排队期间无出站中断");
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "A 回合未终态前不得接力"
+    );
+
+    // A 自然终态（fresh idle 投影 + 绑定回合 turn-a 的终态证据）→ 允许接力。
+    h.dispatch.set_terminal_turn("turn-a");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+
+    // 下一真实 start-turn 开 turn-b；接力只能发 B 的原正文一次。
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("env-b".into()),
+        turn_id: Some("turn-b".into()),
+        reason_code: None,
+        revision: None,
+    });
+    let out_b = h.router.flush_thread(&h.key).await.expect("B 应可接力");
+    assert_eq!(completed(out_b).turn_id.as_deref(), Some("turn-b"));
+    assert_eq!(
+        h.dispatch.recorded_composed(),
+        vec!["A 正文", "B 正文"],
+        "A 终态后只派 B 原正文一次，不与 C 拼接"
+    );
+    assert_eq!(h.state_of("d23-b"), ActionState::Accepted);
+    assert_eq!(
+        h.view_of("d23-b")
+            .receipt
+            .and_then(|r| r.turn_id)
+            .as_deref(),
+        Some("turn-b"),
+        "派发的 B 必须绑定它开启的回合身份"
+    );
+    assert_eq!(
+        h.state_of("d23-c"),
+        ActionState::Queued,
+        "C 仍待发，不得被本次领取/合发"
+    );
+    let batch_members: i64 = h
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM codex_send_batch_members", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(batch_members, 0, "新自动派发不得生成合发批次事实");
+    let snapshot = h
+        .router
+        .turn_limit_snapshot_for_tests(&h.key)
+        .expect("B 的新回合必须登记为顺序限制");
+    assert_eq!(snapshot.0, "d23-b");
+    assert_eq!(snapshot.1.as_deref(), Some("turn-b"));
+
+    // B 运行期间：重复 A 终态、空闲快照、周期对账都不得派 C。
+    for _ in 0..3 {
+        h.dispatch.set_terminal_turn("turn-a");
+        assert!(
+            !h.router
+                .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")),
+            "B 运行中，A 的重复终态不得释放 B 的限制"
+        );
+        h.router.converge_with_ledger();
+        assert!(
+            h.router.flush_thread(&h.key).await.is_none(),
+            "B 未终态前任何空闲/对账都不得接力 C"
+        );
+    }
+    assert_eq!(h.dispatch.send_count(), 2, "重复终态/对账零新增出站");
+    assert_eq!(h.state_of("d23-c"), ActionState::Queued);
+    assert_eq!(
+        h.dispatch.respond_count(),
+        0,
+        "普通消息接力不走审批/异步问答（steer）通道"
+    );
+
+    // 重启：B 的回合身份从账本重建为顺序限制；C 仍待发、零出站。
+    h.restart_with(FakeDispatch::accepted_turn("turn-c", None));
+    assert_eq!(h.state_of("d23-b"), ActionState::Accepted);
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "重启恢复不得越过 B 的新回合"
+    );
+    assert_eq!(h.dispatch.send_count(), 0, "重启恢复后零出站");
+    assert_eq!(h.state_of("d23-c"), ActionState::Queued);
+    // A 的迟到回执（已终态无法再收敛）不得触发 C；flush 仍被 B 限制挡住。
+    let late_a = ActionReceipt {
+        action_id: "d23-a".into(),
+        delivery: Delivery::Accepted,
+        route: ControlRoute::DesktopIpc,
+        turn_id: Some("turn-a".into()),
+        envelope_id: Some("env-a-late".into()),
+        reason_code: None,
+    };
+    assert!(!h.store.finish_late_result(&late_a).expect("late read"));
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.state_of("d23-c"), ActionState::Queued);
+
+    // B 关联的新回合自然终态 → 才恰好派 C 一次。
+    h.dispatch.set_terminal_turn("turn-b");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+    let out_c = h.router.flush_thread(&h.key).await.expect("C 应可接力");
+    assert_eq!(completed(out_c).turn_id.as_deref(), Some("turn-c"));
+    assert_eq!(
+        h.dispatch.recorded_composed(),
+        vec!["C 正文"],
+        "B 终态后只派 C 原正文一次"
+    );
+    assert_eq!(h.state_of("d23-c"), ActionState::Accepted);
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "C 开启的回合未终态前不得再派任何项"
+    );
+}
+
+/// D23 接力不借用异步问答的 `steer` 语义：答案/审批/失败/断连/未知都不算自然
+/// 终态。这里用「B 派发结果未知」验证：C 永远留队，重启后也不拆发/重试。
+#[tokio::test]
+async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
+    let mut h = harness_with(FakeDispatch::new(DispatchOutcome {
+        delivery: Delivery::UnknownDelivery,
+        envelope_id: Some("env-unknown".into()),
+        turn_id: None,
+        reason_code: Some("disconnected".into()),
+        revision: None,
+    }));
+    for (id, text) in [("unk-b", "B 正文"), ("unk-c", "C 正文")] {
+        queued(
+            h.router
+                .send(h.ctx(id, ActionKind::Send), text.into(), true, false)
+                .await,
+        );
+    }
+    let out = h.router.flush_thread(&h.key).await.expect("B 派发尝试");
+    assert_eq!(completed(out).delivery, Delivery::UnknownDelivery);
+    assert_eq!(h.dispatch.recorded_composed(), vec!["B 正文"]);
+    assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
+    assert_eq!(h.state_of("unk-c"), ActionState::Queued, "未知不是自然接力");
+
+    // 空闲投影/release 对「无回合身份的未知」不构成终态证据。
+    for _ in 0..3 {
+        assert!(!h
+            .router
+            .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+        h.router.converge_with_ledger();
+        assert!(h.router.flush_thread(&h.key).await.is_none());
+    }
+    assert_eq!(h.dispatch.send_count(), 1);
+    // 重启：P6 只重建「有回合身份」的限制——无 turn 身份的 B 不再冒充在飞回合，
+    // 但 B 本体已是 unknown 终态、永不在队列，绝不重发；后续若接力只能是 C 自己的
+    // 正文（不能把 B 拆出/再拼接）。
+    h.restart();
+    let _ = h.router.flush_thread(&h.key).await;
+    assert!(
+        h.dispatch
+            .recorded_composed()
+            .iter()
+            .all(|body| body != "B 正文"),
+        "未知 B 不得被重发或拆发"
+    );
+    assert_eq!(h.state_of("unk-b"), ActionState::Unknown);
+}
+
+/// 老版本已派合发批次（DAO 历史事实）：leader 与其成员共享同一 start-turn 与同一
+/// Turn 屏障。晚回执把整批收敛为 accepted 后：不得拆批重发任何成员，canonical
+/// 映射与冻结正文仍可读，flush 不得把成员当作新的待发项。
+#[tokio::test]
+async fn d23_legacy_batch_late_receipt_is_not_split_or_resent() {
+    let mut h = harness();
+    for (id, text) in [("legacy-a", "旧批一"), ("legacy-b", "旧批二")] {
+        queued(
+            h.router
+                .send(h.ctx(id, ActionKind::Send), text.into(), true, false)
+                .await,
+        );
+    }
+    // 旧版本唯一的领取入口：一次性冻结整批（leader 带 Turn 屏障，成员映射留档）。
+    assert_eq!(
+        h.store.reserve_send_batch("legacy-a").unwrap().unwrap(),
+        "旧批一\n\n旧批二"
+    );
+    assert_eq!(
+        h.store.canonical_batch_action_id("legacy-b").unwrap(),
+        "legacy-a"
+    );
+    assert_eq!(
+        h.store.batch_wire_text("legacy-a").unwrap().as_deref(),
+        Some("旧批一\n\n旧批二")
+    );
+
+    // 崩溃重启：整批 reserved → unknown（成员不单独恢复/不重发）。
+    h.restart();
+    for id in ["legacy-a", "legacy-b"] {
+        assert_eq!(h.state_of(id), ActionState::Unknown);
+    }
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 0);
+
+    // 迟到真实回执只收敛 canonical leader；SQL 触发器把投递事实同步给成员。
+    let receipt = ActionReceipt {
+        action_id: "legacy-a".into(),
+        delivery: Delivery::Accepted,
+        route: ControlRoute::DesktopIpc,
+        turn_id: Some("legacy-turn".into()),
+        envelope_id: Some("legacy-env".into()),
+        reason_code: None,
+    };
+    assert!(h.store.finish_late_result(&receipt).expect("late finish"));
+    assert!(
+        !h.store.finish_late_result(&receipt).expect("late finish"),
+        "同一证据只收敛一次"
+    );
+    for id in ["legacy-a", "legacy-b"] {
+        assert_eq!(h.state_of(id), ActionState::Accepted);
+    }
+    let barriers: i64 = h
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM codex_actions WHERE compat_outstanding=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(barriers, 1, "整批只有 canonical leader 持 Turn 屏障");
+    // 成员不是新的待发项：任何重复 flush/对账都不得拆批重发。
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    h.router.converge_with_ledger();
+    assert_eq!(h.dispatch.send_count(), 0);
+    assert_eq!(h.state_of("legacy-b"), ActionState::Accepted);
+}
+
+/// D23：自然空闲接力只领取队首一条并发送其冻结正文；后继行保持 queued，等该条
+/// 开启的 Turn 终态后才进入下一次接力（不生成合发批次）。
+#[tokio::test]
+async fn idle_flush_dispatches_only_head_body() {
     let h = harness();
     for (id, text) in [
         ("batch-a", "第一条"),
@@ -5395,11 +5681,26 @@ async fn idle_flush_batches_frozen_fifo_texts() {
         .unwrap();
     let sends = h.dispatch.sends.lock().unwrap();
     assert_eq!(sends.len(), 1);
-    assert_eq!(sends[0].composed, "第一条\n\n第二条\n\n第三条");
+    assert_eq!(sends[0].composed, "第一条", "只发队首自己的正文");
+    drop(sends);
+    assert_eq!(h.state_of("batch-a"), ActionState::Accepted);
+    assert_eq!(h.state_of("batch-b"), ActionState::Queued);
+    assert_eq!(h.state_of("batch-c"), ActionState::Queued);
+    let members: i64 = h
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM codex_send_batch_members", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(members, 0, "D23 不产生合发批次行");
 }
 
+/// 旧版本合发批次事实的收敛/重放兼容：leader 的 accepted 触发 SQL 批同步到成员，
+/// 每条重放都返回原批次的同一 Turn 回执且不可撤回；重启不再派发任何成员。
 #[tokio::test]
-async fn idle_batch_members_settle_and_replay_without_second_turn() {
+async fn legacy_batch_members_settle_and_replay_without_second_turn() {
     let mut h = harness();
     for id in ["batch-a", "batch-b"] {
         queued(
@@ -5408,30 +5709,51 @@ async fn idle_batch_members_settle_and_replay_without_second_turn() {
                 .await,
         );
     }
-    h.router.flush_thread(&h.key).await.unwrap();
+    // 旧版本领取形态：直接冻结整批（新代码不再从 flush 走这条路径）。
+    assert_eq!(
+        h.store.reserve_send_batch("batch-a").unwrap().unwrap(),
+        "batch-a\n\nbatch-b"
+    );
+    let receipt = ActionReceipt {
+        action_id: "batch-a".into(),
+        delivery: Delivery::Accepted,
+        route: ControlRoute::DesktopIpc,
+        turn_id: Some("turn-1".into()),
+        envelope_id: Some("env-1".into()),
+        reason_code: None,
+    };
+    h.store
+        .finish_with_turn_barrier(&receipt, Some("turn-1"))
+        .expect("legacy leader accepted");
     for id in ["batch-a", "batch-b"] {
         assert_eq!(h.state_of(id), ActionState::Accepted);
-        let receipt = completed(
+        let replay = completed(
             h.router
                 .send(h.ctx(id, ActionKind::Send), id.into(), false, false)
                 .await,
         );
-        assert_eq!(receipt.action_id, id);
-        assert_eq!(receipt.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(replay.action_id, id);
+        assert_eq!(replay.turn_id.as_deref(), Some("turn-1"));
         assert!(!h.store.retract(id, "dev-1").unwrap());
     }
-    assert_eq!(h.dispatch.send_count(), 1);
+    assert_eq!(h.dispatch.send_count(), 0, "历史批次不得重派");
     assert_eq!(
         h.store.canonical_batch_action_id("batch-b").unwrap(),
         "batch-a"
+    );
+    assert_eq!(
+        h.store.batch_wire_text("batch-a").unwrap().as_deref(),
+        Some("batch-a\n\nbatch-b")
     );
     h.restart();
     assert!(h.router.flush_thread(&h.key).await.is_none());
     assert_eq!(h.dispatch.send_count(), 0);
 }
 
+/// D23：写前忙只把**本次领取的队首**放回队列（原文恢复），不触碰后继；恢复空闲
+/// 后同样只发队首自己的正文。
 #[tokio::test]
-async fn idle_batch_busy_restores_each_frozen_text_once() {
+async fn d23_busy_before_write_requeues_head_without_claiming_more() {
     let h = harness();
     for id in ["batch-a", "batch-b"] {
         queued(
@@ -5451,14 +5773,14 @@ async fn idle_batch_busy_restores_each_frozen_text_once() {
     }
     h.dispatch.set_busy_before_write(false);
     h.router.flush_thread(&h.key).await.unwrap();
-    assert_eq!(
-        h.dispatch.sends.lock().unwrap()[0].composed,
-        "batch-a\n\nbatch-b"
-    );
+    assert_eq!(h.dispatch.sends.lock().unwrap()[0].composed, "batch-a");
+    assert_eq!(h.state_of("batch-b"), ActionState::Queued);
 }
 
+/// D23：撤回只作用于仍待发的具体一行；它不会进入任何出站正文，其余队列项按
+/// FIFO 逐条接力（本次只派队首）。
 #[tokio::test]
-async fn idle_batch_retracted_member_never_enters_wire() {
+async fn d23_retracted_item_never_enters_wire() {
     let h = harness();
     for id in ["batch-a", "batch-b", "batch-c"] {
         queued(
@@ -5469,15 +5791,15 @@ async fn idle_batch_retracted_member_never_enters_wire() {
     }
     assert!(h.store.retract("batch-b", "dev-1").unwrap());
     h.router.flush_thread(&h.key).await.unwrap();
-    assert_eq!(
-        h.dispatch.sends.lock().unwrap()[0].composed,
-        "batch-a\n\nbatch-c"
-    );
+    assert_eq!(h.dispatch.sends.lock().unwrap()[0].composed, "batch-a");
     assert_eq!(h.state_of("batch-b"), ActionState::Cancelled);
+    assert_eq!(h.state_of("batch-c"), ActionState::Queued);
 }
 
+/// 旧版本合发批次领取的原子性仍是历史账本兼容契约：任一成员 CAS/审计失败 →
+/// 整批回滚、全员保持 queued、零出站（新自动派发不会再走该入口）。
 #[tokio::test]
-async fn idle_batch_claim_failure_rolls_back_all_members() {
+async fn legacy_batch_claim_failure_rolls_back_all_members() {
     let h = harness();
     for id in ["batch-a", "batch-b"] {
         queued(
@@ -5487,21 +5809,18 @@ async fn idle_batch_claim_failure_rolls_back_all_members() {
         );
     }
     h.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_batch_claim BEFORE UPDATE ON codex_actions WHEN NEW.action_id='batch-b' AND NEW.state='reserved' BEGIN SELECT RAISE(ABORT, 'test claim failure'); END;").unwrap();
-    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert!(h.store.reserve_send_batch("batch-a").is_err());
     assert_eq!(h.dispatch.send_count(), 0);
     assert_eq!(h.state_of("batch-a"), ActionState::Queued);
     assert_eq!(h.state_of("batch-b"), ActionState::Queued);
 }
 
+/// 旧版本合发批次落到 unknown：成员随 leader 同事务收敛为 unknown；重启恢复后
+/// 整批仍是历史事实，不得拆批重发。D23 的「未知不是自然终态」对本例同样成立：
+/// 无回合身份的未知不释放顺序限制，后继 queued 行保持待发。
 #[tokio::test]
-async fn idle_batch_unknown_members_survive_restart_without_resend() {
-    let mut h = harness_with(FakeDispatch::new(DispatchOutcome {
-        delivery: Delivery::UnknownDelivery,
-        envelope_id: Some("batch-env".into()),
-        turn_id: None,
-        reason_code: Some("disconnected".into()),
-        revision: None,
-    }));
+async fn legacy_batch_unknown_members_survive_restart_without_resend() {
+    let mut h = harness();
     for id in ["batch-a", "batch-b"] {
         queued(
             h.router
@@ -5509,16 +5828,37 @@ async fn idle_batch_unknown_members_survive_restart_without_resend() {
                 .await,
         );
     }
-    h.router.flush_thread(&h.key).await.unwrap();
-    assert_eq!(h.state_of("batch-a"), ActionState::Unknown);
-    assert_eq!(h.state_of("batch-b"), ActionState::Unknown);
+    assert_eq!(
+        h.store.reserve_send_batch("batch-a").unwrap().unwrap(),
+        "batch-a\n\nbatch-b"
+    );
+    let receipt = ActionReceipt {
+        action_id: "batch-a".into(),
+        delivery: Delivery::UnknownDelivery,
+        route: ControlRoute::DesktopIpc,
+        turn_id: None,
+        envelope_id: Some("batch-env".into()),
+        reason_code: Some("disconnected".into()),
+    };
+    h.store
+        .finish_with_turn_barrier(&receipt, None)
+        .expect("legacy leader unknown");
+    for id in ["batch-a", "batch-b"] {
+        assert_eq!(h.state_of(id), ActionState::Unknown);
+    }
     h.restart();
     assert!(h.router.flush_thread(&h.key).await.is_none());
-    assert_eq!(h.dispatch.send_count(), 0);
+    assert_eq!(h.dispatch.send_count(), 0, "历史批成员不重发");
+    for id in ["batch-a", "batch-b"] {
+        assert_eq!(h.state_of(id), ActionState::Unknown);
+    }
 }
 
+/// 旧版本合发批次在 reserved 时崩溃 → 重启整批 unknown；迟到 accepted 回执只经
+/// canonical leader 收敛一次，成员随触发器同步，整批仍只有一个 Turn 屏障，且
+/// 不拆批重发/不自动接力后继。
 #[tokio::test]
-async fn idle_batch_reserved_crash_and_late_result_keep_one_canonical_barrier() {
+async fn legacy_batch_reserved_crash_and_late_result_keep_one_canonical_barrier() {
     let mut h = harness();
     for id in ["batch-a", "batch-b"] {
         queued(
@@ -5564,7 +5904,7 @@ async fn idle_batch_reserved_crash_and_late_result_keep_one_canonical_barrier() 
 }
 
 #[tokio::test]
-async fn idle_batch_busy_preserves_unsigned_literal_suffix_for_edit() {
+async fn d23_busy_preserves_unsigned_literal_suffix_for_edit() {
     let h = harness();
     let text = "原文 [mobile iPhone]";
     for id in ["batch-a", "batch-b"] {
@@ -5585,8 +5925,9 @@ async fn idle_batch_busy_preserves_unsigned_literal_suffix_for_edit() {
     );
 }
 
+/// D23：非 send 行不进入接力，也不得混入任何出站正文；只派队首 send 自己的正文。
 #[tokio::test]
-async fn idle_batch_ignores_residual_non_fifo_action_without_mixing_body() {
+async fn d23_ignores_residual_non_fifo_action_without_mixing_body() {
     let h = harness();
     queued(
         h.router
@@ -5614,15 +5955,15 @@ async fn idle_batch_ignores_residual_non_fifo_action_without_mixing_body() {
         );
     }
     h.router.flush_thread(&h.key).await.unwrap();
-    assert_eq!(
-        h.dispatch.sends.lock().unwrap()[0].composed,
-        "batch-a\n\nbatch-b"
-    );
+    assert_eq!(h.dispatch.sends.lock().unwrap()[0].composed, "batch-a");
+    assert_eq!(h.state_of("batch-b"), ActionState::Queued);
     assert_eq!(h.state_of("interaction"), ActionState::Queued);
 }
 
+/// D23：大正文也不得触发合发——每次自然终态只发一条；其余保持 queued，逐回合
+/// 用各自的原正文派出。老实现的 64KiB 合批预算不再参与自动接力。
 #[tokio::test]
-async fn idle_batch_size_budget_keeps_suffix_queued_for_next_turn() {
+async fn d23_large_bodies_still_dispatch_one_per_turn() {
     let h = harness();
     let text = "x".repeat(30 * 1024);
     for id in ["batch-a", "batch-b", "batch-c"] {
@@ -5633,20 +5974,45 @@ async fn idle_batch_size_budget_keeps_suffix_queued_for_next_turn() {
         );
     }
     h.router.flush_thread(&h.key).await.unwrap();
-    assert_eq!(
-        h.dispatch.sends.lock().unwrap()[0].composed,
-        format!("{text}\n\n{text}")
-    );
+    assert_eq!(h.dispatch.sends.lock().unwrap()[0].composed, text);
     assert_eq!(h.state_of("batch-a"), ActionState::Accepted);
-    assert_eq!(h.state_of("batch-b"), ActionState::Accepted);
+    assert_eq!(h.state_of("batch-b"), ActionState::Queued);
     assert_eq!(h.state_of("batch-c"), ActionState::Queued);
     assert!(h.router.flush_thread(&h.key).await.is_none());
+
     h.dispatch.set_terminal_turn("turn-1");
     assert!(h
         .router
         .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("env-2".into()),
+        turn_id: Some("turn-2".into()),
+        reason_code: None,
+        revision: None,
+    });
     h.router.flush_thread(&h.key).await.unwrap();
     assert_eq!(h.dispatch.send_count(), 2);
+    assert_eq!(h.state_of("batch-b"), ActionState::Accepted);
+    assert_eq!(h.state_of("batch-c"), ActionState::Queued);
+    {
+        let sends = h.dispatch.sends.lock().unwrap();
+        assert_eq!(sends[1].composed, text, "第二轮只发 b 自己的正文");
+    }
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    h.dispatch.set_terminal_turn("turn-2");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(THREAD, "idle")));
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("env-3".into()),
+        turn_id: Some("turn-3".into()),
+        reason_code: None,
+        revision: None,
+    });
+    h.router.flush_thread(&h.key).await.unwrap();
+    assert_eq!(h.dispatch.send_count(), 3);
     assert_eq!(h.state_of("batch-c"), ActionState::Accepted);
 }
 
