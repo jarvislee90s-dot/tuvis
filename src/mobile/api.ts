@@ -282,13 +282,15 @@ export interface SessionFileEntry {
 /** 拉取该会话涉及的文件表（/session-files，泛化提取）。一份数据两用：正文
  *  路径链接化（取 path 集）+ 文件面板列表（全字段）。增强能力：任何失败
  *  （含 404/403）静默降级为空表——详情页正文照常渲染。
+ *  `degraded` 显式区分「空表」与「拉取失败」：调用方（如会话工作区的预览目标校验）
+ *  不得把失败伪造的空表当成权威名单。
  *  limit = 追溯档位（面板 200/500/1000 三档），透传后端窗口机制；
  *  truncated = 该档位下还有更早文件未纳入（面板据此提示） */
 export async function fetchSessionFiles(
   agentType: string,
   sessionId: string,
   limit: number
-): Promise<{ files: SessionFileEntry[]; truncated: boolean }> {
+): Promise<{ files: SessionFileEntry[]; truncated: boolean; degraded: boolean }> {
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
@@ -296,14 +298,15 @@ export async function fetchSessionFiles(
   });
   try {
     const r = await fetch(`/m/api/v1/session-files?${q}`);
-    if (!r.ok) return { files: [], truncated: false };
+    if (!r.ok) return { files: [], truncated: false, degraded: true };
     const j = (await r.json()) as { files?: SessionFileEntry[]; truncated?: boolean };
     return {
       files: Array.isArray(j.files) ? j.files : [],
       truncated: j.truncated === true,
+      degraded: false,
     };
   } catch {
-    return { files: [], truncated: false };
+    return { files: [], truncated: false, degraded: true };
   }
 }
 

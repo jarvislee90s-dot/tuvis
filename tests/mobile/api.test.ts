@@ -50,6 +50,43 @@ describe("mobile api", () => {
     expect(previewFetch).toHaveBeenCalledWith("/m/api/v1/file?session_id=session&path=old.txt");
   });
 
+  it("fetchSessionFiles 用 degraded 区分成功空表与拉取失败", async () => {
+    // HTTP 非 2xx：degraded=true（空表不是权威名单）
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("no", { status: 500 }))
+    );
+    expect(await fetchSessionFiles("codex", "session", 200)).toEqual({
+      files: [],
+      truncated: false,
+      degraded: true,
+    });
+
+    // 网络异常：同样 degraded=true
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("network down");
+      })
+    );
+    expect(await fetchSessionFiles("codex", "session", 200)).toEqual({
+      files: [],
+      truncated: false,
+      degraded: true,
+    });
+
+    // 成功空表：degraded=false（这才是权威的「没有文件」）
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ files: [], truncated: false })))
+    );
+    expect(await fetchSessionFiles("codex", "session", 200)).toEqual({
+      files: [],
+      truncated: false,
+      degraded: false,
+    });
+  });
+
   it("pairWithPin POST /pair/pin 携带 pin，成功透传 ok", async () => {
     const f = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
     vi.stubGlobal("fetch", f);

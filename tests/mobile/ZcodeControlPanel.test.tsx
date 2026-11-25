@@ -46,7 +46,7 @@
 // 网络层替身：GET connection / GET session / POST actions 全部为合成 DTO；不读真实
 // 账号、DB 或链接。断言「零旧 session-send / 零无头通道」= 旧发送链从未被触碰。
 
-import { useState } from "react";
+import { createElement, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -3368,7 +3368,7 @@ describe("ZCode 控制面板：受控草稿（T05 工作区恢复）", () => {
     return <ZcodeControlPanel sessionId={SID} draftText={draft} onDraftTextChange={setDraft} />;
   }
 
-  it("挂载不清恢复的草稿，输入实时写回父层；未传 props 时既有自持行为不变", async () => {
+  it("挂载不清恢复的草稿，输入实时写回父层", async () => {
     installFetch((url) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
       if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
@@ -3383,5 +3383,27 @@ describe("ZCode 控制面板：受控草稿（T05 工作区恢复）", () => {
 
     fireEvent.change(draft, { target: { value: "工作区恢复的草稿-续写" } });
     expect(draft.value).toBe("工作区恢复的草稿-续写");
+  });
+
+  it("只传 draftText（缺写回）→ 两者都忽略，退回内部草稿", async () => {
+    installFetch((url) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    // 运行时模拟类型系统已拒绝的半套 props（union 之外的调用）
+    const misconfigured = { sessionId: SID, draftText: "外部稿（不应被使用）" };
+    render(
+      createElement(
+        ZcodeControlPanel,
+        misconfigured as unknown as Parameters<typeof ZcodeControlPanel>[0]
+      )
+    );
+    const draft = (await screen.findByTestId("zcode-draft")) as HTMLTextAreaElement;
+    await act(async () => {});
+    expect(draft.value).toBe("");
+    fireEvent.change(draft, { target: { value: "内部草稿" } });
+    expect(draft.value).toBe("内部草稿");
   });
 });

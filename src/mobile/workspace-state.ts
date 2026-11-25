@@ -145,7 +145,9 @@ export interface WorkspaceStore {
   update(key: string, patch: Partial<WorkspaceState>): void;
   /** 订阅该 key 的变化；返回退订函数 */
   subscribe(key: string, listener: () => void): () => void;
-  /** 丢弃该 key 全部状态（回到默认）；若有人订阅仍会收到一次通知 */
+  /** 丢弃该 key 全部状态（回到默认）；若有人订阅仍会收到一次通知。
+   *  **仅测试/显式重置使用**：当前生产路径不调用（会话离开不销毁工作区状态，
+   *  正是 T05 的目的）。 */
   drop(key: string): void;
 }
 
@@ -185,7 +187,9 @@ export function createWorkspaceStore(): WorkspaceStore {
     }
     set.add(listener);
     return () => {
-      set?.delete(listener);
+      set.delete(listener);
+      // 最后一个监听者退订后移除空集合，避免无限多的 key 留下空 Set
+      if (set.size === 0) listeners.delete(key);
     };
   };
 

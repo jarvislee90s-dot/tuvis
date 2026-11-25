@@ -60,15 +60,23 @@ import {
 } from "./attachments";
 import { ApiError, fetchZcodeControl, postZcodeTakeover, uploadAttachment } from "./api";
 
-interface ZcodeControlPanelProps {
+interface ZcodeControlPanelBaseProps {
   /** 会话原 ID（服务端按它绑定 ZCode 会话；手机不自报 workspace） */
   sessionId: string;
-  /** T05：受控草稿（缺省时面板自持，与旧行为一致）。传入后草稿归会话工作区，
-   *  返回看板 / 切换 A→B→A 可恢复。 */
-  draftText?: string;
-  /** T05：草稿写回（与 MessageComposer 同签名，支持函数式更新） */
-  onDraftTextChange?: (value: import("react").SetStateAction<string>) => void;
 }
+
+/** T05：受控草稿只能是「值 + 写回」成对出现（union 拒绝半套 props）；
+ *  运行时只传一半时两者都忽略，退回面板内部 state。 */
+type ZcodeControlPanelDraftProps =
+  | { draftText?: undefined; onDraftTextChange?: undefined }
+  | {
+      /** 受控草稿值（传入后草稿归会话工作区，返回看板 / A→B→A 可恢复） */
+      draftText: string;
+      /** 草稿写回（与 MessageComposer 同签名，支持函数式更新） */
+      onDraftTextChange: (value: import("react").SetStateAction<string>) => void;
+    };
+
+type ZcodeControlPanelProps = ZcodeControlPanelBaseProps & ZcodeControlPanelDraftProps;
 
 /** 附件存储说明段落的 DOM id（aria-controls 的锚点；面板内唯一）。 */
 const ATTACH_HINT_ID = "zcode-attach-hint";
@@ -144,10 +152,15 @@ export default function ZcodeControlPanel({
     refreshLocalQueue,
   } = useZcodeControl(sessionId);
   // T05：可选受控草稿——父层（SessionDetail）传入会话工作区草稿时由它持有；
-  // 未传时沿用面板内部 state，既有用法零变化。
+  // 未传时沿用面板内部 state，既有用法零变化。半套 props（只值或只回调）一律
+  // 忽略，避免「显示受控值但写回落到内部 state」的假受控。
   const [localDraft, setLocalDraft] = useState("");
-  const draft = draftText ?? localDraft;
-  const setDraft = onDraftTextChange ?? setLocalDraft;
+  const controlledDraft =
+    draftText !== undefined && onDraftTextChange !== undefined
+      ? { draftText, onDraftTextChange }
+      : null;
+  const draft = controlledDraft?.draftText ?? localDraft;
+  const setDraft = controlledDraft?.onDraftTextChange ?? setLocalDraft;
   /**
    * `inputRouting.mode="choice"` + 非空队列：发送前必须让用户显式选择旧队列处置
    * （保留/清空/取消）。默认焦点在「保留」，清空是破坏性操作绝不默认。

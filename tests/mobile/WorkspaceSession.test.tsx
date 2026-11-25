@@ -5,14 +5,18 @@
 // 2. A→B→A 恢复 A 的草稿 / 滚动锚点 / 预览目标，且 B 看不到 A 的内容；
 // 3. B 活跃期间（含 10s 详情轮询拍）不对 A 发任何消息读取请求。
 //
-// 第二个用例用显式 store 挂载 SessionDetail，验证「恢复的预览目标已失效 →
-// 退回文件列表 + 可见 i18n 原因」的接线（纯函数校验单测在 workspace-state.test.ts）。
+// 后续用例用显式 store 挂载 SessionDetail，覆盖预览目标校验边界：
+// - 恢复的文件目标不在文件表 → 退回文件列表 + 可见 i18n 原因；
+// - 文件表拉取失败（degraded）不冒充权威空表；
+// - backToList=false 的直达链接目标不按文件表判死；
+// - previewInitialized 语义与「快照+写回」成对 props 守卫。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement, useCallback, useSyncExternalStore } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import SessionDetail from "@/mobile/SessionDetail";
 import {
+  createWorkspaceState,
   createWorkspaceStore,
   workspaceKey,
   type SerializablePreview,
@@ -339,7 +343,7 @@ describe("T05 工作区状态：A→B→A 恢复，预览开合不重拉消息",
 });
 
 // ============================================================
-// 用例 2：失效预览目标 → 退回文件列表 + 可见原因
+// 用例 2+：显式 store 挂载 SessionDetail（预览目标校验 / prop 守卫）
 // ============================================================
 
 function WorkspaceBoundDetail({
@@ -370,102 +374,134 @@ function WorkspaceBoundDetail({
   });
 }
 
-describe("T05 预览目标失效回退", () => {
-  it("恢复的文件目标不在当前文件表 → 回文件列表并显示中文原因", async () => {
-    const counters: Counters = { messagesBySession: {}, filesBySession: {} };
-    const { fileList } = {
-      // 只有 present.txt；store 里存的是 missing.txt
-      fileList: [{ path: "/tmp/present.txt" }],
-    };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = new URL(String(input), "http://localhost");
-        const sessionId = url.searchParams.get("session_id") ?? "";
-        if (url.pathname.endsWith("/m/api/v1/host")) {
-          return new Response(
-            JSON.stringify({
-              host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
-              enabledTools: [],
-              installedTools: ["claude"],
-            }),
-            { status: 200 }
-          );
-        }
-        if (url.pathname.endsWith("/session-messages")) {
-          counters.messagesBySession[sessionId] = (counters.messagesBySession[sessionId] ?? 0) + 1;
-          return new Response(
-            JSON.stringify({
-              messages: [
-                {
-                  seq: 0,
-                  role: "user",
-                  kind: "user",
-                  content: "回退用例消息",
-                  ts: 1,
-                  collapsed: false,
-                },
-              ],
-              truncated: false,
-            }),
-            { status: 200 }
-          );
-        }
-        if (url.pathname.endsWith("/session-files")) {
-          counters.filesBySession[sessionId] = (counters.filesBySession[sessionId] ?? 0) + 1;
-          return new Response(
-            JSON.stringify({
-              files: fileList.map((f) => ({
-                path: f.path,
-                lastSeq: 1,
-                lastTs: 1000,
-                hits: 1,
-                modified: true,
-              })),
-              truncated: false,
-            }),
-            { status: 200 }
-          );
-        }
-        if (url.pathname.endsWith("/file")) {
-          return new Response(JSON.stringify({ content: "内容", mime: "text/plain" }), {
-            status: 200,
-          });
-        }
-        if (url.pathname.endsWith("/session-subagents")) {
-          return new Response(JSON.stringify({ subagents: [] }), { status: 200 });
-        }
-        if (url.pathname.endsWith("/session-send-info")) {
-          return new Response(
-            JSON.stringify({ injectable: true, channels: ["tmux"], visibility: "realtime" }),
-            { status: 200 }
-          );
-        }
-        if (url.pathname.endsWith("/session-question")) {
-          return new Response(JSON.stringify({ available: false, questions: [] }), { status: 200 });
-        }
-        if (url.pathname.endsWith("/channel")) {
-          return new Response(JSON.stringify({ via: "direct", limited: false }), { status: 200 });
-        }
-        throw new Error(`unexpected fetch: ${url}`);
-      })
-    );
+interface DetailFetchOptions {
+  /** 成功文件表返回的路径（preview 校验的「权威名单」） */
+  files?: string[];
+  /** 文件表失败形态：http = 非 2xx；network = fetch reject */
+  filesFailure?: "http" | "network";
+}
 
+/** SessionDetail 独立渲染的确定性 fetch 分路；返回实际请求路径记录。 */
+function installDetailFetch(options: DetailFetchOptions = {}): string[] {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      calls.push(url.pathname);
+      if (url.pathname.endsWith("/m/api/v1/host")) {
+        return new Response(
+          JSON.stringify({
+            host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+            enabledTools: [],
+            installedTools: ["claude"],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname.endsWith("/session-messages")) {
+        return new Response(
+          JSON.stringify({
+            messages: [
+              {
+                seq: 0,
+                role: "user",
+                kind: "user",
+                content: "工作区消息",
+                ts: 1,
+                collapsed: false,
+              },
+            ],
+            truncated: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname.endsWith("/session-files")) {
+        if (options.filesFailure === "http") return new Response("no", { status: 500 });
+        if (options.filesFailure === "network") throw new TypeError("network down");
+        return new Response(
+          JSON.stringify({
+            files: (options.files ?? []).map((path) => ({
+              path,
+              lastSeq: 1,
+              lastTs: 1000,
+              hits: 1,
+              modified: true,
+            })),
+            truncated: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname.endsWith("/file")) {
+        return new Response(JSON.stringify({ content: "文件内容", mime: "text/plain" }), {
+          status: 200,
+        });
+      }
+      if (url.pathname.endsWith("/session-subagents")) {
+        return new Response(JSON.stringify({ subagents: [] }), { status: 200 });
+      }
+      if (url.pathname.endsWith("/session-subagent-messages")) {
+        return new Response(JSON.stringify({ messages: [], truncated: false, supported: true }), {
+          status: 200,
+        });
+      }
+      if (url.pathname.endsWith("/session-send-info")) {
+        return new Response(
+          JSON.stringify({ injectable: true, channels: ["tmux"], visibility: "realtime" }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname.endsWith("/session-question")) {
+        return new Response(JSON.stringify({ available: false, questions: [] }), { status: 200 });
+      }
+      if (url.pathname.endsWith("/session-approve-options")) {
+        return new Response(
+          JSON.stringify({
+            available: false,
+            options: [],
+            verifiedWith: "test",
+            currentVersion: null,
+            drift: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname.endsWith("/channel")) {
+        return new Response(JSON.stringify({ via: "direct", limited: false }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    })
+  );
+  return calls;
+}
+
+function storedPreview(overrides: Partial<SerializablePreview> = {}): SerializablePreview {
+  return {
+    sheet: "files",
+    open: { kind: "file", path: "/tmp/missing.txt" },
+    mode: "split-h",
+    backToList: true,
+    openSeq: 2,
+    ...overrides,
+  };
+}
+
+describe("T05 预览目标校验边界", () => {
+  it("恢复的文件目标（backToList=true）不在当前文件表 → 回文件列表并显示中文原因", async () => {
+    installDetailFetch({ files: ["/tmp/present.txt"] });
     const store = createWorkspaceStore();
     const session = sessionFixture("sess-stale", "proj-stale");
     const workspaceId = workspaceKey("https://test-host", session);
-    const stalePreview: SerializablePreview = {
-      sheet: "files",
-      open: { kind: "file", path: "/tmp/missing.txt" },
-      mode: "split-h",
-      backToList: true,
-      openSeq: 2,
-    };
-    store.update(workspaceId, { preview: stalePreview, previewInitialized: true });
+    store.update(workspaceId, {
+      preview: storedPreview({ open: { kind: "file", path: "/tmp/missing.txt" } }),
+      previewInitialized: true,
+    });
 
     render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
 
-    expect(await screen.findByText("回退用例消息")).toBeTruthy();
+    expect(await screen.findByText("工作区消息")).toBeTruthy();
     const notice = await screen.findByTestId("preview-stale-notice");
     expect(notice.textContent).toContain("原预览目标已失效");
     // 面板已退回文件列表（当前会话可用的文件仍在）
@@ -478,5 +514,102 @@ describe("T05 预览目标失效回退", () => {
     // 原因可手动关闭
     fireEvent.click(screen.getByTestId("preview-stale-dismiss"));
     await waitFor(() => expect(screen.queryByTestId("preview-stale-notice")).toBeNull());
+  });
+
+  it("文件表网络/HTTP 失败（degraded）不冒充权威空表：恢复的目标保留、无失效提示", async () => {
+    const store = createWorkspaceStore();
+    const session = sessionFixture("sess-degraded", "proj-degraded");
+    const workspaceId = workspaceKey("https://test-host", session);
+    const target = storedPreview({ open: { kind: "file", path: "/tmp/kept.txt" } });
+    store.update(workspaceId, { preview: target, previewInitialized: true });
+
+    // HTTP 500 与网络异常两种失败形态都走 api 的 degraded=true 分支
+    for (const failure of ["http", "network"] as const) {
+      const calls = installDetailFetch({ filesFailure: failure });
+      const view = render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
+      expect(await screen.findByText("工作区消息")).toBeTruthy();
+      // 等文件表请求真正完成（degraded 分支已落地）
+      await waitFor(() =>
+        expect(calls.filter((path) => path.endsWith("/session-files")).length).toBeGreaterThan(0)
+      );
+      await act(async () => {});
+      expect(screen.queryByTestId("preview-stale-notice")).toBeNull();
+      expect(screen.getByTestId("file-preview")).toBeTruthy();
+      expect(store.get(workspaceId).preview?.open).toEqual({ kind: "file", path: "/tmp/kept.txt" });
+      view.unmount();
+      cleanup();
+    }
+  });
+
+  it("直达链接（backToList=false）文件不在文件表：目标保留、不判失效", async () => {
+    installDetailFetch({ files: ["/tmp/present.txt"] });
+    const store = createWorkspaceStore();
+    const session = sessionFixture("sess-direct", "proj-direct");
+    const workspaceId = workspaceKey("https://test-host", session);
+    const target = storedPreview({
+      open: { kind: "file", path: "/tmp/only-in-message-body.txt" },
+      backToList: false,
+    });
+    store.update(workspaceId, { preview: target, previewInitialized: true });
+
+    render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
+
+    expect(await screen.findByText("工作区消息")).toBeTruthy();
+    expect(await screen.findByTestId("file-preview")).toBeTruthy();
+    // 文件表已成功落地；直达目标不在表里也不得被清掉
+    await act(async () => {});
+    expect(screen.queryByTestId("preview-stale-notice")).toBeNull();
+    expect(screen.getByTestId("preview-shell").getAttribute("data-open")).toBe("file");
+    expect(store.get(workspaceId).preview?.open).toEqual({
+      kind: "file",
+      path: "/tmp/only-in-message-body.txt",
+    });
+  });
+});
+
+describe("T05 previewInitialized 语义", () => {
+  it("未触碰的横屏默认不算用户选择；用户主动关闭后才固定为关闭", async () => {
+    installDetailFetch({ files: ["/tmp/present.txt"] });
+    installLandscapeMatchMedia();
+    const store = createWorkspaceStore();
+    const session = sessionFixture("sess-init", "proj-init");
+    const workspaceId = workspaceKey("https://test-host", session);
+
+    const first = render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
+    expect(await screen.findByText("工作区消息")).toBeTruthy();
+    expect(await screen.findByTestId("file-panel")).toBeTruthy();
+    // 方向默认只是呈现初值：不写 previewInitialized
+    expect(store.get(workspaceId).preview?.open).toEqual({ kind: "none" });
+    expect(store.get(workspaceId).previewInitialized).toBe(false);
+
+    // 用户主动关掉面板 → 固定为「关闭」
+    fireEvent.click(screen.getByTestId("file-panel-button"));
+    await waitFor(() => expect(store.get(workspaceId).preview).toBeNull());
+    expect(store.get(workspaceId).previewInitialized).toBe(true);
+    first.unmount();
+
+    // 返回同一会话：关闭状态保持（不会被方向默认重新撑开）
+    render(createElement(WorkspaceBoundDetail, { store, workspaceId, session }));
+    expect(await screen.findByText("工作区消息")).toBeTruthy();
+    expect(screen.queryByTestId("sheet-bar")).toBeNull();
+    expect(screen.getByTestId("file-panel-button").getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("T05 工作区 props 半套守卫", () => {
+  it("只传 workspace（缺写回）→ 两者都忽略，退回内建工作区", async () => {
+    installDetailFetch();
+    const session = sessionFixture("sess-half", "proj-half");
+    const external = { ...createWorkspaceState(), draft: "外部稿（不应被使用）" };
+    // 运行时模拟类型系统已拒绝的半套 props（union 之外的调用）
+    const misconfigured = { session, onBack: () => {}, workspace: external };
+    render(
+      createElement(SessionDetail, misconfigured as unknown as Parameters<typeof SessionDetail>[0])
+    );
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+    fireEvent.change(input, { target: { value: "内部草稿" } });
+    expect(input.value).toBe("内部草稿");
   });
 });

@@ -138,7 +138,7 @@ const POLL_FOLLOW_THRESHOLD_PX = 120;
  *  文件栏侧同步加 maxHeight = 100% - 该值，两处同源（常量单点） */
 const SPLIT_CONVERSATION_MIN_PX = 120;
 
-interface SessionDetailProps {
+interface SessionDetailBaseProps {
   /** 完整会话对象（Task 8 裁决：详情页需要 status 判定自动折叠、projectName 页头、
    *  agentType；比传 id+agentType 再反查简单） */
   session: Session;
@@ -148,11 +148,20 @@ interface SessionDetailProps {
    *  缺省时本组件内建临时 store（独立渲染 / 既有测试路径），状态仍按会话身份隔离
    *  但不跨组件卸载存活。 */
   workspaceKey?: string;
-  /** T05：当前会话的工作区快照（草稿 / 阅读锚点 / 预览目标 / 文件筛选 / 比例） */
-  workspace?: WorkspaceState;
-  /** T05：写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离） */
-  onWorkspaceChange?: (patch: Partial<WorkspaceState>) => void;
 }
+
+/** T05：工作区数据必须是「快照 + 写回」成对出现（union 拒绝半套 props）。
+ *  运行时再兜底一次：只传一半时两者都忽略，退回内建 store。 */
+type SessionDetailWorkspaceProps =
+  | { workspace?: undefined; onWorkspaceChange?: undefined }
+  | {
+      /** 当前会话的工作区快照（草稿 / 阅读锚点 / 预览目标 / 文件筛选 / 比例） */
+      workspace: WorkspaceState;
+      /** 写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离） */
+      onWorkspaceChange: (patch: Partial<WorkspaceState>) => void;
+    };
+
+type SessionDetailProps = SessionDetailBaseProps & SessionDetailWorkspaceProps;
 
 /** 预览区状态（T1 sheet 化，2026-10-09：原 list/file/subagent 三形联合的等价重构
  *  ——三形收敛为「看板 sheet + sheet 内选中态」）：
@@ -440,8 +449,10 @@ export default function SessionDetail({
     fallbackStoreRef.current = createWorkspaceStore();
   }
   const fallbackStore = fallbackStoreRef.current;
-  const fallbackWorkspaceKey = workspaceKey("local", session);
-  const activeWorkspaceKey = workspaceKeyProp ?? fallbackWorkspaceKey;
+  // 传了 workspaceKey 但没传数据对（半套 props）时，内建 store 也沿用该 key 口径，
+  // 避免出现「外部 key」与「local key」两套状态
+  const fallbackWorkspaceKey = workspaceKeyProp ?? workspaceKey("local", session);
+  const activeWorkspaceKey = fallbackWorkspaceKey;
   const fallbackSnapshot = useSyncExternalStore(
     useCallback(
       (onChange: () => void) => fallbackStore.subscribe(fallbackWorkspaceKey, onChange),
@@ -452,12 +463,17 @@ export default function SessionDetail({
       [fallbackStore, fallbackWorkspaceKey]
     )
   );
-  const workspaceState: WorkspaceState = workspace ?? fallbackSnapshot;
+  // 成对守卫：快照与写回必须同时提供；只传一半时两者都忽略，退回内建 store
+  const externalWorkspace =
+    workspace !== undefined && onWorkspaceChange !== undefined
+      ? { workspace, onWorkspaceChange }
+      : null;
+  const workspaceState: WorkspaceState = externalWorkspace?.workspace ?? fallbackSnapshot;
   const fallbackUpdateWorkspace = useCallback(
     (patch: Partial<WorkspaceState>) => fallbackStore.update(fallbackWorkspaceKey, patch),
     [fallbackStore, fallbackWorkspaceKey]
   );
-  const updateWorkspace = onWorkspaceChange ?? fallbackUpdateWorkspace;
+  const updateWorkspace = externalWorkspace?.onWorkspaceChange ?? fallbackUpdateWorkspace;
   /** 最新写回口（滚动节流计时器 / 卸载 flush 用，避免闭包拿到旧 key 的回调） */
   const updateWorkspaceRef = useRef(updateWorkspace);
   useEffect(() => {
@@ -1361,8 +1377,11 @@ export default function SessionDetail({
         if (!alive) return;
         setFileEntries(pg.files);
         setFileTruncated(pg.truncated);
-        // 成功载荷标记（预览校验只认本会话本档位的成功拉取；静默失败不改标记）
-        setFilesLoadedFor(`${session.agentType}:${session.id}|${fileScope}`);
+        // 成功载荷标记（预览校验只认本会话本档位的**非降级**成功拉取；
+        // degraded=true = 网络/HTTP 失败伪造的空表，不能当权威名单用）
+        if (!pg.degraded) {
+          setFilesLoadedFor(`${session.agentType}:${session.id}|${fileScope}`);
+        }
       })
       .finally(() => {
         if (alive) setFileLoading(false);
@@ -1422,10 +1441,17 @@ export default function SessionDetail({
   // 预览目标有效性（T05）：文件/子 agent 名单**本会话成功落地**后校验存下来的
   // 目标；目标已消失 → 退回文件列表并显示可见原因（绝不继续指向不存在的对象）。
   // 失败/旧会话载荷不参与校验（filesLoadedFor / subagentLoadedFor 双门）。
+  // 文件目标只在 backToList=true（来源=文件列表）时校验：消息正文/计划文件直达的
+  // 目标（backToList=false）可能本来就不在 /session-files 表里，不能用表判死。
+  // 子 agent 目标始终校验（id 来自权威名单）。
   useEffect(() => {
     if (!previewValidationPendingRef.current) return;
     if (preview === null || preview.open.kind === "none") return;
     if (preview.open.kind === "file") {
+      if (!preview.backToList) {
+        previewValidationPendingRef.current = false;
+        return;
+      }
       if (filesLoadedFor !== `${currentSessionIdentity}|${fileScope}`) return;
     } else if (subagentLoadedFor !== currentSessionIdentity || subagentList === null) {
       return;
