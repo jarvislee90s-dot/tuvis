@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Archive, Languages, Moon, Power, Sun, Volume2, VolumeX } from "lucide-react";
+import {
+  Archive,
+  ChevronRight,
+  Folder,
+  Languages,
+  Moon,
+  Power,
+  Sun,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import CreateSessionSheet from "./CreateSessionSheet";
 import logoLight from "./assets/logo-light.png";
 import logoDark from "./assets/logo-dark.png";
@@ -20,10 +30,17 @@ import {
   filterEnabledTools,
   formatRelativeTime,
   formatTransition,
+  sessionIdentityKey,
   sortChipsByActivity,
-  sortSessions,
   type ToolFilter,
 } from "./board-logic";
+import {
+  DEFAULT_BOARD_VIEW,
+  projectBoardView,
+  type BoardDensity,
+  type BoardSort,
+  type BoardViewMode,
+} from "./board-view";
 import { ToolIcon } from "@/components/common/ToolIcon";
 import {
   directionKey,
@@ -53,6 +70,20 @@ const BANNER_TTL_MS = 4000;
 /** 同屏横幅上限：突发跃迁（批量会话同时变化）时不淹没会话列表 */
 const MAX_BANNERS = 3;
 
+// ==== T03 看板视图控件（三种排序 × 两种密度）====
+// 可见标签沿用规格/ demo 的短标签；分组可达名说明这一组控件在控制什么。
+const BOARD_SORTS: readonly BoardSort[] = ["time", "project", "status"];
+const BOARD_DENSITIES: readonly BoardDensity[] = ["full", "compact"];
+const SORT_LABEL_KEYS: Record<BoardSort, string> = {
+  time: "mobile.board.sortTime",
+  project: "mobile.board.sortProject",
+  status: "mobile.board.sortStatus",
+};
+const DENSITY_LABEL_KEYS: Record<BoardDensity, string> = {
+  full: "mobile.board.densityFull",
+  compact: "mobile.board.densityCompact",
+};
+
 // ==== F2a/F2b（终审发现 C / 决策 4）：提醒三件套的静默门与同方向节流 ====
 // 节流/记账口径抽在 @/lib/notification-throttle（桌面 useNotification 与本组件
 // 双端同源，零依赖可进移动 bundle）
@@ -76,9 +107,8 @@ interface PendingArchive {
   confirmed: boolean;
 }
 
-function boardSessionKey(session: Pick<Session, "agentType" | "id">): string {
-  return `${session.agentType}:${session.id}`;
-}
+/** 看板会话/归档的稳定键：与 board-logic / board-view 共用 `${agentType}:${id}` 口径 */
+const boardSessionKey = sessionIdentityKey;
 
 function applyPendingArchives(
   snapshot: SessionsResponse,
@@ -174,6 +204,11 @@ export default function Board({
   // PATH 探测）。null = host 未到（与 enabledTools 同竞态口径，不猜）
   const [installedTools, setInstalledTools] = useState<Set<string> | null>(null);
   const [filter, setFilter] = useState<ToolFilter>("all");
+  // T03 看板呈现模式：排序与密度互相独立；首用默认「按时间 + 完整卡片」。
+  // 本任务只做会话内本地状态（不落盘）；T04 接浏览器偏好持久化与置顶/组序。
+  const [viewMode, setViewMode] = useState<BoardViewMode>(DEFAULT_BOARD_VIEW);
+  // 项目组折叠：本地视图状态（不入库、不影响数据与筛选）。key = 归一化完整目录。
+  const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
   // P8e 多行折叠：chips 内容超一行时折叠为一行 + 展开/收起按钮（无溢出无按钮）。
   // chipsExpanded 跨溢出周期保留（Minor ③ 行为与注释对齐）：溢出消失时按钮隐藏但展开态
   // 不回写——内容本就放得下，保持展开无副作用；下次溢出时沿用用户上次的选择
@@ -624,7 +659,10 @@ export default function Board({
     };
   }, []);
 
-  const sessions = data ? sortSessions(filterByAgent(data.sessions, filter)) : [];
+  // T03 投影：工具过滤（既有）→ 排序/分组纯函数。排序/密度切换只重算这份内存视图，
+  // 不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
+  const filteredSessions = data ? filterByAgent(data.sessions, filter) : [];
+  const boardView = projectBoardView(filteredSessions, viewMode);
   // 语言按钮可达名/悬浮提示（g4）：描述「点下去切到什么」的动作（随当前语言翻转），
   // 文案出自 mobile.language.* 双语键；当前语言另有按钮内短码可见
   const langToggleLabel = i18n.t(
@@ -638,7 +676,16 @@ export default function Board({
       ? "shrink-0 rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
       : "shrink-0 rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 py-1 text-xs text-[var(--mut)]";
   // 过滤后无卡但总量不为 0 时，提示归因于过滤条件而非"真的没会话"
-  const filteredOut = data !== null && data.totalCount > 0 && sessions.length === 0;
+  const filteredOut = data !== null && data.totalCount > 0 && filteredSessions.length === 0;
+
+  const toggleProjectCollapsed = (key: string) => {
+    setCollapsedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   // P8d/P8e chips 集合（竞态收敛）：
   // - host 未到（enabledTools=null）→ 只有「全部」（不猜全量八工具）
@@ -684,8 +731,214 @@ export default function Board({
     return () => window.removeEventListener("resize", measure);
   }, [chipsSignature]);
 
+  // ==== T03 会话呈现：完整卡片（原四行）与紧凑一行，共用状态/未读/操作入口 ====
+  // 状态徽标：等待与未读可同时出现；紧凑列表用行内小徽标替代独立状态行。
+  const renderStatusBadge = (s: Session, compact = false) => (
+    <span
+      className={`${
+        compact ? "inline-flex shrink-0" : "mt-2 inline-flex"
+      } items-center gap-1.5 rounded-full font-medium ${
+        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2.5 py-0.5 text-[11px]"
+      } ${BADGE_CLASS[STATUS_COLOR_KIND[s.status]]}`}
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full bg-current ${
+          s.status === "waiting" ? "animate-pulse" : ""
+        }`}
+      />
+      {i18n.t(STATUS_LABEL_KEYS[s.status])}
+      {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
+    </span>
+  );
+
+  // 关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀进历史）；
+  // APP=软归档（任意状态可归档、不自动回归，可从历史页移回）。
+  // stopPropagation 防触发整行/整卡点击进详情。
+  const renderCloseAction = (s: Session, iconSize: number) => {
+    const label = i18n.t(
+      s.form === "cli" ? "mobile.board.closeTerminalAria" : "mobile.board.archiveAria"
+    );
+    return (
+      <button
+        type="button"
+        data-testid={`card-close-${s.id}`}
+        aria-label={label}
+        title={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleCardClose(s);
+        }}
+        className="shrink-0 rounded-full p-1 text-[var(--mut)] transition-opacity hover:opacity-70"
+      >
+        {s.form === "cli" ? <Power size={iconSize} /> : <Archive size={iconSize} />}
+      </button>
+    );
+  };
+
+  // 完整卡片 = 原四行结构（工具行 / 会话名 / 最新消息 / 状态），品牌点缀与操作原样保留
+  const renderSessionCard = (s: Session) => {
+    const edge =
+      theme === "dark" ? TOOL_BRAND_COLORS_DARK[s.agentType] : TOOL_BRAND_COLORS[s.agentType];
+    return (
+      <li
+        key={`${s.agentType}-${s.id}`}
+        data-testid={`session-${s.agentType}-${s.id}`}
+        data-session-key={boardSessionKey(s)}
+        onClick={onOpenSession ? () => onOpenSession(s) : undefined}
+        className={`relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
+          accent === "edge" ? "pl-4" : ""
+        } ${onOpenSession ? "cursor-pointer" : ""}`}
+        style={{
+          borderColor:
+            accent === "tint" ? `color-mix(in srgb, ${edge} 28%, var(--cb))` : "var(--cb)",
+          background:
+            accent === "tint" ? `color-mix(in srgb, ${edge} 7%, var(--cbg))` : "var(--cbg)",
+          boxShadow: "var(--sh)",
+        }}
+      >
+        {/* 品牌点缀（外观配置器四式）：左彩檐（默认）/ 顶部细线 / 淡底渲染（上两行 style）/ 无檐 */}
+        {accent === "edge" && (
+          <span
+            aria-hidden
+            className="absolute inset-y-0 left-0 w-1"
+            style={{ background: edge }}
+          />
+        )}
+        {accent === "top" && (
+          <span
+            aria-hidden
+            className="absolute inset-x-0 top-0 h-[2.5px]"
+            style={{ background: edge }}
+          />
+        )}
+        <div className="flex items-center gap-2">
+          {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
+          <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
+          <span className="shrink-0 text-sm font-semibold">
+            {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
+          </span>
+          <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
+          <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
+            {formatRelativeTime(s.lastActivityAt, now)}
+          </span>
+          {renderCloseAction(s, 13)}
+        </div>
+        <p className="mt-1 truncate text-sm font-semibold">
+          {s.title ?? i18n.t("mobile.board.untitled")}
+        </p>
+        {s.lastMessage && (
+          <p className="mt-0.5 truncate text-xs text-[var(--mut)]">{s.lastMessage}</p>
+        )}
+        {renderStatusBadge(s)}
+      </li>
+    );
+  };
+
+  // 紧凑一行：项目排序时项目名在组标题（showProject=false），其余排序在副行显示项目。
+  // 行内保留状态+未读徽标、时间与关闭/归档操作；等待与未读可同时呈现。
+  const renderCompactRow = (s: Session, showProject: boolean) => {
+    const tool = i18n.t(TOOL_LABEL_KEYS[s.agentType]);
+    const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
+    return (
+      <li
+        key={`${s.agentType}-${s.id}`}
+        data-testid={`session-${s.agentType}-${s.id}`}
+        data-session-key={boardSessionKey(s)}
+        onClick={onOpenSession ? () => onOpenSession(s) : undefined}
+        className={`flex items-center gap-2 border-b border-[var(--stroke-subtle)] px-2.5 py-2 last:border-b-0 ${
+          onOpenSession ? "cursor-pointer" : ""
+        }`}
+      >
+        <ToolIcon toolId={s.agentType} size={16} className="shrink-0" />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium">
+            {s.title ?? i18n.t("mobile.board.untitled")}
+          </p>
+          <p className="truncate text-[11px] text-[var(--mut)]">{meta}</p>
+        </div>
+        {renderStatusBadge(s, true)}
+        <span className="shrink-0 font-mono text-[11px] text-[var(--mut)]">
+          {formatRelativeTime(s.lastActivityAt, now)}
+        </span>
+        {renderCloseAction(s, 12)}
+      </li>
+    );
+  };
+
+  // 项目组：标题可折叠（aria-expanded + 明确的收起/展开可达名），折叠只影响本地渲染
+  const renderProjectGroup = (section: (typeof boardView.sections)[number]) => {
+    const collapsed = collapsedProjects.has(section.key);
+    const label = section.label ?? i18n.t("mobile.board.ungrouped");
+    const testKey = section.projectPath ?? "ungrouped";
+    return (
+      <section key={section.key} data-testid={`project-group-${testKey}`}>
+        <button
+          type="button"
+          data-testid={`project-group-toggle-${testKey}`}
+          aria-expanded={!collapsed}
+          aria-label={i18n.t(
+            collapsed ? "mobile.board.expandProjectAria" : "mobile.board.collapseProjectAria",
+            { project: label }
+          )}
+          onClick={() => toggleProjectCollapsed(section.key)}
+          className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left"
+        >
+          <ChevronRight
+            size={13}
+            aria-hidden="true"
+            className={`shrink-0 text-[var(--mut)] transition-transform ${
+              collapsed ? "" : "rotate-90"
+            }`}
+          />
+          <Folder size={13} aria-hidden="true" className="shrink-0 text-[var(--mut)]" />
+          <span className="truncate text-xs font-semibold text-[var(--tx)]">{label}</span>
+          <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
+            {section.sessions.length}
+          </span>
+        </button>
+        {!collapsed &&
+          (viewMode.density === "full" ? (
+            <ul className="mt-1.5 space-y-2.5" data-density="full">
+              {section.sessions.map(renderSessionCard)}
+            </ul>
+          ) : (
+            <ul
+              className="mt-1 overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+              data-density="compact"
+            >
+              {section.sessions.map((s) => renderCompactRow(s, false))}
+            </ul>
+          ))}
+      </section>
+    );
+  };
+
+  const renderBoardSections = () => {
+    if (viewMode.sort === "project") {
+      return (
+        <div className="space-y-2" data-testid="project-groups">
+          {boardView.sections.map(renderProjectGroup)}
+        </div>
+      );
+    }
+    const visible = boardView.sections[0]?.sessions ?? [];
+    return viewMode.density === "full" ? (
+      <ul className="space-y-2.5" data-testid="board-list" data-density="full">
+        {visible.map(renderSessionCard)}
+      </ul>
+    ) : (
+      <ul
+        className="overflow-hidden rounded-[var(--rr)] border border-[var(--stroke)] bg-[var(--cbg)]"
+        data-testid="board-list"
+        data-density="compact"
+      >
+        {visible.map((s) => renderCompactRow(s, true))}
+      </ul>
+    );
+  };
+
   return (
-    <div className="min-h-screen bg-[var(--pg)] px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]">
+    <div className="surface-board min-h-screen px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]">
       {/* 品牌行（P8a+P8b 常驻改）：logo + Tuvis 常驻（不随 host 拉取成败进退）；
           版本号与本机名仍依赖 host，未拉到时静默隐藏。
           logo 双份随主题切换（亮色用浅底版、暗色用深底版，dark: 变体与全站约定一致） */}
@@ -839,110 +1092,55 @@ export default function Board({
         )}
       </div>
 
-      {sessions.length === 0 ? (
+      {/* T03 两个独立分段控件（工具 chips 行之下、列表之上）：排序与密度互不影响，
+          切换只改本地视图状态；当前工具过滤、会话选中与滚动容器均保留。
+          role=group + aria-label 给读屏器提供「这一组按钮在控制什么」，
+          aria-pressed 表达当前选中（T01 .ui-tab 提供选中底/边/字重与键盘焦点）。 */}
+      <div className="mb-3 flex flex-wrap items-center gap-2" data-testid="board-view-controls">
+        <div
+          role="group"
+          aria-label={i18n.t("mobile.board.sortGroupAria")}
+          className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--stroke)] bg-[var(--control-fill)] p-[3px]"
+        >
+          {BOARD_SORTS.map((sort) => (
+            <button
+              key={sort}
+              type="button"
+              data-testid={`board-sort-${sort}`}
+              aria-pressed={viewMode.sort === sort}
+              onClick={() => setViewMode((prev) => ({ ...prev, sort }))}
+              className="ui-tab"
+            >
+              {i18n.t(SORT_LABEL_KEYS[sort])}
+            </button>
+          ))}
+        </div>
+        <div
+          role="group"
+          aria-label={i18n.t("mobile.board.densityGroupAria")}
+          className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--stroke)] bg-[var(--control-fill)] p-[3px]"
+        >
+          {BOARD_DENSITIES.map((density) => (
+            <button
+              key={density}
+              type="button"
+              data-testid={`board-density-${density}`}
+              aria-pressed={viewMode.density === density}
+              onClick={() => setViewMode((prev) => ({ ...prev, density }))}
+              className="ui-tab"
+            >
+              {i18n.t(DENSITY_LABEL_KEYS[density])}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {filteredSessions.length === 0 ? (
         <p className="py-16 text-center text-sm text-[var(--mut)]">
           {filteredOut ? i18n.t("mobile.board.filteredEmpty") : i18n.t("mobile.board.empty")}
         </p>
       ) : (
-        <ul className="space-y-2.5">
-          {sessions.map((s) => {
-            const edge =
-              theme === "dark"
-                ? TOOL_BRAND_COLORS_DARK[s.agentType]
-                : TOOL_BRAND_COLORS[s.agentType];
-            return (
-              <li
-                key={`${s.agentType}-${s.id}`}
-                onClick={onOpenSession ? () => onOpenSession(s) : undefined}
-                className={`relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
-                  accent === "edge" ? "pl-4" : ""
-                } ${onOpenSession ? "cursor-pointer" : ""}`}
-                style={{
-                  borderColor:
-                    accent === "tint" ? `color-mix(in srgb, ${edge} 28%, var(--cb))` : "var(--cb)",
-                  background:
-                    accent === "tint" ? `color-mix(in srgb, ${edge} 7%, var(--cbg))` : "var(--cbg)",
-                  boxShadow: "var(--sh)",
-                }}
-              >
-                {/* 品牌点缀（外观配置器四式，spec §5）：左彩檐（默认）/ 顶部细线 /
-                  淡底渲染（上两行 style）/ 无檐。识别色查台账两表（夜间黑系自动
-                  切换为提亮灰阶，见台账「夜间皮肤处理规则」） */}
-                {accent === "edge" && (
-                  <span
-                    aria-hidden
-                    className="absolute inset-y-0 left-0 w-1"
-                    style={{ background: edge }}
-                  />
-                )}
-                {accent === "top" && (
-                  <span
-                    aria-hidden
-                    className="absolute inset-x-0 top-0 h-[2.5px]"
-                    style={{ background: edge }}
-                  />
-                )}
-                {/* 主行（P8c 定稿）：工具图标+工具名+项目名 … 相对时长（mono）+ 关闭/归档开关。
-                  状态从行尾裸圆点升级为标题行下的「点+文字」淡底徽标 */}
-                <div className="flex items-center gap-2">
-                  {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
-                  <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
-                  <span className="shrink-0 text-sm font-semibold">
-                    {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
-                  </span>
-                  <span className="truncate text-xs text-[var(--mut)]">{s.projectName}</span>
-                  <span className="ml-auto shrink-0 font-mono text-[11px] text-[var(--mut)]">
-                    {formatRelativeTime(s.lastActivityAt, now)}
-                  </span>
-                  {/* 关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀进历史）；
-                    APP=软归档（等同桌面端叉掉：任意状态可归档、不自动回归，可从
-                    历史页移回）。stopPropagation 防触发卡片点击进详情 */}
-                  <button
-                    type="button"
-                    data-testid={`card-close-${s.id}`}
-                    aria-label={i18n.t(
-                      s.form === "cli"
-                        ? "mobile.board.closeTerminalAria"
-                        : "mobile.board.archiveAria"
-                    )}
-                    title={i18n.t(
-                      s.form === "cli"
-                        ? "mobile.board.closeTerminalAria"
-                        : "mobile.board.archiveAria"
-                    )}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleCardClose(s);
-                    }}
-                    className="shrink-0 rounded-full p-1 text-[var(--mut)] transition-opacity hover:opacity-70"
-                  >
-                    {s.form === "cli" ? <Power size={13} /> : <Archive size={13} />}
-                  </button>
-                </div>
-                {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
-                <p className="mt-1 truncate text-sm font-semibold">
-                  {s.title ?? i18n.t("mobile.board.untitled")}
-                </p>
-                {s.lastMessage && (
-                  <p className="mt-0.5 truncate text-xs text-[var(--mut)]">{s.lastMessage}</p>
-                )}
-                <span
-                  className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    BADGE_CLASS[STATUS_COLOR_KIND[s.status]]
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full bg-current ${
-                      s.status === "waiting" ? "animate-pulse" : ""
-                    }`}
-                  />
-                  {i18n.t(STATUS_LABEL_KEYS[s.status])}
-                  {s.unread ? i18n.t("mobile.board.unreadSuffix") : ""}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
+        renderBoardSections()
       )}
 
       {/* 新建会话面板（Phase C C11）：全屏浮层。受管名单（P8d host 载荷）+ 安装探测

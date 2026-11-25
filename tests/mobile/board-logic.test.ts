@@ -60,13 +60,15 @@ describe("board-logic 排序（等待 → 运行 → 空闲，同级 lastActivit
       makeSession({ id: "compacting", status: "compacting", lastActivityAt: t }),
     ];
     const sorted = sortSessions(input);
+    // 同级且同一时间：T03 起按稳定会话身份 `${agentType}:${id}` 升序决定次序
+    // （规范 §2.2「相同时间按稳定会话身份确定次序」）；状态优先级不变。
     expect(sorted.map((s) => s.id)).toEqual([
       "waiting",
+      "compacting",
       "processing",
       "thinking",
-      "compacting",
-      "idle",
       "finished",
+      "idle",
     ]);
   });
 

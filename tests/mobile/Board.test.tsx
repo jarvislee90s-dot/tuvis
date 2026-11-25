@@ -1113,9 +1113,10 @@ describe("Board 主题切换（P8f）", () => {
     const { container } = render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
     await advance(0);
     // 2026-10-05 Token 化：底色双态由语义变量 --pg/--cbg 承载（mobile.css 六皮肤表），
-    // 组件不再写死 bg-white/dark: 前缀。最小锁 = 根容器与卡片消费 Token 类
+    // 组件不再写死 bg-white/dark: 前缀。T03 起看板承载面消费 T01 的 .surface-board
+    // 角色类（--surface-board 由 --pg 派生），根容器与卡片仍走 Token。
     const root = container.querySelector("div.min-h-screen") as HTMLElement;
-    expect(root.className).toContain("bg-[var(--pg)]");
+    expect(root.className).toContain("surface-board");
     expect(root.className).toContain("[font-family:var(--font-ui)]");
     // 卡片同理：卡底 Token + 台账圆角档位
     const card = container.querySelector("ul > li") as HTMLElement;
@@ -1460,5 +1461,236 @@ describe("Board 卡片关闭/归档开关", () => {
     emitFrame("transition", transitionEvent({ sessionId: "unknown-1" }));
     await advance(0);
     expect(sessionsCalls).toBeGreaterThan(before);
+  });
+});
+
+// ==== T03：三种排序 × 两种密度 × 项目分组 ====
+// 任务书夹具：旧等待 A、新空闲 B、同目录跨工具 C（路径带尾斜杠）、同名异目录 D、
+// 无有效目录 E。默认按时间，B 必须排在 A 之前；按状态时 A 在 B 之前。
+describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
+  const A = chipSession({
+    id: "a",
+    agentType: "claude",
+    status: "waiting",
+    lastActivityAt: "2026-11-20T10:00:00Z",
+    projectName: "alpha",
+    projectPath: "/work/alpha",
+    title: "Old waiting A",
+    lastMessage: "waiting preview",
+  });
+  const B = chipSession({
+    id: "b",
+    agentType: "codex",
+    status: "idle",
+    lastActivityAt: "2026-11-20T12:00:00Z",
+    projectName: "beta",
+    projectPath: "/work/beta",
+    title: "New idle B",
+    lastMessage: "idle preview",
+  });
+  const C = chipSession({
+    id: "c",
+    agentType: "codex",
+    status: "idle",
+    lastActivityAt: "2026-11-20T11:00:00Z",
+    projectName: "alpha",
+    projectPath: "/work/alpha/",
+    title: "Same dir C",
+  });
+  const D = chipSession({
+    id: "d",
+    agentType: "opencode",
+    status: "idle",
+    lastActivityAt: "2026-11-20T09:00:00Z",
+    projectName: "alpha",
+    projectPath: "/other/alpha",
+    title: "Same name D",
+  });
+  const E = chipSession({
+    id: "e",
+    agentType: "kimi",
+    status: "waiting",
+    lastActivityAt: "2026-11-20T08:00:00Z",
+    projectName: "misc",
+    projectPath: "   ",
+    title: "No valid path E",
+    unread: true,
+  });
+  const VIEW_SESSIONS: Session[] = [B, D, A, E, C];
+
+  /** DOM 顺序的稳定会话 key（卡片与紧凑行共用 data-session-key） */
+  function keysInDom(): string[] {
+    return Array.from(document.querySelectorAll("[data-session-key]")).map(
+      (el) => el.getAttribute("data-session-key") ?? ""
+    );
+  }
+
+  async function renderWith(
+    sessions: Session[],
+    onOpenHistory: () => void = () => {},
+    enabled: string[] = ["claude", "codex", "opencode", "kimi"]
+  ) {
+    installSse(sessionsWith(sessions));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => (url === "/m/api/v1/host" ? okHost(enabled) : okSessions(0)))
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={onOpenHistory} />);
+    await advance(0);
+  }
+
+  it("默认按时间 + 完整卡片：新的空闲 B 在旧的等待 A 之前，四行卡片与顶部入口保留", async () => {
+    const onOpenHistory = vi.fn();
+    await renderWith(VIEW_SESSIONS, onOpenHistory);
+    expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-full")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-list")).toHaveAttribute("data-density", "full");
+    // 时间降序：B(12:00) → C(11:00) → A(10:00) → D(09:00) → E(08:00)
+    expect(keysInDom()).toEqual(["codex:b", "codex:c", "claude:a", "opencode:d", "kimi:e"]);
+    // 完整卡片保留：会话名、最新消息摘要、状态徽标
+    const bCard = screen.getByTestId("session-codex-b");
+    expect(within(bCard).getByText("New idle B")).toBeInTheDocument();
+    expect(within(bCard).getByText("idle preview")).toBeInTheDocument();
+    expect(within(bCard).getByText("空闲")).toBeInTheDocument();
+    // 顶部新建/历史入口仍在（手机宽度可继续点击）
+    expect(screen.getByTestId("create-open")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "历史会话" }));
+    expect(onOpenHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it("两个分段控件独立：切换排序保留密度与工具过滤，切换密度保留排序", async () => {
+    await renderWith([A, B], () => {}, ["claude", "codex"]);
+    // 先按 Claude 过滤
+    fireEvent.click(
+      within(screen.getByTestId("tool-chips")).getByText("Claude").closest("button") as HTMLElement
+    );
+    expect(screen.getByTestId("session-claude-a")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
+
+    // 切项目排序：密度仍完整，Claude chip 仍选中，过滤结果不丢
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("board-density-full")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(screen.getByTestId("tool-chips")).getByText("Claude").closest("button")
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("session-claude-a")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
+
+    // 切紧凑：项目排序保留，过滤仍生效，列表变为一行式
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(screen.getByTestId("project-group-/work/alpha")).getByText("Claude")
+    ).toBeInTheDocument();
+    expect(keysInDom()).toEqual(["claude:a"]);
+
+    // 再切回时间：密度保持紧凑
+    fireEvent.click(screen.getByTestId("board-sort-time"));
+    expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-list")).toHaveAttribute("data-density", "compact");
+  });
+
+  it("紧凑字段随排序变化：项目排序把项目移到组标题，其他排序行内显示项目", async () => {
+    await renderWith(VIEW_SESSIONS);
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+
+    // 按时间：行 = 工具 · 项目 + 会话名 + 时间
+    const timeRow = screen.getByTestId("session-claude-a");
+    expect(within(timeRow).getByText("Old waiting A")).toBeInTheDocument();
+    expect(timeRow.textContent).toContain("Claude");
+    expect(timeRow.textContent).toContain("alpha");
+    expect(timeRow.querySelector("span.font-mono")?.textContent).toBeTruthy();
+
+    // 按项目：组标题显示项目；组内行只显示工具，不重复项目
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    const alphaGroup = screen.getByTestId("project-group-/work/alpha");
+    expect(within(alphaGroup).getByText("alpha")).toBeInTheDocument();
+    const projectRow = screen.getByTestId("session-claude-a");
+    expect(within(projectRow).getByText("Old waiting A")).toBeInTheDocument();
+    expect(projectRow.textContent).toContain("Claude");
+    expect(projectRow.textContent).not.toContain("alpha");
+    expect(projectRow.querySelector("span.font-mono")?.textContent).toBeTruthy();
+
+    // 按状态：A/E（等待）在 B/C/D（空闲）之前；字段沿用时间排序的紧凑字段
+    fireEvent.click(screen.getByTestId("board-sort-status"));
+    expect(keysInDom()).toEqual(["claude:a", "kimi:e", "codex:b", "codex:c", "opencode:d"]);
+    const statusRow = screen.getByTestId("session-claude-a");
+    expect(statusRow.textContent).toContain("Claude");
+    expect(statusRow.textContent).toContain("alpha");
+
+    // 等待与未读可同时呈现
+    const unreadWaitingRow = screen.getByTestId("session-kimi-e");
+    expect(unreadWaitingRow.textContent).toContain("等待操作");
+    expect(unreadWaitingRow.textContent).toContain("未读");
+  });
+
+  it("项目组可折叠：aria-expanded 切换、组内行退出/恢复 DOM，且会话不重不漏", async () => {
+    await renderWith(VIEW_SESSIONS);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(keysInDom()).toHaveLength(5);
+    expect(new Set(keysInDom()).size).toBe(5);
+
+    const alphaToggle = screen.getByTestId("project-group-toggle-/work/alpha");
+    expect(alphaToggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(alphaToggle);
+    expect(alphaToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("session-claude-a")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("session-codex-c")).not.toBeInTheDocument();
+    expect(screen.getByTestId("session-codex-b")).toBeInTheDocument();
+    expect(screen.getByTestId("session-opencode-d")).toBeInTheDocument();
+    expect(screen.getByTestId("session-kimi-e")).toBeInTheDocument();
+
+    // 再展开：alpha 组两行恢复，整体仍是 5 条唯一会话
+    fireEvent.click(alphaToggle);
+    expect(alphaToggle).toHaveAttribute("aria-expanded", "true");
+    expect(keysInDom()).toHaveLength(5);
+    expect(new Set(keysInDom()).size).toBe(5);
+    // 同名不同目录仍是独立组（组标题都叫 alpha，key 不同）
+    expect(screen.getByTestId("project-group-/other/alpha")).toBeInTheDocument();
+  });
+
+  it("切换排序/密度不触发额外网络读取、不改变 lastActivityAt、不重连 SSE", async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      url === "/m/api/v1/host" ? okHost(["claude", "codex"]) : okSessions(0)
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    installSse(sessionsWith([A, B]));
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+    const callsAfterLoad = fetchMock.mock.calls.length;
+    const times = [A.lastActivityAt, B.lastActivityAt];
+    const connections = MockEventSource.instances.length;
+
+    for (const testId of [
+      "board-sort-project",
+      "board-density-compact",
+      "board-sort-status",
+      "board-density-full",
+      "board-sort-time",
+    ]) {
+      fireEvent.click(screen.getByTestId(testId));
+    }
+    await advance(0);
+
+    expect(fetchMock.mock.calls.length).toBe(callsAfterLoad);
+    expect(MockEventSource.instances).toHaveLength(connections);
+    expect([A.lastActivityAt, B.lastActivityAt]).toEqual(times);
+  });
+
+  it("空看板仍显示两个控件与既有空态", async () => {
+    installSse(okSessions(0));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => (url === "/m/api/v1/host" ? okHost([]) : okSessions(0)))
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+    expect(screen.getByTestId("board-view-controls")).toBeInTheDocument();
+    expect(screen.getByText("暂无会话")).toBeInTheDocument();
+    expect(screen.queryByTestId("board-list")).not.toBeInTheDocument();
   });
 });

@@ -96,7 +96,24 @@ const STATUS_PRIORITY: Record<SessionStatus, number> = {
   finished: 2,
 };
 
-/** 等待 → 运行 → 空闲；同级内按 lastActivityAt 降序（最近活跃在前）。不改入参。 */
+/** 稳定会话身份：id 只在工具内唯一，跨工具可能撞 id（看板/归档/置顶共用一个键口径）。
+ *  T03 起同时作为排序的同值决定性次序（规范 §2.2「相同时间按稳定会话身份确定次序」）。 */
+export function sessionIdentityKey(session: Pick<Session, "agentType" | "id">): string {
+  return `${session.agentType}:${session.id}`;
+}
+
+/** 稳定身份升序比较（locale 无关的纯字符串比较，保证跨设备/跨语言一致） */
+function compareIdentity(
+  a: Pick<Session, "agentType" | "id">,
+  b: Pick<Session, "agentType" | "id">
+): number {
+  const ka = sessionIdentityKey(a);
+  const kb = sessionIdentityKey(b);
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+/** 等待 → 运行 → 空闲；同级内按 lastActivityAt 降序（最近活跃在前），同值按稳定身份升序。
+ *  不可解析的时间戳排在同优先级范围末尾；两者都不可解析时同样按稳定身份升序。不改入参。 */
 export function sortSessions(sessions: Session[]): Session[] {
   return [...sessions].sort((a, b) => {
     const byPriority = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
@@ -104,7 +121,13 @@ export function sortSessions(sessions: Session[]): Session[] {
     // Date.parse 比较（比字符串比较更能容忍时区偏移差异）；不可解析的时间戳排同级末尾
     const ta = Date.parse(a.lastActivityAt);
     const tb = Date.parse(b.lastActivityAt);
-    return (Number.isNaN(tb) ? -Infinity : tb) - (Number.isNaN(ta) ? -Infinity : ta);
+    const aInvalid = Number.isNaN(ta);
+    const bInvalid = Number.isNaN(tb);
+    if (aInvalid && bInvalid) return compareIdentity(a, b);
+    if (aInvalid) return 1;
+    if (bInvalid) return -1;
+    if (ta !== tb) return tb - ta;
+    return compareIdentity(a, b);
   });
 }
 
@@ -119,7 +142,7 @@ export function filterByAgent(sessions: Session[], filter: ToolFilter): Session[
  *  无需类型断言；brief 的 string[] 签名调用方式完全兼容）。
  *  入参 sessions 只消费 agentType / lastActivityAt 两个字段（Board 侧直接传全量会话）。
  *  边界口径：无会话工具与不可解析时间戳一律按 0 处理，排有活跃时间的工具之后
- *  （NaN → 0 与 sortSessions 的 -Infinity 语义对齐：坏数据不冒泡到前排）。
+ *  （与 sortSessions「坏数据垫底」同语义：不冒泡到前排）。
  *  不改入参。零时钟依赖：时间全部来自会话自身的时间戳，无 now 注入需求 */
 export function sortChipsByActivity<T extends string>(
   tools: T[],
