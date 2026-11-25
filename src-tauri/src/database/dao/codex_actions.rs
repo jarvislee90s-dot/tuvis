@@ -307,23 +307,6 @@ pub(crate) fn next_queued_conn(
     conn.query_row(&sql, [thread_id], row_action).optional()
 }
 
-/// P11（2026-10-31 用户裁决）：接力用队首——**跳过自身带屏障的行**。
-///
-/// 与 [`next_queued_conn`] 的唯一差别是多一个 `compat_outstanding = 0` 谓词：
-/// 屏障只保护它自己那一行不被自动重发，不该让整条队列停摆。
-pub(crate) fn next_queued_unbarriered_conn(
-    conn: &Connection,
-    thread_id: &str,
-) -> rusqlite::Result<Option<ActionRow>> {
-    let sql = format!(
-        "SELECT {COLS} FROM codex_actions WHERE thread_id = ?1 AND state = 'queued' \
- AND kind = 'send' \
- AND (compat_outstanding IS NULL OR compat_outstanding = 0) \
- ORDER BY seq ASC LIMIT 1"
-    );
-    conn.query_row(&sql, [thread_id], row_action).optional()
-}
-
 /// 某会话全部 queued **普通消息**（seq 升序；position 计算与 list_queued 共用本函数；
 /// R6.1 同 `next_queued_conn` 只收 `kind='send'`，队列位置视图与调度器同源）。
 pub(crate) fn queued_for_thread_conn(

@@ -494,24 +494,6 @@ impl ActionStore {
         })
     }
 
-    /// **旧 P11 语义（2026-10-31）——D23 复审后自动接力不再使用本方法**：越过
-    /// 自身带屏障的 queued 行去取后续消息。2026-11-26 复审裁决要求自动接力在
-    /// 未决/带屏障的队首处**停住**（不得跳过它派后继），`flush_thread` 因此改为
-    /// `next_queued` + [`QueuedAction::has_compat_barrier`] 显式判定。本方法保留
-    /// 只为兼容读取/历史回归对照，不参与生产调度。
-    pub fn next_queued_skip_barriered(
-        &self,
-        key: &ThreadKey,
-    ) -> Result<Option<QueuedAction>, StoreError> {
-        self.with(|c| {
-            let Some(row) = dao::next_queued_unbarriered_conn(c, &key.thread_id).map_err(db_err)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(queued_action_of(row)?))
-        })
-    }
-
     /// 按 action_id 读取单条 queued 行（S2 一次性越队：绕过 FIFO 队首直接派发
     /// 授权动作时取得其发送输入）。非 queued / 不存在 → None（越队只对刚登记的
     /// queued 行有意义）。
