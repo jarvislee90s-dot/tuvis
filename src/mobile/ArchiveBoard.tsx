@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
   deleteArchivedSession,
   fetchArchivedSessions,
+  fetchHost,
   type ArchivedPayload,
   type ArchivedSession,
 } from "./api";
 import { chipLabel, filterArchivedByProject, filterArchivedByTool } from "./archive-logic";
 // 复用既有导出（勿自造）：formatRelativeTime 相对时间
 import { formatRelativeTime } from "./board-logic";
+import ArchiveDetail from "./ArchiveDetail";
+import type { WidthTier } from "./workspace-layout";
 
 type Days = 1 | 3 | 7;
 
@@ -29,11 +32,17 @@ export default function ArchiveBoard({
   onBack,
   onOpenCard,
   onUnpaired,
+  embedded = false,
+  refreshKey = 0,
 }: {
   onBack: () => void;
   onOpenCard: (s: ArchivedSession) => void;
   /** 403（配对态在历史页内过期）→ 透传 App 置 paired=false 回配对页（Board 同款） */
   onUnpaired: () => void;
+  /** true = 作为历史工作区左栏嵌入（高度由外层滚动容器约束） */
+  embedded?: boolean;
+  /** 变更计数：详情里移除/移回成功后递增，触发列表重拉（范围与筛选不变） */
+  refreshKey?: number;
 }) {
   const [days, setDays] = useState<Days>(1);
   const [data, setData] = useState<ArchivedPayload | null>(null);
@@ -69,7 +78,7 @@ export default function ArchiveBoard({
 
   useEffect(() => {
     void load(days);
-  }, [days, load]);
+  }, [days, load, refreshKey]);
 
   const rows = data
     ? filterArchivedByProject(filterArchivedByTool(data.archived, tool), project)
@@ -79,7 +88,7 @@ export default function ArchiveBoard({
   const tools = ["all", ...new Set((data?.archived ?? []).map((s) => s.agentType))];
 
   return (
-    <div className="mx-auto max-w-3xl px-4">
+    <div className={embedded ? "h-full px-4" : "mx-auto max-w-3xl px-4"}>
       <header className="mb-3 flex items-center justify-between pt-4">
         <div className="flex items-center gap-2">
           <button
@@ -200,6 +209,7 @@ export default function ArchiveBoard({
           <button
             key={s.sessionId}
             type="button"
+            data-testid={`archive-card-${s.sessionId}`}
             onClick={() => onOpenCard(s)}
             className="rounded-xl border border-[var(--cb)] px-3 py-2.5 text-left enabled:hover:bg-[var(--cbg)]"
           >
@@ -226,6 +236,113 @@ export default function ArchiveBoard({
             </div>
           </button>
         ))}
+      </div>
+    </div>
+  );
+}
+
+/** 历史会话工作区（T10，spec §10.1/§10.3）：宽屏（T06 tier ≥ 2）列表与详情并排；
+ *  窄屏单列「列表 → 详情 → 返回列表」。列表常驻挂载，天数和筛选不因查看详情重置；
+ *  详情首次打开后保持挂载，返回列表只隐藏，重开同一条时保留归档内阅读位置。 */
+export function ArchiveWorkspace({
+  tier,
+  onExit,
+  onUnpaired,
+}: {
+  tier: WidthTier;
+  onExit: () => void;
+  onUnpaired: () => void;
+}) {
+  const wide = tier >= 2;
+  const [viewing, setViewing] = useState<ArchivedSession | null>(null);
+  // 详情保持挂载的最后一条记录：返回列表时只隐藏不卸载（保留消息与滚动位置）
+  const [lastDetail, setLastDetail] = useState<ArchivedSession | null>(null);
+  // 详情内移除/移回成功 → 列表重拉（天数与项目筛选由 ArchiveBoard 自持不变）
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [hostName, setHostName] = useState<string | null>(null);
+  const listPaneRef = useRef<HTMLDivElement>(null);
+  const listScrollTopRef = useRef(0);
+
+  // 恢复操作说明需要主机名（只读 GET，失败回退「当前配对主机」）
+  useEffect(() => {
+    let alive = true;
+    fetchHost()
+      .then((payload) => {
+        if (alive) setHostName(payload?.host?.name ?? null);
+      })
+      .catch(() => {
+        /* 主机名仅是操作说明的辅助信息，不阻塞归档浏览 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const openDetail = useCallback((session: ArchivedSession) => {
+    listScrollTopRef.current = listPaneRef.current?.scrollTop ?? 0;
+    setViewing(session);
+    setLastDetail(session);
+  }, []);
+
+  const closeDetail = useCallback(() => setViewing(null), []);
+
+  // 窄屏返回列表：外层滚动容器的 scrollTop 在隐藏期间不保证保留，显式还原
+  useLayoutEffect(() => {
+    if (wide || viewing !== null) return;
+    const el = listPaneRef.current;
+    if (el !== null) el.scrollTop = listScrollTopRef.current;
+  }, [wide, viewing]);
+
+  return (
+    <div
+      data-testid="archive-workspace"
+      data-mode={wide ? "wide" : "narrow"}
+      className={wide ? "flex h-dvh" : "relative h-dvh overflow-hidden"}
+    >
+      <div
+        ref={listPaneRef}
+        data-testid="archive-list-pane"
+        hidden={!wide && viewing !== null}
+        className={
+          wide
+            ? "h-full w-[360px] shrink-0 overflow-y-auto border-r border-[var(--cb)]"
+            : "h-full overflow-y-auto"
+        }
+      >
+        <ArchiveBoard
+          onBack={onExit}
+          onOpenCard={openDetail}
+          onUnpaired={onUnpaired}
+          embedded
+          refreshKey={refreshKey}
+        />
+      </div>
+      <div
+        data-testid="archive-detail-pane"
+        hidden={!wide && viewing === null}
+        className={wide ? "h-full min-w-0 flex-1" : "absolute inset-0 z-10 h-full bg-[var(--pg)]"}
+      >
+        {lastDetail !== null && (
+          <div data-testid="archive-detail-content" hidden={viewing === null} className="h-full">
+            <ArchiveDetail
+              key={lastDetail.sessionId}
+              session={lastDetail}
+              onBack={closeDetail}
+              onArchiveChanged={() => setRefreshKey((key) => key + 1)}
+              embedded
+              active={viewing !== null}
+              hostName={hostName}
+            />
+          </div>
+        )}
+        {viewing === null && (
+          <div
+            data-testid="archive-detail-placeholder"
+            className="flex h-full items-center justify-center px-6 text-center text-sm text-[var(--mut)]"
+          >
+            {i18n.t("mobile.archive.selectHint")}
+          </div>
+        )}
       </div>
     </div>
   );

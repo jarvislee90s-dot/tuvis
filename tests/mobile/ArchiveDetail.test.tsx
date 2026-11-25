@@ -1,6 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { toast } from "sonner";
 import ArchiveDetail from "@/mobile/ArchiveDetail";
 import type { ArchivedSession } from "@/mobile/api";
 
@@ -18,10 +17,6 @@ beforeAll(async () => {
 afterAll(() => {
   unpinZh();
 });
-
-// T3 未信任预检：toast 走 mock（断言「trustPromptExpected → 提醒被调」；
-// 本文件其余用例不依赖真实 sonner 行为，文件级 mock 无涉）
-vi.mock("sonner", () => ({ toast: vi.fn() }));
 
 const card: ArchivedSession = {
   sessionId: "dead-1",
@@ -68,79 +63,89 @@ function installFetch(routes: Record<string, unknown>) {
   );
 }
 
-describe("ArchiveDetail：归档详情与激活", () => {
+describe("ArchiveDetail：归档详情与恢复", () => {
   beforeEach(() => installFetch({}));
-  beforeEach(() => vi.mocked(toast).mockClear());
   afterEach(() => {
     vi.unstubAllGlobals();
     cleanup();
   });
 
-  it("渲染历史消息内容 + 在桌面端打开按钮存在", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+  it("渲染历史消息内容 + 「在主机恢复原会话」按钮与目标说明存在", async () => {
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     expect(await screen.findByText("旧消息")).toBeTruthy();
-    expect(screen.getByTestId("session-open").textContent).toBe("在桌面端打开");
+    expect(screen.getByTestId("session-open").textContent).toBe("在主机恢复原会话");
+    const target = screen.getByTestId("resume-target");
+    expect(target.textContent).toContain("当前配对主机");
+    expect(target.textContent).toContain("Codex");
+    expect(target.textContent).toContain("/tmp/p1");
+    expect(screen.getByTestId("resume-no-first-message").textContent).toContain("不会发送首句");
   });
 
-  it("opening 回执 → onActivated 回调（乐观回看板，裁决 6 闭环）", async () => {
-    const activated = vi.fn();
+  it("opening 回执 → 仍显示只读历史与主机正在打开状态（不乐观跳看板）", async () => {
     installFetch({ sessionOpen: { status: "opening" } });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={activated} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
-    await screen.findByText("正在电脑上打开终端…");
-    expect(activated).toHaveBeenCalled();
-    expect(toast).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("主机正在打开原会话。归档历史保持只读；确认会话上板后可从看板打开。")
+    ).toBeTruthy();
+    expect(screen.getByText("旧消息")).toBeTruthy();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("T3 未信任预检：opening + trustPromptExpected → toast 提醒去主机应答", async () => {
+  it("T3 未信任预检：opening + trustPromptExpected → 状态条提醒去主机终端应答", async () => {
     installFetch({ sessionOpen: { status: "opening", trustPromptExpected: true } });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
-    await screen.findByText("正在电脑上打开终端…");
-    expect(toast).toHaveBeenCalledWith(
-      "重开的会话所在目录未做信任确认，请在主机终端应答信任提示，否则会话将挂起"
-    );
+    const prompt = await screen.findByTestId("resume-trust-prompt");
+    expect(prompt.textContent).toContain("请在主机终端应答信任提示");
+    expect(screen.getByText("旧消息")).toBeTruthy();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("failed 回执 → 错误文案上屏、不回调（可重试）", async () => {
-    const activated = vi.fn();
+  it("failed 回执 → 恢复失败文案上屏，入口可重试", async () => {
     installFetch({ sessionOpen: { status: "failed", error: "终端启动失败（模拟）" } });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
-    expect(await screen.findByTestId("session-open-error")).toBeTruthy();
-    expect(activated).not.toHaveBeenCalled();
+    expect(await screen.findByText("恢复失败：终端启动失败（模拟）")).toBeTruthy();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("打开失败哨兵分诊：no_session（404 载荷）→ 归档不存在文案", async () => {
+  it("恢复失败哨兵分诊：no_session（404 载荷）→ 归档不存在文案", async () => {
     installFetch({ sessionOpen: { error: "no_session" }, sessionOpenStatus: 404 });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(await screen.findByText("归档记录已不存在，请刷新列表")).toBeTruthy();
   });
 
-  it("打开失败哨兵分诊：no_resume_command（404 载荷）→ 复用工具不支持文案", async () => {
+  it("恢复失败哨兵分诊：no_resume_command（404 载荷）→ 复用工具不支持文案并禁用入口", async () => {
     installFetch({ sessionOpen: { error: "no_resume_command" }, sessionOpenStatus: 404 });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(
-      await screen.findByText("打开失败：该工具 resume 命令待查证，暂不支持一键打开")
+      await screen.findByText("恢复失败：该工具 resume 命令待查证，暂不支持一键打开")
     ).toBeTruthy();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("恢复失败哨兵分诊：no_cwd（404 载荷）→ 原目录不可用原因并禁用入口", async () => {
+    installFetch({ sessionOpen: { error: "no_cwd" }, sessionOpenStatus: 404 });
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    fireEvent.click(screen.getByTestId("session-open"));
+    expect(
+      await screen.findByText("恢复失败：该会话没有项目目录信息，无法在电脑上打开")
+    ).toBeTruthy();
+    expect(screen.getByTestId("resume-blocked-reason").textContent).toContain("没有项目目录");
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("信息行 agentType 用 TOOL_LABEL_KEYS 解析的显示名（不再裸显工具 id）", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     await screen.findByText("旧消息");
     expect(screen.getByText(/Codex · \/tmp\/p1 · /)).toBeTruthy();
   });
 
   it("不支持 resume 的工具 → 按钮禁用 + 原因（门迁移回归锁）", () => {
-    render(
-      <ArchiveDetail
-        session={{ ...card, agentType: "workbuddy" }}
-        onBack={() => {}}
-        onActivated={() => {}}
-      />
-    );
+    render(<ArchiveDetail session={{ ...card, agentType: "workbuddy" }} onBack={() => {}} />);
     const btn = screen.getByTestId("session-open") as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(screen.getByText("该工具 resume 命令待查证，暂不支持一键打开")).toBeTruthy();
@@ -148,7 +153,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
 
   it("从归档移除 → DELETE 后返回", async () => {
     const back = vi.fn();
-    render(<ArchiveDetail session={card} onBack={back} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={back} />);
     fireEvent.click(screen.getByTestId("archive-remove"));
     fireEvent.click(screen.getByTestId("archive-remove-confirm"));
     await new Promise((r) => setTimeout(r, 0));
@@ -156,7 +161,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
   });
 
   it("从归档移除是描边真按钮（样式契约：border + button 元素）", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     await screen.findByText("旧消息");
     const btn = screen.getByTestId("archive-remove");
     expect(btn.tagName).toBe("BUTTON");
@@ -174,7 +179,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
           })
       )
     );
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     const area = screen.getByTestId("message-area");
     // 几何量先注入再放行响应（活会话测试同款：jsdom 无布局引擎，scrollHeight 恒 0）
     Object.defineProperty(area, "scrollHeight", { value: 5000, configurable: true });
@@ -209,7 +214,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
         truncated: false,
       },
     });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     await screen.findByText("第 1 条");
     const area = screen.getByTestId("message-area");
     Object.defineProperty(area, "scrollHeight", { value: 8000, configurable: true });
@@ -272,7 +277,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
         truncated: false,
       },
     });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     expect(await screen.findByText("帮我查下")).toBeTruthy();
     // user 与最后 assistant 直显；更早 assistant 与过程消息默认折叠
     expect(screen.getByText("最终总结回复")).toBeTruthy();
@@ -293,7 +298,7 @@ describe("ArchiveDetail：归档详情与激活", () => {
 
   it("truncated → 窗口顶显示截断提示行", async () => {
     installFetch({ messagesPage: { ...DEFAULT_PAGE, truncated: true } });
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     expect((await screen.findByTestId("archive-truncated")).textContent).toContain("200");
   });
 });
@@ -327,13 +332,7 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
         return new Response("{}", { status: 404 });
       })
     );
-    render(
-      <ArchiveDetail
-        session={{ ...card, hiddenAlive: true }}
-        onBack={back}
-        onActivated={() => {}}
-      />
-    );
+    render(<ArchiveDetail session={{ ...card, hiddenAlive: true }} onBack={back} />);
     expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
     expect(screen.queryByTestId("session-open")).toBeNull();
     expect(screen.queryByTestId("archive-remove")).toBeNull();
@@ -370,7 +369,7 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
         return new Response("{}", { status: 404 });
       })
     );
-    render(<ArchiveDetail session={card} onBack={() => {}} onActivated={() => {}} />);
+    render(<ArchiveDetail session={card} onBack={() => {}} />);
     expect(await screen.findByText("m200")).toBeTruthy();
     expect(screen.getByTestId("load-more")).toBeTruthy();
     fireEvent.click(screen.getByTestId("load-more"));

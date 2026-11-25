@@ -9,13 +9,11 @@ import {
 } from "react";
 import { Toaster } from "sonner";
 import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft, Settings } from "lucide-react";
-import ArchiveBoard from "./ArchiveBoard";
-import ArchiveDetail from "./ArchiveDetail";
+import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
 import PairPage from "./PairPage";
 import RemoteSettings from "./RemoteSettings";
 import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
-import type { ArchivedSession } from "./api";
 import {
   EMPTY_WORKSPACE_STATE,
   createWorkspaceStore,
@@ -106,10 +104,9 @@ export default function App() {
   // 对齐到 Board 既有轮询数据（SSE 跃迁/快照 + 降级 3s 轮询）——停留详情期间
   // status 自动更新（红卡/总结横幅自动切换），无需重进页面
   const [selected, setSelected] = useState<Session | null>(null);
-  // 历史会话区（spec §7.1）：historyOpen = 历史页开关；archiveSelected = 当前查看的
-  // 归档会话（历史页 → 归档详情）。激活回执（onActivated）一次清两级——乐观回看板
+  // 历史会话区（spec §10.1）：historyOpen = 历史工作区开关。列表/详情选择由
+  // ArchiveWorkspace 自持（宽屏并排、窄屏列表→详情→返回），查看与恢复都不离开历史区
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [archiveSelected, setArchiveSelected] = useState<ArchivedSession | null>(null);
   // ===== T06：工作区布局状态 =====
   const [layoutState, setLayoutState] = useState<WorkspaceLayoutState>(() => ({
     tier: initialTier(),
@@ -814,21 +811,11 @@ export default function App() {
       {/* T07：设置页面层是工作区外壳的兄弟层——外壳整体 inert 但仍挂载，
           Board / SessionDetail 的草稿、滚动、筛选与预览目标不丢失。 */}
       {paired === true && settingsOpen && <RemoteSettings onBack={closeSettings} />}
-      {paired === true && historyOpen && !archiveSelected && (
-        <ArchiveBoard
-          onBack={() => setHistoryOpen(false)}
-          onOpenCard={setArchiveSelected}
+      {paired === true && historyOpen && (
+        <ArchiveWorkspace
+          tier={layoutState.tier}
+          onExit={() => setHistoryOpen(false)}
           onUnpaired={onUnpaired}
-        />
-      )}
-      {paired === true && historyOpen && archiveSelected && (
-        <ArchiveDetail
-          session={archiveSelected}
-          onBack={() => setArchiveSelected(null)}
-          onActivated={() => {
-            setArchiveSelected(null);
-            setHistoryOpen(false);
-          }}
         />
       )}
       {/* M5 P3-b：null（探测中）与 false（未配对）分診——探测期渲染连接指示器，

@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { toast } from "sonner";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronRight } from "lucide-react";
 import i18n from "@/i18n";
 import {
@@ -23,44 +22,67 @@ const ARCHIVE_PAGE_LIMIT = 200;
 /** limit 翻倍上限（与活会话 load-more 同标尺）：到达后不再提供「加载更早消息」 */
 const MAX_LIMIT = 1000;
 
-/** 打开失败文案分诊（评审 Minor：归档语境哨兵引导）。哨兵串与后端 api.rs 的
+/** 恢复失败文案分诊（评审 Minor：归档语境哨兵引导）。哨兵串与后端 api.rs 的
  *  Err 哨兵对应（404 载荷 data.error）：no_session=活/档双未命中（归档记录可能
  *  已被移除/清空，引导刷新）；no_resume_command=工具未入命令表（复用 resume-gate
- *  门的文案）；其余透传后端原文。文案走 mobile.archive.* 双语键（M5；reason 段
- *  含后端/resume-gate 原文，its 本身归 ts 逻辑文件侧） */
-function openFailureCopy(error: string | null | undefined): string {
+ *  门的文案）；no_cwd=主机侧原目录不可用（同样禁用入口，不给假路径）；其余透传
+ *  后端原文。文案走 mobile.archive.* 双语键（M5；reason 段含后端/resume-gate 原文） */
+function resumeFailureCopy(error: string | null | undefined): string {
   if (error === "no_session") return i18n.t("mobile.archive.gone");
   if (error === "no_resume_command")
-    return i18n.t("mobile.archive.openFailed", { reason: resumeUnsupportedReason() });
-  return i18n.t("mobile.archive.openFailed", {
+    return i18n.t("mobile.archive.resumeFailed", { reason: resumeUnsupportedReason() });
+  if (error === "no_cwd")
+    return i18n.t("mobile.archive.resumeFailed", { reason: i18n.t("mobile.resume.noProjectDir") });
+  return i18n.t("mobile.archive.resumeFailed", {
     reason: error ?? i18n.t("mobile.archive.unknownError"),
   });
 }
 
-/** 归档详情页（spec §7.3）：只读消息（/session-messages 按 id 直读文件，零后端改动）
- *  + 唯一动作「在桌面端打开」（复用 sessionOpen）+ 次要动作「从归档移除」。
+/** 恢复动作阶段（真实回执驱动；未知结果与失败都保留可再次核对入口） */
+type ResumePhase =
+  | { kind: "idle" }
+  | { kind: "requesting" }
+  | { kind: "accepted"; trustPromptExpected: boolean }
+  | { kind: "failed"; message: string }
+  | { kind: "unknown"; message: string };
+
+/** 归档详情页（spec §7.3/§10.3）：只读消息（/session-messages 按 id 直读文件，零后端
+ *  改动）+ 恢复动作「在主机恢复原会话」（复用 sessionOpen，只带原会话身份，不发首句）
+ *  + 次要动作「从归档移除」。软归档活会话只提供「移回看板」。
  *  交互对齐活会话（2026-09-20 体验批）：独立滚动容器 + 进入落底 + 到顶/到底浮动钮
  *  + 总结模式折叠（归档恒为死会话：过程消息默认折叠、只直显最后 assistant 总结）
- *  + 底部动作区（打开在上、移除在下）。 */
+ *  + 底部动作区。 */
 export default function ArchiveDetail({
   session,
   onBack,
-  onActivated,
+  onArchiveChanged,
+  embedded = false,
+  active = true,
+  hostName = null,
 }: {
   session: ArchivedSession;
   onBack: () => void;
-  onActivated: () => void;
+  /** 移除/移回成功后通知外层列表重拉（不改变当前历史范围与筛选） */
+  onArchiveChanged?: () => void;
+  /** true = 嵌入历史工作区栏位（高度由外层约束）；false = 独立整页 */
+  embedded?: boolean;
+  /** false = 详情被列表暂时隐藏：保留挂载并记住消息区阅读位置 */
+  active?: boolean;
+  /** 已配对主机名（操作说明用；null = 未取到，显示中性文案） */
+  hostName?: string | null;
 }) {
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   const [truncated, setTruncated] = useState(false);
   // 加载更早消息（体验批二，活会话同款）：limit 翻倍整页重拉（200→400→…→1000）
   const [limit, setLimit] = useState(ARCHIVE_PAGE_LIMIT);
   const [contentError, setContentError] = useState(false);
-  const [opening, setOpening] = useState(false);
-  const [openError, setOpenError] = useState<string | null>(null);
+  const [resume, setResume] = useState<ResumePhase>({ kind: "idle" });
+  // 主机回执发现的不可恢复原因（no_cwd/no_resume_command）：与前端预检同口径
+  // 禁用入口，避免继续给假路径
+  const [hostBlockedReason, setHostBlockedReason] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   // 移除失败行内反馈（终审 Finding 3：Promise 拒绝无 .catch → 按钮无反应 +
-  // unhandled rejection）；不复用 contentError/openError（语义不同），下次点击清除
+  // unhandled rejection）；不复用 contentError/resume 状态（语义不同），下次点击清除
   const [removeError, setRemoveError] = useState(false);
   // 移回看板失败行内反馈（软归档活会话的动作）；下次点击清除
   const [unhideError, setUnhideError] = useState(false);
@@ -72,10 +94,28 @@ export default function ArchiveDetail({
   const areaRef = useRef<HTMLDivElement>(null);
   // 加载更早消息的滚动锚：重拉后把视图锚回原顶部消息（不把用户甩到底部）
   const anchorSeqRef = useRef<number | null>(null);
+  // 归档内阅读位置：窄屏返回列表时详情只隐藏不卸载，重新打开同一条时还原消息区滚动
+  const areaScrollTopRef = useRef<number | null>(null);
+  const wasActiveRef = useRef(active);
   // 相对时长基准时钟（react-hooks/purity 禁渲染期调 Date.now，同 Board 惯例）：
   // 挂载时取一次快照（归档详情为静态只读页，无需定时走动）
   const [now] = useState(() => Date.now());
-  const reason = resumeUnavailableReason(session);
+  const reason = hostBlockedReason ?? resumeUnavailableReason(session);
+  const resumeInFlight = resume.kind === "requesting" || resume.kind === "accepted";
+  const resumeLabel =
+    resume.kind === "requesting"
+      ? i18n.t("mobile.archive.resumeRequesting")
+      : resume.kind === "accepted"
+        ? i18n.t("mobile.archive.resumeSent")
+        : i18n.t("mobile.archive.resume");
+  const resumeStatus =
+    resume.kind === "requesting"
+      ? i18n.t("mobile.archive.resumeRequestingStatus")
+      : resume.kind === "accepted"
+        ? i18n.t("mobile.archive.resumeAccepted")
+        : resume.kind === "failed" || resume.kind === "unknown"
+          ? resume.message
+          : null;
   // 最后状态显示名（spec §7.3 顶部信息行要求）：lastStatus 小写串与 statusLabel
   // 六键（waiting/processing/thinking/compacting/idle/finished）精确对齐——Rust 端
   // format!("{:?}", status).to_lowercase() 产物一致；未知串回退原文（M5 Task 7：
@@ -168,6 +208,7 @@ export default function ArchiveDetail({
   const handleAreaScroll = useCallback(() => {
     const el = areaRef.current;
     if (!el) return;
+    areaScrollTopRef.current = el.scrollTop;
     setShowJumpTop(el.scrollTop > JUMP_SHOW_THRESHOLD_PX);
     setShowJumpBottom(el.scrollHeight - el.scrollTop - el.clientHeight > JUMP_SHOW_THRESHOLD_PX);
   }, []);
@@ -186,6 +227,21 @@ export default function ArchiveDetail({
     setShowJumpBottom(false);
   }, []);
 
+  // 从列表返回后重新显示同一条归档：还原隐藏前的消息区阅读位置（首次挂载不介入，
+  // 由下方「首次进入落底」负责）
+  useLayoutEffect(() => {
+    if (!active) {
+      wasActiveRef.current = false;
+      return;
+    }
+    if (wasActiveRef.current) return;
+    wasActiveRef.current = true;
+    const el = areaRef.current;
+    if (el !== null && areaScrollTopRef.current !== null) {
+      el.scrollTop = areaScrollTopRef.current;
+    }
+  }, [active]);
+
   // 滚动定位：有锚（加载更早后）锚回原顶部消息；无锚（首次进入）落底
   useEffect(() => {
     const el = areaRef.current;
@@ -202,37 +258,56 @@ export default function ArchiveDetail({
   }, [messages]);
 
   const handleOpen = async () => {
-    setOpening(true);
-    setOpenError(null);
+    if (reason !== null || resumeInFlight) return;
+    setResume({ kind: "requesting" });
     try {
+      // 既有 sessionOpen 契约：只带原会话身份（主机按会话查找登记行里的工具/目录），
+      // 不携带首句/正文/新建字段。不乐观跳看板——回执只决定状态展示。
       const r = await sessionOpen(session.sessionId);
       if (r.status === "opening") {
-        // T3 未信任预检（评审修复：移动端用户可见承载）：电脑侧命中未信任目录——
-        // claude 将弹终端信任提示，手机注入答不了，须人工去主机应答否则会话挂起。
-        // 文案与 Rust TRUST_PROMPT_REMINDER 同义（M5 双语键）
-        if (r.trustPromptExpected) {
-          toast(i18n.t("mobile.archive.trustPrompt"));
-        }
-        onActivated(); // 乐观回看板：活板 3s 内出卡，归档条目下次拉取自然消失
+        // T3 未信任预检：主机将弹终端信任提示，手机注入答不了。状态条如实显示
+        // 「去主机终端应答」，会话不自动上板也不伪造成功。
+        setResume({
+          kind: "accepted",
+          trustPromptExpected: r.trustPromptExpected === true,
+        });
         return;
       }
-      setOpenError(openFailureCopy(r.error));
+      setResume({ kind: "failed", message: resumeFailureCopy(r.error) });
     } catch (e) {
-      // 404 哨兵在响应体 data.error（api.ts 解析进 ApiError.data）——命中哨兵走
-      // 归档语境文案，其余（网络异常等）维持原 String(e) 形态
+      // 404 哨兵在响应体 data.error（api.ts 解析进 ApiError.data）——可定位的结构性
+      // 失败（目录不可用/工具无恢复命令）同时禁用入口；无错误码（网络等）归「结果未知」，
+      // 不宣称已开始打开。
       const code = e instanceof ApiError ? (e.data?.error as string | undefined) : undefined;
-      setOpenError(
-        code !== undefined
-          ? openFailureCopy(code)
-          : i18n.t("mobile.archive.openFailed", { reason: String(e) })
-      );
-    } finally {
-      setOpening(false);
+      if (code === "no_cwd") {
+        setHostBlockedReason(i18n.t("mobile.resume.noProjectDir"));
+        setResume({ kind: "failed", message: resumeFailureCopy(code) });
+        return;
+      }
+      if (code === "no_resume_command") {
+        setHostBlockedReason(resumeUnsupportedReason());
+        setResume({ kind: "failed", message: resumeFailureCopy(code) });
+        return;
+      }
+      if (code !== undefined) {
+        setResume({ kind: "failed", message: resumeFailureCopy(code) });
+        return;
+      }
+      setResume({
+        kind: "unknown",
+        message: i18n.t("mobile.archive.resumeUnknown", { reason: String(e) }),
+      });
     }
   };
 
   return (
-    <div className="mx-auto flex h-dvh max-w-3xl flex-col px-4">
+    <div
+      className={
+        embedded
+          ? "mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col px-4"
+          : "mx-auto flex h-dvh max-w-3xl flex-col px-4"
+      }
+    >
       <header className="flex shrink-0 items-center gap-2 pt-4">
         <button
           type="button"
@@ -396,18 +471,28 @@ export default function ArchiveDetail({
         )}
       </div>
 
-      {/* 底部动作区（体验批二）：软归档活会话=「移回看板」；真死归档=「打开」（主，上）
-          +「移除」（次，下） */}
+      {/* 底部动作区：软归档活会话=「移回看板」（只恢复既有会话可见性）；真死归档=
+          「在主机恢复原会话」（主，上）+「移除」（次，下）。恢复动作附近如实展示
+          主机、工具、原目录和「不会发送首句」。 */}
       <div className="shrink-0 px-1 pt-3">
         {session.hiddenAlive ? (
           <>
+            <p
+              data-testid="unhide-hint"
+              className="mb-2 rounded-lg bg-[var(--cbg)] px-2.5 py-2 text-xs text-[var(--mut)]"
+            >
+              {i18n.t("mobile.archive.unhideHint")}
+            </p>
             <button
               type="button"
               data-testid="unhide-session"
               onClick={() => {
                 setUnhideError(false);
                 unhideSession(session.sessionId)
-                  .then(onBack)
+                  .then(() => {
+                    onArchiveChanged?.();
+                    onBack();
+                  })
                   .catch(() => setUnhideError(true));
               }}
               className="w-full rounded-lg bg-[var(--btnp)] px-3 py-2 text-sm text-[var(--btnpt)]"
@@ -422,20 +507,65 @@ export default function ArchiveDetail({
           </>
         ) : (
           <>
+            <div
+              data-testid="resume-target"
+              className="mb-2 rounded-lg bg-[var(--cbg)] px-2.5 py-2 text-xs text-[var(--mut)]"
+            >
+              <p>
+                {i18n.t("mobile.archive.resumeTarget", {
+                  host: hostName?.trim() || i18n.t("mobile.archive.hostUnknown"),
+                  tool: chipLabel(session.agentType),
+                })}
+              </p>
+              <p data-testid="resume-project-path" className="break-all">
+                {i18n.t("mobile.archive.resumeProjectPath", {
+                  path: session.projectPath?.trim() || i18n.t("mobile.archive.noProjectPath"),
+                })}
+              </p>
+              <p data-testid="resume-no-first-message">
+                {i18n.t("mobile.archive.resumeNoFirstMessage")}
+              </p>
+            </div>
             <button
               type="button"
               data-testid="session-open"
-              disabled={reason !== null || opening}
+              disabled={reason !== null || resumeInFlight}
               title={reason ?? undefined}
-              onClick={handleOpen}
+              onClick={() => void handleOpen()}
               className="w-full rounded-lg bg-green-700 px-3 py-2 text-sm text-white enabled:hover:bg-green-800 disabled:opacity-50"
             >
-              {i18n.t(opening ? "mobile.archive.opening" : "mobile.archive.open")}
+              {resumeLabel}
             </button>
-            {reason && <p className="mt-1 text-center text-xs text-[var(--mut)]">{reason}</p>}
-            {openError && (
-              <p data-testid="session-open-error" className="mt-1 text-center text-xs text-red-600">
-                {openError}
+            {reason && (
+              <p
+                data-testid="resume-blocked-reason"
+                className="mt-1 text-center text-xs text-[var(--mut)]"
+              >
+                {reason}
+              </p>
+            )}
+            {resumeStatus !== null && (
+              <p
+                data-testid="resume-status"
+                role="status"
+                aria-live="polite"
+                className={`mt-1 text-center text-xs ${
+                  resume.kind === "failed"
+                    ? "text-red-600"
+                    : resume.kind === "unknown"
+                      ? "text-amber-600"
+                      : "text-[var(--mut)]"
+                }`}
+              >
+                {resumeStatus}
+              </p>
+            )}
+            {resume.kind === "accepted" && resume.trustPromptExpected && (
+              <p
+                data-testid="resume-trust-prompt"
+                className="mt-1 rounded-lg bg-amber-50 px-2 py-1 text-center text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-400"
+              >
+                {i18n.t("mobile.archive.resumeTrustPrompt")}
               </p>
             )}
           </>
@@ -453,7 +583,10 @@ export default function ArchiveDetail({
                 onClick={() => {
                   setRemoveError(false);
                   deleteArchivedSession(session.sessionId)
-                    .then(onBack)
+                    .then(() => {
+                      onArchiveChanged?.();
+                      onBack();
+                    })
                     .catch(() => setRemoveError(true));
                 }}
               >

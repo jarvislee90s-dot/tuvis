@@ -1,0 +1,348 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ArchiveWorkspace } from "@/mobile/ArchiveBoard";
+import type { ArchivedPayload } from "@/mobile/api";
+import type { WidthTier } from "@/mobile/workspace-layout";
+
+// 文案走 mobile.* 双语键后按 zh 断言（ArchiveBoard/ArchiveDetail 测试同款）
+import { pinZhNavigator } from "./pinZhNavigator";
+
+let unpinZh: () => void;
+
+beforeAll(async () => {
+  unpinZh = await pinZhNavigator();
+});
+
+afterAll(() => {
+  unpinZh();
+});
+
+const payload: ArchivedPayload = {
+  archived: [
+    {
+      sessionId: "dead-1",
+      agentType: "codex",
+      projectPath: "/tmp/p1",
+      projectName: "proj-1",
+      title: "旧任务",
+      lastStatus: "idle",
+      lastSeenAt: new Date(Date.now() - 3600_000).toISOString(),
+    },
+    {
+      sessionId: "alive-1",
+      agentType: "claude",
+      projectPath: "/tmp/p2",
+      projectName: "proj-2",
+      title: "活跃任务",
+      lastStatus: "idle",
+      lastSeenAt: new Date(Date.now() - 1800_000).toISOString(),
+      hiddenAlive: true,
+    },
+    {
+      sessionId: "nopath-1",
+      agentType: "codex",
+      projectPath: "",
+      projectName: "proj-3",
+      title: null,
+      lastStatus: "idle",
+      lastSeenAt: new Date(Date.now() - 7200_000).toISOString(),
+    },
+    {
+      sessionId: "unsup-1",
+      agentType: "workbuddy",
+      projectPath: "/tmp/p4",
+      projectName: "proj-4",
+      title: null,
+      lastStatus: "idle",
+      lastSeenAt: new Date(Date.now() - 9000_000).toISOString(),
+    },
+  ],
+  projects: ["proj-1", "proj-2", "proj-3", "proj-4"],
+};
+
+interface FetchCall {
+  url: string;
+  init?: RequestInit;
+}
+
+type OpenReply =
+  { status: "opening"; trustPromptExpected?: boolean } | { status: "failed"; error: string };
+
+interface FetchOptions {
+  openReply?: OpenReply;
+  openThrows?: boolean;
+}
+
+let calls: FetchCall[] = [];
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function installFetch(options: FetchOptions = {}) {
+  calls = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.includes("/m/api/v1/host")) {
+        return jsonResponse({
+          host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+          enabledTools: ["claude", "codex"],
+          installedTools: ["claude", "codex", "kimi", "opencode"],
+        });
+      }
+      if (url.includes("/sessions-archived")) return jsonResponse(payload);
+      if (url.includes("/session-unhide")) return jsonResponse({ ok: true, removed: 1 });
+      if (url.includes("/session-open")) {
+        if (options.openThrows) throw new TypeError("network down");
+        return jsonResponse(options.openReply ?? { status: "opening" });
+      }
+      if (url.includes("/session-messages")) {
+        return jsonResponse({
+          messages: [{ seq: 1, role: "user", content: "旧消息", kind: "text", ts: 1 }],
+          truncated: false,
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    })
+  );
+}
+
+function resumeCalls(): FetchCall[] {
+  return calls.filter((call) => call.url.includes("/session-open"));
+}
+
+function archivedCalls(): FetchCall[] {
+  return calls.filter((call) => call.url.includes("/sessions-archived"));
+}
+
+function renderWorkspace(tier: WidthTier = 1) {
+  const onExit = vi.fn();
+  const onUnpaired = vi.fn();
+  const view = render(<ArchiveWorkspace tier={tier} onExit={onExit} onUnpaired={onUnpaired} />);
+  return { ...view, onExit, onUnpaired };
+}
+
+async function openCard(sessionId: string) {
+  fireEvent.click(await screen.findByTestId(`archive-card-${sessionId}`));
+}
+
+describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () => {
+  beforeEach(() => installFetch());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    cleanup();
+  });
+
+  it("点击列表记录只打开只读详情：恢复请求为 0，无发送控件", async () => {
+    const { onExit } = renderWorkspace(1);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    expect(resumeCalls()).toHaveLength(0);
+    expect(calls.some((call) => call.url.includes("/session-create"))).toBe(false);
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(screen.queryByText("发送")).toBeNull();
+    expect((screen.getByTestId("archive-list-pane") as HTMLElement).hidden).toBe(true);
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it("支持的归档只通过 sessionOpen 请求原会话身份，不发首句；opening 后仍显示只读历史", async () => {
+    installFetch({ openReply: { status: "opening" } });
+    const { onExit } = renderWorkspace(1);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    // 操作附近如实展示主机、工具、原目录与「不会发送首句」
+    const target = screen.getByTestId("resume-target");
+    await waitFor(() => expect(target.textContent).toContain("JARVIS-Mac"));
+    expect(target.textContent).toContain("Codex");
+    expect(target.textContent).toContain("/tmp/p1");
+    expect(screen.getByTestId("resume-no-first-message").textContent).toContain("不会发送首句");
+
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() => expect(resumeCalls()).toHaveLength(1));
+    const request = resumeCalls()[0];
+    expect(request.url).toContain("/m/api/v1/session-open");
+    const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
+    // 原会话身份原样透传；没有首句、消息正文或新建会话字段
+    expect(body).toEqual({ sessionId: "dead-1" });
+    expect(body).not.toHaveProperty("firstMessage");
+    expect(body).not.toHaveProperty("message");
+    expect(calls.some((call) => call.url.includes("/session-create"))).toBe(false);
+
+    // opening：只读历史仍在，状态诚实，不导航、不伪造新会话
+    expect(await screen.findByText(/主机正在打开原会话/)).toBeTruthy();
+    expect(screen.getByText("旧消息")).toBeTruthy();
+    expect(screen.getByTestId("archive-detail-pane")).toBeTruthy();
+    expect(onExit).not.toHaveBeenCalled();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(/恢复成功|已恢复/)).toBeNull();
+  });
+
+  it("信任提示阻断可识别：opening 回执带 trustPromptExpected 时显示主机处理位置", async () => {
+    installFetch({ openReply: { status: "opening", trustPromptExpected: true } });
+    renderWorkspace(1);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("session-open"));
+    const prompt = await screen.findByTestId("resume-trust-prompt");
+    expect(prompt.textContent).toContain("请在主机终端应答信任提示");
+    expect(screen.getByText("旧消息")).toBeTruthy();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("failed 回执不宣称成功：显示具体失败原因，恢复入口仍可再次核对", async () => {
+    installFetch({ openReply: { status: "failed", error: "终端启动失败（模拟）" } });
+    renderWorkspace(1);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("session-open"));
+    expect(await screen.findByText(/恢复失败：终端启动失败（模拟）/)).toBeTruthy();
+    expect(screen.queryByText(/主机正在打开原会话/)).toBeNull();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("请求结果未知不宣称成功：网络异常 → 未知状态，入口可重新检查", async () => {
+    installFetch({ openThrows: true });
+    renderWorkspace(1);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("session-open"));
+    expect(await screen.findByText(/结果未知/)).toBeTruthy();
+    expect(screen.queryByText(/主机正在打开原会话/)).toBeNull();
+    expect(screen.queryByText(/恢复成功|已恢复/)).toBeNull();
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("缺少原目录：保留只读查看，显示具体原因并禁用恢复", async () => {
+    renderWorkspace(1);
+    await openCard("nopath-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    const reason = await screen.findByTestId("resume-blocked-reason");
+    expect(reason.textContent).toContain("没有项目目录");
+    expect(screen.getByTestId("resume-target").textContent).toContain("（无项目目录）");
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+    expect(resumeCalls()).toHaveLength(0);
+  });
+
+  it("不支持恢复的工具：可读归档但恢复动作禁用并说明原因", async () => {
+    renderWorkspace(1);
+    await openCard("unsup-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    const reason = await screen.findByTestId("resume-blocked-reason");
+    expect(reason.textContent).toContain("暂不支持一键打开");
+    expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
+    expect(resumeCalls()).toHaveLength(0);
+  });
+
+  it("隐藏但仍活跃：只提供「移回看板」，恢复请求仍为 0", async () => {
+    const { onExit } = renderWorkspace(1);
+    await openCard("alive-1");
+    expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
+
+    expect(screen.queryByTestId("session-open")).toBeNull();
+    expect(screen.getByTestId("unhide-hint").textContent).toContain("不会重新启动");
+    fireEvent.click(screen.getByTestId("unhide-session"));
+    await waitFor(() =>
+      expect(calls.filter((call) => call.url.includes("/session-unhide"))).toHaveLength(1)
+    );
+    expect(resumeCalls()).toHaveLength(0);
+    await waitFor(() =>
+      expect((screen.getByTestId("archive-list-pane") as HTMLElement).hidden).toBe(false)
+    );
+    expect(onExit).not.toHaveBeenCalled();
+  });
+});
+
+describe("ArchiveWorkspace：列表状态与阅读位置", () => {
+  beforeEach(() => installFetch());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    cleanup();
+  });
+
+  it("窄屏返回：保留列表滚动、项目筛选与归档内阅读位置", async () => {
+    renderWorkspace(1);
+    await screen.findByTestId("archive-card-dead-1");
+    const listPane = screen.getByTestId("archive-list-pane") as HTMLElement;
+    const projectFilter = screen.getByLabelText("按项目筛选") as HTMLSelectElement;
+
+    fireEvent.change(projectFilter, { target: { value: "proj-1" } });
+    expect(screen.queryByTestId("archive-card-alive-1")).toBeNull();
+    const listFetchesBeforeDetail = archivedCalls().length;
+
+    listPane.scrollTop = 240;
+    fireEvent.scroll(listPane);
+    fireEvent.click(screen.getByTestId("archive-card-dead-1"));
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    const area = screen.getByTestId("message-area") as HTMLElement;
+    area.scrollTop = 1200;
+    fireEvent.scroll(area);
+
+    fireEvent.click(screen.getByRole("button", { name: "返回历史页" }));
+    await waitFor(() => expect(listPane.hidden).toBe(false));
+    expect(listPane.scrollTop).toBe(240);
+    expect((screen.getByLabelText("按项目筛选") as HTMLSelectElement).value).toBe("proj-1");
+    expect(archivedCalls().length).toBe(listFetchesBeforeDetail);
+
+    // 重新打开同一条记录：消息没有重拉，阅读位置保持
+    fireEvent.click(screen.getByTestId("archive-card-dead-1"));
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+    expect((screen.getByTestId("message-area") as HTMLElement).scrollTop).toBe(1200);
+    expect(archivedCalls().length).toBe(listFetchesBeforeDetail);
+  });
+
+  it("宽屏：列表与详情并排共存，选择记录不丢列表筛选与滚动", async () => {
+    renderWorkspace(2);
+    const listPane = (await screen.findByTestId("archive-list-pane")) as HTMLElement;
+    const detailPane = screen.getByTestId("archive-detail-pane") as HTMLElement;
+    expect(screen.getByTestId("archive-workspace").getAttribute("data-mode")).toBe("wide");
+    expect(listPane.hidden).toBe(false);
+    expect(detailPane.hidden).toBe(false);
+    expect(screen.getByTestId("archive-detail-placeholder")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("按项目筛选"), { target: { value: "proj-1" } });
+    listPane.scrollTop = 200;
+    fireEvent.scroll(listPane);
+    fireEvent.click(screen.getByTestId("archive-card-dead-1"));
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    expect(listPane.hidden).toBe(false);
+    expect(detailPane.hidden).toBe(false);
+    expect((screen.getByLabelText("按项目筛选") as HTMLSelectElement).value).toBe("proj-1");
+    expect(listPane.scrollTop).toBe(200);
+    expect(screen.queryByTestId("archive-detail-placeholder")).toBeNull();
+  });
+
+  it("窄屏：列表 → 详情 → 返回列表，不退出历史页", async () => {
+    const { onExit } = renderWorkspace(1);
+    await screen.findByTestId("archive-card-dead-1");
+    const listPane = screen.getByTestId("archive-list-pane") as HTMLElement;
+    const detailPane = screen.getByTestId("archive-detail-pane") as HTMLElement;
+    expect(screen.getByTestId("archive-workspace").getAttribute("data-mode")).toBe("narrow");
+    expect(listPane.hidden).toBe(false);
+    expect(detailPane.hidden).toBe(true);
+
+    fireEvent.click(screen.getByTestId("archive-card-dead-1"));
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+    expect(listPane.hidden).toBe(true);
+    expect(detailPane.hidden).toBe(false);
+
+    fireEvent.click(within(detailPane).getByRole("button", { name: "返回历史页" }));
+    expect(listPane.hidden).toBe(false);
+    expect(detailPane.hidden).toBe(true);
+    expect(onExit).not.toHaveBeenCalled();
+  });
+});
