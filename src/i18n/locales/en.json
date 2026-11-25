@@ -2309,6 +2309,37 @@
     "evidenceTokenInvalid": "Invalid evidence token (only structured verdict names and +/-/. combinations are allowed)"
   },
   "mobile": {
+    "devSample": {
+      "title": "Surface and interaction samples",
+      "hint": "Dev sample: production-exported surfaces, controls and status roles only.",
+      "topBar": "Top bar",
+      "online": "Host online",
+      "boardTitle": "Session board",
+      "boardHint": "The board sits one step darker than the conversation; cards keep a crisp hairline edge and radius.",
+      "sessionTitle": "Implement remote workspace surface roles",
+      "sessionMeta": "Codex · 2 min ago",
+      "conversationTitle": "Conversation",
+      "conversationHint": "Message text stays on a continuous reading surface with no glass.",
+      "userMessage": "Please separate the board surface from the conversation surface.",
+      "assistantMessage": "Message bodies sit on a flat reading surface; frosted layers are reserved for the action layer.",
+      "composerPlaceholder": "Type a message…",
+      "buttonNormal": "Normal button",
+      "buttonPrimary": "Primary action",
+      "buttonStop": "Stop",
+      "detailTitle": "Details",
+      "detailHint": "A secondary tone carries the file preview.",
+      "fileName": "src/mobile/mobile.css",
+      "fileMeta": "Semantic roles · read-only preview",
+      "overlayTitle": "Overlay",
+      "overlayHint": "The top bar, composer and overlays use frosted surfaces with a fallback.",
+      "sheetTitle": "Remote skin",
+      "sheetScope": "Read-only",
+      "sheetBody": "This sheet only demonstrates surfaces and tabs; it is not a real settings flow.",
+      "tabDay": "Day",
+      "tabNight": "Night",
+      "statusTitle": "Status semantics",
+      "statusFailed": "Failed"
+    },
     "common": {
       "listSep": ", "
     },

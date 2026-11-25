@@ -65,6 +65,17 @@ export interface UiConfig {
   accent: string;
 }
 
+/**
+ * 生产皮肤全集（T01 语义角色基线）：白天 3 + 夜间 3，与 mobile.css 的
+ * data-skin 覆写表、桌面 RemoteAppearanceSection 的 SKINS 表严格同集。
+ * 开发样板只允许消费这六套，不得新增第七套生产皮肤入口。
+ */
+export const DAY_SKINS = ["lpaper", "lpure", "lmist"] as const;
+export const NIGHT_SKINS = ["npaper", "npure", "ndeep"] as const;
+export type DaySkin = (typeof DAY_SKINS)[number];
+export type NightSkin = (typeof NIGHT_SKINS)[number];
+export const PRODUCTION_SKINS: readonly string[] = [...DAY_SKINS, ...NIGHT_SKINS];
+
 const UI_KEY = "mam-ui-config";
 
 // 当前生效配置（null = 无配置 → data 属性缺省 = mobile.css 默认纸感对/标准/12px）

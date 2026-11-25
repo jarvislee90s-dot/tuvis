@@ -37,6 +37,45 @@
   --rr: 12px;
   --font-ui: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* —— 语义角色（T01，2026-11-25）——
+   * 上方位基色是六张皮肤的覆写点；这里只引用基色（var / color-mix），
+   * 因此 data-skin 换肤时看板、对话、详情、浮层的表面关系原样保留。
+   * 组件与开发样板只消费角色变量，不再直接拼颜色。 */
+  --surface-canvas: var(--pg);
+  --surface-board: color-mix(in srgb, var(--cbg) 93%, var(--tx));
+  --surface-conversation: var(--cbg);
+  --surface-detail: color-mix(in srgb, var(--cbg) 97%, var(--tx));
+  --surface-overlay: color-mix(in srgb, var(--cbg) 94%, #ffffff);
+  --surface-tint: var(--bub);
+  --stroke: var(--cb);
+  --stroke-subtle: color-mix(in srgb, var(--cb) 62%, transparent);
+
+  /* 交互强调：默认蓝紫，与昼夜底色独立；首批不开放 DIY 强调色 */
+  --accent: #4263dc;
+  --accent-ink: #ffffff;
+  --accent-label: color-mix(in srgb, var(--accent) 78%, var(--tx));
+  --control-fill: color-mix(in srgb, var(--accent) 6%, var(--cbg));
+  --control-hover: color-mix(in srgb, var(--accent) 12%, var(--cbg));
+  --control-edge: color-mix(in srgb, var(--accent) 24%, var(--stroke));
+  --selected: color-mix(in srgb, var(--accent) 14%, var(--cbg));
+  --accent-edge: color-mix(in srgb, var(--accent) 52%, var(--stroke));
+  --focus-ring: var(--accent);
+
+  /* 状态语义：完成 / 警告 / 待操作 / 失败。与交互强调分开命名，终止与失败
+   * 共用 danger，等待操作使用独立的 waiting 值，均不得引用 --accent。 */
+  --status-good: #226451;
+  --status-warn: #85540f;
+  --status-waiting: #a13d37;
+  --status-danger: #a13d37;
+  --danger-fill: color-mix(in srgb, var(--status-danger) 12%, var(--cbg));
+  --danger-edge: color-mix(in srgb, var(--status-danger) 56%, var(--stroke));
+
+  /* 操作层磨砂：顶栏 / 输入区 / 浮层使用；消息正文不得消费这组变量 */
+  --glass: color-mix(in srgb, var(--cbg) 64%, transparent);
+  --glass-strong: color-mix(in srgb, var(--cbg) 86%, transparent);
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shade: rgb(32 41 67 / 0.14);
 }
 
 .dark {
@@ -51,6 +90,39 @@
   --bub: #564427;
   --btnp: #efe9dc;
   --btnpt: #241b0e;
+
+  /* 语义角色夜间值（T01）：看板/详情比对话暗一档，浮层比对话亮一档；
+   * 强调色换成深底可读的浅蓝紫，状态色换成高对比浅色，二者仍互不引用。 */
+  --surface-canvas: var(--pg);
+  --surface-board: color-mix(in srgb, var(--cbg) 90%, #000000);
+  --surface-conversation: var(--cbg);
+  --surface-detail: color-mix(in srgb, var(--cbg) 95%, #000000);
+  --surface-overlay: color-mix(in srgb, var(--cbg) 94%, #ffffff);
+  --surface-tint: var(--bub);
+  --stroke: var(--cb);
+  --stroke-subtle: color-mix(in srgb, var(--cb) 62%, transparent);
+
+  --accent: #9aa7ff;
+  --accent-ink: #141a36;
+  --accent-label: color-mix(in srgb, var(--accent) 78%, var(--tx));
+  --control-fill: color-mix(in srgb, var(--accent) 10%, var(--cbg));
+  --control-hover: color-mix(in srgb, var(--accent) 18%, var(--cbg));
+  --control-edge: color-mix(in srgb, var(--accent) 34%, var(--stroke));
+  --selected: color-mix(in srgb, var(--accent) 16%, var(--cbg));
+  --accent-edge: color-mix(in srgb, var(--accent) 56%, var(--stroke));
+  --focus-ring: var(--accent);
+
+  --status-good: #a4d9bc;
+  --status-warn: #f2c07d;
+  --status-waiting: #f7a9a2;
+  --status-danger: #f7a9a2;
+  --danger-fill: color-mix(in srgb, var(--status-danger) 14%, var(--cbg));
+  --danger-edge: color-mix(in srgb, var(--status-danger) 58%, var(--stroke));
+
+  --glass: color-mix(in srgb, var(--cbg) 66%, transparent);
+  --glass-strong: color-mix(in srgb, var(--cbg) 88%, transparent);
+  --glass-edge: rgb(224 231 255 / 0.2);
+  --glass-shade: rgb(5 8 18 / 0.42);
 }
 
 /* 白天备选皮肤（仅非 .dark 生效） */
@@ -117,6 +189,200 @@ html[data-radius="18"] {
 }
 html[data-radius="22"] {
   --rr: 22px;
+}
+
+/* ============================================================
+ * 共享表面与交互样式（T01，2026-11-25）：
+ * 看板 / 对话 / 详情 / 浮层四类表面，消息正文平面阅读面，
+ * 顶栏 / 输入区 / 浮层的可回退磨砂，以及普通按钮与选中页签。
+ * 生产组件与开发样板共用这组类；具体组件接入由后续任务完成，
+ * 本批不改造既有组件。
+ * ============================================================ */
+.surface-board {
+  background: var(--surface-board);
+}
+.surface-conversation {
+  background: var(--surface-conversation);
+}
+.surface-detail {
+  background: var(--surface-detail);
+}
+.surface-overlay {
+  background: var(--surface-overlay);
+}
+.surface-tint {
+  background: var(--surface-tint);
+}
+
+/* 消息正文：连续阅读面保持平面，磨砂只留给操作层 */
+.message-body {
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* 操作层磨砂：透明底 + 内侧细高光；不支持 blur 或降低透明度时退回不透明面 */
+.frosted-bar {
+  background: var(--glass);
+  border-bottom: 1px solid var(--stroke);
+  box-shadow: inset 0 1px 0 var(--glass-edge);
+  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+  backdrop-filter: blur(18px) saturate(1.1);
+}
+.frosted-composer {
+  background: linear-gradient(160deg, var(--glass-strong), var(--glass));
+  border: 1px solid var(--stroke);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 5px 18px var(--glass-shade);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  backdrop-filter: blur(18px) saturate(1.15);
+}
+.frosted-overlay {
+  background: var(--glass-strong);
+  border: 1px solid var(--stroke);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 9px 26px var(--glass-shade);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+}
+
+/* 普通按钮：轻描边 + 浅强调底；主操作与选中态才提高强调强度。
+ * 终止 / 失败只走状态变量，不随交互强调换义。 */
+.ui-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 9px;
+  border: 1px solid var(--control-edge);
+  border-radius: 8px;
+  background: var(--control-fill);
+  color: var(--accent-label);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ui-button:hover:not(:disabled) {
+  background: var(--control-hover);
+  border-color: var(--accent-edge);
+}
+.ui-button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.ui-button--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+.ui-button--primary:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent);
+  filter: brightness(0.94);
+}
+.ui-button--danger {
+  background: var(--danger-fill);
+  border-color: var(--danger-edge);
+  color: var(--status-danger);
+}
+.ui-button--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-danger) 18%, var(--cbg));
+  border-color: var(--status-danger);
+}
+
+/* 页签：未选中无底；选中态同时有色底、实边、字重与内嵌标记，不只靠颜色区分 */
+.ui-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mut);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ui-tab:hover:not(:disabled):not([aria-pressed="true"]) {
+  background: var(--control-hover);
+  border-color: var(--accent-edge);
+  color: var(--accent-label);
+}
+.ui-tab[aria-pressed="true"] {
+  background: var(--selected);
+  border-color: var(--accent-edge);
+  color: var(--accent-label);
+  font-weight: 650;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* 键盘焦点：强调色描边外留 2px 间隙，与选中实边区分 */
+.ui-button:focus-visible,
+.ui-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 状态辅助类：颜色之外由调用方同时给出文字或形状 */
+.status-good {
+  color: var(--status-good);
+}
+.status-warn {
+  color: var(--status-warn);
+}
+.status-waiting {
+  color: var(--status-waiting);
+}
+.status-danger {
+  color: var(--status-danger);
+}
+
+/* 不支持 backdrop-filter 的 WebView：磨砂退回不透明浮层面 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root,
+  .dark {
+    --glass: var(--surface-overlay);
+    --glass-strong: var(--surface-overlay);
+  }
+}
+
+/* 系统要求降低透明度：磨砂退回不透明色并停用 blur */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  .dark {
+    --glass: var(--surface-overlay);
+    --glass-strong: var(--surface-overlay);
+  }
+  .frosted-bar,
+  .frosted-composer,
+  .frosted-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* 高对比：加粗描边与选中标记，保持操作区域可辨 */
+@media (prefers-contrast: more) {
+  :root,
+  .dark {
+    --stroke: color-mix(in srgb, var(--cb) 55%, var(--tx));
+  }
+  .ui-button {
+    border-width: 2px;
+  }
+  .ui-tab[aria-pressed="true"] {
+    box-shadow: inset 0 -3px 0 var(--accent);
+  }
 }
 
 /* ============================================================

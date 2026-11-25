@@ -2309,6 +2309,37 @@
     "evidenceTokenInvalid": "判据标识不合法（只允许结构化判据名与 +/-/. 组合）"
   },
   "mobile": {
+    "devSample": {
+      "title": "表面与交互样例",
+      "hint": "开发样板：只展示生产导出的表面、控件与状态角色。",
+      "topBar": "顶栏",
+      "online": "主机在线",
+      "boardTitle": "会话看板",
+      "boardHint": "承载面比对话暗一档，卡片使用细实边和圆角。",
+      "sessionTitle": "实现远程工作区表面角色",
+      "sessionMeta": "Codex · 2 分钟前",
+      "conversationTitle": "对话",
+      "conversationHint": "正文保持连续阅读面，不铺玻璃。",
+      "userMessage": "请把看板表面和对话表面分开。",
+      "assistantMessage": "消息正文落在平面阅读面上，磨砂只留给操作层。",
+      "composerPlaceholder": "输入消息…",
+      "buttonNormal": "普通按钮",
+      "buttonPrimary": "主要操作",
+      "buttonStop": "终止",
+      "detailTitle": "详情",
+      "detailHint": "次级底色承载文件预览。",
+      "fileName": "src/mobile/mobile.css",
+      "fileMeta": "语义角色 · 只读预览",
+      "overlayTitle": "浮层",
+      "overlayHint": "顶栏、输入区和浮层使用可回退的磨砂。",
+      "sheetTitle": "远程端皮肤",
+      "sheetScope": "只读",
+      "sheetBody": "此浮层只演示表面与页签，不代表真实设置流程。",
+      "tabDay": "白天",
+      "tabNight": "夜间",
+      "statusTitle": "状态语义",
+      "statusFailed": "失败"
+    },
     "common": {
       "listSep": "、"
     },
