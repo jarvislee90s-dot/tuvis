@@ -1,26 +1,33 @@
 // 可复制文本块（T02，2026-11-25）：对话中的显式提示词、代码与计划正文。
 //
 // 契约：
-// - 复制输入**只有** text 本身——不裁剪、不拼标题、不转 HTML、不做语法高亮；
-// - 成功就近显示 role="status"，失败给出可见提示并保留可选中原文；
+// - 复制输入**只有** text 本身——不裁剪、不拼标题、不转 HTML；
+// - 显示可用 content（如 rehype-highlight 的 token span），但复制永远只用 text；
+// - 提示词始终以纯文本显示，不参与语法高亮；
+// - 成功就近显示 role="status"（约 2 秒后自动收起），失败给出可见提示并保留可选中原文；
 // - 块自身负责横向滚动（代码等宽；提示词纯文本换行），不把页面撑宽；
 // - 视觉只消费 T01 的语义角色/共享类（surface-tint、ui-button、status-*），
 //   不新增皮肤或强调色入口。
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import i18n from "@/i18n";
 
 export type CopyableTextKind = "code" | "prompt" | "plain";
 
 export interface CopyableTextBlockProps {
   kind: CopyableTextKind;
-  /** 块内逐字渲染且逐字复制的文本（不做任何裁剪/拼接） */
+  /** 复制输入：逐字写入剪贴板（不做任何裁剪/拼接） */
   text: string;
+  /** 可选显示内容（如高亮后的 span 树）；缺省逐字渲染 text */
+  content?: ReactNode;
   /** 块标题；缺省按 kind 取 i18n 文案 */
   title?: string;
   className?: string;
 }
 
 type CopyState = "idle" | "copied" | "failed";
+
+/** 复制成功提示的停留时长；失败提示不自动消失，避免用户还没读到就丢失 */
+const COPY_SUCCESS_MS = 2000;
 
 /** kind 对应的默认标题与复制按钮文案（均为用户可见文案，走 i18n） */
 function labels(kind: CopyableTextKind): { title: string; action: string } {
@@ -43,34 +50,74 @@ function labels(kind: CopyableTextKind): { title: string; action: string } {
   }
 }
 
+/** 取首个非空行做无障碍上下文（过长截断），用于区分页面上多个同类型复制按钮。 */
+export function firstLineSnippet(text: string, maxLength = 48): string {
+  const line = text
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  if (line === undefined) return "";
+  return line.length > maxLength ? `${line.slice(0, maxLength)}…` : line;
+}
+
 /** 复制动作 + 就近反馈（成功 status / 失败 alert）。
- *  计划卡只需要按钮时也复用它，保证复制语义（text-only）单一来源。 */
+ *  计划卡只需要按钮时也复用它，保证复制语义（text-only）单一来源。
+ *  context 缺省取 text 首个非空行，避免多个块共用同一个可访问名称。 */
 export function CopyButton({
   text,
   label,
+  context,
   className,
 }: {
   text: string;
   label: string;
+  context?: string;
   className?: string;
 }) {
   const [state, setState] = useState<CopyState>("idle");
+  const timerRef = useRef<number | null>(null);
+  const aliveRef = useRef(true);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  // 卸载时清理客服端计时器，并阻止迟到的剪贴板 Promise 再写状态。
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      clearTimer();
+    };
+  }, [clearTimer]);
 
   const copy = useCallback(async () => {
+    clearTimer();
     setState("idle");
     try {
       // 非安全上下文/jsdom 可能没有 clipboard：按失败处理，不伪造成功
       const clipboard = navigator.clipboard;
       if (clipboard === undefined || typeof clipboard.writeText !== "function") {
-        setState("failed");
+        if (aliveRef.current) setState("failed");
         return;
       }
       await clipboard.writeText(text);
+      if (!aliveRef.current) return;
       setState("copied");
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (aliveRef.current) setState("idle");
+      }, COPY_SUCCESS_MS);
     } catch {
-      setState("failed");
+      if (aliveRef.current) setState("failed");
     }
-  }, [text]);
+  }, [clearTimer, text]);
+
+  const snippet = context?.trim() || firstLineSnippet(text);
+  const accessibleName = snippet ? `${label}: ${snippet}` : label;
 
   return (
     <span
@@ -81,7 +128,7 @@ export function CopyButton({
       <button
         type="button"
         data-testid="copy-button"
-        aria-label={label}
+        aria-label={accessibleName}
         className="ui-button shrink-0"
         onClick={() => {
           void copy();
@@ -104,7 +151,13 @@ export function CopyButton({
 }
 
 /** 统一的可复制文本块：独立左实边 + 块头（标题/复制）+ 逐字 pre 正文。 */
-export function CopyableTextBlock({ kind, text, title, className }: CopyableTextBlockProps) {
+export function CopyableTextBlock({
+  kind,
+  text,
+  content,
+  title,
+  className,
+}: CopyableTextBlockProps) {
   const copyLabels = labels(kind);
   const isCode = kind === "code";
   return (
@@ -119,18 +172,19 @@ export function CopyableTextBlock({ kind, text, title, className }: CopyableText
         <span data-testid="copy-block-title" className="min-w-0 truncate">
           {title ?? copyLabels.title}
         </span>
-        <CopyButton text={text} label={copyLabels.action} />
+        {/* title 作为可访问上下文；缺省由 CopyButton 取 text 首个非空行 */}
+        <CopyButton text={text} label={copyLabels.action} context={title} />
       </div>
       <pre
         data-testid="copy-block-text"
-        // 代码：等宽 + 块内横向滚动；提示词/纯文本：保留换行并自动换行，
-        // 两者都不依赖页面级横向滚动（320px 单栏基准）。
+        // 代码：等宽 + 块内横向滚动，content 可携带高亮 span；提示词/纯文本：
+        // 只渲染 text，保留换行并自动换行。两者都不依赖页面级横向滚动。
         className={`m-0 max-w-full overflow-x-auto px-2.5 py-2 text-xs leading-relaxed text-[var(--tx)] ${
           isCode ? "whitespace-pre" : "break-words whitespace-pre-wrap"
         }`}
         style={{ fontFamily: isCode ? "var(--font-mono)" : "var(--font-ui)" }}
       >
-        {text}
+        {content ?? text}
       </pre>
     </div>
   );

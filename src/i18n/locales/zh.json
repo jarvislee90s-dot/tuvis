@@ -3279,7 +3279,8 @@
       "promptLabel": "可复制提示词",
       "codeLabel": "可复制代码",
       "plainLabel": "可复制文本",
-      "tableRegion": "表格，可横向滚动"
+      "tableRegion": "表格，可横向滚动",
+      "tableRegionAt": "第 {{line}} 行表格，可横向滚动"
     },
     "split": {
       "handleAria": "拖动调整分屏比例"

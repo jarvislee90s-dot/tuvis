@@ -182,9 +182,10 @@ export function useMessageRenderers({
               </a>
             );
           },
-          // fence → 共用可复制块：info string 为 prompt 的是提示词（纯文本），
-          // 其余（含无语言标记的缩进代码）一律代码块。复制文本按渲染后的逐字
-          // 文本提取（rehype-highlight 的 span 只影响显示，不影响文本）。
+          // fence → 共用可复制块：info string 精确为小写 prompt 的是提示词
+          // （纯文本，不参与高亮）；其余（含无语言标记的缩进代码）一律代码块。
+          // 代码块把 rehype-highlight 的子节点作为 content 显示，复制文本仍从
+          // 同一子树提取（二者 textContent 一致），保持既有语法着色。
           pre: ({ children }) => {
             const codeElement = Children.toArray(children).find((child) => isValidElement(child));
             if (!isValidElement<CodeElementProps>(codeElement)) {
@@ -192,24 +193,36 @@ export function useMessageRenderers({
             }
             const className =
               typeof codeElement.props.className === "string" ? codeElement.props.className : "";
-            const kind = /(^|\s)language-prompt(\s|$)/.test(className) ? "prompt" : "code";
+            const isPrompt = /(^|\s)language-prompt(\s|$)/.test(className);
+            const text = reactTextContent(codeElement.props.children);
             return (
-              <CopyableTextBlock kind={kind} text={reactTextContent(codeElement.props.children)} />
+              <CopyableTextBlock
+                kind={isPrompt ? "prompt" : "code"}
+                text={text}
+                content={isPrompt ? undefined : codeElement.props.children}
+              />
             );
           },
           // 表格进入自己的滚动区（窄屏 320px 下页面不横向溢出）；region + 可聚焦
-          // 让键盘用户也能滚动长表。
-          table: ({ children }) => (
-            <div
-              data-testid="markdown-table-scroll"
-              role="region"
-              aria-label={i18n.t("mobile.msgRender.tableRegion")}
-              tabIndex={0}
-              className="max-w-full overflow-x-auto"
-            >
-              <table>{children}</table>
-            </div>
-          ),
+          // 让键盘用户也能滚动长表。行号来自 hast position，用于区分同页多张表。
+          table: ({ children, node }) => {
+            const line = node?.position?.start.line;
+            return (
+              <div
+                data-testid="markdown-table-scroll"
+                role="region"
+                aria-label={
+                  line === undefined
+                    ? i18n.t("mobile.msgRender.tableRegion")
+                    : i18n.t("mobile.msgRender.tableRegionAt", { line })
+                }
+                tabIndex={0}
+                className="md-table-scroll max-w-full overflow-x-auto"
+              >
+                <table>{children}</table>
+              </div>
+            );
+          },
         }}
       >
         {text}

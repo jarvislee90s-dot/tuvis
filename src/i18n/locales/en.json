@@ -3279,7 +3279,8 @@
       "promptLabel": "Copyable prompt",
       "codeLabel": "Copyable code",
       "plainLabel": "Copyable text",
-      "tableRegion": "Table, horizontally scrollable"
+      "tableRegion": "Table, horizontally scrollable",
+      "tableRegionAt": "Table at line {{line}}, horizontally scrollable"
     },
     "split": {
       "handleAria": "Drag to adjust the split ratio"

@@ -7,7 +7,10 @@
 // - 计划卡保留标题/步骤，并提供计划正文的复制入口；
 // - 代码/表格在各自区域内横向滚动；jsdom 无布局引擎，320px 用例断言局部
 //   `overflow-x-auto` 容器契约（真实 scrollWidth 需浏览器手工验收，报告已申报）。
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -22,6 +25,8 @@ import { CopyableTextBlock } from "@/mobile/CopyableTextBlock";
 import type { SessionMessage } from "@/mobile/api";
 import { useMessageRenderers } from "@/mobile/message-render";
 import { pinZhNavigator } from "./pinZhNavigator";
+
+const mobileCss = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
 
 let unpinZh: () => void;
 let writeText: ReturnType<typeof vi.fn>;
@@ -68,7 +73,7 @@ describe("CopyableTextBlock", () => {
     // 原文逐字进入 <pre>，复制输入完全等于 text
     expect(screen.getByTestId("copy-block-text").textContent).toBe(text);
 
-    fireEvent.click(screen.getByRole("button", { name: "复制提示词" }));
+    fireEvent.click(screen.getByRole("button", { name: /^复制提示词/ }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(text));
     expect(writeText).toHaveBeenCalledTimes(1);
@@ -80,7 +85,7 @@ describe("CopyableTextBlock", () => {
     writeText.mockRejectedValueOnce(new Error("clipboard denied"));
     render(<CopyableTextBlock kind="prompt" text={text} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "复制提示词" }));
+    fireEvent.click(screen.getByRole("button", { name: /^复制提示词/ }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("复制失败，请手动选择文本");
     // 失败时绝不隐藏原文（用户仍可手动选择）
@@ -92,11 +97,75 @@ describe("CopyableTextBlock", () => {
     Reflect.deleteProperty(window.navigator, "clipboard");
     render(<CopyableTextBlock kind="code" text={"const x = 1;"} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
+    fireEvent.click(screen.getByRole("button", { name: /^复制代码/ }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("复制失败，请手动选择文本");
     expect(writeText).not.toHaveBeenCalled();
     expect(screen.getByTestId("copy-block-text").textContent).toBe("const x = 1;");
+  });
+
+  it("plain 块直接可用，title 覆盖块标题并进入复制按钮可访问名称", async () => {
+    const text = "普通文本\n第二行";
+    render(<CopyableTextBlock kind="plain" title="安装步骤" text={text} />);
+
+    expect(screen.getByTestId("copy-block")).toHaveAttribute("data-kind", "plain");
+    expect(screen.getByTestId("copy-block-title")).toHaveTextContent("安装步骤");
+    expect(screen.getByTestId("copy-block-text").textContent).toBe(text);
+
+    const button = screen.getByTestId("copy-button");
+    expect(button).toHaveAttribute("aria-label", "复制: 安装步骤");
+    fireEvent.click(button);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(text));
+  });
+
+  it("同类多个块的可访问名称含首行，彼此可区分", () => {
+    render(
+      <>
+        <CopyableTextBlock kind="prompt" text={"第一段提示词\n正文"} />
+        <CopyableTextBlock kind="prompt" text={"另一段提示词\n正文"} />
+      </>
+    );
+
+    const buttons = screen.getAllByTestId("copy-button");
+    expect(buttons[0]).toHaveAttribute("aria-label", "复制提示词: 第一段提示词");
+    expect(buttons[1]).toHaveAttribute("aria-label", "复制提示词: 另一段提示词");
+  });
+
+  it("成功提示约 2 秒后自动收起；失败提示保持可见", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { unmount } = render(<CopyableTextBlock kind="plain" text="成功文本" />);
+      fireEvent.click(screen.getByTestId("copy-button"));
+      expect(await screen.findByRole("status")).toHaveTextContent("已复制");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(screen.queryByRole("status")).not.toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      writeText.mockRejectedValueOnce(new Error("clipboard denied"));
+      render(<CopyableTextBlock kind="plain" text="失败文本" />);
+      fireEvent.click(screen.getByTestId("copy-button"));
+      expect(await screen.findByRole("alert")).toHaveTextContent("复制失败，请手动选择文本");
+
+      // 失败提示不自动消失：长于成功提示的 2s 仍应可见
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.queryByRole("alert")).toHaveTextContent("复制失败，请手动选择文本");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -125,22 +194,61 @@ describe("Markdown 正文接入", () => {
     expect(blocks[0].dataset.kind).toBe("code");
     expect(blocks[1].dataset.kind).toBe("prompt");
 
-    // ReactMarkdown 的代码节点带一个语法性尾换行；复制输入按渲染文本原样传递
+    // ReactMarkdown 的代码节点带一个语法性尾换行；复制输入按渲染文本原样传递。
+    // 代码块显示 rehype-highlight 的 span（词法颜色恢复），但 textContent 与复制文本一致。
     const codePre = blocks[0].querySelector("pre");
+    expect(blocks[0].querySelector(".hljs-keyword")).not.toBeNull();
     expect(codePre?.textContent).toBe("const answer = 42;\n");
     expect(codePre?.className).toContain("overflow-x-auto");
     expect(codePre?.style.fontFamily).toContain("var(--font-mono)");
 
+    // 提示词块保持纯文本：不渲染任何高亮 span
     const promptPre = blocks[1].querySelector("pre");
+    expect(promptPre?.querySelector("span")).toBeNull();
     expect(promptPre?.textContent).toBe("第一步\n  第二步\n");
     expect(promptPre?.className).toContain("whitespace-pre-wrap");
     expect(promptPre?.style.fontFamily).toContain("var(--font-ui)");
 
-    fireEvent.click(within(blocks[0]).getByRole("button", { name: "复制代码" }));
-    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("const answer = 42;\n"));
+    fireEvent.click(within(blocks[0]).getByRole("button", { name: /^复制代码/ }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(codePre?.textContent));
 
-    fireEvent.click(within(blocks[1]).getByRole("button", { name: "复制提示词" }));
+    fireEvent.click(within(blocks[1]).getByRole("button", { name: /^复制提示词/ }));
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("第一步\n  第二步\n"));
+  });
+
+  it("无语言 fence、缩进代码与大写 Prompt 都按代码块处理（仅小写 prompt 是提示词）", () => {
+    const { result } = renderers();
+    const { container } = render(
+      result.current.renderMarkdown(
+        "```\nplain fence\n```\n\n    indented code\n\n```Prompt\n大写 Prompt\n```"
+      )
+    );
+
+    const blocks = container.querySelectorAll<HTMLElement>('[data-testid="copy-block"]');
+    expect(blocks).toHaveLength(3);
+    for (const block of blocks) {
+      expect(block.dataset.kind).toBe("code");
+    }
+    expect(blocks[0].querySelector("pre")?.textContent).toBe("plain fence\n");
+    expect(blocks[1].querySelector("pre")?.textContent).toBe("indented code\n");
+    expect(blocks[2].querySelector("pre")?.textContent).toBe("大写 Prompt\n");
+  });
+
+  it("表格包裹层带 region/tabIndex/行号 aria-label 与 T01 焦点环类", () => {
+    const { result } = renderers();
+    const { container } = render(
+      result.current.renderMarkdown("| 列一 | 列二 |\n| --- | --- |\n| 1 | 2 |")
+    );
+
+    const wrapper = within(container).getByTestId("markdown-table-scroll");
+    expect(wrapper).toHaveAttribute("role", "region");
+    expect(wrapper).toHaveAttribute("tabindex", "0");
+    expect(wrapper).toHaveAttribute("aria-label", "第 1 行表格，可横向滚动");
+    expect(wrapper.className).toContain("md-table-scroll");
+    // CSS 断言：焦点环消费 T01 的 --focus-ring（jsdom 无法计算伪类样式）
+    expect(mobileCss).toMatch(
+      /\.md-table-scroll:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/
+    );
   });
 
   it("结构化计划保留标题/步骤，复制正文仅取计划文本", async () => {
@@ -155,7 +263,7 @@ describe("Markdown 正文接入", () => {
     expect(card.textContent).toContain("第一步");
     expect(card.textContent).toContain("第二步");
 
-    fireEvent.click(within(card).getByRole("button", { name: "复制计划" }));
+    fireEvent.click(within(card).getByRole("button", { name: /^复制计划/ }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(plan));
   });
 
@@ -177,7 +285,7 @@ describe("Markdown 正文接入", () => {
     );
 
     expect(container.textContent).toContain("步骤 A");
-    fireEvent.click(within(container).getByRole("button", { name: "复制计划" }));
+    fireEvent.click(within(container).getByRole("button", { name: /^复制计划/ }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(plan));
   });
 
@@ -224,6 +332,24 @@ describe("窄屏滚动契约（320px）", () => {
     expect(codePre?.className).toContain("max-w-full");
     expect(codePre?.className).toContain("overflow-x-auto");
   });
+
+  it("正文长 URL/行内代码在排版层强制换行（不受 pre/table 局部滚动影响）", () => {
+    const longUrl = "https://example.com/" + "a".repeat(240);
+    const { result } = renderers();
+    const { container } = render(
+      <div style={{ width: 320 }}>
+        {result.current.renderMarkdown(`长链接 ${longUrl} 与行内 \`${longUrl}\`。`)}
+      </div>
+    );
+
+    // jsdom 不应用外部 CSS/布局；断言排版层规则覆盖正常文本与行内代码。
+    expect(container.querySelector("p")?.textContent).toContain(longUrl);
+    expect(mobileCss).toMatch(
+      /\.md-body p,[\s\S]*?\.md-body code:not\(pre code\)\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/
+    );
+    // 不把换行规则铺到 pre/table 上：它们继续各自局部滚动。
+    expect(mobileCss).not.toMatch(/\.md-body pre\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  });
 });
 
 describe("消息流集成", () => {
@@ -267,6 +393,7 @@ describe("T02 文案键", () => {
       "mobile.msgRender.codeLabel",
       "mobile.msgRender.plainLabel",
       "mobile.msgRender.tableRegion",
+      "mobile.msgRender.tableRegionAt",
     ];
     for (const key of keys) {
       expect(i18n.t(key, { lng: "zh" })).not.toBe(key);

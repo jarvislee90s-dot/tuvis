@@ -224,6 +224,13 @@ html[data-radius="22"] {
   backdrop-filter: none;
 }
 
+/* 消息内宽表的局部滚动区（T02）：可聚焦；焦点环沿用 T01 交互强调。
+ * 表格自身仍由外层 max-w-full + overflow-x-auto 局部滚动，不撑宽页面。 */
+.md-table-scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 /* 操作层磨砂：透明底 + 内侧细高光；不支持 blur 或降低透明度时退回不透明面 */
 .frosted-bar {
   background: var(--glass);
@@ -512,7 +519,25 @@ html[data-radius="22"] {
   background: var(--cbg, #f1f5f9);
   font-weight: 600;
 }
-/* 行内 code（代码块由 .hljs 主题着色，不得双层底色） */
+/* 正文长 token（长 URL / 无空格串）：在 320px 单栏内强制换行，避免整页横向滚动。
+ * 只作用于正常文本节点与行内代码；pre 保持 whitespace-pre + 局部横向滚动，
+ * table 保持各自的外层滚动容器，不在这里改写。 */
+.md-body p,
+.md-body li,
+.md-body blockquote,
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6,
+.md-body a,
+.md-body code:not(pre code) {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* 行内 code（代码块 token 由 .hljs-* 主题着色，不得双层底色） */
 .md-body code:not(pre code) {
   background: var(--cb, #e2e8f0);
   border-radius: 4px;
@@ -556,8 +581,9 @@ html[data-radius="22"] {
  * 后 import 者恒胜，无法随 .dark 类切换；此处按官方配色内联常用 token
  * （约 1KB，远小于整份主题表），浅色为默认、.dark 下覆盖（与
  * @custom-variant dark 同一 .dark 类策略，documentElement 挂类即生效）。
- * 消费方：SessionDetail 代码块（rehype-highlight 输出 .hljs-*）与
- * FilePreview 纯文本高亮（highlight.js/lib/common 输出同类名）。
+ * 消费方：SessionDetail 消息代码块（rehype-highlight 输出 .hljs-*，由
+ * CopyableTextBlock 以 content 承载高亮子树）与 FilePreview 纯文本高亮
+ * （highlight.js/lib/common 输出同类名）。
  * ============================================================ */
 .hljs {
   color: #1f2328;
