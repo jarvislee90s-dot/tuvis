@@ -612,6 +612,7 @@ fn projection_with_rev(thread_id: &str, status: &str, revision: u64) -> ThreadPr
         text: "seed".into(),
         ts: None,
         turn_id: None,
+        turn_status: None,
         artifacts: Vec::new(),
         turn_image_count: 0,
         omitted_artifact_count: 0,

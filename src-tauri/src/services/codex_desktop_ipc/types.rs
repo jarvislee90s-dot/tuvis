@@ -776,6 +776,17 @@ pub struct ProjectedMessage {
     /// 稳定回合身份；旧载荷缺省 → None（不参与消息去重/投递判定）。
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// **兼容扩展（T15）**：Desktop canonical Turn 实体的原始 `status` 标量
+    /// （已知枚举：`inProgress` / `completed` / `failed` / `interrupted` /
+    /// `cancelled`）。只在该 Turn 于 canonical 引用链上**无歧义**时下发：
+    /// 缺 status、同 turnId 多副本缺状态或状态冲突 → None（不猜）。
+    ///
+    /// **不是生命周期承诺**：本字段不表示"成功/终态"，消费方必须自行白名单；
+    /// 未知值原样透出，绝不映射为 completed。旧载荷缺字段 → None（兼容）。
+    /// 本字段**不参与**内容指纹与历史页 token（`mirror::fingerprint_message`）——
+    /// 回合从 inProgress 转终态不得使已翻出的历史页失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<String>,
     /// 结构化附件（每消息 ≤128；省略见 `omitted_artifact_count`）。
     #[serde(default)]
     pub artifacts: Vec<ProjectedArtifact>,

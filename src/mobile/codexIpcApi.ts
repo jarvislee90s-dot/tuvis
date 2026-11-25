@@ -281,6 +281,11 @@ export interface ProjectedMessage {
   ts: number | null;
   /** 稳定回合身份；旧载荷缺省 → null。 */
   turnId?: string | null;
+  /** **兼容扩展（T15）**：Desktop canonical Turn 的原始状态标量（如 completed /
+   *  failed / interrupted / cancelled / inProgress）。仅在该回合无歧义时由服务端
+   *  下发；缺省（旧载荷/缺状态/多副本冲突）→ undefined。**不是终态或成功承诺**：
+   *  消费方必须按白名单自行判定，未知值不得当作 completed。 */
+  turnStatus?: string | null;
   /** 结构化附件；旧载荷缺省 → []。 */
   artifacts?: ProjectedArtifact[];
   /** 完整 canonical 回合的图片卡总数（尾窗裁剪不改变；UI 12 图限额另行展示）。 */
@@ -575,14 +580,20 @@ async function toApiError(path: string, r: Response): Promise<ApiError> {
  *  拿不到真值宁可报错也不把 loading/unsupported 冒充成 ready 空会话）。 */
 const CONTENT_STATES = new Set(["loading", "ready", "partial", "unsupported"]);
 
-/** 消息兼容归一化（2026-10-20 Task 3）：`turnId`/`artifacts`/`turnImageCount`/
- *  `omittedArtifactCount` 是兼容扩展，旧载荷缺省时补 null/[]/0；其他字段原样保留。
- *  缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，旧载荷不会被伪造成
- *  「有附件被省略」。 */
+/** 消息兼容归一化（2026-10-20 Task 3）：`turnId`/`turnStatus`/`artifacts`/
+ *  `turnImageCount`/`omittedArtifactCount` 是兼容扩展，旧载荷缺省时补 null/[]/0；
+ *  其他字段原样保留。缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，
+ *  旧载荷不会被伪造成「有附件被省略」；`turnStatus` 缺省也不会被伪造成任何终态。 */
 function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage {
   return {
     ...message,
     turnId: message.turnId ?? null,
+    // T15：原始状态标量只透出非空字符串；缺省/空串/脏类型 → undefined（保持旧
+    // 载荷形状，且绝不被伪造成任何终态）。
+    turnStatus:
+      typeof message.turnStatus === "string" && message.turnStatus.length > 0
+        ? message.turnStatus
+        : undefined,
     artifacts: Array.isArray(message.artifacts) ? message.artifacts : [],
     turnImageCount:
       typeof message.turnImageCount === "number" && message.turnImageCount >= 0

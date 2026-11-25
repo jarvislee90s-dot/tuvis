@@ -600,7 +600,7 @@ describe("codexIpcApi：subscribeCodexThread（SSE 订阅）", () => {
 
 it("旧消息载荷补齐附件默认值", async () => {
   installFetch();
-  // 旧后端载荷：没有 turnId / artifacts / 计数（模拟升级前的投影）。
+  // 旧后端载荷：没有 turnId / turnStatus / artifacts / 计数（模拟升级前的投影）。
   routes.thread = projection({
     messages: [{ id: "m-1", role: "user", kind: "user_input", text: "你好", ts: 1000 }],
   });
@@ -611,6 +611,55 @@ it("旧消息载荷补齐附件默认值", async () => {
     turnImageCount: 0,
     omittedArtifactCount: 0,
   });
+  expect(p?.messages[0].turnStatus).toBeUndefined();
+});
+
+it("T15 turnStatus 兼容扩展：字符串原样透出，缺省/空串/脏值一律未知（不猜终态）", async () => {
+  installFetch();
+  routes.thread = projection({
+    messages: [
+      {
+        id: "m-done",
+        role: "assistant",
+        kind: "agentMessage",
+        text: "done",
+        ts: 1000,
+        turnId: "t-1",
+        turnStatus: "completed",
+      },
+      // 旧服务端消息：无 turnStatus 键。
+      { id: "m-old", role: "assistant", kind: "agentMessage", text: "old", ts: 1001 },
+      // 脏形状：空串 / 数字都不得被当成合法状态。
+      JSON.parse(
+        JSON.stringify({
+          id: "m-empty",
+          role: "assistant",
+          kind: "agentMessage",
+          text: "empty",
+          ts: 1002,
+          turnStatus: "",
+        })
+      ),
+      JSON.parse(
+        JSON.stringify({
+          id: "m-dirty",
+          role: "assistant",
+          kind: "agentMessage",
+          text: "dirty",
+          ts: 1003,
+          turnStatus: 7,
+        })
+      ),
+    ],
+  } as ThreadProjection);
+  const p = await fetchCodexThread("s");
+  const byId = (id: string) => p?.messages.find((m) => m.id === id);
+  expect(byId("m-done")?.turnStatus).toBe("completed");
+  expect(byId("m-old")?.turnStatus).toBeUndefined();
+  expect(byId("m-empty")?.turnStatus).toBeUndefined();
+  expect(byId("m-dirty")?.turnStatus).toBeUndefined();
+  // 未知/缺失不得被洗成成功。
+  expect(byId("m-old")?.turnStatus).not.toBe("completed");
 });
 
 it("新附件字段按 Rust DTO 原样透出（camelCase，不重排字段）", async () => {

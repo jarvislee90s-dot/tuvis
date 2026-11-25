@@ -5200,6 +5200,7 @@ fn artifacts_serialized_window_counts_commas_for_retained_non_newest_message() {
         text: String::new(),
         ts: None,
         turn_id: Some("t".into()),
+        turn_status: None,
         artifacts: Vec::new(),
         turn_image_count: 0,
         omitted_artifact_count: 0,
@@ -5244,8 +5245,50 @@ fn artifacts_old_message_payload_defaults_new_fields() {
     let m = serde_json::to_value(m).unwrap();
     assert_eq!(m["artifacts"], serde_json::json!([]));
     assert_eq!(m["turnId"], serde_json::Value::Null);
+    assert_eq!(
+        m.get("turnStatus"),
+        None,
+        "T15：缺省状态整个字段省略，保持旧载荷形状"
+    );
     assert_eq!(m["turnImageCount"], 0);
     assert_eq!(m["omittedArtifactCount"], 0);
+}
+
+/// T15 兼容性：旧客户端（不认识 `turnStatus`）仍能反序列化新载荷；旧载荷缺
+/// `turnStatus` 得到 None（不猜测）。两个方向都在此钉死。
+#[test]
+fn turn_status_field_is_backward_compatible_in_both_directions() {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::types::ProjectedMessage;
+    // 旧载荷（服务端升级前）→ 新客户端：None。
+    let old_payload = serde_json::json!({
+        "id": "m-old", "role": "assistant", "kind": "agentMessage",
+        "text": "old", "ts": null, "turnId": "t1"
+    });
+    let old: ProjectedMessage = serde_json::from_value(old_payload).unwrap();
+    assert_eq!(old.turn_status, None);
+    // 新载荷（含 turnStatus）→ 旧客户端结构体（无该字段）：serde 默认忽略未知字段，
+    // 旧端不崩、不臆造终态。
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OldClientMessage {
+        id: String,
+        role: String,
+        kind: String,
+        text: String,
+        #[serde(default)]
+        turn_id: Option<String>,
+    }
+    let new_payload = serde_json::json!({
+        "id": "m-new", "role": "assistant", "kind": "agentMessage",
+        "text": "new", "ts": null, "turnId": "t2", "turnStatus": "interrupted"
+    });
+    let new: ProjectedMessage = serde_json::from_value(new_payload.clone()).unwrap();
+    assert_eq!(new.turn_status.as_deref(), Some("interrupted"));
+    let old_view: OldClientMessage = serde_json::from_value(serde_json::to_value(&new).unwrap())
+        .expect("旧客户端必须忽略未知 turnStatus");
+    assert_eq!(old_view.id, "m-new");
+    assert_eq!(old_view.turn_id.as_deref(), Some("t2"));
+    // 旧客户端看不到任何终态结论（结构体里没有该字段）——不会把未知当成功。
 }
 
 // ============================================================
@@ -5468,6 +5511,170 @@ mod messages_page {
                 (format!("t{}", turn_index + 1), items)
             })
             .collect()
+    }
+
+    /// T15 红灯（投影缺失）：Desktop canonical Turn 实有 `status`，而 Web 投影此前
+    /// 只下发 `turnId`——外层折叠无法区分 completed / failed / interrupted /
+    /// inProgress。本用例先按 wire JSON 断言（字段尚未存在时以 Null 失败），
+    /// 实现后转绿；缺状态/状态冲突必须是 Null，不得猜成 completed。
+    #[test]
+    fn turn_status_is_projected_per_message_and_never_guessed() {
+        let mut state = state_of_turns(&[
+            turn("t-ok", vec![user("u-ok", "hi"), agent("a-ok", "done")]),
+            turn("t-run", vec![agent("a-run", "working")]),
+            turn("t-fail", vec![agent("a-fail", "failed")]),
+            turn("t-stop", vec![agent("a-stop", "interrupted")]),
+            turn("t-cancel", vec![agent("a-cancel", "cancelled")]),
+            turn("t-missing", vec![agent("a-missing", "unknown")]),
+            turn("t-dup", vec![agent("a-dup-a", "copy a")]),
+        ]);
+        override_turn_status(
+            &mut state,
+            &[
+                ("t-ok", Some("completed")),
+                ("t-run", Some("inProgress")),
+                ("t-fail", Some("failed")),
+                ("t-stop", Some("interrupted")),
+                ("t-cancel", Some("cancelled")),
+                ("t-missing", None),
+                ("t-dup", Some("completed")),
+            ],
+        );
+        // 键迁移双引用窗口：同一 turnId 两个被引用副本状态冲突 → 不得猜任一状态。
+        {
+            let entities = state["turnHistory"]["history"]["entitiesByKey"]
+                .as_object_mut()
+                .expect("entities");
+            entities.insert(
+                "tail:0:local:t-dup".to_string(),
+                serde_json::json!({
+                    "turnId": "t-dup", "status": "failed",
+                    "items": [{ "type": "agentMessage", "id": "a-dup-b", "text": "copy b" }]
+                }),
+            );
+            let entries = state["turnHistory"]["history"]["islands"][0]["entries"]
+                .as_array_mut()
+                .expect("entries");
+            entries.push(serde_json::json!({
+                "key": "tail:0:local:t-dup", "value": "tail:0:local:t-dup"
+            }));
+        }
+        let mirror = mirror_of(state);
+        let v = serde_json::to_value(projection(&mirror)).expect("projection json");
+        let messages = v["messages"].as_array().expect("messages");
+        let status = |id: &str| {
+            messages
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("缺少消息 {id}"))["turnStatus"]
+                .clone()
+        };
+        assert_eq!(status("u-ok"), serde_json::json!("completed"));
+        assert_eq!(status("a-ok"), serde_json::json!("completed"));
+        assert_eq!(status("a-run"), serde_json::json!("inProgress"));
+        assert_eq!(status("a-fail"), serde_json::json!("failed"));
+        assert_eq!(status("a-stop"), serde_json::json!("interrupted"));
+        assert_eq!(
+            status("a-cancel"),
+            serde_json::json!("cancelled"),
+            "原始状态标量原样透出（不映射为成功/失败）"
+        );
+        assert_eq!(
+            status("a-missing"),
+            serde_json::Value::Null,
+            "缺 status 不得猜成 completed"
+        );
+        assert_eq!(
+            status("a-dup-a"),
+            serde_json::Value::Null,
+            "同 turnId 状态冲突不得任选其一"
+        );
+        assert_eq!(status("a-dup-b"), serde_json::Value::Null);
+    }
+
+    /// T15：同一回合在实时尾窗与历史页上的身份/状态必须一致（两路共用同一
+    /// canonical 投影器）；重复取页不重复、不换身份。
+    #[test]
+    fn turn_identity_and_status_agree_between_tail_and_history_page() {
+        let mut state = state_of_turns(&[
+            turn("t1", vec![user("u1", "a"), agent("a1", "b")]),
+            turn("t2", vec![user("u2", "c"), agent("a2", "d")]),
+        ]);
+        override_turn_status(
+            &mut state,
+            &[("t1", Some("completed")), ("t2", Some("inProgress"))],
+        );
+        let mirror = mirror_of(state);
+        let tail = projection(&mirror);
+        let tail_status = |id: &str| {
+            tail.messages
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap_or_else(|| panic!("尾窗缺少 {id}"))
+                .clone()
+        };
+        // 页严格在 u2 之前 = t1 的两条（ready，非空）。
+        let first = page(&mirror, Some("u2"), &tail.history_token);
+        assert_eq!(first.status, MessagesPageStatus::Ready);
+        assert_eq!(message_ids(&first.messages), ["u1", "a1"]);
+        for message in &first.messages {
+            let live = tail_status(&message.id);
+            assert_eq!(message.turn_id, live.turn_id, "历史/实时回合身份一致");
+            assert_eq!(message.turn_status, live.turn_status, "历史/实时状态一致");
+            assert_eq!(message.turn_status.as_deref(), Some("completed"));
+        }
+        // 重复取同一页：id/顺序/回合事实完全一致（不重复归组、不漂移）。
+        let again = page(&mirror, Some("u2"), &tail.history_token);
+        assert_eq!(message_ids(&again.messages), message_ids(&first.messages));
+        assert_eq!(again.messages, first.messages);
+    }
+
+    /// T15：回合从 inProgress 转终态只改变状态事实，**不得**使已翻出的历史页 token
+    /// 失效（状态不进入内容指纹）；新页仍可用旧 token 读取且状态已更新。
+    #[test]
+    fn turn_status_transition_does_not_invalidate_history_pages() {
+        let mut mirror = mirror_of(state_of_turns_last_active(&[turn(
+            "t1",
+            vec![user("u1", "a"), agent("a1", "b")],
+        )]));
+        let before = projection(&mirror);
+        assert_eq!(
+            before.messages[0].turn_status.as_deref(),
+            Some("inProgress")
+        );
+        let token = before.history_token.clone();
+        let first = page(&mirror, Some("a1"), &token);
+        assert_eq!(first.status, MessagesPageStatus::Ready);
+        assert_eq!(first.messages[0].turn_status.as_deref(), Some("inProgress"));
+
+        // 活动 Turn 结算：只改 status。
+        patch(
+            &mut mirror,
+            1,
+            2,
+            serde_json::json!([{
+                "op": "replace",
+                "path": ["turnHistory", "history", "entitiesByKey", "turn:t1", "status"],
+                "value": "completed"
+            }]),
+        );
+        let after = projection(&mirror);
+        assert_eq!(
+            after.history_token, token,
+            "状态迁移不得改写历史代际（旧页仍有效）"
+        );
+        let second = page(&mirror, Some("a1"), &token);
+        assert_eq!(
+            second.status,
+            MessagesPageStatus::Ready,
+            "旧 token 仍可读同一页"
+        );
+        assert_eq!(message_ids(&second.messages), ["u1"]);
+        assert_eq!(
+            second.messages[0].turn_status.as_deref(),
+            Some("completed"),
+            "同一身份的消息读到新终态，不重复出新消息"
+        );
     }
 
     /// 页边界：不含游标自身、canonical 顺序、连续翻页不重复不跳过；空历史与真正

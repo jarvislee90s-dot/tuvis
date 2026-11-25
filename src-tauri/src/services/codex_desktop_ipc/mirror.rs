@@ -70,7 +70,7 @@ use super::artifacts::{
     bounded_id, bounded_summary_source, has_input_artifacts, project_input_artifacts,
     project_item_artifacts, TurnArtifacts,
 };
-use super::history_view::{HistoryView, ViewHealth};
+use super::history_view::{HistoryView, TurnRef, ViewHealth};
 use super::owners::OwnerLeaseProof;
 use super::pending::{DecisionPolicy as PendingDecisionPolicy, PendingProjector};
 use super::types::{
@@ -2828,9 +2828,45 @@ fn is_renderable_user_item(item: &Value) -> bool {
                 .is_some_and(|blocks| has_input_artifacts(blocks)))
 }
 
+/// 每个 canonical Turn 的**无歧义**原始状态（T15 兼容投影的唯一状态来源）。
+///
+/// 与 [`HistoryView::turn_status`] 同口径：同一 turnId 的多个被引用实体状态必须
+/// 完全一致才登记；任一副本缺 `status` 或状态冲突 → 不登记（消费方得到 None，
+/// 绝不任选一个猜成终态）。O(n) 一次扫描，避免逐消息回查历史。
+fn unambiguous_turn_statuses<'a>(turns: &[TurnRef<'a>]) -> HashMap<&'a str, &'a str> {
+    let mut statuses: HashMap<&'a str, Option<&'a str>> = HashMap::new();
+    let mut ambiguous: HashSet<&'a str> = HashSet::new();
+    for turn in turns {
+        if ambiguous.contains(turn.turn_id) {
+            continue;
+        }
+        match statuses.get(turn.turn_id) {
+            None => {
+                statuses.insert(turn.turn_id, turn.status);
+            }
+            Some(previous) if *previous == turn.status => {}
+            Some(_) => {
+                ambiguous.insert(turn.turn_id);
+            }
+        }
+    }
+    statuses
+        .into_iter()
+        .filter_map(|(turn_id, status)| {
+            if ambiguous.contains(turn_id) {
+                None
+            } else {
+                status.map(|status| (turn_id, status))
+            }
+        })
+        .collect()
+}
+
 fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
     let view = HistoryView::new(state);
     let turns = view.turns();
+    // T15：回合状态在整条 canonical 序列上只判一次（键迁移副本冲突 → 不猜）。
+    let turn_statuses = unambiguous_turn_statuses(&turns);
     let cwd = state.get("cwd").and_then(Value::as_str);
     // 先确认正式用户项：键迁移双引用窗口里旧副本的开场后备不得先于新副本输出。
     let has_formal_user: HashSet<&str> = turns
@@ -2867,6 +2903,7 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                         text: text.clone(),
                         ts: None,
                         turn_id: Some(bounded_id(turn.turn_id)),
+                        turn_status: turn_statuses.get(turn.turn_id).map(|s| (*s).to_string()),
                         artifacts: batch.artifacts,
                         omitted_artifact_count: batch.omitted,
                         turn_image_count: 0,
@@ -2962,6 +2999,7 @@ fn project_full_messages(state: &Value) -> Vec<ProjectedMessage> {
                 text,
                 ts: obj.get("ts").and_then(Value::as_i64),
                 turn_id: Some(bounded_id(turn.turn_id)),
+                turn_status: turn_statuses.get(turn.turn_id).map(|s| (*s).to_string()),
                 artifacts: batch.artifacts,
                 omitted_artifact_count: batch.omitted,
                 turn_image_count: 0,
@@ -7123,6 +7161,49 @@ mod tests {
         assert_eq!(second.messages, first.messages, "id 与顺序稳定");
     }
 
+    /// T15 实机金样：`canonical-before-load.sanitized.json`（macOS 26.1013.40934
+    /// 只读探针脱敏样本）的 3 个 Turn 均为 `status:"completed"`——投影必须把该
+    /// 原始状态随消息下发，且重放 snapshot（load-complete-history 后）不丢/不改。
+    #[test]
+    fn observed_golden_turn_status_is_projected_and_survives_reload() {
+        let mut m = ThreadMirror::new(key());
+        m.apply(
+            &lease(),
+            &observed_change("canonical-before-load.sanitized.json"),
+        )
+        .unwrap();
+        let first = m.project(caps());
+        let turn_ids: HashSet<&str> = first
+            .messages
+            .iter()
+            .filter_map(|message| message.turn_id.as_deref())
+            .collect();
+        assert_eq!(
+            turn_ids.len(),
+            3,
+            "金样含 3 个 canonical Turn：{turn_ids:?}"
+        );
+        assert!(
+            first
+                .messages
+                .iter()
+                .all(|message| message.turn_status.as_deref() == Some("completed")),
+            "金样全部 Turn 为 completed：{:?}",
+            first
+                .messages
+                .iter()
+                .map(|message| (message.turn_id.as_deref(), message.turn_status.as_deref()))
+                .collect::<Vec<_>>()
+        );
+        m.apply(
+            &lease(),
+            &observed_change("canonical-after-load.sanitized.json"),
+        )
+        .unwrap();
+        let second = m.project(caps());
+        assert_eq!(second.messages, first.messages, "状态随身份稳定，不重复");
+    }
+
     #[test]
     fn observed_derived_busy_fallback_sees_real_inprogress_turn() {
         // 派生负例：真实结构 + turn 0011 置 inProgress（SYNTHETIC derived）
@@ -8733,6 +8814,7 @@ mod h09_review_fingerprint_tests {
             text: String::new(),
             ts: None,
             turn_id: Some("t1".into()),
+            turn_status: None,
             artifacts: Vec::new(),
             turn_image_count: 0,
             omitted_artifact_count: 0,
