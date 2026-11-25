@@ -6,20 +6,12 @@
 // 是 media 查询（跟随系统），不加声明时本模块的 classList.toggle("dark") 对手动切换
 // 完全无效（P8f 手动切换成死功能）。
 
+import { persistedRemotePreferences, updateRemotePreferences } from "./remote-preferences";
+
 export type Theme = "light" | "dark";
 
 /** 持久化 key：须与 mobile.html 防闪白内联脚本读取的 key 严格一致（同一字符串常量两处使用） */
 const KEY = "tuvis-theme";
-
-/** 读已保存主题：localStorage 不可用（隐私模式 Safari 抛 SecurityError）或值非法时返回 null */
-function readSaved(): Theme | null {
-  try {
-    const saved = localStorage.getItem(KEY);
-    return saved === "light" || saved === "dark" ? saved : null;
-  } catch {
-    return null; // 读失败按「无已保存值」处理，降级到系统偏好分支
-  }
-}
 
 /** 系统是否浅色偏好：matchMedia 缺失（jsdom / 旧 WebView）或抛错时按非浅色处理（回退 dark） */
 function prefersLight(): boolean {
@@ -30,9 +22,14 @@ function prefersLight(): boolean {
   }
 }
 
-/** 初始主题优先级：已保存值 > 系统偏好 > 默认 dark */
+/** 初始主题优先级：按主机隔离的本地偏好记录 > 旧 key > 系统偏好 > 默认 dark。
+ *  T07 起 `tuvis-theme` 只是旧 key / 兼容镜像；新记录在首次写入后为权威。 */
 export function getInitialTheme(): Theme {
-  return readSaved() ?? (prefersLight() ? "light" : "dark");
+  try {
+    return persistedRemotePreferences().theme;
+  } catch {
+    return prefersLight() ? "light" : "dark";
+  }
 }
 
 /**
@@ -67,7 +64,7 @@ export interface UiConfig {
 
 /**
  * 生产皮肤全集（T01 语义角色基线）：白天 3 + 夜间 3，与 mobile.css 的
- * data-skin 覆写表、桌面 RemoteAppearanceSection 的 SKINS 表严格同集。
+ * data-skin 覆写表、桌面配置器与手机摘要共用的 skin-swatches 表严格同集。
  * 开发样板只允许消费这六套，不得新增第七套生产皮肤入口。
  */
 export const DAY_SKINS = ["lpaper", "lpure", "lmist"] as const;
@@ -78,8 +75,12 @@ export const PRODUCTION_SKINS: readonly (DaySkin | NightSkin)[] = [...DAY_SKINS,
 
 const UI_KEY = "mam-ui-config";
 
+/** 配置来源：host = 本会话服务器下发；mirror = localStorage 最近镜像；default = 无配置 */
+export type UiConfigSource = "host" | "mirror" | "default";
+
 // 当前生效配置（null = 无配置 → data 属性缺省 = mobile.css 默认纸感对/标准/12px）
 let activeUiConfig: UiConfig | null = null;
+let activeUiConfigSource: UiConfigSource = "default";
 
 /** 按当前日夜模式把配置写到 documentElement 的 data 属性。日夜切换（toggleTheme）
  *  后必须重跑——白天/夜间用的是配置里的两张不同皮肤表 */
@@ -113,13 +114,16 @@ function readSavedUiConfig(): UiConfig | null {
 }
 
 /** 应用配置（服务器值或镜像）：写镜像 + 记 active + 按当前模式设属性。幂等。
- *  cfg=null（服务器 403/失败回退口径）：清 active、保留现状属性——不闪变不假清 */
-export function applyUiConfig(cfg: UiConfig | null): void {
+ *  cfg=null（服务器 403/失败回退口径）：清 active、保留现状属性——不闪变不假清。
+ *  T07：内部区分来源（host / mirror），公开 applyUiConfig 语义不变（服务器值 = host）。 */
+function applyUiConfigInternal(cfg: UiConfig | null, source: UiConfigSource): void {
   if (!cfg) {
     activeUiConfig = null;
+    activeUiConfigSource = "default";
     return;
   }
   activeUiConfig = cfg;
+  activeUiConfigSource = source;
   try {
     localStorage.setItem(UI_KEY, JSON.stringify(cfg));
   } catch {
@@ -128,11 +132,26 @@ export function applyUiConfig(cfg: UiConfig | null): void {
   applyUiAttrs(document.documentElement.classList.contains("dark"));
 }
 
+/** 应用配置（服务器下发）：语义与旧版一致（写镜像 + 记 active + 按模式设属性） */
+export function applyUiConfig(cfg: UiConfig | null): void {
+  applyUiConfigInternal(cfg, "host");
+}
+
 /** 初始应用：mobile.html 防闪脚本已按镜像先行（首帧前）；此处为权威应用点
  *  （与 applyInitialTheme 同刻执行），随后 main 流程用服务器值覆写 */
 export function applyInitialUiConfig(): void {
   const saved = readSavedUiConfig();
-  if (saved) applyUiConfig(saved);
+  if (saved) applyUiConfigInternal(saved, "mirror");
+}
+
+/** 当前生效配置（只读访问；首次服务器值到达前可能来自镜像或为 null） */
+export function currentUiConfig(): UiConfig | null {
+  return activeUiConfig;
+}
+
+/** 当前配置来源：host / mirror / default（设置页据此如实显示，不冒充已同步） */
+export function currentUiConfigSource(): UiConfigSource {
+  return activeUiConfigSource;
 }
 
 /** 品牌点缀方式（Board 消费）：edge=左彩檐 / top=顶部细线 / tint=淡底渲染 /
@@ -141,20 +160,29 @@ export function currentAccent(): string {
   return activeUiConfig?.accent ?? "edge";
 }
 
-/** 翻转主题：写 localStorage 持久化 + 切换 documentElement 的 dark 类 + 返回新主题 */
+/** 应用一个明确的主题选择（设置页日夜分段 / 看板顶栏翻转共用）：
+ *  写旧 key（防闪脚本继续可读）+ 切 documentElement 类 + 重设皮肤属性 +
+ *  同步按主机隔离的本地偏好记录（设置页与看板因此保持同值）。 */
+export function applyTheme(theme: Theme): Theme {
+  // 顺序要求：先同步偏好记录，再写旧 key/DOM。若先写 tuvis-theme，偏好模块会把
+  // 它当成「无新记录时的迁移初值」，导致 update 认为值未变化而不通知设置页。
+  updateRemotePreferences({ theme });
+  try {
+    localStorage.setItem(KEY, theme);
+  } catch {
+    // 写失败（隐私模式/配额）：持久化放弃，DOM 与本次会话偏好仍按选择生效
+  }
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  // 日夜切换后重设皮肤属性：白天/夜间消费配置里的两张不同皮肤表
+  applyUiAttrs(theme === "dark");
+  return theme;
+}
+
+/** 翻转主题：按当前生效态推导 next（写失败也自愈可往返），再走 applyTheme */
 export function toggleTheme(): Theme {
   // next 从**当前生效态**推导（终审 Important 3）：旧实现从 getInitialTheme() 推导，
   // 写 localStorage 失败被吞后该函数恒回落系统偏好 → 连续点击恒产同一 next，
   // 单向锁死（用户永远切不回）。以 documentElement 实际类状态翻转，写失败也自愈
   const next: Theme = document.documentElement.classList.contains("dark") ? "light" : "dark";
-  try {
-    localStorage.setItem(KEY, next);
-  } catch {
-    // 写失败（隐私模式/配额）：持久化放弃，但 next 已按生效态推导、不依赖
-    // localStorage 回读——本次会话内仍可继续往返切换，仅刷新后回落系统偏好
-  }
-  document.documentElement.classList.toggle("dark", next === "dark");
-  // 日夜切换后重设皮肤属性：白天/夜间消费配置里的两张不同皮肤表
-  applyUiAttrs(next === "dark");
-  return next;
+  return applyTheme(next);
 }

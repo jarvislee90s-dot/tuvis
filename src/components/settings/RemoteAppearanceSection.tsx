@@ -3,12 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { SETTINGS_CARD_TITLE, SETTINGS_SECTION_TITLE } from "@/components/settings/typography";
 import { TOOL_BRAND_COLORS, TOOL_BRAND_COLORS_DARK } from "@/mobile/board-logic";
+import { SKIN_SWATCHES as SKINS } from "@/mobile/skin-swatches";
 import type { AgentType } from "@/types/session";
 
 // 远程端外观配置器（2026-10-05 UI 改版，spec §5；参考稿
 // docs/design/remote-ui/04-外观配置-设置节-定稿.html）：桌面端保存 → settings KV
 //（remote_ui_config）→ /m/api/v1/ui-config 下发 → 移动端三级回退应用。
-// 视觉 Token 与 src/mobile/mobile.css 的六皮肤表逐字同源（改一处必须同步另一处）
+// T07：六皮肤 Token 表提升到 @/mobile/skin-swatches，与手机设置页的只读样本共用
+// 同一份色值（改色只改一处）；本组件的字段、预览与「保存并下发」行为不变。
 
 interface UiConfig {
   daySkin: string;
@@ -24,89 +26,6 @@ const DEFAULTS: UiConfig = {
   font: "std",
   radius: 12,
   accent: "edge",
-};
-
-// 六皮肤 Token 表（与 mobile.css :root/.dark 及 data-skin 覆盖表一致）
-const SKINS: Record<
-  string,
-  {
-    pg: string;
-    cbg: string;
-    cb: string;
-    tx: string;
-    mut: string;
-    sh: string;
-    bub: string;
-    btnp: string;
-    btnpt: string;
-  }
-> = {
-  lpaper: {
-    pg: "#F8F3E9",
-    cbg: "#FFFDF8",
-    cb: "#EAE2CF",
-    tx: "#2B2417",
-    mut: "#97907E",
-    sh: "0 1px 2px rgba(80,60,20,.06),0 3px 10px rgba(80,60,20,.05)",
-    bub: "#EFE8D8",
-    btnp: "#1A1915",
-    btnpt: "#FFFFFF",
-  },
-  lpure: {
-    pg: "#EEF1F8",
-    cbg: "#FFFFFF",
-    cb: "#D9DEE9",
-    tx: "#202735",
-    mut: "#596477",
-    sh: "none",
-    bub: "#EEF2FB",
-    btnp: "#1A1915",
-    btnpt: "#FFFFFF",
-  },
-  lmist: {
-    pg: "#EFF3F2",
-    cbg: "#FFFFFF",
-    cb: "#DFE7E5",
-    tx: "#1D2422",
-    mut: "#87928F",
-    sh: "0 1px 2px rgba(30,60,55,.05),0 3px 10px rgba(30,60,55,.04)",
-    bub: "#E2EBE8",
-    btnp: "#14201D",
-    btnpt: "#FFFFFF",
-  },
-  npaper: {
-    pg: "#271D0F",
-    cbg: "#3A2C1A",
-    cb: "#6E5836",
-    tx: "#F0E9DC",
-    mut: "#B0A896",
-    sh: "0 1px 3px rgba(0,0,0,.35)",
-    bub: "#564427",
-    btnp: "#EFE9DC",
-    btnpt: "#241B0E",
-  },
-  npure: {
-    pg: "#1F2129",
-    cbg: "#282B36",
-    cb: "#454B60",
-    tx: "#F0F1F5",
-    mut: "#B8BCCB",
-    sh: "none",
-    bub: "#32374B",
-    btnp: "#F5F5F5",
-    btnpt: "#111111",
-  },
-  ndeep: {
-    pg: "#0C201B",
-    cbg: "#173229",
-    cb: "#3B6353",
-    tx: "#E8F0EC",
-    mut: "#8AA39A",
-    sh: "0 1px 3px rgba(0,0,0,.4)",
-    bub: "#24453A",
-    btnp: "#DDEBE3",
-    btnpt: "#0C1A14",
-  },
 };
 
 const FONTS: Record<string, { ui: string; key: string }> = {

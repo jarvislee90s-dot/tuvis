@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Archive,
   ChevronDown,
@@ -19,9 +26,10 @@ import CreateSessionSheet from "./CreateSessionSheet";
 import logoLight from "./assets/logo-light.png";
 import logoDark from "./assets/logo-dark.png";
 import { closeSession, connectEvents, fetchSessions, hideSession, type HostPayload } from "./api";
-import { currentAccent, getInitialTheme, toggleTheme, type Theme } from "./theme";
+import { currentAccent, toggleTheme } from "./theme";
 import { applyConnectLanguage, fetchConnectPayload, switchMobileLanguage } from "./language";
-import { getSoundEnabled, playCompletionChime, toggleSoundEnabled } from "./sound";
+import { playCompletionChime, toggleSoundEnabled } from "./sound";
+import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
 import i18n from "@/i18n";
 import type { UiLanguage } from "@/i18n/language-prefs";
 import {
@@ -298,12 +306,16 @@ export default function Board({
   // 相对时长的基准时钟：数据变化时刷新 + CLOCK_MS 定时走动（react-hooks/purity
   // 禁止渲染期直接调 Date.now）
   const [now, setNow] = useState(() => Date.now());
-  // P8f 日/夜双皮肤：初值取 getInitialTheme（localStorage > 系统偏好 > 默认 dark），
-  // 与 mobile.html 防闪白脚本、main.tsx applyInitialTheme 三处同源同优先级。
-  // 真实 DOM 类由 toggleTheme 直接切（非渲染派生），本 state 仅驱动按钮图标/可达名
-  const [theme, setTheme] = useState<Theme>(() => getInitialTheme());
-  // 提示音总开关（2026-09-19）：初值从 localStorage 读；只控提示音，不影响横幅/振动
-  const [soundOn, setSoundOn] = useState<boolean>(() => getSoundEnabled());
+  // P8f 日/夜双皮肤 + 提示音总开关（T07）：读同一份按主机隔离的本地偏好记录，
+  // 与远程设置页双向同值；真实 DOM 类仍由 toggleTheme 直接切（非渲染派生），
+  // 订阅快照只驱动按钮图标/可达名，因此设置页改动返回看板后立即反映。
+  const remotePreferences = useSyncExternalStore(
+    subscribeRemotePreferences,
+    currentRemotePreferences,
+    currentRemotePreferences
+  );
+  const theme = remotePreferences.theme;
+  const soundOn = remotePreferences.sound;
   // 界面语言（三终端语言自适应 M4，U6 二值）：真值源 = i18n 生效语言（启动检测 /
   // 连接时重评估 / 手动切换同一出处），languageChanged 订阅把外部变化（连接时跟随
   // 桌面）同步进按钮；点击经 switchMobileLanguage 立即生效 + 钉住手动 + 桌面按设备
@@ -1521,7 +1533,9 @@ export default function Board({
           <button
             type="button"
             data-testid="sound-toggle"
-            onClick={() => setSoundOn(toggleSoundEnabled())}
+            onClick={() => {
+              toggleSoundEnabled();
+            }}
             aria-label={i18n.t(soundOn ? "mobile.board.soundOnAria" : "mobile.board.soundOffAria")}
             aria-pressed={soundOn}
             title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
@@ -1532,7 +1546,9 @@ export default function Board({
           <button
             type="button"
             data-testid="theme-toggle"
-            onClick={() => setTheme(toggleTheme())}
+            onClick={() => {
+              toggleTheme();
+            }}
             aria-label={i18n.t(
               theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
             )}

@@ -162,6 +162,11 @@ function emit(es: MockEventSource, type: string, body: unknown) {
 beforeEach(() => {
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+  // T07：字号偏好记录用例间清理（同 SessionDetail.test，防 125% 泄漏到后续挂载）
+  for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+    const key = window.localStorage.key(i);
+    if (key?.startsWith("tuvis.mobile.remote-prefs.v1")) window.localStorage.removeItem(key);
+  }
 });
 afterEach(() => {
   cleanup();

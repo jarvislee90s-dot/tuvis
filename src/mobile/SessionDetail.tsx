@@ -27,6 +27,13 @@ import {
   X,
 } from "lucide-react";
 import i18n from "@/i18n";
+import {
+  REMOTE_FONT_SCALES,
+  currentRemotePreferences,
+  isRemoteFontScale,
+  subscribeRemotePreferences,
+  updateRemotePreferences,
+} from "./remote-preferences";
 import ApproveCard from "./ApproveCard";
 import PlanFeedbackBar from "./PlanFeedbackBar";
 import { collapsedLabel, isProcessKind } from "./message-fold";
@@ -224,9 +231,10 @@ function defaultPreviewFor(kind: ViewportKind): PreviewState | null {
   };
 }
 
-/** 字号档位（2026-09-16 用户裁决）：只作用于消息正文与文件预览内容，
- *  UI 与页头不受影响（mobile.css 的 [data-font-scale] 变量覆写） */
-const FONT_SCALES = [0.5, 0.75, 1, 1.25] as const;
+/** 字号档位（2026-09-16 用户裁决，T07 起归远程设置）：只作用于消息正文与文件
+ *  预览内容，UI 与页头不受影响（mobile.css 的 [data-font-scale] 变量覆写）。
+ *  档位白名单与设置页共用 remote-preferences，不再各自维护一份。 */
+const FONT_SCALES = REMOTE_FONT_SCALES;
 
 /** 拉取失败态：status=null 表示网络层异常（无 HTTP 状态可读） */
 interface LoadError {
@@ -1200,8 +1208,16 @@ export default function SessionDetail({
     loadEarlier: codex.loadEarlier,
     fileEntries,
   });
-  // 字号档位（默认 100%）
-  const [fontScale, setFontScale] = useState<number>(1);
+  // 字号档位（T07）：与远程设置页共用按配对主机隔离的本地偏好；只影响内容缩放
+  const remotePreferences = useSyncExternalStore(
+    subscribeRemotePreferences,
+    currentRemotePreferences,
+    currentRemotePreferences
+  );
+  const fontScale = remotePreferences.fontScale;
+  const setFontScale = useCallback((value: number) => {
+    if (isRemoteFontScale(value)) updateRemotePreferences({ fontScale: value });
+  }, []);
   // 书签表（M3+）：初值从模块级 store 读——SessionDetail 卸载重挂后仍恢复
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => listBookmarks(session.id));
   // 跳转失败提示（书签指向更早范围，当前窗口内找不到）

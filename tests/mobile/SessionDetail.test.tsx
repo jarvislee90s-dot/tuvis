@@ -121,6 +121,12 @@ beforeEach(() => {
   // 如上一个用例占用了某颜色，下一个用例的调色板里该色就变置灰不可点）
   clearBookmarks("sess-1");
   window.localStorage.removeItem("mam-bookmarks");
+  // T07：字号偏好改为按主机隔离的本地记录；用例间清掉，避免上一个字号用例
+  // 把 50% 留给下一条「默认 100%」的挂载初值断言。
+  for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+    const key = window.localStorage.key(i);
+    if (key?.startsWith("tuvis.mobile.remote-prefs.v1")) window.localStorage.removeItem(key);
+  }
   // matchMedia 用例间隔离：默认「无 matchMedia」= 窄屏语义（jsdom 原生行为），
   // 需要宽屏的用例自行安装后由 afterEach 还原（旧版仅少数用例安装，
   // 泄漏会让后续用例误判宽屏——如面板默认布局用例）

@@ -8,11 +8,12 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Toaster } from "sonner";
-import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft, Settings } from "lucide-react";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
 import Board from "./Board";
 import PairPage from "./PairPage";
+import RemoteSettings from "./RemoteSettings";
 import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
 import type { ArchivedSession } from "./api";
 import {
@@ -119,6 +120,8 @@ export default function App() {
     fullscreenReturn: null,
   }));
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  /** T07：远程设置是工作区内的独立页面层（覆盖层，不卸载 Board / SessionDetail） */
+  const [settingsOpen, setSettingsOpen] = useState(false);
   /** T06 修复：发送区阻断/失败/结果未知（由 SessionDetail 的 composer 上报） */
   const [conversationAttention, setConversationAttention] = useState(false);
   const workspaceGridRef = useRef<HTMLDivElement>(null);
@@ -238,6 +241,13 @@ export default function App() {
     setLayoutMenuOpen(false);
     if (restoreFocus) layoutTriggerRef.current?.focus();
   }, []);
+
+  /** T07：打开远程设置（先收起布局菜单，避免两层浮层叠加） / 返回工作区 */
+  const openSettings = useCallback(() => {
+    setLayoutMenuOpen(false);
+    setSettingsOpen(true);
+  }, []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）；Escape 焦点归位
   useEffect(() => {
@@ -694,7 +704,22 @@ export default function App() {
                 </div>
               )}
             </div>
+            {/* T07：独立远程设置入口（工作区顶栏常驻，页面层可返回同一工作区） */}
+            <button
+              type="button"
+              data-testid="settings-open"
+              aria-label={i18n.t("mobile.remoteSettings.openAria")}
+              title={i18n.t("mobile.remoteSettings.openAria")}
+              onClick={openSettings}
+              className="ui-button shrink-0"
+            >
+              <Settings size={14} aria-hidden="true" />
+              <span className="hidden sm:inline">{i18n.t("mobile.remoteSettings.open")}</span>
+            </button>
           </header>
+          {/* T07：设置页面层覆盖在工作区上；Board / SessionDetail 保持挂载，
+              因此返回时草稿、滚动、筛选与预览目标天然保留。 */}
+          {settingsOpen && <RemoteSettings onBack={closeSettings} />}
           {/* 乙隐藏且有需要处理的事项（等待批准/答题，或发送阻断/失败/结果未知）：
               可发现状态提示 + 回到对话的入口。中性状态只保留顶栏 chat 钮。 */}
           {attentionActive && (

@@ -486,13 +486,17 @@ describe("T01 生产入口边界", () => {
       resolve(__dirname, "../../src/components/settings/RemoteAppearanceSection.tsx"),
       "utf8"
     );
-    const skinBlock = appearance.slice(
-      appearance.indexOf("const SKINS"),
-      appearance.indexOf("const FONTS")
+    // T07：六皮肤色板提升到共享模块，桌面预览与手机设置样本同源；
+    // 本断言从共享模块取键集，并锁桌面组件确实消费该模块（而非再抄一份）。
+    const skinsSource = readFileSync(
+      resolve(__dirname, "../../src/mobile/skin-swatches.ts"),
+      "utf8"
     );
+    const skinBlock = skinsSource.slice(skinsSource.indexOf("export const SKIN_SWATCHES"));
     // 顶层皮肤键缩进两格；皮肤字段缩进四格，不会混入
     const previewSkins = [...skinBlock.matchAll(/^ {2}([a-z]+): \{/gm)].map((m) => m[1]);
     expect(previewSkins.sort()).toEqual([...PRODUCTION_SKINS].sort());
+    expect(appearance).toContain("SKIN_SWATCHES");
     expect(appearance).toContain('"remote_ui_config"');
     expect(appearance).toContain('const ACCENTS = ["edge", "top", "tint", "none"];');
     // 生产样式不挂 data-accent（蓝/橙/石墨切换只留在 demo/开发样板）
@@ -500,18 +504,15 @@ describe("T01 生产入口边界", () => {
   });
 
   it("桌面预览 SKINS 六皮肤基色与 mobile.css 同源（含 lpure/npure 参考对）", () => {
-    const appearance = readFileSync(
-      resolve(__dirname, "../../src/components/settings/RemoteAppearanceSection.tsx"),
+    const skinsSource = readFileSync(
+      resolve(__dirname, "../../src/mobile/skin-swatches.ts"),
       "utf8"
     );
-    const skinBlock = appearance.slice(
-      appearance.indexOf("const SKINS"),
-      appearance.indexOf("const FONTS")
-    );
+    const skinBlock = skinsSource.slice(skinsSource.indexOf("export const SKIN_SWATCHES"));
     for (const skin of PRODUCTION_SKINS) {
       const start = skinBlock.indexOf(`  ${skin}: {`);
       expect(start, `桌面预览缺少 ${skin}`).toBeGreaterThan(-1);
-      const one = skinBlock.slice(start, skinBlock.indexOf("  },", start));
+      const one = skinBlock.slice(start, skinBlock.indexOf("\n  },", start));
       const preview: Record<string, string | undefined> = {
         "--pg": one.match(/pg:\s*"([^"]+)"/)?.[1],
         "--cbg": one.match(/cbg:\s*"([^"]+)"/)?.[1],

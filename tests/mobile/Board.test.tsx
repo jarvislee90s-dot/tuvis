@@ -134,9 +134,15 @@ beforeEach(() => {
   MockEventSource.reset();
   // T04 起排序/密度/置顶/组序会写入浏览器偏好（每主机一个槽位）；用例间清掉所有
   // 槽位，避免上一条用例的用户动作（如切紧凑）污染下一条的默认呈现断言。
+  // T07：主题/字号/提示音同属按主机隔离的本地偏好记录，一并清理。
   for (let i = localStorage.length - 1; i >= 0; i -= 1) {
     const key = localStorage.key(i);
-    if (key?.startsWith("tuvis.mobile.board-prefs.v1")) localStorage.removeItem(key);
+    if (
+      key?.startsWith("tuvis.mobile.board-prefs.v1") ||
+      key?.startsWith("tuvis.mobile.remote-prefs.v1")
+    ) {
+      localStorage.removeItem(key);
+    }
   }
 });
 afterEach(() => {
