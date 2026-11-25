@@ -3,6 +3,7 @@ import {
   BOARD_PREFERENCES_STORAGE_KEY,
   BOARD_PREFERENCES_VERSION,
   boardHostFingerprint,
+  boardPreferencesStorageKey,
   createDefaultBoardPreferences,
   isSessionPinned,
   loadBoardPreferences,
@@ -138,6 +139,8 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
 
 const HOST = "JARVIS-Mac|macos";
 const OTHER_HOST = "OTHER-Mac|macos";
+const HOST_SLOT = boardPreferencesStorageKey(HOST);
+const OTHER_SLOT = boardPreferencesStorageKey(OTHER_HOST);
 
 function prefsWith(overrides: Partial<BoardPreferences>): BoardPreferences {
   return { ...createDefaultBoardPreferences(HOST), ...overrides };
@@ -156,6 +159,12 @@ describe("board-preferences 版本化载荷与存储", () => {
     expect(BOARD_PREFERENCES_STORAGE_KEY).toBe("tuvis.mobile.board-prefs.v1");
   });
 
+  it("槽位键按主机指纹隔离且可逆（encodeURIComponent 保护 | 等字符）", () => {
+    expect(HOST_SLOT).toBe("tuvis.mobile.board-prefs.v1:JARVIS-Mac%7Cmacos");
+    expect(OTHER_SLOT).not.toBe(HOST_SLOT);
+    expect(decodeURIComponent(HOST_SLOT.split(":").slice(1).join(":"))).toBe(HOST);
+  });
+
   it("主机指纹 = name|platform（bootId 不参与，重启不换隔离域）", () => {
     expect(boardHostFingerprint({ name: "JARVIS-Mac", platform: "macos" })).toBe(
       "JARVIS-Mac|macos"
@@ -172,7 +181,7 @@ describe("board-preferences 版本化载荷与存储", () => {
     });
     expect(saveBoardPreferences(HOST, prefs, storage)).toBe(true);
 
-    const raw = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+    const raw = storage.read(HOST_SLOT);
     expect(raw).not.toBeNull();
     const parsed = JSON.parse(raw as string) as BoardPreferences;
     expect(parsed.version).toBe(1);
@@ -180,6 +189,8 @@ describe("board-preferences 版本化载荷与存储", () => {
     expect(parsed.view).toEqual({ sort: "project", density: "compact" });
     expect(parsed.pinned).toEqual({ "claude:a": 1700000000000 });
     expect(parsed.projectOrder).toEqual(["/work/alpha", "/work/beta"]);
+    // 其它指纹的槽位不产生记录
+    expect(storage.read(OTHER_SLOT)).toBeNull();
   });
 
   it("读回后保留全部字段；非法置顶值被剔除、非法版本按无记录处理", () => {
@@ -195,7 +206,7 @@ describe("board-preferences 版本化载荷与存储", () => {
     expect(loaded.preferences.projectOrder).toEqual(["/work/alpha"]);
 
     storage.setItem(
-      BOARD_PREFERENCES_STORAGE_KEY,
+      HOST_SLOT,
       JSON.stringify({
         version: 2,
         hostFingerprint: HOST,
@@ -209,7 +220,7 @@ describe("board-preferences 版本化载荷与存储", () => {
     expect(legacy.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
 
     storage.setItem(
-      BOARD_PREFERENCES_STORAGE_KEY,
+      HOST_SLOT,
       JSON.stringify({
         version: 1,
         hostFingerprint: HOST,
@@ -232,8 +243,10 @@ describe("置顶投影：三种排序 × 两种密度", () => {
         expect(projection.pinned).not.toBeNull();
         // 区内按置顶时间倒序：B(2000) → A(1000)
         expect(projection.pinned?.sessions.map((s) => s.id)).toEqual(["b", "a"]);
-        // 主体区不得再出现置顶会话
-        expect(bodyKeys(projection)).toEqual(expect.not.arrayContaining(["b", "a"]));
+        // 主体区不得再出现置顶会话（逐项断言，避免弱匹配）
+        const body = bodyKeys(projection);
+        expect(body).not.toContain("b");
+        expect(body).not.toContain("a");
         // 不重不漏：置顶 + 主体 = 输入全集
         const keys = flatKeys(projection);
         expect(keys).toHaveLength(FIXTURES.length);
@@ -439,7 +452,7 @@ describe("存储隔离：存储不可用与不同配对主机", () => {
     expect(pinned).toEqual({ "claude:a": 9 });
   });
 
-  it("不同主机指纹：读默认值且禁止持久化，绝不覆盖另一主机的记录", () => {
+  it("不同主机指纹各用独立槽位：读各自的记录，写入不覆盖对方", () => {
     const storage = memoryStorage();
     saveBoardPreferences(
       OTHER_HOST,
@@ -450,16 +463,57 @@ describe("存储隔离：存储不可用与不同配对主机", () => {
       },
       storage
     );
-    const before = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+    const otherBefore = storage.read(OTHER_SLOT);
 
+    // 当前主机槽位为空 → 默认值，可正常开始持久化（不读另一主机的记录）
     const loaded = loadBoardPreferences(HOST, storage);
-    expect(loaded.canPersist).toBe(false);
+    expect(loaded.canPersist).toBe(true);
     expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
     expect(loaded.preferences.pinned).toEqual({});
 
-    // 双重保险：即使调用方误用，保存也会拒绝覆盖别的主机记录
-    expect(saveBoardPreferences(HOST, loaded.preferences, storage)).toBe(false);
-    expect(storage.read(BOARD_PREFERENCES_STORAGE_KEY)).toBe(before);
+    expect(
+      saveBoardPreferences(
+        HOST,
+        { ...loaded.preferences, view: { sort: "project", density: "full" } },
+        storage
+      )
+    ).toBe(true);
+    // 另一主机槽位原样保留；当前主机槽位独立存在
+    expect(storage.read(OTHER_SLOT)).toBe(otherBefore);
+    expect(JSON.parse(storage.read(HOST_SLOT) as string).view).toEqual({
+      sort: "project",
+      density: "full",
+    });
+    expect(loadBoardPreferences(OTHER_HOST, storage).preferences.pinned).toEqual({
+      "codex:b": 777,
+    });
+  });
+
+  it("主机改名得到新槽位：旧槽位原样保留（不自动迁移偏好）", () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      HOST,
+      { ...createDefaultBoardPreferences(HOST), projectOrder: ["/work/alpha"] },
+      storage
+    );
+    const oldSlot = boardPreferencesStorageKey(HOST);
+    const renamed = "JARVIS-Mac-Renamed|macos";
+    const renamedSlot = boardPreferencesStorageKey(renamed);
+
+    const loaded = loadBoardPreferences(renamed, storage);
+    expect(loaded.canPersist).toBe(true);
+    expect(loaded.preferences.projectOrder).toEqual([]);
+    expect(
+      saveBoardPreferences(
+        renamed,
+        { ...loaded.preferences, projectOrder: ["/work/beta"] },
+        storage
+      )
+    ).toBe(true);
+
+    // 旧指纹的偏好仍在旧槽位，新槽位独立
+    expect(JSON.parse(storage.read(oldSlot) as string).projectOrder).toEqual(["/work/alpha"]);
+    expect(JSON.parse(storage.read(renamedSlot) as string).projectOrder).toEqual(["/work/beta"]);
   });
 
   it("主机载荷缺席：不读不写，使用内存默认值", () => {
@@ -469,17 +523,17 @@ describe("存储隔离：存储不可用与不同配对主机", () => {
       { ...createDefaultBoardPreferences(HOST), pinned: { "claude:a": 1 } },
       storage
     );
-    const before = storage.read(BOARD_PREFERENCES_STORAGE_KEY);
+    const before = storage.read(HOST_SLOT);
 
     const loaded = loadBoardPreferences(null, storage);
     expect(loaded.canPersist).toBe(false);
     expect(loaded.preferences.pinned).toEqual({});
     expect(saveBoardPreferences(null, loaded.preferences, storage)).toBe(false);
-    expect(storage.read(BOARD_PREFERENCES_STORAGE_KEY)).toBe(before);
+    expect(storage.read(HOST_SLOT)).toBe(before);
   });
 
-  it("损坏的 JSON → 内存默认值且不崩溃；下次用户动作可写回干净记录", () => {
-    const storage = memoryStorage({ [BOARD_PREFERENCES_STORAGE_KEY]: "{ not-json" });
+  it("损坏的槽位 → 内存默认值且不崩溃；下次用户动作写回干净记录", () => {
+    const storage = memoryStorage({ [HOST_SLOT]: "{ not-json" });
     const loaded = loadBoardPreferences(HOST, storage);
     expect(loaded.canPersist).toBe(true);
     expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
@@ -490,11 +544,34 @@ describe("存储隔离：存储不可用与不同配对主机", () => {
     expect(loadBoardPreferences(HOST, storage).preferences.pinned).toEqual({ "claude:a": 3 });
   });
 
+  it("同指纹重载：已存记录完整应用（排序/密度/置顶/组序）", () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      HOST,
+      prefsWith({
+        view: { sort: "status", density: "compact" },
+        pinned: { "codex:b": 42 },
+        projectOrder: ["/work/beta"],
+      }),
+      storage
+    );
+    const loaded = loadBoardPreferences(HOST, storage);
+    expect(loaded.canPersist).toBe(true);
+    expect(loaded.preferences).toEqual(
+      prefsWith({
+        view: { sort: "status", density: "compact" },
+        pinned: { "codex:b": 42 },
+        projectOrder: ["/work/beta"],
+      })
+    );
+  });
+
   it("无历史记录：使用默认值但允许在主机已知时开始持久化", () => {
     const storage = memoryStorage();
     const loaded = loadBoardPreferences(HOST, storage);
     expect(loaded.canPersist).toBe(true);
     expect(loaded.preferences.hostFingerprint).toBe(HOST);
     expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
+    expect(storage.snapshot()).toEqual({});
   });
 });

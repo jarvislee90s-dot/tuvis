@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Board from "@/mobile/Board";
 import { applyInitialTheme } from "@/mobile/theme";
+import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
 import { MockEventSource } from "./eventSourceMock";
 import type { Session, SessionsResponse, TransitionEvent } from "@/types/session";
 
@@ -131,9 +132,12 @@ async function failSse(times: number) {
 beforeEach(() => {
   vi.useFakeTimers();
   MockEventSource.reset();
-  // T04 起排序/密度/置顶/组序会写入浏览器偏好；用例间清掉，避免上一条用例的
-  // 用户动作（如切紧凑）污染下一条的默认呈现断言。
-  localStorage.removeItem("tuvis.mobile.board-prefs.v1");
+  // T04 起排序/密度/置顶/组序会写入浏览器偏好（每主机一个槽位）；用例间清掉所有
+  // 槽位，避免上一条用例的用户动作（如切紧凑）污染下一条的默认呈现断言。
+  for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+    const key = localStorage.key(i);
+    if (key?.startsWith("tuvis.mobile.board-prefs.v1")) localStorage.removeItem(key);
+  }
 });
 afterEach(() => {
   cleanup();
@@ -1793,7 +1797,9 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
 // 偏好真实写入 localStorage（key = tuvis.mobile.board-prefs.v1），因此每条用例前
 // 由上方的全局 beforeEach 清空；主机指纹由 okHost 的 JARVIS-Mac|macos 决定。
 describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => {
-  const PREFS_KEY = "tuvis.mobile.board-prefs.v1";
+  // okHost 固定返回 JARVIS-Mac|macos；当前主机槽位
+  const PREFS_KEY = boardPreferencesStorageKey("JARVIS-Mac|macos");
+  const OTHER_PREFS_KEY = boardPreferencesStorageKey("OTHER-Mac|macos");
 
   const A = chipSession({
     id: "a",
@@ -1889,6 +1895,10 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(keysInDom()).toHaveLength(5);
     expect(new Set(keysInDom()).size).toBe(5);
     expect(keysInDom().filter((key) => key === "codex:b")).toHaveLength(1);
+    // 触屏指针下 pin+close 各 44px：标题/预览行留出同级右内边距，文字不钻到按钮下
+    expect(
+      within(screen.getByTestId("session-codex-b")).getByText("New idle B").className
+    ).toContain("[@media(pointer:coarse)]:pr-[5.75rem]");
 
     for (const sort of ["project", "status", "time"] as const) {
       for (const density of ["compact", "full"] as const) {
@@ -1984,27 +1994,48 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(label.className).toContain("truncate");
     const dragHandle = screen.getByTestId(`project-drag-/work/${longName}`);
     expect(dragHandle.className).toContain("shrink-0");
-    expect(dragHandle.getAttribute("aria-label")).toContain(longName);
+    expect(dragHandle).toHaveAttribute("tabindex", "-1");
+    expect(dragHandle).toHaveAttribute("aria-hidden", "true");
+    // 键盘用户使用上移/下移按钮（拖拽把手不进 Tab 序）
+    expect(screen.getByTestId(`project-move-up-/work/${longName}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`project-move-down-/work/${longName}`)).toBeInTheDocument();
   });
 
-  it("指针拖拽整组：拖动把手到目标组，松手后组序与偏好一起更新", async () => {
+  it("指针拖拽整组：拖动把手到目标组，pointerup 恰好提交一次", async () => {
     await renderT04();
     fireEvent.click(screen.getByTestId("board-sort-project"));
 
     const target = screen.getByTestId("project-group-/other/alpha");
     const originalElementFromPoint = document.elementFromPoint;
     document.elementFromPoint = () => target;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    let prefWrites: unknown[][];
     try {
       const handle = screen.getByTestId("project-drag-/work/alpha");
-      fireEvent.pointerDown(handle, { button: 0, clientX: 1, clientY: 1, pointerType: "mouse" });
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        pointerId: 7,
+        clientX: 1,
+        clientY: 1,
+        pointerType: "mouse",
+      });
       expect(screen.getByTestId("project-group-/work/alpha")).toHaveAttribute(
         "data-dragging",
         "true"
       );
-      fireEvent.pointerMove(window, { clientX: 20, clientY: 20 });
+      fireEvent.pointerMove(window, {
+        clientX: 20,
+        clientY: 20,
+        pointerType: "mouse",
+        buttons: 1,
+      });
       expect(target).toHaveAttribute("data-drop-target", "true");
       fireEvent.pointerUp(window);
+      prefWrites = setItemSpy.mock.calls.filter(([key]) =>
+        String(key).startsWith("tuvis.mobile.board-prefs.v1")
+      );
     } finally {
+      setItemSpy.mockRestore();
       if (originalElementFromPoint) document.elementFromPoint = originalElementFromPoint;
       else delete (document as Partial<Document>).elementFromPoint;
     }
@@ -2015,9 +2046,80 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       "/other/alpha",
       "/work/alpha",
     ]);
+    // 松手只提交一次（拖拽过程本身不写偏好）
+    expect(prefWrites).toHaveLength(1);
   });
 
-  it("不同主机指纹的记录不应用也不覆盖：当前主机保持默认且动作不写盘", async () => {
+  it("取消路径不写组序：pointercancel / lostpointercapture / blur / 鼠标丢按键", async () => {
+    await renderT04();
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    const saved = localStorage.getItem(PREFS_KEY);
+
+    const target = screen.getByTestId("project-group-/other/alpha");
+    const originalElementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = () => target;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    let prefWrites: unknown[][];
+
+    const startDrag = () => {
+      fireEvent.pointerDown(screen.getByTestId("project-drag-/work/alpha"), {
+        button: 0,
+        pointerId: 1,
+        clientX: 1,
+        clientY: 1,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(window, {
+        clientX: 20,
+        clientY: 20,
+        pointerType: "mouse",
+        buttons: 1,
+      });
+      expect(target).toHaveAttribute("data-drop-target", "true");
+    };
+    const expectCancelled = () => {
+      expect(screen.getByTestId("project-group-/work/alpha")).not.toHaveAttribute("data-dragging");
+      expect(target).not.toHaveAttribute("data-drop-target");
+      expect(localStorage.getItem(PREFS_KEY)).toBe(saved);
+    };
+
+    try {
+      startDrag();
+      fireEvent.pointerCancel(screen.getByTestId("project-drag-/work/alpha"));
+      expectCancelled();
+
+      startDrag();
+      fireEvent.lostPointerCapture(screen.getByTestId("project-drag-/work/alpha"));
+      expectCancelled();
+
+      startDrag();
+      fireEvent(window, new Event("blur"));
+      expectCancelled();
+
+      // 鼠标按键已在窗口外松开（收不到 pointerup），下一次 pointermove 的 buttons=0 必须取消
+      startDrag();
+      fireEvent.pointerMove(window, {
+        clientX: 24,
+        clientY: 24,
+        pointerType: "mouse",
+        buttons: 0,
+      });
+      expectCancelled();
+
+      prefWrites = setItemSpy.mock.calls.filter(([key]) =>
+        String(key).startsWith("tuvis.mobile.board-prefs.v1")
+      );
+    } finally {
+      setItemSpy.mockRestore();
+      if (originalElementFromPoint) document.elementFromPoint = originalElementFromPoint;
+      else delete (document as Partial<Document>).elementFromPoint;
+    }
+
+    expect(prefWrites).toHaveLength(0);
+    expect(groupOrder()).toEqual(["/work/beta", "/work/alpha", "/other/alpha"]);
+  });
+
+  it("不同主机指纹的记录互不影响：当前主机读自己的空槽位并正常持久化", async () => {
     const foreign = JSON.stringify({
       version: 1,
       hostFingerprint: "OTHER-Mac|macos",
@@ -2025,16 +2127,149 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       pinned: { "codex:b": 42 },
       projectOrder: ["/work/beta"],
     });
-    localStorage.setItem(PREFS_KEY, foreign);
+    localStorage.setItem(OTHER_PREFS_KEY, foreign);
     await renderT04();
 
+    // 不应用另一主机的记录
     expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("board-density-full")).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
     expect(screen.getByTestId("pin-codex-b")).toHaveAttribute("aria-pressed", "false");
 
+    // 当前主机写自己的槽位；另一主机槽位一字不动
     fireEvent.click(screen.getByTestId("board-sort-project"));
     fireEvent.click(screen.getByTestId("pin-codex-b"));
-    expect(localStorage.getItem(PREFS_KEY)).toBe(foreign);
+    expect(localStorage.getItem(OTHER_PREFS_KEY)).toBe(foreign);
+    const own = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      hostFingerprint: string;
+      view: { sort: string };
+      pinned: Record<string, number>;
+    };
+    expect(own.hostFingerprint).toBe("JARVIS-Mac|macos");
+    expect(own.view.sort).toBe("project");
+    expect(own.pinned).toHaveProperty("codex:b");
+  });
+
+  it("同一主机指纹的已存记录在重载后应用（排序/密度/置顶/组序）", async () => {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        version: 1,
+        hostFingerprint: "JARVIS-Mac|macos",
+        view: { sort: "status", density: "compact" },
+        pinned: { "codex:b": 42 },
+        projectOrder: ["/other/alpha"],
+      })
+    );
+    await renderT04();
+
+    expect(screen.getByTestId("board-sort-status")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
+    const pinned = screen.getByTestId("pinned-section");
+    expect(within(pinned).getByTestId("session-codex-b")).toBeInTheDocument();
+
+    // 项目组序也从同一记录恢复（B 已置顶，beta 组不在主体；other/alpha 排最前）
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(groupOrder()).toEqual(["/other/alpha", "/work/alpha"]);
+  });
+
+  it("/host 晚到不吞早动作：早改字段覆盖磁盘值，未改字段继续吃磁盘记录", async () => {
+    const stored = JSON.stringify({
+      version: 1,
+      hostFingerprint: "JARVIS-Mac|macos",
+      view: { sort: "status", density: "compact" },
+      pinned: { "codex:b": 42 },
+      projectOrder: ["/other/alpha"],
+    });
+    localStorage.setItem(PREFS_KEY, stored);
+
+    installSse(sessionsWith(VIEW_SESSIONS));
+    const hostResponse = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? hostResponse.promise
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0); // SSE 快照到达；/host 仍挂起
+
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    // host 未到：不落盘，磁盘记录保持原样
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
+
+    hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
+    await advance(0);
+
+    // 早动作（排序）保留；未改的密度/置顶/组序来自磁盘记录；随后补写合并结果
+    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-codex-b")
+    ).toBeInTheDocument();
+    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      view: { sort: string; density: string };
+      pinned: Record<string, number>;
+      projectOrder: string[];
+    };
+    expect(persisted.view).toEqual({ sort: "project", density: "compact" });
+    expect(persisted.pinned).toEqual({ "codex:b": 42 });
+    expect(persisted.projectOrder).toEqual(["/other/alpha"]);
+  });
+
+  it("host 载荷缺 host 字段：不抛错、不装载/写偏好，交互仍在内存生效", async () => {
+    installSse(sessionsWith(VIEW_SESSIONS));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? new Response(JSON.stringify({ enabledTools: ["claude"], installedTools: ["claude"] }), {
+              status: 200,
+            })
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    // 看板正常渲染（异常载荷没有被当成网络错误吞掉渲染链路）
+    expect(screen.getByTestId("session-codex-b")).toBeInTheDocument();
+    // 主机未知：早动作只在内存生效，不落盘
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+  });
+
+  it("SSE 快照 / 3s 轮询 / 30s 对账 / 筛选 / 归档确认都不写偏好", async () => {
+    await renderT04([A, B]);
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    let prefWrites: unknown[][];
+    try {
+      emitFrame("snapshot", sessionsWith([A, B]));
+      await advance(0);
+
+      const chips = screen.getByTestId("tool-chips");
+      fireEvent.click(within(chips).getByText("Claude").closest("button") as HTMLElement);
+      fireEvent.click(within(chips).getByText("全部").closest("button") as HTMLElement);
+
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      fireEvent.click(screen.getByTestId("card-close-a"));
+      await advance(0);
+
+      // 归档后 SSE 重连；连续失败进入降级 → 3s 轮询接管一拍
+      await failSse(2);
+      await advance(POLL_MS);
+      await advance(RECONCILE_MS);
+      prefWrites = setItemSpy.mock.calls.filter(([key]) =>
+        String(key).startsWith("tuvis.mobile.board-prefs.v1")
+      );
+    } finally {
+      setItemSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+    expect(prefWrites).toHaveLength(0);
   });
 });

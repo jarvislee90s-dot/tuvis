@@ -121,6 +121,17 @@ interface PendingArchive {
   confirmed: boolean;
 }
 
+/** 偏好字段名：用于记住「/host 到达前用户已经改过哪些字段」，装载时只合并这些字段 */
+type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
+
+/** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
+interface ProjectDragSession {
+  path: string;
+  targetPath: string | null;
+  pointerId: number | null;
+  handle: HTMLElement | null;
+}
+
 /** 看板会话/归档的稳定键：与 board-logic / board-view 共用 `${agentType}:${id}` 口径 */
 const boardSessionKey = sessionIdentityKey;
 
@@ -219,20 +230,24 @@ export default function Board({
   const [installedTools, setInstalledTools] = useState<Set<string> | null>(null);
   const [filter, setFilter] = useState<ToolFilter>("all");
   // T04 看板个人偏好：排序 / 密度 / 置顶记录 / 项目手动组序收在一条版本化记录里。
-  // 初始为内存默认值（时间 + 完整卡片）；/host 载荷到达且主机指纹与存储记录一致时
-  // 才应用磁盘值（见 host effect）。persistFingerprintRef = null 表示本会话暂不落盘
-  // （主机未知、指纹不一致或存储不可用），此时用户动作仍即时生效、刷新后丢弃。
+  // 初始为内存默认值（时间 + 完整卡片）；/host 载荷到达后装载当前主机的独立槽位。
+  // persistFingerprintRef = null 表示本会话暂不落盘（主机未知或存储不可用），此时
+  // 用户动作仍即时生效、刷新后丢弃；/host 到达前用户改过的字段会在装载时合并保留。
   const [preferences, setPreferences] = useState<BoardPreferences>(() =>
     createDefaultBoardPreferences()
   );
   const preferencesRef = useRef(preferences);
   const persistFingerprintRef = useRef<string | null>(null);
+  /** /host 是否已处理完成（含异常载荷）；false 期间的用户动作记入 early 集合 */
+  const hostLoadedRef = useRef(false);
+  /** /host 到达前用户已修改的偏好字段（装载时只覆盖这些字段，其余吃磁盘记录） */
+  const earlyPreferenceFieldsRef = useRef<Set<PreferenceField>>(new Set());
   // 项目组拖拽态（指针位置判定目标组；拖拽只改本地组序，不触碰会话数据）
   const [projectDrag, setProjectDrag] = useState<{
     path: string;
     targetPath: string | null;
   } | null>(null);
-  const projectDragRef = useRef<{ path: string; targetPath: string | null } | null>(null);
+  const projectDragRef = useRef<ProjectDragSession | null>(null);
   // 项目组折叠：本地视图状态（不入库、不影响数据与筛选）。key = 归一化完整目录。
   const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
   // P8e 多行折叠：chips 内容超一行时折叠为一行 + 展开/收起按钮（无溢出无按钮）。
@@ -312,15 +327,23 @@ export default function Board({
   }, [onPaired]);
 
   /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
-   *  同步落盘。渲染/投影本身不调用本函数——仅渲染不产生写盘。 */
-  const commitPreferences = useCallback((updater: (prev: BoardPreferences) => BoardPreferences) => {
-    const next = updater(preferencesRef.current);
-    if (next === preferencesRef.current) return;
-    preferencesRef.current = next;
-    setPreferences(next);
-    const fingerprint = persistFingerprintRef.current;
-    if (fingerprint !== null) saveBoardPreferences(fingerprint, next);
-  }, []);
+   *  同步落盘。渲染/投影本身不调用本函数——仅渲染不产生写盘。
+   *  field 用于记录 /host 到达前的早动作：装载磁盘记录时只覆盖这些字段，
+   *  避免 host 晚到把用户刚切好的排序/密度/置顶吞掉。 */
+  const commitPreferences = useCallback(
+    (fields: readonly PreferenceField[], updater: (prev: BoardPreferences) => BoardPreferences) => {
+      const next = updater(preferencesRef.current);
+      if (next === preferencesRef.current) return;
+      preferencesRef.current = next;
+      setPreferences(next);
+      if (!hostLoadedRef.current) {
+        for (const field of fields) earlyPreferenceFieldsRef.current.add(field);
+      }
+      const fingerprint = persistFingerprintRef.current;
+      if (fingerprint !== null) saveBoardPreferences(fingerprint, next);
+    },
+    []
+  );
 
   const commitData = useCallback((snapshot: SessionsResponse, clearError = false) => {
     const visible = applyPendingArchives(snapshot, pendingArchivesRef.current);
@@ -681,18 +704,43 @@ export default function Board({
       .then(({ generation, payload }) => {
         if (alive && payload !== null) {
           applyConnectLanguage(payload, generation);
-          setHost(payload.host);
           setEnabledTools(new Set(payload.enabledTools));
           // 缺字段（旧版后端）透传 null——「不猜」契约：null = 名单未知（四工具全可
           // 点），不得当空集（会误显全灰「未安装」）
           setInstalledTools(payload.installedTools ? new Set(payload.installedTools) : null);
-          // T04 偏好装载：只在 /host 成功后按指纹应用；指纹缺失/不一致/存储不可用
-          // → 内存默认值且 persistFingerprintRef 保持 null（不混存、不写盘）
+          // 旧/异常载荷可能缺 host：不猜指纹、不装载偏好（早先的内存动作保留），
+          // 绝不让 boardHostFingerprint(undefined) 抛错并被 catch 误当成网络异常
+          if (!payload.host) return;
+          setHost(payload.host);
+          // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
+          // /host 到达前用户的早动作字段——host 晚到不得吞掉刚切的排序/密度/置顶。
           const fingerprint = boardHostFingerprint(payload.host);
           const loaded = loadBoardPreferences(fingerprint);
+          const early = preferencesRef.current;
+          const earlyFields = earlyPreferenceFieldsRef.current;
+          const hadEarlyActions = earlyFields.size > 0;
+          const merged: BoardPreferences = {
+            ...loaded.preferences,
+            view: {
+              sort: earlyFields.has("sort") ? early.view.sort : loaded.preferences.view.sort,
+              density: earlyFields.has("density")
+                ? early.view.density
+                : loaded.preferences.view.density,
+            },
+            pinned: earlyFields.has("pinned") ? early.pinned : loaded.preferences.pinned,
+            projectOrder: earlyFields.has("projectOrder")
+              ? early.projectOrder
+              : loaded.preferences.projectOrder,
+          };
+          hostLoadedRef.current = true;
+          earlyFields.clear();
           persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
-          preferencesRef.current = loaded.preferences;
-          setPreferences(loaded.preferences);
+          preferencesRef.current = merged;
+          setPreferences(merged);
+          // 早动作是用户动作的延续：主机确认后立即补写一次（仅在确有早动作时）
+          if (hadEarlyActions && loaded.canPersist) {
+            saveBoardPreferences(fingerprint, merged);
+          }
         }
       })
       .catch(() => {
@@ -723,12 +771,15 @@ export default function Board({
 
   /** 排序/密度切换：两项互不影响，任一改动都即时落偏好（宿主已知时）。 */
   const updateView = (patch: Partial<BoardViewMode>) => {
-    commitPreferences((prev) => ({ ...prev, view: { ...prev.view, ...patch } }));
+    commitPreferences(Object.keys(patch) as PreferenceField[], (prev) => ({
+      ...prev,
+      view: { ...prev.view, ...patch },
+    }));
   };
 
   /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。 */
   const togglePin = (session: Session) => {
-    commitPreferences((prev) => ({
+    commitPreferences(["pinned"], (prev) => ({
       ...prev,
       pinned: togglePinnedSession(prev.pinned, session, Date.now()),
     }));
@@ -739,7 +790,7 @@ export default function Board({
    *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。 */
   const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
   const moveProjectGroup = (movedPath: string, targetPath: string) => {
-    commitPreferences((prev) => ({
+    commitPreferences(["projectOrder"], (prev) => ({
       ...prev,
       projectOrder: moveProjectGroupTo(
         prev.projectOrder,
@@ -753,12 +804,40 @@ export default function Board({
     moveProjectGroupRef.current = moveProjectGroup;
   });
 
+  /** 结束拖拽：commit=true（仅 pointerup）才提交组序；取消路径只清拖拽态。
+   *  先清 ref 再释放捕获——releasePointerCapture 可能同步触发 lostpointercapture，
+   *  此时取消回调必须已是 no-op。 */
+  const endProjectDrag = useCallback((commit: boolean) => {
+    const drag = projectDragRef.current;
+    if (!drag) return;
+    projectDragRef.current = null;
+    setProjectDrag(null);
+    if (drag.pointerId !== null && drag.handle) {
+      try {
+        drag.handle.releasePointerCapture?.(drag.pointerId);
+      } catch {
+        /* 浏览器已释放捕获：忽略 */
+      }
+    }
+    if (commit && drag.targetPath !== null) {
+      moveProjectGroupRef.current(drag.path, drag.targetPath);
+    }
+  }, []);
+
   // 指针拖拽（鼠标 + 触屏）：拖动期间监听 window；目标组用 elementFromPoint 判定
-  // （触屏指针被隐式捕获在把手上，pointerenter 不可靠）。松手才提交一次组序。
+  // （触屏指针被隐式捕获在把手上，pointerenter 不可靠）。只有 pointerup 提交一次组序；
+  // pointercancel / lostpointercapture / window blur / 鼠标按键提前松开都只取消，
+  // 防止窗口外松手后残留的 dragRef 被后续 pointerup 误提交。
   useEffect(() => {
     const onMove = (event: PointerEvent) => {
       const drag = projectDragRef.current;
-      if (!drag || typeof document.elementFromPoint !== "function") return;
+      if (!drag) return;
+      // 鼠标按键已在窗口外/窗口失焦时松开（buttons=0）→ 取消，绝不提交
+      if (event.pointerType === "mouse" && event.buttons === 0) {
+        endProjectDrag(false);
+        return;
+      }
+      if (typeof document.elementFromPoint !== "function") return;
       const element = document.elementFromPoint(event.clientX, event.clientY);
       const group = element?.closest?.("[data-project-path]") as HTMLElement | null;
       const path = group?.dataset.projectPath;
@@ -766,22 +845,19 @@ export default function Board({
       drag.targetPath = path;
       setProjectDrag({ path: drag.path, targetPath: path });
     };
-    const finish = () => {
-      const drag = projectDragRef.current;
-      if (!drag) return;
-      projectDragRef.current = null;
-      setProjectDrag(null);
-      if (drag.targetPath !== null) moveProjectGroupRef.current(drag.path, drag.targetPath);
-    };
+    const finish = () => endProjectDrag(true);
+    const cancel = () => endProjectDrag(false);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
-    window.addEventListener("pointercancel", finish);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
-      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
     };
-  }, []);
+  }, [endProjectDrag]);
   // 语言按钮可达名/悬浮提示（g4）：描述「点下去切到什么」的动作（随当前语言翻转），
   // 文案出自 mobile.language.* 双语键；当前语言另有按钮内短码可见
   const langToggleLabel = i18n.t(
@@ -980,7 +1056,9 @@ export default function Board({
           disabled={!onOpenSession}
           className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
         >
-          <span className="flex items-center gap-2 pr-[4.5rem]">
+          {/* 右上角置顶+关闭两个动作：常规 2×32px，触屏 2×44px+2px gap=90px。
+              首行/标题/预览三行在 coarse 指针下都留 92px 右内边距，避免文字钻到按钮下 */}
+          <span className="flex items-center gap-2 pr-[4.5rem] [@media(pointer:coarse)]:pr-[5.75rem]">
             {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
             <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
             <span className="shrink-0 text-sm font-semibold">
@@ -992,11 +1070,16 @@ export default function Board({
             </span>
           </span>
           {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
-          <span className="mt-1 block truncate text-sm font-semibold" title={title}>
+          <span
+            className="mt-1 block truncate text-sm font-semibold [@media(pointer:coarse)]:pr-[5.75rem]"
+            title={title}
+          >
             {title}
           </span>
           {s.lastMessage && (
-            <span className="mt-0.5 block truncate text-xs text-[var(--mut)]">{s.lastMessage}</span>
+            <span className="mt-0.5 block truncate text-xs text-[var(--mut)] [@media(pointer:coarse)]:pr-[5.75rem]">
+              {s.lastMessage}
+            </span>
           )}
           {renderStatusBadge(s)}
         </button>
@@ -1118,14 +1201,31 @@ export default function Board({
             <button
               type="button"
               data-testid={`project-drag-${testKey}`}
-              aria-label={dragLabel}
+              // 指针专用把手：不进键盘 Tab 序、不对读屏器暴露（键盘用户用右侧上移/下移按钮；
+              // 纯图标按钮无独立键盘语义，避免读屏器出现一个「点了没反应」的控件）。
+              tabIndex={-1}
+              aria-hidden="true"
               title={dragLabel}
               onPointerDown={(e) => {
                 if (e.pointerType === "mouse" && e.button !== 0) return;
-                projectDragRef.current = { path: section.projectPath as string, targetPath: null };
-                setProjectDrag({ path: section.projectPath as string, targetPath: null });
+                const handle = e.currentTarget;
+                const path = section.projectPath as string;
+                try {
+                  handle.setPointerCapture?.(e.pointerId);
+                } catch {
+                  /* 不支持指针捕获的环境：window 监听 + blur 取消兜底 */
+                }
+                projectDragRef.current = {
+                  path,
+                  targetPath: null,
+                  pointerId: typeof e.pointerId === "number" ? e.pointerId : null,
+                  handle,
+                };
+                setProjectDrag({ path, targetPath: null });
                 e.preventDefault();
               }}
+              onPointerCancel={() => endProjectDrag(false)}
+              onLostPointerCapture={() => endProjectDrag(false)}
               className="flex h-7 w-7 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-[var(--mut)] hover:bg-[var(--selected)] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
             >
               <GripVertical size={13} aria-hidden="true" />

@@ -2,9 +2,11 @@
 //
 // 职责边界：
 // - 只存当前浏览器的个人偏好（排序/密度/置顶时刻/项目手动组序），绝不改宿主数据；
-// - 记录带 hostFingerprint（`${host.name}|${host.platform}`）：localStorage 本身按
-//   配对端点隔离，而指纹再挡「同一端点换了主机」——指纹不一致时只读默认值且禁止
-//   写入，避免把两台主机的置顶/组序混存；bootId 每次进程启动都会变，不作为身份；
+// - 每台主机（`${host.name}|${host.platform}`）一条独立槽位记录：同一端点换主机/改名
+//   时各写各的槽位，互不读取、互不覆盖，旧槽位原样保留（不自动迁移）。bootId 每次
+//   进程启动都会变，不作为身份；
+// - 已知边界：同名同平台的两台主机共用同一指纹（当前可证明的最强身份），改名后旧偏好
+//   留在旧槽位、不会自动带到新槽位；
 // - 损坏 JSON / 存储不可用一律回退内存默认值，交互在本次会话内继续工作，不抛错；
 // - 写入只由用户动作（置顶切换、组序移动、排序/密度切换）触发，渲染本身不写盘。
 import { sessionIdentityKey } from "./board-logic";
@@ -17,9 +19,18 @@ import {
 } from "./board-view";
 import type { Session } from "@/types/session";
 
-/** localStorage 键：v1 版本化；换 schema 时升 v2 而不是原地改语义 */
+/** localStorage 键前缀：v1 版本化；换 schema 时升 v2 而不是原地改语义 */
 export const BOARD_PREFERENCES_STORAGE_KEY = "tuvis.mobile.board-prefs.v1";
 export const BOARD_PREFERENCES_VERSION = 1 as const;
+
+/**
+ * 单主机槽位键：`tuvis.mobile.board-prefs.v1:<encodeURIComponent(fingerprint)>`。
+ * 每台主机独立读写自己的槽位——改名 = 新槽位（老槽位保留），不同主机不会互相覆盖。
+ * 主机场名含 `|` 等字符时经 encodeURIComponent 保证键安全且可逆。
+ */
+export function boardPreferencesStorageKey(hostFingerprint: string): string {
+  return `${BOARD_PREFERENCES_STORAGE_KEY}:${encodeURIComponent(hostFingerprint)}`;
+}
 
 /** 一条看板偏好记录（落盘 JSON 与内存状态同形）。 */
 export interface BoardPreferences {
@@ -139,12 +150,12 @@ function defaultStorage(): BoardPreferencesStorage | null {
 }
 
 /**
- * 读偏好（仅在 /host 载荷到达后由 Board 调用）：
- * - 主机指纹缺失 → 内存默认值，禁止写盘（不知道这是哪台主机，不混存）；
- * - 无记录 → 默认值，允许写盘（主机已知）；
- * - 损坏 JSON/版本不符 → 默认值，允许写盘（下次用户动作写回干净记录）；
- * - 记录指纹与当前主机不同 → 默认值，**禁止写盘**（保护另一主机的记录）；
- * - 指纹一致 → 应用记录。
+ * 读当前主机的偏好槽位（仅在 /host 载荷到达后由 Board 调用）：
+ * - 主机指纹缺失 → 内存默认值，禁止写盘（不知道这是哪台主机）；
+ * - 本主机槽位无记录 → 默认值，允许写盘（改名后的主机得到新槽位，老槽位不受影响）；
+ * - 槽位损坏 JSON/版本不符/字段非法/记录指纹对不上 → 默认值，允许写盘（下次用户动作
+ *   写回干净记录）；绝不读取其它指纹的槽位。
+ * - 存储不可用 → 默认值，禁止写盘。
  */
 export function loadBoardPreferences(
   hostFingerprint: string | null | undefined,
@@ -160,24 +171,23 @@ export function loadBoardPreferences(
 
   let raw: string | null;
   try {
-    raw = store.getItem(BOARD_PREFERENCES_STORAGE_KEY);
+    raw = store.getItem(boardPreferencesStorageKey(fingerprint));
   } catch {
     return { preferences: defaults, canPersist: false };
   }
   if (raw === null || raw === "") return { preferences: defaults, canPersist: true };
 
   const parsed = parseStoredPreferences(raw);
-  if (parsed === null) return { preferences: defaults, canPersist: true };
-  if (parsed.hostFingerprint !== fingerprint) {
-    return { preferences: defaults, canPersist: false };
+  if (parsed === null || parsed.hostFingerprint !== fingerprint) {
+    return { preferences: defaults, canPersist: true };
   }
   return { preferences: parsed, canPersist: true };
 }
 
 /**
- * 写偏好：调用方只在用户动作后调用。指纹缺失、记录指纹与当前主机不一致、
- * 已有记录明确属于别的主机、或存储抛错时返回 false（不写、不抛）。
- * 返回 true 表示确实落盘。
+ * 写当前主机的偏好槽位：调用方只在用户动作后调用。指纹缺失、记录指纹与当前主机
+ * 不一致、槽位内已有明确属于别的主机的有效记录，或存储抛错时返回 false（不写、不抛）。
+ * 只读写本主机槽位，绝不触碰其它指纹的记录。返回 true 表示确实落盘。
  */
 export function saveBoardPreferences(
   hostFingerprint: string | null | undefined,
@@ -193,11 +203,12 @@ export function saveBoardPreferences(
 
   const store = storage ?? defaultStorage();
   if (!store) return false;
+  const key = boardPreferencesStorageKey(fingerprint);
 
-  // 防混存双保险：即使调用方误传了当前指纹，只要磁盘上已有明确属于别的主机的
-  // 有效记录，就拒绝覆盖（损坏/无记录不挡——那是本主机可重新开始的账）。
+  // 槽位归属双保险：槽位里若已有明确属于别的主机的有效记录（异常/复制数据），
+  // 拒绝覆盖；损坏/空槽位不挡——那是本主机可重新开始的账。
   try {
-    const raw = store.getItem(BOARD_PREFERENCES_STORAGE_KEY);
+    const raw = store.getItem(key);
     if (raw !== null && raw !== "") {
       const existing = parseStoredPreferences(raw);
       if (existing !== null && existing.hostFingerprint !== fingerprint) return false;
@@ -214,7 +225,7 @@ export function saveBoardPreferences(
     projectOrder,
   };
   try {
-    store.setItem(BOARD_PREFERENCES_STORAGE_KEY, JSON.stringify(payload));
+    store.setItem(key, JSON.stringify(payload));
     return true;
   } catch {
     return false;
