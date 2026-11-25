@@ -3102,6 +3102,27 @@
       "bookmarkJumpMiss": "已到最早消息，未找到该书签目标",
       "bookmarkTitle": "书签：{{preview}}"
     },
+    "workspace": {
+      "barTitle": "远程工作区",
+      "layoutAria": "工作区布局",
+      "layoutA": "仅看板",
+      "layoutB": "仅对话",
+      "layoutC": "仅详情",
+      "layoutAB": "看板＋对话",
+      "layoutBC": "对话＋详情",
+      "layoutABC": "看板＋对话＋详情",
+      "layoutStacked": "乙丙上下",
+      "layoutFullscreen": "全屏阅读",
+      "exitFullscreen": "退出全屏",
+      "stackedSuffix": "（上下）",
+      "reasonNeedsSession": "需先选会话",
+      "reasonNeedsTwoPane": "需双栏空间",
+      "reasonNeedsThreePane": "需三栏空间",
+      "reasonNeedsDetail": "需先显示详情栏",
+      "waitingHint": "当前会话正在等待你处理（批准或答题）",
+      "waitingEnter": "进入对话",
+      "backToConversation": "返回对话"
+    },
     "preview": {
       "aria": "文件预览 {{name}}",
       "backToList": "返回文件列表",

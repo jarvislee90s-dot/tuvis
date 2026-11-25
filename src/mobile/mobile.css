@@ -725,3 +725,53 @@ html[data-radius="22"] {
     animation: none;
   }
 }
+
+/* ============================================================
+ * T06 工作区外壳：顶栏高度 + 六种组合的栏位网格
+ *
+ * App 只渲染两个网格子项：甲（看板）与乙/丙外壳（唯一 SessionDetail 实例）。
+ * 甲乙/甲乙丙时 Board 与详情外壳并排；乙丙/乙/丙只有详情外壳一列，乙丙内部
+ * 再按「左右 / 上下」排列。所有格子 min-width/height 归零，长内容在格内滚动。
+ * 顶栏高度变量同时供全屏阅读的 fixed 覆盖层留出布局控件入口。
+ * ============================================================ */
+:root {
+  --workspace-bar-h: 48px;
+}
+.workspace-bar {
+  height: var(--workspace-bar-h);
+}
+.workspace-grid {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace-grid[data-layout="ab"],
+.workspace-grid[data-layout="abc"] {
+  /* 甲约 23%（最小 220px）：与 demo 的 .85fr / (1.8+1.15)fr 比例同源；
+     余下全部给乙丙外壳（乙丙内部再按用户拖出的比例分）。 */
+  grid-template-columns: minmax(220px, 0.3fr) minmax(0, 1fr);
+}
+.workspace-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.workspace-pane[hidden] {
+  display: none !important;
+}
+/* 看板：格内滚动，并覆盖独立页面用的 min-h-screen（否则每屏都多出滚动空白） */
+.workspace-pane-board {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface-board);
+}
+.workspace-pane-board .surface-board {
+  min-height: 0;
+}
+.workspace-grid[data-layout="ab"] > .workspace-pane-board,
+.workspace-grid[data-layout="abc"] > .workspace-pane-board {
+  border-right: 1px solid var(--stroke);
+}

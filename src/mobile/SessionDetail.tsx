@@ -138,16 +138,41 @@ const POLL_FOLLOW_THRESHOLD_PX = 120;
  *  文件栏侧同步加 maxHeight = 100% - 该值，两处同源（常量单点） */
 const SPLIT_CONVERSATION_MIN_PX = 120;
 
+/** T06：工作区外壳呈现参数（App 持有六种组合与档位）。
+ *  缺省 = 既有独立详情页布局（顶层 header + 自带 split/fullscreen 分支），
+ *  既有测试与独立渲染路径语义不变；传入时由外壳决定乙/丙可见性与排列，
+ *  对话与详情子树始终挂载，布局切换不丢草稿/滚动/预览目标。 */
+export interface SessionDetailPresentation {
+  /** 乙（对话）是否可见 */
+  conversation: boolean;
+  /** 丙（文件/子代理详情）是否可见 */
+  detail: boolean;
+  /** 乙丙同时可见时的排列：side = 左右（复刻 split-h），stacked = 上下（复刻 split） */
+  arrangement: "side" | "stacked";
+  /** 全屏阅读（丙占满工作区，顶栏仍可达布局控件） */
+  fullscreen: boolean;
+}
+
 interface SessionDetailBaseProps {
   /** 完整会话对象（Task 8 裁决：详情页需要 status 判定自动折叠、projectName 页头、
    *  agentType；比传 id+agentType 再反查简单） */
   session: Session;
-  /** 返回看板 */
+  /** 返回看板（工作区外壳下为统一返回：全屏→退出、丙→乙、其余→甲） */
   onBack: () => void;
   /** T05：工作区状态键（`<主机 scope>|<agentType>:<id>`）。App 持有唯一 store；
    *  缺省时本组件内建临时 store（独立渲染 / 既有测试路径），状态仍按会话身份隔离
    *  但不跨组件卸载存活。 */
   workspaceKey?: string;
+  /** T06：工作区外壳呈现（缺省时保持既有独立详情布局） */
+  presentation?: SessionDetailPresentation;
+  /** T06：请求显示丙（点文件链接/子代理/文件面板）；外壳据此展开布局 */
+  onRequestDetail?: () => void;
+  /** T06：请求显示乙（定位/返回消息时乙被丙替换）；外壳据此回到含乙的组合 */
+  onRequestConversation?: () => void;
+  /** T06：主动收起丙（关预览/文件面板）；外壳据此回到不含丙的组合 */
+  onHideDetail?: () => void;
+  /** T06：退出全屏阅读（全屏态关闭钮；与布局控件同一状态） */
+  onExitFullscreen?: () => void;
 }
 
 /** T05：工作区数据必须是「快照 + 写回」成对出现（union 拒绝半套 props）。
@@ -438,6 +463,11 @@ export default function SessionDetail({
   workspaceKey: workspaceKeyProp,
   workspace,
   onWorkspaceChange,
+  presentation,
+  onRequestDetail,
+  onRequestConversation,
+  onHideDetail,
+  onExitFullscreen,
 }: SessionDetailProps) {
   // ===== T05：会话级工作区状态（不属于本展示宿主） =====
   // 生产路径：App 持唯一 store，按 `<origin>|<agentType>:<id>` 订阅后把快照与写回
@@ -1480,6 +1510,41 @@ export default function SessionDetail({
     setPreviewStale(false);
   }, [activeWorkspaceKey]);
 
+  // ===== T06：工作区外壳下的丙呈现 =====
+  /** 外壳排列对应的预览 mode（standalone 路径为 null，不干预既有三态切换器） */
+  const shellPreviewMode: PreviewMode | null =
+    presentation === undefined
+      ? null
+      : presentation.fullscreen
+        ? "fullscreen"
+        : presentation.arrangement === "stacked"
+          ? "split"
+          : "split-h";
+
+  /** 丙首次可见 / 重新可见时显示当前会话的文件列表（spec §1.1、§1.3）。
+   *  这个默认展开不算用户选择（previewTouchedRef 保持原值）：离开会话后仍按方向
+   *  默认；只有用户主动开/关/切目标才把开合固定到会话上。 */
+  useEffect(() => {
+    if (presentation === undefined || !presentation.detail) return;
+    if (preview !== null) return;
+    setPreview({
+      sheet: "files",
+      open: { kind: "none" },
+      mode: shellPreviewMode ?? "split-h",
+      backToList: false,
+      openSeq: 0,
+    });
+  }, [presentation, preview, shellPreviewMode]);
+
+  /** 外壳排列/全屏变化时同步预览 mode：布局由 App 决定，mode 只作同源派生，
+   *  保证 FilePreview 的 data-mode 与布局控件/乙丙上下不出现矛盾状态。 */
+  useEffect(() => {
+    if (shellPreviewMode === null) return;
+    setPreview((p) =>
+      p !== null && p.mode !== shellPreviewMode ? { ...p, mode: shellPreviewMode } : p
+    );
+  }, [shellPreviewMode]);
+
   // 总结模式下的「最后 assistant 总结」：倒数第一条 assistant
   const lastAssistantSeq = useMemo(() => {
     if (!messages) return null;
@@ -1551,6 +1616,8 @@ export default function SessionDetail({
       setPreviewStale(false);
       previewValidationPendingRef.current = false;
       previewTouchedRef.current = true;
+      // T06：外壳模式下确保丙可见（乙/甲布局点正文文件链接也要能打开详情）
+      onRequestDetail?.();
       setPreview((p) => ({
         sheet: "files",
         open: { kind: "file", path },
@@ -1560,7 +1627,7 @@ export default function SessionDetail({
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [defaultPreviewMode, setPreviewStale]
+    [defaultPreviewMode, onRequestDetail, setPreviewStale]
   );
 
   // 从文件看板进入单文件预览（M3+）：backToList=true → 预览页头显示返回按钮；
@@ -1570,6 +1637,7 @@ export default function SessionDetail({
       setPreviewStale(false);
       previewValidationPendingRef.current = false;
       previewTouchedRef.current = true;
+      onRequestDetail?.();
       setPreview((p) => ({
         sheet: "files",
         open: { kind: "file", path },
@@ -1578,7 +1646,7 @@ export default function SessionDetail({
         openSeq: (p?.openSeq ?? 0) + 1,
       }));
     },
-    [setPreviewStale]
+    [onRequestDetail, setPreviewStale]
   );
 
   // chip 直达子 agent 详情（观察台 §二.4）：切到 subagents sheet 并选中该 agent。
@@ -1591,6 +1659,7 @@ export default function SessionDetail({
       setPreviewStale(false);
       previewValidationPendingRef.current = false;
       previewTouchedRef.current = true;
+      onRequestDetail?.();
       setPreview((p) => ({
         sheet: "subagents",
         open: { kind: "subagent", id },
@@ -1599,7 +1668,7 @@ export default function SessionDetail({
         openSeq: p?.openSeq ?? 0,
       }));
     },
-    [defaultPreviewMode, setPreviewStale]
+    [defaultPreviewMode, onRequestDetail, setPreviewStale]
   );
 
   // 清单看板点卡进入（观察台 §二.5）：沿用当前 mode（往返保持，openFileFromList 同款）
@@ -1608,6 +1677,7 @@ export default function SessionDetail({
       setPreviewStale(false);
       previewValidationPendingRef.current = false;
       previewTouchedRef.current = true;
+      onRequestDetail?.();
       setPreview((p) => ({
         sheet: "subagents",
         open: { kind: "subagent", id },
@@ -1616,7 +1686,7 @@ export default function SessionDetail({
         openSeq: p?.openSeq ?? 0,
       }));
     },
-    [setPreviewStale]
+    [onRequestDetail, setPreviewStale]
   );
 
   // 顶栏 sheet 钮切换（T1 sheet 化）：两看板平级互切；跨 sheet 的选中态不携带
@@ -1644,6 +1714,12 @@ export default function SessionDetail({
     setPreviewStale(false);
     previewValidationPendingRef.current = false;
     previewTouchedRef.current = true;
+    // T06：外壳模式下文件面板就是丙的开合入口——打开时展开丙，收起时收起丙
+    if (panelOpen) {
+      onHideDetail?.();
+    } else {
+      onRequestDetail?.();
+    }
     setPreview((p) =>
       p !== null && p.sheet === "files" && p.open.kind === "none"
         ? null
@@ -1655,14 +1731,18 @@ export default function SessionDetail({
             openSeq: p?.openSeq ?? 0,
           }
     );
-  }, [defaultPreviewMode, setPreviewStale]);
+  }, [defaultPreviewMode, onHideDetail, onRequestDetail, panelOpen, setPreviewStale]);
 
+  /** 关闭预览：独立路径 = 既有语义（仅关预览，对话原地）；
+   *  外壳路径 = 关预览并收起丙（abc→ab、bc/c→乙）。全屏态的关闭钮走
+   *  onExitFullscreen，不经过这里（保持阅读目标）。 */
   const closePreview = useCallback(() => {
     setPreviewStale(false);
     previewValidationPendingRef.current = false;
     previewTouchedRef.current = true;
     setPreview(null);
-  }, [setPreviewStale]);
+    onHideDetail?.();
+  }, [onHideDetail, setPreviewStale]);
 
   /** 文件池入口（Task 6：fileChange chip 超限汇总行）：已开着文件面板则保持，
    *  否则切到文件面板（沿用当前布局口径；文件选中态收回一级看板）。 */
@@ -1670,6 +1750,7 @@ export default function SessionDetail({
     setPreviewStale(false);
     previewValidationPendingRef.current = false;
     previewTouchedRef.current = true;
+    onRequestDetail?.();
     setPreview((p) =>
       p !== null && p.sheet === "files" && p.open.kind === "none"
         ? p
@@ -1681,7 +1762,7 @@ export default function SessionDetail({
             openSeq: p?.openSeq ?? 0,
           }
     );
-  }, [defaultPreviewMode, setPreviewStale]);
+  }, [defaultPreviewMode, onRequestDetail, setPreviewStale]);
 
   // 从二级内容（文件预览 / 子 agent 详情）返回所在 sheet 的看板态（保持当前布局 mode）
   const backToBoard = useCallback(() => {
@@ -1716,7 +1797,12 @@ export default function SessionDetail({
   const startArtifactJump = useCallback(
     (target: ArtifactJumpTarget) => {
       const current = preview;
-      if (current?.mode === "fullscreen") {
+      if (presentation !== undefined) {
+        // T06 外壳：定位结果在乙（消息区）——乙被收起（单栏丙/全屏阅读）时先请外壳
+        // 展开乙；预览目标保持不销毁（不再沿用窄屏「关预览再返回」的快照协议）。
+        if (!presentation.conversation) onRequestConversation?.();
+        setJumpReturnPreview(null);
+      } else if (current?.mode === "fullscreen") {
         setJumpReturnPreview(current);
         previewValidationPendingRef.current = false;
         previewTouchedRef.current = true;
@@ -1727,7 +1813,7 @@ export default function SessionDetail({
       clearJumpHighlight();
       void artifactJump.jump(target);
     },
-    [preview, artifactJump, clearJumpHighlight]
+    [presentation, onRequestConversation, preview, artifactJump, clearJumpHighlight]
   );
 
   /** 文件池来源按钮：按条目身份（fileKey 优先，未知来源退化 path）发起查找。 */
@@ -1839,6 +1925,9 @@ export default function SessionDetail({
   // 须是纯函数，StrictMode 下可能执行两次）。
   const prevKindRef = useRef(viewportKind);
   useEffect(() => {
+    // T06：工作区外壳下栏位由 App 的档位/组合决定——方向变化不再自行开合预览
+    // （否则窄屏切 b 时会把丙的阅读目标清掉，违反「缩窄隐藏、放宽恢复」）。
+    if (presentation !== undefined) return;
     if (prevKindRef.current === viewportKind) return;
     prevKindRef.current = viewportKind;
     setJumpReturnPreview(null);
@@ -1853,7 +1942,7 @@ export default function SessionDetail({
       }
       return null; // 横→竖：回聊天框（U4 直译：不保留预览）
     });
-  }, [viewportKind]);
+  }, [presentation, viewportKind]);
 
   // 消息渲染器（观察台 T6 起迁至 ./message-render 共用）：renderBody 消费本页
   // 既有 openFile（正文路径点击 → 预览）与 files（链接化路径集）
@@ -2962,9 +3051,11 @@ export default function SessionDetail({
         </button>
       )}
       {/* 布局切换器：仅「文件」sheet 显示——子 Agent sheet 是两层级导航（清单 →
-          详情），无分屏布局可切（2026-10-09 用户裁决）；关闭钮两 sheet 恒有 */}
+          详情），无分屏布局可切（2026-10-09 用户裁决）；关闭钮两 sheet 恒有。
+          T06：工作区外壳模式下分屏/全屏动作已归入顶栏统一布局控件，此处不再渲染
+          第二套切换器（避免同一状态两个入口给出矛盾反馈）。 */}
       <span className="ml-auto flex shrink-0 items-center gap-1">
-        {preview.sheet === "files" && (
+        {preview.sheet === "files" && presentation === undefined && (
           <PreviewModeSwitcher
             mode={preview.mode}
             onChange={changePreviewMode}
@@ -2974,8 +3065,12 @@ export default function SessionDetail({
         <button
           type="button"
           data-testid="preview-close"
-          aria-label={i18n.t("mobile.detail.closePreview")}
-          onClick={closePreview}
+          aria-label={i18n.t(
+            presentation?.fullscreen
+              ? "mobile.workspace.exitFullscreen"
+              : "mobile.detail.closePreview"
+          )}
+          onClick={presentation?.fullscreen ? onExitFullscreen : closePreview}
           className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
         >
           <X size={16} />
@@ -3052,30 +3147,107 @@ export default function SessionDetail({
     )
   ) : null;
 
+  // 对话栏内容：legacy 的 chat / split 分支与 T06 外壳共用同一份 JSX。
+  // 外壳模式下对话子树**始终挂载**（hidden 只切可见性）——布局切换不重建
+  // MessageScrollArea，T05 的滚动位置与草稿 DOM 不被分支交换吞掉。
+  const conversationContent = (
+    <>
+      {bookmarkBar}
+      {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
+      {jumpBanner}
+      {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock）——
+          原「消息区上方」挂载位置连同挂载门语义注释一并迁移至 cardDock 定义处 */}
+      <MessageScrollArea
+        fontScale={fontScale}
+        showJump={showJump}
+        showJumpTop={showJumpTop}
+        onScroll={handleAreaScroll}
+        onJump={jumpToLatest}
+        onJumpTop={jumpToTop}
+        ref={messageAreaRef}
+      >
+        {messageArea}
+      </MessageScrollArea>
+      {cardDock}
+      {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
+          2026-09-19 用户裁决）——分屏时对话列同样可发消息；
+          send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。
+          T7.2：ZCode 会话改挂统一控制面板（composerArea 的选择逻辑见其定义处）；
+          非 ZCode 会话的 composer 不再接收 agentType（ZCode 分支已删除）。 */}
+      {composerArea}
+    </>
+  );
+
+  /** 详情栏内容（预览未打开时为 null）。外壳与 legacy 分屏/全屏共用同一份结构：
+   *  顶栏 sheet bar + 两层级导航（看板 ↔ 内容）。 */
+  const detailShell =
+    preview === null ? null : (
+      <div
+        data-testid="preview-shell"
+        data-sheet={preview.sheet}
+        data-open={preview.open.kind}
+        data-mode={preview.mode}
+        className="flex h-full min-h-0 flex-col"
+      >
+        {/* 顶栏 sheet bar（唯一实例：sheet 钮 + [legacy 布局切换器] + 关闭）。
+            T06 外壳模式不渲染切换器——分屏/全屏动作归顶栏统一布局控件。 */}
+        {sheetBar}
+        {previewStaleBanner}
+        {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
+            open 命中 → 详情/预览（二级），页头返回钮回看板 */}
+        {preview.open.kind === "none" ? (
+          <div data-testid="sheet-board" className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {sheetBoard}
+          </div>
+        ) : (
+          <div data-testid="sheet-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {sheetContent}
+          </div>
+        )}
+      </div>
+    );
+
+  const shellBoth = presentation !== undefined && presentation.conversation && presentation.detail;
+  const shellStacked = presentation?.arrangement === "stacked";
+
   return (
     <div
       data-viewport={viewportKind}
-      className="flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
+      data-testid="session-detail"
+      data-presentation={presentation === undefined ? "standalone" : "workspace"}
+      className={
+        presentation === undefined
+          ? "flex h-dvh flex-col bg-[var(--pg)] text-[var(--tx)]"
+          : "flex h-full min-h-0 flex-col bg-[var(--pg)] text-[var(--tx)]"
+      }
     >
       <header className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] px-3 py-2">
-        <button
-          type="button"
-          data-testid="detail-back"
-          aria-label={i18n.t("mobile.detail.backToBoard")}
-          onClick={handleBack}
-          className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-        >
-          <ArrowLeft size={18} />
-        </button>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-semibold text-[var(--tx)]">
-            {session.projectName}
-          </span>
-          <span className="block truncate text-xs text-[var(--mut)]">
-            {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
-            {session.title ? ` · ${session.title}` : ""}
-          </span>
-        </span>
+        {/* 独立路径：页头返回 + 会话身份（既有行为）；外壳路径：返回与身份在
+            工作区顶栏，详情页头只保留工具，避免 320px 双行顶栏挤压操作区 */}
+        {presentation === undefined ? (
+          <>
+            <button
+              type="button"
+              data-testid="detail-back"
+              aria-label={i18n.t("mobile.detail.backToBoard")}
+              onClick={handleBack}
+              className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+            >
+              <ArrowLeft size={18} />
+            </button>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-semibold text-[var(--tx)]">
+                {session.projectName}
+              </span>
+              <span className="block truncate text-xs text-[var(--mut)]">
+                {i18n.t(TOOL_LABEL_KEYS[session.agentType])}
+                {session.title ? ` · ${session.title}` : ""}
+              </span>
+            </span>
+          </>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
         {/* 状态点（与看板卡片同语义：waiting 附加呼吸动画） */}
         <span
           className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${STATUS_DOT_COLOR[session.status]} ${
@@ -3129,12 +3301,64 @@ export default function SessionDetail({
         </button>
       </header>
 
-      {/* 预览区（T1 sheet 化）：split/split-h 内联分屏（可拖分隔条）——右/下窗格 =
-          顶栏 sheet bar + [看板 ┃ 内容] 主从两栏；fullscreen 全屏浮层——顶栏在浮层
-          顶部，看板与内容互斥（既有语义保留）。看板二选一：FilePanel（files sheet）/
-          SubagentList（subagents sheet）；内容三选一：FilePreview / SubagentDetail /
-          空态提示 */}
-      {preview?.mode === "split" || preview?.mode === "split-h" ? (
+      {presentation !== undefined ? (
+        /* ===== T06 工作区外壳：乙/丙两栏由 App 决定可见性与排列 =====
+           - 乙子树始终挂载（hidden 只切可见性），布局切换不丢滚动/草稿；
+           - 丙子树在预览打开时始终挂载（隐藏时仍是同一 FilePreview 实例，
+             再显示恢复原文件/子代理与内部阅读位置）；
+           - 全屏阅读不另建 React 子树：丙栏自身改为 fixed 覆盖工作区（顶部留出
+             工作区顶栏，布局控件始终可达），因此不会重建阅读内容。 */
+        <div
+          ref={splitRef}
+          data-testid="workspace-panes"
+          data-arrangement={presentation.arrangement}
+          className={`flex min-h-0 flex-1 ${shellStacked ? "flex-col" : "flex-row"}`}
+        >
+          <div
+            data-testid="pane-conversation"
+            hidden={!presentation.conversation}
+            className={`flex min-h-0 min-w-0 flex-1 flex-col ${
+              shellBoth && shellStacked ? "order-3" : ""
+            }`}
+            style={shellBoth && shellStacked ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined}
+          >
+            {conversationContent}
+          </div>
+          {shellBoth && (
+            <SplitHandle
+              orientation={shellStacked ? "vertical" : "horizontal"}
+              ratio={fileRatio}
+              onRatioChange={setFileRatio}
+              containerRef={splitRef}
+              ratioPane={shellStacked ? "before" : "after"}
+              className={shellStacked ? "order-2" : ""}
+            />
+          )}
+          <div
+            data-testid="pane-detail"
+            hidden={!presentation.detail && !presentation.fullscreen}
+            className={
+              presentation.fullscreen
+                ? "fixed inset-x-0 top-[var(--workspace-bar-h)] bottom-0 z-50 flex min-h-0 min-w-0 flex-col bg-[var(--cbg)]"
+                : `flex min-h-0 min-w-0 flex-col overflow-hidden ${
+                    shellBoth ? "shrink-0" : "flex-1"
+                  } ${shellBoth && shellStacked ? "order-1" : ""}`
+            }
+            style={
+              !presentation.fullscreen && shellBoth
+                ? shellStacked
+                  ? {
+                      height: `${fileRatio * 100}%`,
+                      maxHeight: `calc(100% - ${SPLIT_CONVERSATION_MIN_PX}px)`,
+                    }
+                  : { width: `${fileRatio * 100}%` }
+                : undefined
+            }
+          >
+            {detailShell}
+          </div>
+        </div>
+      ) : preview?.mode === "split" || preview?.mode === "split-h" ? (
         <div
           ref={splitRef}
           data-testid="split-container"
@@ -3156,24 +3380,7 @@ export default function SessionDetail({
             }`}
             style={preview.mode === "split" ? { minHeight: SPLIT_CONVERSATION_MIN_PX } : undefined}
           >
-            {bookmarkBar}
-            {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
-            {jumpBanner}
-            {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock）——
-                原「消息区上方」挂载位置连同挂载门语义注释一并迁移至 cardDock 定义处 */}
-            <MessageScrollArea
-              fontScale={fontScale}
-              showJump={showJump}
-              showJumpTop={showJumpTop}
-              onScroll={handleAreaScroll}
-              onJump={jumpToLatest}
-              onJumpTop={jumpToTop}
-              ref={messageAreaRef}
-            >
-              {messageArea}
-            </MessageScrollArea>
-            {cardDock}
-            {composerArea}
+            {conversationContent}
           </div>
           <SplitHandle
             orientation={preview.mode === "split-h" ? "horizontal" : "vertical"}
@@ -3195,90 +3402,17 @@ export default function SessionDetail({
                   }
             }
           >
-            <div
-              data-testid="preview-shell"
-              data-sheet={preview.sheet}
-              data-open={preview.open.kind}
-              data-mode={preview.mode}
-              className="flex h-full min-h-0 flex-col"
-            >
-              {/* 顶栏 sheet bar（唯一实例：sheet 钮 + 布局切换器 + 关闭）。
-                布局切换器控制预览窗格的停靠方式（dock 在对话旁 / 全屏覆盖）；
-                窗格内部两个 sheet 均为**两层级导航**（2026-10-09 用户裁决：看板与
-                详情/预览互斥单栏，不做窗格内分屏——46/54 双栏太窄） */}
-              {sheetBar}
-              {previewStaleBanner}
-              {/* 两层级导航（两个 sheet 同构）：open=none → 看板（一级）；
-                open 命中 → 详情/预览（二级），页头返回钮回看板 */}
-              {preview.open.kind === "none" ? (
-                <div data-testid="sheet-board" className="flex min-h-0 min-w-0 flex-1 flex-col">
-                  {sheetBoard}
-                </div>
-              ) : (
-                <div data-testid="sheet-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
-                  {sheetContent}
-                </div>
-              )}
-            </div>
+            {detailShell}
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {bookmarkBar}
-          {/* Task 7 定位状态条（与分屏分支同构） */}
-          {jumpBanner}
-          {/* 审批/问答/模式三卡 2026-10-04 起停靠在消息区下方（cardDock，与分屏
-              分支同构）——原「紧贴 messageArea 上方」的挂载注释（M8 Task 12 红卡
-              刷新机制 / M9R P3 钥匙防线 / 丁T1-T2 挂载门）一并迁移至 cardDock 定义处 */}
-          <MessageScrollArea
-            fontScale={fontScale}
-            showJump={showJump}
-            showJumpTop={showJumpTop}
-            onScroll={handleAreaScroll}
-            onJump={jumpToLatest}
-            onJumpTop={jumpToTop}
-            ref={messageAreaRef}
-          >
-            {messageArea}
-          </MessageScrollArea>
-          {cardDock}
-          {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
-              2026-09-19 用户裁决）——分屏时对话列同样可发消息；
-              send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。
-              T7.2：ZCode 会话改挂统一控制面板（composerArea 的选择逻辑见其定义处）；
-              非 ZCode 会话的 composer 不再接收 agentType（ZCode 分支已删除）。 */}
-          {composerArea}
-        </div>
+        <div className="flex min-h-0 flex-1 flex-col">{conversationContent}</div>
       )}
 
-      {/* fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件持有）。
-          顶栏 sheet bar 在浮层顶部（S5 唯一实例在全屏态的可达位）；看板与内容互斥
-          单栏整宽（既有互斥语义保留） */}
-      {preview?.mode === "fullscreen" && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">
-          <div
-            data-testid="preview-shell"
-            data-sheet={preview.sheet}
-            data-open={preview.open.kind}
-            data-mode="fullscreen"
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            {sheetBar}
-            {previewStaleBanner}
-            {preview.open.kind === "none" ? (
-              <div
-                data-testid="sheet-board"
-                className="flex min-h-0 flex-1 flex-col overflow-hidden"
-              >
-                {sheetBoard}
-              </div>
-            ) : (
-              <div data-testid="sheet-content" className="min-h-0 min-w-0 flex-1">
-                {sheetContent}
-              </div>
-            )}
-          </div>
-        </div>
+      {/* legacy fullscreen = 全屏浮层（覆盖对话，关闭回到原位——sheet 状态由本组件
+          持有）。T06 外壳模式由 pane-detail 的 fixed 样式承担，不重复挂载 */}
+      {presentation === undefined && preview?.mode === "fullscreen" && (
+        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--cbg)]">{detailShell}</div>
       )}
     </div>
   );

@@ -3102,6 +3102,27 @@
       "bookmarkJumpMiss": "Reached the earliest message; the bookmark target was not found",
       "bookmarkTitle": "Bookmark: {{preview}}"
     },
+    "workspace": {
+      "barTitle": "Remote workspace",
+      "layoutAria": "Workspace layout",
+      "layoutA": "Board only",
+      "layoutB": "Conversation only",
+      "layoutC": "Details only",
+      "layoutAB": "Board + conversation",
+      "layoutBC": "Conversation + details",
+      "layoutABC": "Board + conversation + details",
+      "layoutStacked": "Conversation + details (stacked)",
+      "layoutFullscreen": "Fullscreen reading",
+      "exitFullscreen": "Exit fullscreen",
+      "stackedSuffix": " (stacked)",
+      "reasonNeedsSession": "Select a session first",
+      "reasonNeedsTwoPane": "Needs two-pane width",
+      "reasonNeedsThreePane": "Needs three-pane width",
+      "reasonNeedsDetail": "Show the details pane first",
+      "waitingHint": "This session is waiting for you (approval or question)",
+      "waitingEnter": "Open conversation",
+      "backToConversation": "Back to conversation"
+    },
     "preview": {
       "aria": "File preview {{name}}",
       "backToList": "Back to file list",

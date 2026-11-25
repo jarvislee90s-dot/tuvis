@@ -1,10 +1,19 @@
-import { memo, useCallback, useRef, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Toaster } from "sonner";
+import { ArrowLeft, Check, ChevronDown, PanelLeft } from "lucide-react";
 import ArchiveBoard from "./ArchiveBoard";
 import ArchiveDetail from "./ArchiveDetail";
 import Board from "./Board";
 import PairPage from "./PairPage";
-import SessionDetail from "./SessionDetail";
+import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
 import type { ArchivedSession } from "./api";
 import {
   EMPTY_WORKSPACE_STATE,
@@ -13,6 +22,21 @@ import {
   type WorkspaceState,
   type WorkspaceStore,
 } from "./workspace-state";
+import {
+  layoutIncludes,
+  layoutOptions,
+  layoutWithConversation,
+  layoutWithDetail,
+  layoutWithoutDetail,
+  resolveAutoLayout,
+  resolveResizeLayout,
+  resolveWidthTier,
+  type LayoutUnavailableReason,
+  type ResizeLayoutState,
+  type WidthTier,
+  type WorkspaceLayout,
+} from "./workspace-layout";
+import i18n from "@/i18n";
 import type { Session } from "@/types/session";
 
 /** Session 字段全为原始值（string|number|boolean|null）→ 逐字段浅比较即全等。
@@ -24,23 +48,59 @@ function shallowEqualSession(a: Session, b: Session): boolean {
   return keys.every((k) => a[k] === b[k]);
 }
 
-/** T05：工作区快照每次草稿/滚动写回都会让 App 重渲染；Board 常驻 hidden 挂载，
+/** T05：工作区快照每次草稿/滚动写回都会让 App 重渲染；Board 常驻挂载，
  *  但不应跟着详情页的输入逐键重渲染。Board 的入参全部由 App 稳定持有，memo 后
  *  父层状态变化不会触碰它（Board 自身 SSE/轮询仍照常更新自己）。 */
 const BoardView = memo(Board);
+
+// ===== T06：六种工作区组合的显示文案与不可用原因 =====
+const LAYOUT_LABEL_KEYS: Record<WorkspaceLayout, string> = {
+  a: "mobile.workspace.layoutA",
+  b: "mobile.workspace.layoutB",
+  c: "mobile.workspace.layoutC",
+  ab: "mobile.workspace.layoutAB",
+  bc: "mobile.workspace.layoutBC",
+  abc: "mobile.workspace.layoutABC",
+};
+
+const LAYOUT_REASON_KEYS: Record<LayoutUnavailableReason, string> = {
+  "needs-session": "mobile.workspace.reasonNeedsSession",
+  "needs-two-pane": "mobile.workspace.reasonNeedsTwoPane",
+  "needs-three-pane": "mobile.workspace.reasonNeedsThreePane",
+};
+
+function layoutLabel(layout: WorkspaceLayout): string {
+  return i18n.t(LAYOUT_LABEL_KEYS[layout]);
+}
+
+/** 工作区布局状态机（T06）：档位、当前组合、手选标记、乙丙上下与全屏阅读。
+ *  fullscreenReturn 记录进入全屏前的布局/档位/手选标记，退出时按「原档恢复、跨档取
+ *  当前默认」还原（spec §1.2）。 */
+interface WorkspaceLayoutState {
+  tier: WidthTier;
+  layout: WorkspaceLayout;
+  manual: boolean;
+  /** 乙丙上下是乙丙组合的呈现参数（不单独成为一种组合） */
+  bcStacked: boolean;
+  fullscreen: boolean;
+  fullscreenReturn: ResizeLayoutState | null;
+}
+
+function initialTier(): WidthTier {
+  if (typeof window === "undefined") return 1;
+  return resolveWidthTier(window.innerWidth);
+}
 
 // 配对状态机（轮询全部由 Board 自持，App 只持状态标记）：
 // - null  探测中：首帧即出配对页（沿用 Task 5 不闪白口径），Board 在底下挂载完成首次探测；
 //         Board 首拍拉到数据后回调 onPaired（Board 内 ref 保证只发一次）翻转为 true，配对页随即卸载
 //         —— 已配对设备（cookie 有效）刷新页面 / 重开 PWA 即由此免重配
-// - true  已配对：Board 与详情页二选一显示（M3 Task 8 三态：board / detail；
-//         文件预览是 SessionDetail 内部状态，不进 App 路由）
+// - true  已配对：工作区外壳可见（T06 六种栏位由顶层布局控件决定）
 // - false 设备失效：Board 收 403 回调后置 false 并卸载（停轮询），回配对页；
 //         重新配对成功 → true → Board 重新挂载恢复轮询
-// 注意：网络异常不走 403 通道，Board 内部保数据重试，不会误置 false
 export default function App() {
   const [paired, setPaired] = useState<boolean | null>(null);
-  // 当前查看的会话（board → detail 的唯一路由状态）：null = 看板。
+  // 当前查看的会话（工作区的唯一选中状态）：null = 看板首页（甲）。
   // T1 活状态流：进入详情时定格的快照经 handleSessionsChanged 按 (agentType,id)
   // 对齐到 Board 既有轮询数据（SSE 跃迁/快照 + 降级 3s 轮询）——停留详情期间
   // status 自动更新（红卡/总结横幅自动切换），无需重进页面
@@ -49,6 +109,24 @@ export default function App() {
   // 归档会话（历史页 → 归档详情）。激活回执（onActivated）一次清两级——乐观回看板
   const [historyOpen, setHistoryOpen] = useState(false);
   const [archiveSelected, setArchiveSelected] = useState<ArchivedSession | null>(null);
+  // ===== T06：工作区布局状态 =====
+  const [layoutState, setLayoutState] = useState<WorkspaceLayoutState>(() => ({
+    tier: initialTier(),
+    layout: "a",
+    manual: false,
+    bcStacked: false,
+    fullscreen: false,
+    fullscreenReturn: null,
+  }));
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const workspaceGridRef = useRef<HTMLDivElement>(null);
+  const layoutMenuRef = useRef<HTMLDivElement>(null);
+  /** ResizeObserver / window resize 回调读取最新选中态（回调本身保持稳定） */
+  const selectedRef = useRef<Session | null>(selected);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
+
   // ===== T05：会话级工作区状态（草稿 / 阅读锚点 / 预览目标 / 文件筛选） =====
   // store 生命周期 = App 生命周期：返回看板、切 A→B→A、打开/关闭局部预览都不销毁
   // 会话状态；键按「配对主机 origin + 工具:会话」隔离，A 与 B 绝不共享。
@@ -84,6 +162,194 @@ export default function App() {
     },
     [activeWorkspaceKey, workspaceStore]
   );
+
+  // ===== T06：容器宽度 → 自动档位 =====
+  // 量实际工作区容器宽度（ResizeObserver）；jsdom / 无布局环境回退 window.innerWidth。
+  // 跨档才重算布局：同档缩放保留手选，跨档由新档默认接管（全屏阅读保持丙）。
+  const measureTier = useCallback(() => {
+    const el = workspaceGridRef.current;
+    const measured =
+      el !== null && el.clientWidth > 0
+        ? el.clientWidth
+        : typeof window === "undefined"
+          ? 0
+          : window.innerWidth;
+    const next = resolveWidthTier(measured);
+    setLayoutState((prev) => {
+      if (prev.tier === next) return prev;
+      const resolved = resolveResizeLayout(
+        { layout: prev.layout, tier: prev.tier, manual: prev.manual },
+        next,
+        selectedRef.current !== null,
+        prev.fullscreen
+      );
+      // 跨档自动接管时「乙丙上下」回到外侧默认（上下是乙丙的呈现参数，不跨档继承）；
+      // 同档缩放 / 手选甲 / 全屏阅读保持参数，退出全屏时再按档位决定是否恢复。
+      const takeover = !prev.fullscreen && prev.layout !== "a";
+      return {
+        ...prev,
+        tier: next,
+        layout: resolved.layout,
+        manual: resolved.manual,
+        bcStacked: takeover ? false : prev.bcStacked,
+      };
+    });
+  }, []);
+
+  useEffect(() => {
+    const el = workspaceGridRef.current;
+    measureTier();
+    const Observer = typeof ResizeObserver !== "undefined" ? ResizeObserver : null;
+    const observer = Observer !== null && el !== null ? new Observer(measureTier) : null;
+    if (el !== null) observer?.observe(el);
+    window.addEventListener("resize", measureTier);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measureTier);
+    };
+  }, [measureTier, paired]);
+
+  // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const menu = layoutMenuRef.current;
+      if (menu !== null && !menu.contains(event.target as Node)) setLayoutMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setLayoutMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [layoutMenuOpen]);
+
+  // ===== T06：布局状态机动作 =====
+  const hasSelection = selected !== null;
+
+  // 语言切换时 App 顶栏与布局菜单的 i18n 文案需即时刷新：App 是无父级订阅者的
+  // 顶层组件，Board 内的切换只重渲染 Board；这里订阅 languageChanged 触发重渲染。
+  const language = useSyncExternalStore(
+    useCallback((onChange: () => void) => {
+      i18n.on("languageChanged", onChange);
+      return () => i18n.off("languageChanged", onChange);
+    }, []),
+    () => i18n.language,
+    () => i18n.language
+  );
+
+  /** 用户手选六种组合之一（跨档规则由宽度变化路径处理；手选本身固定当前档） */
+  const chooseLayout = useCallback((layout: WorkspaceLayout) => {
+    setLayoutState((prev) => ({
+      ...prev,
+      layout,
+      manual: true,
+      // 乙丙上下只是乙丙的呈现参数：选普通乙丙即回左右并排
+      bcStacked: layout === "bc" ? false : prev.bcStacked,
+      fullscreen: false,
+      fullscreenReturn: null,
+    }));
+    setLayoutMenuOpen(false);
+  }, []);
+
+  /** 乙丙上下（选中即进入乙丙组合的上下排布） */
+  const chooseStacked = useCallback(() => {
+    const available = layoutOptions(layoutState.tier, hasSelection).some(
+      (option) => option.layout === "bc" && option.available
+    );
+    if (!available) return;
+    setLayoutState((prev) => ({
+      ...prev,
+      layout: "bc",
+      manual: true,
+      bcStacked: true,
+      fullscreen: false,
+      fullscreenReturn: null,
+    }));
+    setLayoutMenuOpen(false);
+  }, [hasSelection, layoutState.tier]);
+
+  /** 进入/退出全屏阅读：进入时记录原布局，退出按「原档恢复 / 跨档取默认」 */
+  const toggleFullscreen = useCallback(() => {
+    setLayoutMenuOpen(false);
+    setLayoutState((prev) => {
+      if (prev.fullscreen) {
+        const returned = prev.fullscreenReturn;
+        const resolved =
+          returned !== null
+            ? resolveResizeLayout(returned, prev.tier, true, false)
+            : { layout: resolveAutoLayout(prev.tier, true), manual: false };
+        // 原档恢复保留进入前的上下参数；跨档采用新档默认（外侧并排）
+        const restoreSameTier = returned !== null && returned.tier === prev.tier;
+        return {
+          ...prev,
+          layout: resolved.layout,
+          manual: resolved.manual,
+          bcStacked: restoreSameTier ? prev.bcStacked : false,
+          fullscreen: false,
+          fullscreenReturn: null,
+        };
+      }
+      if (selectedRef.current === null || !layoutIncludes(prev.layout, "c")) return prev;
+      return {
+        ...prev,
+        fullscreen: true,
+        fullscreenReturn: { layout: prev.layout, tier: prev.tier, manual: prev.manual },
+        // 全屏阅读语义 = 只看丙；退出时再恢复进入前组合
+        layout: "c",
+        manual: false,
+      };
+    });
+  }, []);
+
+  /** 乙隐藏时的待处理提示入口：确保对话（乙）可见 */
+  const showConversation = useCallback(() => {
+    setLayoutState((prev) => ({
+      ...prev,
+      layout: layoutWithConversation(prev.layout, prev.tier),
+      manual: true,
+      fullscreen: false,
+      fullscreenReturn: null,
+    }));
+  }, []);
+
+  /** SessionDetail 请求显示丙（点文件链接/子代理/文件面板） */
+  const requestDetail = useCallback(() => {
+    setLayoutState((prev) => {
+      if (selectedRef.current === null) return prev;
+      const next = layoutWithDetail(prev.layout, prev.tier);
+      if (next === prev.layout) return prev;
+      return { ...prev, layout: next, manual: true, fullscreen: false, fullscreenReturn: null };
+    });
+  }, []);
+
+  /** SessionDetail 主动收起丙（关预览/文件面板）：abc→ab，bc/c→b */
+  const hideDetail = useCallback(() => {
+    setLayoutState((prev) => {
+      const next = layoutWithoutDetail(prev.layout);
+      if (next === prev.layout) return prev;
+      return { ...prev, layout: next, manual: true, fullscreen: false, fullscreenReturn: null };
+    });
+  }, []);
+
+  /** 选中会话：从首页/手选甲进入 → 按当前档位给默认组合；工作区内换会话保留手选 */
+  const handleOpenSession = useCallback((session: Session) => {
+    setSelected(session);
+    setLayoutState((prev) => {
+      if (prev.layout !== "a") return prev;
+      return {
+        ...prev,
+        layout: resolveAutoLayout(prev.tier, true),
+        manual: false,
+        fullscreen: false,
+        fullscreenReturn: null,
+      };
+    });
+  }, []);
+
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => setPaired(true), []);
@@ -99,38 +365,315 @@ export default function App() {
       return live;
     });
   }, []);
-  // 返回看板：清空选中即可——Board 全程常驻挂载（仅 hidden 类切换），会话数据与
-  // 滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）
-  const onBackToBoard = useCallback(() => setSelected(null), []);
+  // 返回看板：清空选中、布局回甲；Board 全程常驻挂载（仅 hidden 切换），
+  // 会话数据与滚动位置原生保留（对齐 paired!=='false' 的既有 hidden 模式）
+  const onBackToBoard = useCallback(() => {
+    setSelected(null);
+    setLayoutState((prev) => ({
+      ...prev,
+      layout: "a",
+      manual: false,
+      fullscreen: false,
+      fullscreenReturn: null,
+    }));
+  }, []);
+  /** 工作区返回（统一返回路径）：全屏 → 退出全屏；丙 → 乙；其余 → 看板（甲）。
+   *  手机因此保留 丙 → 乙 → 甲 的逐级返回，桌面/首页仍是一步回看板。 */
+  const handleWorkspaceBack = useCallback(() => {
+    setLayoutMenuOpen(false);
+    if (layoutState.fullscreen) {
+      toggleFullscreen();
+      return;
+    }
+    if (layoutState.layout === "c") {
+      setLayoutState((prev) => ({ ...prev, layout: "b", manual: true }));
+      return;
+    }
+    onBackToBoard();
+  }, [layoutState.fullscreen, layoutState.layout, onBackToBoard, toggleFullscreen]);
   // 历史入口回调稳定化（BoardView 是 memo 边界，内联函数会破坏 memo 收益）
-  const onOpenHistory = useCallback(() => setHistoryOpen(true), []);
+  const onOpenHistory = useCallback(() => {
+    setLayoutMenuOpen(false);
+    setHistoryOpen(true);
+  }, []);
+
+  // ===== T06：传给 SessionDetail 的呈现参数（单一实例，布局切换只改呈现） =====
+  const presentation = useMemo<SessionDetailPresentation | undefined>(() => {
+    if (!hasSelection) return undefined;
+    return {
+      conversation: layoutIncludes(layoutState.layout, "b"),
+      detail: layoutIncludes(layoutState.layout, "c"),
+      arrangement: layoutState.layout === "bc" && layoutState.bcStacked ? "stacked" : "side",
+      fullscreen: layoutState.fullscreen,
+    };
+  }, [hasSelection, layoutState.layout, layoutState.bcStacked, layoutState.fullscreen]);
+
+  const currentLayoutLabel =
+    layoutLabel(layoutState.layout) +
+    (layoutState.layout === "bc" && layoutState.bcStacked
+      ? i18n.t("mobile.workspace.stackedSuffix")
+      : "");
+
+  const backLabel = layoutState.fullscreen
+    ? i18n.t("mobile.workspace.exitFullscreen")
+    : layoutState.layout === "c"
+      ? i18n.t("mobile.workspace.backToConversation")
+      : i18n.t("mobile.detail.backToBoard");
+
+  const bHidden = hasSelection && !layoutIncludes(layoutState.layout, "b");
+  // 等待批准/答题的最低判据 = session.status waiting（问答/审批卡的可用性由后端载荷
+  // 决定，App 层不猜）。乙隐藏时给出可发现入口，用户操作前保持当前布局。
+  const waitingHintVisible = bHidden && selected !== null && selected.status === "waiting";
+
+  const options = layoutOptions(layoutState.tier, hasSelection);
+  const stackedAvailable = hasSelection && layoutState.tier >= 2;
+  const fullscreenAvailable = hasSelection && layoutIncludes(layoutState.layout, "c");
 
   return (
     <>
-      {/* Board 常驻持轮询（探测也来自轮询首拍）；未配对态 / 查看详情 / 历史页时隐藏
-          （hidden 而非卸载：会话数据与轮询保持，返回免重拉） */}
+      {/* 工作区外壳（T06）：顶栏 + 六栏网格。Board 与 SessionDetail 都常驻挂载，
+          布局切换只改 hidden/宽度——T05 的草稿、滚动锚点与预览目标不随栏位切换销毁。
+          未配对（paired=false）时不渲染；探测中（null）仍隐藏挂载 Board 完成首拍探测。 */}
       {paired !== false && (
-        <div className={paired === true && !selected && !historyOpen ? "contents" : "hidden"}>
-          <BoardView
-            onPaired={onPaired}
-            onUnpaired={onUnpaired}
-            onOpenSession={setSelected}
-            onOpenHistory={onOpenHistory}
-            onSessionsChanged={handleSessionsChanged}
-          />
+        <div
+          data-testid="workspace-shell"
+          data-lang={language}
+          className={
+            paired === true && !historyOpen
+              ? "flex h-dvh flex-col bg-[var(--pg)] [font-family:var(--font-ui)] text-[var(--tx)]"
+              : "hidden"
+          }
+        >
+          <header
+            data-testid="workspace-bar"
+            className="workspace-bar frosted-bar relative z-[60] flex shrink-0 items-center gap-2 px-3"
+          >
+            {hasSelection ? (
+              <button
+                type="button"
+                data-testid="detail-back"
+                aria-label={backLabel}
+                title={backLabel}
+                onClick={handleWorkspaceBack}
+                className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+              >
+                <ArrowLeft size={18} />
+              </button>
+            ) : (
+              <span className="shrink-0 text-sm font-semibold">
+                {i18n.t("mobile.workspace.barTitle")}
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
+              {hasSelection && selected !== null
+                ? selected.title
+                  ? `${selected.projectName} · ${selected.title}`
+                  : selected.projectName
+                : i18n.t("mobile.workspace.barTitle")}
+            </span>
+            {hasSelection && selected !== null && (
+              <span
+                data-testid="workspace-status-dot"
+                aria-hidden="true"
+                className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                  selected.status === "waiting"
+                    ? "animate-pulse bg-[var(--status-waiting)]"
+                    : "bg-[var(--status-good)]"
+                }`}
+              />
+            )}
+            {/* 统一布局控件：六种可读组合 + 乙丙上下 + 全屏阅读。任一单栏都从同一
+                入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件，仍可达。 */}
+            <div ref={layoutMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="layout-control"
+                aria-haspopup="true"
+                aria-expanded={layoutMenuOpen}
+                aria-label={i18n.t("mobile.workspace.layoutAria")}
+                onClick={() => setLayoutMenuOpen((open) => !open)}
+                className="ui-button"
+              >
+                <PanelLeft size={14} aria-hidden="true" />
+                <span className="max-w-[7.5rem] truncate">{currentLayoutLabel}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+              {layoutMenuOpen && (
+                <div
+                  data-testid="layout-menu"
+                  role="group"
+                  aria-label={i18n.t("mobile.workspace.layoutAria")}
+                  className="frosted-overlay absolute top-full right-0 z-50 mt-1 w-[min(17rem,calc(100vw-1.5rem))] rounded-xl p-1.5"
+                >
+                  {options.map((option) => {
+                    const pressed =
+                      option.layout === layoutState.layout &&
+                      !(option.layout === "bc" && layoutState.bcStacked);
+                    return (
+                      <button
+                        key={option.layout}
+                        type="button"
+                        data-testid={`layout-option-${option.layout}`}
+                        aria-pressed={pressed}
+                        disabled={!option.available}
+                        onClick={() => chooseLayout(option.layout)}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                          pressed
+                            ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                            : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                        } disabled:opacity-50`}
+                      >
+                        <span className="min-w-0 flex-1 truncate">
+                          {layoutLabel(option.layout)}
+                        </span>
+                        {option.reason !== null && (
+                          <span
+                            data-testid={`layout-reason-${option.layout}`}
+                            className="shrink-0 text-[10px] text-[var(--mut)]"
+                          >
+                            {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
+                          </span>
+                        )}
+                        {pressed && <Check size={13} aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                  <div className="my-1 border-t border-[var(--cb)]" />
+                  <button
+                    type="button"
+                    data-testid="layout-option-stacked"
+                    aria-pressed={layoutState.layout === "bc" && layoutState.bcStacked}
+                    disabled={!stackedAvailable}
+                    onClick={chooseStacked}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                      layoutState.layout === "bc" && layoutState.bcStacked
+                        ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                        : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                    } disabled:opacity-50`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {i18n.t("mobile.workspace.layoutStacked")}
+                    </span>
+                    {!stackedAvailable && (
+                      <span
+                        data-testid="layout-reason-stacked"
+                        className="shrink-0 text-[10px] text-[var(--mut)]"
+                      >
+                        {i18n.t(
+                          hasSelection
+                            ? "mobile.workspace.reasonNeedsTwoPane"
+                            : "mobile.workspace.reasonNeedsSession"
+                        )}
+                      </span>
+                    )}
+                    {layoutState.layout === "bc" && layoutState.bcStacked && (
+                      <Check size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="layout-option-fullscreen"
+                    aria-pressed={layoutState.fullscreen}
+                    disabled={!fullscreenAvailable}
+                    onClick={toggleFullscreen}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                      layoutState.fullscreen
+                        ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                        : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                    } disabled:opacity-50`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {i18n.t(
+                        layoutState.fullscreen
+                          ? "mobile.workspace.exitFullscreen"
+                          : "mobile.workspace.layoutFullscreen"
+                      )}
+                    </span>
+                    {!fullscreenAvailable && (
+                      <span
+                        data-testid="layout-reason-fullscreen"
+                        className="shrink-0 text-[10px] text-[var(--mut)]"
+                      >
+                        {i18n.t(
+                          hasSelection
+                            ? "mobile.workspace.reasonNeedsDetail"
+                            : "mobile.workspace.reasonNeedsSession"
+                        )}
+                      </span>
+                    )}
+                    {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
+                  </button>
+                </div>
+              )}
+            </div>
+          </header>
+          {/* 乙隐藏且会话等待批准/答题：可发现状态提示 + 回到对话的入口 */}
+          {waitingHintVisible && (
+            <div
+              data-testid="waiting-hint"
+              role="status"
+              className="relative z-[60] flex shrink-0 items-center gap-2 border-b border-[var(--danger-edge)] bg-[var(--danger-fill)] px-3 py-1.5 text-xs text-[var(--status-waiting)]"
+            >
+              <span className="min-w-0 flex-1">{i18n.t("mobile.workspace.waitingHint")}</span>
+              <button
+                type="button"
+                data-testid="waiting-enter"
+                onClick={showConversation}
+                className="shrink-0 rounded-full border border-[var(--danger-edge)] bg-[var(--cbg)] px-2.5 py-1 text-[var(--tx)]"
+              >
+                {i18n.t("mobile.workspace.waitingEnter")}
+              </button>
+            </div>
+          )}
+          <div
+            ref={workspaceGridRef}
+            data-testid="workspace-grid"
+            data-layout={layoutState.layout}
+            data-tier={layoutState.tier}
+            data-bc-stacked={layoutState.bcStacked ? "true" : "false"}
+            className="workspace-grid"
+          >
+            {/* 甲：看板（常驻挂载，hidden 只切换可见性） */}
+            <div
+              data-testid="workspace-pane-a"
+              hidden={!layoutIncludes(layoutState.layout, "a")}
+              className="workspace-pane workspace-pane-board min-h-0 min-w-0"
+            >
+              <BoardView
+                onPaired={onPaired}
+                onUnpaired={onUnpaired}
+                onOpenSession={handleOpenSession}
+                onOpenHistory={onOpenHistory}
+                onSessionsChanged={handleSessionsChanged}
+              />
+            </div>
+            {/* 乙/丙：唯一 SessionDetail 实例（切会话才按 workspaceKey 重挂；
+                六种栏位只是 presentation 变化，不销毁对话/阅读状态） */}
+            {paired === true && selected && activeWorkspaceKey !== null && (
+              <div
+                data-testid="workspace-pane-session"
+                hidden={!presentation?.conversation && !presentation?.detail}
+                className="flex min-h-0 min-w-0 flex-col"
+              >
+                <SessionDetail
+                  // T05：工作区键同时作 React key——切会话时详情页局部状态（展开/滚动 DOM 等）
+                  // 干净重挂，会话级状态由 App 的 store 恢复
+                  key={activeWorkspaceKey}
+                  session={selected}
+                  onBack={handleWorkspaceBack}
+                  workspaceKey={activeWorkspaceKey}
+                  workspace={workspaceSnapshot}
+                  onWorkspaceChange={updateWorkspace}
+                  presentation={presentation}
+                  onRequestDetail={requestDetail}
+                  onRequestConversation={showConversation}
+                  onHideDetail={hideDetail}
+                  onExitFullscreen={toggleFullscreen}
+                />
+              </div>
+            )}
+          </div>
         </div>
-      )}
-      {paired === true && selected && activeWorkspaceKey !== null && (
-        <SessionDetail
-          // T05：工作区键同时作 React key——切会话时详情页局部状态（展开/滚动 DOM 等）
-          // 干净重挂，会话级状态由 App 的 store 恢复
-          key={activeWorkspaceKey}
-          session={selected}
-          onBack={onBackToBoard}
-          workspaceKey={activeWorkspaceKey}
-          workspace={workspaceSnapshot}
-          onWorkspaceChange={updateWorkspace}
-        />
       )}
       {paired === true && historyOpen && !archiveSelected && (
         <ArchiveBoard
