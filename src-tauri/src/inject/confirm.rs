@@ -276,11 +276,6 @@ fn claude_queue_hint() -> &'static str {
     .unwrap_or("press up to edit queued messages")
 }
 
-/// 输入行残留的中止原因短语（[`claude_input_line_has_residue`] 命中时
-/// [`crate::inject::queue::FlushOutcome::NotDelivered`] 的载荷；回执文案
-/// 「未投递：<本短语>，请人工确认」由端点/settle 统一拼接——单一措辞出口）。
-pub const INPUT_LINE_RESIDUE_REASON: &str = "终端输入行有残留内容（可能是被撤回的消息）";
-
 /// **claude 输入行残留判定**（批次戊 E1① 撤回窗口防护的纯核）：投递正文前检查
 /// composer 输入行是否留有疑似被撤回的消息——命中则中止投递（A1 危害：残留正文
 /// 会被拼接，两条消息并作一条发出）。

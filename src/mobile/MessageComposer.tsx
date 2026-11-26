@@ -381,6 +381,8 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableInputLineResidue");
     case "held_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableHeldPersistFailed");
+    case "sent_persist_failed":
+      return i18n.t("mobile.composer.jumpUnavailableSentPersistFailed");
     default:
       return i18n.t("mobile.composer.jumpUnavailable");
   }
@@ -1977,6 +1979,9 @@ export default function MessageComposer({
           <ul className="space-y-1">
             {queueItems.map((item) => {
               const held = item.state === "held";
+              // F03 repair round 4：正文可能已发送但落账失败——禁止普通重试，
+              // 只保留编辑/撤回（人工核对后新建）。
+              const sentPersistFailed = item.reason === "sent_persist_failed";
               return (
                 <li
                   key={item.id}
@@ -2032,8 +2037,10 @@ export default function MessageComposer({
                   <button
                     type="button"
                     data-testid="queue-jump"
-                    disabled={busy || sending}
+                    data-sent-persist-failed={sentPersistFailed ? "true" : undefined}
+                    disabled={busy || sending || sentPersistFailed}
                     onClick={() => {
+                      if (sentPersistFailed) return;
                       // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
                       // 非运行态无回合可打断，保持既有直达路径
                       if (sessionRunning) setJumpConfirmItem(item);

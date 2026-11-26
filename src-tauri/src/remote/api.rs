@@ -1846,27 +1846,6 @@ pub async fn session_send(
                     serde_json::json!({ "status": "failed", "error": e }),
                 )
             }
-            // E1① 撤回窗口防护中止（理论不可达臂：本变体仅插队路径产出，穷尽性保留
-            // ——防御性回 failed，error=「未投递：<原因>，请人工确认」如实透出）
-            crate::inject::queue::FlushOutcome::NotDelivered(reason) => {
-                endpoint_audit(
-                    &st,
-                    &device_id,
-                    &device_name,
-                    &tool,
-                    &sid,
-                    &content,
-                    audit_action_for(&req.text, "send"),
-                    &format!("aborted:{reason}"),
-                );
-                json_no_store(
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "status": "failed",
-                        "error": format!("QUEUE_NOT_DELIVERED: 未投递：{reason}，请人工确认"),
-                    }),
-                )
-            }
             // Deferred/Suspended（含守卫忙让位）：行保持 pending 等会话回来/下个跃迁，
             // 语义即排队（Suspended 亦 queued）——回查 pending 取该条目实时位次回执。
             // F03 Held 只由 Esc 前置插队路径产出（本直发臂 jump=false 理论不可达）：
@@ -2178,14 +2157,12 @@ pub async fn session_queue(
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            // F03 repair round 3：held 行持久可见，带 state + reason。DB held_reason
-            // 存在即 held；held/failed 双写失败时进程内强制 held 集也按 held 呈现
-            // （原因码 held_persist_failed），避免 UI 显示 pending 却永不自动发送。
-            let forced_held = crate::inject::queue::is_forced_held_item(&st, it.id);
-            let reason = it
-                .held_reason
-                .clone()
-                .or_else(|| forced_held.then(|| "held_persist_failed".to_string()));
+            // F03 repair round 3/4：held 行持久可见，带 state + reason。DB held_reason
+            // 优先；落库失败时进程内强制 held 集的 reason（held_persist_failed /
+            // sent_persist_failed）也按 held 呈现，避免 UI 显示 pending 却永不自动
+            // 发送。sent_persist_failed = 正文可能已发送，文案要求先核对终端。
+            let forced_reason = crate::inject::queue::forced_held_reason(&st, it.id);
+            let reason = it.held_reason.clone().or(forced_reason);
             let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
@@ -2206,8 +2183,9 @@ pub async fn session_queue(
 /// 队列**中的条目（可见 = pending 或 held；可非队首）即刻投递——flush_given 内核，
 /// settle 落账审计 action=jump。
 /// - 缺参 → 400；无此可见项 → 404 not_found；
-/// - **F03 显式重试**：held 行先清 held（用户显式处理），再走原硬门；硬门再次失败
-///   → 重新 held + 200 unavailable{reason}；
+/// - **F03 显式重试**：held 保持到 mark_sent 认领；`sent_persist_failed`（正文
+///   可能已发送但落账失败）普通 jump 直接 200 unavailable 且零正文，只允许
+///   编辑/撤回或人工核对后新建；
 /// - **interruptConfirmed**（F03 repair③）：运行中 claude Esc 前置路径必须为 true，
 ///   否则 200 unavailable{reason:"interrupt_not_confirmed"} 且零按键；
 /// - 五态精确映射（P1-4 + D7/T3 + F03）：Sent → 200 delivered；Failed(e) → 200
@@ -2317,13 +2295,6 @@ pub async fn session_queue_jump(
                     "reason": reason,
                 }),
             )
-        }
-        // E1① 撤回窗口防护中止：正文**未注入**（输入行有疑似被撤回的残留，注入即
-        // 拼接危害）——行已 mark_failed 退出 pending，回 failed{error} 如实透出
-        // 「未投递：<原因>，请人工确认」（前端 handleJump 对非 delivered 走对账，
-        // 行不在队 → 中性 gone 收敛；原因文案在 failed 回执可见）
-        crate::inject::queue::FlushOutcome::NotDelivered(reason) => {
-            failed_body(format!("QUEUE_NOT_DELIVERED: 未投递：{reason}，请人工确认"))
         }
         crate::inject::queue::FlushOutcome::Failed(e) => failed_body(e),
         // Deferred/Suspended（含守卫忙让位/已被他方消费）：行保持 pending 或已退出，

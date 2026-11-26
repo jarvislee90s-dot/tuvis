@@ -599,6 +599,26 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jumpCalls()).toHaveLength(0);
   });
 
+  it("sent_persist_failed 行：显示「可能已发送」文案，普通立即发送禁用，仅编辑/撤回可用", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("可能已发送");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
   it("运行中确认 → unavailable(stop_unconfirmed)：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
     installFetch();
     routes.info = sendInfo();
