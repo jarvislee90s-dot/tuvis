@@ -140,6 +140,25 @@ interface PendingArchive {
 /** 偏好字段名：用于记住「/host 到达前用户已经改过哪些字段」，装载时只合并这些字段 */
 type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
 
+/** F08：/host 到达前的用户动作（仅内存日志，装载时按发生顺序重放到磁盘记录上）。
+ *  置顶/移组不能用「早动作后的整字段快照」覆盖磁盘——那会吞掉磁盘里其它置顶/组序；
+ *  排序/密度是单值字段，仍走 earlyPreferenceFieldsRef 的整字段覆盖。 */
+type EarlyPreferenceOp =
+  | {
+      kind: "pin";
+      /** 会话稳定身份（togglePinnedSession 内部由 agentType:id 派生记录键） */
+      session: Pick<Session, "agentType" | "id">;
+      /** 置顶时刻：重放时原样写回 pinned 记录（保持置顶区排序语义） */
+      at: number;
+    }
+  | {
+      kind: "moveProject";
+      movedPath: string;
+      targetPath: string;
+      /** 动作发生时的可见组（重放并入新组用；磁盘里未出现的组保留原槽位） */
+      visibleProjectPaths: readonly string[];
+    };
+
 /** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
 interface ProjectDragSession {
   path: string;
@@ -310,8 +329,11 @@ export default function Board({
   const persistFingerprintRef = useRef<string | null>(null);
   /** /host 是否已处理完成（含异常载荷）；false 期间的用户动作记入 early 集合 */
   const hostLoadedRef = useRef(false);
-  /** /host 到达前用户已修改的偏好字段（装载时只覆盖这些字段，其余吃磁盘记录） */
+  /** /host 到达前用户已修改的偏好字段（排序/密度装载时只覆盖这些字段，其余吃磁盘记录） */
   const earlyPreferenceFieldsRef = useRef<Set<PreferenceField>>(new Set());
+  /** F08：/host 到达前的置顶/移组动作日志（按发生顺序；仅内存、不落盘）。
+   *  装载时以磁盘记录为底逐条重放——整字段快照会覆盖磁盘里其它置顶与组序。 */
+  const earlyOpsRef = useRef<EarlyPreferenceOp[]>([]);
   // 项目组拖拽态（指针位置判定目标组；拖拽只改本地组序，不触碰会话数据）
   const [projectDrag, setProjectDrag] = useState<{
     path: string;
@@ -403,15 +425,22 @@ export default function Board({
   /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
    *  同步落盘。渲染/投影本身不调用本函数——仅渲染不产生写盘。
    *  field 用于记录 /host 到达前的早动作：装载磁盘记录时只覆盖这些字段，
-   *  避免 host 晚到把用户刚切好的排序/密度/置顶吞掉。 */
+   *  避免 host 晚到把用户刚切好的排序/密度/置顶吞掉。
+   *  earlyOps（F08）：/host 到达前的置顶/移组动作，按发生顺序入内存日志，
+   *  装载时在磁盘记录上逐条重放（整字段快照会吞掉磁盘里的其它置顶/组序）。 */
   const commitPreferences = useCallback(
-    (fields: readonly PreferenceField[], updater: (prev: BoardPreferences) => BoardPreferences) => {
+    (
+      fields: readonly PreferenceField[],
+      updater: (prev: BoardPreferences) => BoardPreferences,
+      earlyOps?: readonly EarlyPreferenceOp[]
+    ) => {
       const next = updater(preferencesRef.current);
       if (next === preferencesRef.current) return;
       preferencesRef.current = next;
       setPreferences(next);
       if (!hostLoadedRef.current) {
         for (const field of fields) earlyPreferenceFieldsRef.current.add(field);
+        if (earlyOps && earlyOps.length > 0) earlyOpsRef.current.push(...earlyOps);
       }
       const fingerprint = persistFingerprintRef.current;
       if (fingerprint !== null) saveBoardPreferences(fingerprint, next);
@@ -836,36 +865,57 @@ export default function Board({
           setHost(payload.host);
           setHostFailed(false);
           // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
-          // /host 到达前用户的早动作字段——host 晚到不得吞掉刚切的排序/密度/置顶。
+          // /host 到达前用户的早动作——host 晚到不得吞掉刚切的排序/密度/置顶。
           const fingerprint = boardHostFingerprint(payload.host);
           // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
           // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
           onHostIdentityRef.current?.(fingerprint);
           const loaded = loadBoardPreferences(fingerprint);
-          const early = preferencesRef.current;
-          const earlyFields = earlyPreferenceFieldsRef.current;
-          const hadEarlyActions = earlyFields.size > 0;
-          const merged: BoardPreferences = {
-            ...loaded.preferences,
-            view: {
-              sort: earlyFields.has("sort") ? early.view.sort : loaded.preferences.view.sort,
-              density: earlyFields.has("density")
-                ? early.view.density
-                : loaded.preferences.view.density,
-            },
-            pinned: earlyFields.has("pinned") ? early.pinned : loaded.preferences.pinned,
-            projectOrder: earlyFields.has("projectOrder")
-              ? early.projectOrder
-              : loaded.preferences.projectOrder,
-          };
-          hostLoadedRef.current = true;
-          earlyFields.clear();
-          persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
-          preferencesRef.current = merged;
-          setPreferences(merged);
-          // 早动作是用户动作的延续：主机确认后立即补写一次（仅在确有早动作时）
-          if (hadEarlyActions && loaded.canPersist) {
-            saveBoardPreferences(fingerprint, merged);
+          // F08：偏好只装载/重放一次——重复 /host 回执（重试成功等）不再回写磁盘记录，
+          // 避免覆盖装载后已提交（并已落盘）的新动作。
+          if (!hostLoadedRef.current) {
+            const early = preferencesRef.current;
+            const earlyFields = earlyPreferenceFieldsRef.current;
+            const earlyOps = earlyOpsRef.current;
+            const hadEarlyActions = earlyFields.size > 0 || earlyOps.length > 0;
+            // F08：以磁盘记录为底。排序/密度是单值字段 → 早改值直接覆盖；
+            // 置顶/组序逐条按发生顺序重放（整字段快照会吞掉磁盘里的其它置顶/组序）。
+            let merged: BoardPreferences = {
+              ...loaded.preferences,
+              view: {
+                sort: earlyFields.has("sort") ? early.view.sort : loaded.preferences.view.sort,
+                density: earlyFields.has("density")
+                  ? early.view.density
+                  : loaded.preferences.view.density,
+              },
+            };
+            for (const op of earlyOps) {
+              merged =
+                op.kind === "pin"
+                  ? {
+                      ...merged,
+                      pinned: togglePinnedSession(merged.pinned, op.session, op.at),
+                    }
+                  : {
+                      ...merged,
+                      projectOrder: moveProjectGroupTo(
+                        merged.projectOrder,
+                        op.visibleProjectPaths,
+                        op.movedPath,
+                        op.targetPath
+                      ),
+                    };
+            }
+            hostLoadedRef.current = true;
+            earlyFields.clear();
+            earlyOpsRef.current = [];
+            persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
+            preferencesRef.current = merged;
+            setPreferences(merged);
+            // 早动作是用户动作的延续：主机确认后立即补写一次（仅在确有早动作时）
+            if (hadEarlyActions && loaded.canPersist) {
+              saveBoardPreferences(fingerprint, merged);
+            }
           }
         })
         .catch(() => {
@@ -910,28 +960,39 @@ export default function Board({
     }));
   };
 
-  /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。 */
-  const togglePin = (session: Session) => {
-    commitPreferences(["pinned"], (prev) => ({
-      ...prev,
-      pinned: togglePinnedSession(prev.pinned, session, Date.now()),
-    }));
-  };
+  /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。
+   *  F08：同一时刻入 early-op 日志——/host 晚到时以磁盘记录为底重放，不整字段覆盖。
+   *  useCallback 包裹：事件回调链中的取时动作不能让 react-hooks/purity 误判为渲染期调用。 */
+  const togglePin = useCallback(
+    (session: Session) => {
+      const at = Date.now();
+      commitPreferences(
+        ["pinned"],
+        (prev) => ({
+          ...prev,
+          pinned: togglePinnedSession(prev.pinned, session, at),
+        }),
+        [{ kind: "pin", session: { agentType: session.agentType, id: session.id }, at }]
+      );
+    },
+    [commitPreferences]
+  );
 
   /** 项目整组移动：把 moved 放到 target 的槽位；未显示组保持相对顺序。
    *  拖拽回调（window 监听）经 ref 取最新实现，避免可见组数组每次渲染换引用
-   *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。 */
+   *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。
+   *  F08：动作时的可见组随 op 一起记录，/host 晚到后基于磁盘组序重放。 */
   const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
   const moveProjectGroup = (movedPath: string, targetPath: string) => {
-    commitPreferences(["projectOrder"], (prev) => ({
-      ...prev,
-      projectOrder: moveProjectGroupTo(
-        prev.projectOrder,
-        visibleProjectPaths,
-        movedPath,
-        targetPath
-      ),
-    }));
+    const visiblePaths = [...visibleProjectPaths];
+    commitPreferences(
+      ["projectOrder"],
+      (prev) => ({
+        ...prev,
+        projectOrder: moveProjectGroupTo(prev.projectOrder, visiblePaths, movedPath, targetPath),
+      }),
+      [{ kind: "moveProject", movedPath, targetPath, visibleProjectPaths: visiblePaths }]
+    );
   };
   useEffect(() => {
     moveProjectGroupRef.current = moveProjectGroup;
