@@ -3102,16 +3102,15 @@ export default function SessionDetail({
       data-testid="sheet-bar"
       className="flex shrink-0 items-center gap-2 border-b border-[var(--cb)] bg-[var(--cbg)] px-3 py-2"
     >
+      {/* F10：选中态统一走 T01 共享 .ui-tab（aria-pressed 驱动 --selected 浅底 +
+          --accent-edge 实边 + inset 底部高亮），不再硬编码实底紫色胶囊；
+          未选中保持透明中性底，随皮肤语义色。 */}
       <button
         type="button"
         data-testid="sheet-tab-files"
         aria-pressed={preview.sheet === "files"}
         onClick={() => switchSheet("files")}
-        className={`shrink-0 rounded-full px-2.5 py-1 text-xs ${
-          preview.sheet === "files"
-            ? "bg-violet-600 text-white dark:bg-violet-400"
-            : "bg-[var(--cb)] text-[var(--mut)] hover:text-[var(--tx)]"
-        }`}
+        className="ui-tab shrink-0"
       >
         {i18n.t("mobile.detail.tabFiles")}
       </button>
@@ -3121,11 +3120,7 @@ export default function SessionDetail({
           data-testid="sheet-tab-subagents"
           aria-pressed={preview.sheet === "subagents"}
           onClick={() => switchSheet("subagents")}
-          className={`shrink-0 rounded-full px-2.5 py-1 text-xs ${
-            preview.sheet === "subagents"
-              ? "bg-violet-600 text-white dark:bg-violet-400"
-              : "bg-[var(--cb)] text-[var(--mut)] hover:text-[var(--tx)]"
-          }`}
+          className="ui-tab shrink-0"
         >
           {i18n.t("mobile.detail.tabSubagents", { count: runningCount })}
         </button>

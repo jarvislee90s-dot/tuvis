@@ -1,4 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import SessionDetail, { isPlanPending } from "@/mobile/SessionDetail";
@@ -2859,6 +2861,112 @@ describe("SessionDetail：预览区 sheet 化（T1）", () => {
     expect(screen.getByTestId("subagent-detail")).toBeTruthy();
     expect(screen.getByTestId("split-container").className).toContain("flex-row");
     expect(screen.getByTestId("subagent-back")).toBeTruthy(); // 两层级导航：详情级必有返回钮
+  });
+});
+
+// ==== F10：文件／子代理页签统一选中样式（T01 共享 .ui-tab）====
+// 缺陷：旧实现选中态是硬编码 bg-violet-600 实底胶囊，与定稿 demo 的
+// 「强调色 + 浅底 + 描边 + 底部高亮」不一致，且不随皮肤语义色。
+// 契约：两页签只消费 .ui-tab + aria-pressed 的共享选中语义；未选中保持中性；
+// 浅/深、窄/宽、文件/子代理同一规则（样式只在一处皮肤无关的基础块定义）。
+describe("SessionDetail：F10 文件／子代理页签统一选中样式", () => {
+  const subagentFixtures: SubagentView[] = [
+    {
+      id: "a1",
+      name: "Plan",
+      description: null,
+      spawnTs: "2026-10-08T07:31:07Z",
+      tokens: { input: 1, cacheRead: 0, cacheCreation: 0, output: 0 },
+      status: "running",
+      endTs: null,
+    },
+  ];
+
+  /** 打开预览 sheet（窄屏默认全屏浮层）→ 返回两页签 */
+  async function openSheetTabs() {
+    installFetch();
+    routes.subagents = subagentFixtures;
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    fireEvent.click(await screen.findByTestId("file-panel-button"));
+    return {
+      files: screen.getByTestId("sheet-tab-files"),
+      subagents: screen.getByTestId("sheet-tab-subagents"),
+    };
+  }
+
+  /** 两页签的公共契约：共享类在场、无硬编码交互色、选中只由 aria-pressed 表达 */
+  function expectSharedTabContract(tab: HTMLElement) {
+    expect(tab.className).toContain("ui-tab");
+    expect(tab.className).not.toMatch(/violet|dark:|bg-\[|text-white/);
+  }
+
+  it("两页签只用 .ui-tab（无硬编码紫色）；切换后 aria-pressed 正确翻转且焦点可聚焦", async () => {
+    const tabs = await openSheetTabs();
+    expectSharedTabContract(tabs.files);
+    expectSharedTabContract(tabs.subagents);
+    // 文件 sheet 默认选中：浅底/实边/底部高亮/字重全部由 .ui-tab[aria-pressed] 提供
+    expect(tabs.files.getAttribute("aria-pressed")).toBe("true");
+    expect(tabs.subagents.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(tabs.subagents);
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("preview-shell").getAttribute("data-sheet")).toBe("subagents");
+    });
+    expect(screen.getByTestId("sheet-tab-files").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("sheet-tab-subagents").getAttribute("aria-pressed")).toBe("true");
+    // 切换后页签仍可聚焦（焦点环规则见下一条静态断言），键盘操作不丢当前项
+    screen.getByTestId("sheet-tab-subagents").focus();
+    expect(document.activeElement).toBe(screen.getByTestId("sheet-tab-subagents"));
+
+    fireEvent.click(screen.getByTestId("sheet-tab-files"));
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("preview-shell").getAttribute("data-sheet")).toBe("files");
+    });
+    expect(screen.getByTestId("sheet-tab-files").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("sheet-tab-subagents").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("宽屏分屏与窄屏同用一套页签语义（布局切换不分叉选中样式）", async () => {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: (q: string) => ({ matches: q.includes("min-width"), media: q }),
+    });
+    installFetch();
+    routes.subagents = subagentFixtures;
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    fireEvent.click(await screen.findByTestId("file-panel-button"));
+    expect(await screen.findByTestId("split-container")).toBeTruthy();
+    const files = screen.getByTestId("sheet-tab-files");
+    const agents = screen.getByTestId("sheet-tab-subagents");
+    expectSharedTabContract(files);
+    expectSharedTabContract(agents);
+    expect(files.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(agents);
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("sheet-tab-subagents").getAttribute("aria-pressed")).toBe("true");
+    });
+    expect(screen.getByTestId("sheet-tab-files").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("选中/焦点规则在皮肤无关基础块（浅深同一规则），焦点环仍可见", () => {
+    const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
+    // 基础选中规则：顶格唯一，不放进 .dark / data-skin 分支 → 浅色与深色同一规则
+    const selected = css.match(/^\.ui-tab\[aria-pressed="true"\] \{([\s\S]*?)\}/m);
+    expect(selected).toBeTruthy();
+    const selectedBlock = selected![1];
+    expect(selectedBlock).toContain("background: var(--selected)");
+    expect(selectedBlock).toContain("border-color: var(--accent-edge)");
+    expect(selectedBlock).toContain("color: var(--accent-label)");
+    expect(selectedBlock).toMatch(/box-shadow:\s*inset 0 -2px 0 var\(--accent\)/);
+    expect(selectedBlock).toMatch(/font-weight:\s*650/);
+    expect(css.match(/^\.ui-tab\[aria-pressed="true"\] \{/gm) ?? []).toHaveLength(1);
+
+    // 焦点环与 .ui-button 同组共用：键盘切页签后焦点可见
+    const focus = css.match(/^\.ui-button:focus-visible,\n\.ui-tab:focus-visible \{([\s\S]*?)\}/m);
+    expect(focus).toBeTruthy();
+    expect(focus![1]).toContain("outline: 2px solid var(--focus-ring)");
+    expect(focus![1]).toContain("outline-offset: 2px");
   });
 });
 
