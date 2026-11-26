@@ -64,7 +64,7 @@ export interface TransitionEvent {
   flapFromSubagentActivity: boolean;
   /** 事件产生时刻（服务端毫秒时间戳；仅展示/排序，不参与闸门判定） */
   ts: number;
-  /** 产生该跃迁的扫描快照版本（`scan_bus::Snapshot.version`，F01 服务端注入队列
-   *  闸门的新旧判据；前端可忽略/用于诊断排序，0 = 无版本信息） */
-  scanVersion: number;
+  /** 产生该跃迁的扫描启动纪元（`scan_bus::Snapshot.epoch`，F01 服务端注入队列
+   *  闸门的新旧判据；前端可忽略/用于诊断排序，0 = 无纪元信息） */
+  scanEpoch: number;
 }

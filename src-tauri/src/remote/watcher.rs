@@ -36,16 +36,16 @@ pub struct TransitionEvent {
     /// 默认静默（桌面端经 /sessions 快照的同名字段消费，两路同一权威源）
     pub flap_from_subagent_activity: bool,
     /// 时钟字段（仅 UI 展示/排序消费；**不参与任何闸门判定**——墙钟可回拨，
-    /// D23 自动接力闸门只信 [`Self::scan_version`] 的扫描快照版本）
+    /// D23 自动接力闸门只信 [`Self::scan_epoch`] 的扫描纪元）
     pub ts: i64,
-    /// 产生该跃迁的**扫描快照版本**（`scan_bus::Snapshot.version`，即 `diff_transitions`
+    /// 产生该跃迁的**扫描启动纪元**（`scan_bus::Snapshot.epoch`，即 `diff_transitions`
     /// 的 `prev/curr` 数据所属快照）。D23 自动接力闸门的唯一新旧判据：该值在
-    /// **diff 时**由调用方传入（watcher 传 `snap.version`），绝不在广播时补打——
-    /// watcher 持旧快照被挂起后再广播，旧事件仍是旧版本号，不能冒充新证据。
-    /// 0 = 无版本信息（手工构造 / 旧版本 wire 回放）：不能推进已有派发记忆的闸门。
+    /// **diff 时**由调用方传入（watcher 传 `snap.epoch`），绝不在广播时补打——
+    /// watcher 持旧快照被挂起后再广播，旧事件仍是旧纪元，不能冒充新证据。
+    /// 0 = 无纪元信息（手工构造 / 旧版本 wire 回放）：不能推进已有派发记忆的闸门。
     /// `#[serde(default)]` 保持 wire 兼容：消费端忽略该字段无影响。
     #[serde(default)]
-    pub scan_version: u64,
+    pub scan_epoch: u64,
 }
 
 /// 事件通道单例槽：通道全进程唯一（RemoteState 装配与扫描循环共用同一 sender）
@@ -138,7 +138,7 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         let Some(snap) = crate::adapter::scan_bus::snapshot() else {
             continue;
         };
-        for e in diff_transitions(&prev, &snap.data.sessions, now_ms(), snap.version) {
+        for e in diff_transitions(&prev, &snap.data.sessions, now_ms(), snap.epoch) {
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
@@ -158,14 +158,14 @@ fn now_ms() -> i64 {
 /// 键取 (工具, 会话 id)：与 adapter::dedup_sessions 同一唯一性口径——id 只在工具内唯一，
 /// 不同工具撞 id 不得互相顶掉基线。
 /// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）；
-/// `scan_version` = 产生本次 diff 的快照版本（生产 = `snap.version`）——**必须在
-/// diff 时传入**，不得广播时补打（D23 闸门只信事件归属的扫描版本，watcher 持旧
-/// 快照被挂起后恢复广播也不会让旧事件冒充新证据）。
+/// `scan_epoch` = 产生本次 diff 的快照**启动纪元**（生产 = `snap.epoch`）——**必须
+/// 在 diff 时传入**，不得广播时补打（D23 闸门只信事件归属的扫描纪元，watcher 持
+/// 旧快照被挂起后恢复广播也不会让旧事件冒充新证据）。
 pub fn diff_transitions(
     prev: &[Session],
     curr: &[Session],
     now: i64,
-    scan_version: u64,
+    scan_epoch: u64,
 ) -> Vec<TransitionEvent> {
     let prev_map: HashMap<(&'static str, &str), &Session> = prev
         .iter()
@@ -184,7 +184,7 @@ pub fn diff_transitions(
                     last_message: c.last_message.clone(),
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     ts: now,
-                    scan_version,
+                    scan_epoch,
                 })
             } else {
                 None
@@ -253,7 +253,7 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             ts: 1,
-            scan_version: 0,
+            scan_epoch: 0,
         }
     }
 
@@ -310,8 +310,8 @@ mod tests {
         assert_eq!(events[0].project_name, "p1");
         assert_eq!(events[0].ts, 12345, "ts 必须原样采用注入时钟");
         assert_eq!(
-            events[0].scan_version, 42,
-            "scan_version 必须原样采用 diff 时传入的快照版本"
+            events[0].scan_epoch, 42,
+            "scan_epoch 必须原样采用 diff 时传入的快照纪元"
         );
     }
 
@@ -387,7 +387,7 @@ mod tests {
             "to",
             "flapFromSubagentActivity",
             "ts",
-            "scanVersion",
+            "scanEpoch",
         ] {
             assert!(obj.contains_key(k), "缺少 camelCase 键 {k}：{obj:?}");
         }
@@ -409,26 +409,26 @@ mod tests {
         assert_eq!(v["to"], "processing");
     }
 
-    /// D23 闸门判据（review 修复轮次 3）：`diff_transitions` 在 **diff 时**把调用方
-    /// 给的扫描版本原样打进事件——不得由广播路径补打（旧快照被挂起后广播也仍是旧
-    /// 版本号）；`ts` 仅作 UI 时钟字段。
+    /// D23 闸门判据（review 修复轮次 4）：`diff_transitions` 在 **diff 时**把调用方
+    /// 给的扫描启动纪元原样打进事件——不得由广播路径补打（旧快照被挂起后广播也仍是
+    /// 旧纪元）；`ts` 仅作 UI 时钟字段。
     #[test]
-    fn diff_stamps_callers_scan_version() {
+    fn diff_stamps_callers_scan_epoch() {
         let prev = session("s", SessionStatus::Idle, "p");
         let curr = session("s", SessionStatus::Processing, "p");
         let events = diff_transitions(&[prev], &[curr], 7, 2);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].ts, 7, "ts 仅作 UI 时钟字段");
         assert_eq!(
-            events[0].scan_version, 2,
-            "事件必须携带产生它的扫描快照版本（diff 时传入）"
+            events[0].scan_epoch, 2,
+            "事件必须携带产生它的扫描启动纪元（diff 时传入）"
         );
 
-        // 同一 prev/curr 用新版本身份再做 diff：版本号跟随调用方，不是广播时刻
+        // 同一 prev/curr 用新纪元身份再做 diff：纪元号跟随调用方，不是广播时刻
         let prev = session("s", SessionStatus::Waiting, "p");
         let curr = session("s", SessionStatus::Processing, "p");
         let events = diff_transitions(&[prev], &[curr], 8, 5);
-        assert_eq!(events[0].scan_version, 5, "scan_version 由调用方显式传入");
+        assert_eq!(events[0].scan_epoch, 5, "scan_epoch 由调用方显式传入");
     }
 
     /// 全局通道单例：event_sender 每次返回同一通道——RemoteState.watcher_tx（订阅端）与

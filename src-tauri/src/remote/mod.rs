@@ -766,10 +766,9 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
                     snap.scanned_at.elapsed()
                 );
             }
-            // F01（review 修复轮次 3）：把**本次决策快照的实际扫描版本**交给同线程
-            // 的注入队列闸门（queue 在取快照前清槽、取后取出作为派发边界；广播时刻
-            // 不参与）。`snap` 与返回的 data 同源，版本严格对应本次派发判定依据。
-            crate::inject::queue::record_fresh_snapshot_version(snap.version);
+            // F01（review 修复轮次 4）：派发闸门边界不再取本次决策快照版本，改为
+            // 正文注入写入成功后读 `scan_bus::scan_epoch()`（见 queue 的
+            // `note_dispatch_committed`）——注入完成前启动的扫描不得成为证据。
             snap.data.clone()
         }),
         // C7 配对不确定信号缝（spec §5）：运行进程 (工具, 项目) 表 = sysinfo 全量

@@ -2060,6 +2060,17 @@ pub fn publish_for_test(f: impl FnOnce() -> SessionsResponse) -> Arc<Snapshot> {
     publish(f(), mono_now_ms(), epoch)
 }
 
+/// 单测用：把扫描纪元直接推到指定值（F01 派发边界用例显式构造「决策 epoch /
+/// 注入过程中启动的扫描 epoch」时序，不依赖真实扫描）。
+///
+/// **调用方必须持 [`test_guard`]**：`SCAN_EPOCH` 是进程级原子量，与 scan_bus 自身
+/// 及其它模块（`remote::server` / `commands::session`）的 reset/publish 共用同一把
+/// 测试锁，否则并行用例互相改写会让边界断言假红。生产路径没有等价写入口。
+#[cfg(test)]
+pub(crate) fn set_scan_epoch_for_test(epoch: u64) {
+    SCAN_EPOCH.store(epoch, Ordering::SeqCst);
+}
+
 /// 单测用：以指定启动时刻（单调毫秒）发布（验证 R10 的超时窗口复位条件）
 #[cfg(test)]
 pub(crate) fn publish_at_for_test(

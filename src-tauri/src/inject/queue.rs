@@ -15,13 +15,16 @@
 //! - 未知状态串不触发任何接力；闸门是进程内状态，真进程重启后由启动对账按当时
 //!   快照重新判定（通用终端无宿主级回合 id 的已知边界，报告如实申报）。
 //!
-//! **F01（2026-11-26）扫描版本约束（review 修复轮次 3 控制者裁决）**：闸门除状态机
-//! 外记录派发时的**扫描快照版本边界**。只有 `TransitionEvent.scan_version` 严格大于
+//! **F01（2026-11-26）扫描纪元约束（review 修复轮次 4 控制者裁决）**：闸门除状态机
+//! 外记录派发**提交**时的扫描启动纪元边界。只有 `TransitionEvent.scan_epoch` 严格大于
 //! 该边界的运行事件才能把 `AwaitingTurnStart` 推进为 `AwaitingTerminal`；可输入事件
-//! 同样要求版本更大。`scan_version` 是产生该跃迁的 `scan_bus::Snapshot.version`，在
-//! `diff_transitions` 时由 watcher 从 `snap.version` 传入——**不是广播时刻**，因此
-//! watcher 持旧快照被挂起后再广播，旧事件仍是旧版本号，不能冒充新证据。墙钟 `ts`
-//! 仅作 UI，不参与任何判定。快照/扫表**不推进**闸门：自动接力只由事件消费路径推进，
+//! 同样要求纪元更大。`scan_epoch` 是产生该跃迁的 `scan_bus::Snapshot.epoch`（扫描
+//! **启动**时递增），在 `diff_transitions` 时由 watcher 从 `snap.epoch` 传入——**不是
+//! 广播时刻**，因此 watcher 持旧快照被挂起后再广播，旧事件仍是旧纪元，不能冒充新
+//! 证据。边界本身在**正文注入写入成功返回后**立即读 `scan_bus::scan_epoch()` 落定：
+//! 任何在注入完成前（含注入过程中）启动的扫描，其纪元 ≤ 边界，事件全被拒绝；只有
+//! 注入完成后新启动的扫描看到 B 的 Processing/Waiting 才被接受。墙钟 `ts` 仅作 UI，
+//! 不参与任何判定。快照/扫表**不推进**闸门：自动接力只由事件消费路径推进，
 //! `sweep_if_pending` / `reconcile_once` 仅在 `AwaitingTerminal` 时补投丢失的可输入
 //! 事件。liveness 残留：若派发条的运行事件因通道 Lagged 丢失，闸门停在
 //! `AwaitingTurnStart`，等下一运行事件/用户显式动作/进程重启对账——「无证据不猜」
@@ -119,12 +122,13 @@ fn is_running_str(wire: &str) -> bool {
 // - [`TerminalGate::AwaitingTerminal`]：已观察到派发条开启的回合运行过 → 下一次
 //   可输入态是该回合的自然终态 → 自动派下一条，且只派一条。
 //
-// **F01 派发扫描版本边界**：条目记录 claim/占位时本次派发决策所用新鲜快照的扫描
-// 版本（`GateEntry.dispatch_scan_version`）。运行事件与可输入事件都必须是**派发之后
-// 快照产生**的：`event.scan_version > dispatch_scan_version`（`ReadyForTerminal` 无
-// 派发记忆时首条终态放行）。积压旧事件（版本 ≤ 边界，含 0）既不推进闸门，也不得
-// 作为新终态触发后继派发；墙钟 `ts` 不参与任何判定。快照/扫表不是闸门推进来源——
-// 自动接力只由事件消费路径推进。版本不可得时边界按 0 降级（见 thread-local 注释）。
+// **F01 派发扫描纪元边界**：条目记录 claim/占位时的扫描纪元占位，并在**正文注入
+// 写入成功返回后**用 `note_dispatch_committed` 改写为提交时刻的
+// `scan_bus::scan_epoch()`（`GateEntry.dispatch_scan_epoch`）。运行事件与可输入
+// 事件都必须是**派发提交之后启动的扫描**产生的：`event.scan_epoch >
+// dispatch_scan_epoch`（`ReadyForTerminal` 无派发记忆时首条终态放行）。积压旧事件
+// （纪元 ≤ 边界，含 0）既不推进闸门，也不得作为新终态触发后继派发；墙钟 `ts` 不
+// 参与任何判定。快照/扫表不是闸门推进来源——自动接力只由事件消费路径推进。
 //
 // **显式动作不受闸门限制**：用户点发送（session-send 直发）与插队（jump）是显式
 // 意图，不是「自动接力」；它们照旧派发，但**同样把当前终态标记为已消费**，避免其
@@ -182,17 +186,18 @@ impl GateScope {
     }
 }
 
-/// 闸门条目（作用域 + 状态 + 派发时扫描版本边界）
+/// 闸门条目（作用域 + 状态 + 派发提交时的扫描纪元边界）
 struct GateEntry {
     scope: GateScope,
     state: TerminalGate,
-    /// 最近一次占用终态（自动 claim / 显式占位）时，**用于本次派发决策的新鲜快照
-    /// 的实际扫描版本**（`scan_bus::Snapshot.version`）。D23 闸门只信事件归属的扫描
-    /// 版本：只有 `scan_version` 严格更大的运行/可输入事件才是「派发之后产生」的
-    /// 新证据——旧快照派生的积压事件（版本 ≤ 本值，无论墙钟 ts 多新、无论何时广播）
-    /// 不得推进闸门，也不得借已推进的闸门再派后继。0 = 版本不可得（降级，见
-    /// [`take_fresh_snapshot_version`]）或本进程尚无派发。
-    dispatch_scan_version: u64,
+    /// 本次派发**提交时**的扫描启动纪元：`claim_terminal_for_auto` / 显式
+    /// `note_dispatch_started` 先写入占位（占位时刻的 `scan_bus::scan_epoch()`），
+    /// 正文注入写入成功返回后由 [`note_dispatch_committed`] 改写为提交时刻的纪元。
+    /// D23 闸门只信事件归属的扫描纪元：只有 `scan_epoch` 严格更大的运行/可输入
+    /// 事件才是「派发提交之后启动的扫描」看到的新证据——在注入前/注入中启动的
+    /// 扫描（纪元 ≤ 边界，无论墙钟 ts 多新、无论何时广播）不得推进闸门，也不得
+    /// 借已推进的闸门再派后继。0 = 本进程尚无派发。
+    dispatch_scan_epoch: u64,
 }
 
 /// 进程级闸门表（key = (队列库作用域, session_id)）
@@ -215,106 +220,91 @@ fn with_terminal_gate<R>(
     let entry = gates.entry(key).or_insert_with(|| GateEntry {
         scope,
         state: TerminalGate::default(),
-        dispatch_scan_version: 0,
+        dispatch_scan_epoch: 0,
     });
     f(entry)
-}
-
-thread_local! {
-    /// 本次动作路径「决策新鲜快照」的扫描版本（同线程交接槽）。
-    ///
-    /// 生产：`RemoteState.fresh_session_source`（`remote/mod.rs`）在 `ensure_fresh`
-    /// 返回后调用 [`record_fresh_snapshot_version`] 写入 `snap.version`；queue 的
-    /// [`try_flush_with`] 在取快照前清槽、取完后取出，作为派发闸门边界。
-    /// 测试：fake 源可选写入以模拟版本边界。
-    /// 槽空 = 本次快照未提供版本（测试假源 / 降级路径）→ 边界按 `0` 处理（降级）。
-    static FRESH_SNAPSHOT_VERSION: std::cell::Cell<Option<u64>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// 生产新鲜快照闭包调用：登记本次决策快照的扫描版本（必须在**返回数据前**、与
-/// queue 读版本同一线程调用）
-pub(crate) fn record_fresh_snapshot_version(version: u64) {
-    FRESH_SNAPSHOT_VERSION.with(|slot| slot.set(Some(version)));
-}
-
-/// 清空同线程版本槽（每次取快照前调用，防上一次投递的版本残留串到本次决策）
-fn clear_fresh_snapshot_version() {
-    FRESH_SNAPSHOT_VERSION.with(|slot| slot.set(None));
-}
-
-/// 取出本次决策快照的扫描版本；未提供 → `0`（降级边界：只允许版本 > 0 的事件
-/// 推进，已在本轮报告申报「拿不到版本按 0」）。
-fn take_fresh_snapshot_version() -> u64 {
-    FRESH_SNAPSHOT_VERSION.with(|slot| slot.take()).unwrap_or(0)
 }
 
 /// 观察到该会话运行中（D23：派发条开启的回合已起跑）——`AwaitingTurnStart` →
 /// `AwaitingTerminal`；其余状态不变（尚未派发时观察到的运行中不构成任何终态）。
 ///
-/// **F01 扫描版本约束（review 修复轮次 3 控制者裁决）**：只有 `event.scan_version`
-/// 严格大于闸门记录的派发扫描版本，才是「派发之后产生」的新证据。积压旧快照派生
-/// 的事件（版本 ≤ 边界）不推进——即使墙钟 `ts` 更新、即使 watcher 挂起后很晚才
-/// 广播。快照/扫表**不再**是闸门推进来源：自动接力只由事件消费路径的运行事件推进。
+/// **F01 扫描纪元约束（review 修复轮次 4 控制者裁决）**：只有 `event.scan_epoch`
+/// 严格大于闸门记录的**派发提交边界**，才是「注入成功之后启动的扫描」看到的新
+/// 证据。注入前/注入中启动的扫描（纪元 ≤ 边界）派生的事件不推进——即使墙钟 `ts`
+/// 更新、即使 watcher 挂起后很晚才广播。快照/扫表**不是**闸门推进来源：自动接力
+/// 只由事件消费路径的运行事件推进。
 fn note_turn_running_event(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
-    event_scan_version: u64,
+    event_scan_epoch: u64,
 ) {
     with_terminal_gate(st, session_id, |entry| {
         if matches!(entry.state, TerminalGate::AwaitingTurnStart)
-            && event_scan_version > entry.dispatch_scan_version
+            && event_scan_epoch > entry.dispatch_scan_epoch
         {
             entry.state = TerminalGate::AwaitingTerminal;
         }
     });
 }
 
-/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并记录**派发扫描
-/// 版本边界**（本次派发决策所用新鲜快照的版本），返回 true；同一终态已消费
+/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并写入**占位纪元**
+/// （占位时刻的 `scan_bus::scan_epoch()`），返回 true；同一终态已消费
 /// （`AwaitingTurnStart`）→ false（不消费队首、不投递）。
-fn claim_terminal_for_auto(
-    st: &crate::remote::server::RemoteState,
-    session_id: &str,
-    decision_scan_version: u64,
-) -> bool {
+///
+/// 占位纪元只覆盖「claim 之后、注入成功之前」的窗口；正文注入成功返回后必须调用
+/// [`note_dispatch_committed`] 把边界推进到提交时刻（注入过程中启动的扫描不得成为
+/// 证据）。
+fn claim_terminal_for_auto(st: &crate::remote::server::RemoteState, session_id: &str) -> bool {
+    let placeholder_epoch = crate::adapter::scan_bus::scan_epoch();
     with_terminal_gate(st, session_id, |entry| match entry.state {
         TerminalGate::AwaitingTurnStart => false,
         TerminalGate::ReadyForTerminal | TerminalGate::AwaitingTerminal => {
             entry.state = TerminalGate::AwaitingTurnStart;
-            entry.dispatch_scan_version = decision_scan_version;
+            entry.dispatch_scan_epoch = placeholder_epoch;
             true
         }
     })
 }
 
 /// 显式派发（用户发送 / 插队）占位：不受闸门限制，但同样把当前终态标记为已消费，
-/// 其后的自动接力必须等这条开启的回合自然结束（边界同样取本次决策快照版本）。
-fn note_dispatch_started(
-    st: &crate::remote::server::RemoteState,
-    session_id: &str,
-    decision_scan_version: u64,
-) {
+/// 其后的自动接力必须等这条开启的回合自然结束（占位纪元同 claim；注入成功后由
+/// [`note_dispatch_committed`] 改写为提交边界）。
+fn note_dispatch_started(st: &crate::remote::server::RemoteState, session_id: &str) {
+    let placeholder_epoch = crate::adapter::scan_bus::scan_epoch();
     with_terminal_gate(st, session_id, |entry| {
         entry.state = TerminalGate::AwaitingTurnStart;
-        entry.dispatch_scan_version = decision_scan_version;
+        entry.dispatch_scan_epoch = placeholder_epoch;
     });
 }
 
-/// 扫描版本为 `event_scan_version` 的跃迁事件能否作为「新的自然终态」候选进入自动
+/// **派发提交落边界**（F01 review 修复轮次 4）：正文注入写入成功返回后**立即**
+/// 调用——读当前 `scan_bus::scan_epoch()` 写入 `dispatch_scan_epoch`。
+///
+/// 为什么是提交时刻而不是确认完成时刻：任何在注入写入完成前（含注入过程中）启动
+/// 的扫描，其 epoch ≤ 本值；它们读到的可能是注入前的旧状态（用户手动短回合等），
+/// 派生事件必须被拒。只有注入完成后新启动的扫描（epoch 更大）才可能看到 B 的
+/// Processing/Waiting，才构成合法证据。确认轮询/落账都在提交之后，不影响边界。
+pub(crate) fn note_dispatch_committed(st: &crate::remote::server::RemoteState, session_id: &str) {
+    let committed_epoch = crate::adapter::scan_bus::scan_epoch();
+    with_terminal_gate(st, session_id, |entry| {
+        entry.dispatch_scan_epoch = committed_epoch;
+    });
+}
+
+/// 扫描纪元为 `event_scan_epoch` 的跃迁事件能否作为「新的自然终态」候选进入自动
 /// 接力批次：
 /// - 闸门无派发记忆（`ReadyForTerminal`）：可以（首条终态无比较基准）；
-/// - 已派发：仅当 `event_scan_version` 严格大于派发扫描版本边界（旧快照派生的
-///   终态及其回声版本更小，无论墙钟 `ts` 多新；`0` 永不能推进已有派发记忆）。
+/// - 已派发：仅当 `event_scan_epoch` 严格大于派发提交边界（注入完成前启动的扫描
+///   及其回声纪元更小，无论墙钟 `ts` 多新；`0` 永不能推进已有派发记忆）。
 fn event_is_after_dispatch(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
-    event_scan_version: u64,
+    event_scan_epoch: u64,
 ) -> bool {
     with_terminal_gate(st, session_id, |entry| match entry.state {
         TerminalGate::ReadyForTerminal => true,
         TerminalGate::AwaitingTurnStart | TerminalGate::AwaitingTerminal => {
-            event_scan_version > entry.dispatch_scan_version
+            event_scan_epoch > entry.dispatch_scan_epoch
         }
     })
 }
@@ -412,9 +402,6 @@ pub(crate) fn try_flush_with(
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
     // 动作路径：取新鲜快照（龄超窗补扫并等待），绝不按陈旧快照的会话定位去投递。
-    // F01（修复轮次 3）：取快照前清版本槽、取后取出**本次决策快照的实际扫描版本**
-    // 作为派发闸门边界（生产由 fresh_session_source 闭包写入；测试假源不写 → 0 降级）
-    clear_fresh_snapshot_version();
     let Some(session) = (st.fresh_session_source)()
         .sessions
         .into_iter()
@@ -422,7 +409,6 @@ pub(crate) fn try_flush_with(
     else {
         return FlushOutcome::Suspended;
     };
-    let decision_scan_version = take_fresh_snapshot_version();
     if is_running(&session.status) {
         // D23：运行中不是自然终态，常规路径不投递（等 agent 交回输入框）。
         // F01（修复轮次 2/3）：快照/扫表**不再推进闸门**——自动接力只由事件消费
@@ -476,7 +462,7 @@ pub(crate) fn try_flush_with(
             );
             return FlushOutcome::Deferred;
         }
-        if !claim_terminal_for_auto(st, &item.session_id, decision_scan_version) {
+        if !claim_terminal_for_auto(st, &item.session_id) {
             log::debug!(
                 "D23 自动接力：当前自然终态已派发过一条（会话 {}）——等其开启的回合结束再派后继",
                 item.session_id
@@ -484,7 +470,7 @@ pub(crate) fn try_flush_with(
             return FlushOutcome::Deferred;
         }
     } else {
-        note_dispatch_started(st, &item.session_id, decision_scan_version);
+        note_dispatch_started(st, &item.session_id);
     }
     let spec = crate::inject::families::family_for(&item.agent_type)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
@@ -642,10 +628,15 @@ pub(crate) fn try_flush_with(
             });
         match drafted {
             Err(e) => super::confirm::DirectReceipt::Failed(e),
-            Ok(()) => match super::confirm::await_jump_receipt(st, &session, &item.content) {
-                Ok(()) => super::confirm::DirectReceipt::Confirmed,
-                Err(e) => super::confirm::DirectReceipt::Failed(e),
-            },
+            Ok(()) => {
+                // F01 提交边界：正文（草稿）写入 + Tab/Esc 提交成功后**立即**读取
+                // scan_bus 纪元；确认轮询在提交之后，不得用确认完成时刻
+                note_dispatch_committed(st, &item.session_id);
+                match super::confirm::await_jump_receipt(st, &session, &item.content) {
+                    Ok(()) => super::confirm::DirectReceipt::Confirmed,
+                    Err(e) => super::confirm::DirectReceipt::Failed(e),
+                }
+            }
         }
     } else {
         match st
@@ -655,6 +646,9 @@ pub(crate) fn try_flush_with(
             // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
             Err(e) => super::confirm::DirectReceipt::Failed(e),
             Ok(()) => {
+                // F01 提交边界：正文注入写入成功返回后**立即**落定扫描纪元边界（自动
+                // 与显式同路径）；确认轮询/落账都在提交之后，不得用确认完成时刻
+                note_dispatch_committed(st, &item.session_id);
                 // kimi 排队制回执锁（E1⑤，裁16）：运行中直接投递 = 消息进 kimi 的
                 // composer→排队态（回合结束 50–86ms 自动开新回合），**尚未进入任何
                 // 回合**——占用排空（await_jump_receipt）证明不了送达模型，谎报
@@ -1167,44 +1161,45 @@ pub(crate) fn abort_flush_loop() {
 /// 排空通道里已就绪的积压（`next`，生产 = `try_recv`），返回本拍应尝试自动接力的
 /// 会话列表（按会话去重，保留首次出现序）。两条规则：
 /// - **运行中事件** = 「派发条开启的回合已起跑」的**唯一**证据来源 → 仅当事件扫描
-///   版本晚于该会话最近一次派发边界才推进闸门（F01；旧快照派生的积压事件不推进）；
-/// - **可输入事件** = 自然终态候选 → 同样只接受派发之后快照产生的事件（版本更大；
-///   旧事件不得借已推进的闸门再派后继），按会话去重入批；同一会话若随后出现更新的
-///   运行中事件则撤下候选（以最新观测为准）。
+///   纪元晚于该会话最近一次派发提交边界才推进闸门（F01；注入完成前启动的扫描派生
+///   的积压事件不推进）；
+/// - **可输入事件** = 自然终态候选 → 同样只接受派发提交之后启动的扫描产生的事件
+///   （纪元更大；旧事件不得借已推进的闸门再派后继），按会话去重入批；同一会话若
+///   随后出现更新的运行中事件则撤下候选（以最新观测为准）。
 fn collect_event_batch(
     st: &crate::remote::server::RemoteState,
     first: TransitionEvent,
     next: &mut impl FnMut() -> Option<TransitionEvent>,
 ) -> Vec<String> {
-    // (session_id, 最近一条可输入事件的扫描版本)：用于「同会话后续运行中事件是否更新」
+    // (session_id, 最近一条可输入事件的扫描纪元)：用于「同会话后续运行中事件是否更新」
     let mut batch: Vec<(String, u64)> = Vec::new();
     let mut consider = |ev: TransitionEvent| {
         if is_running_str(&ev.to) {
-            // D23：运行事件 = 派发条开启的回合已起跑的唯一证据来源；只有扫描版本
-            // 严格晚于派发边界才推进闸门（旧快照事件版本更小，墙钟 ts 再新也不算）
-            note_turn_running_event(st, &ev.session_id, ev.scan_version);
+            // D23：运行事件 = 派发条开启的回合已起跑的唯一证据来源；只有扫描纪元
+            // 严格晚于派发提交边界才推进闸门（注入完成前启动的扫描事件纪元更小，
+            // 墙钟 ts 再新也不算）
+            note_turn_running_event(st, &ev.session_id, ev.scan_epoch);
             // 更新的运行中观测 → 本拍不派发该会话（撤下可输入候选）；旧运行事件
-            // （版本不大于已入批的可输入事件）不改变批次判定
-            batch.retain(|(sid, ready_version)| {
-                sid != &ev.session_id || *ready_version > ev.scan_version
-            });
+            // （纪元不大于已入批的可输入事件）不改变批次判定
+            batch
+                .retain(|(sid, ready_epoch)| sid != &ev.session_id || *ready_epoch > ev.scan_epoch);
             return;
         }
         if !is_input_ready_str(&ev.to) {
             return;
         }
-        // F01：旧可输入事件（版本 ≤ 派发边界）不是新回合的自然终态，不得入批
-        if !event_is_after_dispatch(st, &ev.session_id, ev.scan_version) {
+        // F01：旧可输入事件（纪元 ≤ 派发提交边界）不是新回合的自然终态，不得入批
+        if !event_is_after_dispatch(st, &ev.session_id, ev.scan_epoch) {
             log::debug!(
-                "D23 自动接力：忽略派发前的可输入事件（会话 {}，scan_version={}）",
+                "D23 自动接力：忽略派发提交前启动的扫描产生的可输入事件（会话 {}，scan_epoch={}）",
                 ev.session_id,
-                ev.scan_version
+                ev.scan_epoch
             );
             return;
         }
         match batch.iter_mut().find(|(sid, _)| sid == &ev.session_id) {
-            Some(slot) => slot.1 = ev.scan_version,
-            None => batch.push((ev.session_id.clone(), ev.scan_version)),
+            Some(slot) => slot.1 = ev.scan_epoch,
+            None => batch.push((ev.session_id.clone(), ev.scan_epoch)),
         }
     };
     consider(first);
@@ -1389,13 +1384,17 @@ mod tests {
     // ==== 拆分内核驱动（Fake session_source + FakeInjector + 内存 DB，零接触真实 ~/.tuvis） ====
 
     /// 注入器假体：记录 locate_and_inject 调用（pid, text）与**按键调用**（T9 序
-    /// 判定用）；fail=Some 时注入恒 Err；key_fail=Some 时按键恒 Err
+    /// 判定用）；fail=Some 时注入恒 Err；key_fail=Some 时按键恒 Err；
+    /// inject_hook 在正文写入返回前调用（模拟「注入过程中新扫描启动」的竞态）
     struct FakeInjector {
         calls: std::sync::Mutex<Vec<(u32, String)>>,
         /// 按键调用序（T9 断言「Esc 先于正文」——两者共用同一日志序）
         ops: std::sync::Mutex<Vec<String>>,
         fail: Option<&'static str>,
         key_fail: Option<&'static str>,
+        /// F01 竞态缝：注入写入成功返回前执行（例如推进 scan_bus 纪元，模拟
+        /// 「扫描在注入完成前启动、读到旧状态」）
+        inject_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl FakeInjector {
@@ -1405,6 +1404,7 @@ mod tests {
                 ops: std::sync::Mutex::new(Vec::new()),
                 fail: None,
                 key_fail: None,
+                inject_hook: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -1413,6 +1413,19 @@ mod tests {
                 ops: std::sync::Mutex::new(Vec::new()),
                 fail: Some(reason),
                 key_fail: None,
+                inject_hook: None,
+            })
+        }
+        /// 注入时执行 hook 的假体（F01 提交边界竞态用例）
+        fn ok_with_inject_hook(
+            hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+        ) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                key_fail: None,
+                inject_hook: Some(hook),
             })
         }
         fn recorded(&self) -> Vec<(u32, String)> {
@@ -1421,6 +1434,11 @@ mod tests {
         /// 操作序（"key:esc" / "text:<正文>"）——T9 断言 Esc 先于正文
         fn ops(&self) -> Vec<String> {
             self.ops.lock().unwrap().clone()
+        }
+        fn fire_inject_hook(&self) {
+            if let Some(hook) = &self.inject_hook {
+                hook();
+            }
         }
     }
 
@@ -1431,6 +1449,7 @@ mod tests {
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
             self.ops.lock().unwrap().push(format!("text:{text}"));
+            self.fire_inject_hook();
             match self.fail {
                 Some(e) => Err(e.to_string()),
                 None => Ok(()),
@@ -1446,6 +1465,7 @@ mod tests {
         ) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
             self.ops.lock().unwrap().push(format!("draft:{text}"));
+            self.fire_inject_hook();
             match self.fail {
                 Some(e) => Err(e.to_string()),
                 None => Ok(()),
@@ -1625,25 +1645,10 @@ mod tests {
         )
     }
 
-    /// 带「新鲜快照版本」的完整测试态（F01 竞态用例）：fake `fresh_session_source`
-    /// 每次取快照时把 `version` 原子值写入 queue 的同线程版本槽，模拟生产
-    /// `ensure_fresh → Snapshot.version` 的交接。
-    fn state_full_with_version(
-        sessions: LiveSessions,
-        injector: std::sync::Arc<dyn Injector>,
-        version: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    ) -> crate::remote::server::RemoteState {
-        let mut st = state_full_plain(sessions.clone(), injector);
-        st.fresh_session_source = Box::new(move || {
-            record_fresh_snapshot_version(version.load(std::sync::atomic::Ordering::SeqCst));
-            snapshot_of(&sessions)
-        });
-        st
-    }
-
-    /// 跃迁事件夹具（F01 事件消费路径）：`scan_version` 显式给定——0 = 无版本/积压
-    /// 旧快照派生；`ts` 只作 UI 时钟字段，不参与闸门判定（可任意填「未来」值）。
-    fn transition(sid: &str, from: &str, to: &str, ts: i64, scan_version: u64) -> TransitionEvent {
+    /// 跃迁事件夹具（F01 事件消费路径）：`scan_epoch` 显式给定——0 = 无纪元/
+    /// 注入完成前启动的扫描派生；`ts` 只作 UI 时钟字段，不参与闸门判定（可任意填
+    /// 「未来」值）。
+    fn transition(sid: &str, from: &str, to: &str, ts: i64, scan_epoch: u64) -> TransitionEvent {
         TransitionEvent {
             session_id: sid.into(),
             agent_type: "claude".into(),
@@ -1653,15 +1658,8 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             ts,
-            scan_version,
+            scan_epoch,
         }
-    }
-
-    /// D23 向量通用「派发之后扫描」事件：这些用例的 fake fresh 源不提供版本 →
-    /// 派发边界按 0 降级，故 `scan_version=1` 即大于边界。需要精确版本边界的 F01
-    /// 用例用 [`state_full_with_version`] + 显式版本构造。
-    fn fresh_transition(sid: &str, from: &str, to: &str) -> TransitionEvent {
-        transition(sid, from, to, chrono::Utc::now().timestamp_millis(), 1)
     }
 
     /// 把一批事件经真实 broadcast 通道喂入生产事件消费函数
@@ -2507,6 +2505,7 @@ mod tests {
             ops: std::sync::Mutex::new(Vec::new()),
             fail: None,
             key_fail: Some("Esc 注入失败（假体）"),
+            inject_hook: None,
         });
         let st = state_with(
             vec![sess("s-esc", SessionStatus::Processing, 4246)],
@@ -2760,6 +2759,7 @@ mod tests {
             ops: std::sync::Mutex::new(Vec::new()),
             fail: None,
             key_fail: Some("按键写入失败（假体）"),
+            inject_hook: None,
         });
         let mut s = sess("s-cxf", SessionStatus::Processing, 4272);
         s.agent_type = AgentType::Codex;
@@ -2971,10 +2971,13 @@ mod tests {
     ///
     /// `Waiting` 在本向量里充当「A 回合自然结束、agent 把光标交回输入框」的可输入
     /// 态（对话框在场时由 `dialog_probe` 拦下，见专测）。
-    /// review 修复轮次 2：运行中快照不推进闸门，B 的回合起跑改由**具有新产生序的
-    /// 运行事件**证明（生产唯一证据源）。
+    /// review 修复轮次 2/4：运行中快照不推进闸门，B 的回合起跑改由**扫描纪元晚于
+    /// 派发提交边界**的运行事件证明（生产唯一证据源）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_terminal_vector_relays_one_item_per_natural_turn() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-d23vec", SessionStatus::Processing, 90)]);
         let st = std::sync::Arc::new(state_full(
@@ -3045,7 +3048,13 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "运行中零出站");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23vec", "waiting", "processing")],
+            vec![transition(
+                "s-d23vec",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
 
@@ -3070,10 +3079,14 @@ mod tests {
     }
 
     /// 状态边沿矩阵：派发后 **任何可输入态**（Waiting / Idle / Finished）都不是新的
-    /// 自然终态——直到出现该条开启的回合的运行事件（新产生序）后再回到可输入态。
+    /// 自然终态——直到出现该条开启的回合的运行事件（扫描纪元晚于提交边界）后再
+    /// 回到可输入态。
     /// 同时钉住：运行中三态的任一**事件**都足以构成「回合已起跑」证据（快照不算）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_all_input_ready_states_share_one_terminal_budget() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-d23edges", SessionStatus::Waiting, 83)]);
         let st = std::sync::Arc::new(state_full(
@@ -3106,14 +3119,20 @@ mod tests {
         }
         assert_eq!(fake.recorded().len(), 1, "零额外出站");
 
-        // 任一运行中**事件**（新产生序）= 回合已起跑 → 其后的可输入态才是新自然终态；
-        // 运行中快照本身不推进（先钉住这一点）
+        // 任一运行中**事件**（扫描纪元晚于提交边界）= 回合已起跑 → 其后的可输入态
+        // 才是新自然终态；运行中快照本身不推进（先钉住这一点）
         set_status(&live, "s-d23edges", SessionStatus::Thinking);
         assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Deferred);
         assert_eq!(fake.recorded().len(), 1, "运行中快照不得推进闸门");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23edges", "waiting", "thinking")],
+            vec![transition(
+                "s-d23edges",
+                "waiting",
+                "thinking",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
         set_status(&live, "s-d23edges", SessionStatus::Finished);
@@ -3199,7 +3218,10 @@ mod tests {
     /// 显式插队（jump）也占位当前终态：插队条开启的回合自然结束前，自动接力不得
     /// 派队首；该回合起跑（运行事件）并结束后才按 FIFO 派下一条。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_manual_jump_consumes_terminal_until_its_turn_ends() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-d23jmp", SessionStatus::Processing, 85)]);
         let st = std::sync::Arc::new(state_full(
@@ -3236,7 +3258,13 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "运行中快照不得推进闸门");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23jmp", "waiting", "thinking")],
+            vec![transition(
+                "s-d23jmp",
+                "waiting",
+                "thinking",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
         set_status(&live, "s-d23jmp", SessionStatus::Idle);
@@ -3286,7 +3314,10 @@ mod tests {
     /// 失败的一次自动派发也算消费终态：失败条目退出 pending（不自动重发），但后继
     /// 不得借同一终态的重复唤醒派出；下一次自然终态（运行事件 → 可输入）才尝试后继。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_failed_attempt_consumes_terminal_without_relay() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::failing("定位终端失败：pid 不存在");
         let live = live_sessions(vec![sess("s-d23fail", SessionStatus::Waiting, 87)]);
         let st = std::sync::Arc::new(state_full(
@@ -3325,7 +3356,13 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "运行中快照不得推进闸门");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23fail", "waiting", "processing")],
+            vec![transition(
+                "s-d23fail",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
         set_status(&live, "s-d23fail", SessionStatus::Waiting);
@@ -3343,7 +3380,10 @@ mod tests {
     /// 显式发送（session-send 入队后直发）不是自动接力：不受闸门限制（D23 非运行
     /// 主按钮 = 发送），但同样消费当前终态——其后的自动唤醒不得在同一终态派后继。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_explicit_send_bypasses_gate_but_consumes_terminal() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-d23exp", SessionStatus::Waiting, 88)]);
         let st = std::sync::Arc::new(state_full(
@@ -3376,7 +3416,13 @@ mod tests {
         assert_eq!(fake.recorded().len(), 2, "运行中快照不得推进闸门");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23exp", "waiting", "processing")],
+            vec![transition(
+                "s-d23exp",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
         set_status(&live, "s-d23exp", SessionStatus::Waiting);
@@ -3388,7 +3434,10 @@ mod tests {
     /// 只有发送能力、打断未验证的来源（kimi = QueueOnly）：逐回合自动接力同样
     /// 生效，但**绝不新增终止/控制键**（出站只有正文）。不扩大发送/终止能力。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn d23_kimi_auto_relay_is_send_only() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let inj = FakeInjector::ok();
         let live = live_sessions(vec![sess_kimi("s-d23km", SessionStatus::Processing, 89)]);
         let st = std::sync::Arc::new(state_full(
@@ -3419,7 +3468,13 @@ mod tests {
         assert_eq!(inj.ops().len(), 1, "运行中快照不得推进闸门");
         feed_events(
             &st,
-            vec![fresh_transition("s-d23km", "waiting", "processing")],
+            vec![transition(
+                "s-d23km",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
         )
         .await;
         set_status(&live, "s-d23km", SessionStatus::Waiting);
@@ -3437,34 +3492,33 @@ mod tests {
     // 通道里 A 的旧「运行中」事件会把 `AwaitingTurnStart` 推进为 `AwaitingTerminal`，
     // 随后 A 的旧「可输入」事件就把 C 也派出去。本组用例一律走**生产事件消费函数**
     // [`consume_event_batch`]（真实 broadcast 通道 + try_recv 排空路径，不是只测
-    // `flush_one_auto`）。review 修复轮次 3 控制者裁决：闸门**只接受事件归属的扫描
-    // 快照版本**（`TransitionEvent.scan_version`，diff 时由 watcher 从 `snap.version`
-    // 传入），墙钟 `ts` 只作 UI；快照/扫表不再推进闸门。旧事件的判据是
-    // `scan_version ≤ 派发边界`（无论 ts 多新、无论何时广播），只有派发之后快照产生
-    // 的新版本事件才能推进闸门/入批——B 真正起跑并自然结束后 C 恰派一次。
+    // `flush_one_auto`）。review 修复轮次 4 控制者裁决：闸门**只接受事件归属的扫描
+    // 启动纪元**（`TransitionEvent.scan_epoch`，diff 时由 watcher 从 `snap.epoch`
+    // 传入），且派发边界 = **正文注入写入成功返回后**读到的 `scan_bus::scan_epoch()`。
+    // 注入前/注入中启动的扫描（纪元 ≤ 边界）派生的事件全部拒绝；只有注入完成后新
+    // 启动的扫描（纪元更大）看到 B 的运行/自然终态才放行 C。墙钟 `ts` 只作 UI；
+    // 快照/扫表不推进闸门。
 
-    /// F01 主场景（生产式非零版本）：A 运行中入队 B/C → 启动对账用版本 2 的新鲜快照
-    /// 在 A 的可输入终态上派 B（派发边界 = 2）。随后消费 A 的旧运行/旧可输入事件
-    /// （scan_version=1/2，ts 故意取未来）→ 只应有 B。重复旧事件、60s 扫表、再次
-    /// 启动对账仍只有 B；B 的新运行事件（版本 4 > 边界）→ 旧 A 可输入事件（版本 2）
-    /// 仍不得派 C → B 的新可输入事件（版本 5 > 边界）→ C 恰派一次。
+    /// F01 主场景（显式扫描纪元）：A 运行中入队 B/C → 启动对账在 A 的可输入终态上
+    /// 派 B（决策/提交边界 = 10）。随后消费 A 的旧运行/旧可输入事件（纪元 9/10，
+    /// ts 故意取未来）→ 只应有 B。重复旧事件、60s 扫表、再次启动对账仍只有 B；
+    /// B 的新运行事件（纪元 11 > 边界）→ 旧 A 可输入事件（纪元 10）仍不得派 C →
+    /// B 的新可输入事件（纪元 12 > 边界）→ C 恰派一次。
     /// 断言实际出站正文/次数、队列 pending 内容与审计条数。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn f01_backlog_events_do_not_relay_second_auto_dispatch() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-f01", SessionStatus::Processing, 91)]);
-        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2));
-        let st = std::sync::Arc::new(state_full_with_version(
-            live.clone(),
-            fake.clone(),
-            version.clone(),
-        ));
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01", "B 首条");
             enq(c, "s-f01", "C 次条");
         });
 
-        // A 的自然终态（快照可输入）→ 启动对账派 B；边界 = 本次决策快照版本 2
+        // A 的自然终态（快照可输入）→ 启动对账派 B；提交边界 = 当前纪元 10
         set_status(&live, "s-f01", SessionStatus::Waiting);
         reconcile_once(&st);
         assert_eq!(
@@ -3479,21 +3533,21 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1, "B 恰一条审计");
 
-        // 旧 A 事件：版本 1（运行）/2（就绪），ts 取「未来 1 小时」——均 ≤ 边界 2，
-        // 闸门只认扫描版本，旧事件不得推进也不得入批（旧实现按 ts 会派 C）
+        // 旧 A 事件：纪元 9（运行）/10（就绪），ts 取「未来 1 小时」——均 ≤ 边界 10，
+        // 闸门只认扫描纪元，旧事件不得推进也不得入批（按 ts 的旧实现会派 C）
         let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
         feed_events(
             &st,
             vec![
-                transition("s-f01", "waiting", "processing", future_ts, 1),
-                transition("s-f01", "processing", "waiting", future_ts, 2),
+                transition("s-f01", "waiting", "processing", future_ts, 9),
+                transition("s-f01", "processing", "waiting", future_ts, 10),
             ],
         )
         .await;
         assert_eq!(
             fake.recorded(),
             vec![(91u32, "B 首条".to_string())],
-            "积压旧事件（版本 ≤ 边界）不得把 C 派出去（实际出站正文与次数）"
+            "积压旧事件（纪元 ≤ 边界）不得把 C 派出去（实际出站正文与次数）"
         );
         assert_eq!(
             pending_contents(&st, "s-f01"),
@@ -3507,8 +3561,8 @@ mod tests {
             feed_events(
                 &st,
                 vec![
-                    transition("s-f01", "waiting", "processing", future_ts, 1),
-                    transition("s-f01", "processing", "waiting", future_ts, 2),
+                    transition("s-f01", "waiting", "processing", future_ts, 9),
+                    transition("s-f01", "processing", "waiting", future_ts, 10),
                 ],
             )
             .await;
@@ -3523,23 +3577,24 @@ mod tests {
         assert_eq!(pending_contents(&st, "s-f01"), vec!["C 次条".to_string()]);
         assert_eq!(audit_count(&st), 1);
 
-        // B 真正起跑：版本 4 的运行事件（> 边界 2）→ 闸门放行到 AwaitingTerminal
+        // B 真正起跑：纪元 11 的运行事件（> 边界 10）→ 闸门放行到 AwaitingTerminal
         // （运行事件本身不投递；ts 无关）
+        crate::adapter::scan_bus::set_scan_epoch_for_test(11);
         feed_events(
             &st,
-            vec![transition("s-f01", "waiting", "processing", future_ts, 4)],
+            vec![transition("s-f01", "waiting", "processing", future_ts, 11)],
         )
         .await;
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
 
         // Important 2（review 轮次 1）：闸门此刻已**合法**推进到 AwaitingTerminal，
-        // 且快照可输入——重放 A 的旧可输入事件（版本 2 == 边界，不是派发后证据）。
-        // 若可输入事件缺少版本过滤，本事件会直接经「Waiting + AwaitingTerminal」派
+        // 且快照可输入——重放 A 的旧可输入事件（纪元 10 == 边界，不是提交后证据）。
+        // 若可输入事件缺少纪元过滤，本事件会直接经「Waiting + AwaitingTerminal」派
         // C；断言它仍被拒、C 留队（独立验证该过滤）。
         set_status(&live, "s-f01", SessionStatus::Waiting);
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 2)],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 10)],
         )
         .await;
         assert_eq!(
@@ -3550,10 +3605,11 @@ mod tests {
         assert_eq!(pending_contents(&st, "s-f01"), vec!["C 次条".to_string()]);
         assert_eq!(audit_count(&st), 1);
 
-        // B 的自然终态：版本 5 的可输入事件（> 边界）→ C 恰派一次
+        // B 的自然终态：纪元 12 的可输入事件（> 边界）→ C 恰派一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 5)],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 12)],
         )
         .await;
         assert_eq!(
@@ -3577,20 +3633,23 @@ mod tests {
         // 收尾：重复旧事件 + 扫表不得多派
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 2)],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 10)],
         )
         .await;
         sweep_if_pending(&st);
         assert_eq!(fake.recorded().len(), 2, "收尾不得多派");
     }
 
-    /// Critical 1（review 修复轮次 2，轮次 3 保持）：**快照/扫表永不推进闸门**。
+    /// Critical 1（review 修复轮次 2，轮次 3/4 保持）：**快照/扫表永不推进闸门**。
     /// 无论 live 状态是 Processing、`last_activity_at` 多新（这里故意设成 2099），
     /// sweep 都不得推进 `AwaitingTurnStart`；随后读到 Waiting 也不得派 C。只有事件
-    /// 消费路径的运行事件（扫描版本 > 派发边界）能推进；推进后 `sweep_if_pending`
-    /// 仍可在 `AwaitingTerminal` 补投丢失的可输入事件。
+    /// 消费路径的运行事件（扫描纪元 > 派发提交边界）能推进；推进后
+    /// `sweep_if_pending` 仍可在 `AwaitingTerminal` 补投丢失的可输入事件。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn f01_snapshot_never_advances_auto_relay_gate() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-f01snap", SessionStatus::Waiting, 93)]);
         // 活动时间故意取远期未来：证明它完全不参与闸门判定
@@ -3601,7 +3660,7 @@ mod tests {
             enq(c, "s-f01snap", "C 次条");
         });
 
-        // ① A 的 Waiting 快照 → 启动对账派 B（记录派发序号边界）
+        // ① A 的 Waiting 快照 → 启动对账派 B（记录派发提交纪元边界 = 2）
         reconcile_once(&st);
         assert_eq!(
             fake.recorded(),
@@ -3633,11 +3692,19 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1, "快照零出站 = 零新审计");
 
-        // ④ 只有事件能推进：新扫描版本的运行事件 → 闸门 AwaitingTerminal；
-        // 此时 sweep（Waiting）作为「丢失可输入事件」的补投路径派 C 恰一次
+        // ④ 只有事件能推进：纪元 3（提交后新启动的扫描）的运行事件 → 闸门
+        // AwaitingTerminal；此时 sweep（Waiting）作为「丢失可输入事件」的补投路径
+        // 派 C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         feed_events(
             &st,
-            vec![fresh_transition("s-f01snap", "waiting", "processing")],
+            vec![transition(
+                "s-f01snap",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                3,
+            )],
         )
         .await;
         sweep_if_pending(&st);
@@ -3654,26 +3721,24 @@ mod tests {
         assert_eq!(fake.recorded().len(), 2, "收尾不得多派");
     }
 
-    /// **关键竞态（review 修复轮次 3）**：watcher 持旧快照版本 2 被挂起，B 的派发
-    /// 决策用新鲜快照版本 3（边界 3）；恢复广播后 `diff_transitions(..., 2)` 产出
-    /// A 的旧运行/就绪事件——版本 2 ≤ 3 全部拒绝，C 留队。随后版本 4 的 B 运行事件
-    /// → 版本 5 的 B 就绪事件 → C 恰一次。
+    /// **关键竞态 A（review 修复轮次 3/4）**：watcher 持旧快照纪元 2 被挂起，B 的
+    /// 派发提交边界 = 纪元 3；恢复广播后 `diff_transitions(..., 2)` 产出 A 的旧运行/
+    /// 就绪事件——纪元 2 ≤ 3 全部拒绝，C 留队。随后纪元 4 的 B 运行事件 → 纪元 5
+    /// 的 B 就绪事件 → C 恰一次。
     #[tokio::test]
-    async fn f01_stale_scan_version_race_does_not_relay() {
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_stale_scan_epoch_race_does_not_relay() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-f01race", SessionStatus::Waiting, 95)]);
-        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3));
-        let st = std::sync::Arc::new(state_full_with_version(
-            live.clone(),
-            fake.clone(),
-            version.clone(),
-        ));
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01race", "B 首条");
             enq(c, "s-f01race", "C 次条");
         });
 
-        // 派 B：边界 = 本次决策快照版本 3
+        // 派 B：派发提交边界 = 当前扫描纪元 3
         assert_eq!(flush_one_auto(&st, "s-f01race"), FlushOutcome::Sent);
         assert_eq!(fake.recorded(), vec![(95u32, "B 首条".to_string())]);
         assert_eq!(
@@ -3682,7 +3747,7 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1);
 
-        // watcher 挂起时持有的旧快照版本 2：恢复后用该版本 diff 出 A 的旧事件
+        // watcher 挂起时持有的旧快照纪元 2：恢复后用该纪元 diff 出 A 的旧事件
         let old_running = crate::remote::watcher::diff_transitions(
             &[sess("s-f01race", SessionStatus::Waiting, 95)],
             &[sess("s-f01race", SessionStatus::Processing, 95)],
@@ -3697,13 +3762,13 @@ mod tests {
         );
         assert_eq!(old_running.len(), 1, "旧快照 diff 必须产出运行事件");
         assert_eq!(old_ready.len(), 1, "旧快照 diff 必须产就绪事件");
-        assert_eq!(old_running[0].scan_version, 2);
-        assert_eq!(old_ready[0].scan_version, 2);
+        assert_eq!(old_running[0].scan_epoch, 2);
+        assert_eq!(old_ready[0].scan_epoch, 2);
         feed_events(&st, vec![old_running[0].clone(), old_ready[0].clone()]).await;
         assert_eq!(
             fake.recorded(),
             vec![(95u32, "B 首条".to_string())],
-            "旧快照版本 2 派生的事件不得派 C（即使它们直到派 B 后才广播）"
+            "旧快照纪元 2 派生的事件不得派 C（即使它们直到派 B 后才广播）"
         );
         assert_eq!(
             pending_contents(&st, "s-f01race"),
@@ -3711,7 +3776,8 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1);
 
-        // B 真正起跑（版本 4 > 3）→ 自然结束（版本 5 > 3）→ C 恰一次
+        // B 真正起跑（纪元 4 > 3）→ 自然结束（纪元 5 > 3）→ C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(4);
         feed_events(
             &st,
             vec![transition(
@@ -3724,6 +3790,7 @@ mod tests {
         )
         .await;
         set_status(&live, "s-f01race", SessionStatus::Waiting);
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
         feed_events(
             &st,
             vec![transition(
@@ -3738,17 +3805,336 @@ mod tests {
         assert_eq!(
             fake.recorded(),
             vec![(95u32, "B 首条".to_string()), (95u32, "C 次条".to_string())],
-            "新扫描版本的事件才放行 C"
+            "提交后新启动扫描的事件才放行 C"
         );
         assert!(pending_contents(&st, "s-f01race").is_empty());
         assert_eq!(audit_count(&st), 2);
     }
 
-    /// `scan_version == dispatch_scan_version` 不得推进；`0` 兼容值不能推进已有
+    /// **关键竞态 B（review 修复轮次 4 主裁决）**：派发边界必须晚于注入写入。
+    ///
+    /// 时序：决策/占位 epoch=3 → **注入过程中**新扫描启动（epoch=4，读到注入前旧
+    /// 状态）→ 正文注入成功返回后才提交边界 → 提交读到 epoch=4。此后消费该旧扫描
+    /// 派生的 epoch=4 运行/就绪事件：`4 > 4` 不成立 → 全部拒绝，C 留队、只有 B、
+    /// 审计 1。随后 epoch=5 的扫描看到 B 运行 → epoch=6 的扫描看到 B 自然结束 →
+    /// C 恰派一次、审计 2、pending 空。
+    ///
+    /// 若把边界取在 claim 时刻（3）而非注入提交后（4），epoch=4 的旧事件会通过闸门
+    /// 提前派 C（本用例的 RED 形态）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_pre_injection_scan_epoch_does_not_open_relay() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        // 注入写入过程中的竞态：扫描在注入完成前启动（纪元 4），只推进一次
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = fired.clone();
+        let fake = FakeInjector::ok_with_inject_hook(std::sync::Arc::new(move || {
+            if !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                crate::adapter::scan_bus::set_scan_epoch_for_test(4);
+            }
+        }));
+        let live = live_sessions(vec![sess("s-f01epoch", SessionStatus::Waiting, 98)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-f01epoch", "B 首条");
+            enq(c, "s-f01epoch", "C 次条");
+        });
+
+        // 启动对账派 B：claim 占位 epoch=3，注入中扫描启动到 4，成功后提交边界=4
+        reconcile_once(&st);
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "注入钩子必须已推进扫描纪元（模拟注入过程中启动的扫描）"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(98u32, "B 首条".to_string())],
+            "启动对账恰派 B"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01epoch"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        // 注入完成前启动的扫描（epoch=4）派生的事件：即使「运行 → 就绪」齐全也
+        // 不得推进闸门/触发后继（它们读到的可能是注入前的旧状态）
+        let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        feed_events(
+            &st,
+            vec![
+                transition("s-f01epoch", "waiting", "processing", future_ts, 4),
+                transition("s-f01epoch", "processing", "waiting", future_ts, 4),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(98u32, "B 首条".to_string())],
+            "epoch == 提交边界（注入中启动的扫描）不得派 C"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01epoch"),
+            vec!["C 次条".to_string()],
+            "C 必须仍在 pending"
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        // 重复旧事件 + 扫表 + 对账：仍只有 B
+        for _ in 0..3 {
+            feed_events(
+                &st,
+                vec![
+                    transition("s-f01epoch", "waiting", "processing", future_ts, 4),
+                    transition("s-f01epoch", "processing", "waiting", future_ts, 4),
+                ],
+            )
+            .await;
+        }
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert_eq!(
+            fake.recorded(),
+            vec![(98u32, "B 首条".to_string())],
+            "重复旧事件 / 扫表 / 对账都不得派 C"
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        // 注入完成之后新启动的扫描：epoch=5 看到 B 运行 → 闸门推进
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
+        set_status(&live, "s-f01epoch", SessionStatus::Processing);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01epoch",
+                "waiting",
+                "processing",
+                future_ts,
+                5,
+            )],
+        )
+        .await;
+        assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
+
+        // epoch=6 看到 B 自然结束 → C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(6);
+        set_status(&live, "s-f01epoch", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01epoch",
+                "processing",
+                "waiting",
+                future_ts,
+                6,
+            )],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(98u32, "B 首条".to_string()), (98u32, "C 次条".to_string())],
+            "B 真正起跑并自然结束后 C 恰派一次"
+        );
+        assert!(
+            pending_contents(&st, "s-f01epoch").is_empty(),
+            "两级派发后队列清空"
+        );
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 20));
+        assert_eq!(audits.len(), 2, "B、C 各一条审计");
+        assert!(
+            audits
+                .iter()
+                .all(|a| a.action == "flush" && a.result == "ok"),
+            "两条审计均为自动接力 flush/ok：{audits:?}"
+        );
+    }
+
+    /// **显式动作与 codex 键序路径同样在注入提交后落边界**（review 修复轮次 4）：
+    /// 两条路径的 claim 占位都早于注入，注入中的扫描会推进 `scan_bus` 纪元；若漏调
+    /// `note_dispatch_committed`，该纪元的事件会被误当「提交后证据」。
+    ///
+    /// - 显式 claude 直发：占位 3 → 注入中扫描到 4 → 提交边界=4；纪元 4 的旧
+    ///   运行/就绪事件不得派后继。
+    /// - codex `DraftTabThenEsc` 插队：占位 10 → 注入中扫描到 11 → 提交边界=11；
+    ///   纪元 11 的旧事件不得派后继。两条路径随后都由更大的纪元事件正常接力。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_explicit_and_codex_paths_commit_after_inject() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // ① 显式 claude 直发（jump=true）：提交边界必须晚于注入中启动的扫描
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = fired.clone();
+        let fake = FakeInjector::ok_with_inject_hook(std::sync::Arc::new(move || {
+            if !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                crate::adapter::scan_bus::set_scan_epoch_for_test(4);
+            }
+        }));
+        let live = live_sessions(vec![sess("s-f01expj", SessionStatus::Processing, 99)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let b_id = st.store.with(|c| {
+            let b = enq(c, "s-f01expj", "B 首条");
+            enq(c, "s-f01expj", "C 次条");
+            b
+        });
+        let b_item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, b_id))
+            .expect("显式派发目标行必须可取");
+        assert_eq!(
+            flush_given_if_pending(st.as_ref(), &b_item, true),
+            FlushOutcome::Sent
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "显式路径的注入钩子必须已推进扫描纪元"
+        );
+        assert_eq!(fake.recorded(), vec![(99u32, "B 首条".to_string())]);
+        // 显式派发后终端回到可输入态；注入完成前启动的扫描（epoch=4）若被当作
+        // 证据，其运行+就绪事件会直接派 C——提交边界=4 时两条都应被拒
+        set_status(&live, "s-f01expj", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![
+                transition("s-f01expj", "waiting", "processing", now, 4),
+                transition("s-f01expj", "processing", "waiting", now, 4),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(99u32, "B 首条".to_string())],
+            "显式派发后：注入中启动的扫描（epoch == 提交边界）不得派后继"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01expj"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+        // 提交后新启动扫描：epoch=5 运行 → epoch=6 自然终态 → C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
+        set_status(&live, "s-f01expj", SessionStatus::Processing);
+        feed_events(
+            &st,
+            vec![transition("s-f01expj", "waiting", "processing", now, 5)],
+        )
+        .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(6);
+        set_status(&live, "s-f01expj", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition("s-f01expj", "processing", "waiting", now, 6)],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(99u32, "B 首条".to_string()), (99u32, "C 次条".to_string())],
+            "显式派发条回合结束后自动接力后继"
+        );
+        assert_eq!(audit_count(&st), 2);
+
+        // ② codex DraftTabThenEsc（jump=true）：Tab/Esc 成功返回后才提交边界
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
+        let fired2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired2_hook = fired2.clone();
+        let fake2 = FakeInjector::ok_with_inject_hook(std::sync::Arc::new(move || {
+            if !fired2_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                crate::adapter::scan_bus::set_scan_epoch_for_test(11);
+            }
+        }));
+        let mut codex_session = sess("s-f01cxj", SessionStatus::Processing, 100);
+        codex_session.agent_type = AgentType::Codex;
+        let live2 = live_sessions(vec![codex_session]);
+        let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
+        let b2_id = st2.store.with(|c| {
+            let b = inject_queue::enqueue_conn(
+                c,
+                "s-f01cxj",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "B 首条",
+                1000,
+            );
+            inject_queue::enqueue_conn(c, "s-f01cxj", "codex", "dev-1", "测试设备", "C 次条", 1000);
+            b
+        });
+        let b2_item = st2
+            .store
+            .with(|c| inject_queue::get_conn(c, b2_id))
+            .expect("codex 插队目标行必须可取");
+        assert_eq!(
+            flush_given_if_pending(st2.as_ref(), &b2_item, true),
+            FlushOutcome::Sent
+        );
+        assert!(
+            fired2.load(std::sync::atomic::Ordering::SeqCst),
+            "codex 路径的注入钩子必须已推进扫描纪元"
+        );
+        assert!(
+            fake2
+                .ops()
+                .starts_with(&["draft:B 首条".to_string(), "key:tab".to_string()]),
+            "codex 必须走 DraftTabThenEsc：{:?}",
+            fake2.ops()
+        );
+        // 派发后终端回到可输入态；注入完成前启动的扫描（epoch=11）事件不得派 C
+        set_status(&live2, "s-f01cxj", SessionStatus::Waiting);
+        feed_events(
+            &st2,
+            vec![
+                transition("s-f01cxj", "waiting", "processing", now, 11),
+                transition("s-f01cxj", "processing", "waiting", now, 11),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake2.recorded(),
+            vec![(100u32, "B 首条".to_string())],
+            "codex 派发后：注入中启动的扫描（epoch == 提交边界）不得派后继"
+        );
+        assert_eq!(
+            pending_contents(&st2, "s-f01cxj"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st2), 1);
+        // 提交后新启动扫描：epoch=12 运行 → epoch=13 自然终态 → C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        set_status(&live2, "s-f01cxj", SessionStatus::Processing);
+        feed_events(
+            &st2,
+            vec![transition("s-f01cxj", "waiting", "processing", now, 12)],
+        )
+        .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(13);
+        set_status(&live2, "s-f01cxj", SessionStatus::Waiting);
+        feed_events(
+            &st2,
+            vec![transition("s-f01cxj", "processing", "waiting", now, 13)],
+        )
+        .await;
+        assert_eq!(
+            fake2.recorded(),
+            vec![
+                (100u32, "B 首条".to_string()),
+                (100u32, "C 次条".to_string())
+            ],
+            "codex 派发条回合结束后自动接力后继"
+        );
+        assert_eq!(audit_count(&st2), 2);
+    }
+
+    /// `scan_epoch == dispatch_scan_epoch` 不得推进；`0` 兼容值不能推进已有
     /// 派发记忆的闸门；`ReadyForTerminal` 首条终态例外仍保留。
     #[tokio::test]
-    async fn f01_scan_version_zero_and_equality_do_not_advance() {
-        // ① 边界 0（fake 源不提供版本＝降级）：版本 0 的可输入事件可作为首条终态
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_scan_epoch_zero_and_equality_do_not_advance() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        // ① 边界 0：纪元 0 的可输入事件可作为首条终态
+        crate::adapter::scan_bus::set_scan_epoch_for_test(0);
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-f01zero", SessionStatus::Waiting, 96)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
@@ -3765,9 +4151,9 @@ mod tests {
         assert_eq!(
             fake.recorded(),
             vec![(96u32, "B 首条".to_string())],
-            "ReadyForTerminal 首条终态例外：版本 0 也可派 B"
+            "ReadyForTerminal 首条终态例外：纪元 0 也可派 B"
         );
-        // 已派发（边界 0）：版本 0 运行/就绪不得推进/入批（0 > 0 为假）
+        // 已派发（提交边界 0）：纪元 0 运行/就绪不得推进/入批（0 > 0 为假）
         feed_events(
             &st,
             vec![
@@ -3779,39 +4165,37 @@ mod tests {
         assert_eq!(
             fake.recorded(),
             vec![(96u32, "B 首条".to_string())],
-            "版本 0 不得推进已有派发记忆的闸门"
+            "纪元 0 不得推进已有派发记忆的闸门"
         );
         assert_eq!(
             pending_contents(&st, "s-f01zero"),
             vec!["C 次条".to_string()]
         );
         assert_eq!(audit_count(&st), 1);
-        // 版本 1 > 边界 0：运行 → 可输入 → C 恰一次
+        // 纪元 1（运行）→ 纪元 2（可输入）均 > 边界 0 → C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         feed_events(
             &st,
             vec![transition("s-f01zero", "waiting", "processing", now, 1)],
         )
         .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st,
-            vec![transition("s-f01zero", "processing", "waiting", now, 1)],
+            vec![transition("s-f01zero", "processing", "waiting", now, 2)],
         )
         .await;
         assert_eq!(
             fake.recorded(),
             vec![(96u32, "B 首条".to_string()), (96u32, "C 次条".to_string())],
-            "大于边界的新版本事件正常放行"
+            "大于边界的新纪元事件正常放行"
         );
 
-        // ② 等值边界：新鲜快照版本 2 → 派发边界 2；版本 2 的事件不得推进
+        // ② 等值边界：派发提交纪元 2 → 边界 2；纪元 2 的事件不得推进
+        crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake2 = FakeInjector::ok();
         let live2 = live_sessions(vec![sess("s-f01eq", SessionStatus::Waiting, 97)]);
-        let version2 = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2));
-        let st2 = std::sync::Arc::new(state_full_with_version(
-            live2.clone(),
-            fake2.clone(),
-            version2.clone(),
-        ));
+        let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
         st2.store.with(|c| {
             enq(c, "s-f01eq", "B 首条");
             enq(c, "s-f01eq", "C 次条");
@@ -3829,22 +4213,24 @@ mod tests {
         assert_eq!(
             fake2.recorded(),
             vec![(97u32, "B 首条".to_string())],
-            "scan_version == dispatch_scan_version 不得推进/入批"
+            "scan_epoch == dispatch_scan_epoch 不得推进/入批"
         );
         assert_eq!(
             pending_contents(&st2, "s-f01eq"),
             vec!["C 次条".to_string()]
         );
         assert_eq!(audit_count(&st2), 1);
-        // 版本 3 > 边界 2：运行 → 可输入 → C 恰一次
+        // 纪元 3 > 边界 2（运行）→ 纪元 4（可输入）→ C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         feed_events(
             &st2,
             vec![transition("s-f01eq", "waiting", "processing", now, 3)],
         )
         .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(4);
         feed_events(
             &st2,
-            vec![transition("s-f01eq", "processing", "waiting", now, 3)],
+            vec![transition("s-f01eq", "processing", "waiting", now, 4)],
         )
         .await;
         assert_eq!(
