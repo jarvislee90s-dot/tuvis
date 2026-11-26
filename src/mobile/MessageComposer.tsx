@@ -797,7 +797,14 @@ export default function MessageComposer({
   // D8 排队列 3s 轮询（复用既有 3s 通道，不另起轮询）：有排队回执 **或** 列表非空
   // 即持续；列表变空（且无排队回执）→ 停轮询。依赖是布尔量而非列表本体——位次
   // 变化/整表覆盖不重建定时器。setReceipt 用函数式更新且未变时返回原引用
-  const queueTracked = receipt?.kind === "queued" || queueItems.length > 0;
+  //
+  // **R01 修复轮 2（Important 3）**：`unavailable` 也必须在追踪集合内。后端已把
+  // 该条**保留在队列**（held/reserved/unknown），但此时本地往往还没有它（我们特意
+  // 不乐观造 pending 行）。若首次重拉失败或返回空，`queueItems` 仍为空 → 轮询不启动
+  // → 用户既看不到这行、也点不到撤回/编辑，等于把一条真实存在的消息藏起来了。
+  // 只要回执指向某条目（queued 或 unavailable），就持续轮询直到权威列表对账。
+  const queueTracked =
+    receipt?.kind === "queued" || receipt?.kind === "unavailable" || queueItems.length > 0;
   useEffect(() => {
     if (!queueTracked) return;
     // I2：换会话/停轮询触发 effect 重建时置 false——此前会话的在途 tick 响应

@@ -6432,6 +6432,87 @@ mod tests {
         );
     }
 
+    /// **R01 修复轮 2（Important 2）：已有 B 在队且 B 占位失败时，发送 C 必须回
+    /// queued（C 只是正常排队），不得把 B 的 unavailable 套在 C 上。**
+    ///
+    /// 形态：`/session-send` 先入队 C，再尝试直发——但领的是**队首 B**。若把结果
+    /// 无条件套给 C，前端会把 C 标成不可用/待人工处理，而 C 其实好好排在队尾。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_returns_queued_when_held_attempt_belongs_to_earlier_item() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 只阻止「写入占位」：让队首 B 的 reserve 失败
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        // 先在队里放一条 B（sess_a 可输入，直发会尝试它）
+        let b_id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_a",
+                "claude",
+                "d",
+                "dev",
+                "B 旧条目",
+                1000,
+            )
+        });
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_a","text":"C 新消息"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "queued",
+            "尝试的是更早的 B → 新条目 C 只是排队，必须回 queued：{body}"
+        );
+        let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
+        assert_ne!(c_id, b_id, "回执的 itemId 必须是刚入队的 C");
+
+        // B 被保留（held），C 仍是普通 pending
+        let rows = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_a"));
+        let b = rows.iter().find(|r| r.id == b_id).expect("B 可见");
+        assert_eq!(
+            b.held_reason.as_deref(),
+            Some(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED),
+            "B 是被保留的那条"
+        );
+        let c_row = rows.iter().find(|r| r.id == c_id).expect("C 可见");
+        assert_eq!(c_row.held_reason, None, "C 不得被标成保留");
+        assert_eq!(c_row.dispatch_reserved_at, None);
+        assert_eq!(c_row.failed_reason, None, "C 不得被标成失败");
+        let pending = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_a"));
+        assert_eq!(pending.len(), 1, "C 是唯一可自动派发的行（B 已 held）");
+        assert_eq!(pending[0].id, c_id);
+    }
+
     /// **R01 修复轮 1（Important 3）：reserved 投影必须压过旧 held_reason。**
     /// 显式重试会先占位、行上常仍带上一轮的 held 原因；若 held 优先投影，前端会
     /// 把「正在派发」显示成「可显式重试的保留行」，再点一次就是双投。

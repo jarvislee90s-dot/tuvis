@@ -206,27 +206,41 @@ pub fn mark_held_conn(
     token: Option<&str>,
 ) -> rusqlite::Result<()> {
     match token {
-        // 两步：held_reason 无条件写（行状态），占位清空只作用于本次 token。
-        // 合成一条 UPDATE 会把两者绑在同一个 WHERE 上——token 不匹配时 held 也写不进，
-        // 输家就无法如实告知「这行现在 held」，前端会看到旧的 pending 形态。
-        Some(token) => conn
-            .execute(
-                "UPDATE inject_queue SET held_reason = ?2 WHERE id = ?1",
+        // **原子转换（R01 修复轮 2，Critical）**：held_reason 与占位释放必须在
+        // 同一条 UPDATE 里、且带 `dispatch_token = ?token` 条件。
+        //
+        // 为什么不能拆两步（上一版写法）：先无条件写 held_reason、再按 token 清占位，
+        // 若第二条匹配 0 行（token 已被他人结算清掉），held_reason 已经写进了
+        // **别人的行**，属于越权改状态。合成一条：要么「本次确实拥有该占位」
+        // （reason 与释放一起落定），要么一行都不写。
+        //
+        // 影响 0 行时返回 `Err(QueryReturnedNoRows)`：调用方（settle）必须据此走
+        // 保守兜底，而不是宣称「已保留成功」。
+        Some(token) => {
+            let affected = conn.execute(
+                "UPDATE inject_queue SET held_reason = ?2, dispatch_reserved_at = NULL, \
+                 dispatch_token = NULL WHERE id = ?1 AND dispatch_token = ?3",
+                params![id, reason, token],
+            )?;
+            if affected == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        }
+        // **无主版本**：只允许「未占位」的行。无 token 意味着调用方不声明任何占位
+        // 所有权（夹具 / 认领前路径），此时若行被别人占着，写 held_reason 就是越权。
+        None => {
+            let affected = conn.execute(
+                "UPDATE inject_queue SET held_reason = ?2, dispatch_reserved_at = NULL, \
+                 dispatch_token = NULL WHERE id = ?1 AND dispatch_reserved_at IS NULL",
                 params![id, reason],
-            )
-            .and_then(|_| {
-                conn.execute(
-                    "UPDATE inject_queue SET dispatch_reserved_at = NULL, dispatch_token = NULL \
-                     WHERE id = ?1 AND dispatch_token = ?2",
-                    params![id, token],
-                )
-            }),
-        None => conn.execute(
-            "UPDATE inject_queue SET held_reason = ?2 WHERE id = ?1",
-            params![id, reason],
-        ),
+            )?;
+            if affected == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        }
     }
-    .map(|_| ())
 }
 
 /// 清除 held（**仅供测试/显式运维**）：生产显式重试不在入口清 held——held 保持到
@@ -378,13 +392,38 @@ pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<
 ///
 /// **R01**：同一条 UPDATE 原子清 `dispatch_reserved_at`——失败行以 failed_reason
 /// 永久退出 pending，占位时间戳不再有语义（留着只是残留）。
-pub fn mark_failed_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
-    conn.execute(
+pub fn mark_failed_conn(
+    conn: &Connection,
+    id: i64,
+    reason: &str,
+    token: &str,
+) -> rusqlite::Result<()> {
+    let affected = conn.execute(
         "UPDATE inject_queue SET failed_reason = ?2, dispatch_reserved_at = NULL, \
-         dispatch_token = NULL WHERE id = ?1",
+         dispatch_token = NULL WHERE id = ?1 AND dispatch_token = ?3",
+        params![id, reason, token],
+    )?;
+    if affected == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// **无主版本**（R01 修复轮 2）：只在**行未被任何人占位**时允许标 failed——即
+/// 「这次失败发生在我认领之前」的路径（reserve 自身写不进去，行仍是纯 pending）。
+///
+/// 若行带着别人的占位，一行不写并报错：把别人正在派发（可能已写正文）的行标成
+/// failed 会隐藏掉那条需要人工核对的行。
+pub fn mark_failed_unowned_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
+    let affected = conn.execute(
+        "UPDATE inject_queue SET failed_reason = ?2 WHERE id = ?1 AND dispatch_reserved_at IS NULL \
+         AND sent_at IS NULL",
         params![id, reason],
-    )
-    .map(|_| ())
+    )?;
+    if affected == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
 }
 
 /// 撤回：仅当 id 属于 session_id 才删，返回是否删到
@@ -486,7 +525,7 @@ mod tests {
     fn mark_failed_records_reason() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        mark_failed_conn(&c, id, "device offline").unwrap();
+        mark_failed_unowned_conn(&c, id, "device offline").unwrap();
         assert!(
             pending_for_session_conn(&c, "s1").is_empty(),
             "已败 行不得再出现在 pending"
@@ -706,7 +745,7 @@ mod tests {
             "sent 行不可认领"
         );
         let id2 = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1001);
-        mark_failed_conn(&c, id2, "failed").unwrap();
+        mark_failed_unowned_conn(&c, id2, "failed").unwrap();
         assert!(
             claim_dispatch_reserved_conn(&c, id2, 3000)
                 .unwrap()
@@ -737,28 +776,73 @@ mod tests {
         assert_eq!(get_conn(&c, id).unwrap().dispatch_reserved_at, Some(2000));
     }
 
-    /// **R01 修复轮 1（Critical）：Held 结算遵守所有权**——token 不匹配时只写
-    /// held_reason，**不动他人占位**（那可能是赢家已写入正文的那条）。
+    /// **R01 修复轮 2（Critical）：Held 结算是原子转换**——token 不匹配时
+    /// **一行都不写**（既不写 held_reason，也不动他人占位）。
+    ///
+    /// 轮次 1 的实现是「held 无条件写 + 占位按 token 清」，看似无害；但若第二条
+    /// UPDATE 匹配 0 行，held_reason 已经写进了**别人的行**——越权改状态。原子转换
+    /// 让「写 held」与「释放本次占位」成为不可分割的一步。
     #[test]
-    fn mark_held_leaves_foreign_reservation_intact() {
+    fn mark_held_with_foreign_token_writes_nothing() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
         let winner = claim_dispatch_reserved_conn(&c, id, 1500)
             .unwrap()
             .expect("夹具占位");
-        mark_held_conn(&c, id, "stop_unconfirmed", Some("loser-token")).unwrap();
+        let before = get_conn(&c, id).unwrap();
+        assert!(
+            mark_held_conn(&c, id, "stop_unconfirmed", Some("loser-token")).is_err(),
+            "token 不匹配必须报错（调用方据此走兜底，不得宣称保留成功）"
+        );
+        assert_eq!(
+            get_conn(&c, id).unwrap(),
+            before,
+            "整行必须原样：held_reason 不得被输家写入，占位与 token 不得被清"
+        );
+        assert_eq!(before.dispatch_token.as_deref(), Some(winner.as_str()));
+    }
+
+    /// **R01 修复轮 2：无主 Held 只允许未占位的行**（否则越权改他人状态）。
+    #[test]
+    fn mark_held_unowned_refuses_reserved_row() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500)
+            .unwrap()
+            .is_some());
+        let before = get_conn(&c, id).unwrap();
+        assert!(mark_held_conn(&c, id, "stop_unconfirmed", None).is_err());
+        assert_eq!(get_conn(&c, id).unwrap(), before);
+        // 未占位的行仍然可以无主标 held（夹具/认领前路径）
+        let free = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1001);
+        mark_held_conn(&c, free, "stop_unconfirmed", None).unwrap();
+        assert_eq!(
+            get_conn(&c, free).unwrap().held_reason.as_deref(),
+            Some("stop_unconfirmed")
+        );
+    }
+
+    /// **R01 修复轮 2：mark_failed 带 token 只认自己的占位；无主版本拒绝被占位行。**
+    #[test]
+    fn mark_failed_token_and_unowned_ownership() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        let token = claim_dispatch_reserved_conn(&c, id, 1500)
+            .unwrap()
+            .expect("夹具占位");
+        // 他人 token：不写
+        let before = get_conn(&c, id).unwrap();
+        assert!(mark_failed_conn(&c, id, "x", "foreign").is_err());
+        assert_eq!(get_conn(&c, id).unwrap(), before);
+        // 无主：被占位 → 拒绝
+        assert!(mark_failed_unowned_conn(&c, id, "x").is_err());
+        assert_eq!(get_conn(&c, id).unwrap(), before);
+        // 自己的 token：成功并清占位
+        mark_failed_conn(&c, id, "own failure", &token).unwrap();
         let row = get_conn(&c, id).unwrap();
-        assert_eq!(
-            row.held_reason.as_deref(),
-            Some("stop_unconfirmed"),
-            "held_reason 是行状态，仍应写入"
-        );
-        assert_eq!(
-            row.dispatch_reserved_at,
-            Some(1500),
-            "他人占位不得被输家清掉（清掉 = 重启后重发）"
-        );
-        assert_eq!(row.dispatch_token.as_deref(), Some(winner.as_str()));
+        assert_eq!(row.failed_reason.as_deref(), Some("own failure"));
+        assert_eq!(row.dispatch_reserved_at, None);
+        assert_eq!(row.dispatch_token, None);
     }
 
     /// **R01：Failed 结算清占位**（失败行以 failed_reason 永久退出 pending，占位不再
@@ -767,10 +851,10 @@ mod tests {
     fn mark_failed_clears_dispatch_reserved() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        assert!(claim_dispatch_reserved_conn(&c, id, 1500)
+        let token = claim_dispatch_reserved_conn(&c, id, 1500)
             .unwrap()
-            .is_some());
-        mark_failed_conn(&c, id, "write failed").unwrap();
+            .expect("夹具占位");
+        mark_failed_conn(&c, id, "write failed", &token).unwrap();
         let row = get_conn(&c, id).unwrap();
         assert_eq!(row.failed_reason.as_deref(), Some("write failed"));
         assert_eq!(row.dispatch_reserved_at, None, "Failed 必须清占位");

@@ -1770,24 +1770,37 @@ pub async fn session_send(
     if !queue_only && input_ready {
         let flush_st = st.clone();
         let flush_sid = sid.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        // **R01 修复轮 2（Important 2）**：必须知道本次实际尝试的是哪一条。
+        // `flush_one` 领的是该会话**队首**——若队列里已有更早的 B，本次尝试的是 B
+        // 而不是刚入队的 C。把「尝试条目」带出来，下方才能把结果归属于正确的行。
+        let dispatch = tokio::task::spawn_blocking(move || {
             // 守卫必须是闭包第一条语句：宿主与投递同栈，handler future 因断连被 drop
             // 也不会提前释放——detached 旧投递全程占位，新触发取不到名额即让位
             let Some(_guard) = crate::inject::queue::try_acquire_inflight(&flush_sid) else {
                 // flush 循环 / detached 旧投递正在投递该会话：本条保持入队（进行中的
                 // 那次已覆盖该会话队首，下一跃迁接力本条），Deferred → 下方 queued 映射
                 // ——不谎报 delivered
-                return crate::inject::queue::FlushOutcome::Deferred;
+                return crate::inject::queue::DispatchResult {
+                    outcome: crate::inject::queue::FlushOutcome::Deferred,
+                    attempted_item_id: None,
+                };
             };
-            crate::inject::queue::flush_one(&flush_st, &flush_sid, false)
+            crate::inject::queue::flush_one_detailed(&flush_st, &flush_sid, false)
         })
         .await
         .unwrap_or_else(|e| {
             log::error!("session-send 直发任务异常: {e}");
-            crate::inject::queue::FlushOutcome::Failed(
-                "RAPI_INTERNAL_TASK: 内部任务异常".to_string(),
-            )
+            crate::inject::queue::DispatchResult {
+                outcome: crate::inject::queue::FlushOutcome::Failed(
+                    "RAPI_INTERNAL_TASK: 内部任务异常".to_string(),
+                ),
+                attempted_item_id: None,
+            }
         });
+        // 本次结果是否「属于刚入队的这条」——只有如此才允许把它套在本条的回执上。
+        // 否则（队首是更早的 B）本条 C 只是**正常排队**：回 queued，绝不错报 unavailable。
+        let owns_result = dispatch.attempted_item_id == Some(item_id);
+        let outcome = dispatch.outcome;
         // P1-4 五态精确映射（D7/T3 增 Submitted）：Sent/Submitted/Failed/
         // Deferred/Suspended → delivered/submitted/failed/queued/queued；守卫忙
         // 让位归 Deferred，与黄态/挂起同臂——单臂收敛（原 handler 帧守卫的
@@ -1852,7 +1865,11 @@ pub async fn session_send(
             // 造一条 pending 行，显示「待发送」并可被自动/手动重试，与后端实际状态
             // （held）不符，也掩盖了写入失败。回 `unavailable` + 稳定原因码，前端按
             // 码映射状态、不置 pending、不提示普通重试。
-            crate::inject::queue::FlushOutcome::Held(reason) => {
+            //
+            // **R01 修复轮 2（Important 2）**：只有本次确实尝试了刚入队的这一条，
+            // 才允许回 unavailable。若队首是更早的 B（本次实际尝试 B），C 自己只是
+            // 正常排队——必须回 queued，否则前端会把 C 标成「不可用/待人工处理」。
+            crate::inject::queue::FlushOutcome::Held(reason) if owns_result => {
                 let pos = st.store.with(|c| {
                     crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
                         .iter()
@@ -1866,6 +1883,28 @@ pub async fn session_send(
                         "itemId": item_id,
                         "position": pos,
                         "reason": reason,
+                    }),
+                )
+            }
+            // Held 但**不是**本次入队的条目被保留（队首是 B）：C 仍在队尾正常排队。
+            // 这条必须走 queued 臂（不写 send 审计，与 Deferred 同口径）。
+            crate::inject::queue::FlushOutcome::Held(reason) => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；队首保留原因={reason}",
+                    dispatch.attempted_item_id
+                );
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "queued",
+                        "itemId": item_id,
+                        "position": pos,
                     }),
                 )
             }

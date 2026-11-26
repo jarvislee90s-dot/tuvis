@@ -616,7 +616,19 @@ pub(crate) fn try_flush(
     item: &QueueRow,
     jump: bool,
 ) -> FlushOutcome {
-    try_flush_with(st, item, jump, None, TurnStopMode::Production, false, false).0
+    try_flush_token(st, item, jump).0
+}
+
+/// 测试专用：同时返回本次认领到的占位 token（`settle` 需要它做所有权条件）。
+/// 直驱 [`try_flush`] + [`settle`] 拆核的用例必须用它——只拿 outcome 会让 settle
+/// 走「无主」分支，与生产路径（`flush_one_full` 内部串联两者）不一致。
+#[cfg(test)]
+pub(crate) fn try_flush_token(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+) -> (FlushOutcome, Option<String>) {
+    try_flush_with(st, item, jump, None, TurnStopMode::Production, false, false)
 }
 
 /// 变体：直发确认轮询窗可覆盖（质量评审 Important 1——测试小超时入口，保持套件
@@ -921,9 +933,13 @@ pub(crate) fn try_flush_with(
                     "F03 插队硬门：Esc 写入失败（pid={}）：{e}——不注入正文，行 held",
                     session.pid
                 );
+                // **占位已持有时必须交回 token（R01 修复轮 2，Critical）**：
+                // settle 要靠它在同一条 UPDATE 里「写 held + 释放自己的占位」。
+                // 回 None 会让 settle 走无主分支——而该行此刻是 reserved，
+                // 无主分支会拒绝写（0 行）→ 行永久卡在 reserved，后继全被阻塞。
                 return (
                     FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string()),
-                    None,
+                    Some(dispatch_token.clone()),
                 );
             }
             Ok(()) => {
@@ -944,7 +960,7 @@ pub(crate) fn try_flush_with(
                         );
                         return (
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
-                            None,
+                            Some(dispatch_token.clone()),
                         );
                     }
                     crate::inject::confirm::TurnStopWait::Unverifiable => {
@@ -955,14 +971,14 @@ pub(crate) fn try_flush_with(
                         );
                         return (
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
-                            None,
+                            Some(dispatch_token.clone()),
                         );
                     }
                     // wait_turn_stopped 只产出上面三态；防御按「未证实」收口
                     crate::inject::confirm::TurnStopWait::NotApplicable => {
                         return (
                             FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
-                            None,
+                            Some(dispatch_token.clone()),
                         );
                     }
                 }
@@ -975,7 +991,10 @@ pub(crate) fn try_flush_with(
                          不注入正文，行 held",
                         session.pid
                     );
-                    return (FlushOutcome::Held(reason.to_string()), None);
+                    return (
+                        FlushOutcome::Held(reason.to_string()),
+                        Some(dispatch_token.clone()),
+                    );
                 }
                 // F03 repair round 3：补扫/目标复核完成后、正文注入前，最终再读
                 // 同一目标一帧——读不到/忙碌态重现/输入行残留都不得写正文。
@@ -985,7 +1004,10 @@ pub(crate) fn try_flush_with(
                          不注入正文，行 held",
                         session.pid
                     );
-                    return (FlushOutcome::Held(reason.to_string()), None);
+                    return (
+                        FlushOutcome::Held(reason.to_string()),
+                        Some(dispatch_token.clone()),
+                    );
                 }
             }
         }
@@ -1522,10 +1544,14 @@ pub(crate) fn settle(
                 item.id,
                 item.session_id
             );
-            // R01 修复轮 1（Critical）：Held 也必须遵守所有权。带 token 时
-            // `mark_held_conn` 只在 `dispatch_token = ?token` 的行上清占位——不会
-            // 清掉赢家的占位。`reserved_token=None` = 本次没认领（且 Held 一定发生
-            // 在认领之后，唯一例外是「认领自身失败」，那种情况没有占位要清）。
+            // R01 修复轮 1/2（Critical）：Held 必须遵守所有权。带 token 时
+            // `mark_held_conn` 是**原子转换**（`SET held_reason=?, dispatch_reserved_at=NULL,
+            // dispatch_token=NULL WHERE id=? AND dispatch_token=?`）——写 held 与释放
+            // 本次占位是同一条 UPDATE，且 token 不匹配时一行都不写（不会越权改别人的行）。
+            //
+            // `reserved_token=None` 只在「认领自身失败」时出现（那时行不是本次占的）；
+            // 此时 mark_held 的无主版本要求行**未被任何占位**，否则 0 行 → 走下面的
+            // 保守兜底（这条路径不会把仍未写入正文的行藏成 failed，见 Important 4）。
             if let Err(e1) = inject_queue::mark_held_conn(conn, item.id, &reason, reserved_token) {
                 // F03 repair round 2/3：**held 写入失败不得回报保留成功**。先降级
                 // mark_failed（退出 pending/visible）；若 failed 也写不进去，DB 行
@@ -1536,7 +1562,36 @@ pub(crate) fn settle(
                     item.id,
                     item.session_id
                 );
-                match inject_queue::mark_failed_conn(conn, item.id, &err_msg) {
+                // **R01 修复轮 2（Important 4）**：正文**未写入**的行不得被藏成
+                // failed 终态——failed 行退出 visible（用户失去撤回/编辑入口），
+                // 而这条消息其实从未发出，把它标成「失败终态」既误导也剥夺处置入口。
+                //
+                // 分两种形态：
+                // - **有 token（本次占着该行）**：库写不进去是存储故障，行仍是
+                //   reserved/可见。**不写 failed**，只进进程内 forced-held 让自动
+                //   路径停手；如实回错误（端点回 failed{error}，前端保留草稿），
+                //   行留在库里等人工撤回/编辑。
+                // - **无 token（认领前失败，行是纯 pending）**：为了让自动路径不再
+                //   反复领它，才允许无主 mark_failed 作为退出 pending 的兜底
+                //   （该函数自带「未被占位」谓词，不会碰别人的行）。
+                if reserved_token.is_some() {
+                    let combined = format!(
+                        "QUEUE_HELD_PERSIST_FAIL: 保留写入失败且本次持有占位（{e1}）——                         该条仍在队列且不会被自动发送，请人工核对后撤回或编辑"
+                    );
+                    log::error!(
+                        "插队保留失败（持占位，item={} session={}）：{combined}——仅进程内强制 held，不改 DB",
+                        item.id,
+                        item.session_id
+                    );
+                    force_hold_item(st, item.id, HELD_REASON_HELD_PERSIST_FAILED);
+                    audit(
+                        conn,
+                        if jump { "jump" } else { "flush" },
+                        &format!("failed:{combined}"),
+                    );
+                    return Err(combined);
+                }
+                match inject_queue::mark_failed_unowned_conn(conn, item.id, &err_msg) {
                     Ok(()) => {
                         clear_forced_held_item(st, item.id);
                         audit(
@@ -1611,7 +1666,14 @@ pub(crate) fn settle(
             }
         }
         FlushOutcome::Failed(e) => {
-            if let Err(pe) = inject_queue::mark_failed_conn(conn, item.id, &e) {
+            // R01 修复轮 2（Critical）：带 token = 本次占着该行 → 原子清本次占位；
+            // 无 token = 认领前失败（行仍是纯 pending）→ 无主版本（自带
+            // `dispatch_reserved_at IS NULL` 谓词，不会碰别人的占位）。
+            let failed_write = match reserved_token {
+                Some(token) => inject_queue::mark_failed_conn(conn, item.id, &e, token),
+                None => inject_queue::mark_failed_unowned_conn(conn, item.id, &e),
+            };
+            if let Err(pe) = failed_write {
                 let err_msg = format!("QUEUE_FAILED_PERSIST_FAIL: 失败状态写入失败：{pe}");
                 force_hold_item(st, item.id, HELD_REASON_HELD_PERSIST_FAILED);
                 audit(conn, "fail", &format!("failed:{err_msg}"));
@@ -1622,6 +1684,21 @@ pub(crate) fn settle(
             Err(e)
         }
     }
+}
+
+/// 一次派发尝试的完整结果（R01 修复轮 2，Important 2）。
+///
+/// **为什么需要 `attempted_item_id`**：`/session-send` 先把消息入队（拿到新 id C），
+/// 再调 [`flush_one`] 尝试直发。但 `flush_one` 领的是**该会话的队首**——若队列里已有
+/// 更早的 B，本次实际尝试的是 B，而不是刚入队的 C。端点若把结果无条件套在 C 上，
+/// 就会出现「B 的占位失败被报成 C 不可用」，前端据此把 C 标成不可用（而 C 其实正常
+/// 排队等待）。把「本次实际尝试的是哪一条」显式带出来，端点才能如实回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchResult {
+    pub outcome: FlushOutcome,
+    /// 本次实际领取并尝试派发的条目 id；`None` = 没有领取任何条目
+    /// （队列空 / 强制 held 阻塞 / 会话不匹配到队首之前就早退）。
+    pub attempted_item_id: Option<i64>,
 }
 
 /// 单次投递内核（显式路径：端点直发 / 插队复用）：jump=true 越过「仍在运行」复核
@@ -1669,6 +1746,7 @@ pub(crate) fn flush_one_with(
         false,
         false,
     )
+    .outcome
 }
 
 /// **D23 自动接力入口**（跃迁事件臂 / 60s 扫表 / 启动对账共用）：与 [`flush_one`]
@@ -1688,6 +1766,7 @@ pub(crate) fn flush_one_auto(
         true,
         false,
     )
+    .outcome
 }
 
 /// 变体（测试专属）：**等回合停的屏源可脚本化**。生产路径一律走
@@ -1724,6 +1803,7 @@ pub(crate) fn flush_one_scripted_with_confirmed(
         false,
         interrupt_confirmed,
     )
+    .outcome
 }
 
 /// [`flush_one`] 的完整形态（参数全开；上面各入口都是它的薄壳）。
@@ -1739,14 +1819,17 @@ pub(crate) fn flush_one_full(
     turn_stop_mode: TurnStopMode,
     auto_relay: bool,
     interrupt_confirmed: bool,
-) -> FlushOutcome {
+) -> DispatchResult {
     // 1) 取队首：短临界区，临界区内只做 SQL（M4 死锁教训；DeviceStore::with 即锁语义）
     let pending = st
         .store
         .with(|conn| inject_queue::next_pending_conn(conn, session_id));
     // 2) 无待发：无可投递亦非失败（编排裁决：与黄态同形 Deferred，端点按 queued 回执）
     let Some(item) = pending else {
-        return FlushOutcome::Deferred;
+        return DispatchResult {
+            outcome: FlushOutcome::Deferred,
+            attempted_item_id: None,
+        };
     };
     // F03 repair round 3：双写失败的强制 held 行——自动路径（事件臂/扫表/对账/
     // session-send 直发）一律 Deferred，且**不跳过它去找后继**。显式 jump 走
@@ -1757,7 +1840,10 @@ pub(crate) fn flush_one_full(
             item.id,
             item.session_id
         );
-        return FlushOutcome::Deferred;
+        return DispatchResult {
+            outcome: FlushOutcome::Deferred,
+            attempted_item_id: Some(item.id),
+        };
     }
     // 3+4) 快照复核 + 注入 + 确认：零 DB 锁（session_source 生产实现内部会锁同一把
     //      全局 DB，锁内调用即自锁死锁——见模块头锁纪律）
@@ -1784,15 +1870,39 @@ pub(crate) fn flush_one_full(
             reserved_token.as_deref(),
         )
     });
+    let attempted_item_id = Some(item.id);
     if let Err(e) = settle_result {
         if matches!(
             outcome,
             FlushOutcome::Held(_) | FlushOutcome::Sent | FlushOutcome::Submitted
         ) {
-            return FlushOutcome::Failed(e);
+            return DispatchResult {
+                outcome: FlushOutcome::Failed(e),
+                attempted_item_id,
+            };
         }
     }
-    outcome
+    DispatchResult {
+        outcome,
+        attempted_item_id,
+    }
+}
+
+/// 直发尝试（端点用）：与 [`flush_one`] 同内核，额外带出「本次实际尝试的条目 id」。
+pub fn flush_one_detailed(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    jump: bool,
+) -> DispatchResult {
+    flush_one_full(
+        st,
+        session_id,
+        jump,
+        None,
+        TurnStopMode::Production,
+        false,
+        false,
+    )
 }
 
 /// 指定条目投递内核（session-queue/jump 端点用）：插队语义允许点名队列中（含 held）
@@ -2894,10 +3004,12 @@ mod tests {
             inject_queue::next_pending_conn(c, "s-wait").unwrap()
         });
 
+        let (outcome, token) = try_flush_token(&st, &item, false);
         assert_eq!(
-            try_flush(&st, &item, false),
+            outcome,
             FlushOutcome::Failed("定位终端失败：pid 不存在".to_string())
         );
+        assert!(token.is_some(), "注入失败发生在认领之后 → 必须带回 token");
         assert!(
             st.store
                 .with(|c| settle(
@@ -2906,7 +3018,7 @@ mod tests {
                     &item,
                     false,
                     FlushOutcome::Failed("定位终端失败：pid 不存在".to_string()),
-                    None,
+                    token.as_deref(),
                 ))
                 .is_err(),
             "注入失败返回 Err(原因)（端点失败回执数据源）"
@@ -4049,7 +4161,7 @@ mod tests {
             .find(|row| row.id == b_id)
             .expect("held 行必须可见");
         assert_eq!(
-            flush_given_if_visible_confirmed(st.as_ref(), &b_item, true, true),
+            flush_given_if_visible_confirmed(&st, &b_item, true, true),
             FlushOutcome::Sent
         );
         assert_eq!(
@@ -4552,6 +4664,174 @@ mod tests {
             Some(HELD_REASON_RESERVE_PERSIST_FAILED)
         );
         assert_eq!(row.dispatch_reserved_at, None);
+    }
+
+    /// **R01 修复轮 2（Critical）：占位后走到 Esc 硬门 → held 落库 + 本次占位与
+    /// token 一并清空 + 后继不被永久卡住；他人 token 不动。**
+    ///
+    /// 这是「占位后所有结算必须带 token」的主验收：Esc 写失败发生在**认领之后**，
+    /// 结算必须用本次 token 做原子转换（写 held + 释放自己的占位）。若早退回 None，
+    /// 无主分支会因行仍 reserved 而 0 行 → 行永久卡在 reserved、C 永远派不出去。
+    #[test]
+    fn esc_hard_gate_after_reserve_clears_own_token_and_unblocks_successor() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let (b_id, c_id) = store.with(|c| {
+            (
+                enq(c, "s-r01escownership", "B 运行中插队"),
+                enq(c, "s-r01escownership", "C 后继"),
+            )
+        });
+        // Esc 恒失败（运行中 claude 的 Esc 前置路径）
+        let fake = FakeInjector::failing_key("esc");
+        let live = live_sessions(vec![sess(
+            "s-r01escownership",
+            SessionStatus::Processing,
+            2621,
+        )]);
+        let mut st = state_full_plain(live.clone(), fake.clone());
+        st.store = store.clone();
+        let (mode, _frames) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+
+        assert_eq!(
+            flush_one_scripted_with_confirmed(&st, "s-r01escownership", true, mode, true),
+            FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string())
+        );
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // B：held 落库、占位与 token 均被本次认领原子清空
+        let b = store
+            .with(|c| inject_queue::get_conn(c, b_id))
+            .expect("B 行保留");
+        assert_eq!(
+            b.held_reason.as_deref(),
+            Some(HELD_REASON_ESC_WRITE_FAILED),
+            "Held 必须落库"
+        );
+        assert_eq!(b.dispatch_reserved_at, None, "本次占位必须被释放");
+        assert_eq!(b.dispatch_token, None, "token 必须被清空");
+        assert_eq!(b.failed_reason, None, "不得把未写正文的行标成 failed");
+
+        // 后继不被永久卡住：held 行按 F03 顺序纪律阻塞队首，但**撤回后可立即领取**。
+        // 若结算没清掉占位（行停在 reserved），下面的 next_pending 就永远是 None。
+        assert!(
+            store
+                .with(|c| inject_queue::next_pending_conn(c, "s-r01escownership"))
+                .is_none(),
+            "B held 阻塞队首（不得跳过它派 C）"
+        );
+        assert!(store.with(|c| inject_queue::retract_conn(c, "s-r01escownership", b_id)));
+        assert_eq!(
+            store
+                .with(|c| inject_queue::next_pending_conn(c, "s-r01escownership"))
+                .map(|r| r.id),
+            Some(c_id),
+            "撤掉 B 后 C 必须可被领取（未被永久占位卡住）"
+        );
+    }
+
+    /// **R01 修复轮 2（Important 4）：本次持有占位时 held 写失败，不得把未写正文的
+    /// 行藏成 failed 终态**——行必须仍在库里、仍可见、仍可撤回/编辑。
+    ///
+    /// 形态：阻断 held_reason 的写入（trigger），让 `mark_held_conn` 的原子转换失败。
+    /// 旧实现会降级 mark_failed → 行退出 visible（用户失去处置入口），但这条消息
+    /// **一个字都没发出去**。
+    #[test]
+    fn held_write_failure_with_token_keeps_row_visible_not_failed() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let id = store.with(|c| enq(c, "s-r01keepvisible", "未发送但保留失败"));
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_held_write
+                     BEFORE UPDATE OF held_reason ON inject_queue
+                     WHEN NEW.held_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'held write blocked'); END;",
+                )
+            })
+            .unwrap();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess(
+            "s-r01keepvisible",
+            SessionStatus::Processing,
+            2631,
+        )]);
+        let mut st = state_full_plain(live, fake.clone());
+        st.store = store.clone();
+
+        // 可输入态 + 无头通道 → Deferred 在认领前返回，不适用；
+        // 这里用「可输入 + jump」路径：它会认领占位后才走到注入，注入失败再进 Failed
+        // —— 但那不走 Held。要命中「持占位后写 held 失败」必须让 Injected 之后仍
+        // 返回 Held：运行中 claude + 有屏读 + 已确认打断 → Esc 成功 → 等停失败 → Held。
+        // 用脚本化屏源（忙态持续）构造「等停超时」，此时占位已持有。
+        let (mode, _frames) = scripted(vec![frame(real_frames::BUSY), frame(real_frames::BUSY)]);
+        let outcome = flush_one_scripted_with_confirmed(&st, "s-r01keepvisible", true, mode, true);
+        let FlushOutcome::Failed(e) = outcome else {
+            panic!("held 写失败必须如实回 Failed（不得谎报保留成功），实际 {outcome:?}")
+        };
+        assert!(e.contains("QUEUE_HELD_PERSIST_FAIL"), "{e}");
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 行仍可见（held 未落库，但**不得**被改成 failed 终态）
+        let row = store
+            .with(|c| inject_queue::get_conn(c, id))
+            .expect("行必须保留");
+        assert_eq!(
+            row.failed_reason, None,
+            "未写正文的行不得被标成 failed 终态（那会隐藏行、剥夺撤回/编辑入口）"
+        );
+        assert_eq!(row.sent_at, None);
+        let visible = store.with(|c| inject_queue::visible_for_session_conn(c, "s-r01keepvisible"));
+        assert_eq!(visible.len(), 1, "行必须仍可见（用户可撤回/编辑）");
+        assert!(
+            is_forced_held_item(&st, id),
+            "进程内 forced-held 必须兜底，阻塞自动路径"
+        );
+        // 自动路径不得领取
+        let st = std::sync::Arc::new(st);
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty(), "自动路径不得领取");
+        // 撤回入口仍在（可见 → 端点可撤）
+        assert!(store.with(|c| inject_queue::retract_conn(c, "s-r01keepvisible", id)));
+    }
+
+    /// **R01 修复轮 2（Critical）：他人 token 的占位不被无主 Held / Failed 触碰。**
+    #[test]
+    fn unowned_settlements_do_not_touch_foreign_reservation() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let id = store.with(|c| enq(c, "s-r01foreign", "他人占位"));
+        let winner = store
+            .with(|c| inject_queue::claim_dispatch_reserved_conn(c, id, 1_500))
+            .unwrap()
+            .expect("夹具占位");
+        let before = store.with(|c| inject_queue::get_conn(c, id)).unwrap();
+
+        let st = state_full_plain(
+            live_sessions(vec![sess("s-r01foreign", SessionStatus::Idle, 2622)]),
+            FakeInjector::ok(),
+        );
+        // 无主 Held：行被占着 → 0 行 → 报错，且行一字不改
+        let unowned_held =
+            store.with(|c| inject_queue::mark_held_conn(c, id, HELD_REASON_STOP_UNCONFIRMED, None));
+        assert!(unowned_held.is_err(), "无主 Held 不得改写被占位的行");
+        // 无主 Failed：同样拒绝
+        let unowned_failed =
+            store.with(|c| inject_queue::mark_failed_unowned_conn(c, id, "should not write"));
+        assert!(unowned_failed.is_err(), "无主 Failed 不得改写被占位的行");
+        assert_eq!(
+            store.with(|c| inject_queue::get_conn(c, id)).unwrap(),
+            before,
+            "整行必须原样（占位/token/held/failed 全不变）"
+        );
+        assert_eq!(before.dispatch_token.as_deref(), Some(winner.as_str()));
+        let _ = st;
     }
 
     /// **R01 修复轮 1（Critical/Minor）：已有他人占位时 CAS 输家 → 占位原样、

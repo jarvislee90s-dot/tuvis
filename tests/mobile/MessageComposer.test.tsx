@@ -709,6 +709,50 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect((screen.getByTestId("queue-jump") as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("/session-send 回 unavailable 且首次 GET 失败：仍持续轮询，恢复后行可见并可撤回/编辑", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 首次（挂载 + unavailable 后的重拉）都拿不到列表：queueReject 让 GET 抛错
+    routes.queueReject = true;
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 此刻列表为空且拉取失败：行还看不到，但轮询必须已经启动
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    const callsWhileFailing = queueListCalls();
+
+    // 恢复：后续轮询成功，行以 held（reserve_persist_failed）出现
+    routes.queueReject = false;
+    routes.queue = [
+      queueItem({
+        id: 7,
+        position: 1,
+        state: "held",
+        reason: "reserve_persist_failed",
+      }),
+    ];
+    // 3s 轮询一跳（vitest fake timers 未启，这里直接推进真实定时器）
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(callsWhileFailing);
+      },
+      { timeout: 8000 }
+    );
+    const row = await screen.findByTestId("queue-row-7", undefined, { timeout: 8000 });
+    expect(row.getAttribute("data-state")).toBe("held");
+    // 人工处置入口必须在（这是「保留」而非「失败终态」的关键区别）
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("/session-send 回 unavailable(reserve_persist_failed)：不造 pending 行，回执可见，行由权威列表补齐", async () => {
     installFetch();
     routes.info = sendInfo();
