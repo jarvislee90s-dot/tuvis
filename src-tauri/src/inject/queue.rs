@@ -117,18 +117,25 @@ fn is_running_str(wire: &str) -> bool {
 //
 // 状态机（每会话一条）：
 // - [`TerminalGate::ReadyForTerminal`]：无在途接力等待 → 下一次可输入态可自动派一条；
+// - [`TerminalGate::Dispatching`]：已占用当前终态、**正文尚未提交**（claim/显式占位
+//   之后、注入写入成功之前）。此间事件臂完全不得改变闸门：运行事件不推进、可输入
+//   事件不入批、自动 claim 一律拒绝——否则注入窗口内的旧事件会把状态提前推到
+//   `AwaitingTerminal`，注入完成后再由扫表借同一终态派后继（review 轮次 5 根因）；
 // - [`TerminalGate::AwaitingTurnStart`]：已在某个终态上派发过一条 → 直到观察到
 //   运行中之前，**任何自动唤醒路径都不得再派**（D23 同一终态只派一条）；
 // - [`TerminalGate::AwaitingTerminal`]：已观察到派发条开启的回合运行过 → 下一次
 //   可输入态是该回合的自然终态 → 自动派下一条，且只派一条。
 //
 // **F01 派发扫描纪元边界**：条目记录 claim/占位时的扫描纪元占位，并在**正文注入
-// 写入成功返回后**用 `note_dispatch_committed` 改写为提交时刻的
-// `scan_bus::scan_epoch()`（`GateEntry.dispatch_scan_epoch`）。运行事件与可输入
-// 事件都必须是**派发提交之后启动的扫描**产生的：`event.scan_epoch >
-// dispatch_scan_epoch`（`ReadyForTerminal` 无派发记忆时首条终态放行）。积压旧事件
-// （纪元 ≤ 边界，含 0）既不推进闸门，也不得作为新终态触发后继派发；墙钟 `ts` 不
-// 参与任何判定。快照/扫表不是闸门推进来源——自动接力只由事件消费路径推进。
+// 写入成功返回后**用 `note_dispatch_committed` 在同一临界区内改写为提交时刻的
+// `scan_bus::scan_epoch()` 并切到 `AwaitingTurnStart`（`GateEntry.dispatch_scan_epoch`）。
+// 运行事件与可输入事件都必须是**派发提交之后启动的扫描**产生的：
+// `event.scan_epoch > dispatch_scan_epoch`（`ReadyForTerminal` 无派发记忆时首条终态
+// 放行）。积压旧事件（纪元 ≤ 边界，含 0）既不推进闸门，也不得作为新终态触发后继
+// 派发；墙钟 `ts` 不参与任何判定。快照/扫表不是闸门推进来源——自动接力只由事件
+// 消费路径推进。任何未提交的返回（失败/中止/panic）由 RAII guard 调
+// `note_dispatch_aborted` 收口到 `AwaitingTurnStart`（不是 Ready——同一终态不得再派
+// C；没有观察到 B 的回合时安全停滞，等待下一次真实跃迁/显式动作/进程重启对账）。
 //
 // **显式动作不受闸门限制**：用户点发送（session-send 直发）与插队（jump）是显式
 // 意图，不是「自动接力」；它们照旧派发，但**同样把当前终态标记为已消费**，避免其
@@ -147,6 +154,8 @@ enum TerminalGate {
     /// 无在途接力等待：下一次可输入态可自动派一条
     #[default]
     ReadyForTerminal,
+    /// 已占用当前终态、正文注入尚未提交：事件臂在此期间**完全不能改变闸门**
+    Dispatching,
     /// 已在某个终态上派发过一条，等待观察到该条开启的回合（运行中）
     AwaitingTurnStart,
     /// 已观察到派发条开启的回合运行过；下一次可输入态 = 该回合自然终态
@@ -226,9 +235,10 @@ fn with_terminal_gate<R>(
 }
 
 /// 观察到该会话运行中（D23：派发条开启的回合已起跑）——`AwaitingTurnStart` →
-/// `AwaitingTerminal`；其余状态不变（尚未派发时观察到的运行中不构成任何终态）。
+/// `AwaitingTerminal`；其余状态不变（`Dispatching` 期间注入尚未提交，运行事件不得
+/// 推进；尚未派发时观察到的运行中也不构成任何终态）。
 ///
-/// **F01 扫描纪元约束（review 修复轮次 4 控制者裁决）**：只有 `event.scan_epoch`
+/// **F01 扫描纪元约束（review 修复轮次 4/5 控制者裁决）**：只有 `event.scan_epoch`
 /// 严格大于闸门记录的**派发提交边界**，才是「注入成功之后启动的扫描」看到的新
 /// 证据。注入前/注入中启动的扫描（纪元 ≤ 边界）派生的事件不推进——即使墙钟 `ts`
 /// 更新、即使 watcher 挂起后很晚才广播。快照/扫表**不是**闸门推进来源：自动接力
@@ -247,53 +257,114 @@ fn note_turn_running_event(
     });
 }
 
-/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并写入**占位纪元**
-/// （占位时刻的 `scan_bus::scan_epoch()`），返回 true；同一终态已消费
-/// （`AwaitingTurnStart`）→ false（不消费队首、不投递）。
+/// 自动接力取用「当前自然终态」：Ready/AwaitingTerminal → `Dispatching` 并写入
+/// **占位纪元**（占位时刻的 `scan_bus::scan_epoch()`），返回 true；同一终态已消费
+/// （`AwaitingTurnStart`）或正在派发（`Dispatching`）→ false（不消费队首、不投递）。
 ///
-/// 占位纪元只覆盖「claim 之后、注入成功之前」的窗口；正文注入成功返回后必须调用
-/// [`note_dispatch_committed`] 把边界推进到提交时刻（注入过程中启动的扫描不得成为
-/// 证据）。
+/// `Dispatching` 期间事件臂完全不能改变闸门（见 [`note_turn_running_event`] /
+/// [`event_is_after_dispatch`]）；正文注入成功后由 [`note_dispatch_committed`] 切到
+/// `AwaitingTurnStart`，未提交返回由 [`DispatchCommitGuard`] 的 Drop 调
+/// [`note_dispatch_aborted`] 收口。
 fn claim_terminal_for_auto(st: &crate::remote::server::RemoteState, session_id: &str) -> bool {
-    let placeholder_epoch = crate::adapter::scan_bus::scan_epoch();
     with_terminal_gate(st, session_id, |entry| match entry.state {
-        TerminalGate::AwaitingTurnStart => false,
+        TerminalGate::Dispatching | TerminalGate::AwaitingTurnStart => false,
         TerminalGate::ReadyForTerminal | TerminalGate::AwaitingTerminal => {
-            entry.state = TerminalGate::AwaitingTurnStart;
-            entry.dispatch_scan_epoch = placeholder_epoch;
+            entry.dispatch_scan_epoch = crate::adapter::scan_bus::scan_epoch();
+            entry.state = TerminalGate::Dispatching;
             true
         }
     })
 }
 
 /// 显式派发（用户发送 / 插队）占位：不受闸门限制，但同样把当前终态标记为已消费，
-/// 其后的自动接力必须等这条开启的回合自然结束（占位纪元同 claim；注入成功后由
-/// [`note_dispatch_committed`] 改写为提交边界）。
+/// 其后的自动接力必须等这条开启的回合自然结束（进入 `Dispatching`，占位纪元同
+/// claim；注入成功后由 [`note_dispatch_committed`] 改写为提交边界）。
 fn note_dispatch_started(st: &crate::remote::server::RemoteState, session_id: &str) {
-    let placeholder_epoch = crate::adapter::scan_bus::scan_epoch();
     with_terminal_gate(st, session_id, |entry| {
-        entry.state = TerminalGate::AwaitingTurnStart;
-        entry.dispatch_scan_epoch = placeholder_epoch;
+        entry.dispatch_scan_epoch = crate::adapter::scan_bus::scan_epoch();
+        entry.state = TerminalGate::Dispatching;
     });
 }
 
-/// **派发提交落边界**（F01 review 修复轮次 4）：正文注入写入成功返回后**立即**
-/// 调用——读当前 `scan_bus::scan_epoch()` 写入 `dispatch_scan_epoch`。
+/// **派发提交落边界**（F01 review 修复轮次 4/5）：正文注入写入成功返回后**立即**
+/// 调用——在**同一个** [`with_terminal_gate`] 临界区内读当前
+/// `scan_bus::scan_epoch()` 写入 `dispatch_scan_epoch`，并把状态从 `Dispatching` 切到
+/// `AwaitingTurnStart`。
 ///
 /// 为什么是提交时刻而不是确认完成时刻：任何在注入写入完成前（含注入过程中）启动
 /// 的扫描，其 epoch ≤ 本值；它们读到的可能是注入前的旧状态（用户手动短回合等），
 /// 派生事件必须被拒。只有注入完成后新启动的扫描（epoch 更大）才可能看到 B 的
 /// Processing/Waiting，才构成合法证据。确认轮询/落账都在提交之后，不影响边界。
-pub(crate) fn note_dispatch_committed(st: &crate::remote::server::RemoteState, session_id: &str) {
-    let committed_epoch = crate::adapter::scan_bus::scan_epoch();
+///
+/// 状态与边界同临界区落定：不存在「边界已推进但状态仍停在 Dispatching」或反之的
+/// 中间态，事件臂不可能在提交瞬间插进来。
+fn note_dispatch_committed(st: &crate::remote::server::RemoteState, session_id: &str) {
     with_terminal_gate(st, session_id, |entry| {
-        entry.dispatch_scan_epoch = committed_epoch;
+        entry.dispatch_scan_epoch = crate::adapter::scan_bus::scan_epoch();
+        entry.state = TerminalGate::AwaitingTurnStart;
     });
+}
+
+/// **未提交派发的收口**（review 修复轮次 5）：任何在 claim/占位之后、正文写入成功
+/// 之前返回的路径（注入失败、Tab/Esc 半步失败、撤回窗口中止、panic）都必须走这里。
+///
+/// 同一临界区内写当前 `scan_bus::scan_epoch()` 并切到 `AwaitingTurnStart`——**不是**
+/// `ReadyForTerminal`：这次尝试已经消费了当前自然终态，同一终态不得再派 C；由于
+/// 没有观察到 B 的回合运行，闸门会安全停滞，直到下一次真实跃迁 / 用户显式动作 /
+/// 进程重启后的启动对账。`Dispatching` 状态也在此退出，事件臂恢复可观测。
+fn note_dispatch_aborted(st: &crate::remote::server::RemoteState, session_id: &str) {
+    with_terminal_gate(st, session_id, |entry| {
+        entry.dispatch_scan_epoch = crate::adapter::scan_bus::scan_epoch();
+        entry.state = TerminalGate::AwaitingTurnStart;
+    });
+}
+
+/// 派发提交收口 guard（RAII，review 修复轮次 5）：在 claim/显式占位成功后创建，
+/// 覆盖 `try_flush_with` 从占位到返回的全部路径。
+///
+/// - 正文注入写入成功（含 codex Tab 成功后的 Esc 失败——消息已入宿主队列）→
+///   [`Self::commit`]；
+/// - 任何未提交返回（含 `?`/早退/失败/中止/panic）→ Drop 调
+///   [`note_dispatch_aborted`]，保证闸门不会停在 `Dispatching`，也不会回落 Ready
+///   让同一终态再派后继。
+struct DispatchCommitGuard<'a> {
+    st: &'a crate::remote::server::RemoteState,
+    session_id: &'a str,
+    committed: bool,
+}
+
+impl<'a> DispatchCommitGuard<'a> {
+    fn new(st: &'a crate::remote::server::RemoteState, session_id: &'a str) -> Self {
+        Self {
+            st,
+            session_id,
+            committed: false,
+        }
+    }
+
+    /// 正文写入成功返回后立即调用：落定提交边界并切 `AwaitingTurnStart`。
+    fn commit(&mut self) {
+        if self.committed {
+            return;
+        }
+        note_dispatch_committed(self.st, self.session_id);
+        self.committed = true;
+    }
+}
+
+impl Drop for DispatchCommitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            note_dispatch_aborted(self.st, self.session_id);
+        }
+    }
 }
 
 /// 扫描纪元为 `event_scan_epoch` 的跃迁事件能否作为「新的自然终态」候选进入自动
 /// 接力批次：
 /// - 闸门无派发记忆（`ReadyForTerminal`）：可以（首条终态无比较基准）；
+/// - 正在派发（`Dispatching`）：不可以——注入尚未提交，期间任何可输入事件都不是
+///   「派发条开启的回合」的自然终态；
 /// - 已派发：仅当 `event_scan_epoch` 严格大于派发提交边界（注入完成前启动的扫描
 ///   及其回声纪元更小，无论墙钟 `ts` 多新；`0` 永不能推进已有派发记忆）。
 fn event_is_after_dispatch(
@@ -303,6 +374,8 @@ fn event_is_after_dispatch(
 ) -> bool {
     with_terminal_gate(st, session_id, |entry| match entry.state {
         TerminalGate::ReadyForTerminal => true,
+        // 注入未提交：事件臂完全不得入批（运行事件同样在 note 侧被 Dispatching 拒绝）
+        TerminalGate::Dispatching => false,
         TerminalGate::AwaitingTurnStart | TerminalGate::AwaitingTerminal => {
             event_scan_epoch > entry.dispatch_scan_epoch
         }
@@ -472,6 +545,10 @@ pub(crate) fn try_flush_with(
     } else {
         note_dispatch_started(st, &item.session_id);
     }
+    // RAII 收口（review 修复轮次 5）：从 claim/占位成功起覆盖本函数全部返回路径。
+    // 正文写入成功 → commit()；任何未提交返回（失败/中止/panic）→ Drop 调
+    // note_dispatch_aborted，绝不把闸门留在 Dispatching，也绝不回落 Ready。
+    let mut dispatch = DispatchCommitGuard::new(st, item.session_id.as_str());
     let spec = crate::inject::families::family_for(&item.agent_type)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let confirm_timeout = confirm_timeout_override.unwrap_or(spec.confirm_timeout_ms);
@@ -607,36 +684,49 @@ pub(crate) fn try_flush_with(
     }
     let receipt = if jump && matches!(seq, crate::inject::mode::JumpSequence::DraftTabThenEsc) {
         // ===== codex：打字（草稿）→ Tab 入队 → Esc×1 直插 =====
-        // 每步如实：草稿写入后 Tab 失败 = 消息滞留 composer（TUI 可见，勿盲目重试
-        // ——重试叠加正文）；Tab 后 Esc 失败 = 消息在 codex 队列未直插（回合仍在跑）。
+        // **每一步如实区分消息所在位置**（review 修复轮次 5）：
+        // - 草稿写入失败：正文未写入 → 未提交（guard Drop 收口 aborted）；
+        // - Tab 失败：正文只在 composer（未进宿主队列）→ 未提交（aborted）；
+        // - **Tab 成功、Esc 失败**：消息已进入 codex 宿主队列，只是「直插」失败 →
+        //   必须提交收口（当前 epoch + AwaitingTurnStart），保留诚实的失败回执。
+        //   这样后续 B 回合（若 TUI 自己消化了队列消息）仍可被观察，而同一终态绝不
+        //   会因为这次失败被再派后继 C。
         // 送达确认走占用排空 best-effort（Esc 直插后新回合即起，无 claude 式
-        // 「等回合停」窗——直插本身就是新回合的起点）
+        // 「等回合停」窗——直插本身就是新回合的起点）。
         let drafted = st
             .injector
-            .locate_and_inject_draft_spec(session.pid, &item.content, &spec)
-            .and_then(|()| {
-                st.injector
-                    .locate_and_send_key_spec(session.pid, "tab", &spec)
-                    .map_err(|e| format!("QUEUE_ENQUEUE_FAIL: Tab 入队失败（草稿已入 composer，请人工检查终端）：{e}"))
-            })
-            .and_then(|()| {
-                st.injector
-                    .locate_and_send_key_spec(session.pid, "esc", &spec)
-                    .map_err(|e| {
-                        format!("Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}")
-                    })
-            });
+            .locate_and_inject_draft_spec(session.pid, &item.content, &spec);
         match drafted {
             Err(e) => super::confirm::DirectReceipt::Failed(e),
-            Ok(()) => {
-                // F01 提交边界：正文（草稿）写入 + Tab/Esc 提交成功后**立即**读取
-                // scan_bus 纪元；确认轮询在提交之后，不得用确认完成时刻
-                note_dispatch_committed(st, &item.session_id);
-                match super::confirm::await_jump_receipt(st, &session, &item.content) {
-                    Ok(()) => super::confirm::DirectReceipt::Confirmed,
-                    Err(e) => super::confirm::DirectReceipt::Failed(e),
-                }
-            }
+            Ok(()) => match st
+                .injector
+                .locate_and_send_key_spec(session.pid, "tab", &spec)
+            {
+                Err(e) => super::confirm::DirectReceipt::Failed(format!(
+                    "QUEUE_ENQUEUE_FAIL: Tab 入队失败（草稿已入 composer，请人工检查终端）：{e}"
+                )),
+                Ok(()) => match st
+                    .injector
+                    .locate_and_send_key_spec(session.pid, "esc", &spec)
+                {
+                    Ok(()) => {
+                        // 草稿 + Tab + Esc 全部成功：正文已提交
+                        dispatch.commit();
+                        match super::confirm::await_jump_receipt(st, &session, &item.content) {
+                            Ok(()) => super::confirm::DirectReceipt::Confirmed,
+                            Err(e) => super::confirm::DirectReceipt::Failed(e),
+                        }
+                    }
+                    Err(e) => {
+                        // Tab 成功 = 消息已入宿主队列：Esc 失败也只是「未直插」，
+                        // 仍按已提交收口，不得把同一终态留给后继自动派发。
+                        dispatch.commit();
+                        super::confirm::DirectReceipt::Failed(format!(
+                            "Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}"
+                        ))
+                    }
+                },
+            },
         }
     } else {
         match st
@@ -646,9 +736,10 @@ pub(crate) fn try_flush_with(
             // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
             Err(e) => super::confirm::DirectReceipt::Failed(e),
             Ok(()) => {
-                // F01 提交边界：正文注入写入成功返回后**立即**落定扫描纪元边界（自动
-                // 与显式同路径）；确认轮询/落账都在提交之后，不得用确认完成时刻
-                note_dispatch_committed(st, &item.session_id);
+                // F01 提交边界：正文注入写入成功返回后**立即**落定扫描纪元边界并切
+                // AwaitingTurnStart（自动与显式同路径）；确认轮询/落账都在提交之后，
+                // 不得用确认完成时刻
+                dispatch.commit();
                 // kimi 排队制回执锁（E1⑤，裁16）：运行中直接投递 = 消息进 kimi 的
                 // composer→排队态（回合结束 50–86ms 自动开新回合），**尚未进入任何
                 // 回合**——占用排空（await_jump_receipt）证明不了送达模型，谎报
@@ -1385,6 +1476,7 @@ mod tests {
 
     /// 注入器假体：记录 locate_and_inject 调用（pid, text）与**按键调用**（T9 序
     /// 判定用）；fail=Some 时注入恒 Err；key_fail=Some 时按键恒 Err；
+    /// key_fail_on=Some(key) 时只有该键失败（codex Tab 成功 / Esc 失败的半步用例）；
     /// inject_hook 在正文写入返回前调用（模拟「注入过程中新扫描启动」的竞态）
     struct FakeInjector {
         calls: std::sync::Mutex<Vec<(u32, String)>>,
@@ -1392,6 +1484,7 @@ mod tests {
         ops: std::sync::Mutex<Vec<String>>,
         fail: Option<&'static str>,
         key_fail: Option<&'static str>,
+        key_fail_on: Option<&'static str>,
         /// F01 竞态缝：注入写入成功返回前执行（例如推进 scan_bus 纪元，模拟
         /// 「扫描在注入完成前启动、读到旧状态」）
         inject_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -1404,6 +1497,7 @@ mod tests {
                 ops: std::sync::Mutex::new(Vec::new()),
                 fail: None,
                 key_fail: None,
+                key_fail_on: None,
                 inject_hook: None,
             })
         }
@@ -1413,6 +1507,18 @@ mod tests {
                 ops: std::sync::Mutex::new(Vec::new()),
                 fail: Some(reason),
                 key_fail: None,
+                key_fail_on: None,
+                inject_hook: None,
+            })
+        }
+        /// 指定键失败的假体（codex「Tab 成功、Esc 失败」半步用例）
+        fn failing_key(key: &'static str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                key_fail: None,
+                key_fail_on: Some(key),
                 inject_hook: None,
             })
         }
@@ -1425,6 +1531,7 @@ mod tests {
                 ops: std::sync::Mutex::new(Vec::new()),
                 fail: None,
                 key_fail: None,
+                key_fail_on: None,
                 inject_hook: Some(hook),
             })
         }
@@ -1473,10 +1580,13 @@ mod tests {
         }
         fn locate_and_send_key_inner(&self, _pid: u32, key: &str) -> Result<(), String> {
             self.ops.lock().unwrap().push(format!("key:{key}"));
-            match self.key_fail {
-                Some(e) => Err(e.to_string()),
-                None => Ok(()),
+            if let Some(e) = self.key_fail {
+                return Err(e.to_string());
             }
+            if self.key_fail_on == Some(key) {
+                return Err(format!("按键写入失败（假体：指定 {key} 失败）"));
+            }
+            Ok(())
         }
     }
 
@@ -1681,6 +1791,45 @@ mod tests {
         .await;
     }
 
+    /// 当前闸门状态（review 轮次 5 用例直读：注入暂停期间必须停在 Dispatching）
+    fn gate_state(st: &crate::remote::server::RemoteState, sid: &str) -> TerminalGate {
+        with_terminal_gate(st, sid, |entry| entry.state)
+    }
+
+    /// 当前闸门记录的派发提交边界
+    fn gate_boundary(st: &crate::remote::server::RemoteState, sid: &str) -> u64 {
+        with_terminal_gate(st, sid, |entry| entry.dispatch_scan_epoch)
+    }
+
+    /// 暂停式注入钩子：正文写入返回前 send started，然后**阻塞**直到测试发 release。
+    /// 用来在 `Dispatching` 窗口内从事件臂投喂旧事件。
+    fn pausing_inject_hook() -> (
+        std::sync::Arc<dyn Fn() + Send + Sync>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = std::sync::Arc::new(std::sync::Mutex::new(started_tx));
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            let _ = started_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(());
+            let rx = release_rx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+        });
+        (hook, started_rx, release_tx)
+    }
+
+    /// 等注入进入暂停点（有界，避免用例挂死）
+    fn await_inject_started(rx: &std::sync::mpsc::Receiver<()>) {
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("注入未在 5s 内到达暂停点");
+    }
     /// 会话 pending 正文列表（F01 断言「C 仍在 pending」的内容面）
     fn pending_contents(
         st: &std::sync::Arc<crate::remote::server::RemoteState>,
@@ -2505,6 +2654,7 @@ mod tests {
             ops: std::sync::Mutex::new(Vec::new()),
             fail: None,
             key_fail: Some("Esc 注入失败（假体）"),
+            key_fail_on: None,
             inject_hook: None,
         });
         let st = state_with(
@@ -2759,6 +2909,7 @@ mod tests {
             ops: std::sync::Mutex::new(Vec::new()),
             fail: None,
             key_fail: Some("按键写入失败（假体）"),
+            key_fail_on: None,
             inject_hook: None,
         });
         let mut s = sess("s-cxf", SessionStatus::Processing, 4272);
@@ -4125,6 +4276,359 @@ mod tests {
             "codex 派发条回合结束后自动接力后继"
         );
         assert_eq!(audit_count(&st2), 2);
+    }
+
+    /// **review 轮次 5 核心并发窗口（显式路径）**：显式注入在正文写入返回前暂停，
+    /// 期间事件臂送入旧 A 运行事件 epoch=4。`Dispatching` 必须冻结闸门：事件不得
+    /// 推进、不得入批；释放注入后提交边界=5、状态 `AwaitingTurnStart`。sweep 读到
+    /// A 的 Waiting 也不得派 C。随后 epoch=6 的 B 运行、epoch=7 的 B 就绪 → C 恰一次。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_dispatching_window_blocks_event_gate_explicit() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let (hook, started_rx, release_tx) = pausing_inject_hook();
+        let fake = FakeInjector::ok_with_inject_hook(hook);
+        let live = live_sessions(vec![sess("s-f01winx", SessionStatus::Waiting, 101)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-f01winx", "B 首条");
+            enq(c, "s-f01winx", "C 次条");
+        });
+
+        // 显式派发线程：进入正文写入后暂停（guard 与端点同形，占住 in-flight）
+        let st_dispatch = st.clone();
+        let handle = std::thread::spawn(move || {
+            let _inflight = try_acquire_inflight("s-f01winx");
+            flush_one(st_dispatch.as_ref(), "s-f01winx", true)
+        });
+        await_inject_started(&started_rx);
+        assert_eq!(
+            gate_state(&st, "s-f01winx"),
+            TerminalGate::Dispatching,
+            "正文写入前闸门必须是 Dispatching"
+        );
+
+        // Dispatching 窗口内：旧 A 运行事件 epoch=4 不得推进闸门
+        crate::adapter::scan_bus::set_scan_epoch_for_test(4);
+        let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01winx",
+                "waiting",
+                "processing",
+                future_ts,
+                4,
+            )],
+        )
+        .await;
+        assert_eq!(
+            gate_state(&st, "s-f01winx"),
+            TerminalGate::Dispatching,
+            "Dispatching 期间旧运行事件不得改变闸门"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(101u32, "B 首条".to_string())],
+            "事件消费不得产生额外注入"
+        );
+
+        // 释放注入；提交时扫描纪元已是 5 → 边界=5、状态 AwaitingTurnStart
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
+        release_tx.send(()).expect("释放注入");
+        assert_eq!(
+            handle.join().expect("注入线程不得 panic"),
+            FlushOutcome::Sent
+        );
+        assert_eq!(
+            gate_state(&st, "s-f01winx"),
+            TerminalGate::AwaitingTurnStart
+        );
+        assert_eq!(gate_boundary(&st, "s-f01winx"), 5);
+
+        // sweep 读到 A 的 Waiting：同一终态已消费 → C 留队
+        sweep_if_pending(&st);
+        assert_eq!(
+            fake.recorded(),
+            vec![(101u32, "B 首条".to_string())],
+            "注入窗口内的旧事件 + sweep 不得派 C"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01winx"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        // B 真正起跑（epoch=6）→ 自然结束（epoch=7）→ C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(6);
+        set_status(&live, "s-f01winx", SessionStatus::Processing);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01winx",
+                "waiting",
+                "processing",
+                future_ts,
+                6,
+            )],
+        )
+        .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(7);
+        set_status(&live, "s-f01winx", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01winx",
+                "processing",
+                "waiting",
+                future_ts,
+                7,
+            )],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![
+                (101u32, "B 首条".to_string()),
+                (101u32, "C 次条".to_string())
+            ],
+            "B 回合自然结束后 C 恰一次"
+        );
+        assert!(pending_contents(&st, "s-f01winx").is_empty());
+        assert_eq!(audit_count(&st), 2);
+    }
+
+    /// **review 轮次 5 核心并发窗口（自动路径）**：自动 claim 进入 `Dispatching`
+    /// 后注入暂停，期间旧 A 运行事件 epoch=4 不得推进闸门；提交边界=5 后 sweep
+    /// 仍不得派 C。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_dispatching_window_blocks_event_gate_auto() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let (hook, started_rx, release_tx) = pausing_inject_hook();
+        let fake = FakeInjector::ok_with_inject_hook(hook);
+        let live = live_sessions(vec![sess("s-f01wina", SessionStatus::Waiting, 102)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-f01wina", "B 首条");
+            enq(c, "s-f01wina", "C 次条");
+        });
+
+        let st_dispatch = st.clone();
+        let handle = std::thread::spawn(move || flush_one_auto(st_dispatch.as_ref(), "s-f01wina"));
+        await_inject_started(&started_rx);
+        assert_eq!(
+            gate_state(&st, "s-f01wina"),
+            TerminalGate::Dispatching,
+            "自动 claim 后正文写入前必须是 Dispatching"
+        );
+
+        let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(4);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01wina",
+                "waiting",
+                "processing",
+                future_ts,
+                4,
+            )],
+        )
+        .await;
+        assert_eq!(
+            gate_state(&st, "s-f01wina"),
+            TerminalGate::Dispatching,
+            "Dispatching 期间旧运行事件不得推进自动接力闸门"
+        );
+
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
+        release_tx.send(()).expect("释放注入");
+        assert_eq!(
+            handle.join().expect("注入线程不得 panic"),
+            FlushOutcome::Sent
+        );
+        assert_eq!(
+            gate_state(&st, "s-f01wina"),
+            TerminalGate::AwaitingTurnStart
+        );
+        assert_eq!(gate_boundary(&st, "s-f01wina"), 5);
+
+        sweep_if_pending(&st);
+        assert_eq!(
+            fake.recorded(),
+            vec![(102u32, "B 首条".to_string())],
+            "自动路径注入窗口内的旧事件 + sweep 不得派 C"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01wina"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        crate::adapter::scan_bus::set_scan_epoch_for_test(6);
+        set_status(&live, "s-f01wina", SessionStatus::Processing);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01wina",
+                "waiting",
+                "processing",
+                future_ts,
+                6,
+            )],
+        )
+        .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(7);
+        set_status(&live, "s-f01wina", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01wina",
+                "processing",
+                "waiting",
+                future_ts,
+                7,
+            )],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![
+                (102u32, "B 首条".to_string()),
+                (102u32, "C 次条".to_string())
+            ],
+            "B 回合自然结束后 C 恰一次"
+        );
+        assert!(pending_contents(&st, "s-f01wina").is_empty());
+        assert_eq!(audit_count(&st), 2);
+    }
+
+    /// **review 轮次 5：codex「Tab 成功、Esc 失败」= 消息已入宿主队列**。
+    /// 保留诚实的失败回执，但必须提交收口（当前 epoch + AwaitingTurnStart）：同一
+    /// 终态不得再派 C，同时后续 B 回合仍可被观察（运行事件 → 自然终态 → C）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn f01_codex_tab_ok_esc_fail_commits_without_relay() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let fake = FakeInjector::failing_key("esc");
+        let mut codex_session = sess("s-f01cxhalf", SessionStatus::Processing, 103);
+        codex_session.agent_type = AgentType::Codex;
+        let live = live_sessions(vec![codex_session]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let b_id = st.store.with(|c| {
+            let b = inject_queue::enqueue_conn(
+                c,
+                "s-f01cxhalf",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "B 首条",
+                1000,
+            );
+            inject_queue::enqueue_conn(
+                c,
+                "s-f01cxhalf",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "C 次条",
+                1000,
+            );
+            b
+        });
+        let b_item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, b_id))
+            .expect("codex 目标行必须可取");
+
+        let outcome = flush_given_if_pending(st.as_ref(), &b_item, true);
+        let reason = match &outcome {
+            FlushOutcome::Failed(e) => e.clone(),
+            other => panic!("Tab 成功、Esc 失败必须回执 Failed，实际 {other:?}"),
+        };
+        assert!(
+            reason.contains("已入 codex 队列"),
+            "失败回执必须如实说明消息已入宿主队列：{reason}"
+        );
+        assert_eq!(
+            fake.ops(),
+            vec![
+                "draft:B 首条".to_string(),
+                "key:tab".to_string(),
+                "key:esc".to_string()
+            ],
+            "codex 必须走 DraftTabThenEsc，且 Tab 先于 Esc"
+        );
+        // 已提交收口：不是 Dispatching（停滞），也不是 Ready（同终态可再派 C）
+        assert_eq!(
+            gate_state(&st, "s-f01cxhalf"),
+            TerminalGate::AwaitingTurnStart,
+            "Tab 成功后 Esc 失败必须 commit 收口到 AwaitingTurnStart"
+        );
+        assert_eq!(gate_boundary(&st, "s-f01cxhalf"), 3);
+
+        // 同一终态：sweep 不得派 C（活体快照置 Waiting，排除「运行中」保护）
+        set_status(&live, "s-f01cxhalf", SessionStatus::Waiting);
+        sweep_if_pending(&st);
+        assert_eq!(
+            fake.recorded(),
+            vec![(103u32, "B 首条".to_string())],
+            "Esc 半失败后同一终态不得自动派 C"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01cxhalf"),
+            vec!["C 次条".to_string()]
+        );
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 20));
+        assert_eq!(audits.len(), 1, "失败尝试恰一条审计");
+        assert_eq!(audits[0].action, "fail");
+        assert!(audits[0].result.contains("failed:"), "{:?}", audits[0]);
+
+        // 旧事件 epoch=3（提交边界）不得推进/入批
+        let now = chrono::Utc::now().timestamp_millis();
+        feed_events(
+            &st,
+            vec![
+                transition("s-f01cxhalf", "waiting", "processing", now, 3),
+                transition("s-f01cxhalf", "processing", "waiting", now, 3),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(103u32, "B 首条".to_string())],
+            "Esc 半失败后的旧事件不得派 C"
+        );
+
+        // 后续 B 回合仍可观察：epoch=4 运行 → epoch=5 自然终态 → C 恰一次
+        crate::adapter::scan_bus::set_scan_epoch_for_test(4);
+        set_status(&live, "s-f01cxhalf", SessionStatus::Processing);
+        feed_events(
+            &st,
+            vec![transition("s-f01cxhalf", "waiting", "processing", now, 4)],
+        )
+        .await;
+        crate::adapter::scan_bus::set_scan_epoch_for_test(5);
+        set_status(&live, "s-f01cxhalf", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition("s-f01cxhalf", "processing", "waiting", now, 5)],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![
+                (103u32, "B 首条".to_string()),
+                (103u32, "C 次条".to_string())
+            ],
+            "提交收口后 B 回合仍可被观察并接力 C"
+        );
+        assert!(pending_contents(&st, "s-f01cxhalf").is_empty());
+        assert_eq!(audit_count(&st), 2);
     }
 
     /// `scan_epoch == dispatch_scan_epoch` 不得推进；`0` 兼容值不能推进已有
