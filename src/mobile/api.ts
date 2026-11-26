@@ -1796,8 +1796,9 @@ export type CreateSessionError =
 /** 发起远程新建会话任务（异步管线：起窗 → 处置弹窗 → 注入首句 → 等物化；管线
  *  detached 推进，不依赖手机持续在线）。200 → 任务已占单飞并立即回执，进度轮询
  *  [`fetchCreateStatus`]；400/409 → **返回类型化结果**（不抛异常）；
- *  其余非 2xx（403 设备失效 / 5xx）与网络异常 → 抛 ApiError（既有 POST 惯例，
- *  错误体 JSON 解析进 data）。 */
+ *  其余非 2xx（403 设备失效 / 5xx）、网络异常，以及 2xx 但回执非法（非 JSON /
+ *  缺合法 taskId）→ 抛 ApiError（既有 POST 惯例，错误体 JSON 解析进 data；
+ *  调用侧须把非 400/409/403 的异常归入「受理未知」）。 */
 export async function createSession(body: {
   tool: string;
   projectPath: string;
@@ -1844,7 +1845,23 @@ export async function createSession(body: {
     }
     throw new ApiError(r.status, `session-create ${r.status}`, data);
   }
-  return (await r.json()) as CreateSessionAccepted;
+  // 2xx 回执必须带合法 taskId（正整数）：非 JSON / 缺字段 / 非法值一律按异常抛出，
+  // 由调用侧归入「受理未知」——绝不把残缺回执照单接受（undefined taskId 会启动
+  // 无效轮询），也不把带 kind 的异常 2xx 误判为明确拒绝
+  let data: unknown;
+  try {
+    data = await r.json();
+  } catch (e) {
+    throw new ApiError(r.status, `session-create 回执非 JSON: ${String(e)}`);
+  }
+  const record =
+    typeof data === "object" && data !== null ? (data as Record<string, unknown>) : null;
+  const taskId = record?.taskId;
+  if (typeof taskId !== "number" || !Number.isInteger(taskId) || taskId <= 0) {
+    throw new ApiError(r.status, "session-create 回执缺少合法 taskId", record);
+  }
+  // hasActiveSession 缺失/非布尔按 false 处理（黄字是提示，不作启动依据）
+  return { taskId, hasActiveSession: record?.hasActiveSession === true };
 }
 
 /** 新建任务快照（GET /session-create/status 载荷，与 Rust `CreateTaskShared`

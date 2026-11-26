@@ -65,6 +65,10 @@ interface Routes {
   projectsStatus?: number;
   /** POST /session-create 的 200 回执 */
   createAccepted?: { taskId: number; hasActiveSession: boolean };
+  /** POST /session-create 200 回执 JSON 覆盖（非法回执回归：{} / 缺 taskId / 带 kind） */
+  createAcceptedBody?: Record<string, unknown>;
+  /** POST /session-create 200 但响应体非 JSON（回执不可解析回归） */
+  createRawBody?: string;
   /** POST /session-create 非 2xx（400/409）+ 响应体 */
   createStatus?: number;
   createBody?: Record<string, unknown>;
@@ -80,12 +84,16 @@ interface Routes {
   statusReject?: boolean;
   /** POST /session-create 网络层异常（ApiError 分診测试用） */
   createReject?: boolean;
+  /** POST /session-create 已被主机受理、但客户端回执丢失（先记账再抛网络错） */
+  createAcceptedThenDrop?: boolean;
   /** POST /session-create 挂起（不返回）——双击/连按确认只发一次请求的回归锁 */
   createPending?: boolean;
 }
 
 let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
+/** 主机已受理的 create POST 次数（回执丢失场景：请求送达并记账后才断响应） */
+let acceptedCreatePosts = 0;
 /** createPending 时挂起请求的收敛器（测试末尾手动 resolve，避免悬挂 promise） */
 let resolvePendingCreate: ((r: Response) => void) | null = null;
 
@@ -100,6 +108,11 @@ function installFetch() {
       return new Response(JSON.stringify(routes.status), { status: 200 });
     }
     if (url.includes("/session-create")) {
+      if (routes.createAcceptedThenDrop) {
+        // 主机已完整受理并记账，随后回执在网络上丢失（客户端只能看到 fetch 异常）
+        acceptedCreatePosts += 1;
+        throw new TypeError("network down after host accepted");
+      }
       if (routes.createReject) throw new TypeError("network down");
       if (routes.createPending) {
         return new Promise<Response>((resolve) => {
@@ -111,8 +124,14 @@ function installFetch() {
           status: routes.createStatus,
         });
       }
+      if (routes.createRawBody !== undefined) {
+        return new Response(routes.createRawBody, { status: 200 });
+      }
       return new Response(
-        JSON.stringify(routes.createAccepted ?? { taskId: 1, hasActiveSession: false }),
+        JSON.stringify(
+          routes.createAcceptedBody ??
+            routes.createAccepted ?? { taskId: 1, hasActiveSession: false }
+        ),
         { status: 200 }
       );
     }
@@ -146,9 +165,12 @@ function statusCalls(): number {
   return fetchMock.mock.calls.filter(([u]) => String(u).includes("/session-create/status")).length;
 }
 
-/** POST /session-create 的次数（重复确认/停止跟踪回归锁用） */
+/** POST /session-create 的 HTTP POST 次数（重复确认/停止跟踪回归锁用） */
 function createCalls(): number {
-  return fetchMock.mock.calls.filter(([u]) => String(u) === "/m/api/v1/session-create").length;
+  return fetchMock.mock.calls.filter(([u, init]) => {
+    const method = (init as RequestInit | undefined)?.method ?? "GET";
+    return String(u) === "/m/api/v1/session-create" && method === "POST";
+  }).length;
 }
 
 /** 挂载 → 选工具 claude → 手填路径 → 检查并继续 → 启动会话
@@ -181,6 +203,7 @@ beforeEach(() => {
   // 固定时钟：目录候选的相对时长断言（1 天前）可确定
   vi.setSystemTime(new Date("2026-10-02T10:00:00Z"));
   routes = {};
+  acceptedCreatePosts = 0;
   resolvePendingCreate = null;
 });
 afterEach(() => {
@@ -598,14 +621,27 @@ describe("CreateSessionSheet 核对页", () => {
     expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
     expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe("第一句");
 
-    // 明确拒绝：修正后可再次提交（第二次 POST 发出并进入进度）
+    // 明确拒绝：实际修改路径与首句后可再次提交，第二次请求体必须是修正后的值
     routes.createStatus = undefined;
     routes.createBody = undefined;
     routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\beta" },
+    });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "第二句" },
+    });
     fireEvent.click(screen.getByTestId("create-submit"));
+    expect(screen.getByTestId("create-review-path").textContent).toBe("E:\\proj\\beta");
+    expect(screen.getByTestId("create-review-first-message").textContent).toBe("第二句");
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(createCalls()).toBe(2);
+    expect(createBody()).toEqual({
+      tool: "claude",
+      projectPath: "E:\\proj\\beta",
+      firstMessage: "第二句",
+    });
     expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
   });
 });
@@ -743,7 +779,8 @@ describe("CreateSessionSheet 提交错误分診", () => {
   });
 
   it("网络异常（请求已发出、响应丢失，主机可能已受理）→ 受理未知，只引导回看板核对", async () => {
-    routes.createReject = true;
+    // 先让 mock 记一次「主机已受理」的完整 POST，再在回执阶段抛网络错
+    routes.createAcceptedThenDrop = true;
     installFetch();
     const onClose = vi.fn();
     render(
@@ -768,9 +805,15 @@ describe("CreateSessionSheet 提交错误分診", () => {
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
 
-    // POST 已发出且只发一次：主机可能已受理（客户端只是没收到 taskId）
+    // 主机已受理 1 次、HTTP POST 恰 1 次；客户端只丢了 taskId 回执
+    expect(acceptedCreatePosts).toBe(1);
     expect(createCalls()).toBe(1);
-    expect(screen.getByTestId("create-acceptance-unknown").textContent).toContain("受理");
+    expect(statusCalls()).toBe(0); // 无 taskId → 不启动状态轮询
+    const unknownText = screen.getByTestId("create-acceptance-unknown").textContent ?? "";
+    expect(unknownText).toContain("受理");
+    expect(unknownText).toContain("暂未显示不代表主机未受理");
+    expect(unknownText).not.toContain("关闭后");
+    expect(unknownText).not.toContain("重新发起");
     // 保留本次启动的完整目标信息（工具/目录/首句），供用户回看板核对
     expect(screen.getByTestId("create-review-tool").textContent).toBe("Claude");
     expect(screen.getByTestId("create-review-path").textContent).toBe("E:\\proj\\alpha");
@@ -808,6 +851,25 @@ describe("CreateSessionSheet 提交错误分診", () => {
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
     expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
     expect(createCalls()).toBe(1);
+  });
+
+  it.each([
+    ["非 JSON 响应体", { createRawBody: "not-json" }],
+    ["JSON 但缺 taskId（{}）", { createAcceptedBody: {} }],
+    ["JSON 带 kind 但无合法 taskId", { createAcceptedBody: { kind: "bad_request" } }],
+  ])("2xx 回执非法（%s）→ 受理未知：不写 taskId、不轮询、不提供重试", async (_label, route) => {
+    Object.assign(routes, route);
+    installFetch();
+    await submitWithManualPath("第一句");
+    expect(createCalls()).toBe(1);
+    expect(statusCalls()).toBe(0); // 非法回执不得启动状态轮询
+    expect(screen.getByTestId("create-acceptance-unknown")).toBeInTheDocument();
+    // 带 kind 的异常 2xx 也不得误判为明确拒绝（无分诊错误、无表单提交入口）
+    expect(screen.queryByTestId("create-error")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-submit")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
   });
 
   it("5xx（服务端异常）→ 同样按受理未知处理（不假定请求未受理）", async () => {

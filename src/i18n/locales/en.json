@@ -3321,7 +3321,7 @@
       "rejectMkdirFailed": "Failed to create the directory",
       "rejectPathTooLong": "The path is too long (max 10000 characters)",
       "deviceInvalid": "Device session expired — please pair again",
-      "acceptanceUnknown": "It is unknown whether the host accepted this creation: the request may have arrived without a receipt being received. Check the board first and do not retry this creation directly; if no new session appears, close this sheet and start a new creation.",
+      "acceptanceUnknown": "It is unknown whether the host accepted this creation: the request may have arrived but no receipt was received. Check the board first; the session not appearing yet does not mean the host did not accept it, so do not create it again immediately.",
       "backRetry": "Back and retry",
       "taskStale": "The task is no longer valid (the host may have restarted) — check the board for the result",
       "failedFallback": "Creation failed — please retry",

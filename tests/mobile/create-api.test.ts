@@ -111,6 +111,45 @@ describe("createSession（C10 新建会话投递）", () => {
     expect("firstMessage" in body).toBe(false);
   });
 
+  it("200 回执非 JSON → 抛 ApiError（不得当作已受理回执）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("not-json", { status: 200 }))
+    );
+    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
+      (e: unknown) => e
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(200);
+  });
+
+  it("200 回执 JSON 但缺合法 taskId（{}）→ 抛 ApiError（不返回残缺回执）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 200 }))
+    );
+    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
+      (e: unknown) => e
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(200);
+    expect((err as ApiError).data).toEqual({});
+  });
+
+  it("200 回执 taskId 非正整数（0 / 字符串 / 浮点）→ 抛 ApiError", async () => {
+    for (const body of ['{"taskId":0}', '{"taskId":"7"}', '{"taskId":1.5}']) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(body, { status: 200 }))
+      );
+      const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
+        (e: unknown) => e
+      );
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).status).toBe(200);
+    }
+  });
+
   it("400 + reasonCode → {kind:'bad_request', reasonCode}（工具门/路径码/建目录失败分診）", async () => {
     vi.stubGlobal(
       "fetch",
