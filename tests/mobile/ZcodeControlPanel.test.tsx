@@ -2383,7 +2383,7 @@ describe("ZCode 控制面板：原因码 zh/en 全覆盖", () => {
       expect(interruptReason).toHaveAttribute("data-reason-code", "target_ambiguous")
     );
     expect(interruptReason.textContent).toBe(
-      "Multiple tasks can be interrupted — choose one in the terminal"
+      "The turn to stop cannot be identified uniquely — choose one in the terminal"
     );
 
     // 控件/无障碍文案同样走英文

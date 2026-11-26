@@ -490,37 +490,49 @@ impl ZcodeQueueService {
             )?;
             return Err(ZcodeError::of(codes::QUEUE_REVIEW_REQUIRED));
         }
-        if works.is_empty() && self.store.has_delivery_barrier(&key)? {
-            self.store.finish_priority_safe(
-                actor,
-                &cmd.request_id,
-                PriorityEnd::BeforeStop,
-                now(),
-            )?;
-            return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
-        }
-        if !works.is_empty() {
+        // F02：确认停止与空闲直发必须分开校验。请求一旦携带绑定回合的停止确认证据
+        // （confirm_stop 或 expected_execution_id），就必须在**本次新鲜视图**里找到
+        // 同一个唯一 primaryTurn；否则不发 stop、不发 send，释放/收口预留后如实报错。
+        // 只有 confirm_stop=false 且 expected_execution_id=None 才允许空闲直发。
+        let stop_requested = cmd.confirm_stop || cmd.expected_execution_id.is_some();
+        if stop_requested {
             // 与手动停止路径（`authorize_stop` / `running_primary_turn`）同口径：
             // 只允许把**唯一 primaryTurn** 当作插队的终止目标；子工作/其他 kind
             // 即使 id 匹配也不得标记 stop_claimed（绝不猜停别的执行）。
-            let expected = match (&cmd.expected_execution_id, cmd.confirm_stop) {
+            // 错误码按「目标已变化 / 目标不唯一」如实区分，均为既有冻结码。
+            let target_error = match (&cmd.expected_execution_id, cmd.confirm_stop) {
                 (Some(id), true)
                     if works.len() == 1
                         && works[0].kind == "primaryTurn"
                         && works[0].foreground_execution_id.as_ref() == Some(id) =>
                 {
-                    id
+                    None
                 }
-                _ => {
-                    self.store.finish_priority_safe(
-                        actor,
-                        &cmd.request_id,
-                        PriorityEnd::BeforeStop,
-                        now(),
-                    )?;
-                    return Err(ZcodeError::of(codes::INVALID_ACTION));
+                (Some(_), true) if works.is_empty() => Some(codes::STOP_TARGET_CHANGED),
+                (Some(_), true) if works.len() == 1 && works[0].kind == "primaryTurn" => {
+                    // 打开弹框时绑定的执行已结束、当前唯一回合已换成另一个执行。
+                    Some(codes::STOP_TARGET_CHANGED)
                 }
+                (Some(_), true) => Some(codes::TARGET_AMBIGUOUS),
+                // 缺 expected id（confirm_stop 与 expected 必须成对）或 confirm_stop=false
+                // 却携带 expected：请求本身不自洽，按既有 invalid_action 拒绝。
+                _ => Some(codes::INVALID_ACTION),
             };
+            if let Some(code) = target_error {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStopFailure {
+                        code: code.to_owned(),
+                    },
+                    now(),
+                )?;
+                return Err(ZcodeError::of(code));
+            }
+            let expected = cmd
+                .expected_execution_id
+                .as_ref()
+                .expect("stop confirmation always carries expected_execution_id");
             if tokio::time::Instant::now() >= deadline {
                 self.store.finish_priority_safe(
                     actor,
@@ -641,6 +653,28 @@ impl ZcodeQueueService {
             {
                 self.store
                     .mark_priority_unknown(actor, &cmd.request_id, now())?;
+                return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
+            }
+        } else {
+            // 空闲直发的**唯一**入口：confirm_stop=false 且 expected_execution_id=None。
+            // 有活动工作 → 与既有口径一致按 invalid_action 拒绝；无活动工作但存在
+            // 未核对派发屏障 → 不发送，收口为失败（既有 noop 语义）。
+            if !works.is_empty() {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStop,
+                    now(),
+                )?;
+                return Err(ZcodeError::of(codes::INVALID_ACTION));
+            }
+            if self.store.has_delivery_barrier(&key)? {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStop,
+                    now(),
+                )?;
                 return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
             }
         }
@@ -4664,8 +4698,10 @@ mod tests {
             request_id: "p".into(),
             item_id: item.item_id,
             expected_version: item.item_version,
-            confirm_stop: true,
-            expected_execution_id: Some("A".into()),
+            // F02：空闲直发只允许 confirm_stop=false 且 expected=None 的请求；
+            // 本用例验证的是「发送认领后截止」而非停止确认。
+            confirm_stop: false,
+            expected_execution_id: None,
             held_queue: None,
         };
         let result = svc
@@ -5434,6 +5470,346 @@ mod tests {
         assert!(!view.auto_drain);
         assert_eq!(view.items[0].item_id, items[0].item_id);
     }
+
+    // ==== F02：确认绑定的回合在服务端新鲜视图中已失效时，不得改为空闲直发 ====
+    // 缺陷：`prioritize_inner` 只在 `activeWorks` 非空时核对 `expected_execution_id`；
+    // 客户端带 A 的确认、服务端首读已空闲时，旧实现会跳过 stop 直接发送所选项。
+    // 下面用可控回合形状 host 记录 stop/send 调用，锁死「确认停止失效 = 0/0 且队列项
+    // 保留」，同时保留正常路径「A 在场 → stop 1 + send 1」。
+
+    /// 可控回合形状 host：`works` 代表**当次新鲜视图**里的 activeWorks；stop/send
+    /// 只记录调用（含 stop 的执行 ID），不写真实端口——被拒绝时断言 0 次。
+    struct TurnShapeHost {
+        inner: Arc<Fake>,
+        works: Mutex<Vec<ActiveWork>>,
+        stop_executions: Mutex<Vec<String>>,
+        send_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl QueueHostPort for TurnShapeHost {
+        fn session_lock(&self, key: &TargetKey) -> Arc<tokio::sync::Mutex<()>> {
+            self.inner.session_lock(key)
+        }
+        fn read<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundQueueSession>> {
+            Box::pin(async move {
+                let mut bound = self.inner.read(key, timeout).await?;
+                bound.view.control = Some(ControlView {
+                    active_works: self.works.lock().unwrap().clone(),
+                });
+                Ok(bound)
+            })
+        }
+        fn refresh_target<'a>(
+            &'a self,
+            key: &'a TargetKey,
+            timeout: Duration,
+        ) -> BoxFuture<'a, ZResult<BoundTarget>> {
+            self.inner.refresh_target(key, timeout)
+        }
+        fn send_prepared<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            _body: &'a PreparedSend,
+            _held: Option<&'a HeldQueueChoice>,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.send_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ActionReceipt {
+                    action_id: ctx.action_id.clone(),
+                    session_id: target.session_id.clone(),
+                    generation: target.generation,
+                    state: ActionState::Accepted,
+                    reason_code: None,
+                    send_admission: Some(SendAdmission {
+                        delivery: SendDelivery::StartNow,
+                        input_id: "B-input".into(),
+                    }),
+                })
+            })
+        }
+        fn stop<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            execution: &'a str,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.stop_executions
+                    .lock()
+                    .unwrap()
+                    .push(execution.to_owned());
+                // 停止后宿主进入空闲：后续新鲜读取用于校验「可发送」。
+                *self.works.lock().unwrap() = vec![];
+                Ok(ActionReceipt {
+                    action_id: ctx.action_id.clone(),
+                    session_id: target.session_id.clone(),
+                    generation: target.generation,
+                    state: ActionState::Confirmed,
+                    reason_code: None,
+                    send_admission: None,
+                })
+            })
+        }
+        fn receipt<'a>(
+            &'a self,
+            action: &'a str,
+            device: &'a str,
+        ) -> BoxFuture<'a, ZResult<Option<ActionReceipt>>> {
+            self.inner.receipt(action, device)
+        }
+    }
+
+    fn turn_shape_setup(
+        works: Vec<ActiveWork>,
+    ) -> (
+        Arc<ZcodeQueueService>,
+        Arc<TurnShapeHost>,
+        SqlLocalQueueStore,
+    ) {
+        let fake = Arc::new(Fake {
+            sent: Mutex::new(vec![]),
+            busy: Mutex::new(false),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            receipts: Mutex::new(std::collections::BTreeMap::new()),
+            terminal_after_send: AtomicBool::new(false),
+            delivery: SendDelivery::StartNow,
+            changed_path_after_send: AtomicBool::new(false),
+            revision: std::sync::atomic::AtomicU64::new(1),
+            bound: AtomicBool::new(true),
+            refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_calls: std::sync::atomic::AtomicUsize::new(0),
+            activate_failures: std::sync::atomic::AtomicUsize::new(0),
+            identity: None,
+            blocked_session: AtomicBool::new(false),
+            read_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_failures: std::sync::atomic::AtomicUsize::new(0),
+            refresh_failures: std::sync::atomic::AtomicUsize::new(0),
+            send_failure: Mutex::new(None),
+        });
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let host = Arc::new(TurnShapeHost {
+            inner: fake,
+            works: Mutex::new(works),
+            stop_executions: Mutex::new(vec![]),
+            send_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        (svc, host, store)
+    }
+
+    async fn enqueue_priority_item(
+        svc: &Arc<ZcodeQueueService>,
+        actor: &QueueActor,
+        request_id: &str,
+        text: &str,
+    ) -> EnqueueReceipt {
+        svc.enqueue(EnqueueCommand {
+            request_id: request_id.into(),
+            actor: actor.clone(),
+            session_id: "session".into(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            draft: QueueDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            prepared: PreparedSend::from_stored(text.into()).unwrap(),
+            edited_from: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn confirm_stop_cmd(
+        receipt: &EnqueueReceipt,
+        expected: Option<&str>,
+    ) -> super::super::types::PriorityCommand {
+        super::super::types::PriorityCommand {
+            request_id: "priority".into(),
+            item_id: receipt.item_id.clone(),
+            expected_version: receipt.item_version,
+            confirm_stop: true,
+            expected_execution_id: expected.map(str::to_owned),
+            held_queue: None,
+        }
+    }
+
+    fn assert_zero_ports_and_item_queued(
+        host: &TurnShapeHost,
+        store: &SqlLocalQueueStore,
+        actor: &QueueActor,
+        item_id: &str,
+    ) {
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "不得调用 stop 端口: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "不得调用 send 端口"
+        );
+        let view = store
+            .view(
+                actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            view.items
+                .iter()
+                .any(|item| item.item_id == item_id && item.state == QueueItemState::Queued),
+            "队列项必须保持待发: {:?}",
+            view.items
+                .iter()
+                .map(|item| (&item.item_id, &item.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    async fn prioritize_err(
+        svc: &Arc<ZcodeQueueService>,
+        actor: &QueueActor,
+        cmd: super::super::types::PriorityCommand,
+    ) -> crate::services::zcode_control::ZcodeError {
+        match svc.prioritize(actor, cmd).await {
+            Ok(_) => panic!("目标已变化的确认停止必须被拒绝（零 stop/send）"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_fresh_view_is_idle() {
+        // 客户端仍看到 A 并带 A 的确认，但服务端首读已空闲（A 刚结束）。
+        let (svc, host, store) = turn_shape_setup(vec![]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::STOP_TARGET_CHANGED);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_target_turn_is_now_b() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("B".into()),
+        }]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::STOP_TARGET_CHANGED);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_multiple_primary_turns_remain() {
+        let (svc, host, store) = turn_shape_setup(vec![
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("A".into()),
+            },
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("B".into()),
+            },
+        ]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_never_sends_when_bound_turn_has_other_work() {
+        // A 仍在，但同时出现非 primaryTurn 工作：无法唯一确定要终止的回合。
+        let (svc, host, store) = turn_shape_setup(vec![
+            ActiveWork {
+                source_command_id: None,
+                kind: "primaryTurn".into(),
+                foreground_execution_id: Some("A".into()),
+            },
+            ActiveWork {
+                source_command_id: None,
+                kind: "subAgent".into(),
+                foreground_execution_id: Some("S1".into()),
+            },
+        ]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f02_confirmed_stop_still_stops_once_and_sends_once_when_turn_is_bound() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 1);
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            view.items.is_empty(),
+            "正常路径的所选项已发送，不再留在待发视图: {:?}",
+            view.items
+                .iter()
+                .map(|item| (&item.item_id, &item.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_manual_stop_finishes_without_repeating_frame() {
         let fake = Arc::new(Fake {
@@ -8494,7 +8870,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
         assert!(host.stops.lock().unwrap().is_empty(), "多候选时必须零 stop");
         assert!(fake.sent.lock().unwrap().is_empty(), "多候选时必须零 send");
         let view = store.view(&actor, &key).unwrap();
@@ -8548,7 +8924,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_eq!(error.code, codes::TARGET_AMBIGUOUS);
         assert!(
             host.stops.lock().unwrap().is_empty(),
             "非 primaryTurn 不得发起 stop"

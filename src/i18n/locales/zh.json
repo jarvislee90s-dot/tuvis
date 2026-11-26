@@ -3485,7 +3485,7 @@
       "deviceInvalid": "设备已失效，请重新配对",
       "reasonNeedsEvidence": "该操作还需终端侧确认，请在终端处理",
       "reasonNoSession": "未找到可绑定的 ZCode 会话，请先在电脑端打开",
-      "reasonTargetAmbiguous": "当前有多个可打断的任务，请在终端选择",
+      "reasonTargetAmbiguous": "无法唯一确定要终止的当前回合，请在终端选择",
       "reasonStaleGeneration": "会话已换代，请刷新后重试",
       "reasonStalePending": "该待办已失效，请刷新后查看最新状态",
       "reasonInvalidAction": "该操作在当前状态下无效，请刷新后重试",

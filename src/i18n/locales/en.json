@@ -3485,7 +3485,7 @@
       "deviceInvalid": "Device expired, please pair again",
       "reasonNeedsEvidence": "This action still needs confirmation in the terminal — continue there",
       "reasonNoSession": "No bindable ZCode session found — open it on your computer first",
-      "reasonTargetAmbiguous": "Multiple tasks can be interrupted — choose one in the terminal",
+      "reasonTargetAmbiguous": "The turn to stop cannot be identified uniquely — choose one in the terminal",
       "reasonStaleGeneration": "The session has changed generation — refresh and retry",
       "reasonStalePending": "This pending interaction is stale — refresh to see the latest state",
       "reasonInvalidAction": "This action is not valid in the current state — refresh and retry",
