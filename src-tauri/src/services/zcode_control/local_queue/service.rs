@@ -6254,6 +6254,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn f06r3_priority_send_drift_after_device_rename_is_unknown_and_reviewable() {
+        // review 轮 3：条目入队后设备改名（device_id 稳定不变）。命令层写前失配的
+        // 收口必须按稳定身份匹配，不能因条目行仍留旧设备名而查不到行、把本地项
+        // 永久卡在 dispatching。核对闭环必须可达（unknown + stop_claimed + queued）。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
+        host.send_before_write_mismatch
+            .store(true, Ordering::SeqCst);
+        let original = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone-old".into(),
+        };
+        let renamed = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone-new".into(),
+        };
+        // 条目按旧名入队；插队请求来自改名后的同一设备（同一 device_id）。
+        let item = enqueue_priority_item(&svc, &original, "B", "B").await;
+        let operation = svc
+            .prioritize(&renamed, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "命令层写前拒绝必须零 send 帧"
+        );
+        assert_eq!(
+            queued_item_state(&store, &renamed, &item.item_id),
+            Some(QueueItemState::Queued),
+            "改名不得让条目卡在 dispatching"
+        );
+        let key = TargetKey {
+            session_id: "session".into(),
+        };
+        assert!(
+            store.has_review_barrier(&key).unwrap(),
+            "unknown 必须形成人工核对 barrier"
+        );
+        store
+            .acknowledge_priority_unknown(
+                &renamed,
+                "priority",
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        assert!(
+            !store.has_review_barrier(&key).unwrap(),
+            "人工核对后 barrier 必须解除"
+        );
+        assert_eq!(
+            queued_item_state(&store, &renamed, &item.item_id),
+            Some(QueueItemState::Queued)
+        );
+    }
+
+    #[tokio::test]
     async fn f06_priority_stops_once_and_sends_with_validated_held_queue() {
         // 正常路径：处置与官方队列逐项一致 → stop 1 + send 1，端口收到正确处置。
         let (svc, host, store) = turn_shape_setup(vec![ActiveWork {

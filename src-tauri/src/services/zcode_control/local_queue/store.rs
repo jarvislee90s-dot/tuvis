@@ -447,12 +447,15 @@ impl SqlLocalQueueStore {
             || super::super::types::ZcodeError::of(super::super::types::codes::INVALID_ACTION);
         self.store.with(|c| {
             let tx = c.unchecked_transaction().map_err(|_| err())?;
-            let (request_id, session): (String, String) = tx.query_row("SELECT o.request_id,q.session_id FROM zcode_queue_operations o JOIN zcode_send_queue q ON q.item_id=o.item_id WHERE o.kind='priority' AND o.send_action_id=?1 AND o.device_id=?2 AND o.device_name=?3 AND o.operation_state='in_flight' AND q.state='dispatching' AND q.dispatch_action_id=?1 AND q.priority_request=o.request_id", rusqlite::params![claim.ctx.action_id,claim.ctx.device_id,claim.ctx.device_name], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) { invalid() } else { err() })?;
-            let changed = tx.execute("UPDATE zcode_send_queue SET state='queued',item_version=item_version+1 WHERE item_id=?1 AND state='dispatching' AND dispatch_action_id=?2", rusqlite::params![claim.item_id,claim.ctx.action_id]).map_err(|_| err())?;
+            // 只认稳定身份：device_id + 条目 ID + 发送动作 ID + 插队预留关系 +
+            // stop_claimed=1。**不比对 device_name**（设备改名后条目行仍留旧名，
+            // 按名字匹配会查不到行并把本地项永久卡在 dispatching）。
+            let (request_id, session, operation_device_name): (String, String, String) = tx.query_row("SELECT o.request_id,q.session_id,o.device_name FROM zcode_queue_operations o JOIN zcode_send_queue q ON q.item_id=o.item_id WHERE o.kind='priority' AND o.send_action_id=?1 AND o.device_id=?2 AND o.operation_state='in_flight' AND o.stop_claimed=1 AND q.item_id=?3 AND q.device_id=?2 AND q.state='dispatching' AND q.dispatch_action_id=?1 AND q.priority_request=o.request_id", rusqlite::params![claim.ctx.action_id,claim.ctx.device_id,claim.item_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) { invalid() } else { err() })?;
+            let changed = tx.execute("UPDATE zcode_send_queue SET state='queued',item_version=item_version+1 WHERE item_id=?1 AND state='dispatching' AND dispatch_action_id=?2 AND priority_request=?3", rusqlite::params![claim.item_id,claim.ctx.action_id,request_id]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
             tx.execute("UPDATE zcode_queue_operations SET operation_state='unknown',operation_receipt=?2 WHERE request_id=?1", rusqlite::params![request_id,encoded]).map_err(|_| err())?;
             tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='unknown' WHERE session_id=?1", [&session]).map_err(|_| err())?;
-            super::super::audit::record_start_conn(&tx, now, &claim.ctx.device_id, &claim.ctx.device_name, &session, "queue_priority_unknown", "priority_unknown").map_err(|_| err())?;
+            super::super::audit::record_start_conn(&tx, now, &claim.ctx.device_id, &operation_device_name, &session, "queue_priority_unknown", "priority_unknown").map_err(|_| err())?;
             tx.commit().map_err(|_| err())?;
             Ok(())
         })
