@@ -42,6 +42,45 @@ fn preflight_failure(error: super::super::types::ZcodeError) -> FlushFailure {
         FlushFailure::Other(error)
     }
 }
+/// F06：插队停止/发送前对官方队列处置做**同一份新鲜视图**上的裁决。
+///
+/// 判据与发送路径的 `command::resolve_held_queue` 同口径：
+/// - `inputRouting.mode="choice"` 且官方队列非空 → 必须显式携带 `held_queue`；
+/// - 携带 `held_queue` → `expectedQueueItemIds` 必须与官方完整 ID 列表及顺序逐项相等；
+/// - 当前不是 choice+非空却携带 `held_queue` → 同样拒绝（不回放陈旧处置）。
+///
+/// 所有拒绝统一复用既有冻结码 `invalid_action`（手机刷新后重新选择），绝不悄悄清空
+/// 官方队列或由本服务自行补处置。返回值只含经本次 CAS 验证的副本，供发送端口原样携带。
+fn validated_held_queue(
+    held: Option<&super::super::types::HeldQueueChoice>,
+    view: &super::super::types::SessionView,
+) -> ZResult<Option<super::super::types::HeldQueueChoice>> {
+    use super::super::types::codes;
+    let requires_choice = view
+        .input_routing
+        .as_ref()
+        .is_some_and(|routing| routing.mode == "choice")
+        && !view.queue.items.is_empty();
+    match (held, requires_choice) {
+        (None, true) | (Some(_), false) => {
+            Err(super::super::types::ZcodeError::of(codes::INVALID_ACTION))
+        }
+        (None, false) => Ok(None),
+        (Some(choice), true) => {
+            let matches = choice.expected_queue_item_ids.len() == view.queue.items.len()
+                && choice
+                    .expected_queue_item_ids
+                    .iter()
+                    .map(String::as_str)
+                    .eq(view.queue.items.iter().map(|item| item.input_id.as_str()));
+            if matches {
+                Ok(Some(choice.clone()))
+            } else {
+                Err(super::super::types::ZcodeError::of(codes::INVALID_ACTION))
+            }
+        }
+    }
+}
 #[cfg(test)]
 type BeforePriorityHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -490,6 +529,23 @@ impl ZcodeQueueService {
             )?;
             return Err(ZcodeError::of(codes::QUEUE_REVIEW_REQUIRED));
         }
+        // F06：停止/发送前的官方队列处置核对必须与本次新鲜视图同源。手机看到的
+        // 「choice + 队列项列表」若已变化/缺失/重排，绝不停止、绝不发送；处置缺失，
+        // 或在非 choice+非空场景携带陈旧处置，同样拒绝。收口预留后队列项保持原样。
+        let held_queue = match validated_held_queue(cmd.held_queue.as_ref(), &bound.view) {
+            Ok(held) => held,
+            Err(error) => {
+                self.store.finish_priority_safe(
+                    actor,
+                    &cmd.request_id,
+                    PriorityEnd::BeforeStopFailure {
+                        code: error.code.clone(),
+                    },
+                    now(),
+                )?;
+                return Err(error);
+            }
+        };
         // F02：确认停止与空闲直发必须分开校验。请求一旦携带绑定回合的停止确认证据
         // （confirm_stop 或 expected_execution_id），就必须在**本次新鲜视图**里找到
         // 同一个唯一 primaryTurn；否则不发 stop、不发 send，释放/收口预留后如实报错。
@@ -690,13 +746,18 @@ impl ZcodeQueueService {
             (Ok(v), Ok(t)) => {
                 let valid = v.target == bound.target
                     && t == bound.target
+                    && v.view.generation == bound.target.generation
                     && v.view.ready
                     && v.view.pending.is_empty()
                     && v.view.capabilities.send.enabled
                     && v.view
                         .control
                         .as_ref()
-                        .is_some_and(|c| c.active_works.is_empty());
+                        .is_some_and(|c| c.active_works.is_empty())
+                    // F06：停止成功后、发送前必须用同一目标的新鲜视图再核对一次队列
+                    // 处置/条目身份；任何漂移都不得继续发送（下方收口为 unknown 或
+                    // 既有非完成态，绝不冒充 completed）。
+                    && validated_held_queue(held_queue.as_ref(), &v.view).is_ok();
                 if valid {
                     self.observe_bound(&key, &v)?;
                 }
@@ -789,7 +850,7 @@ impl ZcodeQueueService {
                     &claim.ctx,
                     &claim.target,
                     &claim.prepared,
-                    cmd.held_queue.as_ref(),
+                    held_queue.as_ref(),
                 )
                 .await
             {
@@ -5482,8 +5543,13 @@ mod tests {
     struct TurnShapeHost {
         inner: Arc<Fake>,
         works: Mutex<Vec<ActiveWork>>,
+        /// F06：当次新鲜视图里的官方队列形状（inputRouting 与 items）。
+        queue: Mutex<(Option<InputRoutingView>, Vec<QueueItemView>)>,
+        /// F06：stop 端口返回前替换官方队列（模拟停止后队列变化）。
+        after_stop_queue: Mutex<Option<(Option<InputRoutingView>, Vec<QueueItemView>)>>,
         stop_executions: Mutex<Vec<String>>,
         send_calls: std::sync::atomic::AtomicUsize,
+        sent_held: Mutex<Vec<Option<HeldQueueChoice>>>,
     }
 
     impl QueueHostPort for TurnShapeHost {
@@ -5500,6 +5566,9 @@ mod tests {
                 bound.view.control = Some(ControlView {
                     active_works: self.works.lock().unwrap().clone(),
                 });
+                let (routing, items) = self.queue.lock().unwrap().clone();
+                bound.view.input_routing = routing;
+                bound.view.queue.items = items;
                 Ok(bound)
             })
         }
@@ -5515,10 +5584,11 @@ mod tests {
             ctx: &'a ActionContext,
             target: &'a BoundTarget,
             _body: &'a PreparedSend,
-            _held: Option<&'a HeldQueueChoice>,
+            held: Option<&'a HeldQueueChoice>,
         ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
             Box::pin(async move {
                 self.send_calls.fetch_add(1, Ordering::SeqCst);
+                self.sent_held.lock().unwrap().push(held.cloned());
                 Ok(ActionReceipt {
                     action_id: ctx.action_id.clone(),
                     session_id: target.session_id.clone(),
@@ -5545,6 +5615,9 @@ mod tests {
                     .push(execution.to_owned());
                 // 停止后宿主进入空闲：后续新鲜读取用于校验「可发送」。
                 *self.works.lock().unwrap() = vec![];
+                if let Some((routing, items)) = self.after_stop_queue.lock().unwrap().take() {
+                    *self.queue.lock().unwrap() = (routing, items);
+                }
                 Ok(ActionReceipt {
                     action_id: ctx.action_id.clone(),
                     session_id: target.session_id.clone(),
@@ -5595,8 +5668,11 @@ mod tests {
         let host = Arc::new(TurnShapeHost {
             inner: fake,
             works: Mutex::new(works),
+            queue: Mutex::new((None, vec![])),
+            after_stop_queue: Mutex::new(None),
             stop_executions: Mutex::new(vec![]),
             send_calls: std::sync::atomic::AtomicUsize::new(0),
+            sent_held: Mutex::new(vec![]),
         });
         let svc = Arc::new(ZcodeQueueService::new(
             store.clone(),
@@ -5808,6 +5884,267 @@ mod tests {
                 .map(|item| (&item.item_id, &item.state))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// F06：官方队列项（测试只关心身份/顺序与可写状态）。
+    fn official_queue_items(ids: &[&str]) -> Vec<QueueItemView> {
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| QueueItemView {
+                input_id: (*id).to_owned(),
+                text: format!("queued {id}"),
+                position: Some(index as u32),
+                kind: Some("sendText".into()),
+                dispatch_state: Some("queued".into()),
+                has_attachments: false,
+            })
+            .collect()
+    }
+
+    fn choice_routing() -> Option<InputRoutingView> {
+        Some(InputRoutingView {
+            mode: "choice".into(),
+            reason_code: None,
+        })
+    }
+
+    fn held_queue_choice(disposition: HeldQueueDisposition, ids: &[&str]) -> HeldQueueChoice {
+        HeldQueueChoice {
+            disposition,
+            expected_queue_item_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    fn stop_cmd_with_held(
+        receipt: &EnqueueReceipt,
+        expected: Option<&str>,
+        held: Option<HeldQueueChoice>,
+    ) -> super::super::types::PriorityCommand {
+        let mut cmd = confirm_stop_cmd(receipt, expected);
+        cmd.held_queue = held;
+        cmd
+    }
+
+    fn queued_item_state(
+        store: &SqlLocalQueueStore,
+        actor: &QueueActor,
+        item_id: &str,
+    ) -> Option<QueueItemState> {
+        store
+            .view(
+                actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.item_id == item_id)
+            .map(|item| item.state)
+    }
+
+    #[tokio::test]
+    async fn f06_priority_missing_held_queue_never_stops_or_sends() {
+        // 官方 choice + 非空队列，但请求没带处置：不得停止/发送，队列项保持待发。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(&svc, &actor, confirm_stop_cmd(&item, Some("A"))).await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_changed_held_queue_ids_never_stop_or_send() {
+        // 手机记录的官方队列项已变化（q2 → q3）：CAS 不匹配即拒绝，零 stop/send。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q1", "q3"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_reordered_held_queue_ids_never_stop_or_send() {
+        // 条目集合相同但顺序变化：顺序也是 CAS 的一部分，必须拒绝。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q2", "q1"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_rejects_held_queue_when_official_queue_is_not_choice() {
+        // 当前不是 choice+非空却携带处置：不回放陈旧处置，零 stop/send。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (
+            Some(InputRoutingView {
+                mode: "auto".into(),
+                reason_code: None,
+            }),
+            official_queue_items(&["q1"]),
+        );
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let error = prioritize_err(
+            &svc,
+            &actor,
+            stop_cmd_with_held(
+                &item,
+                Some("A"),
+                Some(held_queue_choice(
+                    HeldQueueDisposition::KeepQueueAndSend,
+                    &["q1"],
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(error.code, codes::INVALID_ACTION);
+        assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn f06_priority_never_sends_when_queue_changes_after_confirmed_stop() {
+        // 停止成功后、发送前的复核发现官方队列条目已换：只 stop 一次，零 send，
+        // 操作如实落 unknown（要求人工核对），本地项不得被标成功。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1"]));
+        *host.after_stop_queue.lock().unwrap() =
+            Some((choice_routing(), official_queue_items(&["q2"])));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(
+                &actor,
+                stop_cmd_with_held(
+                    &item,
+                    Some("A"),
+                    Some(held_queue_choice(
+                        HeldQueueDisposition::KeepQueueAndSend,
+                        &["q1"],
+                    )),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "停止后队列已变，不得发送"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发（人工核对后由用户处置）"
+        );
+        assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    #[tokio::test]
+    async fn f06_priority_stops_once_and_sends_with_validated_held_queue() {
+        // 正常路径：处置与官方队列逐项一致 → stop 1 + send 1，端口收到正确处置。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        let held = held_queue_choice(HeldQueueDisposition::ClearQueueAndSend, &["q1", "q2"]);
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(
+                &actor,
+                stop_cmd_with_held(&item, Some("A"), Some(held.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(host.send_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.sent_held.lock().unwrap().clone(),
+            vec![Some(held)],
+            "发送端口必须收到经新鲜视图 CAS 验证的官方队列处置"
+        );
+        assert_eq!(queued_item_state(&store, &actor, &item.item_id), None);
     }
 
     #[tokio::test]
