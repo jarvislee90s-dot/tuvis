@@ -1944,6 +1944,7 @@ mod tests {
                 last_message: Some("hello".into()),
                 flap_from_subagent_activity: false,
                 ts: 42,
+                seq: 0,
             })
             .unwrap();
         let second = next_frame(&mut body).await;
@@ -1951,7 +1952,12 @@ mod tests {
             second.starts_with("event: transition\n"),
             "增量帧必须是 transition 事件，实际 {second:?}"
         );
-        for key in ["\"sessionId\":\"s1\"", "\"to\":\"processing\"", "\"ts\":42"] {
+        for key in [
+            "\"sessionId\":\"s1\"",
+            "\"to\":\"processing\"",
+            "\"ts\":42",
+            "\"seq\":0",
+        ] {
             assert!(
                 second.contains(key),
                 "transition 帧缺少 {key}（camelCase wire 契约），实际 {second:?}"

@@ -35,7 +35,33 @@ pub struct TransitionEvent {
     /// `flap_from_subagent_activity`——移动端 Board 横幅/提示音/振动入口按本字段
     /// 默认静默（桌面端经 /sessions 快照的同名字段消费，两路同一权威源）
     pub flap_from_subagent_activity: bool,
+    /// 时钟字段（仅 UI 展示/排序消费；**不参与任何闸门判定**——墙钟可回拨，
+    /// D23 自动接力闸门只信 [`Self::seq`] 的产生序）
     pub ts: i64,
+    /// 进程内单调产生序（D23 派发闸门唯一的新旧判据）：watcher 在广播前用全局
+    /// [`NEXT_EVENT_SEQ`] `fetch_add` 分配，同一事件只分配一次；0 = 无产生序
+    /// （手工构造 / 旧版本 wire 回放），闸门按「不晚于任何派发边界」处理。
+    /// `#[serde(default)]` 保持 wire 兼容：消费端忽略该字段无影响。
+    #[serde(default)]
+    pub seq: u64,
+}
+
+/// 事件产生序分配器：从 1 起（0 保留给「无产生序」），单调递增、跨 watcher 重启
+/// 继续（进程内唯一）。仅 watcher 广播路径与测试辅助消费。
+static NEXT_EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 分配下一个事件产生序（每个广播事件只调用一次）
+pub(crate) fn next_event_seq() -> u64 {
+    NEXT_EVENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 当前已分配的最大事件产生序（尚无事件 = 0）。D23 派发闸门在 claim/占位时记录它
+/// 作为**派发边界**：此后由 watcher 分配的事件 seq 严格更大，之前产生（或已积压）
+/// 的事件 seq 更小——即使墙钟 `ts` 看起来更新/来自未来也不具备推进资格。
+pub(crate) fn latest_event_seq() -> u64 {
+    NEXT_EVENT_SEQ
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(1)
 }
 
 /// 事件通道单例槽：通道全进程唯一（RemoteState 装配与扫描循环共用同一 sender）
@@ -128,7 +154,9 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         let Some(snap) = crate::adapter::scan_bus::snapshot() else {
             continue;
         };
-        for e in diff_transitions(&prev, &snap.data.sessions, now_ms()) {
+        for mut e in diff_transitions(&prev, &snap.data.sessions, now_ms()) {
+            // D23 闸门判据：发送前分配进程内单调产生序（同一事件只分配一次）
+            e.seq = next_event_seq();
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
@@ -166,6 +194,9 @@ pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<Tra
                     last_message: c.last_message.clone(),
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     ts: now,
+                    // 产生序由广播路径（watch_loop）分配：diff 是纯函数，
+                    // 只产出内容；同一事件在发送前恰好分配一次 seq
+                    seq: 0,
                 })
             } else {
                 None
@@ -234,6 +265,7 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             ts: 1,
+            seq: 0,
         }
     }
 
@@ -363,6 +395,7 @@ mod tests {
             "to",
             "flapFromSubagentActivity",
             "ts",
+            "seq",
         ] {
             assert!(obj.contains_key(k), "缺少 camelCase 键 {k}：{obj:?}");
         }
@@ -382,6 +415,23 @@ mod tests {
         assert_eq!(v["lastMessage"], "hello");
         assert_eq!(v["from"], "idle");
         assert_eq!(v["to"], "processing");
+    }
+
+    /// D23 闸门判据（review 修复轮次 2）：事件产生序单调、派发边界可读；
+    /// `diff_transitions` 是纯内容函数（seq=0），由广播路径统一分配。
+    #[test]
+    fn event_seq_is_monotonic_and_diff_stays_pure() {
+        let a = next_event_seq();
+        let b = next_event_seq();
+        assert!(a > 0 && b > a, "产生序必须从 1 起单调递增：a={a} b={b}");
+        assert!(latest_event_seq() >= b, "派发边界必须是已分配的最大序号");
+
+        let prev = session("s", SessionStatus::Idle, "p");
+        let curr = session("s", SessionStatus::Processing, "p");
+        let events = diff_transitions(&[prev], &[curr], 7);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ts, 7, "ts 仅作 UI 时钟字段");
+        assert_eq!(events[0].seq, 0, "diff 纯函数不分配产生序");
     }
 
     /// 全局通道单例：event_sender 每次返回同一通道——RemoteState.watcher_tx（订阅端）与
