@@ -85,6 +85,7 @@ import {
   validatePreview,
   workspaceKey,
   type SerializablePreview,
+  type WorkspacePatch,
   type WorkspaceState,
   type WorkspaceStore,
 } from "./workspace-state";
@@ -201,7 +202,7 @@ type SessionDetailWorkspaceProps =
       workspace: WorkspaceState;
       /** 写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离）。
        *  **不含草稿**——草稿走 onDraftChange / onClearSubmittedDraft。 */
-      onWorkspaceChange: (patch: Partial<WorkspaceState>) => void;
+      onWorkspaceChange: (patch: WorkspacePatch) => void;
       /** F04：草稿专用写入口（App 侧按当前 workspaceKey 绑定 store.setDraft） */
       onDraftChange: (value: string | ((prev: string) => string)) => void;
       /** F04：发送回执的条件清稿（提交时冻结的 draftVersion 交给 store 现读现判） */
@@ -530,7 +531,7 @@ export default function SessionDetail({
       : null;
   const workspaceState: WorkspaceState = externalWorkspace?.workspace ?? fallbackSnapshot;
   const fallbackUpdateWorkspace = useCallback(
-    (patch: Partial<WorkspaceState>) => fallbackStore.update(fallbackWorkspaceKey, patch),
+    (patch: WorkspacePatch) => fallbackStore.update(fallbackWorkspaceKey, patch),
     [fallbackStore, fallbackWorkspaceKey]
   );
   const updateWorkspace = externalWorkspace?.onWorkspaceChange ?? fallbackUpdateWorkspace;

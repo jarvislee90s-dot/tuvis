@@ -90,6 +90,7 @@ import {
   type ChannelInfo,
   type QueueItemView,
   type SendInfo,
+  type SendResult,
 } from "./api";
 import { ChannelBwNote } from "./FilePanel";
 import {
@@ -411,6 +412,25 @@ function upsertQueueItem(items: QueueItemView[], item: QueueItemView): QueueItem
   const next = items.slice();
   next[idx] = item;
   return next;
+}
+
+/** F04 修复轮 1：30 秒预算到期后，晚到的**明确成功/受理**回执仍应执行条件清稿
+ *  （仅版本门副作用；UI 回执与待确认面板一律不改）。unknown_delivery / rejected /
+ *  not_sent / failed / 其他非终态不属于明确成功——晚到也不清稿。 */
+function isConfirmedSuccess(res: SendResult): boolean {
+  switch (res.status) {
+    case "delivered":
+    case "submitted":
+    case "queued":
+    case "codex_queued":
+      return true;
+    case "desktop_ipc":
+      return res.receipt.delivery === "accepted";
+    case "headless":
+      return res.receipt.status === "ok" || res.receipt.status === "queued";
+    default:
+      return false;
+  }
 }
 
 export default function MessageComposer({
@@ -1033,8 +1053,13 @@ export default function MessageComposer({
         }
         // R7：应答返回同为异步边界——迟到结果先核归属（B 已开新发送时，A 的自由
         // 作答回执不得写入 B 的回执槽）；本发预算已到期移交呈现的同样不再写
-        //（面板是唯一呈现，回执不得覆盖）
-        if (staleEpoch() || myExpired) return;
+        //（面板是唯一呈现，回执不得覆盖）。
+        if (staleEpoch()) return;
+        if (myExpired) {
+          // F04 修复轮 1：晚到的真实成功（key_sent）仍条件清稿，其余一律不动
+          if (res.status === "key_sent") clearSubmittedDraftText(submittedDraftVersion);
+          return;
+        }
         if (res.status === "key_sent") {
           // 回执与卡内路径**同口径**（不另编一套文案）：
           // - `verified === true`（屏读到终态锚 = 走完整条闭环）= delivered；
@@ -1071,7 +1096,14 @@ export default function MessageComposer({
       // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
       // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）
       if (staleEpoch()) return;
-      if (myExpired) return;
+      if (myExpired) {
+        // F04 修复轮 1：30 秒预算到期后，晚到的**真实成功/受理**回执仍只做共享
+        // 条件清稿（版本相等才清，等待期/重挂后的新稿保留）；UI 回执与待确认
+        // 面板一律不动（面板是唯一呈现，迟到回执不得覆盖）。失败/未知/未送达
+        // 不产生任何副作用。
+        if (isConfirmedSuccess(res)) clearSubmittedDraftText(submittedDraftVersion);
+        return;
+      }
       if (res.status === "delivered") {
         // F04：成功清稿走版本门（提交后输入的新稿不被迟到回执清掉）；附件仍属
         // 本地态，成功即清（不受共享草稿版本影响）
@@ -1319,13 +1351,11 @@ export default function MessageComposer({
         setReceipt({ kind: "codex", receipt: r, retriedFrom: info.originalActionId });
       } else if (info.send?.queued === true) {
         // 后继忙态留队 → 标准「已排队」五分类：位次 chip，队列对账沿后继 actionId。
-        // Q2：清正文/附件只针对仍是实际提交草稿的现场（正文走 store 版本门、
-        // 附件走本地版本门）
+        // F04 修复轮 1：正文清稿走**共享版本门**（等待期只增附件时正文仍按提交版本
+        // 条件清空）；附件继续走**本地**规则——本地草稿版本变化（含只增附件）不代清。
         codexReceiptSetAtRef.current = Date.now();
-        if (attachmentsUnchanged) {
-          clearSubmittedDraftText(owner.draftVersion);
-          setAttachments([]);
-        }
+        clearSubmittedDraftText(owner.draftVersion);
+        if (attachmentsUnchanged) setAttachments([]);
         setReceipt({
           kind: "codexQueued",
           position: info.send.position ?? 0,
@@ -1333,6 +1363,12 @@ export default function MessageComposer({
           resumedFrom: info.originalActionId,
         });
         onQueueChanged?.();
+      } else if (r && r.delivery === "accepted") {
+        // F04 修复轮 1：人工继续 accepted = 后继已受理（明确成功面）——旧稿不应
+        // 继续留在输入框。用**原提交版本**走共享条件清稿：版本相等清空、版本
+        // 变化（等待期/重挂后新输入）保留。面板「已重新发送」呈现不变（本回调
+        // 不碰回执槽）；附件不进此分支（保持既有本地处置）。
+        clearSubmittedDraftText(owner.draftVersion);
       } else if (r && r.delivery === "unknown_delivery") {
         // 后继结果未知 → 面板按**后继 ID** 重挂（F7 隔离）：核对沿后继、只核对
         // 不自动重发；父子关联行 + 理由码随后继回执

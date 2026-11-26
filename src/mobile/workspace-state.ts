@@ -88,6 +88,11 @@ export function createWorkspaceState(overrides: Partial<WorkspaceState> = {}): W
 /** 无选中会话时 useSyncExternalStore 的稳定空快照（模块级冻结单例） */
 export const EMPTY_WORKSPACE_STATE: WorkspaceState = Object.freeze(createWorkspaceState());
 
+/** 通用工作区 patch（**不含草稿**）：草稿写入必须经 `setDraft` /
+ *  `clearDraftIfVersion` 前移 `draftVersion`，故在类型层排除 `draft` /
+ *  `draftVersion`——绕开版本门的写入在编译期即被拒绝。 */
+export type WorkspacePatch = Partial<Omit<WorkspaceState, "draft" | "draftVersion">>;
+
 /** 工作区状态键：配对外层主机/来源 scope + 工具内唯一会话身份。
  *  scope 由 App 用 window.location.origin 计算（一个 origin = 一个配对主机）。 */
 export function workspaceKey(scope: string, session: Pick<Session, "agentType" | "id">): string {
@@ -148,8 +153,9 @@ export interface WorkspaceStore {
   /** 读该 key 的当前快照；未知 key 落默认状态并缓存（同 key 反复读引用稳定） */
   get(key: string): WorkspaceState;
   /** 不可变合并；无实际变化时保持快照引用且不通知。
-   *  **草稿不走此入口**（版本不会前移）——写草稿用 `setDraft` / `clearDraftIfVersion`。 */
-  update(key: string, patch: Partial<WorkspaceState>): void;
+   *  **patch 类型排除草稿**（编译期约束）：写草稿用 `setDraft` /
+   *  `clearDraftIfVersion`，确保 `draftVersion` 始终前移。 */
+  update(key: string, patch: WorkspacePatch): void;
   /** 草稿专用写入口（F04）：值实际变化时更新 draft 并把 draftVersion +1；
    *  同值不换引用不通知。支持函数式更新，函数基于 **store 当前值**求值（不依赖
    *  任何组件内 ref，事件里同拍连续两次函数式更新也基于最新草稿）。 */
@@ -185,9 +191,9 @@ export function createWorkspaceStore(): WorkspaceStore {
     for (const listener of listeners.get(key) ?? []) listener();
   };
 
-  const update = (key: string, patch: Partial<WorkspaceState>) => {
+  const update = (key: string, patch: WorkspacePatch) => {
     const current = get(key);
-    const keys = Object.keys(patch) as Array<keyof WorkspaceState>;
+    const keys = Object.keys(patch) as Array<keyof WorkspacePatch>;
     if (keys.length === 0) return;
     // 同值更新不换引用、不通知：滚动/布局 effect 会频繁回写，避免无谓重渲染
     if (keys.every((field) => Object.is(current[field], patch[field]))) return;

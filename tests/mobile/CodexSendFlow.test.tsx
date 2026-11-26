@@ -12,9 +12,11 @@
 //
 // 文案断言钉中文（pinZhNavigator 同款）；fetch 全量 stub 按 URL 分路。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
 import CodexQueuePanel from "@/mobile/CodexQueuePanel";
+import { createWorkspaceStore } from "@/mobile/workspace-state";
 import type { SendInfo } from "@/mobile/api";
 
 import i18n from "@/i18n";
@@ -219,6 +221,63 @@ async function flushAsync() {
       await Promise.resolve();
     });
   }
+}
+
+/** F04 修复轮 1：**生产共享草稿接线**的等价 harness——真实 workspace store 按 key
+ *  存草稿，composer 拿 draftText/draftVersion，并以 store 门条件清稿（与
+ *  App/SessionDetail 同口径）。用于验证「正文走共享版本门、附件走本地规则」的
+ *  生产语义；未传 draftVersion 的独立 composer 用例验证的是本地版本门兜底。 */
+function SharedDraftComposer() {
+  const storeRef = useRef<ReturnType<typeof createWorkspaceStore> | null>(null);
+  if (storeRef.current === null) storeRef.current = createWorkspaceStore();
+  const store = storeRef.current;
+  const key = "https://test-host|codex:sess-shared";
+  const subscribe = useCallback((onChange: () => void) => store.subscribe(key, onChange), [store]);
+  const getSnapshot = useCallback(() => store.get(key), [store]);
+  const state = useSyncExternalStore(subscribe, getSnapshot);
+  const setDraft = useCallback(
+    (value: string | ((prev: string) => string)) => store.setDraft(key, value),
+    [store]
+  );
+  const clearSubmittedDraft = useCallback(
+    (submittedVersion: number) => store.clearDraftIfVersion(key, submittedVersion),
+    [store]
+  );
+  return (
+    <MessageComposer
+      session={{ id: "sess-1" }}
+      draftText={state.draft}
+      draftVersion={state.draftVersion}
+      onDraftTextChange={setDraft}
+      onClearSubmittedDraft={clearSubmittedDraft}
+    />
+  );
+}
+
+/** 附件上传 XHR 假体：上行立即成功（等待期增补附件用例共用）。 */
+function installInstantAttachXhr() {
+  class FakeAttachXHR {
+    upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: ((e: ProgressEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    status = 0;
+    responseText = "";
+    open(_method: string, _url: string) {}
+    setRequestHeader(_name: string, _value: string) {}
+    send() {
+      this.respond(200, JSON.stringify({ path: "/tmp/wait-add.bin", size: 1 }));
+    }
+    abort() {
+      this.onabort?.();
+    }
+    respond(status: number, body: string) {
+      this.status = status;
+      this.responseText = body;
+      this.onload?.(new ProgressEvent("load"));
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", FakeAttachXHR as unknown as typeof XMLHttpRequest);
 }
 
 /** 从待确认面板读原动作短 ID（前 8 位；挂起的发送请求体不可得，面板是唯一展示面） */
@@ -1652,28 +1711,7 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
 
   it("q2_attachment_add_during_wait_not_cleared：初始等待期增补附件（正文不动）→ A 落 unknown → 人工继续 Queued——正文与附件都不被清", async () => {
     // uploadAttachment 走 XHR（fetch 规范无上传进度事件）——最小假体：上行立即成功
-    class FakeAttachXHR {
-      upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
-      onload: ((e: ProgressEvent) => void) | null = null;
-      onerror: (() => void) | null = null;
-      onabort: (() => void) | null = null;
-      status = 0;
-      responseText = "";
-      open(_method: string, _url: string) {}
-      setRequestHeader(_name: string, _value: string) {}
-      send() {
-        this.respond(200, JSON.stringify({ path: "/tmp/wait-add.bin", size: 1 }));
-      }
-      abort() {
-        this.onabort?.();
-      }
-      respond(status: number, body: string) {
-        this.status = status;
-        this.responseText = body;
-        this.onload?.(new ProgressEvent("load"));
-      }
-    }
-    vi.stubGlobal("XMLHttpRequest", FakeAttachXHR as unknown as typeof XMLHttpRequest);
+    installInstantAttachXhr();
     await armSendPending("A 的原文");
     // 等待期只增补附件（addFiles → 版本前移；正文保持提交原样）
     fireEvent.change(screen.getByTestId("attach-file-input"), {
@@ -1721,6 +1759,209 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
     await resumeViaPanel();
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
     expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第2位");
+  });
+
+  // ===== F04 修复轮 1（review Needs fixes）=====
+  // 注：上面 q2_attachment_add_during_wait_not_cleared 是**独立 composer**（无
+  // draftVersion）的本地版本门兜底语义：只增附件也会挡住正文清稿。生产共享路径
+  // （本组用例）则把正文清稿交给共享 store 版本门、附件继续走本地规则——两者
+  // 有意不同，见下面 f04r1_shared_attachment_only_change...
+  /** 共享草稿 harness 下的「输入 + 发送」快捷路径 */
+  async function sharedSend(text: string): Promise<HTMLTextAreaElement> {
+    render(<SharedDraftComposer />);
+    await flushAsync();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: text } });
+    });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    return input;
+  }
+
+  it("f04r1_resume_accepted_clears_unedited_draft：人工继续 accepted 用原提交版本条件清稿（未编辑 → 清空）", async () => {
+    installFetch();
+    routes.sendQueue = [
+      {
+        status: "desktop_ipc",
+        receipt: ipcReceipt({
+          actionId: "act-a",
+          delivery: "unknown_delivery",
+          reasonCode: "terminal_busy",
+        }),
+      },
+    ];
+    const input = await sharedSend("A 的原文");
+    expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
+    // unknown 本身不清稿（草稿仍在，供人工继续/核对）
+    expect(input.value).toBe("A 的原文");
+
+    routes.resume = {
+      status: "resumed",
+      predecessor: {},
+      successorActionId: "act-succ-a",
+      send: { receipt: ipcReceipt({ actionId: "act-succ-a", delivery: "accepted" }) },
+    };
+    await resumeViaPanel();
+    // accepted = 后继已受理：版本相等 → 清空旧稿；面板「已重新发送」呈现不变
+    expect(input.value).toBe("");
+    expect(screen.getByTestId("codex-recovery-result").textContent).toContain("已重新发送");
+  });
+
+  it("f04r1_resume_accepted_keeps_new_draft：人工继续 accepted 到达前输入的新稿保留", async () => {
+    installFetch();
+    routes.sendQueue = [
+      {
+        status: "desktop_ipc",
+        receipt: ipcReceipt({
+          actionId: "act-a",
+          delivery: "unknown_delivery",
+          reasonCode: "terminal_busy",
+        }),
+      },
+    ];
+    const input = await sharedSend("A 的原文");
+    routes.verifyQueue = [unresolvedVerify()];
+    routes.resumeHang = true;
+    fireEvent.click(screen.getByTestId("codex-recovery-check"));
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("codex-recovery-resend"));
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("codex-recovery-resend-confirm"));
+    await flushAsync();
+    expect(hangingResumes).toHaveLength(1);
+
+    // 人工继续在途编辑新稿（版本前移）
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "B 的新稿" } });
+    });
+    await flushAsync();
+
+    routes.resume = {
+      status: "resumed",
+      predecessor: {},
+      successorActionId: "act-succ-a",
+      send: { receipt: ipcReceipt({ actionId: "act-succ-a", delivery: "accepted" }) },
+    };
+    releaseResumeWith();
+    await flushAsync();
+    // 版本不等 → 新稿保留；面板呈现不变
+    expect(input.value).toBe("B 的新稿");
+    expect(screen.getByTestId("codex-recovery-result").textContent).toContain("已重新发送");
+  });
+
+  it("f04r1_shared_attachment_only_change_clears_text_keeps_attachment：等待期只增附件——正文按共享版本门清空、附件按本地规则保留", async () => {
+    installFetch();
+    installInstantAttachXhr();
+    routes.sendHang = true;
+    const input = await sharedSend("A 的原文");
+    expect(hangingSends).toHaveLength(1);
+
+    // 等待期只增补附件（正文不动；共享 store 的 draftVersion 不因附件前移）
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [new File([new Uint8Array([1])], "wait-add.bin")] },
+    });
+    await flushAsync();
+    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+
+    await act(async () => {
+      releaseSend!(
+        json({
+          status: "desktop_ipc",
+          receipt: ipcReceipt({
+            actionId: "act-a",
+            delivery: "unknown_delivery",
+            reasonCode: "terminal_busy",
+          }),
+        })
+      );
+    });
+    await flushAsync();
+    expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
+
+    routes.resume = {
+      status: "resumed",
+      predecessor: {},
+      successorActionId: "act-succ-q",
+      send: { queued: true, position: 1 },
+    };
+    await resumeViaPanel();
+    // 正文：共享 draftVersion 仍是提交版本 → 清空（附件不在共享版本面）
+    expect(input.value).toBe("");
+    // 附件：本地版本已前移（只增附件也是草稿变更）→ 不代清
+    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+    expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第1位");
+  });
+
+  it("f04r1_late_accepted_after_deadline_clears_unedited_draft_without_overwriting_panel：30s 到期后晚到 accepted——只条件清稿，不覆盖待确认面板", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.sendHang = true;
+    render(<SharedDraftComposer />);
+    await flushAsync();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "排查一下构建" } });
+    });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
+
+    // 迟到回执是**真实成功**（accepted）：版本相等 → 清空草稿（其他一切不动）
+    await act(async () => {
+      releaseSend!(
+        json({
+          status: "desktop_ipc",
+          receipt: ipcReceipt({ actionId: "act-1", delivery: "accepted" }),
+        })
+      );
+    });
+    await flushAsync();
+    expect(input.value).toBe("");
+    // 待确认面板仍是唯一呈现；不被 accepted chip 覆盖
+    expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
+    expect(screen.queryByTestId("send-receipt-codex-accepted")).toBeNull();
+  });
+
+  it("f04r1_late_accepted_after_deadline_keeps_new_draft：30s 到期后晚到 accepted——等待期新稿保留", async () => {
+    vi.useFakeTimers();
+    installFetch();
+    routes.sendHang = true;
+    render(<SharedDraftComposer />);
+    await flushAsync();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "排查一下构建" } });
+    });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+
+    // 到期后、回执到前输入新稿（共享版本前移）
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "等待期新稿" } });
+    });
+    await flushAsync();
+    await act(async () => {
+      releaseSend!(
+        json({
+          status: "desktop_ipc",
+          receipt: ipcReceipt({ actionId: "act-1", delivery: "accepted" }),
+        })
+      );
+    });
+    await flushAsync();
+    expect(input.value).toBe("等待期新稿");
+    expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
   });
 });
 

@@ -72,8 +72,8 @@ describe("store：A/B 会话状态隔离", () => {
     expect(store.get(keyA).fileRatioV).toBe(0.5);
     expect(store.get(keyA).fileRatioH).toBe(0.5);
 
+    store.setDraft(keyA, "A 的草稿");
     store.update(keyA, {
-      draft: "A 的草稿",
       scrollTop: 1234,
       followBottom: false,
       preview: filePreview("/tmp/a.txt"),
@@ -91,8 +91,8 @@ describe("store：A/B 会话状态隔离", () => {
     expect(b.followBottom).toBe(true);
     expect(b.fileScope).toBe(200);
 
+    store.setDraft(keyB, "B 的草稿");
     store.update(keyB, {
-      draft: "B 的草稿",
       scrollTop: 88,
       followBottom: false,
       preview: filePreview("/tmp/b.txt"),
@@ -138,7 +138,8 @@ describe("store：不可变更新与按 key 订阅", () => {
     store.update(key, { preview: originalPreview, previewInitialized: true });
 
     const first = store.get(key);
-    store.update(key, { draft: "新稿", preview: filePreview("/tmp/b.txt") });
+    store.setDraft(key, "新稿");
+    store.update(key, { preview: filePreview("/tmp/b.txt") });
     const second = store.get(key);
 
     expect(second).not.toBe(first);
@@ -161,22 +162,22 @@ describe("store：不可变更新与按 key 订阅", () => {
     const unsubscribeA = store.subscribe(keyA, listenerA);
     store.subscribe(keyB, listenerB);
 
-    store.update(keyB, { draft: "B" });
+    store.setDraft(keyB, "B");
     expect(listenerA).not.toHaveBeenCalled();
     expect(listenerB).toHaveBeenCalledTimes(1);
 
-    store.update(keyA, { draft: "A" });
+    store.setDraft(keyA, "A");
     expect(listenerA).toHaveBeenCalledTimes(1);
     expect(listenerB).toHaveBeenCalledTimes(1);
 
     // 同值更新：无变化、无通知、快照引用不变
     const snapshot = store.get(keyA);
-    store.update(keyA, { draft: "A" });
+    store.setDraft(keyA, "A");
     expect(listenerA).toHaveBeenCalledTimes(1);
     expect(store.get(keyA)).toBe(snapshot);
 
     unsubscribeA();
-    store.update(keyA, { draft: "A2" });
+    store.setDraft(keyA, "A2");
     expect(listenerA).toHaveBeenCalledTimes(1);
   });
 
@@ -184,7 +185,7 @@ describe("store：不可变更新与按 key 订阅", () => {
     const store = createWorkspaceStore();
     const key = workspaceKey("https://host", SESSION_A);
     const listener = vi.fn();
-    store.update(key, { draft: "待清" });
+    store.setDraft(key, "待清");
     store.subscribe(key, listener);
 
     store.drop(key);

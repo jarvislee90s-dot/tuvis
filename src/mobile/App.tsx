@@ -18,7 +18,7 @@ import {
   EMPTY_WORKSPACE_STATE,
   createWorkspaceStore,
   workspaceKey,
-  type WorkspaceState,
+  type WorkspacePatch,
   type WorkspaceStore,
 } from "./workspace-state";
 import {
@@ -161,7 +161,7 @@ export default function App() {
     getWorkspaceSnapshot
   );
   const updateWorkspace = useCallback(
-    (patch: Partial<WorkspaceState>) => {
+    (patch: WorkspacePatch) => {
       if (activeWorkspaceKey === null) return;
       workspaceStore.update(activeWorkspaceKey, patch);
     },
