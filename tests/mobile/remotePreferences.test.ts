@@ -1,0 +1,138 @@
+// F05：远程本地偏好按「origin + 已核实主机指纹」隔离。
+//
+// 契约（task-5-brief 逐字）：
+// - scope = `${origin}|${fingerprint}`；主机未确认前用中性 pending scope，不读 A 槽；
+// - 旧 origin-only 记录做一次安全迁移：仅当本 origin 尚未记录过其他主机时，
+//   复制到首个 host 槽；host-map 已指向其他 fingerprint → B 不继承 A；
+// - 主机存储损坏/不可读回退默认，不抛错。
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  REMOTE_PREFERENCES_PENDING_SCOPE,
+  currentRemotePreferences,
+  remotePreferencesHostMapKey,
+  remotePreferencesHostScope,
+  remotePreferencesKey,
+  setRemotePreferencesScope,
+  updateRemotePreferences,
+} from "@/mobile/remote-preferences";
+
+const ORIGIN = "https://same-origin.example";
+const HOST_A = "host-a|macos";
+const HOST_B = "host-b|macos";
+
+const LEGACY_RECORD = {
+  version: 1,
+  theme: "light",
+  fontScale: 1.25,
+  sound: false,
+} as const;
+
+/** 系统偏好 shim：非浅色 → 默认主题 dark（与 theme.ts 默认口径一致） */
+function installMatchMedia(prefersLight: boolean) {
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: (query: string) => ({
+      matches: prefersLight && query.includes("prefers-color-scheme: light"),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }),
+  });
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  installMatchMedia(false);
+  // 清模块快照（scope 切换会丢弃上一用例的内存值）
+  setRemotePreferencesScope("test-reset");
+});
+
+describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
+  it("首个主机继承旧 origin 记录，并记录 host-map", () => {
+    localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
+
+    const scope = remotePreferencesHostScope(ORIGIN, HOST_A);
+    expect(scope).toBe(`${ORIGIN}|${HOST_A}`);
+    setRemotePreferencesScope(scope);
+
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD);
+    expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scope)) ?? "null")).toEqual(
+      LEGACY_RECORD
+    );
+  });
+
+  it("host-map 已指向 A：同一 origin 换绑 B 时不继承 A 的槽位或旧镜像", () => {
+    localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
+
+    const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+    setRemotePreferencesScope(scopeA);
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD);
+    // A 首次写入会镜像旧 key 并认领 legacy-owner
+    updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
+
+    // 换绑 B：host-map 已属 A → 不复制 origin 旧记录，也不吃 A 写下的旧镜像
+    const scopeB = remotePreferencesHostScope(ORIGIN, HOST_B);
+    setRemotePreferencesScope(scopeB);
+
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+    expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
+    expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
+    // A 的槽位原样保留
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual(
+      LEGACY_RECORD
+    );
+  });
+
+  it("首个主机槽已有记录时不覆盖；损坏的 origin 记录按缺失处理", () => {
+    const scopeA = `${ORIGIN}|${HOST_A}`;
+    const existing = { version: 1, theme: "dark", fontScale: 0.75, sound: true } as const;
+    localStorage.setItem(remotePreferencesKey(scopeA), JSON.stringify(existing));
+    localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
+
+    // host-map 缺失但 host 槽已存在（迁移半完成）→ 保留槽内新记录
+    expect(remotePreferencesHostScope(ORIGIN, HOST_A)).toBe(scopeA);
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual(
+      existing
+    );
+    expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
+
+    localStorage.clear();
+    localStorage.setItem(remotePreferencesKey(ORIGIN), "{not-json");
+    setRemotePreferencesScope("test-reset");
+    const scopeB = remotePreferencesHostScope(ORIGIN, HOST_B);
+    setRemotePreferencesScope(scopeB);
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+    expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
+  });
+
+  it("主机未确认的 pending scope 不读取 A 的槽位与全局镜像", () => {
+    const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+    setRemotePreferencesScope(scopeA);
+    updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
+    expect(currentRemotePreferences().theme).toBe("light");
+
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+  });
+});

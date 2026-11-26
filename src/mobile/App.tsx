@@ -22,6 +22,13 @@ import {
   type WorkspaceStore,
 } from "./workspace-state";
 import {
+  REMOTE_PREFERENCES_PENDING_SCOPE,
+  currentRemotePreferences,
+  remotePreferencesHostScope,
+  setRemotePreferencesScope,
+} from "./remote-preferences";
+import { applyInitialTheme } from "./theme";
+import {
   layoutIncludes,
   layoutOptions,
   layoutWithConversation,
@@ -99,6 +106,15 @@ function initialTier(): WidthTier {
 //         重新配对成功 → true → Board 重新挂载恢复轮询
 export default function App() {
   const [paired, setPaired] = useState<boolean | null>(null);
+  /** F05：已核实的主机身份（Board 从 /host 载荷上报的 `name|platform`）。
+   *  null = 本次配对尚未确认主机 —— 工作区/偏好只允许落在中性的 unconfirmed/pending
+   *  scope，绝不恢复本 origin 下任何旧主机的状态。配对失效时清空。 */
+  const [hostIdentity, setHostIdentity] = useState<string | null>(null);
+  const hostIdentityRef = useRef<string | null>(null);
+  /** 配对状态镜像（F05 竞态防御）：旧 Board 在设备失效后、卸载提交前仍可能收到
+   *  迟到的 /host 响应；paired=false 期间的迟到身份一律忽略，避免回填旧主机。 */
+  const pairedRef = useRef<boolean | null>(null);
+  const workspaceOrigin = typeof window === "undefined" ? "server" : window.location.origin;
   // 当前查看的会话（工作区的唯一选中状态）：null = 看板首页（甲）。
   // T1 活状态流：进入详情时定格的快照经 handleSessionsChanged 按 (agentType,id)
   // 对齐到 Board 既有轮询数据（SSE 跃迁/快照 + 降级 3s 轮询）——停留详情期间
@@ -134,14 +150,16 @@ export default function App() {
 
   // ===== T05：会话级工作区状态（草稿 / 阅读锚点 / 预览目标 / 文件筛选） =====
   // store 生命周期 = App 生命周期：返回看板、切 A→B→A、打开/关闭局部预览都不销毁
-  // 会话状态；键按「配对主机 origin + 工具:会话」隔离，A 与 B 绝不共享。
+  // 会话状态；F05 起键按「配对 origin + 已核实主机身份 + 工具:会话」隔离：
+  // - 同一地址换绑另一台主机（name|platform 不同）绝不共享选中/草稿/预览；
+  // - 主机身份未确认时 scope 落到 `unconfirmed`，不恢复任何已记录主机的状态；
+  // - 配对失效由 handleUnpaired 直接换掉 store 实例，旧组件迟到写入只落旧 store。
   const workspaceStoreRef = useRef<WorkspaceStore | null>(null);
   if (workspaceStoreRef.current === null) {
     workspaceStoreRef.current = createWorkspaceStore();
   }
   const workspaceStore = workspaceStoreRef.current;
-  /** 主机归属：一个远程 origin = 一个配对主机（T05 只要求内存态，不做跨刷新持久化） */
-  const workspaceScope = typeof window === "undefined" ? "server" : window.location.origin;
+  const workspaceScope = `${workspaceOrigin}|${hostIdentity ?? "unconfirmed"}`;
   const activeWorkspaceKey = selected === null ? null : workspaceKey(workspaceScope, selected);
   const subscribeWorkspace = useCallback(
     (onChange: () => void) => {
@@ -419,8 +437,11 @@ export default function App() {
     });
   }, []);
 
-  /** 选中会话：从首页/手选甲进入 → 按当前档位给默认组合；工作区内换会话保留手选 */
+  /** 选中会话：从首页/手选甲进入 → 按当前档位给默认组合；工作区内换会话保留手选。
+   *  F05：主机身份未确认前不得打开会话——工作区状态与偏好都还没有可归属的
+   *  「已核实主机」scope，先保守停在看板（等 /host 载荷到达）。 */
   const handleOpenSession = useCallback((session: Session) => {
+    if (hostIdentityRef.current === null) return;
     setSelected(session);
     setConversationAttention(false);
     setLayoutState((prev) => {
@@ -437,10 +458,72 @@ export default function App() {
     });
   }, []);
 
+  // ===== F05：配对失效 / 主机身份切换时的上下文作废 =====
+  /** 作废当前主机的全部工作区上下文：清选中（回看板/配对页）、关闭设置/历史/
+   *  布局菜单（新建面板在 Board 内，随外壳卸载一并消失）、布局回甲，并把
+   *  workspace store 换成全新实例——旧 SessionDetail 卸载后在途回执的闭包只
+   *  持有旧 store，迟到写入碰不到下一台主机。 */
+  const resetWorkspaceForNewHost = useCallback(() => {
+    setSelected(null);
+    setConversationAttention(false);
+    setSettingsOpen(false);
+    setHistoryOpen(false);
+    setLayoutMenuOpen(false);
+    setLayoutState((prev) => ({
+      ...prev,
+      layout: "a",
+      manual: false,
+      bcStacked: false,
+      fullscreen: false,
+      fullscreenReturn: null,
+    }));
+    workspaceStoreRef.current = createWorkspaceStore();
+  }, []);
+
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
-  const onPaired = useCallback(() => setPaired(true), []);
-  const onUnpaired = useCallback(() => setPaired(false), []);
+  const onPaired = useCallback(() => {
+    pairedRef.current = true;
+    setPaired(true);
+  }, []);
+  /** 配对失效（403）：除了回配对页，还必须立即失效旧主机的全部操作上下文。
+   *  远程偏好切到中性 pending scope（不读 origin/A 槽位），并应用该 scope 的主题；
+   *  主机身份清空 → 重新配对后即使 /host 迟来也不会恢复 A 的选中或草稿。 */
+  const handleUnpaired = useCallback(() => {
+    pairedRef.current = false;
+    setPaired(false);
+    resetWorkspaceForNewHost();
+    hostIdentityRef.current = null;
+    setHostIdentity(null);
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    applyInitialTheme(currentRemotePreferences().theme);
+  }, [resetWorkspaceForNewHost]);
+  /** Board 的 /host 载荷到达（或身份变化）：切换到「origin + 指纹」的隔离 scope。
+   *  身份从非空变成另一个值 = 同一次页面生命周期内换了主机（防御性作废旧上下文）；
+   *  null→首个指纹是正常配对确认，不清任何东西（此时本就不该有选中）。
+   *  paired=false 期间忽略迟到响应（旧 Board 卸载竞态）。 */
+  const handleHostIdentity = useCallback(
+    (fingerprint: string) => {
+      if (pairedRef.current === false) return;
+      if (hostIdentityRef.current === fingerprint) return;
+      if (hostIdentityRef.current !== null) resetWorkspaceForNewHost();
+      hostIdentityRef.current = fingerprint;
+      setHostIdentity(fingerprint);
+      const hostScope = remotePreferencesHostScope(workspaceOrigin, fingerprint);
+      setRemotePreferencesScope(hostScope);
+      // 只应用主题（DOM 类），绝不写偏好：迁移/读取由 scope 决定，用户未操作不落盘
+      applyInitialTheme(currentRemotePreferences().theme);
+    },
+    [resetWorkspaceForNewHost, workspaceOrigin]
+  );
+
+  // 主机身份未确认前：远程偏好只读中性 pending（不读本 origin 下 A 的槽位/旧镜像），
+  // 并把主题校正到该 scope。已在确认后（含 StrictMode 双跑）不重复覆盖。
+  useEffect(() => {
+    if (hostIdentityRef.current !== null) return;
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    applyInitialTheme(currentRemotePreferences().theme);
+  }, []);
   // Board 每拍数据上报（回调引用稳定）：按会话身份找回活会话替换 selected。
   // 找不到（会话已下卡 / 过滤掉）→ 保留原快照（详情页不闪空）；
   // 字段全等 → 复用旧引用（React bail out，零重渲染）
@@ -790,7 +873,8 @@ export default function App() {
             >
               <BoardView
                 onPaired={onPaired}
-                onUnpaired={onUnpaired}
+                onUnpaired={handleUnpaired}
+                onHostIdentity={handleHostIdentity}
                 onOpenSession={handleOpenSession}
                 onOpenHistory={onOpenHistory}
                 onSessionsChanged={handleSessionsChanged}
@@ -834,7 +918,7 @@ export default function App() {
         <ArchiveWorkspace
           tier={layoutState.tier}
           onExit={() => setHistoryOpen(false)}
-          onUnpaired={onUnpaired}
+          onUnpaired={handleUnpaired}
         />
       )}
       {/* M5 P3-b：null（探测中）与 false（未配对）分診——探测期渲染连接指示器，

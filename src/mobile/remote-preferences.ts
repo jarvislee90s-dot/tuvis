@@ -2,7 +2,8 @@
 //
 // 规格依据 docs/engineering/specs/2026-11-22-remote-web-workspace-ui-design.md
 // §3.3 / §11：主题、内容字号、提示音属于**当前浏览器**的个人偏好，按已配对主机
-// （origin）隔离；桌面下发的 remote_ui_config 不因手机操作改变。
+// （F05 起 = origin + 已核实主机身份 `name|platform`）隔离；桌面下发的
+// remote_ui_config 不因手机操作改变。
 //
 // 记录形状有意保持最小且可版本化：
 //   { version: 1, theme: "light"|"dark", fontScale: 0.5|0.75|1|1.25, sound: boolean }
@@ -31,7 +32,8 @@ export interface RemotePreferences {
 }
 
 const VERSION = 1 as const;
-/** 新记录 key 前缀：完整 key = 前缀 + 配对主机 origin（不同主机绝不共享） */
+/** 新记录 key 前缀：完整 key = 前缀 + scope。F05 起 scope 为
+ *  `<origin>|<主机指纹>`（未确认主机时为中性 `pending`），不同主机绝不共享。 */
 const KEY_PREFIX = "tuvis.mobile.remote-prefs.v1:";
 /** 旧版持久化 key：仅用于迁移与兼容镜像（mobile.html 防闪脚本仍读 tuvis-theme） */
 const LEGACY_THEME_KEY = "tuvis-theme";
@@ -39,6 +41,14 @@ const LEGACY_SOUND_KEY = "mam-mobile-sound";
 /** 旧 key 最近一次被哪个 scope 镜像写入：避免另一主机的空记录把旧 key 当成自己的初值
  *  （用户既有值只迁移给「最先使用偏好」的那台主机；不同 scope 永不共享值）。 */
 const LEGACY_OWNER_KEY = "tuvis.mobile.remote-prefs.v1:legacy-owner";
+/** host-map 前缀：完整 key = 前缀 + origin，值为**首个**配对主机的指纹。
+ *  用途（F05）：同一 origin 换绑不同主机时，origin-only 旧记录只能迁移给首个主机；
+ *  已指向 A 时 B 不得继承 A 的槽位（指纹不同 = 两台主机）。 */
+const HOST_MAP_KEY_PREFIX = "tuvis.mobile.remote-prefs.v1:host-map:";
+
+/** 主机身份未确认时的中性 scope：不读任何 origin/A 槽位，只用默认值。
+ *  与 host scope（`origin|fingerprint`）不同，pending 记录不会与任何主机共享。 */
+export const REMOTE_PREFERENCES_PENDING_SCOPE = "pending";
 
 /** 测试/宿主注入 scope；null = 使用 window.location.origin */
 let scopeOverride: string | null = null;
@@ -64,8 +74,47 @@ export function remotePreferencesKey(scope: string = currentScope()): string {
   return `${KEY_PREFIX}${scope}`;
 }
 
+/** 某 origin 的 host-map key（导出供测试与诊断；值为首个配对主机指纹） */
+export function remotePreferencesHostMapKey(origin: string): string {
+  return `${HOST_MAP_KEY_PREFIX}${origin}`;
+}
+
 /**
- * 注入偏好 scope（测试用；生产恒用 window.location.origin）。
+ * 计算「origin + 已核实主机身份」的偏好 scope，并做一次安全的 origin-only 迁移。
+ *
+ * 旧版本只按 origin 落记录（`tuvis.mobile.remote-prefs.v1:<origin>`）；主机身份
+ * 到达后切到 `<origin>|<fingerprint>`。迁移规则（F05）：
+ * - host-map 尚不存在 = 本 origin 首次记录主机 → 把 origin 旧记录复制到首个 host 槽
+ *   （host 槽已有记录则保留，绝不覆盖）；随后把 host-map 钉到该指纹。
+ * - host-map 已指向其他 fingerprint = 该 origin 曾记录过别的主机 → 不复制旧记录，
+ *   B 使用自己的空槽位/default。
+ * - 存储不可用：仍返回 host scope，读取侧按默认值兜底。
+ */
+export function remotePreferencesHostScope(origin: string, fingerprint: string): string {
+  const hostScope = `${origin}|${fingerprint}`;
+  try {
+    const mapKey = remotePreferencesHostMapKey(origin);
+    const mapped = localStorage.getItem(mapKey);
+    if (mapped === null) {
+      const hostKey = remotePreferencesKey(hostScope);
+      if (localStorage.getItem(hostKey) === null) {
+        const raw = localStorage.getItem(remotePreferencesKey(origin));
+        const legacy = raw === null ? null : parseRecord(raw);
+        if (legacy !== null) {
+          localStorage.setItem(hostKey, JSON.stringify(legacy));
+        }
+      }
+      localStorage.setItem(mapKey, fingerprint);
+    }
+  } catch {
+    // 隐私模式 / 配额：迁移放弃，本次仍按 host scope 读取（缺失即默认值）
+  }
+  return hostScope;
+}
+
+/**
+ * 注入偏好 scope（测试用；生产由 App 按主机身份切换：未确认 = pending，
+ * /host 到达后 = `origin|fingerprint`，配对失效回 pending）。
  * 同时清空模块快照与内存降级值——scope 切换后不得复用上一主机的值。
  */
 export function setRemotePreferencesScope(scope: string | null): void {

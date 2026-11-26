@@ -202,6 +202,9 @@ interface BoardProps {
   onPaired: () => void;
   /** 收到 403（设备失效）时回调：App 切回配对页 */
   onUnpaired: () => void;
+  /** F05：/host 载荷到达后上报主机指纹（`name|platform`）。App 用它把工作区与
+   *  远程偏好切到「origin + 已核实主机身份」的 scope；未上报前不得恢复旧状态 */
+  onHostIdentity?: (fingerprint: string) => void;
   /** 卡片点击回调（M3 Task 8）：进入会话详情；缺省时卡片不可点（既有测试/用法不受影响） */
   onOpenSession?: (session: Session) => void;
   /** 历史入口点击回调（历史会话区 spec §7.1）：进入归档历史页 */
@@ -223,6 +226,7 @@ export default function Board({
   onOpenSession,
   onOpenHistory,
   onSessionsChanged,
+  onHostIdentity,
 }: BoardProps) {
   const [data, setData] = useState<SessionsResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -235,6 +239,12 @@ export default function Board({
   // 失败口径（与轮询不同）：拉取失败 / 403 一律静默降级为不显示——设备有效性只以
   // 会话拉取的 403 为准，品牌行只是展示层，不参与配对状态机
   const [host, setHost] = useState<HostPayload["host"] | null>(null);
+  /** F05：主机身份上报回调放 ref——/host effect 只随挂载跑一次，父层若传入
+   *  非稳定引用也不得触发重复拉取。 */
+  const onHostIdentityRef = useRef(onHostIdentity);
+  useEffect(() => {
+    onHostIdentityRef.current = onHostIdentity;
+  }, [onHostIdentity]);
   // T06 修复：看板栏宽 → 紧凑页头。ResizeObserver 量自身栏宽（不是视口）：
   // 甲乙/甲乙丙里甲栏可能只有 300~350px；jsdom / 无布局环境回退 innerWidth。
   const boardRootRef = useRef<HTMLDivElement>(null);
@@ -767,6 +777,9 @@ export default function Board({
           // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
           // /host 到达前用户的早动作字段——host 晚到不得吞掉刚切的排序/密度/置顶。
           const fingerprint = boardHostFingerprint(payload.host);
+          // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
+          // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
+          onHostIdentityRef.current?.(fingerprint);
           const loaded = loadBoardPreferences(fingerprint);
           const early = preferencesRef.current;
           const earlyFields = earlyPreferenceFieldsRef.current;

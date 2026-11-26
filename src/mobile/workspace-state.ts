@@ -94,7 +94,9 @@ export const EMPTY_WORKSPACE_STATE: WorkspaceState = Object.freeze(createWorkspa
 export type WorkspacePatch = Partial<Omit<WorkspaceState, "draft" | "draftVersion">>;
 
 /** 工作区状态键：配对外层主机/来源 scope + 工具内唯一会话身份。
- *  scope 由 App 用 window.location.origin 计算（一个 origin = 一个配对主机）。 */
+ *  scope 由 App 计算：F05 起为 `window.location.origin + 已核实主机身份`
+ *  （`name|platform`）；主机未确认时为 `origin|unconfirmed`——同一地址换绑
+ *  另一台主机或多台主机恰有相同工具/会话 ID 时，状态绝不串用。 */
 export function workspaceKey(scope: string, session: Pick<Session, "agentType" | "id">): string {
   return `${scope}|${sessionIdentityKey(session)}`;
 }

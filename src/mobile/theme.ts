@@ -13,7 +13,8 @@ export type Theme = "light" | "dark";
 /** 持久化 key：须与 mobile.html 防闪白内联脚本读取的 key 严格一致（同一字符串常量两处使用）。
  *  已知限制（T07）：该 key 与 mam-ui-config 都是全局镜像而非按配对主机隔离；同一浏览器
  *  切换到另一台主机时，首帧防闪脚本可能沿用上一主机的主题/皮肤，main.tsx 随后按当前
- *  origin 的偏好记录与三级外观回退立即校正（本任务只记录，不改防闪脚本）。 */
+ *  主机（F05：origin + 已核实主机指纹）的偏好记录与三级外观回退立即校正（本任务只记录，
+ *  不改防闪脚本）。 */
 const KEY = "tuvis-theme";
 
 /** 系统是否浅色偏好：matchMedia 缺失（jsdom / 旧 WebView）或抛错时按非浅色处理（回退 dark） */
