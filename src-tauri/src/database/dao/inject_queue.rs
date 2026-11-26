@@ -5,15 +5,19 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// SELECT 列清单（顺序与 row_to_queue 对齐）
-const COLS: &str = "id, session_id, agent_type, device_id, device_name, content, enqueued_at, sent_at, failed_reason, held_reason";
+const COLS: &str = "id, session_id, agent_type, device_id, device_name, content, enqueued_at, sent_at, failed_reason, held_reason, dispatch_reserved_at, recovery_reason";
 
-/// pending 谓词单源（sent_at / failed_reason 均空且 **held_reason 为空** = 可自动
-/// 派发）：flush 循环 / 扫表 / 启动对账共用本常量。F03 起 held 行不是 pending——
-/// 自动路径永不领取，直到用户显式重试（清 held）或撤回/编辑。
-const PENDING_PREDICATE: &str = "sent_at IS NULL AND failed_reason IS NULL AND held_reason IS NULL";
+/// pending 谓词单源（sent_at / failed_reason / held_reason / dispatch_reserved_at /
+/// recovery_reason 全空 = 可自动派发）：flush 循环 / 扫表 / 启动对账共用本常量。
+/// - F03 起 held 行不是 pending——自动路径永不领取，直到用户显式重试（清 held）或撤回/编辑；
+/// - R01 起 `dispatch_reserved_at` 非 NULL 的行（正文写入前已占位）也不是 pending
+///   ——进程在「占位后、落账前」退出时重启不得把它当未派发重投；
+///   `recovery_reason` 非 NULL（可能已发送/待核对）同理。
+const PENDING_PREDICATE: &str = "sent_at IS NULL AND failed_reason IS NULL AND held_reason IS NULL AND dispatch_reserved_at IS NULL AND recovery_reason IS NULL";
 
-/// 可见谓词（队列列表/点名操作共用）：未发送未失败 = 仍在队列（**含 held**）。
-/// held 行必须持久可见（返回 state=held + reason），并保留撤回/编辑/立即发送入口。
+/// 可见谓词（队列列表/点名操作共用）：未发送未失败 = 仍在队列（**含 held /
+/// reserved / recovery**）。这些行必须持久可见（返回 state + reason），并保留
+/// 撤回/编辑入口；reserved/recovery 行不得被自动路径领取。
 const VISIBLE_PREDICATE: &str = "sent_at IS NULL AND failed_reason IS NULL";
 
 /// 行映射（列序见 COLS）
@@ -29,11 +33,14 @@ fn row_to_queue(row: &rusqlite::Row) -> rusqlite::Result<QueueRow> {
         sent_at: row.get(7)?,
         failed_reason: row.get(8)?,
         held_reason: row.get(9)?,
+        dispatch_reserved_at: row.get(10)?,
+        recovery_reason: row.get(11)?,
     })
 }
 
-/// 队列行：sent_at / failed_reason 均为空 = 仍在队列（held_reason 非空 = 已保留
-/// 待用户处理，不可自动派发）
+/// 队列行：sent_at / failed_reason 均为空 = 仍在队列（held_reason /
+/// dispatch_reserved_at / recovery_reason 任一非空 = 已被保留/占位/待核对，
+/// 不可自动派发）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueRow {
@@ -48,6 +55,11 @@ pub struct QueueRow {
     pub failed_reason: Option<String>,
     /// F03：Held 原因码（非 NULL = 该行已被硬门保留，自动路径不得领取）
     pub held_reason: Option<String>,
+    /// R01：派发占位时间戳（非 NULL = 正文写入前已持久化占位，自动路径不得重领）
+    pub dispatch_reserved_at: Option<i64>,
+    /// R01：恢复原因码（非 NULL = 可能已发送/结果待人工核对，如 sent_persist_failed；
+    /// 自动路径不得领取，普通 jump 必须被挡住）
+    pub recovery_reason: Option<String>,
 }
 
 /// 入队：插入一行 pending，返回新 id
@@ -106,11 +118,16 @@ pub fn visible_for_session_conn(conn: &Connection, session_id: &str) -> Vec<Queu
     rows.filter_map(|r| r.ok()).collect()
 }
 
-/// 队首：该会话最小 id 的**仍在队列**行；若它是 held 行 → `None`（阻塞）。
+/// 队首：该会话最小 id 的**仍在队列**行；若它是 held / reserved / recovery 行 →
+/// `None`（阻塞）。
 ///
 /// F03 顺序纪律：held 行会阻塞该会话的自动接力，**不得跳过它去派后继 C**（那会
 /// 破坏 FIFO 并让「用户还没处理的消息」被后一条绕过）。自动路径拿到 `None` 即
 /// Deferred；用户显式重试/撤回/编辑才解除。
+///
+/// R01 同理：`dispatch_reserved_at` / `recovery_reason` 非 NULL 的行（本进程占位后
+/// 崩溃遗留 / 可能已发送待核对）同样阻塞后继——C 必须等 B 被人工处置（撤回/编辑）
+/// 或成功认领，绝不越过。
 pub fn next_pending_conn(conn: &Connection, session_id: &str) -> Option<QueueRow> {
     let sql = format!(
         "SELECT {COLS} FROM inject_queue WHERE session_id = ?1 AND {VISIBLE_PREDICATE} ORDER BY id ASC LIMIT 1"
@@ -121,8 +138,32 @@ pub fn next_pending_conn(conn: &Connection, session_id: &str) -> Option<QueueRow
         .ok()
         .flatten();
     match head {
-        Some(row) if row.held_reason.is_none() => Some(row),
+        Some(row)
+            if row.held_reason.is_none()
+                && row.dispatch_reserved_at.is_none()
+                && row.recovery_reason.is_none() =>
+        {
+            Some(row)
+        }
         _ => None,
+    }
+}
+
+/// 释放派发占位（R01）：`dispatch_reserved_at = NULL`。
+///
+/// **只允许在「已证明没有正文写进终端」的收口调用**：Held（全部证据门早退）、
+/// Failed（注入返回 Err）、Deferred/Suspended（未投递）。占位释放后该行恢复
+/// pending 资格（held_reason 非空时仍被 held 挡住，符合预期）。
+///
+/// Sent / Submitted 不走本函数——`mark_sent_conn` 原子清三列；`mark_recovery_conn`
+/// 保留占位时间戳作审计证据（行已被 recovery 挡住，语义不受影响）。
+pub fn clear_dispatch_reserved_conn(conn: &Connection, id: i64) {
+    if let Err(e) = conn.execute(
+        "UPDATE inject_queue SET dispatch_reserved_at = NULL WHERE id = ?1",
+        [id],
+    ) {
+        // 释放失败：行仍是 reserved（保守：不可自动重领），记日志不 panic
+        log::error!("inject_queue 释放派发占位失败（item={id}）: {e}");
     }
 }
 
@@ -131,9 +172,13 @@ pub fn next_pending_conn(conn: &Connection, session_id: &str) -> Option<QueueRow
 /// **不写 sent_at / failed_reason**——行仍在队列（visible），但不参与任何自动派发
 /// （PENDING_PREDICATE 排除 held）。返回错误供 settle 如实上报（禁止把「held 写失败」
 /// 回执成「保留成功」）。
+///
+/// **R01**：同一条 UPDATE 原子清 `dispatch_reserved_at`——Held 的全部产出路径都在
+/// 正文写入之前（含 R01 占位失败自身），占位必须随 Held 一起解除，否则行会永远
+/// 停在 reserved 而用户无法显式重试。
 pub fn mark_held_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE inject_queue SET held_reason = ?2 WHERE id = ?1",
+        "UPDATE inject_queue SET held_reason = ?2, dispatch_reserved_at = NULL WHERE id = ?1",
         params![id, reason],
     )
     .map(|_| ())
@@ -151,6 +196,50 @@ pub fn clear_held_conn(conn: &Connection, id: i64) {
     }
 }
 
+/// **占位即认领（R01）**：`dispatch_reserved_at` 非 NULL。
+///
+/// **必须在正文写入之前调用并确认落库**（调用方 `inject::queue` 在全部 Held/停止
+/// 证据门之后、第一次终端写入之前 reserve）。落库成功后该行退出 pending：
+/// - 自动路径（事件臂/扫表/启动对账）不再领取；
+/// - 进程若在「占位后、落账前」崩溃/被杀，重启后该行仍是 reserved（不可重发）。
+///
+/// **CAS 语义（不是幂等 upsert）**：只在 `dispatch_reserved_at IS NULL`（且未发送/
+/// 未失败）时写入。返回 `Ok(false)` = 未占到（行已不在、已发送/失败、或已被另一次
+/// 派发占位）——调用方**必须零写入停止**并让位：已占位的情形可能是「另一次派发正在
+/// 进行」或「上次派发崩溃留下的占位」，两种都必须保留占位证据，绝不能当成
+/// 「可以再写一次正文」。
+///
+/// 失败（`Err`）= SQL 层故障 → 调用方按 `reserve_persist_failed` 收口（正文零写入）。
+pub fn claim_dispatch_reserved_conn(
+    conn: &Connection,
+    id: i64,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let affected = conn.execute(
+        "UPDATE inject_queue SET dispatch_reserved_at = ?2 \
+         WHERE id = ?1 AND dispatch_reserved_at IS NULL AND sent_at IS NULL \
+         AND failed_reason IS NULL",
+        params![id, now],
+    )?;
+    Ok(affected > 0)
+}
+
+/// 标记恢复（R01）：`recovery_reason` 非 NULL，行保持可见但退出 pending。
+///
+/// 语义 = **正文可能已写入**（或已投递未确认）但状态落账失败 → 结果待人工核对。
+/// 只允许显式撤回/编辑或人工核对后新建；自动路径永不领取，普通 jump 也被挡住
+/// （跨重启有效——这是与旧「进程内 forced-held」的关键差别）。
+///
+/// 与 `mark_held_conn` 分列：held = 未写入正文（可显式重试原硬门）；
+/// recovery = 可能已发送（严禁重试）。混用会让前端文案与守卫语义错位。
+pub fn mark_recovery_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE inject_queue SET recovery_reason = ?2 WHERE id = ?1",
+        params![id, reason],
+    )
+    .map(|_| ())
+}
+
 /// 标记已发送（落 sent_at，行保留作审计痕迹）。
 ///
 /// **F03 repair round 2 认领语义**：`sent_at` 与 `held_reason = NULL` 在同一条
@@ -158,11 +247,15 @@ pub fn clear_held_conn(conn: &Connection, id: i64) {
 /// 这样「注入成功但进程在 settle 前退出」的窗口里行仍是 held，重启后自动路径
 /// 不会把它当 pending 重投（at-least-once 的已知窗口不因清 held 而扩大）。
 ///
+/// **R01 扩展**：同一条 UPDATE 还原子清 `dispatch_reserved_at` 与 `recovery_reason`
+/// ——认领成功即三态归一为 sent；任何后续自动路径/对账都不可能再看到该行。
+///
 /// F03 repair round 3：返回写入结果——落账失败必须上抛（调用方按未消费/强制保留
 /// 处理），不得静默 log 后继续宣称已送达。
 pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE inject_queue SET sent_at = ?2, held_reason = NULL WHERE id = ?1",
+        "UPDATE inject_queue SET sent_at = ?2, held_reason = NULL, \
+         dispatch_reserved_at = NULL, recovery_reason = NULL WHERE id = ?1",
         params![id, now],
     )
     .map(|_| ())
@@ -181,9 +274,12 @@ pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<
 ///
 /// F03 repair round 3：返回写入结果——失败状态也写不进去时必须上抛，由调用方把
 /// item 加入进程内强制 held 集（否则 pending 行会被自动路径重新领取）。
+///
+/// **R01**：同一条 UPDATE 原子清 `dispatch_reserved_at`——失败行以 failed_reason
+/// 永久退出 pending，占位时间戳不再有语义（留着只是残留）。
 pub fn mark_failed_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE inject_queue SET failed_reason = ?2 WHERE id = ?1",
+        "UPDATE inject_queue SET failed_reason = ?2, dispatch_reserved_at = NULL WHERE id = ?1",
         params![id, reason],
     )
     .map(|_| ())
@@ -359,6 +455,187 @@ mod tests {
             None,
             "held_reason 已清"
         );
+    }
+
+    /// **R01：dispatch_reserved_at 非空 = 已占位派发，不属于 pending / 不可自动领取；
+    /// 行仍可见；同会话后继被阻塞（不得跳过它派 C）。**
+    #[test]
+    fn reserved_row_is_visible_blocks_successor_and_is_not_pending() {
+        let c = mem();
+        let b = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1000);
+        let cc = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-c", 1001);
+
+        assert!(claim_dispatch_reserved_conn(&c, b, 1500).expect("reserve 必须可写"));
+
+        assert!(
+            pending_for_session_conn(&c, "s1").iter().all(|r| r.id != b),
+            "reserved 行不属于 pending（自动路径不得领取）"
+        );
+        assert_eq!(
+            next_pending_conn(&c, "s1"),
+            None,
+            "reserved 队首必须阻塞自动领取（不得跳过它返回 C）"
+        );
+        let visible = visible_for_session_conn(&c, "s1");
+        assert_eq!(visible.len(), 2, "reserved + C 都必须可见");
+        assert_eq!(visible[0].id, b);
+        assert_eq!(visible[0].dispatch_reserved_at, Some(1500));
+        assert_eq!(visible[0].recovery_reason, None);
+        assert_eq!(visible[1].id, cc);
+        // reserved 不改 sent/failed/held
+        let row = get_conn(&c, b).expect("reserved 行保留");
+        assert_eq!(row.sent_at, None);
+        assert_eq!(row.failed_reason, None);
+        assert_eq!(row.held_reason, None);
+        // 扫表/对账会话列表：**只有 reserved 行的会话**不得入选（同会话仍有 C pending
+        // 时按 C 入选——拿队首时被 reserved 阻塞，不会越过它派 C）
+        let solo = enqueue_conn(&c, "s2", "claude", "d1", "iPhone", "msg-solo", 1002);
+        assert!(claim_dispatch_reserved_conn(&c, solo, 1500).expect("reserve 必须可写"));
+        assert!(
+            !pending_session_ids_conn(&c).contains(&"s2".to_string()),
+            "只有 reserved 行的会话不在对账列表"
+        );
+        assert_eq!(
+            pending_session_ids_conn(&c),
+            vec!["s1".to_string()],
+            "s1 因 C 仍 pending 而入选；s2 仅 reserved 不入选"
+        );
+        assert_eq!(count_pending_sessions_conn(&c), 1);
+    }
+
+    /// **R01：recovery_reason 非空 = 可能已发送/待人工核对，不属于 pending；
+    /// 行仍可见；同会话后继被阻塞。**
+    #[test]
+    fn recovery_row_is_visible_blocks_successor_and_is_not_pending() {
+        let c = mem();
+        let b = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1000);
+        let cc = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-c", 1001);
+
+        assert!(claim_dispatch_reserved_conn(&c, b, 1500).expect("reserve 必须可写"));
+        mark_recovery_conn(&c, b, "sent_persist_failed").expect("recovery 必须可写");
+
+        assert!(
+            pending_for_session_conn(&c, "s1").iter().all(|r| r.id != b),
+            "recovery 行不属于 pending"
+        );
+        assert_eq!(
+            next_pending_conn(&c, "s1"),
+            None,
+            "recovery 队首必须阻塞自动领取（不得跳过它派 C）"
+        );
+        let visible = visible_for_session_conn(&c, "s1");
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].id, b);
+        assert_eq!(
+            visible[0].recovery_reason.as_deref(),
+            Some("sent_persist_failed")
+        );
+        assert_eq!(visible[1].id, cc);
+        let row = get_conn(&c, b).expect("recovery 行保留");
+        assert_eq!(row.sent_at, None, "recovery ≠ sent");
+        assert_eq!(row.failed_reason, None, "recovery ≠ failed");
+        // 只有 recovery 行的会话不得入选对账列表（同会话 C 仍 pending 时按 C 入选，
+        // 拿队首时被 recovery 阻塞）
+        let solo = enqueue_conn(&c, "s2", "claude", "d1", "iPhone", "msg-solo", 1002);
+        mark_recovery_conn(&c, solo, "sent_persist_failed").expect("recovery 必须可写");
+        assert!(
+            !pending_session_ids_conn(&c).contains(&"s2".to_string()),
+            "只有 recovery 行的会话不在对账列表"
+        );
+        assert_eq!(pending_session_ids_conn(&c), vec!["s1".to_string()]);
+        assert_eq!(count_pending_sessions_conn(&c), 1);
+    }
+
+    /// **R01：mark_sent 原子清 reserved / recovery / held**（认领后行不再可见）。
+    #[test]
+    fn mark_sent_clears_reserved_and_recovery() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500).unwrap());
+        mark_recovery_conn(&c, id, "sent_persist_failed").unwrap();
+        mark_sent_conn(&c, id, 2000).unwrap();
+        let row = get_conn(&c, id).expect("行保留");
+        assert_eq!(row.sent_at, Some(2000));
+        assert_eq!(row.dispatch_reserved_at, None, "mark_sent 必须清 reserved");
+        assert_eq!(row.recovery_reason, None, "mark_sent 必须清 recovery");
+        assert_eq!(row.held_reason, None, "mark_sent 必须清 held");
+        assert!(
+            visible_for_session_conn(&c, "s1").is_empty(),
+            "sent 行不再可见"
+        );
+    }
+
+    /// **R01：占位是 CAS 不是幂等 upsert**——已占位的行再认领必须 Err（第二次
+    /// 派发不得写正文），时间戳保持首次值。
+    #[test]
+    fn dispatch_reserve_is_cas_not_idempotent() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500).unwrap());
+        assert!(
+            !claim_dispatch_reserved_conn(&c, id, 9999).unwrap(),
+            "已占位行二次认领必须未占到（否则同一条会写两次正文）"
+        );
+        assert_eq!(
+            get_conn(&c, id).unwrap().dispatch_reserved_at,
+            Some(1500),
+            "失败的重认领不得改写首次时间戳"
+        );
+        // 已发送/已失败的行同样不可认领
+        mark_sent_conn(&c, id, 2000).unwrap();
+        assert!(
+            !claim_dispatch_reserved_conn(&c, id, 3000).unwrap(),
+            "sent 行不可认领"
+        );
+        let id2 = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1001);
+        mark_failed_conn(&c, id2, "failed").unwrap();
+        assert!(
+            !claim_dispatch_reserved_conn(&c, id2, 3000).unwrap(),
+            "failed 行不可认领"
+        );
+    }
+
+    /// **R01：Held 结算清占位**——Held 全在正文写入前产出，占位必须随 Held 解除，
+    /// 否则行永远停在 reserved，用户连显式重试都无法触发。
+    #[test]
+    fn mark_held_clears_dispatch_reserved() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500).unwrap());
+        mark_held_conn(&c, id, "stop_unconfirmed").unwrap();
+        let row = get_conn(&c, id).unwrap();
+        assert_eq!(row.held_reason.as_deref(), Some("stop_unconfirmed"));
+        assert_eq!(row.dispatch_reserved_at, None, "Held 必须清占位");
+        // 清 held 后可再次认领（显式重试路径）
+        clear_held_conn(&c, id);
+        assert!(claim_dispatch_reserved_conn(&c, id, 2000).unwrap());
+        assert_eq!(get_conn(&c, id).unwrap().dispatch_reserved_at, Some(2000));
+    }
+
+    /// **R01：Failed 结算清占位**（失败行以 failed_reason 永久退出 pending，占位不再
+    /// 有语义）。
+    #[test]
+    fn mark_failed_clears_dispatch_reserved() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500).unwrap());
+        mark_failed_conn(&c, id, "write failed").unwrap();
+        let row = get_conn(&c, id).unwrap();
+        assert_eq!(row.failed_reason.as_deref(), Some("write failed"));
+        assert_eq!(row.dispatch_reserved_at, None, "Failed 必须清占位");
+    }
+
+    /// **R01：clear_dispatch_reserved_conn 释放占位后恢复 pending 资格**（用于
+    /// Deferred/Suspended 这类「未投递但本轮结束」的收口）。
+    #[test]
+    fn clear_dispatch_reserved_restores_pending() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        assert!(claim_dispatch_reserved_conn(&c, id, 1500).unwrap());
+        assert!(next_pending_conn(&c, "s1").is_none());
+        clear_dispatch_reserved_conn(&c, id);
+        assert_eq!(next_pending_conn(&c, "s1").map(|r| r.id), Some(id));
+        assert_eq!(get_conn(&c, id).unwrap().dispatch_reserved_at, None);
     }
 
     /// **F03 repair round 2②：mark_sent 必须原子清 held**（显式重试成功 = 认领）。

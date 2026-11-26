@@ -620,6 +620,71 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jumpCalls()).toHaveLength(0);
   });
 
+  it("unknown 行（R01 recovery）：显示「结果未知，待人工核对」状态与原因，普通立即发送禁用，编辑/撤回可用", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "unknown", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    // 状态必须如实标注「结果未知」（不是「待发送」，也不是普通 held）
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("unknown");
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("结果未知");
+    // 原因：正文可能已发送 / 请先核对终端
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("可能已发送");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("reserved 行（R01 占位）：显示「派发中」状态与原因，立即发送禁用，编辑/撤回可用", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "reserved", reason: "dispatch_reserved" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("reserved");
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("派发中");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("正在派发");
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(true);
+    expect(jump.getAttribute("data-reserved")).toBe("true");
+    // forwarded 否：dispatch_reserved 不是「可能已发送」，不得误标
+    expect(jump.getAttribute("data-sent-persist-failed")).toBeNull();
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(jump);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("reserve_persist_failed（R01 占位写入失败）：held 原因可见，仍可显式重试", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "reserve_persist_failed" }),
+    ];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("派发占位写入失败");
+    // 这是「未发送」，不是「可能已发送」——允许用户显式重试
+    const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
+    expect(jump.disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(jump);
+    await waitFor(() => expect(jumpCalls()).toHaveLength(1));
+  });
+
   it("运行中确认 → unavailable(stop_unconfirmed)：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
     installFetch();
     routes.info = sendInfo();

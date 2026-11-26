@@ -171,7 +171,15 @@ pub fn init(conn: &Connection) {
             enqueued_at   INTEGER NOT NULL,
             sent_at       INTEGER,
             failed_reason TEXT,
-            held_reason   TEXT
+            held_reason   TEXT,
+            -- R01（2026-11-26 第二轮 review 修复）：持久化派发状态。
+            -- dispatch_reserved_at 非 NULL = 该行已被某次派发**占位**（正文写入前落库，
+            -- 不可被自动路径重领）；recovery_reason 非 NULL = 正文可能已写入但落账失败 /
+            -- 结果待人工核对（如 sent_persist_failed）。两者都排除在 pending 之外，
+            -- 但行仍须可见（/session-queue 返回 reserved/unknown 状态），并阻塞同会话
+            -- 后继（不得跳过它派下一条）。NULL = 未占位、无待核对（老行/正常行）。
+            dispatch_reserved_at INTEGER,
+            recovery_reason       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);
         -- ===== Codex Desktop IPC：持久动作账本 =====

@@ -263,6 +263,33 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE inject_queue ADD COLUMN held_reason TEXT", [])
             .map_err(|e| format!("MIGRATE_INJECT_QUEUE_HELD_FAIL: 补 held_reason 列失败: {e}"))?;
     }
+    // R01（2026-11-26 第二轮 review 修复）：持久化派发状态两列（R01–R03 共用）。
+    // dispatch_reserved_at 非 NULL = 正文写入前已占位（自动路径不得重领）；
+    // recovery_reason 非 NULL = 正文可能已写入但落账失败，重启后按「待人工核对」
+    // 处理。新库由 schema.rs 建表 DDL 直接带上；老库在此幂等补列——不加会读列失败
+    // （no such column）。**老行两列 NULL = 旧语义（未占位/无待核对），仍可自动派发**
+    // （语义迁移纪律：新列缺省值必须等于旧语义，否则升级后历史排队行全部卡死）。
+    if table_exists(conn, "inject_queue")
+        && !column_exists(conn, "inject_queue", "dispatch_reserved_at")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN dispatch_reserved_at INTEGER",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_DISPATCH_FAIL: 补 dispatch_reserved_at 列失败: {e}")
+        })?;
+    }
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "recovery_reason")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN recovery_reason TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_RECOVERY_FAIL: 补 recovery_reason 列失败: {e}")
+        })?;
+    }
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。
@@ -2293,6 +2320,77 @@ mod b1_hint_migration_tests {
             )
             .unwrap();
         assert_eq!(v, None, "老行 held_reason 为 NULL（仍可派发）");
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+    }
+
+    /// **R01：老库 inject_queue 缺 dispatch_reserved_at / recovery_reason → migrate
+    /// 幂等补两列；老行两列均为 NULL（= 未占位、无 recovery，语义同旧版 pending）。**
+    ///
+    /// 老行的 NULL 不得被读成「已占位/待核对」——否则升级后所有历史排队行都会
+    /// 永久不可自动派发（语义迁移纪律：新列缺省值必须等于旧语义）。
+    #[test]
+    fn inject_queue_dispatch_state_migration_adds_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        // 重建为 R01 前的旧形状（无 dispatch_reserved_at / recovery_reason）
+        conn.execute_batch(
+            "DROP TABLE inject_queue;
+             CREATE TABLE inject_queue (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id    TEXT NOT NULL,
+                 agent_type    TEXT NOT NULL,
+                 device_id     TEXT NOT NULL,
+                 device_name   TEXT NOT NULL,
+                 content       TEXT NOT NULL,
+                 enqueued_at   INTEGER NOT NULL,
+                 sent_at       INTEGER,
+                 failed_reason TEXT,
+                 held_reason   TEXT
+             );
+             INSERT INTO inject_queue
+                 (session_id, agent_type, device_id, device_name, content, enqueued_at)
+             VALUES ('s1','claude','d1','iPhone','old-row',1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(
+            &conn,
+            "inject_queue",
+            "dispatch_reserved_at"
+        ));
+        assert!(!column_exists(&conn, "inject_queue", "recovery_reason"));
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_queue", "dispatch_reserved_at"),
+            "migrate 必须补 dispatch_reserved_at 列"
+        );
+        assert!(
+            column_exists(&conn, "inject_queue", "recovery_reason"),
+            "migrate 必须补 recovery_reason 列"
+        );
+        let (reserved, recovery): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT dispatch_reserved_at, recovery_reason FROM inject_queue WHERE content='old-row'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            reserved, None,
+            "老行 dispatch_reserved_at 为 NULL（未占位）"
+        );
+        assert_eq!(recovery, None, "老行 recovery_reason 为 NULL（无待核对）");
+        // 老行仍是 pending（新列缺省值 = 旧语义）
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inject_queue WHERE content='old-row' AND sent_at IS NULL \
+                 AND failed_reason IS NULL AND held_reason IS NULL \
+                 AND dispatch_reserved_at IS NULL AND recovery_reason IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1, "迁移后老行必须仍是可自动派发的 pending");
         // 幂等：再跑一次不报错
         migrate(&conn).unwrap();
     }

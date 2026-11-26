@@ -6347,6 +6347,189 @@ mod tests {
         );
     }
 
+    /// **R01 端点投影：`/session-queue` 必须把 recovery 行投影为 `unknown` + reason，
+    /// reserved 行投影为 `reserved`；两者都不得出现在 pending（自动路径不可见）。**
+    ///
+    /// 这是跨重启语义的唯一用户可见面：不做的话行虽在库里，但 UI 显示「待发送」，
+    /// 用户会以为还能自动发（实际会被静默挡住）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_projects_reserved_and_recovery_states() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 三条行：reserved / recovery / 正常 pending
+        let (reserved_id, recovery_id, pending_id) = state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let reserved =
+                inject_queue::enqueue_conn(c, "sess_r01view", "claude", "d", "dev", "占位中", 1000);
+            assert!(inject_queue::claim_dispatch_reserved_conn(c, reserved, 1500).unwrap());
+            let recovery = inject_queue::enqueue_conn(
+                c,
+                "sess_r01view",
+                "claude",
+                "d",
+                "dev",
+                "可能已发送",
+                1001,
+            );
+            inject_queue::mark_recovery_conn(
+                c,
+                recovery,
+                crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED,
+            )
+            .unwrap();
+            let pending = inject_queue::enqueue_conn(
+                c,
+                "sess_r01view",
+                "claude",
+                "d",
+                "dev",
+                "正常待发",
+                1002,
+            );
+            (reserved, recovery, pending)
+        });
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_r01view",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        let items = v["items"].as_array().expect("items 数组");
+        assert_eq!(items.len(), 3, "三条行都必须可见：{body}");
+        let by_id = |id: i64| {
+            items
+                .iter()
+                .find(|i| i["id"].as_i64() == Some(id))
+                .unwrap_or_else(|| panic!("缺 id={id}: {body}"))
+        };
+        assert_eq!(by_id(reserved_id)["state"], "reserved", "{body}");
+        assert_eq!(
+            by_id(reserved_id)["reason"],
+            crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED
+        );
+        assert_eq!(by_id(recovery_id)["state"], "unknown", "{body}");
+        assert_eq!(
+            by_id(recovery_id)["reason"],
+            crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(by_id(pending_id)["state"], "pending", "{body}");
+        assert!(
+            by_id(pending_id).get("reason").is_none(),
+            "pending 行不带 reason：{body}"
+        );
+        // 自动路径完全不可见（reserved/recovery 不在 pending 谓词内）
+        let pending_rows = state.store.with(|c| {
+            crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_r01view")
+        });
+        assert_eq!(pending_rows.len(), 1);
+        assert_eq!(pending_rows[0].id, pending_id);
+        // 普通 jump 对 recovery 行零正文返回 unavailable{sent_persist_failed}
+        let payload =
+            serde_json::json!({ "sessionId": "sess_r01view", "itemId": recovery_id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let jv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(jv["status"], "unavailable", "{body}");
+        assert_eq!(
+            jv["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert!(fake.recorded().is_empty(), "recovery 行零正文");
+    }
+
+    /// **R01 端点投影：reserved 行普通 jump 让位（零正文，unavailable + reason）。**
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_on_reserved_row_yields_without_text() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let id = inject_queue::enqueue_conn(
+                c,
+                "sess_r01res",
+                "claude",
+                "d",
+                "dev",
+                "占位中不得重投",
+                1000,
+            );
+            assert!(inject_queue::claim_dispatch_reserved_conn(c, id, 1500).unwrap());
+            id
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_r01res", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "reserved 行普通 jump 必须零正文"
+        );
+        assert!(fake.recorded_key_specs().is_empty(), "零按键");
+        // 占位未被清（不能因为被拒绝就解除别人的占位）
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert!(row.dispatch_reserved_at.is_some(), "让位不得解除既有占位");
+        // 撤回仍可用
+        let payload = serde_json::json!({ "sessionId": "sess_r01res", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+    }
+
     /// **F03 repair② 端点映射**：运行中 claude 插队 + 屏读不可用（inject_state 的
     /// `screen_probe` 恒 None）→ **零按键**（不得先 Esc）→ 200
     /// `{status:"unavailable", itemId, position, reason:"stop_unverifiable"}`；

@@ -805,15 +805,21 @@ export async function uploadAttachment(
 /** 排队条目视图（GET /session-queue 的 items 元素，camelCase 契约）：position =
  *  1 起队位；content 为入队时 compose 完成的最终注入文本（含设备名前缀）。
  *  F03 repair⑤：state = pending（可自动派发）/ held（硬门保留，等待用户显式处理）；
- *  held 行带 reason（稳定原因码），仍保留立即发送/撤回/编辑入口。 */
+ *  held 行带 reason（稳定原因码），仍保留立即发送/撤回/编辑入口。
+ *  R01（第二轮 review 修复）：新增两态——
+ *  - `reserved`：派发占位中（正文写入前的持久占位）。可能是另一次派发正在进行，
+ *    或上次派发在落账前崩溃——**普通 jump 由后端让位**，用户可撤回/编辑；
+ *  - `unknown`：正文可能已写入但状态落账失败（`recovery_reason`）。**必须先人工
+ *    核对终端**；普通 jump 由后端拒绝，只允许撤回/编辑后新建（重复发送 = 双发）。 */
 export interface QueueItemView {
   id: number;
   content: string;
   enqueuedAt: number;
   position: number;
   /** 缺省按 pending 兼容旧载荷 */
-  state?: "pending" | "held";
-  /** 仅 held 行有值（后端 held_reason 原因码） */
+  state?: "pending" | "held" | "reserved" | "unknown";
+  /** 非 pending 行有值（后端原因码：held_reason / recovery_reason /
+   *  reserved 合成的 `dispatch_reserved`） */
   reason?: string | null;
 }
 

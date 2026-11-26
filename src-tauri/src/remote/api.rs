@@ -2139,6 +2139,19 @@ pub async fn session_send_info(
 /// GET /m/api/v1/session-queue?session_id=（W4 排队视图）：该会话全部待发消息
 /// FIFO（position = 1 起的队位；content 已是入队时 compose 完成的最终注入文本）。
 /// 轻量 SQLite 查询（pending_for_session），无需 spawn_blocking（host handler 同口径）。
+///
+/// **行状态四态（`state` 字段）**：
+/// - `pending`：可自动派发；
+/// - `held`：F03 硬门保留（正文未写入，用户可显式重试/撤回/编辑）；
+/// - `reserved`：R01 派发占位中（正文写入前的持久占位；自动路径不得领取，普通
+///   jump 让位——它意味着另一次派发正在进行，或上次派发在落账前崩溃）；
+/// - `unknown`：R01 恢复态（正文可能已写入但状态落账失败，如
+///   `recovery_reason=sent_persist_failed`）。**必须人工核对终端**，普通 jump 仍被
+///   挡住，只允许撤回/编辑后新建。
+///
+/// 四个状态都带 `reason` 供前端映射文案；`reserved` 由后端合成原因码
+/// `dispatch_reserved`（DB 只存时间戳，没有 reason 列——不加列表示"原因"是因为
+/// 语义唯一，不猜）。
 pub async fn session_queue(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -2162,20 +2175,36 @@ pub async fn session_queue(
             // 成功但 mark_sent 失败时，DB 仍留着旧的 stop_unconfirmed 等值；若不覆盖，
             // 前端会误显示旧原因并允许再次发送。其余情况 DB held_reason 优先，落库
             // 失败时用进程内强制 held 集的 reason（held_persist_failed）。
+            //
+            // R01：recovery 列（磁盘）优先级最高——它是跨重启的「可能已发送」证据；
+            // 进程内 forced-held 只在 recovery 也写不进去时存在（等价语义，兜底显示）。
             let forced_reason = crate::inject::queue::forced_held_reason(&st, it.id);
-            let reason = if forced_reason.as_deref()
-                == Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED)
-            {
-                forced_reason
+            let recovery = it.recovery_reason.clone();
+            let forced_is_sent_failed = forced_reason.as_deref()
+                == Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED);
+            let (state, reason) = if let Some(reason) = recovery {
+                ("unknown", Some(reason))
+            } else if forced_is_sent_failed {
+                (
+                    "unknown",
+                    Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED.to_string()),
+                )
+            } else if let Some(reason) = it.held_reason.clone().or(forced_reason) {
+                ("held", Some(reason))
+            } else if it.dispatch_reserved_at.is_some() {
+                (
+                    "reserved",
+                    Some(crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED.to_string()),
+                )
             } else {
-                it.held_reason.clone().or(forced_reason)
+                ("pending", None)
             };
             let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
                 "enqueuedAt": it.enqueued_at,
                 "position": i + 1,
-                "state": if reason.is_some() { "held" } else { "pending" },
+                "state": state,
             });
             if let Some(reason) = reason {
                 v["reason"] = serde_json::Value::String(reason);
@@ -2193,6 +2222,10 @@ pub async fn session_queue(
 /// - **F03 显式重试**：held 保持到 mark_sent 认领；`sent_persist_failed`（正文
 ///   可能已发送但落账失败）普通 jump 直接 200 unavailable 且零正文，只允许
 ///   编辑/撤回或人工核对后新建；
+/// - **R01 reserved 行**：`dispatch_reserved_at` 非空 = 另一次派发正在进行或上次
+///   派发在落账前崩溃。普通 jump 让位：**不占位、不写正文**，回 `unavailable` +
+///   `dispatch_reserved`（用户可撤回/编辑；自动路径本来就不看它）。注意这不是
+///   「可以再发一次」——那正是重复注入的来源；
 /// - **interruptConfirmed**（F03 repair③）：运行中 claude Esc 前置路径必须为 true，
 ///   否则 200 unavailable{reason:"interrupt_not_confirmed"} 且零按键；
 /// - 五态精确映射（P1-4 + D7/T3 + F03）：Sent → 200 delivered；Failed(e) → 200

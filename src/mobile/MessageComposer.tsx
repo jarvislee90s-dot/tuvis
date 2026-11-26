@@ -400,6 +400,10 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableInputLineResidue");
     case "held_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableHeldPersistFailed");
+    case "reserve_persist_failed":
+      return i18n.t("mobile.composer.jumpUnavailableReservePersistFailed");
+    case "dispatch_reserved":
+      return i18n.t("mobile.composer.jumpUnavailableDispatchReserved");
     case "sent_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableSentPersistFailed");
     default:
@@ -2104,19 +2108,31 @@ export default function MessageComposer({
         <div className="mb-2" data-testid="queue-list">
           <ul className="space-y-1">
             {queueItems.map((item) => {
-              const held = item.state === "held";
-              // F03 repair round 4：正文可能已发送但落账失败——禁止普通重试，
-              // 只保留编辑/撤回（人工核对后新建）。
-              const sentPersistFailed = item.reason === "sent_persist_failed";
+              // R01 四态（后端口径）：pending 可自动派发；held 硬门保留；reserved
+              // 派发占位中；unknown 可能已发送待人工核对。后两态都**不是**「待发送」，
+              // 渲染时必须如实区分（否则用户会以为还能自动发）。
+              const state = item.state ?? "pending";
+              const terminal = state === "held" || state === "unknown";
+              const reserved = state === "reserved";
+              // F03 repair round 4 + R01：正文可能已发送但落账失败——禁止普通重试，
+              // 只保留编辑/撤回（人工核对后新建）。sent_persist_failed 兼容历史
+              // held_reason 落库形态；unknown 态一律禁普通 jump（结果未知更不该重发）。
+              const sentPersistFailed =
+                item.reason === "sent_persist_failed" || state === "unknown";
+              // reserved：另一次派发在进行（或上次崩溃遗留）——后端会拒绝，前端
+              // 先禁用按钮避免无意义往返。
+              const jumpDisabled = busy || sending || sentPersistFailed || reserved;
               return (
                 <li
                   key={item.id}
                   data-testid={`queue-row-${item.id}`}
-                  data-state={held ? "held" : "pending"}
+                  data-state={state}
                   className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1 ${
-                    held
+                    terminal
                       ? "bg-rose-500/10 ring-1 ring-rose-500/30 dark:bg-rose-400/10"
-                      : "bg-amber-500/10 dark:bg-amber-400/10"
+                      : reserved
+                        ? "bg-sky-500/10 ring-1 ring-sky-500/30 dark:bg-sky-400/10"
+                        : "bg-amber-500/10 dark:bg-amber-400/10"
                   }`}
                 >
                   <span
@@ -2127,21 +2143,28 @@ export default function MessageComposer({
                       ? i18n.t("mobile.codex.queue.position", { n: item.position })
                       : i18n.t("mobile.composer.queuedNoPosition")}
                   </span>
-                  {/* 逐项状态（F03 repair⑤）：pending = 可自动派发；held = 硬门保留，
-                      等待用户显式重试/撤回/编辑。未迁移到共享 QueuedMessageActions
+                  {/* 逐项状态（F03 repair⑤ + R01）：pending = 可自动派发；held =
+                      硬门保留；reserved = 派发占位中；unknown = 结果未知待核对。
+                      后两态不自动派发，等人工处置。未迁移到共享 QueuedMessageActions
                       的原因见文件头 D23 段「迁移缺口登记」。 */}
                   <span
                     data-testid={`queue-state-${item.id}`}
-                    data-state={held ? "held" : "pending"}
+                    data-state={state}
                     className={
-                      held
+                      terminal
                         ? "shrink-0 text-[10px] text-rose-700 dark:text-rose-300"
-                        : "shrink-0 text-[10px] text-amber-700/80 dark:text-amber-300/80"
+                        : reserved
+                          ? "shrink-0 text-[10px] text-sky-700 dark:text-sky-300"
+                          : "shrink-0 text-[10px] text-amber-700/80 dark:text-amber-300/80"
                     }
                   >
-                    {held
+                    {state === "held"
                       ? i18n.t("mobile.composer.queue.stateHeld")
-                      : i18n.t("mobile.composer.queue.statePending")}
+                      : state === "unknown"
+                        ? i18n.t("mobile.composer.queue.stateUnknown")
+                        : reserved
+                          ? i18n.t("mobile.composer.queue.stateReserved")
+                          : i18n.t("mobile.composer.queue.statePending")}
                   </span>
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"
@@ -2149,13 +2172,17 @@ export default function MessageComposer({
                   >
                     {queueItemPreview(item.content)}
                   </span>
-                  {held && item.reason && (
-                    // F03 repair⑤：held 原因必须可见（中英 i18n）；行仍保留
-                    // 「立即发送/修改/撤回」入口，用户可显式处理。
+                  {state !== "pending" && item.reason && (
+                    // F03 repair⑤ + R01：非 pending 行的原因必须可见（中英 i18n）：
+                    // held / reserved / unknown 都要让用户知道「为什么没发」。
                     <span
                       data-testid={`queue-held-reason-${item.id}`}
                       data-reason={item.reason}
-                      className="w-full text-[10px] leading-4 text-rose-700 dark:text-rose-300"
+                      className={`w-full text-[10px] leading-4 ${
+                        terminal
+                          ? "text-rose-700 dark:text-rose-300"
+                          : "text-sky-700 dark:text-sky-300"
+                      }`}
                     >
                       {jumpUnavailableCopy(item.reason)}
                     </span>
@@ -2164,9 +2191,10 @@ export default function MessageComposer({
                     type="button"
                     data-testid="queue-jump"
                     data-sent-persist-failed={sentPersistFailed ? "true" : undefined}
-                    disabled={busy || sending || sentPersistFailed}
+                    data-reserved={reserved ? "true" : undefined}
+                    disabled={jumpDisabled}
                     onClick={() => {
-                      if (sentPersistFailed) return;
+                      if (jumpDisabled) return;
                       // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
                       // 非运行态无回合可打断，保持既有直达路径
                       if (sessionRunning) setJumpConfirmItem(item);
