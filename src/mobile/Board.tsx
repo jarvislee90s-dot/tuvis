@@ -160,8 +160,11 @@ type EarlyPreferenceOp =
       movedPath: string;
       targetPath: string;
       /** 动作时按可见组顺序算出的目标方位：true=插到 target 前、false=插到 target 后。
-       *  重放按方位插入，不按合并后下标推断（磁盘已满足方位时保持原序）。 */
+       *  重放按方位插入，不按合并后下标推断（磁盘已满足方位时保持同方位）。 */
       before: boolean;
+      /** 动作时的可见项目组（显示顺序）：重放时把磁盘未保存的组按此顺序追加，
+       *  否则磁盘 projectOrder 为空/缺少新组时，早动作会丢组或跳序。 */
+      visibleProjectPaths: readonly string[];
     };
 
 /** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
@@ -906,6 +909,7 @@ export default function Board({
                   ...merged,
                   projectOrder: moveProjectGroupRelativeTo(
                     merged.projectOrder,
+                    op.visibleProjectPaths,
                     op.movedPath,
                     op.targetPath,
                     op.before
@@ -991,11 +995,11 @@ export default function Board({
   /** 项目整组移动：把 moved 放到 target 的槽位；未显示组保持相对顺序。
    *  拖拽回调（window 监听）经 ref 取最新实现，避免可见组数组每次渲染换引用
    *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。
-   *  F08：动作时按可见顺序算出目标方位（before）随 op 记录；/host 晚到后基于
-   *  磁盘组序按方位重放，不按合并后下标推断方向。 */
+   *  F08：动作时的可见组顺序与目标方位（before）随 op 记录；/host 晚到后先以
+   *  磁盘组序为底补入可见缺失组，再按方位重放，不按合并后下标推断方向。 */
   const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
   const moveProjectGroup = (movedPath: string, targetPath: string) => {
-    const visiblePaths = visibleProjectPaths;
+    const visiblePaths = [...visibleProjectPaths];
     const from = visiblePaths.indexOf(movedPath);
     const to = visiblePaths.indexOf(targetPath);
     const before = from !== -1 && to !== -1 && from !== to ? from > to : null;
@@ -1005,7 +1009,17 @@ export default function Board({
         ...prev,
         projectOrder: moveProjectGroupTo(prev.projectOrder, visiblePaths, movedPath, targetPath),
       }),
-      before === null ? undefined : [{ kind: "moveProject", movedPath, targetPath, before }]
+      before === null
+        ? undefined
+        : [
+            {
+              kind: "moveProject",
+              movedPath,
+              targetPath,
+              before,
+              visibleProjectPaths: visiblePaths,
+            },
+          ]
     );
   };
   useEffect(() => {

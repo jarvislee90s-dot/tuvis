@@ -445,99 +445,118 @@ describe("项目手动组序", () => {
 
   it("F08 重放：按动作时方位（before）插入，磁盘已满足方位时不反向", () => {
     // 早视图 [X,Z] 把 Z 上移到 X 前；磁盘已是 [Z,X] → 保持 [Z,X]（不反向成 [X,Z]）
-    expect(moveProjectGroupRelativeTo(["/x", "/z"], "/z", "/x", true)).toEqual(["/z", "/x"]);
-    // 磁盘 [X,Y,Z]，Z 前移到 X 之前；隐藏组 Y 保留原槽位
-    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], "/z", "/x", true)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/x", "/z"], ["/x", "/z"], "/z", "/x", true)).toEqual([
+      "/z",
+      "/x",
+    ]);
+    // 磁盘 [X,Y,Z]，可见 [X,Z]（Y 被隐藏）：Z 前移到 X 之前，Y 保留原相对位置
+    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], ["/x", "/z"], "/z", "/x", true)).toEqual([
       "/z",
       "/x",
       "/y",
     ]);
-    // 磁盘 [X,H,Z]，H 当前无会话（不在可见快照）：重放只移动 Z，H 原槽位保留
-    expect(moveProjectGroupRelativeTo(["/x", "/h", "/z"], "/z", "/x", true)).toEqual([
+    // 磁盘 [X,H,Z]，H 当前无会话（不在可见快照）：重放只移动 Z，H 保留原相对位置
+    expect(moveProjectGroupRelativeTo(["/x", "/h", "/z"], ["/x", "/z"], "/z", "/x", true)).toEqual([
       "/z",
       "/x",
       "/h",
     ]);
     // 下移（插到 target 之后）：磁盘 [Z,X,Y]，X 下移到 Z 之后
-    expect(moveProjectGroupRelativeTo(["/z", "/x", "/y"], "/x", "/z", false)).toEqual([
-      "/z",
-      "/x",
-      "/y",
-    ]);
+    expect(moveProjectGroupRelativeTo(["/z", "/x", "/y"], ["/z", "/x"], "/x", "/z", false)).toEqual(
+      ["/z", "/x", "/y"]
+    );
     // 磁盘 [X,Y,Z]，Y 下移到 X 之后
-    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], "/y", "/x", false)).toEqual([
-      "/x",
-      "/y",
-      "/z",
-    ]);
-    // 方位未满足：正常搬移；其余组原槽位保持
-    expect(moveProjectGroupRelativeTo(["/a", "/b", "/c"], "/c", "/a", true)).toEqual([
-      "/c",
-      "/a",
-      "/b",
-    ]);
-    expect(moveProjectGroupRelativeTo(["/a", "/b", "/c"], "/a", "/c", false)).toEqual([
-      "/b",
-      "/c",
-      "/a",
-    ]);
+    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], ["/x", "/y"], "/y", "/x", false)).toEqual(
+      ["/x", "/y", "/z"]
+    );
+    // 方位未满足：正常搬移；其余组原相对位置保持
+    expect(
+      moveProjectGroupRelativeTo(["/a", "/b", "/c"], ["/a", "/b", "/c"], "/c", "/a", true)
+    ).toEqual(["/c", "/a", "/b"]);
+    expect(
+      moveProjectGroupRelativeTo(["/a", "/b", "/c"], ["/a", "/b", "/c"], "/a", "/c", false)
+    ).toEqual(["/b", "/c", "/a"]);
     // 已相对满足但不相邻：按 before 重插到 target 前（同方位、不反向）
-    expect(moveProjectGroupRelativeTo(["/z", "/y", "/x"], "/z", "/x", true)).toEqual([
-      "/y",
-      "/z",
-      "/x",
-    ]);
-    expect(moveProjectGroupRelativeTo(["/z", "/y", "/x"], "/x", "/z", false)).toEqual([
-      "/z",
-      "/x",
-      "/y",
-    ]);
+    expect(
+      moveProjectGroupRelativeTo(["/z", "/y", "/x"], ["/z", "/y", "/x"], "/z", "/x", true)
+    ).toEqual(["/y", "/z", "/x"]);
+    expect(
+      moveProjectGroupRelativeTo(["/z", "/y", "/x"], ["/z", "/y", "/x"], "/x", "/z", false)
+    ).toEqual(["/z", "/x", "/y"]);
   });
 
-  it("F08 重放：moved/target 缺失时纳入重放（target 先追加，再按方位插入）", () => {
-    // 空 projectOrder：target 先追加，再按 before 决定前后
-    expect(moveProjectGroupRelativeTo([], "/a", "/b", true)).toEqual(["/a", "/b"]);
-    expect(moveProjectGroupRelativeTo([], "/a", "/b", false)).toEqual(["/b", "/a"]);
+  it("F08 重放：可见缺失组按可见顺序追加，空磁盘组序也能得到完整早视图顺序", () => {
+    // 磁盘为空、早视图 [A,B,C] 把 C 上移到 B 前：不得只剩 [C,B]，A 保留在最前
+    expect(moveProjectGroupRelativeTo([], ["/a", "/b", "/c"], "/c", "/b", true)).toEqual([
+      "/a",
+      "/c",
+      "/b",
+    ]);
+    expect(moveProjectGroupRelativeTo([], ["/a", "/b", "/c"], "/a", "/c", false)).toEqual([
+      "/b",
+      "/c",
+      "/a",
+    ]);
+    // 磁盘已有项优先且不被覆盖；可见缺失项按可见顺序追加在后
+    expect(moveProjectGroupRelativeTo(["/b"], ["/a", "/b", "/c"], "/c", "/b", true)).toEqual([
+      "/c",
+      "/b",
+      "/a",
+    ]);
+    // 磁盘已有项的相对顺序保留（b 在 a 前，不按可见顺序重排）
+    expect(moveProjectGroupRelativeTo(["/b", "/a"], ["/a", "/b", "/c"], "/c", "/a", true)).toEqual([
+      "/b",
+      "/c",
+      "/a",
+    ]);
+    // 空 projectOrder + 空可见：target 先追加，再按 before 决定前后
+    expect(moveProjectGroupRelativeTo([], [], "/a", "/b", true)).toEqual(["/a", "/b"]);
+    expect(moveProjectGroupRelativeTo([], [], "/a", "/b", false)).toEqual(["/b", "/a"]);
     // moved 缺失（新组未落盘）：插到已保存 target 前/后
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/new", "/a", true)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/new", "/a", true)).toEqual([
       "/new",
       "/a",
       "/b",
     ]);
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/new", "/a", false)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/new", "/a", false)).toEqual([
       "/a",
       "/new",
       "/b",
     ]);
     // target 缺失：先追加 target，再移除 moved 并插到 target 前/后
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/a", "/new", true)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/a", "/new", true)).toEqual([
       "/b",
       "/a",
       "/new",
     ]);
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/a", "/new", false)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/a", "/new", false)).toEqual([
       "/b",
       "/new",
       "/a",
     ]);
     // 两者都缺失：target 先追加，moved 再插到 target 前/后
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/m", "/t", true)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/m", "/t", true)).toEqual([
       "/a",
       "/b",
       "/m",
       "/t",
     ]);
-    expect(moveProjectGroupRelativeTo(["/a", "/b"], "/m", "/t", false)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a", "/b"], [], "/m", "/t", false)).toEqual([
       "/a",
       "/b",
       "/t",
       "/m",
     ]);
     // 无效路径（空/空白）不猜落点：原样返回（仅做归一化/去重）
-    expect(moveProjectGroupRelativeTo(["/a"], "   ", "/a", true)).toEqual(["/a"]);
-    expect(moveProjectGroupRelativeTo(["/a"], "/a", "", false)).toEqual(["/a"]);
-    expect(moveProjectGroupRelativeTo([" /a/ ", "/a", "/b"], "/b", "/a", true)).toEqual([
+    expect(moveProjectGroupRelativeTo(["/a"], [], "   ", "/a", true)).toEqual(["/a"]);
+    expect(moveProjectGroupRelativeTo(["/a"], [], "/a", "", false)).toEqual(["/a"]);
+    expect(moveProjectGroupRelativeTo([" /a/ ", "/a", "/b"], [], "/b", "/a", true)).toEqual([
       "/b",
+      "/a",
+    ]);
+    // 可见列表同样归一化/去重（尾斜杠与重复项不产生重复组）
+    expect(moveProjectGroupRelativeTo([], [" /c/ ", "/a", "/c"], "/c", "/a", true)).toEqual([
+      "/c",
       "/a",
     ]);
   });

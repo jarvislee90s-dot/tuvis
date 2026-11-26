@@ -313,32 +313,27 @@ export function moveProjectGroupTo(
  * `before` 由用户动作发生时的可见组顺序算出（移到 target 之前 = true，之后 = false），
  * 重放不再按合并后的下标推断方向——旧做法在磁盘组序已满足期望时会把组反向。
  *
- * - 以已保存组序为底：其它磁盘项（含被工具筛选/置顶隐藏、当前无会话的路径）
- *   全部保留在原相对顺序上，只移动 moved 自身；
- * - moved/target 中缺失的路径同样纳入重放：target 不在已保存组序中 → 先追加，
- *   再移除 moved（存在时）并按 before 插到 target 前/后（两者都缺失时也能落位）；
- * - 磁盘已满足该相对关系时，按 before 重插仍是同一方位（不会反向）。
+ * - 先以已保存组序为底；`visibleProjectPaths` 里磁盘未保存的组按可见顺序追加
+ *   （磁盘已有项不覆盖、相对顺序保留）——可见组首次移序时磁盘可能为空或缺少新组；
+ * - 再移除 moved（存在时）并按 before 插到 target 前/后；target 仍缺失则先追加，
+ *   moved 缺失则直接插入（两者都缺失时也能落位）；
+ * - 其它磁盘项（含被工具筛选/置顶隐藏、当前无会话的路径）全部保留在原相对顺序上。
  */
 export function moveProjectGroupRelativeTo(
   projectOrder: readonly string[],
+  visibleProjectPaths: readonly string[],
   movedPath: string,
   targetPath: string,
   before: boolean
 ): string[] {
-  const order: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of projectOrder) {
-    const path = normalizeProjectPath(raw);
-    if (path === null || seen.has(path)) continue;
-    seen.add(path);
-    order.push(path);
-  }
+  // 磁盘组序为底 + 可见但未保存的组按可见顺序追加
+  const order = mergeProjectOrder(projectOrder, visibleProjectPaths);
   const moved = normalizeProjectPath(movedPath);
   const target = normalizeProjectPath(targetPath);
   if (moved === null || target === null || moved === target) return order;
-  // target 未被保存过（或从视图中新出现）：先追加，给 moved 一个确定的落点
+  // 可见列表也没覆盖 target（例如动作时目标不可见）：先追加，给 moved 一个落点
   if (!order.includes(target)) order.push(target);
-  // moved 可能也不在磁盘记录中：存在时先移除，再按动作时方位插入
+  // moved 可能不在磁盘记录也不在可见列表：存在时先移除，再按动作时方位插入
   const from = order.indexOf(moved);
   if (from !== -1) order.splice(from, 1);
   const targetIndex = order.indexOf(target);

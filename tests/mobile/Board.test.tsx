@@ -2679,6 +2679,70 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/proj/z", "/proj/x"]);
   });
 
+  it("F08：磁盘 projectOrder 为空时早移组按可见顺序补全——[A,B,C] 上移 C 得 [A,C,B]", async () => {
+    // 首次使用、磁盘无组序：早动作必须把整个可见组顺序纳入重放，不能只剩 moved/target
+    const stored = JSON.stringify({
+      version: 1,
+      hostFingerprint: "JARVIS-Mac|macos",
+      view: { sort: "time", density: "full" },
+      pinned: {},
+      projectOrder: [],
+    });
+    localStorage.setItem(PREFS_KEY, stored);
+
+    const a = chipSession({
+      id: "a",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T12:00:00Z",
+      projectName: "a",
+      projectPath: "/proj/a",
+    });
+    const b = chipSession({
+      id: "b",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T11:00:00Z",
+      projectName: "b",
+      projectPath: "/proj/b",
+    });
+    const c = chipSession({
+      id: "c",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T10:00:00Z",
+      projectName: "c",
+      projectPath: "/proj/c",
+    });
+
+    installSse(sessionsWith([a, b, c]));
+    const hostResponse = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? hostResponse.promise
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    // 早视图 [A,B,C]；把 C 上移到 B 前
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(groupOrder()).toEqual(["/proj/a", "/proj/b", "/proj/c"]);
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/c"));
+    expect(groupOrder()).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored); // host 未到不落盘
+
+    hostResponse.resolve(okHost(["claude"]));
+    await advance(0);
+
+    // 重放：磁盘为空 → 先按可见顺序补全 [A,B,C]，再上移 C → [A,C,B]（A 不得丢失）
+    expect(groupOrder()).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
+    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      projectOrder: string[];
+    };
+    expect(persisted.projectOrder).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
+  });
+
   it("F08：磁盘已存但当前快照未出现的组路径不丢槽位；后续可见顺序正确，/host 只补写一次", async () => {
     // 磁盘组序 [X,H,Y,Z]；H 组当前无会话（不在可见快照），Y 组稍后被工具筛选隐藏。
     const stored = JSON.stringify({
