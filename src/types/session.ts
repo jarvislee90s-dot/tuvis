@@ -62,6 +62,9 @@ export interface TransitionEvent {
   /** 「跃迁由子 agent 活动引发」打标（T4 F2b / 决策 4，取 curr 会话同名会话字段）：
    *  移动端横幅/提示音/振动入口按本字段默认静默 */
   flapFromSubagentActivity: boolean;
-  /** 事件产生时刻（服务端毫秒时间戳） */
+  /** 事件产生时刻（服务端毫秒时间戳；仅展示/排序，不参与闸门判定） */
   ts: number;
+  /** 产生该跃迁的扫描快照版本（`scan_bus::Snapshot.version`，F01 服务端注入队列
+   *  闸门的新旧判据；前端可忽略/用于诊断排序，0 = 无版本信息） */
+  scanVersion: number;
 }

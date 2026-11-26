@@ -1944,7 +1944,7 @@ mod tests {
                 last_message: Some("hello".into()),
                 flap_from_subagent_activity: false,
                 ts: 42,
-                seq: 0,
+                scan_version: 3,
             })
             .unwrap();
         let second = next_frame(&mut body).await;
@@ -1956,7 +1956,7 @@ mod tests {
             "\"sessionId\":\"s1\"",
             "\"to\":\"processing\"",
             "\"ts\":42",
-            "\"seq\":0",
+            "\"scanVersion\":3",
         ] {
             assert!(
                 second.contains(key),

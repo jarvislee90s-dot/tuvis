@@ -15,15 +15,17 @@
 //! - 未知状态串不触发任何接力；闸门是进程内状态，真进程重启后由启动对账按当时
 //!   快照重新判定（通用终端无宿主级回合 id 的已知边界，报告如实申报）。
 //!
-//! **F01（2026-11-26）事件产生序约束（review 修复轮次 2 控制者裁决）**：闸门除
-//! 状态机外记录派发时的**事件产生序边界**。只有 `TransitionEvent.seq` 严格大于该
-//! 边界的运行事件才能把 `AwaitingTurnStart` 推进为 `AwaitingTerminal`；可输入事件
-//! 同样要求 seq 更大。seq 是 watcher 广播前分配的进程内单调序号——墙钟 `ts` 仅作
-//! UI，不参与任何判定（回拨不会让积压旧事件重新取得资格）。快照/扫表**不推进
-//! 闸门**：自动接力只由事件消费路径推进，`sweep_if_pending` / `reconcile_once` 仅在
-//! `AwaitingTerminal` 时补投丢失的可输入事件。liveness 残留：若派发条的运行事件因
-//! 通道 Lagged 丢失，闸门停在 `AwaitingTurnStart`，等下一运行事件/用户显式动作/
-//! 进程重启对账——「无证据不猜」的安全停滞，不是多派。
+//! **F01（2026-11-26）扫描版本约束（review 修复轮次 3 控制者裁决）**：闸门除状态机
+//! 外记录派发时的**扫描快照版本边界**。只有 `TransitionEvent.scan_version` 严格大于
+//! 该边界的运行事件才能把 `AwaitingTurnStart` 推进为 `AwaitingTerminal`；可输入事件
+//! 同样要求版本更大。`scan_version` 是产生该跃迁的 `scan_bus::Snapshot.version`，在
+//! `diff_transitions` 时由 watcher 从 `snap.version` 传入——**不是广播时刻**，因此
+//! watcher 持旧快照被挂起后再广播，旧事件仍是旧版本号，不能冒充新证据。墙钟 `ts`
+//! 仅作 UI，不参与任何判定。快照/扫表**不推进**闸门：自动接力只由事件消费路径推进，
+//! `sweep_if_pending` / `reconcile_once` 仅在 `AwaitingTerminal` 时补投丢失的可输入
+//! 事件。liveness 残留：若派发条的运行事件因通道 Lagged 丢失，闸门停在
+//! `AwaitingTurnStart`，等下一运行事件/用户显式动作/进程重启对账——「无证据不猜」
+//! 的安全停滞，不是多派。
 //!
 //! ## A1 分层写入确认（M9R Task 5）
 //! 注入成功 ≠ 已送达：[`try_flush`] 在注入 Ok 后按直发/插队分派确认
@@ -117,11 +119,12 @@ fn is_running_str(wire: &str) -> bool {
 // - [`TerminalGate::AwaitingTerminal`]：已观察到派发条开启的回合运行过 → 下一次
 //   可输入态是该回合的自然终态 → 自动派下一条，且只派一条。
 //
-// **F01 派发序号边界**：条目记录 claim/占位时已分配的最大事件产生序
-// （`GateEntry.dispatch_seq`）。运行事件与可输入事件都必须是**派发之后产生**的：
-// `event.seq > dispatch_seq`（`ReadyForTerminal` 无派发记忆时首条终态放行）。积压
-// 旧事件（seq ≤ 边界）既不推进闸门，也不得作为新终态触发后继派发；墙钟 `ts` 不参与
-// 任何判定。快照/扫表不是闸门推进来源——自动接力只由事件消费路径推进。
+// **F01 派发扫描版本边界**：条目记录 claim/占位时本次派发决策所用新鲜快照的扫描
+// 版本（`GateEntry.dispatch_scan_version`）。运行事件与可输入事件都必须是**派发之后
+// 快照产生**的：`event.scan_version > dispatch_scan_version`（`ReadyForTerminal` 无
+// 派发记忆时首条终态放行）。积压旧事件（版本 ≤ 边界，含 0）既不推进闸门，也不得
+// 作为新终态触发后继派发；墙钟 `ts` 不参与任何判定。快照/扫表不是闸门推进来源——
+// 自动接力只由事件消费路径推进。版本不可得时边界按 0 降级（见 thread-local 注释）。
 //
 // **显式动作不受闸门限制**：用户点发送（session-send 直发）与插队（jump）是显式
 // 意图，不是「自动接力」；它们照旧派发，但**同样把当前终态标记为已消费**，避免其
@@ -179,15 +182,17 @@ impl GateScope {
     }
 }
 
-/// 闸门条目（作用域 + 状态 + 派发序号边界）
+/// 闸门条目（作用域 + 状态 + 派发时扫描版本边界）
 struct GateEntry {
     scope: GateScope,
     state: TerminalGate,
-    /// 最近一次占用终态（自动 claim / 显式占位）时**已分配的最大事件产生序**。
-    /// D23 闸门只信事件产生序：只有 `seq` 严格更大的运行/可输入事件才是「派发之后
-    /// 产生」的新证据——积压旧事件（seq ≤ 本值，无论墙钟 ts 多新）不得推进闸门，
-    /// 也不得借已推进的闸门再派后继。0 = 本进程尚无派发（首条终态无比较基准）。
-    dispatch_seq: u64,
+    /// 最近一次占用终态（自动 claim / 显式占位）时，**用于本次派发决策的新鲜快照
+    /// 的实际扫描版本**（`scan_bus::Snapshot.version`）。D23 闸门只信事件归属的扫描
+    /// 版本：只有 `scan_version` 严格更大的运行/可输入事件才是「派发之后产生」的
+    /// 新证据——旧快照派生的积压事件（版本 ≤ 本值，无论墙钟 ts 多新、无论何时广播）
+    /// 不得推进闸门，也不得借已推进的闸门再派后继。0 = 版本不可得（降级，见
+    /// [`take_fresh_snapshot_version`]）或本进程尚无派发。
+    dispatch_scan_version: u64,
 }
 
 /// 进程级闸门表（key = (队列库作用域, session_id)）
@@ -210,71 +215,106 @@ fn with_terminal_gate<R>(
     let entry = gates.entry(key).or_insert_with(|| GateEntry {
         scope,
         state: TerminalGate::default(),
-        dispatch_seq: 0,
+        dispatch_scan_version: 0,
     });
     f(entry)
+}
+
+thread_local! {
+    /// 本次动作路径「决策新鲜快照」的扫描版本（同线程交接槽）。
+    ///
+    /// 生产：`RemoteState.fresh_session_source`（`remote/mod.rs`）在 `ensure_fresh`
+    /// 返回后调用 [`record_fresh_snapshot_version`] 写入 `snap.version`；queue 的
+    /// [`try_flush_with`] 在取快照前清槽、取完后取出，作为派发闸门边界。
+    /// 测试：fake 源可选写入以模拟版本边界。
+    /// 槽空 = 本次快照未提供版本（测试假源 / 降级路径）→ 边界按 `0` 处理（降级）。
+    static FRESH_SNAPSHOT_VERSION: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 生产新鲜快照闭包调用：登记本次决策快照的扫描版本（必须在**返回数据前**、与
+/// queue 读版本同一线程调用）
+pub(crate) fn record_fresh_snapshot_version(version: u64) {
+    FRESH_SNAPSHOT_VERSION.with(|slot| slot.set(Some(version)));
+}
+
+/// 清空同线程版本槽（每次取快照前调用，防上一次投递的版本残留串到本次决策）
+fn clear_fresh_snapshot_version() {
+    FRESH_SNAPSHOT_VERSION.with(|slot| slot.set(None));
+}
+
+/// 取出本次决策快照的扫描版本；未提供 → `0`（降级边界：只允许版本 > 0 的事件
+/// 推进，已在本轮报告申报「拿不到版本按 0」）。
+fn take_fresh_snapshot_version() -> u64 {
+    FRESH_SNAPSHOT_VERSION.with(|slot| slot.take()).unwrap_or(0)
 }
 
 /// 观察到该会话运行中（D23：派发条开启的回合已起跑）——`AwaitingTurnStart` →
 /// `AwaitingTerminal`；其余状态不变（尚未派发时观察到的运行中不构成任何终态）。
 ///
-/// **F01 产生序约束（review 修复轮次 2 控制者裁决）**：只有 `event.seq` 严格大于
-/// 闸门记录的派发序号边界，才是「派发之后产生」的新证据。积压的旧运行事件
-/// （seq ≤ 边界）不推进——即使墙钟 `ts` 看起来更新/来自未来（回拨反例）。快照/
-/// 扫表**不再**是闸门推进来源：自动接力只由事件消费路径的运行事件推进。
+/// **F01 扫描版本约束（review 修复轮次 3 控制者裁决）**：只有 `event.scan_version`
+/// 严格大于闸门记录的派发扫描版本，才是「派发之后产生」的新证据。积压旧快照派生
+/// 的事件（版本 ≤ 边界）不推进——即使墙钟 `ts` 更新、即使 watcher 挂起后很晚才
+/// 广播。快照/扫表**不再**是闸门推进来源：自动接力只由事件消费路径的运行事件推进。
 fn note_turn_running_event(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
-    event_seq: u64,
+    event_scan_version: u64,
 ) {
     with_terminal_gate(st, session_id, |entry| {
-        if matches!(entry.state, TerminalGate::AwaitingTurnStart) && event_seq > entry.dispatch_seq
+        if matches!(entry.state, TerminalGate::AwaitingTurnStart)
+            && event_scan_version > entry.dispatch_scan_version
         {
             entry.state = TerminalGate::AwaitingTerminal;
         }
     });
 }
 
-/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并记录**派发序号
-/// 边界**（当前已分配的最大事件 seq；此后产生的事件 seq 严格更大），返回 true；
-/// 同一终态已消费（`AwaitingTurnStart`）→ false（不消费队首、不投递）。
-fn claim_terminal_for_auto(st: &crate::remote::server::RemoteState, session_id: &str) -> bool {
-    // 边界必须在 claim 时读取：与 watcher 的 fetch_add 在同一原子序上取切割——
-    // 边界之前产生的事件是积压（拒绝），之后产生的事件才是新证据
-    let boundary = crate::remote::watcher::latest_event_seq();
+/// 自动接力取用「当前自然终态」：可派 → 置 `AwaitingTurnStart` 并记录**派发扫描
+/// 版本边界**（本次派发决策所用新鲜快照的版本），返回 true；同一终态已消费
+/// （`AwaitingTurnStart`）→ false（不消费队首、不投递）。
+fn claim_terminal_for_auto(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    decision_scan_version: u64,
+) -> bool {
     with_terminal_gate(st, session_id, |entry| match entry.state {
         TerminalGate::AwaitingTurnStart => false,
         TerminalGate::ReadyForTerminal | TerminalGate::AwaitingTerminal => {
             entry.state = TerminalGate::AwaitingTurnStart;
-            entry.dispatch_seq = boundary;
+            entry.dispatch_scan_version = decision_scan_version;
             true
         }
     })
 }
 
 /// 显式派发（用户发送 / 插队）占位：不受闸门限制，但同样把当前终态标记为已消费，
-/// 其后的自动接力必须等这条开启的回合自然结束（边界同样取事件产生序）。
-fn note_dispatch_started(st: &crate::remote::server::RemoteState, session_id: &str) {
-    let boundary = crate::remote::watcher::latest_event_seq();
+/// 其后的自动接力必须等这条开启的回合自然结束（边界同样取本次决策快照版本）。
+fn note_dispatch_started(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    decision_scan_version: u64,
+) {
     with_terminal_gate(st, session_id, |entry| {
         entry.state = TerminalGate::AwaitingTurnStart;
-        entry.dispatch_seq = boundary;
+        entry.dispatch_scan_version = decision_scan_version;
     });
 }
 
-/// 产生序为 `event_seq` 的跃迁事件能否作为「新的自然终态」候选进入自动接力批次：
+/// 扫描版本为 `event_scan_version` 的跃迁事件能否作为「新的自然终态」候选进入自动
+/// 接力批次：
 /// - 闸门无派发记忆（`ReadyForTerminal`）：可以（首条终态无比较基准）；
-/// - 已派发：仅当 `event_seq` 严格大于派发序号边界（积压旧终态及其回声 seq 更小，
-///   无论墙钟 `ts` 多新）。
+/// - 已派发：仅当 `event_scan_version` 严格大于派发扫描版本边界（旧快照派生的
+///   终态及其回声版本更小，无论墙钟 `ts` 多新；`0` 永不能推进已有派发记忆）。
 fn event_is_after_dispatch(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
-    event_seq: u64,
+    event_scan_version: u64,
 ) -> bool {
     with_terminal_gate(st, session_id, |entry| match entry.state {
         TerminalGate::ReadyForTerminal => true,
         TerminalGate::AwaitingTurnStart | TerminalGate::AwaitingTerminal => {
-            event_seq > entry.dispatch_seq
+            event_scan_version > entry.dispatch_scan_version
         }
     })
 }
@@ -371,7 +411,10 @@ pub(crate) fn try_flush_with(
 ) -> FlushOutcome {
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
-    // 动作路径：取新鲜快照（龄超窗补扫并等待），绝不按陈旧快照的会话定位去投递
+    // 动作路径：取新鲜快照（龄超窗补扫并等待），绝不按陈旧快照的会话定位去投递。
+    // F01（修复轮次 3）：取快照前清版本槽、取后取出**本次决策快照的实际扫描版本**
+    // 作为派发闸门边界（生产由 fresh_session_source 闭包写入；测试假源不写 → 0 降级）
+    clear_fresh_snapshot_version();
     let Some(session) = (st.fresh_session_source)()
         .sessions
         .into_iter()
@@ -379,10 +422,11 @@ pub(crate) fn try_flush_with(
     else {
         return FlushOutcome::Suspended;
     };
+    let decision_scan_version = take_fresh_snapshot_version();
     if is_running(&session.status) {
         // D23：运行中不是自然终态，常规路径不投递（等 agent 交回输入框）。
-        // F01（修复轮次 2，控制者裁决）：快照/扫表**不再推进闸门**——自动接力只由
-        // 事件消费路径的运行事件（产生序 seq）推进；此处只做投递态判定，不记证据。
+        // F01（修复轮次 2/3）：快照/扫表**不再推进闸门**——自动接力只由事件消费
+        // 路径的运行事件（扫描快照版本）推进；此处只做投递态判定，不记证据。
         if !jump {
             return FlushOutcome::Deferred;
         }
@@ -432,7 +476,7 @@ pub(crate) fn try_flush_with(
             );
             return FlushOutcome::Deferred;
         }
-        if !claim_terminal_for_auto(st, &item.session_id) {
+        if !claim_terminal_for_auto(st, &item.session_id, decision_scan_version) {
             log::debug!(
                 "D23 自动接力：当前自然终态已派发过一条（会话 {}）——等其开启的回合结束再派后继",
                 item.session_id
@@ -440,7 +484,7 @@ pub(crate) fn try_flush_with(
             return FlushOutcome::Deferred;
         }
     } else {
-        note_dispatch_started(st, &item.session_id);
+        note_dispatch_started(st, &item.session_id, decision_scan_version);
     }
     let spec = crate::inject::families::family_for(&item.agent_type)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
@@ -1122,43 +1166,45 @@ pub(crate) fn abort_flush_loop() {
 /// flush 循环事件臂的批收集内核（**决策层**，生产循环与测试共用）：处理首条事件 +
 /// 排空通道里已就绪的积压（`next`，生产 = `try_recv`），返回本拍应尝试自动接力的
 /// 会话列表（按会话去重，保留首次出现序）。两条规则：
-/// - **运行中事件** = 「派发条开启的回合已起跑」的**唯一**证据来源 → 仅当事件产生序
-///   晚于该会话最近一次派发边界才推进闸门（F01；积压旧事件不推进）；
-/// - **可输入事件** = 自然终态候选 → 同样只接受派发之后产生的事件（seq 更大；旧事件
-///   不得借已推进的闸门再派后继），按会话去重入批；同一会话若随后出现更新的运行中
-///   事件则撤下候选（以最新观测为准）。
+/// - **运行中事件** = 「派发条开启的回合已起跑」的**唯一**证据来源 → 仅当事件扫描
+///   版本晚于该会话最近一次派发边界才推进闸门（F01；旧快照派生的积压事件不推进）；
+/// - **可输入事件** = 自然终态候选 → 同样只接受派发之后快照产生的事件（版本更大；
+///   旧事件不得借已推进的闸门再派后继），按会话去重入批；同一会话若随后出现更新的
+///   运行中事件则撤下候选（以最新观测为准）。
 fn collect_event_batch(
     st: &crate::remote::server::RemoteState,
     first: TransitionEvent,
     next: &mut impl FnMut() -> Option<TransitionEvent>,
 ) -> Vec<String> {
-    // (session_id, 最近一条可输入事件的产生序)：用于「同会话后续运行中事件是否更新」
+    // (session_id, 最近一条可输入事件的扫描版本)：用于「同会话后续运行中事件是否更新」
     let mut batch: Vec<(String, u64)> = Vec::new();
     let mut consider = |ev: TransitionEvent| {
         if is_running_str(&ev.to) {
-            // D23：运行事件 = 派发条开启的回合已起跑的唯一证据来源；只有产生序严格
-            // 晚于派发边界才推进闸门（积压旧事件 seq 更小，墙钟 ts 再新也不算）
-            note_turn_running_event(st, &ev.session_id, ev.seq);
+            // D23：运行事件 = 派发条开启的回合已起跑的唯一证据来源；只有扫描版本
+            // 严格晚于派发边界才推进闸门（旧快照事件版本更小，墙钟 ts 再新也不算）
+            note_turn_running_event(st, &ev.session_id, ev.scan_version);
             // 更新的运行中观测 → 本拍不派发该会话（撤下可输入候选）；旧运行事件
-            // （seq 不大于已入批的可输入事件）不改变批次判定
-            batch.retain(|(sid, ready_seq)| sid != &ev.session_id || *ready_seq > ev.seq);
+            // （版本不大于已入批的可输入事件）不改变批次判定
+            batch.retain(|(sid, ready_version)| {
+                sid != &ev.session_id || *ready_version > ev.scan_version
+            });
             return;
         }
         if !is_input_ready_str(&ev.to) {
             return;
         }
-        // F01：旧可输入事件（seq ≤ 派发边界）不是新回合的自然终态，不得入批
-        if !event_is_after_dispatch(st, &ev.session_id, ev.seq) {
+        // F01：旧可输入事件（版本 ≤ 派发边界）不是新回合的自然终态，不得入批
+        if !event_is_after_dispatch(st, &ev.session_id, ev.scan_version) {
             log::debug!(
-                "D23 自动接力：忽略派发前的可输入事件（会话 {}，seq={}）",
+                "D23 自动接力：忽略派发前的可输入事件（会话 {}，scan_version={}）",
                 ev.session_id,
-                ev.seq
+                ev.scan_version
             );
             return;
         }
         match batch.iter_mut().find(|(sid, _)| sid == &ev.session_id) {
-            Some(slot) => slot.1 = ev.seq,
-            None => batch.push((ev.session_id.clone(), ev.seq)),
+            Some(slot) => slot.1 = ev.scan_version,
+            None => batch.push((ev.session_id.clone(), ev.scan_version)),
         }
     };
     consider(first);
@@ -1579,9 +1625,25 @@ mod tests {
         )
     }
 
-    /// 跃迁事件夹具（F01 事件消费路径）：`seq` 显式给定——0 = 无产生序/积压旧事件；
-    /// `ts` 只作 UI 时钟字段，不参与闸门判定（可任意填「未来」值做回拨反例）。
-    fn transition(sid: &str, from: &str, to: &str, ts: i64, seq: u64) -> TransitionEvent {
+    /// 带「新鲜快照版本」的完整测试态（F01 竞态用例）：fake `fresh_session_source`
+    /// 每次取快照时把 `version` 原子值写入 queue 的同线程版本槽，模拟生产
+    /// `ensure_fresh → Snapshot.version` 的交接。
+    fn state_full_with_version(
+        sessions: LiveSessions,
+        injector: std::sync::Arc<dyn Injector>,
+        version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> crate::remote::server::RemoteState {
+        let mut st = state_full_plain(sessions.clone(), injector);
+        st.fresh_session_source = Box::new(move || {
+            record_fresh_snapshot_version(version.load(std::sync::atomic::Ordering::SeqCst));
+            snapshot_of(&sessions)
+        });
+        st
+    }
+
+    /// 跃迁事件夹具（F01 事件消费路径）：`scan_version` 显式给定——0 = 无版本/积压
+    /// 旧快照派生；`ts` 只作 UI 时钟字段，不参与闸门判定（可任意填「未来」值）。
+    fn transition(sid: &str, from: &str, to: &str, ts: i64, scan_version: u64) -> TransitionEvent {
         TransitionEvent {
             session_id: sid.into(),
             agent_type: "claude".into(),
@@ -1591,15 +1653,15 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             ts,
-            seq,
+            scan_version,
         }
     }
 
-    /// 构造「本进程新产生」的事件：seq 由生产分配器**现取**——必须在被比较的派发
-    /// 发生之后调用（此后分配的值必然严格大于当时的派发边界）。`ts` 用当前墙钟。
+    /// D23 向量通用「派发之后扫描」事件：这些用例的 fake fresh 源不提供版本 →
+    /// 派发边界按 0 降级，故 `scan_version=1` 即大于边界。需要精确版本边界的 F01
+    /// 用例用 [`state_full_with_version`] + 显式版本构造。
     fn fresh_transition(sid: &str, from: &str, to: &str) -> TransitionEvent {
-        let seq = crate::remote::watcher::next_event_seq();
-        transition(sid, from, to, chrono::Utc::now().timestamp_millis(), seq)
+        transition(sid, from, to, chrono::Utc::now().timestamp_millis(), 1)
     }
 
     /// 把一批事件经真实 broadcast 通道喂入生产事件消费函数
@@ -3375,27 +3437,34 @@ mod tests {
     // 通道里 A 的旧「运行中」事件会把 `AwaitingTurnStart` 推进为 `AwaitingTerminal`，
     // 随后 A 的旧「可输入」事件就把 C 也派出去。本组用例一律走**生产事件消费函数**
     // [`consume_event_batch`]（真实 broadcast 通道 + try_recv 排空路径，不是只测
-    // `flush_one_auto`）。review 修复轮次 2 控制者裁决：闸门**只接受事件产生序**
-    // （`TransitionEvent.seq`），墙钟 `ts` 只作 UI；快照/扫表不再推进闸门。故旧事件
-    // 的判据是 `seq ≤ 派发边界`（无论 ts 多新），只有派发之后产生的新 seq 才能推进
-    // 闸门/入批——B 真正起跑并自然结束后 C 恰派一次。
+    // `flush_one_auto`）。review 修复轮次 3 控制者裁决：闸门**只接受事件归属的扫描
+    // 快照版本**（`TransitionEvent.scan_version`，diff 时由 watcher 从 `snap.version`
+    // 传入），墙钟 `ts` 只作 UI；快照/扫表不再推进闸门。旧事件的判据是
+    // `scan_version ≤ 派发边界`（无论 ts 多新、无论何时广播），只有派发之后快照产生
+    // 的新版本事件才能推进闸门/入批——B 真正起跑并自然结束后 C 恰派一次。
 
-    /// F01 主场景：A 运行中入队 B/C → 启动对账在 A 的可输入快照上派 B → 消费 A 的
-    /// 旧运行/旧可输入事件（seq=0，ts 故意取未来）→ 只应有 B。重复旧事件、60s 扫表、
-    /// 再次启动对账仍只有 B；B 的新运行事件（seq > 派发边界）→ 旧 A 可输入事件仍
-    /// 不得派 C → B 的新可输入事件（seq > 边界）→ C 恰派一次。
+    /// F01 主场景（生产式非零版本）：A 运行中入队 B/C → 启动对账用版本 2 的新鲜快照
+    /// 在 A 的可输入终态上派 B（派发边界 = 2）。随后消费 A 的旧运行/旧可输入事件
+    /// （scan_version=1/2，ts 故意取未来）→ 只应有 B。重复旧事件、60s 扫表、再次
+    /// 启动对账仍只有 B；B 的新运行事件（版本 4 > 边界）→ 旧 A 可输入事件（版本 2）
+    /// 仍不得派 C → B 的新可输入事件（版本 5 > 边界）→ C 恰派一次。
     /// 断言实际出站正文/次数、队列 pending 内容与审计条数。
     #[tokio::test]
     async fn f01_backlog_events_do_not_relay_second_auto_dispatch() {
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-f01", SessionStatus::Processing, 91)]);
-        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let st = std::sync::Arc::new(state_full_with_version(
+            live.clone(),
+            fake.clone(),
+            version.clone(),
+        ));
         st.store.with(|c| {
             enq(c, "s-f01", "B 首条");
             enq(c, "s-f01", "C 次条");
         });
 
-        // A 的自然终态（快照可输入）→ 启动对账先派 B（记录当时的派发序号边界）
+        // A 的自然终态（快照可输入）→ 启动对账派 B；边界 = 本次决策快照版本 2
         set_status(&live, "s-f01", SessionStatus::Waiting);
         reconcile_once(&st);
         assert_eq!(
@@ -3410,21 +3479,21 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1, "B 恰一条审计");
 
-        // 墙钟回拨反例：旧事件 seq=0（≤ 派发边界）但 ts 取「未来 1 小时」——
-        // 闸门只认产生序，旧事件不得推进也不得入批（旧实现按 ts 会派 C）
+        // 旧 A 事件：版本 1（运行）/2（就绪），ts 取「未来 1 小时」——均 ≤ 边界 2，
+        // 闸门只认扫描版本，旧事件不得推进也不得入批（旧实现按 ts 会派 C）
         let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
         feed_events(
             &st,
             vec![
-                transition("s-f01", "waiting", "processing", future_ts, 0),
-                transition("s-f01", "processing", "waiting", future_ts, 0),
+                transition("s-f01", "waiting", "processing", future_ts, 1),
+                transition("s-f01", "processing", "waiting", future_ts, 2),
             ],
         )
         .await;
         assert_eq!(
             fake.recorded(),
             vec![(91u32, "B 首条".to_string())],
-            "积压旧事件（seq 更小）不得把 C 派出去（实际出站正文与次数）"
+            "积压旧事件（版本 ≤ 边界）不得把 C 派出去（实际出站正文与次数）"
         );
         assert_eq!(
             pending_contents(&st, "s-f01"),
@@ -3438,8 +3507,8 @@ mod tests {
             feed_events(
                 &st,
                 vec![
-                    transition("s-f01", "waiting", "processing", future_ts, 0),
-                    transition("s-f01", "processing", "waiting", future_ts, 0),
+                    transition("s-f01", "waiting", "processing", future_ts, 1),
+                    transition("s-f01", "processing", "waiting", future_ts, 2),
                 ],
             )
             .await;
@@ -3454,23 +3523,23 @@ mod tests {
         assert_eq!(pending_contents(&st, "s-f01"), vec!["C 次条".to_string()]);
         assert_eq!(audit_count(&st), 1);
 
-        // B 真正起跑：新产生序的运行事件（> 派发边界）→ 闸门放行到 AwaitingTerminal
+        // B 真正起跑：版本 4 的运行事件（> 边界 2）→ 闸门放行到 AwaitingTerminal
         // （运行事件本身不投递；ts 无关）
         feed_events(
             &st,
-            vec![fresh_transition("s-f01", "waiting", "processing")],
+            vec![transition("s-f01", "waiting", "processing", future_ts, 4)],
         )
         .await;
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
 
         // Important 2（review 轮次 1）：闸门此刻已**合法**推进到 AwaitingTerminal，
-        // 且快照可输入——重放 A 的旧可输入事件（seq=0 ≤ 派发边界）。若可输入事件
-        // 缺少产生序过滤，本事件会直接经「Waiting + AwaitingTerminal」派 C；
-        // 断言它仍被拒、C 留队（独立验证该过滤，而不是靠旧运行事件被拒兜底）。
+        // 且快照可输入——重放 A 的旧可输入事件（版本 2 == 边界，不是派发后证据）。
+        // 若可输入事件缺少版本过滤，本事件会直接经「Waiting + AwaitingTerminal」派
+        // C；断言它仍被拒、C 留队（独立验证该过滤）。
         set_status(&live, "s-f01", SessionStatus::Waiting);
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 0)],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 2)],
         )
         .await;
         assert_eq!(
@@ -3481,10 +3550,10 @@ mod tests {
         assert_eq!(pending_contents(&st, "s-f01"), vec!["C 次条".to_string()]);
         assert_eq!(audit_count(&st), 1);
 
-        // B 的自然终态：新产生序的可输入事件（> 派发边界）→ C 恰派一次
+        // B 的自然终态：版本 5 的可输入事件（> 边界）→ C 恰派一次
         feed_events(
             &st,
-            vec![fresh_transition("s-f01", "processing", "waiting")],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 5)],
         )
         .await;
         assert_eq!(
@@ -3508,18 +3577,18 @@ mod tests {
         // 收尾：重复旧事件 + 扫表不得多派
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 0)],
+            vec![transition("s-f01", "processing", "waiting", future_ts, 2)],
         )
         .await;
         sweep_if_pending(&st);
         assert_eq!(fake.recorded().len(), 2, "收尾不得多派");
     }
 
-    /// Critical 1（review 修复轮次 2 控制者裁决）：**快照/扫表永不推进闸门**。
+    /// Critical 1（review 修复轮次 2，轮次 3 保持）：**快照/扫表永不推进闸门**。
     /// 无论 live 状态是 Processing、`last_activity_at` 多新（这里故意设成 2099），
     /// sweep 都不得推进 `AwaitingTurnStart`；随后读到 Waiting 也不得派 C。只有事件
-    /// 消费路径的运行事件（seq > 派发边界）能推进；推进后 `sweep_if_pending` 仍可
-    /// 在 `AwaitingTerminal` 补投丢失的可输入事件。
+    /// 消费路径的运行事件（扫描版本 > 派发边界）能推进；推进后 `sweep_if_pending`
+    /// 仍可在 `AwaitingTerminal` 补投丢失的可输入事件。
     #[tokio::test]
     async fn f01_snapshot_never_advances_auto_relay_gate() {
         let fake = FakeInjector::ok();
@@ -3564,7 +3633,7 @@ mod tests {
         );
         assert_eq!(audit_count(&st), 1, "快照零出站 = 零新审计");
 
-        // ④ 只有事件能推进：新产生序的运行事件 → 闸门 AwaitingTerminal；
+        // ④ 只有事件能推进：新扫描版本的运行事件 → 闸门 AwaitingTerminal；
         // 此时 sweep（Waiting）作为「丢失可输入事件」的补投路径派 C 恰一次
         feed_events(
             &st,
@@ -3585,72 +3654,203 @@ mod tests {
         assert_eq!(fake.recorded().len(), 2, "收尾不得多派");
     }
 
-    /// 墙钟回拨反例（review 修复轮次 2）：闸门只认事件产生序——旧事件（seq=0）
-    /// 即使 ts 取远期未来也不推进/不入批；新产生序的事件即使 ts 取很久以前也照常
-    /// 放行（ts 只作 UI 字段）。
+    /// **关键竞态（review 修复轮次 3）**：watcher 持旧快照版本 2 被挂起，B 的派发
+    /// 决策用新鲜快照版本 3（边界 3）；恢复广播后 `diff_transitions(..., 2)` 产出
+    /// A 的旧运行/就绪事件——版本 2 ≤ 3 全部拒绝，C 留队。随后版本 4 的 B 运行事件
+    /// → 版本 5 的 B 就绪事件 → C 恰一次。
     #[tokio::test]
-    async fn f01_wall_clock_ts_never_decides_gate_eligibility() {
+    async fn f01_stale_scan_version_race_does_not_relay() {
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01roll", SessionStatus::Waiting, 94)]);
-        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let live = live_sessions(vec![sess("s-f01race", SessionStatus::Waiting, 95)]);
+        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3));
+        let st = std::sync::Arc::new(state_full_with_version(
+            live.clone(),
+            fake.clone(),
+            version.clone(),
+        ));
         st.store.with(|c| {
-            enq(c, "s-f01roll", "B 首条");
-            enq(c, "s-f01roll", "C 次条");
+            enq(c, "s-f01race", "B 首条");
+            enq(c, "s-f01race", "C 次条");
         });
 
-        // 派发 B（记录派发序号边界）
-        assert_eq!(flush_one_auto(&st, "s-f01roll"), FlushOutcome::Sent);
-        assert_eq!(fake.recorded().len(), 1);
+        // 派 B：边界 = 本次决策快照版本 3
+        assert_eq!(flush_one_auto(&st, "s-f01race"), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(95u32, "B 首条".to_string())]);
+        assert_eq!(
+            pending_contents(&st, "s-f01race"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
 
-        // 旧事件 seq=0 + ts=远未来（墙钟回拨后的「看起来更新」）：一律拒绝
-        let future_ts = chrono::Utc::now().timestamp_millis() + 86_400_000;
+        // watcher 挂起时持有的旧快照版本 2：恢复后用该版本 diff 出 A 的旧事件
+        let old_running = crate::remote::watcher::diff_transitions(
+            &[sess("s-f01race", SessionStatus::Waiting, 95)],
+            &[sess("s-f01race", SessionStatus::Processing, 95)],
+            1_000,
+            2,
+        );
+        let old_ready = crate::remote::watcher::diff_transitions(
+            &[sess("s-f01race", SessionStatus::Processing, 95)],
+            &[sess("s-f01race", SessionStatus::Waiting, 95)],
+            1_000,
+            2,
+        );
+        assert_eq!(old_running.len(), 1, "旧快照 diff 必须产出运行事件");
+        assert_eq!(old_ready.len(), 1, "旧快照 diff 必须产就绪事件");
+        assert_eq!(old_running[0].scan_version, 2);
+        assert_eq!(old_ready[0].scan_version, 2);
+        feed_events(&st, vec![old_running[0].clone(), old_ready[0].clone()]).await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(95u32, "B 首条".to_string())],
+            "旧快照版本 2 派生的事件不得派 C（即使它们直到派 B 后才广播）"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-f01race"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+
+        // B 真正起跑（版本 4 > 3）→ 自然结束（版本 5 > 3）→ C 恰一次
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01race",
+                "waiting",
+                "processing",
+                chrono::Utc::now().timestamp_millis(),
+                4,
+            )],
+        )
+        .await;
+        set_status(&live, "s-f01race", SessionStatus::Waiting);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-f01race",
+                "processing",
+                "waiting",
+                chrono::Utc::now().timestamp_millis(),
+                5,
+            )],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(95u32, "B 首条".to_string()), (95u32, "C 次条".to_string())],
+            "新扫描版本的事件才放行 C"
+        );
+        assert!(pending_contents(&st, "s-f01race").is_empty());
+        assert_eq!(audit_count(&st), 2);
+    }
+
+    /// `scan_version == dispatch_scan_version` 不得推进；`0` 兼容值不能推进已有
+    /// 派发记忆的闸门；`ReadyForTerminal` 首条终态例外仍保留。
+    #[tokio::test]
+    async fn f01_scan_version_zero_and_equality_do_not_advance() {
+        // ① 边界 0（fake 源不提供版本＝降级）：版本 0 的可输入事件可作为首条终态
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-f01zero", SessionStatus::Waiting, 96)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-f01zero", "B 首条");
+            enq(c, "s-f01zero", "C 次条");
+        });
+        let now = chrono::Utc::now().timestamp_millis();
+        feed_events(
+            &st,
+            vec![transition("s-f01zero", "processing", "waiting", now, 0)],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![(96u32, "B 首条".to_string())],
+            "ReadyForTerminal 首条终态例外：版本 0 也可派 B"
+        );
+        // 已派发（边界 0）：版本 0 运行/就绪不得推进/入批（0 > 0 为假）
         feed_events(
             &st,
             vec![
-                transition("s-f01roll", "waiting", "processing", future_ts, 0),
-                transition("s-f01roll", "processing", "waiting", future_ts, 0),
+                transition("s-f01zero", "waiting", "processing", now, 0),
+                transition("s-f01zero", "processing", "waiting", now, 0),
             ],
         )
         .await;
         assert_eq!(
             fake.recorded(),
-            vec![(94u32, "B 首条".to_string())],
-            "旧产生序事件即使 ts 在未来也不得派 C"
+            vec![(96u32, "B 首条".to_string())],
+            "版本 0 不得推进已有派发记忆的闸门"
         );
         assert_eq!(
-            pending_contents(&st, "s-f01roll"),
+            pending_contents(&st, "s-f01zero"),
             vec!["C 次条".to_string()]
         );
         assert_eq!(audit_count(&st), 1);
-
-        // 新产生序事件 + ts 故意取很早（1970）：seq 决定资格，ts 无关
+        // 版本 1 > 边界 0：运行 → 可输入 → C 恰一次
         feed_events(
             &st,
-            vec![transition(
-                "s-f01roll",
-                "waiting",
-                "processing",
-                1,
-                crate::remote::watcher::next_event_seq(),
-            )],
+            vec![transition("s-f01zero", "waiting", "processing", now, 1)],
         )
         .await;
         feed_events(
             &st,
-            vec![transition(
-                "s-f01roll",
-                "processing",
-                "waiting",
-                1,
-                crate::remote::watcher::next_event_seq(),
-            )],
+            vec![transition("s-f01zero", "processing", "waiting", now, 1)],
         )
         .await;
         assert_eq!(
             fake.recorded(),
-            vec![(94u32, "B 首条".to_string()), (94u32, "C 次条".to_string())],
-            "新产生序事件即使 ts 很旧也照常放行"
+            vec![(96u32, "B 首条".to_string()), (96u32, "C 次条".to_string())],
+            "大于边界的新版本事件正常放行"
         );
-        assert_eq!(audit_count(&st), 2);
+
+        // ② 等值边界：新鲜快照版本 2 → 派发边界 2；版本 2 的事件不得推进
+        let fake2 = FakeInjector::ok();
+        let live2 = live_sessions(vec![sess("s-f01eq", SessionStatus::Waiting, 97)]);
+        let version2 = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let st2 = std::sync::Arc::new(state_full_with_version(
+            live2.clone(),
+            fake2.clone(),
+            version2.clone(),
+        ));
+        st2.store.with(|c| {
+            enq(c, "s-f01eq", "B 首条");
+            enq(c, "s-f01eq", "C 次条");
+        });
+        reconcile_once(&st2);
+        assert_eq!(fake2.recorded().len(), 1, "对账派 B");
+        feed_events(
+            &st2,
+            vec![
+                transition("s-f01eq", "waiting", "processing", now, 2),
+                transition("s-f01eq", "processing", "waiting", now, 2),
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake2.recorded(),
+            vec![(97u32, "B 首条".to_string())],
+            "scan_version == dispatch_scan_version 不得推进/入批"
+        );
+        assert_eq!(
+            pending_contents(&st2, "s-f01eq"),
+            vec!["C 次条".to_string()]
+        );
+        assert_eq!(audit_count(&st2), 1);
+        // 版本 3 > 边界 2：运行 → 可输入 → C 恰一次
+        feed_events(
+            &st2,
+            vec![transition("s-f01eq", "waiting", "processing", now, 3)],
+        )
+        .await;
+        feed_events(
+            &st2,
+            vec![transition("s-f01eq", "processing", "waiting", now, 3)],
+        )
+        .await;
+        assert_eq!(
+            fake2.recorded(),
+            vec![(97u32, "B 首条".to_string()), (97u32, "C 次条".to_string())]
+        );
+        assert_eq!(audit_count(&st2), 2);
     }
 }

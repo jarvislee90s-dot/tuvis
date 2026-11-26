@@ -36,32 +36,16 @@ pub struct TransitionEvent {
     /// 默认静默（桌面端经 /sessions 快照的同名字段消费，两路同一权威源）
     pub flap_from_subagent_activity: bool,
     /// 时钟字段（仅 UI 展示/排序消费；**不参与任何闸门判定**——墙钟可回拨，
-    /// D23 自动接力闸门只信 [`Self::seq`] 的产生序）
+    /// D23 自动接力闸门只信 [`Self::scan_version`] 的扫描快照版本）
     pub ts: i64,
-    /// 进程内单调产生序（D23 派发闸门唯一的新旧判据）：watcher 在广播前用全局
-    /// [`NEXT_EVENT_SEQ`] `fetch_add` 分配，同一事件只分配一次；0 = 无产生序
-    /// （手工构造 / 旧版本 wire 回放），闸门按「不晚于任何派发边界」处理。
+    /// 产生该跃迁的**扫描快照版本**（`scan_bus::Snapshot.version`，即 `diff_transitions`
+    /// 的 `prev/curr` 数据所属快照）。D23 自动接力闸门的唯一新旧判据：该值在
+    /// **diff 时**由调用方传入（watcher 传 `snap.version`），绝不在广播时补打——
+    /// watcher 持旧快照被挂起后再广播，旧事件仍是旧版本号，不能冒充新证据。
+    /// 0 = 无版本信息（手工构造 / 旧版本 wire 回放）：不能推进已有派发记忆的闸门。
     /// `#[serde(default)]` 保持 wire 兼容：消费端忽略该字段无影响。
     #[serde(default)]
-    pub seq: u64,
-}
-
-/// 事件产生序分配器：从 1 起（0 保留给「无产生序」），单调递增、跨 watcher 重启
-/// 继续（进程内唯一）。仅 watcher 广播路径与测试辅助消费。
-static NEXT_EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// 分配下一个事件产生序（每个广播事件只调用一次）
-pub(crate) fn next_event_seq() -> u64 {
-    NEXT_EVENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// 当前已分配的最大事件产生序（尚无事件 = 0）。D23 派发闸门在 claim/占位时记录它
-/// 作为**派发边界**：此后由 watcher 分配的事件 seq 严格更大，之前产生（或已积压）
-/// 的事件 seq 更小——即使墙钟 `ts` 看起来更新/来自未来也不具备推进资格。
-pub(crate) fn latest_event_seq() -> u64 {
-    NEXT_EVENT_SEQ
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .saturating_sub(1)
+    pub scan_version: u64,
 }
 
 /// 事件通道单例槽：通道全进程唯一（RemoteState 装配与扫描循环共用同一 sender）
@@ -154,9 +138,7 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         let Some(snap) = crate::adapter::scan_bus::snapshot() else {
             continue;
         };
-        for mut e in diff_transitions(&prev, &snap.data.sessions, now_ms()) {
-            // D23 闸门判据：发送前分配进程内单调产生序（同一事件只分配一次）
-            e.seq = next_event_seq();
+        for e in diff_transitions(&prev, &snap.data.sessions, now_ms(), snap.version) {
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
@@ -175,8 +157,16 @@ fn now_ms() -> i64 {
 /// 也避免服务开启瞬间给全部在跑会话刷一轮伪跃迁）。
 /// 键取 (工具, 会话 id)：与 adapter::dedup_sessions 同一唯一性口径——id 只在工具内唯一，
 /// 不同工具撞 id 不得互相顶掉基线。
-/// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）
-pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<TransitionEvent> {
+/// `now` 由调用方注入毫秒时间戳（生产 = now_ms；测试注入固定值做确定性断言）；
+/// `scan_version` = 产生本次 diff 的快照版本（生产 = `snap.version`）——**必须在
+/// diff 时传入**，不得广播时补打（D23 闸门只信事件归属的扫描版本，watcher 持旧
+/// 快照被挂起后恢复广播也不会让旧事件冒充新证据）。
+pub fn diff_transitions(
+    prev: &[Session],
+    curr: &[Session],
+    now: i64,
+    scan_version: u64,
+) -> Vec<TransitionEvent> {
     let prev_map: HashMap<(&'static str, &str), &Session> = prev
         .iter()
         .map(|s| ((s.agent_type.tool_id(), s.id.as_str()), s))
@@ -194,9 +184,7 @@ pub fn diff_transitions(prev: &[Session], curr: &[Session], now: i64) -> Vec<Tra
                     last_message: c.last_message.clone(),
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     ts: now,
-                    // 产生序由广播路径（watch_loop）分配：diff 是纯函数，
-                    // 只产出内容；同一事件在发送前恰好分配一次 seq
-                    seq: 0,
+                    scan_version,
                 })
             } else {
                 None
@@ -265,7 +253,7 @@ mod tests {
             last_message: None,
             flap_from_subagent_activity: false,
             ts: 1,
-            seq: 0,
+            scan_version: 0,
         }
     }
 
@@ -276,7 +264,7 @@ mod tests {
         let prev = session("a", SessionStatus::Processing, "p");
         let mut curr = session("a", SessionStatus::Idle, "p");
         curr.flap_from_subagent_activity = true;
-        let events = diff_transitions(&[prev], &[curr], 1);
+        let events = diff_transitions(&[prev], &[curr], 1, 11);
         assert_eq!(events.len(), 1);
         assert!(
             events[0].flap_from_subagent_activity,
@@ -289,7 +277,7 @@ mod tests {
         // 未打标会话 → false 原样透传
         let prev = session("b", SessionStatus::Processing, "p");
         let curr = session("b", SessionStatus::Idle, "p");
-        let events = diff_transitions(&[prev], &[curr], 1);
+        let events = diff_transitions(&[prev], &[curr], 1, 11);
         assert!(!events[0].flap_from_subagent_activity);
     }
 
@@ -306,7 +294,7 @@ mod tests {
             session("b", SessionStatus::Idle, "p2"),    // same → skip
             session("c", SessionStatus::Processing, "p3"), // new → skip（裁决）
         ];
-        let events = diff_transitions(&prev, &curr, 12345);
+        let events = diff_transitions(&prev, &curr, 12345, 42);
         assert_eq!(
             events.len(),
             1,
@@ -321,13 +309,17 @@ mod tests {
         );
         assert_eq!(events[0].project_name, "p1");
         assert_eq!(events[0].ts, 12345, "ts 必须原样采用注入时钟");
+        assert_eq!(
+            events[0].scan_version, 42,
+            "scan_version 必须原样采用 diff 时传入的快照版本"
+        );
     }
 
     #[test]
     fn diff_no_change_no_event() {
         let prev = vec![session("a", SessionStatus::Idle, "p")];
         let curr = vec![session("a", SessionStatus::Idle, "p")];
-        assert!(diff_transitions(&prev, &curr, 1).is_empty());
+        assert!(diff_transitions(&prev, &curr, 1, 1).is_empty());
     }
 
     /// 显式锁定「新增不发事件」语义（控制者裁决⑤）：首轮空基线、已有会话旁新增、
@@ -338,7 +330,7 @@ mod tests {
         // 否则服务开启瞬间会给所有在跑会话刷一轮伪跃迁
         let first = vec![session("a", SessionStatus::Processing, "p1")];
         assert!(
-            diff_transitions(&[], &first, 1).is_empty(),
+            diff_transitions(&[], &first, 1, 1).is_empty(),
             "空基线首轮不得产生事件"
         );
         // 已有基线旁出现新会话 → 只发既有会话的变化，新会话不发
@@ -347,12 +339,12 @@ mod tests {
             session("a", SessionStatus::Waiting, "p1"),
             session("new", SessionStatus::Processing, "p9"),
         ];
-        let events = diff_transitions(&prev, &curr, 1);
+        let events = diff_transitions(&prev, &curr, 1, 1);
         assert_eq!(events.len(), 1, "仅既有会话 a 的变化计事件");
         assert_eq!(events[0].session_id, "a");
         // 会话从当前快照消失（进程退出）→ 不产生事件（diff 只遍历 curr）
         assert!(
-            diff_transitions(&prev, &[], 1).is_empty(),
+            diff_transitions(&prev, &[], 1, 1).is_empty(),
             "消失会话不产生事件（当前快照已无该会话）"
         );
     }
@@ -395,7 +387,7 @@ mod tests {
             "to",
             "flapFromSubagentActivity",
             "ts",
-            "seq",
+            "scanVersion",
         ] {
             assert!(obj.contains_key(k), "缺少 camelCase 键 {k}：{obj:?}");
         }
@@ -417,21 +409,26 @@ mod tests {
         assert_eq!(v["to"], "processing");
     }
 
-    /// D23 闸门判据（review 修复轮次 2）：事件产生序单调、派发边界可读；
-    /// `diff_transitions` 是纯内容函数（seq=0），由广播路径统一分配。
+    /// D23 闸门判据（review 修复轮次 3）：`diff_transitions` 在 **diff 时**把调用方
+    /// 给的扫描版本原样打进事件——不得由广播路径补打（旧快照被挂起后广播也仍是旧
+    /// 版本号）；`ts` 仅作 UI 时钟字段。
     #[test]
-    fn event_seq_is_monotonic_and_diff_stays_pure() {
-        let a = next_event_seq();
-        let b = next_event_seq();
-        assert!(a > 0 && b > a, "产生序必须从 1 起单调递增：a={a} b={b}");
-        assert!(latest_event_seq() >= b, "派发边界必须是已分配的最大序号");
-
+    fn diff_stamps_callers_scan_version() {
         let prev = session("s", SessionStatus::Idle, "p");
         let curr = session("s", SessionStatus::Processing, "p");
-        let events = diff_transitions(&[prev], &[curr], 7);
+        let events = diff_transitions(&[prev], &[curr], 7, 2);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].ts, 7, "ts 仅作 UI 时钟字段");
-        assert_eq!(events[0].seq, 0, "diff 纯函数不分配产生序");
+        assert_eq!(
+            events[0].scan_version, 2,
+            "事件必须携带产生它的扫描快照版本（diff 时传入）"
+        );
+
+        // 同一 prev/curr 用新版本身份再做 diff：版本号跟随调用方，不是广播时刻
+        let prev = session("s", SessionStatus::Waiting, "p");
+        let curr = session("s", SessionStatus::Processing, "p");
+        let events = diff_transitions(&[prev], &[curr], 8, 5);
+        assert_eq!(events[0].scan_version, 5, "scan_version 由调用方显式传入");
     }
 
     /// 全局通道单例：event_sender 每次返回同一通道——RemoteState.watcher_tx（订阅端）与
