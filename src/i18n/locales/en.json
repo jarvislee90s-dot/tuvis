@@ -2146,6 +2146,7 @@
     "migrateInjectQueueHeldFail": "Failed to add the inject queue held_reason column — see logs",
     "migrateInjectQueueDispatchFail": "Failed to add the inject queue dispatch_reserved_at column — see logs",
     "migrateInjectQueueRecoveryFail": "Failed to add the inject queue recovery_reason column — see logs",
+    "migrateInjectQueueDispatchTokenFail": "Failed to add the inject queue dispatch_token column — see logs",
     "queueReservePersistFail": "Failed to persist the dispatch reservation — nothing was sent and the item stays queued for manual action",
     "dbSnapshotSaveFail": "Failed to save the base snapshot — see logs",
     "dbSnapshotDestroyFail": "Failed to destroy the base snapshot — see logs",

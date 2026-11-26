@@ -1846,13 +1846,33 @@ pub async fn session_send(
                     serde_json::json!({ "status": "failed", "error": e }),
                 )
             }
-            // Deferred/Suspended（含守卫忙让位）：行保持 pending 等会话回来/下个跃迁，
-            // 语义即排队（Suspended 亦 queued）——回查 pending 取该条目实时位次回执。
-            // F03 Held 只由 Esc 前置插队路径产出（本直发臂 jump=false 理论不可达）：
-            // 同样保留 pending → 按排队回执的穷尽性防御臂
+            // **R01 修复轮 1（Important 2）：Held 不再并入 queued**。
+            // Held 的语义是「本次未发送、行已被服务端保留」——把正文确定没写进去
+            // （reserve_persist_failed / 各种 stop 证据不足）回成 queued，前端会乐观
+            // 造一条 pending 行，显示「待发送」并可被自动/手动重试，与后端实际状态
+            // （held）不符，也掩盖了写入失败。回 `unavailable` + 稳定原因码，前端按
+            // 码映射状态、不置 pending、不提示普通重试。
+            crate::inject::queue::FlushOutcome::Held(reason) => {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": reason,
+                    }),
+                )
+            }
+            // Deferred/Suspended（含守卫忙让位 / R01 CAS 输家）：行保持「未消费」语义
+            // 等会话回来/下个跃迁，回 queued + 实时位次。
             crate::inject::queue::FlushOutcome::Deferred
-            | crate::inject::queue::FlushOutcome::Suspended
-            | crate::inject::queue::FlushOutcome::Held(_) => {
+            | crate::inject::queue::FlushOutcome::Suspended => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -2182,6 +2202,12 @@ pub async fn session_queue(
             let recovery = it.recovery_reason.clone();
             let forced_is_sent_failed = forced_reason.as_deref()
                 == Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED);
+            // **优先级（R01 修复轮 1，Important 3）：unknown > reserved > held > pending**。
+            // 为什么 reserved 必须压过 held：一次显式重试会先认领占位（reserved 非空），
+            // 而该行往往还带着上一轮的 held_reason（如 stop_unconfirmed）。若 held 优先，
+            // 前端会显示「可显式重试的保留行」并允许再点一次立即发送 —— 但此时正文
+            // 可能正在写入（占位持有者是本次派发或另一次派发），再点就是双投。
+            // recovery 最高：正文可能已写入，任何「可以再发」的暗示都必须是错的。
             let (state, reason) = if let Some(reason) = recovery {
                 ("unknown", Some(reason))
             } else if forced_is_sent_failed {
@@ -2189,13 +2215,13 @@ pub async fn session_queue(
                     "unknown",
                     Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED.to_string()),
                 )
-            } else if let Some(reason) = it.held_reason.clone().or(forced_reason) {
-                ("held", Some(reason))
             } else if it.dispatch_reserved_at.is_some() {
                 (
                     "reserved",
                     Some(crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED.to_string()),
                 )
+            } else if let Some(reason) = it.held_reason.clone().or(forced_reason) {
+                ("held", Some(reason))
             } else {
                 ("pending", None)
             };

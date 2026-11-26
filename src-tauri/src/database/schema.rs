@@ -178,7 +178,13 @@ pub fn init(conn: &Connection) {
             -- 结果待人工核对（如 sent_persist_failed）。两者都排除在 pending 之外，
             -- 但行仍须可见（/session-queue 返回 reserved/unknown 状态），并阻塞同会话
             -- 后继（不得跳过它派下一条）。NULL = 未占位、无待核对（老行/正常行）。
+            --
+            -- dispatch_token = **占位所有权标识**（每次认领生成新的随机串，与
+            -- dispatch_reserved_at 同一条 UPDATE 写入）。结算（Held/Failed/Deferred/
+            -- recovery）必须带同一 token 做条件更新：CAS 输家（没占到）不得清掉
+            -- 赢家的占位——否则赢家已写入的正文会在重启后回到 pending 被重发。
             dispatch_reserved_at INTEGER,
+            dispatch_token        TEXT,
             recovery_reason       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);

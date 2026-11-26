@@ -666,6 +666,81 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jumpCalls()).toHaveLength(0);
   });
 
+  it("unavailable(dispatch_reserved)：本地行按 reason 映射成 reserved，不写 held", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "dispatch_reserved",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 状态必须按 reason 映射为 reserved（"一律写 held" 会把它显示成可重试）
+    await waitFor(() =>
+      expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("reserved")
+    );
+    expect(screen.getByTestId("queue-state-7").textContent).toContain("派发中");
+    expect((screen.getByTestId("queue-jump") as HTMLButtonElement).disabled).toBe(true);
+    expect(jumpCalls()).toHaveLength(1);
+  });
+
+  it("unavailable(sent_persist_failed)：本地行按 reason 映射成 unknown，不写 held", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "sent_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("send-receipt-unavailable");
+    await waitFor(() =>
+      expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("unknown")
+    );
+    expect((screen.getByTestId("queue-jump") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("/session-send 回 unavailable(reserve_persist_failed)：不造 pending 行，回执可见，行由权威列表补齐", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 发送被保留：后端行是 held，因此权威列表这也返回该行
+    routes.queue = [
+      queueItem({
+        id: 7,
+        position: 1,
+        state: "held",
+        reason: "reserve_persist_failed",
+        content: "你好 [mobile 测试机]",
+      }),
+    ];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 关键：不得出现乐观的 pending 行（不得 upsert 一条 state=pending 的本地行）
+    await waitFor(() => expect(screen.getByTestId("queue-row-7")).toBeTruthy());
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.queryByTestId("send-receipt-queued")).toBeNull();
+    // 保留原因可见
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("派发占位写入失败");
+  });
+
   it("reserve_persist_failed（R01 占位写入失败）：held 原因可见，仍可显式重试", async () => {
     installFetch();
     routes.info = sendInfo();

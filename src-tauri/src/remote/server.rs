@@ -6347,6 +6347,166 @@ mod tests {
         );
     }
 
+    /// **R01 修复轮 1（Important 2）：直发 reserve 失败 → `/session-send` 回
+    /// `unavailable{itemId,position,reason:"reserve_persist_failed"}`，不是 queued。**
+    /// 回 queued 会让前端乐观造一条 pending 行、显示「待发送」并可被重试，
+    /// 与后端「正文零写入 + 行已 held」的实际状态不符。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_reserve_persist_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 只阻止「写入占位」，不阻止 Held 结算清占位
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_a","text":"占位失败不得入队"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "reserve 失败必须可辨识，不得并入 queued：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        assert!(fake.recorded().is_empty(), "零正文");
+
+        // 行仍在队列且是 held（未被隐藏、也无恢复重试语义）
+        let items = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_a"));
+        assert_eq!(items.len(), 1, "行必须保留可见：{body}");
+        assert_eq!(
+            items[0].held_reason.as_deref(),
+            Some(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED)
+        );
+        assert_eq!(items[0].dispatch_reserved_at, None);
+        assert!(
+            items[0].failed_reason.is_none(),
+            "hold 成功时不得降级成 failed（否则行被隐藏成终态）"
+        );
+
+        // 列表投影也必须是 held + 该原因
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_a",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_RESERVE_PERSIST_FAILED),
+            "{body}"
+        );
+    }
+
+    /// **R01 修复轮 1（Important 3）：reserved 投影必须压过旧 held_reason。**
+    /// 显式重试会先占位、行上常仍带上一轮的 held 原因；若 held 优先投影，前端会
+    /// 把「正在派发」显示成「可显式重试的保留行」，再点一次就是双投。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_projects_reserved_over_stale_held_reason() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|c| {
+            use crate::database::dao::inject_queue;
+            let id = inject_queue::enqueue_conn(
+                c,
+                "sess_r01pri",
+                "claude",
+                "d",
+                "dev",
+                "占位覆盖旧 held",
+                1000,
+            );
+            inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
+            )
+            .unwrap();
+            // 显式重试认领：held 清空 + 占位写入
+            assert!(inject_queue::claim_dispatch_reserved_from_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                1500,
+            )
+            .unwrap()
+            .is_some());
+        });
+        // 再手工把旧 held 写回（模拟「占位仍在、旧 held 未清」的历史形态——
+        // 早期版本先清 held 再占位，中间态可能留下这种组合）
+        state.store.with(|c| {
+            c.execute(
+                "UPDATE inject_queue SET held_reason = 'stop_unconfirmed' WHERE session_id='sess_r01pri'",
+                [],
+            )
+            .unwrap();
+        });
+
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_r01pri",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(
+            body.contains("\"state\":\"reserved\""),
+            "reserved 必须压过旧 held_reason：{body}"
+        );
+        assert!(
+            body.contains(crate::inject::queue::RESERVED_REASON_DISPATCH_RESERVED),
+            "{body}"
+        );
+        assert!(
+            !body.contains("\"state\":\"held\""),
+            "不得投影成 held：{body}"
+        );
+    }
+
     /// **R01 端点投影：`/session-queue` 必须把 recovery 行投影为 `unknown` + reason，
     /// reserved 行投影为 `reserved`；两者都不得出现在 pending（自动路径不可见）。**
     ///
@@ -6367,7 +6527,11 @@ mod tests {
             use crate::database::dao::inject_queue;
             let reserved =
                 inject_queue::enqueue_conn(c, "sess_r01view", "claude", "d", "dev", "占位中", 1000);
-            assert!(inject_queue::claim_dispatch_reserved_conn(c, reserved, 1500).unwrap());
+            assert!(
+                inject_queue::claim_dispatch_reserved_conn(c, reserved, 1500)
+                    .unwrap()
+                    .is_some()
+            );
             let recovery = inject_queue::enqueue_conn(
                 c,
                 "sess_r01view",
@@ -6377,12 +6541,13 @@ mod tests {
                 "可能已发送",
                 1001,
             );
-            inject_queue::mark_recovery_conn(
+            assert!(inject_queue::mark_recovery_conn(
                 c,
                 recovery,
                 crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED,
+                None,
             )
-            .unwrap();
+            .unwrap());
             let pending = inject_queue::enqueue_conn(
                 c,
                 "sess_r01view",
@@ -6482,7 +6647,9 @@ mod tests {
                 "占位中不得重投",
                 1000,
             );
-            assert!(inject_queue::claim_dispatch_reserved_conn(c, id, 1500).unwrap());
+            assert!(inject_queue::claim_dispatch_reserved_conn(c, id, 1500)
+                .unwrap()
+                .is_some());
             id
         });
         let payload = serde_json::json!({ "sessionId": "sess_r01res", "itemId": id }).to_string();
@@ -6875,6 +7042,7 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
             )
             .unwrap();
             id
@@ -7021,6 +7189,7 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+                None,
             )
             .unwrap();
             id
@@ -7087,6 +7256,7 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
+                None,
             )
             .unwrap();
             id
@@ -7160,6 +7330,7 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_TARGET_CHANGED,
+                None,
             )
             .unwrap();
             id

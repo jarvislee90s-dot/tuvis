@@ -290,6 +290,20 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             format!("MIGRATE_INJECT_QUEUE_RECOVERY_FAIL: 补 recovery_reason 列失败: {e}")
         })?;
     }
+    // R01 修复轮 1：占位**所有权 token**（与 dispatch_reserved_at 同批写入）。
+    // 为什么必须单独一列：CAS 输家（没占到）在结算时不得清掉赢家的占位——只靠
+    // 「按 id 清」会把赢家已写入正文的那条打回 pending，重启即重发。
+    // 老行 NULL = 无占位（旧语义，仍可自动派发）。
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "dispatch_token")
+    {
+        conn.execute(
+            "ALTER TABLE inject_queue ADD COLUMN dispatch_token TEXT",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_INJECT_QUEUE_DISPATCH_TOKEN_FAIL: 补 dispatch_token 列失败: {e}")
+        })?;
+    }
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。

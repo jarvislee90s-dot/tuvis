@@ -2146,6 +2146,7 @@
     "migrateInjectQueueHeldFail": "补注入队列 held_reason 列失败——详见日志",
     "migrateInjectQueueDispatchFail": "补注入队列 dispatch_reserved_at 列失败——详见日志",
     "migrateInjectQueueRecoveryFail": "补注入队列 recovery_reason 列失败——详见日志",
+    "migrateInjectQueueDispatchTokenFail": "补注入队列 dispatch_token 列失败——详见日志",
     "queueReservePersistFail": "派发占位写入失败——未发送，消息仍在队列等你手动处理",
     "dbSnapshotSaveFail": "保存基底快照失败——详见日志",
     "dbSnapshotDestroyFail": "销毁基底快照失败——详见日志",

@@ -377,6 +377,24 @@ function notSentReasonCopy(reasonCode: string | null): string | null {
   }
 }
 
+/** R01 修复轮 1：`unavailable` 的本地行状态映射（与后端 `state` 语义同源）。
+ *  - `sent_persist_failed` → unknown（正文可能已写入，绝不能重发）；
+ *  - `dispatch_reserved` → reserved（占位中，等占位结算）；
+ *  - 其余（stop_* / steer_unverified / interrupt_not_confirmed / esc_write_failed /
+ *    input_line_residue / reserve_persist_failed / held_persist_failed …）→ held
+ *    （正文确定未写入，用户可显式重试）。
+ *  未知码保守落 held：那是「未发送 + 需人工处置」的最小断言。 */
+function localStateForUnavailable(reason: string): QueueItemView["state"] {
+  switch (reason) {
+    case "sent_persist_failed":
+      return "unknown";
+    case "dispatch_reserved":
+      return "reserved";
+    default:
+      return "held";
+  }
+}
+
 /** F03：后端 Held 原因码 → 用户可读文案（i18n 中英同键；码表外回落通用说明）。
  *  文案必须说明「未发送 + 行仍在队列 + 不自动重试」，不得带「重试」失败语义。 */
 function jumpUnavailableCopy(reason: string): string {
@@ -1170,6 +1188,28 @@ export default function MessageComposer({
             position: res.position,
           })
         );
+      } else if (res.status === "unavailable") {
+        // **R01 修复轮 1（Important 2）**：本次未发送、行已被服务端保留。**不得**
+        // 走 queued 分支（那会乐观造一条 pending 行、显示「待发送」并可重试）。
+        // 清稿（消息已交给服务端保管在队列里）、保留回执原因、**不**往本地列表
+        // 插行——权威列表由挂载/轮询拉到，届时按后端 state 如实渲染。
+        clearSubmittedDraftText(submittedDraftVersion);
+        setAttachments([]);
+        queueMutatedAtRef.current = Date.now();
+        setReceipt({
+          kind: "unavailable",
+          itemId: res.itemId,
+          reason: res.reason,
+        });
+        // 主动重拉一次权威列表，让刚被保留的行（held/reserved/unknown）立刻可见
+        void fetchQueue(session.id)
+          .then((items) => {
+            if (staleEpoch() || stalePairing()) return;
+            setQueueItems(items);
+          })
+          .catch(() => {
+            /* 拉取失败静默：3s 轮询/下次挂载自愈 */
+          });
       } else if (res.status === "desktop_ipc") {
         // **Desktop IPC 原生回执**（S5 前台五分类）：
         // - accepted = 已受理（显示「已受理/正在执行」，不宣称本轮已完成）；
@@ -1534,18 +1574,21 @@ export default function MessageComposer({
           setReceipt({ kind: "submitted" });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
         } else if (j.status === "unavailable") {
-          // F03 repair⑤：未证实原回合已停/未确认打断/无 steer 等 → 正文未注入，
-          // 服务端行已 held。**不删行、不落 failed、不自动重试、也不走
-          // reconcileQueued 复核**——把本地行翻成 held + 原因（列表继续可见），
-          // 等用户稍后显式重试。
+          // F03 repair⑤ + R01 修复轮 1（Important 3）：`unavailable` 不是单一状态，
+          // 按后端稳定原因码映射——一律写 held 会让 reserved/unknown 行在本地显示成
+          // 「可显式重试」，与后端语义不符（reserved = 正在派发，unknown = 可能已发送）。
+          //
+          // **不删行、不落 failed、不自动重试、也不走 reconcileQueued 复核**；
+          // 未识别的原因码保守落 held（那是最保守的「未发送、等人工处置」形态）。
           queueMutatedAtRef.current = Date.now();
+          const localState = localStateForUnavailable(j.reason);
           setQueueItems((prev) =>
             prev.map((i) =>
               i.id === itemId
                 ? {
                     ...i,
                     position: j.position >= 1 ? j.position : i.position,
-                    state: "held",
+                    state: localState,
                     reason: j.reason,
                   }
                 : i

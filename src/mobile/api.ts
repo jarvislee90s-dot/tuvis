@@ -651,6 +651,12 @@ export type SendResult =
   | { status: "submitted" }
   | { status: "queued"; itemId: number; position: number }
   | { status: "failed"; error: string }
+  /** **R01 修复轮 1**：本次未发送，行已被服务端**保留**（held / reserved 语义）。
+   *  `reason` 是稳定原因码（`reserve_persist_failed` / `stop_unconfirmed` /
+   *  `dispatch_reserved` …）。与 `failed` 的区别：失败行已退出队列、可原样重发；
+   * 本态行仍在队列且**不可自动重试**，前端须按码映射行状态（见
+   *  `localStateForUnavailable`），绝不能乐观造一条 pending 行。 */
+  | { status: "unavailable"; itemId: number; position: number; reason: string }
   /** **兼容无头回执**：`receipt` 是后端归一产物原样透出；与终端四态分列
    *  （无头回合没有「入队」概念——每回合 spawn）。`actionId` 只在 Codex APP
    *  兼容分支出现（请求里传的那个原样回显）。 */
