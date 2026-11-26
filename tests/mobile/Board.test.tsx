@@ -2679,14 +2679,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/proj/z", "/proj/x"]);
   });
 
-  it("F08：工具筛选隐藏已保存组时组序不丢槽位，解除筛选顺序正确，/host 只补写一次", async () => {
-    // 磁盘组序 [X,Y,Z]；Y 组（codex）稍后被工具筛选隐藏。
+  it("F08：磁盘已存但当前快照未出现的组路径不丢槽位；后续可见顺序正确，/host 只补写一次", async () => {
+    // 磁盘组序 [X,H,Y,Z]；H 组当前无会话（不在可见快照），Y 组稍后被工具筛选隐藏。
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "JARVIS-Mac|macos",
       view: { sort: "time", density: "full" },
       pinned: {},
-      projectOrder: ["/proj/x", "/proj/y", "/proj/z"],
+      projectOrder: ["/proj/x", "/proj/h", "/proj/y", "/proj/z"],
     });
     localStorage.setItem(PREFS_KEY, stored);
 
@@ -2711,6 +2711,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       projectName: "z",
       projectPath: "/proj/z",
     });
+    // 只在后续快照出现：证明 /proj/h 在早动作时确实不在可见组集合里
+    const h = chipSession({
+      id: "h",
+      agentType: "codex",
+      lastActivityAt: "2026-11-20T09:00:00Z",
+      projectName: "h",
+      projectPath: "/proj/h",
+    });
 
     installSse(sessionsWith([x, y, z]));
     const hostResponse = deferred<Response>();
@@ -2725,14 +2733,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 早动作：项目排序下把 Z 上移到 X 前（host 未到，不落盘）
+    // 早动作：项目排序下把 Z 上移到 X 前（host 未到，不落盘；H 不在可见快照）
     fireEvent.click(screen.getByTestId("board-sort-project"));
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
     fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
     expect(groupOrder()).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
     expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
 
-    // /host 到达：早动作补写恰好一次
+    // /host 到达：早动作补写恰好一次；磁盘里 H 的槽位仍保留（Z 前移后为 [Z,X,H,Y]）
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
     let hostWrites: unknown[][];
     try {
@@ -2748,28 +2756,33 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     const afterLoad = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
       projectOrder: string[];
     };
-    expect(afterLoad.projectOrder).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+    expect(afterLoad.projectOrder).toEqual(["/proj/z", "/proj/x", "/proj/h", "/proj/y"]);
 
-    // 工具筛选隐藏 Y 组：仅剩 Z/X；落盘组序仍保留 Y 的原槽位
+    // 工具筛选隐藏 Y 组：仅剩 Z/X；落盘组序仍保留 H/Y 的原槽位
     const chips = screen.getByTestId("tool-chips");
     fireEvent.click(within(chips).getByText("Claude").closest("button") as HTMLElement);
     expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
     expect(
       (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
         .projectOrder
-    ).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+    ).toEqual(["/proj/z", "/proj/x", "/proj/h", "/proj/y"]);
 
-    // 隐藏 Y 期间移动可见组：Y 仍保留原槽位（不因不在可见集被抹掉）
+    // 隐藏 Y 期间移动可见组：H/Y 仍保留原槽位（不因不在可见集被抹掉）
     fireEvent.click(screen.getByTestId("project-move-down-/proj/z"));
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
     expect(
       (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
         .projectOrder
-    ).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
+    ).toEqual(["/proj/x", "/proj/z", "/proj/h", "/proj/y"]);
 
-    // 解除筛选：隐藏组按保留槽位回到末尾，整体顺序正确
+    // 解除筛选：Y 按保留槽位恢复；H 仍无会话不可见
     fireEvent.click(within(chips).getByText("全部").closest("button") as HTMLElement);
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
+
+    // H 后续有了会话（快照新增）：按落盘保留的槽位出现在 Z 之后、Y 之前
+    emitFrame("snapshot", sessionsWith([x, y, z, h]));
+    await advance(0);
+    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/h", "/proj/y"]);
   });
 
   it("host 载荷缺 host 字段：不抛错、不装载/写偏好，交互仍在内存生效", async () => {

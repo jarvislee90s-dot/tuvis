@@ -313,10 +313,11 @@ export function moveProjectGroupTo(
  * `before` 由用户动作发生时的可见组顺序算出（移到 target 之前 = true，之后 = false），
  * 重放不再按合并后的下标推断方向——旧做法在磁盘组序已满足期望时会把组反向。
  *
- * - 以已保存组序为底：未出现的组保持原槽位（被工具筛选/置顶隐藏的组不受影响）；
- * - 磁盘已满足该方位（before ? moved 在 target 前 : moved 在 target 后）→ 原样返回，
- *   不反向也不做无谓搬移；
- * - moved/target 不在已保存组序中（新组未落盘）→ 原样返回（无法可靠重放，不猜）。
+ * - 以已保存组序为底：其它磁盘项（含被工具筛选/置顶隐藏、当前无会话的路径）
+ *   全部保留在原相对顺序上，只移动 moved 自身；
+ * - moved/target 中缺失的路径同样纳入重放：target 不在已保存组序中 → 先追加，
+ *   再移除 moved（存在时）并按 before 插到 target 前/后（两者都缺失时也能落位）；
+ * - 磁盘已满足该相对关系时，按 before 重插仍是同一方位（不会反向）。
  */
 export function moveProjectGroupRelativeTo(
   projectOrder: readonly string[],
@@ -335,14 +336,12 @@ export function moveProjectGroupRelativeTo(
   const moved = normalizeProjectPath(movedPath);
   const target = normalizeProjectPath(targetPath);
   if (moved === null || target === null || moved === target) return order;
+  // target 未被保存过（或从视图中新出现）：先追加，给 moved 一个确定的落点
+  if (!order.includes(target)) order.push(target);
+  // moved 可能也不在磁盘记录中：存在时先移除，再按动作时方位插入
   const from = order.indexOf(moved);
-  const to = order.indexOf(target);
-  if (from === -1 || to === -1) return order;
-  // 相对方位已满足：保留磁盘顺序（不反向、不无谓搬移）
-  if (before ? from < to : from > to) return order;
-  const next = [...order];
-  next.splice(from, 1);
-  const targetIndex = next.indexOf(target);
-  next.splice(before ? targetIndex : targetIndex + 1, 0, moved);
-  return next;
+  if (from !== -1) order.splice(from, 1);
+  const targetIndex = order.indexOf(target);
+  order.splice(before ? targetIndex : targetIndex + 1, 0, moved);
+  return order;
 }
