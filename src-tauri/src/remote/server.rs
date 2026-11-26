@@ -6932,7 +6932,9 @@ mod tests {
         );
         assert_eq!(row.sent_at, None);
 
-        // 列表投影必须覆盖旧 held_reason，显示 sent_persist_failed
+        // 列表投影必须覆盖旧 held_reason，显示 sent_persist_failed。
+        // **R01 起状态是 `unknown`**（正文可能已写入、结果待核对），不再是 held——
+        // held 语义专指「正文确定未写入」，混用会让前端误以为可以重试。
         let r = app
             .clone()
             .oneshot(req(
@@ -6944,7 +6946,7 @@ mod tests {
             .await
             .unwrap();
         let body = body_string(r).await;
-        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(body.contains("\"state\":\"unknown\""), "{body}");
         assert!(
             body.contains(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED),
             "列表必须优先投影 sent_persist_failed：{body}"
