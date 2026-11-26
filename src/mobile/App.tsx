@@ -487,9 +487,10 @@ export default function App() {
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => {
+    // F05 修复轮 3：只有从「非配对 / 新配对」进入才开新代际；同一配对内的重复
+    // onPaired（Board 重渲染/幂等回调）不得打断在途归档/SSE 收尾。
+    if (pairedRef.current !== true) advancePairingEpoch();
     pairedRef.current = true;
-    // F05 修复轮 1：每次新配对开始新代际——旧配对在途的发送/探针/403 一律作废
-    advancePairingEpoch();
     setPaired(true);
   }, []);
   /** 配对失效（403）：除了回配对页，还必须立即失效旧主机的全部操作上下文。
@@ -514,13 +515,13 @@ export default function App() {
   /** Board 的 /host 载荷到达（或身份变化）：切换到「origin + 指纹」的隔离 scope。
    *  身份从非空变成另一个值 = 同一次页面生命周期内换了主机（防御性作废旧上下文）；
    *  null→首个指纹是正常配对确认，不清任何东西（此时本就不该有选中）。
+   *  F05 修复轮 3：**主机身份确认不递增 pairing epoch**——首次 /host 晚到不得打断
+   *  正在进行的归档/SSE 收尾；代际只由 handleUnpaired 与真正的新配对 onPaired 推进。
    *  paired=false 期间忽略迟到响应（旧 Board 卸载竞态）。 */
   const handleHostIdentity = useCallback(
     (fingerprint: string) => {
       if (pairedRef.current === false) return;
       if (hostIdentityRef.current === fingerprint) return;
-      // 身份确认 = 新代际：旧主机（含未确认态）的异步写一律作废
-      advancePairingEpoch();
       if (hostIdentityRef.current !== null) resetWorkspaceForNewHost();
       hostIdentityRef.current = fingerprint;
       setHostIdentity(fingerprint);

@@ -95,6 +95,8 @@ interface FetchCounters {
   archiveReads: number;
   /** 详情入口完整读请求集合（消息/文件/预览/子代理/send-info/卡片探针等） */
   detailReads: number;
+  /** 看板会话列表读请求数（归档后刷新/SSE 收尾断言） */
+  sessionsReads: number;
 }
 
 interface FetchHarnessOptions {
@@ -110,6 +112,10 @@ interface FetchHarnessOptions {
   getSend?: () => Response | Promise<Response>;
   /** 可挂起的历史列表请求（A 迟到 403 → B 已配对时释放） */
   getArchived?: () => Response | Promise<Response>;
+  /** 会话列表当前服务端快照（归档后刷新应与服务端一致） */
+  getSessions?: () => Session[];
+  /** 可挂起的归档写请求（hideSession） */
+  getHide?: () => Response | Promise<Response>;
 }
 
 function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
@@ -127,9 +133,13 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
       }
       if (url.pathname.endsWith("/m/api/v1/host")) return options.getHost();
       if (url.pathname.endsWith("/m/api/v1/sessions")) {
+        counters.sessionsReads += 1;
         return options.getSessionsStatus() === "forbidden"
           ? new Response(JSON.stringify({ error: "unpaired" }), { status: 403 })
-          : new Response(JSON.stringify(okSessions([sessionFixture()])), { status: 200 });
+          : new Response(
+              JSON.stringify(okSessions(options.getSessions?.() ?? [sessionFixture()])),
+              { status: 200 }
+            );
       }
       if (url.pathname.endsWith("/m/api/v1/sessions-archived")) {
         counters.archiveReads += 1;
@@ -225,6 +235,9 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
         return new Response(JSON.stringify({ status: "delivered" }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-close") || url.pathname.endsWith("/session-hide")) {
+        if (url.pathname.endsWith("/session-hide") && options.getHide !== undefined) {
+          return options.getHide();
+        }
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       if (url.pathname.endsWith("/m/api/v1/pair/pin")) {
@@ -307,6 +320,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -387,6 +401,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost: "host-a" | "deferred" = "host-a";
@@ -469,6 +484,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     const currentHost = "host-a";
@@ -519,6 +535,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -608,6 +625,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -682,6 +700,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -752,6 +771,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       probeReads: 0,
       archiveReads: 0,
       detailReads: 0,
+      sessionsReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -799,5 +819,123 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(screen.queryByTestId("archive-workspace")).toBeNull();
     expect(screen.getByTestId("board-root")).toBeTruthy();
     expect(await screen.findByText("host-b")).toBeTruthy();
+  });
+
+  it("首次 /host 晚到确认同一主机：不打断归档，成功后卡片与服务端一致、SSE 恢复", async () => {
+    resetFirstSeenHostCacheForTests();
+    resetPairingEpochForTests();
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    let resolveHost: ((response: Response) => void) | null = null;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    let resolveHide: ((response: Response) => void) | null = null;
+    const pendingHide = new Promise<Response>((resolve) => {
+      resolveHide = resolve;
+    });
+    let serverSessions = [sessionFixture()];
+
+    installSse(() => okSessions(serverSessions));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => pendingHost,
+        getSessions: () => serverSessions,
+        getHide: () => pendingHide,
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    expect(MockEventSource.instances).toHaveLength(1);
+    // 主机身份未到也可发起归档（不依赖身份门）
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
+
+    // /host 晚到确认同一主机：不得递增 pairing epoch 打断归档
+    await act(async () => {
+      resolveHost?.(hostResponse("host-a"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("host-a")).toBeTruthy();
+
+    // 归档成功：服务端已无该卡 → 刷新后卡片保持移除，SSE 重新建立
+    serverSessions = [];
+    const sessionsReadsBefore = counters.sessionsReads;
+    await act(async () => {
+      resolveHide?.(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(counters.sessionsReads).toBeGreaterThan(sessionsReadsBefore));
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull();
+    expect(screen.queryByTestId(`session-claude-${SESSION_ID}`)).toBeNull();
+  });
+
+  it("首次 /host 晚到确认同一主机：归档失败回执能回滚卡片并恢复 SSE", async () => {
+    resetFirstSeenHostCacheForTests();
+    resetPairingEpochForTests();
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    let resolveHost: ((response: Response) => void) | null = null;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    let rejectHide: ((error: Error) => void) | null = null;
+    const pendingHide = new Promise<Response>((_resolve, reject) => {
+      rejectHide = reject;
+    });
+    const serverSessions = [sessionFixture()];
+
+    installSse(() => okSessions(serverSessions));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => pendingHost,
+        getSessions: () => serverSessions,
+        getHide: () => pendingHide,
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
+
+    await act(async () => {
+      resolveHost?.(hostResponse("host-a"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("host-a")).toBeTruthy();
+
+    const sessionsReadsBefore = counters.sessionsReads;
+    await act(async () => {
+      rejectHide?.(new Error("network down"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId(`card-close-${SESSION_ID}`)).toBeTruthy());
+    await waitFor(() => expect(counters.sessionsReads).toBeGreaterThan(sessionsReadsBefore));
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2));
   });
 });
