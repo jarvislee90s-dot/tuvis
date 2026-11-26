@@ -1659,14 +1659,16 @@ pub(crate) fn flush_given_if_visible_confirmed(
     if !still_visible {
         return FlushOutcome::Deferred;
     }
-    // F03 repair round 4：**可能已发送**（正文已注入但 mark_sent 落账失败）的行，
+    // F03 repair round 4/5：**可能已发送**（正文已注入但 mark_sent 落账失败）的行，
     // 普通显式 jump 重试必须被挡住（零正文）——只允许编辑/撤回或人工核对后新建。
+    // **sent_persist_failed 优先于 DB 旧 held_reason**：显式重试前该行可能已有
+    // stop_unconfirmed 等持久 held；mark_sent 失败后 DB 仍是旧值，若不优先检查内存
+    // 强制 held，守卫会误判为可重试并再次写正文。
     if jump {
-        let blocked_reason = item
-            .held_reason
-            .clone()
-            .or_else(|| forced_held_reason(st, item.id));
-        if blocked_reason.as_deref() == Some(HELD_REASON_SENT_PERSIST_FAILED) {
+        let forced_reason = forced_held_reason(st, item.id);
+        let sent_persist_failed = forced_reason.as_deref() == Some(HELD_REASON_SENT_PERSIST_FAILED)
+            || item.held_reason.as_deref() == Some(HELD_REASON_SENT_PERSIST_FAILED);
+        if sent_persist_failed {
             log::warn!(
                 "拒绝普通插队重试：item={} session={} 可能已发送但落账失败，需人工核对终端",
                 item.id,

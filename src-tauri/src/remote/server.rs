@@ -5117,6 +5117,15 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // F03 round 5：旧 held 重试 + mark_sent 失败回归独占（pid 30）
+                inj_sess(
+                    "sess_sentretry",
+                    crate::session::AgentType::Claude,
+                    30,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -6640,6 +6649,168 @@ mod tests {
             !crate::inject::queue::is_forced_held_item(&state, id),
             "显式撤回必须清除强制 held"
         );
+    }
+
+    /// **F03 repair round 5 端点回归**：已有持久 held（stop_unconfirmed）→ 显式重试
+    /// 正文写入一次 → mark_sent 失败（DB 仍留旧 held_reason）→ `/session-queue`
+    /// 必须投影 `sent_persist_failed`，再次 jump 零正文返回
+    /// `unavailable{sent_persist_failed}`；编辑/撤回仍可用。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_old_held_retry_sent_persist_failure_overrides_stale_reason() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_sent
+             BEFORE UPDATE OF sent_at ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 已有持久 held（stop_unconfirmed）
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_sentretry",
+                "claude",
+                "mm",
+                "测试设备",
+                "旧 held 重试正文",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+            )
+            .unwrap();
+            id
+        });
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_sentretry",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "{body}"
+        );
+
+        // 显式重试：正文写入一次，mark_sent 失败
+        let payload = serde_json::json!({
+            "sessionId": "sess_sentretry",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(body.contains("\"status\":\"failed\""), "{body}");
+        assert!(body.contains("QUEUE_SENT_PERSIST_FAIL"), "{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(30u32, "旧 held 重试正文".to_string())],
+            "正文写入恰一次"
+        );
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert_eq!(
+            row.held_reason.as_deref(),
+            Some(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "DB 仍保留旧 held_reason（mark_sent 失败）"
+        );
+        assert_eq!(row.sent_at, None);
+
+        // 列表投影必须覆盖旧 held_reason，显示 sent_persist_failed
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_sentretry",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED),
+            "列表必须优先投影 sent_persist_failed：{body}"
+        );
+        assert!(
+            !body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "不得再显示旧 held_reason：{body}"
+        );
+
+        // 再次普通 jump → 零正文 Held(sent_persist_failed)
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(30u32, "旧 held 重试正文".to_string())],
+            "再次 jump 必须零新增正文"
+        );
+
+        // 撤回仍可用并清强制 held
+        let payload =
+            serde_json::json!({ "sessionId": "sess_sentretry", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(!crate::inject::queue::is_forced_held_item(&state, id));
     }
 
     /// **F03 repair round 2② 端点锁**：显式重试 held 行遇 in-flight 忙（Deferred）→

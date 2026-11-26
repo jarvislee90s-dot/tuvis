@@ -2157,12 +2157,19 @@ pub async fn session_queue(
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            // F03 repair round 3/4：held 行持久可见，带 state + reason。DB held_reason
-            // 优先；落库失败时进程内强制 held 集的 reason（held_persist_failed /
-            // sent_persist_failed）也按 held 呈现，避免 UI 显示 pending 却永不自动
-            // 发送。sent_persist_failed = 正文可能已发送，文案要求先核对终端。
+            // F03 repair round 3/4/5：held 行持久可见，带 state + reason。
+            // **sent_persist_failed 优先于任何 DB 旧 held_reason**——显式重试写入正文
+            // 成功但 mark_sent 失败时，DB 仍留着旧的 stop_unconfirmed 等值；若不覆盖，
+            // 前端会误显示旧原因并允许再次发送。其余情况 DB held_reason 优先，落库
+            // 失败时用进程内强制 held 集的 reason（held_persist_failed）。
             let forced_reason = crate::inject::queue::forced_held_reason(&st, it.id);
-            let reason = it.held_reason.clone().or(forced_reason);
+            let reason = if forced_reason.as_deref()
+                == Some(crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED)
+            {
+                forced_reason
+            } else {
+                it.held_reason.clone().or(forced_reason)
+            };
             let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
