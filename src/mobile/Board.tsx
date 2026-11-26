@@ -78,6 +78,8 @@ const POLL_MS = 3000;
 /** F05 修复轮 1：/host 身份载荷的有限重试（一次失败不得让整次挂载永久点不开） */
 const HOST_FETCH_ATTEMPTS = 3;
 const HOST_RETRY_DELAY_MS = 1200;
+/** 单次 /host 应用层超时：挂起请求必须计入一次重试并让位给下一次（F05 修复轮 2） */
+const HOST_FETCH_TIMEOUT_MS = 5000;
 
 /** 状态徽标淡底彩字（参考稿 01，2026-10-05 改版）：三色语义与 STATUS_COLOR_KIND
  *  同源（红=等待操作 / 黄=运行·思考·压缩 / 绿=完成·空闲），裸圆点退役 */
@@ -556,38 +558,44 @@ export default function Board({
    *  APP=软归档（任意状态可归档——叉不挑颜色；等同桌面端叉掉：删未读池行 +
    *  看板隐藏，不自动回归，可从历史页移回）。二次确认防误触；确认后乐观移除
    *  本地卡片（扫描/过滤 3s 内对齐；失败则卡片保留，扫描真相为准） */
-  const refreshAfterArchiveActions = useCallback(() => {
-    const requestGeneration = ++responseGenerationRef.current;
-    const dataRevision = dataRevisionRef.current;
-    const epochAtRequest = currentPairingEpoch();
-    startEventsRef.current();
-    void (async () => {
-      try {
-        const snapshot = await fetchSessions<SessionsResponse>();
-        if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
-        if (
-          requestGeneration !== responseGenerationRef.current ||
-          dataRevision !== dataRevisionRef.current
-        ) {
-          return;
+  const refreshAfterArchiveActions = useCallback(
+    (epochAtRequest: number) => {
+      // F05 修复轮 2：后续刷新必须沿用**原归档操作开始**的 epoch；已过期不发起请求
+      if (!isPairingEpochCurrent(epochAtRequest)) return;
+      const requestGeneration = ++responseGenerationRef.current;
+      const dataRevision = dataRevisionRef.current;
+      startEventsRef.current();
+      void (async () => {
+        try {
+          const snapshot = await fetchSessions<SessionsResponse>();
+          if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
+          if (
+            requestGeneration !== responseGenerationRef.current ||
+            dataRevision !== dataRevisionRef.current
+          ) {
+            return;
+          }
+          if (snapshot === null) {
+            onUnpaired(epochAtRequest);
+            return;
+          }
+          notifyPairedOnce();
+          reconcileConfirmedArchives(snapshot);
+          commitData(snapshot, true);
+        } catch {
+          if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
         }
-        if (snapshot === null) {
-          onUnpaired(epochAtRequest);
-          return;
-        }
-        notifyPairedOnce();
-        reconcileConfirmedArchives(snapshot);
-        commitData(snapshot, true);
-      } catch {
-        if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
-      }
-    })();
-  }, [commitData, notifyPairedOnce, onUnpaired, reconcileConfirmedArchives]);
+      })();
+    },
+    [commitData, notifyPairedOnce, onUnpaired, reconcileConfirmedArchives]
+  );
 
   const finishArchiveAction = useCallback(
-    (token: symbol) => {
+    (token: symbol, epochAtStart: number) => {
       activeArchiveTokensRef.current.delete(token);
-      if (activeArchiveTokensRef.current.size === 0) refreshAfterArchiveActions();
+      if (activeArchiveTokensRef.current.size === 0 && isPairingEpochCurrent(epochAtStart)) {
+        refreshAfterArchiveActions(epochAtStart);
+      }
     },
     [refreshAfterArchiveActions]
   );
@@ -599,9 +607,13 @@ export default function Board({
         ? i18n.t("mobile.board.confirmCloseCli")
         : i18n.t("mobile.board.confirmArchiveApp");
       if (!window.confirm(msg)) return;
+      // F05 修复轮 2：归档动作开始即冻结 epoch；后续 hideSession 回执与刷新
+      // 都沿用同一个值，换主机后不再发后续请求
+      const epochAtStart = currentPairingEpoch();
       if (isCli) {
         void closeSession(s.id)
           .then(() => {
+            if (!isPairingEpochCurrent(epochAtStart)) return;
             const current = dataRef.current;
             if (!current) return;
             const remaining = current.sessions.filter(
@@ -637,9 +649,11 @@ export default function Board({
       void (async () => {
         try {
           await hideSession(s.id);
+          if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) pending.confirmed = true;
         } catch {
+          if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) {
             pendingArchivesRef.current.delete(key);
@@ -648,7 +662,7 @@ export default function Board({
             if (latest) commitData(restoreArchivedSession(latest, s));
           }
         } finally {
-          finishArchiveAction(token);
+          finishArchiveAction(token, epochAtStart);
         }
       })();
     },
@@ -779,6 +793,15 @@ export default function Board({
   useEffect(() => {
     let alive = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let requestTimer: ReturnType<typeof setTimeout> | null = null;
+    let requestController: AbortController | null = null;
+    const clearRequest = () => {
+      if (requestTimer !== null) {
+        clearTimeout(requestTimer);
+        requestTimer = null;
+      }
+      requestController = null;
+    };
     const scheduleRetry = (remaining: number) => {
       if (!alive) return;
       if (remaining <= 1) {
@@ -792,8 +815,13 @@ export default function Board({
     };
     const attempt = (remaining: number) => {
       setHostFailed(false);
-      void fetchConnectPayload<HostPayload>()
+      // F05 修复轮 2：每次请求都有应用层超时/取消；挂起超时同样消耗一次重试
+      const controller = new AbortController();
+      requestController = controller;
+      requestTimer = setTimeout(() => controller.abort(), HOST_FETCH_TIMEOUT_MS);
+      void fetchConnectPayload<HostPayload>(controller.signal)
         .then(({ generation, payload }) => {
+          clearRequest();
           if (!alive) return;
           // 403（payload=null）或 host 字段缺失/空串：本次不确认身份，进入重试
           if (payload === null || !isValidHostIdentity(payload.host)) {
@@ -841,7 +869,8 @@ export default function Board({
           }
         })
         .catch(() => {
-          // 网络异常：进入有限重试；耗尽后显示原因 + 显式重试入口
+          clearRequest();
+          // 网络异常/超时取消：进入有限重试；耗尽后显示原因 + 显式重试入口
           if (alive) scheduleRetry(remaining);
         });
     };
@@ -849,6 +878,9 @@ export default function Board({
     return () => {
       alive = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
+      if (requestTimer !== null) clearTimeout(requestTimer);
+      requestController?.abort();
+      requestController = null;
     };
   }, [hostRetryNonce]);
 

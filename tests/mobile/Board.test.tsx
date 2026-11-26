@@ -694,8 +694,11 @@ describe("Board 页头品牌行", () => {
     const { container } = render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
 
     await advance(0);
-    // host 只在挂载时拉一次（不随数据通道重复）
-    expect(fetchMock).toHaveBeenCalledWith("/m/api/v1/host");
+    // host 只在挂载时拉一次（不随数据通道重复；F05 修复轮 2 起带 AbortSignal）
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/m/api/v1/host",
+      expect.objectContaining({ signal: expect.anything() })
+    );
     const hostCalls = fetchMock.mock.calls.filter(([u]) => u === "/m/api/v1/host").length;
     await advance(POLL_MS + 100);
     expect(fetchMock.mock.calls.filter(([u]) => u === "/m/api/v1/host").length).toBe(hostCalls);
@@ -746,6 +749,44 @@ describe("Board 页头品牌行", () => {
     expect(screen.getByTestId("host-identity-failed")).toBeTruthy();
 
     // 显式重试：第 4 次成功 → 原因条消失、品牌行出现
+    fireEvent.click(screen.getByTestId("host-identity-retry"));
+    await advance(0);
+    expect(screen.queryByTestId("host-identity-failed")).toBeNull();
+    expect(screen.getByText("JARVIS-Mac")).toBeInTheDocument();
+    expect(hostAttempts).toBe(4);
+  });
+
+  it("F05 修复轮 2：/host 挂起超时计入重试，耗尽后可显式重试恢复", async () => {
+    installSse(okSessions(0));
+    let hostHangs = true;
+    let hostAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/m/api/v1/host") {
+          hostAttempts += 1;
+          if (hostHangs) {
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+            });
+          }
+          return okHost(["claude"]);
+        }
+        return new Response(JSON.stringify(okSessions(0)), { status: 200 });
+      })
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+    // 每次挂起 5s 超时 → 1.2s 后下一次；3 次耗尽后显示显式重试
+    await advance(0);
+    await advance(5000); // 第 1 次超时
+    await advance(1200);
+    await advance(5000); // 第 2 次超时
+    await advance(1200);
+    await advance(5000); // 第 3 次超时 → 失败
+    expect(hostAttempts).toBe(3);
+    expect(screen.getByTestId("host-identity-failed")).toBeTruthy();
+
+    hostHangs = false;
     fireEvent.click(screen.getByTestId("host-identity-retry"));
     await advance(0);
     expect(screen.queryByTestId("host-identity-failed")).toBeNull();
@@ -1321,6 +1362,45 @@ describe("Board 卡片关闭/归档开关", () => {
     await advance(0);
     expect(hideCalls).toHaveLength(1);
     expect(screen.queryByTestId("card-close-a2")).toBeNull();
+  });
+
+  it("F05 修复轮 2：hideSession 回执迟到（epoch 已变）→ 不发起归档后刷新", async () => {
+    resetPairingEpochForTests();
+    const session = chipSession({
+      id: "a7",
+      agentType: "codex",
+      lastActivityAt: "2026-09-20T10:00:00Z",
+      form: "app",
+      status: "idle",
+    });
+    installSse(sessionsWith([session]));
+    const hideRequest = deferred<Response>();
+    let sessionsCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (String(url).includes("/session-hide")) return hideRequest.promise;
+        if (String(url).includes("/m/api/v1/sessions")) {
+          sessionsCalls += 1;
+          return Promise.resolve(new Response(JSON.stringify(sessionsWith([])), { status: 200 }));
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      })
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+    await advance(0);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true);
+    fireEvent.click(screen.getByTestId("card-close-a7"));
+    await advance(0);
+
+    // 原归档操作开始后进入新配对代际：回执释放也不得再发 refresh 请求
+    advancePairingEpoch();
+    await act(async () => {
+      hideRequest.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      await Promise.resolve();
+    });
+    await advance(0);
+    expect(sessionsCalls).toBe(0);
   });
 
   it("归档立即隐藏并丢弃旧 REST 与归档前 SSE 连接的回调", async () => {

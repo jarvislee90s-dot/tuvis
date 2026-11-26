@@ -16,6 +16,7 @@ import { chipLabel } from "./archive-logic";
 import { collapsedLabel, isProcessKind } from "./message-fold";
 import { JUMP_SHOW_THRESHOLD_PX } from "./SessionDetail";
 import { resumeUnavailableReason, resumeUnsupportedReason } from "./resume-gate";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 归档详情单次拉取条数（与活会话详情默认 limit 同标尺；truncated 即有更早内容未载） */
 const ARCHIVE_PAGE_LIMIT = 200;
@@ -62,8 +63,9 @@ export default function ArchiveDetail({
 }: {
   session: ArchivedSession;
   onBack: () => void;
-  /** 移除/移回成功后通知外层列表重拉（不改变当前历史范围与筛选） */
-  onArchiveChanged?: () => void;
+  /** 移除/移回成功后通知外层列表重拉（不改变当前历史范围与筛选）。
+   *  F05 修复轮 2：携带归档操作开始时的 pairingEpoch；外层过期不再发起 load。 */
+  onArchiveChanged?: (epoch: number) => void;
   /** true = 嵌入历史工作区栏位（高度由外层约束）；false = 独立整页 */
   embedded?: boolean;
   /** false = 详情被列表暂时隐藏：保留挂载并记住消息区阅读位置 */
@@ -259,11 +261,13 @@ export default function ArchiveDetail({
 
   const handleOpen = async () => {
     if (reason !== null || resumeInFlight) return;
+    const epochAtStart = currentPairingEpoch();
     setResume({ kind: "requesting" });
     try {
       // 既有 sessionOpen 契约：只带原会话身份（主机按会话查找登记行里的工具/目录），
       // 不携带首句/正文/新建字段。不乐观跳看板——回执只决定状态展示。
       const r = await sessionOpen(session.sessionId);
+      if (!isPairingEpochCurrent(epochAtStart)) return;
       if (r.status === "opening") {
         // T3 未信任预检：主机将弹终端信任提示，手机注入答不了。状态条如实显示
         // 「去主机终端应答」，会话不自动上板也不伪造成功。
@@ -275,6 +279,7 @@ export default function ArchiveDetail({
       }
       setResume({ kind: "failed", message: resumeFailureCopy(r.error) });
     } catch (e) {
+      if (!isPairingEpochCurrent(epochAtStart)) return;
       // 404 哨兵在响应体 data.error（api.ts 解析进 ApiError.data）——可定位的结构性
       // 失败（目录不可用/工具无恢复命令）同时禁用入口；无错误码（网络等）归「结果未知」，
       // 不宣称已开始打开。
@@ -488,12 +493,16 @@ export default function ArchiveDetail({
               data-testid="unhide-session"
               onClick={() => {
                 setUnhideError(false);
+                const epochAtStart = currentPairingEpoch();
                 unhideSession(session.sessionId)
                   .then(() => {
-                    onArchiveChanged?.();
+                    if (!isPairingEpochCurrent(epochAtStart)) return;
+                    onArchiveChanged?.(epochAtStart);
                     onBack();
                   })
-                  .catch(() => setUnhideError(true));
+                  .catch(() => {
+                    if (isPairingEpochCurrent(epochAtStart)) setUnhideError(true);
+                  });
               }}
               className="w-full rounded-lg bg-[var(--btnp)] px-3 py-2 text-sm text-[var(--btnpt)]"
             >
@@ -582,12 +591,16 @@ export default function ArchiveDetail({
                 className="flex-1 rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-600"
                 onClick={() => {
                   setRemoveError(false);
+                  const epochAtStart = currentPairingEpoch();
                   deleteArchivedSession(session.sessionId)
                     .then(() => {
-                      onArchiveChanged?.();
+                      if (!isPairingEpochCurrent(epochAtStart)) return;
+                      onArchiveChanged?.(epochAtStart);
                       onBack();
                     })
-                    .catch(() => setRemoveError(true));
+                    .catch(() => {
+                      if (isPairingEpochCurrent(epochAtStart)) setRemoveError(true);
+                    });
                 }}
               >
                 {i18n.t("mobile.archive.removeConfirm")}

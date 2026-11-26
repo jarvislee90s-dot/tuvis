@@ -58,6 +58,15 @@ let snapshotScope: string | null = null;
 let memoryOverride: RemotePreferences | null = null;
 let memoryOverrideScope: string | null = null;
 const listeners = new Set<() => void>();
+/** F05 修复轮 2：本进程内「某 origin 首个已见 host 指纹」——
+ *  即使 host-map 因配额/隐私模式写失败，后续另一主机也不把缺失 map 当首次认领。
+ *  只记在内存，不落盘；页面刷新后重新从 host-map 恢复判断。 */
+const firstSeenHostByOrigin = new Map<string, string>();
+
+/** 测试隔离：清空进程内首个已见 host 缓存（生产不调用） */
+export function resetFirstSeenHostCacheForTests(): void {
+  firstSeenHostByOrigin.clear();
+}
 
 function currentScope(): string {
   if (scopeOverride !== null) return scopeOverride;
@@ -106,22 +115,34 @@ function isHostScope(scope: string): boolean {
  */
 export function remotePreferencesHostScope(origin: string, fingerprint: string): string {
   const hostScope = `${origin}|${fingerprint}`;
+  const mapKey = remotePreferencesHostMapKey(origin);
+  const hadFirstSeen = firstSeenHostByOrigin.has(origin);
   try {
-    const mapKey = remotePreferencesHostMapKey(origin);
     const mapped = localStorage.getItem(mapKey);
-    if (mapped === null) {
-      // 认领必须先行：写失败时后续步骤一概不执行（不留下可被 B 继承的 host 槽）
-      localStorage.setItem(mapKey, fingerprint);
-      migrateLegacyIntoHost(origin, hostScope);
-    } else if (
-      mapped === fingerprint &&
-      localStorage.getItem(remotePreferencesKey(hostScope)) === null
-    ) {
-      // 上一次迁移在写 host-map 后中断：归属已确定为本机，允许补迁移
-      migrateLegacyIntoHost(origin, hostScope);
+    if (mapped !== null) {
+      // 存储里的 host-map 是权威归属：同步进程内缓存后按归属处理
+      firstSeenHostByOrigin.set(origin, mapped);
+      if (
+        mapped === fingerprint &&
+        localStorage.getItem(remotePreferencesKey(hostScope)) === null
+      ) {
+        // 上一次迁移在写 host-map 后中断：归属已确定为本机，允许补迁移
+        migrateLegacyIntoHost(origin, hostScope);
+      }
+      return hostScope;
     }
+    // host-map 缺失：只有**本进程首个已见 host** 才允许认领/迁移。
+    // 若 A 曾在 host-map 写失败（或读失败）后已被本进程记住，恢复存储后的 B
+    // 仍不是首个 host，绝不把缺失 map 当首次认领、不复制 A 的旧 origin 记录。
+    if (!hadFirstSeen) firstSeenHostByOrigin.set(origin, fingerprint);
+    if (firstSeenHostByOrigin.get(origin) !== fingerprint) return hostScope;
+    // 认领必须先行：写失败时后续步骤一概不执行（不留下可被 B 继承的 host 槽）
+    localStorage.setItem(mapKey, fingerprint);
+    migrateLegacyIntoHost(origin, hostScope);
   } catch {
-    // 隐私模式 / 配额：迁移放弃，本次仍按 host scope 读取（缺失即默认值）
+    // 隐私模式 / 配额：迁移放弃，本次仍按 host scope 读取（缺失即默认值）。
+    // 首个 host 的进程内记忆仍要留下——存储恢复后 B 不得重新认领。
+    if (!hadFirstSeen) firstSeenHostByOrigin.set(origin, fingerprint);
   }
   return hostScope;
 }

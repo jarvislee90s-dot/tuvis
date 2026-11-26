@@ -12,6 +12,7 @@ import {
   remotePreferencesHostMapKey,
   remotePreferencesHostScope,
   remotePreferencesKey,
+  resetFirstSeenHostCacheForTests,
   setRemotePreferencesScope,
   updateRemotePreferences,
 } from "@/mobile/remote-preferences";
@@ -47,6 +48,7 @@ function installMatchMedia(prefersLight: boolean) {
 
 beforeEach(() => {
   localStorage.clear();
+  resetFirstSeenHostCacheForTests();
   installMatchMedia(false);
   // 清模块快照（scope 切换会丢弃上一用例的内存值）
   setRemotePreferencesScope("test-reset");
@@ -217,18 +219,30 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     }
   });
 
-  it("host-map 写入失败：不复制 origin 旧记录（避免后续主机重新认领）", () => {
+  it("host-map 写入失败：不复制 origin 旧记录；存储恢复后 B 也不重新认领", () => {
     localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
     const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("QuotaExceededError");
     });
+    const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
     try {
-      const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
       expect(scopeA).toBe(`${ORIGIN}|${HOST_A}`);
       expect(localStorage.getItem(remotePreferencesKey(scopeA))).toBeNull();
       expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBeNull();
     } finally {
       setSpy.mockRestore();
     }
+
+    // 存储恢复后 B 再配对：进程内已记住首个 host = A，不把缺失 host-map 当首次认领
+    const scopeB = remotePreferencesHostScope(ORIGIN, HOST_B);
+    setRemotePreferencesScope(scopeB);
+    expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBeNull();
+    expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
   });
 });

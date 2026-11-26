@@ -53,6 +53,7 @@ import { formatInvokeError } from "../lib/invokeError";
 // P4：正文预览共享词法（剥尾签名 + 附件占位）——与 MessageComposer 同一份正则，
 // 不复制两份（两处口径漂移会让同一正文在发送区与队列剥出不同结果）
 import { previewBody } from "./messagePreview";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 // T05：页面共享停止控制器（SessionDetail 单例；打断确认经它发起——与 composer
 // 停止入口共用 stopping 互斥闸，多按钮不会各发一次打断）。分诊/文案单源复用。
 import type { CodexTurnControl } from "./useCodexTurnControl";
@@ -519,22 +520,31 @@ export default function CodexQueuePanel({
     const ids = view?.blockedActionIds ?? [];
     setForceArmed(false);
     if (ids.length === 0) return;
+    // F05 修复轮 2：整批解除冻结配对代际——换主机后不再 POST 后续 id、不重拉
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
     setForceBusy(true);
     setNote(null);
     try {
       for (const id of ids) {
+        if (stalePairing()) return;
         try {
           await forceContinueCodexAction(id);
+          if (stalePairing()) return;
         } catch (e) {
+          if (stalePairing()) return;
           if (!isPerIdSettledRefusal(e)) throw e; // 真失败：中断，剩余未解除
         }
       }
     } catch (e) {
+      if (stalePairing()) return;
       const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
       setNote(i18n.t("mobile.codex.queue.forceContinueFailed", { message }));
     } finally {
-      setForceBusy(false);
-      await load();
+      if (!stalePairing()) {
+        setForceBusy(false);
+        await load();
+      }
     }
   }, [busyId, forceBusy, view, load]);
 

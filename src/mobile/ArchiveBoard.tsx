@@ -35,6 +35,7 @@ export default function ArchiveBoard({
   onUnpaired,
   embedded = false,
   refreshKey = 0,
+  refreshEpoch,
 }: {
   onBack: () => void;
   onOpenCard: (s: ArchivedSession) => void;
@@ -45,6 +46,8 @@ export default function ArchiveBoard({
   embedded?: boolean;
   /** 变更计数：详情里移除/移回成功后递增，触发列表重拉（范围与筛选不变） */
   refreshKey?: number;
+  /** F05 修复轮 2：触发本次 refresh 的归档操作开始 epoch；过期则不发起 load */
+  refreshEpoch?: number;
 }) {
   const [days, setDays] = useState<Days>(1);
   const [data, setData] = useState<ArchivedPayload | null>(null);
@@ -60,9 +63,10 @@ export default function ArchiveBoard({
   const [now] = useState(() => Date.now());
 
   const load = useCallback(
-    async (d: Days) => {
+    async (d: Days, epochAtRequest: number = currentPairingEpoch()) => {
+      // F05 修复轮 2：归档操作开始时的 epoch 已过期 → 不发起后续读请求
+      if (!isPairingEpochCurrent(epochAtRequest)) return;
       setError(false);
-      const epochAtRequest = currentPairingEpoch();
       try {
         const p = await fetchArchivedSessions(d);
         // 旧配对迟到响应：不回写、不判废（B 可能已配对）
@@ -82,8 +86,8 @@ export default function ArchiveBoard({
   );
 
   useEffect(() => {
-    void load(days);
-  }, [days, load, refreshKey]);
+    void load(days, refreshEpoch ?? currentPairingEpoch());
+  }, [days, load, refreshKey, refreshEpoch]);
 
   const rows = data
     ? filterArchivedByProject(filterArchivedByTool(data.archived, tool), project)
@@ -125,9 +129,16 @@ export default function ArchiveBoard({
             onClick={() => {
               if (!window.confirm(i18n.t("mobile.archive.clearConfirm"))) return;
               setManageError(false);
+              // 清空 = 归档操作；后续重拉必须沿用开始时的 epoch
+              const epochAtStart = currentPairingEpoch();
               deleteArchivedSession()
-                .then(() => void load(days))
-                .catch(() => setManageError(true));
+                .then(() => {
+                  if (!isPairingEpochCurrent(epochAtStart)) return;
+                  void load(days, epochAtStart);
+                })
+                .catch(() => {
+                  if (isPairingEpochCurrent(epochAtStart)) setManageError(true);
+                });
             }}
           >
             {i18n.t("mobile.archive.clear")}
@@ -262,8 +273,10 @@ export function ArchiveWorkspace({
   const [viewing, setViewing] = useState<ArchivedSession | null>(null);
   // 详情保持挂载的最后一条记录：返回列表时只隐藏不卸载（保留消息与滚动位置）
   const [lastDetail, setLastDetail] = useState<ArchivedSession | null>(null);
-  // 详情内移除/移回成功 → 列表重拉（天数与项目筛选由 ArchiveBoard 自持不变）
+  // 详情内移除/移回成功 → 列表重拉（天数与项目筛选由 ArchiveBoard 自持不变）；
+  // refreshEpoch 记录该归档操作开始时的配对代际，过期则列表不发后续请求
   const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshEpoch, setRefreshEpoch] = useState<number | undefined>(undefined);
   const [hostName, setHostName] = useState<string | null>(null);
   const listPaneRef = useRef<HTMLDivElement>(null);
   const listScrollTopRef = useRef(0);
@@ -320,6 +333,7 @@ export function ArchiveWorkspace({
           onUnpaired={onUnpaired}
           embedded
           refreshKey={refreshKey}
+          refreshEpoch={refreshEpoch}
         />
       </div>
       <div
@@ -333,7 +347,11 @@ export function ArchiveWorkspace({
               key={lastDetail.sessionId}
               session={lastDetail}
               onBack={closeDetail}
-              onArchiveChanged={() => setRefreshKey((key) => key + 1)}
+              onArchiveChanged={(epoch) => {
+                if (!isPairingEpochCurrent(epoch)) return;
+                setRefreshEpoch(epoch);
+                setRefreshKey((key) => key + 1);
+              }}
               embedded
               active={viewing !== null}
               hostName={hostName}

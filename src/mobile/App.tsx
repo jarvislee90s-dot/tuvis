@@ -495,10 +495,11 @@ export default function App() {
   /** 配对失效（403）：除了回配对页，还必须立即失效旧主机的全部操作上下文。
    *  远程偏好切到中性 pending scope（不读 origin/A 槽位），并应用该 scope 的主题；
    *  主机身份清空 → 重新配对后即使 /host 迟来也不会恢复 A 的选中或草稿。
-   *  `epoch`：调用方发起 403 判定时捕获的配对代际；迟到回调（B 已配对）直接忽略。 */
+   *  `epoch`：调用方发起 403 判定时捕获的配对代际；迟到回调（B 已配对）直接忽略。
+   *  **必须显式传入**——App 绝不在回调内现取当前 epoch（那会让旧 403 冒充新配对）。 */
   const handleUnpaired = useCallback(
-    (epoch?: number) => {
-      if (epoch !== undefined && !isPairingEpochCurrent(epoch)) return;
+    (epoch: number) => {
+      if (!isPairingEpochCurrent(epoch)) return;
       advancePairingEpoch();
       pairedRef.current = false;
       setPaired(false);

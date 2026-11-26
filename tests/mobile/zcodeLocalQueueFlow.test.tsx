@@ -14,6 +14,7 @@ import {
   type PendingView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -609,6 +610,69 @@ it("restart_unconfirmed_requires_review_and_confirm_continues_once", async () =>
   );
   expect(acks).toHaveLength(1);
   expect(resumes).toHaveLength(1);
+});
+
+it("F05 修复轮 2：恢复自动继续的第一次读取迟到 → 换配对后不再发 resume POST", async () => {
+  resetPairingEpochForTests();
+  let queue = queueWith({ autoDrain: false, pauseReason: "unconfirmed", version: 8 });
+  let ackDone = false;
+  let queueReadHang = false;
+  let releaseQueueRead: (() => void) | null = null;
+  const resumes: unknown[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(session());
+      if (url.startsWith(`${ZCODE_LOCAL_QUEUE_PATH}?`)) {
+        if (queueReadHang) {
+          queueReadHang = false;
+          return await new Promise<Response>((resolve) => {
+            releaseQueueRead = () => resolve(json(queue));
+          });
+        }
+        return json(queue);
+      }
+      if (url === `${ZCODE_LOCAL_QUEUE_PATH}/recovery?sessionId=${SID}`) {
+        return json({
+          priority: [],
+          manualStopRequestId: null,
+          dispatchActionId: null,
+          unconfirmedActionId: ackDone ? null : "restart-1",
+        });
+      }
+      if (url === `${ZCODE_LOCAL_QUEUE_PATH}/recovery/ack`) {
+        ackDone = true;
+        queueReadHang = true;
+        queue = queueWith({ autoDrain: false, pauseReason: "unknown_reviewed", version: 9 });
+        return json({ ok: true });
+      }
+      if (url === `${ZCODE_LOCAL_QUEUE_PATH}/resume`) {
+        resumes.push(JSON.parse(String(init?.body)));
+        return json(queue);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    })
+  );
+
+  render(<ZcodeControlPanel sessionId={SID} />);
+  await waitFor(() => expect(screen.getByTestId("zcode-local-recovery")).toBeVisible(), {
+    timeout: 3000,
+  });
+  fireEvent.click(screen.getByTestId("zcode-recovery-unconfirmed"));
+  await waitFor(() => expect(releaseQueueRead).not.toBeNull(), { timeout: 3000 });
+
+  // ack 后的第一次队列读在途时进入 B 配对代际；释放后不得继续读/自动 resume
+  advancePairingEpoch();
+  await act(async () => {
+    releaseQueueRead!();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 100));
+  });
+  expect(resumes).toHaveLength(0);
 });
 
 it("confirm_keeps_reviewed_state_and_shows_reason_when_resume_is_rejected", async () => {

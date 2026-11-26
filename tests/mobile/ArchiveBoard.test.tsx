@@ -2,6 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import ArchiveBoard from "@/mobile/ArchiveBoard";
 import type { ArchivedPayload } from "@/mobile/api";
+import {
+  advancePairingEpoch,
+  currentPairingEpoch,
+  resetPairingEpochForTests,
+} from "@/mobile/pairing-epoch";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -54,6 +59,24 @@ describe("ArchiveBoard：历史页", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     cleanup();
+  });
+
+  it("F05 修复轮 2：refreshEpoch 已过期 → load 不发起任何请求", async () => {
+    resetPairingEpochForTests();
+    const staleEpoch = currentPairingEpoch();
+    advancePairingEpoch();
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        refreshKey={1}
+        refreshEpoch={staleEpoch}
+      />
+    );
+    await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
   });
 
   it("默认 1 天拉取并渲染卡片；卡片上无任何打开按钮", async () => {

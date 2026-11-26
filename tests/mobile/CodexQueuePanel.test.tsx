@@ -6,6 +6,7 @@ import CodexQueuePanel from "@/mobile/CodexQueuePanel";
 import type { CodexActionView, CodexQueueView, ThreadProjection } from "@/mobile/codexIpcApi";
 // T05：页面共享停止控制器（Harness 挂真实 hook）
 import { useCodexTurnControl } from "@/mobile/useCodexTurnControl";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 
 // Task 9：CodexQueuePanel（本设备待发队列）行为锁：
 // - 显示本设备待发与实际 FIFO 位置；撤回按钮；
@@ -48,6 +49,8 @@ interface Routes {
   forceContinueStatus?: number;
   /** POST /codex/queue/force-continue 按 actionId 定向的失败体（一败全停/可读化用例） */
   forceContinueFailures?: Record<string, { status: number; body: Record<string, unknown> }>;
+  /** 首个 force-continue 挂起（批量解除 epoch 用例；放行后自动关闭） */
+  forceContinueHang?: boolean;
   /** R11：GET 挂起不响应（手动放行——乱序防护用例的在途响应） */
   queueHang?: boolean;
   /** 首次加载后模拟队列查询失败。 */
@@ -75,6 +78,8 @@ let fetchMock: ReturnType<typeof vi.fn>;
 let releaseQueue: ((v: CodexQueueView) => void) | null = null;
 /** T05：interruptHang 挂起请求的放行器 */
 let _releaseInterrupt: ((r: Response) => void) | null = null;
+/** forceContinueHang 挂起请求的放行器 */
+let _releaseForceContinue: ((r: Response) => void) | null = null;
 
 /** C04（队列展示收纳）：默认折叠成一行摘要——行级/操作断言先等面板挂载再点
  *  「查看」展开。空面板（自隐）用例不适用本辅助（findBy 会超时），自行处理。 */
@@ -100,6 +105,12 @@ function installFetch() {
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/codex/queue/force-continue")) {
+      if (routes.forceContinueHang) {
+        routes.forceContinueHang = false;
+        return new Promise<Response>((resolve) => {
+          _releaseForceContinue = resolve;
+        });
+      }
       const body = JSON.parse(String(init?.body)) as { actionId: string };
       const failure = routes.forceContinueFailures?.[body.actionId];
       if (failure) {
@@ -498,6 +509,37 @@ describe("CodexQueuePanel（Task 9）", () => {
     await waitFor(() => expect(screen.queryByTestId("codex-queue-blocked")).toBeNull());
     expect(screen.queryByTestId("codex-queue-force-continue")).toBeNull();
     expect(queueGetCalls()).toBe(2);
+  });
+
+  it("F05 修复轮 2：批量解除首个 POST 挂起后换配对 → 不再 POST 后续 id、不重拉", async () => {
+    resetPairingEpochForTests();
+    installFetch();
+    routes.forceContinueHang = true;
+    routes.queue = [
+      queueView([action({ actionId: "a1" })], "native_delivery_unknown", ["u-1", "u-2"]),
+    ];
+    await renderAndExpand(<CodexQueuePanel sessionId="s1" />);
+    const getsBefore = queueGetCalls();
+    fireEvent.click(await screen.findByTestId("codex-queue-force-continue"));
+    fireEvent.click(screen.getByTestId("codex-queue-force-yes"));
+    await waitFor(() => expect(forceContinueBodies()).toEqual(['{"actionId":"u-1"}']));
+
+    // A 的第一个解除在途时进入 B 配对代际；释放后不得继续第二个 id / 不重拉
+    advancePairingEpoch();
+    await act(async () => {
+      _releaseForceContinue!(
+        new Response(
+          JSON.stringify({ actionId: "u-1", state: "unknown", position: null, receipt: null }),
+          { status: 200 }
+        )
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(forceContinueBodies()).toEqual(['{"actionId":"u-1"}']);
+    expect(queueGetCalls()).toBe(getsBefore);
   });
 
   it("force_continue_failure_shows_error：失败显示错误不静默（仍重拉权威列表）", async () => {

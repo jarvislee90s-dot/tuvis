@@ -61,6 +61,7 @@ import {
   newAttachmentId,
   type PendingAttachment,
 } from "./attachments";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { ApiError, fetchZcodeControl, postZcodeTakeover, uploadAttachment } from "./api";
 // T08：共享会话选项槽（ZCode 的协作模式独立于 provider/model/thought）
 import SessionOptionsSlot, {
@@ -1508,6 +1509,9 @@ export default function ZcodeControlPanel({
     subjectId: string
   ) => {
     if (!localQueueWritable || inFlightRef.current) return;
+    // F05 修复轮 2：确认恢复的整条链（ack → 两次读 → 自动 continue）冻结配对代际
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
     setLocalQueueNotice(null);
     setLocalQueueError(null);
     inFlightRef.current = true;
@@ -1519,37 +1523,42 @@ export default function ZcodeControlPanel({
       subjectId,
     })
       .then(async () => {
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || stalePairing()) return;
         setLocalQueueNotice("recovery_reviewed");
         // 先取核对后的新鲜队列：resume 的 CAS 版本必须是 ack 之后的值。
         const reviewed = await refreshLocalQueue();
+        if (!aliveRef.current || stalePairing()) return;
         void refresh();
         const view = await getZcodeQueueRecovery(sessionId).catch(() => null);
-        if (aliveRef.current) setQueueRecovery(view);
+        if (!aliveRef.current || stalePairing()) return;
+        setQueueRecovery(view);
         // 「确认并继续队列」：仅重启屏障在确认后自动继续一次；其他核对仍保持暂停，
         // 由用户显式点「继续队列」。队列为空/刷新失败都绝不伪造 resume 成功。
         if (kind !== "unconfirmed" || reviewed === null || reviewed.autoDrain) return;
+        // 两次异步读之后、真正 resume POST 前再核配对代际
+        if (stalePairing()) return;
         try {
           await resumeZcodeLocalQueue({
             requestId: newActionId(),
             sessionId,
             expectedQueueVersion: reviewed.version,
           });
-          if (!aliveRef.current) return;
+          if (!aliveRef.current || stalePairing()) return;
           setLocalQueueNotice("resumed");
           void refresh();
           await refreshLocalQueue();
         } catch (error) {
+          if (stalePairing()) return;
           // 已确认状态保留（recovery_reviewed + 屏障已清），只如实显示 resume 失败原因。
           if (aliveRef.current) setLocalQueueError(queueErrorCode(error));
         }
       })
       .catch((error: unknown) => {
-        if (aliveRef.current) setLocalQueueError(queueErrorCode(error));
+        if (!stalePairing() && aliveRef.current) setLocalQueueError(queueErrorCode(error));
       })
       .finally(() => {
         inFlightRef.current = false;
-        if (aliveRef.current) setLocalQueueBusy(false);
+        if (!stalePairing() && aliveRef.current) setLocalQueueBusy(false);
       });
   };
 

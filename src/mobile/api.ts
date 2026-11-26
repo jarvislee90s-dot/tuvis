@@ -85,8 +85,12 @@ export interface HostPayload {
   manualLanguage?: "zh" | "en" | null;
 }
 
-export async function fetchHost<T = HostPayload>(): Promise<T | null> {
-  const r = await fetch("/m/api/v1/host");
+export async function fetchHost<T = HostPayload>(signal?: AbortSignal): Promise<T | null> {
+  // F05 修复轮 2：可选 signal——Board 的 /host 重试链用应用层超时取消挂起请求
+  const r =
+    signal === undefined
+      ? await fetch("/m/api/v1/host")
+      : await fetch("/m/api/v1/host", { signal });
   if (r.status === 403) return null; // 设备失效 → 与 sessions 同语义
   return r.json() as Promise<T>;
 }

@@ -1643,7 +1643,10 @@ export default function MessageComposer({
   // 全局判废通道，此处不重复处理）
   const addFiles = useCallback(
     async (files: File[]) => {
+      // F05 修复轮 2：整批上传冻结配对代际；换主机后不再上传后续附件、不写回执
+      const pairingEpochAtStart = currentPairingEpoch();
       for (const f of files) {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         // Q2：附件增补也是草稿变更（版本前移）
         draftVersionRef.current += 1;
         const id = newAttachmentId();
@@ -1665,6 +1668,7 @@ export default function MessageComposer({
           // §C5 上行进度：onProgress 是 uploadAttachment 的**第 4 参**（第 3 参是
           // 既有 signal）。进度落 chip：已传字节 + 百分比（有 total 才有）+ 预估剩余
           const res = await uploadAttachment(session.id, f, ctrl.signal, (loaded, total) => {
+            if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
             const atMs = Date.now();
             const first = uploadFirstSampleRef.current.get(id) ?? { loaded, atMs };
             uploadFirstSampleRef.current.set(id, first);
@@ -1682,12 +1686,15 @@ export default function MessageComposer({
             );
           });
           uploadFirstSampleRef.current.delete(id);
+          // 换主机后：本次上传已是旧配对残影，不写 chip、不再进入下一轮
+          if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
           if (res === null) throw new ApiError(403, i18n.t("mobile.composer.deviceInvalid"));
           setAttachments((prev) =>
             prev.map((a) => (a.id === id ? { ...a, status: "ready", path: res.path } : a))
           );
         } catch (e) {
           uploadFirstSampleRef.current.delete(id);
+          if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
           if (ctrl.signal.aborted) {
             // 用户取消：chip 已随 removeAttachment 移除，静默收尾
             setAttachments((prev) => prev.filter((a) => a.id !== id));

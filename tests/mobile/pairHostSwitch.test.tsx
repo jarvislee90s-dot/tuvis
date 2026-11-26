@@ -14,6 +14,7 @@ import {
   REMOTE_PREFERENCES_PENDING_SCOPE,
   remotePreferencesHostMapKey,
   remotePreferencesKey,
+  resetFirstSeenHostCacheForTests,
   setRemotePreferencesScope,
 } from "@/mobile/remote-preferences";
 import type { Session, SessionsResponse } from "@/types/session";
@@ -92,6 +93,8 @@ interface FetchCounters {
   answerWrites: number;
   probeReads: number;
   archiveReads: number;
+  /** 详情入口完整读请求集合（消息/文件/预览/子代理/send-info/卡片探针等） */
+  detailReads: number;
 }
 
 interface FetchHarnessOptions {
@@ -114,6 +117,14 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
+      // 详情入口其余读路由（队列/通道/模式等）也计入完整请求集合；未 mock 的保持 404
+      if (
+        url.pathname.endsWith("/session-queue") ||
+        url.pathname.endsWith("/channel") ||
+        url.pathname.endsWith("/session-mode")
+      ) {
+        counters.detailReads += 1;
+      }
       if (url.pathname.endsWith("/m/api/v1/host")) return options.getHost();
       if (url.pathname.endsWith("/m/api/v1/sessions")) {
         return options.getSessionsStatus() === "forbidden"
@@ -127,6 +138,7 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
       }
       if (url.pathname.endsWith("/session-messages")) {
         counters.messageReads += 1;
+        counters.detailReads += 1;
         return new Response(
           JSON.stringify({
             messages: [
@@ -146,6 +158,7 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
       }
       if (url.pathname.endsWith("/session-files")) {
         counters.fileReads += 1;
+        counters.detailReads += 1;
         return new Response(
           JSON.stringify({
             files: [
@@ -163,14 +176,17 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
         );
       }
       if (url.pathname.endsWith("/file")) {
+        counters.detailReads += 1;
         return new Response(JSON.stringify({ content: "A 文件内容", mime: "text/plain" }), {
           status: 200,
         });
       }
       if (url.pathname.endsWith("/session-subagents")) {
+        counters.detailReads += 1;
         return new Response(JSON.stringify({ subagents: [] }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-send-info")) {
+        counters.detailReads += 1;
         return new Response(
           JSON.stringify({ injectable: true, channels: ["tmux"], visibility: "realtime" }),
           { status: 200 }
@@ -184,11 +200,13 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
       }
       if (url.pathname.endsWith("/session-question")) {
         counters.probeReads += 1;
+        counters.detailReads += 1;
         if (options.getQuestion !== undefined) return options.getQuestion();
         return new Response(JSON.stringify({ available: false, questions: [] }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-approve-options")) {
         counters.probeReads += 1;
+        counters.detailReads += 1;
         if (options.getApproveOptions !== undefined) return options.getApproveOptions();
         return new Response(
           JSON.stringify({
@@ -236,6 +254,7 @@ function installMatchMedia() {
 
 beforeEach(() => {
   localStorage.clear();
+  resetFirstSeenHostCacheForTests();
   resetPairingEpochForTests();
   setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
   document.documentElement.classList.remove("dark");
@@ -287,6 +306,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -333,7 +353,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(localStorage.getItem("tuvis-theme")).toBe("light");
 
     await invalidatePairing(sessionsStatus);
-    const detailReadsAfterUnpair = counters.messageReads + counters.fileReads;
+    const detailReadsAfterUnpair = counters.detailReads;
 
     // 同一地址重新配对主机 B（name/platform 与 A 不同，会话 ID 相同）
     currentHost = "host-b";
@@ -341,7 +361,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
 
     // B 停在看板：无详情、无任何旧 selected 驱动的详情请求
     expect(screen.queryByTestId("session-detail")).toBeNull();
-    expect(counters.messageReads + counters.fileReads).toBe(detailReadsAfterUnpair);
+    expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
     // B 不套用 A 的偏好：默认深色、B 槽位为空，host-map 仍属 A
     expect(document.documentElement.classList.contains("dark")).toBe(true);
@@ -366,6 +386,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost: "host-a" | "deferred" = "host-a";
@@ -391,7 +412,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(await screen.findByText("共享会话首条")).toBeTruthy();
 
     await invalidatePairing(sessionsStatus);
-    const detailReadsAfterUnpair = counters.messageReads + counters.fileReads;
+    const detailReadsAfterUnpair = counters.detailReads;
 
     currentHost = "deferred";
     const pin = screen.getByTestId("pin-input");
@@ -406,7 +427,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       await Promise.resolve();
     });
     expect(screen.queryByTestId("session-detail")).toBeNull();
-    expect(counters.messageReads + counters.fileReads).toBe(detailReadsAfterUnpair);
+    expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
     // 历史入口与活会话共用身份门：未确认时不发归档读请求，也不进历史页
     fireEvent.click(screen.getByTestId("history-open"));
@@ -434,7 +455,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
     expect(await screen.findByText("host-b")).toBeTruthy();
     expect(screen.queryByTestId("session-detail")).toBeNull();
-    expect(counters.messageReads + counters.fileReads).toBe(detailReadsAfterUnpair);
+    expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
     await openCardAndWaitForDetail();
   });
@@ -447,6 +468,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     const currentHost = "host-a";
@@ -473,13 +495,13 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(await screen.findByTestId("file-preview")).toBeTruthy();
 
     await invalidatePairing(sessionsStatus);
-    const detailReadsAfterUnpair = counters.messageReads + counters.fileReads;
+    const detailReadsAfterUnpair = counters.detailReads;
 
     await repair("host-a");
 
     // 同一主机也不自动恢复旧选择；旧 selected 不驱动详情请求
     expect(screen.queryByTestId("session-detail")).toBeNull();
-    expect(counters.messageReads + counters.fileReads).toBe(detailReadsAfterUnpair);
+    expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
     // 旧 store 实例已作废：同 scope 同会话重新打开也不恢复草稿/预览
     await openCardAndWaitForDetail();
@@ -496,6 +518,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -547,6 +570,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     currentHost = "host-b";
     await repair("host-b");
     expect(counters.sendWrites).toBe(0);
+    const detailReadsBeforeProbeRelease = counters.detailReads;
 
     // 旧 A 的探针迟到返回（none → 无旧 epoch 校验时会转向 sessionSend）：
     // epoch 已变 → 不得转向 sessionSend/sessionQuestionAnswer
@@ -570,6 +594,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
     expect(counters.sendWrites).toBe(0);
     expect(counters.answerWrites).toBe(0);
+    expect(counters.detailReads).toBe(detailReadsBeforeProbeRelease);
     expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
     expect(await screen.findByText("host-b")).toBeTruthy();
   });
@@ -582,6 +607,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -622,6 +648,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     await invalidatePairing(sessionsStatus);
     currentHost = "host-b";
     await repair("host-b");
+    const detailReadsBeforeQuestionRelease = counters.detailReads;
 
     await act(async () => {
       resolveQuestion?.(
@@ -642,6 +669,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
     expect(counters.answerWrites).toBe(0);
     expect(counters.sendWrites).toBe(0);
+    expect(counters.detailReads).toBe(detailReadsBeforeQuestionRelease);
     expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
   });
 
@@ -653,6 +681,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
@@ -698,6 +727,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const bInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     await waitFor(() => expect(bInput.disabled).toBe(false));
     fireEvent.change(bInput, { target: { value: "B 的新草稿" } });
+    const detailReadsBeforeReceiptRelease = counters.detailReads;
 
     await act(async () => {
       resolveSend?.(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
@@ -708,6 +738,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
 
     expect(counters.sendWrites).toBe(1); // 只有 A 那一次；B 零写
+    expect(counters.detailReads).toBe(detailReadsBeforeReceiptRelease);
     expect(bInput.value).toBe("B 的新草稿");
     expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
   });
@@ -720,6 +751,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       answerWrites: 0,
       probeReads: 0,
       archiveReads: 0,
+      detailReads: 0,
     };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";

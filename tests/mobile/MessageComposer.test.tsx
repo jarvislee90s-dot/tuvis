@@ -5,6 +5,7 @@ import type { QueueItemView, SendInfo } from "@/mobile/api";
 // T05：停止控制器（Harness 挂真实 hook——SessionDetail 持有单例的组件级等价）
 import { useCodexTurnControl } from "@/mobile/useCodexTurnControl";
 import type { ThreadProjection } from "@/mobile/codexIpcApi";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -1343,6 +1344,33 @@ describe("移动端附件上传（2026-09-20）", () => {
     expect(screen.queryByTestId(/^attach-chip-/)).toBeNull();
     // 上传端点被调用（XHR open URL 含 session_id 与文件名；上行已换 XHR，§C5）
     expect(attachOpens.some((u) => u.includes("name=shot.png"))).toBe(true);
+  });
+
+  it("F05 修复轮 2：首个附件上传挂起后换配对 → 不再上传后续附件", async () => {
+    resetPairingEpochForTests();
+    installFetch();
+    routes.attachHang = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await screen.findByTestId("composer-input");
+    const opensBefore = attachOpens.length;
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [pngFile("a.png"), pngFile("b.png")] },
+    });
+    await waitFor(() => expect(attachOpens.length).toBe(opensBefore + 1));
+
+    // A 的第一个上传在途时进入 B 配对代际；释放后不得发起第二个上传
+    advancePairingEpoch();
+    await act(async () => {
+      releaseAttach!(new Response(JSON.stringify({ path: "E:/a.png", size: 1 }), { status: 200 }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(attachOpens.length).toBe(opensBefore + 1);
+    // 旧配对的上传回执也不得把 chip 写成 ready（B 不继承 A 的上传结果）
+    expect(screen.getAllByTestId(/^attach-chip-/)).toHaveLength(1);
+    expect(screen.getByTestId(/^attach-chip-/).textContent).toContain("a.png");
   });
 
   it("文档附件（非图片）发送拼 <file path> 标记行", async () => {
