@@ -5050,6 +5050,16 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // F03 队列插队端点测试独占（守卫 id 立规）：queue_jump_and_retract 的
+                // 可输入态直达投递会话（pid 27）——运行中插队另用 sess_b（Held 用例）
+                inj_sess(
+                    "sess_qj",
+                    crate::session::AgentType::Claude,
+                    27,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -6165,8 +6175,10 @@ mod tests {
         assert_eq!(audits[0].result, "ok");
     }
 
-    /// 插队 + 撤回：黄态入队两条 → jump 第二条 delivered（插队语义：黄态照发，注入器
-    /// 收到第二条 compose 产物）+ 审计 action=jump → retract 第一条 ok:true → queue 空
+    /// 插队 + 撤回（F03 后口径）：可输入态会话（sess_qj）→ jump 第二条 delivered
+    /// （无回合可打断，直达语义不变）+ 审计 action=jump → retract 第一条 ok:true →
+    /// queue 空。**运行中插队的未证实停止回执**另由
+    /// `queue_jump_running_unconfirmed_returns_unavailable` 钉住。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -6177,35 +6189,41 @@ mod tests {
         let state = inject_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        // 入队两条（sess_b Processing 黄态）
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-send",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_b","text":"第一条"}"#),
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        let id1 = v["itemId"].as_i64().unwrap();
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-send",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_b","text":"第二条"}"#),
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        let id2 = v["itemId"].as_i64().unwrap();
-        assert_eq!(v["position"], 2, "第二条排位 2");
+        // 直接入队两条（sess_qj Waiting：可输入态直达；session-send 对可输入态会
+        // 走直发而不入队，故按 DAO 缝构造——同一内存库，零接触真实 ~/.tuvis）
+        let (id1, id2) = state.store.with(|c| {
+            (
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_qj",
+                    "claude",
+                    "mm",
+                    "测试设备",
+                    "第一条",
+                    1000,
+                ),
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_qj",
+                    "claude",
+                    "mm",
+                    "测试设备",
+                    "第二条",
+                    1001,
+                ),
+            )
+        });
+        let position2 = state.store.with(|c| {
+            crate::database::dao::inject_queue::pending_for_session_conn(c, "sess_qj")
+                .iter()
+                .position(|i| i.id == id2)
+                .map(|p| p as i64 + 1)
+                .unwrap_or(0)
+        });
+        assert_eq!(position2, 2, "第二条排位 2");
 
-        // jump 第二条 → delivered（插队语义：黄态照发）
-        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id2 }).to_string();
+        // jump 第二条 → delivered（可输入态直达语义）
+        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id2 }).to_string();
         let r = app
             .clone()
             .oneshot(req(
@@ -6221,8 +6239,8 @@ mod tests {
         // 注入器收到的是插队目标（第二条）的 compose 产物
         assert_eq!(
             fake.recorded(),
-            vec![(12u32, "第二条".to_string())],
-            "插队必须照发目标条目（运行中 TUI 把消息放进自身输入缓冲）"
+            vec![(27u32, "第二条".to_string())],
+            "可输入态插队必须照发目标条目"
         );
         // 审计 action=jump（settle 落账写入；此刻 retract 尚未发生，最新一条即 jump）
         let audits = state
@@ -6232,7 +6250,7 @@ mod tests {
         assert_eq!(audits[0].result, "ok");
 
         // retract 第一条 → ok:true
-        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id1 }).to_string();
+        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id1 }).to_string();
         let r = app
             .clone()
             .oneshot(req(
@@ -6249,7 +6267,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "GET",
-                "/m/api/v1/session-queue?session_id=sess_b",
+                "/m/api/v1/session-queue?session_id=sess_qj",
                 Some("mam_device=mm"),
                 None,
             ))
@@ -6259,6 +6277,108 @@ mod tests {
             body_string(r).await.contains("\"items\":[]"),
             "撤回 + 插队发完后队列应为空"
         );
+    }
+
+    /// **F03 端点映射**：运行中 claude 插队 + 屏读不可用（inject_state 的
+    /// `screen_probe` 恒 None）→ Esc 已发但无法证实回合已停 → 200
+    /// `{status:"unavailable", itemId, position, reason:"stop_unconfirmed"}`；
+    /// **正文零注入**、行保持 pending（GET session-queue 仍可见）、审计只有
+    /// deferred 痕迹（不是 failed/ok）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_jump_running_unconfirmed_returns_unavailable() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 运行中入队（session-send 对黄态只入队，不直发）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_b","text":"运行中插队"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["itemId"].as_i64().unwrap();
+        assert_eq!(v["status"], "queued");
+
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "unavailable",
+            "未证实回合已停 → unavailable（不是 failed/queued/delivered）：{body}"
+        );
+        assert_eq!(v["itemId"], id);
+        assert_eq!(v["position"], 1, "行保持 pending，实时位次 1");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+            "回执必须携带稳定原因码供前端 i18n"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "正文必须零注入（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            fake.recorded_key_specs()
+                .into_iter()
+                .map(|(_, key, _)| key)
+                .collect::<Vec<_>>(),
+            vec!["esc".to_string()],
+            "只允许 Esc 中断尝试"
+        );
+
+        // 行保持 pending：GET session-queue 仍可见该项
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_b",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            body_string(r).await.contains("运行中插队"),
+            "Held 行必须保持 pending"
+        );
+
+        // 审计：Held 只写 deferred 痕迹；不得冒充 ok/failed
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 2, "入队 queue|ok + Held deferred 各一条");
+        assert_eq!(audits[0].action, "jump");
+        assert_eq!(
+            audits[0].result,
+            format!(
+                "deferred:{}",
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED
+            )
+        );
+        assert_eq!(audits[1].action, "queue");
+        assert_eq!(audits[1].result, "ok");
     }
 
     /// P1-4 端点精确映射（jump Suspended 分支）：点名快照中不存在的会话的 pending 项 →

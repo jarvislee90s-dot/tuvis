@@ -825,18 +825,23 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
 }
 
 /** 插队直发（裁决 12）：按 itemId 点名该会话 pending 中的一条即刻注入。
- *  回执五态精确映射（F7④ + D7/T3 与后端契约对齐）：Sent → delivered；Failed(e) →
+ *  回执精确映射（F7④ + D7/T3 + F03 与后端契约对齐）：Sent → delivered；Failed(e) →
  *  failed{error}（注入失败行已退出 pending，可重发）；submitted → submitted
  *  （防御性契约对齐：Submitted 仅直发分诊产出，插队以占用排空定论、后端本臂实际
  *  不可达——前端按非 delivered 走对账收敛即可）；Deferred | Suspended →
  *  queued{itemId,position}（行保持 pending，语义即排队）；守卫忙（该会话
  *  in-flight 投递占用）→ queued{itemId,position}（F1 新语义：旧忙时回 failed
- *  逼客户端重试，现改 queued 让位给进行中的投递）。非 2xx（404 not_found
- *  条目已不在队）→ 抛 ApiError */
+ *  逼客户端重试，现改 queued 让位给进行中的投递）。
+ *  **F03 unavailable**：Esc 前置插队未证实原回合已停止（Esc 写入失败 / 等停超时 /
+ *  屏读不可用 / 无停止判据 / 目标变化）→ 正文**未注入**、行保持 pending、
+ *  `{status:"unavailable", itemId, position, reason}`；这是「不可用/未执行」，
+ *  **不是 failed 可重试**、也不是 delivered（前端保留队列行并显示原因，不自动重试）。
+ *  非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
 export type QueueJumpResult =
   | { status: "delivered" }
   | { status: "submitted" }
   | { status: "queued"; itemId: number; position: number }
+  | { status: "unavailable"; itemId: number; position: number; reason: string }
   | { status: "failed"; error: string };
 
 export async function queueJump(sessionId: string, itemId: number): Promise<QueueJumpResult> {

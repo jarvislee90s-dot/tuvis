@@ -504,22 +504,21 @@ impl TurnStopPoll {
 
 /// 等回合停的**观察结果**（执行侧产出、[`crate::inject::queue::try_flush_with`] 消费）
 /// ——三态，与回执三态（Sent/Submitted/Failed）**不是**一一对应：投递本身另有成败。
+/// **F03 起**：Esc 前置插队的硬门只允许 `Stopped` 继续投递；`StillRunning` /
+/// `Unverifiable` 一律返回非消费的 `FlushOutcome::Held`（正文零注入、行保持 pending）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStopWait {
-    /// 屏读到忙态串消失 = 回合真的停了 → 可投递且回执可为 `Sent`
+    /// 屏读到忙态串消失 = 回合真的停了 → 允许投递正文
     Stopped,
-    /// **等过但没等到**：屏读可用但窗内每拍都是忙态 → **照投**（best-effort，用户消息
-    /// 不能丢），但回执只能落到「已投递未确认」（[`DirectReceipt::Submitted`]）——
-    /// 这正是 2026-09-22 实机 bug 的形态：消息可能落进旧回合的内部队列
+    /// **等过但没等到**：屏读可用但窗内每拍都是忙态 → F03 硬门：未证实停止，
+    /// **不注入正文**，队列项保持 pending（`FlushOutcome::Held`）
     StillRunning,
     /// **判据不可用**（首拍屏读 `None`：非 Windows / attach 失败 / 无可见控制台）：
-    /// 「没读到」不是「回合没停」——回执**保持既有 best-effort 口径**（投递成功即
-    /// `Sent`），与 D7/T3 在非 Windows 上「分诊不可达 → 行为与 T3 前一致」同一裁决
-    /// （macOS 没有屏读能力，若因能力缺失就一律降级，等于把 macOS 的插队回执永久
-    /// 打成「已投递未确认」——那是**编造**，我们并不知道回合停没停）。
+    /// 「没读到」不是「回合没停」→ F03 硬门：无法确认已停，**不注入正文**，
+    /// 队列项保持 pending（`FlushOutcome::Held`）
     Unverifiable,
-    /// **本路径不需要等**：非 claude（Esc 语义未实测 → 不发 Esc）、或会话不在运行中
-    /// （本来就空闲，无回合可停）。回执按投递结果定（best-effort 语义不变）
+    /// **本路径不需要等**：不发 Esc 的路径（codex 尾部 Esc / kimi 排队制）或会话
+    /// 本来就不在运行中。回执按投递结果定
     NotApplicable,
 }
 

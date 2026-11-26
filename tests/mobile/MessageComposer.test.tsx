@@ -337,6 +337,13 @@ function queueActionResultCalls(): number {
   }).length;
 }
 
+/** POST /session-queue/jump 的调用（F03：确认/回执路径的次数与参数断言） */
+function jumpCalls(): Array<Array<unknown>> {
+  return fetchMock.mock.calls.filter((c: unknown[]) =>
+    String(c[0]).includes("/session-queue/jump")
+  );
+}
+
 /** POST /session-question/answer 的调用（丁T6：composer 转向 freeText 的出口） */
 function answerCalls(): Array<Array<unknown>> {
   return fetchMock.mock.calls.filter((c: unknown[]) =>
@@ -446,6 +453,94 @@ describe("MessageComposer：发送与回执（W4）", () => {
     });
     // 条目已出队：行即时移除（原 queued chip 收敛断言的列表等价）
     expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  });
+
+  // ==== F03（2026-11-26 review 修复）：运行中插队先确认打断，未证实停止不发送 ====
+
+  it("运行中立即发送：先出打断确认；取消 → 0 请求且行保留", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const confirm = await screen.findByTestId("queue-jump-confirm");
+    expect(confirm.textContent).toContain("将打断当前回合");
+    expect(confirm.textContent).toContain("只有确认停止后才发送所选项");
+    // 确认对话框在场时还没发任何请求
+    expect(jumpCalls()).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("queue-jump-confirm-cancel"));
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(jumpCalls()).toHaveLength(0);
+    expect(queueActionResultCalls()).toBe(0);
+  });
+
+  it("运行中立即发送：确认后恰一次 jump 请求，delivered 才移除行", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "thinking" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    await screen.findByTestId("queue-jump-confirm");
+    fireEvent.click(screen.getByTestId("queue-jump-confirm-yes"));
+
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(await screen.findByTestId("send-receipt-delivered")).toBeTruthy();
+    expect(jumpCalls()).toHaveLength(1);
+    expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      itemId: 7,
+    });
+  });
+
+  it("非运行态立即发送：不显示打断确认，直接一次请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = { status: "delivered" };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    // 非运行态没有回合可打断：确认框不得出现
+    expect(screen.queryByTestId("queue-jump-confirm")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(jumpCalls()).toHaveLength(1);
+  });
+
+  it("unavailable 回执（未证实回合已停）：行保留、显示原因、不自动重试也无第二次请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.jump = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "stop_unconfirmed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    fireEvent.click(screen.getByTestId("queue-jump"));
+    const receipt = await screen.findByTestId("send-receipt-unavailable");
+    expect(receipt.textContent).toContain("无法确认当前回合已停止");
+    expect(receipt.textContent).toContain("队列");
+    // 行必须保留（未发送），且不得走 reconcile 复核（无第二次请求）
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    const listCallsBefore = queueListCalls();
+    expect(jumpCalls()).toHaveLength(1);
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(1);
+    expect(queueListCalls()).toBe(listCallsBefore);
+    // 没有 failed 可重试回执（不诱导重试）
+    expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
   });
 
   it("回车不触发发送（textarea 天然换行）；text.trim() 为空时发送按钮禁用", async () => {

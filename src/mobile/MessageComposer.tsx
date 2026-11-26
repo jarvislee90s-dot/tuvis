@@ -122,6 +122,7 @@ import ComposerPrimaryAction, {
   derivePrimaryAction,
   type PrimaryActionResult,
 } from "./ComposerPrimaryAction";
+import type { SessionStatus } from "@/types/session";
 
 export interface ComposerDraftRequest {
   sessionId: string;
@@ -157,6 +158,9 @@ interface MessageComposerProps {
     agentType?: string;
     title?: string | null;
     projectName?: string;
+    /** F03：会话状态（wire 串）——仅用于「运行中插队需确认打断」判定。
+     *  缺省 undefined = 未知 → 不显示打断确认（保持既有直达路径；后端硬门仍兜底） */
+    status?: SessionStatus;
   };
   /** T08：是否在输入区工具带挂载「会话选项」槽（生产入口由 SessionDetail 开启；
    *  缺省 false 保持旧嵌入方零新增请求/零布局变化）。 */
@@ -196,6 +200,15 @@ type Receipt =
     }
   | { kind: "failed"; error: string }
   | { kind: "gone"; message: string }
+  | {
+      /** **F03 未执行/不可用**（插队未证实原回合已停止/目标已变）：正文未注入、
+       *  队列行保留。与 failed 分列——没有可「重试」的失败语义（自动重试被明确
+       *  禁止；用户可稍后手动再点），与 delivered/submitted 分列——绝不能显示
+       *  「已发送」。reason = 后端稳定原因码，渲染时映射 i18n 文案。 */
+      kind: "unavailable";
+      itemId: number;
+      reason: string;
+    }
   | {
       /** 丁T3 接入②：**被分流拦截**（终端卡片在场，本轮未发送）。与 failed 分列
        *  的理由：拦截不是失败——没有任何注入尝试、没有「可重试」语义（重按发送
@@ -345,6 +358,29 @@ function notSentReasonCopy(reasonCode: string | null): string | null {
   }
 }
 
+/** F03：后端 Held 原因码 → 用户可读文案（i18n 中英同键；码表外回落通用说明）。
+ *  文案必须说明「未发送 + 行仍在队列 + 不自动重试」，不得带「重试」失败语义。 */
+function jumpUnavailableCopy(reason: string): string {
+  switch (reason) {
+    case "esc_write_failed":
+      return i18n.t("mobile.composer.jumpUnavailableEscWriteFailed");
+    case "stop_unconfirmed":
+      return i18n.t("mobile.composer.jumpUnavailableStopUnconfirmed");
+    case "stop_criterion_unavailable":
+      return i18n.t("mobile.composer.jumpUnavailableStopCriterionUnavailable");
+    case "target_changed":
+      return i18n.t("mobile.composer.jumpUnavailableTargetChanged");
+    default:
+      return i18n.t("mobile.composer.jumpUnavailable");
+  }
+}
+
+/** 运行中三态（与后端 `inject::queue::is_running` 同口径）：只有这些状态才有
+ *  「打断当前回合」的问题，才需要插队前确认；Waiting/Idle/Finished 无回合可打断。 */
+function isSessionRunning(status: SessionStatus | undefined): boolean {
+  return status === "processing" || status === "thinking" || status === "compacting";
+}
+
 /** 行按 id upsert（乐观插入/更新共用的收敛入口）：命中替换、未命中尾部追加——
  *  发送入队的即时反馈与复核保守恢复都经它把行放回列表，3s 轮询随后以服务端
  *  权威列表整表覆盖 */
@@ -410,6 +446,11 @@ export default function MessageComposer({
   const [sending, setSending] = useState(false);
   // 插队/撤回进行中（与发送互斥，防连点）
   const [busy, setBusy] = useState(false);
+  /** F03：运行中「立即发送」的打断确认目标（null = 无待确认）。
+   *  只有 running（processing/thinking/compacting）才置位；取消即清空、零请求。 */
+  const [jumpConfirmItem, setJumpConfirmItem] = useState<QueueItemView | null>(null);
+  /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
+  const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
   /** **本次用户动作的 actionId**（Codex APP 原生发送的账本锚）。
    *
@@ -492,6 +533,13 @@ export default function MessageComposer({
    *  唯一条目时更会停摆轮询 → 用户重发 = 重复注入，本项目头号禁忌）。作废一份
    *  快照的代价 ≤ 3s 自愈，方向一律保守（同毫秒按更旧处理，用 <=） */
   const queueMutatedAtRef = useRef(0);
+  // F03：确认框指向的条目若已离开队列（他端撤回/派发/轮询收敛）→ 收起悬空确认，
+  // 绝不自动执行（与 QueuedMessageActions 的 pendingConfirm 清理同口径）
+  useEffect(() => {
+    if (jumpConfirmItem !== null && !queueItems.some((i) => i.id === jumpConfirmItem.id)) {
+      setJumpConfirmItem(null);
+    }
+  }, [queueItems, jumpConfirmItem]);
   /** codexQueued 回执最近一次设置/更换的时刻（2026-10-22 复审 Important-1，与
    *  queueMutatedAtRef 同款 I1 时序防御）：忙线程连发时新 receipt 以新 actionId
    *  原子换入，此前发起的 /codex/queue tick 快照必不含新锚——若放行会把「刚入队」
@@ -1343,6 +1391,13 @@ export default function MessageComposer({
           queueMutatedAtRef.current = Date.now();
           setReceipt({ kind: "submitted" });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
+        } else if (j.status === "unavailable") {
+          // F03：未证实原回合已停止（Esc 写入失败/等停超时/屏读不可用/无停止判据/
+          // 目标变化）→ 正文未注入、服务端行保持 pending。**不删行、不落 failed、
+          // 不自动重试、也不走 reconcileQueued 复核**（这里不需要再发请求；条目
+          // 本来就在队列里）——只显示可见原因，等用户稍后自己再点。
+          queueMutatedAtRef.current = Date.now();
+          setReceipt({ kind: "unavailable", itemId, reason: j.reason });
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
           // 条目已被消费 → 回 queued{itemId,position}，前端 reconcileQueued 对账
@@ -1733,6 +1788,18 @@ export default function MessageComposer({
               {i18n.t(receipt.message)}
             </span>
           )}
+          {receipt.kind === "unavailable" && (
+            // F03：插队未执行（未证实原回合已停/目标变化）——中性 amber，不是
+            // failed（无「可重试」失败语义），也不是 delivered/submitted（绝不能
+            // 显示「已发送」）。原因码渲染期映 i18n；队列行保留在下方列表。
+            <span
+              data-testid="send-receipt-unavailable"
+              data-reason={receipt.reason}
+              className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-800 dark:bg-amber-400/10 dark:text-amber-300"
+            >
+              {jumpUnavailableCopy(receipt.reason)}
+            </span>
+          )}
           {receipt.kind === "codex" && receipt.receipt.delivery === "accepted" && (
             // 已受理 ≠ Turn 完成（终态以投影为准）——措辞只说「正在执行」，
             // 绝不写「已完成/已送达」（设计 §11.1）
@@ -1915,7 +1982,10 @@ export default function MessageComposer({
                   data-testid="queue-jump"
                   disabled={busy || sending}
                   onClick={() => {
-                    void handleJump(item);
+                    // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
+                    // 非运行态无回合可打断，保持既有直达路径
+                    if (sessionRunning) setJumpConfirmItem(item);
+                    else void handleJump(item);
                   }}
                   className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
                 >
@@ -1949,6 +2019,43 @@ export default function MessageComposer({
           <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
             {i18n.t("mobile.composer.queueHint")}
           </p>
+        </div>
+      )}
+      {/* F03：运行中「立即发送」的打断确认（Inline 对话框，非模态——移动端输入区
+          空间有限，与 QueuedMessageActions 的 queue-confirm 同形）。取消 = 零请求；
+          确认才调用 queueJump，且服务端仍会做「证实原回合已停」硬门。 */}
+      {jumpConfirmItem !== null && (
+        <div
+          role="alertdialog"
+          aria-label={i18n.t("mobile.composer.jumpInterruptConfirm")}
+          data-testid="queue-jump-confirm"
+          className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <p>{i18n.t("mobile.composer.jumpInterruptConfirm")}</p>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="queue-jump-confirm-yes"
+              disabled={busy || sending}
+              onClick={() => {
+                const item = jumpConfirmItem;
+                setJumpConfirmItem(null);
+                void handleJump(item);
+              }}
+              className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-800 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-200"
+            >
+              {i18n.t("mobile.composer.queue.steerConfirmAction")}
+            </button>
+            <button
+              type="button"
+              data-testid="queue-jump-confirm-cancel"
+              disabled={busy || sending}
+              onClick={() => setJumpConfirmItem(null)}
+              className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+            >
+              {i18n.t("mobile.composer.queue.cancel")}
+            </button>
+          </div>
         </div>
       )}
       {/* 待发附件 chips（2026-09-20）：上传中/就绪/失败三态，可单个移除。

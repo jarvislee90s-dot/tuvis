@@ -168,6 +168,32 @@ describe("mobile api", () => {
     }
   });
 
+  it("queueJump 200 unavailable 回执透传（F03：未证实回合已停/目标已变，非失败）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              status: "unavailable",
+              itemId: 7,
+              position: 1,
+              reason: "stop_unconfirmed",
+            }),
+            { status: 200 }
+          )
+      )
+    );
+    const r = await queueJump("sess-1", 7);
+    if (r.status === "unavailable") {
+      expect(r.itemId).toBe(7);
+      expect(r.position).toBe(1);
+      expect(r.reason).toBe("stop_unconfirmed");
+    } else {
+      throw new Error("unavailable 变体丢失：回执未按不可用语义透传");
+    }
+  });
+
   it("fetchArchivedSessions 携带 days 且解析载荷", async () => {
     const f = vi.fn(
       async () =>

@@ -142,9 +142,12 @@ pub enum JumpSequence {
     /// 在场属对话框守卫面，不在本路径处理。
     DraftTabThenEsc,
     /// opencode：**Esc×1 打断 → 正文+回车直插**。无忙态串判据（词典 §4 未记载
-    /// opencode busy 屏串）→ 不做等回合停轮询（无判据可轮询，D20 不适用）；
-    /// 「草稿 Esc 后去向」为未定面——实现不预填，`#[ignore]` 实机首测定案后回填
-    /// 词典再动。**Ctrl+C 一律禁注**（裁19，键黑名单见 engine::forbidden_key_reason）。
+    /// opencode busy 屏串）→ 不做等回合停轮询（无判据可轮询，D20 不适用）。
+    /// **F03（2026-11-26 review 修复）**：运行中插队必须先证实原回合已停；opencode
+    /// 无停止判据 = `Unverifiable` → 队列层返回 `Held`（正文零注入、保留队列、
+    /// 回执 unavailable），不再「Esc 后直接直插」。「草稿 Esc 后去向」为未定面——
+    /// 实现不预填，`#[ignore]` 实机首测定案后回填词典再谈放开。
+    /// **Ctrl+C 一律禁注**（裁19，键黑名单见 engine::forbidden_key_reason）。
     EscThenText,
     /// kimi：**不打断直接投递=排队制**（回合结束自动开新回合，不丢）；回执按
     /// 「已投递未确认」（消息尚未进入回合，不谎报 delivered——裁16 排队回执锁）。

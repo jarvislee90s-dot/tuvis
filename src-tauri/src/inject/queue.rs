@@ -428,7 +428,29 @@ pub enum FlushOutcome {
     /// pending 时亦归本态（编排裁决：无可投递亦非失败，与黄态同形——端点按 queued
     /// 回执，不谎报 delivered 也不误报失败）
     Deferred,
+    /// **F03 硬门：未证实原回合已停止（或目标已变）→ 保留队首、不消费、不重试**。
+    /// 仅「运行中 + 插队 + Esc 前置打断」路径产出（claude `EscInterruptThenText` /
+    /// opencode `EscThenText`）：
+    /// - Esc 写入失败（中断未发起）→ 正文必须零注入；
+    /// - 等回合停超时（StillRunning）/ 屏读不可用（Unverifiable）/ 该来源无忙态判据
+    ///   （opencode）→ 正文必须零注入；
+    /// - 等停后重读快照发现目标 pid/工具/会话身份变化或状态仍运行 → 正文零注入。
+    ///
+    /// 只有 `Stopped` 且目标未变才注入正文一次。载荷 = 稳定原因码（见
+    /// [`HELD_REASON_ESC_WRITE_FAILED`] 等，前端按码出中英文文案）；**非失败**：
+    /// [`settle`] 不 mark_sent / 不 mark_failed（行保持 pending 供用户显式重试），
+    /// 只写一条 `deferred:<原因码>` 审计；jump 端点映射 200 `unavailable{reason}`。
+    Held(String),
 }
+
+/// `Held` 原因码：Esc 写入失败（中断未发起，正文未注入）
+pub const HELD_REASON_ESC_WRITE_FAILED: &str = "esc_write_failed";
+/// `Held` 原因码：窗内未证实回合已停（持续忙态 / 屏读不可用）
+pub const HELD_REASON_STOP_UNCONFIRMED: &str = "stop_unconfirmed";
+/// `Held` 原因码：该来源没有可用的回合停判据（opencode 无忙态串）
+pub const HELD_REASON_STOP_CRITERION_UNAVAILABLE: &str = "stop_criterion_unavailable";
+/// `Held` 原因码：等停期间目标身份变化（pid/工具/会话）或状态仍为运行中
+pub const HELD_REASON_TARGET_CHANGED: &str = "target_changed";
 
 /// 快照复核 + 注入 + A1 写入确认（flush 的判定与投递半边，**零 DB 接触**；落账
 /// 交 [`settle`]）。调用方保证运行于 spawn_blocking（flush 循环与 Task 6 端点
@@ -593,10 +615,11 @@ pub(crate) fn try_flush_with(
     // [`crate::inject::timing::TURN_STOP_POLL_TOTAL_MS`]（原
     // `INTERRUPT_DRAIN_TIMEOUT_MS` 的值，语义变更同批改名）。
     //
-    // **降级（best-effort，语义未变）**：Esc 注入失败 / 等回合停超时**仍继续投递
-    // 正文**——不因为中断不成功就丢弃用户消息（正文注入另有 backpressure 与确认
-    // 层兜底）。**但回执不再冒充成功**：超时未停 → `Submitted`（已投递未确认，
-    // 中性）而不是 `Sent`——那正是本 bug 的形态（消息可能落在旧回合队列里）。
+    // **F03 硬门（2026-11-26 集中 review 修复）**：Esc 写入失败 / 等回合停超时 /
+    // 屏读不可用 / 该来源无停止判据 / 等停期间目标变化 —— **一律不注入正文**，返回
+    // 非消费的 [`FlushOutcome::Held`]（队列项保持 pending，用户可显式重试）。旧口径
+    // 「中断没成功也照投 best-effort、只降级回执」正是本次要修的缺陷：消息会落进
+    // 仍在收尾的旧回合内部队列，而回执无法证明送达。
     let seq = crate::inject::mode::jump_sequence(&item.agent_type);
     // Esc 前置门：仅「运行中 + jump + 工具需要 Esc 前置」的两家（claude/opencode）；
     // codex 的 Esc 在投递尾部（DraftTabThenEsc），kimi/未知无 Esc（QueueOnly）
@@ -613,16 +636,25 @@ pub(crate) fn try_flush_with(
     // 等回合停期间读到的**最后一帧屏**（撤回窗口防护的判据面；仅 Stopped 态消费）
     let mut last_frame: Option<Vec<String>> = None;
     if esc_first {
+        // F03①：派发前记录目标身份（pid + 工具 + 会话 id）——等停后必须复核同一目标
+        let target = DispatchTarget::of(&session);
         match st
             .injector
             .locate_and_send_key_spec(session.pid, "esc", &spec)
         {
+            Err(e) => {
+                // F03②：中断键都没写进去 → 不存在「回合已停」的证据，正文零注入
+                log::warn!(
+                    "F03 插队硬门：Esc 写入失败（pid={}）：{e}——不注入正文，行保持 pending",
+                    session.pid
+                );
+                return FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string());
+            }
             Ok(()) => {
                 if matches!(seq, crate::inject::mode::JumpSequence::EscInterruptThenText) {
                     // claude：中断异步生效——**屏读轮询等「回合已停」的判据本身**
                     // （忙态串消失，D20(a) 命中即停 / (b) 有界且超时如实）。
-                    // 超时/屏读不可用都继续投递（best-effort，不阻塞用户消息），
-                    // 但结论传下去——回执据此降级为 Submitted（不冒充 Sent）
+                    // 超时/屏读不可用 → **Held**（未证实停止，正文不得注入）
                     let (stop, frame) = wait_turn_stopped(st, &session, turn_stop_mode);
                     turn_stop = stop;
                     last_frame = frame;
@@ -631,26 +663,49 @@ pub(crate) fn try_flush_with(
                             "T9 插队：屏读到忙态串消失（回合已停，pid={}）",
                             session.pid
                         ),
-                        crate::inject::confirm::TurnStopWait::StillRunning => log::warn!(
-                            "T9 插队：窗内未读到「回合已停」（pid={}），仍投递正文但回执降级为已投递未确认",
-                            session.pid
-                        ),
-                        crate::inject::confirm::TurnStopWait::Unverifiable => log::debug!(
-                            "T9 插队：屏读不可用（pid={}），无法判定回合停否——保持既有 best-effort 口径",
-                            session.pid
-                        ),
-                        crate::inject::confirm::TurnStopWait::NotApplicable => {}
+                        crate::inject::confirm::TurnStopWait::StillRunning => {
+                            log::warn!(
+                                "F03 插队硬门：窗内未证实「回合已停」（pid={}）——\
+                                 不注入正文，行保持 pending",
+                                session.pid
+                            );
+                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                        }
+                        crate::inject::confirm::TurnStopWait::Unverifiable => {
+                            log::warn!(
+                                "F03 插队硬门：屏读不可用，无法确认回合已停（pid={}）——\
+                                 不注入正文，行保持 pending",
+                                session.pid
+                            );
+                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                        }
+                        // wait_turn_stopped 只产出上面三态；防御按「未证实」收口
+                        crate::inject::confirm::TurnStopWait::NotApplicable => {
+                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                        }
                     }
                 } else {
                     // opencode：词典 §4 无忙态串判据 → 无判据可轮询（D20 轮询的对象
                     // 是「判据本身」，没有判据就没有轮询，也不得以固定睡眠替代）。
-                    // Esc→投递的时序竞态属未测面（#[ignore] 实机首测面），如实落台账
+                    // F03：无停止判据 = 无法证实回合已停 → Held（运行中插队显示不可用）
+                    log::warn!(
+                        "F03 插队硬门：opencode 无回合停判据（pid={}）——\
+                         不注入正文，行保持 pending",
+                        session.pid
+                    );
+                    return FlushOutcome::Held(HELD_REASON_STOP_CRITERION_UNAVAILABLE.to_string());
+                }
+                // F03③：等停后重读新鲜快照——目标 pid/工具/会话身份变化或状态仍
+                // 运行 → Held（屏读判停不等于目标还是原来那个）
+                if let Err(reason) = verify_target_stopped(st, &target) {
+                    log::warn!(
+                        "F03 插队硬门：等停后目标复核失败（pid={}，原因 {reason}）——\
+                         不注入正文，行保持 pending",
+                        session.pid
+                    );
+                    return FlushOutcome::Held(reason.to_string());
                 }
             }
-            Err(e) => log::warn!(
-                "插队 Esc 注入失败（pid={}: {e}），继续投递正文",
-                session.pid
-            ),
         }
     }
     // ===== E1① 撤回窗口防护（仅 claude，Stopped 且有屏读路径）=====
@@ -661,12 +716,9 @@ pub(crate) fn try_flush_with(
     // 判据 = [`crate::inject::confirm::claude_input_line_has_residue`]（四份真机
     // 整屏夹具锁定）。命中 → **中止投递**+如实回执（不自动清空——清空键未实测）。
     //
-    // **StillRunning / Unverifiable 维持现状（不检查残留）的分派理由**：防护判据
-    // 只在「屏读稳定判停」的帧上可信——那是「Esc 已生效」后的稳定形态；回合仍在跑
-    // （StillRunning）时 composer 里的内容是 mid-turn 草稿（语义未定，claude 会把
-    // 后续 Enter 提交为排队），屏读不到（Unverifiable）时更无判据面。两条路径照旧
-    // best-effort 投递 + 回执降级 Submitted，不因防护缺失而中止（用户消息不丢优先，
-    // 与 R2 降级裁决同一取向）。
+    // **F03 起 StillRunning / Unverifiable 到不了这里**：硬门已在投递前返回 Held
+    // （未证实停止 → 正文零注入、行保持 pending）。本防护只在「Stopped 且目标未变」
+    // 的稳定判停帧上执行——那正是 Esc 已生效后的稳定形态。
     if matches!(seq, crate::inject::mode::JumpSequence::EscInterruptThenText)
         && matches!(turn_stop, crate::inject::confirm::TurnStopWait::Stopped)
     {
@@ -758,19 +810,12 @@ pub(crate) fn try_flush_with(
                             | crate::inject::confirm::TurnStopWait::NotApplicable => {
                                 super::confirm::DirectReceipt::Confirmed
                             }
-                            // **等回合停超时**（可能只是慢）：消息已投递但可能落在旧回合
-                            // 的内部队列里 —— 如实落「已投递未确认」（中性，不冒充
-                            // delivered、不冒充 failed——后者会诱导重试=双发）
-                            crate::inject::confirm::TurnStopWait::StillRunning => {
+                            // **F03 硬门后不可达**：StillRunning / Unverifiable 已在投递前
+                            // 返回 Held（正文零注入）。保留为穷尽性防御臂——万一未来新增
+                            // 路径漏接硬门，也绝不冒充 Sent（如实落「已投递未确认」）
+                            crate::inject::confirm::TurnStopWait::StillRunning
+                            | crate::inject::confirm::TurnStopWait::Unverifiable => {
                                 super::confirm::DirectReceipt::Submitted
-                            }
-                            // **判据不可用**（屏读读不到）：既不能说停了也不能说没停 →
-                            // 保持既有 best-effort 口径（投递成功 = Sent）。理由见
-                            // `TurnStopWait::Unverifiable` 与 `poll_turn_stopped` 文档
-                            // （macOS 无屏读，若一律降级会把它的插队回执永久打成「已投递
-                            // 未确认」——那是编造）。
-                            crate::inject::confirm::TurnStopWait::Unverifiable => {
-                                super::confirm::DirectReceipt::Confirmed
                             }
                         },
                         Err(e) => super::confirm::DirectReceipt::Failed(e),
@@ -823,6 +868,53 @@ pub(crate) enum TurnStopMode {
     /// 测试：脚本化屏序列（`Some(行集)` = 读到该屏；序列用尽 → 读不到屏）
     #[cfg(test)]
     Scripted(ScriptedScreens),
+}
+
+/// F03 派发目标身份（Esc 前置插队**派发前**记录）：pid + 工具 + 会话 id。
+/// 等停窗口内终端可能换人/会话可能换工具——只凭屏读「像停了」不足以对当前目标
+/// 下正文，必须复核仍是同一条派发目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DispatchTarget {
+    session_id: String,
+    tool_id: String,
+    pid: u32,
+}
+
+impl DispatchTarget {
+    fn of(session: &crate::session::Session) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            tool_id: session.agent_type.tool_id().to_string(),
+            pid: session.pid,
+        }
+    }
+}
+
+/// F03 等停后复核：重读**新鲜**会话快照，要求同一 (工具, 会话 id) 仍在、pid 未变、
+/// 且状态已离开运行中。返回 `Err(原因码)` = 不得注入正文：
+/// - 找不到同 (工具, id) 的会话 / pid 变化 / 工具变化 → [`HELD_REASON_TARGET_CHANGED`]；
+/// - 状态仍为运行中（与屏读结论矛盾） → [`HELD_REASON_STOP_UNCONFIRMED`]。
+///
+/// 只读快照，不做二次等待（不引入新的自动重试；由用户显式动作重试或下一条队列）。
+fn verify_target_stopped(
+    st: &crate::remote::server::RemoteState,
+    target: &DispatchTarget,
+) -> Result<(), &'static str> {
+    let fresh = (st.fresh_session_source)();
+    let Some(session) = fresh
+        .sessions
+        .into_iter()
+        .find(|s| s.id == target.session_id && s.agent_type.tool_id() == target.tool_id)
+    else {
+        return Err(HELD_REASON_TARGET_CHANGED);
+    };
+    if session.pid != target.pid || session.agent_type.tool_id() != target.tool_id {
+        return Err(HELD_REASON_TARGET_CHANGED);
+    }
+    if is_running(&session.status) {
+        return Err(HELD_REASON_STOP_UNCONFIRMED);
+    }
+    Ok(())
 }
 
 /// 等回合停（投递前门）：按 [`TurnStopMode`] 取屏源，调判据内核
@@ -892,11 +984,12 @@ fn wait_turn_stopped(
 /// 落账（flush 的记账半边，conn 显式注入：生产 = `DB.lock()` 短临界区，测试 = 内存库；
 /// 锁内只做 SQL）。返回投递结论（Task 6 演进：bool → Result——端点直发/插队需要
 /// 失败原因作回执）：
-/// - `Ok(())` = 已发出（Sent / D7/T3 Submitted 已投递未确认）；或挂起/等待（行保持
-///   pending 等下个跃迁，**非失败**）；
+/// - `Ok(())` = 已发出（Sent / D7/T3 Submitted 已投递未确认）；或挂起/等待/硬门保留
+///   （行保持 pending 等下个跃迁或用户显式重试，**非失败**）；
 /// - `Err(e)` = 注入失败原因（行已 mark_failed 退出 pending）。
 ///
-/// 挂起 / 等待分支不消费队首、不写审计（行保持 pending，等下一跃迁）。
+/// 挂起 / 等待 / Held 分支不消费队首、不写成功/失败审计（Held 只留一条
+/// `deferred:<原因码>` 痕迹）。
 pub(crate) fn settle(
     conn: &rusqlite::Connection,
     st: &crate::remote::server::RemoteState,
@@ -921,6 +1014,21 @@ pub(crate) fn settle(
     };
     match outcome {
         FlushOutcome::Suspended | FlushOutcome::Deferred => Ok(()),
+        FlushOutcome::Held(reason) => {
+            // F03 硬门：未证实原回合已停止 → **不消费 pending**（用户可显式重试，
+            // 绝不自动重投）、不写成功/失败审计；只留一条 deferred 痕迹供账本核对
+            log::info!(
+                "插队保留待发（未证实回合已停/目标已变，行保持 pending）：item={} session={} reason={reason}",
+                item.id,
+                item.session_id
+            );
+            audit(
+                conn,
+                if jump { "jump" } else { "flush" },
+                &format!("deferred:{reason}"),
+            );
+            Ok(())
+        }
         FlushOutcome::Sent => {
             inject_queue::mark_sent_conn(conn, item.id, chrono::Utc::now().timestamp_millis());
             audit(conn, if jump { "jump" } else { "flush" }, "ok");
@@ -1160,6 +1268,10 @@ pub(crate) fn reconcile_once(state: &std::sync::Arc<crate::remote::server::Remot
             //（常规路径 jump=false 本不产出本态，穷尽性防御臂）
             FlushOutcome::Submitted | FlushOutcome::Deferred | FlushOutcome::Suspended => {}
             FlushOutcome::NotDelivered(_) => {}
+            // F03 Held 仅显式插队路径产出；自动对账穷尽性防御臂——不消费不重试
+            FlushOutcome::Held(reason) => {
+                log::debug!("对账保留待发（会话 {sid}，原因 {reason}）")
+            }
         }
     }
 }
@@ -1338,6 +1450,10 @@ async fn consume_event_batch(
             Ok(FlushOutcome::NotDelivered(reason)) => {
                 log::warn!("flush 出现撤回防护中止（不应发生，会话 {sid}）：{reason}")
             }
+            // F03 Held 只由显式插队产出；自动事件臂穷尽性防御臂（不消费不重试）
+            Ok(FlushOutcome::Held(reason)) => {
+                log::debug!("flush 保留待发（会话 {sid}，原因 {reason}）")
+            }
             // 追记 4：JoinError（任务 panic/取消）不再静默吞掉
             Err(e) => log::warn!("flush 任务异常（会话 {sid}）: {e}"),
         }
@@ -1474,10 +1590,15 @@ mod tests {
 
     // ==== 拆分内核驱动（Fake session_source + FakeInjector + 内存 DB，零接触真实 ~/.tuvis） ====
 
+    /// 按键成功后的回调（F03：Esc 生效后模拟会话状态/pid 变化；类型别名收敛
+    /// clippy::type_complexity）
+    type KeyHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
     /// 注入器假体：记录 locate_and_inject 调用（pid, text）与**按键调用**（T9 序
     /// 判定用）；fail=Some 时注入恒 Err；key_fail=Some 时按键恒 Err；
     /// key_fail_on=Some(key) 时只有该键失败（codex Tab 成功 / Esc 失败的半步用例）；
-    /// inject_hook 在正文写入返回前调用（模拟「注入过程中新扫描启动」的竞态）
+    /// inject_hook 在正文写入返回前调用（模拟「注入过程中新扫描启动」的竞态）；
+    /// key_hook 在按键写入成功后调用（F03：模拟 Esc 生效后会话状态/pid 变化）
     struct FakeInjector {
         calls: std::sync::Mutex<Vec<(u32, String)>>,
         /// 按键调用序（T9 断言「Esc 先于正文」——两者共用同一日志序）
@@ -1488,6 +1609,9 @@ mod tests {
         /// F01 竞态缝：注入写入成功返回前执行（例如推进 scan_bus 纪元，模拟
         /// 「扫描在注入完成前启动、读到旧状态」）
         inject_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        /// F03 目标变化缝：按键**写入成功后**执行（Esc 生效 → 改会话状态/pid，
+        /// 模拟真实终端在等停窗口内发生的目标变化）
+        key_hook: Option<KeyHook>,
     }
 
     impl FakeInjector {
@@ -1499,6 +1623,7 @@ mod tests {
                 key_fail: None,
                 key_fail_on: None,
                 inject_hook: None,
+                key_hook: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -1509,6 +1634,7 @@ mod tests {
                 key_fail: None,
                 key_fail_on: None,
                 inject_hook: None,
+                key_hook: None,
             })
         }
         /// 指定键失败的假体（codex「Tab 成功、Esc 失败」半步用例）
@@ -1520,6 +1646,7 @@ mod tests {
                 key_fail: None,
                 key_fail_on: Some(key),
                 inject_hook: None,
+                key_hook: None,
             })
         }
         /// 注入时执行 hook 的假体（F01 提交边界竞态用例）
@@ -1533,6 +1660,19 @@ mod tests {
                 key_fail: None,
                 key_fail_on: None,
                 inject_hook: Some(hook),
+                key_hook: None,
+            })
+        }
+        /// 按键成功后执行 hook 的假体（F03：Esc 生效后的状态/目标变化）
+        fn ok_with_key_hook(hook: KeyHook) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                key_fail: None,
+                key_fail_on: None,
+                inject_hook: None,
+                key_hook: Some(hook),
             })
         }
         fn recorded(&self) -> Vec<(u32, String)> {
@@ -1545,6 +1685,11 @@ mod tests {
         fn fire_inject_hook(&self) {
             if let Some(hook) = &self.inject_hook {
                 hook();
+            }
+        }
+        fn fire_key_hook(&self, key: &str) {
+            if let Some(hook) = &self.key_hook {
+                hook(key);
             }
         }
     }
@@ -1586,6 +1731,7 @@ mod tests {
             if self.key_fail_on == Some(key) {
                 return Err(format!("按键写入失败（假体：指定 {key} 失败）"));
             }
+            self.fire_key_hook(key);
             Ok(())
         }
     }
@@ -1673,6 +1819,15 @@ mod tests {
             panic!("会话夹具不存在：{id}")
         };
         session.status = status;
+    }
+
+    /// 改某会话 pid（F03 目标变化场景：等停期间终端目标换人）
+    fn set_pid(sessions: &LiveSessions, id: &str, pid: u32) {
+        let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = list.iter_mut().find(|s| s.id == id) else {
+            panic!("会话夹具不存在：{id}")
+        };
+        session.pid = pid;
     }
 
     /// 直接写会话的 `last_activity_at`——用于证明快照活动时间**不参与**闸门判定
@@ -1831,10 +1986,7 @@ mod tests {
             .expect("注入未在 5s 内到达暂停点");
     }
     /// 会话 pending 正文列表（F01 断言「C 仍在 pending」的内容面）
-    fn pending_contents(
-        st: &std::sync::Arc<crate::remote::server::RemoteState>,
-        sid: &str,
-    ) -> Vec<String> {
+    fn pending_contents(st: &crate::remote::server::RemoteState, sid: &str) -> Vec<String> {
         st.store.with(|c| {
             inject_queue::pending_for_session_conn(c, sid)
                 .into_iter()
@@ -1844,7 +1996,7 @@ mod tests {
     }
 
     /// 审计条数（F01：出站次数与账本条数同步核对）
-    fn audit_count(st: &std::sync::Arc<crate::remote::server::RemoteState>) -> usize {
+    fn audit_count(st: &crate::remote::server::RemoteState) -> usize {
         st.store.with(|c| write_audit::recent_conn(c, 20).len())
     }
 
@@ -1889,24 +2041,26 @@ mod tests {
         );
     }
 
-    /// 插队语义回归锁（裁决 12）：jump=true 越过 is_running 复核照发，
-    /// FakeInjector 收到 content，行被 mark_sent，审计 action=jump channel=fake
+    /// 插队直达回归锁（裁决 12 + F03 收窄）：**可输入态** jump=true 照发（无回合
+    /// 可打断 → 不需确认停止），FakeInjector 收到 content，行被 mark_sent，
+    /// 审计 action=jump channel=fake。
+    ///
+    /// F03 起「运行中 + claude/opencode」不再是本形态：Esc 前置路径必须证实原回合
+    /// 已停才注入（见 `interrupt_jump_holds_*` 用例）；本测钉住非运行态插队的既有
+    /// 直达语义不被硬门误伤。
     #[test]
-    fn jump_delivers_even_when_running() {
+    fn jump_delivers_when_input_ready() {
         let c = mem();
         enq(&c, "s-run", "插队消息");
         let fake = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-run", SessionStatus::Processing, 7)],
-            fake.clone(),
-        );
+        let st = state_with(vec![sess("s-run", SessionStatus::Idle, 7)], fake.clone());
         let item = inject_queue::next_pending_conn(&c, "s-run").unwrap();
 
         assert_eq!(try_flush(&st, &item, true), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
             vec![(7, "插队消息".to_string())],
-            "插队必须照发（运行中 TUI 把消息放进自身输入缓冲）"
+            "插队必须照发（可输入态无回合可打断，直达语义不变）"
         );
         assert!(settle(&c, &st, &item, true, FlushOutcome::Sent).is_ok());
         let row = inject_queue::get_conn(&c, item.id).unwrap();
@@ -2291,12 +2445,13 @@ mod tests {
     }
 
     /// 插队端到端不消费 confirm_probe（best-effort 恒 Sent）：probe 恒 false 也不得
-    /// 把插队投递打成失败（busy 态无文件戳可查——裁决 A1 插队语义，flush_one 全链路）
+    /// 把插队投递打成失败。F03 后用**可输入态**（运行中的 Esc 前置路径已收窄为
+    /// 「证实停止才注入」，不再以本测为语义载体）
     #[test]
     fn jump_delivery_ignores_confirm_probe() {
         let fake = FakeInjector::ok();
         let st = state_with_probe(
-            vec![sess("s-jp", SessionStatus::Processing, 26)],
+            vec![sess("s-jp", SessionStatus::Idle, 26)],
             fake.clone(),
             std::sync::Arc::new(|_, _, _| false),
         );
@@ -2325,10 +2480,7 @@ mod tests {
     fn jump_deliver_under_guard() {
         // ① 条目仍 pending → Sent + 注入 + mark_sent
         let fake = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-jg", SessionStatus::Processing, 40)],
-            fake.clone(),
-        );
+        let st = state_with(vec![sess("s-jg", SessionStatus::Idle, 40)], fake.clone());
         let item_id = st.store.with(|c| enq(c, "s-jg", "守卫下投递消息"));
         let item = st
             .store
@@ -2354,10 +2506,7 @@ mod tests {
         // ② 条目已被消费（先 mark_sent，模拟间隙内 flush 循环已投递）→ Deferred
         // 且注入零发生
         let fake2 = FakeInjector::ok();
-        let st2 = state_with(
-            vec![sess("s-jg2", SessionStatus::Processing, 41)],
-            fake2.clone(),
-        );
+        let st2 = state_with(vec![sess("s-jg2", SessionStatus::Idle, 41)], fake2.clone());
         let item2_id = st2.store.with(|c| enq(c, "s-jg2", "已被消费消息"));
         st2.store.with(|c| {
             inject_queue::mark_sent_conn(c, item2_id, chrono::Utc::now().timestamp_millis())
@@ -2529,17 +2678,32 @@ mod tests {
 
     // ==== 批次丙 T9：打断式插队（Esc 优先序 + 降级面） ====
 
-    /// T9 主路径：**运行中** + jump + claude → Esc 先注入、正文后注入（序断言）
+    /// T9 主路径（F03 硬门收紧后）：**运行中** + jump + claude → Esc 先注入、等屏读
+    /// 证实回合已停（会话状态转可输入）、目标未变 → 正文后注入（序断言 + 恰一次）。
     #[test]
-    fn interrupt_jump_sends_esc_before_text_when_running() {
-        let inj = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-int", SessionStatus::Processing, 4242)],
-            inj.clone(),
-        );
+    fn interrupt_jump_sends_esc_before_text_after_confirmed_stop() {
+        let live = live_sessions(vec![sess("s-int", SessionStatus::Processing, 4242)]);
+        let inj = FakeInjector::ok_with_key_hook({
+            let live = live.clone();
+            std::sync::Arc::new(move |key: &str| {
+                if key == "esc" {
+                    // 模拟真实终端：Esc 生效 → watcher 观察到会话回到可输入态
+                    set_status(&live, "s-int", SessionStatus::Waiting);
+                }
+            })
+        });
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), inj.clone()));
         st.store.with(|c| enq(c, "s-int", "插队消息"));
-        // jump=true 越过 is_running 复核（既有语义）
-        assert_eq!(flush_one(&st, "s-int", true), FlushOutcome::Sent);
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-int", true, mode),
+            FlushOutcome::Sent,
+            "Stopped + 目标未变 → 照常投递并消费"
+        );
         let ops = inj.ops();
         assert_eq!(ops.len(), 2, "应有两次操作：Esc 键 + 正文注入");
         assert_eq!(ops[0], "key:esc", "**Esc 必须先于正文**（先中断再投递）");
@@ -2588,7 +2752,9 @@ mod tests {
             "codex 键序必须是 打字(草稿)→Tab→Esc×1（无提交回车）"
         );
 
-        // opencode：esc → text（打断+直插）
+        // opencode：esc → **硬门（无停止判据 → Held，正文零注入）**。F03 起「Esc
+        // 打断+直插」不再可用：opencode 词典无忙态串判据，无法证实原回合已停，按
+        // 「不猜成功」保留队列
         let inj2 = FakeInjector::ok();
         let mut s2 = sess("s-oc", SessionStatus::Processing, 4261);
         s2.agent_type = AgentType::OpenCode;
@@ -2604,11 +2770,20 @@ mod tests {
                 1000,
             )
         });
-        assert_eq!(flush_one(&st2, "s-oc", true), FlushOutcome::Sent);
+        assert_eq!(
+            flush_one(&st2, "s-oc", true),
+            FlushOutcome::Held(HELD_REASON_STOP_CRITERION_UNAVAILABLE.to_string()),
+            "opencode 无回合停判据 → Held（保留队列，不猜成功）"
+        );
         assert_eq!(
             inj2.ops(),
-            vec!["key:esc".to_string(), "text:opencode 插队".to_string(),],
-            "opencode 键序必须是 Esc×1 → 正文（打断+直插）"
+            vec!["key:esc".to_string()],
+            "opencode 只允许 Esc（中断尝试），无判据时正文零注入"
+        );
+        assert_eq!(
+            pending_contents(&st2, "s-oc"),
+            vec!["opencode 插队".to_string()],
+            "Held 行保持 pending"
         );
 
         // kimi：仅正文（排队制，无 Esc/Tab）；回执 = Submitted（已投递未确认——
@@ -2646,28 +2821,47 @@ mod tests {
         assert!(inj.ops().is_empty(), "Deferred 不得有任何注入（含 Esc）");
     }
 
-    /// T9 降级：**Esc 注入失败**仍继续投递正文（best-effort——不因中断失败丢弃消息）
+    /// **F03 场景①：Esc 写入失败 → 硬门 Held**（正文零注入、行保持 pending、
+    /// 不自动重试、不落失败/成功审计）。
+    ///
+    /// 旧实现的态度是「中断失败也照投正文（best-effort）」，会把消息打进仍在跑的
+    /// 旧回合；F03 起必须先证实原回合已停——中断都没发出去，就不存在「已停」的证据。
     #[test]
-    fn interrupt_jump_continues_when_esc_fails() {
-        let inj = std::sync::Arc::new(FakeInjector {
-            calls: std::sync::Mutex::new(Vec::new()),
-            ops: std::sync::Mutex::new(Vec::new()),
-            fail: None,
-            key_fail: Some("Esc 注入失败（假体）"),
-            key_fail_on: None,
-            inject_hook: None,
-        });
+    fn interrupt_jump_esc_write_failure_holds_without_text() {
+        let inj = FakeInjector::failing_key("esc");
         let st = state_with(
             vec![sess("s-esc", SessionStatus::Processing, 4246)],
             inj.clone(),
         );
-        st.store.with(|c| enq(c, "s-esc", "仍要投递的消息"));
+        st.store.with(|c| enq(c, "s-esc", "不得投递的消息"));
         let outcome = flush_one(&st, "s-esc", true);
-        assert_eq!(outcome, FlushOutcome::Sent, "Esc 失败不阻断正文投递");
-        let ops = inj.ops();
-        assert_eq!(ops.len(), 2, "{ops:?}");
-        assert_eq!(ops[0], "key:esc", "Esc 尝试在前（失败）");
-        assert!(ops[1].contains("仍要投递的消息"), "正文照常投递");
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string()),
+            "Esc 写入失败 → Held（非消费、非失败）"
+        );
+        assert!(
+            inj.recorded().is_empty(),
+            "Esc 写入失败后正文必须零注入（实际 {:?}）",
+            inj.recorded()
+        );
+        assert_eq!(
+            inj.ops(),
+            vec!["key:esc".to_string()],
+            "只允许那一次失败的 Esc 尝试，不得再发正文/按键"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-esc"),
+            vec!["不得投递的消息".to_string()],
+            "Held 行必须保持 pending"
+        );
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "Held 只写一条 deferred 痕迹");
+        assert_eq!(
+            audits[0].result,
+            format!("deferred:{HELD_REASON_ESC_WRITE_FAILED}"),
+            "不得写 ok/failed（不冒充送达、不诱导重试）"
+        );
     }
 
     // ==== 2026-09-22 R2 复评：插队「等回合停」屏读判据（实机 bug 的回归锁）====
@@ -2699,6 +2893,32 @@ mod tests {
         Some(vec![line.to_string()])
     }
 
+    /// F03 场景夹具：运行中 claude 会话 + 入队一条 + **Esc 写入成功后会话转可输入**
+    /// 的注入器假体（模拟真实终端里中断生效、watcher 随后观察到回合停止）。
+    /// 只用脚本化屏源驱动等停窗口；屏读帧与状态变化互相独立（各自断言）。
+    fn running_claude_state_with_stop(
+        sid: &str,
+        pid: u32,
+        content: &str,
+    ) -> (
+        std::sync::Arc<crate::remote::server::RemoteState>,
+        std::sync::Arc<FakeInjector>,
+    ) {
+        let live = live_sessions(vec![sess(sid, SessionStatus::Processing, pid)]);
+        let inj = FakeInjector::ok_with_key_hook({
+            let live = live.clone();
+            let target = sid.to_string();
+            std::sync::Arc::new(move |key: &str| {
+                if key == "esc" {
+                    set_status(&live, &target, SessionStatus::Waiting);
+                }
+            })
+        });
+        let st = std::sync::Arc::new(state_full_plain(live, inj.clone()));
+        st.store.with(|c| enq(c, sid, content));
+        (st, inj)
+    }
+
     /// **主回归锁（本 bug 的形态）**：运行中 claude 插队——真机忙屏 → 真机空闲屏 ×2 →
     /// 断言 **① 等到了稳定判据才投递正文**（屏读确实发生在正文注入之前，且稳定成立即停）、
     /// **② 回执 = Sent**（回合确认已停）。
@@ -2712,12 +2932,7 @@ mod tests {
     /// 返回）→ 回执仍会是 Sent 但帧数断言会红。
     #[test]
     fn interrupt_jump_waits_for_turn_stop_before_delivering() {
-        let inj = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-turn1", SessionStatus::Processing, 4250)],
-            inj.clone(),
-        );
-        st.store.with(|c| enq(c, "s-turn1", "插队消息"));
+        let (st, inj) = running_claude_state_with_stop("s-turn1", 4250, "插队消息");
         let (mode, queue) = scripted(vec![
             frame(real_frames::BUSY),
             frame(real_frames::IDLE),
@@ -2727,7 +2942,7 @@ mod tests {
         assert_eq!(
             outcome,
             FlushOutcome::Sent,
-            "屏读到**稳定**的「回合已停」+ 投递成功 → Sent（这是修好后的形态）"
+            "屏读到**稳定**的「回合已停」+ 目标未变 + 投递成功 → Sent（这是修好后的形态）"
         );
         // 命中即停：三帧用完（只读 3 拍，不是读满 30 拍）
         assert_eq!(
@@ -2735,11 +2950,13 @@ mod tests {
             0,
             "只读 3 拍即命中停止（D20(a)——剩余帧必须为 0，且不得多读）"
         );
-        // Esc 先于正文（T9 序保持）
+        // Esc 先于正文（T9 序保持），正文恰一次
         let ops = inj.ops();
         assert_eq!(ops[0], "key:esc", "{ops:?}");
         assert!(ops[1].starts_with("text:"), "{ops:?}");
         assert!(ops[1].contains("插队消息"));
+        assert_eq!(inj.recorded().len(), 1, "**正文恰一次**");
+        assert!(pending_contents(&st, "s-turn1").is_empty(), "Sent 行已消费");
     }
 
     /// **★ 必修项 3 端到端锁：重绘瞬态（缺底栏一拍）不得让插队提前投递**。
@@ -2756,13 +2973,8 @@ mod tests {
     /// 且第 2 拍之后即投递 = 正文落进仍在跑的回合）。
     #[test]
     fn interrupt_jump_never_delivers_on_redraw_transient() {
-        let inj = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-turn6", SessionStatus::Processing, 4255)],
-            inj.clone(),
-        );
-        st.store
-            .with(|c| enq(c, "s-turn6", "重绘瞬态期间不该投递的消息"));
+        let (st, inj) =
+            running_claude_state_with_stop("s-turn6", 4255, "重绘瞬态期间不该投递的消息");
         // 第 2 帧 = 重绘瞬态：底栏整行缺失（既无忙态串，也无正常底栏）
         let redraw_missing = Some(vec![
             String::new(),
@@ -2817,12 +3029,7 @@ mod tests {
     /// → 本测试先红（注入发生 + 回执 Sent）；把防护分支删掉同理。
     #[test]
     fn interrupt_jump_aborts_on_recalled_input_residue() {
-        let inj = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-res", SessionStatus::Processing, 4270)],
-            inj.clone(),
-        );
-        st.store.with(|c| enq(c, "s-res", "不得与残留拼接的消息"));
+        let (st, inj) = running_claude_state_with_stop("s-res", 4270, "不得与残留拼接的消息");
         let recall = e_stage2_screen("claude-recall-state.txt");
         assert!(
             super::super::confirm::claude_input_line_has_residue(&recall),
@@ -2879,12 +3086,7 @@ mod tests {
     /// 正常插队。
     #[test]
     fn interrupt_jump_delivers_when_input_clean_after_stop() {
-        let inj = FakeInjector::ok();
-        let st = state_with(
-            vec![sess("s-cln", SessionStatus::Processing, 4271)],
-            inj.clone(),
-        );
-        st.store.with(|c| enq(c, "s-cln", "干净输入行的正常插队"));
+        let (st, inj) = running_claude_state_with_stop("s-cln", 4271, "干净输入行的正常插队");
         let interrupted = e_stage2_screen("claude-interrupted-state.txt");
         let (mode, queue) = scripted(vec![
             frame(real_frames::BUSY),
@@ -2911,6 +3113,7 @@ mod tests {
             key_fail: Some("按键写入失败（假体）"),
             key_fail_on: None,
             inject_hook: None,
+            key_hook: None,
         });
         let mut s = sess("s-cxf", SessionStatus::Processing, 4272);
         s.agent_type = AgentType::Codex;
@@ -2941,23 +3144,17 @@ mod tests {
         );
     }
 
-    /// **本 bug 的如实回执锁**：运行中 claude 插队 + **全程忙屏**（等回合停窗尽）→
-    /// 断言 **① 正文仍投递**（best-effort——用户消息不因中断没等到而丢）、
-    /// **② 回执是 `Submitted` 而非 `Sent`**（不冒充送达：消息可能落在旧回合的内部队列
-    /// 里——这正是 2026-09-22 实机 bug 的形态）。
-    ///
-    /// 还原动作（变异B）：把 `StillRunning => Confirmed`（等价「超时也报成功」）→
-    /// 本测试的 `Submitted` 断言**先红**（那正是用户报告里的「回执 ok 但消息没落地」）；
-    /// 反向变异：把 `StillRunning => Failed(_)`（超时当失败）也会先红——失败态会诱导
-    /// 重试 = 对 TUI 已收下的那份双发。
+    /// **F03 场景②：等回合停超时（StillRunning）→ Held**（正文零注入、行保持
+    /// pending）。旧口径「超时仍照投 + 回执降级 Submitted」被本硬门取代——那正是
+    /// 2026-09-22 实机 bug 的形态（消息落进旧回合内部队列）。
     #[test]
-    fn interrupt_jump_still_busy_delivers_but_reports_submitted() {
+    fn interrupt_jump_still_busy_holds_without_text() {
         let inj = FakeInjector::ok();
         let st = state_with(
             vec![sess("s-turn2", SessionStatus::Processing, 4251)],
             inj.clone(),
         );
-        st.store.with(|c| enq(c, "s-turn2", "可能落进旧回合的消息"));
+        st.store.with(|c| enq(c, "s-turn2", "不得落进旧回合的消息"));
         // 三帧全忙（窗尽仍未停）
         let (mode, queue) = scripted(vec![
             frame(real_frames::BUSY),
@@ -2967,26 +3164,37 @@ mod tests {
         let outcome = flush_one_scripted(&st, "s-turn2", true, mode);
         assert_eq!(
             outcome,
-            FlushOutcome::Submitted,
-            "**窗尽仍未读到「回合已停」→ 已投递未确认**（不冒充 Sent——这正是本 bug 的形态）"
+            FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
+            "窗尽仍未读到「回合已停」→ Held（不冒充 Sent/Submitted，也不落 failed）"
         );
         assert_eq!(queue.lock().unwrap().len(), 0, "窗内读满 3 拍（无提前停）");
+        assert!(
+            inj.recorded().is_empty(),
+            "未证实停止 → 正文零注入（实际 {:?}）",
+            inj.recorded()
+        );
         assert_eq!(
-            inj.recorded(),
-            vec![(4251u32, "可能落进旧回合的消息".to_string())],
-            "**best-effort：正文仍投递**（用户消息不能因中断没等到就丢）"
+            inj.ops(),
+            vec!["key:esc".to_string()],
+            "只允许 Esc 中断尝试，不得再发正文"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-turn2"),
+            vec!["不得落进旧回合的消息".to_string()],
+            "Held 行保持 pending"
+        );
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1);
+        assert_eq!(
+            audits[0].result,
+            format!("deferred:{HELD_REASON_STOP_UNCONFIRMED}")
         );
     }
 
-    /// **判据不可用（屏读恒 None）→ 保持既有 best-effort 口径（Sent）**：与
-    /// `StillRunning` 分列的理由见 `TurnStopWait::Unverifiable`（macOS 无屏读，若因此
-    /// 降级会把它的插队回执永久打成「已投递未确认」——那是编造）。
-    ///
-    /// 还原动作（变异C）：把 `Unverifiable => Confirmed` 改成 `=> Submitted` →
-    /// 本测试先红；改成 `=> Failed(_)` 同样先红（能力缺失不得误报失败——与
-    /// `jump_receipt_best_effort_when_drain_unavailable` 的既有裁决同源）。
+    /// **F03 场景③a：屏读不可用（Unverifiable）→ Held**——「没读到」既不是
+    /// 「停了」也不是「没停」，不得继续注入正文。
     #[test]
-    fn interrupt_jump_keeps_best_effort_when_screen_unavailable() {
+    fn interrupt_jump_screen_unavailable_holds_without_text() {
         let inj = FakeInjector::ok();
         let st = state_with(
             vec![sess("s-turn3", SessionStatus::Processing, 4252)],
@@ -2997,15 +3205,91 @@ mod tests {
         let outcome = flush_one_scripted(&st, "s-turn3", true, mode);
         assert_eq!(
             outcome,
-            FlushOutcome::Sent,
-            "屏读不可用 ≠ 回合没停：保持既有 best-effort 口径（投递成功 = Sent）"
+            FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
+            "屏读不可用 → 无法确认回合已停 → Held"
         );
         assert_eq!(
             queue.lock().unwrap().len(),
             0,
             "首拍 None 即返回（不空转满窗）"
         );
-        assert_eq!(inj.recorded().len(), 1, "正文照投");
+        assert!(
+            inj.recorded().is_empty(),
+            "正文必须零注入（实际 {:?}）",
+            inj.recorded()
+        );
+        assert_eq!(inj.ops(), vec!["key:esc".to_string()]);
+        assert_eq!(
+            pending_contents(&st, "s-turn3"),
+            vec!["无屏读时的插队消息".to_string()],
+            "Held 行保持 pending"
+        );
+    }
+
+    /// **F03 场景④：等停期间目标 pid 变化 → Held**（正文零注入、行保持 pending）。
+    /// 屏读已判停，但重读新鲜快照发现终端目标换人——不得把用户消息打进新目标。
+    #[test]
+    fn interrupt_jump_target_pid_change_holds_without_text() {
+        let live = live_sessions(vec![sess("s-turn7", SessionStatus::Processing, 4256)]);
+        let inj = FakeInjector::ok_with_key_hook({
+            let live = live.clone();
+            std::sync::Arc::new(move |key: &str| {
+                if key == "esc" {
+                    // 等停窗口内终端目标换人（同会话 id/工具，pid 变）
+                    set_pid(&live, "s-turn7", 9999);
+                }
+            })
+        });
+        let st = std::sync::Arc::new(state_full_plain(live, inj.clone()));
+        st.store
+            .with(|c| enq(c, "s-turn7", "不得投递给新目标的正文"));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        let outcome = flush_one_scripted(&st, "s-turn7", true, mode);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_TARGET_CHANGED.to_string()),
+            "目标 pid 变化 → Held"
+        );
+        assert!(
+            inj.recorded().is_empty(),
+            "目标已变 → 正文零注入（实际 {:?}）",
+            inj.recorded()
+        );
+        assert_eq!(inj.ops(), vec!["key:esc".to_string()]);
+        assert_eq!(
+            pending_contents(&st, "s-turn7"),
+            vec!["不得投递给新目标的正文".to_string()],
+            "Held 行保持 pending"
+        );
+    }
+
+    /// **F03 补充：屏读判停但状态仍为运行中（证据矛盾）→ Held**——状态复核是
+    /// 目标身份硬门的一部分，不因屏读单源结论而放行。
+    #[test]
+    fn interrupt_jump_still_running_status_after_stop_holds() {
+        let inj = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("s-turn8", SessionStatus::Processing, 4257)],
+            inj.clone(),
+        );
+        st.store.with(|c| enq(c, "s-turn8", "状态仍运行不得投递"));
+        // 屏读帧全部「无忙态串」，但会话状态仍是 Processing（watcher 尚未收敛）
+        let (mode, _queue) = scripted(vec![frame(real_frames::IDLE), frame(real_frames::IDLE)]);
+        let outcome = flush_one_scripted(&st, "s-turn8", true, mode);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string()),
+            "状态仍运行 → 不得视为已停"
+        );
+        assert!(inj.recorded().is_empty(), "正文零注入");
+        assert_eq!(
+            pending_contents(&st, "s-turn8"),
+            vec!["状态仍运行不得投递".to_string()]
+        );
     }
 
     /// **既有 4 条 `interrupt_jump_*` 的语义不被削弱**：空闲态 + jump（无回合可停）与
@@ -3374,7 +3658,9 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-d23jmp", SessionStatus::Processing, 85)]);
+        // F03 后运行中的 claude 插队需先证实回合已停；本测专注显式动作占位终态的
+        // 闸门语义，故用可输入态起手（显式 jump 仍消费当前终态）
+        let live = live_sessions(vec![sess("s-d23jmp", SessionStatus::Idle, 85)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -3396,7 +3682,7 @@ mod tests {
         );
         assert_eq!(fake.recorded(), vec![(85u32, "C 次条".to_string())]);
 
-        // 被插队打断的旧回合结束：同一拍不得自动派 B（C 开启的新回合未观察）
+        // 显式派发后的同一拍不得自动派 B（C 开启的新回合未被观察）
         set_status(&live, "s-d23jmp", SessionStatus::Waiting);
         assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Deferred);
         sweep_if_pending(&st);
@@ -4115,7 +4401,8 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         let now = chrono::Utc::now().timestamp_millis();
 
-        // ① 显式 claude 直发（jump=true）：提交边界必须晚于注入中启动的扫描
+        // ① 显式 claude 直发（jump=true；F03 后用可输入态——运行中的 Esc 前置
+        // 路径必须证实停止才注入，本测只钉提交边界，不承载插队硬门语义）
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fired_hook = fired.clone();
@@ -4124,7 +4411,7 @@ mod tests {
                 crate::adapter::scan_bus::set_scan_epoch_for_test(4);
             }
         }));
-        let live = live_sessions(vec![sess("s-f01expj", SessionStatus::Processing, 99)]);
+        let live = live_sessions(vec![sess("s-f01expj", SessionStatus::Idle, 99)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         let b_id = st.store.with(|c| {
             let b = enq(c, "s-f01expj", "B 首条");

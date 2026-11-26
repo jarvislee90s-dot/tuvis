@@ -1200,7 +1200,11 @@ pub async fn session_messages(
 //   GET  /session-send-info     → {injectable, reasonCode?, reason?, channels, visibility}
 //                                 （ZCode：injectable=false + officialControl + configState，不宣称已连接）
 //   GET  /session-queue         → {items:[{id,content,enqueuedAt,position}]}
-//   POST /session-queue/jump    → delivered | queued{itemId,position} | failed{error} | 400 | 404 | 403
+//   POST /session-queue/jump    → delivered | submitted | queued{itemId,position}
+//                                 | unavailable{itemId,position,reason} | failed{error}
+//                                 | 400 | 404 | 403
+//                                 （unavailable = F03 硬门：未证实原回合已停/目标已变，
+//                                  正文未注入、行保持 pending、不自动重试）
 //   POST /session-queue/retract → {ok:true} | failed{error}（守卫忙让位） | 400 | 404 | 403
 // 零污染：DB 依赖全部经 RemoteState.store（测试 = 内存库）；会话快照走注入源
 // （数据同源铁律）；注入器走 st.injector 缝（端点测试用 FakeInjector）。
@@ -1859,9 +1863,12 @@ pub async fn session_send(
                 )
             }
             // Deferred/Suspended（含守卫忙让位）：行保持 pending 等会话回来/下个跃迁，
-            // 语义即排队（Suspended 亦 queued）——回查 pending 取该条目实时位次回执
+            // 语义即排队（Suspended 亦 queued）——回查 pending 取该条目实时位次回执。
+            // F03 Held 只由 Esc 前置插队路径产出（本直发臂 jump=false 理论不可达）：
+            // 同样保留 pending → 按排队回执的穷尽性防御臂
             crate::inject::queue::FlushOutcome::Deferred
-            | crate::inject::queue::FlushOutcome::Suspended => {
+            | crate::inject::queue::FlushOutcome::Suspended
+            | crate::inject::queue::FlushOutcome::Held(_) => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -2262,6 +2269,28 @@ pub async fn session_queue_jump(
         // 为穷尽性保留）——防御性回中性 submitted，不冒充 delivered 也不冒充 failed
         crate::inject::queue::FlushOutcome::Submitted => {
             json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
+        }
+        // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：
+        // Esc 写入失败 / 等停超时 / 屏读不可用 / 无停止判据 / 目标变化 —— 正文
+        // **未注入**，行保持 pending。回执必须让前端区分「不可用/未执行」与
+        // 「失败可重试」：`unavailable` + 稳定原因码 + 实时位次，前端保留队列行、
+        // 显示原因、不自动重试（旧 delivered/queued/submitted/failed 保持兼容）
+        crate::inject::queue::FlushOutcome::Held(reason) => {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "itemId": item_id,
+                    "position": pos,
+                    "reason": reason,
+                }),
+            )
         }
         // E1① 撤回窗口防护中止：正文**未注入**（输入行有疑似被撤回的残留，注入即
         // 拼接危害）——行已 mark_failed 退出 pending，回 failed{error} 如实透出
