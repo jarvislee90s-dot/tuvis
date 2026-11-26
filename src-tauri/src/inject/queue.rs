@@ -265,22 +265,29 @@ pub(crate) fn is_forced_held_item(st: &crate::remote::server::RemoteState, item_
     forced_held_reason(st, item_id).is_some()
 }
 
-/// **单测用：清空全部进程级状态，模拟「进程重启」**。
+/// **单测用：只清掉某个队列库作用域的进程内状态，模拟「进程重启」**。
 ///
 /// 闸门表与强制 held 集都是进程内 static——真进程重启后两者归零，只有 SQLite 存活。
 /// R01 的验收要求「丢弃旧 RemoteState、以同一 store 新建 state 后行为不变」，若不
 /// 清这两张表，进程内记忆会掩盖 DB 是否真的承接了「已占位 / 待核对」语义（测试就
-/// 变成了验证内存而不是验证持久化）。仅 `cfg(test)`。
+/// 变成了验证内存而不是验证持久化）。
+///
+/// **必须按作用域清（不能 `.clear()` 全表）**：这两个 static 是进程级共享的，而
+/// `cargo test` 默认多线程并行——整表清空会把**别的测试**（各自独立的内存库作用域）
+/// 刚建立的闸门/强制 held 抹掉，造成随机假红（实测 2/80 级偶发）。作用域 key 由
+/// `GateScope` 给出，内存库只清自己的地址项，互不串扰。
 #[cfg(test)]
-pub(crate) fn reset_process_state_for_test() {
+pub(crate) fn reset_scope_state_for_test(store: &crate::remote::pairing::DeviceStore) {
+    let scope = GateScope::of(store);
+    let key = scope.key();
     TERMINAL_GATES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clear();
+        .retain(|(gate_key, _), _| *gate_key != key);
     FORCED_HELD_ITEMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clear();
+        .retain(|(held_key, _), _| *held_key != key);
 }
 
 /// 强制 held 原因码（None = 不在集合；`sent_persist_failed` 需阻断普通 jump 重试）
@@ -4159,7 +4166,9 @@ mod tests {
         sessions: LiveSessions,
         injector: std::sync::Arc<dyn Injector>,
     ) -> crate::remote::server::RemoteState {
-        reset_process_state_for_test();
+        // 只清这个队列库作用域的进程内记忆（真重启后 static 归零；但绝不整表清，
+        // 否则会抹掉并行运行的其它测试的闸门）
+        reset_scope_state_for_test(&store);
         let sessions_for_fresh = sessions.clone();
         let mut st = state_full_plain(sessions, injector);
         st.store = store;
@@ -4182,10 +4191,10 @@ mod tests {
     async fn restart_after_sent_persist_failure_does_not_resend() {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(10);
-        reset_process_state_for_test();
 
         // 共享 store（同一 SQLite；模拟同一台机器同一个库）
         let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
         let b_id = store.with(|c| enq(c, "s-r01", "B 正文已写入"));
         let c_id = store.with(|c| enq(c, "s-r01", "C 后继必须留队"));
         // mark_sent 落账失败：只阻止 sent_at 写入，recovery_reason 仍可写
@@ -4335,8 +4344,8 @@ mod tests {
     /// 行仍可见且可被显式撤回/编辑（held 可人工处理）。
     #[test]
     fn reserve_persist_failure_blocks_any_text_write() {
-        reset_process_state_for_test();
         let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
         let id = store.with(|c| enq(c, "s-r01res", "占位失败不得投递"));
         store
             .with(|c| {
@@ -4408,8 +4417,8 @@ mod tests {
     /// （或干脆不 reserve），断言立刻红。
     #[test]
     fn normal_path_reserves_before_text_and_marks_sent_after() {
-        reset_process_state_for_test();
         let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
         let id = store.with(|c| enq(c, "s-r01ok", "正常路径正文"));
         let observed = std::sync::Arc::new(std::sync::Mutex::new(None::<Option<i64>>));
         let fake = FakeInjector::ok_with_inject_hook({
@@ -4459,8 +4468,8 @@ mod tests {
     /// reserved，用户无法显式重试）。
     #[test]
     fn held_settlement_releases_reservation() {
-        reset_process_state_for_test();
         let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
         let id = store.with(|c| enq(c, "s-r01held", "硬门保留行"));
         let fake = FakeInjector::ok();
         let live = live_sessions(vec![sess("s-r01held", SessionStatus::Processing, 2604)]);
@@ -4490,8 +4499,8 @@ mod tests {
     /// 前发现无头通道）时，行必须恢复 pending 资格，不得永久 reserved。
     #[test]
     fn deferred_settlement_releases_reservation() {
-        reset_process_state_for_test();
         let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
         let id = store.with(|c| {
             inject_queue::enqueue_conn(
                 c,
