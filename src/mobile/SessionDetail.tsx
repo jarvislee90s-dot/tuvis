@@ -38,7 +38,7 @@ import ApproveCard from "./ApproveCard";
 import PlanFeedbackBar from "./PlanFeedbackBar";
 import { collapsedLabel, isProcessKind } from "./message-fold";
 import { useMessageRenderers } from "./message-render";
-import ModeBar from "./ModeBar";
+import ModeBar, { type ModeBarReceipt } from "./ModeBar";
 import SubagentChips from "./SubagentChips";
 import SubagentDetail from "./SubagentDetail";
 import SubagentList from "./SubagentList";
@@ -690,6 +690,53 @@ export default function SessionDetail({
           sessionId: session.id,
           available: previous.sessionId === session.id ? previous.available : false,
           notice,
+        };
+      }),
+    [session.id]
+  );
+  // F09（修复轮 4）：旧 ModeBar 的最近一次切档回执/在途态，同样按 sessionId 归属
+  // 存会话级。ModeBar 被 composer 工具带接管而卸载后，POST 的迟到回执仍能落到
+  // status-row（纯文本、无操作入口）；换会话或新回执才更新。
+  const [modeReceiptReport, setModeReceiptReport] = useState<{
+    sessionId: string;
+    receipt: ModeBarReceipt | null;
+    busy: boolean;
+  }>(() => ({ sessionId: session.id, receipt: null, busy: false }));
+  const currentModeReceiptReport =
+    modeReceiptReport.sessionId === session.id
+      ? modeReceiptReport
+      : { sessionId: session.id, receipt: null, busy: false };
+  const modeReceipt = currentModeReceiptReport.receipt;
+  const modeSwitchBusy = currentModeReceiptReport.busy;
+  const handleModeReceiptChange = useCallback(
+    (receipt: ModeBarReceipt | null) => {
+      // null 不清会话级回执（旧条卸载/开始新切换都不代表上一回执失效）
+      if (receipt === null) return;
+      setModeReceiptReport((previous) => {
+        if (
+          previous.sessionId === session.id &&
+          previous.receipt?.kind === receipt.kind &&
+          previous.receipt.text === receipt.text
+        ) {
+          return previous;
+        }
+        return {
+          sessionId: session.id,
+          receipt,
+          busy: previous.sessionId === session.id ? previous.busy : false,
+        };
+      });
+    },
+    [session.id]
+  );
+  const handleModeBusyChange = useCallback(
+    (busy: boolean) =>
+      setModeReceiptReport((previous) => {
+        if (previous.sessionId === session.id && previous.busy === busy) return previous;
+        return {
+          sessionId: session.id,
+          receipt: previous.sessionId === session.id ? previous.receipt : null,
+          busy,
         };
       }),
     [session.id]
@@ -2779,13 +2826,42 @@ export default function SessionDetail({
   // 「模式未知」等提示下半截被裁。状态行是常驻信息（旧模式条 / 子 agent chip /
   // 最近一次写入提示），不是可滚动的交互卡——改为 composer 上方独立常驻行；
   // conversationContent 在正文 / split / split-h / 全屏预览的对话列都渲染它。
+  // F09（修复轮 4）：旧 ModeBar 的渲染门同时决定「会话级回执」是否补显——
+  // 旧条在场时回执由 ModeBar 自己显示；旧条被工具带接管卸载后才由 status-row 接手。
+  const modeBarVisible = !appForm && (isZcodeSession || !sessionOptionsAvailable);
   const statusRow = (
     <div data-testid="status-row" className="flex shrink-0 flex-wrap items-center gap-2 px-1">
       {/* F09（修复轮 1）：初始先渲染 ModeBar；只有工具带证明「所有模式字段都能
           直接选目标档」并上报 true 才隐藏（通用终端）。ZCode 无工具带、App 形态
           走原生控件，两者行为不变。 */}
-      {!appForm && (isZcodeSession || !sessionOptionsAvailable) && (
-        <ModeBar key={`mode-${session.id}`} session={session} />
+      {modeBarVisible && (
+        <ModeBar
+          key={`mode-${session.id}`}
+          session={session}
+          onReceiptChange={handleModeReceiptChange}
+          onBusyChange={handleModeBusyChange}
+        />
+      )}
+      {/* F09（修复轮 4）：旧条在途/迟到回执的会话级补显。纯文本，不新增操作入口
+          ——POST 在旧条卸载后才返回时，用户仍能看到「切换中/失败/已切换」。 */}
+      {!modeBarVisible && modeSwitchBusy && (
+        <span data-testid="mode-switch-busy" className="text-[11px] text-[var(--mut)]">
+          {i18n.t("mobile.mode.switching")}
+        </span>
+      )}
+      {!modeBarVisible && modeReceipt !== null && (
+        <span
+          data-testid="mode-receipt-note"
+          data-kind={modeReceipt.kind}
+          role="status"
+          className={
+            modeReceipt.kind === "ok"
+              ? "text-[11px] text-emerald-600 dark:text-emerald-400"
+              : "text-[11px] text-rose-600 dark:text-rose-400"
+          }
+        >
+          {modeReceipt.text}
+        </span>
       )}
       {/* F09（修复轮 1）：收起 Sheet 后仍可见的非操作性状态（最近一次切换失败/
           结果未知/已提交待核对）。纯文本，不新增第二套操作入口；重新打开 Sheet

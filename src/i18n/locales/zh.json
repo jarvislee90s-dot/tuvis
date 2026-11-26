@@ -3373,6 +3373,7 @@
     },
     "mode": {
       "switched": "已切换",
+      "switching": "切换中…",
       "sentVerifyHint": "已发送切换，请人工核对终端模式",
       "sessionEnded": "会话已结束，请返回看板刷新",
       "noMechanism": "该工具的模式切换未实测",

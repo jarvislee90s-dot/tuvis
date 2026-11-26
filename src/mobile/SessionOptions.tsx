@@ -1416,7 +1416,13 @@ export function TerminalSessionOptions({
         const next = await fetchSessionMode(session.id);
         if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
           setView(next);
-          applied = true;
+          // F09 修复轮 4：GET 成功 ≠ 核对成功。HTTP 200 但重投影后字段 current
+          // 仍为 null（模式未知/无机制/空结构）说明权威值没落地，返回 false，
+          // 让 handleRecheck 保留既有会话级提示，不用「200」假清。
+          const projected = projectTerminalModeOptions(next, {
+            questionPending: next.questionPending,
+          });
+          applied = projected.length > 0 && projected.every((option) => option.current !== null);
         }
       } catch {
         if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {

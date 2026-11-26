@@ -35,7 +35,24 @@ import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
  * 二版用户指令：chips 高亮已承载全部状态信息，退役说明行纯文本已删——后端仍下发，
  * 前端不消费）。
  */
-export default function ModeBar({ session }: { session: { id: string } }) {
+/** F09 修复轮 4：ModeBar 最近一次切档回执（成功/失败都上报）。
+ *  旧条被 composer 工具带接管而卸载后，父层仍可在 status-row 保留该文本。 */
+export interface ModeBarReceipt {
+  kind: "ok" | "error";
+  text: string;
+}
+
+export default function ModeBar({
+  session,
+  onReceiptChange,
+  onBusyChange,
+}: {
+  session: { id: string };
+  /** 最近一次切档回执/错误（父层会话级保留；null 等价「无回执」，本组件不清旧值）。 */
+  onReceiptChange?: (receipt: ModeBarReceipt | null) => void;
+  /** 切档是否在途（旧条卸载后仍会收到 false，父层据此收起「切换中」提示）。 */
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -68,8 +85,19 @@ export default function ModeBar({ session }: { session: { id: string } }) {
   const handleSwitch = useCallback(
     async (target: MamMode, group?: ModeGroupId) => {
       setBusy(true);
+      onBusyChange?.(true);
       setError(null);
       setReceipt(null);
+      // F09 修复轮 4：回执直接上报（不走 effect）——旧条可能在本 POST 返回前被
+      // composer 工具带接管卸载，effect 不会再有机会跑；父层会话级状态仍能收到。
+      const reportError = (text: string) => {
+        setError(text);
+        onReceiptChange?.({ kind: "error", text });
+      };
+      const reportReceipt = (text: string, kind: "ok" | "error") => {
+        setReceipt(text);
+        onReceiptChange?.({ kind, text });
+      };
       const pairingEpochAtStart = currentPairingEpoch();
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
@@ -88,7 +116,7 @@ export default function ModeBar({ session }: { session: { id: string } }) {
             // wire 对位：observed（核验末拍屏读档）有值也不改本地状态——卡面以
             // 重拉 GET 为准。2026-10-10 用户指令后「已在目标档（零投递）」态已
             // 不存在（点切换必然发键），hint 只剩命中/不符/未生效三态。
-            setReceipt(res.hint ?? i18n.t("mobile.mode.switched"));
+            reportReceipt(res.hint ?? i18n.t("mobile.mode.switched"), "ok");
             try {
               setView(await fetchSessionMode(session.id));
             } catch {
@@ -98,22 +126,22 @@ export default function ModeBar({ session }: { session: { id: string } }) {
             // 红线 4：不假装成功——原样透出后端 hint（含「预期/实际」或「请人工核对」）。
             // T5：observed 非空且 verified=false 时，后端 hint 已含「屏已切换至 X
             // （预期 Y）」——这里只透传，**不重复拼接** observed 的档名。
-            setReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"));
+            reportReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"), "error");
           }
         } else {
-          setError(formatInvokeError(res.error, i18n.t));
+          reportError(formatInvokeError(res.error, i18n.t));
         }
       } catch (e) {
         if (e instanceof ApiError) {
           if (e.status === 404 && e.data?.error === "no_session") {
-            setError(i18n.t("mobile.mode.sessionEnded"));
+            reportError(i18n.t("mobile.mode.sessionEnded"));
           } else if (e.status === 409 && e.data?.error === "no_mechanism") {
-            setError(i18n.t("mobile.mode.noMechanism"));
+            reportError(i18n.t("mobile.mode.noMechanism"));
           } else if (e.status === 409 && e.data?.error === "blocked_by_dialog") {
             // 丁T3 §2.7 对话框在场红线（裁8/9，问题 5）：控制类注入被拒——后端
             // 屏读见编号选项对话框，切换键/斜杠命令会落进对话框（实机连点 17 次
             // 全变「选第一项」）。文案用后端下发的 reason（单一来源），缺省给同义兜底
-            setError(
+            reportError(
               typeof e.data?.reason === "string"
                 ? e.data.reason
                 : i18n.t("mobile.mode.blockedByDialog")
@@ -121,7 +149,7 @@ export default function ModeBar({ session }: { session: { id: string } }) {
           } else if (e.status === 409 && e.data?.error === "blocked_by_question") {
             // E3② 待决拦截（硬）：kimi 问答待决时切档注入（含回车）会误选答案——
             // 后端整条拒绝；文案用后端 reason（单一来源）
-            setError(
+            reportError(
               typeof e.data?.reason === "string"
                 ? e.data.reason
                 : i18n.t("mobile.mode.blockedByQuestion")
@@ -131,18 +159,19 @@ export default function ModeBar({ session }: { session: { id: string } }) {
             // 通道（开发中）——后端在屏读与注入之前整条拒绝。取值逻辑走单点
             // [`appFormPendingCopy`]（reason 优先、常量兜底，与问答/审批侧**同一实现**）。
             // 不消费这条码的话用户只会看到「session-mode/switch 409」这种无意义串
-            setError(appFormPendingCopy(e));
+            reportError(appFormPendingCopy(e));
           } else {
-            setError(formatInvokeError(e.message, i18n.t));
+            reportError(formatInvokeError(e.message, i18n.t));
           }
         } else {
-          setError(String(e));
+          reportError(String(e));
         }
       } finally {
         setBusy(false);
+        onBusyChange?.(false);
       }
     },
-    [session.id, hasServerGroups]
+    [session.id, hasServerGroups, onReceiptChange, onBusyChange]
   );
 
   // 未就绪 / 拉取失败 / 无实测机制：不渲染

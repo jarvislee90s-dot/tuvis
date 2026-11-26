@@ -826,3 +826,27 @@ describe("Task 15 止血门：app_form_pending 分诊", () => {
     expect(err.textContent).not.toContain("409");
   });
 });
+
+// F09 修复轮 4：旧条回执必须能上报给会话级容器（旧条被工具带接管卸载后仍可见）。
+describe("F09 修复轮 4：切档回执上报", () => {
+  it("切档在途/失败通过 onBusyChange / onReceiptChange 上报", async () => {
+    routes.mode = codexTwoAxis();
+    routes.switchStatus = 409;
+    routes.switchBody = { error: "blocked_by_dialog", reason: "终端有待决对话框" };
+    installFetch();
+    const busy: boolean[] = [];
+    const receipts: Array<{ kind: "ok" | "error"; text: string } | null> = [];
+    render(
+      <ModeBar
+        session={{ id: "rb1" }}
+        onBusyChange={(value) => busy.push(value)}
+        onReceiptChange={(receipt) => receipts.push(receipt)}
+      />
+    );
+
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await flushAsync();
+    expect(busy).toEqual([true, false]);
+    expect(receipts.at(-1)).toEqual({ kind: "error", text: "终端有待决对话框" });
+  });
+});

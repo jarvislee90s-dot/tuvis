@@ -130,6 +130,14 @@ interface Routes {
   /** F09 修复轮 2：一次 switch 之后，GET /session-mode 一律失败（重新核对失败
    *  不得清空提示）。 */
   sessionModeFailAfterSwitch?: boolean;
+  /** F09 修复轮 4：按调用序号返回的 /session-mode 载荷（元素可为 Promise 以制造
+   *  「ModeBar 先渲染、工具带后到」的接管时序）。 */
+  sessionModeResponses?: Array<SessionModeView | Promise<SessionModeView>>;
+  /** F09 修复轮 4：为 /session-mode GET 加闸（控制重新核对在途/结束的断言时机）。 */
+  sessionModeGate?: Promise<void>;
+  /** F09 修复轮 4：为 /session-mode/switch POST 加闸（旧条先发请求，工具带先接管，
+   *  POST 迟到返回）。 */
+  modeSwitchGate?: Promise<void>;
 }
 
 let routes: Routes;
@@ -160,6 +168,17 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+
+/** 手动可控 Promise（挂起/放行在途请求，锁 F09 接管时序）。 */
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 /** 按 URL 分路的 fetch stub，返回 mock 供断言调用参数 */
 function installFetch() {
@@ -264,6 +283,7 @@ function installFetch() {
     }
     if (url.includes("/session-mode/switch")) {
       modeSwitchCalls += 1;
+      if (routes.modeSwitchGate !== undefined) await routes.modeSwitchGate;
       return new Response(
         JSON.stringify(routes.modeSwitch?.body ?? { status: "key_sent", verified: true }),
         { status: routes.modeSwitch?.status ?? 200 }
@@ -273,22 +293,26 @@ function installFetch() {
       // F09：TerminalSessionOptions 与 ModeBar 共用 GET；第 N 个请求可注入失败以覆盖
       // 「工具带读不到 → 回退旧 ModeBar」的降级路径（ModeBar 先挂载占前面的调用）。
       sessionModeCalls += 1;
+      if (routes.sessionModeGate !== undefined) await routes.sessionModeGate;
       if (routes.sessionModeFailAt !== undefined && sessionModeCalls === routes.sessionModeFailAt) {
         return new Response("boom", { status: 500 });
       }
       if (modeSwitchCalls > 0 && routes.sessionModeFailAfterSwitch) {
         return new Response("boom", { status: 500 });
       }
+      const sequenced = routes.sessionModeResponses?.[sessionModeCalls - 1];
       const sessionMode =
-        modeSwitchCalls > 0 && routes.sessionModeAfterSwitch !== undefined
-          ? routes.sessionModeAfterSwitch
-          : (routes.sessionMode ?? {
-              tool: "claude",
-              current: null,
-              currentLabel: null,
-              readback: false,
-              switchKind: "unsupported",
-            });
+        sequenced !== undefined
+          ? await sequenced
+          : modeSwitchCalls > 0 && routes.sessionModeAfterSwitch !== undefined
+            ? routes.sessionModeAfterSwitch
+            : (routes.sessionMode ?? {
+                tool: "claude",
+                current: null,
+                currentLabel: null,
+                readback: false,
+                switchKind: "unsupported",
+              });
       return new Response(JSON.stringify(sessionMode), { status: 200 });
     }
     if (url.includes("/session-subagent-messages")) {
@@ -3695,6 +3719,59 @@ describe("F09 会话选项单入口", () => {
     );
   });
 
+  it.each([
+    [
+      "失败",
+      { status: 409, body: { error: "blocked_by_dialog", reason: "接管后迟到的失败回执" } },
+      "error",
+      "接管后迟到的失败回执",
+    ],
+    [
+      "成功",
+      { body: { status: "key_sent", verified: true, hint: "接管后迟到的切换回执" } },
+      "ok",
+      "接管后迟到的切换回执",
+    ],
+  ] as const)(
+    "旧 ModeBar POST 在途 → 工具带接管 → POST %s回执仍显示在 status-row",
+    async (_label, modeSwitch, kind, text) => {
+      installFetch();
+      routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+      routes.sessionMode = kimiDirectView();
+      const toolStripGate = deferred<SessionModeView>();
+      // 第 1 次 GET = 旧 ModeBar（toggle 视图）；第 2 次 = 工具带（后到 → 接管）
+      routes.sessionModeResponses = [codexToggleView(), toolStripGate.promise];
+      const switchGate = deferred<void>();
+      routes.modeSwitchGate = switchGate.promise;
+      routes.modeSwitch = modeSwitch;
+      render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
+
+      // 旧条先加载并发出切换 POST（POST 被闸住，芯片进入 disabled）
+      const toggleChip = await screen.findByTestId("mode-switch-mode-default");
+      fireEvent.click(toggleChip);
+      await waitFor(() => expect(toggleChip).toBeDisabled());
+
+      // 工具带 GET 后到：接管 → 旧条卸载，但 POST 仍在途
+      await act(async () => {
+        toolStripGate.resolve(kimiDirectView());
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+      expect(await screen.findByTestId("session-options-summary")).toBeVisible();
+      expect(await screen.findByTestId("mode-switch-busy")).toBeVisible();
+
+      // POST 迟到返回：回执必须落到 status-row（不随旧条卸载丢失）
+      await act(async () => {
+        switchGate.resolve();
+        await Promise.resolve();
+      });
+      const receipt = await screen.findByTestId("mode-receipt-note");
+      expect(receipt).toHaveTextContent(text);
+      expect(receipt.getAttribute("data-kind")).toBe(kind);
+      await waitFor(() => expect(screen.queryByTestId("mode-switch-busy")).toBeNull());
+    }
+  );
+
   it("重新核对 GET 失败：不清除最近一次状态提示", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
@@ -3717,16 +3794,61 @@ describe("F09 会话选项单入口", () => {
 
     // 之后的核对 GET 全部失败：核对未成功，提示不得被清空
     routes.sessionModeFailAfterSwitch = true;
-    const modeGets = () =>
-      fetchMock.mock.calls.filter((call) => String(call[0]).includes("/session-mode")).length;
-    const before = modeGets();
-    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
-    await waitFor(() => expect(modeGets()).toBeGreaterThan(before));
-    await waitFor(() =>
-      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent(
-        "终端有待决对话框"
-      )
+    const gate = deferred<void>();
+    routes.sessionModeGate = gate.promise;
+    const recheck = within(sheet).getByTestId("session-options-recheck");
+    fireEvent.click(recheck);
+    // 等在途态出现（核对确实开始）后再放行，最后等核对结束再断言
+    await waitFor(() => expect(recheck).toHaveTextContent("核对中…"));
+    await act(async () => {
+      gate.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(recheck).toHaveTextContent("重新核对"));
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent(
+      "终端有待决对话框"
     );
+    expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
+  });
+
+  it("重新核对 HTTP 200 但 current 仍 null：不清会话级提示", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = kimiDirectView();
+    routes.modeSwitch = {
+      status: 409,
+      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+    };
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
+
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    expect(await within(sheet).findByTestId("session-options-status")).toHaveTextContent(
+      "终端有待决对话框"
+    );
+
+    // 核对 GET 返回 200，但载荷 current 仍 null（模式未知）——不是「已核对成功」
+    routes.sessionModeAfterSwitch = claudeUnknownView();
+    const gate = deferred<void>();
+    routes.sessionModeGate = gate.promise;
+    const recheck = within(sheet).getByTestId("session-options-recheck");
+    fireEvent.click(recheck);
+    await waitFor(() => expect(recheck).toHaveTextContent("核对中…"));
+    await act(async () => {
+      gate.resolve();
+      await Promise.resolve();
+    });
+
+    // 工具带因 unknown 不可替代而退场，旧条回场；会话级提示不得被 200 假清
+    await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(
+      within(screen.getByTestId("status-row")).getByTestId("mode-unknown-hint-mode")
+    ).toBeVisible();
     expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
   });
 

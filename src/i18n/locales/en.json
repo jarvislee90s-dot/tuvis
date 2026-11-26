@@ -3373,6 +3373,7 @@
     },
     "mode": {
       "switched": "Switched",
+      "switching": "Switching…",
       "sentVerifyHint": "Switch keys sent — verify the terminal mode manually",
       "sessionEnded": "The session has ended — return to the board and refresh",
       "noMechanism": "Mode switching is unverified for this tool",
