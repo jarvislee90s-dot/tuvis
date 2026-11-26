@@ -87,6 +87,12 @@ interface Routes {
   /** 发送能力探测（MessageComposer 挂载即拉）：可注入态夹具。
    *  组件在 infoReady 前 / sendInfo 为 null 时自隐——缺省给可注入，使 composer 渲染 */
   sendInfo?: { injectable: boolean; channels: string[]; visibility: string };
+  /** F09 修复轮 1：send-info 拉取失败（composer 自隐 → 工具带不挂载；ModeBar 必须
+   *  仍是唯一入口）。 */
+  sendInfoFails?: boolean;
+  /** F09 修复轮 1：/session-mode/switch 回执（缺省 key_sent + verified；可注入失败
+   *  以覆盖「收起 Sheet 后保留状态提示」）。 */
+  modeSwitch?: { status?: number; body?: unknown };
   /** 审批选项卡数据源（ApproveCard 挂载即拉）：available 为假时卡自隐——
    *  分屏挂载断言需给 available=true，否则断言的是「卡自隐」而非「没挂载」 */
   approveOptions?: {
@@ -115,8 +121,9 @@ interface Routes {
   /** F09：/session-mode 数据源（TerminalSessionOptions 与 ModeBar 共用）。
    *  缺省 unsupported：工具带无选项、ModeBar 自隐——既有用例行为不变。 */
   sessionMode?: SessionModeView;
-  /** F09：首次 /session-mode 请求失败（模拟工具带读不到 → 回退旧 ModeBar 的降级）。 */
-  sessionModeFailFirst?: boolean;
+  /** F09：第 N 次 /session-mode 请求失败（1-based；模拟工具带读不到 → 回退旧
+   *  ModeBar 的降级。ModeBar 先挂载会占用前面的调用）。 */
+  sessionModeFailAt?: number;
 }
 
 let routes: Routes;
@@ -188,6 +195,7 @@ function installFetch() {
     if (url.includes("/session-send-info")) {
       // MessageComposer 挂载即拉；缺省给可注入，使分屏态 composer 真正渲染出来
       // （sendInfo 为 null 时组件自隐，会把「分屏有没有挂载」的断言变成假阴性）
+      if (routes.sendInfoFails) return new Response("boom", { status: 500 });
       return new Response(
         JSON.stringify(
           routes.sendInfo ?? { injectable: true, channels: ["tmux"], visibility: "realtime" }
@@ -248,13 +256,16 @@ function installFetch() {
       return new Response(JSON.stringify({ subagents: routes.subagents ?? [] }), { status: 200 });
     }
     if (url.includes("/session-mode/switch")) {
-      return new Response(JSON.stringify({ status: "key_sent", verified: true }), { status: 200 });
+      return new Response(
+        JSON.stringify(routes.modeSwitch?.body ?? { status: "key_sent", verified: true }),
+        { status: routes.modeSwitch?.status ?? 200 }
+      );
     }
     if (url.includes("/session-mode")) {
-      // F09：TerminalSessionOptions 与 ModeBar 共用 GET；首个请求可注入失败以覆盖
-      // 「工具带读不到 → 回退旧 ModeBar」的降级路径。
+      // F09：TerminalSessionOptions 与 ModeBar 共用 GET；第 N 个请求可注入失败以覆盖
+      // 「工具带读不到 → 回退旧 ModeBar」的降级路径（ModeBar 先挂载占前面的调用）。
       sessionModeCalls += 1;
-      if (routes.sessionModeFailFirst && sessionModeCalls === 1) {
+      if (routes.sessionModeFailAt !== undefined && sessionModeCalls === routes.sessionModeFailAt) {
         return new Response("boom", { status: 500 });
       }
       return new Response(
@@ -3315,10 +3326,58 @@ describe("R16 Codex App 来源路由", () => {
 });
 
 // F09：手机只保留一套会话选项入口（composer 工具带 vs 旧 ModeBar）
+// 修复轮 1：step/只读载荷不得被工具带伪装成「选目标档」；初始先渲染 ModeBar。
 // ============================================================
 describe("F09 会话选项单入口", () => {
-  /** 单轴 claude 视图：工具带有一条可编辑「模式」字段（摘要文本 = 默认）。 */
-  function claudeModeView(): SessionModeView {
+  /** codex 二维视图：模式 toggle + 权限 picker，均 step=false——所有字段都能按
+   *  用户选择的目标档直接执行/核验，属可等价替代旧 ModeBar 的载荷。 */
+  function codexDirectView(): SessionModeView {
+    return {
+      tool: "codex",
+      current: "plan",
+      currentLabel: "计划",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "twoAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "toggle",
+          current: "plan",
+          currentLabel: "计划",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "操作", selectable: true },
+            { mode: "plan", label: "计划", selectable: true },
+          ],
+          legacy: [],
+        },
+        {
+          id: "permission",
+          label: "权限",
+          step: false,
+          readback: true,
+          layout: "picker",
+          current: "default",
+          currentLabel: "默认",
+          currentSource: "screen",
+          tiers: [
+            { mode: "readOnly", label: "只读", selectable: true },
+            { mode: "default", label: "默认", selectable: true },
+            { mode: "acceptEdits", label: "自动审批", selectable: true },
+            { mode: "bypass", label: "完全信任", selectable: true },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  /** claude 真实单轴：step=true（shift+tab 一步一档，目标档不参与按键构造）。 */
+  function claudeStepView(): SessionModeView {
     return {
       tool: "claude",
       current: "default",
@@ -3345,28 +3404,153 @@ describe("F09 会话选项单入口", () => {
     };
   }
 
-  it("通用终端 + /session-mode 有选项：只出现新工具带摘要，不叠加 ModeBar", async () => {
+  /** 旧后端兼容载荷：无 groups + switchKind=shiftTab（前端合成 step 组）。 */
+  function claudeLegacyStepView(): SessionModeView {
+    return {
+      tool: "claude",
+      current: "default",
+      currentLabel: "默认",
+      readback: true,
+      switchKind: "shiftTab",
+    };
+  }
+
+  /** 只读载荷：非 step，但只有一个可选档（choices<2 → 只读，不能选目标档）。 */
+  function claudeReadOnlyView(): SessionModeView {
+    return {
+      tool: "claude",
+      current: "default",
+      currentLabel: "默认",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "tiers",
+          current: "default",
+          currentLabel: "默认",
+          tiers: [{ mode: "default", label: "默认", selectable: true }],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  /** 当前档未知：非 step，但 current=null（unavailable，不可替代旧条）。 */
+  function claudeUnknownView(): SessionModeView {
+    return {
+      tool: "claude",
+      current: null,
+      currentLabel: null,
+      readback: false,
+      switchKind: "shiftTab",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: false,
+          layout: "tiers",
+          current: null,
+          currentLabel: null,
+          tiers: [
+            { mode: "default", label: "默认", selectable: true },
+            { mode: "plan", label: "计划", selectable: true },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  it("可等价工具（codex 两轴直达）：只有新工具带摘要，不再叠加 ModeBar", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = claudeModeView();
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    routes.sessionMode = codexDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
 
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary).toBeVisible();
-    expect(summary.textContent).toContain("默认");
-    // 旧可操作模式条是第二套入口——工具带可用时不得渲染
-    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    expect(summary.textContent).toContain("计划");
+    // 旧可操作模式条是第二套入口——工具带可等价替代时不得渲染（等 true 上报落地）
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
     // 发送主位仍在且语义不变（通用终端主位 = 发送，不是终止）
     expect(screen.getByTestId("composer-send")).toBeVisible();
+  });
+
+  it("Claude step 视图即使写入可成功返回也不提供目标档下拉（防操作丢失）", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = claudeStepView();
+    // step 写入的最终落点由环序决定；即便 switch 端点回 key_sent+verified，
+    // 新工具带也不得把「计划/默认」渲染成可选目标（选了也可能切到反向档）。
+    routes.modeSwitch = { body: { status: "key_sent", verified: true } };
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    const modeBar = await screen.findByTestId("mode-bar");
+    expect(modeBar).toBeTruthy();
+    // 旧条保留自己的单步语义（切换模式 = shift+tab 一次）
+    expect(screen.getByTestId("mode-switch-next-mode")).toBeVisible();
+    expect(screen.queryByTestId("session-options")).toBeNull();
+    expect(screen.queryByTestId("session-options-summary")).toBeNull();
+  });
+
+  it("旧后端 shiftTab-only 兼容载荷：ModeBar 作为唯一入口", async () => {
+    installFetch();
+    routes.sessionMode = claudeLegacyStepView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(screen.getByTestId("mode-switch-next-mode")).toBeVisible();
+    expect(screen.queryByTestId("session-options")).toBeNull();
+  });
+
+  it("只读载荷（无目标可选）：ModeBar 保留，工具带不替代", async () => {
+    installFetch();
+    routes.sessionMode = claudeReadOnlyView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(screen.queryByTestId("session-options")).toBeNull();
+    expect(screen.queryByTestId("session-options-summary")).toBeNull();
+  });
+
+  it("当前档未知：ModeBar 保留并在 status-row 显示未知提示，不出现工具带", async () => {
+    installFetch();
+    routes.sessionMode = claudeUnknownView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(
+      within(screen.getByTestId("status-row")).getByTestId("mode-unknown-hint-mode")
+    ).toBeVisible();
+    expect(screen.queryByTestId("session-options")).toBeNull();
+  });
+
+  it("send-info 失败导致 composer 不挂载：ModeBar 仍在，不出现空窗", async () => {
+    installFetch();
+    routes.sendInfoFails = true;
+    routes.sessionMode = codexDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+
+    // 工具带随 composer 一起不挂载 → 没有任何 true 上报，旧条必须仍在场
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("composer-input")).toBeNull());
+    expect(screen.queryByTestId("session-options")).toBeNull();
   });
 
   it("工具带读不到选项：ModeBar 作为唯一入口降级出现，不出现新摘要", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = claudeModeView();
-    // 首个 /session-mode（工具带）失败 → 工具带无选项；ModeBar 的后续请求成功
-    routes.sessionModeFailFirst = true;
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    routes.sessionMode = codexDirectView();
+    // ModeBar 先挂载占第 1 次 GET；工具带的第 2 次 GET 失败 → 无选项
+    routes.sessionModeFailAt = 2;
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
 
     const modeBar = await screen.findByTestId("mode-bar");
     expect(modeBar).toBeTruthy();
@@ -3375,12 +3559,44 @@ describe("F09 会话选项单入口", () => {
     expect(screen.getByTestId("composer-send")).toBeVisible();
   });
 
+  it("切换失败后收起 Sheet：status-row 保留提示，重新打开不清空", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = codexDirectView();
+    routes.modeSwitch = {
+      status: 409,
+      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+    };
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+
+    await screen.findByTestId("session-options-summary");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("终端有待决对话框");
+
+    // 收起 Sheet：非操作性失败提示必须仍在 status-row 可见
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("session-options-sheet")).toBeNull());
+    const notice = await screen.findByTestId("session-options-notice");
+    expect(notice).toHaveTextContent("终端有待决对话框");
+
+    // 重新打开：提示不被清空（同一状态源，不是 Sheet 内部临时态）
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    await screen.findByTestId("session-options-sheet");
+    expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
+  });
+
   it.each([320, 360])("窄屏 %ipx：只有一行工具带摘要，没有第二行模式条", async (width) => {
     Object.defineProperty(window, "innerWidth", { value: width, configurable: true });
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = claudeModeView();
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    routes.sessionMode = codexDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
 
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary).toBeVisible();
@@ -3388,7 +3604,7 @@ describe("F09 会话选项单入口", () => {
     expect(screen.getAllByTestId("session-options-summary")).toHaveLength(1);
     expect(screen.getByTestId("composer-toolbar")).toContainElement(summary);
     expect(screen.getAllByTestId("session-options")).toHaveLength(1);
-    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
     // jsdom 无布局引擎，scrollWidth 恒 0——无法在这里伪造真实横向溢出数值；
     // 无第二行入口 + 摘要单份 + 主位仍在，是组件层能锁定的口径。
     expect(screen.getByTestId("composer-send")).toBeVisible();

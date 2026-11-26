@@ -1148,7 +1148,7 @@ describe("SessionOptions：终端适配器", () => {
     expect(status).toHaveTextContent("终端有待决对话框");
   });
 
-  it("F09：可用性上报——有可显示选项 true，disabled/无选项 false", async () => {
+  it("F09：可用性上报——有可等价编辑选项 true，disabled/无选项 false", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/session-mode")) return json(codexView());
@@ -1177,6 +1177,73 @@ describe("SessionOptions：终端适配器", () => {
       />
     );
     await waitFor(() => expect(disabledSeen.at(-1)).toBe(false));
+  });
+
+  it("F09：step（shift+tab 单步）不可替代——写入可成功返回也不渲染目标档下拉", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // 即便写入端点会回成功，step 的落点由环序决定，不能把档位渲染成「目标选择」
+      if (url.includes("/session-mode/switch")) {
+        return json({ status: "key_sent", verified: true });
+      }
+      if (url.includes("/session-mode")) return json(opencodeSingleAxis());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const seen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "opencode" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await waitFor(() => expect(seen.at(-1)).toBe(false));
+    expect(screen.queryByTestId("session-options")).toBeNull();
+    expect(screen.queryByTestId("session-options-summary")).toBeNull();
+  });
+
+  it("F09：只读载荷不可替代——无目标可选时上报 false 且不渲染入口", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          return json({
+            tool: "claude",
+            current: "default",
+            currentLabel: "默认",
+            readback: true,
+            switchKind: "slashCommand",
+            structure: "singleAxis",
+            groups: [
+              {
+                id: "mode",
+                label: "模式",
+                step: false,
+                readback: true,
+                layout: "tiers",
+                current: "default",
+                currentLabel: "默认",
+                tiers: [{ mode: "default", label: "默认", selectable: true }],
+                legacy: [],
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    const seen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "claude" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await waitFor(() => expect(seen.at(-1)).toBe(false));
+    expect(screen.queryByTestId("session-options")).toBeNull();
   });
 
   it("F09：/session-mode 无可用机制（structure=none）→ 上报 false", async () => {

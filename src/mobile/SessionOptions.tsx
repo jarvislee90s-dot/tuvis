@@ -95,6 +95,9 @@ export interface SessionOptionsSlotProps {
   onOpen?: () => void | Promise<void>;
   /** 按当前草案重算字段：可用性与候选值随 provider/model 联动。 */
   optionsForDraft?: (draft: Readonly<Record<string, string>>) => readonly SessionOption[];
+  /** F09：最近一次非操作性状态透传（失败/结果未知/已提交待核对）。父层在
+   *  手机收起 Sheet 后把提示保留在 status-row；重新打开不清空。 */
+  onNoticeChange?: (notice: string | null) => void;
   className?: string;
 }
 
@@ -656,6 +659,7 @@ export default function SessionOptionsSlot({
   choicesFor,
   onOpen,
   optionsForDraft,
+  onNoticeChange,
   className,
 }: SessionOptionsSlotProps) {
   const [open, setOpen] = useState(false);
@@ -784,9 +788,10 @@ export default function SessionOptionsSlot({
     touchedKeysRef.current = new Set();
     baselineAtOpenRef.current = new Map(baselineValues);
     setDraft(initialDraft(baseEditable));
-    setOutcomes([]);
+    // F09 修复轮 1：最近一次写入结果（失败/未知/已提交待核对）**不随重新打开清空**
+    // ——它是手机收起 Sheet 后仍要保留的非操作性状态；下一次 Apply / 重新核对 /
+    // 换会话才会覆盖或清掉。
     setPendingWiden(null);
-    setNotice(null);
     setFocusKey(key);
     setOpen(true);
     if (onOpen !== undefined) void onOpen();
@@ -986,14 +991,25 @@ export default function SessionOptionsSlot({
     }
   };
 
+  // F09 修复轮 1：收起 Sheet 后仍要可见的非操作性状态（失败/结果未知优先，
+  // 其次「已提交待核对」）。重新打开不清空——由下一次 Apply / 重新核对成功 /
+  // 换会话覆盖；父层据此在 status-row 保留提示，不新增第二套操作入口。
+  const badOutcome = outcomes.find(
+    (outcome) => outcome.state === "failed" || outcome.state === "unknown"
+  );
+  const persistentNotice =
+    badOutcome !== undefined
+      ? (badOutcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown"))
+      : notice;
+  useEffect(() => {
+    onNoticeChange?.(persistentNotice ?? null);
+  }, [persistentNotice, onNoticeChange]);
+
   if (visible.length === 0) return null;
 
   const changes = collectChanges(sheetOptions, draft, baselineValues);
   const widenOption = pendingWiden === null ? null : (sheetByKey.get(pendingWiden.key) ?? null);
   const hasOutcomes = outcomes.length > 0;
-  const badOutcome = outcomes.find(
-    (outcome) => outcome.state === "failed" || outcome.state === "unknown"
-  );
   const acceptedOutcome = outcomes.find((outcome) => outcome.state === "accepted");
   const confirmedOnly = hasOutcomes && outcomes.every((outcome) => outcome.state === "confirmed");
 
@@ -1333,6 +1349,7 @@ export function TerminalSessionOptions({
   session,
   disabled = false,
   onAvailabilityChange,
+  onNoticeChange,
 }: {
   session: {
     id: string;
@@ -1342,10 +1359,14 @@ export function TerminalSessionOptions({
   };
   disabled?: boolean;
   /** F09：工具带可用性上报（父层据此收起旧 ModeBar，保证手机上只有一套会话
-   *  选项入口）。disabled / 无选项 = false，有可显示选项 = true；**加载中不裁决**
-   *  （父层以 null 表示未知，同样不渲染旧条，避免两套入口来回闪）。可选参数，
-   *  缺省零行为变化。 */
+   *  选项入口）。只有**所有模式字段都能按用户选择的目标档直接执行/核验**时才是
+   *  true；disabled / 无选项 / step（shift+tab 单步）/ 只读 / 当前档未知 = false。
+   *  **加载中不裁决**（父层保持初始 false，ModeBar 先在场，收到 true 才隐藏）。
+   *  可选参数，缺省零行为变化。 */
   onAvailabilityChange?: (available: boolean) => void;
+  /** F09 修复轮 1：最近一次非操作性状态（失败/未知/已提交待核对）透传给父层，
+   *  手机收起 Sheet 后仍可在 status-row 看到。 */
+  onNoticeChange?: (notice: string | null) => void;
 }) {
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
@@ -1415,15 +1436,29 @@ export function TerminalSessionOptions({
     questionPending: view?.questionPending,
   });
 
-  // F09：可用性上报。disabled 立即算不可用；普通加载中（ready=false）不猜——
-  // 父层保持 null（未知＝不渲染旧 ModeBar）；就绪后按「有无可显示选项」裁决。
-  const available = !disabled && ready && options.length > 0;
+  // F09 修复轮 1（Blocker）：step 组（claude/opencode 的 shift+tab 单步、以及无
+  // groups 的 shiftTab 兼容载荷）**不能**被渲染成「选目标档」下拉——写入端只发
+  // 一次 shift+tab，目标档参数不参与按键构造，选「计划」可能实际切到反向档。
+  // 同理，只读/当前档未知/被问答阻断的字段也不能替代旧条。故只有「没有 step 组
+  // 且所有字段都可编辑（已知当前档 + 至少两个可选目标）」才视为可替代；
+  // 其余一律返回 null，让旧 ModeBar 成为唯一入口（不新增第二套操作入口）。
+  const projectable =
+    view !== null && view.switchKind !== "unsupported" && view.structure !== "none";
+  const modeGroupsForView = view !== null && projectable ? modeGroups(view) : [];
+  const hasStepGroup = modeGroupsForView.some((group) => group.step);
+  const allDirectEditable =
+    options.length > 0 && options.every((option) => option.availability === "editable");
+  const substitutable = projectable && !hasStepGroup && allDirectEditable;
+
+  // 可用性上报：disabled 立即算不可用；普通加载中（ready=false）不裁决——父层
+  // 初始 false 已让 ModeBar 在场，只有收到 true 才隐藏（避免空窗）。
+  const available = !disabled && ready && substitutable;
   useEffect(() => {
     if (!disabled && !ready) return;
     onAvailabilityChange?.(available);
   }, [available, disabled, ready, onAvailabilityChange]);
 
-  if (disabled || !ready || options.length === 0) return null;
+  if (disabled || !ready || !substitutable) return null;
 
   const sessionLabel = session.title ?? session.projectName ?? session.id;
   const toolLabel = getAgentLabel(session.agentType ?? view?.tool ?? "");
@@ -1507,6 +1542,7 @@ export function TerminalSessionOptions({
       onApply={handleApply}
       onRecheck={refreshOptions}
       onOpen={refreshOptions}
+      onNoticeChange={onNoticeChange}
       className="composer-session-options"
     />
   );

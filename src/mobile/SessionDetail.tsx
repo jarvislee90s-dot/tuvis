@@ -649,20 +649,49 @@ export default function SessionDetail({
     // 换会话即失效（等新 composer 的 send-info 重报；undefined = 不猜）
     setCodexSendGate(undefined);
   }, [session.id]);
-  // F09：会话选项工具带可用性（TerminalSessionOptions 上报；按 sessionId 归属，
-  // 换会话自动回到 null＝未知）。裁决：未知按「可能有」处理 → 不渲染旧 ModeBar
-  // （否则开页先闪一条旧模式条再被工具带顶掉，正是本项要消除的双入口观感）；
-  // false（工具带无选项/不可用）→ 旧 ModeBar 作为唯一入口降级保留。
-  const [sessionOptionsAvailability, setSessionOptionsAvailability] = useState<{
+  // F09（修复轮 1）：会话选项工具带状态（可用性 + 最近一次非操作性提示），按
+  // sessionId 归属、换会话回默认。**初始 available=false**：先渲染旧 ModeBar，
+  // 只有工具带明确上报 true（且已证明能直接选目标档）才隐藏——覆盖 composer
+  // 因 send-info 失败不挂载工具带、或工具带首次 GET 挂起的情况，不留双空窗。
+  // notice 保留最近一次失败/未知/已提交待核对，手机收起 Sheet 后仍在 status-row 可见。
+  const [sessionOptionsReport, setSessionOptionsReport] = useState<{
     sessionId: string;
     available: boolean;
-  } | null>(null);
-  const sessionOptionsAvailable =
-    sessionOptionsAvailability !== null && sessionOptionsAvailability.sessionId === session.id
-      ? sessionOptionsAvailability.available
-      : null;
+    notice: string | null;
+  }>(() => ({ sessionId: session.id, available: false, notice: null }));
+  const currentSessionOptionsReport =
+    sessionOptionsReport.sessionId === session.id
+      ? sessionOptionsReport
+      : { sessionId: session.id, available: false, notice: null };
+  const sessionOptionsAvailable = currentSessionOptionsReport.available;
+  const sessionOptionsNotice = currentSessionOptionsReport.notice;
   const handleSessionOptionsAvailabilityChange = useCallback(
-    (available: boolean) => setSessionOptionsAvailability({ sessionId: session.id, available }),
+    (available: boolean) =>
+      setSessionOptionsReport((previous) => {
+        // 同会话同值不造新对象（避免仅因上报时机多一次整页重渲染）
+        if (previous.sessionId === session.id && previous.available === available) {
+          return previous;
+        }
+        return {
+          sessionId: session.id,
+          available,
+          notice: previous.sessionId === session.id ? previous.notice : null,
+        };
+      }),
+    [session.id]
+  );
+  const handleSessionOptionsNoticeChange = useCallback(
+    (notice: string | null) =>
+      setSessionOptionsReport((previous) => {
+        if (previous.sessionId === session.id && previous.notice === notice) {
+          return previous;
+        }
+        return {
+          sessionId: session.id,
+          available: previous.sessionId === session.id ? previous.available : false,
+          notice,
+        };
+      }),
     [session.id]
   );
   // F8/R6：send-info 外部刷新信号——三类**后端真实状态变化**都推进此 tick，
@@ -2748,11 +2777,23 @@ export default function SessionDetail({
           观察台 T5：chip 改纯展示，名单由上方 subagentList 单一数据源下发
           （拉取不再自持），点击直达详情对话框（§二.4）。 */}
       <div data-testid="status-row" className="flex flex-wrap items-center gap-2">
-        {/* F09：通用终端的会话选项已由 composer 工具带承载（可用/未知时）→ 不再
-            叠加旧可操作模式条；仅当工具带明确不可用/无选项时保留 ModeBar 作为
-            唯一旧入口。ZCode 无工具带、App 形态走原生控件，两者行为不变。 */}
-        {!appForm && (isZcodeSession || sessionOptionsAvailable === false) && (
+        {/* F09（修复轮 1）：初始先渲染 ModeBar；只有工具带证明「所有模式字段都能
+            直接选目标档」并上报 true 才隐藏（通用终端）。ZCode 无工具带、App 形态
+            走原生控件，两者行为不变。 */}
+        {!appForm && (isZcodeSession || !sessionOptionsAvailable) && (
           <ModeBar key={`mode-${session.id}`} session={session} />
+        )}
+        {/* F09（修复轮 1）：收起 Sheet 后仍可见的非操作性状态（最近一次切换失败/
+            结果未知/已提交待核对）。纯文本，不新增第二套操作入口；重新打开 Sheet
+            不清空（由 Slot 的持久状态源保持）。 */}
+        {sessionOptionsNotice !== null && (
+          <span
+            data-testid="session-options-notice"
+            role="status"
+            className="text-[11px] text-amber-700 dark:text-amber-400"
+          >
+            {sessionOptionsNotice}
+          </span>
         )}
         {session.status !== "finished" && (
           <SubagentChips
@@ -2802,6 +2843,7 @@ export default function SessionDetail({
         turnControl={appForm ? codexTurnControl : undefined}
         showSessionOptions
         onSessionOptionsAvailabilityChange={handleSessionOptionsAvailabilityChange}
+        onSessionOptionsNoticeChange={handleSessionOptionsNoticeChange}
       />
     );
 
