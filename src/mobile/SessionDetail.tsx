@@ -2770,39 +2770,48 @@ export default function SessionDetail({
           <QuestionCard key={`question-${session.id}`} session={session} fontScale={fontScale} />
         )
       )}
+    </div>
+  );
+
+  // ===== F09 修复轮 3：状态行移出 card-dock 滚动容器 =====
+  // 360 真机复验：card-dock 是 max-h-[35dvh] + overflow-y-auto 的可滚区，问答卡
+  // 把状态行挤到可视区外（实测 status-row bottom 641.5 > dock bottom 631），
+  // 「模式未知」等提示下半截被裁。状态行是常驻信息（旧模式条 / 子 agent chip /
+  // 最近一次写入提示），不是可滚动的交互卡——改为 composer 上方独立常驻行；
+  // conversationContent 在正文 / split / split-h / 全屏预览的对话列都渲染它。
+  const statusRow = (
+    <div data-testid="status-row" className="flex shrink-0 flex-wrap items-center gap-2 px-1">
+      {/* F09（修复轮 1）：初始先渲染 ModeBar；只有工具带证明「所有模式字段都能
+          直接选目标档」并上报 true 才隐藏（通用终端）。ZCode 无工具带、App 形态
+          走原生控件，两者行为不变。 */}
+      {!appForm && (isZcodeSession || !sessionOptionsAvailable) && (
+        <ModeBar key={`mode-${session.id}`} session={session} />
+      )}
+      {/* F09（修复轮 1）：收起 Sheet 后仍可见的非操作性状态（最近一次切换失败/
+          结果未知/已提交待核对）。纯文本，不新增第二套操作入口；重新打开 Sheet
+          不清空（由 Slot 的持久状态源保持）。 */}
+      {sessionOptionsNotice !== null && (
+        <span
+          data-testid="session-options-notice"
+          role="status"
+          className="text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {sessionOptionsNotice}
+        </span>
+      )}
       {/* 2026-10-08 子 agent chip：与 ModeBar 同一行（flex-wrap 兄弟），生命周期
           解耦——mode 视图失败/unsupported 时 chip 仍活，反之亦然（spec §6）。
           finished 不挂载（idle 不拦：claude 后台 agent 可在主会话 idle 时仍在跑）；
           其余状态的空态裁决交给数据（list 为 null/无 running 项 → 不渲染）。
           观察台 T5：chip 改纯展示，名单由上方 subagentList 单一数据源下发
           （拉取不再自持），点击直达详情对话框（§二.4）。 */}
-      <div data-testid="status-row" className="flex flex-wrap items-center gap-2">
-        {/* F09（修复轮 1）：初始先渲染 ModeBar；只有工具带证明「所有模式字段都能
-            直接选目标档」并上报 true 才隐藏（通用终端）。ZCode 无工具带、App 形态
-            走原生控件，两者行为不变。 */}
-        {!appForm && (isZcodeSession || !sessionOptionsAvailable) && (
-          <ModeBar key={`mode-${session.id}`} session={session} />
-        )}
-        {/* F09（修复轮 1）：收起 Sheet 后仍可见的非操作性状态（最近一次切换失败/
-            结果未知/已提交待核对）。纯文本，不新增第二套操作入口；重新打开 Sheet
-            不清空（由 Slot 的持久状态源保持）。 */}
-        {sessionOptionsNotice !== null && (
-          <span
-            data-testid="session-options-notice"
-            role="status"
-            className="text-[11px] text-amber-700 dark:text-amber-400"
-          >
-            {sessionOptionsNotice}
-          </span>
-        )}
-        {session.status !== "finished" && (
-          <SubagentChips
-            key={`subagents-${session.id}`}
-            list={subagentList}
-            onOpenDetail={openSubagent}
-          />
-        )}
-      </div>
+      {session.status !== "finished" && (
+        <SubagentChips
+          key={`subagents-${session.id}`}
+          list={subagentList}
+          onOpenDetail={openSubagent}
+        />
+      )}
     </div>
   );
 
@@ -3286,6 +3295,9 @@ export default function SessionDetail({
         {messageArea}
       </MessageScrollArea>
       {cardDock}
+      {/* F09 修复轮 3：状态行是 composer 上方独立常驻行，**不在 card-dock 的滚动
+          容器内**（360 实测问答卡会把状态行挤出 max-h 35dvh 可视区并裁切提示）。 */}
+      {statusRow}
       {/* 发送输入区（M7 Task 7，W4）：**全布局态挂载**（正文 / split / split-h，
           2026-09-19 用户裁决）——分屏时对话列同样可发消息；
           send-info 拉取失败时组件自静默，不影响对话渲染；钥匙口径同上。

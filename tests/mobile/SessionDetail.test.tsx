@@ -3730,6 +3730,41 @@ describe("F09 会话选项单入口", () => {
     expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
   });
 
+  it("status-row 在 card-dock 之外（常驻行，不被问答卡滚动区裁切）", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = claudeStepView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    const statusRow = await screen.findByTestId("status-row");
+    const cardDock = screen.getByTestId("card-dock");
+    // 修复轮 3：状态行是 composer 上方独立常驻行，绝不能是 card-dock 的后代
+    // （card-dock max-h 35dvh + overflow-y-auto，360 真机会把提示裁掉）。
+    expect(cardDock.contains(statusRow)).toBe(false);
+    expect(within(statusRow).getByTestId("mode-bar")).toBeVisible();
+  });
+
+  it("split/fullscreen 布局下 status-row 仍渲染且在 card-dock 之外", async () => {
+    installFetch();
+    routes.messages = [
+      msg({ seq: 0, kind: "assistant", content: "改了 /tmp/proj/src/app.rs 请看" }),
+    ];
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "fn main() {}";
+    installViewport("landscape");
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    fireEvent.click(await screen.findByTestId("file-link"));
+    expect(await screen.findByTestId("split-container")).toBeTruthy();
+    let statusRow = screen.getByTestId("status-row");
+    expect(screen.getByTestId("card-dock").contains(statusRow)).toBe(false);
+
+    fireEvent.click(screen.getByTestId("preview-toggle-fullscreen"));
+    statusRow = screen.getByTestId("status-row");
+    expect(statusRow).toBeInTheDocument();
+    expect(screen.getByTestId("card-dock").contains(statusRow)).toBe(false);
+  });
+
   it.each([320, 360])("窄屏 %ipx：只有一行工具带摘要，没有第二行模式条", async (width) => {
     Object.defineProperty(window, "innerWidth", { value: width, configurable: true });
     installFetch();
