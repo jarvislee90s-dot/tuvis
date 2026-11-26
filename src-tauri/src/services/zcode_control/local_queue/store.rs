@@ -428,6 +428,35 @@ impl SqlLocalQueueStore {
             tx.commit().map_err(|_| err())?; Ok(())
         })
     }
+    /// 插队 send 在**命令层写前**被拒（确证零帧）：把已 claim 的本地项放回
+    /// `queued`，操作按 F06 轮 2 口径落 `unknown`（需人工核对），绝不冒充失败/完成。
+    ///
+    /// 与 [`Self::mark_priority_unknown_with_failure`] 的区别：这里项已由
+    /// [`Self::claim_item`] 置为 `dispatching`，必须先原子放回待发态；同时保留
+    /// `priority_request` 让 review barrier 生效。
+    pub(crate) fn mark_priority_send_unwritten_unknown(
+        &self,
+        claim: &DispatchClaim,
+        failure: Option<StopFailure>,
+        now: i64,
+    ) -> ZResult<()> {
+        let encoded = failure.map(|failure| serde_json::json!({"stopFailure":failure}).to_string());
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        let invalid =
+            || super::super::types::ZcodeError::of(super::super::types::codes::INVALID_ACTION);
+        self.store.with(|c| {
+            let tx = c.unchecked_transaction().map_err(|_| err())?;
+            let (request_id, session): (String, String) = tx.query_row("SELECT o.request_id,q.session_id FROM zcode_queue_operations o JOIN zcode_send_queue q ON q.item_id=o.item_id WHERE o.kind='priority' AND o.send_action_id=?1 AND o.device_id=?2 AND o.device_name=?3 AND o.operation_state='in_flight' AND q.state='dispatching' AND q.dispatch_action_id=?1 AND q.priority_request=o.request_id", rusqlite::params![claim.ctx.action_id,claim.ctx.device_id,claim.ctx.device_name], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) { invalid() } else { err() })?;
+            let changed = tx.execute("UPDATE zcode_send_queue SET state='queued',item_version=item_version+1 WHERE item_id=?1 AND state='dispatching' AND dispatch_action_id=?2", rusqlite::params![claim.item_id,claim.ctx.action_id]).map_err(|_| err())?;
+            if changed != 1 { return Err(invalid()); }
+            tx.execute("UPDATE zcode_queue_operations SET operation_state='unknown',operation_receipt=?2 WHERE request_id=?1", rusqlite::params![request_id,encoded]).map_err(|_| err())?;
+            tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='unknown' WHERE session_id=?1", [&session]).map_err(|_| err())?;
+            super::super::audit::record_start_conn(&tx, now, &claim.ctx.device_id, &claim.ctx.device_name, &session, "queue_priority_unknown", "priority_unknown").map_err(|_| err())?;
+            tx.commit().map_err(|_| err())?;
+            Ok(())
+        })
+    }
     pub(crate) fn pending_priority_recovery(&self) -> ZResult<Vec<PriorityRecovery>> {
         let err =
             || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);

@@ -1088,6 +1088,7 @@ impl CommandSender {
         target: &BoundTarget,
         prepared: &PreparedSend,
         held_queue: Option<&HeldQueueChoice>,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
     ) -> PreparedResult<ActionReceipt> {
         let action = ControlAction::Send {
             session_id: target.session_id.clone(),
@@ -1128,6 +1129,15 @@ impl CommandSender {
             return Err(ZcodeError::of(codes::NOT_READY).into());
         }
         let held = resolve_held_queue(held_queue, Some(&fresh), target)?;
+        // F06 轮 2：插队发送在 reserve/发送信封前用**命令层新鲜视图**再核一次
+        // 官方队列身份（known + 有序 ID）与处置资格。期待值来自服务层同一份
+        // 动作前视图；失配按既有 BeforeWrite 收口（零 send 帧、零预留）。
+        // 手动/自动排水发送不携带期待值，契约不变。
+        if let Some(expected) = expected_queue {
+            if !expected.matches(&fresh) {
+                return Err(ZcodeError::of(codes::INVALID_ACTION).into());
+            }
+        }
         let summary = audit_summary(action.kind(), &params);
         match self
             .actions
@@ -6518,10 +6528,11 @@ mod tests {
     /// 在跑」时显式请求入队；判据不成立一律不带（交回宿主默认 startNow）。
     mod send_delivery {
         use super::*;
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::CapabilityPolicy;
 
         use crate::services::zcode_control::types::{
-            ActiveWork, CapabilityView, ControlView, QueueView, SessionView,
+            ActiveWork, CapabilityView, ControlView, QueueItemView, QueueView, SessionView,
         };
 
         /// 只实现 `session` 读的端口 fake：本组用例只关心「运行中判据」的来源。
@@ -6604,6 +6615,29 @@ mod tests {
             }
         }
 
+        /// F06 轮 2：带官方队列条目的空闲视图（非 choice 形态）。
+        fn idle_with_queue(ids: &[&str]) -> SessionView {
+            let mut view = view(Some(control(vec![])), true);
+            view.queue = QueueView {
+                known: true,
+                paused: Some(false),
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| QueueItemView {
+                        input_id: (*id).to_owned(),
+                        text: format!("queued {id}"),
+                        position: Some(index as u32),
+                        kind: Some("sendText".into()),
+                        dispatch_state: Some("queued".into()),
+                        has_attachments: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            view
+        }
+
         #[tokio::test]
         async fn prepared_dispatch_replays_and_rejects_changed_frozen_text() {
             let store = DeviceStore::memory();
@@ -6614,7 +6648,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             let receipt = sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &first, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -6625,14 +6659,14 @@ mod tests {
             assert_eq!(fake.envelope(0)["payload"]["requestedDelivery"], "startNow");
             assert_eq!(
                 sender
-                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None)
+                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None)
                     .await
                     .unwrap(),
                 receipt
             );
             let changed = freeze_send_text("Phone", "other", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None, None)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 1);
@@ -6648,23 +6682,83 @@ mod tests {
                 .with_stop(busy)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(busy_sender
-                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None, None)
                 .await
                 .is_err());
             let unavailable =
                 sender(&fake, &store).with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(unavailable
-                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None, None)
                 .await
                 .is_err());
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(disabled
-                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None)
+                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None, None)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);
             assert_eq!(row_count(&store), 0);
+        }
+
+        #[tokio::test]
+        async fn prepared_send_queue_identity_mismatch_writes_zero_frames() {
+            // 服务层复核看到 q1，命令层最终写前的新鲜视图已是 q2：按既有
+            // BeforeWrite(invalid_action) 收口，零 send 帧、零预留行。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let sessions = FakeSessions::new(Ok(idle_with_queue(&["q2"])));
+            let sender = sender(&fake, &store)
+                .with_stop(sessions)
+                .with_capabilities(CapabilityPolicy::verified_fixture());
+            let prepared = freeze_send_text("Phone", "hello", true).unwrap();
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("queue-drift"),
+                    &target(),
+                    &prepared,
+                    None,
+                    Some(&expected),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::INVALID_ACTION))
+            );
+            assert_eq!(fake.wire(), 0, "写前失配必须零 send 帧");
+            assert_eq!(row_count(&store), 0, "写前拒绝不得留下预留行");
+        }
+
+        #[tokio::test]
+        async fn prepared_send_queue_identity_match_writes_one_frame() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let sessions = FakeSessions::new(Ok(idle_with_queue(&["q1"])));
+            let sender = sender(&fake, &store)
+                .with_stop(sessions)
+                .with_capabilities(CapabilityPolicy::verified_fixture());
+            let prepared = freeze_send_text("Phone", "hello", true).unwrap();
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let receipt = sender
+                .execute_prepared_send(
+                    &ctx("queue-match"),
+                    &target(),
+                    &prepared,
+                    None,
+                    Some(&expected),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(fake.wire(), 1);
         }
 
         #[tokio::test]
@@ -6675,7 +6769,7 @@ mod tests {
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(
-                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
+                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None,None).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
             );
             assert_eq!(fake.wire(), 0);
             store.with(|c|c.execute_batch("CREATE TRIGGER synthetic_fail_result BEFORE UPDATE ON zcode_actions BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap());
@@ -6684,7 +6778,7 @@ mod tests {
                 .with_stop(idle)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(
-                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
+                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None,None).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
             );
             assert_eq!(fake.wire(), 1);
         }
@@ -6699,7 +6793,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("failed"), &target(), &first, None)
+                .execute_prepared_send(&ctx("failed"), &target(), &first, None, None)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);

@@ -854,15 +854,34 @@ impl ZcodeQueueService {
         } else {
             match self
                 .host
-                .send_prepared(
+                .send_prepared_priority(
                     &claim.ctx,
                     &claim.target,
                     &claim.prepared,
                     held_queue.as_ref(),
+                    &expected_queue,
                 )
                 .await
             {
                 Ok(r) => r,
+                // F06 轮 2：命令层在 reserve/发送信封前复核队列身份并拒绝（确证
+                // 零帧）。确认停止路径此前已停止目标回合，按 review 口径落 unknown
+                //（需人工核对），本地项原子放回 queued；绝不冒充 failed/completed。
+                // 空闲直发没有停止动作，仍走既有 SendFailed/failed 收口（那条
+                // unknown 没有 stop_reviewed 闭环，不能制造无出口的 barrier）。
+                Err(super::super::command::PreparedDispatchError::BeforeWrite(error))
+                    if stop_requested && error.is(codes::INVALID_ACTION) =>
+                {
+                    self.store.mark_priority_send_unwritten_unknown(
+                        &claim,
+                        Some(super::types::StopFailure {
+                            phase: "before_write".into(),
+                            code: error.code,
+                        }),
+                        now(),
+                    )?;
+                    return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
+                }
                 Err(error) => {
                     let (state, reason) = match error {
                         super::super::command::PreparedDispatchError::BeforeWrite(e) => {
@@ -5558,6 +5577,10 @@ mod tests {
         stop_executions: Mutex<Vec<String>>,
         send_calls: std::sync::atomic::AtomicUsize,
         sent_held: Mutex<Vec<Option<HeldQueueChoice>>>,
+        /// F06 轮 2：服务层交给插队 send 端口的队列期待值（断言 plumbing）。
+        send_expectations: Mutex<Vec<PriorityQueueExpectation>>,
+        /// F06 轮 2：模拟命令层在最终写前发现队列漂移并 BeforeWrite 拒绝。
+        send_before_write_mismatch: std::sync::atomic::AtomicBool,
     }
 
     impl QueueHostPort for TurnShapeHost {
@@ -5608,6 +5631,29 @@ mod tests {
                         input_id: "B-input".into(),
                     }),
                 })
+            })
+        }
+        fn send_prepared_priority<'a>(
+            &'a self,
+            ctx: &'a ActionContext,
+            target: &'a BoundTarget,
+            body: &'a PreparedSend,
+            held: Option<&'a HeldQueueChoice>,
+            expected_queue: &'a PriorityQueueExpectation,
+        ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
+            Box::pin(async move {
+                self.send_expectations
+                    .lock()
+                    .unwrap()
+                    .push(expected_queue.clone());
+                if self.send_before_write_mismatch.load(Ordering::SeqCst) {
+                    return Err(
+                        super::super::super::command::PreparedDispatchError::BeforeWrite(
+                            ZcodeError::of(codes::INVALID_ACTION),
+                        ),
+                    );
+                }
+                self.send_prepared(ctx, target, body, held).await
             })
         }
         fn stop<'a>(
@@ -5681,6 +5727,8 @@ mod tests {
             stop_executions: Mutex::new(vec![]),
             send_calls: std::sync::atomic::AtomicUsize::new(0),
             sent_held: Mutex::new(vec![]),
+            send_expectations: Mutex::new(vec![]),
+            send_before_write_mismatch: std::sync::atomic::AtomicBool::new(false),
         });
         let svc = Arc::new(ZcodeQueueService::new(
             store.clone(),
@@ -6155,6 +6203,54 @@ mod tests {
             "未发送的本地项必须保持待发"
         );
         assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    #[tokio::test]
+    async fn f06r2_priority_send_before_write_queue_drift_is_unknown_not_sent() {
+        // review 轮 2：服务层复核通过后、命令层最终写前发现队列已变（q1→q2）。
+        // 注入的插队 send 端口模拟命令层 BeforeWrite(invalid_action)：send 0 帧、
+        // operation unknown、本地项仍 queued；服务层确实把动作前期待值传了下来。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
+        host.send_before_write_mismatch
+            .store(true, Ordering::SeqCst);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "命令层写前拒绝必须零 send 帧"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发"
+        );
+        assert_eq!(
+            host.send_expectations.lock().unwrap().clone(),
+            vec![PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            }],
+            "服务层必须把动作前核验过的官方队列身份交给插队 send 端口"
+        );
     }
 
     #[tokio::test]

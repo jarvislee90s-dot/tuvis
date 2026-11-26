@@ -774,6 +774,7 @@ pub trait HubBackend: Send + Sync {
         _target: &'a BoundTarget,
         _body: &'a super::command::PreparedSend,
         _held: Option<&'a super::types::HeldQueueChoice>,
+        _expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async { Err(ZcodeError::of(codes::NOT_READY).into()) })
     }
@@ -1246,10 +1247,11 @@ impl HubBackend for PartsBackend {
         target: &'a BoundTarget,
         body: &'a super::command::PreparedSend,
         held: Option<&'a super::types::HeldQueueChoice>,
+        expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async move {
             self.sender
-                .execute_prepared_send(ctx, target, body, held)
+                .execute_prepared_send(ctx, target, body, held, expected_queue)
                 .await
         })
     }
@@ -2334,6 +2336,30 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
     ) -> super::command::PreparedResult<ActionReceipt> {
+        self.queue_send_prepared_with_expectation(ctx, target, body, held, None)
+            .await
+    }
+    /// 插队发送：手动/自动排水契约不变，额外把动作前已核验的官方队列身份带进
+    /// `execute_prepared_send`，由命令层在 reserve/发送信封前对命令层新鲜视图复核。
+    pub(crate) async fn queue_send_prepared_priority(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        body: &super::command::PreparedSend,
+        held: Option<&super::types::HeldQueueChoice>,
+        expected_queue: &super::local_queue::types::PriorityQueueExpectation,
+    ) -> super::command::PreparedResult<ActionReceipt> {
+        self.queue_send_prepared_with_expectation(ctx, target, body, held, Some(expected_queue))
+            .await
+    }
+    async fn queue_send_prepared_with_expectation(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        body: &super::command::PreparedSend,
+        held: Option<&super::types::HeldQueueChoice>,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+    ) -> super::command::PreparedResult<ActionReceipt> {
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
         if generation != target.generation {
@@ -2367,7 +2393,7 @@ impl ZcodeHub {
             return Err(ZcodeError::of(codes::ATTACHMENT_MISSING).into());
         }
         self.backend
-            .execute_prepared(ctx, &current, body, held)
+            .execute_prepared(ctx, &current, body, held, expected_queue)
             .await
     }
     pub(crate) async fn queue_refresh_target(&self, key: &TargetKey) -> ZResult<BoundTarget> {
@@ -5778,6 +5804,7 @@ mod tests {
             target: &'a BoundTarget,
             body: &'a super::super::command::PreparedSend,
             _held: Option<&'a super::super::types::HeldQueueChoice>,
+            _expected_queue: Option<&'a super::super::local_queue::types::PriorityQueueExpectation>,
         ) -> BoxFuture<'a, super::super::command::PreparedResult<ActionReceipt>> {
             self.prepared_texts
                 .lock()

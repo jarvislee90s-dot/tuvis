@@ -52,6 +52,22 @@ pub(crate) trait QueueHostPort: Send + Sync {
         body: &'a PreparedSend,
         held: Option<&'a HeldQueueChoice>,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>>;
+    /// 插队发送：把动作前已核验的官方队列身份带到发送端口的**最终写帧前**复核。
+    ///
+    /// 默认退化为 [`Self::send_prepared`]（仅记录调用的测试 fake 没有队列管道）；
+    /// 生产 [`super::super::hub::ZcodeHub`] 覆写为真正把期待值交给
+    /// `execute_prepared_send` 的新鲜视图复核，失配按既有 BeforeWrite 收口（零
+    /// send 帧）。手动/自动排水发送继续走 [`Self::send_prepared`]，契约不变。
+    fn send_prepared_priority<'a>(
+        &'a self,
+        ctx: &'a ActionContext,
+        target: &'a BoundTarget,
+        body: &'a PreparedSend,
+        held: Option<&'a HeldQueueChoice>,
+        _expected_queue: &'a super::types::PriorityQueueExpectation,
+    ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
+        self.send_prepared(ctx, target, body, held)
+    }
     fn stop<'a>(
         &'a self,
         ctx: &'a ActionContext,
@@ -138,6 +154,19 @@ impl QueueHostPort for super::super::hub::ZcodeHub {
         held: Option<&'a HeldQueueChoice>,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
         Box::pin(async move { self.queue_send_prepared(ctx, target, body, held).await })
+    }
+    fn send_prepared_priority<'a>(
+        &'a self,
+        ctx: &'a ActionContext,
+        target: &'a BoundTarget,
+        body: &'a PreparedSend,
+        held: Option<&'a HeldQueueChoice>,
+        expected_queue: &'a super::types::PriorityQueueExpectation,
+    ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
+        Box::pin(async move {
+            self.queue_send_prepared_priority(ctx, target, body, held, expected_queue)
+                .await
+        })
     }
     fn stop<'a>(
         &'a self,
