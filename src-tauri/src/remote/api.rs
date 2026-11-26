@@ -1805,7 +1805,38 @@ pub async fn session_send(
         // Deferred/Suspended → delivered/submitted/failed/queued/queued；守卫忙
         // 让位归 Deferred，与黄态/挂起同臂——单臂收敛（原 handler 帧守卫的
         // Some/None 双臂已删，审计 queue|ok 口径不变）
+        // **R01 修复轮 5（Important 2）**：三个「对本次条目」的终态臂（Sent /
+        // Submitted / 通用 Failed）都必须受 `owns_result` 约束。若本次 flush 实际
+        // 尝试的是更早的队首 B，那么：
+        // - 把 B 的 delivered 回给 C = 谎报 C 已送达（C 其实还在排队）；
+        // - 把 B 的 failed 回给 C = 诱导用户重发 C（而 C 从未被尝试）；
+        // - 两种都会写以 **C 的内容** 为载体的 send 成功/失败审计，污染溯源。
+        // 正确语义：C 只是正常入队 → 回 queued + 如实说明，且**不写 send 审计**
+        // （action=queue 与既有「运行中留队」同口径）。
+        let queued_receipt = |st: &Arc<RemoteState>, sid: &str, item_id: i64| {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_conn(c, sid)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "queued",
+                    "itemId": item_id,
+                    "position": pos,
+                }),
+            )
+        };
         return match outcome {
+            crate::inject::queue::FlushOutcome::Sent if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队（该次已送达）",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
             crate::inject::queue::FlushOutcome::Sent => {
                 endpoint_audit(
                     &st,
@@ -1829,6 +1860,13 @@ pub async fn session_send(
             // 消息已被 TUI 收进内部队列（已投递未确认）——不冒充 delivered（未确认
             // 落盘）也不冒充 failed（防重警示会诱导重试 = 双发）；行已 mark_sent
             // 消费退出 pending（settle 落账 result=unconfirmed），队列无残留
+            crate::inject::queue::FlushOutcome::Submitted if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队（该次已投递未确认）",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
             crate::inject::queue::FlushOutcome::Submitted => {
                 endpoint_audit(
                     &st,
@@ -1854,8 +1892,13 @@ pub async fn session_send(
             // 的行。故这里回 unavailable + itemId + 稳定原因码，让前端走与
             // reserve_persist_failed 完全相同的处置（不 upsert pending、显示原因、
             // 主动重拉 + 轮询）。
+            //
+            // **R01 修复轮 5（Important 4）**：`QUEUE_FAILED_PERSIST_FAIL`（失败状态
+            // 也写不进库）同属这一类——行既没变 failed、也没变 sent，仍是 reserved/
+            // pending，且不会轮询。若只回 failed{error}（无 itemId），前端既不知道
+            // 拉哪一条也不会轮询，行就永远不出现。同样回 unavailable + itemId。
             crate::inject::queue::FlushOutcome::Failed(e)
-                if owns_result && e.contains("QUEUE_HELD_PERSIST_FAIL") =>
+                if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL) =>
             {
                 let pos = st.store.with(|c| {
                     crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
@@ -1872,6 +1915,36 @@ pub async fn session_send(
                         "reason": crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
                     }),
                 )
+            }
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result
+                    && e.contains(crate::inject::queue::ERR_QUEUE_FAILED_PERSIST_FAIL) =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::REASON_FAILED_PERSIST_FAILED,
+                    }),
+                )
+            }
+            // 通用失败但不是本次条目（队首是更早的 B）：C 仍正常排队。
+            // **不得**把 B 的失败套给 C（那会诱导用户重发一条从未被尝试的消息），
+            // 也不得以 C 的内容写 send failed 审计。
+            crate::inject::queue::FlushOutcome::Failed(e) if !owns_result => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；该次失败原因={e}",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
             }
             // 注入/确认失败（行已 mark_failed，队列无残留——回执可重试，W1/W4）
             crate::inject::queue::FlushOutcome::Failed(e) => {

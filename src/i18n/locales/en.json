@@ -2476,6 +2476,7 @@
       "jumpUnavailableInputLineResidue": "The terminal input line appears to contain a recalled message; nothing was sent and the item stays queued (no automatic retry)",
       "jumpUnavailableHeldPersistFailed": "The held state could not be persisted; automatic sending is paused now but may not survive a restart — check the terminal manually, then retry or withdraw if needed",
       "jumpUnavailableSentPersistFailed": "The message may already have been sent, but the delivery state could not be recorded; check the terminal first — do not resend directly (withdraw and create a new message if needed)",
+      "jumpUnavailableFailedPersistFailed": "This send failed and the failure state could not be persisted; the item is still queued — check the terminal before deciding to resend or withdraw",
       "jumpUnavailableReservePersistFailed": "The dispatch reservation could not be persisted; nothing was sent and the item stays queued (you can retry later)",
       "jumpUnavailableDispatchReserved": "This item is mid-dispatch (or a previous dispatch never recorded its result); nothing was resent — retry later, or withdraw/edit it",
       "editAction": "Edit",

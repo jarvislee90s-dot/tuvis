@@ -554,6 +554,25 @@ pub const RECOVERY_REASON_SENT_PERSIST_FAILED: &str = "sent_persist_failed";
 /// 非空）。DB 不存原因列（语义唯一，不猜），前端按码出中英文文案。
 pub const RESERVED_REASON_DISPATCH_RESERVED: &str = "dispatch_reserved";
 
+// ===== 错误文案的**共享前缀常量**（R01 修复轮 5，Minor）=====
+//
+// 端点需要用错误文案判断「这是哪一类失败」（例如 `QUEUE_HELD_PERSIST_FAIL` 要回
+// 带 itemId 的 unavailable 而不是普通 failed）。原先各处写字符串字面量匹配，
+// 一旦有人改文案就会**静默退化**成普通 failed（前端拿到无 itemId 的回执、不轮询，
+// 行被藏起来）。这些都是 `errcode.rs` 体系里的稳定码，抽成常量让编译器参与守门。
+
+/// 保留（held）落库失败（含 reserve+held 双写失败）。行仍可见，由进程内 forced-held
+/// 兜底阻止自动重领；重启后该兜底失效（受控残留，见报告）。
+pub const ERR_QUEUE_HELD_PERSIST_FAIL: &str = "QUEUE_HELD_PERSIST_FAIL";
+/// 失败状态（failed_reason）落库失败。行仍 reserved/pending，需人工核对。
+pub const ERR_QUEUE_FAILED_PERSIST_FAIL: &str = "QUEUE_FAILED_PERSIST_FAIL";
+/// 已 inject 但 sent_at 落账失败（可能已发送）。
+pub const ERR_QUEUE_SENT_PERSIST_FAIL: &str = "QUEUE_SENT_PERSIST_FAIL";
+
+/// `/session-queue` 投影与 `/session-send` 回执共用的 reason 码：failed 落库失败。
+/// 语义 = 「这次尝试失败了，但连失败状态都写不进库」→ 行状态未知，必须人工核对。
+pub const REASON_FAILED_PERSIST_FAILED: &str = "failed_persist_failed";
+
 /// **R01 派发占位（正文写入前持久化，不可被自动重领）**。
 ///
 /// 语义：`inject_queue.dispatch_reserved_at` 非 NULL = 该行已被某次派发占位。
@@ -1895,15 +1914,18 @@ pub(crate) fn flush_one_full(
     });
     let attempted_item_id = Some(item.id);
     if let Err(e) = settle_result {
-        if matches!(
-            outcome,
-            FlushOutcome::Held(_) | FlushOutcome::Sent | FlushOutcome::Submitted
-        ) {
-            return DispatchResult {
-                outcome: FlushOutcome::Failed(e),
-                attempted_item_id,
-            };
-        }
+        // **R01 修复轮 5（Important 4）**：`Failed` 分支的 settle 错误（`QUEUE_FAILED_
+        // PERSIST_FAIL`：连失败状态都写不进库）**不能吞**——吞掉后调用方看到的仍是
+        // 原来的 `Failed(注入失败原因)`，端点据此回无 itemId 的 `failed{error}`，
+        // 前端既不轮询也不知道该拉哪一条，而该行实际仍是 reserved/pending。
+        //
+        // 统一上抛 settle 的错误：它对三种「写不进库」的形态（Held/Sent/Submitted）
+        // 与 Failed 的落库失败是同一件事——行状态没能定案，必须让端点按可地址化的
+        // unavailable 回执处置（reason 由错误码前缀区分）。
+        return DispatchResult {
+            outcome: FlushOutcome::Failed(e),
+            attempted_item_id,
+        };
     }
     DispatchResult {
         outcome,

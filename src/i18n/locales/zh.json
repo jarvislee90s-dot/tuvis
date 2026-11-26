@@ -2476,6 +2476,7 @@
       "jumpUnavailableInputLineResidue": "终端输入行有疑似被撤回的消息残留，未发送；消息仍在队列中（不会自动重试）",
       "jumpUnavailableHeldPersistFailed": "保留状态写入失败；该条已暂停自动发送，但重启后可能失效——请人工核对终端，必要时重试或撤回",
       "jumpUnavailableSentPersistFailed": "正文可能已发送，但送达状态写入失败；请先核对终端，勿直接重发——可撤回后再新建",
+      "jumpUnavailableFailedPersistFailed": "本次发送失败，且失败状态未能写入数据库；该条仍在队列，请人工核对终端后决定是否重发或撤回",
       "jumpUnavailableReservePersistFailed": "派发占位写入失败，未发送；消息仍在队列中（可稍后手动重试）",
       "jumpUnavailableDispatchReserved": "该条正在派发中（或上次派发未落账）；本次未重发，可稍后重试或撤回/编辑",
       "editAction": "修改",
