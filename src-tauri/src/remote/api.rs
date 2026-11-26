@@ -2178,17 +2178,23 @@ pub async fn session_queue(
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            // F03 repair⑤：held 行持久可见，带 state + reason（前端显示保留态与原因，
-            // 保留立即发送/撤回/编辑入口；自动路径永不领取）。
+            // F03 repair round 3：held 行持久可见，带 state + reason。DB held_reason
+            // 存在即 held；held/failed 双写失败时进程内强制 held 集也按 held 呈现
+            // （原因码 held_persist_failed），避免 UI 显示 pending 却永不自动发送。
+            let forced_held = crate::inject::queue::is_forced_held_item(&st, it.id);
+            let reason = it
+                .held_reason
+                .clone()
+                .or_else(|| forced_held.then(|| "held_persist_failed".to_string()));
             let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
                 "enqueuedAt": it.enqueued_at,
                 "position": i + 1,
-                "state": if it.held_reason.is_some() { "held" } else { "pending" },
+                "state": if reason.is_some() { "held" } else { "pending" },
             });
-            if let Some(reason) = &it.held_reason {
-                v["reason"] = serde_json::Value::String(reason.clone());
+            if let Some(reason) = reason {
+                v["reason"] = serde_json::Value::String(reason);
             }
             v
         })
@@ -2399,6 +2405,8 @@ pub async fn session_queue_retract(
             serde_json::json!({ "error": "not_found" }),
         );
     }
+    // F03 repair round 3：显式撤回/编辑可清进程内强制 held（双写失败兜底）
+    crate::inject::queue::clear_forced_held_item(&st, item_id);
     endpoint_audit(
         &st,
         &device_id,

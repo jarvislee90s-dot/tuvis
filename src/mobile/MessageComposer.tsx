@@ -377,6 +377,10 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableStopUnconfirmed");
     case "target_changed":
       return i18n.t("mobile.composer.jumpUnavailableTargetChanged");
+    case "input_line_residue":
+      return i18n.t("mobile.composer.jumpUnavailableInputLineResidue");
+    case "held_persist_failed":
+      return i18n.t("mobile.composer.jumpUnavailableHeldPersistFailed");
     default:
       return i18n.t("mobile.composer.jumpUnavailable");
   }

@@ -2466,6 +2466,8 @@
       "jumpUnavailableSteerUnverified": "该来源没有已验证的原生插队通道，运行中不能直接发送；未发送，消息仍在队列中（不会自动重试）",
       "jumpUnavailableInterruptNotConfirmed": "后端检测到当前回合仍在运行，但本次请求未确认打断；未发送，消息仍在队列中",
       "jumpUnavailableTargetChanged": "等待期间目标会话发生变化，未发送；消息仍在队列中（不会自动重试）",
+      "jumpUnavailableInputLineResidue": "终端输入行有疑似被撤回的消息残留，未发送；消息仍在队列中（不会自动重试）",
+      "jumpUnavailableHeldPersistFailed": "保留状态写入失败；该条已暂停自动发送，请重试或撤回",
       "editAction": "修改",
       "queueHint": "空闲时将按序自动发送",
       "uploadUploading": "上传中：{{name}}",

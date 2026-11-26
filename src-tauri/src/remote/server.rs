@@ -4941,6 +4941,22 @@ mod tests {
             std::sync::Arc::new(|_, _, _| true),
             std::sync::Arc::new(|_, _| None),
             std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
+        )
+    }
+
+    /// store 可注入的 state（F03 repair round 3 双写失败端点用例）：与会话夹具同形，
+    /// 但注入自定义连接（可用 trigger 阻止 held/failed UPDATE）。
+    fn inject_state_with_store(
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        store: crate::remote::pairing::DeviceStore,
+    ) -> Arc<RemoteState> {
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+            store,
         )
     }
 
@@ -4957,6 +4973,7 @@ mod tests {
             std::sync::Arc::new(|_, _, _| true),
             std::sync::Arc::new(|_, _| None),
             screen_probe,
+            crate::remote::pairing::DeviceStore::memory(),
         )
     }
 
@@ -4971,6 +4988,7 @@ mod tests {
             std::sync::Arc::new(|_, _, _| true),
             dialog_probe,
             std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
         )
     }
 
@@ -5006,6 +5024,7 @@ mod tests {
             confirm_probe,
             std::sync::Arc::new(|_, _| None),
             std::sync::Arc::new(|_, _| None),
+            crate::remote::pairing::DeviceStore::memory(),
         )
     }
 
@@ -5015,6 +5034,7 @@ mod tests {
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
         dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
         screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
+        store: crate::remote::pairing::DeviceStore,
     ) -> Arc<RemoteState> {
         let sessions = vec![
             inj_sess(
@@ -5116,7 +5136,7 @@ mod tests {
                 total_count: sessions.len(),
                 waiting_count: 0,
             }),
-            store: crate::remote::pairing::DeviceStore::memory(),
+            store,
             injector,
             // R5 一键 resume spawn 缝（Task 11）：本夹具不触 session-open，注 no-op 桩
             resume_spawner: std::sync::Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
@@ -6502,6 +6522,124 @@ mod tests {
             crate::inject::queue::HELD_REASON_INTERRUPT_NOT_CONFIRMED
         );
         assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    /// **F03 repair round 3 端点锁**：held 与 failed 两次 UPDATE 都失败 →
+    /// 端点必须回 failed{error}（不得报「已保留」），item 进入进程内强制 held；
+    /// 列表按 held 呈现；sweep/reconcile 不领取；显式 retract 可清。
+    #[tokio::test]
+    async fn queue_held_double_persist_failure_forces_held_and_retract_clears() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_held
+             BEFORE UPDATE OF held_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'held blocked'); END;
+             CREATE TRIGGER block_failed
+             BEFORE UPDATE OF failed_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 运行中入队（session-send 黄态只入队）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_b","text":"双写失败保留"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["itemId"].as_i64().unwrap();
+        assert_eq!(v["status"], "queued");
+
+        // 运行中 claude + 无屏读 → Held(stop_unverifiable)；settle 写 held 失败、
+        // 降级写 failed 也失败 → 强制 held + 明确错误
+        let payload = serde_json::json!({
+            "sessionId": "sess_b",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(body.contains("\"status\":\"failed\""), "{body}");
+        assert!(
+            body.contains("QUEUE_HELD_PERSIST_FAIL"),
+            "双写失败必须如实回错误：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "零正文/零按键"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, id),
+            "DB 双写失败后必须进入进程内强制 held"
+        );
+
+        // 列表仍按 held 呈现（state=held + held_persist_failed）
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_b",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(body.contains("held_persist_failed"), "{body}");
+
+        // sweep / reconcile 不得领取
+        crate::inject::queue::sweep_if_pending(&state);
+        crate::inject::queue::reconcile_once(&state);
+        assert!(
+            fake.recorded().is_empty(),
+            "强制 held 行不得被自动路径重新领取：{:?}",
+            fake.recorded()
+        );
+        assert!(crate::inject::queue::is_forced_held_item(&state, id));
+
+        // 显式 retract 可清
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            !crate::inject::queue::is_forced_held_item(&state, id),
+            "显式撤回必须清除强制 held"
+        );
     }
 
     /// **F03 repair round 2② 端点锁**：显式重试 held 行遇 in-flight 忙（Deferred）→

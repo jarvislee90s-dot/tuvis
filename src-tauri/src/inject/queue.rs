@@ -214,6 +214,45 @@ static TERMINAL_GATES: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashMap<(usize, String), GateEntry>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// **F03 repair round 3：进程内强制 held 集**（key = (队列库作用域, item_id)）。
+///
+/// held_reason 与 failed_reason 两次落库都失败时，DB 行仍是 pending——自动路径
+/// 会反复领取。此集合是最后一道进程内闸：`flush_one_full`（自动接力 / 扫表 /
+/// 启动对账 / 事件臂 / session-send 直发）遇到它一律 Deferred（不跳过它派后继）；
+/// 显式 retract/edit 可清除；显式 jump 允许尝试，成功认领（mark_sent）或重新
+/// 落成 held/failed 时清除。**进程重启后丢失**——双写失败意味着库本身不可写，
+/// 重启后的 DB 状态需人工核对（已在报告如实申报）。
+static FORCED_HELD_ITEMS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<(usize, i64), GateScope>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 把 item 加入强制 held 集（双写失败兜底；短临界区，无 IO/无 DB 锁）
+fn force_hold_item(st: &crate::remote::server::RemoteState, item_id: i64) {
+    let scope = GateScope::of(&st.store);
+    let key = (scope.key(), item_id);
+    let mut set = FORCED_HELD_ITEMS.lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|_, entry| entry.is_alive());
+    set.insert(key, scope);
+}
+
+/// 清除 item 的强制 held 标记（显式 retract/edit，或 DB 已落成 held/failed/sent）
+pub(crate) fn clear_forced_held_item(st: &crate::remote::server::RemoteState, item_id: i64) {
+    let scope = GateScope::of(&st.store);
+    let key = (scope.key(), item_id);
+    let mut set = FORCED_HELD_ITEMS.lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|_, entry| entry.is_alive());
+    set.remove(&key);
+}
+
+/// 该 item 是否在进程内强制 held 集（自动路径必须视为 held）
+pub(crate) fn is_forced_held_item(st: &crate::remote::server::RemoteState, item_id: i64) -> bool {
+    let scope = GateScope::of(&st.store);
+    let key = (scope.key(), item_id);
+    let mut set = FORCED_HELD_ITEMS.lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|_, entry| entry.is_alive());
+    set.contains_key(&key)
+}
+
 /// 在「队列库 × 会话」作用域上读改写闸门（短临界区，锁内无 IO/无 DB 锁）
 fn with_terminal_gate<R>(
     st: &crate::remote::server::RemoteState,
@@ -458,6 +497,8 @@ pub const HELD_REASON_TARGET_CHANGED: &str = "target_changed";
 pub const HELD_REASON_INTERRUPT_NOT_CONFIRMED: &str = "interrupt_not_confirmed";
 /// `Held` 原因码：运行中 codex/kimi 无已验证原生 steer——**任何写入前**
 pub const HELD_REASON_STEER_UNVERIFIED: &str = "steer_unverified";
+/// `Held` 原因码：停后最终屏读发现输入行有残留（疑似被撤回消息）——**正文零注入**
+pub const HELD_REASON_INPUT_LINE_RESIDUE: &str = "input_line_residue";
 
 /// 快照复核 + 注入 + A1 写入确认（flush 的判定与投递半边，**零 DB 接触**；落账
 /// 交 [`settle`]）。调用方保证运行于 spawn_blocking（flush 循环与 Task 6 端点
@@ -741,7 +782,7 @@ pub(crate) fn try_flush_with(
                 // claude：中断异步生效——**屏读轮询等「回合已停」的判据本身**
                 // （忙态串消失，D20(a) 命中即停 / (b) 有界且超时如实）。
                 // 超时/屏读中途不可用 → **Held**（未证实停止，正文不得注入）
-                let (stop, frame) = wait_turn_stopped(st, &session, turn_stop_mode);
+                let (stop, frame) = wait_turn_stopped(st, &session, turn_stop_mode.clone());
                 turn_stop = stop;
                 last_frame = frame;
                 match turn_stop {
@@ -775,6 +816,16 @@ pub(crate) fn try_flush_with(
                 if let Err(reason) = verify_target_stopped(st, &target) {
                     log::warn!(
                         "F03 插队硬门：停后复核失败（pid={}，原因 {reason}）——\
+                         不注入正文，行 held",
+                        session.pid
+                    );
+                    return FlushOutcome::Held(reason.to_string());
+                }
+                // F03 repair round 3：补扫/目标复核完成后、正文注入前，最终再读
+                // 同一目标一帧——读不到/忙碌态重现/输入行残留都不得写正文。
+                if let Err(reason) = verify_final_input_line(st, &session, &turn_stop_mode) {
+                    log::warn!(
+                        "F03 插队硬门：最终输入行复核失败（pid={}，原因 {reason}）——\
                          不注入正文，行 held",
                         session.pid
                     );
@@ -1101,6 +1152,51 @@ fn verify_target_stopped(
     Ok(())
 }
 
+// F03 repair round 3 测试缝：**最终写入前**最后一帧（一次性，读取即清）。
+// 缺省 `Some(vec![String::new()])` = 无忙态串、无输入行残留的干净帧。
+#[cfg(test)]
+thread_local! {
+    static TEST_FINAL_FRAME: std::cell::RefCell<Option<Option<Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_final_frame_for_test(frame: Option<Vec<String>>) {
+    TEST_FINAL_FRAME.with(|c| *c.borrow_mut() = Some(frame));
+}
+
+/// **停后最终写入前的输入行重读**（F03 repair round 3）：补扫/目标复核完成后、
+/// 正文注入前，对同一目标再读**一帧**：
+/// - 读不到 → [`HELD_REASON_STOP_UNVERIFIABLE`]；
+/// - 忙碌态重现（`esc to interrupt` 又出现）→ [`HELD_REASON_STOP_UNVERIFIABLE`]；
+/// - `claude_input_line_has_residue` 命中（疑似 Esc 撤回消息回填输入行）→
+///   [`HELD_REASON_INPUT_LINE_RESIDUE`]。
+///
+/// 命中任一 → 正文零注入、行 held（用户可显式重试/撤回/编辑）。
+fn verify_final_input_line(
+    st: &crate::remote::server::RemoteState,
+    session: &crate::session::Session,
+    mode: &TurnStopMode,
+) -> Result<(), &'static str> {
+    let frame = match mode {
+        TurnStopMode::Production => (st.screen_probe)(session.agent_type.tool_id(), session.pid),
+        #[cfg(test)]
+        TurnStopMode::Scripted(_) => TEST_FINAL_FRAME
+            .with(|c| c.borrow_mut().take())
+            .unwrap_or_else(|| Some(vec![String::new()])),
+    };
+    let Some(frame) = frame else {
+        return Err(HELD_REASON_STOP_UNVERIFIABLE);
+    };
+    if !crate::inject::confirm::turn_stopped_in_lines(&frame) {
+        return Err(HELD_REASON_STOP_UNVERIFIABLE);
+    }
+    if crate::inject::confirm::claude_input_line_has_residue(&frame) {
+        return Err(HELD_REASON_INPUT_LINE_RESIDUE);
+    }
+    Ok(())
+}
+
 /// 等回合停（投递前门）：按 [`TurnStopMode`] 取屏源，调判据内核
 /// [`crate::inject::confirm::await_turn_stopped`]。返回 (结论, 最后一帧屏)——
 /// 最后一帧供 E1① 撤回窗口防护的输入行残留判定（仅 Stopped 态被消费；
@@ -1208,24 +1304,46 @@ pub(crate) fn settle(
                 item.id,
                 item.session_id
             );
-            if let Err(e) = inject_queue::mark_held_conn(conn, item.id, &reason) {
-                // F03 repair round 2：**held 写入失败不得回报保留成功**。先降级为
-                // failed（退出 pending/visible，保证自动路径绝不会领取该行），
-                // 再把真实错误上抛；调用方据此回 failed{error} 而非 unavailable。
-                let err_msg = format!("QUEUE_HELD_PERSIST_FAIL: 保留失败：{e}");
+            if let Err(e1) = inject_queue::mark_held_conn(conn, item.id, &reason) {
+                // F03 repair round 2/3：**held 写入失败不得回报保留成功**。先降级
+                // mark_failed（退出 pending/visible）；若 failed 也写不进去，DB 行
+                // 仍是 pending → 加入进程内强制 held 集，自动路径一律视为 held。
+                let err_msg = format!("QUEUE_HELD_PERSIST_FAIL: 保留失败：{e1}");
                 log::error!(
                     "插队保留失败（item={} session={}）：{err_msg}",
                     item.id,
                     item.session_id
                 );
-                inject_queue::mark_failed_conn(conn, item.id, &err_msg);
-                audit(
-                    conn,
-                    if jump { "jump" } else { "flush" },
-                    &format!("failed:{err_msg}"),
-                );
-                return Err(err_msg);
+                match inject_queue::mark_failed_conn(conn, item.id, &err_msg) {
+                    Ok(()) => {
+                        clear_forced_held_item(st, item.id);
+                        audit(
+                            conn,
+                            if jump { "jump" } else { "flush" },
+                            &format!("failed:{err_msg}"),
+                        );
+                        return Err(err_msg);
+                    }
+                    Err(e2) => {
+                        let combined = format!(
+                            "QUEUE_HELD_PERSIST_FAIL: held 与 failed 双写失败（held: {e1}; failed: {e2}）"
+                        );
+                        log::error!(
+                            "插队保留双写失败（item={} session={}）：{combined}——加入进程内强制 held",
+                            item.id,
+                            item.session_id
+                        );
+                        force_hold_item(st, item.id);
+                        audit(
+                            conn,
+                            if jump { "jump" } else { "flush" },
+                            &format!("failed:{combined}"),
+                        );
+                        return Err(combined);
+                    }
+                }
             }
+            clear_forced_held_item(st, item.id);
             audit(
                 conn,
                 if jump { "jump" } else { "flush" },
@@ -1234,9 +1352,26 @@ pub(crate) fn settle(
             Ok(())
         }
         FlushOutcome::Sent => {
-            inject_queue::mark_sent_conn(conn, item.id, chrono::Utc::now().timestamp_millis());
-            audit(conn, if jump { "jump" } else { "flush" }, "ok");
-            Ok(())
+            match inject_queue::mark_sent_conn(conn, item.id, chrono::Utc::now().timestamp_millis())
+            {
+                Ok(()) => {
+                    clear_forced_held_item(st, item.id);
+                    audit(conn, if jump { "jump" } else { "flush" }, "ok");
+                    Ok(())
+                }
+                Err(e) => {
+                    let err_msg = format!(
+                        "QUEUE_SENT_PERSIST_FAIL: 已注入但状态落账失败（请人工核对终端）：{e}"
+                    );
+                    force_hold_item(st, item.id);
+                    audit(
+                        conn,
+                        if jump { "jump" } else { "flush" },
+                        &format!("failed:{err_msg}"),
+                    );
+                    Err(err_msg)
+                }
+            }
         }
         FlushOutcome::Submitted => {
             // D7/T3：注入 Ok + 戳未中 + 屏读无滞留草稿 = 消息已被 TUI 收进内部
@@ -1246,12 +1381,35 @@ pub(crate) fn settle(
             // 审计 result=unconfirmed 单列，与「确认送达 ok」「确认失败 failed:e」
             // 三分。Submitted 仅直发分诊产出（jump 以占用排空定论），action 沿
             // 路径标注仅为防呆对称
-            inject_queue::mark_sent_conn(conn, item.id, chrono::Utc::now().timestamp_millis());
-            audit(conn, if jump { "jump" } else { "flush" }, "unconfirmed");
-            Ok(())
+            match inject_queue::mark_sent_conn(conn, item.id, chrono::Utc::now().timestamp_millis())
+            {
+                Ok(()) => {
+                    clear_forced_held_item(st, item.id);
+                    audit(conn, if jump { "jump" } else { "flush" }, "unconfirmed");
+                    Ok(())
+                }
+                Err(e) => {
+                    let err_msg = format!(
+                        "QUEUE_SENT_PERSIST_FAIL: 已投递未确认但状态落账失败（请人工核对终端）：{e}"
+                    );
+                    force_hold_item(st, item.id);
+                    audit(
+                        conn,
+                        if jump { "jump" } else { "flush" },
+                        &format!("failed:{err_msg}"),
+                    );
+                    Err(err_msg)
+                }
+            }
         }
         FlushOutcome::Failed(e) => {
-            inject_queue::mark_failed_conn(conn, item.id, &e);
+            if let Err(pe) = inject_queue::mark_failed_conn(conn, item.id, &e) {
+                let err_msg = format!("QUEUE_FAILED_PERSIST_FAIL: 失败状态写入失败：{pe}");
+                force_hold_item(st, item.id);
+                audit(conn, "fail", &format!("failed:{err_msg}"));
+                return Err(err_msg);
+            }
+            clear_forced_held_item(st, item.id);
             audit(conn, "fail", &format!("failed:{e}"));
             Err(e)
         }
@@ -1260,7 +1418,17 @@ pub(crate) fn settle(
             // pending——防 flush 循环对同一残留态重投（重投=与残留拼接，A1 危害原样）。
             // 审计 action 沿路径（jump/flush），result=aborted:<原因>——与注入失败
             // （action=fail, failed:e）分列：中止是防护动作，不是通道故障
-            inject_queue::mark_failed_conn(conn, item.id, &reason);
+            if let Err(pe) = inject_queue::mark_failed_conn(conn, item.id, &reason) {
+                let err_msg = format!("QUEUE_FAILED_PERSIST_FAIL: 中止状态写入失败：{pe}");
+                force_hold_item(st, item.id);
+                audit(
+                    conn,
+                    if jump { "jump" } else { "flush" },
+                    &format!("failed:{err_msg}"),
+                );
+                return Err(err_msg);
+            }
+            clear_forced_held_item(st, item.id);
             audit(
                 conn,
                 if jump { "jump" } else { "flush" },
@@ -1395,6 +1563,17 @@ pub(crate) fn flush_one_full(
     let Some(item) = pending else {
         return FlushOutcome::Deferred;
     };
+    // F03 repair round 3：双写失败的强制 held 行——自动路径（事件臂/扫表/对账/
+    // session-send 直发）一律 Deferred，且**不跳过它去找后继**。显式 jump 走
+    // `flush_given_if_visible_confirmed` 不受此门限制；显式撤回/编辑会清标记。
+    if is_forced_held_item(st, item.id) {
+        log::warn!(
+            "强制 held 阻塞自动领取（item={} session={}）——等待用户显式重试/撤回",
+            item.id,
+            item.session_id
+        );
+        return FlushOutcome::Deferred;
+    }
     // 3+4) 快照复核 + 注入 + 确认：零 DB 锁（session_source 生产实现内部会锁同一把
     //      全局 DB，锁内调用即自锁死锁——见模块头锁纪律）
     let outcome = try_flush_with(
@@ -1414,7 +1593,10 @@ pub(crate) fn flush_one_full(
         .store
         .with(|conn| settle(conn, st, &item, jump, outcome.clone()));
     if let Err(e) = settle_result {
-        if matches!(outcome, FlushOutcome::Held(_)) {
+        if matches!(
+            outcome,
+            FlushOutcome::Held(_) | FlushOutcome::Sent | FlushOutcome::Submitted
+        ) {
             return FlushOutcome::Failed(e);
         }
     }
@@ -1451,7 +1633,10 @@ pub(crate) fn flush_given_with(
         .store
         .with(|conn| settle(conn, st, item, jump, outcome.clone()));
     if let Err(e) = settle_result {
-        if matches!(outcome, FlushOutcome::Held(_)) {
+        if matches!(
+            outcome,
+            FlushOutcome::Held(_) | FlushOutcome::Sent | FlushOutcome::Submitted
+        ) {
             return FlushOutcome::Failed(e);
         }
     }
@@ -2815,6 +3000,7 @@ mod tests {
         let item2_id = st2.store.with(|c| enq(c, "s-jg2", "已被消费消息"));
         st2.store.with(|c| {
             inject_queue::mark_sent_conn(c, item2_id, chrono::Utc::now().timestamp_millis())
+                .unwrap()
         });
         let item2 = st2
             .store
@@ -3323,6 +3509,129 @@ mod tests {
         );
         assert!(visible_contents(&st, "s-healthy").is_empty(), "行已消费");
         assert_eq!(audit_count(&st), 1);
+    }
+
+    /// **F03 repair round 3：最终写入前重读一帧——旧帧干净、最终帧有残留 →
+    /// Held(input_line_residue)，正文零注入**。
+    #[test]
+    fn final_frame_residue_holds_without_text() {
+        let (st, inj) = running_claude_state_with_stop("s-finalres", 4273, "最终残留不得投递");
+        set_final_frame_for_test(Some(vec!["❯ 被撤回的消息".to_string()]));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-finalres", true, mode),
+            FlushOutcome::Held(HELD_REASON_INPUT_LINE_RESIDUE.to_string())
+        );
+        assert!(
+            inj.recorded().is_empty(),
+            "最终帧残留必须正文零注入（实际 {:?}）",
+            inj.recorded()
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-finalres", "最终残留不得投递").as_deref(),
+            Some(HELD_REASON_INPUT_LINE_RESIDUE)
+        );
+    }
+
+    /// **F03 repair round 3：最终帧干净 → 正文恰一次**
+    #[test]
+    fn final_frame_clean_delivers_once() {
+        let (st, inj) = running_claude_state_with_stop("s-finalcln", 4274, "最终干净正常投递");
+        set_final_frame_for_test(Some(vec![real_frames::IDLE.to_string()]));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-finalcln", true, mode),
+            FlushOutcome::Sent
+        );
+        assert_eq!(
+            inj.recorded(),
+            vec![(4274u32, "最终干净正常投递".to_string())],
+            "最终帧干净 → 正文恰一次"
+        );
+    }
+
+    /// **F03 repair round 3：最终帧忙碌态重现 → Held(stop_unverifiable)**。
+    #[test]
+    fn final_frame_busy_holds_without_text() {
+        let (st, inj) = running_claude_state_with_stop("s-finalbusy", 4275, "最终忙碌不得投递");
+        set_final_frame_for_test(Some(vec![real_frames::BUSY.to_string()]));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-finalbusy", true, mode),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.recorded().is_empty(), "忙碌态重现不得投递正文");
+    }
+
+    /// **F03 repair round 3：最终帧读不到 → Held(stop_unverifiable)**。
+    #[test]
+    fn final_frame_unavailable_holds_without_text() {
+        let (st, inj) = running_claude_state_with_stop("s-finalnone", 4276, "最终读不到不得投递");
+        set_final_frame_for_test(None);
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-finalnone", true, mode),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.recorded().is_empty(), "最终屏读不可用不得投递正文");
+    }
+
+    /// **F03 repair round 3：DB 行仍是 pending 但已进强制 held 集 → 全部自动路径
+    /// 必须 Deferred（不得因行“看起来 pending”而领取）**；显式 jump 可尝试并在
+    /// 成功后清标记。
+    #[test]
+    fn forced_held_item_blocks_auto_paths_even_when_db_row_pending() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-forced", SessionStatus::Idle, 92)]);
+        let st = std::sync::Arc::new(state_full_plain(live, fake.clone()));
+        let id = st.store.with(|c| enq(c, "s-forced", "强制保留行"));
+        force_hold_item(&st, id);
+        assert_eq!(
+            flush_one_auto(&st, "s-forced"),
+            FlushOutcome::Deferred,
+            "强制 held 行阻塞自动领取"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(
+            fake.recorded().is_empty(),
+            "自动路径不得领取强制 held 行（实际 {:?}）",
+            fake.recorded()
+        );
+        assert!(is_forced_held_item(&st, id));
+        assert_eq!(
+            pending_contents(&st, "s-forced"),
+            vec!["强制保留行".to_string()],
+            "DB 行仍 pending（写入失败），只能靠进程内集合阻塞"
+        );
+
+        // 显式 jump 允许尝试；成功后 mark_sent 清强制 held
+        let item = visible_rows(&st, "s-forced")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("强制 held 行必须可见");
+        assert_eq!(
+            flush_given_if_visible_confirmed(st.as_ref(), &item, true, true),
+            FlushOutcome::Sent
+        );
+        assert_eq!(fake.recorded(), vec![(92u32, "强制保留行".to_string())]);
+        assert!(!is_forced_held_item(&st, id), "成功认领后清强制 held");
     }
 
     /// **F03 repair⑤：held 行阻塞全部自动路径，且不得跳过它派后继 C**；

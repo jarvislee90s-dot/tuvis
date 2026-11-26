@@ -157,13 +157,15 @@ pub fn clear_held_conn(conn: &Connection, id: i64) {
 /// UPDATE 原子落定——显式重试的 held 行只有在真正注入成功并落账时才解除 held。
 /// 这样「注入成功但进程在 settle 前退出」的窗口里行仍是 held，重启后自动路径
 /// 不会把它当 pending 重投（at-least-once 的已知窗口不因清 held 而扩大）。
-pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) {
-    if let Err(e) = conn.execute(
+///
+/// F03 repair round 3：返回写入结果——落账失败必须上抛（调用方按未消费/强制保留
+/// 处理），不得静默 log 后继续宣称已送达。
+pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
         "UPDATE inject_queue SET sent_at = ?2, held_reason = NULL WHERE id = ?1",
         params![id, now],
-    ) {
-        log::error!("inject_queue 标记已发失败: {e}");
-    }
+    )
+    .map(|_| ())
 }
 
 /// 标记失败（落 failed_reason，行保留作审计痕迹）。
@@ -175,14 +177,16 @@ pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) {
 /// 非 NULL 永久留在表内，对一切 pending 消费方不可见（含周期兜底 sweep，同
 /// [`PENDING_PREDICATE`] 口径），不存在重投。远端重试是**另入一行新行**（新自增 id，
 /// failed_reason NULL）——按 content 而非 id 观察库表的快照 diff 会把重试新行误读为
-/// 「失败行 failed_reason 被清空」（Mac 验收 §七-5 即此观察假象）
-pub fn mark_failed_conn(conn: &Connection, id: i64, reason: &str) {
-    if let Err(e) = conn.execute(
+/// 「失败行 failed_reason 被清空」（Mac 验收 §七-5 即此观察假象）。
+///
+/// F03 repair round 3：返回写入结果——失败状态也写不进去时必须上抛，由调用方把
+/// item 加入进程内强制 held 集（否则 pending 行会被自动路径重新领取）。
+pub fn mark_failed_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
+    conn.execute(
         "UPDATE inject_queue SET failed_reason = ?2 WHERE id = ?1",
         params![id, reason],
-    ) {
-        log::error!("inject_queue 标记失败失败: {e}");
-    }
+    )
+    .map(|_| ())
 }
 
 /// 撤回：仅当 id 属于 session_id 才删，返回是否删到
@@ -268,7 +272,7 @@ mod tests {
     fn mark_sent_removes_from_pending() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        mark_sent_conn(&c, id, 2000);
+        mark_sent_conn(&c, id, 2000).unwrap();
         assert!(
             pending_for_session_conn(&c, "s1").is_empty(),
             "已发 行不得再出现在 pending"
@@ -284,7 +288,7 @@ mod tests {
     fn mark_failed_records_reason() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        mark_failed_conn(&c, id, "device offline");
+        mark_failed_conn(&c, id, "device offline").unwrap();
         assert!(
             pending_for_session_conn(&c, "s1").is_empty(),
             "已败 行不得再出现在 pending"
@@ -364,7 +368,7 @@ mod tests {
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "held then sent", 1000);
         mark_held_conn(&c, id, "stop_unconfirmed").unwrap();
         assert!(get_conn(&c, id).unwrap().held_reason.is_some());
-        mark_sent_conn(&c, id, 2000);
+        mark_sent_conn(&c, id, 2000).unwrap();
         let row = get_conn(&c, id).expect("行保留");
         assert_eq!(row.sent_at, Some(2000));
         assert_eq!(

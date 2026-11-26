@@ -582,6 +582,23 @@ describe("MessageComposer：发送与回执（W4）", () => {
     });
   });
 
+  it("强制 held 行：held_persist_failed 显示保留写入失败原因，且不自动重试", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+    expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("保留状态写入失败");
+    expect(screen.getByTestId("queue-jump")).toBeTruthy();
+    expect(screen.getByTestId("queue-edit")).toBeTruthy();
+    expect(screen.getByTestId("queue-retract")).toBeTruthy();
+    await flushAsync();
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
   it("运行中确认 → unavailable(stop_unconfirmed)：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
     installFetch();
     routes.info = sendInfo();
