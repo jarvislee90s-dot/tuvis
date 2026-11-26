@@ -27,6 +27,8 @@ import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
+/** F04：/session-send 挂起时的放行器（模拟「发送已提交、回执迟到」） */
+let releaseDetailSend: ((response: Response) => void) | null = null;
 
 beforeAll(async () => {
   unpinZh = await pinZhNavigator();
@@ -208,6 +210,7 @@ function installFetch(counters: Counters) {
 
 beforeEach(() => {
   MockEventSource.reset();
+  releaseDetailSend = null;
 });
 
 afterEach(() => {
@@ -365,12 +368,23 @@ function WorkspaceBoundDetail({
     (patch: Parameters<WorkspaceStore["update"]>[1]) => store.update(workspaceId, patch),
     [store, workspaceId]
   );
+  // F04：草稿专用入口（与 App 同口径——按 key 绑定、store 现读现判）
+  const setDraft = useCallback(
+    (value: string | ((prev: string) => string)) => store.setDraft(workspaceId, value),
+    [store, workspaceId]
+  );
+  const clearSubmittedDraft = useCallback(
+    (submittedVersion: number) => store.clearDraftIfVersion(workspaceId, submittedVersion),
+    [store, workspaceId]
+  );
   return createElement(SessionDetail, {
     session,
     onBack: () => {},
     workspaceKey: workspaceId,
     workspace,
     onWorkspaceChange: updateWorkspace,
+    onDraftChange: setDraft,
+    onClearSubmittedDraft: clearSubmittedDraft,
   });
 }
 
@@ -379,6 +393,8 @@ interface DetailFetchOptions {
   files?: string[];
   /** 文件表失败形态：http = 非 2xx；network = fetch reject */
   filesFailure?: "http" | "network";
+  /** F04：/session-send 挂起不响应（由 releaseDetailSend 手动放行，模拟迟到回执） */
+  sendHang?: boolean;
 }
 
 /** SessionDetail 独立渲染的确定性 fetch 分路；返回实际请求路径记录。 */
@@ -433,6 +449,15 @@ function installDetailFetch(options: DetailFetchOptions = {}): string[] {
           }),
           { status: 200 }
         );
+      }
+      // F04：发送端点——默认即时 delivered；sendHang 时挂起，由用例手动放行
+      if (url.pathname.endsWith("/session-send")) {
+        if (options.sendHang) {
+          return new Promise<Response>((resolve) => {
+            releaseDetailSend = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ status: "delivered" }), { status: 200 });
       }
       if (url.pathname.endsWith("/file")) {
         return new Response(JSON.stringify({ content: "文件内容", mime: "text/plain" }), {
@@ -611,5 +636,148 @@ describe("T05 工作区 props 半套守卫", () => {
     expect(input.value).toBe("");
     fireEvent.change(input, { target: { value: "内部草稿" } });
     expect(input.value).toBe("内部草稿");
+  });
+});
+
+// ============================================================
+// F04：发送回执不得清掉后来输入的新草稿
+//
+// 缺陷形态：发送成功路径无条件 setText("")；旧 composer 卸载后迟到回执仍通过旧
+// 闭包清共享工作区里后来输入的新草稿。修复后清稿由 store 按 key 现读版本裁决：
+// 回执携带发送时冻结的 draftVersion，只有版本仍相等才清空。
+// ============================================================
+describe("F04 发送回执与共享草稿版本", () => {
+  async function flushAsync() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  async function waitComposerInput(): Promise<HTMLTextAreaElement> {
+    const input = (await screen.findByTestId("composer-input")) as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    return input;
+  }
+
+  async function typeDraft(input: HTMLTextAreaElement, value: string) {
+    await act(async () => {
+      fireEvent.change(input, { target: { value } });
+    });
+    await flushAsync();
+  }
+
+  async function sendAndCaptureHang(): Promise<void> {
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-send"));
+    });
+    await waitFor(() => expect(releaseDetailSend).not.toBeNull());
+  }
+
+  /** 放行挂起的 /session-send（迟到回执：成功送达） */
+  function releaseDelivered() {
+    const resolve = releaseDetailSend;
+    releaseDetailSend = null;
+    expect(resolve).not.toBeNull();
+    resolve!(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+  }
+
+  function setup() {
+    installDetailFetch({ sendHang: true });
+    const store = createWorkspaceStore();
+    const sessionA = sessionFixture("sess-f04-a", "proj-f04-a");
+    const sessionB = sessionFixture("sess-f04-b", "proj-f04-b");
+    const keyA = workspaceKey("https://test-host", sessionA);
+    const keyB = workspaceKey("https://test-host", sessionB);
+    return { store, sessionA, sessionB, keyA, keyB };
+  }
+
+  it("A 发送挂起 → 切 B → 回 A 输入新稿 → A 旧回执返回：新稿保留、B 不受影响", async () => {
+    const { store, sessionA, sessionB, keyA, keyB } = setup();
+
+    // A 首次进入：写稿并发送（响应挂起 = 回执迟到）
+    const a1 = render(
+      createElement(WorkspaceBoundDetail, { store, workspaceId: keyA, session: sessionA })
+    );
+    const inputA1 = await waitComposerInput();
+    await typeDraft(inputA1, "A 原文");
+    await sendAndCaptureHang();
+    const submittedVersion = store.get(keyA).draftVersion;
+    expect(submittedVersion).toBe(1);
+    a1.unmount(); // 切走：A 的详情卸载（回执仍在路上）
+
+    // B：独立草稿（与 A 的版本号从同一起点开始，验证按 key 隔离）
+    const b = render(
+      createElement(WorkspaceBoundDetail, { store, workspaceId: keyB, session: sessionB })
+    );
+    const inputB = await waitComposerInput();
+    await typeDraft(inputB, "B 草稿");
+    expect(store.get(keyB).draftVersion).toBe(1);
+    b.unmount();
+
+    // 回到 A：输入新草稿（版本前移）
+    render(createElement(WorkspaceBoundDetail, { store, workspaceId: keyA, session: sessionA }));
+    const inputA2 = await waitComposerInput();
+    expect(inputA2.value).toBe("A 原文");
+    await typeDraft(inputA2, "A 新稿");
+    expect(store.get(keyA).draftVersion).toBeGreaterThan(submittedVersion);
+
+    // A 的旧回执此时才返回：旧闭包不得清掉新草稿
+    releaseDelivered();
+    await flushAsync();
+    await flushAsync();
+
+    expect(store.get(keyA).draft).toBe("A 新稿");
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("A 新稿");
+    // B 的草稿完全不受 A 回执影响
+    expect(store.get(keyB).draft).toBe("B 草稿");
+    expect(store.get(keyB).draftVersion).toBe(1);
+  });
+
+  it("A 发送后未再编辑：卸载重挂后旧回执仍按原规则清空旧稿", async () => {
+    const { store, sessionA, keyA } = setup();
+
+    const a1 = render(
+      createElement(WorkspaceBoundDetail, { store, workspaceId: keyA, session: sessionA })
+    );
+    const inputA1 = await waitComposerInput();
+    await typeDraft(inputA1, "A 旧稿");
+    await sendAndCaptureHang();
+    const submittedVersion = store.get(keyA).draftVersion;
+    a1.unmount();
+
+    // 重挂后没有编辑：草稿版本仍是提交版本
+    render(createElement(WorkspaceBoundDetail, { store, workspaceId: keyA, session: sessionA }));
+    const inputA2 = await waitComposerInput();
+    expect(inputA2.value).toBe("A 旧稿");
+
+    releaseDelivered();
+    await flushAsync();
+    await waitFor(() =>
+      expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("")
+    );
+    expect(store.get(keyA).draft).toBe("");
+    // 清除本身也前移版本：同一提交版本的第二个回执不得再次命中
+    expect(store.get(keyA).draftVersion).toBe(submittedVersion + 1);
+  });
+
+  it("A 等待回执期间编辑新内容：迟到成功回执不清新稿", async () => {
+    const { store, sessionA, keyA } = setup();
+
+    render(createElement(WorkspaceBoundDetail, { store, workspaceId: keyA, session: sessionA }));
+    const input = await waitComposerInput();
+    await typeDraft(input, "A 原文");
+    await sendAndCaptureHang();
+    const submittedVersion = store.get(keyA).draftVersion;
+
+    // 发送等待期间继续编辑（textarea 只按 injectable 禁用，sending 期间可编辑）
+    await typeDraft(input, "等待期新稿");
+    expect(store.get(keyA).draftVersion).toBeGreaterThan(submittedVersion);
+
+    releaseDelivered();
+    await flushAsync();
+    await flushAsync();
+
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("等待期新稿");
+    expect(store.get(keyA).draft).toBe("等待期新稿");
   });
 });

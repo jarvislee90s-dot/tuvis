@@ -42,6 +42,11 @@ export interface SerializablePreview {
 export interface WorkspaceState {
   /** 输入框草稿（MessageComposer / ZcodeControlPanel 共用同一字段） */
   draft: string;
+  /** 草稿版本（F04）：每次草稿**实际变化** +1（含条件清空）。发送时冻结提交
+   *  版本，回执到达时由 store 按 key 现读比对——只有版本仍相等（= 用户没在
+   *  等待期间/卸载重挂后输入新内容）才允许清空。旧 composer 卸载后迟到回执
+   *  不依赖任何组件内 ref，版本门写在共享 store 里跨挂载生效。 */
+  draftVersion: number;
   /** 消息区滚动位置（px）；followBottom=false 时返回会话按此恢复阅读锚点 */
   scrollTop: number;
   /** 离开/刷新前是否贴底；true = 返回时仍跟随最新消息 */
@@ -68,6 +73,7 @@ export const WORKSPACE_DEFAULT_FILE_RATIO = 0.5;
 export function createWorkspaceState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
   return {
     draft: "",
+    draftVersion: 0,
     scrollTop: 0,
     followBottom: true,
     preview: null,
@@ -141,8 +147,18 @@ export function validatePreview(
 export interface WorkspaceStore {
   /** 读该 key 的当前快照；未知 key 落默认状态并缓存（同 key 反复读引用稳定） */
   get(key: string): WorkspaceState;
-  /** 不可变合并；无实际变化时保持快照引用且不通知 */
+  /** 不可变合并；无实际变化时保持快照引用且不通知。
+   *  **草稿不走此入口**（版本不会前移）——写草稿用 `setDraft` / `clearDraftIfVersion`。 */
   update(key: string, patch: Partial<WorkspaceState>): void;
+  /** 草稿专用写入口（F04）：值实际变化时更新 draft 并把 draftVersion +1；
+   *  同值不换引用不通知。支持函数式更新，函数基于 **store 当前值**求值（不依赖
+   *  任何组件内 ref，事件里同拍连续两次函数式更新也基于最新草稿）。 */
+  setDraft(key: string, value: string | ((prev: string) => string)): void;
+  /** 发送回执的条件清稿（F04）：仅当该 key 当前 draftVersion === submittedVersion
+   *  （= 提交后没人改过草稿）才清空 draft 并把 draftVersion 再 +1，返回 true；
+   *  否则原样保留（不通知），返回 false。由 store 现读现判——旧 composer 卸载后
+   *  的迟到回执也走这一层，不能依赖旧组件的本地版本 ref。 */
+  clearDraftIfVersion(key: string, submittedVersion: number): boolean;
   /** 订阅该 key 的变化；返回退订函数 */
   subscribe(key: string, listener: () => void): () => void;
   /** 丢弃该 key 全部状态（回到默认）；若有人订阅仍会收到一次通知。
@@ -179,6 +195,26 @@ export function createWorkspaceStore(): WorkspaceStore {
     notify(key);
   };
 
+  // F04：草稿专用写入口——实际变化才前移版本（同值一次不推进，提交版本不会被
+  // 无意义作废）；函数式更新在 store 内基于当前值求值，跨挂载/同拍连续更新安全
+  const setDraft = (key: string, value: string | ((prev: string) => string)) => {
+    const current = get(key);
+    const next = typeof value === "function" ? value(current.draft) : value;
+    if (next === current.draft) return;
+    states.set(key, { ...current, draft: next, draftVersion: current.draftVersion + 1 });
+    notify(key);
+  };
+
+  // F04：条件清稿——版本不等 = 提交后草稿已被改写（等待期编辑 / 卸载重挂后新输入），
+  // 原样保留且不通知；版本相等才清空并再前移，防止同一提交版本的回执二次命中
+  const clearDraftIfVersion = (key: string, submittedVersion: number): boolean => {
+    const current = get(key);
+    if (current.draftVersion !== submittedVersion) return false;
+    states.set(key, { ...current, draft: "", draftVersion: current.draftVersion + 1 });
+    notify(key);
+    return true;
+  };
+
   const subscribe = (key: string, listener: () => void): (() => void) => {
     let set = listeners.get(key);
     if (set === undefined) {
@@ -199,5 +235,5 @@ export function createWorkspaceStore(): WorkspaceStore {
     notify(key);
   };
 
-  return { get, update, subscribe, drop };
+  return { get, update, setDraft, clearDraftIfVersion, subscribe, drop };
 }

@@ -167,6 +167,23 @@ export default function App() {
     },
     [activeWorkspaceKey, workspaceStore]
   );
+  // F04：草稿专用入口——回调按「当前 key」绑定（旧 composer 卸载后其闭包里仍持有
+  // 当时那次渲染的回调，自然指向 A 的 key），但版本比较由 store 在调用时现读现判，
+  // 不依赖任何组件内 ref。A 的迟到回执因此碰不到 B 的草稿，也清不掉重挂后新输入。
+  const setWorkspaceDraft = useCallback(
+    (value: string | ((prev: string) => string)) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.setDraft(activeWorkspaceKey, value);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
+  const clearSubmittedWorkspaceDraft = useCallback(
+    (submittedVersion: number) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.clearDraftIfVersion(activeWorkspaceKey, submittedVersion);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
 
   // ===== T06：容器宽度 → 自动档位 =====
   // 量**实际工作区内容宽度**：ResizeObserver 直接消费 entry.contentRect.width，
@@ -796,6 +813,8 @@ export default function App() {
                   workspaceKey={activeWorkspaceKey}
                   workspace={workspaceSnapshot}
                   onWorkspaceChange={updateWorkspace}
+                  onDraftChange={setWorkspaceDraft}
+                  onClearSubmittedDraft={clearSubmittedWorkspaceDraft}
                   presentation={presentation}
                   onRequestDetail={requestDetail}
                   onRequestConversation={showConversation}

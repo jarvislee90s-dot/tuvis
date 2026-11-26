@@ -194,6 +194,110 @@ describe("store：不可变更新与按 key 订阅", () => {
   });
 });
 
+// ============================================================
+// F04：草稿版本 + 条件清稿（发送回执不得清掉后来输入的新草稿）
+// ============================================================
+
+describe("store：草稿版本与条件清稿", () => {
+  it("默认 draftVersion=0；setDraft 实际变化才前移版本并通知，同值不通知", () => {
+    const store = createWorkspaceStore();
+    const key = workspaceKey("https://host", SESSION_A);
+    const listener = vi.fn();
+    store.subscribe(key, listener);
+
+    expect(store.get(key).draftVersion).toBe(0);
+
+    store.setDraft(key, "第一版");
+    const first = store.get(key);
+    expect(first.draft).toBe("第一版");
+    expect(first.draftVersion).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 同值：不换引用、不通知、版本不前移（否则提交版本会被无意义地作废）
+    store.setDraft(key, "第一版");
+    expect(store.get(key)).toBe(first);
+    expect(store.get(key).draftVersion).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    store.setDraft(key, "第二版");
+    expect(store.get(key).draft).toBe("第二版");
+    expect(store.get(key).draftVersion).toBe(2);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it("setDraft 支持函数式更新：基于 store 当前值（跨挂载/同拍连续更新不丢）", () => {
+    const store = createWorkspaceStore();
+    const key = workspaceKey("https://host", SESSION_A);
+
+    store.setDraft(key, "前缀");
+    store.setDraft(key, (prev) => `${prev} + 后缀`);
+    expect(store.get(key).draft).toBe("前缀 + 后缀");
+    expect(store.get(key).draftVersion).toBe(2);
+
+    // 函数式同值同样不通知/不前移
+    const snapshot = store.get(key);
+    store.setDraft(key, (prev) => prev);
+    expect(store.get(key)).toBe(snapshot);
+    expect(store.get(key).draftVersion).toBe(2);
+  });
+
+  it("clearDraftIfVersion：旧版本无效（草稿保留、版本不动、不通知）；当前版本清空并再前移", () => {
+    const store = createWorkspaceStore();
+    const key = workspaceKey("https://host", SESSION_A);
+    store.setDraft(key, "已提交的旧稿");
+    const submittedVersion = store.get(key).draftVersion;
+    const listener = vi.fn();
+    store.subscribe(key, listener);
+
+    // 发送后用户又输入了新草稿 → 版本已前移
+    store.setDraft(key, "回执返回前的新草稿");
+    const withNewDraft = store.get(key);
+    listener.mockClear();
+
+    // 旧回执携带的是提交版本：不得清掉新草稿
+    expect(store.clearDraftIfVersion(key, submittedVersion)).toBe(false);
+    expect(store.get(key)).toBe(withNewDraft);
+    expect(store.get(key).draft).toBe("回执返回前的新草稿");
+    expect(store.get(key).draftVersion).toBe(withNewDraft.draftVersion);
+    expect(listener).not.toHaveBeenCalled();
+
+    // 当前版本回执：清空并再前移（防同一版本回执二次清除）
+    const currentVersion = store.get(key).draftVersion;
+    expect(store.clearDraftIfVersion(key, currentVersion)).toBe(true);
+    expect(store.get(key).draft).toBe("");
+    expect(store.get(key).draftVersion).toBe(currentVersion + 1);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("版本按会话/主机隔离：A 的回执版本不作用于 B 的草稿", () => {
+    const store = createWorkspaceStore();
+    const keyA = workspaceKey("https://host", SESSION_A);
+    const keyB = workspaceKey("https://host", SESSION_B);
+    const keyAOtherHost = workspaceKey("https://other-host", SESSION_A);
+
+    store.setDraft(keyA, "A 的草稿");
+    store.setDraft(keyB, "B 的草稿");
+    store.setDraft(keyAOtherHost, "另一主机的 A");
+    store.setDraft(keyAOtherHost, "另一主机的 A 新稿");
+    const submittedA = store.get(keyA).draftVersion;
+
+    // B 先编辑（版本同为 1）——A 的旧版本号不得误清 B
+    store.setDraft(keyB, "B 的新草稿");
+    expect(store.get(keyB).draftVersion).toBe(2);
+    expect(store.clearDraftIfVersion(keyB, submittedA)).toBe(false);
+    expect(store.get(keyB).draft).toBe("B 的新草稿");
+
+    // 另一主机同 id 的会话同样独立（版本已前移，A 的提交版本不命中）
+    expect(store.clearDraftIfVersion(keyAOtherHost, submittedA)).toBe(false);
+    expect(store.get(keyAOtherHost).draft).toBe("另一主机的 A 新稿");
+
+    // A 本身仍按自己的版本正常清除
+    expect(store.clearDraftIfVersion(keyA, submittedA)).toBe(true);
+    expect(store.get(keyA).draft).toBe("");
+    expect(store.get(keyB).draft).toBe("B 的新草稿");
+  });
+});
+
 describe("validatePreview：预览目标失效退回文件列表", () => {
   it("无预览 / 看板态原样保留", () => {
     const noPreview = validatePreview(null, [], []);

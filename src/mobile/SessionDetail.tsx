@@ -186,14 +186,26 @@ interface SessionDetailBaseProps {
 }
 
 /** T05：工作区数据必须是「快照 + 写回」成对出现（union 拒绝半套 props）。
- *  运行时再兜底一次：只传一半时两者都忽略，退回内建 store。 */
+ *  运行时再兜底一次：只传一半时两者都忽略，退回内建 store。
+ *  F04：草稿写入必须走专用入口（版本前移 + 条件清稿由 store 现读现判），
+ *  与 workspace 快照/通用写回一起成对提供。 */
 type SessionDetailWorkspaceProps =
-  | { workspace?: undefined; onWorkspaceChange?: undefined }
+  | {
+      workspace?: undefined;
+      onWorkspaceChange?: undefined;
+      onDraftChange?: undefined;
+      onClearSubmittedDraft?: undefined;
+    }
   | {
       /** 当前会话的工作区快照（草稿 / 阅读锚点 / 预览目标 / 文件筛选 / 比例） */
       workspace: WorkspaceState;
-      /** 写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离） */
+      /** 写回当前会话工作区状态（不可变 patch；App 侧按 key 隔离）。
+       *  **不含草稿**——草稿走 onDraftChange / onClearSubmittedDraft。 */
       onWorkspaceChange: (patch: Partial<WorkspaceState>) => void;
+      /** F04：草稿专用写入口（App 侧按当前 workspaceKey 绑定 store.setDraft） */
+      onDraftChange: (value: string | ((prev: string) => string)) => void;
+      /** F04：发送回执的条件清稿（提交时冻结的 draftVersion 交给 store 现读现判） */
+      onClearSubmittedDraft: (submittedVersion: number) => void;
     };
 
 type SessionDetailProps = SessionDetailBaseProps & SessionDetailWorkspaceProps;
@@ -474,6 +486,8 @@ export default function SessionDetail({
   workspaceKey: workspaceKeyProp,
   workspace,
   onWorkspaceChange,
+  onDraftChange,
+  onClearSubmittedDraft,
   presentation,
   onRequestDetail,
   onRequestConversation,
@@ -505,10 +519,14 @@ export default function SessionDetail({
       [fallbackStore, fallbackWorkspaceKey]
     )
   );
-  // 成对守卫：快照与写回必须同时提供；只传一半时两者都忽略，退回内建 store
+  // 成对守卫：快照 / 通用写回 / 草稿写入口 / 条件清稿必须同时提供；缺任一项都
+  // 退回内建 store（只写一半绝不允许——草稿若绕开专用入口，版本门就失效）
   const externalWorkspace =
-    workspace !== undefined && onWorkspaceChange !== undefined
-      ? { workspace, onWorkspaceChange }
+    workspace !== undefined &&
+    onWorkspaceChange !== undefined &&
+    onDraftChange !== undefined &&
+    onClearSubmittedDraft !== undefined
+      ? { workspace, onWorkspaceChange, onDraftChange, onClearSubmittedDraft }
       : null;
   const workspaceState: WorkspaceState = externalWorkspace?.workspace ?? fallbackSnapshot;
   const fallbackUpdateWorkspace = useCallback(
@@ -516,6 +534,21 @@ export default function SessionDetail({
     [fallbackStore, fallbackWorkspaceKey]
   );
   const updateWorkspace = externalWorkspace?.onWorkspaceChange ?? fallbackUpdateWorkspace;
+  // F04：草稿专用入口（外部 = App 按 key 绑定的 store 方法；独立渲染 = 内建 store）。
+  // 函数式更新由 store 现读当前草稿求值，不再维护本组件的 draftRef。
+  const fallbackChangeDraft = useCallback(
+    (value: string | ((prev: string) => string)) =>
+      fallbackStore.setDraft(fallbackWorkspaceKey, value),
+    [fallbackStore, fallbackWorkspaceKey]
+  );
+  const fallbackClearSubmittedDraft = useCallback(
+    (submittedVersion: number) =>
+      fallbackStore.clearDraftIfVersion(fallbackWorkspaceKey, submittedVersion),
+    [fallbackStore, fallbackWorkspaceKey]
+  );
+  const changeDraftText = externalWorkspace?.onDraftChange ?? fallbackChangeDraft;
+  const clearSubmittedDraft =
+    externalWorkspace?.onClearSubmittedDraft ?? fallbackClearSubmittedDraft;
   /** 最新写回口（滚动节流计时器 / 卸载 flush 用，避免闭包拿到旧 key 的回调） */
   const updateWorkspaceRef = useRef(updateWorkspace);
   useEffect(() => {
@@ -644,20 +677,8 @@ export default function SessionDetail({
     },
     [session.id]
   );
-  /** 草稿即时值：事件里可能同拍连续两次函数式更新（队列「追加」等），
-   *  读 store 快照会拿到上一渲染值——ref 保证函数式更新基于最新草稿。 */
-  const draftRef = useRef(workspaceState.draft);
-  useEffect(() => {
-    draftRef.current = workspaceState.draft;
-  }, [workspaceState.draft]);
-  const changeDraftText = useCallback(
-    (value: import("react").SetStateAction<string>) => {
-      const next = typeof value === "function" ? value(draftRef.current) : value;
-      draftRef.current = next;
-      updateWorkspace({ draft: next });
-    },
-    [updateWorkspace]
-  );
+  // 草稿即时值由 store 的函数式 setDraft 承担（现读当前值求值）——本组件不再
+  // 维护 draftRef；写草稿一律走 changeDraftText（F04 版本前移的唯一入口）。
   const bumpSendInfo = useCallback(() => setSendInfoTick((t) => t + 1), []);
   // R02：消息进入 codex 队列后也必须重拉 send-info——空暂停在发送前自隐，
   // 但新消息留队后暂停会冻结接力，必须立即显示“队列已暂停，恢复后发送”。
@@ -1303,7 +1324,6 @@ export default function SessionDetail({
     previewValidationPendingRef.current =
       next.previewInitialized && next.preview !== null && next.preview.open.kind !== "none";
     previewTouchedRef.current = next.previewInitialized;
-    draftRef.current = next.draft;
     restoredScrollRef.current = false;
     initialScrollRef.current = {
       scrollTop: next.scrollTop,
@@ -2747,7 +2767,9 @@ export default function SessionDetail({
         editDraft={editDraft}
         onEditDraftConsumed={consumeEditDraft}
         draftText={workspaceState.draft}
+        draftVersion={workspaceState.draftVersion}
         onDraftTextChange={changeDraftText}
+        onClearSubmittedDraft={clearSubmittedDraft}
         key={`composer-${session.id}`}
         session={session}
         onQueueChanged={bumpQueue}

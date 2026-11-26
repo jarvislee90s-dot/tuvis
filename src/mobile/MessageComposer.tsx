@@ -135,6 +135,14 @@ interface MessageComposerProps {
   onEditDraftConsumed?: (actionId: string) => void;
   draftText?: string;
   onDraftTextChange?: (value: import("react").SetStateAction<string>) => void;
+  /** F04：共享工作区草稿版本（store 维护，每次草稿实际变化 +1）。发送时冻结为
+   *  submittedDraftVersion；成功回执清稿由 store 按 key 现读比对——旧 composer
+   *  卸载后迟到回执不能清掉重挂后输入的新草稿。缺省 = 独立用法，退回组件内
+   *  draftVersionRef 的本地版本门。 */
+  draftVersion?: number;
+  /** F04：条件清稿（参数 = 提交时冻结的草稿版本）。共享 store 在场时由 store
+   *  现读现判（跨挂载保护）；未提供时退回组件内本地版本门（独立用法）。 */
+  onClearSubmittedDraft?: (submittedVersion: number) => void;
   /** 发送回执触发的队列刷新信号（2026-10-20 复审 P2）：本地队列可见性不依赖
    *  Desktop 必须产生新帧——queued / desktop_ipc 回执都会让队列视图变化。 */
   onQueueChanged?: () => void;
@@ -417,6 +425,8 @@ export default function MessageComposer({
   onEditDraftConsumed,
   draftText,
   onDraftTextChange,
+  draftVersion,
+  onClearSubmittedDraft,
   showSessionOptions = false,
 }: MessageComposerProps) {
   // 可用性：sendInfo=null 且未就绪 → 不渲染（加载中 / 拉取失败 / 403）
@@ -499,12 +509,34 @@ export default function MessageComposer({
   const codexRecoveryOwnerRef = useRef<{
     actionId: string;
     epoch: number;
+    /** 共享工作区草稿版本（store 门；清正文用） */
     draftVersion: number;
+    /** 组件本地草稿版本（正文 + 附件等本地变更；清附件用——附件不在共享 store） */
+    localDraftVersion: number;
   } | null>(null);
   /** Q2：草稿版本号——用户编辑正文/附件即前移。后继实际提交的是原动作的原文，
    *  只有「发起人工继续后未再编辑」的草稿（= 仍是实际提交的那份）才允许被
-   *  成功/入队清理；在途编辑出的新草稿绝不代清。 */
+   *  成功/入队清理；在途编辑出的新草稿绝不代清。
+   *  F04：共享工作区接线后，正文版本以 `draftVersion` prop（store 维护）为权威——
+   *  它跨 composer 卸载存活；本地 ref 仅服务独立用法（未接共享 store）。 */
   const draftVersionRef = useRef(0);
+  /** F04：清空本次已提交的草稿（所有真实成功/已受理/入队/已投递路径的唯一出口）。
+   *  - 共享 store 在场：把提交时冻结的版本交给 store，由 store 按 key 现读现判——
+   *    旧 composer 卸载后的迟到回执也走这一层，不依赖已卸载组件的 ref；
+   *  - 独立用法：本地版本门（仅当草稿未被改写时才清）。
+   *  失败/未知/未送达路径不调用本函数，草稿原样保留。 */
+  const clearSubmittedDraftText = useCallback(
+    (submittedVersion: number) => {
+      if (onClearSubmittedDraft !== undefined) {
+        onClearSubmittedDraft(submittedVersion);
+        return;
+      }
+      if (draftVersionRef.current !== submittedVersion) return;
+      draftVersionRef.current += 1;
+      setText("");
+    },
+    [onClearSubmittedDraft, setText]
+  );
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
   const pendingEdit = onEditDraftConsumed
     ? editDraft?.sessionId === session.id && text.length > 0
@@ -872,13 +904,18 @@ export default function MessageComposer({
       .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
       .join("\n");
     const fullText = markup ? `${text}\n${markup}` : text;
-    // Q2（复审 round 7）：草稿版本在**提交时点**冻结（与 fullText 同刻定格）——
-    // textarea 在发送等待期间仍可编辑，回执/计时器落地时再采样 draftVersionRef
-    // 会把等待期编辑出的新稿版本记到本次动作头上，后继人工继续的版本门随之
-    // 误判「草稿未变」清掉未提交的新稿。handleSend 自身不动版本号（bump 全在
-    // onChange/addFiles/removeAttachment/handleEdit），此刻读到的就是提交内容
-    // 对应的版本；四个 Unknown 登记点一律携带本值。
-    const submittedDraftVersion = draftVersionRef.current;
+    // Q2/F04：草稿版本在**提交时点**冻结（与 fullText 同刻定格）——textarea 在发送
+    // 等待期间仍可编辑，回执/计时器落地时再采样当前版本会把等待期编辑出的新稿版本
+    // 记到本次动作头上，后继人工继续的版本门随之误判「草稿未变」清掉未提交的新稿。
+    // handleSend 自身不动版本号（bump 全在 onChange/addFiles/removeAttachment/
+    // handleEdit/共享 store 的 setDraft），此刻读到的就是提交内容对应的版本。
+    // F04：共享 store 在场时以 prop（跨挂载权威）为准；独立用法退回本地 ref。
+    // 四个 Unknown 登记点与所有成功清稿点一律携带本值。
+    const submittedDraftVersion = draftVersion ?? draftVersionRef.current;
+    // Q2/F04：附件等**本地草稿**变更的快照（附件不在共享 store，需单独一个本地
+    // 版本面；正文+附件的本地计数器在 onChange/addFiles/removeAttachment/handleEdit
+    // 各自前移）。人工继续清附件时与当前值比对——在途新增附件绝不代清。
+    const localSubmittedDraftVersion = draftVersionRef.current;
     const needsActionId = sendInfo?.channels?.some((c) => c.startsWith("headless_codex_")) ?? false;
     // F6：actionId 按逻辑发送的载荷键控（见 codexActionPayloadRef 声明处）——
     // 上一动作结果未知（核对锚在 ref）时：同载荷重按 = 运输重试（同 ID）；换正文
@@ -926,6 +963,7 @@ export default function MessageComposer({
           actionId,
           epoch: myEpoch,
           draftVersion: submittedDraftVersion,
+          localDraftVersion: localSubmittedDraftVersion,
         };
       }, FRONT_DEADLINE_MS);
       deadlineTimerRef.current = { epoch: myEpoch, timer: myTimer };
@@ -1006,7 +1044,8 @@ export default function MessageComposer({
           //   回执」，卡内也如实显示）。
           // 两种都算「已投递」→ 与 delivered 同口径清空输入框（留着会让用户以为
           // 没发出去）。**不提供重试语义**（TUI 那份无法撤回，重按 = 重发）。
-          setText("");
+          // F04：条件清稿——只有草稿仍是本次提交的那份才清（等待期/重挂后的新稿保留）
+          clearSubmittedDraftText(submittedDraftVersion);
           setReceipt(res.verified === true ? { kind: "delivered" } : { kind: "submitted" });
         } else {
           // failed：分诊与卡内同源——`aborted:true` 是阶段机中止（带段名，卡内
@@ -1034,18 +1073,20 @@ export default function MessageComposer({
       if (staleEpoch()) return;
       if (myExpired) return;
       if (res.status === "delivered") {
-        setText("");
+        // F04：成功清稿走版本门（提交后输入的新稿不被迟到回执清掉）；附件仍属
+        // 本地态，成功即清（不受共享草稿版本影响）
+        clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         setReceipt({ kind: "delivered" });
       } else if (res.status === "submitted") {
         // D7/T3 中性回执：注入 Ok + 戳未中 + 屏读无滞留草稿 = 已被 TUI 收进内部
         // 队列。消息已离开前端 → 输入框/附件清空对齐 delivered 口径；不提供重试
         // （TUI 那份无法撤回，重按发送 = 双发——可重试语义仅属于 failed 态）
-        setText("");
+        clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         setReceipt({ kind: "submitted" });
       } else if (res.status === "queued") {
-        setText("");
+        clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         // I1：本地「该条在队」认知自此成立——此前发起的在途 tick 快照可能不含
         // 本条，不得据此判 gone / 整表覆盖（时序防御见 queueMutatedAtRef 声明处）
@@ -1073,7 +1114,7 @@ export default function MessageComposer({
         //   报告问题；绝不普通重试——结果未知重试 = 双投窗口）；
         // - not_sent/rejected = 明确未送达（保留草稿；重试 = 建新动作并展示关联）。
         if (res.receipt.delivery === "accepted") {
-          setText("");
+          clearSubmittedDraftText(submittedDraftVersion);
           setAttachments([]);
         }
         // 2026-10-20 复审 P2：Unknown 的「待核对动作」与「下一条新草稿」生命周期
@@ -1094,6 +1135,7 @@ export default function MessageComposer({
             actionId: res.receipt.actionId,
             epoch: myEpoch,
             draftVersion: submittedDraftVersion,
+            localDraftVersion: localSubmittedDraftVersion,
           };
         } else {
           const linkedFrom = retriedFromRef.current;
@@ -1106,7 +1148,7 @@ export default function MessageComposer({
         // actionId 存入回执（B1）：轮询对齐 codex 队列视图真值的对账锚。
         // 先前移对账时刻（复审 Important-1）：在途旧 tick 快照不得清掉新 chip。
         codexReceiptSetAtRef.current = Date.now();
-        setText("");
+        clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         codexActionIdRef.current = null;
         codexActionPayloadRef.current = null;
@@ -1119,7 +1161,7 @@ export default function MessageComposer({
       } else if (res.status === "headless") {
         // 兼容通道回执（每回合 spawn）：ok/queued 即消息已交给 CLI；失败如实展示原因
         if (res.receipt.status === "ok" || res.receipt.status === "queued") {
-          setText("");
+          clearSubmittedDraftText(submittedDraftVersion);
           setAttachments([]);
           codexActionIdRef.current = null;
           codexActionPayloadRef.current = null;
@@ -1160,6 +1202,7 @@ export default function MessageComposer({
             actionId: armedCodexActionId,
             epoch: myEpoch,
             draftVersion: submittedDraftVersion,
+            localDraftVersion: localSubmittedDraftVersion,
           };
           return;
         }
@@ -1191,6 +1234,7 @@ export default function MessageComposer({
           actionId: armedCodexActionId,
           epoch: myEpoch,
           draftVersion: submittedDraftVersion,
+          localDraftVersion: localSubmittedDraftVersion,
         };
       } else {
         setReceipt({ kind: "failed", error: String(e) });
@@ -1204,7 +1248,6 @@ export default function MessageComposer({
       if (!staleEpoch()) setSending(false);
     }
   }, [
-    setText,
     text,
     attachments,
     sending,
@@ -1214,6 +1257,8 @@ export default function MessageComposer({
     queueOnlyNext,
     probeCardPresence,
     onQueueChanged,
+    draftVersion,
+    clearSubmittedDraftText,
   ]);
 
   // S5：明确未送达后的「重试」——创建**关联的新动作**（新 actionId），不永远重放
@@ -1258,9 +1303,12 @@ export default function MessageComposer({
       ) {
         return;
       }
-      // Q2 草稿版本门：只有「发起人工继续后未再编辑」的草稿（= 仍是后继实际
-      // 提交的那份原文）才允许被成功/入队清理；在途编辑出的新草稿绝不代清。
-      const draftUnchanged = owner.draftVersion === draftVersionRef.current;
+      // Q2 草稿版本门（F04 拆两个版本面）：
+      // - 正文：交给共享 store 的版本门（clearSubmittedDraftText 现读现判）——
+      //   旧面板卸载后的迟到回调清不掉重挂后输入的新稿；
+      // - 附件：只在**本地**版本面比对（附件不在共享 store）。提交后任何本地草稿
+      //   变更（正文或附件）都意味着现场已不是实际提交的那份 → 不代清附件。
+      const attachmentsUnchanged = owner.localDraftVersion === draftVersionRef.current;
       codexActionIdRef.current = null;
       codexActionPayloadRef.current = null;
       const r = info.send?.receipt;
@@ -1271,10 +1319,11 @@ export default function MessageComposer({
         setReceipt({ kind: "codex", receipt: r, retriedFrom: info.originalActionId });
       } else if (info.send?.queued === true) {
         // 后继忙态留队 → 标准「已排队」五分类：位次 chip，队列对账沿后继 actionId。
-        // Q2：清正文/附件只针对仍是实际提交草稿的现场（版本门）
+        // Q2：清正文/附件只针对仍是实际提交草稿的现场（正文走 store 版本门、
+        // 附件走本地版本门）
         codexReceiptSetAtRef.current = Date.now();
-        if (draftUnchanged) {
-          setText("");
+        if (attachmentsUnchanged) {
+          clearSubmittedDraftText(owner.draftVersion);
           setAttachments([]);
         }
         setReceipt({
@@ -1305,12 +1354,13 @@ export default function MessageComposer({
           actionId: info.successorActionId,
           epoch: sendEpochRef.current,
           draftVersion: owner.draftVersion,
+          localDraftVersion: owner.localDraftVersion,
         };
       }
       // accepted：面板保留「已重新发送」；send 无 receipt 且未排队：面板呈现
       // 「此前已创建后继…待查」——两种都不在此换回执
     },
-    [onQueueChanged, setText]
+    [onQueueChanged, clearSubmittedDraftText]
   );
 
   // S5/F6：卸载清理当前发送的 30 秒计时器（挂起 promise 的迟到回调经代际/闭包
