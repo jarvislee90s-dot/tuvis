@@ -2535,12 +2535,12 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     ).toBeInTheDocument();
   });
 
-  it("F08：早动作置顶再取消同一会话，重放后仍与磁盘置顶一致（不误删/误加）", async () => {
+  it("F08：早动作置顶再取消同一会话，重放按目标态最终取消（不因磁盘已置顶而复活）", async () => {
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "JARVIS-Mac|macos",
       view: { sort: "time", density: "full" },
-      pinned: { "claude:a": 1000, "codex:b": 2000 },
+      pinned: { "claude:a": 1000 },
       projectOrder: [],
     });
     localStorage.setItem(PREFS_KEY, stored);
@@ -2558,24 +2558,218 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 磁盘置顶尚未装载（内存默认空）：各自点两次 = 置顶→取消，内存视图回到未置顶
-    fireEvent.click(screen.getByTestId("pin-claude-a"));
-    fireEvent.click(screen.getByTestId("pin-claude-a"));
-    fireEvent.click(screen.getByTestId("pin-codex-b"));
-    fireEvent.click(screen.getByTestId("pin-codex-b"));
-    expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
+    // 磁盘置顶尚未装载（早视图显示未置顶）：点两次 = 置顶→取消，目标态最终为取消
+    const pinA = () => screen.getByTestId("pin-claude-a");
+    expect(pinA()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(pinA());
+    expect(pinA()).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(pinA());
+    expect(pinA()).toHaveAttribute("aria-pressed", "false");
 
     hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
     await advance(0);
 
-    // 重放：磁盘两条置顶各切换两次 → 仍置顶；早动作「取消态」不得抹掉磁盘记录
+    // 重放目标态 true→false：最终取消（旧「按磁盘取反」会先删后加 → 复活磁盘置顶）
+    expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
+    expect(pinA()).toHaveAttribute("aria-pressed", "false");
+    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      pinned: Record<string, number>;
+    };
+    expect(persisted.pinned).toEqual({});
+  });
+
+  it("F08：磁盘已置顶 A、早视图显示未置顶，点一次应为置顶；早动作 at 决定置顶区顺序", async () => {
+    const stored = JSON.stringify({
+      version: 1,
+      hostFingerprint: "JARVIS-Mac|macos",
+      view: { sort: "time", density: "full" },
+      pinned: { "claude:a": 1000 },
+      projectOrder: [],
+    });
+    localStorage.setItem(PREFS_KEY, stored);
+
+    installSse(sessionsWith(VIEW_SESSIONS));
+    const hostResponse = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? hostResponse.promise
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    // 早视图未装载磁盘置顶：A 显示未置顶；点一次 = 目标态「置顶」（不是按磁盘取反取消）
+    expect(screen.getByTestId("pin-claude-a")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    expect(screen.getByTestId("pin-claude-a")).toHaveAttribute("aria-pressed", "true");
+    // 不同时刻再置顶 B：重放后置顶区应按早动作 at 降序（B 在 A 前）
+    await advance(1000);
+    fireEvent.click(screen.getByTestId("pin-codex-b"));
+
+    hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
+    await advance(0);
+
     const pinned = screen.getByTestId("pinned-section");
-    expect(within(pinned).getByTestId("session-claude-a")).toBeInTheDocument();
-    expect(within(pinned).getByTestId("session-codex-b")).toBeInTheDocument();
+    const pinnedKeys = Array.from(pinned.querySelectorAll("[data-session-key]")).map((el) =>
+      el.getAttribute("data-session-key")
+    );
+    expect(pinnedKeys).toEqual(["codex:b", "claude:a"]);
     const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
       pinned: Record<string, number>;
     };
     expect(Object.keys(persisted.pinned).sort()).toEqual(["claude:a", "codex:b"]);
+    expect(persisted.pinned["codex:b"]).toBeGreaterThan(persisted.pinned["claude:a"]);
+  });
+
+  it("F08：移组重放按动作时方位，不按合并后下标推断——磁盘已是 [Z,X] 时保持 [Z,X]", async () => {
+    const stored = JSON.stringify({
+      version: 1,
+      hostFingerprint: "JARVIS-Mac|macos",
+      view: { sort: "time", density: "full" },
+      pinned: {},
+      projectOrder: ["/proj/z", "/proj/x"],
+    });
+    localStorage.setItem(PREFS_KEY, stored);
+
+    const x = chipSession({
+      id: "x",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T12:00:00Z",
+      projectName: "x",
+      projectPath: "/proj/x",
+    });
+    const z = chipSession({
+      id: "z",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T11:00:00Z",
+      projectName: "z",
+      projectPath: "/proj/z",
+    });
+
+    installSse(sessionsWith([x, z]));
+    const hostResponse = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? hostResponse.promise
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    // 早视图按活跃时间排列 [X,Z]；把 Z 上移到 X 前（动作方位 = target 之前）
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
+    expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
+
+    hostResponse.resolve(okHost(["claude"]));
+    await advance(0);
+
+    // 磁盘组序已是 [Z,X]：方位已满足 → 保持原序，不得按合并后下标反向成 [X,Z]
+    expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
+    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      projectOrder: string[];
+    };
+    expect(persisted.projectOrder).toEqual(["/proj/z", "/proj/x"]);
+  });
+
+  it("F08：工具筛选隐藏已保存组时组序不丢槽位，解除筛选顺序正确，/host 只补写一次", async () => {
+    // 磁盘组序 [X,Y,Z]；Y 组（codex）稍后被工具筛选隐藏。
+    const stored = JSON.stringify({
+      version: 1,
+      hostFingerprint: "JARVIS-Mac|macos",
+      view: { sort: "time", density: "full" },
+      pinned: {},
+      projectOrder: ["/proj/x", "/proj/y", "/proj/z"],
+    });
+    localStorage.setItem(PREFS_KEY, stored);
+
+    const x = chipSession({
+      id: "x",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T12:00:00Z",
+      projectName: "x",
+      projectPath: "/proj/x",
+    });
+    const y = chipSession({
+      id: "y",
+      agentType: "codex",
+      lastActivityAt: "2026-11-20T10:00:00Z",
+      projectName: "y",
+      projectPath: "/proj/y",
+    });
+    const z = chipSession({
+      id: "z",
+      agentType: "claude",
+      lastActivityAt: "2026-11-20T11:00:00Z",
+      projectName: "z",
+      projectPath: "/proj/z",
+    });
+
+    installSse(sessionsWith([x, y, z]));
+    const hostResponse = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? hostResponse.promise
+          : new Response(JSON.stringify(okSessions(0)), { status: 200 })
+      )
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+
+    // 早动作：项目排序下把 Z 上移到 X 前（host 未到，不落盘）
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
+    expect(groupOrder()).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
+
+    // /host 到达：早动作补写恰好一次
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    let hostWrites: unknown[][];
+    try {
+      hostResponse.resolve(okHost(["claude", "codex"]));
+      await advance(0);
+      hostWrites = setItemSpy.mock.calls.filter(([key]) =>
+        String(key).startsWith("tuvis.mobile.board-prefs.v1")
+      );
+    } finally {
+      setItemSpy.mockRestore();
+    }
+    expect(hostWrites).toHaveLength(1);
+    const afterLoad = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+      projectOrder: string[];
+    };
+    expect(afterLoad.projectOrder).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+
+    // 工具筛选隐藏 Y 组：仅剩 Z/X；落盘组序仍保留 Y 的原槽位
+    const chips = screen.getByTestId("tool-chips");
+    fireEvent.click(within(chips).getByText("Claude").closest("button") as HTMLElement);
+    expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
+    expect(
+      (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
+        .projectOrder
+    ).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+
+    // 隐藏 Y 期间移动可见组：Y 仍保留原槽位（不因不在可见集被抹掉）
+    fireEvent.click(screen.getByTestId("project-move-down-/proj/z"));
+    expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
+    expect(
+      (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
+        .projectOrder
+    ).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
+
+    // 解除筛选：隐藏组按保留槽位回到末尾，整体顺序正确
+    fireEvent.click(within(chips).getByText("全部").closest("button") as HTMLElement);
+    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
   });
 
   it("host 载荷缺 host 字段：不抛错、不装载/写偏好，交互仍在内存生效", async () => {

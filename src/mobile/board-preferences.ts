@@ -306,3 +306,43 @@ export function moveProjectGroupTo(
   next.splice(to, 0, moved);
   return next;
 }
+
+/**
+ * F08：/host 晚到时按「动作时确定的目标方位」重放项目组移动。
+ *
+ * `before` 由用户动作发生时的可见组顺序算出（移到 target 之前 = true，之后 = false），
+ * 重放不再按合并后的下标推断方向——旧做法在磁盘组序已满足期望时会把组反向。
+ *
+ * - 以已保存组序为底：未出现的组保持原槽位（被工具筛选/置顶隐藏的组不受影响）；
+ * - 磁盘已满足该方位（before ? moved 在 target 前 : moved 在 target 后）→ 原样返回，
+ *   不反向也不做无谓搬移；
+ * - moved/target 不在已保存组序中（新组未落盘）→ 原样返回（无法可靠重放，不猜）。
+ */
+export function moveProjectGroupRelativeTo(
+  projectOrder: readonly string[],
+  movedPath: string,
+  targetPath: string,
+  before: boolean
+): string[] {
+  const order: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of projectOrder) {
+    const path = normalizeProjectPath(raw);
+    if (path === null || seen.has(path)) continue;
+    seen.add(path);
+    order.push(path);
+  }
+  const moved = normalizeProjectPath(movedPath);
+  const target = normalizeProjectPath(targetPath);
+  if (moved === null || target === null || moved === target) return order;
+  const from = order.indexOf(moved);
+  const to = order.indexOf(target);
+  if (from === -1 || to === -1) return order;
+  // 相对方位已满足：保留磁盘顺序（不反向、不无谓搬移）
+  if (before ? from < to : from > to) return order;
+  const next = [...order];
+  next.splice(from, 1);
+  const targetIndex = next.indexOf(target);
+  next.splice(before ? targetIndex : targetIndex + 1, 0, moved);
+  return next;
+}

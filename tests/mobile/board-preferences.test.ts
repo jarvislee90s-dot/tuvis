@@ -8,6 +8,7 @@ import {
   isSessionPinned,
   isValidHostIdentity,
   loadBoardPreferences,
+  moveProjectGroupRelativeTo,
   moveProjectGroupTo,
   saveBoardPreferences,
   togglePinnedSession,
@@ -440,6 +441,53 @@ describe("项目手动组序", () => {
     // 目标不可见/原地移动：不产生新顺序
     expect(moveProjectGroupTo(["/a", "/b"], ["/a", "/b"], "/a", "/missing")).toEqual(["/a", "/b"]);
     expect(moveProjectGroupTo(["/a", "/b"], ["/a", "/b"], "/a", "/a")).toEqual(["/a", "/b"]);
+  });
+
+  it("F08 重放：按动作时方位（before）插入，磁盘已满足方位时不反向", () => {
+    // 早视图 [X,Z] 把 Z 上移到 X 前；磁盘已是 [Z,X] → 保持 [Z,X]（不反向成 [X,Z]）
+    expect(moveProjectGroupRelativeTo(["/x", "/z"], "/z", "/x", true)).toEqual(["/z", "/x"]);
+    // 磁盘 [X,Y,Z]，Z 前移到 X 之前；隐藏组 Y 保留原槽位
+    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], "/z", "/x", true)).toEqual([
+      "/z",
+      "/x",
+      "/y",
+    ]);
+    // 下移（插到 target 之后）：磁盘 [Z,X,Y]，X 下移到 Z 之后
+    expect(moveProjectGroupRelativeTo(["/z", "/x", "/y"], "/x", "/z", false)).toEqual([
+      "/z",
+      "/x",
+      "/y",
+    ]);
+    // 磁盘 [X,Y,Z]，Y 下移到 X 之后
+    expect(moveProjectGroupRelativeTo(["/x", "/y", "/z"], "/y", "/x", false)).toEqual([
+      "/x",
+      "/y",
+      "/z",
+    ]);
+    // 方位未满足：正常搬移；其余组原槽位保持
+    expect(moveProjectGroupRelativeTo(["/a", "/b", "/c"], "/c", "/a", true)).toEqual([
+      "/c",
+      "/a",
+      "/b",
+    ]);
+    expect(moveProjectGroupRelativeTo(["/a", "/b", "/c"], "/a", "/c", false)).toEqual([
+      "/b",
+      "/c",
+      "/a",
+    ]);
+    // 已相对满足但不相邻：不无谓搬移（隐藏组的原槽位也不动）
+    expect(moveProjectGroupRelativeTo(["/z", "/y", "/x"], "/z", "/x", true)).toEqual([
+      "/z",
+      "/y",
+      "/x",
+    ]);
+    // 新组/无效路径不在已保存组序中：原样返回（无法可靠重放，不猜）
+    expect(moveProjectGroupRelativeTo(["/a"], "/new", "/a", true)).toEqual(["/a"]);
+    expect(moveProjectGroupRelativeTo(["/a"], "/a", "/missing", false)).toEqual(["/a"]);
+    expect(moveProjectGroupRelativeTo([" /a/ ", "/a", "/b"], "/b", "/a", true)).toEqual([
+      "/b",
+      "/a",
+    ]);
   });
 });
 

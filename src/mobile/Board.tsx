@@ -60,6 +60,7 @@ import {
   isSessionPinned,
   isValidHostIdentity,
   loadBoardPreferences,
+  moveProjectGroupRelativeTo,
   moveProjectGroupTo,
   saveBoardPreferences,
   togglePinnedSession,
@@ -146,17 +147,21 @@ type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
 type EarlyPreferenceOp =
   | {
       kind: "pin";
-      /** 会话稳定身份（togglePinnedSession 内部由 agentType:id 派生记录键） */
-      session: Pick<Session, "agentType" | "id">;
-      /** 置顶时刻：重放时原样写回 pinned 记录（保持置顶区排序语义） */
+      /** 会话稳定身份 `agentType:id`（pinned 记录键） */
+      key: string;
+      /** 动作后的目标态（true=置顶 / false=取消）：重放按目标态 set/delete，
+       *  不按磁盘当前状态取反——「先置顶再取消」必须最终取消。 */
+      pinned: boolean;
+      /** 动作时刻：置顶时写入 pinned 记录（保持置顶区按时刻排序语义） */
       at: number;
     }
   | {
       kind: "moveProject";
       movedPath: string;
       targetPath: string;
-      /** 动作发生时的可见组（重放并入新组用；磁盘里未出现的组保留原槽位） */
-      visibleProjectPaths: readonly string[];
+      /** 动作时按可见组顺序算出的目标方位：true=插到 target 前、false=插到 target 后。
+       *  重放按方位插入，不按合并后下标推断（磁盘已满足方位时保持原序）。 */
+      before: boolean;
     };
 
 /** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
@@ -878,8 +883,9 @@ export default function Board({
             const earlyFields = earlyPreferenceFieldsRef.current;
             const earlyOps = earlyOpsRef.current;
             const hadEarlyActions = earlyFields.size > 0 || earlyOps.length > 0;
-            // F08：以磁盘记录为底。排序/密度是单值字段 → 早改值直接覆盖；
-            // 置顶/组序逐条按发生顺序重放（整字段快照会吞掉磁盘里的其它置顶/组序）。
+            // F08：以磁盘记录为底。排序/密度是单值字段 → 早改值直接覆盖；置顶按
+            // 目标态 set/delete、组序按动作时方位插入，逐条按发生顺序重放
+            //（整字段快照会吞掉磁盘里的其它置顶/组序）。
             let merged: BoardPreferences = {
               ...loaded.preferences,
               view: {
@@ -890,21 +896,22 @@ export default function Board({
               },
             };
             for (const op of earlyOps) {
-              merged =
-                op.kind === "pin"
-                  ? {
-                      ...merged,
-                      pinned: togglePinnedSession(merged.pinned, op.session, op.at),
-                    }
-                  : {
-                      ...merged,
-                      projectOrder: moveProjectGroupTo(
-                        merged.projectOrder,
-                        op.visibleProjectPaths,
-                        op.movedPath,
-                        op.targetPath
-                      ),
-                    };
+              if (op.kind === "pin") {
+                const pinned = { ...merged.pinned };
+                if (op.pinned) pinned[op.key] = op.at;
+                else delete pinned[op.key];
+                merged = { ...merged, pinned };
+              } else {
+                merged = {
+                  ...merged,
+                  projectOrder: moveProjectGroupRelativeTo(
+                    merged.projectOrder,
+                    op.movedPath,
+                    op.targetPath,
+                    op.before
+                  ),
+                };
+              }
             }
             hostLoadedRef.current = true;
             earlyFields.clear();
@@ -961,18 +968,21 @@ export default function Board({
   };
 
   /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。
-   *  F08：同一时刻入 early-op 日志——/host 晚到时以磁盘记录为底重放，不整字段覆盖。
+   *  F08：同一时刻入 early-op 日志（记录动作后的目标态）——/host 晚到时以磁盘记录为底
+   *  按目标态 set/delete，不按磁盘状态取反。
    *  useCallback 包裹：事件回调链中的取时动作不能让 react-hooks/purity 误判为渲染期调用。 */
   const togglePin = useCallback(
     (session: Session) => {
       const at = Date.now();
+      const key = sessionIdentityKey(session);
+      const pinned = !isSessionPinned(preferencesRef.current.pinned, session);
       commitPreferences(
         ["pinned"],
         (prev) => ({
           ...prev,
           pinned: togglePinnedSession(prev.pinned, session, at),
         }),
-        [{ kind: "pin", session: { agentType: session.agentType, id: session.id }, at }]
+        [{ kind: "pin", key, pinned, at }]
       );
     },
     [commitPreferences]
@@ -981,17 +991,21 @@ export default function Board({
   /** 项目整组移动：把 moved 放到 target 的槽位；未显示组保持相对顺序。
    *  拖拽回调（window 监听）经 ref 取最新实现，避免可见组数组每次渲染换引用
    *  导致监听器反复重建（React Compiler 也不保留对该闭包的 memoization）。
-   *  F08：动作时的可见组随 op 一起记录，/host 晚到后基于磁盘组序重放。 */
+   *  F08：动作时按可见顺序算出目标方位（before）随 op 记录；/host 晚到后基于
+   *  磁盘组序按方位重放，不按合并后下标推断方向。 */
   const moveProjectGroupRef = useRef<(movedPath: string, targetPath: string) => void>(() => {});
   const moveProjectGroup = (movedPath: string, targetPath: string) => {
-    const visiblePaths = [...visibleProjectPaths];
+    const visiblePaths = visibleProjectPaths;
+    const from = visiblePaths.indexOf(movedPath);
+    const to = visiblePaths.indexOf(targetPath);
+    const before = from !== -1 && to !== -1 && from !== to ? from > to : null;
     commitPreferences(
       ["projectOrder"],
       (prev) => ({
         ...prev,
         projectOrder: moveProjectGroupTo(prev.projectOrder, visiblePaths, movedPath, targetPath),
       }),
-      [{ kind: "moveProject", movedPath, targetPath, visibleProjectPaths: visiblePaths }]
+      before === null ? undefined : [{ kind: "moveProject", movedPath, targetPath, before }]
     );
   };
   useEffect(() => {
