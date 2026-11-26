@@ -274,9 +274,16 @@ export default function ZcodeControlPanel({
   const [localQueueBusy, setLocalQueueBusy] = useState(false);
   const [localQueueNotice, setLocalQueueNotice] = useState<string | null>(null);
   const [localQueueError, setLocalQueueError] = useState<ZcodeErrorCode | "unknown" | null>(null);
-  const [priorityPrompt, setPriorityPrompt] = useState<{ itemId: string; version: number } | null>(
-    null
-  );
+  /**
+   * 插队确认弹框：打开时**一次性绑定**队列项与目标回合（`executionId` = 打开时唯一的
+   * primaryTurn）。确认只认这同一个执行 ID——绝不在确认时重新挑「当前唯一 primaryTurn」，
+   * 否则 A 结束、B 开始后会把停止/发送改绑到 B。
+   */
+  const [priorityPrompt, setPriorityPrompt] = useState<{
+    itemId: string;
+    version: number;
+    executionId: string;
+  } | null>(null);
   const [editConflict, setEditConflict] = useState<{
     requestId: string;
     result: EditResult;
@@ -1317,7 +1324,8 @@ export default function ZcodeControlPanel({
     }
     setLocalQueueError(null);
     setLocalQueueNotice(null);
-    setPriorityPrompt({ itemId, version });
+    // 打开即绑定目标回合（此处的唯一 primaryTurn）；确认时不再重新挑选。
+    setPriorityPrompt({ itemId, version, executionId: stopTarget });
   };
 
   const applyEditResult = (result: EditResult, merge: boolean) => {
@@ -2118,18 +2126,24 @@ export default function ZcodeControlPanel({
               data-testid="zcode-priority-confirm"
               onClick={() => {
                 const current = sessionRef.current;
-                const execution = current?.control?.activeWorks.filter(
-                  (work) => work.kind === "primaryTurn" && work.foregroundExecutionId !== null
-                );
-                if (current === null || execution?.length !== 1) {
+                const works = current?.control?.activeWorks ?? [];
+                // 只核对打开弹框时绑定的**同一个**执行 ID 仍是当前唯一工作，且与服务端
+                // `prioritize` 同口径（`works.len() == 1` 且该工作是以该 ID 为前台的
+                // primaryTurn）。A 结束、B 开始 / 目标消失 / 多目标 → 目标已变化：
+                // 关闭弹框、零写、队列项保留；绝不把停止/发送改绑到确认时的新回合。
+                const stillBound =
+                  works.length === 1 &&
+                  works[0].kind === "primaryTurn" &&
+                  works[0].foregroundExecutionId === priorityPrompt.executionId;
+                if (!stillBound) {
                   setPriorityPrompt(null);
-                  setLocalQueueError("target_ambiguous");
+                  setLocalQueueError(works.length > 1 ? "target_ambiguous" : "stop_target_changed");
                   return;
                 }
                 runPriority(
                   priorityPrompt.itemId,
                   priorityPrompt.version,
-                  execution[0].foregroundExecutionId
+                  priorityPrompt.executionId
                 );
               }}
               className="rounded-lg border border-[var(--cb)] px-3 py-1.5 text-xs text-[var(--tx)]"
