@@ -362,12 +362,19 @@ function notSentReasonCopy(reasonCode: string | null): string | null {
  *  文案必须说明「未发送 + 行仍在队列 + 不自动重试」，不得带「重试」失败语义。 */
 function jumpUnavailableCopy(reason: string): string {
   switch (reason) {
+    case "steer_unverified":
+      return i18n.t("mobile.composer.jumpUnavailableSteerUnverified");
+    case "interrupt_not_confirmed":
+      return i18n.t("mobile.composer.jumpUnavailableInterruptNotConfirmed");
+    case "stop_unverifiable":
+    // 历史原因码（round 0 可能落库的 held 行）：同义文案，避免旧行显示通用兜底
+    // falls through
+    case "stop_criterion_unavailable":
+      return i18n.t("mobile.composer.jumpUnavailableStopUnverifiable");
     case "esc_write_failed":
       return i18n.t("mobile.composer.jumpUnavailableEscWriteFailed");
     case "stop_unconfirmed":
       return i18n.t("mobile.composer.jumpUnavailableStopUnconfirmed");
-    case "stop_criterion_unavailable":
-      return i18n.t("mobile.composer.jumpUnavailableStopCriterionUnavailable");
     case "target_changed":
       return i18n.t("mobile.composer.jumpUnavailableTargetChanged");
     default:
@@ -1342,6 +1349,8 @@ export default function MessageComposer({
               content: mine.content,
               enqueuedAt: mine.enqueuedAt,
               position: mine.position,
+              state: mine.state ?? "pending",
+              reason: mine.reason ?? null,
             })
           );
         } else {
@@ -1362,6 +1371,8 @@ export default function MessageComposer({
                 content: prevContent,
                 enqueuedAt: 0,
                 position: prevPosition,
+                state: "pending",
+                reason: null,
               })
         );
       }
@@ -1372,12 +1383,14 @@ export default function MessageComposer({
   // D8 参数化（按条操作，不再读 receipt.itemId——桌面端/他端排的队同样可插队）。
   // busy 加闸单点保留：同一时刻至多一个排队操作在途
   const handleJump = useCallback(
-    async (item: QueueItemView) => {
+    async (item: QueueItemView, interruptConfirmed = false) => {
       if (busy) return;
       const { id: itemId, position, content } = item;
       setBusy(true);
       try {
-        const j = await queueJump(session.id, itemId);
+        // F03 repair③：只有用户在打断确认框点确认后 interruptConfirmed 才为 true；
+        // 非运行路径传 false（后端只在 is_running 时要求 true）
+        const j = await queueJump(session.id, itemId, interruptConfirmed);
         if (j.status === "delivered") {
           // 本地认知翻转：该条已出队（时序防御见 queueMutatedAtRef 声明处）
           queueMutatedAtRef.current = Date.now();
@@ -1392,11 +1405,23 @@ export default function MessageComposer({
           setReceipt({ kind: "submitted" });
           setQueueItems((prev) => prev.filter((i) => i.id !== itemId));
         } else if (j.status === "unavailable") {
-          // F03：未证实原回合已停止（Esc 写入失败/等停超时/屏读不可用/无停止判据/
-          // 目标变化）→ 正文未注入、服务端行保持 pending。**不删行、不落 failed、
-          // 不自动重试、也不走 reconcileQueued 复核**（这里不需要再发请求；条目
-          // 本来就在队列里）——只显示可见原因，等用户稍后自己再点。
+          // F03 repair⑤：未证实原回合已停/未确认打断/无 steer 等 → 正文未注入，
+          // 服务端行已 held。**不删行、不落 failed、不自动重试、也不走
+          // reconcileQueued 复核**——把本地行翻成 held + 原因（列表继续可见），
+          // 等用户稍后显式重试。
           queueMutatedAtRef.current = Date.now();
+          setQueueItems((prev) =>
+            prev.map((i) =>
+              i.id === itemId
+                ? {
+                    ...i,
+                    position: j.position >= 1 ? j.position : i.position,
+                    state: "held",
+                    reason: j.reason,
+                  }
+                : i
+            )
+          );
           setReceipt({ kind: "unavailable", itemId, reason: j.reason });
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
@@ -1946,75 +1971,99 @@ export default function MessageComposer({
       {queueItems.length > 0 && (
         <div className="mb-2" data-testid="queue-list">
           <ul className="space-y-1">
-            {queueItems.map((item) => (
-              <li
-                key={item.id}
-                data-testid={`queue-row-${item.id}`}
-                data-state="pending"
-                className="flex flex-wrap items-center gap-1.5 rounded-lg bg-amber-500/10 px-2 py-1 dark:bg-amber-400/10"
-              >
-                <span
-                  data-testid={`queue-position-${item.id}`}
-                  className="shrink-0 text-xs text-amber-700 dark:text-amber-300"
+            {queueItems.map((item) => {
+              const held = item.state === "held";
+              return (
+                <li
+                  key={item.id}
+                  data-testid={`queue-row-${item.id}`}
+                  data-state={held ? "held" : "pending"}
+                  className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1 ${
+                    held
+                      ? "bg-rose-500/10 ring-1 ring-rose-500/30 dark:bg-rose-400/10"
+                      : "bg-amber-500/10 dark:bg-amber-400/10"
+                  }`}
                 >
-                  {item.position >= 1
-                    ? i18n.t("mobile.codex.queue.position", { n: item.position })
-                    : i18n.t("mobile.composer.queuedNoPosition")}
-                </span>
-                {/* 逐项状态（D23/T13-T）：通用队列接口只返回待发行——状态词与共享
-                    QueuedMessageActions 的 pending 词同一 i18n 键（单一措辞出口）。
-                    未迁移到共享组件的原因见文件头 D23 段「迁移缺口登记」。 */}
-                <span
-                  data-testid={`queue-state-${item.id}`}
-                  data-state="pending"
-                  className="shrink-0 text-[10px] text-amber-700/80 dark:text-amber-300/80"
-                >
-                  {i18n.t("mobile.composer.queue.statePending")}
-                </span>
-                <span
-                  className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"
-                  title={item.content}
-                >
-                  {queueItemPreview(item.content)}
-                </span>
-                <button
-                  type="button"
-                  data-testid="queue-jump"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
-                    // 非运行态无回合可打断，保持既有直达路径
-                    if (sessionRunning) setJumpConfirmItem(item);
-                    else void handleJump(item);
-                  }}
-                  className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                >
-                  {i18n.t("mobile.composer.jumpNow")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="queue-edit"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    void handleEdit(item);
-                  }}
-                  className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
-                >
-                  {i18n.t("mobile.composer.editAction")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="queue-retract"
-                  disabled={busy || sending}
-                  onClick={() => {
-                    void handleRetract(item);
-                  }}
-                  className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
-                >
-                  {i18n.t("mobile.codex.queue.retract")}
-                </button>
-              </li>
-            ))}
+                  <span
+                    data-testid={`queue-position-${item.id}`}
+                    className="shrink-0 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    {item.position >= 1
+                      ? i18n.t("mobile.codex.queue.position", { n: item.position })
+                      : i18n.t("mobile.composer.queuedNoPosition")}
+                  </span>
+                  {/* 逐项状态（F03 repair⑤）：pending = 可自动派发；held = 硬门保留，
+                      等待用户显式重试/撤回/编辑。未迁移到共享 QueuedMessageActions
+                      的原因见文件头 D23 段「迁移缺口登记」。 */}
+                  <span
+                    data-testid={`queue-state-${item.id}`}
+                    data-state={held ? "held" : "pending"}
+                    className={
+                      held
+                        ? "shrink-0 text-[10px] text-rose-700 dark:text-rose-300"
+                        : "shrink-0 text-[10px] text-amber-700/80 dark:text-amber-300/80"
+                    }
+                  >
+                    {held
+                      ? i18n.t("mobile.composer.queue.stateHeld")
+                      : i18n.t("mobile.composer.queue.statePending")}
+                  </span>
+                  <span
+                    className="min-w-0 flex-1 truncate text-xs text-[var(--tx)]"
+                    title={item.content}
+                  >
+                    {queueItemPreview(item.content)}
+                  </span>
+                  {held && item.reason && (
+                    // F03 repair⑤：held 原因必须可见（中英 i18n）；行仍保留
+                    // 「立即发送/修改/撤回」入口，用户可显式处理。
+                    <span
+                      data-testid={`queue-held-reason-${item.id}`}
+                      data-reason={item.reason}
+                      className="w-full text-[10px] leading-4 text-rose-700 dark:text-rose-300"
+                    >
+                      {jumpUnavailableCopy(item.reason)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="queue-jump"
+                    disabled={busy || sending}
+                    onClick={() => {
+                      // F03：运行中插队会打断当前回合——先确认（取消 = 零请求）；
+                      // 非运行态无回合可打断，保持既有直达路径
+                      if (sessionRunning) setJumpConfirmItem(item);
+                      else void handleJump(item);
+                    }}
+                    className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                  >
+                    {i18n.t("mobile.composer.jumpNow")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queue-edit"
+                    disabled={busy || sending}
+                    onClick={() => {
+                      void handleEdit(item);
+                    }}
+                    className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-700 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-300"
+                  >
+                    {i18n.t("mobile.composer.editAction")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queue-retract"
+                    disabled={busy || sending}
+                    onClick={() => {
+                      void handleRetract(item);
+                    }}
+                    className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+                  >
+                    {i18n.t("mobile.codex.queue.retract")}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
           <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
             {i18n.t("mobile.composer.queueHint")}
@@ -2040,7 +2089,9 @@ export default function MessageComposer({
               onClick={() => {
                 const item = jumpConfirmItem;
                 setJumpConfirmItem(null);
-                void handleJump(item);
+                // 用户在打断确认框点确认：显式把 interruptConfirmed=true 交给后端
+                // （后端 running 时要求它，否则零按键 Held）
+                void handleJump(item, true);
               }}
               className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-800 disabled:opacity-40 dark:bg-amber-400/20 dark:text-amber-200"
             >

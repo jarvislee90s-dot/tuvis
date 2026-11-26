@@ -170,7 +170,8 @@ pub fn init(conn: &Connection) {
             content       TEXT NOT NULL,
             enqueued_at   INTEGER NOT NULL,
             sent_at       INTEGER,
-            failed_reason TEXT
+            failed_reason TEXT,
+            held_reason   TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);
         -- ===== Codex Desktop IPC：持久动作账本 =====

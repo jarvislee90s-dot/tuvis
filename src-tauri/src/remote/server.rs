@@ -4940,6 +4940,23 @@ mod tests {
             injector,
             std::sync::Arc::new(|_, _, _| true),
             std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+        )
+    }
+
+    /// 屏读探针可注入的 state（F03 repair②/③ 端点用例）：其余缝缺省（确认恒命中、
+    /// 无对话框、无屏读）。`screen_probe` 恒 Some 即可让 claude 运行中插队通过
+    /// 「有停止判据」前置检查，进而验证 `interruptConfirmed` 门。
+    #[allow(dead_code)]
+    fn inject_state_with_screen(
+        injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
+        screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
+    ) -> Arc<RemoteState> {
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+            screen_probe,
         )
     }
 
@@ -4949,7 +4966,12 @@ mod tests {
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
     ) -> Arc<RemoteState> {
-        inject_state_full(injector, std::sync::Arc::new(|_, _, _| true), dialog_probe)
+        inject_state_full(
+            injector,
+            std::sync::Arc::new(|_, _, _| true),
+            dialog_probe,
+            std::sync::Arc::new(|_, _| None),
+        )
     }
 
     /// inject_state 变体：confirm_probe 可注入（D7/T3 直发未确认端点测试用——
@@ -4979,14 +5001,20 @@ mod tests {
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
     ) -> Arc<RemoteState> {
-        inject_state_full(injector, confirm_probe, std::sync::Arc::new(|_, _| None))
+        inject_state_full(
+            injector,
+            confirm_probe,
+            std::sync::Arc::new(|_, _| None),
+            std::sync::Arc::new(|_, _| None),
+        )
     }
 
-    /// 全参数建造器（丁T3 起三缝可分）：确认探针 + 对话框在场探针。
+    /// 全参数建造器（丁T3 起缝可分）：确认探针 + 对话框在场探针 + 屏读探针。
     fn inject_state_full(
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         confirm_probe: std::sync::Arc<crate::remote::server::ConfirmProbeFn>,
         dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+        screen_probe: std::sync::Arc<crate::remote::server::ScreenProbeFn>,
     ) -> Arc<RemoteState> {
         let sessions = vec![
             inj_sess(
@@ -5060,6 +5088,15 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // F03 held 行端点测试独占（守卫 id 立规）：列表/撤回/显式重试（pid 28）
+                inj_sess(
+                    "sess_held",
+                    crate::session::AgentType::Claude,
+                    28,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -5093,7 +5130,9 @@ mod tests {
             // 丁T3：对话框在场探针（同参数化）——缺省 None = 无法判定 ⇒ 控制类注入
             // 照常投递；「在场即拒」用例经 inject_state_with_dialog 注入假体
             dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
+            // F03 repair②：屏读探针亦参数化（缺省 None = 无停止判据；端点用例经
+            // inject_state_with_screen 注入假屏读验证 interruptConfirmed 门）
+            screen_probe,
             host_source: Box::new(|| serde_json::Value::Null),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -6279,17 +6318,17 @@ mod tests {
         );
     }
 
-    /// **F03 端点映射**：运行中 claude 插队 + 屏读不可用（inject_state 的
-    /// `screen_probe` 恒 None）→ Esc 已发但无法证实回合已停 → 200
-    /// `{status:"unavailable", itemId, position, reason:"stop_unconfirmed"}`；
-    /// **正文零注入**、行保持 pending（GET session-queue 仍可见）、审计只有
+    /// **F03 repair② 端点映射**：运行中 claude 插队 + 屏读不可用（inject_state 的
+    /// `screen_probe` 恒 None）→ **零按键**（不得先 Esc）→ 200
+    /// `{status:"unavailable", itemId, position, reason:"stop_unverifiable"}`；
+    /// **正文零注入**、行 held（GET session-queue 仍可见且 state=held）、审计只有
     /// deferred 痕迹（不是 failed/ok）。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
-    async fn queue_jump_running_unconfirmed_returns_unavailable() {
+    async fn queue_jump_running_without_screen_returns_stop_unverifiable() {
         let fake = FakeInjector::ok();
         let state = inject_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
@@ -6328,27 +6367,24 @@ mod tests {
             "未证实回合已停 → unavailable（不是 failed/queued/delivered）：{body}"
         );
         assert_eq!(v["itemId"], id);
-        assert_eq!(v["position"], 1, "行保持 pending，实时位次 1");
+        assert_eq!(v["position"], 1, "行 held，实时位次 1");
         assert_eq!(
             v["reason"],
-            crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
-            "回执必须携带稳定原因码供前端 i18n"
+            crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
+            "无停止判据必须在 Esc 之前收口（原因码供前端 i18n）"
         );
         assert!(
             fake.recorded().is_empty(),
             "正文必须零注入（实际 {:?}）",
             fake.recorded()
         );
-        assert_eq!(
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "无停止判据不得先按 Esc（实际 {:?}）",
             fake.recorded_key_specs()
-                .into_iter()
-                .map(|(_, key, _)| key)
-                .collect::<Vec<_>>(),
-            vec!["esc".to_string()],
-            "只允许 Esc 中断尝试"
         );
 
-        // 行保持 pending：GET session-queue 仍可见该项
+        // 行 held 且可见：GET session-queue 必须带 state=held + reason
         let r = app
             .clone()
             .oneshot(req(
@@ -6359,9 +6395,15 @@ mod tests {
             ))
             .await
             .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("运行中插队"), "held 行必须可见：{body}");
         assert!(
-            body_string(r).await.contains("运行中插队"),
-            "Held 行必须保持 pending"
+            body.contains("\"state\":\"held\""),
+            "必须返回 held 状态：{body}"
+        );
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE),
+            "必须返回 held 原因：{body}"
         );
 
         // 审计：Held 只写 deferred 痕迹；不得冒充 ok/failed
@@ -6374,11 +6416,211 @@ mod tests {
             audits[0].result,
             format!(
                 "deferred:{}",
-                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED
+                crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE
             )
         );
         assert_eq!(audits[1].action, "queue");
         assert_eq!(audits[1].result, "ok");
+    }
+
+    /// **F03 repair③ 端点锁**：屏读可用（有停止判据）但请求未带
+    /// `interruptConfirmed:true` → 200 unavailable{interrupt_not_confirmed}，
+    /// **零按键**。覆盖详情页状态漂移时后端不得偷偷打断。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn queue_jump_running_requires_interrupt_confirmation() {
+        let fake = FakeInjector::ok();
+        // 有屏读能力（预检查通过），但不会走到等停（未确认先收口）
+        let state = inject_state_with_screen(
+            fake.clone(),
+            std::sync::Arc::new(|_, _| Some(vec!["  idle composer".to_string()])),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_b","text":"运行中未确认"}"#),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["itemId"].as_i64().unwrap();
+
+        // 缺 interruptConfirmed（默认 false）
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_INTERRUPT_NOT_CONFIRMED
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "未确认不得按 Esc（实际 {:?}）",
+            fake.recorded_key_specs()
+        );
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 显式 false 同口径（防「只认缺省」实现）
+        let payload = serde_json::json!({
+            "sessionId": "sess_b",
+            "itemId": id,
+            "interruptConfirmed": false,
+        })
+        .to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_INTERRUPT_NOT_CONFIRMED
+        );
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    /// **F03 repair⑤ 端点锁**：held 行在 `/session-queue` 可见（state+reason）、
+    /// 可撤回；显式 jump 重试会清 held 并只发一次。
+    #[tokio::test]
+    async fn queue_held_row_list_retract_and_explicit_retry() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 直接造 held 行（可输入态 sess_held；零真实目录）
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_held",
+                "claude",
+                "mm",
+                "测试设备",
+                "保留待处理",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
+            );
+            id
+        });
+        // GET：held 可见 + state/reason
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_held",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("保留待处理"), "{body}");
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE),
+            "{body}"
+        );
+
+        // 显式 jump 重试：interruptConfirmed=true（可输入态本不要求，但客户端会传）
+        let payload = serde_json::json!({
+            "sessionId": "sess_held",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(
+            body.contains("\"status\":\"delivered\""),
+            "显式重试 held 行应直达送达：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(28u32, "保留待处理".to_string())],
+            "只发一次"
+        );
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert!(row.sent_at.is_some(), "送达后 mark_sent");
+        assert_eq!(row.held_reason, None, "显式重试清 held");
+
+        // 另造一条 held 行验证撤回
+        let id2 = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_held",
+                "claude",
+                "mm",
+                "测试设备",
+                "保留可撤回",
+                1001,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_TARGET_CHANGED,
+            );
+            id
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_held", "itemId": id2 }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            state
+                .store
+                .with(|c| crate::database::dao::inject_queue::get_conn(c, id2))
+                .is_none(),
+            "held 行必须可撤回"
+        );
     }
 
     /// P1-4 端点精确映射（jump Suspended 分支）：点名快照中不存在的会话的 pending 项 →

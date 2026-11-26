@@ -194,6 +194,26 @@ describe("mobile api", () => {
     }
   });
 
+  it("queueJump 请求体携带 interruptConfirmed（缺省 false，确认后 true）", async () => {
+    const f = vi.fn(
+      async (_url: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ status: "delivered" }), { status: 200 })
+    );
+    vi.stubGlobal("fetch", f);
+    await queueJump("sess-1", 7);
+    expect(JSON.parse(String((f.mock.calls[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      itemId: 7,
+      interruptConfirmed: false,
+    });
+    await queueJump("sess-1", 7, true);
+    expect(JSON.parse(String((f.mock.calls[1][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      itemId: 7,
+      interruptConfirmed: true,
+    });
+  });
+
   it("fetchArchivedSessions 携带 days 且解析载荷", async () => {
     const f = vi.fn(
       async () =>

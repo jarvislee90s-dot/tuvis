@@ -540,6 +540,48 @@ pub fn ensure_fresh(max_age: Duration, wait: Duration) -> Arc<Snapshot> {
     degraded_snapshot()
 }
 
+/// 动作后补扫（F03 停后复核）：等待一份**启动晚于 `barrier_epoch`** 且非 degraded
+/// 的快照。与 [`ensure_fresh`] 的差别：
+/// - 不按 `scanned_at` 龄短就复用旧快照——barrier 之前的快照即使刚扫完也不算
+///   「本次动作之后启动的扫描」，不能作为「刚才的 Esc 已让回合停」的证据；
+/// - 判据是 `snapshot.epoch > barrier_epoch && !degraded`（epoch 在扫描**启动**时
+///   递增，严格大于 barrier 才保证该扫描在动作之后启动）。
+///
+/// 超时返回 degraded 快照（调用方必须按 Held 处理，不得当停证据）。
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn ensure_fresh_after(barrier_epoch: u64, wait: Duration) -> Arc<Snapshot> {
+    let deadline = Instant::now() + wait;
+    if let Some(s) = snapshot() {
+        if !s.degraded && s.epoch > barrier_epoch {
+            return s;
+        }
+    }
+    request_fresh_scan();
+    let mut last_request = Instant::now();
+    loop {
+        if let Some(s) = snapshot() {
+            if !s.degraded && s.epoch > barrier_epoch {
+                return s;
+            }
+        }
+        // 已发布快照仍是 barrier 前产物且当前无在飞扫描（上一次补扫已结束或被
+        // 前置的在飞扫描挡回）→ 限频再请求一次；epoch 只在扫描**启动**时递增，
+        // 新扫描必然越过 barrier。
+        if !IN_FLIGHT.load(Ordering::SeqCst) && last_request.elapsed() >= Duration::from_millis(100)
+        {
+            request_fresh_scan();
+            last_request = Instant::now();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    note_timeout();
+    degraded_snapshot()
+}
+
 /// 同步执行一次扫描并发布快照（F5：命令层的展示变更必须立即反映，不等档位周期）。
 /// 与周期扫描共用同一把单飞：并发时等待现有扫描完成，不会产生第二份快照。
 pub fn scan_now_blocking() -> Arc<Snapshot> {

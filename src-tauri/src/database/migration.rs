@@ -254,6 +254,15 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("MIGRATE_FAIL: 迁移失败: {}", e))?;
     }
+    // F03（2026-11-26 review 修复轮次 1）：通用注入队列的「保留待处理」原因列。
+    // held 行不是 pending（自动派发/对账永不领取），但必须持久可见（/session-queue
+    // 返回 state=held + reason）且阻塞同会话后继，直到用户显式重试/撤回/编辑。
+    // 新库由 schema.rs 建表 DDL 直接带上；老库（表已存在、缺列）在此幂等补列——
+    // 不加会读列失败（no such column）。
+    if table_exists(conn, "inject_queue") && !column_exists(conn, "inject_queue", "held_reason") {
+        conn.execute("ALTER TABLE inject_queue ADD COLUMN held_reason TEXT", [])
+            .map_err(|e| format!("MIGRATE_INJECT_QUEUE_HELD_FAIL: 补 held_reason 列失败: {e}"))?;
+    }
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。
@@ -2242,5 +2251,49 @@ mod b1_hint_migration_tests {
         let conn = Connection::open_in_memory().unwrap();
         run_b1_injected(&conn, None).unwrap();
         assert!(!table_exists(&conn, "codex_hint_writer_state"));
+    }
+
+    /// **F03 repair⑤：老库 inject_queue 缺 held_reason → migrate 幂等补列**。
+    /// 新库由 schema.rs 直接带上（column_exists 短路）；本测模拟老库形状（表存在、
+    /// 缺列），migrate 后补列且已有行保持可用。
+    #[test]
+    fn inject_queue_held_reason_migration_adds_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        // 重建为 F03 前的旧形状（无 held_reason）
+        conn.execute_batch(
+            "DROP TABLE inject_queue;
+             CREATE TABLE inject_queue (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id    TEXT NOT NULL,
+                 agent_type    TEXT NOT NULL,
+                 device_id     TEXT NOT NULL,
+                 device_name   TEXT NOT NULL,
+                 content       TEXT NOT NULL,
+                 enqueued_at   INTEGER NOT NULL,
+                 sent_at       INTEGER,
+                 failed_reason TEXT
+             );
+             INSERT INTO inject_queue
+                 (session_id, agent_type, device_id, device_name, content, enqueued_at)
+             VALUES ('s1','claude','d1','iPhone','old-row',1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "inject_queue", "held_reason"));
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_queue", "held_reason"),
+            "migrate 必须补 held_reason 列"
+        );
+        let v: Option<String> = conn
+            .query_row(
+                "SELECT held_reason FROM inject_queue WHERE content='old-row'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, None, "老行 held_reason 为 NULL（仍可派发）");
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
     }
 }

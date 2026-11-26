@@ -799,12 +799,18 @@ export async function uploadAttachment(
 }
 
 /** 排队条目视图（GET /session-queue 的 items 元素，camelCase 契约）：position =
- *  1 起队位；content 为入队时 compose 完成的最终注入文本（含设备名前缀） */
+ *  1 起队位；content 为入队时 compose 完成的最终注入文本（含设备名前缀）。
+ *  F03 repair⑤：state = pending（可自动派发）/ held（硬门保留，等待用户显式处理）；
+ *  held 行带 reason（稳定原因码），仍保留立即发送/撤回/编辑入口。 */
 export interface QueueItemView {
   id: number;
   content: string;
   enqueuedAt: number;
   position: number;
+  /** 缺省按 pending 兼容旧载荷 */
+  state?: "pending" | "held";
+  /** 仅 held 行有值（后端 held_reason 原因码） */
+  reason?: string | null;
 }
 
 /** 拉取该会话待发队列（FIFO，W4 排队指示/轮询刷新的数据源）。非 2xx → 抛 ApiError */
@@ -824,18 +830,19 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
   return Array.isArray(j.items) ? j.items : [];
 }
 
-/** 插队直发（裁决 12）：按 itemId 点名该会话 pending 中的一条即刻注入。
- *  回执精确映射（F7④ + D7/T3 + F03 与后端契约对齐）：Sent → delivered；Failed(e) →
- *  failed{error}（注入失败行已退出 pending，可重发）；submitted → submitted
- *  （防御性契约对齐：Submitted 仅直发分诊产出，插队以占用排空定论、后端本臂实际
- *  不可达——前端按非 delivered 走对账收敛即可）；Deferred | Suspended →
- *  queued{itemId,position}（行保持 pending，语义即排队）；守卫忙（该会话
- *  in-flight 投递占用）→ queued{itemId,position}（F1 新语义：旧忙时回 failed
- *  逼客户端重试，现改 queued 让位给进行中的投递）。
- *  **F03 unavailable**：Esc 前置插队未证实原回合已停止（Esc 写入失败 / 等停超时 /
- *  屏读不可用 / 无停止判据 / 目标变化）→ 正文**未注入**、行保持 pending、
+/** 插队直发（裁决 12）：按 itemId 点名该会话**仍在队列**（pending/held）的一条即刻
+ *  注入；显式重试 held 行由后端先清 held 再走原硬门。
+ *  回执精确映射（F7④ + D7/T3 + F03）：Sent → delivered；Failed(e) → failed{error}
+ *  （注入失败行已退出队列，可重发）；submitted → submitted（防御性契约对齐）；
+ *  Deferred | Suspended → queued{itemId,position}（行保持队列语义）；守卫忙 →
+ *  queued{itemId,position}（F1 新语义：旧忙时回 failed 逼客户端重试，现改 queued
+ *  让位给进行中的投递）。
+ *  **F03 unavailable**：运行中无已验证 steer / 无停止判据 / 未确认打断 / Esc 失败 /
+ *  等停超时 / 停后快照不健康 / 目标变化 → 正文**未注入**、行 held 保留、
  *  `{status:"unavailable", itemId, position, reason}`；这是「不可用/未执行」，
  *  **不是 failed 可重试**、也不是 delivered（前端保留队列行并显示原因，不自动重试）。
+ *  `interruptConfirmed`（F03 repair③）：运行中插队只有用户在打断确认框点确认后
+ *  才传 true；缺省 false。后端只在 `is_running` 时要求 true（状态漂移时零按键 Held）。
  *  非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
 export type QueueJumpResult =
   | { status: "delivered" }
@@ -844,13 +851,17 @@ export type QueueJumpResult =
   | { status: "unavailable"; itemId: number; position: number; reason: string }
   | { status: "failed"; error: string };
 
-export async function queueJump(sessionId: string, itemId: number): Promise<QueueJumpResult> {
+export async function queueJump(
+  sessionId: string,
+  itemId: number,
+  interruptConfirmed = false
+): Promise<QueueJumpResult> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-queue/jump", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, itemId }),
+      body: JSON.stringify({ sessionId, itemId, interruptConfirmed }),
     });
   } catch (e) {
     throw new ApiError(

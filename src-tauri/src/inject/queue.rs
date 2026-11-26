@@ -428,29 +428,36 @@ pub enum FlushOutcome {
     /// pending 时亦归本态（编排裁决：无可投递亦非失败，与黄态同形——端点按 queued
     /// 回执，不谎报 delivered 也不误报失败）
     Deferred,
-    /// **F03 硬门：未证实原回合已停止（或目标已变）→ 保留队首、不消费、不重试**。
-    /// 仅「运行中 + 插队 + Esc 前置打断」路径产出（claude `EscInterruptThenText` /
-    /// opencode `EscThenText`）：
-    /// - Esc 写入失败（中断未发起）→ 正文必须零注入；
-    /// - 等回合停超时（StillRunning）/ 屏读不可用（Unverifiable）/ 该来源无忙态判据
-    ///   （opencode）→ 正文必须零注入；
-    /// - 等停后重读快照发现目标 pid/工具/会话身份变化或状态仍运行 → 正文零注入。
+    /// **F03 硬门：未证实原回合已停止（或目标已变/未确认打断/无 steer）→ 保留队首、
+    /// 不消费、不重试**。产出面：
+    /// - 运行中 codex/kimi 且无已验证原生 steer → `steer_unverified`（任何写入前）；
+    /// - opencode 无忙态判据 / 无屏读能力 → `stop_unverifiable`（**零按键**）；
+    /// - 运行中 claude 未经前端确认打断 → `interrupt_not_confirmed`（**零按键**）；
+    /// - Esc 写入失败 → `esc_write_failed`；
+    /// - 等回合停 StillRunning/Unverifiable → `stop_unconfirmed`；
+    /// - 停后快照早于 barrier / 降级 → `stop_unverifiable`；目标身份变化 →
+    ///   `target_changed`；状态仍运行 → `stop_unconfirmed`。
     ///
-    /// 只有 `Stopped` 且目标未变才注入正文一次。载荷 = 稳定原因码（见
-    /// [`HELD_REASON_ESC_WRITE_FAILED`] 等，前端按码出中英文文案）；**非失败**：
-    /// [`settle`] 不 mark_sent / 不 mark_failed（行保持 pending 供用户显式重试），
-    /// 只写一条 `deferred:<原因码>` 审计；jump 端点映射 200 `unavailable{reason}`。
+    /// 只有 `Stopped` + barrier 后健康快照 + 目标未变才注入正文一次。载荷 = 稳定
+    /// 原因码（见 [`HELD_REASON_ESC_WRITE_FAILED`] 等，前端按码出中英文文案）；
+    /// **非失败**：[`settle`] 不 mark_sent / 不 mark_failed，只写 held_reason 与一条
+    /// `deferred:<原因码>` 审计；行持久可见但不可自动领取，jump 端点映射 200
+    /// `unavailable{reason}`。
     Held(String),
 }
 
 /// `Held` 原因码：Esc 写入失败（中断未发起，正文未注入）
 pub const HELD_REASON_ESC_WRITE_FAILED: &str = "esc_write_failed";
-/// `Held` 原因码：窗内未证实回合已停（持续忙态 / 屏读不可用）
+/// `Held` 原因码：窗内未证实回合已停（持续忙态 / 停后健康快照缺失）
 pub const HELD_REASON_STOP_UNCONFIRMED: &str = "stop_unconfirmed";
-/// `Held` 原因码：该来源没有可用的回合停判据（opencode 无忙态串）
-pub const HELD_REASON_STOP_CRITERION_UNAVAILABLE: &str = "stop_criterion_unavailable";
-/// `Held` 原因码：等停期间目标身份变化（pid/工具/会话）或状态仍为运行中
+/// `Held` 原因码：无停止判据/无屏读能力（opencode 或非 Windows）——**零按键**
+pub const HELD_REASON_STOP_UNVERIFIABLE: &str = "stop_unverifiable";
+/// `Held` 原因码：等停期间目标身份变化（pid/工具/会话）
 pub const HELD_REASON_TARGET_CHANGED: &str = "target_changed";
+/// `Held` 原因码：运行中 claude 插队未经前端确认打断——**零按键**
+pub const HELD_REASON_INTERRUPT_NOT_CONFIRMED: &str = "interrupt_not_confirmed";
+/// `Held` 原因码：运行中 codex/kimi 无已验证原生 steer——**任何写入前**
+pub const HELD_REASON_STEER_UNVERIFIED: &str = "steer_unverified";
 
 /// 快照复核 + 注入 + A1 写入确认（flush 的判定与投递半边，**零 DB 接触**；落账
 /// 交 [`settle`]）。调用方保证运行于 spawn_blocking（flush 循环与 Task 6 端点
@@ -480,12 +487,16 @@ pub(crate) fn try_flush(
     item: &QueueRow,
     jump: bool,
 ) -> FlushOutcome {
-    try_flush_with(st, item, jump, None, TurnStopMode::Production, false)
+    try_flush_with(st, item, jump, None, TurnStopMode::Production, false, false)
 }
 
 /// 变体：直发确认轮询窗可覆盖（质量评审 Important 1——测试小超时入口，保持套件
 /// 无 5s 级慢测；`None` = 按族规格，生产路径）。仅影响直发确认的轮询窗，
 /// 注入行为与插队路径不受影响。
+///
+/// `interrupt_confirmed`：前端「运行中打断确认」的显式回执。仅 `jump && is_running`
+/// 的 claude Esc 前置路径要求 true；false → `Held(interrupt_not_confirmed)` 且
+/// **零按键**（详情页状态漂移时后端不会偷偷打断）。
 pub(crate) fn try_flush_with(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
@@ -493,6 +504,7 @@ pub(crate) fn try_flush_with(
     confirm_timeout_override: Option<u64>,
     turn_stop_mode: TurnStopMode,
     auto_relay: bool,
+    interrupt_confirmed: bool,
 ) -> FlushOutcome {
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
     // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
@@ -536,6 +548,28 @@ pub(crate) fn try_flush_with(
             session.pid
         );
         return FlushOutcome::Deferred;
+    }
+    // ===== F03 repair①：运行中 codex/kimi 无已验证原生 steer → 任何写入前 Held =====
+    //
+    // D23 的唯一例外是「宿主已验证的原生 steer」，不是「Esc 在后」或「宿主可排队」。
+    // draft/tab/esc（codex）与直接投递（kimi 排队制）都不是原生 steer：运行中不得
+    // 未证实原回合已停就写入宿主队列。此门放在 D23 闸门/占位/guard 之前——零写入、
+    // 零闸门副作用；settle 只落 held_reason。
+    let seq = crate::inject::mode::jump_sequence(&item.agent_type);
+    if jump && is_running(&session.status) {
+        match seq {
+            crate::inject::mode::JumpSequence::DraftTabThenEsc
+            | crate::inject::mode::JumpSequence::QueueOnly => {
+                log::warn!(
+                    "F03 插队硬门：运行中 {} 无已验证原生 steer（pid={}）——\
+                     任何写入前保留，行保持 held",
+                    item.agent_type,
+                    session.pid
+                );
+                return FlushOutcome::Held(HELD_REASON_STEER_UNVERIFIED.to_string());
+            }
+            _ => {}
+        }
     }
     // ===== D23 逐回合派发闸门（T13-T）=====
     //
@@ -616,11 +650,10 @@ pub(crate) fn try_flush_with(
     // `INTERRUPT_DRAIN_TIMEOUT_MS` 的值，语义变更同批改名）。
     //
     // **F03 硬门（2026-11-26 集中 review 修复）**：Esc 写入失败 / 等回合停超时 /
-    // 屏读不可用 / 该来源无停止判据 / 等停期间目标变化 —— **一律不注入正文**，返回
-    // 非消费的 [`FlushOutcome::Held`]（队列项保持 pending，用户可显式重试）。旧口径
-    // 「中断没成功也照投 best-effort、只降级回执」正是本次要修的缺陷：消息会落进
-    // 仍在收尾的旧回合内部队列，而回执无法证明送达。
-    let seq = crate::inject::mode::jump_sequence(&item.agent_type);
+    // 无停止判据或无屏读能力 / 等停期间目标变化 / 停后快照不健康 —— **一律不注入
+    // 正文**，返回非消费的 [`FlushOutcome::Held`]（行持久 held，用户可显式重试）。
+    // 旧口径「中断没成功也照投 best-effort、只降级回执」正是本次要修的缺陷：消息
+    // 会落进仍在收尾的旧回合内部队列，而回执无法证明送达。
     // Esc 前置门：仅「运行中 + jump + 工具需要 Esc 前置」的两家（claude/opencode）；
     // codex 的 Esc 在投递尾部（DraftTabThenEsc），kimi/未知无 Esc（QueueOnly）
     let esc_first = jump
@@ -636,71 +669,94 @@ pub(crate) fn try_flush_with(
     // 等回合停期间读到的**最后一帧屏**（撤回窗口防护的判据面；仅 Stopped 态消费）
     let mut last_frame: Option<Vec<String>> = None;
     if esc_first {
-        // F03①：派发前记录目标身份（pid + 工具 + 会话 id）——等停后必须复核同一目标
+        // ===== F03 repair②：无停止判据 / 无屏读能力 → **零按键** Held =====
+        //
+        // opencode 词典无忙态串判据 → 不能先按 Esc 再「尽力试试」；非 Windows 的
+        // claude/opencode 无屏读（screen_probe 首读 None）同理。没有判据就没有
+        // 「等停」的对象，按 Esc 只会中断用户回合却无法证明它停了。
+        if matches!(seq, crate::inject::mode::JumpSequence::EscThenText) {
+            log::warn!(
+                "F03 插队硬门：opencode 无回合停判据（pid={}）——零按键保留，行 held",
+                session.pid
+            );
+            return FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string());
+        }
+        if !stop_criterion_available(st, &session, &turn_stop_mode) {
+            log::warn!(
+                "F03 插队硬门：{} 无屏读能力，无法验证回合停止（pid={}）——零按键保留，行 held",
+                item.agent_type,
+                session.pid
+            );
+            return FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string());
+        }
+        // ===== F03 repair③：运行中 claude 必须先由前端确认打断 =====
+        //
+        // 详情页状态可能滞后（前端以为 idle、后端快照已 processing）：未确认时后端
+        // **不得偷偷按 Esc**，只能保留并如实回执 interrupt_not_confirmed。
+        if !interrupt_confirmed {
+            log::warn!(
+                "F03 插队硬门：运行中插队未经前端确认打断（pid={}）——零按键保留，行 held",
+                session.pid
+            );
+            return FlushOutcome::Held(HELD_REASON_INTERRUPT_NOT_CONFIRMED.to_string());
+        }
+        // ===== F03 repair④：停后复核必须用「动作之后启动」的健康扫描 =====
+        //
+        // barrier = 按 Esc 之前捕获的扫描纪元；停后快照的 epoch 必须严格大于它
+        // 且非 degraded——barrier 前的旧快照即使刚扫完也不能证明「Esc 后回合停了」。
+        let barrier_epoch = crate::adapter::scan_bus::scan_epoch();
+        // 派发前记录目标身份（pid + 工具 + 会话 id）——等停后必须复核同一目标
         let target = DispatchTarget::of(&session);
         match st
             .injector
             .locate_and_send_key_spec(session.pid, "esc", &spec)
         {
             Err(e) => {
-                // F03②：中断键都没写进去 → 不存在「回合已停」的证据，正文零注入
+                // 中断键都没写进去 → 不存在「回合已停」的证据，正文零注入
                 log::warn!(
-                    "F03 插队硬门：Esc 写入失败（pid={}）：{e}——不注入正文，行保持 pending",
+                    "F03 插队硬门：Esc 写入失败（pid={}）：{e}——不注入正文，行 held",
                     session.pid
                 );
                 return FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string());
             }
             Ok(()) => {
-                if matches!(seq, crate::inject::mode::JumpSequence::EscInterruptThenText) {
-                    // claude：中断异步生效——**屏读轮询等「回合已停」的判据本身**
-                    // （忙态串消失，D20(a) 命中即停 / (b) 有界且超时如实）。
-                    // 超时/屏读不可用 → **Held**（未证实停止，正文不得注入）
-                    let (stop, frame) = wait_turn_stopped(st, &session, turn_stop_mode);
-                    turn_stop = stop;
-                    last_frame = frame;
-                    match turn_stop {
-                        crate::inject::confirm::TurnStopWait::Stopped => log::debug!(
-                            "T9 插队：屏读到忙态串消失（回合已停，pid={}）",
-                            session.pid
-                        ),
-                        crate::inject::confirm::TurnStopWait::StillRunning => {
-                            log::warn!(
-                                "F03 插队硬门：窗内未证实「回合已停」（pid={}）——\
-                                 不注入正文，行保持 pending",
-                                session.pid
-                            );
-                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
-                        }
-                        crate::inject::confirm::TurnStopWait::Unverifiable => {
-                            log::warn!(
-                                "F03 插队硬门：屏读不可用，无法确认回合已停（pid={}）——\
-                                 不注入正文，行保持 pending",
-                                session.pid
-                            );
-                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
-                        }
-                        // wait_turn_stopped 只产出上面三态；防御按「未证实」收口
-                        crate::inject::confirm::TurnStopWait::NotApplicable => {
-                            return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
-                        }
+                // claude：中断异步生效——**屏读轮询等「回合已停」的判据本身**
+                // （忙态串消失，D20(a) 命中即停 / (b) 有界且超时如实）。
+                // 超时/屏读中途不可用 → **Held**（未证实停止，正文不得注入）
+                let (stop, frame) = wait_turn_stopped(st, &session, turn_stop_mode);
+                turn_stop = stop;
+                last_frame = frame;
+                match turn_stop {
+                    crate::inject::confirm::TurnStopWait::Stopped => {
+                        log::debug!("T9 插队：屏读到忙态串消失（回合已停，pid={}）", session.pid)
                     }
-                } else {
-                    // opencode：词典 §4 无忙态串判据 → 无判据可轮询（D20 轮询的对象
-                    // 是「判据本身」，没有判据就没有轮询，也不得以固定睡眠替代）。
-                    // F03：无停止判据 = 无法证实回合已停 → Held（运行中插队显示不可用）
-                    log::warn!(
-                        "F03 插队硬门：opencode 无回合停判据（pid={}）——\
-                         不注入正文，行保持 pending",
-                        session.pid
-                    );
-                    return FlushOutcome::Held(HELD_REASON_STOP_CRITERION_UNAVAILABLE.to_string());
+                    crate::inject::confirm::TurnStopWait::StillRunning => {
+                        log::warn!(
+                            "F03 插队硬门：窗内未证实「回合已停」（pid={}）——\
+                             不注入正文，行 held",
+                            session.pid
+                        );
+                        return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                    }
+                    crate::inject::confirm::TurnStopWait::Unverifiable => {
+                        log::warn!(
+                            "F03 插队硬门：屏读不可用，无法确认回合已停（pid={}）——\
+                             不注入正文，行 held",
+                            session.pid
+                        );
+                        return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                    }
+                    // wait_turn_stopped 只产出上面三态；防御按「未证实」收口
+                    crate::inject::confirm::TurnStopWait::NotApplicable => {
+                        return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
+                    }
                 }
-                // F03③：等停后重读新鲜快照——目标 pid/工具/会话身份变化或状态仍
-                // 运行 → Held（屏读判停不等于目标还是原来那个）
-                if let Err(reason) = verify_target_stopped(st, &target) {
+                // 停后重读：要求 barrier 之后启动的健康扫描 + 目标 pid/工具/会话
+                // 不变 + 状态非运行——否则正文零注入
+                if let Err(reason) = verify_target_stopped(st, &target, barrier_epoch) {
                     log::warn!(
-                        "F03 插队硬门：等停后目标复核失败（pid={}，原因 {reason}）——\
-                         不注入正文，行保持 pending",
+                        "F03 插队硬门：停后复核失败（pid={}，原因 {reason}）——\
+                         不注入正文，行 held",
                         session.pid
                     );
                     return FlushOutcome::Held(reason.to_string());
@@ -717,7 +773,7 @@ pub(crate) fn try_flush_with(
     // 整屏夹具锁定）。命中 → **中止投递**+如实回执（不自动清空——清空键未实测）。
     //
     // **F03 起 StillRunning / Unverifiable 到不了这里**：硬门已在投递前返回 Held
-    // （未证实停止 → 正文零注入、行保持 pending）。本防护只在「Stopped 且目标未变」
+    // （未证实停止 → 正文零注入、行持久 held）。本防护只在「Stopped 且目标未变」
     // 的稳定判停帧上执行——那正是 Esc 已生效后的稳定形态。
     if matches!(seq, crate::inject::mode::JumpSequence::EscInterruptThenText)
         && matches!(turn_stop, crate::inject::confirm::TurnStopWait::Stopped)
@@ -890,17 +946,84 @@ impl DispatchTarget {
     }
 }
 
-/// F03 等停后复核：重读**新鲜**会话快照，要求同一 (工具, 会话 id) 仍在、pid 未变、
-/// 且状态已离开运行中。返回 `Err(原因码)` = 不得注入正文：
+/// F03 repair②：Esc 前置（claude）的回合停判据是否可用。
+/// - 生产：现场读一次屏（`screen_probe` 缝）；`None` = 非 Windows/读屏失败 →
+///   **不得先按 Esc**（按了也无法证明停）；
+/// - 测试 `Scripted`：脚本化屏序列即「可读」，由帧内容驱动结论。
+fn stop_criterion_available(
+    st: &crate::remote::server::RemoteState,
+    session: &crate::session::Session,
+    mode: &TurnStopMode,
+) -> bool {
+    match mode {
+        TurnStopMode::Production => {
+            (st.screen_probe)(session.agent_type.tool_id(), session.pid).is_some()
+        }
+        #[cfg(test)]
+        TurnStopMode::Scripted(_) => true,
+    }
+}
+
+// F03 repair④ 测试缝：停后快照的（扫描 epoch, degraded）覆盖值——**一次性**
+// （读取即清）。默认 `(barrier + 1, false)` = 健康的新扫描，既有脚本化用例无需
+// 逐条设置；需要构造「旧快照 / 降级快照」的用例显式设置本值。
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_STOP_META: std::cell::Cell<Option<(u64, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_post_stop_meta_for_test(meta: Option<(u64, bool)>) {
+    TEST_POST_STOP_META.with(|c| c.set(meta));
+}
+
+/// 停后重读新鲜快照 + 其扫描元数据（epoch, degraded）。
+///
+/// **测试**：走注入缝 `fresh_session_source`（零真实扫描），元数据来自一次性测试
+/// 覆盖（缺省健康 `(barrier+1,false)`）——旧/降级快照用例可精确构造。
+/// **生产**：不能复用 `fresh_session_source` 的 2s 新鲜度（它可能直接返回 barrier
+/// 之前的快照，epoch ≤ barrier，无法证明 Esc 之后回合停了）→ 强制等待一次
+/// **启动晚于 barrier** 的健康扫描（`ensure_fresh_after`，3s 窗）。
+#[cfg(test)]
+fn read_post_stop_snapshot(
+    st: &crate::remote::server::RemoteState,
+    barrier_epoch: u64,
+) -> (crate::session::SessionsResponse, u64, bool) {
+    let sessions = (st.fresh_session_source)();
+    let (epoch, degraded) = TEST_POST_STOP_META
+        .with(|c| c.take())
+        .unwrap_or((barrier_epoch.saturating_add(1), false));
+    (sessions, epoch, degraded)
+}
+
+#[cfg(not(test))]
+fn read_post_stop_snapshot(
+    _st: &crate::remote::server::RemoteState,
+    barrier_epoch: u64,
+) -> (crate::session::SessionsResponse, u64, bool) {
+    let snap = crate::adapter::scan_bus::ensure_fresh_after(
+        barrier_epoch,
+        std::time::Duration::from_secs(3),
+    );
+    (snap.data.clone(), snap.epoch, snap.degraded)
+}
+
+/// F03 等停后复核：要求停后快照是**动作之后启动**的健康扫描（epoch > barrier 且
+/// 非 degraded），同一 (工具, 会话 id) 仍在、pid 未变、且状态已离开运行中。
+/// 返回 `Err(原因码)` = 不得注入正文：
+/// - 快照旧于 barrier / degraded → [`HELD_REASON_STOP_UNVERIFIABLE`]；
 /// - 找不到同 (工具, id) 的会话 / pid 变化 / 工具变化 → [`HELD_REASON_TARGET_CHANGED`]；
 /// - 状态仍为运行中（与屏读结论矛盾） → [`HELD_REASON_STOP_UNCONFIRMED`]。
-///
-/// 只读快照，不做二次等待（不引入新的自动重试；由用户显式动作重试或下一条队列）。
 fn verify_target_stopped(
     st: &crate::remote::server::RemoteState,
     target: &DispatchTarget,
+    barrier_epoch: u64,
 ) -> Result<(), &'static str> {
-    let fresh = (st.fresh_session_source)();
+    let (fresh, epoch, degraded) = read_post_stop_snapshot(st, barrier_epoch);
+    if degraded || epoch <= barrier_epoch {
+        return Err(HELD_REASON_STOP_UNVERIFIABLE);
+    }
     let Some(session) = fresh
         .sessions
         .into_iter()
@@ -1015,13 +1138,15 @@ pub(crate) fn settle(
     match outcome {
         FlushOutcome::Suspended | FlushOutcome::Deferred => Ok(()),
         FlushOutcome::Held(reason) => {
-            // F03 硬门：未证实原回合已停止 → **不消费 pending**（用户可显式重试，
-            // 绝不自动重投）、不写成功/失败审计；只留一条 deferred 痕迹供账本核对
+            // F03 硬门：未证实原回合已停止 → **held 持久化**（不写 sent/failed，
+            // 行仍可见但不参与任何自动派发）。用户可显式重试（清 held 后再走原
+            // 硬门）/撤回/编辑；自动路径绝不自动清 held。
             log::info!(
-                "插队保留待发（未证实回合已停/目标已变，行保持 pending）：item={} session={} reason={reason}",
+                "插队保留待处理（未证实回合已停/目标已变，行 held）：item={} session={} reason={reason}",
                 item.id,
                 item.session_id
             );
+            inject_queue::mark_held_conn(conn, item.id, &reason);
             audit(
                 conn,
                 if jump { "jump" } else { "flush" },
@@ -1110,6 +1235,7 @@ pub(crate) fn flush_one_with(
         confirm_timeout_override,
         TurnStopMode::Production,
         false,
+        false,
     )
 }
 
@@ -1121,12 +1247,23 @@ pub(crate) fn flush_one_auto(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
 ) -> FlushOutcome {
-    flush_one_full(st, session_id, false, None, TurnStopMode::Production, true)
+    flush_one_full(
+        st,
+        session_id,
+        false,
+        None,
+        TurnStopMode::Production,
+        true,
+        false,
+    )
 }
 
 /// 变体（测试专属）：**等回合停的屏源可脚本化**。生产路径一律走
 /// [`flush_one`] / [`flush_one_with`]（`TurnStopMode::Production`）——本入口只给
 /// 单测驱动「忙屏 → 闲屏」序列用，避免那段控制流只有实机能覆盖（本批硬要求）。
+///
+/// 默认 `interrupt_confirmed = true`：既有 E1/等停用例都在验证「用户已确认打断」
+/// 之后的控制流。未确认路径用 [`flush_one_scripted_with_confirmed`] 显式传 false。
 #[cfg(test)]
 pub(crate) fn flush_one_scripted(
     st: &crate::remote::server::RemoteState,
@@ -1134,13 +1271,34 @@ pub(crate) fn flush_one_scripted(
     jump: bool,
     turn_stop_mode: TurnStopMode,
 ) -> FlushOutcome {
-    flush_one_full(st, session_id, jump, None, turn_stop_mode, false)
+    flush_one_scripted_with_confirmed(st, session_id, jump, turn_stop_mode, true)
+}
+
+/// 变体（测试专属）：`interrupt_confirmed` 显式可调（F03 repair③ 的零按键用例）。
+#[cfg(test)]
+pub(crate) fn flush_one_scripted_with_confirmed(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    jump: bool,
+    turn_stop_mode: TurnStopMode,
+    interrupt_confirmed: bool,
+) -> FlushOutcome {
+    flush_one_full(
+        st,
+        session_id,
+        jump,
+        None,
+        turn_stop_mode,
+        false,
+        interrupt_confirmed,
+    )
 }
 
 /// [`flush_one`] 的完整形态（参数全开；上面各入口都是它的薄壳）。
 ///
 /// `auto_relay`：true = 自动接力（受 D23 逐回合派发闸门约束）；false = 用户显式
 /// 发送/插队（不受闸门限制，但占位当前终态）。
+/// `interrupt_confirmed`：运行中 claude 插队的打断确认（仅显式 jump 路径消费）。
 pub(crate) fn flush_one_full(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
@@ -1148,6 +1306,7 @@ pub(crate) fn flush_one_full(
     confirm_timeout_override: Option<u64>,
     turn_stop_mode: TurnStopMode,
     auto_relay: bool,
+    interrupt_confirmed: bool,
 ) -> FlushOutcome {
     // 1) 取队首：短临界区，临界区内只做 SQL（M4 死锁教训；DeviceStore::with 即锁语义）
     let pending = st
@@ -1166,6 +1325,7 @@ pub(crate) fn flush_one_full(
         confirm_timeout_override,
         turn_stop_mode,
         auto_relay,
+        interrupt_confirmed,
     );
     // 5) 落账：再次短临界区（mark + 审计双通道，锁内只 SQL）。settle 的 Err 与
     //    Failed(e) 同源同因（只在 Failed 分支产生），随 outcome 原样上抛不丢
@@ -1175,31 +1335,30 @@ pub(crate) fn flush_one_full(
     outcome
 }
 
-/// 指定条目投递（session-queue/jump 端点用）：插队语义允许点名 pending 中的任意条目
-/// （裁决 12：用户显式要求即刻送达，不限于队首），故不走 flush_one 的「取队首」——
-/// 调用方（端点）已按 (session_id, item_id) 前查该行 pending 归属，且在本函数执行的
-/// 全程持有 in-flight 守卫（防与 flush 循环对同一会话双投；F1 后守卫取在端点的
-/// spawn_blocking 闭包内）。**守卫下必须复查该行仍 pending**（前查与守卫之间的间隙
-/// 他方可能已消费该条目，不复查即对已 sent 行再注入）——该复查义务已抽为
-/// [`flush_given_if_pending`]（收尾批 P2 可测内核），端点经它调用本函数。快照复核 +
-/// 注入 + 落账与 [`flush_one`] 同一内核（审计 action=jump 由 [`settle`] 写入），
-/// 返回语义同 [`flush_one`]。
-pub(crate) fn flush_given(
-    st: &crate::remote::server::RemoteState,
-    item: &QueueRow,
-    jump: bool,
-) -> FlushOutcome {
-    flush_given_with(st, item, jump, TurnStopMode::Production)
-}
-
-/// [`flush_given`] 的实现体（屏源模式参数化；见 [`TurnStopMode`]）。
+/// 指定条目投递内核（session-queue/jump 端点用）：插队语义允许点名队列中（含 held）
+/// 的任意条目（裁决 12：用户显式要求即刻送达，不限于队首），故不走 flush_one 的
+/// 「取队首」——调用方（端点）已按 (session_id, item_id) 前查归属，并在
+/// [`flush_given_if_visible_confirmed`] 内于 in-flight 守卫下复查仍可见 + 清 held。
+/// 快照复核 + 注入 + 落账与 [`flush_one`] 同一内核（审计 action=jump 由 [`settle`]
+/// 写入），返回语义同 [`flush_one`]。
+///
+/// [`flush_given_if_visible_confirmed`]: fn@flush_given_if_visible_confirmed
 pub(crate) fn flush_given_with(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
     jump: bool,
     turn_stop_mode: TurnStopMode,
+    interrupt_confirmed: bool,
 ) -> FlushOutcome {
-    let outcome = try_flush_with(st, item, jump, None, turn_stop_mode, false);
+    let outcome = try_flush_with(
+        st,
+        item,
+        jump,
+        None,
+        turn_stop_mode,
+        false,
+        interrupt_confirmed,
+    );
     // settle 的 Err 与 Failed(e) 同源同因，随 outcome 上抛（见 flush_one_with 同注）
     let _ = st
         .store
@@ -1207,29 +1366,57 @@ pub(crate) fn flush_given_with(
     outcome
 }
 
-/// jump 守卫下的 pending 再校验 + 投递（收尾批 P2 抽函数：session-queue/jump 端点
-/// spawn_blocking 闭包内的「守卫下再校验 pending 归属」可测内核）。调用方（端点）
+/// jump 守卫下的**仍在队列**再校验 + 投递（收尾批 P2 抽函数：session-queue/jump
+/// 端点 spawn_blocking 闭包内的「守卫下再校验归属」可测内核）。调用方（端点）
 /// 必须**先取到该会话 in-flight 守卫再调本函数**——守卫是闭包第一条语句的义务留在
 /// 端点，与 [`flush_one`]/flush 循环事件臂同形。行为：
-/// - 复查条目仍 pending（端点前查与守卫之间有间隙，flush 循环可能已投递本条并释放
-///   守卫——不复查会对已 sent 条目再注入，双投）：`store.with` 短临界区，锁内只 SQL；
-/// - 仍 pending → [`flush_given`]（注入与确认零 DB 锁，锁纪律不破坏）；
+/// - 复查条目仍在队列（visible：pending **或 held**；端点前查与守卫之间有间隙，
+///   flush 循环可能已投递本条并释放守卫——不复查会对已 sent 条目再注入，双投）；
+/// - **显式 jump 前先清 held**（用户显式重试语义：解除保留后重走原硬门；自动路径
+///   永不调用本函数清 held）；
+/// - 仍可见 → [`flush_given_with`]（注入与确认零 DB 锁，锁纪律不破坏）；
 /// - 已被消费 → [`FlushOutcome::Deferred`]（端点按 queued/position=0 回执，语义
 ///   「已不在队列，由投递循环接力」，前端须容忍 0）。
+/// 兼容测试入口（默认 `interrupt_confirmed=false`）：生产端点用
+/// [`flush_given_if_visible_confirmed`] 透传请求体；本壳保留既有单测调用形态。
+#[cfg(test)]
 pub(crate) fn flush_given_if_pending(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
     jump: bool,
 ) -> FlushOutcome {
-    let still_pending = st.store.with(|c| {
-        inject_queue::pending_for_session_conn(c, &item.session_id)
-            .iter()
-            .any(|i| i.id == item.id)
+    flush_given_if_visible_confirmed(st, item, jump, false)
+}
+
+/// [`flush_given_if_pending`] 的完整形态：`interrupt_confirmed` 透传（jump 端点从
+/// 请求体取；旧入口保持 false 兼容直发/测试）。
+pub(crate) fn flush_given_if_visible_confirmed(
+    st: &crate::remote::server::RemoteState,
+    item: &QueueRow,
+    jump: bool,
+    interrupt_confirmed: bool,
+) -> FlushOutcome {
+    let still_visible = st.store.with(|c| {
+        let visible = inject_queue::visible_for_session_conn(c, &item.session_id);
+        if !visible.iter().any(|i| i.id == item.id) {
+            return false;
+        }
+        if jump {
+            // 显式重试：先清 held，再走原硬门（若硬门再次失败，settle 会重新 mark_held）
+            inject_queue::clear_held_conn(c, item.id);
+        }
+        true
     });
-    if !still_pending {
+    if !still_visible {
         return FlushOutcome::Deferred;
     }
-    flush_given(st, item, jump)
+    flush_given_with(
+        st,
+        item,
+        jump,
+        TurnStopMode::Production,
+        interrupt_confirmed,
+    )
 }
 
 /// 启动对账补投内核（P2-5，[`spawn_flush_loop`] 启动时与周期兜底共用）：取 distinct
@@ -1995,6 +2182,35 @@ mod tests {
         })
     }
 
+    /// 会话可见行（pending + held，F03 repair⑤）
+    fn visible_rows(
+        st: &crate::remote::server::RemoteState,
+        sid: &str,
+    ) -> Vec<inject_queue::QueueRow> {
+        st.store
+            .with(|c| inject_queue::visible_for_session_conn(c, sid))
+    }
+
+    /// 按正文取 held 原因（None = 未 held / 不存在；Some(原因码) = 已保留）
+    fn held_reason_of(
+        st: &crate::remote::server::RemoteState,
+        sid: &str,
+        content: &str,
+    ) -> Option<String> {
+        visible_rows(st, sid)
+            .into_iter()
+            .find(|row| row.content == content)
+            .and_then(|row| row.held_reason)
+    }
+
+    /// 队列可见正文（pending + held；F03 用例断言行仍可见）
+    fn visible_contents(st: &crate::remote::server::RemoteState, sid: &str) -> Vec<String> {
+        visible_rows(st, sid)
+            .into_iter()
+            .map(|row| row.content)
+            .collect()
+    }
+
     /// 审计条数（F01：出站次数与账本条数同步核对）
     fn audit_count(st: &crate::remote::server::RemoteState) -> usize {
         st.store.with(|c| write_audit::recent_conn(c, 20).len())
@@ -2723,19 +2939,19 @@ mod tests {
         assert!(ops[0].starts_with("text:"));
     }
 
-    /// **E1 三家插队键序路由锁**（取代 T9 边界②「仅 claude」——codex/opencode 的
-    /// Esc 语义已经两轮用户实测 + 探测定案，不再「未验不出手」）：
-    /// - codex = `draft → tab → esc`（无提交回车；用户终裁「打字→Tab 入队→Esc 直插」）；
-    /// - opencode = `esc → text`（Esc 打断+直插）；
-    /// - kimi = 仅 `text`（排队制，无任何控制键）。
+    /// **可输入态**的三家键序路由锁（运行中路径另见下面的 steer/停止判据硬门用例）：
+    /// - codex = `draft → tab → esc`（无提交回车）；
+    /// - kimi = 仅 `text`（排队制，无任何控制键）；
+    /// - opencode = **零按键**（运行中无停止判据 → `stop_unverifiable` Held；不再
+    ///   「Esc 打断+直插」）。
     ///
     /// 还原动作（变异）：把 [`crate::inject::mode::jump_sequence`] 任一格改回旧值
     /// （如 codex 走 claude 的 esc-first / kimi 发 Esc）→ 本测试的 ops 序断言先红。
     #[test]
     fn jump_sequence_routes_per_tool() {
-        // codex：draft（无回车）→ tab → esc
+        // codex 可输入态：draft（无回车）→ tab → esc
         let inj = FakeInjector::ok();
-        let mut s = sess("s-cx", SessionStatus::Processing, 4260);
+        let mut s = sess("s-cx", SessionStatus::Idle, 4260);
         s.agent_type = AgentType::Codex;
         let st = state_with(vec![s], inj.clone());
         st.store.with(|c| {
@@ -2752,9 +2968,7 @@ mod tests {
             "codex 键序必须是 打字(草稿)→Tab→Esc×1（无提交回车）"
         );
 
-        // opencode：esc → **硬门（无停止判据 → Held，正文零注入）**。F03 起「Esc
-        // 打断+直插」不再可用：opencode 词典无忙态串判据，无法证实原回合已停，按
-        // 「不猜成功」保留队列
+        // opencode 运行中：无停止判据 → **零按键** Held（repair②）
         let inj2 = FakeInjector::ok();
         let mut s2 = sess("s-oc", SessionStatus::Processing, 4261);
         s2.agent_type = AgentType::OpenCode;
@@ -2772,24 +2986,23 @@ mod tests {
         });
         assert_eq!(
             flush_one(&st2, "s-oc", true),
-            FlushOutcome::Held(HELD_REASON_STOP_CRITERION_UNAVAILABLE.to_string()),
-            "opencode 无回合停判据 → Held（保留队列，不猜成功）"
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+            "opencode 无回合停判据 → Held（零按键，不猜成功）"
+        );
+        assert!(
+            inj2.ops().is_empty(),
+            "opencode 无判据时不得先按 Esc（实际 {:?}）",
+            inj2.ops()
         );
         assert_eq!(
-            inj2.ops(),
-            vec!["key:esc".to_string()],
-            "opencode 只允许 Esc（中断尝试），无判据时正文零注入"
-        );
-        assert_eq!(
-            pending_contents(&st2, "s-oc"),
-            vec!["opencode 插队".to_string()],
-            "Held 行保持 pending"
+            held_reason_of(&st2, "s-oc", "opencode 插队").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE),
+            "Held 行持久 held"
         );
 
-        // kimi：仅正文（排队制，无 Esc/Tab）；回执 = Submitted（已投递未确认——
-        // 消息进 kimi 排队态、尚未进入回合，不谎报 delivered，裁16 排队回执锁）
+        // kimi 可输入态：仅正文（排队制，无 Esc/Tab）；无运行中回合 → Sent
         let inj3 = FakeInjector::ok();
-        let mut s3 = sess("s-km", SessionStatus::Processing, 4262);
+        let mut s3 = sess("s-km", SessionStatus::Idle, 4262);
         s3.agent_type = AgentType::Kimi;
         let st3 = state_with(vec![s3], inj3.clone());
         st3.store.with(|c| {
@@ -2797,13 +3010,298 @@ mod tests {
         });
         assert_eq!(
             flush_one(&st3, "s-km", true),
-            FlushOutcome::Submitted,
-            "kimi 排队制：运行中插队回执必须落 Submitted（不谎报 delivered）"
+            FlushOutcome::Sent,
+            "kimi 可输入态直达语义不变"
         );
         assert_eq!(
             inj3.ops(),
             vec!["text:kimi 插队".to_string()],
-            "kimi 不得注入任何控制键（busy 直接投递=排队制）"
+            "kimi 不得注入任何控制键（排队制）"
+        );
+    }
+
+    /// **F03 repair①：运行中 codex 无已验证原生 steer → 任何写入前 Held**
+    /// （不写草稿、不按 Tab/Esc、不注入正文、行 held）。
+    #[test]
+    fn running_codex_jump_holds_without_any_write() {
+        let inj = FakeInjector::ok();
+        let mut s = sess("s-cxr", SessionStatus::Processing, 4263);
+        s.agent_type = AgentType::Codex;
+        let st = state_with(vec![s], inj.clone());
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(
+                c,
+                "s-cxr",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "codex 运行中插队",
+                1000,
+            )
+        });
+        assert_eq!(
+            flush_one(&st, "s-cxr", true),
+            FlushOutcome::Held(HELD_REASON_STEER_UNVERIFIED.to_string())
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "任何写入前 Held（实际 {:?}）",
+            inj.ops()
+        );
+        assert!(inj.recorded().is_empty(), "正文零注入");
+        assert_eq!(
+            held_reason_of(&st, "s-cxr", "codex 运行中插队").as_deref(),
+            Some(HELD_REASON_STEER_UNVERIFIED)
+        );
+        assert!(
+            pending_contents(&st, "s-cxr").is_empty(),
+            "held 不属于 pending"
+        );
+    }
+
+    /// **F03 repair①：运行中 kimi 排队制也不是已验证原生 steer → Held**
+    #[test]
+    fn running_kimi_jump_holds_without_any_write() {
+        let inj = FakeInjector::ok();
+        let mut s = sess("s-kmr", SessionStatus::Processing, 4264);
+        s.agent_type = AgentType::Kimi;
+        let st = state_with(vec![s], inj.clone());
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(
+                c,
+                "s-kmr",
+                "kimi",
+                "dev-1",
+                "测试设备",
+                "kimi 运行中插队",
+                1000,
+            )
+        });
+        assert_eq!(
+            flush_one(&st, "s-kmr", true),
+            FlushOutcome::Held(HELD_REASON_STEER_UNVERIFIED.to_string())
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "不得注入任何键/正文（实际 {:?}）",
+            inj.ops()
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-kmr", "kimi 运行中插队").as_deref(),
+            Some(HELD_REASON_STEER_UNVERIFIED)
+        );
+    }
+
+    /// **F03 repair②：无屏读能力的 claude 不得先按 Esc**（零按键直接 Held）。
+    /// 本测用 `screen_probe = None`（非 Windows 真实形态）——生产路径必须预判
+    /// 「按了也无法证明停」，不能先中断用户回合再说无法验证。
+    #[test]
+    fn running_claude_without_screen_capability_holds_without_esc() {
+        let inj = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("s-noscreen", SessionStatus::Processing, 4265)],
+            inj.clone(),
+        );
+        st.store.with(|c| enq(c, "s-noscreen", "无屏读不得按 Esc"));
+        assert_eq!(
+            flush_one(&st, "s-noscreen", true),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "无停止判据必须在 Esc 之前收口（实际 {:?}）",
+            inj.ops()
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-noscreen", "无屏读不得按 Esc").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **F03 repair③：后端 running 但请求未确认打断 → 零按键 Held**
+    /// （覆盖详情页状态漂移：前端以为 idle、后端已运行，不得偷偷打断）。
+    #[test]
+    fn running_claude_unconfirmed_interrupt_holds_without_key() {
+        let inj = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("s-unconf", SessionStatus::Processing, 4266)],
+            inj.clone(),
+        );
+        st.store.with(|c| enq(c, "s-unconf", "未确认不得打断"));
+        let (mode, queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        let outcome = flush_one_scripted_with_confirmed(&st, "s-unconf", true, mode, false);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_INTERRUPT_NOT_CONFIRMED.to_string())
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "未确认打断时零按键（实际 {:?}）",
+            inj.ops()
+        );
+        assert_eq!(
+            queue.lock().unwrap().len(),
+            3,
+            "未确认不进入等停窗口（屏源零消费）"
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-unconf", "未确认不得打断").as_deref(),
+            Some(HELD_REASON_INTERRUPT_NOT_CONFIRMED)
+        );
+    }
+
+    /// **F03 repair④：停后快照旧于 barrier → 零正文 Held**（旧快照即使刚扫完也
+    /// 不能证明「Esc 之后回合停了」）。
+    #[test]
+    fn post_stop_old_snapshot_holds_without_text() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
+        let (st, inj) = running_claude_state_with_stop("s-oldsnap", 4267, "旧快照不得投递");
+        // barrier = 10；停后快照 epoch = 10（不严格大于）
+        set_post_stop_meta_for_test(Some((10, false)));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        let outcome = flush_one_scripted(&st, "s-oldsnap", true, mode);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.recorded().is_empty(), "旧快照不得注入正文");
+        assert_eq!(
+            held_reason_of(&st, "s-oldsnap", "旧快照不得投递").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **F03 repair④：停后快照 degraded → 零正文 Held**
+    #[test]
+    fn post_stop_degraded_snapshot_holds_without_text() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(20);
+        let (st, inj) = running_claude_state_with_stop("s-degsnap", 4268, "降级快照不得投递");
+        set_post_stop_meta_for_test(Some((21, true)));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        let outcome = flush_one_scripted(&st, "s-degsnap", true, mode);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.recorded().is_empty(), "降级快照不得注入正文");
+        assert_eq!(
+            held_reason_of(&st, "s-degsnap", "降级快照不得投递").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **F03 repair④ 正向锁**：barrier 之后的健康快照 + 目标未变 + Stopped →
+    /// 正文恰一次、行消费。
+    #[test]
+    fn post_stop_healthy_snapshot_after_barrier_injects_once() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(30);
+        let (st, inj) = running_claude_state_with_stop("s-healthy", 4269, "健康快照正常投递");
+        set_post_stop_meta_for_test(Some((31, false)));
+        let (mode, _queue) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_one_scripted(&st, "s-healthy", true, mode),
+            FlushOutcome::Sent
+        );
+        assert_eq!(
+            inj.recorded(),
+            vec![(4269u32, "健康快照正常投递".to_string())]
+        );
+        assert!(visible_contents(&st, "s-healthy").is_empty(), "行已消费");
+        assert_eq!(audit_count(&st), 1);
+    }
+
+    /// **F03 repair⑤：held 行阻塞全部自动路径，且不得跳过它派后继 C**；
+    /// 用户显式 jump 重试才清 held 并只发一次。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn held_row_blocks_auto_paths_and_successor() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(1);
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-heldblk", SessionStatus::Waiting, 91)]);
+        let st = std::sync::Arc::new(state_full_plain(live, fake.clone()));
+        let (b_id, _c_id) = st.store.with(|c| {
+            (
+                enq(c, "s-heldblk", "B 已保留"),
+                enq(c, "s-heldblk", "C 后继"),
+            )
+        });
+        st.store
+            .with(|c| inject_queue::mark_held_conn(c, b_id, HELD_REASON_STOP_UNCONFIRMED));
+
+        // 直接自动入口 / 60s 扫表 / 启动对账 / 事件臂：全部不得领取 held，也不得派 C
+        assert_eq!(flush_one_auto(&st, "s-heldblk"), FlushOutcome::Deferred);
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        feed_events(
+            &st,
+            vec![transition(
+                "s-heldblk",
+                "waiting",
+                "waiting",
+                chrono::Utc::now().timestamp_millis(),
+                2,
+            )],
+        )
+        .await;
+        assert!(
+            fake.recorded().is_empty(),
+            "自动路径不得领取 held 行，也不得跳过它派后继（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-heldblk", "B 已保留").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED),
+            "自动路径不得清 held"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-heldblk"),
+            vec!["C 后继".to_string()],
+            "C 仍在 pending（顺序等待 held 行被显式处理）"
+        );
+
+        // 用户显式重试 B：清 held → 可输入态直达 → 恰一次，C 仍排队
+        let b_item = visible_rows(&st, "s-heldblk")
+            .into_iter()
+            .find(|row| row.id == b_id)
+            .expect("held 行必须可见");
+        assert_eq!(
+            flush_given_if_visible_confirmed(st.as_ref(), &b_item, true, true),
+            FlushOutcome::Sent
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(91u32, "B 已保留".to_string())],
+            "显式重试只发一次"
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-heldblk", "B 已保留"),
+            None,
+            "显式重试已清 held"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-heldblk"),
+            vec!["C 后继".to_string()],
+            "C 未被串联派发"
         );
     }
 
@@ -2821,7 +3319,7 @@ mod tests {
         assert!(inj.ops().is_empty(), "Deferred 不得有任何注入（含 Esc）");
     }
 
-    /// **F03 场景①：Esc 写入失败 → 硬门 Held**（正文零注入、行保持 pending、
+    /// **F03 场景①：Esc 写入失败 → 硬门 Held**（正文零注入、行持久 held、
     /// 不自动重试、不落失败/成功审计）。
     ///
     /// 旧实现的态度是「中断失败也照投正文（best-effort）」，会把消息打进仍在跑的
@@ -2834,7 +3332,9 @@ mod tests {
             inj.clone(),
         );
         st.store.with(|c| enq(c, "s-esc", "不得投递的消息"));
-        let outcome = flush_one(&st, "s-esc", true);
+        // 屏幕可用（Scripted）+ 用户已确认打断 → 才会走到 Esc；Esc 失败即 Hard Held
+        let (mode, queue) = scripted(vec![frame(real_frames::IDLE), frame(real_frames::IDLE)]);
+        let outcome = flush_one_scripted_with_confirmed(&st, "s-esc", true, mode, true);
         assert_eq!(
             outcome,
             FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string()),
@@ -2851,9 +3351,22 @@ mod tests {
             "只允许那一次失败的 Esc 尝试，不得再发正文/按键"
         );
         assert_eq!(
-            pending_contents(&st, "s-esc"),
-            vec!["不得投递的消息".to_string()],
-            "Held 行必须保持 pending"
+            queue.lock().unwrap().len(),
+            2,
+            "Esc 失败不进入等停窗口（屏源零消费）"
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-esc", "不得投递的消息").as_deref(),
+            Some(HELD_REASON_ESC_WRITE_FAILED),
+            "Held 行必须持久 held（不再可自动领取）"
+        );
+        assert!(
+            pending_contents(&st, "s-esc").is_empty(),
+            "held 行不属于 pending（自动路径不可见）"
+        );
+        assert!(
+            visible_contents(&st, "s-esc").contains(&"不得投递的消息".to_string()),
+            "held 行仍必须可见"
         );
         let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
         assert_eq!(audits.len(), 1, "Held 只写一条 deferred 痕迹");
@@ -3115,7 +3628,8 @@ mod tests {
             inject_hook: None,
             key_hook: None,
         });
-        let mut s = sess("s-cxf", SessionStatus::Processing, 4272);
+        // 可输入态才允许 codex 键序写入（运行中由 steer_unverified 硬门前置拦截）
+        let mut s = sess("s-cxf", SessionStatus::Idle, 4272);
         s.agent_type = AgentType::Codex;
         let st = state_with(vec![s], inj.clone());
         st.store.with(|c| {
@@ -3179,9 +3693,13 @@ mod tests {
             "只允许 Esc 中断尝试，不得再发正文"
         );
         assert_eq!(
-            pending_contents(&st, "s-turn2"),
-            vec!["不得落进旧回合的消息".to_string()],
-            "Held 行保持 pending"
+            held_reason_of(&st, "s-turn2", "不得落进旧回合的消息").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED),
+            "Held 行必须持久 held（不可自动领取）"
+        );
+        assert!(
+            pending_contents(&st, "s-turn2").is_empty(),
+            "held 行不属于 pending"
         );
         let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
         assert_eq!(audits.len(), 1);
@@ -3220,13 +3738,13 @@ mod tests {
         );
         assert_eq!(inj.ops(), vec!["key:esc".to_string()]);
         assert_eq!(
-            pending_contents(&st, "s-turn3"),
-            vec!["无屏读时的插队消息".to_string()],
-            "Held 行保持 pending"
+            held_reason_of(&st, "s-turn3", "无屏读时的插队消息").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED),
+            "Held 行必须持久 held"
         );
     }
 
-    /// **F03 场景④：等停期间目标 pid 变化 → Held**（正文零注入、行保持 pending）。
+    /// **F03 场景④：等停期间目标 pid 变化 → Held**（正文零注入、行持久 held）。
     /// 屏读已判停，但重读新鲜快照发现终端目标换人——不得把用户消息打进新目标。
     #[test]
     fn interrupt_jump_target_pid_change_holds_without_text() {
@@ -3261,9 +3779,9 @@ mod tests {
         );
         assert_eq!(inj.ops(), vec!["key:esc".to_string()]);
         assert_eq!(
-            pending_contents(&st, "s-turn7"),
-            vec!["不得投递给新目标的正文".to_string()],
-            "Held 行保持 pending"
+            held_reason_of(&st, "s-turn7", "不得投递给新目标的正文").as_deref(),
+            Some(HELD_REASON_TARGET_CHANGED),
+            "Held 行必须持久 held"
         );
     }
 
@@ -3287,18 +3805,18 @@ mod tests {
         );
         assert!(inj.recorded().is_empty(), "正文零注入");
         assert_eq!(
-            pending_contents(&st, "s-turn8"),
-            vec!["状态仍运行不得投递".to_string()]
+            held_reason_of(&st, "s-turn8", "状态仍运行不得投递").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED),
+            "Held 行必须持久 held"
         );
     }
 
-    /// **既有 4 条 `interrupt_jump_*` 的语义不被削弱**：空闲态 + jump（无回合可停）与
-    /// 非 claude + 运行中（Esc 未实测）两条路径**都不进等回合停**（`NotApplicable`），
-    /// 回执仍按投递结果定 Sent——即便屏源给了「全程忙」的帧也**不得**被消费
-    /// （那两路根本不发 Esc，等回合停无从谈起）。
+    /// **空闲态 claude 与运行中 kimi 的等停面分列**：空闲态 claude 无回合可停 →
+    /// 不发 Esc、不读屏、Sent；运行中 kimi 无已验证原生 steer → **任何写入前 Held**
+    /// （repair①），同样不进入等停窗口、屏源帧不得被消费。
     ///
-    /// 还原动作（变异D）：把 `interrupt_first` 的 `supports_interrupt` 条件去掉（非
-    /// claude 也走等回合停）→ 本测试的**帧数断言**先红（非 claude 那格会消费 2 帧）。
+    /// 还原动作（变异D）：去掉 `supports_interrupt`/steer 前置门 → 本测试的帧数
+    /// 或 ops 断言先红。
     #[test]
     fn turn_stop_wait_only_applies_to_running_claude_jump() {
         // ① 空闲态 claude + jump：无回合可停 → 不读屏（帧原样剩余）+ Sent
@@ -3320,7 +3838,8 @@ mod tests {
         );
         assert_eq!(inj.ops().len(), 1, "只有正文一次注入（无 Esc）");
 
-        // ② 非 claude（kimi）+ 运行中 + jump：Esc 语义未实测 → 不发 Esc、不等回合停。
+        // ② 非 claude（kimi）+ 运行中 + jump：F03 repair① 起运行中无已验证原生
+        // steer → **任何写入前 Held**（不再直接投递排队）；屏源帧不得被消费。
         // 队列行的 agent_type 必须与快照会话同工具（快照复核按 (tool, id) 复合匹配，
         // 否则判 Suspended——见 `try_flush_with` 的匹配注）
         let inj2 = FakeInjector::ok();
@@ -3339,21 +3858,25 @@ mod tests {
             )
         });
         let (mode2, queue2) = scripted(vec![frame(real_frames::BUSY), frame(real_frames::BUSY)]);
-        // E1 裁16 排队回执锁：kimi 运行中插队回执 = Submitted（排队制不谎报 delivered），
-        // 且屏源帧不得被消费（QueueOnly 无等回合停段）
         assert_eq!(
             flush_one_scripted(&st2, "s-turn5", true, mode2),
-            FlushOutcome::Submitted,
-            "kimi 排队制回执 = Submitted（不冒充 Sent）"
+            FlushOutcome::Held(HELD_REASON_STEER_UNVERIFIED.to_string()),
+            "kimi 运行中无原生 steer → Held（任何写入前）"
         );
         assert_eq!(
             queue2.lock().unwrap().len(),
             2,
-            "非 claude 不走等回合停（屏源零消费）"
+            "不进入等回合停（屏源零消费）"
         );
-        let ops2 = inj2.ops();
-        assert_eq!(ops2.len(), 1, "非 claude 不得注入 Esc：{ops2:?}");
-        assert!(ops2[0].starts_with("text:"));
+        assert!(
+            inj2.ops().is_empty(),
+            "运行中 kimi 不得先写正文/控制键：{:?}",
+            inj2.ops()
+        );
+        assert_eq!(
+            held_reason_of(&st2, "s-turn5", "kimi 插队消息").as_deref(),
+            Some(HELD_REASON_STEER_UNVERIFIED)
+        );
     }
 
     // ==== D23（T13-T，2026-11-26）：通用终端逐回合派发 ====
@@ -4483,7 +5006,9 @@ mod tests {
                 crate::adapter::scan_bus::set_scan_epoch_for_test(11);
             }
         }));
-        let mut codex_session = sess("s-f01cxj", SessionStatus::Processing, 100);
+        // F03 repair①：运行中 codex 由 steer_unverified 前置门拦截；本测钉 F01
+        // 提交边界，故用可输入态（codex 键序分支同样执行）
+        let mut codex_session = sess("s-f01cxj", SessionStatus::Idle, 100);
         codex_session.agent_type = AgentType::Codex;
         let live2 = live_sessions(vec![codex_session]);
         let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
@@ -4802,7 +5327,9 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fake = FakeInjector::failing_key("esc");
-        let mut codex_session = sess("s-f01cxhalf", SessionStatus::Processing, 103);
+        // F03 repair①：运行中 codex 由 steer_unverified 前置门拦截；本测钉 Tab 成功、
+        // Esc 失败的提交收口，故用可输入态（键序分支照常执行）
+        let mut codex_session = sess("s-f01cxhalf", SessionStatus::Idle, 103);
         codex_session.agent_type = AgentType::Codex;
         let live = live_sessions(vec![codex_session]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));

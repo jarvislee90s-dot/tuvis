@@ -1242,13 +1242,18 @@ pub struct SessionSendReq {
 }
 
 /// POST /session-queue/jump 与 /retract 请求体（camelCase；item_id 走 Option——
-/// 缺参/非法由 handler 统一 400，不让 serde 提取器抢答）
+/// 缺参/非法由 handler 统一 400，不让 serde 提取器抢答）。
+/// `interruptConfirmed`：F03 repair③——运行中插队必须由前端在打断确认框点确认后
+/// 传 true；缺省 false。后端只在 `is_running` 的 claude Esc 前置路径要求 true，
+/// 否则零按键返回 `unavailable{reason:"interrupt_not_confirmed"}`。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItemReq {
     #[serde(default)]
     pub session_id: String,
     pub item_id: Option<i64>,
+    #[serde(default)]
+    pub interrupt_confirmed: bool,
 }
 
 /// 状态码 + JSON 载荷的统一 no-store 响应（本文件各端点带状态码的 Json 回执共用
@@ -1699,7 +1704,7 @@ pub async fn session_send(
             now,
         );
         let pos =
-            crate::database::dao::inject_queue::pending_for_session_conn(c, &sid).len() as i64;
+            crate::database::dao::inject_queue::visible_for_session_conn(c, &sid).len() as i64;
         (id, pos)
     });
     if item_id == 0 {
@@ -1883,7 +1888,7 @@ pub async fn session_send(
                 // ——len() 会把队首误报为 1 条以后）；并发消费致条目已不在 pending →
                 // 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
                         .iter()
                         .position(|i| i.id == item_id)
                         .map_or(0, |p| p as i64 + 1)
@@ -2168,37 +2173,45 @@ pub async fn session_queue(
     };
     let items = st
         .store
-        .with(|c| crate::database::dao::inject_queue::pending_for_session_conn(c, &sid));
+        .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, &sid));
     let views: Vec<serde_json::Value> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            serde_json::json!({
+            // F03 repair⑤：held 行持久可见，带 state + reason（前端显示保留态与原因，
+            // 保留立即发送/撤回/编辑入口；自动路径永不领取）。
+            let mut v = serde_json::json!({
                 "id": it.id,
                 "content": it.content,
                 "enqueuedAt": it.enqueued_at,
                 "position": i + 1,
-            })
+                "state": if it.held_reason.is_some() { "held" } else { "pending" },
+            });
+            if let Some(reason) = &it.held_reason {
+                v["reason"] = serde_json::Value::String(reason.clone());
+            }
+            v
         })
         .collect();
     json_no_store(StatusCode::OK, serde_json::json!({ "items": views }))
 }
 
-/// POST /m/api/v1/session-queue/jump（裁决 12 插队）：按 itemId 点名该会话 pending 中
-/// 的条目（可非队首）即刻投递（黄态照发）——flush_given 内核，settle 落账审计 action=jump。
-/// - 缺参 → 400；无此 pending 项 → 404 not_found；
-/// - 五态精确映射（P1-4 + D7/T3）：Sent → 200 delivered；Failed(e) → 200 failed{error}
-///   （注入失败行已退出 pending）；Submitted → 200 submitted（防御性臂：Submitted
-///   仅直发分诊产出，插队以占用排空定论，本臂实际不可达）；Deferred | Suspended →
-///   200 queued + itemId/position
-///   （行保持 pending 等会话回来/下个跃迁，语义即排队——jump 点名场景 Deferred 的黄态
-///   臂实际不可达〔jump 跳过黄态复核〕，守卫忙让位与会话消失〔Suspended〕亦按 queued）；
+/// POST /m/api/v1/session-queue/jump（裁决 12 插队）：按 itemId 点名该会话**仍在
+/// 队列**中的条目（可见 = pending 或 held；可非队首）即刻投递——flush_given 内核，
+/// settle 落账审计 action=jump。
+/// - 缺参 → 400；无此可见项 → 404 not_found；
+/// - **F03 显式重试**：held 行先清 held（用户显式处理），再走原硬门；硬门再次失败
+///   → 重新 held + 200 unavailable{reason}；
+/// - **interruptConfirmed**（F03 repair③）：运行中 claude Esc 前置路径必须为 true，
+///   否则 200 unavailable{reason:"interrupt_not_confirmed"} 且零按键；
+/// - 五态精确映射（P1-4 + D7/T3 + F03）：Sent → 200 delivered；Failed(e) → 200
+///   failed{error}；Submitted → 200 submitted（防御臂）；Held(reason) → 200
+///   unavailable{itemId,position,reason}（正文未注入、行 held）；Deferred | Suspended
+///   → 200 queued + itemId/position（行保持 held/pending 等会话回来/下个跃迁）；
 /// - in-flight 守卫忙 → 200 queued{itemId,position}（**回执契约变化，F1 裁决**：旧忙时
-///   回 failed「该会话投递进行中」逼客户端重试，现改 queued——条目保持 pending 语义即
-///   排队，让位给进行中的那次投递。前端兼容性论证：移动端 handleJump 对非 delivered
-///   回执一律走 reconcileQueued 对账，条目仍在队即恢复排队视图（= queued 直认），不存在
-///   对 jump 忙 failed 文案的交互依赖，前端 Task 8 已兼容）。守卫取在 spawn_blocking
-///   闭包内（fff9c29 flush 循环事件臂同款，F1 断连双投修复）。
+///   回 failed「该会话投递进行中」逼客户端重试，现改 queued——条目保持队列语义，
+///   让位给进行中的那次投递）。守卫取在 spawn_blocking 闭包内（fff9c29 flush 循环
+///   事件臂同款，F1 断连双投修复）。
 pub async fn session_queue_jump(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
@@ -2218,9 +2231,10 @@ pub async fn session_queue_jump(
             serde_json::json!({ "status": "failed", "error": e }),
         )
     };
-    // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无 pending 项 → 404
+    // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无可见项 → 404。
+    // F03 repair⑤：visible 含 held——用户显式重试都要能点到保留行（随后清 held）。
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+        crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
             .into_iter()
             .find(|i| i.id == item_id)
     });
@@ -2230,6 +2244,7 @@ pub async fn session_queue_jump(
             serde_json::json!({ "error": "not_found" }),
         );
     };
+    let interrupt_confirmed = req.interrupt_confirmed;
     let flush_st = st.clone();
     let flush_sid = sid.clone();
     let outcome = match tokio::task::spawn_blocking(move || {
@@ -2238,18 +2253,22 @@ pub async fn session_queue_jump(
         // detached 旧投递全程占位，新触发取不到名额即让位
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&flush_sid) else {
             // 该会话已有投递进行中（与直发/flush 循环共用守卫）——让位：条目保持
-            // pending 语义即排队，回执 queued（**裁决变化**：旧忙时回 failed「投递
-            // 进行中」提示重试；移动端 handleJump 对非 delivered 走 reconcileQueued
-            // 对账，queued 直认恢复排队视图，无 failed 交互依赖——前端 Task 8 已兼容）
+            // held/pending 语义即排队，回执 queued（**裁决变化**：旧忙时回 failed
+            // 「投递进行中」提示重试；移动端 handleJump 对非 delivered 走
+            // reconcileQueued 对账，queued 直认恢复排队视图，无 failed 交互依赖）
             return crate::inject::queue::FlushOutcome::Deferred;
         };
-        // 守卫下再校验 pending 归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
+        // 守卫下再校验可见归属（守卫入闭包的伴随义务）：上方前查已不在守卫下，
         // 间隙内 flush 循环可能已投递本条并释放守卫——不复查会对已 sent 条目再注入
-        // （双投）。复查+投递已抽为 flush_given_if_pending 可测内核（收尾批 P2，
-        // 单测 jump_deliver_under_guard）：复查 SQL 短临界区、注入在锁外；已被消费
-        // → Deferred（queued/position=0，语义「已不在队列，由投递循环接力」，
-        // 前端 Task 8 须容忍 0）
-        crate::inject::queue::flush_given_if_pending(&flush_st, &item, true)
+        // （双投）。复查+清 held+投递已抽为 flush_given_if_visible_confirmed 可测内核：
+        // 复查 SQL 短临界区、注入在锁外；已被消费 → Deferred（queued/position=0，
+        // 语义「已不在队列，由投递循环接力」，前端须容忍 0）
+        crate::inject::queue::flush_given_if_visible_confirmed(
+            &flush_st,
+            &item,
+            true,
+            interrupt_confirmed,
+        )
     })
     .await
     {
@@ -2271,13 +2290,14 @@ pub async fn session_queue_jump(
             json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
         }
         // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：
-        // Esc 写入失败 / 等停超时 / 屏读不可用 / 无停止判据 / 目标变化 —— 正文
-        // **未注入**，行保持 pending。回执必须让前端区分「不可用/未执行」与
-        // 「失败可重试」：`unavailable` + 稳定原因码 + 实时位次，前端保留队列行、
-        // 显示原因、不自动重试（旧 delivered/queued/submitted/failed 保持兼容）
+        // 运行中无 steer / 无停止判据 / 未确认打断 / Esc 失败 / 等停超时 / 停后
+        // 快照不健康 / 目标变化 —— 正文**未注入**，settle 已把行置 held。回执必须
+        // 让前端区分「不可用/未执行」与「失败可重试」：`unavailable` + 稳定原因码 +
+        // 实时位次，前端保留队列行、显示原因、不自动重试（旧 delivered/queued/
+        // submitted/failed 保持兼容）
         crate::inject::queue::FlushOutcome::Held(reason) => {
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2307,7 +2327,7 @@ pub async fn session_queue_jump(
             // position = 条目位次（第 1 位 = 1，评审 Minor 5）；并发消费致条目已不在
             // pending → 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2324,9 +2344,10 @@ pub async fn session_queue_jump(
     }
 }
 
-/// POST /m/api/v1/session-queue/retract（W4 撤回）：前查该会话 pending 中的目标条目
-/// （取审计字段）→ DAO retract_conn（内部再按 (session_id, id) 二次校验，防竞态误删）
-/// → 审计 action=retract → 200 {ok:true}；无此 pending 项 → 404 not_found。
+/// POST /m/api/v1/session-queue/retract（W4 撤回）：前查该会话**仍在队列**中的
+/// 目标条目（visible 含 held——保留行必须可撤回/编辑）→ DAO retract_conn（内部再按
+/// (session_id, id) 二次校验，防竞态误删）→ 审计 action=retract → 200 {ok:true}；
+/// 无此可见项 → 404 not_found。
 /// P2-6：撤回与投递共守卫（照 jump 先例，device_identity 校验后、pending 前查之前取
 /// in-flight 名额）——撤回正删的行可能正是投递内核已取走待落账的队首，共守卫使两者
 /// 串行化，杜绝「撤回成功回执但消息仍被注入」的竞态；忙时短回执（200 failed 提示重试）。
@@ -2358,7 +2379,7 @@ pub async fn session_queue_retract(
     };
     // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::pending_for_session_conn(c, &sid)
+        crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
             .into_iter()
             .find(|i| i.id == item_id)
     });
