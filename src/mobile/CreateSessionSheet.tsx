@@ -280,6 +280,10 @@ export default function CreateSessionSheet({
   // 设备失效（评审修复④）：进度轮询/提交遇 403 = 设备 cookie 已判废——停拍并
   // 如实告知重新配对（此前只依赖 Board 通道判废，面板内无反馈）
   const [deviceInvalid, setDeviceInvalid] = useState(false);
+  // 受理未知（F07）：仅 400/409 是明确拒绝；网络异常 / 5xx / 响应丢失时浏览器
+  // 无法证明请求未发出（主机可能已受理但回执丢了）——保留核对页全部目标信息，
+  // 只引导回看板核对，绝不提供重试同一次创建的入口（防止重复启动）
+  const [acceptanceUnknown, setAcceptanceUnknown] = useState(false);
   const [waitHint, setWaitHint] = useState(false);
   // 停滞提示（评审 P1-8）：跟踪满 CREATE_STALLED_HINT_MS 仍无终态时亮起——
   // 后端 90s 预算无前端镜像，主机进程死亡场景收不到 failed，靠此提示说破
@@ -374,9 +378,10 @@ export default function CreateSessionSheet({
   }, [submitting, tool, toolBlocked, effectivePath, firstMessage]);
 
   /** 核对 → 创建：**唯一** POST /session-create 出口。ref + state 双闩保证
-   *  连点/Enter 只发一次；400/409/网络异常回表单保留草稿并显示可读原因 */
+   *  连点/Enter 只发一次；400/409 明确拒绝回表单保留草稿并显示可读原因；
+   *  其余异常（网络/5xx/响应丢失）一律视为受理未知，不回表单、不可重试 */
   const handleCreate = useCallback(async () => {
-    if (createInFlightRef.current || submitting) return;
+    if (createInFlightRef.current || submitting || acceptanceUnknown) return;
     // 复核核对期间可能变化的准入/路径（host 名单晚到、用户开新页签等），不合法回表单
     if (tool === null || toolBlocked) {
       setStep("form");
@@ -424,6 +429,7 @@ export default function CreateSessionSheet({
         return;
       }
       // 200：进入进度态（重置上一轮终态残留）
+      setAcceptanceUnknown(false);
       setReceiptYellow(r.hasActiveSession);
       setPhase(null);
       setDetail(null);
@@ -441,15 +447,17 @@ export default function CreateSessionSheet({
         setStep("form");
         setFormError(i18n.t("mobile.create.deviceInvalid"));
       } else {
-        // ApiError（5xx/网络）：通用文案（Board 会话通道会统一判废 403 会话态）
-        setStep("form");
-        setFormError(i18n.t("mobile.create.createRequestFailed"));
+        // F07：非 400/409 的异常（网络异常 / 5xx / 响应丢失）一律「受理未知」——
+        // 请求可能已送达并被主机受理，只是回执丢了；停留核对页保留工具/目录/首句
+        // 供回看板对位，不自动重发、不发送首句、不提供重试同一次启动
+        setStep("review");
+        setAcceptanceUnknown(true);
       }
     } finally {
       createInFlightRef.current = false;
       setSubmitting(false);
     }
-  }, [submitting, tool, toolBlocked, effectivePath, firstMessage]);
+  }, [submitting, tool, toolBlocked, effectivePath, firstMessage, acceptanceUnknown]);
 
   // 进度轮询（2s，挂入即拍）：终态（done/failed）与失效（no_task）即停；
   // 单拍网络异常不终止——任务在主机侧继续跑，兔维斯 重启会以 404 no_task 判定，
@@ -531,6 +539,7 @@ export default function CreateSessionSheet({
     setWaitHint(false);
     setStalledHint(false);
     setDeviceInvalid(false);
+    setAcceptanceUnknown(false);
     setReceiptYellow(false);
     if (msg !== undefined) {
       setFormError(null);
@@ -544,7 +553,31 @@ export default function CreateSessionSheet({
   const primaryBtnCls =
     "min-w-[8rem] flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40";
   let footer: ReactNode;
-  if (taskId === null) {
+  if (acceptanceUnknown) {
+    // 受理未知（F07）：唯一主入口 = 回看板核对真实结果；「关闭」是次要出口。
+    // 绝不渲染 create-confirm / create-retry / 返回编辑——同一次创建可能已在主机
+    // 受理，再次提交会生成第二个任务
+    footer = (
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="create-check-board"
+          onClick={onClose}
+          className={primaryBtnCls}
+        >
+          {i18n.t("mobile.create.checkBoard")}
+        </button>
+        <button
+          type="button"
+          data-testid="create-close-secondary"
+          onClick={onClose}
+          className={secondaryBtnCls}
+        >
+          {i18n.t("mobile.create.close")}
+        </button>
+      </div>
+    );
+  } else if (taskId === null) {
     footer =
       step === "form" ? (
         <button
@@ -676,6 +709,14 @@ export default function CreateSessionSheet({
             step === "review" ? (
               // ---- 核对：主机 / 工具 / 完整目录 / 实际首句；确认前零网络 ----
               <div data-testid="create-review">
+                {acceptanceUnknown && (
+                  <p
+                    data-testid="create-acceptance-unknown"
+                    className="mb-4 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    {i18n.t("mobile.create.acceptanceUnknown")}
+                  </p>
+                )}
                 <p
                   data-testid="create-review-host-note"
                   className="mb-4 rounded-[var(--rr)] bg-[var(--control-fill)] px-3 py-2 text-xs text-[var(--mut)]"

@@ -587,15 +587,26 @@ describe("CreateSessionSheet 核对页", () => {
     expect(createCalls()).toBe(0);
   });
 
-  it("服务端 400/409 拒绝回到表单保留草稿并显示可读原因（核对不是终态）", async () => {
+  it("服务端 400/409 拒绝回到表单保留草稿并显示可读原因（核对不是终态），修改后可重试", async () => {
     routes.createStatus = 400;
     routes.createBody = { reasonCode: "blacklisted" };
     installFetch();
     await submitWithManualPath("第一句");
     expect(screen.getByTestId("create-error").textContent).toBe("路径命中危险目录黑名单");
-    // 回到表单（可改可再审），草稿保留
+    // 回到表单（可改可再审），草稿保留；非受理未知
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
     expect((screen.getByTestId("create-first-message") as HTMLInputElement).value).toBe("第一句");
+
+    // 明确拒绝：修正后可再次提交（第二次 POST 发出并进入进度）
+    routes.createStatus = undefined;
+    routes.createBody = undefined;
+    routes.status = { phase: "opening_terminal", detail: null, sessionId: null, spawnedPid: null };
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(createCalls()).toBe(2);
+    expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
   });
 });
 
@@ -680,15 +691,17 @@ describe("CreateSessionSheet 最近项目快捷 chips", () => {
   });
 });
 
-// ==== 提交错误分診（400 reasonCode / 409 / 网络异常）====
+// ==== 提交错误分診（400 reasonCode / 409 / 403 / 受理未知）====
 describe("CreateSessionSheet 提交错误分診", () => {
   it("409 conflict →「已有创建任务进行中」", async () => {
     routes.createStatus = 409;
     installFetch();
     await submitWithManualPath();
     expect(screen.getByTestId("create-error").textContent).toBe("已有创建任务进行中");
-    // 仍停留表单态（未进入进度轮询）
+    // 明确拒绝：仍停留表单态（未进入进度轮询），可改可重试
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-check-board")).not.toBeInTheDocument();
     expect(statusCalls()).toBe(0);
   });
 
@@ -729,20 +742,93 @@ describe("CreateSessionSheet 提交错误分診", () => {
     expect(screen.getByTestId("create-error").textContent).toBe("路径超长（上限 10000 字符）");
   });
 
-  it("网络/服务异常（ApiError）→ 通用失败文案，仍留表单", async () => {
+  it("网络异常（请求已发出、响应丢失，主机可能已受理）→ 受理未知，只引导回看板核对", async () => {
     routes.createReject = true;
     installFetch();
-    await submitWithManualPath();
-    expect(screen.getByTestId("create-error").textContent).toContain("创建请求失败");
+    const onClose = vi.fn();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.change(screen.getByTestId("create-first-message"), {
+      target: { value: "第一句" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+
+    // POST 已发出且只发一次：主机可能已受理（客户端只是没收到 taskId）
+    expect(createCalls()).toBe(1);
+    expect(screen.getByTestId("create-acceptance-unknown").textContent).toContain("受理");
+    // 保留本次启动的完整目标信息（工具/目录/首句），供用户回看板核对
+    expect(screen.getByTestId("create-review-tool").textContent).toBe("Claude");
+    expect(screen.getByTestId("create-review-path").textContent).toBe("E:\\proj\\alpha");
+    expect(screen.getByTestId("create-review-first-message").textContent).toBe("第一句");
+    // 不得引导再次启动同一次创建：确认/重试/回表单/检查并继续全部不存在
+    expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-review-back")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-submit")).not.toBeInTheDocument();
+    // 主入口 = 回看板核对
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+
+    // 时间推进不自动重发（无重试定时器）
+    await advance(10_000);
+    expect(createCalls()).toBe(1);
+
+    fireEvent.click(screen.getByTestId("create-check-board"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(createCalls()).toBe(1);
+    // 未发送首句（session-send 零请求）
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
+
+    // 关闭后重开 = 全新表单（开始一次新任务，不续上一次创建）
+    cleanup();
+    render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        hostName="JARVIS-Win"
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
+    expect(createCalls()).toBe(1);
   });
 
-  it("提交 403（设备失效）→「设备已失效，请重新配对」，留表单（评审修复④）", async () => {
+  it("5xx（服务端异常）→ 同样按受理未知处理（不假定请求未受理）", async () => {
+    routes.createStatus = 500;
+    routes.createBody = { error: "internal" };
+    installFetch();
+    await submitWithManualPath();
+    expect(createCalls()).toBe(1);
+    expect(screen.getByTestId("create-acceptance-unknown")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+  });
+
+  it("提交 403（设备失效）→「设备已失效，请重新配对」，留表单可重试（评审修复④）", async () => {
     routes.createStatus = 403;
     installFetch();
     await submitWithManualPath();
     expect(screen.getByTestId("create-error").textContent).toBe("设备已失效，请重新配对");
     expect(screen.getByTestId("create-submit")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-acceptance-unknown")).not.toBeInTheDocument();
   });
 
   it("首句超长（>10000）→ 前端预检提示，不发起请求（评审修复⑥）", async () => {
