@@ -702,6 +702,14 @@ export default function SessionDetail({
     receipt: ModeBarReceipt | null;
     busy: boolean;
   }>(() => ({ sessionId: session.id, receipt: null, busy: false }));
+  /** 旧条成功回执 → 递增一次，通知已挂载的工具带重新 GET（写后读同步）。 */
+  const [modeSyncTick, setModeSyncTick] = useState(0);
+  /** 上一次回执身份（去重 + 只对「新成功回执」触发同步，StrictMode 双跑也安全）。 */
+  const lastModeReceiptRef = useRef<{
+    sessionId: string;
+    kind: ModeBarReceipt["kind"];
+    text: string;
+  } | null>(null);
   const currentModeReceiptReport =
     modeReceiptReport.sessionId === session.id
       ? modeReceiptReport
@@ -712,6 +720,17 @@ export default function SessionDetail({
     (receipt: ModeBarReceipt | null) => {
       // null 不清会话级回执（旧条卸载/开始新切换都不代表上一回执失效）
       if (receipt === null) return;
+      const previousReceipt = lastModeReceiptRef.current;
+      const isNew =
+        previousReceipt === null ||
+        previousReceipt.sessionId !== session.id ||
+        previousReceipt.kind !== receipt.kind ||
+        previousReceipt.text !== receipt.text;
+      lastModeReceiptRef.current = {
+        sessionId: session.id,
+        kind: receipt.kind,
+        text: receipt.text,
+      };
       setModeReceiptReport((previous) => {
         if (
           previous.sessionId === session.id &&
@@ -726,6 +745,9 @@ export default function SessionDetail({
           busy: previous.sessionId === session.id ? previous.busy : false,
         };
       });
+      // 修复轮 5：旧条成功切档后，已挂载的工具带必须重读权威值——否则摘要仍显示
+      // 旧权限/旧模式（写后读由会话级 tick 驱动，不新增第二套操作入口）。
+      if (isNew && receipt.kind === "ok") setModeSyncTick((tick) => tick + 1);
     },
     [session.id]
   );
@@ -2842,14 +2864,15 @@ export default function SessionDetail({
           onBusyChange={handleModeBusyChange}
         />
       )}
-      {/* F09（修复轮 4）：旧条在途/迟到回执的会话级补显。纯文本，不新增操作入口
-          ——POST 在旧条卸载后才返回时，用户仍能看到「切换中/失败/已切换」。 */}
-      {!modeBarVisible && modeSwitchBusy && (
+      {/* F09（修复轮 5）：会话级在途/最近回执**不再以旧条不在场为条件**——旧条
+          迟到回执可能发生在工具带回读降级、旧条重挂之后；只要在途/有回执就显示。
+          旧条回调是唯一来源，ModeBar 在有回调时不渲染内联副本，避免重复。 */}
+      {modeSwitchBusy && (
         <span data-testid="mode-switch-busy" className="text-[11px] text-[var(--mut)]">
           {i18n.t("mobile.mode.switching")}
         </span>
       )}
-      {!modeBarVisible && modeReceipt !== null && (
+      {modeReceipt !== null && (
         <span
           data-testid="mode-receipt-note"
           data-kind={modeReceipt.kind}
@@ -2929,6 +2952,7 @@ export default function SessionDetail({
         showSessionOptions
         onSessionOptionsAvailabilityChange={handleSessionOptionsAvailabilityChange}
         onSessionOptionsNoticeChange={handleSessionOptionsNoticeChange}
+        sessionOptionsSyncSignal={modeSyncTick}
       />
     );
 

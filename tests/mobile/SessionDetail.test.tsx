@@ -3365,7 +3365,10 @@ describe("R16 Codex App 来源路由", () => {
 describe("F09 会话选项单入口", () => {
   /** kimi 二维视图：模式/权限均为 tiers（step=false、无 toggle）——所有字段都
    *  能按用户选择的目标档直接执行/核验，属可等价替代旧 ModeBar 的载荷。 */
-  function kimiDirectView(): SessionModeView {
+  function kimiDirectView(
+    opts: { permissionCurrent?: "default" | "bypass" } = {}
+  ): SessionModeView {
+    const permissionCurrent = opts.permissionCurrent ?? "default";
     return {
       tool: "kimi",
       current: "plan",
@@ -3395,8 +3398,8 @@ describe("F09 会话选项单入口", () => {
           step: false,
           readback: true,
           layout: "tiers",
-          current: "default",
-          currentLabel: "总是询问",
+          current: permissionCurrent,
+          currentLabel: permissionCurrent === "bypass" ? "永不询问" : "总是询问",
           currentSource: "screen",
           tiers: [
             { mode: "default", label: "总是询问", selectable: true },
@@ -3737,10 +3740,12 @@ describe("F09 会话选项单入口", () => {
     async (_label, modeSwitch, kind, text) => {
       installFetch();
       routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-      routes.sessionMode = kimiDirectView();
+      // 后续 GET（含工具带回读降级/旧条重挂/ModeBar 自身回读）统一落在 step 视图
+      routes.sessionMode = claudeStepView();
       const toolStripGate = deferred<SessionModeView>();
-      // 第 1 次 GET = 旧 ModeBar（toggle 视图）；第 2 次 = 工具带（后到 → 接管）
-      routes.sessionModeResponses = [codexToggleView(), toolStripGate.promise];
+      // 第 1 次 = 旧 ModeBar（toggle 视图）；第 2 次 = 工具带（后到 → 接管）；
+      // 第 3 次 = 打开摘要触发的重读（step → 工具带退场、旧条重挂）
+      routes.sessionModeResponses = [codexToggleView(), toolStripGate.promise, claudeStepView()];
       const switchGate = deferred<void>();
       routes.modeSwitchGate = switchGate.promise;
       routes.modeSwitch = modeSwitch;
@@ -3760,7 +3765,14 @@ describe("F09 会话选项单入口", () => {
       expect(await screen.findByTestId("session-options-summary")).toBeVisible();
       expect(await screen.findByTestId("mode-switch-busy")).toBeVisible();
 
-      // POST 迟到返回：回执必须落到 status-row（不随旧条卸载丢失）
+      // 工具带回读降级 → 不可替代 → 旧条重新挂载（新实例自身没有回执）
+      fireEvent.click(screen.getByTestId("session-options-summary"));
+      await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
+      expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+      // 在途态在旧条重挂后仍显示（不再以「旧条不在场」为条件）
+      expect(screen.getByTestId("mode-switch-busy")).toBeVisible();
+
+      // POST 迟到返回：回执必须落到 status-row（不随旧条卸载/重挂丢失）
       await act(async () => {
         switchGate.resolve();
         await Promise.resolve();
@@ -3768,9 +3780,75 @@ describe("F09 会话选项单入口", () => {
       const receipt = await screen.findByTestId("mode-receipt-note");
       expect(receipt).toHaveTextContent(text);
       expect(receipt.getAttribute("data-kind")).toBe(kind);
+      // 有回调节点时旧条只上报不内联渲染，避免同一回执两处出现
+      expect(screen.queryByTestId("mode-receipt")).toBeNull();
+      expect(screen.queryByTestId("mode-error")).toBeNull();
       await waitFor(() => expect(screen.queryByTestId("mode-switch-busy")).toBeNull());
     }
   );
+
+  it("旧条在场时回执由 status-row 单源显示（无重复内联副本）", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = claudeStepView();
+    routes.modeSwitch = {
+      body: { status: "key_sent", verified: true, hint: "旧条在场回执" },
+    };
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
+    const receipt = await screen.findByTestId("mode-receipt-note");
+    expect(receipt).toHaveTextContent("旧条在场回执");
+    expect(screen.getByTestId("mode-bar")).toBeVisible();
+    // 有回调时 ModeBar 只上报不内联渲染，避免同一回执两处出现
+    expect(screen.queryByTestId("mode-receipt")).toBeNull();
+    expect(screen.queryByTestId("mode-error")).toBeNull();
+  });
+
+  it("旧条成功切档 → 工具带同步重读：回执 + 新摘要/放宽提示更新，不新增第二入口", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    // switch 之后的 GET（工具带 tick 重读 / 旧条自身回读）都返回新权限
+    routes.sessionMode = kimiDirectView({ permissionCurrent: "bypass" });
+    const toolStripGate = deferred<SessionModeView>();
+    // 第 1 次 = 旧 ModeBar；第 2 次 = 工具带（读到旧权限 default）
+    routes.sessionModeResponses = [codexToggleView(), toolStripGate.promise];
+    const switchGate = deferred<void>();
+    routes.modeSwitchGate = switchGate.promise;
+    routes.modeSwitch = {
+      body: { status: "key_sent", verified: true, hint: "已切换到永不询问" },
+    };
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
+
+    // 旧条发起「完全信任/永不询问」切换（picker 二次确认）
+    fireEvent.click(await screen.findByTestId("mode-switch-permission-bypass"));
+    fireEvent.click(await screen.findByTestId("mode-bypass-confirm-yes"));
+
+    // 工具带 GET（旧权限）后到 → 接管；摘要此刻不应带放宽提示
+    await act(async () => {
+      toolStripGate.resolve(kimiDirectView({ permissionCurrent: "default" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    const oldSummary = await screen.findByTestId("session-options-summary");
+    expect(oldSummary.textContent).toContain("计划");
+    expect(within(oldSummary).queryByTestId("session-options-widened")).toBeNull();
+
+    // POST 成功 → 会话级回执 + sync tick → 工具带重拉新权限
+    await act(async () => {
+      switchGate.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByTestId("mode-receipt-note")).toHaveTextContent("已切换到永不询问");
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId("session-options-summary")).getByTestId("session-options-widened")
+      ).toHaveTextContent("永不询问")
+    );
+    // 仍是单入口：旧条不回场、摘要只有一份
+    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    expect(screen.getAllByTestId("session-options-summary")).toHaveLength(1);
+  });
 
   it("重新核对 GET 失败：不清除最近一次状态提示", async () => {
     installFetch();

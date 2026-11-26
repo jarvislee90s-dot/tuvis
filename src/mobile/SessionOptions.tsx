@@ -1372,6 +1372,7 @@ export function TerminalSessionOptions({
   disabled = false,
   onAvailabilityChange,
   onNoticeChange,
+  refreshSignal = 0,
 }: {
   session: {
     id: string;
@@ -1389,6 +1390,9 @@ export function TerminalSessionOptions({
   /** F09 修复轮 1：最近一次非操作性状态（失败/未知/已提交待核对）透传给父层，
    *  手机收起 Sheet 后仍可在 status-row 看到。 */
   onNoticeChange?: (notice: string | null) => void;
+  /** F09 修复轮 5：外部写后读同步信号（旧 ModeBar 成功切档后递增）——变化时
+   *  重拉 /session-mode，让摘要/放宽提示跟随权威值。首次挂载不重复请求。 */
+  refreshSignal?: number;
 }) {
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
@@ -1403,6 +1407,8 @@ export function TerminalSessionOptions({
   /** 最近一次非操作性状态（失败/未知/已提交待核对）：工具带卸载/降级后仍由父层
    *  保留，不得因卸载或核对 GET 失败清空。 */
   const lastNoticeRef = useRef<string | null>(null);
+  /** 写后读同步信号的上次值（首次挂载不重复请求）。 */
+  const lastRefreshSignalRef = useRef(refreshSignal);
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
@@ -1472,6 +1478,15 @@ export function TerminalSessionOptions({
       aliveRef.current = false;
     };
   }, [disabled, load]);
+
+  // F09 修复轮 5：旧条成功切档后，会话级 sync signal 递增 → 工具带重拉权威值
+  // （摘要/放宽提示跟随实际权限）；首次挂载不重复请求，失败保留当前视图。
+  useEffect(() => {
+    if (lastRefreshSignalRef.current === refreshSignal) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (disabled) return;
+    void load(true);
+  }, [refreshSignal, disabled, load]);
 
   const options = projectTerminalModeOptions(view, {
     questionPending: view?.questionPending,

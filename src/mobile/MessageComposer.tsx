@@ -181,6 +181,9 @@ interface MessageComposerProps {
   /** F09 修复轮 1：会话选项最近一次非操作性状态透传（失败/未知/已提交待核对），
    *  SessionDetail 在手机收起 Sheet 后仍于 status-row 保留提示。 */
   onSessionOptionsNoticeChange?: (notice: string | null) => void;
+  /** F09 修复轮 5：会话级同步信号（旧 ModeBar 成功切档后递增）——工具带据此重拉
+   *  /session-mode，让摘要/放宽提示跟随权威值，不新增第二套操作入口。 */
+  sessionOptionsSyncSignal?: number;
   /** H12：Desktop(App) 形态禁用终端审批/问答探针（App 发送期间零 TUI 请求）。 */
   disableTerminalProbes?: boolean;
   /** T05：页面共享停止控制器（SessionDetail 持有单例，composer/队列面板共用——
@@ -457,6 +460,7 @@ export default function MessageComposer({
   showSessionOptions = false,
   onSessionOptionsAvailabilityChange,
   onSessionOptionsNoticeChange,
+  sessionOptionsSyncSignal = 0,
 }: MessageComposerProps) {
   // 可用性：sendInfo=null 且未就绪 → 不渲染（加载中 / 拉取失败 / 403）
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
@@ -2419,6 +2423,7 @@ export default function MessageComposer({
             disabled={disableTerminalProbes}
             onAvailabilityChange={onSessionOptionsAvailabilityChange}
             onNoticeChange={onSessionOptionsNoticeChange}
+            refreshSignal={sessionOptionsSyncSignal}
           />
         )}
         <span className="ml-auto flex shrink-0 items-center gap-2">

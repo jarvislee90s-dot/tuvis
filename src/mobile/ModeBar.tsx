@@ -212,12 +212,15 @@ export default function ModeBar({
           {i18n.t("mobile.mode.questionPendingHint")}
         </span>
       )}
-      {error !== null && (
+      {/* F09 修复轮 5：提供 onReceiptChange 时，回执的唯一展示源是父层会话级
+          status-row（旧条卸载/重挂都不丢、也不与 SessionDetail 的补显重复）；
+          独立使用（无回调）时保持原有内联显示。 */}
+      {onReceiptChange === undefined && error !== null && (
         <span data-testid="mode-error" className="text-[11px] text-rose-600 dark:text-rose-400">
           {error}
         </span>
       )}
-      {receipt !== null && (
+      {onReceiptChange === undefined && receipt !== null && (
         <span
           data-testid="mode-receipt"
           className="text-[11px] text-emerald-600 dark:text-emerald-400"
