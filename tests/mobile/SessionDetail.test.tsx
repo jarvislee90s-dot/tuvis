@@ -124,6 +124,12 @@ interface Routes {
   /** F09：第 N 次 /session-mode 请求失败（1-based；模拟工具带读不到 → 回退旧
    *  ModeBar 的降级。ModeBar 先挂载会占用前面的调用）。 */
   sessionModeFailAt?: number;
+  /** F09 修复轮 2：一次 switch 之后，GET /session-mode 返回降级视图（回读降级 →
+   *  工具带消失，最近一次写入提示必须仍在）。 */
+  sessionModeAfterSwitch?: SessionModeView;
+  /** F09 修复轮 2：一次 switch 之后，GET /session-mode 一律失败（重新核对失败
+   *  不得清空提示）。 */
+  sessionModeFailAfterSwitch?: boolean;
 }
 
 let routes: Routes;
@@ -158,6 +164,7 @@ afterEach(() => {
 /** 按 URL 分路的 fetch stub，返回 mock 供断言调用参数 */
 function installFetch() {
   let sessionModeCalls = 0;
+  let modeSwitchCalls = 0;
   fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/session-messages")) {
@@ -256,6 +263,7 @@ function installFetch() {
       return new Response(JSON.stringify({ subagents: routes.subagents ?? [] }), { status: 200 });
     }
     if (url.includes("/session-mode/switch")) {
+      modeSwitchCalls += 1;
       return new Response(
         JSON.stringify(routes.modeSwitch?.body ?? { status: "key_sent", verified: true }),
         { status: routes.modeSwitch?.status ?? 200 }
@@ -268,18 +276,20 @@ function installFetch() {
       if (routes.sessionModeFailAt !== undefined && sessionModeCalls === routes.sessionModeFailAt) {
         return new Response("boom", { status: 500 });
       }
-      return new Response(
-        JSON.stringify(
-          routes.sessionMode ?? {
-            tool: "claude",
-            current: null,
-            currentLabel: null,
-            readback: false,
-            switchKind: "unsupported",
-          }
-        ),
-        { status: 200 }
-      );
+      if (modeSwitchCalls > 0 && routes.sessionModeFailAfterSwitch) {
+        return new Response("boom", { status: 500 });
+      }
+      const sessionMode =
+        modeSwitchCalls > 0 && routes.sessionModeAfterSwitch !== undefined
+          ? routes.sessionModeAfterSwitch
+          : (routes.sessionMode ?? {
+              tool: "claude",
+              current: null,
+              currentLabel: null,
+              readback: false,
+              switchKind: "unsupported",
+            });
+      return new Response(JSON.stringify(sessionMode), { status: 200 });
     }
     if (url.includes("/session-subagent-messages")) {
       // 观察台 T6：SubagentDetail 详情载荷桩（本页既有用例不开详情对话框，
@@ -3329,9 +3339,55 @@ describe("R16 Codex App 来源路由", () => {
 // 修复轮 1：step/只读载荷不得被工具带伪装成「选目标档」；初始先渲染 ModeBar。
 // ============================================================
 describe("F09 会话选项单入口", () => {
-  /** codex 二维视图：模式 toggle + 权限 picker，均 step=false——所有字段都能按
-   *  用户选择的目标档直接执行/核验，属可等价替代旧 ModeBar 的载荷。 */
-  function codexDirectView(): SessionModeView {
+  /** kimi 二维视图：模式/权限均为 tiers（step=false、无 toggle）——所有字段都
+   *  能按用户选择的目标档直接执行/核验，属可等价替代旧 ModeBar 的载荷。 */
+  function kimiDirectView(): SessionModeView {
+    return {
+      tool: "kimi",
+      current: "plan",
+      currentLabel: "计划",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "twoAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "tiers",
+          current: "plan",
+          currentLabel: "计划",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "默认", selectable: true },
+            { mode: "plan", label: "计划", selectable: true },
+          ],
+          legacy: [],
+        },
+        {
+          id: "permission",
+          label: "权限",
+          step: false,
+          readback: true,
+          layout: "tiers",
+          current: "default",
+          currentLabel: "总是询问",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "总是询问", selectable: true },
+            { mode: "acceptEdits", label: "按需询问", selectable: true },
+            { mode: "bypass", label: "永不询问", selectable: true },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  /** codex 真实二维视图：模式组 layout="toggle"（翻转，不是目标档直达）+ 权限
+   *  picker（官方直选）。修复轮 2 起整条工具带不可替代旧 ModeBar。 */
+  function codexToggleView(): SessionModeView {
     return {
       tool: "codex",
       current: "plan",
@@ -3468,11 +3524,11 @@ describe("F09 会话选项单入口", () => {
     };
   }
 
-  it("可等价工具（codex 两轴直达）：只有新工具带摘要，不再叠加 ModeBar", async () => {
+  it("可等价工具（kimi 两轴 tiers 直达）：只有新工具带摘要，不再叠加 ModeBar", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = codexDirectView();
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+    routes.sessionMode = kimiDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary).toBeVisible();
@@ -3481,6 +3537,28 @@ describe("F09 会话选项单入口", () => {
     await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
     // 发送主位仍在且语义不变（通用终端主位 = 发送，不是终止）
     expect(screen.getByTestId("composer-send")).toBeVisible();
+  });
+
+  it("codex toggle 视图不得替代：仅 ModeBar；verified/observed 不符也不可能由新带呈现", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = codexToggleView();
+    // toggle 是翻转而不是目标档直达：即便 switch 回 verified=true 且 observed 与
+    // 用户所选不一致，新工具带也不得存在（不存在即不存在「已切到所选档」的呈现）。
+    routes.modeSwitch = {
+      body: {
+        status: "key_sent",
+        verified: true,
+        observed: "default",
+        current: "default",
+      },
+    };
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(screen.queryByTestId("session-options")).toBeNull();
+    expect(screen.queryByTestId("session-options-summary")).toBeNull();
+    expect(screen.queryByTestId("session-option-trigger-mode")).toBeNull();
   });
 
   it("Claude step 视图即使写入可成功返回也不提供目标档下拉（防操作丢失）", async () => {
@@ -3535,8 +3613,8 @@ describe("F09 会话选项单入口", () => {
   it("send-info 失败导致 composer 不挂载：ModeBar 仍在，不出现空窗", async () => {
     installFetch();
     routes.sendInfoFails = true;
-    routes.sessionMode = codexDirectView();
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+    routes.sessionMode = kimiDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
     // 工具带随 composer 一起不挂载 → 没有任何 true 上报，旧条必须仍在场
     expect(await screen.findByTestId("mode-bar")).toBeTruthy();
@@ -3547,10 +3625,10 @@ describe("F09 会话选项单入口", () => {
   it("工具带读不到选项：ModeBar 作为唯一入口降级出现，不出现新摘要", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = codexDirectView();
+    routes.sessionMode = kimiDirectView();
     // ModeBar 先挂载占第 1 次 GET；工具带的第 2 次 GET 失败 → 无选项
     routes.sessionModeFailAt = 2;
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
     const modeBar = await screen.findByTestId("mode-bar");
     expect(modeBar).toBeTruthy();
@@ -3562,12 +3640,12 @@ describe("F09 会话选项单入口", () => {
   it("切换失败后收起 Sheet：status-row 保留提示，重新打开不清空", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = codexDirectView();
+    routes.sessionMode = kimiDirectView();
     routes.modeSwitch = {
       status: 409,
       body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
     };
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
     await screen.findByTestId("session-options-summary");
     fireEvent.click(screen.getByTestId("session-options-summary"));
@@ -3591,12 +3669,73 @@ describe("F09 会话选项单入口", () => {
     expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
   });
 
+  it("已提交 → 回读降级为 step 视图：工具带退场，提示保留且旧 ModeBar 回场", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = kimiDirectView();
+    routes.modeSwitch = {
+      body: { status: "key_sent", verified: false, hint: "已发送，请到终端核对" },
+    };
+    // 投递后的权威回读降级为 step 视图 → 工具带不再可替代，Slot 随降级卸载
+    routes.sessionModeAfterSwitch = claudeStepView();
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
+
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    // 降级后工具带消失、旧条回场；「已提交待核对」不得随 Slot 卸载被吞掉
+    await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
+    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    expect(await screen.findByTestId("session-options-notice")).toHaveTextContent(
+      "已提交，等待回读核对"
+    );
+  });
+
+  it("重新核对 GET 失败：不清除最近一次状态提示", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = kimiDirectView();
+    routes.modeSwitch = {
+      status: 409,
+      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+    };
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
+
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    expect(await within(sheet).findByTestId("session-options-status")).toHaveTextContent(
+      "终端有待决对话框"
+    );
+
+    // 之后的核对 GET 全部失败：核对未成功，提示不得被清空
+    routes.sessionModeFailAfterSwitch = true;
+    const modeGets = () =>
+      fetchMock.mock.calls.filter((call) => String(call[0]).includes("/session-mode")).length;
+    const before = modeGets();
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(modeGets()).toBeGreaterThan(before));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent(
+        "终端有待决对话框"
+      )
+    );
+    expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
+  });
+
   it.each([320, 360])("窄屏 %ipx：只有一行工具带摘要，没有第二行模式条", async (width) => {
     Object.defineProperty(window, "innerWidth", { value: width, configurable: true });
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = codexDirectView();
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+    routes.sessionMode = kimiDirectView();
+    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
     const summary = await screen.findByTestId("session-options-summary");
     expect(summary).toBeVisible();

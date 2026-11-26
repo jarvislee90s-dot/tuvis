@@ -61,7 +61,10 @@ function option(overrides: Partial<SessionOption> & Pick<SessionOption, "key">):
   };
 }
 
-/** Codex 二维视图（模式 + 权限两独立组） */
+/** Codex 二维视图（模式 + 权限两独立组）。
+ *  修复轮 2 起工具带只接受「目标档直达」载荷：本夹具的模式组用 `tiers`
+ *  （step=false、非 toggle），以便继续覆盖 Sheet/摘要主路径；真实 codex 的
+ *  mode=toggle 不替代旧 ModeBar 由 SessionDetail 集成测试锁定。 */
 function codexView(
   opts: {
     modeCurrent?: "plan" | "default";
@@ -86,7 +89,7 @@ function codexView(
         label: "模式",
         step: false,
         readback: true,
-        layout: "toggle",
+        layout: "tiers",
         current: modeCurrent,
         currentLabel: modeCurrent === "plan" ? "计划" : "操作",
         currentSource: "screen",
@@ -1244,6 +1247,100 @@ describe("SessionOptions：终端适配器", () => {
     );
     await waitFor(() => expect(seen.at(-1)).toBe(false));
     expect(screen.queryByTestId("session-options")).toBeNull();
+  });
+
+  it("F09：toggle（翻转）不可替代——上报 false 且不渲染入口", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          return json({
+            tool: "codex",
+            current: "plan",
+            currentLabel: "计划",
+            readback: true,
+            switchKind: "slashCommand",
+            structure: "twoAxis",
+            groups: [
+              {
+                id: "mode",
+                label: "模式",
+                step: false,
+                readback: true,
+                layout: "toggle",
+                current: "plan",
+                currentLabel: "计划",
+                tiers: [
+                  { mode: "default", label: "操作", selectable: true },
+                  { mode: "plan", label: "计划", selectable: true },
+                ],
+                legacy: [],
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    const seen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await waitFor(() => expect(seen.at(-1)).toBe(false));
+    expect(screen.queryByTestId("session-options")).toBeNull();
+  });
+
+  it("F09：picker（官方直选）保留资格——有可编辑目标时上报 true 并渲染摘要", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          return json({
+            tool: "codex",
+            current: "default",
+            currentLabel: "默认",
+            readback: true,
+            switchKind: "slashCommand",
+            structure: "singleAxis",
+            groups: [
+              {
+                id: "permission",
+                label: "权限",
+                step: false,
+                readback: true,
+                layout: "picker",
+                current: "default",
+                currentLabel: "默认",
+                tiers: [
+                  { mode: "readOnly", label: "只读", selectable: true },
+                  { mode: "default", label: "默认", selectable: true },
+                  { mode: "acceptEdits", label: "自动审批", selectable: true },
+                  { mode: "bypass", label: "完全信任", selectable: true },
+                ],
+                legacy: [],
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    const seen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await screen.findByTestId("session-options-summary");
+    expect(seen.at(-1)).toBe(true);
   });
 
   it("F09：/session-mode 无可用机制（structure=none）→ 上报 false", async () => {

@@ -78,8 +78,9 @@ export interface SessionOptionsSlotProps {
   onApply: (
     changes: readonly SessionOptionChange[]
   ) => Promise<readonly SessionOptionWriteOutcome[]> | readonly SessionOptionWriteOutcome[];
-  /** 未知/失败/待回读后的重新核对（重拉权威 GET）。 */
-  onRecheck?: () => void | Promise<void>;
+  /** 未知/失败/待回读后的重新核对（重拉权威 GET）。返回 false = 本轮 GET 未落地
+   *  （工具带据此保留既有状态提示，不得清空）。 */
+  onRecheck?: () => void | boolean | Promise<void | boolean>;
   /** 关联字段的本地草案归约（ZCode：provider→model→thought）。 */
   reduceDraft?: (
     draft: Readonly<Record<string, string>>,
@@ -971,10 +972,14 @@ export default function SessionOptionsSlot({
     setRechecking(true);
     const requestSession = sessionId;
     try {
-      await onRecheck();
+      const rechecked = await onRecheck();
+      // 修复轮 2：重新核对 GET 失败（false）不得清空最近一次状态提示；只有
+      // 权威值真的落地（成功）才清。
+      if (rechecked === false) return;
       if (sessionRef.current === requestSession) {
         setOutcomes([]);
         setNotice(null);
+        onNoticeChange?.(null);
       }
     } catch (error) {
       if (sessionRef.current === requestSession) {
@@ -1002,7 +1007,10 @@ export default function SessionOptionsSlot({
       ? (badOutcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown"))
       : notice;
   useEffect(() => {
-    onNoticeChange?.(persistentNotice ?? null);
+    // 只同步「有提示」的状态：首次挂载 / 工具带降级后重建不得用 null 清掉父层
+    // 保留的最近一次提示。清空只发生在**显式成功核对**（handleRecheck 直接回调
+    // null）或**新写入**（TerminalSessionOptions 在回读前直接上报）时。
+    if (persistentNotice !== null) onNoticeChange?.(persistentNotice);
   }, [persistentNotice, onNoticeChange]);
 
   if (visible.length === 0) return null;
@@ -1344,6 +1352,20 @@ export default function SessionOptionsSlot({
   );
 }
 
+/** 最近一次写入结果 → 收起 Sheet 后保留的非操作性提示。
+ *  failed/unknown 优先（带具体原因），其次 accepted（已提交待回读）；confirmed
+ *  不需要额外提示（摘要已反映新值）。 */
+function terminalOutcomeNotice(outcomes: readonly SessionOptionWriteOutcome[]): string | null {
+  const bad = outcomes.find((outcome) => outcome.state === "failed" || outcome.state === "unknown");
+  if (bad !== undefined) {
+    return bad.message ?? i18n.t("mobile.sessionOptions.writeUnknown");
+  }
+  if (outcomes.some((outcome) => outcome.state === "accepted")) {
+    return i18n.t("mobile.sessionOptions.writeAccepted");
+  }
+  return null;
+}
+
 /** 终端来源的选项槽：只读 GET /session-mode，写入只走 sessionModeSwitch。 */
 export function TerminalSessionOptions({
   session,
@@ -1378,18 +1400,23 @@ export function TerminalSessionOptions({
   const readSeqRef = useRef(0);
   /** 刷新轮次：并发 onOpen 时只有最后一轮结束时才撤掉 refreshing。 */
   const refreshSeqRef = useRef(0);
+  /** 最近一次非操作性状态（失败/未知/已提交待核对）：工具带卸载/降级后仍由父层
+   *  保留，不得因卸载或核对 GET 失败清空。 */
+  const lastNoticeRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
   }, [session.id]);
 
   const load = useCallback(
-    async (keepOnError = false) => {
+    async (keepOnError = false): Promise<boolean> => {
       const seq = ++readSeqRef.current;
+      let applied = false;
       try {
         const next = await fetchSessionMode(session.id);
         if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
           setView(next);
+          applied = true;
         }
       } catch {
         if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
@@ -1401,20 +1428,28 @@ export function TerminalSessionOptions({
           setReady(true);
         }
       }
+      return applied;
     },
     [session.id]
   );
 
-  /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。 */
-  const refreshOptions = useCallback(async () => {
+  /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。
+   *  返回值 = 本轮 GET 是否真的落地（false：失败/过期响应）——重新核对据此决定
+   *  是否清空既有状态提示（失败不得清空）。 */
+  const refreshOptions = useCallback(async (): Promise<boolean> => {
     const seq = ++refreshSeqRef.current;
     if (aliveRef.current) setRefreshing(true);
     try {
-      await load(true);
+      return await load(true);
     } finally {
       if (aliveRef.current && refreshSeqRef.current === seq) setRefreshing(false);
     }
   }, [load]);
+
+  /** 打开 Sheet 的权威重读（结果由 Slot 的 refreshing 状态呈现，调用方不关心成败）。 */
+  const handleOpen = useCallback(() => {
+    void refreshOptions();
+  }, [refreshOptions]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -1439,24 +1474,43 @@ export function TerminalSessionOptions({
   // F09 修复轮 1（Blocker）：step 组（claude/opencode 的 shift+tab 单步、以及无
   // groups 的 shiftTab 兼容载荷）**不能**被渲染成「选目标档」下拉——写入端只发
   // 一次 shift+tab，目标档参数不参与按键构造，选「计划」可能实际切到反向档。
-  // 同理，只读/当前档未知/被问答阻断的字段也不能替代旧条。故只有「没有 step 组
-  // 且所有字段都可编辑（已知当前档 + 至少两个可选目标）」才视为可替代；
-  // 其余一律返回 null，让旧 ModeBar 成为唯一入口（不新增第二套操作入口）。
+  // 修复轮 2：`layout="toggle"`（codex 模式组）是**翻转**而非目标档直达，同样
+  // 不可替代；`layout="picker"` 是官方直选（屏读菜单数字直达），保留资格。
+  // 同理，只读/当前档未知/被问答阻断的字段也不能替代旧条。故只有「没有 step 组、
+  // 没有 toggle 组且所有字段都可编辑（已知当前档 + 至少两个可选目标）」才视为
+  // 可替代；其余一律返回 null，让旧 ModeBar 成为唯一入口。
   const projectable =
     view !== null && view.switchKind !== "unsupported" && view.structure !== "none";
   const modeGroupsForView = view !== null && projectable ? modeGroups(view) : [];
   const hasStepGroup = modeGroupsForView.some((group) => group.step);
+  const hasToggleGroup = modeGroupsForView.some((group) => group.layout === "toggle");
   const allDirectEditable =
     options.length > 0 && options.every((option) => option.availability === "editable");
-  const substitutable = projectable && !hasStepGroup && allDirectEditable;
+  const substitutable = projectable && !hasStepGroup && !hasToggleGroup && allDirectEditable;
+
+  /** 上报最近一次非操作性状态（同一值去重由父层负责）。 */
+  const reportNotice = useCallback(
+    (notice: string | null) => {
+      lastNoticeRef.current = notice;
+      onNoticeChange?.(notice);
+    },
+    [onNoticeChange]
+  );
 
   // 可用性上报：disabled 立即算不可用；普通加载中（ready=false）不裁决——父层
   // 初始 false 已让 ModeBar 在场，只有收到 true 才隐藏（避免空窗）。
+  // 降级（回读变只读/step/toggle/无选项）时**先上报已保留的 notice，再上报 false**
+  // ——保证旧条回场的同时提示不丢；同一 notice 重报不构成变更。
+  // 用 layout effect 而非 passive effect：父层收到 true 后同一提交内同步重渲染，
+  // 在浏览器绘制前收起旧 ModeBar，避免「摘要已出、旧条未收」的一帧双入口。
   const available = !disabled && ready && substitutable;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!disabled && !ready) return;
+    if (!available && lastNoticeRef.current !== null) {
+      reportNotice(lastNoticeRef.current);
+    }
     onAvailabilityChange?.(available);
-  }, [available, disabled, ready, onAvailabilityChange]);
+  }, [available, disabled, ready, onAvailabilityChange, reportNotice]);
 
   if (disabled || !ready || !substitutable) return null;
 
@@ -1512,6 +1566,12 @@ export function TerminalSessionOptions({
           });
         }
       }
+      // F09 修复轮 2：**先落会话级 notice，再做回读**——回读若降级（step/toggle/
+      // 只读/无选项）会让工具带当场返回 null，Slot 内的 outcome 来不及上报；
+      // 提示必须先送出，否则「已提交/失败」在收起/降级后丢失。
+      if (aliveRef.current && sessionRef.current === requestSession) {
+        reportNotice(terminalOutcomeNotice(outcomes));
+      }
       // 回读证实：只有 GET 真的读到新值才会更新摘要；失败保留原视图。
       if (
         aliveRef.current &&
@@ -1541,8 +1601,8 @@ export function TerminalSessionOptions({
       refreshing={refreshing}
       onApply={handleApply}
       onRecheck={refreshOptions}
-      onOpen={refreshOptions}
-      onNoticeChange={onNoticeChange}
+      onOpen={handleOpen}
+      onNoticeChange={reportNotice}
       className="composer-session-options"
     />
   );
