@@ -367,13 +367,24 @@ pub fn mark_recovery_conn(
 ///
 /// F03 repair round 3：返回写入结果——落账失败必须上抛（调用方按未消费/强制保留
 /// 处理），不得静默 log 后继续宣称已送达。
-pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
-    conn.execute(
+pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64, token: &str) -> rusqlite::Result<()> {
+    // **R01 修复轮 3（Critical）：认领必须带 token**。`sent_at` 是终态，落账成功
+    // 会让该行永久退出一切消费面；若允许「按 id 落 sent」，一个没占到占位的调用者
+    // 就能把**别人正在派发**（可能已写入正文）的行标成已发送——两种后果都错：
+    // 真正该发的那次结果被掩盖、后续核对的证据被抹。
+    //
+    // 影响 0 行 = 本次不是该行的占位所有者（或行已被他方结算/撤回）→ 返回 Err；
+    // 调用方据此走 recovery / 如实失败，**不得**宣称成功，也不得清进程内 forced-held。
+    let affected = conn.execute(
         "UPDATE inject_queue SET sent_at = ?2, held_reason = NULL, \
-         dispatch_reserved_at = NULL, dispatch_token = NULL, recovery_reason = NULL WHERE id = ?1",
-        params![id, now],
-    )
-    .map(|_| ())
+         dispatch_reserved_at = NULL, dispatch_token = NULL, recovery_reason = NULL \
+         WHERE id = ?1 AND dispatch_token = ?3",
+        params![id, now, token],
+    )?;
+    if affected == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
 }
 
 /// 标记失败（落 failed_reason，行保留作审计痕迹）。
@@ -509,7 +520,10 @@ mod tests {
     fn mark_sent_removes_from_pending() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        mark_sent_conn(&c, id, 2000).unwrap();
+        let token = claim_dispatch_reserved_conn(&c, id, 1500)
+            .unwrap()
+            .expect("夹具占位");
+        mark_sent_conn(&c, id, 2000, &token).unwrap();
         assert!(
             pending_for_session_conn(&c, "s1").is_empty(),
             "已发 行不得再出现在 pending"
@@ -700,11 +714,11 @@ mod tests {
     fn mark_sent_clears_reserved_and_recovery() {
         let c = mem();
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
-        assert!(claim_dispatch_reserved_conn(&c, id, 1500)
+        let token = claim_dispatch_reserved_conn(&c, id, 1500)
             .unwrap()
-            .is_some());
+            .expect("夹具占位");
         assert!(mark_recovery_conn(&c, id, "sent_persist_failed", None).unwrap());
-        mark_sent_conn(&c, id, 2000).unwrap();
+        mark_sent_conn(&c, id, 2000, &token).unwrap();
         let row = get_conn(&c, id).expect("行保留");
         assert_eq!(row.sent_at, Some(2000));
         assert_eq!(row.dispatch_reserved_at, None, "mark_sent 必须清 reserved");
@@ -737,7 +751,11 @@ mod tests {
             "失败的重认领不得改写首次时间戳"
         );
         // 已发送/已失败的行同样不可认领
-        mark_sent_conn(&c, id, 2000).unwrap();
+        let token = get_conn(&c, id)
+            .unwrap()
+            .dispatch_token
+            .expect("占位 token");
+        mark_sent_conn(&c, id, 2000, &token).unwrap();
         assert!(
             claim_dispatch_reserved_conn(&c, id, 3000)
                 .unwrap()
@@ -822,6 +840,51 @@ mod tests {
         );
     }
 
+    /// **R01 修复轮 3（Critical）：mark_sent 必须带 token——错 token / 未占位行
+    /// 一律不写、不误清、不谎报。**
+    ///
+    /// 若允许「按 id 落 sent」，一个没占到占位的调用者就能把别人正在派发（可能已
+    /// 写入正文）的行标成已发送，抹掉后续核对所需的证据。
+    #[test]
+    fn mark_sent_requires_own_token() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-a", 1000);
+        let winner = claim_dispatch_reserved_conn(&c, id, 1500)
+            .unwrap()
+            .expect("夹具占位");
+        // 同时放点 recovery 痕迹，验证「不得误清」
+        assert!(mark_recovery_conn(&c, id, "sent_persist_failed", None).unwrap());
+        let before = get_conn(&c, id).unwrap();
+
+        assert!(
+            mark_sent_conn(&c, id, 2000, "foreign-token").is_err(),
+            "错 token 必须报错"
+        );
+        assert_eq!(
+            get_conn(&c, id).unwrap(),
+            before,
+            "错 token 不得写 sent_at，也不得清占位/recovery"
+        );
+
+        // 未占位的行（纯 pending）同样不可落 sent：必须先认领
+        let free = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1001);
+        let free_before = get_conn(&c, free).unwrap();
+        assert!(
+            mark_sent_conn(&c, free, 2000, "any-token").is_err(),
+            "无占位行不得被任意 token 落 sent"
+        );
+        assert_eq!(get_conn(&c, free).unwrap(), free_before);
+
+        // 自己的 token：成功并原子清三态
+        mark_sent_conn(&c, id, 2000, &winner).unwrap();
+        let row = get_conn(&c, id).unwrap();
+        assert_eq!(row.sent_at, Some(2000));
+        assert_eq!(row.dispatch_reserved_at, None);
+        assert_eq!(row.dispatch_token, None);
+        assert_eq!(row.recovery_reason, None);
+        assert_eq!(row.held_reason, None);
+    }
+
     /// **R01 修复轮 2：mark_failed 带 token 只认自己的占位；无主版本拒绝被占位行。**
     #[test]
     fn mark_failed_token_and_unowned_ownership() {
@@ -893,7 +956,11 @@ mod tests {
         let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "held then sent", 1000);
         mark_held_conn(&c, id, "stop_unconfirmed", None).unwrap();
         assert!(get_conn(&c, id).unwrap().held_reason.is_some());
-        mark_sent_conn(&c, id, 2000).unwrap();
+        // 显式重试：held 行经 held-CAS 认领后才有资格落 sent
+        let token = claim_dispatch_reserved_from_held_conn(&c, id, "stop_unconfirmed", 1600)
+            .unwrap()
+            .expect("held 行必须可认领");
+        mark_sent_conn(&c, id, 2000, &token).unwrap();
         let row = get_conn(&c, id).expect("行保留");
         assert_eq!(row.sent_at, Some(2000));
         assert_eq!(

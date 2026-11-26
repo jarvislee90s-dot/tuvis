@@ -753,6 +753,73 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("unavailable 回执：从未见到条目时，空列表不得判离队（继续等，不落 gone）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "触发保留" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+
+    // 权威列表连续返回空（尚未覆盖到该条）：绝不能因此判「已离队」
+    const before = queueListCalls();
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(before);
+      },
+      { timeout: 8000 }
+    );
+    expect(screen.queryByTestId("send-receipt-gone")).toBeNull();
+    expect(screen.getByTestId("send-receipt-unavailable")).toBeTruthy();
+    // 轮询仍在跑（空列表不停止追踪）
+    const afterFirstTick = queueListCalls();
+    await vi.waitFor(
+      () => {
+        expect(queueListCalls()).toBeGreaterThan(afterFirstTick);
+      },
+      { timeout: 8000 }
+    );
+  }, 20000);
+
+  it("unavailable 回执：已见到条目后被他端撤回 → 收敛为中性离队回执（不误判为未见过）", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 初始就有该行：保证「回执建立时它已在列表里」（= 已见到）
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "reserve_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-row-7");
+
+    const input = screen.getByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "触发保留" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    // 后端将该行保留 → 权威列表把它标成 held（本地据此更新，仍算「已见到」）
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "reserve_persist_failed" }),
+    ];
+    await screen.findByTestId("queue-held-reason-7", undefined, { timeout: 8000 });
+
+    // 他端撤回：正常路径同为「列表已空 + 无该行」
+    routes.queue = [];
+    const gone = await screen.findByTestId("send-receipt-gone", undefined, { timeout: 8000 });
+    expect(gone.textContent).toBeTruthy();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  }, 15000);
+
   it("/session-send 回 unavailable(reserve_persist_failed)：不造 pending 行，回执可见，行由权威列表补齐", async () => {
     installFetch();
     routes.info = sendInfo();

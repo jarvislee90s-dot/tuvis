@@ -1444,7 +1444,25 @@ fn persist_sent_state(
     reserved_token: Option<&str>,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp_millis();
-    match inject_queue::mark_sent_conn(conn, item.id, now) {
+    // **R01 修复轮 3（Critical）**：生产 Sent/Submitted 必须先拿到本次认领 token。
+    // 没有 token 就意味着「本次没有占到该行」——那它根本不该写 sent_at（可能是别人
+    // 正在派发的行）。按丢失认领处理：不记成功、不清 forced-held，走与落账失败同一条
+    // 保守收口（recovery / 如实失败）。
+    let Some(token) = reserved_token else {
+        let err_msg = format!(
+            "QUEUE_SENT_PERSIST_FAIL: 本次未持有派发占位（item={}），拒绝落 sent_at（请人工核对终端）",
+            item.id
+        );
+        log::error!(
+            "R01 Sent 结算缺少认领 token（item={} session={}）：{err_msg}",
+            item.id,
+            item.session_id
+        );
+        // 无 token 时不能声称 recovery 已持久化（它同样需要所有权）；进程内兜底
+        force_hold_item(st, item.id, HELD_REASON_SENT_PERSIST_FAILED);
+        return Err(err_msg);
+    };
+    match inject_queue::mark_sent_conn(conn, item.id, now, token) {
         Ok(()) => {
             clear_forced_held_item(st, item.id);
             Ok(())
@@ -1574,12 +1592,17 @@ pub(crate) fn settle(
                 // - **无 token（认领前失败，行是纯 pending）**：为了让自动路径不再
                 //   反复领它，才允许无主 mark_failed 作为退出 pending 的兜底
                 //   （该函数自带「未被占位」谓词，不会碰别人的行）。
-                if reserved_token.is_some() {
+                // **R01 修复轮 3（Important 2）**：`reserve_persist_failed` 是无主失败里
+                // 唯一**不允许**隐藏的情形——那次失败本身就是「占位写不进库」，此时把行
+                // 标成 failed 等于因存储故障而隐藏一条从未发送的消息，用户连撤回/编辑都
+                // 点不到。保持 pending/可见 + 进程内 forced-held。
+                let unowned_hide_allowed = reason != HELD_REASON_RESERVE_PERSIST_FAILED;
+                if reserved_token.is_some() || !unowned_hide_allowed {
                     let combined = format!(
-                        "QUEUE_HELD_PERSIST_FAIL: 保留写入失败且本次持有占位（{e1}）——                         该条仍在队列且不会被自动发送，请人工核对后撤回或编辑"
+                        "QUEUE_HELD_PERSIST_FAIL: 保留写入失败（{e1}，reason={reason}）——                         该条仍在队列且不会被自动发送，请人工核对后撤回或编辑"
                     );
                     log::error!(
-                        "插队保留失败（持占位，item={} session={}）：{combined}——仅进程内强制 held，不改 DB",
+                        "插队保留失败（保持可见，item={} session={}）：{combined}——仅进程内强制 held，不改 DB",
                         item.id,
                         item.session_id
                     );
@@ -2896,7 +2919,9 @@ mod tests {
             inject_queue::next_pending_conn(c, "s-run").unwrap()
         });
 
-        assert_eq!(try_flush(&st, &item, true), FlushOutcome::Sent);
+        let (outcome, token) = try_flush_token(&st, &item, true);
+        assert_eq!(outcome, FlushOutcome::Sent);
+        assert!(token.is_some(), "认领成功后必须带回 token（sent 落账需要它）");
         assert_eq!(
             fake.recorded(),
             vec![(7, "插队消息".to_string())],
@@ -2904,7 +2929,7 @@ mod tests {
         );
         assert!(st
             .store
-            .with(|c| settle(c, &st, &item, true, FlushOutcome::Sent, None))
+            .with(|c| settle(c, &st, &item, true, FlushOutcome::Sent, token.as_deref()))
             .is_ok());
         let row = st
             .store
@@ -2937,11 +2962,13 @@ mod tests {
             inject_queue::next_pending_conn(c, "s-wait").unwrap()
         });
 
-        assert_eq!(try_flush(&st, &item, false), FlushOutcome::Sent);
+        let (outcome, token) = try_flush_token(&st, &item, false);
+        assert_eq!(outcome, FlushOutcome::Sent);
+        assert!(token.is_some());
         assert_eq!(fake.recorded(), vec![(8, "常规消息".to_string())]);
         assert!(st
             .store
-            .with(|c| settle(c, &st, &item, false, FlushOutcome::Sent, None))
+            .with(|c| settle(c, &st, &item, false, FlushOutcome::Sent, token.as_deref()))
             .is_ok());
         let row = st
             .store
@@ -3059,10 +3086,10 @@ mod tests {
             enq(c, "s-wait", &long);
             inject_queue::next_pending_conn(c, "s-wait").unwrap()
         });
-        let outcome = try_flush(&st, &item, false);
+        let (outcome, token) = try_flush_token(&st, &item, false);
         assert!(st
             .store
-            .with(|c| settle(c, &st, &item, false, outcome, None))
+            .with(|c| settle(c, &st, &item, false, outcome, token.as_deref()))
             .is_ok());
         let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
         assert_eq!(audits.len(), 1);
@@ -3266,9 +3293,21 @@ mod tests {
         let fake = FakeInjector::ok();
         let st = state_with(vec![sess("s-sub", SessionStatus::Waiting, 35)], fake);
         let item = inject_queue::next_pending_conn(&c, "s-sub").unwrap();
+        // R01 轮 3：sent 落账需要本次认领 token——夹具先在同一连接上占位
+        let token = inject_queue::claim_dispatch_reserved_conn(&c, item.id, 1500)
+            .unwrap()
+            .expect("夹具占位");
 
         assert!(
-            settle(&c, &st, &item, false, FlushOutcome::Submitted, None).is_ok(),
+            settle(
+                &c,
+                &st,
+                &item,
+                false,
+                FlushOutcome::Submitted,
+                Some(token.as_str()),
+            )
+            .is_ok(),
             "Submitted 非失败（settle Ok）"
         );
         let row = inject_queue::get_conn(&c, item.id).unwrap();
@@ -3389,7 +3428,14 @@ mod tests {
         let st2 = state_with(vec![sess("s-jg2", SessionStatus::Idle, 41)], fake2.clone());
         let item2_id = st2.store.with(|c| enq(c, "s-jg2", "已被消费消息"));
         st2.store.with(|c| {
-            inject_queue::mark_sent_conn(c, item2_id, chrono::Utc::now().timestamp_millis())
+            let token = inject_queue::claim_dispatch_reserved_conn(
+                c,
+                item2_id,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap()
+            .expect("夹具占位");
+            inject_queue::mark_sent_conn(c, item2_id, chrono::Utc::now().timestamp_millis(), &token)
                 .unwrap()
         });
         let item2 = st2
@@ -4799,6 +4845,68 @@ mod tests {
         assert!(fake.recorded().is_empty(), "自动路径不得领取");
         // 撤回入口仍在（可见 → 端点可撤）
         assert!(store.with(|c| inject_queue::retract_conn(c, "s-r01keepvisible", id)));
+    }
+
+    /// **R01 修复轮 3（Important 2）：reserve 与 held 同时写失败（且 failed 可写）时，
+    /// 行不得被藏成 failed 终态——必须保持 pending/可见 + forced-held + 如实报错。**
+    ///
+    /// 这是最恶劣的组合：占位写不进（存储故障），连 held 也写不进。若此时降级
+    /// mark_failed，一条**从未发送**的消息就消失在用户视野里（failed 行退出 visible）。
+    #[test]
+    fn reserve_and_held_both_fail_keeps_row_visible_not_failed() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let id = store.with(|c| enq(c, "s-r01bothfail", "从未发送的双写失败"));
+        // 同时阻断「占位写入」与「held 写入」，但**放行** failed 写入
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;
+                     CREATE TRIGGER block_held
+                     BEFORE UPDATE OF held_reason ON inject_queue
+                     WHEN NEW.held_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'held blocked'); END;",
+                )
+            })
+            .unwrap();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r01bothfail", SessionStatus::Idle, 2641)]);
+        let mut st = state_full_plain(live, fake.clone());
+        st.store = store.clone();
+
+        let outcome = flush_one(&st, "s-r01bothfail", false);
+        let FlushOutcome::Failed(e) = outcome else {
+            panic!("双写失败必须如实回 Failed，实际 {outcome:?}")
+        };
+        assert!(e.contains("QUEUE_HELD_PERSIST_FAIL"), "{e}");
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 关键：行**不得**被标成 failed 终态（那会把它藏起来）
+        let row = store
+            .with(|c| inject_queue::get_conn(c, id))
+            .expect("行必须保留");
+        assert_eq!(
+            row.failed_reason, None,
+            "reserve_persist_failed 不得隐藏成 failed（用户将失去撤回/编辑入口）"
+        );
+        assert_eq!(row.sent_at, None);
+        assert_eq!(row.dispatch_reserved_at, None, "占位本来就没写进去");
+        // 仍可见、仍在 pending（自动路径由进程内 forced-held 挡）
+        let visible = store.with(|c| inject_queue::visible_for_session_conn(c, "s-r01bothfail"));
+        assert_eq!(visible.len(), 1, "行必须仍可见");
+        assert!(
+            is_forced_held_item(&st, id),
+            "必须进进程内 forced-held 阻止自动重领"
+        );
+        let st = std::sync::Arc::new(st);
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty(), "自动路径不得领取");
+        // 撤回入口仍在
+        assert!(store.with(|c| inject_queue::retract_conn(c, "s-r01bothfail", id)));
     }
 
     /// **R01 修复轮 2（Critical）：他人 token 的占位不被无主 Held / Failed 触碰。**

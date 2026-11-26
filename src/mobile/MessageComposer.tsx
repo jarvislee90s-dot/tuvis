@@ -805,6 +805,17 @@ export default function MessageComposer({
   // 只要回执指向某条目（queued 或 unavailable），就持续轮询直到权威列表对账。
   const queueTracked =
     receipt?.kind === "queued" || receipt?.kind === "unavailable" || queueItems.length > 0;
+  /** **R01 修复轮 3（Important 3）**：`unavailable` 回执指向的条目**是否已经在权威
+   *  列表里出现过**。
+   *
+   *  为什么需要它：轮询在 `unavailable` 期间必须一直跑（否则首次 GET 失败就把行藏
+   *  起来了），但「一直跑」不能停不下来。判据只能是「这条到底存不存在」：
+   *  - 从未见到过它 → 继续等（后端可能只是还没被这次 GET 覆盖到）；
+   *  - 见到过、随后消失了 → 说明已被他端撤回/派发，收敛为中性离队回执并停轮询。
+   *
+   *  空列表本身不能作为「不存在」的证据（那会把首次拉取失败/延迟误判成已离队，
+   *  正好落回「藏起一条真实消息」的老问题）。 */
+  const unavailableSeenRef = useRef<number | null>(null);
   useEffect(() => {
     if (!queueTracked) return;
     // I2：换会话/停轮询触发 effect 重建时置 false——此前会话的在途 tick 响应
@@ -820,6 +831,24 @@ export default function MessageComposer({
           if (issuedAt <= queueMutatedAtRef.current) return; // I1/M1：早于本地认知翻转的旧快照整份作废（防御见 ref 声明处）
           setQueueItems(items);
           setReceipt((prev) => {
+            // **R01 修复轮 3（Important 3）：unavailable 回执的收敛**。
+            // 与 queued 的区别：unavailable 行**不保证**一开始就在本地列表里（我们
+            // 特意不乐观造行），所以不能「第一次没看到就判离队」。
+            if (prev?.kind === "unavailable") {
+              const seen = items.find((i) => i.id === prev.itemId);
+              if (seen) {
+                unavailableSeenRef.current = seen.id;
+                // 已在权威列表里出现：保持回执，等用户处置（行本身已渲染）
+                return prev;
+              }
+              if (unavailableSeenRef.current === prev.itemId) {
+                // 之前见到过、现在消失了 → 他端撤回/已派发 → 中性离队并停轮询
+                unavailableSeenRef.current = null;
+                return { kind: "gone", message: GONE_POLL_CONSUMED_MESSAGE };
+              }
+              // 从未见到过：权威列表尚未覆盖到它，继续等（空列表不是证据）
+              return prev;
+            }
             if (prev?.kind !== "queued") return prev;
             const mine = items.find((i) => i.id === prev.itemId);
             if (!mine) {
@@ -1203,6 +1232,8 @@ export default function MessageComposer({
         clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         queueMutatedAtRef.current = Date.now();
+        // 新回执 = 新的观察对象：清除上一条的「曾见过」痕迹，重新开始对账
+        unavailableSeenRef.current = null;
         setReceipt({
           kind: "unavailable",
           itemId: res.itemId,
@@ -1601,6 +1632,7 @@ export default function MessageComposer({
                 : i
             )
           );
+          unavailableSeenRef.current = null;
           setReceipt({ kind: "unavailable", itemId, reason: j.reason });
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
