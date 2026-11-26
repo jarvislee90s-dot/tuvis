@@ -136,6 +136,19 @@ describe("createSession（C10 新建会话投递）", () => {
     expect((err as ApiError).data).toEqual({});
   });
 
+  it("200 回执同时带合法 taskId 与 kind → 抛 ApiError（异常 2xx 不得进进度态）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response('{"taskId":7,"kind":"bad_request"}', { status: 200 }))
+    );
+    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
+      (e: unknown) => e
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(200);
+    expect((err as ApiError).data).toEqual({ taskId: 7, kind: "bad_request" });
+  });
+
   it("200 回执 taskId 非正整数（0 / 字符串 / 浮点）→ 抛 ApiError", async () => {
     for (const body of ['{"taskId":0}', '{"taskId":"7"}', '{"taskId":1.5}']) {
       vi.stubGlobal(

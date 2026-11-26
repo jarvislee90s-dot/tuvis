@@ -857,6 +857,7 @@ describe("CreateSessionSheet 提交错误分診", () => {
     ["非 JSON 响应体", { createRawBody: "not-json" }],
     ["JSON 但缺 taskId（{}）", { createAcceptedBody: {} }],
     ["JSON 带 kind 但无合法 taskId", { createAcceptedBody: { kind: "bad_request" } }],
+    ["JSON 带 kind 且有合法 taskId", { createAcceptedBody: { taskId: 7, kind: "bad_request" } }],
   ])("2xx 回执非法（%s）→ 受理未知：不写 taskId、不轮询、不提供重试", async (_label, route) => {
     Object.assign(routes, route);
     installFetch();

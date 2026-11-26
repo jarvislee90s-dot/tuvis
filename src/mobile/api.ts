@@ -1797,8 +1797,8 @@ export type CreateSessionError =
  *  detached 推进，不依赖手机持续在线）。200 → 任务已占单飞并立即回执，进度轮询
  *  [`fetchCreateStatus`]；400/409 → **返回类型化结果**（不抛异常）；
  *  其余非 2xx（403 设备失效 / 5xx）、网络异常，以及 2xx 但回执非法（非 JSON /
- *  缺合法 taskId）→ 抛 ApiError（既有 POST 惯例，错误体 JSON 解析进 data；
- *  调用侧须把非 400/409/403 的异常归入「受理未知」）。 */
+ *  缺合法 taskId / 携带业务失败 kind）→ 抛 ApiError（既有 POST 惯例，错误体 JSON
+ *  解析进 data；调用侧须把非 400/409/403 的异常归入「受理未知」）。 */
 export async function createSession(body: {
   tool: string;
   projectPath: string;
@@ -1856,6 +1856,11 @@ export async function createSession(body: {
   }
   const record =
     typeof data === "object" && data !== null ? (data as Record<string, unknown>) : null;
+  // 2xx 携带业务失败 kind（哪怕同时有合法 taskId）同样不可信：200 通道只接受
+  // 成功回执，绝不把异常 2xx 当已受理启动进度态
+  if (record !== null && "kind" in record) {
+    throw new ApiError(r.status, "session-create 回执携带业务失败 kind", record);
+  }
   const taskId = record?.taskId;
   if (typeof taskId !== "number" || !Number.isInteger(taskId) || taskId <= 0) {
     throw new ApiError(r.status, "session-create 回执缺少合法 taskId", record);
