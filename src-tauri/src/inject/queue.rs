@@ -507,9 +507,27 @@ pub(crate) fn try_flush_with(
     interrupt_confirmed: bool,
 ) -> FlushOutcome {
     // 会话 id 只在工具内唯一（watcher/dedup 同口径）：必须按 (tool, id) 复合匹配，
-    // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入
-    // 动作路径：取新鲜快照（龄超窗补扫并等待），绝不按陈旧快照的会话定位去投递。
-    let Some(session) = (st.fresh_session_source)()
+    // 跨工具撞 id 时裸 id 匹配会向错误会话的 pid 注入。
+    //
+    // F03 repair round 2：**显式 jump 的入口快照也必须严格新鲜**——首次判定
+    // 运行/空闲前，先取 entry_barrier（扫描纪元）并等待一份启动于其后的健康扫描；
+    // 缓存龄超限 / degraded / 旧快照一律不许当作「空闲可直发」，零写入 Held。
+    let sessions = if jump {
+        let entry_barrier = crate::adapter::scan_bus::scan_epoch();
+        let (fresh, epoch, degraded) = read_entry_snapshot(st, entry_barrier);
+        if degraded || epoch <= entry_barrier {
+            log::warn!(
+                "F03 插队硬门：入口快照不新鲜/降级（item={} session={} epoch={epoch} barrier={entry_barrier} degraded={degraded}）——零写入保留，行 held",
+                item.id,
+                item.session_id
+            );
+            return FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string());
+        }
+        fresh
+    } else {
+        (st.fresh_session_source)()
+    };
+    let Some(session) = sessions
         .sessions
         .into_iter()
         .find(|s| s.id == item.session_id && s.agent_type.tool_id() == item.agent_type)
@@ -700,11 +718,11 @@ pub(crate) fn try_flush_with(
             );
             return FlushOutcome::Held(HELD_REASON_INTERRUPT_NOT_CONFIRMED.to_string());
         }
-        // ===== F03 repair④：停后复核必须用「动作之后启动」的健康扫描 =====
+        // ===== F03 repair round 2：barrier 在 **Stopped 之后**采样 =====
         //
-        // barrier = 按 Esc 之前捕获的扫描纪元；停后快照的 epoch 必须严格大于它
-        // 且非 degraded——barrier 前的旧快照即使刚扫完也不能证明「Esc 后回合停了」。
-        let barrier_epoch = crate::adapter::scan_bus::scan_epoch();
+        // 不能在 Esc 前采样：那样「Esc 前启动、Esc 后发布」的扫描 epoch 会越过
+        // barrier，却被误当停后证据。等 `wait_turn_stopped` 返回 Stopped 后，再取
+        // 当时的 scan_epoch 作 barrier，并强制等待启动于其后的健康扫描。
         // 派发前记录目标身份（pid + 工具 + 会话 id）——等停后必须复核同一目标
         let target = DispatchTarget::of(&session);
         match st
@@ -751,9 +769,10 @@ pub(crate) fn try_flush_with(
                         return FlushOutcome::Held(HELD_REASON_STOP_UNCONFIRMED.to_string());
                     }
                 }
-                // 停后重读：要求 barrier 之后启动的健康扫描 + 目标 pid/工具/会话
-                // 不变 + 状态非运行——否则正文零注入
-                if let Err(reason) = verify_target_stopped(st, &target, barrier_epoch) {
+                // 停后重读：barrier 在 Stopped 后采样（见 verify_target_stopped），
+                // 要求启动于 barrier 之后的健康扫描 + 目标 pid/工具/会话不变 +
+                // 状态非运行——否则正文零注入
+                if let Err(reason) = verify_target_stopped(st, &target) {
                     log::warn!(
                         "F03 插队硬门：停后复核失败（pid={}，原因 {reason}）——\
                          不注入正文，行 held",
@@ -964,13 +983,20 @@ fn stop_criterion_available(
     }
 }
 
-// F03 repair④ 测试缝：停后快照的（扫描 epoch, degraded）覆盖值——**一次性**
-// （读取即清）。默认 `(barrier + 1, false)` = 健康的新扫描，既有脚本化用例无需
-// 逐条设置；需要构造「旧快照 / 降级快照」的用例显式设置本值。
+// F03 repair round 2 测试缝：**入口快照**与**停后快照**的（扫描 epoch, degraded）
+// 覆盖值——各自一次性（读取即清）。默认 `(barrier + 1, false)` = 健康的新扫描，
+// 既有用例无需逐条设置；需要构造「旧快照 / 降级快照」的用例显式设置对应值。
 #[cfg(test)]
 thread_local! {
+    static TEST_ENTRY_META: std::cell::Cell<Option<(u64, bool)>> =
+        const { std::cell::Cell::new(None) };
     static TEST_POST_STOP_META: std::cell::Cell<Option<(u64, bool)>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_entry_snapshot_meta_for_test(meta: Option<(u64, bool)>) {
+    TEST_ENTRY_META.with(|c| c.set(meta));
 }
 
 #[cfg(test)]
@@ -978,13 +1004,45 @@ fn set_post_stop_meta_for_test(meta: Option<(u64, bool)>) {
     TEST_POST_STOP_META.with(|c| c.set(meta));
 }
 
+/// **入口快照**（显式 jump 的首次运行/空闲判定）：必须是 scanning 启动于
+/// `entry_barrier` 之后、非 degraded 的健康快照。缓存龄超限或 degraded 不得当作
+/// 空闲直发。
+///
+/// **测试**：走注入缝 `fresh_session_source` + 一次性 meta 覆盖（缺省健康
+/// `(entry_barrier+1,false)`）；旧/降级入口快照用例可精确构造。
+/// **生产**：`ensure_fresh_after(entry_barrier, 3s)` 强制新扫描（不复用 2s 新鲜度
+/// 缓存）。
+#[cfg(test)]
+fn read_entry_snapshot(
+    st: &crate::remote::server::RemoteState,
+    entry_barrier: u64,
+) -> (crate::session::SessionsResponse, u64, bool) {
+    let sessions = (st.fresh_session_source)();
+    let (epoch, degraded) = TEST_ENTRY_META
+        .with(|c| c.take())
+        .unwrap_or((entry_barrier.saturating_add(1), false));
+    (sessions, epoch, degraded)
+}
+
+#[cfg(not(test))]
+fn read_entry_snapshot(
+    _st: &crate::remote::server::RemoteState,
+    entry_barrier: u64,
+) -> (crate::session::SessionsResponse, u64, bool) {
+    let snap = crate::adapter::scan_bus::ensure_fresh_after(
+        entry_barrier,
+        std::time::Duration::from_secs(3),
+    );
+    (snap.data.clone(), snap.epoch, snap.degraded)
+}
+
 /// 停后重读新鲜快照 + 其扫描元数据（epoch, degraded）。
 ///
 /// **测试**：走注入缝 `fresh_session_source`（零真实扫描），元数据来自一次性测试
 /// 覆盖（缺省健康 `(barrier+1,false)`）——旧/降级快照用例可精确构造。
 /// **生产**：不能复用 `fresh_session_source` 的 2s 新鲜度（它可能直接返回 barrier
-/// 之前的快照，epoch ≤ barrier，无法证明 Esc 之后回合停了）→ 强制等待一次
-/// **启动晚于 barrier** 的健康扫描（`ensure_fresh_after`，3s 窗）。
+/// 之前的快照，epoch ≤ barrier，无法证明回合停了）→ 强制等待一次**启动晚于
+/// barrier** 的健康扫描（`ensure_fresh_after`，3s 窗）。
 #[cfg(test)]
 fn read_post_stop_snapshot(
     st: &crate::remote::server::RemoteState,
@@ -1009,17 +1067,20 @@ fn read_post_stop_snapshot(
     (snap.data.clone(), snap.epoch, snap.degraded)
 }
 
-/// F03 等停后复核：要求停后快照是**动作之后启动**的健康扫描（epoch > barrier 且
-/// 非 degraded），同一 (工具, 会话 id) 仍在、pid 未变、且状态已离开运行中。
-/// 返回 `Err(原因码)` = 不得注入正文：
+/// F03 repair round 2：等停后复核。**barrier 在 `Stopped` 之后采样**——任何
+/// `epoch > barrier` 的扫描都启动于「已确认回合停止」之后；等待期间发布但启动于
+/// barrier 之前的旧快照（epoch ≤ barrier）一律拒绝。
+///
+/// 要求同一 (工具, 会话 id) 仍在、pid 未变、且状态已离开运行中。返回 `Err(原因码)`：
 /// - 快照旧于 barrier / degraded → [`HELD_REASON_STOP_UNVERIFIABLE`]；
 /// - 找不到同 (工具, id) 的会话 / pid 变化 / 工具变化 → [`HELD_REASON_TARGET_CHANGED`]；
 /// - 状态仍为运行中（与屏读结论矛盾） → [`HELD_REASON_STOP_UNCONFIRMED`]。
 fn verify_target_stopped(
     st: &crate::remote::server::RemoteState,
     target: &DispatchTarget,
-    barrier_epoch: u64,
 ) -> Result<(), &'static str> {
+    // repair round 2：barrier 必须在「已确认 Stopped」之后采样。
+    let barrier_epoch = crate::adapter::scan_bus::scan_epoch();
     let (fresh, epoch, degraded) = read_post_stop_snapshot(st, barrier_epoch);
     if degraded || epoch <= barrier_epoch {
         return Err(HELD_REASON_STOP_UNVERIFIABLE);
@@ -1108,11 +1169,12 @@ fn wait_turn_stopped(
 /// 锁内只做 SQL）。返回投递结论（Task 6 演进：bool → Result——端点直发/插队需要
 /// 失败原因作回执）：
 /// - `Ok(())` = 已发出（Sent / D7/T3 Submitted 已投递未确认）；或挂起/等待/硬门保留
-///   （行保持 pending 等下个跃迁或用户显式重试，**非失败**）；
-/// - `Err(e)` = 注入失败原因（行已 mark_failed 退出 pending）。
+///   （行保持 pending/held 等下个跃迁或用户显式重试，**非失败**）；
+/// - `Err(e)` = 注入失败原因（行已 mark_failed 退出 pending）；或 Held 持久化失败
+///   （同样降级 mark_failed，调用方必须回 failed{error}，不得回「保留成功」）。
 ///
-/// 挂起 / 等待 / Held 分支不消费队首、不写成功/失败审计（Held 只留一条
-/// `deferred:<原因码>` 痕迹）。
+/// 挂起 / 等待 / Held 分支不写成功审计（Held 只留一条 `deferred:<原因码>`；held
+/// 写入失败留 `failed:QUEUE_HELD_PERSIST_FAIL...`）。
 pub(crate) fn settle(
     conn: &rusqlite::Connection,
     st: &crate::remote::server::RemoteState,
@@ -1146,7 +1208,24 @@ pub(crate) fn settle(
                 item.id,
                 item.session_id
             );
-            inject_queue::mark_held_conn(conn, item.id, &reason);
+            if let Err(e) = inject_queue::mark_held_conn(conn, item.id, &reason) {
+                // F03 repair round 2：**held 写入失败不得回报保留成功**。先降级为
+                // failed（退出 pending/visible，保证自动路径绝不会领取该行），
+                // 再把真实错误上抛；调用方据此回 failed{error} 而非 unavailable。
+                let err_msg = format!("QUEUE_HELD_PERSIST_FAIL: 保留失败：{e}");
+                log::error!(
+                    "插队保留失败（item={} session={}）：{err_msg}",
+                    item.id,
+                    item.session_id
+                );
+                inject_queue::mark_failed_conn(conn, item.id, &err_msg);
+                audit(
+                    conn,
+                    if jump { "jump" } else { "flush" },
+                    &format!("failed:{err_msg}"),
+                );
+                return Err(err_msg);
+            }
             audit(
                 conn,
                 if jump { "jump" } else { "flush" },
@@ -1328,10 +1407,17 @@ pub(crate) fn flush_one_full(
         interrupt_confirmed,
     );
     // 5) 落账：再次短临界区（mark + 审计双通道，锁内只 SQL）。settle 的 Err 与
-    //    Failed(e) 同源同因（只在 Failed 分支产生），随 outcome 原样上抛不丢
-    let _ = st
+    //    Failed(e) 同源同因（只在 Failed 分支产生），随 outcome 原样上抛不丢。
+    //    F03 repair round 2：Held 的 **持久化失败**必须改判 Failed（行已降级
+    //    mark_failed），不得让调用方把「保留失败」当成 unavailable 回执。
+    let settle_result = st
         .store
         .with(|conn| settle(conn, st, &item, jump, outcome.clone()));
+    if let Err(e) = settle_result {
+        if matches!(outcome, FlushOutcome::Held(_)) {
+            return FlushOutcome::Failed(e);
+        }
+    }
     outcome
 }
 
@@ -1359,10 +1445,16 @@ pub(crate) fn flush_given_with(
         false,
         interrupt_confirmed,
     );
-    // settle 的 Err 与 Failed(e) 同源同因，随 outcome 上抛（见 flush_one_with 同注）
-    let _ = st
+    // settle 的 Err 与 Failed(e) 同源同因，随 outcome 上抛（见 flush_one_with 同注）；
+    // F03 repair round 2：Held 持久化失败改判 Failed（行已降级 mark_failed）
+    let settle_result = st
         .store
         .with(|conn| settle(conn, st, item, jump, outcome.clone()));
+    if let Err(e) = settle_result {
+        if matches!(outcome, FlushOutcome::Held(_)) {
+            return FlushOutcome::Failed(e);
+        }
+    }
     outcome
 }
 
@@ -1396,16 +1488,13 @@ pub(crate) fn flush_given_if_visible_confirmed(
     jump: bool,
     interrupt_confirmed: bool,
 ) -> FlushOutcome {
+    // F03 repair round 2：显式 jump 入口**不清 held**——held 必须保持到真正认领/
+    // 注入成功（`mark_sent_conn` 原子清 held）之前。这样 Suspended/Deferred/无头/
+    // 未确认/进程退出等所有未发送早退都不会留下可被自动领取的 pending 行。
     let still_visible = st.store.with(|c| {
-        let visible = inject_queue::visible_for_session_conn(c, &item.session_id);
-        if !visible.iter().any(|i| i.id == item.id) {
-            return false;
-        }
-        if jump {
-            // 显式重试：先清 held，再走原硬门（若硬门再次失败，settle 会重新 mark_held）
-            inject_queue::clear_held_conn(c, item.id);
-        }
-        true
+        inject_queue::visible_for_session_conn(c, &item.session_id)
+            .iter()
+            .any(|i| i.id == item.id)
     });
     if !still_visible {
         return FlushOutcome::Deferred;
@@ -3154,15 +3243,18 @@ mod tests {
         );
     }
 
-    /// **F03 repair④：停后快照旧于 barrier → 零正文 Held**（旧快照即使刚扫完也
-    /// 不能证明「Esc 之后回合停了」）。
+    /// **F03 repair round 2①：停后 barrier 之前启动、之后发布的快照 → 零正文 Held**。
+    /// Esc 后（等待窗内）启动的扫描把 epoch 推到 11；`Stopped` 之后才采 barrier=11，
+    /// 该快照即使「停后才发布」也不严格大于 barrier → 不得当停证据。
     #[test]
     fn post_stop_old_snapshot_holds_without_text() {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(10);
-        let (st, inj) = running_claude_state_with_stop("s-oldsnap", 4267, "旧快照不得投递");
-        // barrier = 10；停后快照 epoch = 10（不严格大于）
-        set_post_stop_meta_for_test(Some((10, false)));
+        // Esc 后扫描启动 → epoch 11；停后 barrier = 11
+        let (st, inj) =
+            running_claude_state_with_stop_and_scan_bump("s-oldsnap", 4267, "旧快照不得投递", 11);
+        // 该快照启动于 barrier 之前（epoch == barrier），之后才发布 → 拒绝
+        set_post_stop_meta_for_test(Some((11, false)));
         let (mode, _queue) = scripted(vec![
             frame(real_frames::BUSY),
             frame(real_frames::IDLE),
@@ -3180,13 +3272,15 @@ mod tests {
         );
     }
 
-    /// **F03 repair④：停后快照 degraded → 零正文 Held**
+    /// **F03 repair round 2①：停后快照 degraded → 零正文 Held**
     #[test]
     fn post_stop_degraded_snapshot_holds_without_text() {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(20);
-        let (st, inj) = running_claude_state_with_stop("s-degsnap", 4268, "降级快照不得投递");
-        set_post_stop_meta_for_test(Some((21, true)));
+        let (st, inj) =
+            running_claude_state_with_stop_and_scan_bump("s-degsnap", 4268, "降级快照不得投递", 21);
+        // epoch 22 > barrier(21) 但 degraded → 拒绝
+        set_post_stop_meta_for_test(Some((22, true)));
         let (mode, _queue) = scripted(vec![
             frame(real_frames::BUSY),
             frame(real_frames::IDLE),
@@ -3204,14 +3298,16 @@ mod tests {
         );
     }
 
-    /// **F03 repair④ 正向锁**：barrier 之后的健康快照 + 目标未变 + Stopped →
-    /// 正文恰一次、行消费。
+    /// **F03 repair round 2① 正向锁**：barrier 之后启动的健康扫描 + 目标未变 +
+    /// Stopped → 正文恰一次、行消费。
     #[test]
     fn post_stop_healthy_snapshot_after_barrier_injects_once() {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(30);
-        let (st, inj) = running_claude_state_with_stop("s-healthy", 4269, "健康快照正常投递");
-        set_post_stop_meta_for_test(Some((31, false)));
+        let (st, inj) =
+            running_claude_state_with_stop_and_scan_bump("s-healthy", 4269, "健康快照正常投递", 31);
+        // 停后 barrier=31；该快照启动于 32（严格晚于 barrier）
+        set_post_stop_meta_for_test(Some((32, false)));
         let (mode, _queue) = scripted(vec![
             frame(real_frames::BUSY),
             frame(real_frames::IDLE),
@@ -3246,7 +3342,8 @@ mod tests {
             )
         });
         st.store
-            .with(|c| inject_queue::mark_held_conn(c, b_id, HELD_REASON_STOP_UNCONFIRMED));
+            .with(|c| inject_queue::mark_held_conn(c, b_id, HELD_REASON_STOP_UNCONFIRMED))
+            .expect("测试夹具 mark_held 必须成功");
 
         // 直接自动入口 / 60s 扫表 / 启动对账 / 事件臂：全部不得领取 held，也不得派 C
         assert_eq!(flush_one_auto(&st, "s-heldblk"), FlushOutcome::Deferred);
@@ -3294,14 +3391,249 @@ mod tests {
             "显式重试只发一次"
         );
         assert_eq!(
-            held_reason_of(&st, "s-heldblk", "B 已保留"),
+            st.store
+                .with(|c| inject_queue::get_conn(c, b_id))
+                .and_then(|row| row.held_reason),
             None,
-            "显式重试已清 held"
+            "显式重试成功后 mark_sent 必须原子清 held"
         );
         assert_eq!(
             pending_contents(&st, "s-heldblk"),
             vec!["C 后继".to_string()],
             "C 未被串联派发"
+        );
+    }
+
+    /// **F03 repair round 2④：入口快照旧于 entry_barrier → 零写入 Held**。
+    /// 显式 jump 首次判定运行/空闲前必须用严格新鲜源；缓存旧快照不得当空闲直发。
+    #[test]
+    fn jump_entry_old_snapshot_holds_without_any_write() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(40);
+        let inj = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("s-entryold", SessionStatus::Idle, 4281)],
+            inj.clone(),
+        );
+        st.store
+            .with(|c| enq(c, "s-entryold", "旧入口快照不得直发"));
+        set_entry_snapshot_meta_for_test(Some((40, false)));
+        assert_eq!(
+            flush_one(&st, "s-entryold", true),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.ops().is_empty(), "零按键（实际 {:?}）", inj.ops());
+        assert!(inj.recorded().is_empty(), "零正文");
+        assert_eq!(
+            held_reason_of(&st, "s-entryold", "旧入口快照不得直发").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **F03 repair round 2④：入口快照 degraded → 零写入 Held**
+    #[test]
+    fn jump_entry_degraded_snapshot_holds_without_any_write() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(50);
+        let inj = FakeInjector::ok();
+        let st = state_with(
+            vec![sess("s-entrydeg", SessionStatus::Idle, 4282)],
+            inj.clone(),
+        );
+        st.store
+            .with(|c| enq(c, "s-entrydeg", "降级入口快照不得直发"));
+        set_entry_snapshot_meta_for_test(Some((51, true)));
+        assert_eq!(
+            flush_one(&st, "s-entrydeg", true),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string())
+        );
+        assert!(inj.ops().is_empty());
+        assert!(inj.recorded().is_empty());
+        assert_eq!(
+            held_reason_of(&st, "s-entrydeg", "降级入口快照不得直发").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **F03 repair round 2②：显式重试遇 Suspended → held 仍在，自动路径不得领取**。
+    #[test]
+    fn explicit_retry_suspended_keeps_held_and_auto_paths_do_not_claim() {
+        let fake = FakeInjector::ok();
+        let st = std::sync::Arc::new(state_full_plain(live_sessions(vec![]), fake.clone()));
+        let id = st.store.with(|c| {
+            let id = enq(c, "s-heldmiss", "缺席会话保留行");
+            inject_queue::mark_held_conn(c, id, HELD_REASON_STOP_UNCONFIRMED)
+                .expect("夹具 mark_held 必须成功");
+            id
+        });
+        let item = visible_rows(&st, "s-heldmiss")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("held 行必须可见");
+        assert_eq!(
+            flush_given_if_visible_confirmed(st.as_ref(), &item, true, true),
+            FlushOutcome::Suspended
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-heldmiss", "缺席会话保留行").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED),
+            "Suspended 早退不得清 held"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty(), "自动路径不得领取 held");
+        assert_eq!(
+            held_reason_of(&st, "s-heldmiss", "缺席会话保留行").as_deref(),
+            Some(HELD_REASON_STOP_UNCONFIRMED)
+        );
+    }
+
+    /// **F03 repair round 2②：显式重试遇无头通道 Deferred → held 仍在**。
+    #[test]
+    fn explicit_retry_headless_deferred_keeps_held() {
+        let fake = FakeInjector::ok();
+        let mut s = sess("s-heldheadless", SessionStatus::Idle, 4283);
+        s.agent_type = AgentType::Codex;
+        s.form = ProcessForm::App; // codex APP → 无头路由
+        let st = std::sync::Arc::new(state_full_plain(live_sessions(vec![s]), fake.clone()));
+        let id = st.store.with(|c| {
+            let id = inject_queue::enqueue_conn(
+                c,
+                "s-heldheadless",
+                "codex",
+                "dev-1",
+                "测试设备",
+                "无头保留行",
+                1000,
+            );
+            inject_queue::mark_held_conn(c, id, HELD_REASON_STEER_UNVERIFIED)
+                .expect("夹具 mark_held 必须成功");
+            id
+        });
+        let item = visible_rows(&st, "s-heldheadless")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("held 行必须可见");
+        assert_eq!(
+            flush_given_if_visible_confirmed(st.as_ref(), &item, true, true),
+            FlushOutcome::Deferred
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-heldheadless", "无头保留行").as_deref(),
+            Some(HELD_REASON_STEER_UNVERIFIED),
+            "无头早退不得清 held"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty());
+        assert_eq!(
+            held_reason_of(&st, "s-heldheadless", "无头保留行").as_deref(),
+            Some(HELD_REASON_STEER_UNVERIFIED)
+        );
+    }
+
+    /// **F03 repair round 2②：显式重试未确认打断 → held 仍在，自动路径不领取**。
+    #[test]
+    fn explicit_retry_unconfirmed_keeps_held() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-heldunconf", SessionStatus::Processing, 4284)]);
+        let st = std::sync::Arc::new(state_full_plain(live, fake.clone()));
+        let id = st.store.with(|c| {
+            let id = enq(c, "s-heldunconf", "未确认保留行");
+            inject_queue::mark_held_conn(c, id, HELD_REASON_STOP_UNCONFIRMED)
+                .expect("夹具 mark_held 必须成功");
+            id
+        });
+        let item = visible_rows(&st, "s-heldunconf")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("held 行必须可见");
+        let (mode, _frames) = scripted(vec![
+            frame(real_frames::BUSY),
+            frame(real_frames::IDLE),
+            frame(real_frames::IDLE),
+        ]);
+        assert_eq!(
+            flush_given_with(st.as_ref(), &item, true, mode, false),
+            FlushOutcome::Held(HELD_REASON_INTERRUPT_NOT_CONFIRMED.to_string())
+        );
+        assert!(fake.recorded().is_empty());
+        assert_eq!(
+            held_reason_of(&st, "s-heldunconf", "未确认保留行").as_deref(),
+            Some(HELD_REASON_INTERRUPT_NOT_CONFIRMED),
+            "未确认早退必须保持 held"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty(), "自动路径不得领取 held");
+        assert_eq!(
+            held_reason_of(&st, "s-heldunconf", "未确认保留行").as_deref(),
+            Some(HELD_REASON_INTERRUPT_NOT_CONFIRMED)
+        );
+    }
+
+    /// **F03 repair round 2②：held 写入失败 → 如实 Failed，且行降级 failed，
+    /// 绝不留下可被自动领取的 pending/visible 行**。
+    #[test]
+    fn held_persist_failure_returns_failed_and_never_leaves_auto_claimable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        // 模拟 held 写入故障（不动表结构，保证 pending/visible 读取仍正常）：
+        // 任何写 held_reason 的 UPDATE 都 ABORT。mark_held 必失败；mark_failed 不受影响。
+        conn.execute_batch(
+            "CREATE TRIGGER fail_held_write
+             BEFORE UPDATE OF held_reason ON inject_queue
+             BEGIN
+                 SELECT RAISE(ABORT, 'held write blocked');
+             END;",
+        )
+        .unwrap();
+        let mut st = state_full_plain(
+            live_sessions(vec![sess("s-heldfail", SessionStatus::Processing, 4285)]),
+            FakeInjector::ok(),
+        );
+        st.store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let id = st.store.with(|c| enq(c, "s-heldfail", "held 写失败"));
+        // 运行中 claude + 无屏读 → Held(stop_unverifiable)；settle 写 held 失败
+        let outcome = flush_one(&st, "s-heldfail", true);
+        let FlushOutcome::Failed(e) = outcome else {
+            panic!("held 写入失败必须回 Failed，实际 {outcome:?}")
+        };
+        assert!(
+            e.contains("QUEUE_HELD_PERSIST_FAIL"),
+            "失败文案必须如实说明 held 持久化失败：{e}"
+        );
+        let row = st
+            .store
+            .with(|c| inject_queue::get_conn(c, id))
+            .expect("失败行保留");
+        assert!(
+            row.failed_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("QUEUE_HELD_PERSIST_FAIL"),
+            "held 写失败必须降级 mark_failed：{:?}",
+            row.failed_reason
+        );
+        assert!(row.sent_at.is_none());
+        assert!(
+            st.store
+                .with(|c| inject_queue::visible_for_session_conn(c, "s-heldfail"))
+                .is_empty(),
+            "failed 行不得再可见/可自动领取"
+        );
+        assert!(st
+            .store
+            .with(|c| inject_queue::pending_for_session_conn(c, "s-heldfail"))
+            .is_empty());
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.result.contains("QUEUE_HELD_PERSIST_FAIL")),
+            "必须留 failed:QUEUE_HELD_PERSIST_FAIL 审计：{audits:?}"
         );
     }
 
@@ -3406,9 +3738,34 @@ mod tests {
         Some(vec![line.to_string()])
     }
 
-    /// F03 场景夹具：运行中 claude 会话 + 入队一条 + **Esc 写入成功后会话转可输入**
-    /// 的注入器假体（模拟真实终端里中断生效、watcher 随后观察到回合停止）。
-    /// 只用脚本化屏源驱动等停窗口；屏读帧与状态变化互相独立（各自断言）。
+    /// F03 repair round 2 夹具：运行中 claude + Esc 成功后会话转可输入，并把扫描纪元
+    /// 推进到 `next_epoch`（模拟「等停窗口内已启动、停后才发布」的扫描）。
+    fn running_claude_state_with_stop_and_scan_bump(
+        sid: &str,
+        pid: u32,
+        content: &str,
+        next_epoch: u64,
+    ) -> (
+        std::sync::Arc<crate::remote::server::RemoteState>,
+        std::sync::Arc<FakeInjector>,
+    ) {
+        let live = live_sessions(vec![sess(sid, SessionStatus::Processing, pid)]);
+        let inj = FakeInjector::ok_with_key_hook({
+            let live = live.clone();
+            let target = sid.to_string();
+            std::sync::Arc::new(move |key: &str| {
+                if key == "esc" {
+                    set_status(&live, &target, SessionStatus::Waiting);
+                    // barrier 在 Stopped 之后采样：此扫描启动于 barrier 之前
+                    crate::adapter::scan_bus::set_scan_epoch_for_test(next_epoch);
+                }
+            })
+        });
+        let st = std::sync::Arc::new(state_full_plain(live, inj.clone()));
+        st.store.with(|c| enq(c, sid, content));
+        (st, inj)
+    }
+    /// F03 场景夹具：运行中 claude + Esc 成功后会话转可输入（不推进扫描纪元）。
     fn running_claude_state_with_stop(
         sid: &str,
         pid: u32,

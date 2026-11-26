@@ -129,18 +129,19 @@ pub fn next_pending_conn(conn: &Connection, session_id: &str) -> Option<QueueRow
 /// 标记保留（F03 硬门）：held_reason 非 NULL。
 ///
 /// **不写 sent_at / failed_reason**——行仍在队列（visible），但不参与任何自动派发
-/// （PENDING_PREDICATE 排除 held）。自动路径**永不**调用本函数的反向操作。
-pub fn mark_held_conn(conn: &Connection, id: i64, reason: &str) {
-    if let Err(e) = conn.execute(
+/// （PENDING_PREDICATE 排除 held）。返回错误供 settle 如实上报（禁止把「held 写失败」
+/// 回执成「保留成功」）。
+pub fn mark_held_conn(conn: &Connection, id: i64, reason: &str) -> rusqlite::Result<()> {
+    conn.execute(
         "UPDATE inject_queue SET held_reason = ?2 WHERE id = ?1",
         params![id, reason],
-    ) {
-        log::error!("inject_queue 标记 held 失败: {e}");
-    }
+    )
+    .map(|_| ())
 }
 
-/// 清除 held（**仅用户显式重试**调用）：行回到 pending，下一次显式 jump 才继续走
-/// 原硬门。自动路径不得调用（否则等于自动重试）。
+/// 清除 held（**仅供测试/显式运维**）：生产显式重试不在入口清 held——held 保持到
+/// `mark_sent_conn` 的原子认领（见其注）。自动路径不得调用本函数（否则等于自动
+/// 重试/自动解冻）。
 pub fn clear_held_conn(conn: &Connection, id: i64) {
     if let Err(e) = conn.execute(
         "UPDATE inject_queue SET held_reason = NULL WHERE id = ?1",
@@ -150,10 +151,15 @@ pub fn clear_held_conn(conn: &Connection, id: i64) {
     }
 }
 
-/// 标记已发送（落 sent_at，行保留作审计痕迹）
+/// 标记已发送（落 sent_at，行保留作审计痕迹）。
+///
+/// **F03 repair round 2 认领语义**：`sent_at` 与 `held_reason = NULL` 在同一条
+/// UPDATE 原子落定——显式重试的 held 行只有在真正注入成功并落账时才解除 held。
+/// 这样「注入成功但进程在 settle 前退出」的窗口里行仍是 held，重启后自动路径
+/// 不会把它当 pending 重投（at-least-once 的已知窗口不因清 held 而扩大）。
 pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) {
     if let Err(e) = conn.execute(
-        "UPDATE inject_queue SET sent_at = ?2 WHERE id = ?1",
+        "UPDATE inject_queue SET sent_at = ?2, held_reason = NULL WHERE id = ?1",
         params![id, now],
     ) {
         log::error!("inject_queue 标记已发失败: {e}");
@@ -163,13 +169,13 @@ pub fn mark_sent_conn(conn: &Connection, id: i64, now: i64) {
 /// 标记失败（落 failed_reason，行保留作审计痕迹）。
 ///
 /// **failed_reason 单向写，无「清 NULL」路径（M4 复核定案）**：INSERT（只建新行）/
-/// `SET sent_at` / `SET failed_reason`（本函数，非 NULL 才算 pending 之外）/
-/// `SET held_reason` / `SET held_reason = NULL`（仅显式重试）/ DELETE——没有任何
-/// 路径把既有行的 failed_reason 写回 NULL，失败行以 failed_reason 非 NULL 永久留在
-/// 表内，对一切 pending 消费方不可见（含周期兜底 sweep，同 [`PENDING_PREDICATE`]
-/// 口径），不存在重投。远端重试是**另入一行新行**（新自增 id，failed_reason NULL）
-/// ——按 content 而非 id 观察库表的快照 diff 会把重试新行误读为「失败行
-/// failed_reason 被清空」（Mac 验收 §七-5 即此观察假象）
+/// `SET sent_at (+ held_reason=NULL)` / `SET failed_reason`（本函数，非 NULL 才算
+/// pending 之外）/ `SET held_reason` / `SET held_reason = NULL`（测试/运维缝）/
+/// DELETE——没有任何路径把既有行的 failed_reason 写回 NULL，失败行以 failed_reason
+/// 非 NULL 永久留在表内，对一切 pending 消费方不可见（含周期兜底 sweep，同
+/// [`PENDING_PREDICATE`] 口径），不存在重投。远端重试是**另入一行新行**（新自增 id，
+/// failed_reason NULL）——按 content 而非 id 观察库表的快照 diff 会把重试新行误读为
+/// 「失败行 failed_reason 被清空」（Mac 验收 §七-5 即此观察假象）
 pub fn mark_failed_conn(conn: &Connection, id: i64, reason: &str) {
     if let Err(e) = conn.execute(
         "UPDATE inject_queue SET failed_reason = ?2 WHERE id = ?1",
@@ -316,7 +322,7 @@ mod tests {
         let b = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-b", 1000);
         let cc = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "msg-c", 1001);
 
-        mark_held_conn(&c, b, "stop_unconfirmed");
+        mark_held_conn(&c, b, "stop_unconfirmed").unwrap();
         assert!(
             pending_for_session_conn(&c, "s1").iter().all(|r| r.id != b),
             "held 行不属于 pending"
@@ -348,6 +354,26 @@ mod tests {
             get_conn(&c, b).and_then(|r| r.held_reason),
             None,
             "held_reason 已清"
+        );
+    }
+
+    /// **F03 repair round 2②：mark_sent 必须原子清 held**（显式重试成功 = 认领）。
+    #[test]
+    fn mark_sent_atomically_clears_held() {
+        let c = mem();
+        let id = enqueue_conn(&c, "s1", "claude", "d1", "iPhone", "held then sent", 1000);
+        mark_held_conn(&c, id, "stop_unconfirmed").unwrap();
+        assert!(get_conn(&c, id).unwrap().held_reason.is_some());
+        mark_sent_conn(&c, id, 2000);
+        let row = get_conn(&c, id).expect("行保留");
+        assert_eq!(row.sent_at, Some(2000));
+        assert_eq!(
+            row.held_reason, None,
+            "mark_sent 必须同一 UPDATE 清 held（认领后不再 held）"
+        );
+        assert!(
+            visible_for_session_conn(&c, "s1").is_empty(),
+            "sent 行不再可见"
         );
     }
 }

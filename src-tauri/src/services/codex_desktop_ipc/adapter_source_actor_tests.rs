@@ -23,6 +23,12 @@ use crate::services::codex_control::{
     queue::ActionStore,
     router::{BoxDispatchFut, CodexControlRouter, DesktopDispatch},
 };
+
+/// `SOURCE_ACTOR_PAUSE_GATE` 是进程级单槽（按 thread_id 覆盖）：本模块两个驻停用例
+/// 使用同一 thread key，并行时后者会覆盖前者的 gate（首轮全量实测偶发
+/// `RecvError`/`ScopeChanged`）。持本锁强制串行——仅测试隔离，不改生产语义。
+static PAUSE_TEST_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
 use crate::services::codex_desktop_ipc::{
     budget::Deadline,
     observation::CaptureClock,
@@ -367,6 +373,7 @@ async fn join_handler(handler: tokio::task::JoinHandle<()>) {
 /// ①首 attach：入口捕获 live=None → 窗口内 set_live + 冻结 A + guard → B 写穿。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_attach_none_capture_then_live_attach_writes_b_through_current_live() {
+    let _pause_lock = PAUSE_TEST_LOCK.lock().await;
     let rig = rig().await;
     let live = Arc::new(QuestionSkipLive::default());
     let mut pause = PauseArm::arm(&rig.key.thread_id);
@@ -426,6 +433,7 @@ async fn first_attach_none_capture_then_live_attach_writes_b_through_current_liv
 /// ②世代切换：gen1 票驻停 → shutdown+start_new_generation 并读 A → B 重开入 gen2。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_gen1_ticket_reopens_and_records_mutation_in_new_generation() {
+    let _pause_lock = PAUSE_TEST_LOCK.lock().await;
     let rig = rig().await;
     let live = Arc::new(QuestionSkipLive::default());
     rig.adapter.set_question_skip_live(live.clone());

@@ -6504,6 +6504,72 @@ mod tests {
         assert!(fake.recorded_key_specs().is_empty());
     }
 
+    /// **F03 repair round 2② 端点锁**：显式重试 held 行遇 in-flight 忙（Deferred）→
+    /// 回 queued、held 保持；不得在入口先清 held（否则守卫释放后会被自动领取）。
+    #[tokio::test]
+    async fn queue_held_jump_busy_keeps_held() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        // 独占 id（不在夹具/其他用例），守卫持到测尾
+        let id = state.store.with(|c| {
+            let id = crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_heldbusy",
+                "claude",
+                "mm",
+                "测试设备",
+                "忙时保留行",
+                1000,
+            );
+            crate::database::dao::inject_queue::mark_held_conn(
+                c,
+                id,
+                crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED,
+            )
+            .unwrap();
+            id
+        });
+        let _busy = crate::inject::queue::try_acquire_inflight("sess_heldbusy").unwrap();
+        let payload = serde_json::json!({
+            "sessionId": "sess_heldbusy",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        assert!(body.contains("\"status\":\"queued\""), "{body}");
+        assert!(fake.recorded().is_empty(), "守卫忙不得注入");
+        // held 仍在（GET 列表可见 state=held + 原因）
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_heldbusy",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_STOP_UNCONFIRMED),
+            "Deferred 早退不得清 held：{body}"
+        );
+    }
+
     /// **F03 repair⑤ 端点锁**：held 行在 `/session-queue` 可见（state+reason）、
     /// 可撤回；显式 jump 重试会清 held 并只发一次。
     #[tokio::test]
@@ -6527,7 +6593,8 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_STOP_UNVERIFIABLE,
-            );
+            )
+            .unwrap();
             id
         });
         // GET：held 可见 + state/reason
@@ -6599,7 +6666,8 @@ mod tests {
                 c,
                 id,
                 crate::inject::queue::HELD_REASON_TARGET_CHANGED,
-            );
+            )
+            .unwrap();
             id
         });
         let payload = serde_json::json!({ "sessionId": "sess_held", "itemId": id2 }).to_string();

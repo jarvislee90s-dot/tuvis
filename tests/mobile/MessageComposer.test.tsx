@@ -582,7 +582,7 @@ describe("MessageComposer：发送与回执（W4）", () => {
     });
   });
 
-  it("运行中确认 → unavailable：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
+  it("运行中确认 → unavailable(stop_unconfirmed)：body 含 interruptConfirmed=true、1 请求、行保留为 held 且显示原因", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [queueItem({ id: 7, position: 1 })];
@@ -590,7 +590,9 @@ describe("MessageComposer：发送与回执（W4）", () => {
       status: "unavailable",
       itemId: 7,
       position: 1,
-      reason: "interrupt_not_confirmed",
+      // F03 repair round 2：确认后的实际可达回执 = 等停超时/未证实停止，
+      // 不再是 interrupt_not_confirmed（后端未确认门在确认后不会触发）。
+      reason: "stop_unconfirmed",
     };
     render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
     await screen.findByTestId("queue-row-7");
@@ -600,7 +602,7 @@ describe("MessageComposer：发送与回执（W4）", () => {
     fireEvent.click(screen.getByTestId("queue-jump-confirm-yes"));
 
     const receipt = await screen.findByTestId("send-receipt-unavailable");
-    expect(receipt.textContent).toContain("未确认打断");
+    expect(receipt.textContent).toContain("无法确认当前回合已停止");
     expect(jumpCalls()).toHaveLength(1);
     expect(JSON.parse(String((jumpCalls()[0][1] as RequestInit).body))).toEqual({
       sessionId: "sess-1",
@@ -609,7 +611,9 @@ describe("MessageComposer：发送与回执（W4）", () => {
     });
     // 行保留并翻成 held，原因可见
     expect(screen.getByTestId("queue-row-7").getAttribute("data-state")).toBe("held");
-    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("未确认打断");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain(
+      "无法确认当前回合已停止"
+    );
     expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
     // 不自动重试、不额外复核请求
     const listBefore = queueListCalls();
