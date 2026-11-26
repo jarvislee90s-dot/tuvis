@@ -1880,6 +1880,38 @@ pub async fn session_send(
                 );
                 json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
             }
+            // **R01 修复轮 6（Important 2）：正文已写出但 sent_at 落账失败也必须带
+            // itemId 回执。**
+            //
+            // 形态：`persist_sent_state` 的 `QUEUE_SENT_PERSIST_FAIL`（mark_sent 失败，
+            // recovery 已尽力持久化）经 `flush_one_full` 的 settle 错误上抛成
+            // `Failed(e)`（修复轮 5 的 Important 4 统一了这条上抛路径）。若落到通用
+            // failed 臂，回执只有 error 文案、**没有 itemId**：前端走「可重试」路径、
+            // 不轮询，而这条消息的正文其实**已经写进终端**——用户既看不到那一行，
+            // 也拿不到「可能已发送，勿重发」的警示。
+            //
+            // 故这里回 `unavailable{itemId,position,reason:"sent_persist_failed"}`：
+            // 前端 `localStateForUnavailable` 把它映射成 `unknown` 并持续轮询，
+            // `/session-queue` 的 recovery 投影也会如实给出同一原因码。
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL) =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+                    }),
+                )
+            }
             // **R01 修复轮 4（Important 1）：保留写入失败也必须带 itemId 回执。**
             //
             // 形态：`Held` 落库失败（含 reserve+held 双写失败）被 settle 改判为

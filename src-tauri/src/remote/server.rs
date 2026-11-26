@@ -5183,6 +5183,25 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // failed 落库失败臂独占（pid 47）：此前与 sess_reserve_fail 共用，
+                // INFLIGHT 按裸 session_id 占用，并行套件里仍是串键隐患
+                inj_sess(
+                    "sess_failpersist",
+                    crate::session::AgentType::Claude,
+                    47,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // sent 落账失败臂独占（pid 48）：正文写入成功但 sent_at 被阻断
+                inj_sess(
+                    "sess_sentfail",
+                    crate::session::AgentType::Claude,
+                    48,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -6630,6 +6649,8 @@ mod tests {
         );
         let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
         assert_ne!(c_id, b_id, "回执的 itemId 必须是刚入队的 C");
+        // Minor（修复轮 6）：C 的实时位次（B 已 consumed 退出 visible → C 为 1）
+        assert_eq!(v["position"], 1, "C 的实时位次：{body}");
         assert!(v["position"].as_i64().is_some_and(|p| p >= 1), "{body}");
         // B 恰出站一次（正文为 B 的内容）
         assert_eq!(
@@ -6702,6 +6723,16 @@ mod tests {
         );
         let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
         assert_ne!(c_id, b_id);
+        // Minor（修复轮 6）：B 恰出站 1 次（正文是 B 的内容，且失败在注入器内部），
+        // 且 C 一次都没有被尝试
+        assert_eq!(
+            fake.recorded(),
+            vec![(46u32, "B 旧条目".to_string())],
+            "只有 B 出站一次（内容为 B），C 不得被尝试：{:?}",
+            fake.recorded()
+        );
+        // Minor（修复轮 6）：位次断言——C 是该会话唯一可见行（B 已 failed 退出 visible）
+        assert_eq!(v["position"], 1, "C 的实时位次：{body}");
         // C 仍在队列（B 的失败已消耗 B 自己）
         let rows = state.store.with(|c| {
             crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_queued_failed")
@@ -6752,7 +6783,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_reserve_fail","text":"失败落库也失败"}"#),
+                Some(r#"{"sessionId":"sess_failpersist","text":"失败落库也失败"}"#),
             ))
             .await
             .unwrap();
@@ -6771,11 +6802,117 @@ mod tests {
         assert!(v["position"].as_i64().is_some_and(|p| p >= 1), "{body}");
         // 行仍在库里（未被藏成 failed）
         let rows = state.store.with(|c| {
-            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_reserve_fail")
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_failpersist")
         });
         assert_eq!(rows.len(), 1, "行必须仍可见：{body}");
         assert_eq!(rows[0].failed_reason, None);
         assert_eq!(rows[0].sent_at, None);
+    }
+
+    /// **R01 修复轮 6（Important 2）：正文写入成功但 `sent_at` 落账失败 →
+    /// `/session-send` 回 `unavailable{itemId,position,reason:"sent_persist_failed"}`。**
+    ///
+    /// 缺陷形态：`persist_sent_state` 的 `QUEUE_SENT_PERSIST_FAIL` 经 `flush_one_full`
+    /// 的统一上抛变成 `Failed(e)`，而端点原先只按 HELD/FAILED 两个前缀分流——
+    /// 它落到通用 failed 臂（无 itemId、前端提示可重试、不轮询），于是**正文已经
+    /// 写进终端**的那一行对用户完全不可见，还可能被诱导重发。
+    ///
+    /// 断言链：正文恰 1 次 → 回执带 itemId/position/reason → 行 recovery=Some 且
+    /// sent_at=None → 再 jump 零新增正文（可能已发送，不得重投）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_sent_persist_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 sent_at 写入（正文写入与 recovery 落库都放行）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_sent
+                     BEFORE UPDATE OF sent_at ON inject_queue
+                     WHEN NEW.sent_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_sentfail","text":"正文已写出"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "sent 落账失败必须回带 itemId 的 unavailable（否则行对用户不可见）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        // Minor（修复轮 6）：position 必须是 1（行仍在 visible 的首位）
+        assert_eq!(v["position"], 1, "recovery 行位次：{body}");
+        // 正文恰 1 次（sent_at 被阻断不影响已写入的事实）
+        assert_eq!(
+            fake.recorded(),
+            vec![(48u32, "正文已写出".to_string())],
+            "正文必须恰写入一次"
+        );
+
+        // 行：recovery 已持久化、sent_at 仍未写
+        let item_id = v["itemId"].as_i64().unwrap();
+        let row = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, item_id))
+            .expect("行保留");
+        assert_eq!(
+            row.recovery_reason.as_deref(),
+            Some(crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED),
+            "mark_sent 失败必须持久化 recovery（跨重启唯一证据）"
+        );
+        assert_eq!(row.sent_at, None, "sent_at 不得写入");
+        assert_eq!(row.failed_reason, None, "落账失败不得伪装成 failed");
+
+        // 再 jump → 零新增正文（可能已发送，普通重试一律被挡）
+        let payload =
+            serde_json::json!({ "sessionId": "sess_sentfail", "itemId": item_id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(48u32, "正文已写出".to_string())],
+            "再次 jump 必须零新增正文"
+        );
     }
 
     /// **R01 修复轮 2（Important 2）：已有 B 在队且 B 占位失败时，发送 C 必须回
@@ -6837,6 +6974,8 @@ mod tests {
         );
         let c_id = v["itemId"].as_i64().expect("queued 必须带新条目 id");
         assert_ne!(c_id, b_id, "回执的 itemId 必须是刚入队的 C");
+        // Minor（修复轮 6）：C 在 visible 列表里的实时位次（B 仍被保留 → C 排第 2）
+        assert_eq!(v["position"], 2, "B（held）+ C → C 位次为 2：{body}");
 
         // B 被保留（held），C 仍是普通 pending
         let rows = state.store.with(|c| {
@@ -7428,10 +7567,24 @@ mod tests {
         );
     }
 
-    /// **F03 repair round 5 端点回归**：已有持久 held（stop_unconfirmed）→ 显式重试
-    /// 正文写入一次 → mark_sent 失败（DB 仍留旧 held_reason）→ `/session-queue`
-    /// 必须投影 `sent_persist_failed`，再次 jump 零正文返回
+    /// **F03 repair round 5 / R01 修复轮 6 端点回归（docstring 按新语义同步）**：
+    ///
+    /// 流程：已有持久 held（`stop_unconfirmed`）→ 显式重试正文写入一次 → mark_sent
+    /// 失败 → `/session-queue` 必须投影 `sent_persist_failed`，再次 jump 零正文返回
     /// `unavailable{sent_persist_failed}`；编辑/撤回仍可用。
+    ///
+    /// **落库后的真实行形态（不是旧口径）**：显式重试走
+    /// `claim_dispatch_reserved_from_held_conn`——认领在**同一条 UPDATE** 里把
+    /// `held_reason` 原子转成本次占位，所以 mark_sent 失败后行上是：
+    /// - `held_reason = None`（旧 `stop_unconfirmed` 已被认领消费，不得残留——
+    ///   残留会让投影与前端把「可能已发送」误显示成「可重试的旧原因」）；
+    /// - `dispatch_reserved_at = Some(..)`（保留占位时间戳作「确已开始派发」的审计
+    ///   证据；唯一的占位清空者是 mark_sent 成功）；
+    /// - `recovery_reason = Some("sent_persist_failed")`（跨重启的唯一证据）；
+    /// - `sent_at = None` / `failed_reason = None`（落账失败既不伪装送达也不伪装失败）。
+    ///
+    /// 投影优先级 `unknown(recovery) > reserved > held` 保证结果落在 `unknown` +
+    /// `sent_persist_failed`，而不是 `reserved` 或旧 held。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),

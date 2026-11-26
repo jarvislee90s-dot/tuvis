@@ -554,12 +554,20 @@ pub const RECOVERY_REASON_SENT_PERSIST_FAILED: &str = "sent_persist_failed";
 /// 非空）。DB 不存原因列（语义唯一，不猜），前端按码出中英文文案。
 pub const RESERVED_REASON_DISPATCH_RESERVED: &str = "dispatch_reserved";
 
-// ===== 错误文案的**共享前缀常量**（R01 修复轮 5，Minor）=====
+// ===== 错误文案的**共享前缀常量**（R01 修复轮 5/6，Minor）=====
 //
 // 端点需要用错误文案判断「这是哪一类失败」（例如 `QUEUE_HELD_PERSIST_FAIL` 要回
 // 带 itemId 的 unavailable 而不是普通 failed）。原先各处写字符串字面量匹配，
 // 一旦有人改文案就会**静默退化**成普通 failed（前端拿到无 itemId 的回执、不轮询，
 // 行被藏起来）。这些都是 `errcode.rs` 体系里的稳定码，抽成常量让编译器参与守门。
+//
+// **生产端为什么用 `msg_*` 构造函数而不是 `format!("{}: …", ERR_…)`**：
+// `scripts/check-error-codes.mjs` 以**字面量前缀**登记码（`CODE: 正文` 形态）并据
+// 此校 locale 键。把码拆进 `{}` 会让该码从源码视图消失——`errors.queue*PersistFail`
+// 立刻变孤儿键、中文正文也被计入未迁移棘轮。所以：码文本仍以字面量出现在**唯一**
+// 构造点，构造函数与纯码常量的绑定由单测
+// `persist_error_messages_stay_prefixed_with_shared_codes` 钉住（改一处不改另一处
+// 立即红），端点侧继续只匹配纯码常量。
 
 /// 保留（held）落库失败（含 reserve+held 双写失败）。行仍可见，由进程内 forced-held
 /// 兜底阻止自动重领；重启后该兜底失效（受控残留，见报告）。
@@ -568,6 +576,40 @@ pub const ERR_QUEUE_HELD_PERSIST_FAIL: &str = "QUEUE_HELD_PERSIST_FAIL";
 pub const ERR_QUEUE_FAILED_PERSIST_FAIL: &str = "QUEUE_FAILED_PERSIST_FAIL";
 /// 已 inject 但 sent_at 落账失败（可能已发送）。
 pub const ERR_QUEUE_SENT_PERSIST_FAIL: &str = "QUEUE_SENT_PERSIST_FAIL";
+
+/// 保留失败（held 写不进库 → 降级 mark_failed 的那条）。
+fn msg_held_persist_fail(e1: &str) -> String {
+    format!("QUEUE_HELD_PERSIST_FAIL: 保留失败：{e1}")
+}
+
+/// 保留写入失败但**保持可见**（不降级 failed）。
+fn msg_held_persist_keep_visible(e1: &str, reason: &str) -> String {
+    format!(
+        "QUEUE_HELD_PERSIST_FAIL: 保留写入失败（{e1}，reason={reason}）——该条仍在队列且不会被自动发送，请人工核对后撤回或编辑"
+    )
+}
+
+/// held 与 failed 双写失败。
+fn msg_held_persist_double_write(e1: &str, e2: &str) -> String {
+    format!("QUEUE_HELD_PERSIST_FAIL: held 与 failed 双写失败（held: {e1}; failed: {e2}）")
+}
+
+/// 失败状态落库失败。
+fn msg_failed_persist_fail(pe: &str) -> String {
+    format!("QUEUE_FAILED_PERSIST_FAIL: 失败状态写入失败：{pe}")
+}
+
+/// Sent 结算缺少本次认领 token。
+fn msg_sent_persist_no_token(item_id: i64) -> String {
+    format!(
+        "QUEUE_SENT_PERSIST_FAIL: 本次未持有派发占位（item={item_id}），拒绝落 sent_at（请人工核对终端）"
+    )
+}
+
+/// 正文已写出但 sent_at 落账失败。
+fn msg_sent_persist_fail(e: &str) -> String {
+    format!("QUEUE_SENT_PERSIST_FAIL: 已注入但状态落账失败（请人工核对终端）：{e}")
+}
 
 /// `/session-queue` 投影与 `/session-send` 回执共用的 reason 码：failed 落库失败。
 /// 语义 = 「这次尝试失败了，但连失败状态都写不进库」→ 行状态未知，必须人工核对。
@@ -1468,10 +1510,7 @@ fn persist_sent_state(
     // 正在派发的行）。按丢失认领处理：不记成功、不清 forced-held，走与落账失败同一条
     // 保守收口（recovery / 如实失败）。
     let Some(token) = reserved_token else {
-        let err_msg = format!(
-            "QUEUE_SENT_PERSIST_FAIL: 本次未持有派发占位（item={}），拒绝落 sent_at（请人工核对终端）",
-            item.id
-        );
+        let err_msg = msg_sent_persist_no_token(item.id);
         log::error!(
             "R01 Sent 结算缺少认领 token（item={} session={}）：{err_msg}",
             item.id,
@@ -1487,8 +1526,7 @@ fn persist_sent_state(
             Ok(())
         }
         Err(e) => {
-            let err_msg =
-                format!("QUEUE_SENT_PERSIST_FAIL: 已注入但状态落账失败（请人工核对终端）：{e}");
+            let err_msg = msg_sent_persist_fail(&e.to_string());
             log::error!(
                 "R01 mark_sent 落账失败（item={} session={}）：{err_msg}——尝试持久化 recovery",
                 item.id,
@@ -1593,7 +1631,7 @@ pub(crate) fn settle(
                 // F03 repair round 2/3：**held 写入失败不得回报保留成功**。先降级
                 // mark_failed（退出 pending/visible）；若 failed 也写不进去，DB 行
                 // 仍是 pending → 加入进程内强制 held 集，自动路径一律视为 held。
-                let err_msg = format!("QUEUE_HELD_PERSIST_FAIL: 保留失败：{e1}");
+                let err_msg = msg_held_persist_fail(&e1.to_string());
                 log::error!(
                     "插队保留失败（item={} session={}）：{err_msg}",
                     item.id,
@@ -1617,9 +1655,7 @@ pub(crate) fn settle(
                 // 点不到。保持 pending/可见 + 进程内 forced-held。
                 let unowned_hide_allowed = reason != HELD_REASON_RESERVE_PERSIST_FAILED;
                 if reserved_token.is_some() || !unowned_hide_allowed {
-                    let combined = format!(
-                        "QUEUE_HELD_PERSIST_FAIL: 保留写入失败（{e1}，reason={reason}）——                         该条仍在队列且不会被自动发送，请人工核对后撤回或编辑"
-                    );
+                    let combined = msg_held_persist_keep_visible(&e1.to_string(), &reason);
                     log::error!(
                         "插队保留失败（保持可见，item={} session={}）：{combined}——仅进程内强制 held，不改 DB",
                         item.id,
@@ -1644,9 +1680,8 @@ pub(crate) fn settle(
                         return Err(err_msg);
                     }
                     Err(e2) => {
-                        let combined = format!(
-                            "QUEUE_HELD_PERSIST_FAIL: held 与 failed 双写失败（held: {e1}; failed: {e2}）"
-                        );
+                        let combined =
+                            msg_held_persist_double_write(&e1.to_string(), &e2.to_string());
                         log::error!(
                             "插队保留双写失败（item={} session={}）：{combined}——加入进程内强制 held",
                             item.id,
@@ -1716,7 +1751,7 @@ pub(crate) fn settle(
                 None => inject_queue::mark_failed_unowned_conn(conn, item.id, &e),
             };
             if let Err(pe) = failed_write {
-                let err_msg = format!("QUEUE_FAILED_PERSIST_FAIL: 失败状态写入失败：{pe}");
+                let err_msg = msg_failed_persist_fail(&pe.to_string());
                 force_hold_item(st, item.id, HELD_REASON_HELD_PERSIST_FAILED);
                 audit(conn, "fail", &format!("failed:{err_msg}"));
                 return Err(err_msg);
@@ -2409,6 +2444,53 @@ mod tests {
     use crate::session::{AgentType, ProcessForm, Session};
 
     // ==== 纯核：状态分类（Step 1 契约测试） ====
+
+    /// **R01 修复轮 6（Minor 3）绑定守卫**：生产端错误消息必须以共享码常量开头。
+    ///
+    /// 为什么需要这条：`scripts/check-error-codes.mjs` 按**字面量前缀**登记错误码
+    /// （`CODE: 正文`），所以生产串只能写成字面量（构造点在 `msg_*` 里）。若有人把
+    /// 构造点的码文本改掉、或把端点匹配的常量改掉，两边就会**静默漂移**——端点
+    /// 匹配不到，回执退化成无 itemId 的普通 failed（这正是 R01 要消灭的形态）。
+    /// 本用例把「消息前缀 == 端点匹配常量 + 冒号空格」钉死。
+    #[test]
+    fn persist_error_messages_stay_prefixed_with_shared_codes() {
+        assert_eq!(
+            msg_held_persist_fail("x"),
+            format!("{}: 保留失败：x", ERR_QUEUE_HELD_PERSIST_FAIL)
+        );
+        assert_eq!(
+            msg_held_persist_keep_visible("x", "r"),
+            format!(
+                "{}: 保留写入失败（x，reason=r）——该条仍在队列且不会被自动发送，请人工核对后撤回或编辑",
+                ERR_QUEUE_HELD_PERSIST_FAIL
+            )
+        );
+        assert_eq!(
+            msg_held_persist_double_write("a", "b"),
+            format!(
+                "{}: held 与 failed 双写失败（held: a; failed: b）",
+                ERR_QUEUE_HELD_PERSIST_FAIL
+            )
+        );
+        assert_eq!(
+            msg_failed_persist_fail("x"),
+            format!("{}: 失败状态写入失败：x", ERR_QUEUE_FAILED_PERSIST_FAIL)
+        );
+        assert_eq!(
+            msg_sent_persist_no_token(7),
+            format!(
+                "{}: 本次未持有派发占位（item=7），拒绝落 sent_at（请人工核对终端）",
+                ERR_QUEUE_SENT_PERSIST_FAIL
+            )
+        );
+        assert_eq!(
+            msg_sent_persist_fail("x"),
+            format!(
+                "{}: 已注入但状态落账失败（请人工核对终端）：x",
+                ERR_QUEUE_SENT_PERSIST_FAIL
+            )
+        );
+    }
 
     #[test]
     fn status_classes() {
