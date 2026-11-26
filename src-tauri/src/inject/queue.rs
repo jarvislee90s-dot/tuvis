@@ -2921,7 +2921,10 @@ mod tests {
 
         let (outcome, token) = try_flush_token(&st, &item, true);
         assert_eq!(outcome, FlushOutcome::Sent);
-        assert!(token.is_some(), "认领成功后必须带回 token（sent 落账需要它）");
+        assert!(
+            token.is_some(),
+            "认领成功后必须带回 token（sent 落账需要它）"
+        );
         assert_eq!(
             fake.recorded(),
             vec![(7, "插队消息".to_string())],

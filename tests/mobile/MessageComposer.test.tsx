@@ -753,6 +753,68 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("双写失败（held_persist_failed）：列表原为空 + 主动 GET 失败 + 后续恢复 → 行最终可见可撤回/编辑", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = []; // 原为空
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "held_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "双写失败" } });
+
+    // 主动 GET 失败（reserve+held 双写失败的形态：行仍在库里，但此刻拉不到）
+    routes.queueReject = true;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    const receipt = await screen.findByTestId("send-receipt-unavailable");
+    expect(receipt).toBeTruthy();
+    // 关键：不得乐观造 pending 行
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    expect(screen.queryByTestId("send-receipt-queued")).toBeNull();
+
+    // 恢复：周期轮询拿到 held 行
+    routes.queueReject = false;
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    const row = await screen.findByTestId("queue-row-7", undefined, { timeout: 10000 });
+    expect(row.getAttribute("data-state")).toBe("held");
+    expect(screen.getByTestId("queue-held-reason-7").textContent).toContain("保留状态写入失败");
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
+  }, 20000);
+
+  it("unavailable 回执：主动 GET 已显示该行，首个轮询即消失 → 立即收敛 gone", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    // 主动 GET（send 回执后的即刻重拉）能拿到该行 → seen=true
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "held", reason: "held_persist_failed" }),
+    ];
+    routes.send = {
+      status: "unavailable",
+      itemId: 7,
+      position: 1,
+      reason: "held_persist_failed",
+    };
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "双写失败" } });
+
+    // 发送后主动 GET 会显示该行；紧接着让它消失（他端撤回）
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await screen.findByTestId("send-receipt-unavailable");
+    await screen.findByTestId("queue-row-7", undefined, { timeout: 8000 });
+    routes.queue = [];
+    const gone = await screen.findByTestId("send-receipt-gone", undefined, { timeout: 8000 });
+    expect(gone.textContent).toBeTruthy();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+  }, 20000);
+
   it("unavailable 回执：从未见到条目时，空列表不得判离队（继续等，不落 gone）", async () => {
     installFetch();
     routes.info = sendInfo();

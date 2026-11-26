@@ -227,6 +227,15 @@ type Receipt =
       kind: "unavailable";
       itemId: number;
       reason: string;
+      /** **R01 修复轮 4**：该条目是否已在权威列表里出现过。
+       *
+       *  放在**回执状态里**而不是旁挂 ref：`setReceipt` 的更新函数在 StrictMode 下
+       *  会被重放（React 18 开发模式 double-invoke），副作用式改 ref 会丢状态——
+       *  表现为「明明见过却判成从未见过」，进而永远不收敛。纯数据字段则天然幂等。
+       *
+       *  语义：false = 仍在等权威列表覆盖到它（空列表不是证据）；true = 见过，
+       *  此后消失即视为他端处置 → 收敛 gone 并停轮询。 */
+      seen: boolean;
     }
   | {
       /** 丁T3 接入②：**被分流拦截**（终端卡片在场，本轮未发送）。与 failed 分列
@@ -298,6 +307,33 @@ const MAX_SEND_CHARS = 10000;
 /** gone 收敛文案定稿（评审裁决，中性、不带「可重试」）：jump 条目可能已送达
  *  （守卫方 flush 循环刚把队首投出）；retract 只需告知不在队。M5 起存 i18n 键，
  *  消费点经 i18n.t 现取（语言切换后新产生的回执跟随生效语言）。 */
+/** **R01 修复轮 4（Important 2）：`unavailable` 回执的统一对账（纯函数）**。
+ *
+ *  主动 GET（`/session-send` 回 unavailable 后的即刻重拉）与周期 GET 必须走**同一
+ *  判据**——两处各写一遍就会漂移（一处收敛、一处仍在等，或反之）。
+ *
+ *  纯函数 + 无副作用是硬要求：`setReceipt` 的更新函数在 StrictMode 下会被重放，
+ *  在它里面改 ref 会丢状态（React 18 开发模式 double-invoke），表现为「明明见过却
+ *  判成从未见过」→ 永不收敛。把 `seen` 放进回执本身，重放天然幂等。
+ *
+ *  三态：
+ *  - 列表里有该条目 → 标记 `seen: true`（之后消失才算离队）；
+ *  - 列表里没有、但 `seen` 已为 true → 他端撤回/已派发 → `gone`（停轮询）；
+ *  - 列表里没有、`seen` 仍为 false → 权威列表尚未覆盖到它，继续等
+ *    （**空列表不是「不存在」的证据**：首次拉取失败/延迟都会返回空）。 */
+function reconcileUnavailable<T extends { kind: "unavailable"; itemId: number; seen: boolean }>(
+  receipt: T,
+  items: QueueItemView[]
+): T | { kind: "gone"; message: string } {
+  if (items.some((i) => i.id === receipt.itemId)) {
+    return receipt.seen ? receipt : { ...receipt, seen: true };
+  }
+  if (receipt.seen) {
+    return { kind: "gone", message: GONE_POLL_CONSUMED_MESSAGE };
+  }
+  return receipt;
+}
+
 const GONE_JUMP_MESSAGE = "mobile.composer.goneJump";
 const GONE_RETRACT_MESSAGE = "mobile.composer.goneRetract";
 /** 轮询发现条目消失（2026-09-20）：此前静默清空回执——用户实测「桌面端插队后，
@@ -805,17 +841,6 @@ export default function MessageComposer({
   // 只要回执指向某条目（queued 或 unavailable），就持续轮询直到权威列表对账。
   const queueTracked =
     receipt?.kind === "queued" || receipt?.kind === "unavailable" || queueItems.length > 0;
-  /** **R01 修复轮 3（Important 3）**：`unavailable` 回执指向的条目**是否已经在权威
-   *  列表里出现过**。
-   *
-   *  为什么需要它：轮询在 `unavailable` 期间必须一直跑（否则首次 GET 失败就把行藏
-   *  起来了），但「一直跑」不能停不下来。判据只能是「这条到底存不存在」：
-   *  - 从未见到过它 → 继续等（后端可能只是还没被这次 GET 覆盖到）；
-   *  - 见到过、随后消失了 → 说明已被他端撤回/派发，收敛为中性离队回执并停轮询。
-   *
-   *  空列表本身不能作为「不存在」的证据（那会把首次拉取失败/延迟误判成已离队，
-   *  正好落回「藏起一条真实消息」的老问题）。 */
-  const unavailableSeenRef = useRef<number | null>(null);
   useEffect(() => {
     if (!queueTracked) return;
     // I2：换会话/停轮询触发 effect 重建时置 false——此前会话的在途 tick 响应
@@ -835,19 +860,7 @@ export default function MessageComposer({
             // 与 queued 的区别：unavailable 行**不保证**一开始就在本地列表里（我们
             // 特意不乐观造行），所以不能「第一次没看到就判离队」。
             if (prev?.kind === "unavailable") {
-              const seen = items.find((i) => i.id === prev.itemId);
-              if (seen) {
-                unavailableSeenRef.current = seen.id;
-                // 已在权威列表里出现：保持回执，等用户处置（行本身已渲染）
-                return prev;
-              }
-              if (unavailableSeenRef.current === prev.itemId) {
-                // 之前见到过、现在消失了 → 他端撤回/已派发 → 中性离队并停轮询
-                unavailableSeenRef.current = null;
-                return { kind: "gone", message: GONE_POLL_CONSUMED_MESSAGE };
-              }
-              // 从未见到过：权威列表尚未覆盖到它，继续等（空列表不是证据）
-              return prev;
+              return reconcileUnavailable(prev, items);
             }
             if (prev?.kind !== "queued") return prev;
             const mine = items.find((i) => i.id === prev.itemId);
@@ -1232,18 +1245,23 @@ export default function MessageComposer({
         clearSubmittedDraftText(submittedDraftVersion);
         setAttachments([]);
         queueMutatedAtRef.current = Date.now();
-        // 新回执 = 新的观察对象：清除上一条的「曾见过」痕迹，重新开始对账
-        unavailableSeenRef.current = null;
+        // 新回执 = 新的观察对象，`seen` 从 false 起（是否已进权威列表由对账决定）
         setReceipt({
           kind: "unavailable",
           itemId: res.itemId,
           reason: res.reason,
+          seen: false,
         });
-        // 主动重拉一次权威列表，让刚被保留的行（held/reserved/unknown）立刻可见
+        // 主动重拉一次权威列表，让刚被保留的行（held/reserved/unknown）立刻可见。
+        // **R01 修复轮 4（Important 2）**：主动 GET 与周期 GET 必须走同一对账入口，
+        // 否则两处判据漂移（一处收敛、一处仍在等）。
         void fetchQueue(session.id)
           .then((items) => {
             if (staleEpoch() || stalePairing()) return;
             setQueueItems(items);
+            setReceipt((prev) =>
+              prev?.kind === "unavailable" ? reconcileUnavailable(prev, items) : prev
+            );
           })
           .catch(() => {
             /* 拉取失败静默：3s 轮询/下次挂载自愈 */
@@ -1632,8 +1650,9 @@ export default function MessageComposer({
                 : i
             )
           );
-          unavailableSeenRef.current = null;
-          setReceipt({ kind: "unavailable", itemId, reason: j.reason });
+          // jump 路径此刻已把该行标成本地状态（上面 setQueueItems），故它已在本地
+          // 列表中 → `seen: true` 起（后续消失即他端处置）。仍交给同一 reducers 对账。
+          setReceipt({ kind: "unavailable", itemId, reason: j.reason, seen: true });
         } else {
           // 非 delivered 回执先复核再定终态。queued（F1 后新语义：jump 守卫忙/
           // 条目已被消费 → 回 queued{itemId,position}，前端 reconcileQueued 对账

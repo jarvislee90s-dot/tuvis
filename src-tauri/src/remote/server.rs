@@ -6432,6 +6432,98 @@ mod tests {
         );
     }
 
+    /// **R01 修复轮 4（Important 1）：reserve+held 双写失败 → `/session-send` 回
+    /// `unavailable{itemId,position,reason:"held_persist_failed"}`。**
+    ///
+    /// 这类失败的成因是存储故障（占位与 held 都写不进），行仍留在库里可见；若按
+    /// 普通 failed 回执（无 itemId），前端既不知道拉哪一条也不会显示它，列表本来为空
+    /// 时用户永远看不到那条可撤回/编辑的行。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn send_reports_unavailable_when_reserve_and_held_both_fail() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 同时阻断占位写入与 held 写入；**放行** failed（验证「不藏成 failed」）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_reserve
+                     BEFORE UPDATE OF dispatch_reserved_at ON inject_queue
+                     WHEN NEW.dispatch_reserved_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'reserve blocked'); END;
+                     CREATE TRIGGER block_held
+                     BEFORE UPDATE OF held_reason ON inject_queue
+                     WHEN NEW.held_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'held blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_a","text":"双写失败也不得隐藏"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回带 itemId 的可用回执，不得只回 failed{{error}}：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "{body}"
+        );
+        let item_id = v["itemId"].as_i64().expect("必须带 itemId");
+        assert!(item_id > 0);
+        assert!(fake.recorded().is_empty(), "正文零注入");
+
+        // 行仍可见（未被藏成 failed 终态），reason 由进程内 forced-held 提供
+        let items = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_a"));
+        assert_eq!(items.len(), 1, "行必须仍可见：{body}");
+        assert_eq!(items[0].id, item_id);
+        assert!(
+            items[0].failed_reason.is_none(),
+            "不得把从未发送的行标成 failed 终态"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, item_id),
+            "进程内 forced-held 必须兜底阻止自动重领"
+        );
+
+        // 列表投影：held + held_persist_failed
+        let r = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_a",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(
+            body.contains(crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED),
+            "{body}"
+        );
+    }
+
     /// **R01 修复轮 2（Important 2）：已有 B 在队且 B 占位失败时，发送 C 必须回
     /// queued（C 只是正常排队），不得把 B 的 unavailable 套在 C 上。**
     ///

@@ -1842,6 +1842,37 @@ pub async fn session_send(
                 );
                 json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
             }
+            // **R01 修复轮 4（Important 1）：保留写入失败也必须带 itemId 回执。**
+            //
+            // 形态：`Held` 落库失败（含 reserve+held 双写失败）被 settle 改判为
+            // `Failed(QUEUE_HELD_PERSIST_FAIL…)`。这类失败**不是**「行已退出队列、
+            // 可原样重发」——按 round 3 的处置，行仍留在库里可见（`failed` 不写），
+            // 只由进程内 forced-held 阻止自动重领。
+            //
+            // 若按普通 failed 回执（只有 error 文案、无 itemId），前端会走「可重试」
+            // 路径且不知道该拉哪一条；列表本来为空时用户就永远看不到那条可撤回/编辑
+            // 的行。故这里回 unavailable + itemId + 稳定原因码，让前端走与
+            // reserve_persist_failed 完全相同的处置（不 upsert pending、显示原因、
+            // 主动重拉 + 轮询）。
+            crate::inject::queue::FlushOutcome::Failed(e)
+                if owns_result && e.contains("QUEUE_HELD_PERSIST_FAIL") =>
+            {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+                    }),
+                )
+            }
             // 注入/确认失败（行已 mark_failed，队列无残留——回执可重试，W1/W4）
             crate::inject::queue::FlushOutcome::Failed(e) => {
                 endpoint_audit(
