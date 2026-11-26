@@ -10,6 +10,7 @@ import {
 import { chipLabel, filterArchivedByProject, filterArchivedByTool } from "./archive-logic";
 // 复用既有导出（勿自造）：formatRelativeTime 相对时间
 import { formatRelativeTime } from "./board-logic";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import ArchiveDetail from "./ArchiveDetail";
 import type { WidthTier } from "./workspace-layout";
 
@@ -37,8 +38,9 @@ export default function ArchiveBoard({
 }: {
   onBack: () => void;
   onOpenCard: (s: ArchivedSession) => void;
-  /** 403（配对态在历史页内过期）→ 透传 App 置 paired=false 回配对页（Board 同款） */
-  onUnpaired: () => void;
+  /** 403（配对态在历史页内过期）→ 透传 App 置 paired=false 回配对页（Board 同款）。
+   *  F05 修复轮 1：携带请求发起时的 pairingEpoch，App 只接受当前代际（迟到 403 作废）。 */
+  onUnpaired: (epoch: number) => void;
   /** true = 作为历史工作区左栏嵌入（高度由外层滚动容器约束） */
   embedded?: boolean;
   /** 变更计数：详情里移除/移回成功后递增，触发列表重拉（范围与筛选不变） */
@@ -60,17 +62,20 @@ export default function ArchiveBoard({
   const load = useCallback(
     async (d: Days) => {
       setError(false);
+      const epochAtRequest = currentPairingEpoch();
       try {
         const p = await fetchArchivedSessions(d);
+        // 旧配对迟到响应：不回写、不判废（B 可能已配对）
+        if (!isPairingEpochCurrent(epochAtRequest)) return;
         if (p === null) {
           // 403：配对态在本页过期 → 透传 App 回配对页（评审 Minor：原静默吞掉，
           // 用户停在历史页假活状态）
-          onUnpaired();
+          onUnpaired(epochAtRequest);
           return;
         }
         setData(p);
       } catch {
-        setError(true);
+        if (isPairingEpochCurrent(epochAtRequest)) setError(true);
       }
     },
     [onUnpaired]
@@ -251,7 +256,7 @@ export function ArchiveWorkspace({
 }: {
   tier: WidthTier;
   onExit: () => void;
-  onUnpaired: () => void;
+  onUnpaired: (epoch: number) => void;
 }) {
   const wide = tier >= 2;
   const [viewing, setViewing] = useState<ArchivedSession | null>(null);

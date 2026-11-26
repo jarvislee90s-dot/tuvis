@@ -76,6 +76,7 @@ import {
   type QuestionInfoView,
   type QuestionView,
 } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 阶段名 → 用户可读文案的 i18n 键（**进行中态与中止回执共用**，两处不会漂移）。
  *  取值与后端 `remote::api::QUESTION_STAGE_*` 逐字对应（见 api.ts 的
@@ -527,6 +528,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
     ) => {
       if (busy || sent) return;
       setBusy(true);
+      const pairingEpochAtStart = currentPairingEpoch();
+      const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
       const epoch = interactionEpoch.current; // 本动作纪元（中止重拉的新旧判定）
       setError(null);
       setAbortedStage(null);
@@ -542,6 +545,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               : "submit-row"
       );
       try {
+        if (stalePairing()) return;
         const res = await sessionQuestionAnswer(
           session.id,
           action,
@@ -551,6 +555,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
           direction,
           overwrite
         );
+        if (stalePairing()) return;
         if ((res as { review?: boolean }).review === true) {
           // **动作后直达 Review**（select 末题推进 / toggle 末次勾完自动汇总）——
           // 直接切确认卡（终端真值），不等刷新

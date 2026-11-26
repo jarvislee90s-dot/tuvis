@@ -135,4 +135,100 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       sound: true,
     });
   });
+
+  it("pending 写偏好只进内存：不落任何记录/旧镜像，host 确认后不继承", () => {
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    expect(localStorage.length).toBe(0);
+    updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
+    expect(currentRemotePreferences()).toMatchObject({
+      theme: "light",
+      fontScale: 1.25,
+      sound: false,
+    });
+    expect(localStorage.length).toBe(0);
+
+    const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+    setRemotePreferencesScope(scopeA);
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+    expect(localStorage.getItem(remotePreferencesKey(scopeA))).toBeNull();
+  });
+
+  it("旧镜像无 legacy-owner：首次主机迁入专属记录，B 不继承", () => {
+    localStorage.setItem("tuvis-theme", "light");
+    localStorage.setItem("mam-mobile-sound", "off");
+
+    const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+    setRemotePreferencesScope(scopeA);
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "light",
+      fontScale: 1,
+      sound: false,
+    });
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual({
+      version: 1,
+      theme: "light",
+      fontScale: 1,
+      sound: false,
+    });
+
+    const scopeB = remotePreferencesHostScope(ORIGIN, HOST_B);
+    setRemotePreferencesScope(scopeB);
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "dark",
+      fontScale: 1,
+      sound: true,
+    });
+    expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
+  });
+
+  it("存储读取抛错：pending/host 读取不崩、回退默认；pending 写入仍走内存", () => {
+    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    try {
+      expect(() => currentRemotePreferences()).not.toThrow();
+      expect(currentRemotePreferences().theme).toBe("dark");
+      // pending 不读任何存储（连 origin/A/legacy 的读取都不发生）
+      expect(getSpy).not.toHaveBeenCalled();
+
+      const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+      setRemotePreferencesScope(scopeA);
+      expect(() => currentRemotePreferences()).not.toThrow();
+      expect(currentRemotePreferences()).toEqual({
+        version: 1,
+        theme: "dark",
+        fontScale: 1,
+        sound: true,
+      });
+
+      setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+      expect(() => updateRemotePreferences({ fontScale: 1.25 })).not.toThrow();
+      expect(currentRemotePreferences().fontScale).toBe(1.25);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("host-map 写入失败：不复制 origin 旧记录（避免后续主机重新认领）", () => {
+    localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
+    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    try {
+      const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
+      expect(scopeA).toBe(`${ORIGIN}|${HOST_A}`);
+      expect(localStorage.getItem(remotePreferencesKey(scopeA))).toBeNull();
+      expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBeNull();
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
 });

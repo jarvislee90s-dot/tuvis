@@ -7,7 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Toaster } from "sonner";
+import { Toaster, toast } from "sonner";
 import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft, Settings } from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
@@ -23,11 +23,11 @@ import {
 } from "./workspace-state";
 import {
   REMOTE_PREFERENCES_PENDING_SCOPE,
-  currentRemotePreferences,
   remotePreferencesHostScope,
   setRemotePreferencesScope,
 } from "./remote-preferences";
-import { applyInitialTheme } from "./theme";
+import { applyRemoteTheme } from "./theme";
+import { advancePairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import {
   layoutIncludes,
   layoutOptions,
@@ -441,7 +441,11 @@ export default function App() {
    *  F05：主机身份未确认前不得打开会话——工作区状态与偏好都还没有可归属的
    *  「已核实主机」scope，先保守停在看板（等 /host 载荷到达）。 */
   const handleOpenSession = useCallback((session: Session) => {
-    if (hostIdentityRef.current === null) return;
+    if (hostIdentityRef.current === null) {
+      // 主机身份未确认：不打开、不发详情请求；给出可见原因（不静默死点）
+      toast.error(i18n.t("mobile.workspace.hostIdentityPending"));
+      return;
+    }
     setSelected(session);
     setConversationAttention(false);
     setLayoutState((prev) => {
@@ -484,20 +488,28 @@ export default function App() {
   // Board 侧一次挂载只发一次，重复置 true 时 React 对相同值自动 bail out，无谓重渲染可忽略
   const onPaired = useCallback(() => {
     pairedRef.current = true;
+    // F05 修复轮 1：每次新配对开始新代际——旧配对在途的发送/探针/403 一律作废
+    advancePairingEpoch();
     setPaired(true);
   }, []);
   /** 配对失效（403）：除了回配对页，还必须立即失效旧主机的全部操作上下文。
    *  远程偏好切到中性 pending scope（不读 origin/A 槽位），并应用该 scope 的主题；
-   *  主机身份清空 → 重新配对后即使 /host 迟来也不会恢复 A 的选中或草稿。 */
-  const handleUnpaired = useCallback(() => {
-    pairedRef.current = false;
-    setPaired(false);
-    resetWorkspaceForNewHost();
-    hostIdentityRef.current = null;
-    setHostIdentity(null);
-    setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
-    applyInitialTheme(currentRemotePreferences().theme);
-  }, [resetWorkspaceForNewHost]);
+   *  主机身份清空 → 重新配对后即使 /host 迟来也不会恢复 A 的选中或草稿。
+   *  `epoch`：调用方发起 403 判定时捕获的配对代际；迟到回调（B 已配对）直接忽略。 */
+  const handleUnpaired = useCallback(
+    (epoch?: number) => {
+      if (epoch !== undefined && !isPairingEpochCurrent(epoch)) return;
+      advancePairingEpoch();
+      pairedRef.current = false;
+      setPaired(false);
+      resetWorkspaceForNewHost();
+      hostIdentityRef.current = null;
+      setHostIdentity(null);
+      setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+      applyRemoteTheme();
+    },
+    [resetWorkspaceForNewHost]
+  );
   /** Board 的 /host 载荷到达（或身份变化）：切换到「origin + 指纹」的隔离 scope。
    *  身份从非空变成另一个值 = 同一次页面生命周期内换了主机（防御性作废旧上下文）；
    *  null→首个指纹是正常配对确认，不清任何东西（此时本就不该有选中）。
@@ -506,13 +518,15 @@ export default function App() {
     (fingerprint: string) => {
       if (pairedRef.current === false) return;
       if (hostIdentityRef.current === fingerprint) return;
+      // 身份确认 = 新代际：旧主机（含未确认态）的异步写一律作废
+      advancePairingEpoch();
       if (hostIdentityRef.current !== null) resetWorkspaceForNewHost();
       hostIdentityRef.current = fingerprint;
       setHostIdentity(fingerprint);
       const hostScope = remotePreferencesHostScope(workspaceOrigin, fingerprint);
       setRemotePreferencesScope(hostScope);
-      // 只应用主题（DOM 类），绝不写偏好：迁移/读取由 scope 决定，用户未操作不落盘
-      applyInitialTheme(currentRemotePreferences().theme);
+      // 只应用主题（.dark + data-skin），绝不写偏好：迁移/读取由 scope 决定
+      applyRemoteTheme();
     },
     [resetWorkspaceForNewHost, workspaceOrigin]
   );
@@ -522,7 +536,7 @@ export default function App() {
   useEffect(() => {
     if (hostIdentityRef.current !== null) return;
     setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
-    applyInitialTheme(currentRemotePreferences().theme);
+    applyRemoteTheme();
   }, []);
   // Board 每拍数据上报（回调引用稳定）：按会话身份找回活会话替换 selected。
   // 找不到（会话已下卡 / 过滤掉）→ 保留原快照（详情页不闪空）；
@@ -571,6 +585,11 @@ export default function App() {
   ]);
   // 历史入口回调稳定化（BoardView 是 memo 边界，内联函数会破坏 memo 收益）
   const onOpenHistory = useCallback(() => {
+    if (hostIdentityRef.current === null) {
+      // 历史入口与历史详情共用身份门：未确认主机不发归档/消息读请求
+      toast.error(i18n.t("mobile.workspace.hostIdentityPending"));
+      return;
+    }
     setLayoutMenuOpen(false);
     setHistoryOpen(true);
   }, []);
@@ -914,7 +933,7 @@ export default function App() {
       {/* T07：设置页面层是工作区外壳的兄弟层——外壳整体 inert 但仍挂载，
           Board / SessionDetail 的草稿、滚动、筛选与预览目标不丢失。 */}
       {paired === true && settingsOpen && <RemoteSettings onBack={closeSettings} />}
-      {paired === true && historyOpen && (
+      {paired === true && hostIdentity !== null && historyOpen && (
         <ArchiveWorkspace
           tier={layoutState.tier}
           onExit={() => setHistoryOpen(false)}

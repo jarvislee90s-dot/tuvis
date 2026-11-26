@@ -10,20 +10,19 @@
     <!-- 相对路径：页面伺服在 /m 下，构建后解析为 /m/manifest.json（public-mobile 拷入 dist-mobile 根） -->
     <link rel="manifest" href="manifest.json" />
     <title>Tuvis 远程</title>
-    <!-- P8f 防闪白：首帧前（早于 React 挂载）按已存主题/系统偏好设置 dark 类。
-         默认分支与 src/mobile/theme.ts 逐字对齐：无已存值且系统非浅色偏好 → 加 dark 类；
-         key "tuvis-theme" 与 theme.ts 的 KEY 严格一致。此处必须内联：
-         外链模块加载前页面已绘制，任何延后设置都会闪白 -->
+    <!-- P8f 防闪白（F05 修复轮 1）：首帧前（早于 React 挂载）只按**系统偏好**
+         设置 dark 类。全局 `tuvis-theme` 是跨主机的旧镜像，同一浏览器换主机时
+         不得用它决定首帧；主机专属主题由 main.tsx / App 在身份确认后按 host 记录
+         校正。此处必须内联：外链模块加载前页面已绘制，任何延后设置都会闪白 -->
     <script>
       try {
-        const t = localStorage.getItem("tuvis-theme");
-        if (t === "light" || (!t && matchMedia("(prefers-color-scheme: light)").matches)) {
+        if (matchMedia("(prefers-color-scheme: light)").matches) {
           document.documentElement.classList.remove("dark");
         } else {
           document.documentElement.classList.add("dark");
         }
       } catch {
-        // 隐私模式 localStorage/matchMedia 抛错：保守回退 dark（与 theme.ts 默认一致）
+        // 隐私模式 matchMedia 抛错：保守回退 dark（与 theme.ts 默认一致）
         document.documentElement.classList.add("dark");
       }
       // 2026-10-05 UI 改版：外观配置镜像（key "mam-ui-config" 与 theme.ts 严格一致）——

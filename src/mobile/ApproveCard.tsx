@@ -31,6 +31,7 @@ import {
   sessionApprove,
   type ApproveOptionsView,
 } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 interface ApproveCardProps {
   /** 会话（本组件消费 id 与 status；结构化类型，完整 Session 可直接传入）。
@@ -183,8 +184,11 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       if (busy || sent) return;
       setBusy(true);
       setError(null);
+      const pairingEpochAtStart = currentPairingEpoch();
       try {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         const res = await sessionApprove(session.id, optionId);
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "key_sent") {
           setSent(true);
         } else {
@@ -209,8 +213,11 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     if (busy || sent) return;
     setBusy(true);
     setError(null);
+    const pairingEpochAtStart = currentPairingEpoch();
     try {
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       const res = await sessionApprove(session.id, "dialog:3");
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if (res.status === "key_sent") {
         onPlanFeedbackReady?.();
       } else {

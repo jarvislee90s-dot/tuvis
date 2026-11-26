@@ -8,10 +8,10 @@
 // 记录形状有意保持最小且可版本化：
 //   { version: 1, theme: "light"|"dark", fontScale: 0.5|0.75|1|1.25, sound: boolean }
 //
-// 兼容策略（用户既有值不丢）：
-// - 新记录不存在或损坏 → 读取旧 key `tuvis-theme` / `mam-mobile-sound` 作为初值；
-// - 首次写入（任一控件）落成完整新记录，此后新记录为权威——旧 key 只作镜像，
-//   不再参与读取；
+// 兼容策略（F05 修复轮 1）：
+// - 主机专属 scope 只读本主机记录（缺失/损坏 → 默认值，绝不回退旧镜像）；
+// - origin-only 旧记录/全局旧 key 只在 host-map 归属确定后由迁移函数写入首个 host 槽；
+// - 主机未确认的 pending scope：只读默认值、写入只进内存（不落盘、不读旧槽）；
 // - localStorage 读取/写入抛错（隐私模式 / 配额）时降级：读按默认值，写保留
 //   本次会话内存态（与既有 theme/sound 容错同口径）。
 //
@@ -79,15 +79,29 @@ export function remotePreferencesHostMapKey(origin: string): string {
   return `${HOST_MAP_KEY_PREFIX}${origin}`;
 }
 
+/** 当前是否处于「主机身份未确认」的中性 scope（偏好只进内存，不读/写任何槽位） */
+export function isRemotePreferencesPending(): boolean {
+  return currentScope() === REMOTE_PREFERENCES_PENDING_SCOPE;
+}
+
+/** host scope 形如 `<origin>|<fingerprint>`：只有这类 scope 走「专属记录」读取 */
+function isHostScope(scope: string): boolean {
+  return scope.includes("|");
+}
+
 /**
  * 计算「origin + 已核实主机身份」的偏好 scope，并做一次安全的 origin-only 迁移。
  *
  * 旧版本只按 origin 落记录（`tuvis.mobile.remote-prefs.v1:<origin>`）；主机身份
- * 到达后切到 `<origin>|<fingerprint>`。迁移规则（F05）：
- * - host-map 尚不存在 = 本 origin 首次记录主机 → 把 origin 旧记录复制到首个 host 槽
- *   （host 槽已有记录则保留，绝不覆盖）；随后把 host-map 钉到该指纹。
- * - host-map 已指向其他 fingerprint = 该 origin 曾记录过别的主机 → 不复制旧记录，
- *   B 使用自己的空槽位/default。
+ * 到达后切到 `<origin>|<fingerprint>`。迁移规则（F05 修复轮 1）：
+ * - host-map 尚不存在 = 本 origin 首次记录主机 → **先写 host-map 认领**，成功后才
+ *   复制旧记录到首个 host 槽；host-map 写失败 = 不复制，避免后续 B 把 A 的迁移
+ *   残影重新认领。
+ * - host-map 已指向其他 fingerprint = 该 origin 曾记录过别的主机 → 不读取/复制任何
+ *   旧记录，B 使用自己的空槽位/default。
+ * - host-map 已指向本指纹（迁移中断恢复）：仅当 host 槽为空时补迁移。
+ * - legacy 读取（origin-only 记录 / `tuvis-theme` / `mam-mobile-sound`）只发生在
+ *   host-map 归属确定为本主机之后；host 槽已有记录则绝不覆盖。
  * - 存储不可用：仍返回 host scope，读取侧按默认值兜底。
  */
 export function remotePreferencesHostScope(origin: string, fingerprint: string): string {
@@ -96,20 +110,53 @@ export function remotePreferencesHostScope(origin: string, fingerprint: string):
     const mapKey = remotePreferencesHostMapKey(origin);
     const mapped = localStorage.getItem(mapKey);
     if (mapped === null) {
-      const hostKey = remotePreferencesKey(hostScope);
-      if (localStorage.getItem(hostKey) === null) {
-        const raw = localStorage.getItem(remotePreferencesKey(origin));
-        const legacy = raw === null ? null : parseRecord(raw);
-        if (legacy !== null) {
-          localStorage.setItem(hostKey, JSON.stringify(legacy));
-        }
-      }
+      // 认领必须先行：写失败时后续步骤一概不执行（不留下可被 B 继承的 host 槽）
       localStorage.setItem(mapKey, fingerprint);
+      migrateLegacyIntoHost(origin, hostScope);
+    } else if (
+      mapped === fingerprint &&
+      localStorage.getItem(remotePreferencesKey(hostScope)) === null
+    ) {
+      // 上一次迁移在写 host-map 后中断：归属已确定为本机，允许补迁移
+      migrateLegacyIntoHost(origin, hostScope);
     }
   } catch {
     // 隐私模式 / 配额：迁移放弃，本次仍按 host scope 读取（缺失即默认值）
   }
   return hostScope;
+}
+
+/** host-map 归属确定后，把旧 origin-only 记录或旧全局镜像迁入首个 host 槽。
+ *  仅在 host 槽为空时执行；host 槽已存在 → 绝不覆盖。存储读写各自容错。 */
+function migrateLegacyIntoHost(origin: string, hostScope: string): void {
+  const hostKey = remotePreferencesKey(hostScope);
+  try {
+    if (localStorage.getItem(hostKey) !== null) return;
+    // 1) 旧 origin-only 记录优先级最高（完整记录，原样复制）
+    const raw = localStorage.getItem(remotePreferencesKey(origin));
+    const originRecord = raw === null ? null : parseRecord(raw);
+    if (originRecord !== null) {
+      localStorage.setItem(hostKey, JSON.stringify(originRecord));
+      return;
+    }
+    // 2) 旧全局镜像：只有未被其他主机认领（或归属本 origin/本主机）时才可迁移
+    const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+    if (legacyOwner !== null && legacyOwner !== origin && legacyOwner !== hostScope) return;
+    const legacy = readLegacy();
+    if (legacy.theme === null && legacy.sound === null) return;
+    const defaults = defaultPreferences();
+    const migrated: RemotePreferences = {
+      version: VERSION,
+      theme: legacy.theme ?? defaults.theme,
+      fontScale: 1,
+      sound: legacy.sound ?? true,
+    };
+    localStorage.setItem(hostKey, JSON.stringify(migrated));
+    // 迁移完成即把旧 key 归属到本主机：后续其它 origin/主机不得再读取该镜像
+    localStorage.setItem(LEGACY_OWNER_KEY, hostScope);
+  } catch {
+    // 读/写失败：迁移放弃；host-map 已确定归属，后续 B 不会重新认领
+  }
 }
 
 /**
@@ -131,6 +178,26 @@ function prefersLight(): boolean {
     return window.matchMedia("(prefers-color-scheme: light)").matches;
   } catch {
     return false; // jsdom / 旧 WebView：与 theme.ts 默认口径一致（非浅色 → dark）
+  }
+}
+
+/** 无任何专属记录时的默认值（主题跟随系统；不是任何主机的偏好槽） */
+function defaultPreferences(): RemotePreferences {
+  return {
+    version: VERSION,
+    theme: prefersLight() ? "light" : "dark",
+    fontScale: 1,
+    sound: true,
+  };
+}
+
+/** 读某个 scope 自己的记录；不存在/损坏/读取抛错均返回 null（不猜） */
+function readRecord(scope: string): RemotePreferences | null {
+  try {
+    const raw = localStorage.getItem(remotePreferencesKey(scope));
+    return raw === null ? null : parseRecord(raw);
+  } catch {
+    return null;
   }
 }
 
@@ -177,18 +244,16 @@ function readLegacy(): { theme: RemoteTheme | null; sound: boolean | null } {
   return { theme, sound };
 }
 
-/** 计算当前 scope 的生效值：新记录 → 旧 key 迁移 → 默认值 */
+/** 计算当前 scope 的生效值：
+ * - pending：只用默认值，**不读任何存储**（不读 origin/A 槽，也不读旧镜像）；
+ * - host scope：只读本主机专属记录（缺失/损坏 → 默认值，绝不回退旧镜像）；
+ * - 旧 origin/测试 scope：保留 T07 兼容路径（记录 → 旧 key 迁移 → 默认值）。 */
 function loadPreferences(): RemotePreferences {
   const scope = currentScope();
-  try {
-    const raw = localStorage.getItem(remotePreferencesKey(scope));
-    if (raw !== null) {
-      const parsed = parseRecord(raw);
-      if (parsed !== null) return parsed;
-    }
-  } catch {
-    // 读取不可用：继续走迁移/默认分支（迁移读取也会各自容错）
-  }
+  if (scope === REMOTE_PREFERENCES_PENDING_SCOPE) return defaultPreferences();
+  const record = readRecord(scope);
+  if (record !== null) return record;
+  if (isHostScope(scope)) return defaultPreferences();
   let legacyOwner: string | null = null;
   try {
     legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
@@ -242,14 +307,17 @@ export function subscribeRemotePreferences(listener: () => void): () => void {
 
 /** 读「持久化可见」的偏好（忽略写入失败时的会话内存降级值）。
  *  仅用于启动时推导初始主题：此刻应还原到用户真正保存的状态，而不是上一次
- *  失败写入留下的临时值。 */
+ *  失败写入留下的临时值。pending scope 没有持久化记录 → 默认值。 */
 export function persistedRemotePreferences(): RemotePreferences {
+  if (currentScope() === REMOTE_PREFERENCES_PENDING_SCOPE) return defaultPreferences();
   return loadPreferences();
 }
 
 /**
  * 显式更新本地偏好（设置页 / 看板顶栏 / 详情快捷字号共用）。
- * 只写当前 scope 的新记录；旧 key 仅作兼容镜像（主题给防闪脚本、声音给旧版本）。
+ * - pending（主机未确认）：只更新本次会话内存，不写记录、不写旧镜像；
+ * - host scope：只写本主机专属记录（旧 key 仅作兼容镜像）；
+ * - 旧 origin/测试 scope：保留 T07 兼容路径。
  */
 export function updateRemotePreferences(
   patch: Partial<Omit<RemotePreferences, "version">>
@@ -264,6 +332,15 @@ export function updateRemotePreferences(
   if (samePreferences(current, next)) return current;
 
   const scope = currentScope();
+  if (scope === REMOTE_PREFERENCES_PENDING_SCOPE) {
+    // 中性 pending：只进内存；切换 scope（主机确认/再失效）即自然丢弃
+    snapshot = next;
+    snapshotScope = scope;
+    memoryOverride = next;
+    memoryOverrideScope = scope;
+    notify();
+    return next;
+  }
   snapshot = next;
   snapshotScope = scope;
   let persisted = false;

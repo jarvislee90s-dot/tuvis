@@ -48,6 +48,7 @@ import {
 } from "@/lib/api/zcodeControl";
 import { newActionId } from "./codexIpcApi";
 import { mergeLocalQueue } from "./zcode-local-queue-state";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 export interface UseZcodeControlResult {
   /** 服务端连接视图；null = 尚未确认（也是唯一「未知」表达，不猜 paired）。 */
@@ -876,12 +877,19 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
   const submit = useCallback(async (action: ControlAction): Promise<ActionReceipt> => {
     // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。
     const actionId = newActionId();
+    // F05 修复轮 1：配对代际在提交开始时冻结；换主机后不写、不落回执。
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
     if (action.kind === "send") setDraftCleared(false);
     inflightSubmitsRef.current += 1;
     setSubmitting(true);
     setReason(null);
     try {
+      // 真正 POST 前再核（调用可能排在换主机的同一事件循环之后）
+      if (stalePairing()) throw new Error("pairing_epoch_changed");
       const receipt = await postZcodeAction(actionId, action);
+      // 迟到回执不得写新主机的 hook 状态（草稿清除标记/原因码）
+      if (stalePairing()) throw new Error("pairing_epoch_changed");
       setReason(receiptReason(receipt));
       // 仅 send 的 accepted 允许清本次草稿。`accepted` 已由服务端按 F2 的完整
       // `inputAccepted` 四元组（type/inputId/delivery）验证过——手机侧**绝不再**
@@ -890,11 +898,11 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
       return receipt;
     } catch (error) {
       // 不伪造回执：传输/非 2xx 原样抛出，原因已置为冻结码，草稿保持。
-      setReason(errorReason(error));
+      if (!stalePairing()) setReason(errorReason(error));
       throw error;
     } finally {
       inflightSubmitsRef.current -= 1;
-      if (inflightSubmitsRef.current === 0) setSubmitting(false);
+      if (inflightSubmitsRef.current === 0 && !stalePairing()) setSubmitting(false);
     }
   }, []);
 

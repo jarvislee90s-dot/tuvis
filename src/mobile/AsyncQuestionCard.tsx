@@ -25,6 +25,7 @@ import {
   type CodexAsyncQuestionView,
 } from "./codexIpcApi";
 import { ApiError } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 const SUBMIT_DEADLINE_MS = 30_000;
 
@@ -144,7 +145,8 @@ export default function AsyncQuestionCard({
     if (!actionId) return;
     const epoch = epochRef.current;
     const token = tokenRef.current;
-    const current = () => isCurrent(epoch, token);
+    const pairingEpochAtStart = currentPairingEpoch();
+    const current = () => isCurrent(epoch, token) && isPairingEpochCurrent(pairingEpochAtStart);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
@@ -183,7 +185,8 @@ export default function AsyncQuestionCard({
     const actionId = actionIdRef.current;
     const epoch = ++epochRef.current;
     const token = question.contextToken;
-    const current = () => isCurrent(epoch, token);
+    const pairingEpochAtStart = currentPairingEpoch();
+    const current = () => isCurrent(epoch, token) && isPairingEpochCurrent(pairingEpochAtStart);
     setPhase("submitting");
     setError(null);
     setTimedOut(false);
@@ -198,6 +201,8 @@ export default function AsyncQuestionCard({
     deadlineRef.current = { epoch, timer };
     window.sessionStorage.setItem(actionAnchorKey(sessionId, question), actionId);
     try {
+      // F05 修复轮 1：真正写请求前再核配对代际（点击后可能已换主机）
+      if (!current()) return;
       const receipt = await answerCodexAsync({
         sessionId,
         actionId,

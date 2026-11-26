@@ -17,6 +17,7 @@ import {
   setRemotePreferencesScope,
 } from "@/mobile/remote-preferences";
 import type { Session, SessionsResponse } from "@/types/session";
+import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -86,6 +87,11 @@ function hostResponse(name: string): Response {
 interface FetchCounters {
   messageReads: number;
   fileReads: number;
+  /** F05 修复轮 1：写请求计数（迟到探针/回执不得在 B 配对后新增） */
+  sendWrites: number;
+  answerWrites: number;
+  probeReads: number;
+  archiveReads: number;
 }
 
 interface FetchHarnessOptions {
@@ -93,6 +99,14 @@ interface FetchHarnessOptions {
   getSessionsStatus: () => "ok" | "forbidden";
   /** host 载荷：正常返回或保持挂起（模拟主机身份晚到/不到） */
   getHost: () => Response | Promise<Response>;
+  /** 可挂起的卡片在场探针（A 探针挂起 → B 配对 → 释放） */
+  getApproveOptions?: () => Response | Promise<Response>;
+  /** 可挂起的问答在场探针（自由作答路径） */
+  getQuestion?: () => Response | Promise<Response>;
+  /** 可挂起的发送回执（A 发送挂起 → B 配对 → 释放） */
+  getSend?: () => Response | Promise<Response>;
+  /** 可挂起的历史列表请求（A 迟到 403 → B 已配对时释放） */
+  getArchived?: () => Response | Promise<Response>;
 }
 
 function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
@@ -105,6 +119,11 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
         return options.getSessionsStatus() === "forbidden"
           ? new Response(JSON.stringify({ error: "unpaired" }), { status: 403 })
           : new Response(JSON.stringify(okSessions([sessionFixture()])), { status: 200 });
+      }
+      if (url.pathname.endsWith("/m/api/v1/sessions-archived")) {
+        counters.archiveReads += 1;
+        if (options.getArchived !== undefined) return options.getArchived();
+        return new Response(JSON.stringify({ archived: [], projects: [] }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-messages")) {
         counters.messageReads += 1;
@@ -157,10 +176,20 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
           { status: 200 }
         );
       }
+      if (url.pathname.endsWith("/session-question/answer")) {
+        counters.answerWrites += 1;
+        return new Response(JSON.stringify({ status: "key_sent", done: true, verified: true }), {
+          status: 200,
+        });
+      }
       if (url.pathname.endsWith("/session-question")) {
+        counters.probeReads += 1;
+        if (options.getQuestion !== undefined) return options.getQuestion();
         return new Response(JSON.stringify({ available: false, questions: [] }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-approve-options")) {
+        counters.probeReads += 1;
+        if (options.getApproveOptions !== undefined) return options.getApproveOptions();
         return new Response(
           JSON.stringify({
             available: false,
@@ -171,6 +200,11 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
           }),
           { status: 200 }
         );
+      }
+      if (url.pathname.endsWith("/session-send")) {
+        counters.sendWrites += 1;
+        if (options.getSend !== undefined) return options.getSend();
+        return new Response(JSON.stringify({ status: "delivered" }), { status: 200 });
       }
       if (url.pathname.endsWith("/session-close") || url.pathname.endsWith("/session-hide")) {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -202,6 +236,7 @@ function installMatchMedia() {
 
 beforeEach(() => {
   localStorage.clear();
+  resetPairingEpochForTests();
   setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
   document.documentElement.classList.remove("dark");
   installMatchMedia();
@@ -245,7 +280,14 @@ async function repair(hostName: string) {
 
 describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
   it("A→B：B 停在看板、不发详情请求、不恢复草稿/预览/偏好", async () => {
-    const counters: FetchCounters = { messageReads: 0, fileReads: 0 };
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
 
@@ -262,6 +304,10 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
 
     await screen.findByText("proj-shared");
     await screen.findByText("host-a"); // A 的主机身份已上报
+
+    // A：置顶会话（看板偏好按主机槽位隔离）
+    fireEvent.click(screen.getByTestId(`pin-claude-${SESSION_ID}`));
+    expect(await screen.findByTestId("pinned-section")).toBeTruthy();
 
     // A：打开会话、输入草稿、打开文件预览
     await openCardAndWaitForDetail();
@@ -283,6 +329,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
         "light"
       );
     });
+    // 兼容镜像确实写成（T07 旧 key 仍作镜像；读取侧不再依赖它）
+    expect(localStorage.getItem("tuvis-theme")).toBe("light");
 
     await invalidatePairing(sessionsStatus);
     const detailReadsAfterUnpair = counters.messageReads + counters.fileReads;
@@ -299,6 +347,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     expect(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_B}`))).toBeNull();
     expect(localStorage.getItem(remotePreferencesHostMapKey(origin))).toBe(HOST_A);
+    // 置顶也按主机隔离：B 看板没有 A 置顶的分区
+    expect(screen.queryByTestId("pinned-section")).toBeNull();
 
     // 用户主动打开 B 的同一个会话：草稿为空、预览未恢复到 A 的文件
     await openCardAndWaitForDetail();
@@ -309,7 +359,14 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
   });
 
   it("B 的主机身份未到达：停在看板、禁止打开会话且不发详情请求", async () => {
-    const counters: FetchCounters = { messageReads: 0, fileReads: 0 };
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost: "host-a" | "deferred" = "host-a";
     let resolveHost: ((response: Response) => void) | null = null;
@@ -351,6 +408,25 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(screen.queryByTestId("session-detail")).toBeNull();
     expect(counters.messageReads + counters.fileReads).toBe(detailReadsAfterUnpair);
 
+    // 历史入口与活会话共用身份门：未确认时不发归档读请求，也不进历史页
+    fireEvent.click(screen.getByTestId("history-open"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(counters.archiveReads).toBe(0);
+    expect(screen.queryByTestId("archive-workspace")).toBeNull();
+
+    // 身份未确认时看板偏好写入只进内存：不新增/改写任何 localStorage 记录
+    const storageBefore = Object.keys(localStorage)
+      .map((key) => `${key}=${localStorage.getItem(key)}`)
+      .sort();
+    fireEvent.click(screen.getByTestId("theme-toggle"));
+    fireEvent.click(screen.getByTestId("sound-toggle"));
+    const storageAfter = Object.keys(localStorage)
+      .map((key) => `${key}=${localStorage.getItem(key)}`)
+      .sort();
+    expect(storageAfter).toEqual(storageBefore);
+
     // 身份到达后仍不自动恢复，但允许用户打开 B 的会话
     await act(async () => {
       resolveHost?.(hostResponse("host-b"));
@@ -364,7 +440,14 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
   });
 
   it("同一主机重连：保守回看板、不自动恢复旧选择；旧 store 已替换（重开同会话为空）", async () => {
-    const counters: FetchCounters = { messageReads: 0, fileReads: 0 };
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     const currentHost = "host-a";
 
@@ -403,5 +486,286 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
     expect((await screen.findByTestId("preview-shell")).getAttribute("data-open")).toBe("none");
     expect(screen.queryByTestId("file-preview")).toBeNull();
+  });
+
+  it("A 探针挂起 → B 配对 → 释放：不再向 B 发任何写请求", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
+    const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
+    let currentHost = "host-a";
+    let probePending = false;
+    let resolveProbe: ((response: Response) => void) | null = null;
+    const pendingProbe = new Promise<Response>((resolve) => {
+      resolveProbe = resolve;
+    });
+
+    installSse(() => okSessions([sessionFixture()]));
+    installFetch(
+      {
+        getSessionsStatus: () => sessionsStatus.value,
+        getHost: () => hostResponse(currentHost),
+        getApproveOptions: () =>
+          probePending
+            ? pendingProbe
+            : new Response(
+                JSON.stringify({
+                  available: false,
+                  options: [],
+                  verifiedWith: "test",
+                  currentVersion: null,
+                  drift: false,
+                }),
+                { status: 200 }
+              ),
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    await openCardAndWaitForDetail();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "A 发送中的草稿" } });
+    const probeReadsBeforeSend = counters.probeReads;
+    probePending = true;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() =>
+      expect(counters.probeReads).toBeGreaterThanOrEqual(probeReadsBeforeSend + 1)
+    );
+    expect(counters.sendWrites).toBe(0);
+
+    await invalidatePairing(sessionsStatus);
+    currentHost = "host-b";
+    await repair("host-b");
+    expect(counters.sendWrites).toBe(0);
+
+    // 旧 A 的探针迟到返回（none → 无旧 epoch 校验时会转向 sessionSend）：
+    // epoch 已变 → 不得转向 sessionSend/sessionQuestionAnswer
+    await act(async () => {
+      resolveProbe?.(
+        new Response(
+          JSON.stringify({
+            available: false,
+            options: [],
+            verifiedWith: "test",
+            currentVersion: null,
+            drift: false,
+          }),
+          { status: 200 }
+        )
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(counters.sendWrites).toBe(0);
+    expect(counters.answerWrites).toBe(0);
+    expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
+    expect(await screen.findByText("host-b")).toBeTruthy();
+  });
+
+  it("A 问答探针挂起 → B 配对 → 释放：不向 B 发 sessionQuestionAnswer", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
+    const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
+    let currentHost = "host-a";
+    let questionPending = false;
+    let resolveQuestion: ((response: Response) => void) | null = null;
+    const pendingQuestion = new Promise<Response>((resolve) => {
+      resolveQuestion = resolve;
+    });
+
+    installSse(() => okSessions([sessionFixture()]));
+    installFetch(
+      {
+        getSessionsStatus: () => sessionsStatus.value,
+        getHost: () => hostResponse(currentHost),
+        getQuestion: () =>
+          questionPending
+            ? pendingQuestion
+            : new Response(JSON.stringify({ available: false, questions: [] }), { status: 200 }),
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    await openCardAndWaitForDetail();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "自由作答路径草稿" } });
+    const probeReadsBeforeSend = counters.probeReads;
+    questionPending = true;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() =>
+      expect(counters.probeReads).toBeGreaterThanOrEqual(probeReadsBeforeSend + 1)
+    );
+
+    await invalidatePairing(sessionsStatus);
+    currentHost = "host-b";
+    await repair("host-b");
+
+    await act(async () => {
+      resolveQuestion?.(
+        new Response(
+          JSON.stringify({
+            available: true,
+            answerable: true,
+            freeText: true,
+            questions: [{ question: "继续吗？", multiSelect: false }],
+          }),
+          { status: 200 }
+        )
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(counters.answerWrites).toBe(0);
+    expect(counters.sendWrites).toBe(0);
+    expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
+  });
+
+  it("A 发送回执挂起 → B 配对并输入新草稿 → A 迟到成功回执不写 B", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
+    const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
+    let currentHost = "host-a";
+    let sendPending = false;
+    let resolveSend: ((response: Response) => void) | null = null;
+    const pendingSend = new Promise<Response>((resolve) => {
+      resolveSend = resolve;
+    });
+
+    installSse(() => okSessions([sessionFixture()]));
+    installFetch(
+      {
+        getSessionsStatus: () => sessionsStatus.value,
+        getHost: () => hostResponse(currentHost),
+        getSend: () =>
+          sendPending
+            ? pendingSend
+            : new Response(JSON.stringify({ status: "delivered" }), {
+                status: 200,
+              }),
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    await openCardAndWaitForDetail();
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "A 发送中的草稿" } });
+    sendPending = true;
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(counters.sendWrites).toBe(1));
+
+    await invalidatePairing(sessionsStatus);
+    currentHost = "host-b";
+    await repair("host-b");
+
+    // B 打开同一会话并输入自己的草稿（旧 store 已被替换，B 的输入只落 B 的槽位）
+    await openCardAndWaitForDetail();
+    const bInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    await waitFor(() => expect(bInput.disabled).toBe(false));
+    fireEvent.change(bInput, { target: { value: "B 的新草稿" } });
+
+    await act(async () => {
+      resolveSend?.(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    expect(counters.sendWrites).toBe(1); // 只有 A 那一次；B 零写
+    expect(bInput.value).toBe("B 的新草稿");
+    expect(screen.queryByTestId("send-receipt-delivered")).toBeNull();
+  });
+
+  it("A 的历史 403 迟到 → B 已配对时不得清 B / 回配对页", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+    };
+    const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
+    let currentHost = "host-a";
+    let archivedPending = false;
+    let resolveArchived: ((response: Response) => void) | null = null;
+    const pendingArchived = new Promise<Response>((resolve) => {
+      resolveArchived = resolve;
+    });
+
+    installSse(() => okSessions([sessionFixture()]));
+    installFetch(
+      {
+        getSessionsStatus: () => sessionsStatus.value,
+        getHost: () => hostResponse(currentHost),
+        getArchived: () =>
+          archivedPending
+            ? pendingArchived
+            : new Response(JSON.stringify({ archived: [], projects: [] }), { status: 200 }),
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    archivedPending = true;
+    fireEvent.click(screen.getByTestId("history-open"));
+    expect(await screen.findByTestId("archive-workspace")).toBeTruthy();
+
+    // A 的历史请求仍挂起时设备失效 → 回配对页 → B 配对
+    await invalidatePairing(sessionsStatus);
+    currentHost = "host-b";
+    await repair("host-b");
+
+    // A 的迟到 403 返回：不得把 B 踢回配对页
+    await act(async () => {
+      resolveArchived?.(new Response(JSON.stringify({ error: "unpaired" }), { status: 403 }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(screen.queryByTestId("pin-input")).toBeNull();
+    expect(screen.queryByTestId("archive-workspace")).toBeNull();
+    expect(screen.getByTestId("board-root")).toBeTruthy();
+    expect(await screen.findByText("host-b")).toBeTruthy();
   });
 });

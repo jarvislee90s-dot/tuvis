@@ -9,7 +9,11 @@
 // 硬起硬停（osc.start() → stop(t+0.15)，中间无增益包络）——能量瞬间跳变，
 // 听感即「监护仪滴滴声」。**包络淡入淡出是去电子感的关键**，比换音符更重要。
 
-import { currentRemotePreferences, updateRemotePreferences } from "./remote-preferences";
+import {
+  currentRemotePreferences,
+  isRemotePreferencesPending,
+  updateRemotePreferences,
+} from "./remote-preferences";
 
 /** 旧持久化 key：仅作兼容镜像（新记录首次写入后为权威；旧版本/旧 key 仍可读） */
 const KEY = "mam-mobile-sound";
@@ -43,10 +47,13 @@ export function toggleSoundEnabled(): boolean {
   } catch {
     // 写失败：内存降级由 remote-preferences 兜底；兼容镜像再尝试一次
   }
-  try {
-    localStorage.setItem(KEY, next ? "on" : "off");
-  } catch {
-    // 写失败：持久化放弃，返回值已翻转
+  // F05 修复轮 1：主机身份未确认时（pending）只进内存，旧镜像不得落盘
+  if (!isRemotePreferencesPending()) {
+    try {
+      localStorage.setItem(KEY, next ? "on" : "off");
+    } catch {
+      // 写失败：持久化放弃，返回值已翻转
+    }
   }
   return next;
 }

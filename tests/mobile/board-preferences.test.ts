@@ -6,6 +6,7 @@ import {
   boardPreferencesStorageKey,
   createDefaultBoardPreferences,
   isSessionPinned,
+  isValidHostIdentity,
   loadBoardPreferences,
   moveProjectGroupTo,
   saveBoardPreferences,
@@ -170,6 +171,16 @@ describe("board-preferences 版本化载荷与存储", () => {
       "JARVIS-Mac|macos"
     );
     expect(boardHostFingerprint({ name: "WIN-BOX", platform: "windows" })).toBe("WIN-BOX|windows");
+  });
+
+  it("F05 修复轮 1：host.name/platform 必须非空才确认身份", () => {
+    expect(isValidHostIdentity({ name: "JARVIS-Mac", platform: "macos" })).toBe(true);
+    expect(isValidHostIdentity({ name: "", platform: "macos" })).toBe(false);
+    expect(isValidHostIdentity({ name: "   ", platform: "macos" })).toBe(false);
+    expect(isValidHostIdentity({ name: "JARVIS-Mac", platform: "" })).toBe(false);
+    expect(isValidHostIdentity({ name: "JARVIS-Mac" })).toBe(false);
+    expect(isValidHostIdentity(null)).toBe(false);
+    expect(isValidHostIdentity(undefined)).toBe(false);
   });
 
   it("保存后按 key 落 JSON：字段齐全、项目路径归一化并去重", () => {

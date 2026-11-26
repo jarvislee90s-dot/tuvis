@@ -15,6 +15,7 @@ import { useCallback, useState } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import { ApiError, sessionPlanFeedback } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 const MAX_FEEDBACK_CHARS = 2000;
 const SENT_DISMISS_MS = 1600;
@@ -52,8 +53,11 @@ export default function PlanFeedbackBar({
       if (busy) return;
       setBusy(true);
       setError(null);
+      const pairingEpochAtStart = currentPairingEpoch();
       try {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         const res = await sessionPlanFeedback(sessionId, action, opts);
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "failed") {
           setError(formatInvokeError(res.error, i18n.t));
           return;

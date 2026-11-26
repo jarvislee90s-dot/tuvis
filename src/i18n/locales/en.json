@@ -3216,7 +3216,10 @@
       "waitingHint": "This session is waiting for you (approval or question)",
       "blockedHint": "The conversation needs your attention (sending blocked or unconfirmed)",
       "waitingEnter": "Open conversation",
-      "backToConversation": "Back to conversation"
+      "backToConversation": "Back to conversation",
+      "hostIdentityPending": "Confirming the host identity; sessions and history will open shortly",
+      "hostIdentityUnavailable": "Host identity is unconfirmed; sessions and history are unavailable",
+      "hostIdentityRetry": "Retry"
     },
     "preview": {
       "aria": "File preview {{name}}",

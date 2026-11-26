@@ -6,7 +6,12 @@
 // 是 media 查询（跟随系统），不加声明时本模块的 classList.toggle("dark") 对手动切换
 // 完全无效（P8f 手动切换成死功能）。
 
-import { persistedRemotePreferences, updateRemotePreferences } from "./remote-preferences";
+import {
+  currentRemotePreferences,
+  isRemotePreferencesPending,
+  persistedRemotePreferences,
+  updateRemotePreferences,
+} from "./remote-preferences";
 
 export type Theme = "light" | "dark";
 
@@ -37,12 +42,24 @@ export function getInitialTheme(): Theme {
 }
 
 /**
+ * 应用主题但不落盘（F05 修复轮 1）：切 `.dark` 类并重新应用当前 UiConfig 的
+ * data-skin/font/radius（日夜两张皮肤表不同）。供「主机身份确认」使用——主题值
+ * 来自 remote-preferences 的 host 槽位，但此入口绝不写偏好/旧镜像。
+ */
+export function applyRemoteTheme(theme: Theme = currentRemotePreferences().theme): Theme {
+  const dark = theme === "dark";
+  document.documentElement.classList.toggle("dark", dark);
+  applyUiAttrs(dark);
+  return theme;
+}
+
+/**
  * 应用初始主题：把「读初始主题 → 设置 documentElement 类」收敛到一处，供 main.tsx 调用。
  * 默认参数即 getInitialTheme()（也可显式传入已算好的主题）；幂等，可重复调用。
  * 防闪白由 mobile.html 内联脚本负责（首帧前执行），此处是权威应用点。
  */
 export function applyInitialTheme(theme: Theme = getInitialTheme()): void {
-  document.documentElement.classList.toggle("dark", theme === "dark");
+  applyRemoteTheme(theme);
 }
 
 // ============================================================
@@ -204,10 +221,14 @@ export function applyTheme(theme: Theme): Theme {
   // 顺序要求：先同步偏好记录，再写旧 key/DOM。若先写 tuvis-theme，偏好模块会把
   // 它当成「无新记录时的迁移初值」，导致 update 认为值未变化而不通知设置页。
   updateRemotePreferences({ theme });
-  try {
-    localStorage.setItem(KEY, theme);
-  } catch {
-    // 写失败（隐私模式/配额）：持久化放弃，DOM 与本次会话偏好仍按选择生效
+  // F05 修复轮 1：主机身份未确认时偏好只进内存，旧镜像不得落盘（否则下一次
+  // 同 origin 的首帧会把 pending 的选择误当共享历史值）。
+  if (!isRemotePreferencesPending()) {
+    try {
+      localStorage.setItem(KEY, theme);
+    } catch {
+      // 写失败（隐私模式/配额）：持久化放弃，DOM 与本次会话偏好仍按选择生效
+    }
   }
   document.documentElement.classList.toggle("dark", theme === "dark");
   // 日夜切换后重设皮肤属性：白天/夜间消费配置里的两张不同皮肤表

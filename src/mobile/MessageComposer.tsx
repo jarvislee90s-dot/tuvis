@@ -93,6 +93,7 @@ import {
   type SendResult,
 } from "./api";
 import { ChannelBwNote } from "./FilePanel";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import {
   attachmentMarkup,
   isImageFile,
@@ -529,6 +530,8 @@ export default function MessageComposer({
   const codexRecoveryOwnerRef = useRef<{
     actionId: string;
     epoch: number;
+    /** F05 修复轮 1：配对代际（换主机/重新配对后旧人工继续回执作废） */
+    pairingEpoch: number;
     /** 共享工作区草稿版本（store 门；清正文用） */
     draftVersion: number;
     /** 组件本地草稿版本（正文 + 附件等本地变更；清附件用——附件不在共享 store） */
@@ -909,6 +912,10 @@ export default function MessageComposer({
     if (!body || sending || busy || sendInfo === null || !sendInfo.injectable) return;
     if (attachments.some((a) => a.status === "uploading")) return; // 上传中禁发（防消息先于落盘）
     setSending(true);
+    // F05 修复轮 1：配对代际在动作开始时冻结。换主机/重新配对后，旧动作的每个
+    // await 之后都不得再发写请求，也不得把迟到回执写进新主机。
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
     // S5：本次发送的代际（迟到响应作废判据；见 sendEpochRef 声明处）
     const myEpoch = ++sendEpochRef.current;
     const staleEpoch = () => sendEpochRef.current !== myEpoch;
@@ -967,8 +974,8 @@ export default function MessageComposer({
       myTimer = setTimeout(() => {
         myTimer = null;
         if (deadlineTimerRef.current?.epoch === myEpoch) deadlineTimerRef.current = null;
-        // 代际已前进（用户已开新发送）→ 本计时器作废，不碰任何状态
-        if (staleEpoch()) return;
+        // 代际已前进（用户已开新发送）或已换配对 → 本计时器作废，不碰任何状态
+        if (staleEpoch() || stalePairing()) return;
         myExpired = true;
         setSending(false);
         setReceipt({
@@ -982,6 +989,7 @@ export default function MessageComposer({
         codexRecoveryOwnerRef.current = {
           actionId,
           epoch: myEpoch,
+          pairingEpoch: pairingEpochAtStart,
           draftVersion: submittedDraftVersion,
           localDraftVersion: localSubmittedDraftVersion,
         };
@@ -1013,7 +1021,8 @@ export default function MessageComposer({
       // 只核代际不核本发预算：A 自己超时（面板已接管呈现）后其发送照常继续——
       // 既有 F6 语义（f6_probe：探测晚到 → 发送照发 → 迟到回执不覆盖面板），
       // 本发预算的写状态闸在下游回执点（myExpired）。
-      if (staleEpoch()) return;
+      // F05 修复轮 1：换配对同样作废——探测返回后绝不向 B 发写请求。
+      if (staleEpoch() || stalePairing()) return;
       setCardPresence(presence);
       if (presence === "approve") {
         setReceipt({ kind: "blocked", message: APPROVE_PRESENT_RECEIPT });
@@ -1043,8 +1052,11 @@ export default function MessageComposer({
         // [`questionAnswerErrorCopy`]（与卡内**同一函数**，两入口不漂移）。
         let res: Awaited<ReturnType<typeof sessionQuestionAnswer>>;
         try {
+          // F05：真正写请求前的最后一道配对门（探针之后可能已换主机）
+          if (stalePairing()) return;
           res = await sessionQuestionAnswer(session.id, "freeText", undefined, text);
         } catch (err) {
+          if (stalePairing()) return;
           setReceipt({
             kind: "failed",
             error: err instanceof ApiError ? questionAnswerErrorCopy(err) : String(err),
@@ -1053,8 +1065,8 @@ export default function MessageComposer({
         }
         // R7：应答返回同为异步边界——迟到结果先核归属（B 已开新发送时，A 的自由
         // 作答回执不得写入 B 的回执槽）；本发预算已到期移交呈现的同样不再写
-        //（面板是唯一呈现，回执不得覆盖）。
-        if (staleEpoch()) return;
+        //（面板是唯一呈现，回执不得覆盖）。F05：换配对后同样作废。
+        if (staleEpoch() || stalePairing()) return;
         if (myExpired) {
           // F04 修复轮 1：晚到的真实成功（key_sent）仍条件清稿，其余一律不动
           if (res.status === "key_sent") clearSubmittedDraftText(submittedDraftVersion);
@@ -1092,10 +1104,13 @@ export default function MessageComposer({
       // **actionId / fullText 已在点击时算定**（F6：预算与载荷键控见函数头）。
       // C04：「本条先发送」的越队授权已收敛到队列区（T06 按行两步确认）——composer
       // 发送不再携带 bypassPausedQueue。
+      // F05：真正写请求前再核一次配对代际（探针/状态切换之后可能已换主机）
+      if (stalePairing()) return;
       const res = await sessionSend(session.id, fullText, forceQueue ? true : undefined, actionId);
       // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
-      // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）
-      if (staleEpoch()) return;
+      // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）。
+      // F05：换配对后同样作废（迟到回执不得写 B 的草稿/回执）。
+      if (staleEpoch() || stalePairing()) return;
       if (myExpired) {
         // F04 修复轮 1：30 秒预算到期后，晚到的**真实成功/受理**回执仍只做共享
         // 条件清稿（版本相等才清，等待期/重挂后的新稿保留）；UI 回执与待确认
@@ -1166,6 +1181,7 @@ export default function MessageComposer({
           codexRecoveryOwnerRef.current = {
             actionId: res.receipt.actionId,
             epoch: myEpoch,
+            pairingEpoch: pairingEpochAtStart,
             draftVersion: submittedDraftVersion,
             localDraftVersion: localSubmittedDraftVersion,
           };
@@ -1212,8 +1228,9 @@ export default function MessageComposer({
       }
     } catch (e) {
       // S5/F6：代际已前进（新发送已开）或本次预算已到期移交面板的迟到异常，
-      // 一律作废不回写（计时器清理解释权在 finally，按闭包归属）
-      if (staleEpoch()) return;
+      // 一律作废不回写（计时器清理解释权在 finally，按闭包归属）。
+      // F05：换配对后同样作废（旧发送异常不得写 B）。
+      if (staleEpoch() || stalePairing()) return;
       if (myExpired) return;
       if (e instanceof ApiError) {
         // S5 分诊：Codex 路径上**非确定性失败**（网络层/5xx/408——代理可能在服务端
@@ -1233,6 +1250,7 @@ export default function MessageComposer({
           codexRecoveryOwnerRef.current = {
             actionId: armedCodexActionId,
             epoch: myEpoch,
+            pairingEpoch: pairingEpochAtStart,
             draftVersion: submittedDraftVersion,
             localDraftVersion: localSubmittedDraftVersion,
           };
@@ -1265,6 +1283,7 @@ export default function MessageComposer({
         codexRecoveryOwnerRef.current = {
           actionId: armedCodexActionId,
           epoch: myEpoch,
+          pairingEpoch: pairingEpochAtStart,
           draftVersion: submittedDraftVersion,
           localDraftVersion: localSubmittedDraftVersion,
         };
@@ -1277,7 +1296,7 @@ export default function MessageComposer({
       // 碰不到新动作的计时器。sending 同理归当前发送所有：代际已前进的迟到
       // finally 不得关掉新动作的转圈。
       clearMyDeadline();
-      if (!staleEpoch()) setSending(false);
+      if (!staleEpoch() && !stalePairing()) setSending(false);
     }
   }, [
     text,
@@ -1331,7 +1350,8 @@ export default function MessageComposer({
       if (
         owner === null ||
         owner.actionId !== info.originalActionId ||
-        owner.epoch !== sendEpochRef.current
+        owner.epoch !== sendEpochRef.current ||
+        !isPairingEpochCurrent(owner.pairingEpoch)
       ) {
         return;
       }
@@ -1389,6 +1409,7 @@ export default function MessageComposer({
         codexRecoveryOwnerRef.current = {
           actionId: info.successorActionId,
           epoch: sendEpochRef.current,
+          pairingEpoch: owner.pairingEpoch,
           draftVersion: owner.draftVersion,
           localDraftVersion: owner.localDraftVersion,
         };

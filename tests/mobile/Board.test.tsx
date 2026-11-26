@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import Board from "@/mobile/Board";
 import { applyInitialTheme } from "@/mobile/theme";
 import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { MockEventSource } from "./eventSourceMock";
 import type { Session, SessionsResponse, TransitionEvent } from "@/types/session";
 
@@ -723,6 +724,35 @@ describe("Board 页头品牌行", () => {
     expect(screen.getByText("0 个会话")).toBeInTheDocument();
   });
 
+  it("F05 修复轮 1：/host 失败有限重试，耗尽后可显式重试恢复身份", async () => {
+    installSse(okSessions(0));
+    let hostAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") {
+          hostAttempts += 1;
+          if (hostAttempts <= 3) throw new TypeError("network down");
+          return okHost(["claude"]);
+        }
+        return new Response(JSON.stringify(okSessions(0)), { status: 200 });
+      })
+    );
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+    await advance(0); // 第 1 次失败 → 1.2s 后第 2 次
+    expect(screen.queryByTestId("host-identity-failed")).toBeNull();
+    await advance(1200); // 第 2 次失败 → 1.2s 后第 3 次
+    await advance(1200); // 第 3 次失败 → 判定失败
+    expect(screen.getByTestId("host-identity-failed")).toBeTruthy();
+
+    // 显式重试：第 4 次成功 → 原因条消失、品牌行出现
+    fireEvent.click(screen.getByTestId("host-identity-retry"));
+    await advance(0);
+    expect(screen.queryByTestId("host-identity-failed")).toBeNull();
+    expect(screen.getByText("JARVIS-Mac")).toBeInTheDocument();
+    expect(hostAttempts).toBe(4);
+  });
+
   it("host 403（设备失效）：不回调 onUnpaired——设备有效性只以会话数据通道的 403 为准", async () => {
     installSse(okSessions(0));
     vi.stubGlobal(
@@ -735,6 +765,30 @@ describe("Board 页头品牌行", () => {
     );
     const onUnpaired = vi.fn();
     render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
+    await advance(0);
+    expect(onUnpaired).not.toHaveBeenCalled();
+  });
+
+  it("F05 修复轮 1：旧配对的 403 迟到不得判废当前配对（epoch 已变）", async () => {
+    resetPairingEpochForTests();
+    const sessions = deferred<Response>();
+    vi.stubGlobal("EventSource", undefined); // 立即降级轮询 → 发起 tick 请求
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude"]) : sessions.promise
+      )
+    );
+    const onUnpaired = vi.fn();
+    render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
+    await advance(0); // tick 已发出，/sessions 挂起
+
+    // A 请求在途时进入 B 配对代际
+    advancePairingEpoch();
+    await act(async () => {
+      sessions.resolve(new Response(JSON.stringify({ error: "unpaired" }), { status: 403 }));
+      await Promise.resolve();
+    });
     await advance(0);
     expect(onUnpaired).not.toHaveBeenCalled();
   });

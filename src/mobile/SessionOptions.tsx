@@ -29,6 +29,7 @@ import {
   type ModeGroupView,
   type SessionModeView,
 } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import type { CollaborationMode, SelectionView } from "@/lib/api/zcodeControl";
 import { modeGroups } from "./ModeBar";
 
@@ -1417,10 +1418,12 @@ export function TerminalSessionOptions({
     changes: readonly SessionOptionChange[]
   ): Promise<readonly SessionOptionWriteOutcome[]> => {
     const requestSession = session.id;
+    const pairingEpochAtStart = currentPairingEpoch();
     setBusy(true);
     const outcomes: SessionOptionWriteOutcome[] = [];
     try {
       for (const change of changes) {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
         const group = (view?.groups ?? []).find(
           (candidate: ModeGroupView) => candidate.id === change.key
         );
@@ -1434,6 +1437,7 @@ export function TerminalSessionOptions({
         }
         try {
           const result = await sessionModeSwitch(requestSession, change.value as MamMode, group.id);
+          if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
           if (!aliveRef.current || sessionRef.current !== requestSession) return [];
           if (result.status === "key_sent") {
             outcomes.push({

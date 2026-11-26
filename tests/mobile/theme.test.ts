@@ -202,50 +202,44 @@ describe("mobile theme：mobile.html 内联脚本与 mobile.css 策略一致性"
     expect(css).toContain("@custom-variant dark (&:where(.dark, .dark *));");
   });
 
-  it("内联脚本与 theme.ts 默认分支逐例同源（saved 优先 > 系统偏好 > 默认 dark）", () => {
-    // 用例限定在「应用自身可写入的值」（light / dark / 无值）：两处写路径
-    // （theme.ts toggleTheme 与本脚本）只会产生这三种状态。
-    // 已知且可接受的边界差异（brief 明文要求内联脚本逐字落，不得改动）：
-    // localStorage 被外部写入非法值（如 "blue"）时，内联脚本走 else 落到 dark
-    // （`!t` 对非空字符串为 false），theme.ts 则把非法值当未设置、回落系统偏好。
-    // 影响 = 首帧暗一帧后由 main.tsx 的 applyInitialTheme 立即校正，且应用自身
-    // 产生不出该状态；已在 task-4-report.md 记录为已知边界。
+  it("内联脚本只按系统偏好（F05：不读跨主机的全局 tuvis-theme）", () => {
+    // F05 修复轮 1：同一浏览器换主机时，全局 tuvis-theme 可能是上一台主机的值，
+    // 不得决定首帧；保存值即使存在也应被忽略，主机专属主题由 main/App 后校正。
     const cases: Array<{ saved: string | null; prefersLight: boolean }> = [
       { saved: "light", prefersLight: false },
       { saved: "dark", prefersLight: true },
-      { saved: null, prefersLight: true },
+      { saved: "light", prefersLight: true },
       { saved: null, prefersLight: false },
     ];
     for (const { saved, prefersLight } of cases) {
-      // 内联脚本（首帧防闪白）结果
       localStorage.clear();
       document.documentElement.classList.remove("dark");
       if (saved !== null) localStorage.setItem("tuvis-theme", saved);
       installMatchMedia(prefersLight);
       runInlineScript();
-      const inlineDark = document.documentElement.classList.contains("dark");
-      // theme.ts（权威应用点）结果
-      localStorage.clear();
-      document.documentElement.classList.remove("dark");
-      if (saved !== null) localStorage.setItem("tuvis-theme", saved);
-      installMatchMedia(prefersLight);
-      applyInitialTheme();
-      const themeTsDark = document.documentElement.classList.contains("dark");
       expect(
-        { saved, prefersLight, inlineDark },
-        `内联脚本与 theme.ts 对 ${JSON.stringify({ saved, prefersLight })} 的判定应一致`
-      ).toEqual({ saved, prefersLight, inlineDark: themeTsDark });
+        document.documentElement.classList.contains("dark"),
+        `内联脚本对 prefersLight=${prefersLight} / saved=${String(saved)} 应只按系统偏好`
+      ).toBe(!prefersLight);
     }
   });
 
-  it("内联脚本 catch 分支：localStorage 抛错（隐私模式）时回退 dark", () => {
+  it("内联脚本 catch 分支：matchMedia 抛错（隐私模式）时回退 dark", () => {
     document.documentElement.classList.remove("dark");
-    const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("SecurityError");
+    const original = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: () => {
+        throw new Error("SecurityError");
+      },
     });
-    runInlineScript();
-    expect(document.documentElement.classList.contains("dark")).toBe(true);
-    spy.mockRestore();
+    try {
+      runInlineScript();
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+    } finally {
+      window.matchMedia = original;
+    }
   });
 
   it("body 底色双态：消费语义 Token --pg（2026-10-05 改版，不再硬编码 slate 黑底）", () => {

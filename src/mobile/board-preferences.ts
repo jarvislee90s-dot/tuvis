@@ -58,7 +58,19 @@ export interface BoardPreferencesLoad {
 
 /** 配对主机指纹：name + platform；不含 bootId（每次应用重启都会变）。 */
 export function boardHostFingerprint(host: { name: string; platform: string }): string {
-  return `${host.name}|${host.platform}`;
+  return `${host.name.trim()}|${host.platform.trim()}`;
+}
+
+/** F05：主机身份必须 name/platform 均为非空字符串才可确认（异常/旧版载荷不猜） */
+export function isValidHostIdentity(host: unknown): host is { name: string; platform: string } {
+  if (typeof host !== "object" || host === null) return false;
+  const candidate = host as { name?: unknown; platform?: unknown };
+  return (
+    typeof candidate.name === "string" &&
+    candidate.name.trim().length > 0 &&
+    typeof candidate.platform === "string" &&
+    candidate.platform.trim().length > 0
+  );
 }
 
 /** 首次/主机未知时的内存默认值：与 T03 默认一致（按时间 + 完整卡片）。 */

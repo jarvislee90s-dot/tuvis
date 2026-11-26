@@ -12,6 +12,7 @@ import {
   type ModeGroupView,
   type SessionModeView,
 } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 模式栏（批次丙 T6；批次丁 T4 扩二维与回读全开）。
  *
@@ -69,11 +70,14 @@ export default function ModeBar({ session }: { session: { id: string } }) {
       setBusy(true);
       setError(null);
       setReceipt(null);
+      const pairingEpochAtStart = currentPairingEpoch();
       try {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         // 旧后端（无 groups 字段）回落出来的那组是前端**合成的**——它的 id 不是
         // 后端给的，故不带 `group` 发（后端按 target 自行归组，与旧调用逐字一致）
         const g = hasServerGroups ? group : undefined;
         const res = await sessionModeSwitch(session.id, target, g);
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "key_sent") {
           if (res.verified) {
             // 回读命中：回执 + 重拉一次 GET 刷新显示（**不拿回执字段去改本地状态**：

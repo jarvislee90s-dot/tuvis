@@ -28,6 +28,7 @@ import {
 } from "./codexIpcApi";
 import { groupIdentityKey, type GroupDisplayView } from "./codexQuestionSkipApi";
 import { ApiError } from "./api";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import {
   commitDraftEnvelope,
   convertDraftEnvelope,
@@ -494,12 +495,14 @@ export default function AsyncQuestionGroupCard({
       const timeout = new Promise<"timeout">((resolve) => {
         window.setTimeout(() => resolve("timeout"), VERIFY_TIMEOUT_MS);
       });
+      const pairingEpochAtStart = currentPairingEpoch();
       const stale = () =>
         !aliveRef.current ||
         seq !== verifySeqRef.current ||
         submitEpochRef.current !== epoch ||
         actionIdRef.current !== actionId ||
-        retiredActionsRef.current.has(actionId);
+        retiredActionsRef.current.has(actionId) ||
+        !isPairingEpochCurrent(pairingEpochAtStart);
       try {
         const result = await Promise.race([
           verifyCodexAction(actionId, controller.signal),
@@ -610,8 +613,14 @@ export default function AsyncQuestionGroupCard({
     }));
     const ack = answered.filter((q) => confirmedSet.has(q.questionKey)).map((q) => q.questionKey);
     const startedAt = Date.now();
-    const stale = () => !aliveRef.current || submitEpochRef.current !== epoch;
+    const pairingEpochAtStart = currentPairingEpoch();
+    const stale = () =>
+      !aliveRef.current ||
+      submitEpochRef.current !== epoch ||
+      !isPairingEpochCurrent(pairingEpochAtStart);
     try {
+      // F05 修复轮 1：真正写请求前再核配对代际（点击后可能已换主机）
+      if (stale()) return;
       const r = await answerCodexAsyncGroup({
         sessionId,
         actionId,

@@ -3216,7 +3216,10 @@
       "waitingHint": "当前会话正在等待你处理（批准或答题）",
       "blockedHint": "对话发送需要你处理（当前不可发送或结果待确认）",
       "waitingEnter": "进入对话",
-      "backToConversation": "返回对话"
+      "backToConversation": "返回对话",
+      "hostIdentityPending": "正在确认主机身份，请稍后可打开会话或历史",
+      "hostIdentityUnavailable": "主机身份未确认，暂不能打开会话或历史",
+      "hostIdentityRetry": "重试"
     },
     "preview": {
       "aria": "文件预览 {{name}}",

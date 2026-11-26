@@ -58,12 +58,14 @@ import {
   boardHostFingerprint,
   createDefaultBoardPreferences,
   isSessionPinned,
+  isValidHostIdentity,
   loadBoardPreferences,
   moveProjectGroupTo,
   saveBoardPreferences,
   togglePinnedSession,
   type BoardPreferences,
 } from "./board-preferences";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { ToolIcon } from "@/components/common/ToolIcon";
 import {
   directionKey,
@@ -73,6 +75,9 @@ import {
 import type { AgentType, Session, SessionsResponse, TransitionEvent } from "@/types/session";
 
 const POLL_MS = 3000;
+/** F05 修复轮 1：/host 身份载荷的有限重试（一次失败不得让整次挂载永久点不开） */
+const HOST_FETCH_ATTEMPTS = 3;
+const HOST_RETRY_DELAY_MS = 1200;
 
 /** 状态徽标淡底彩字（参考稿 01，2026-10-05 改版）：三色语义与 STATUS_COLOR_KIND
  *  同源（红=等待操作 / 黄=运行·思考·压缩 / 绿=完成·空闲），裸圆点退役 */
@@ -200,8 +205,9 @@ export const BOARD_COMPACT_HEADER_WIDTH_PX = 480;
 interface BoardProps {
   /** 首次成功拉到数据时回调（一次）：探测成功信号，App 由此把 paired null→true（已配对设备免重配） */
   onPaired: () => void;
-  /** 收到 403（设备失效）时回调：App 切回配对页 */
-  onUnpaired: () => void;
+  /** 收到 403（设备失效）时回调：App 切回配对页。F05 修复轮 1：携带发起请求时
+   *  捕获的 pairingEpoch；App 只接受当前代际的回调（B 配对后 A 的迟到 403 作废）。 */
+  onUnpaired: (epoch: number) => void;
   /** F05：/host 载荷到达后上报主机指纹（`name|platform`）。App 用它把工作区与
    *  远程偏好切到「origin + 已核实主机身份」的 scope；未上报前不得恢复旧状态 */
   onHostIdentity?: (fingerprint: string) => void;
@@ -239,6 +245,10 @@ export default function Board({
   // 失败口径（与轮询不同）：拉取失败 / 403 一律静默降级为不显示——设备有效性只以
   // 会话拉取的 403 为准，品牌行只是展示层，不参与配对状态机
   const [host, setHost] = useState<HostPayload["host"] | null>(null);
+  /** F05 修复轮 1：/host 重试耗尽（或载荷非法）→ 显示可见原因与显式重试入口 */
+  const [hostFailed, setHostFailed] = useState(false);
+  /** 显式重试计数：递增触发 /host effect 重跑（有限自动重试后仍失败时可用） */
+  const [hostRetryNonce, setHostRetryNonce] = useState(0);
   /** F05：主机身份上报回调放 ref——/host effect 只随挂载跑一次，父层若传入
    *  非稳定引用也不得触发重复拉取。 */
   const onHostIdentityRef = useRef(onHostIdentity);
@@ -549,10 +559,12 @@ export default function Board({
   const refreshAfterArchiveActions = useCallback(() => {
     const requestGeneration = ++responseGenerationRef.current;
     const dataRevision = dataRevisionRef.current;
+    const epochAtRequest = currentPairingEpoch();
     startEventsRef.current();
     void (async () => {
       try {
         const snapshot = await fetchSessions<SessionsResponse>();
+        if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
         if (
           requestGeneration !== responseGenerationRef.current ||
           dataRevision !== dataRevisionRef.current
@@ -560,14 +572,14 @@ export default function Board({
           return;
         }
         if (snapshot === null) {
-          onUnpaired();
+          onUnpaired(epochAtRequest);
           return;
         }
         notifyPairedOnce();
         reconcileConfirmedArchives(snapshot);
         commitData(snapshot, true);
       } catch {
-        setLoadError(true);
+        if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
       }
     })();
   }, [commitData, notifyPairedOnce, onUnpaired, reconcileConfirmedArchives]);
@@ -648,8 +660,10 @@ export default function Board({
     inFlightRef.current = true;
     const requestGeneration = responseGenerationRef.current;
     const dataRevision = dataRevisionRef.current;
+    const epochAtRequest = currentPairingEpoch();
     try {
       const s = await fetchSessions<SessionsResponse>();
+      if (!isPairingEpochCurrent(epochAtRequest)) return; // 旧配对迟到响应
       if (
         requestGeneration !== responseGenerationRef.current ||
         dataRevision !== dataRevisionRef.current
@@ -657,7 +671,7 @@ export default function Board({
         return;
       }
       if (s === null) {
-        onUnpaired(); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
+        onUnpaired(epochAtRequest); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
         return;
       }
       notifyPairedOnce();
@@ -665,7 +679,7 @@ export default function Board({
       commitData(s, true);
     } catch {
       // 网络异常：保持上次数据与上次时钟，仅提示重试中
-      setLoadError(true);
+      if (isPairingEpochCurrent(epochAtRequest)) setLoadError(true);
     } finally {
       inFlightRef.current = false; // 无论成败都放行下一拍
     }
@@ -752,28 +766,47 @@ export default function Board({
     };
   }, []);
 
-  // 品牌行数据：挂载时拉一次（host 信息不变，无需轮询；失败静默，见 state 注释）。
-  // enabledTools（P8d 受管名单）与 installedTools（P1-9 安装探测）随同一载荷更新
-  // ——host 拉取失败时保持 null，chips 收敛为「全部」，与品牌行同口径静默降级。
+  // 品牌行数据：挂载时拉 /host（host 信息运行期不变）；F05 修复轮 1 增加有限
+  // 自动重试（HOST_FETCH_ATTEMPTS 次）+ 耗尽后的显式重试入口——主机身份不可确认
+  // 时 App 会保守禁止打开会话/历史，一次网络抖动不得让整次挂载永久不可用。
+  // enabledTools（P8d 受管名单）与 installedTools（P1-9 安装探测）随同一载荷更新。
   // 三终端语言自适应：同一载荷的 C-4 两字段（desktopLanguage / manualLanguage）在
   // 此做**连接时语言重评估**（手动记录 > 桌面当前 > 浏览器兜底，U2 连接时跟随）；
   // fetchConnectPayload 在请求发出时钉住代数——在途期间用户手动切换的话，迟到的
   // 响应属过期账面，重评估整体忽略（I1：不得回翻刚做的手动选择）。
-  // 拉取失败（403/网络）不调重评估——启动时的浏览器归流语言继续生效（M2 fail-open）
+  // 拉取失败（403/网络）不调重评估——启动时的浏览器归流语言继续生效（M2 fail-open）。
+  // 身份门：payload.host 必须 name/platform 非空才上报；否则按失败重试（不猜指纹）。
   useEffect(() => {
     let alive = true;
-    void fetchConnectPayload<HostPayload>()
-      .then(({ generation, payload }) => {
-        if (alive && payload !== null) {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRetry = (remaining: number) => {
+      if (!alive) return;
+      if (remaining <= 1) {
+        setHostFailed(true);
+        return;
+      }
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        attempt(remaining - 1);
+      }, HOST_RETRY_DELAY_MS);
+    };
+    const attempt = (remaining: number) => {
+      setHostFailed(false);
+      void fetchConnectPayload<HostPayload>()
+        .then(({ generation, payload }) => {
+          if (!alive) return;
+          // 403（payload=null）或 host 字段缺失/空串：本次不确认身份，进入重试
+          if (payload === null || !isValidHostIdentity(payload.host)) {
+            scheduleRetry(remaining);
+            return;
+          }
           applyConnectLanguage(payload, generation);
           setEnabledTools(new Set(payload.enabledTools));
           // 缺字段（旧版后端）透传 null——「不猜」契约：null = 名单未知（四工具全可
           // 点），不得当空集（会误显全灰「未安装」）
           setInstalledTools(payload.installedTools ? new Set(payload.installedTools) : null);
-          // 旧/异常载荷可能缺 host：不猜指纹、不装载偏好（早先的内存动作保留），
-          // 绝不让 boardHostFingerprint(undefined) 抛错并被 catch 误当成网络异常
-          if (!payload.host) return;
           setHost(payload.host);
+          setHostFailed(false);
           // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
           // /host 到达前用户的早动作字段——host 晚到不得吞掉刚切的排序/密度/置顶。
           const fingerprint = boardHostFingerprint(payload.host);
@@ -806,15 +839,18 @@ export default function Board({
           if (hadEarlyActions && loaded.canPersist) {
             saveBoardPreferences(fingerprint, merged);
           }
-        }
-      })
-      .catch(() => {
-        /* 网络异常：品牌行静默不显示，chips 保持「全部」 */
-      });
+        })
+        .catch(() => {
+          // 网络异常：进入有限重试；耗尽后显示原因 + 显式重试入口
+          if (alive) scheduleRetry(remaining);
+        });
+    };
+    attempt(HOST_FETCH_ATTEMPTS);
     return () => {
       alive = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
-  }, []);
+  }, [hostRetryNonce]);
 
   // T03/T04 投影：工具过滤（既有）→ 排序/分组/置顶纯函数。排序/密度/置顶/组序切换
   // 只重算这份内存视图，不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
@@ -1587,6 +1623,26 @@ export default function Board({
           </button>
         </span>
       </header>
+
+      {hostFailed && (
+        <div
+          data-testid="host-identity-failed"
+          role="status"
+          className="mb-3 flex items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <span className="min-w-0 flex-1">
+            {i18n.t("mobile.workspace.hostIdentityUnavailable")}
+          </span>
+          <button
+            type="button"
+            data-testid="host-identity-retry"
+            onClick={() => setHostRetryNonce((n) => n + 1)}
+            className="shrink-0 rounded-full border border-amber-500/40 bg-[var(--cbg)] px-2.5 py-1 text-[var(--tx)]"
+          >
+            {i18n.t("mobile.workspace.hostIdentityRetry")}
+          </button>
+        </div>
+      )}
 
       {loadError && (
         <p className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
