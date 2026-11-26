@@ -188,6 +188,27 @@ pub fn init(conn: &Connection) {
             recovery_reason       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_inject_queue_session ON inject_queue(session_id, id);
+        -- R02（2026-11-26 第二轮 review 修复）：**跨进程接力屏障**（每会话至多一行）。
+        -- 语义 = 「本会话已派发 item_id 这一条，下一个自动接力必须等它开启的回合自然
+        -- 结束」。进程重启后从本表恢复内存闸门——没有它，重启会把「B 已派出但还没观察
+        -- 到 B 的回合起跑」忘掉，在同一个可输入快照上把 C 提前派出去。
+        --
+        -- phase：
+        --   awaiting_turn_start = 派发已落账，但尚未观察到该条开启的回合起跑
+        --                         （任何自动唤醒路径都不得派后继）；
+        --   awaiting_terminal   = 已观察到该条回合起跑（派发提交之后启动的扫描派生的
+        --                         运行事件），等它的自然终态（当前口径 = 可输入态 +
+        --                         无编号选项对话框；Waiting 的收紧属 R03）才放行下一条。
+        -- dispatch_scan_epoch = 最近一次派发提交时的 scan_bus 扫描纪元边界（F01 语义：
+        --   running/terminal 事件必须严格晚于它，才算「该条派发之后」的证据）。
+        -- updated_at = 最后一次写入的墙钟毫秒（只作运维观察，不参与任何判定）。
+        CREATE TABLE IF NOT EXISTS inject_relay_barriers (
+            session_id          TEXT PRIMARY KEY,
+            item_id             INTEGER NOT NULL,
+            phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+            dispatch_scan_epoch INTEGER NOT NULL,
+            updated_at          INTEGER NOT NULL
+        );
         -- ===== Codex Desktop IPC：持久动作账本 =====
         -- 每个远程控制动作（普通消息/两类审批/阻塞问答）一行，FIFO 按 seq（AUTOINCREMENT，
         -- 不按毫秒时间戳/随机 UUID）；state ∈ queued/reserved/accepted/rejected/unknown/cancelled。

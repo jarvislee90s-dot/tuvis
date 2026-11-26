@@ -10,6 +10,7 @@ pub(crate) mod codex_question_display;
 pub mod extension;
 pub mod heartbeat_seen;
 pub mod inject_queue;
+pub mod inject_relay_barrier;
 pub mod preset;
 pub mod question_wait;
 pub mod resource_binding;

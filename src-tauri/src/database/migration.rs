@@ -304,6 +304,22 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             format!("MIGRATE_INJECT_QUEUE_DISPATCH_TOKEN_FAIL: 补 dispatch_token 列失败: {e}")
         })?;
     }
+    // R02（2026-11-26 第二轮 review 修复）：**跨进程接力屏障表**。老库完全没有这张表
+    // ——建表必须幂等可重入（`IF NOT EXISTS`），且不依赖 inject_queue 是否存在
+    // （两表相互独立；缺队列表时屏障无行可指，但建空表无害）。
+    // 老库升级后屏障表为空 = 「无在途接力」——与旧语义一致：下一个可输入态由启动
+    // 对账按当时快照重新判定（本任务**不放宽**这一行为，只是不再把已派出但未观测
+    // 回合的记录丢在重启里）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inject_relay_barriers (
+             session_id          TEXT PRIMARY KEY,
+             item_id             INTEGER NOT NULL,
+             phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+             dispatch_scan_epoch INTEGER NOT NULL,
+             updated_at          INTEGER NOT NULL
+         );",
+    )
+    .map_err(|e| format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 建接力屏障表失败: {e}"))?;
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。
@@ -2407,5 +2423,48 @@ mod b1_hint_migration_tests {
         assert_eq!(pending, 1, "迁移后老行必须仍是可自动派发的 pending");
         // 幂等：再跑一次不报错
         migrate(&conn).unwrap();
+    }
+
+    /// **R02：老库完全没有 `inject_relay_barriers` → migrate 幂等建表；新表为空
+    /// （= 无在途接力，旧语义：下一个可输入态由启动对账重新判定）。**
+    ///
+    /// 为什么必须用 `IF NOT EXISTS` 而不是 `ALTER`：这是**新表**而非补列。老库升级后
+    /// 空表完全等价于旧行为（屏障只影响「已派出但未观测回合」的窗口），不会卡住任何
+    /// 历史排队行。
+    #[test]
+    fn inject_relay_barriers_migration_creates_table_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        conn.execute_batch("DROP TABLE inject_relay_barriers;")
+            .unwrap();
+        assert!(
+            !table_exists(&conn, "inject_relay_barriers"),
+            "夹具必须先退回老库形状（无屏障表）"
+        );
+        migrate(&conn).unwrap();
+        assert!(
+            table_exists(&conn, "inject_relay_barriers"),
+            "migrate 必须给老库建出接力屏障表"
+        );
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM inject_relay_barriers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "新表初始为空（无在途接力）");
+        // phase 约束在建表时就生效（不是靠调用方自觉）
+        assert!(
+            conn.execute(
+                "INSERT INTO inject_relay_barriers
+                     (session_id, item_id, phase, dispatch_scan_epoch, updated_at)
+                 VALUES ('s1', 1, 'bogus_phase', 0, 0)",
+                [],
+            )
+            .is_err(),
+            "非法 phase 必须被 CHECK 拒绝"
+        );
+        // 幂等：再跑一次不报错
+        migrate(&conn).unwrap();
+        assert!(table_exists(&conn, "inject_relay_barriers"));
     }
 }
