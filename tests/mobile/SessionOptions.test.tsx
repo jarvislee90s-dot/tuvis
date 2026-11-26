@@ -1148,6 +1148,68 @@ describe("SessionOptions：终端适配器", () => {
     expect(status).toHaveTextContent("终端有待决对话框");
   });
 
+  it("F09：可用性上报——有可显示选项 true，disabled/无选项 false", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode")) return json(codexView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const seen: boolean[] = [];
+    const first = render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await screen.findByTestId("session-options-summary");
+    expect(seen.at(-1)).toBe(true);
+    first.unmount();
+
+    // disabled（App 形态）：不上报加载中，直接 false
+    const disabledSeen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "codex", title: "修复登录" }}
+        disabled
+        onAvailabilityChange={(available) => disabledSeen.push(available)}
+      />
+    );
+    await waitFor(() => expect(disabledSeen.at(-1)).toBe(false));
+  });
+
+  it("F09：/session-mode 无可用机制（structure=none）→ 上报 false", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          return json({
+            tool: "zcode",
+            current: null,
+            currentLabel: null,
+            readback: false,
+            switchKind: "unsupported",
+            structure: "none",
+            groups: [],
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    const seen: boolean[] = [];
+    render(
+      <TerminalSessionOptions
+        session={{ id: SID, agentType: "zcode" }}
+        onAvailabilityChange={(available) => seen.push(available)}
+      />
+    );
+    await waitFor(() => expect(seen.at(-1)).toBe(false));
+    expect(screen.queryByTestId("session-options")).toBeNull();
+  });
+
   it("终端写入错误分类：网络/5xx 为未知，明确拒绝为失败", () => {
     expect(classifyTerminalModeWriteError(new ApiError(null, "network down"))).toBe("unknown");
     expect(classifyTerminalModeWriteError(new ApiError(503, "server error"))).toBe("unknown");

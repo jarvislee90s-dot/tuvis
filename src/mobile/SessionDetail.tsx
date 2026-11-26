@@ -649,6 +649,22 @@ export default function SessionDetail({
     // 换会话即失效（等新 composer 的 send-info 重报；undefined = 不猜）
     setCodexSendGate(undefined);
   }, [session.id]);
+  // F09：会话选项工具带可用性（TerminalSessionOptions 上报；按 sessionId 归属，
+  // 换会话自动回到 null＝未知）。裁决：未知按「可能有」处理 → 不渲染旧 ModeBar
+  // （否则开页先闪一条旧模式条再被工具带顶掉，正是本项要消除的双入口观感）；
+  // false（工具带无选项/不可用）→ 旧 ModeBar 作为唯一入口降级保留。
+  const [sessionOptionsAvailability, setSessionOptionsAvailability] = useState<{
+    sessionId: string;
+    available: boolean;
+  } | null>(null);
+  const sessionOptionsAvailable =
+    sessionOptionsAvailability !== null && sessionOptionsAvailability.sessionId === session.id
+      ? sessionOptionsAvailability.available
+      : null;
+  const handleSessionOptionsAvailabilityChange = useCallback(
+    (available: boolean) => setSessionOptionsAvailability({ sessionId: session.id, available }),
+    [session.id]
+  );
   // F8/R6：send-info 外部刷新信号——三类**后端真实状态变化**都推进此 tick，
   // composer 据此事件驱动重拉（不做时刻轮询、不引 Tauri channel）：
   // ① 同页打断受理/恢复队列（CodexQueuePanel 的 onQueueStateChanged）；
@@ -2732,7 +2748,12 @@ export default function SessionDetail({
           观察台 T5：chip 改纯展示，名单由上方 subagentList 单一数据源下发
           （拉取不再自持），点击直达详情对话框（§二.4）。 */}
       <div data-testid="status-row" className="flex flex-wrap items-center gap-2">
-        {!appForm && <ModeBar key={`mode-${session.id}`} session={session} />}
+        {/* F09：通用终端的会话选项已由 composer 工具带承载（可用/未知时）→ 不再
+            叠加旧可操作模式条；仅当工具带明确不可用/无选项时保留 ModeBar 作为
+            唯一旧入口。ZCode 无工具带、App 形态走原生控件，两者行为不变。 */}
+        {!appForm && (isZcodeSession || sessionOptionsAvailable === false) && (
+          <ModeBar key={`mode-${session.id}`} session={session} />
+        )}
         {session.status !== "finished" && (
           <SubagentChips
             key={`subagents-${session.id}`}
@@ -2780,6 +2801,7 @@ export default function SessionDetail({
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}
         showSessionOptions
+        onSessionOptionsAvailabilityChange={handleSessionOptionsAvailabilityChange}
       />
     );
 

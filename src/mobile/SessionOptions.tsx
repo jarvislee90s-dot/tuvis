@@ -1332,6 +1332,7 @@ export default function SessionOptionsSlot({
 export function TerminalSessionOptions({
   session,
   disabled = false,
+  onAvailabilityChange,
 }: {
   session: {
     id: string;
@@ -1340,6 +1341,11 @@ export function TerminalSessionOptions({
     projectName?: string;
   };
   disabled?: boolean;
+  /** F09：工具带可用性上报（父层据此收起旧 ModeBar，保证手机上只有一套会话
+   *  选项入口）。disabled / 无选项 = false，有可显示选项 = true；**加载中不裁决**
+   *  （父层以 null 表示未知，同样不渲染旧条，避免两套入口来回闪）。可选参数，
+   *  缺省零行为变化。 */
+  onAvailabilityChange?: (available: boolean) => void;
 }) {
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
@@ -1408,6 +1414,14 @@ export function TerminalSessionOptions({
   const options = projectTerminalModeOptions(view, {
     questionPending: view?.questionPending,
   });
+
+  // F09：可用性上报。disabled 立即算不可用；普通加载中（ready=false）不猜——
+  // 父层保持 null（未知＝不渲染旧 ModeBar）；就绪后按「有无可显示选项」裁决。
+  const available = !disabled && ready && options.length > 0;
+  useEffect(() => {
+    if (!disabled && !ready) return;
+    onAvailabilityChange?.(available);
+  }, [available, disabled, ready, onAvailabilityChange]);
 
   if (disabled || !ready || options.length === 0) return null;
 

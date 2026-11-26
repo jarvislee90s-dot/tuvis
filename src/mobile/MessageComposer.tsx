@@ -175,6 +175,9 @@ interface MessageComposerProps {
   /** T08：是否在输入区工具带挂载「会话选项」槽（生产入口由 SessionDetail 开启；
    *  缺省 false 保持旧嵌入方零新增请求/零布局变化）。 */
   showSessionOptions?: boolean;
+  /** F09：会话选项工具带可用性透传（仅在 showSessionOptions 挂载工具带时有效）。
+   *  SessionDetail 据此决定工具带不可用/无选项时是否回退旧 ModeBar。 */
+  onSessionOptionsAvailabilityChange?: (available: boolean) => void;
   /** H12：Desktop(App) 形态禁用终端审批/问答探针（App 发送期间零 TUI 请求）。 */
   disableTerminalProbes?: boolean;
   /** T05：页面共享停止控制器（SessionDetail 持有单例，composer/队列面板共用——
@@ -449,6 +452,7 @@ export default function MessageComposer({
   draftVersion,
   onClearSubmittedDraft,
   showSessionOptions = false,
+  onSessionOptionsAvailabilityChange,
 }: MessageComposerProps) {
   // 可用性：sendInfo=null 且未就绪 → 不渲染（加载中 / 拉取失败 / 403）
   const [sendInfo, setSendInfo] = useState<SendInfo | null>(null);
@@ -2406,7 +2410,11 @@ export default function MessageComposer({
           </button>
         </span>
         {showSessionOptions && (
-          <TerminalSessionOptions session={session} disabled={disableTerminalProbes} />
+          <TerminalSessionOptions
+            session={session}
+            disabled={disableTerminalProbes}
+            onAvailabilityChange={onSessionOptionsAvailabilityChange}
+          />
         )}
         <span className="ml-auto flex shrink-0 items-center gap-2">
           {/* T11：唯一主位（发送／终止共用）——图标、标签、可访问名称与回调由

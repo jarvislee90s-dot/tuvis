@@ -2,8 +2,8 @@
 // 子 agent 详情共用同一套视觉与交互（spec §三.5「不另造一套」）。纯搬家零语义
 // 变化——renderBody 的 per-kind 分支（markdown/plan 卡/工具参数升格）注释随代码
 // 一并迁来，原样保留。
-import { Children, isValidElement, useCallback, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import { Children, isValidElement, useCallback, useMemo, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import rehypeHighlight from "rehype-highlight";
@@ -154,81 +154,88 @@ export function useMessageRenderers({
   // plan-file 卡 / extractPlanBody 工具参数升格——所有分支语义与注释原样保留，
   // 此处不重复罗列）。唯一改动：闭包变量 sortedFiles → 本 hook 的 sorted。
   // markdown 渲染（assistant / user 正文）：remark-gfm 表格/删除线 + rehype-highlight
-  // 代码块高亮（主题色由 mobile.css 双态内联，见其注释）；#file: 内链拦截为文件按钮
+  // 代码块高亮（主题色由 mobile.css 双态内联，见其注释）；#file: 内链拦截为文件按钮。
+  // **components 必须 useMemo 稳定**：内联对象会让自定义 a/pre/table 的函数身份每次
+  // 渲染都变，React 视作新组件类型 → 整段 markdown 子树（含 file-link 按钮）重挂载，
+  // 父层任何异步状态更新都会让点击落在已脱离文档的旧按钮上（F09 引出实测）。
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      a: ({ href, children }) => {
+        if (href?.startsWith("#file:")) {
+          const p = decodeURIComponent(href.slice("#file:".length));
+          return (
+            <button
+              type="button"
+              data-testid="file-link"
+              data-file-path={p}
+              className="inline text-left break-all text-[var(--tx)] underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40"
+              onClick={() => openFile(p)}
+            >
+              {children}
+            </button>
+          );
+        }
+        return (
+          <a href={href} target="_blank" rel="noreferrer">
+            {children}
+          </a>
+        );
+      },
+      // fence → 共用可复制块：info string 精确为小写 prompt 的是提示词
+      // （纯文本，不参与高亮）；其余（含无语言标记的缩进代码）一律代码块。
+      // 代码块把 rehype-highlight 的子节点作为 content 显示，复制文本仍从
+      // 同一子树提取（二者 textContent 一致），保持既有语法着色。
+      pre: ({ children }) => {
+        const codeElement = Children.toArray(children).find((child) => isValidElement(child));
+        if (!isValidElement<CodeElementProps>(codeElement)) {
+          return <pre className="overflow-x-auto">{children}</pre>;
+        }
+        const className =
+          typeof codeElement.props.className === "string" ? codeElement.props.className : "";
+        const isPrompt = /(^|\s)language-prompt(\s|$)/.test(className);
+        const text = reactTextContent(codeElement.props.children);
+        return (
+          <CopyableTextBlock
+            kind={isPrompt ? "prompt" : "code"}
+            text={text}
+            content={isPrompt ? undefined : codeElement.props.children}
+          />
+        );
+      },
+      // 表格进入自己的滚动区（窄屏 320px 下页面不横向溢出）；region + 可聚焦
+      // 让键盘用户也能滚动长表。行号来自 hast position，用于区分同页多张表。
+      table: ({ children, node }) => {
+        const line = node?.position?.start.line;
+        return (
+          <div
+            data-testid="markdown-table-scroll"
+            role="region"
+            aria-label={
+              line === undefined
+                ? i18n.t("mobile.msgRender.tableRegion")
+                : i18n.t("mobile.msgRender.tableRegionAt", { line })
+            }
+            tabIndex={0}
+            className="md-table-scroll max-w-full overflow-x-auto"
+          >
+            <table>{children}</table>
+          </div>
+        );
+      },
+    }),
+    [openFile]
+  );
   const renderMarkdown = useCallback(
     (text: string) => (
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkFileLinks(sorted)]}
         rehypePlugins={[rehypeHighlight]}
-        components={{
-          a: ({ href, children }) => {
-            if (href?.startsWith("#file:")) {
-              const p = decodeURIComponent(href.slice("#file:".length));
-              return (
-                <button
-                  type="button"
-                  data-testid="file-link"
-                  data-file-path={p}
-                  className="inline text-left break-all text-[var(--tx)] underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40"
-                  onClick={() => openFile(p)}
-                >
-                  {children}
-                </button>
-              );
-            }
-            return (
-              <a href={href} target="_blank" rel="noreferrer">
-                {children}
-              </a>
-            );
-          },
-          // fence → 共用可复制块：info string 精确为小写 prompt 的是提示词
-          // （纯文本，不参与高亮）；其余（含无语言标记的缩进代码）一律代码块。
-          // 代码块把 rehype-highlight 的子节点作为 content 显示，复制文本仍从
-          // 同一子树提取（二者 textContent 一致），保持既有语法着色。
-          pre: ({ children }) => {
-            const codeElement = Children.toArray(children).find((child) => isValidElement(child));
-            if (!isValidElement<CodeElementProps>(codeElement)) {
-              return <pre className="overflow-x-auto">{children}</pre>;
-            }
-            const className =
-              typeof codeElement.props.className === "string" ? codeElement.props.className : "";
-            const isPrompt = /(^|\s)language-prompt(\s|$)/.test(className);
-            const text = reactTextContent(codeElement.props.children);
-            return (
-              <CopyableTextBlock
-                kind={isPrompt ? "prompt" : "code"}
-                text={text}
-                content={isPrompt ? undefined : codeElement.props.children}
-              />
-            );
-          },
-          // 表格进入自己的滚动区（窄屏 320px 下页面不横向溢出）；region + 可聚焦
-          // 让键盘用户也能滚动长表。行号来自 hast position，用于区分同页多张表。
-          table: ({ children, node }) => {
-            const line = node?.position?.start.line;
-            return (
-              <div
-                data-testid="markdown-table-scroll"
-                role="region"
-                aria-label={
-                  line === undefined
-                    ? i18n.t("mobile.msgRender.tableRegion")
-                    : i18n.t("mobile.msgRender.tableRegionAt", { line })
-                }
-                tabIndex={0}
-                className="md-table-scroll max-w-full overflow-x-auto"
-              >
-                <table>{children}</table>
-              </div>
-            );
-          },
-        }}
+        components={markdownComponents}
       >
         {text}
       </ReactMarkdown>
     ),
-    [openFile, sorted]
+    [markdownComponents, sorted]
   );
 
   // 纯文本链接化渲染（thinking / tool-result：正文常含路径，值得可点）
