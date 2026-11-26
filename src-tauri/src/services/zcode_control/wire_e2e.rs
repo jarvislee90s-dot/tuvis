@@ -196,6 +196,10 @@ mod tests {
         /// R2：`sendConversationCommandV4` 实际回出的 ACK body（断言 `result.inputId`
         /// 与发送 `commandId` 同源、`delivery` 是宿主 admission 的结论）。
         send_acks: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// 最近一次对外宣告的官方 `state.queue`（`None` = 不宣告队列）。ACK 跟进
+        /// 快照与注入帧都从这里保持宿主自己的队列投影，避免把「未变化」误造成
+        /// known→unknown 漂移。
+        queue_state: Arc<Mutex<Option<serde_json::Value>>>,
         /// 外部注入的官方队列帧：每条连接 select 它，收到即以「下一水位快照」
         /// 推出该 `state.queue`（模拟桌面侧消费/暂停等宿主状态推进）。
         queue_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
@@ -278,6 +282,7 @@ mod tests {
         /// R2：以「下一水位快照」推出给定的官方 `state.queue`（模拟桌面侧消费 /
         /// 暂停等宿主推进）。`queue = None` 表示新快照不带 queue 键。
         fn push_queue(&self, queue: Option<serde_json::Value>) {
+            *self.queue_state.lock().expect("队列状态锁") = queue.clone();
             let _ = self.queue_tx.send(queue.unwrap_or(serde_json::Value::Null));
         }
 
@@ -344,6 +349,8 @@ mod tests {
         let command_fault_per_conn = command_fault.clone();
         let running = Arc::new(Mutex::new(None));
         let running_per_conn = running.clone();
+        let queue_state = Arc::new(Mutex::new(None));
+        let queue_state_per_conn = queue_state.clone();
         let send_acks = Arc::new(Mutex::new(Vec::new()));
         let send_acks_per_conn = send_acks.clone();
         let (queue_tx, _keep_queue_rx) = tokio::sync::broadcast::channel(8);
@@ -370,6 +377,7 @@ mod tests {
                         strict_client_identity: strict_client_identity_per_conn.clone(),
                         command_fault: command_fault_per_conn.clone(),
                         running: running_per_conn.clone(),
+                        queue_state: queue_state_per_conn.clone(),
                         send_acks: send_acks_per_conn.clone(),
                     },
                     queue_signal.subscribe(),
@@ -391,6 +399,7 @@ mod tests {
             strict_client_identity,
             command_fault,
             running,
+            queue_state,
             send_acks,
             queue_tx,
             drop_tx,
@@ -720,6 +729,7 @@ mod tests {
             command_fault,
             running,
             send_acks,
+            queue_state,
         } = host;
         let bridge = payload
             .get("bridgeSessionId")
@@ -932,10 +942,19 @@ mod tests {
                         // `requestedDelivery="queue"`），不是「收到 send 就入队」。
                         // 队列项身份由宿主派生（`queue_<commandId>`），正文/次序都
                         // 来自官方 state.queue，生产侧原样透传、绝不重算。
-                        let queue = send_envelope
+                        let admitted = send_envelope
                             .as_ref()
                             .filter(|envelope| admits_to_queue(host, Some(envelope)))
                             .map(queued_state_after_send);
+                        let queue = match admitted {
+                            Some(queue) => {
+                                *queue_state.lock().expect("队列状态锁") = Some(queue.clone());
+                                Some(queue)
+                            }
+                            // 非入队写命令不改变宿主队列：沿用最近一次宣告，
+                            // 避免 ACK 跟进快照把队列误降级成 known=false。
+                            None => queue_state.lock().expect("队列状态锁").clone(),
+                        };
                         // 水位由宿主持有：ACK 跟进帧必须从当前水位 +1 起（外部注入的
                         // 运行态/队列帧已经把水位推进过，硬编码 2 会被去重丢弃）。
                         let revision = peer.revision.saturating_add(1);
@@ -1063,6 +1082,8 @@ mod tests {
         running: Arc<Mutex<Option<String>>>,
         /// R2：已回出的 send ACK body（断言 `result.inputId` 与发送 `commandId` 同源）。
         send_acks: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// 最近一次对外宣告的官方 `state.queue`（`None` = 不宣告队列）。
+        queue_state: Arc<Mutex<Option<serde_json::Value>>>,
     }
 
     /// 单条回环 WS 连接的握手/心跳应答（配对即刻完成）、app 请求分派与数据面回显。
@@ -1096,6 +1117,7 @@ mod tests {
                         ) {
                             let revision = peer.revision.saturating_add(1);
                             let queue = (!queue.is_null()).then_some(queue);
+                            *host.queue_state.lock().expect("队列状态锁") = queue.clone();
                             let model = host
                                 .snapshot_model
                                 .lock()

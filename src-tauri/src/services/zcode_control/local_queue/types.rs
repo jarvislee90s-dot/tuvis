@@ -113,6 +113,62 @@ pub(crate) struct PriorityCommand {
     pub expected_execution_id: Option<String>,
     pub held_queue: Option<super::super::types::HeldQueueChoice>,
 }
+
+/// 插队停止前在**同一份新鲜视图**上核验过的官方队列身份（仅内部传递）。
+///
+/// 只记录 `queue.known`、官方队列完整 `inputId` 顺序与已校验处置；**不含**暂停状态
+/// （`paused`/`pauseReason` 在停止前后本来就可能变化，不能当作漂移）。停止端口最终
+/// 写帧前用它复核一次 `confirm_view`，发送前再用它复核一次停止后的新视图。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PriorityQueueExpectation {
+    pub known: bool,
+    pub item_ids: Vec<String>,
+    pub held: Option<super::super::types::HeldQueueChoice>,
+}
+
+impl PriorityQueueExpectation {
+    pub(crate) fn capture(
+        view: &super::super::types::SessionView,
+        held: Option<super::super::types::HeldQueueChoice>,
+    ) -> Self {
+        Self {
+            known: view.queue.known,
+            item_ids: view
+                .queue
+                .items
+                .iter()
+                .map(|item| item.input_id.clone())
+                .collect(),
+            held,
+        }
+    }
+
+    /// 新视图是否仍保持同一官方队列身份与处置资格（不比较暂停状态）。
+    pub(crate) fn matches(&self, view: &super::super::types::SessionView) -> bool {
+        if view.queue.known != self.known {
+            return false;
+        }
+        let same_ids = view.queue.items.len() == self.item_ids.len()
+            && view
+                .queue
+                .items
+                .iter()
+                .map(|item| item.input_id.as_str())
+                .eq(self.item_ids.iter().map(String::as_str));
+        if !same_ids {
+            return false;
+        }
+        let requires_choice = view
+            .input_routing
+            .as_ref()
+            .is_some_and(|routing| routing.mode == "choice")
+            && !view.queue.items.is_empty();
+        match &self.held {
+            Some(choice) => requires_choice && choice.expected_queue_item_ids == self.item_ids,
+            None => !requires_choice,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum QueueOperationState {

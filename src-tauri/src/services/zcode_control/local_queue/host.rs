@@ -58,6 +58,21 @@ pub(crate) trait QueueHostPort: Send + Sync {
         target: &'a BoundTarget,
         execution_id: &'a str,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>>;
+    /// 插队停止：把动作前已核验的官方队列身份带到停止端口的**最终写帧前**复核。
+    ///
+    /// 默认退化为 [`Self::stop`]（仅记录调用的测试 fake 没有队列管道）；生产
+    /// [`super::super::hub::ZcodeHub`] 覆写为真正把期待值交给 `confirm_view` 的复核，
+    /// 失配按既有 BeforeWrite 收口（零 stop 帧）。手动停止继续走 [`Self::stop`]，
+    /// 契约不变。
+    fn stop_priority<'a>(
+        &'a self,
+        ctx: &'a ActionContext,
+        target: &'a BoundTarget,
+        execution_id: &'a str,
+        _expected_queue: &'a super::types::PriorityQueueExpectation,
+    ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
+        self.stop(ctx, target, execution_id)
+    }
     fn receipt<'a>(
         &'a self,
         action_id: &'a str,
@@ -131,6 +146,18 @@ impl QueueHostPort for super::super::hub::ZcodeHub {
         execution_id: &'a str,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
         Box::pin(async move { self.queue_stop(ctx, target, execution_id).await })
+    }
+    fn stop_priority<'a>(
+        &'a self,
+        ctx: &'a ActionContext,
+        target: &'a BoundTarget,
+        execution_id: &'a str,
+        expected_queue: &'a super::types::PriorityQueueExpectation,
+    ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
+        Box::pin(async move {
+            self.queue_stop_priority(ctx, target, execution_id, expected_queue)
+                .await
+        })
     }
     fn receipt<'a>(
         &'a self,

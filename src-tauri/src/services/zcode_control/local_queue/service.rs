@@ -2,7 +2,7 @@ use super::super::types::{TargetKey, ZResult};
 use super::{
     host::QueueHostPort,
     store::SqlLocalQueueStore,
-    types::{EnqueueCommand, EnqueueReceipt},
+    types::{EnqueueCommand, EnqueueReceipt, PriorityQueueExpectation},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -546,6 +546,9 @@ impl ZcodeQueueService {
                 return Err(error);
             }
         };
+        // 记录动作前官方队列身份（known + 有序 ID + 处置）：既用于停止端口的最终
+        // 写帧前复核，也用于停止成功后的发送前复核；暂停状态不参与比较。
+        let expected_queue = PriorityQueueExpectation::capture(&bound.view, held_queue.clone());
         // F02：确认停止与空闲直发必须分开校验。请求一旦携带绑定回合的停止确认证据
         // （confirm_stop 或 expected_execution_id），就必须在**本次新鲜视图**里找到
         // 同一个唯一 primaryTurn；否则不发 stop、不发 send，释放/收口预留后如实报错。
@@ -662,7 +665,11 @@ impl ZcodeQueueService {
                 )?;
                 return Ok(self.store.operation(actor, &cmd.request_id)?.unwrap());
             }
-            let receipt = match self.host.stop(&ctx, &bound.target, expected).await {
+            let receipt = match self
+                .host
+                .stop_priority(&ctx, &bound.target, expected, &expected_queue)
+                .await
+            {
                 Ok(r) => r,
                 Err(super::super::command::PreparedDispatchError::BeforeWrite(error)) => {
                     self.store.finish_priority_safe(
@@ -754,10 +761,11 @@ impl ZcodeQueueService {
                         .control
                         .as_ref()
                         .is_some_and(|c| c.active_works.is_empty())
-                    // F06：停止成功后、发送前必须用同一目标的新鲜视图再核对一次队列
-                    // 处置/条目身份；任何漂移都不得继续发送（下方收口为 unknown 或
-                    // 既有非完成态，绝不冒充 completed）。
-                    && validated_held_queue(held_queue.as_ref(), &v.view).is_ok();
+                    // F06：停止成功后、发送前必须用同一目标的新鲜视图再核对队列
+                    // 身份（known + 有序 ID）与处置资格；即使两次都不要求 held_queue，
+                    // 只要队列条目序列变化也不得发送（下方收口为 unknown 或既有非
+                    // 完成态，绝不冒充 completed）。暂停状态不参与比较。
+                    && expected_queue.matches(&v.view);
                 if valid {
                     self.observe_bound(&key, &v)?;
                 }
@@ -6107,6 +6115,44 @@ mod tests {
             queued_item_state(&store, &actor, &item.item_id),
             Some(QueueItemState::Queued),
             "未发送的本地项必须保持待发（人工核对后由用户处置）"
+        );
+        assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    #[tokio::test]
+    async fn f06r1_priority_stop_detects_queue_drift_without_held_queue() {
+        // review 轮 1 Major 1：非 choice 队列（两次都不要求 held_queue）也必须比较
+        // 停止前后的 known + 有序 ID；[q1]→[q2] → send 0、unknown、本地项仍 queued。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
+        *host.after_stop_queue.lock().unwrap() = Some((None, official_queue_items(&["q2"])));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let item = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&item, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Unknown
+        );
+        assert_eq!(*host.stop_executions.lock().unwrap(), vec!["A".to_owned()]);
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "非 choice 队列条目变化同样不得发送"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &item.item_id),
+            Some(QueueItemState::Queued),
+            "未发送的本地项必须保持待发"
         );
         assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
     }

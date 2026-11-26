@@ -758,6 +758,7 @@ pub trait HubBackend: Send + Sync {
         _ctx: &'a ActionContext,
         _target: &'a BoundTarget,
         _action: &'a ControlAction,
+        _expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async {
             Err(super::command::PreparedDispatchError::MayHaveWritten(
@@ -1229,8 +1230,13 @@ impl HubBackend for PartsBackend {
         ctx: &'a ActionContext,
         target: &'a BoundTarget,
         action: &'a ControlAction,
+        expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
-        Box::pin(async move { self.sender.execute_stop_staged(ctx, target, action).await })
+        Box::pin(async move {
+            self.sender
+                .execute_stop_staged(ctx, target, action, expected_queue)
+                .await
+        })
     }
 
     #[allow(private_interfaces)]
@@ -2221,6 +2227,28 @@ impl ZcodeHub {
         target: &BoundTarget,
         execution_id: &str,
     ) -> super::command::PreparedResult<ActionReceipt> {
+        self.queue_stop_with_expectation(ctx, target, execution_id, None)
+            .await
+    }
+    /// 插队停止：手动停止契约不变，额外把动作前已核验的官方队列身份带进
+    /// `execute_stop_staged`，由命令层在最终写 stop 帧前对 `confirm_view` 复核。
+    pub(crate) async fn queue_stop_priority(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        execution_id: &str,
+        expected_queue: &super::local_queue::types::PriorityQueueExpectation,
+    ) -> super::command::PreparedResult<ActionReceipt> {
+        self.queue_stop_with_expectation(ctx, target, execution_id, Some(expected_queue))
+            .await
+    }
+    async fn queue_stop_with_expectation(
+        &self,
+        ctx: &ActionContext,
+        target: &BoundTarget,
+        execution_id: &str,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+    ) -> super::command::PreparedResult<ActionReceipt> {
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
         if generation != target.generation {
@@ -2261,7 +2289,7 @@ impl ZcodeHub {
             .await;
         let staged = self
             .backend
-            .execute_stop_staged(ctx, &current, &action)
+            .execute_stop_staged(ctx, &current, &action, expected_queue)
             .await;
         match &staged {
             Ok(receipt) => {
@@ -5772,6 +5800,7 @@ mod tests {
             ctx: &'a ActionContext,
             target: &'a BoundTarget,
             action: &'a ControlAction,
+            _expected_queue: Option<&'a super::super::local_queue::types::PriorityQueueExpectation>,
         ) -> BoxFuture<'a, super::super::command::PreparedResult<ActionReceipt>> {
             Box::pin(async move {
                 self.execute(ctx, target, action)

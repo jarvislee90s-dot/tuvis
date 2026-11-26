@@ -1362,6 +1362,7 @@ impl CommandSender {
         ctx: &ActionContext,
         target: &BoundTarget,
         action: &ControlAction,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
     ) -> PreparedResult<ActionReceipt> {
         self.check_action(ctx, target, action)?;
         let ControlAction::Stop {
@@ -1394,6 +1395,14 @@ impl CommandSender {
         // 确认基线只取写前复核视图的**已知** revision：没有水位就没有因果证据，
         // 绝不把 0 当基线（否则后续任一 revision 都会被误当成「前进」）。
         let baseline_revision = confirm_view.revision;
+        // F06：插队停止在最终写 stop 帧前再核一次官方队列身份/处置。期待值来自
+        // 插队服务在同一份新鲜视图上的 CAS；失配按既有 BeforeWrite 收口（零 stop
+        // 帧、零预留）。手动停止不携带期待值，契约不变。
+        if let Some(expected) = expected_queue {
+            if !expected.matches(&confirm_view) {
+                return Err(ZcodeError::of(codes::INVALID_ACTION).into());
+            }
+        }
         // 写即将发生：此时才预留（审计只记类别与计数，守卫 id 不进审计）。
         match self.reserve_action(ctx, target, action)? {
             None => {}
@@ -5267,9 +5276,10 @@ mod tests {
     mod stop {
         use super::*;
 
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::{
-            ActiveWork, CapabilityView, CollaborationMode, ControlView, ModeView, QueueView,
-            SelectionView, SessionView, StopRequest,
+            ActiveWork, CapabilityView, CollaborationMode, ControlView, ModeView, QueueItemView,
+            QueueView, SelectionView, SessionView, StopRequest,
         };
 
         fn work(kind: &str, execution_id: Option<&str>) -> ActiveWork {
@@ -5308,6 +5318,27 @@ mod tests {
                 queue: QueueView::default(),
                 execution_terminal: None,
                 input_routing: None,
+            }
+        }
+
+        /// F06 轮 1：带官方队列条目的新鲜视图（非 choice 形态）。
+        fn queue_view(ids: &[&str]) -> QueueView {
+            QueueView {
+                known: true,
+                paused: Some(false),
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| QueueItemView {
+                        input_id: (*id).to_owned(),
+                        text: format!("queued {id}"),
+                        position: Some(index as u32),
+                        kind: Some("sendText".into()),
+                        dispatch_state: Some("queued".into()),
+                        has_attachments: false,
+                    })
+                    .collect(),
+                ..Default::default()
             }
         }
 
@@ -5610,6 +5641,7 @@ mod tests {
                     &ctx("stop-transport"),
                     &target(),
                     &stop_action("E-existing"),
+                    None,
                 )
                 .await;
             assert!(matches!(
@@ -5627,12 +5659,88 @@ mod tests {
             let stop = FakeStop::observed(&["E-existing"]);
             store.with(|c| c.execute_batch("CREATE TRIGGER synthetic_stop_fail BEFORE UPDATE ON zcode_actions BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap());
             let result = stop_sender(&fake, &stop, &store)
-                .execute_stop_staged(&ctx("stop-stage"), &target(), &stop_action("E-existing"))
+                .execute_stop_staged(
+                    &ctx("stop-stage"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    None,
+                )
                 .await;
             assert!(
                 matches!(result, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
             );
             assert_eq!(envelopes_of_type(&fake, "stop").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_stage_queue_identity_match_keeps_one_stop_frame() {
+            // 同一官方队列身份 → 写前复核通过，正常写出一帧 stop。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let mut first = view(Some(observed(&["E-existing"])));
+            first.queue = queue_view(&["q1", "q2"]);
+            let mut second = view(Some(observed(&["E-existing"])));
+            second.queue = queue_view(&["q1", "q2"]);
+            let stop = FakeStop::sequence(vec![first, second]);
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned(), "q2".to_owned()],
+                held: None,
+            };
+            let receipt = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("stop-queue-match"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(envelopes_of_type(&fake, "stop").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_stage_queue_identity_mismatch_writes_zero_frames() {
+            // review 轮 1 Major 2：同一回合仍在，但最终写前确认视图的官方队列
+            // q1→q2；插队停止携带动作前队列身份 → 写前失配按既有 BeforeWrite
+            // 收口：零 stop 帧、零 send 帧、零预留（不冒充停止）。
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            let mut first = view(Some(observed(&["E-existing"])));
+            first.queue = queue_view(&["q1"]);
+            let mut second = view(Some(observed(&["E-existing"])));
+            second.queue = queue_view(&["q2"]);
+            let stop = FakeStop::sequence(vec![first, second]);
+            let expected = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["q1".to_owned()],
+                held: None,
+            };
+            let result = stop_sender(&fake, &stop, &store)
+                .execute_stop_staged(
+                    &ctx("stop-queue-drift"),
+                    &target(),
+                    &stop_action("E-existing"),
+                    Some(&expected),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::INVALID_ACTION)),
+                "队列身份在最终写帧前失配必须 BeforeWrite 收口"
+            );
+            assert!(
+                envelopes_of_type(&fake, "stop").is_empty(),
+                "失配必须零 stop 帧"
+            );
+            assert!(
+                envelopes_of_type(&fake, "sendText").is_empty(),
+                "失配必须零 send 帧"
+            );
+            assert!(
+                stored_state(&store, "stop-queue-drift").is_none(),
+                "写前拒绝不得留下预留行"
+            );
         }
 
         /// 精确命中的请求返回**宿主观察到的原值**（不挑第一个、不改写）。
