@@ -124,6 +124,13 @@ pub fn is_local_slash_command(content: &serde_json::Value) -> bool {
 /// `last_has_text`：assistant 行是否含 text（正文）块。thinking-only 行（只有
 /// thinking 块、无正文无工具调用）是轮中产物，不算完成信号——否则长思考期间
 /// 每落一条 thinking 行就会瞬绿一次（2026-09-19 实测 5 分钟误报 6 次）
+///
+/// **R03（2026-11-27）只读约束**：本函数的输出语义**不得**为自动接力而改。自动接
+/// 力（`inject::queue`）只在 `Idle` / `Finished` 且对话框不在场时放行后继；`Waiting`
+/// 在三处产生完全不同的现实（自然结束交回输入框 / 停在审批问答计划批准框 / 用户
+/// 主动中断或工具失败后的停摆），状态串无法区分，故一律不当自然终态（见
+/// `queue::natural_terminal_evidence`）。若要给某分支换色，那是产品语义变更，
+/// 必须走 MASTER-PLAN，不得在这里为了「让自动接力能跑」而伪造完成态。
 #[allow(clippy::too_many_arguments)] // 标志位族全参数透传（同 codex_thread_parser 先例）
 pub fn determine_status(
     last_msg_type: Option<&str>,

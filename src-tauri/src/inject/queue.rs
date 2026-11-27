@@ -9,7 +9,11 @@
 //! 观察到该条开启的回合**运行中**，再回到可输入态，才算下一个自然终态。要点：
 //! - 自动接力入口是 [`flush_one_auto`]（事件臂 / 扫表 / 启动对账）；[`flush_one`]
 //!   与 jump 是**显式动作**，不受闸门限制，但同样消费当前终态；
-//! - 编号选项对话框（审批/问答/计划批准）在场时 `Waiting` **不是**自然终态——
+//! - **R03（2026-11-27）终态判据收紧**：`Waiting` **永不**是自然终态。只有
+//!   `Idle`/`Finished` 且编号选项对话框（审批/问答/计划批准）不在场时，才算
+//!   [`NaturalTerminal::NaturalComplete`]——同状态串无法区分「回合自然结束」与
+//!   「停在等待态」，没有完成态证据就不猜；对话框在场 → `WaitingForUser`，
+//!   其余 → `Undeterminable`，两者一律 `Deferred`（保留队首、零出站）。
 //!   自动接力经 `RemoteState.dialog_probe` 复用控制类注入的同一屏读结论；
 //! - 失败/中止的自动派发尝试同样消费终态（一次终态只给一次自动派发尝试）；
 //! - 未知状态串不触发任何接力；闸门是进程内状态，真进程重启后由启动对账按当时
@@ -42,13 +46,18 @@
 //! - 快照复核与注入**零 DB 锁**：`(st.session_source)()` 的生产实现（scan_bus 共享快照）
 //!   内部会锁同一把全局 DB（unread / agent_tool 等 DAO）——锁内调用即自锁死锁。
 //!
-//! ## 对话框在场守卫：自动接力已收口，显式路径仍是已知缺口（T13-T 更新）
+//! ## 对话框在场守卫：自动接力已收口，显式路径仍是已知缺口（R03 更新）
 //!
-//! **已收口（D23，T13-T）**：自动接力（[`flush_one_auto`]：跃迁事件臂 / 60s 扫表 /
-//! 启动对账）在投递前经 `RemoteState.dialog_probe` 判编号选项对话框在场；在场 →
-//! 不投递且**不消费队首**（`Deferred`，等对话框被处理后的下一个可输入态）。屏读
-//! 不可用（非 Windows / 读屏失败）按「能力缺失不阻断」维持既有状态触发口径——
-//! 该平台上的在场检测**未验**，不宣称合规。
+//! **已收口（D23 + R03）**：自动接力（[`flush_one_auto`]：跃迁事件臂 / 60s 扫表 /
+//! 启动对账）在投递前经 [`natural_terminal_evidence`] 判终态种类：
+//! - `Idle`/`Finished` + 对话框不在场 → `NaturalComplete`（唯一放行形态）；
+//! - `Waiting` + 对话框在场（`dialog_probe` 返回 ≥2 项编号选项）→ `WaitingForUser`；
+//! - `Waiting` + 对话框不在场 / 屏读不可用（`None`）→ `Undeterminable`；
+//! - 运行中三态 → `Undeterminable`；
+//!
+//! 非 `NaturalComplete` 一律不投递且**不消费队首**（`Deferred`，等完成态证据）。
+//! 屏读不可用（非 Windows / 读屏失败）时 `Waiting` **仍然**不放行——能力缺失
+//! 只能让判据更保守，不能反过来把「无法证明结束」当成结束。
 //!
 //! **仍开放（不在 T13-T 范围，未扩大也不缩小既有行为）**：
 //! - `remote::api::session_send` 的显式直发（用户点发送——前端 `handleSend` 已有
@@ -80,14 +89,99 @@ pub fn is_running(status: &SessionStatus) -> bool {
 
 /// 可输入三态（红·等待 / 绿·完成空闲）：flush 逐条消费队首。
 ///
-/// **D23 注意**：`Waiting` 也覆盖「终端停在审批/问答/计划批准对话框」——
-/// 那不是自然终态。自动接力（[`flush_one_auto`]）在投递前另做对话框在场判定；
-/// 本分类函数本身只回答「状态是否允许接管输入行」，不单独构成合规声明。
+/// **R03 注意**：本函数只回答「状态是否允许接管输入行」（显式动作/端点回执用），
+/// **不构成**自动接力的合规声明——自动接力要求更强的证据，判据见
+/// [`natural_terminal_evidence`]：`Waiting` 在该判据下**永不**是自然终态。
 pub fn is_input_ready(status: &SessionStatus) -> bool {
     matches!(
         status,
         SessionStatus::Waiting | SessionStatus::Idle | SessionStatus::Finished
     )
+}
+
+/// **R03：自动接力的终态证据种类**。
+///
+/// 为什么必须分类而不是只看「是否可输入」：`Waiting` 同时覆盖三种完全不同的
+/// 现实——① 回合自然结束、agent 把光标交回输入框（可接力）；② 终端停在审批/
+/// 问答/计划批准对话框（接力会打字进对话框）；③ 用户主动中断/工具失败/进程
+/// 断线后的停摆（接力会打断用户的处置节奏）。三者从状态串上不可区分，唯一能
+/// 区分②的是屏读；③根本没有任何证据。因此：
+///
+/// - [`NaturalTerminal::NaturalComplete`]：有明确完成态（`Idle`/`Finished`）且
+///   对话框不在场——**唯一**允许自动接力的形态；
+/// - [`NaturalTerminal::WaitingForUser`]：`Waiting` 且屏读确认编号选项对话框在
+///   场（等用户裁决）；
+/// - [`NaturalTerminal::Undeterminable`]：其余全部（`Waiting` 且无对话框证据 /
+///   屏读不可用 / 运行中三态）。
+///
+/// 语义纪律：**观测较新只能排除旧事件，不能证明结束原因**。没有任何完成态证据
+/// 时一律 `Undeterminable`——「不猜」优先于「尽量接力」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NaturalTerminal {
+    /// 同一回合自然结束且可接普通消息（`Idle`/`Finished` + 无对话框）
+    NaturalComplete,
+    /// 屏读确认终端正等用户在编号选项里选一项（审批/问答/计划批准）
+    WaitingForUser,
+    /// 无法证明是自然结束（Waiting 无对话框证据 / 屏读不可用 / 运行中）
+    Undeterminable,
+}
+
+impl NaturalTerminal {
+    /// 自动接力是否可放行（只有 `NaturalComplete` 可以）
+    pub fn allows_auto_relay(self) -> bool {
+        matches!(self, NaturalTerminal::NaturalComplete)
+    }
+
+    /// 日志/回执用的稳定原因串（不得含 session 内容，只描述判据）
+    pub fn reason(self) -> &'static str {
+        match self {
+            NaturalTerminal::NaturalComplete => "natural_complete",
+            NaturalTerminal::WaitingForUser => "waiting_for_user",
+            NaturalTerminal::Undeterminable => "undeterminable",
+        }
+    }
+}
+
+/// **R03 纯判据**：会话状态 + 对话框在场探测 → 终态证据种类。
+///
+/// `dialog_present` 语义（与 [`dialog_presence`] 配套）：
+/// - `Some(true)` = 屏读确认编号选项对话框在场（≥2 项）；
+/// - `Some(false)` = 屏读成功且确认无编号选项簇；
+/// - `None` = 无屏读能力 / 读屏失败 / 无法判定。
+///
+/// 规则（brief 原文，逐条可测）：
+/// - `Idle` | `Finished` → `NaturalComplete`，**仅当** `dialog_present != Some(true)`；
+/// - `Waiting` → 不是自然终态：`Some(true)` → `WaitingForUser`；否则 `Undeterminable`
+///   （无对话框证据 / 屏读不可用都不能证明是自然结束）；
+/// - `Processing` / `Thinking` / `Compacting` → `Undeterminable`。
+///
+/// 注意 `Idle`/`Finished` 在 `dialog_present == None` 时仍可 `NaturalComplete`：
+/// 明确完成态本身即可证明回合已结束，不依赖对话框探测（macOS 无屏读也不能因此
+/// 让自动接力永久停用）。反向（`Waiting` + `None`）必须保守，因为「完成」与
+/// 「等待」在该状态下不可区分。
+pub fn natural_terminal_evidence(
+    status: &SessionStatus,
+    dialog_present: Option<bool>,
+) -> NaturalTerminal {
+    match status {
+        SessionStatus::Idle | SessionStatus::Finished => {
+            if dialog_present == Some(true) {
+                NaturalTerminal::WaitingForUser
+            } else {
+                NaturalTerminal::NaturalComplete
+            }
+        }
+        SessionStatus::Waiting => {
+            if dialog_present == Some(true) {
+                NaturalTerminal::WaitingForUser
+            } else {
+                NaturalTerminal::Undeterminable
+            }
+        }
+        SessionStatus::Processing | SessionStatus::Thinking | SessionStatus::Compacting => {
+            NaturalTerminal::Undeterminable
+        }
+    }
 }
 
 /// wire 状态名 → SessionStatus（serde 单源反序列化，与 watcher::status_wire 互逆——
@@ -730,17 +824,24 @@ fn event_is_after_dispatch(
     event_scan_epoch > barrier.dispatch_scan_epoch.max(0) as u64
 }
 
-/// D23：编号选项对话框（审批/问答/计划批准）在场时，Waiting **不是**自然终态——
-/// 自由文本会被 TUI 读成对话框按键（多选 Enter = 切高亮、审批框可能误批准）。
+/// **R03：对话框在场探测 → 三态**（自动接力终态判据的屏读面）。
+///
+/// 返回语义（喂 [`natural_terminal_evidence`]）：
+/// - `Some(true)` = 屏读确认编号选项对话框（审批/问答/计划批准）在场；
+/// - `Some(false)` = 屏读成功但无编号选项簇（确实不在场）；
+/// - `None` = 无屏读能力 / 读屏失败 / 无法判定。
+///
 /// 判据复用控制类注入的同一屏读结论（[`crate::inject::dialog::blocks_control_injection`]），
-/// 不另立读屏规则；`None`（非 Windows 无屏读 / 读屏失败 / 确实不在场）按
-/// 「能力缺失不阻断」维持既有状态触发口径。
-fn dialog_blocks_auto_relay(
+/// 不另立读屏规则。与 T13-T 的关键差别：`None` **不再**被当成「无对话框」而放行
+/// ——`Waiting` + `None` 必须是 `Undeterminable`（见 [`natural_terminal_evidence`]）。
+fn dialog_presence(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
-) -> bool {
+) -> Option<bool> {
     let probe = (st.dialog_probe)(session.id.as_str(), session.pid);
-    crate::inject::dialog::blocks_control_injection(probe.as_deref())
+    probe
+        .as_deref()
+        .map(|opts| crate::inject::dialog::blocks_control_injection(Some(opts)))
 }
 
 /// 单次投递结论（[`try_flush`] 的产出，[`settle`] 按此落账；P1-4 起同时是投递内核
@@ -1077,9 +1178,10 @@ pub(crate) fn try_flush_with(
     // ===== D23 逐回合派发闸门（T13-T）=====
     //
     // 自动接力（跃迁事件臂 / 60s 扫表 / 启动对账）只消费一次「自然终态」：
-    // 1) 对话框在场（编号选项 = 审批/问答/计划批准）→ Waiting 不是自然终态，不投递
-    //    不消费队首（等对话框被处理后的下一个可输入观察；复用 Deferred 语义）；
-    // 2) 同一终态已派发过一条（闸门 AwaitingTurnStart）→ 不投递不消费队首，等观察
+    // 1) **R03 终态种类判据**：只有 `NaturalComplete`（`Idle`/`Finished` + 对话框不
+    //    在场）可放行；`Waiting` 一律不是自然终态（在场 → `WaitingForUser`；否则
+    //    `Undeterminable`）。非 `NaturalComplete` → 不投递不消费队首（Deferred）；
+    // 2) 同一终态已派发过一条（屏障 AwaitingTurnStart）→ 不投递不消费队首，等观察
     //    到该条开启的回合（运行中）后再等其自然终态。
     //
     // 显式动作（用户发送/插队）**不受闸门限制**（用户意图 ≠ 自动接力），但同样
@@ -1091,23 +1193,31 @@ pub(crate) fn try_flush_with(
     // awaiting_turn_start），或者在没有 token 的早退路径上留下「本次从未派发」的屏障。
     // 移到 `reserve_dispatch_item` 成功之后 → CAS 输家零副作用。
     //
-    // 此处只保留「不写任何东西」的只读判据：自动接力必须先通过 DB 屏障门（否则
-    // 根本不该去认领），显式动作不受限制。
+    // 此处只保留「不写任何东西」的只读判据：自动接力必须先通过终态判据与 DB 屏障门
+    // （否则根本不该去认领），显式动作不受限制。
     if auto_relay {
-        if dialog_blocks_auto_relay(st, &session) {
+        // **R03（2026-11-27，替代 T13-T 的「对话框在场就只在强/弱两态间切换」）**：
+        // 先把「状态 + 屏读」收敛成一个证据种类，再据此决定放行与否。判据本身是
+        // 纯函数（[`natural_terminal_evidence`]），屏读只贡献 `dialog_present` 一个
+        // 三态；这样「Waiting 不是自然终态」成为**结构性**约束，不会被后续在别处
+        // 补的 if 分支绕过。
+        let dialog_present = dialog_presence(st, &session);
+        let evidence = natural_terminal_evidence(&session.status, dialog_present);
+        if !evidence.allows_auto_relay() {
             log::info!(
-                "D23 自动接力：编号选项对话框在场（会话 {}，pid {}）——Waiting 不是自然终态，\
+                "R03 自动接力：不是自然终态（会话 {}，状态 {:?}，对话框 {:?}，判据 {}）——\
                  本轮不投递不消费队首",
                 item.session_id,
-                session.pid
+                session.status,
+                dialog_present,
+                evidence.reason()
             );
             return (FlushOutcome::Deferred, None);
         }
         // R02：屏障的 awaiting_terminal 分支需要「当前快照能证明该回合已自然结束
-        // 且可接普通消息」。`is_running` 已在上面早退（自动路径恒 Deferred），故本处
-        // snapshot_ready 恒 true——保留显式构造（判据与屏障语义对齐，未来若放开
-        // 运行中自动路径不会被静默绕过）。
-        let snapshot_ready = is_input_ready(&session.status) && !is_running(&session.status);
+        // 且可接普通消息」。上面的终态判据已经把非 `NaturalComplete` 全部挡掉，故此处
+        // `snapshot_ready` 由同一判据派生（`matches!` 显式传入，判据对齐单一真源）。
+        let snapshot_ready = matches!(evidence, NaturalTerminal::NaturalComplete);
         if !barrier_gate_allows_auto(st, &item.session_id, item, snapshot_ready) {
             log::debug!(
                 "D23 自动接力：屏障不允许派后继（会话 {}）——等其开启的回合结束",
@@ -2647,9 +2757,14 @@ pub(crate) fn abort_flush_loop() {
 /// - **运行中事件** = 「派发条开启的回合已起跑」的**唯一**证据来源 → 仅当事件扫描
 ///   纪元晚于该会话最近一次派发提交边界才推进闸门（F01；注入完成前启动的扫描派生
 ///   的积压事件不推进）；
-/// - **可输入事件** = 自然终态候选 → 同样只接受派发提交之后启动的扫描产生的事件
+/// - **可输入事件** = 自然终态**候选** → 同样只接受派发提交之后启动的扫描产生的事件
 ///   （纪元更大；旧事件不得借已推进的闸门再派后继），按会话去重入批；同一会话若
 ///   随后出现更新的运行中事件则撤下候选（以最新观测为准）。
+///
+/// **R03：本函数只做候选收集，不做终态裁决**——`to=waiting` 也会入批（它可能伴随
+/// 一次真实完成后的状态回落），但投递前必须过 [`natural_terminal_evidence`]：
+/// 快照仍是 `Waiting` 就 `Deferred`，零出站。终态判据只留一个决策点，避免「事件
+/// 里放行、快照里再拦」的双口径漂移。
 fn collect_event_batch(
     st: &crate::remote::server::RemoteState,
     first: TransitionEvent,
@@ -3992,7 +4107,7 @@ mod tests {
     fn stop_freezes_flush_loop() {
         let _serial = LOOP_HANDLE_TEST_LOCK.lock().unwrap();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-frz", SessionStatus::Waiting, 30)],
+            vec![sess("s-frz", SessionStatus::Idle, 30)],
             FakeInjector::ok(),
         ));
         spawn_flush_loop(st.clone());
@@ -4010,14 +4125,14 @@ mod tests {
         assert!(FLUSH_LOOP_HANDLE.lock().unwrap().is_none());
     }
 
-    /// P2-5 启动对账：重启前遗留 pending（会话现为可输入态 Waiting）→ reconcile_once
+    /// P2-5 启动对账：重启前遗留 pending（会话现为完成态 Idle）→ reconcile_once
     /// 逐会话补投——行 mark_sent + 审计 action=flush（与常规跃迁投递同内核同落账口径，
     /// 数据同源经 flush_one → try_flush → session_source）
     #[test]
     fn reconcile_flushes_pending_on_restart_like_state() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-rec", SessionStatus::Waiting, 31)],
+            vec![sess("s-rec", SessionStatus::Idle, 31)],
             fake.clone(),
         ));
         let item_id = st.store.with(|c| enq(c, "s-rec", "重启遗留消息"));
@@ -4049,7 +4164,7 @@ mod tests {
     fn periodic_sweep_gated_by_pending_count() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-swp", SessionStatus::Waiting, 32)],
+            vec![sess("s-swp", SessionStatus::Idle, 32)],
             fake.clone(),
         ));
 
@@ -4068,7 +4183,7 @@ mod tests {
     fn periodic_sweep_flushes_when_pending_present() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-swp2", SessionStatus::Waiting, 34)],
+            vec![sess("s-swp2", SessionStatus::Idle, 34)],
             fake.clone(),
         ));
         st.store.with(|c| enq(c, "s-swp2", "兜底补投消息"));
@@ -4684,7 +4799,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-heldblk", SessionStatus::Waiting, 91)]);
+        let live = live_sessions(vec![sess("s-heldblk", SessionStatus::Idle, 91)]);
         let st = std::sync::Arc::new(state_full_plain(live, fake.clone()));
         let (b_id, _c_id) = st.store.with(|c| {
             (
@@ -6314,14 +6429,18 @@ mod tests {
     /// 通用队列不得把后继 C 也派出去。
     ///
     /// 基线缺陷：`flush_one` 每次只领一条（队首逐项领取已在基线），但**没有
-    /// 「本终态已派发过」的记忆**——A 的自然终态（Waiting）先派 B；随后同一
-    /// Waiting 上的扫表/对账会再次取队首 C 并注入，违反 D23「等其开启的回合结束
-    /// 再派下一条」。本测是实现前先红的回归锁（红灯证据：C 被重复唤醒派出）。
+    /// 「本终态已派发过」的记忆**——A 的自然终态先派 B；随后同一终态上的扫表/
+    /// 对账会再次取队首 C 并注入，违反 D23「等其开启的回合结束再派下一条」。
+    /// 本测是实现前先红的回归锁（红灯证据：C 被重复唤醒派出）。
+    ///
+    /// 首条派发走**显式**入口（`flush_one`，用户意图不需要自然终态证据）；后继
+    /// 补投走自动路径，故屏障语义照常钉住。R03 起 `Waiting` 不再是自动接力的
+    /// 自然终态，但显式入口的行为不变，故本用例的快照状态仍取 `Waiting`。
     #[test]
     fn d23_same_terminal_repeated_wakes_do_not_relay_follower() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-d23red", SessionStatus::Waiting, 82)],
+            vec![sess("s-d23red", SessionStatus::Idle, 82)],
             fake.clone(),
         ));
         st.store.with(|c| {
@@ -6352,8 +6471,9 @@ mod tests {
     /// A 运行中入队 B/C → A 的单一自然终态只派 B → 重复触发 / 60s 扫表 / 启动对账 /
     /// 迟到回执都不派 C → B 开启的回合自然终态才派 C 一次。
     ///
-    /// `Waiting` 在本向量里充当「A 回合自然结束、agent 把光标交回输入框」的可输入
-    /// 态（对话框在场时由 `dialog_probe` 拦下，见专测）。
+    /// `Idle` 在本向量里充当「A 回合自然结束、agent 把光标交回输入框」的完成态
+    /// （R03：`Waiting` 不再是自动接力的自然终态；对话框在场由 `dialog_probe` 拦下，
+    /// 见专测）。
     /// review 修复轮次 2/4：运行中快照不推进闸门，B 的回合起跑改由**扫描纪元晚于
     /// 派发提交边界**的运行事件证明（生产唯一证据源）。
     #[tokio::test]
@@ -6389,7 +6509,7 @@ mod tests {
         assert!(fake.recorded().is_empty(), "运行中零出站");
 
         // A 的单一自然终态 → 只派队首 B（实际出站调用 + 正文）
-        set_status(&live, "s-d23vec", SessionStatus::Waiting);
+        set_status(&live, "s-d23vec", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6433,7 +6553,7 @@ mod tests {
             &st,
             vec![transition(
                 "s-d23vec",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 2,
@@ -6442,7 +6562,7 @@ mod tests {
         .await;
 
         // B 回合的自然终态 → 才派 C 一次
-        set_status(&live, "s-d23vec", SessionStatus::Waiting);
+        set_status(&live, "s-d23vec", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6461,9 +6581,10 @@ mod tests {
             .all(|a| a.action == "flush" && a.result == "ok"));
     }
 
-    /// 状态边沿矩阵：派发后 **任何可输入态**（Waiting / Idle / Finished）都不是新的
-    /// 自然终态——直到出现该条开启的回合的运行事件（扫描纪元晚于提交边界）后再
-    /// 回到可输入态。
+    /// 状态边沿矩阵（R03 收紧口径）：派发后 **Idle / Finished** 仍被逐回合屏障挡在
+    /// 同一终态预算内；**Waiting 根本不是自然终态**（`Undeterminable`），同样不派。
+    /// 直到出现该条开启的回合的运行事件（扫描纪元晚于提交边界）后再回到
+    /// `Idle`/`Finished` 才算新的自然终态。
     /// 同时钉住：运行中三态的任一**事件**都足以构成「回合已起跑」证据（快照不算）。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
@@ -6471,7 +6592,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-d23edges", SessionStatus::Waiting, 83)]);
+        let live = live_sessions(vec![sess("s-d23edges", SessionStatus::Idle, 83)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -6487,7 +6608,7 @@ mod tests {
         assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Sent);
         assert_eq!(fake.recorded().len(), 1);
 
-        // 同一终态预算内：Waiting / Idle / Finished 都不得再派
+        // 同一终态预算内：Waiting（R03：非终态）/ Idle / Finished 都不得再派
         for status in [
             SessionStatus::Waiting,
             SessionStatus::Idle,
@@ -6497,7 +6618,7 @@ mod tests {
             assert_eq!(
                 flush_one_auto(&st, "s-d23edges"),
                 FlushOutcome::Deferred,
-                "{status:?} 不得在 B 回合未观察时派 C"
+                "{status:?} 不得在 B 回合未观察时派 C（Waiting 连终态都不是）"
             );
         }
         assert_eq!(fake.recorded().len(), 1, "零额外出站");
@@ -6511,7 +6632,7 @@ mod tests {
             &st,
             vec![transition(
                 "s-d23edges",
-                "waiting",
+                "idle",
                 "thinking",
                 chrono::Utc::now().timestamp_millis(),
                 2,
@@ -6526,8 +6647,10 @@ mod tests {
         );
     }
 
-    /// **等待审批/问答不是自然终态**：`Waiting` + 屏读确认编号选项对话框在场时，
-    /// 自动接力不投递、不消费队首；对话框被处理后（同状态）才按自然终态派一条。
+    /// **等待审批/问答不是自然终态**（R03 更新口径）：`Waiting` + 屏读确认编号选项
+    /// 对话框在场 → `WaitingForUser`，零出站；对话框被处理掉之后**同一 `Waiting`
+    /// 仍不放行**（`Undeterminable`——没有完成态证据就不猜），只有终端给出
+    /// `Idle`/`Finished` 且对话框不在场才算自然终态并派一条。
     /// 判据复用控制类注入的同一屏读结论（不重定义读屏规则）。
     #[test]
     fn d23_pending_dialog_is_not_natural_terminal() {
@@ -6573,7 +6696,11 @@ mod tests {
             enq(c, "s-d23dlg", "C 次条");
         });
 
-        // 审批框在场：Waiting 不是自然终态
+        // 审批框在场：Waiting 不是自然终态（R03：WaitingForUser）
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Waiting, Some(true)),
+            NaturalTerminal::WaitingForUser
+        );
         assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
         assert!(fake.recorded().is_empty(), "对话框在场零出站");
         assert_eq!(
@@ -6588,8 +6715,28 @@ mod tests {
             "对话框探针必须按 (session_id, pid) 查询"
         );
 
-        // 用户处理完对话框（屏上无编号选项簇）→ 同一 Waiting 才是自然终态
+        // 用户处理完对话框（屏上无编号选项簇）→ **同一 Waiting 仍不放行**：
+        // 「无对话框」只能排除 WaitingForUser，证明不了回合自然结束（R03）
         *present.lock().unwrap() = false;
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Waiting, Some(false)),
+            NaturalTerminal::Undeterminable
+        );
+        assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
+        assert!(
+            fake.recorded().is_empty(),
+            "对话框处理后 Waiting 仍不得出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            st.store
+                .with(|c| inject_queue::pending_for_session_conn(c, "s-d23dlg").len()),
+            2,
+            "行仍保持 pending"
+        );
+
+        // 终端给出明确完成态（Idle）且对话框不在场 → 才是自然终态，派队首一条
+        set_status(&live, "s-d23dlg", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Sent);
         assert_eq!(fake.recorded(), vec![(84u32, "B 首条".to_string())]);
 
@@ -6631,7 +6778,7 @@ mod tests {
         assert_eq!(fake.recorded(), vec![(85u32, "C 次条".to_string())]);
 
         // 显式派发后的同一拍不得自动派 B（C 开启的新回合未被观察）
-        set_status(&live, "s-d23jmp", SessionStatus::Waiting);
+        set_status(&live, "s-d23jmp", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Deferred);
         sweep_if_pending(&st);
         reconcile_once(&st);
@@ -6645,7 +6792,7 @@ mod tests {
             &st,
             vec![transition(
                 "s-d23jmp",
-                "waiting",
+                "idle",
                 "thinking",
                 chrono::Utc::now().timestamp_millis(),
                 2,
@@ -6669,11 +6816,12 @@ mod tests {
     }
 
     /// 当前目标变化（队列行 tool 与快照会话 tool 不再匹配）→ 挂起，零出站、行保持
-    /// pending——不得向撞 id 的其它工具会话注入。
+    /// pending——不得向撞 id 的其它工具会话注入。快照取 `Idle`（R03：完成态），确保
+    /// 挡住本次派发的是**工具归属不匹配**，不是终态判据。
     #[test]
     fn d23_changed_target_identity_suspends_without_outbound() {
         let fake = FakeInjector::ok();
-        let mut target = sess("s-d23tgt", SessionStatus::Waiting, 86);
+        let mut target = sess("s-d23tgt", SessionStatus::Idle, 86);
         target.agent_type = AgentType::Codex; // 队列行是 claude，快照会话已变 codex
         let st = std::sync::Arc::new(state_full(
             live_sessions(vec![target]),
@@ -6704,7 +6852,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::failing("定位终端失败：pid 不存在");
-        let live = live_sessions(vec![sess("s-d23fail", SessionStatus::Waiting, 87)]);
+        let live = live_sessions(vec![sess("s-d23fail", SessionStatus::Idle, 87)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -6743,14 +6891,14 @@ mod tests {
             &st,
             vec![transition(
                 "s-d23fail",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 2,
             )],
         )
         .await;
-        set_status(&live, "s-d23fail", SessionStatus::Waiting);
+        set_status(&live, "s-d23fail", SessionStatus::Idle);
         assert!(matches!(
             flush_one_auto(&st, "s-d23fail"),
             FlushOutcome::Failed(_)
@@ -6770,7 +6918,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-d23exp", SessionStatus::Waiting, 88)]);
+        let live = live_sessions(vec![sess("s-d23exp", SessionStatus::Idle, 88)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -6803,14 +6951,14 @@ mod tests {
             &st,
             vec![transition(
                 "s-d23exp",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 2,
             )],
         )
         .await;
-        set_status(&live, "s-d23exp", SessionStatus::Waiting);
+        set_status(&live, "s-d23exp", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Sent);
         assert_eq!(fake.recorded().len(), 3);
         assert_eq!(fake.recorded()[2].1, "D 三条");
@@ -6838,7 +6986,7 @@ mod tests {
 
         // kimi 运行中不派（黄态）；自然终态 → 只正文投递 B
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Deferred);
-        set_status(&live, "s-d23km", SessionStatus::Waiting);
+        set_status(&live, "s-d23km", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
         assert_eq!(
             inj.ops(),
@@ -6856,14 +7004,14 @@ mod tests {
             vec![transition_tool(
                 "kimi",
                 "s-d23km",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 2,
             )],
         )
         .await;
-        set_status(&live, "s-d23km", SessionStatus::Waiting);
+        set_status(&live, "s-d23km", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
         assert_eq!(
             inj.ops(),
@@ -6905,7 +7053,7 @@ mod tests {
         });
 
         // A 的自然终态（快照可输入）→ 启动对账派 B；提交边界 = 当前纪元 10
-        set_status(&live, "s-f01", SessionStatus::Waiting);
+        set_status(&live, "s-f01", SessionStatus::Idle);
         reconcile_once(&st);
         assert_eq!(
             fake.recorded(),
@@ -6925,8 +7073,8 @@ mod tests {
         feed_events(
             &st,
             vec![
-                transition("s-f01", "waiting", "processing", future_ts, 9),
-                transition("s-f01", "processing", "waiting", future_ts, 10),
+                transition("s-f01", "idle", "processing", future_ts, 9),
+                transition("s-f01", "processing", "idle", future_ts, 10),
             ],
         )
         .await;
@@ -6947,8 +7095,8 @@ mod tests {
             feed_events(
                 &st,
                 vec![
-                    transition("s-f01", "waiting", "processing", future_ts, 9),
-                    transition("s-f01", "processing", "waiting", future_ts, 10),
+                    transition("s-f01", "idle", "processing", future_ts, 9),
+                    transition("s-f01", "processing", "idle", future_ts, 10),
                 ],
             )
             .await;
@@ -6968,7 +7116,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(11);
         feed_events(
             &st,
-            vec![transition("s-f01", "waiting", "processing", future_ts, 11)],
+            vec![transition("s-f01", "idle", "processing", future_ts, 11)],
         )
         .await;
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
@@ -6977,10 +7125,10 @@ mod tests {
         // 且快照可输入——重放 A 的旧可输入事件（纪元 10 == 边界，不是提交后证据）。
         // 若可输入事件缺少纪元过滤，本事件会直接经「Waiting + AwaitingTerminal」派
         // C；断言它仍被拒、C 留队（独立验证该过滤）。
-        set_status(&live, "s-f01", SessionStatus::Waiting);
+        set_status(&live, "s-f01", SessionStatus::Idle);
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 10)],
+            vec![transition("s-f01", "processing", "idle", future_ts, 10)],
         )
         .await;
         assert_eq!(
@@ -6995,7 +7143,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 12)],
+            vec![transition("s-f01", "processing", "idle", future_ts, 12)],
         )
         .await;
         assert_eq!(
@@ -7019,7 +7167,7 @@ mod tests {
         // 收尾：重复旧事件 + 扫表不得多派
         feed_events(
             &st,
-            vec![transition("s-f01", "processing", "waiting", future_ts, 10)],
+            vec![transition("s-f01", "processing", "idle", future_ts, 10)],
         )
         .await;
         sweep_if_pending(&st);
@@ -7037,7 +7185,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01snap", SessionStatus::Waiting, 93)]);
+        let live = live_sessions(vec![sess("s-f01snap", SessionStatus::Idle, 93)]);
         // 活动时间故意取远期未来：证明它完全不参与闸门判定
         set_last_activity(&live, "s-f01snap", "2099-01-01T00:00:00Z");
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
@@ -7065,7 +7213,7 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "快照运行中不得投递");
 
         // ③ 后续扫表读到 Waiting：闸门仍 AwaitingTurnStart → C 不派（旧实现红灯点）
-        set_status(&live, "s-f01snap", SessionStatus::Waiting);
+        set_status(&live, "s-f01snap", SessionStatus::Idle);
         sweep_if_pending(&st);
         assert_eq!(
             fake.recorded(),
@@ -7086,7 +7234,7 @@ mod tests {
             &st,
             vec![transition(
                 "s-f01snap",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 3,
@@ -7117,7 +7265,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01race", SessionStatus::Waiting, 95)]);
+        let live = live_sessions(vec![sess("s-f01race", SessionStatus::Idle, 95)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01race", "B 首条");
@@ -7135,14 +7283,14 @@ mod tests {
 
         // watcher 挂起时持有的旧快照纪元 2：恢复后用该纪元 diff 出 A 的旧事件
         let old_running = crate::remote::watcher::diff_transitions(
-            &[sess("s-f01race", SessionStatus::Waiting, 95)],
+            &[sess("s-f01race", SessionStatus::Idle, 95)],
             &[sess("s-f01race", SessionStatus::Processing, 95)],
             1_000,
             2,
         );
         let old_ready = crate::remote::watcher::diff_transitions(
             &[sess("s-f01race", SessionStatus::Processing, 95)],
-            &[sess("s-f01race", SessionStatus::Waiting, 95)],
+            &[sess("s-f01race", SessionStatus::Idle, 95)],
             1_000,
             2,
         );
@@ -7168,21 +7316,21 @@ mod tests {
             &st,
             vec![transition(
                 "s-f01race",
-                "waiting",
+                "idle",
                 "processing",
                 chrono::Utc::now().timestamp_millis(),
                 4,
             )],
         )
         .await;
-        set_status(&live, "s-f01race", SessionStatus::Waiting);
+        set_status(&live, "s-f01race", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(5);
         feed_events(
             &st,
             vec![transition(
                 "s-f01race",
                 "processing",
-                "waiting",
+                "idle",
                 chrono::Utc::now().timestamp_millis(),
                 5,
             )],
@@ -7220,7 +7368,7 @@ mod tests {
                 crate::adapter::scan_bus::set_scan_epoch_for_test(4);
             }
         }));
-        let live = live_sessions(vec![sess("s-f01epoch", SessionStatus::Waiting, 98)]);
+        let live = live_sessions(vec![sess("s-f01epoch", SessionStatus::Idle, 98)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01epoch", "B 首条");
@@ -7250,8 +7398,8 @@ mod tests {
         feed_events(
             &st,
             vec![
-                transition("s-f01epoch", "waiting", "processing", future_ts, 4),
-                transition("s-f01epoch", "processing", "waiting", future_ts, 4),
+                transition("s-f01epoch", "idle", "processing", future_ts, 4),
+                transition("s-f01epoch", "processing", "idle", future_ts, 4),
             ],
         )
         .await;
@@ -7272,8 +7420,8 @@ mod tests {
             feed_events(
                 &st,
                 vec![
-                    transition("s-f01epoch", "waiting", "processing", future_ts, 4),
-                    transition("s-f01epoch", "processing", "waiting", future_ts, 4),
+                    transition("s-f01epoch", "idle", "processing", future_ts, 4),
+                    transition("s-f01epoch", "processing", "idle", future_ts, 4),
                 ],
             )
             .await;
@@ -7292,29 +7440,17 @@ mod tests {
         set_status(&live, "s-f01epoch", SessionStatus::Processing);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01epoch",
-                "waiting",
-                "processing",
-                future_ts,
-                5,
-            )],
+            vec![transition("s-f01epoch", "idle", "processing", future_ts, 5)],
         )
         .await;
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
 
         // epoch=6 看到 B 自然结束 → C 恰一次
         crate::adapter::scan_bus::set_scan_epoch_for_test(6);
-        set_status(&live, "s-f01epoch", SessionStatus::Waiting);
+        set_status(&live, "s-f01epoch", SessionStatus::Idle);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01epoch",
-                "processing",
-                "waiting",
-                future_ts,
-                6,
-            )],
+            vec![transition("s-f01epoch", "processing", "idle", future_ts, 6)],
         )
         .await;
         assert_eq!(
@@ -7382,12 +7518,12 @@ mod tests {
         assert_eq!(fake.recorded(), vec![(99u32, "B 首条".to_string())]);
         // 显式派发后终端回到可输入态；注入完成前启动的扫描（epoch=4）若被当作
         // 证据，其运行+就绪事件会直接派 C——提交边界=4 时两条都应被拒
-        set_status(&live, "s-f01expj", SessionStatus::Waiting);
+        set_status(&live, "s-f01expj", SessionStatus::Idle);
         feed_events(
             &st,
             vec![
-                transition("s-f01expj", "waiting", "processing", now, 4),
-                transition("s-f01expj", "processing", "waiting", now, 4),
+                transition("s-f01expj", "idle", "processing", now, 4),
+                transition("s-f01expj", "processing", "idle", now, 4),
             ],
         )
         .await;
@@ -7406,14 +7542,14 @@ mod tests {
         set_status(&live, "s-f01expj", SessionStatus::Processing);
         feed_events(
             &st,
-            vec![transition("s-f01expj", "waiting", "processing", now, 5)],
+            vec![transition("s-f01expj", "idle", "processing", now, 5)],
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(6);
-        set_status(&live, "s-f01expj", SessionStatus::Waiting);
+        set_status(&live, "s-f01expj", SessionStatus::Idle);
         feed_events(
             &st,
-            vec![transition("s-f01expj", "processing", "waiting", now, 6)],
+            vec![transition("s-f01expj", "processing", "idle", now, 6)],
         )
         .await;
         assert_eq!(
@@ -7471,12 +7607,12 @@ mod tests {
             fake2.ops()
         );
         // 派发后终端回到可输入态；注入完成前启动的扫描（epoch=11）事件不得派 C
-        set_status(&live2, "s-f01cxj", SessionStatus::Waiting);
+        set_status(&live2, "s-f01cxj", SessionStatus::Idle);
         feed_events(
             &st2,
             vec![
-                transition_tool("codex", "s-f01cxj", "waiting", "processing", now, 11),
-                transition_tool("codex", "s-f01cxj", "processing", "waiting", now, 11),
+                transition_tool("codex", "s-f01cxj", "idle", "processing", now, 11),
+                transition_tool("codex", "s-f01cxj", "processing", "idle", now, 11),
             ],
         )
         .await;
@@ -7498,7 +7634,7 @@ mod tests {
             vec![transition_tool(
                 "codex",
                 "s-f01cxj",
-                "waiting",
+                "idle",
                 "processing",
                 now,
                 12,
@@ -7506,14 +7642,14 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(13);
-        set_status(&live2, "s-f01cxj", SessionStatus::Waiting);
+        set_status(&live2, "s-f01cxj", SessionStatus::Idle);
         feed_events(
             &st2,
             vec![transition_tool(
                 "codex",
                 "s-f01cxj",
                 "processing",
-                "waiting",
+                "idle",
                 now,
                 13,
             )],
@@ -7541,7 +7677,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let (hook, started_rx, release_tx) = pausing_inject_hook();
         let fake = FakeInjector::ok_with_inject_hook(hook);
-        let live = live_sessions(vec![sess("s-f01winx", SessionStatus::Waiting, 101)]);
+        let live = live_sessions(vec![sess("s-f01winx", SessionStatus::Idle, 101)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01winx", "B 首条");
@@ -7569,13 +7705,7 @@ mod tests {
         let future_ts = chrono::Utc::now().timestamp_millis() + 3_600_000;
         feed_events(
             &st,
-            vec![transition(
-                "s-f01winx",
-                "waiting",
-                "processing",
-                future_ts,
-                4,
-            )],
+            vec![transition("s-f01winx", "idle", "processing", future_ts, 4)],
         )
         .await;
         let still_inflight = gate_state(&st, "s-f01winx").expect("屏障仍在");
@@ -7637,26 +7767,14 @@ mod tests {
         set_status(&live, "s-f01winx", SessionStatus::Processing);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01winx",
-                "waiting",
-                "processing",
-                future_ts,
-                6,
-            )],
+            vec![transition("s-f01winx", "idle", "processing", future_ts, 6)],
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(7);
-        set_status(&live, "s-f01winx", SessionStatus::Waiting);
+        set_status(&live, "s-f01winx", SessionStatus::Idle);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01winx",
-                "processing",
-                "waiting",
-                future_ts,
-                7,
-            )],
+            vec![transition("s-f01winx", "processing", "idle", future_ts, 7)],
         )
         .await;
         assert_eq!(
@@ -7681,7 +7799,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let (hook, started_rx, release_tx) = pausing_inject_hook();
         let fake = FakeInjector::ok_with_inject_hook(hook);
-        let live = live_sessions(vec![sess("s-f01wina", SessionStatus::Waiting, 102)]);
+        let live = live_sessions(vec![sess("s-f01wina", SessionStatus::Idle, 102)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01wina", "B 首条");
@@ -7702,13 +7820,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(4);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01wina",
-                "waiting",
-                "processing",
-                future_ts,
-                4,
-            )],
+            vec![transition("s-f01wina", "idle", "processing", future_ts, 4)],
         )
         .await;
         let still_inflight = gate_state(&st, "s-f01wina").expect("屏障仍在");
@@ -7746,26 +7858,14 @@ mod tests {
         set_status(&live, "s-f01wina", SessionStatus::Processing);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01wina",
-                "waiting",
-                "processing",
-                future_ts,
-                6,
-            )],
+            vec![transition("s-f01wina", "idle", "processing", future_ts, 6)],
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(7);
-        set_status(&live, "s-f01wina", SessionStatus::Waiting);
+        set_status(&live, "s-f01wina", SessionStatus::Idle);
         feed_events(
             &st,
-            vec![transition(
-                "s-f01wina",
-                "processing",
-                "waiting",
-                future_ts,
-                7,
-            )],
+            vec![transition("s-f01wina", "processing", "idle", future_ts, 7)],
         )
         .await;
         assert_eq!(
@@ -7854,7 +7954,7 @@ mod tests {
         assert_eq!(gate_boundary(&st, "s-f01cxhalf"), Some(3));
 
         // 同一终态：sweep 不得派 C（活体快照置 Waiting，排除「运行中」保护）
-        set_status(&live, "s-f01cxhalf", SessionStatus::Waiting);
+        set_status(&live, "s-f01cxhalf", SessionStatus::Idle);
         sweep_if_pending(&st);
         assert_eq!(
             fake.recorded(),
@@ -7875,8 +7975,8 @@ mod tests {
         feed_events(
             &st,
             vec![
-                transition_tool("codex", "s-f01cxhalf", "waiting", "processing", now, 3),
-                transition_tool("codex", "s-f01cxhalf", "processing", "waiting", now, 3),
+                transition_tool("codex", "s-f01cxhalf", "idle", "processing", now, 3),
+                transition_tool("codex", "s-f01cxhalf", "processing", "idle", now, 3),
             ],
         )
         .await;
@@ -7894,7 +7994,7 @@ mod tests {
             vec![transition_tool(
                 "codex",
                 "s-f01cxhalf",
-                "waiting",
+                "idle",
                 "processing",
                 now,
                 4,
@@ -7902,14 +8002,14 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(5);
-        set_status(&live, "s-f01cxhalf", SessionStatus::Waiting);
+        set_status(&live, "s-f01cxhalf", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition_tool(
                 "codex",
                 "s-f01cxhalf",
                 "processing",
-                "waiting",
+                "idle",
                 now,
                 5,
             )],
@@ -7936,7 +8036,7 @@ mod tests {
         // ① 边界 0：纪元 0 的可输入事件可作为首条终态
         crate::adapter::scan_bus::set_scan_epoch_for_test(0);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01zero", SessionStatus::Waiting, 96)]);
+        let live = live_sessions(vec![sess("s-f01zero", SessionStatus::Idle, 96)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01zero", "B 首条");
@@ -7945,7 +8045,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         feed_events(
             &st,
-            vec![transition("s-f01zero", "processing", "waiting", now, 0)],
+            vec![transition("s-f01zero", "processing", "idle", now, 0)],
         )
         .await;
         assert_eq!(
@@ -7957,8 +8057,8 @@ mod tests {
         feed_events(
             &st,
             vec![
-                transition("s-f01zero", "waiting", "processing", now, 0),
-                transition("s-f01zero", "processing", "waiting", now, 0),
+                transition("s-f01zero", "idle", "processing", now, 0),
+                transition("s-f01zero", "processing", "idle", now, 0),
             ],
         )
         .await;
@@ -7976,13 +8076,13 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         feed_events(
             &st,
-            vec![transition("s-f01zero", "waiting", "processing", now, 1)],
+            vec![transition("s-f01zero", "idle", "processing", now, 1)],
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st,
-            vec![transition("s-f01zero", "processing", "waiting", now, 2)],
+            vec![transition("s-f01zero", "processing", "idle", now, 2)],
         )
         .await;
         assert_eq!(
@@ -7994,7 +8094,7 @@ mod tests {
         // ② 等值边界：派发提交纪元 2 → 边界 2；纪元 2 的事件不得推进
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake2 = FakeInjector::ok();
-        let live2 = live_sessions(vec![sess("s-f01eq", SessionStatus::Waiting, 97)]);
+        let live2 = live_sessions(vec![sess("s-f01eq", SessionStatus::Idle, 97)]);
         let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
         st2.store.with(|c| {
             enq(c, "s-f01eq", "B 首条");
@@ -8005,8 +8105,8 @@ mod tests {
         feed_events(
             &st2,
             vec![
-                transition("s-f01eq", "waiting", "processing", now, 2),
-                transition("s-f01eq", "processing", "waiting", now, 2),
+                transition("s-f01eq", "idle", "processing", now, 2),
+                transition("s-f01eq", "processing", "idle", now, 2),
             ],
         )
         .await;
@@ -8024,13 +8124,13 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         feed_events(
             &st2,
-            vec![transition("s-f01eq", "waiting", "processing", now, 3)],
+            vec![transition("s-f01eq", "idle", "processing", now, 3)],
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(4);
         feed_events(
             &st2,
-            vec![transition("s-f01eq", "processing", "waiting", now, 4)],
+            vec![transition("s-f01eq", "processing", "idle", now, 4)],
         )
         .await;
         assert_eq!(
@@ -8082,7 +8182,7 @@ mod tests {
         let _c_id = store.with(|c| enq(c, "s-r02", "C 后继"));
         let d_id = store.with(|c| enq(c, "s-r02", "D 必须留队"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02", SessionStatus::Waiting, 2701)]);
+        let live = live_sessions(vec![sess("s-r02", SessionStatus::Idle, 2701)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8137,11 +8237,7 @@ mod tests {
         );
 
         // 新进程看到 B 起跑：epoch 1（远小于旧进程边界 10，异代必须可推进）
-        feed_events(
-            &st2,
-            vec![transition("s-r02", "waiting", "processing", 0, 1)],
-        )
-        .await;
+        feed_events(&st2, vec![transition("s-r02", "idle", "processing", 0, 1)]).await;
         assert_eq!(
             barrier_of(&st2, "s-r02").unwrap().phase,
             crate::database::dao::inject_relay_barrier::PHASE_AWAITING_TERMINAL,
@@ -8150,13 +8246,9 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
 
         // B 的自然终态：epoch 2 可输入事件 → C 恰一次，屏障改指 C
-        set_status(&live, "s-r02", SessionStatus::Waiting);
+        set_status(&live, "s-r02", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
-        feed_events(
-            &st2,
-            vec![transition("s-r02", "processing", "waiting", 0, 2)],
-        )
-        .await;
+        feed_events(&st2, vec![transition("s-r02", "processing", "idle", 0, 2)]).await;
         assert_eq!(
             fake.recorded(),
             vec![
@@ -8204,11 +8296,7 @@ mod tests {
         );
 
         // 收尾：重放终态事件 + sweep + reconcile → 只派过 C 一次、D 仍留队、审计不增
-        feed_events(
-            &st2,
-            vec![transition("s-r02", "processing", "waiting", 0, 2)],
-        )
-        .await;
+        feed_events(&st2, vec![transition("s-r02", "processing", "idle", 0, 2)]).await;
         sweep_if_pending(&st2);
         reconcile_once(&st2);
         assert_eq!(
@@ -8246,7 +8334,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02term", "B 已起跑"));
         let c_id = store.with(|c| enq(c, "s-r02term", "C 等 B 终态"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02term", SessionStatus::Waiting, 2702)]);
+        let live = live_sessions(vec![sess("s-r02term", SessionStatus::Idle, 2702)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8259,7 +8347,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(11);
         feed_events(
             &st,
-            vec![transition("s-r02term", "waiting", "processing", 0, 11)],
+            vec![transition("s-r02term", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -8309,7 +8397,7 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r02head", "C 队首"));
         let _d_id = store.with(|c| enq(c, "s-r02head", "D 队尾"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02head", SessionStatus::Waiting, 2703)]);
+        let live = live_sessions(vec![sess("s-r02head", SessionStatus::Idle, 2703)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8356,7 +8444,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02abort", "B 注入会失败"));
         let _c_id = store.with(|c| enq(c, "s-r02abort", "C 后继"));
         let fake = FakeInjector::failing("模拟注入失败");
-        let live = live_sessions(vec![sess("s-r02abort", SessionStatus::Waiting, 2704)]);
+        let live = live_sessions(vec![sess("s-r02abort", SessionStatus::Idle, 2704)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8464,7 +8552,7 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02claimfail", SessionStatus::Waiting, 2706)]);
+        let live = live_sessions(vec![sess("s-r02claimfail", SessionStatus::Idle, 2706)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8531,7 +8619,7 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02commitfail", SessionStatus::Waiting, 2707)]);
+        let live = live_sessions(vec![sess("s-r02commitfail", SessionStatus::Idle, 2707)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8605,7 +8693,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02send", "B 显式发送"));
         let c_id = store.with(|c| enq(c, "s-r02send", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02send", SessionStatus::Waiting, 2708)]);
+        let live = live_sessions(vec![sess("s-r02send", SessionStatus::Idle, 2708)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8641,18 +8729,18 @@ mod tests {
         // B 起跑（异代 epoch 1）+ 终态（epoch 2）→ C 恰一次
         feed_events(
             &st2,
-            vec![transition("s-r02send", "waiting", "processing", 0, 1)],
+            vec![transition("s-r02send", "idle", "processing", 0, 1)],
         )
         .await;
         assert_eq!(
             barrier_of(&st2, "s-r02send").unwrap().phase,
             crate::database::dao::inject_relay_barrier::PHASE_AWAITING_TERMINAL
         );
-        set_status(&live, "s-r02send", SessionStatus::Waiting);
+        set_status(&live, "s-r02send", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st2,
-            vec![transition("s-r02send", "processing", "waiting", 0, 2)],
+            vec![transition("s-r02send", "processing", "idle", 0, 2)],
         )
         .await;
         assert_eq!(
@@ -8680,7 +8768,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02jump", "B 插队发送"));
         let c_id = store.with(|c| enq(c, "s-r02jump", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02jump", SessionStatus::Waiting, 2709)]);
+        let live = live_sessions(vec![sess("s-r02jump", SessionStatus::Idle, 2709)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8712,14 +8800,14 @@ mod tests {
 
         feed_events(
             &st2,
-            vec![transition("s-r02jump", "waiting", "processing", 0, 1)],
+            vec![transition("s-r02jump", "idle", "processing", 0, 1)],
         )
         .await;
-        set_status(&live, "s-r02jump", SessionStatus::Waiting);
+        set_status(&live, "s-r02jump", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st2,
-            vec![transition("s-r02jump", "processing", "waiting", 0, 2)],
+            vec![transition("s-r02jump", "processing", "idle", 0, 2)],
         )
         .await;
         assert_eq!(
@@ -8747,14 +8835,14 @@ mod tests {
         let _b_id = store.with(|c| enq(c, "s-r02own", "B 已派"));
         let _c_id = store.with(|c| enq(c, "s-r02own", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02own", SessionStatus::Waiting, 2710)]);
+        let live = live_sessions(vec![sess("s-r02own", SessionStatus::Idle, 2710)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
         assert_eq!(flush_one_auto(&st, "s-r02own"), FlushOutcome::Sent);
 
         // 同代（boot-A）但工具不同的运行事件 → 不得推进
-        let mut ev = transition("s-r02own", "waiting", "processing", 0, 11);
+        let mut ev = transition("s-r02own", "idle", "processing", 0, 11);
         ev.agent_type = "codex".into();
         feed_events(&st, vec![ev]).await;
         assert_eq!(
@@ -8767,7 +8855,7 @@ mod tests {
         // 同工具事件才推进（对照）
         feed_events(
             &st,
-            vec![transition("s-r02own", "waiting", "processing", 0, 11)],
+            vec![transition("s-r02own", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -8791,7 +8879,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02retract", "B 被撤回"));
         let c_id = store.with(|c| enq(c, "s-r02retract", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02retract", SessionStatus::Waiting, 2711)]);
+        let live = live_sessions(vec![sess("s-r02retract", SessionStatus::Idle, 2711)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8879,7 +8967,7 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r02fifo", "C 队首"));
         let d_id = store.with(|c| enq(c, "s-r02fifo", "D 队尾"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02fifo", SessionStatus::Waiting, 2713)]);
+        let live = live_sessions(vec![sess("s-r02fifo", SessionStatus::Idle, 2713)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8889,7 +8977,7 @@ mod tests {
         // B 起跑 → 屏障 awaiting_terminal
         feed_events(
             &st,
-            vec![transition("s-r02fifo", "waiting", "processing", 0, 11)],
+            vec![transition("s-r02fifo", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -8901,7 +8989,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-r02fifo", "processing", "waiting", 0, 12)],
+            vec![transition("s-r02fifo", "processing", "idle", 0, 12)],
         )
         .await;
         assert_eq!(
@@ -9025,7 +9113,7 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r2jumpcommit", SessionStatus::Waiting, 2721)]);
+        let live = live_sessions(vec![sess("s-r2jumpcommit", SessionStatus::Idle, 2721)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9098,7 +9186,7 @@ mod tests {
         let _b_id = store.with(|c| enq(c, "s-r2abortepoch", "B 注入会失败"));
         let _c_id = store.with(|c| enq(c, "s-r2abortepoch", "C 后继"));
         let fake = FakeInjector::failing("模拟注入失败");
-        let live = live_sessions(vec![sess("s-r2abortepoch", SessionStatus::Waiting, 2722)]);
+        let live = live_sessions(vec![sess("s-r2abortepoch", SessionStatus::Idle, 2722)]);
         let mut st_plain = state_full_plain(live, fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9278,7 +9366,7 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r3abortfail", "C 注入会失败"));
         let d_id = store.with(|c| enq(c, "s-r3abortfail", "D 必须留队"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r3abortfail", SessionStatus::Waiting, 2731)]);
+        let live = live_sessions(vec![sess("s-r3abortfail", SessionStatus::Idle, 2731)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9455,7 +9543,7 @@ mod tests {
             .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r3race", SessionStatus::Waiting, 2733)]);
+        let live = live_sessions(vec![sess("s-r3race", SessionStatus::Idle, 2733)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9471,7 +9559,7 @@ mod tests {
         // 投喂 epoch=11 的运行事件：DB 推进（11 > 10）
         feed_events(
             &st,
-            vec![transition("s-r3race", "waiting", "processing", 0, 11)],
+            vec![transition("s-r3race", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -9481,11 +9569,11 @@ mod tests {
         );
 
         // 终态 epoch=12 → C 恰一次
-        set_status(&live, "s-r3race", SessionStatus::Waiting);
+        set_status(&live, "s-r3race", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-r3race", "processing", "waiting", 0, 12)],
+            vec![transition("s-r3race", "processing", "idle", 0, 12)],
         )
         .await;
         assert_eq!(
@@ -9515,7 +9603,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r4win", "B 显式派发"));
         let _c_id = store.with(|c| enq(c, "s-r4win", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r4win", SessionStatus::Waiting, 2741)]);
+        let live = live_sessions(vec![sess("s-r4win", SessionStatus::Idle, 2741)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9531,7 +9619,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(11);
         feed_events(
             &st,
-            vec![transition("s-r4win", "waiting", "processing", 0, 11)],
+            vec![transition("s-r4win", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -9541,11 +9629,11 @@ mod tests {
         );
 
         // 终态 epoch=12 → C 恰一次（无第二次运行事件也不得卡死）
-        set_status(&live, "s-r4win", SessionStatus::Waiting);
+        set_status(&live, "s-r4win", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-r4win", "processing", "waiting", 0, 12)],
+            vec![transition("s-r4win", "processing", "idle", 0, 12)],
         )
         .await;
         assert_eq!(
@@ -9613,7 +9701,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(11);
         feed_events(
             &st,
-            vec![transition("s-r4held", "waiting", "processing", 0, 11)],
+            vec![transition("s-r4held", "idle", "processing", 0, 11)],
         )
         .await;
         assert_eq!(
@@ -9628,7 +9716,7 @@ mod tests {
             .with(|c| barrier::retract_with_barrier_conn(c, "s-r4held", b_id))
             .unwrap());
         clear_forced_held_item(&st, b_id);
-        set_status(&live, "s-r4held", SessionStatus::Waiting);
+        set_status(&live, "s-r4held", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         assert_eq!(
             flush_one_auto(&st, "s-r4held"),
@@ -9663,7 +9751,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r5pending", "B 正文写入中"));
         let _c_id = store.with(|c| enq(c, "s-r5pending", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r5pending", SessionStatus::Waiting, 2750)]);
+        let live = live_sessions(vec![sess("s-r5pending", SessionStatus::Idle, 2750)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9710,11 +9798,11 @@ mod tests {
         );
 
         // epoch 12 终态 → C 派一次（不卡死）
-        set_status(&live, "s-r5pending", SessionStatus::Waiting);
+        set_status(&live, "s-r5pending", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
-            vec![transition("s-r5pending", "processing", "waiting", 0, 12)],
+            vec![transition("s-r5pending", "processing", "idle", 0, 12)],
         )
         .await;
         assert_eq!(
@@ -9940,7 +10028,7 @@ mod tests {
         let store = crate::remote::pairing::DeviceStore::memory();
         reset_scope_state_for_test(&store);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r2uncommitted", SessionStatus::Waiting, 2725)]);
+        let live = live_sessions(vec![sess("s-r2uncommitted", SessionStatus::Idle, 2725)]);
         let mut st_plain = state_full_plain(live, fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9978,7 +10066,7 @@ mod tests {
         let store = crate::remote::pairing::DeviceStore::memory();
         reset_scope_state_for_test(&store);
         let fake = FakeInjector::ok();
-        let mut s = sess("s-r2toolmix", SessionStatus::Waiting, 2726);
+        let mut s = sess("s-r2toolmix", SessionStatus::Idle, 2726);
         s.agent_type = AgentType::Codex;
         let live = live_sessions(vec![s]);
         let mut st_plain = state_full_plain(live, fake.clone());
@@ -10058,7 +10146,7 @@ mod tests {
         store.with(|c| enq(c, "s-r2zero", "B 已派"));
         store.with(|c| enq(c, "s-r2zero", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r2zero", SessionStatus::Waiting, 2727)]);
+        let live = live_sessions(vec![sess("s-r2zero", SessionStatus::Idle, 2727)]);
         let mut st_plain = state_full_plain(live, fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -10066,7 +10154,7 @@ mod tests {
         // epoch 0 运行事件
         feed_events(
             &st,
-            vec![transition("s-r2zero", "waiting", "processing", 0, 0)],
+            vec![transition("s-r2zero", "idle", "processing", 0, 0)],
         )
         .await;
         assert_eq!(
@@ -10075,5 +10163,370 @@ mod tests {
             "epoch 0 不得推进屏障"
         );
         assert_eq!(fake.recorded().len(), 1, "不得派 C");
+    }
+
+    // ==== R03（2026-11-27）：Waiting 不能充当自然终态 ====
+    //
+    // 语义变更：D23 之前把「可输入态」整体当作自然终态（`Waiting` 也在内），
+    // 只在屏读**确认**对话框在场时才拦。R03 收紧为：自动接力只接受能证明
+    // 「同一回合自然结束且可接普通消息」的证据——`Idle`/`Finished` 且对话框不在
+    // 场。`Waiting` 一律不是自然终态：无完成态证据 = 不猜（`Undeterminable`）。
+    //
+    // 已知边界（如实申报，见 task-3 报告）：若某工具的解析器从不产出
+    // `Idle`/`Finished`，其自动接力即停用（这是期望行为，不是缺陷）。
+
+    /// **R03 纯判据矩阵**：状态 × 对话框在场三态 → 终态种类。
+    #[test]
+    fn waiting_is_not_natural_terminal() {
+        use crate::session::model::SessionStatus::*;
+        // ① Waiting 一律不是自然终态：有无对话框证据都不得 `NaturalComplete`
+        assert_eq!(
+            natural_terminal_evidence(&Waiting, None),
+            NaturalTerminal::Undeterminable,
+            "Waiting + 屏读不可用 → 无法证明自然结束"
+        );
+        assert_eq!(
+            natural_terminal_evidence(&Waiting, Some(false)),
+            NaturalTerminal::Undeterminable,
+            "Waiting + 确认无对话框 → 仍无法证明是自然结束（可能是主动停止/失败/取消）"
+        );
+        assert_eq!(
+            natural_terminal_evidence(&Waiting, Some(true)),
+            NaturalTerminal::WaitingForUser,
+            "Waiting + 编号选项对话框在场 → 等用户裁决（审批/答题/计划批准）"
+        );
+        // ② 明确完成态：`None` 也放行（macOS 无屏读不能让自动接力永久停用）
+        for status in [Idle, Finished] {
+            assert_eq!(
+                natural_terminal_evidence(&status, None),
+                NaturalTerminal::NaturalComplete,
+                "{status:?} + 无屏读 → 完成态本身即证据"
+            );
+            assert_eq!(
+                natural_terminal_evidence(&status, Some(false)),
+                NaturalTerminal::NaturalComplete
+            );
+            assert_eq!(
+                natural_terminal_evidence(&status, Some(true)),
+                NaturalTerminal::WaitingForUser,
+                "{status:?} 但对话框在场 → 仍不得自动接力"
+            );
+        }
+        // ③ 运行中三态恒不可判定（对话框在场也不能解锁）
+        for status in [Processing, Thinking, Compacting] {
+            for dialog in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    natural_terminal_evidence(&status, dialog),
+                    NaturalTerminal::Undeterminable,
+                    "{status:?}/{dialog:?}"
+                );
+            }
+        }
+        // ④ 放行面只有一个变体；原因串稳定（日志/回执消费）
+        assert!(NaturalTerminal::NaturalComplete.allows_auto_relay());
+        assert!(!NaturalTerminal::WaitingForUser.allows_auto_relay());
+        assert!(!NaturalTerminal::Undeterminable.allows_auto_relay());
+        assert_eq!(
+            NaturalTerminal::NaturalComplete.reason(),
+            "natural_complete"
+        );
+        assert_eq!(NaturalTerminal::WaitingForUser.reason(), "waiting_for_user");
+        assert_eq!(NaturalTerminal::Undeterminable.reason(), "undeterminable");
+    }
+
+    /// **R03 主验收：A 的自然终态是 Waiting → 一切自动路径零出站、C 留队**。
+    ///
+    /// 覆盖四条唤醒路径（直接入口 / 60s 扫表 / 启动对账 / 重复跃迁事件）与
+    /// 「屏读不可用」这一最常见平台形态（`dialog_probe` 缺省恒 `None`）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03_waiting_terminal_dispatches_nothing() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let now = chrono::Utc::now().timestamp_millis();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r03wait", SessionStatus::Waiting, 3101)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-r03wait", "B 首条");
+            enq(c, "s-r03wait", "C 后继");
+        });
+
+        // 四条自动唤醒路径：全部零出站
+        assert_eq!(
+            flush_one_auto(&st, "s-r03wait"),
+            FlushOutcome::Deferred,
+            "Waiting 不是自然终态 → 不派"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        feed_events(
+            &st,
+            vec![
+                transition("s-r03wait", "waiting", "waiting", now, 4),
+                transition("s-r03wait", "processing", "waiting", now, 5),
+            ],
+        )
+        .await;
+        assert!(
+            fake.recorded().is_empty(),
+            "Waiting 终态必须零正文（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, "s-r03wait"),
+            vec!["B 首条".to_string(), "C 后继".to_string()],
+            "队首与后继都必须仍在 pending（不消费）"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert!(
+            gate_state(&st, "s-r03wait").is_none(),
+            "压根没派发 → 不得留下任何屏障行"
+        );
+    }
+
+    /// **R03：Idle 自然终态派队首一条；重复 Idle 事件不得派后继（R02 屏障）**。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03_idle_terminal_dispatches_head_once() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let now = chrono::Utc::now().timestamp_millis();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r03idle", SessionStatus::Idle, 3102)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let (b_id, _c_id) = st
+            .store
+            .with(|c| (enq(c, "s-r03idle", "B 首条"), enq(c, "s-r03idle", "C 后继")));
+
+        assert_eq!(flush_one_auto(&st, "s-r03idle"), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(3102u32, "B 首条".to_string())],
+            "Idle + 无对话框 = 自然终态，只派队首一条"
+        );
+        assert_eq!(
+            pending_contents(&st, "s-r03idle"),
+            vec!["C 后继".to_string()],
+            "C 留队等 B 的回合"
+        );
+        assert_eq!(audit_count(&st), 1, "B 恰一条审计");
+        let b = barrier_of(&st, "s-r03idle").expect("派发后必须有屏障");
+        assert_eq!(b.item_id, b_id);
+        assert_eq!(b.phase, barrier::PHASE_AWAITING_TURN_START);
+
+        // 再来一次 Idle 事件（无运行证据）：R02 屏障必须挡住 C
+        feed_events(
+            &st,
+            vec![transition("s-r03idle", "processing", "idle", now, 4)],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded().len(),
+            1,
+            "同一自然终态不得因重复 Idle 事件派后继（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, "s-r03idle"),
+            vec!["C 后继".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1, "不得新增审计");
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert_eq!(fake.recorded().len(), 1, "扫表/对账同样不得派后继");
+        assert_eq!(
+            barrier_of(&st, "s-r03idle").unwrap().phase,
+            barrier::PHASE_AWAITING_TURN_START,
+            "屏障仍等 B 的回合起跑"
+        );
+    }
+
+    /// **R03：同会话 Waiting 不派、Idle 才派**（严格只在完成态放行）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03_waiting_then_idle_dispatches_only_on_idle() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r03seq", SessionStatus::Waiting, 3103)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-r03seq", "B 首条");
+            enq(c, "s-r03seq", "C 后继");
+        });
+
+        assert_eq!(
+            flush_one_auto(&st, "s-r03seq"),
+            FlushOutcome::Deferred,
+            "Waiting 不派"
+        );
+        assert!(fake.recorded().is_empty(), "Waiting 零出站");
+
+        set_status(&live, "s-r03seq", SessionStatus::Idle);
+        assert_eq!(
+            flush_one_auto(&st, "s-r03seq"),
+            FlushOutcome::Sent,
+            "Idle 才是自然终态"
+        );
+        assert_eq!(fake.recorded(), vec![(3103u32, "B 首条".to_string())]);
+        assert_eq!(
+            pending_contents(&st, "s-r03seq"),
+            vec!["C 后继".to_string()]
+        );
+        assert_eq!(audit_count(&st), 1);
+    }
+
+    /// **R03：主动停止（Processing→Waiting）与注入失败都不是自然终态**。
+    ///
+    /// ① 用户/工具把回合停到可输入态（`Waiting`）→ 零出站；
+    /// ② 自动派发失败（正文真的写过一次）→ 后继不得借同一终态派出（R01/R02 行为
+    ///    的显式断言）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03_active_stop_and_failure_are_not_terminal() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // ① 主动停止：Processing → Waiting（终端回到输入框，但没有完成态证据）
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r03stop", SessionStatus::Processing, 3104)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, "s-r03stop", "B 首条");
+            enq(c, "s-r03stop", "C 后继");
+        });
+        assert_eq!(
+            flush_one_auto(&st, "s-r03stop"),
+            FlushOutcome::Deferred,
+            "运行中不派"
+        );
+        set_status(&live, "s-r03stop", SessionStatus::Waiting);
+        assert_eq!(
+            flush_one_auto(&st, "s-r03stop"),
+            FlushOutcome::Deferred,
+            "主动停止后的 Waiting 不是自然终态"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(
+            fake.recorded().is_empty(),
+            "主动停止必须零正文（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, "s-r03stop"),
+            vec!["B 首条".to_string(), "C 后继".to_string()]
+        );
+        assert_eq!(audit_count(&st), 0);
+
+        // ② 失败：Idle 上尝试派 B → 注入失败 → C 不得借同一终态被派出
+        let failing = FakeInjector::failing("模拟注入失败");
+        let live2 = live_sessions(vec![sess("s-r03fail", SessionStatus::Idle, 3105)]);
+        let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), failing.clone()));
+        st2.store.with(|c| {
+            enq(c, "s-r03fail", "B 首条");
+            enq(c, "s-r03fail", "C 后继");
+        });
+        let outcome = flush_one_auto(&st2, "s-r03fail");
+        assert!(
+            matches!(outcome, FlushOutcome::Failed(_)),
+            "注入失败必须如实回 Failed，实际 {outcome:?}"
+        );
+        assert_eq!(
+            failing.recorded(),
+            vec![(3105u32, "B 首条".to_string())],
+            "失败尝试确有出站调用（B 一次）"
+        );
+        assert_eq!(
+            pending_contents(&st2, "s-r03fail"),
+            vec!["C 后继".to_string()],
+            "B 失败退出 pending，C 仍留队"
+        );
+        // 同一终态的重复唤醒：零额外出站
+        assert_eq!(flush_one_auto(&st2, "s-r03fail"), FlushOutcome::Deferred);
+        sweep_if_pending(&st2);
+        reconcile_once(&st2);
+        feed_events(
+            &st2,
+            vec![transition("s-r03fail", "processing", "idle", now, 4)],
+        )
+        .await;
+        assert_eq!(
+            failing.recorded().len(),
+            1,
+            "失败后同一终态不得派后继（实际 {:?}）",
+            failing.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st2, "s-r03fail"),
+            vec!["C 后继".to_string()]
+        );
+        assert_eq!(audit_count(&st2), 1, "只有失败那一条审计");
+    }
+
+    /// **R03：屏读不可用 + Waiting → 零出站，判据原因 `undeterminable`**。
+    ///
+    /// `dialog_probe` 缺省恒 `None`（非 Windows 无屏读 / 读屏失败）——能力缺失只能
+    /// 让判据更保守，不能把「无法证明结束」当成结束。
+    #[test]
+    fn r03_dialog_unavailable_keeps_waiting_blocked() {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r03nodlg", SessionStatus::Waiting, 3106)]);
+        let st = std::sync::Arc::new(state_full_plain(live, fake.clone()));
+        st.store.with(|c| enq(c, "s-r03nodlg", "B 首条"));
+
+        // 判据原因（返回值面断言）：Waiting + 无屏读证据 = undeterminable
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Waiting, None).reason(),
+            "undeterminable"
+        );
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Waiting, Some(false)).reason(),
+            "undeterminable"
+        );
+
+        assert_eq!(flush_one_auto(&st, "s-r03nodlg"), FlushOutcome::Deferred);
+        assert!(
+            fake.recorded().is_empty(),
+            "屏读不可用 + Waiting 必须零正文（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, "s-r03nodlg"),
+            vec!["B 首条".to_string()]
+        );
+        assert_eq!(audit_count(&st), 0);
+        assert!(gate_state(&st, "s-r03nodlg").is_none(), "不得写屏障");
+    }
+
+    /// **R03：断线/会话消失（Suspended）→ 零出站、行保留**。
+    #[test]
+    fn r03_disconnect_or_missing_session() {
+        let fake = FakeInjector::ok();
+        let st = std::sync::Arc::new(state_full_plain(live_sessions(vec![]), fake.clone()));
+        st.store.with(|c| enq(c, "s-r03gone", "断线保留"));
+
+        assert_eq!(
+            flush_one_auto(&st, "s-r03gone"),
+            FlushOutcome::Suspended,
+            "快照无该会话 → 挂起（不消费不落账）"
+        );
+        assert!(fake.recorded().is_empty(), "断线零出站");
+        assert_eq!(
+            visible_contents(&st, "s-r03gone"),
+            vec!["断线保留".to_string()],
+            "行必须保留（用户可显式重试/撤回）"
+        );
+        assert_eq!(audit_count(&st), 0, "挂起不写审计");
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(fake.recorded().is_empty(), "扫表/对账同样零出站");
+        assert_eq!(
+            pending_contents(&st, "s-r03gone"),
+            vec!["断线保留".to_string()],
+            "行仍在 pending 等会话回来"
+        );
     }
 }
