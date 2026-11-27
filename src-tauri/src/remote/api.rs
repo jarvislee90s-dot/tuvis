@@ -2722,9 +2722,9 @@ pub async fn session_queue_retract(
     }
     // F03 repair round 3：显式撤回/编辑可清进程内强制 held（双写失败兜底）
     crate::inject::queue::clear_forced_held_item(&st, item_id);
-    // R02 修复轮次 1：屏障行已随事务删除 → 同进程闸门也必须解除，否则该会话的自动
-    // 接力不重启就不会恢复（闸门停在指向已不存在条目的 awaiting_turn_start）。
-    crate::inject::queue::clear_gate_for_retracted_item(&st, &sid, item_id);
+    // R02 修复轮次 4：内存闸门已删除（DB 屏障是唯一权威）。撤回在同一事务里删掉了
+    // 行与屏障，下一次自动 claim 读到的就是「无屏障行」→ 直接允许（首条终态例外），
+    // 不需要任何进程内清理动作。
     endpoint_audit(
         &st,
         &device_id,
