@@ -298,6 +298,16 @@ fn parse_claude_jsonl(
     };
 
     let project_name = project_name_from_path(project_path);
+    // R03-2：回合结束证据只由**解析器已有的状态结论**派生——`Idle` 在 claude 语义
+    // 里就是「assistant 正文尾、等输入」，即已完成的回合；其余状态一律 `Unknown`
+    //（`Waiting` 可能是审批/问答/中断，`Finished` 来自 hook 的会话终结，都不是本层
+    // 能证明的「自然完成」）。**不在 `status.rs::determine_status` 里加辅助判断**：
+    // 该函数保持纯状态判据，不承担自动接力的证据语义。
+    let turn_termination = if status == SessionStatus::Idle {
+        crate::session::TurnTermination::Completed
+    } else {
+        crate::session::TurnTermination::Unknown
+    };
     Some(Session {
         id: session_id,
         agent_type: AgentType::Claude,
@@ -306,6 +316,7 @@ fn parse_claude_jsonl(
         git_branch: digest.git_branch.clone(),
         github_url: get_github_url(project_path),
         status,
+        turn_termination,
         last_message: digest.last_message.clone(),
         last_message_role: digest.last_role.clone(),
         last_message_subagent_report: digest.last_is_subagent_report,

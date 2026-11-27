@@ -64,6 +64,24 @@ pub fn jump_supported_for(form: ProcessForm) -> bool {
     cfg!(target_os = "macos")
 }
 
+/// 回合结束证据（R03-2）：来自宿主既有事实，**不改变监控颜色**。
+/// 只有 `Completed` 可作为 D23 自动接力的终态证据；其余一律视为「无法证明自然结束」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTermination {
+    /// 宿主明确报告回合正常完成
+    Completed,
+    /// 用户主动取消/中止
+    Aborted,
+    /// 回合失败（错误收尾）
+    Failed,
+    /// 会话终结（不是回合完成，如 Claude SessionEnd）
+    SessionEnded,
+    /// 无证据 / 该工具无法区分（保守默认）
+    #[default]
+    Unknown,
+}
+
 /// 一次 AI 编程工具的运行实例
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +94,10 @@ pub struct Session {
     pub git_branch: Option<String>,
     pub github_url: Option<String>,
     pub status: SessionStatus,
+    /// 回合结束证据（内部决策证据，**不进 /sessions 契约**；反序列化取 `Unknown`）。
+    /// 监控颜色语义不受本字段影响，只服务自动接力的「是否可证明自然结束」判据。
+    #[serde(skip)]
+    pub turn_termination: TurnTermination,
     pub last_message: Option<String>,
     pub last_message_role: Option<String>,
     /// lastMessage 是否为「子 agent 回报」触发（观察台 §四 提醒开关的判定信号；
@@ -172,6 +194,7 @@ mod jump_tests {
             form: ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: Some(42),
         };
         let v = serde_json::to_value(&s).unwrap();

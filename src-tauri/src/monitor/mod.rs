@@ -78,6 +78,7 @@ mod dismissed_filter_tests {
             form,
             jump_supported: true,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }

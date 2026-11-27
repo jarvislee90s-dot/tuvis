@@ -2925,6 +2925,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         };
         let state = Arc::new(RemoteState {
@@ -3255,6 +3256,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         };
         let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4927,6 +4929,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }

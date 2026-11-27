@@ -2229,6 +2229,7 @@ mod tests {
             last_message_subagent_report: false,
             flap_from_subagent_activity: false,
             last_activity_at: String::new(),
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
             pid: 1,
             cpu_usage: 0.0,

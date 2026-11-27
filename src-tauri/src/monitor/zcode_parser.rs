@@ -33,8 +33,8 @@
 
 use super::app_status::{
     derive_app_status, entry_origin_from_flags, overlay_completion_with_pending,
-    overlay_stale_with_descendants, AppEntryKind, DescendantActivity, EntryOrigin,
-    FALLBACK_FRESH_MS,
+    overlay_stale_with_descendants, tail_semantic_kind, AppEntryKind, DescendantActivity,
+    EntryOrigin, FALLBACK_FRESH_MS,
 };
 use super::git::get_github_url;
 use super::project::project_name_from_path;
@@ -506,9 +506,9 @@ fn build_one_session(
     // 正在运行也可能显示 completed，恒旧值也不得出错。
     // error 同样不得压制其后的新活动：macOS 上 error 是恒旧值，用户续聊后
     // session.time_updated 越过 tasks.updated_at ⇒ 提示已过时，以尾部推导为准
-    if task.task_status.as_deref() == Some("error")
-        && !error_hint_superseded(task.updated_at, row.time_updated)
-    {
+    let error_hint_active = task.task_status.as_deref() == Some("error")
+        && !error_hint_superseded(task.updated_at, row.time_updated);
+    if error_hint_active {
         status = SessionStatus::Finished;
     }
 
@@ -524,6 +524,20 @@ fn build_one_session(
 
     let title = resolve_title(task, row, &messages, &parts);
     let (last_message, last_message_role) = last_message_summary(&messages, &parts);
+
+    // R03-2：回合结束证据（只填已有事实，不改颜色）
+    // - 生效的 `task_status=error`（未被新活动取代）→ Failed；
+    // - 尾部第一条语义条目是 `step-finish`（非 tool-calls，即 TurnEnd）→ Completed；
+    // - 其余（AssistantMessage 正文尾 / 工具尾 / 用户尾 / 无信号兜底）→ Unknown：
+    //   zcode 的回合边界由懒落库的 step-finish 承载，正文尾不能证明回合已收尾。
+    let tail_kind = tail_semantic_kind(&entries);
+    let turn_termination = if error_hint_active {
+        crate::session::TurnTermination::Failed
+    } else if tail_kind == Some(AppEntryKind::TurnEnd) {
+        crate::session::TurnTermination::Completed
+    } else {
+        crate::session::TurnTermination::Unknown
+    };
 
     Some(Session {
         id: row.id.clone(),
@@ -548,6 +562,7 @@ fn build_one_session(
         form: ProcessForm::App,
         jump_supported: jump_supported_for(ProcessForm::App),
         unread: false, // 未读态由 adapter 层未读池管线统一标记
+        turn_termination,
         unread_turned_green_at_ms: None,
     })
 }

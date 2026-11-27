@@ -98,6 +98,7 @@ fn zcode_session() -> Session {
         form: ProcessForm::Cli,
         jump_supported: false,
         unread: false,
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
     }
 }

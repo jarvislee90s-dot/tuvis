@@ -4012,6 +4012,7 @@ mod signal_health_tests {
             form: ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }

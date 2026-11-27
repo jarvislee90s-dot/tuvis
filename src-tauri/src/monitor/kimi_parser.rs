@@ -10,7 +10,7 @@
 // 会话定位：以 session_index.jsonl 的 workDir 与进程 cwd 归一化匹配（workDirKey 的
 // slug+sha256 不可逆算，索引是唯一稳定映射）；每个进程取 mtime 最新的会话（一进程一卡）。
 //
-// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_status），
+// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_signal，含回合结束证据），
 // 兜底按文件 60s 内是否有改动（与既有工具 file_recently_modified 同语义）。
 
 use super::cwd::normalize_cwd_for_match;
@@ -153,6 +153,8 @@ struct KimiWireEntry {
     message: Option<KimiMessage>,
     /// context.append_loop_event：{type, part, finishReason, ...}（结构随事件变化，用 Value 挖取）
     event: Option<serde_json::Value>,
+    /// turn.ended 的结束原因（宿主明确报告：`completed` / `cancelled`；缺省容忍）
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +314,9 @@ pub(crate) fn resolve_session_dir(root: &KimiDataRoot, session_dir: &str) -> Pat
 /// wire.jsonl 内容摘要（L2 缓存产物）：状态/消息/角色/时间戳全部由文件内容决定
 struct KimiWireDigest {
     status: Option<SessionStatus>,
+    /// R03-2：与 `status` 同源产出的回合结束证据（只有 `turn.ended(reason=completed)`
+    /// 与 assistant 纯文本尾是 `Completed`；取消/无 reason 见 `entry_signal`）
+    turn_termination: crate::session::TurnTermination,
     last_message: Option<String>,
     last_role: Option<String>,
     last_ts: Option<i64>,
@@ -390,6 +395,9 @@ fn parse_kimi_session(entry: &IndexedSession, process: &AgentProcess) -> Option<
         git_branch: None,
         github_url: get_github_url(&entry.work_dir),
         status,
+        // R03-2：证据与状态同源（`d.status` 为 None 时状态走时间兜底，证据保持
+        // `Unknown`——时间兜底不能证明回合结束）
+        turn_termination: d.turn_termination,
         last_message: d.last_message.clone(),
         last_message_role: d.last_role.clone(),
         last_message_subagent_report,
@@ -411,6 +419,7 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
     let recent = read_recent_lines(wire, RECENT_LINES);
 
     let mut status: Option<SessionStatus> = None;
+    let mut turn_termination = crate::session::TurnTermination::Unknown;
     let mut last_message: Option<String> = None;
     let mut last_role: Option<String> = None;
     let mut last_ts: Option<i64> = None;
@@ -429,7 +438,12 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
             }
         }
         if status.is_none() {
-            status = entry_status(&wire_entry);
+            // R03-2：状态与回合结束证据**同源产出**（同一 entry 决定两者），
+            // 避免「状态取自 A、证据取自 B」的错位
+            if let Some((st, termination)) = entry_signal(&wire_entry) {
+                status = Some(st);
+                turn_termination = termination;
+            }
         }
         if status.is_some() && last_message.is_some() && last_ts.is_some() {
             break;
@@ -446,68 +460,88 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
 
     KimiWireDigest {
         status,
+        turn_termination,
         last_message,
         last_role,
         last_ts,
     }
 }
 
-/// 条目的状态信号：None 表示该条目不构成状态信号，继续向前扫
-fn entry_status(e: &KimiWireEntry) -> Option<SessionStatus> {
+/// 条目的「状态 + 回合结束证据」联合信号（R03-2）：None = 该条目不构成状态信号。
+///
+/// 证据纪律（brief 改动 2）：只填宿主已明确报告的事实——
+/// - `turn.ended` 的 `reason` 是权威：`completed → Completed`、`cancelled → Aborted`、
+///   缺省/其它 → `Unknown`（**不得**仅凭 `turn.ended` 事件本身填 `Completed`；
+///   `step.end(finishReason=error)` 之后那条无 reason 的 `turn.ended` 正落此列）；
+/// - assistant 纯文本回复完成（无工具调用）→ `Completed`（与 claude「assistant 正文尾
+///   = 已完成的回合」同源）；
+/// - 其余全部 `Unknown`（`turn.cancel` / 审批等待 / 处理中都不是完成事实）。
+fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::TurnTermination)> {
+    use crate::session::TurnTermination;
     use SessionStatus::*;
-    match e.etype.as_deref()? {
+    let signal = match e.etype.as_deref()? {
         // 压缩进行中（未见 complete/cancel 即停在 begin）
-        "full_compaction.begin" => Some(Compacting),
+        "full_compaction.begin" => (Compacting, TurnTermination::Unknown),
         // 压缩已完成/取消：压缩点本身不是状态信号，继续前扫
         "full_compaction.complete"
         | "full_compaction.cancel"
         | "context.apply_compaction"
-        | "micro_compaction.apply" => None,
+        | "micro_compaction.apply" => return None,
         "context.append_loop_event" => {
             let event = e.event.as_ref()?;
             match event.get("type")?.as_str()? {
                 // 工具执行中 / LLM 步进中 → 处理中
-                "tool.call" | "step.begin" => Some(Processing),
-                "content.part" => {
-                    match event.pointer("/part/type").and_then(|t| t.as_str()) {
-                        Some("think") => Some(Thinking),
-                        Some("text") => Some(Processing), // 回复流式输出中
-                        _ => None,
-                    }
-                }
+                "tool.call" | "step.begin" => (Processing, TurnTermination::Unknown),
+                "content.part" => match event.pointer("/part/type").and_then(|t| t.as_str()) {
+                    Some("think") => (Thinking, TurnTermination::Unknown),
+                    Some("text") => (Processing, TurnTermination::Unknown), // 回复流式输出中
+                    _ => return None,
+                },
                 "step.end" => {
                     // finishReason=tool_use：本步以工具调用结束，后续还有步骤 → Processing
                     // end_turn：轮次边界，继续前扫找轮次级信号
-                    (event.get("finishReason").and_then(|r| r.as_str()) == Some("tool_use"))
-                        .then_some(Processing)
+                    if event.get("finishReason").and_then(|r| r.as_str()) == Some("tool_use") {
+                        (Processing, TurnTermination::Unknown)
+                    } else {
+                        return None;
+                    }
                 }
                 // 工具刚返回、等下一步决策：非终态信号，继续前扫
-                "tool.result" => None,
-                _ => None,
+                "tool.result" => return None,
+                _ => return None,
             }
         }
         // 用户刚提交输入，Agent 开始工作
-        "turn.prompt" | "turn.steer" => Some(Thinking),
-        // 用户打断，回到输入态
-        "turn.cancel" => Some(Waiting),
+        "turn.prompt" | "turn.steer" => (Thinking, TurnTermination::Unknown),
+        // 用户打断，回到输入态（取消事实归 turn.ended 的 reason 承载）
+        "turn.cancel" => (Waiting, TurnTermination::Unknown),
         // 一轮结束：与 Claude 解析器对齐（assistant 纯文本完成 → Idle），
         // 不再映射 Waiting——旧映射导致每轮正常回答结束都亮红灯（实测反馈问题 4）。
         // 真实 v0.39.x 轮尾序列为 … → content.part → step.end(end_turn) → turn.ended →
         // token_counting.turn_recorded；turn.ended(reason=completed) 即「答完待输入」。
         // usage.record 不映射：它先于流式输出出现，映射会让轮次进行中瞬态误标
         // （闪一下）；只产生 usage.record 的旧版本轮尾将保持 Processing，属已知旧版限制。
-        "turn.ended" => Some(Idle),
+        //
+        // **R03-2**：`reason` 是宿主报告，决定证据（completed/cancelled/缺省）。
+        "turn.ended" => {
+            let termination = match e.reason.as_deref() {
+                Some("completed") => TurnTermination::Completed,
+                Some("cancelled") => TurnTermination::Aborted,
+                _ => TurnTermination::Unknown,
+            };
+            (Idle, termination)
+        }
         // 真正的「等待用户批准/回答提问」信号（实机 wire.jsonl 取证）：
         // kind=approval（工具审批）/ kind=question（向用户提问）→ 红灯
-        "interaction.request" => Some(Waiting),
+        "interaction.request" => (Waiting, TurnTermination::Unknown),
         // 用户已处理（批准/回答/拒绝）：恢复执行
-        "interaction.resolved" => Some(Processing),
+        "interaction.resolved" => (Processing, TurnTermination::Unknown),
         // LLM 请求在飞
-        "llm.request" => Some(Processing),
+        "llm.request" => (Processing, TurnTermination::Unknown),
         // 权限放行后继续执行
-        "permission.record_approval_result" => Some(Processing),
+        "permission.record_approval_result" => (Processing, TurnTermination::Unknown),
         // 目标模式轮次进行中
-        "goal.create" | "goal.update" => Some(Processing),
+        "goal.create" | "goal.update" => (Processing, TurnTermination::Unknown),
         "context.append_message" => {
             let msg = e.message.as_ref()?;
             match msg.role.as_deref() {
@@ -525,23 +559,26 @@ fn entry_status(e: &KimiWireEntry) -> Option<SessionStatus> {
                         .and_then(|c| c.iter().find_map(|p| p.text.as_deref()))
                         .is_some_and(|t| t.trim_start().starts_with("<system-reminder>"));
                     if is_reminder {
-                        None
+                        return None;
                     } else {
-                        Some(Thinking)
+                        (Thinking, TurnTermination::Unknown)
                     }
                 }
                 Some("assistant") => {
                     if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-                        Some(Processing) // 带工具调用的 assistant 消息 → 工具将执行
+                        (Processing, TurnTermination::Unknown) // 带工具调用的 assistant 消息 → 工具将执行
                     } else {
-                        Some(Idle) // 纯文本回复完成，等待输入（与 turn.ended 同语义）
+                        // 纯文本回复完成，等待输入（与 turn.ended 同语义）：
+                        // assistant 正文尾就是已完成的回合
+                        (Idle, TurnTermination::Completed)
                     }
                 }
-                _ => None,
+                _ => return None,
             }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(signal)
 }
 
 /// 提取条目中的可展示文本（用于 last_message 预览），返回 (文本, 角色)
@@ -823,7 +860,7 @@ mod tests {
     fn usage_record_alone_keeps_processing() {
         // 旧版已知限制：旧版本轮尾只产生 usage.record（无 turn.ended）。因
         // usage.record 在 v0.39.x 先于流式输出出现、映射它会让轮次进行中瞬态
-        // 误标 Waiting，故不再映射——旧版轮尾将保持 Processing（见 entry_status）。
+        // 误标 Waiting，故不再映射——旧版轮尾将保持 Processing（见 entry_signal）。
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("kimi-home");
         fs::create_dir_all(&home).unwrap();
@@ -1461,6 +1498,148 @@ mod tests {
         assert!(
             !out[1].last_message_subagent_report,
             "无子 wire（仅 main）→ false"
+        );
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // 纪律（brief 改动 2）：只填**已有事实**。`turn.ended` 的 `reason` 是宿主明确
+    // 报告；缺省 reason 的 `turn.ended`（含 step.end(finishReason=error) 之后那条）
+    // 没有完成证据 → `Unknown`，不得为了自动接力便利而填 `Completed`。
+
+    /// kimi：`turn.ended(reason)` 决定 `Completed` vs `Aborted`；assistant 纯文本尾
+    /// 也是 `Completed`（与 claude「assistant 正文尾 = 已完成的回合」同源）。
+    #[test]
+    fn turn_termination_kimi_completed_vs_cancelled() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home");
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(
+            &home,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"done!"}},"time":1782300905000}"#,
+                r#"{"type":"turn.ended","turnId":1,"reason":"completed","time":1782300906000}"#,
+            ],
+        );
+        let sessions = run_with_home(&home, || {
+            get_kimi_sessions(&[fake_process(7101, &work_dir)])
+        });
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].turn_termination,
+            TurnTermination::Completed,
+            "turn.ended(reason=completed) 是宿主的明确完成报告"
+        );
+
+        // 取消：同一状态（Idle）但证据必须是 Aborted——颜色不变，证据不同
+        let home2 = tmp.path().join("kimi-home-2");
+        fs::create_dir_all(&home2).unwrap();
+        let (_, work_dir2) = fixture_session(
+            &home2,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.cancel","time":1782300901000}"#,
+                r#"{"type":"turn.ended","turnId":2,"reason":"cancelled","durationMs":100,"time":1782300901500}"#,
+            ],
+        );
+        let cancelled = run_with_home(&home2, || {
+            get_kimi_sessions(&[fake_process(7102, &work_dir2)])
+        });
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            cancelled[0].status,
+            SessionStatus::Idle,
+            "前提：取消也是 Idle（监控颜色语义不得改动）"
+        );
+        assert_eq!(
+            cancelled[0].turn_termination,
+            TurnTermination::Aborted,
+            "turn.ended(reason=cancelled) 不得冒充 Completed"
+        );
+
+        // assistant 纯文本尾（无 turn.ended）→ Completed
+        let home3 = tmp.path().join("kimi-home-3");
+        fs::create_dir_all(&home3).unwrap();
+        let (_, work_dir3) = fixture_session(
+            &home3,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_message","message":{"role":"assistant","content":[{"type":"text","text":"好了"}]},"time":1782300905000}"#,
+            ],
+        );
+        let text_tail = run_with_home(&home3, || {
+            get_kimi_sessions(&[fake_process(7103, &work_dir3)])
+        });
+        assert_eq!(text_tail.len(), 1);
+        assert_eq!(
+            text_tail[0].status,
+            SessionStatus::Idle,
+            "前提：assistant 纯文本尾判 Idle"
+        );
+        assert_eq!(
+            text_tail[0].turn_termination,
+            TurnTermination::Completed,
+            "assistant 纯文本回复完成 = 已完成的回合"
+        );
+    }
+
+    /// kimi：`step.end(finishReason=error)` 之后**无 reason** 的 `turn.ended`
+    /// 不得判 `Completed`——该轮以错误收尾，但宿主没有给出可采信的完成声明。
+    ///
+    /// 对照组（同一前序，`reason: completed`）必须是 `Completed`：本用例因此真正
+    /// 钉住「判据是 `reason` 而不是 `turn.ended` 事件本身」（否则实现可以只看到
+    /// `turn.ended` 就填 `Completed`，本用例会当场红）。
+    #[test]
+    fn turn_termination_kimi_error_turn_end_is_unknown() {
+        use crate::session::TurnTermination;
+        let run_case = |tag: &str, ended_line: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join(format!("kimi-home-err-{tag}"));
+            fs::create_dir_all(&home).unwrap();
+            let (_, work_dir) = fixture_session(
+                &home,
+                "/work/demo",
+                &[
+                    r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                    ended_line,
+                ],
+            );
+            let sessions = run_with_home(&home, || {
+                get_kimi_sessions(&[fake_process(7104, &work_dir)])
+            });
+            assert_eq!(sessions.len(), 1);
+            (sessions[0].status.clone(), sessions[0].turn_termination)
+        };
+
+        let (status_no_reason, termination_no_reason) =
+            run_case("noreason", r#"{"type":"turn.ended","time":1782300903000}"#);
+        assert_eq!(
+            status_no_reason,
+            SessionStatus::Idle,
+            "前提：无 reason 的 turn.ended 仍映射 Idle（颜色语义不变）"
+        );
+        assert_eq!(
+            termination_no_reason,
+            TurnTermination::Unknown,
+            "无 reason 的 turn.ended 无完成证据 → Unknown（错误收尾不得冒充完成）"
+        );
+
+        // 对照组：显式 reason=completed 才是宿主声明完成
+        let (status_completed, termination_completed) = run_case(
+            "completed",
+            r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+        );
+        assert_eq!(status_completed, SessionStatus::Idle);
+        assert_eq!(
+            termination_completed,
+            TurnTermination::Completed,
+            "判据必须是 reason（completed），不是 turn.ended 事件本身"
         );
     }
 }

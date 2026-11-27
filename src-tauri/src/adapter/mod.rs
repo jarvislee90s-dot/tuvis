@@ -240,10 +240,13 @@ fn apply_hook_event_to_session(
             grace.remove(&session.pid);
             HookMarkAction::Clear
         }
-        // SessionEnd：会话终结=等待终结 → 清标记（F5②）；状态映射维持 Finished
+        // SessionEnd：会话终结=等待终结 → 清标记（F5②）；状态映射维持 Finished。
+        // **R03-2**：会话终结**不是回合完成**——证据必须是 `SessionEnded`（自动接力
+        // 不得把它当自然终态）；监控颜色不变。
         "SessionEnd" | "sessionEnd" => {
             grace.remove(&session.pid);
             session.status = SessionStatus::Finished;
+            session.turn_termination = crate::session::TurnTermination::SessionEnded;
             HookMarkAction::Clear
         }
         _ => {
@@ -2790,6 +2793,7 @@ mod tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }
@@ -3081,6 +3085,45 @@ mod tests {
                     "{name} 必须移除 grace 记录（清理链完整）"
                 );
             }
+        }
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+
+    /// Claude `SessionEnd` → `SessionEnded`（**会话终结，不是回合完成**）。
+    /// 其余 hook 分支不动该字段（`Stop` 不改写证据——其 grace/Idle 映射只服务颜色）。
+    #[test]
+    fn turn_termination_claude_session_end_is_session_ended() {
+        use crate::session::TurnTermination;
+        let now = 10_000;
+
+        // SessionEnd：状态维持 Finished（颜色语义不变），证据 = SessionEnded
+        let mut s = hook_sess(SessionStatus::Processing);
+        let mut grace = HashMap::new();
+        let action =
+            apply_hook_event_to_session(&mut s, &hook_ev("SessionEnd", now), &mut grace, now);
+        assert_eq!(action, HookMarkAction::Clear);
+        assert_eq!(
+            s.status,
+            SessionStatus::Finished,
+            "前提：SessionEnd 仍映射 Finished（颜色语义不改）"
+        );
+        assert_eq!(
+            s.turn_termination,
+            TurnTermination::SessionEnded,
+            "会话终结不等于回合完成 → SessionEnded（自动接力不得采信）"
+        );
+
+        // 非 SessionEnd 的 hook 分支不改写该字段（例：Stop / PostToolUse）
+        for name in ["Stop", "PostToolUse"] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev(name, now), &mut grace, now);
+            assert_eq!(
+                s.turn_termination,
+                TurnTermination::Unknown,
+                "{name} 不产生回合结束证据（保持原值）"
+            );
         }
     }
 
@@ -4075,6 +4118,7 @@ fn build_unread_cards(
             form: ProcessForm::App,
             jump_supported: jump_supported_for(ProcessForm::App),
             unread: true,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: Some(r.turned_green_at_ms),
         });
     }
@@ -4173,6 +4217,7 @@ mod host_liveness_filter_tests {
             form,
             jump_supported: true,
             unread,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }
@@ -4465,6 +4510,7 @@ mod dedup_tests {
             form: ProcessForm::Cli,
             jump_supported: true,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }
@@ -4544,6 +4590,7 @@ mod sort_tests {
             form: ProcessForm::App,
             jump_supported: true,
             unread,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }
@@ -4632,6 +4679,7 @@ mod unread_card_tests {
             form: ProcessForm::App,
             jump_supported: true,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }
@@ -5268,6 +5316,7 @@ mod stale_mark_expiry_tests {
             form: crate::session::ProcessForm::Cli,
             jump_supported: false,
             unread: false,
+            turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
     }

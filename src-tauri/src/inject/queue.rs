@@ -142,33 +142,43 @@ impl NaturalTerminal {
     }
 }
 
-/// **R03 纯判据**：会话状态 + 对话框在场探测 → 终态证据种类。
+/// **R03 纯判据**：会话状态 + 对话框在场探测 + 回合结束证据 → 终态证据种类。
 ///
 /// `dialog_present` 语义（与 [`dialog_presence`] 配套）：
 /// - `Some(true)` = 屏读确认编号选项对话框在场（≥2 项）；
 /// - `Some(false)` = 屏读成功且确认无编号选项簇；
 /// - `None` = 无屏读能力 / 读屏失败 / 无法判定。
 ///
+/// `termination` 语义（R03-2）：宿主视角的回合结束证据（[`crate::session::TurnTermination`]）。
+/// `Idle`/`Finished` 只承载**监控颜色**，同一颜色下「自然完成 / 用户取消 / 回合失败 /
+/// 会话终结 / 无证据」完全不可区分——只有 `Completed` 能证明「同一回合自然结束」。
+///
 /// 规则（brief 原文，逐条可测）：
-/// - `Idle` | `Finished` → `NaturalComplete`，**仅当** `dialog_present != Some(true)`；
+/// - `Idle` | `Finished` → `NaturalComplete`，**仅当** `dialog_present != Some(true)`
+///   **且** `termination == Completed`；其余 termination → `Undeterminable`；
 /// - `Waiting` → 不是自然终态：`Some(true)` → `WaitingForUser`；否则 `Undeterminable`
 ///   （无对话框证据 / 屏读不可用都不能证明是自然结束）；
 /// - `Processing` / `Thinking` / `Compacting` → `Undeterminable`。
 ///
 /// 注意 `Idle`/`Finished` 在 `dialog_present == None` 时仍可 `NaturalComplete`：
-/// 明确完成态本身即可证明回合已结束，不依赖对话框探测（macOS 无屏读也不能因此
-/// 让自动接力永久停用）。反向（`Waiting` + `None`）必须保守，因为「完成」与
+/// 明确完成态 + 完成证据本身即可证明回合已结束，不依赖对话框探测（macOS 无屏读也
+/// 不能因此让自动接力永久停用）。反向（`Waiting` + `None`）必须保守，因为「完成」与
 /// 「等待」在该状态下不可区分。
 pub fn natural_terminal_evidence(
     status: &SessionStatus,
     dialog_present: Option<bool>,
+    termination: crate::session::TurnTermination,
 ) -> NaturalTerminal {
+    use crate::session::TurnTermination;
     match status {
         SessionStatus::Idle | SessionStatus::Finished => {
             if dialog_present == Some(true) {
                 NaturalTerminal::WaitingForUser
-            } else {
+            } else if termination == TurnTermination::Completed {
                 NaturalTerminal::NaturalComplete
+            } else {
+                // 取消/失败/会话终结/无证据：颜色是绿，但证明不了「同一回合自然结束」
+                NaturalTerminal::Undeterminable
             }
         }
         SessionStatus::Waiting => {
@@ -181,6 +191,21 @@ pub fn natural_terminal_evidence(
         SessionStatus::Processing | SessionStatus::Thinking | SessionStatus::Compacting => {
             NaturalTerminal::Undeterminable
         }
+    }
+}
+
+/// **R03-2：非 Completed 终态的稳定原因串**（日志区分 aborted/failed/session_ended/
+/// unknown；`Completed` 返回 None——由 `NaturalTerminal::reason()` 覆盖正常面）。
+pub fn non_completed_termination_reason(
+    termination: crate::session::TurnTermination,
+) -> Option<&'static str> {
+    use crate::session::TurnTermination;
+    match termination {
+        TurnTermination::Completed => None,
+        TurnTermination::Aborted => Some("turn_termination_aborted"),
+        TurnTermination::Failed => Some("turn_termination_failed"),
+        TurnTermination::SessionEnded => Some("turn_termination_session_ended"),
+        TurnTermination::Unknown => Some("turn_termination_unknown"),
     }
 }
 
@@ -1197,20 +1222,40 @@ pub(crate) fn try_flush_with(
     // （否则根本不该去认领），显式动作不受限制。
     if auto_relay {
         // **R03（2026-11-27，替代 T13-T 的「对话框在场就只在强/弱两态间切换」）**：
-        // 先把「状态 + 屏读」收敛成一个证据种类，再据此决定放行与否。判据本身是
-        // 纯函数（[`natural_terminal_evidence`]），屏读只贡献 `dialog_present` 一个
-        // 三态；这样「Waiting 不是自然终态」成为**结构性**约束，不会被后续在别处
-        // 补的 if 分支绕过。
+        // 先把「状态 + 屏读 + 回合结束证据」收敛成一个证据种类，再据此决定放行与否。
+        // 判据本身是纯函数（[`natural_terminal_evidence`]），屏读只贡献
+        // `dialog_present` 一个三态、`Session.turn_termination` 只贡献宿主事实；
+        // 这样「Waiting 不是自然终态」「绿但不是 Completed 不放行」成为**结构性**
+        // 约束，不会被后续在别处补的 if 分支绕过。
+        //
+        // **R03-2：降级快照门**。自动路径（事件臂 / 扫表 / 启动对账）不得拿降级
+        // （或不存在）的扫描产物当「自然终态」证据：那是没有任何可采信内容的面，
+        // 据此放行等于把「无证据」当成「已结束」。位置在**任何认领/写入之前**
+        // （零认领零写入），且只作用于自动路径——用户显式 send/jump 不受限。
+        if auto_snapshot_degraded() {
+            log::warn!(
+                "R03-2 自动接力：快照降级或缺失（会话 {}）——零认领零写入，等下次健康扫描",
+                item.session_id
+            );
+            return (FlushOutcome::Deferred, None);
+        }
         let dialog_present = dialog_presence(st, &session);
-        let evidence = natural_terminal_evidence(&session.status, dialog_present);
+        let evidence =
+            natural_terminal_evidence(&session.status, dialog_present, session.turn_termination);
         if !evidence.allows_auto_relay() {
+            // 日志必须能区分「终态种类不够」与「回合结束证据不够」——
+            // `turn_termination_aborted / failed / session_ended / unknown` 指名
+            // 是哪一类证据缺失，便于实机对账（不得含会话内容）。
+            let termination_reason =
+                non_completed_termination_reason(session.turn_termination).unwrap_or("none");
             log::info!(
-                "R03 自动接力：不是自然终态（会话 {}，状态 {:?}，对话框 {:?}，判据 {}）——\
+                "R03 自动接力：不是自然终态（会话 {}，状态 {:?}，对话框 {:?}，判据 {}，证据 {}）——\
                  本轮不投递不消费队首",
                 item.session_id,
                 session.status,
                 dialog_present,
-                evidence.reason()
+                evidence.reason(),
+                termination_reason
             );
             return (FlushOutcome::Deferred, None);
         }
@@ -1704,6 +1749,40 @@ fn set_post_stop_meta_for_test(meta: Option<(u64, bool)>) {
     TEST_POST_STOP_META.with(|c| c.set(meta));
 }
 
+// **R03-2 测试缝：自动路径的快照健康度覆盖**（一次性读取即清，缺省 `false` =
+// 健康——既有用例零改动）。与 `TEST_ENTRY_META` 同 take 语义：需要构造「降级
+// 快照 / 无快照」的用例显式置 `true`，读一次后自动回落缺省，不会污染后续用例。
+#[cfg(test)]
+thread_local! {
+    static TEST_AUTO_SNAPSHOT_DEGRADED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_auto_snapshot_degraded_for_test(degraded: bool) {
+    TEST_AUTO_SNAPSHOT_DEGRADED.with(|c| c.set(Some(degraded)));
+}
+
+/// **R03-2：自动接力采信的快照是否不健康**（`true` = 降级 / 无快照 → 零出站）。
+///
+/// 语义：自动路径（事件臂 / 扫表 / 启动对账）不得拿降级快照当「自然终态」证据。
+/// 生产读 `scan_bus::snapshot()`——无快照或 `degraded` 一律保守判真；测试走一次性
+/// 线程内覆盖缝（缺省 `false` = 健康，既有用例不受影响）。
+#[cfg(not(test))]
+fn auto_snapshot_degraded() -> bool {
+    match crate::adapter::scan_bus::snapshot() {
+        Some(snap) => snap.degraded,
+        None => true, // 无快照 = 没有任何可采信的扫描产物（保守）
+    }
+}
+
+#[cfg(test)]
+fn auto_snapshot_degraded() -> bool {
+    TEST_AUTO_SNAPSHOT_DEGRADED
+        .with(|c| c.take())
+        .unwrap_or(false)
+}
+
 /// **入口快照**（显式 jump 的首次运行/空闲判定）：必须是 scanning 启动于
 /// `entry_barrier` 之后、非 degraded 的健康快照。缓存龄超限或 degraded 不得当作
 /// 空闲直发。
@@ -2026,10 +2105,16 @@ pub(crate) fn settle(
     // - abort 的写失败由这里兜底（不再依赖 abort 的 UPDATE 成功）；
     // - 不存在「永不可推进的 committed=0」导致会话永久停滞。
     //
-    // **修复轮次 5：不再要求 token**。这三类 outcome 都**不可能**有正文写入
-    // （正文已写入只有 `Sent`/`Submitted`/`HeldReserved`），因此把该会话指向本行的
-    // `committed=0` 占位提升为已消费是安全的。DAO 侧 `item_id = ? AND committed = 0`
-    // 条件保证幂等，也不会碰已提交/他人条目。
+    // **修复轮次 5**：Held / Failed 分支不要求 token——这三类 outcome 都**不可能**
+    // 有正文写入（正文已写入只有 `Sent`/`Submitted`/`HeldReserved`），因此把该会话
+    // 指向本行的 `committed=0` 占位提升为已消费是安全的。DAO 侧
+    // `item_id = ? AND committed = 0` 条件保证幂等，也不会碰已提交/他人条目。
+    //
+    // **R03-2（2026-11-27）收紧 `Suspended|Deferred` 分支的所有权**：这两类是
+    // 「未认领 / 认领后早退」，且**没有**「本次写了正文」的旁证。无 token = 本次
+    // 从未认领，DB 里同 item 的 `committed=0` 占位必属另一次派发（CAS 输家 /
+    // 他人抢占）——推进它 = 篡改他人状态（会把别人的「待观察起跑」判成已消费，
+    // 后继被提前放行）。因此只有 `reserved_token.is_some()` 才推进占位。
     let finalize_own_placeholder = |conn: &rusqlite::Connection| {
         let settle_epoch = crate::adapter::scan_bus::scan_epoch();
         match promote_own_placeholder(conn, &item.session_id, item.id, settle_epoch) {
@@ -2055,12 +2140,25 @@ pub(crate) fn settle(
         // Suspended / Deferred：未投递。只有**本次**占位过才有东西要释放（reserve
         // 成功但后续门早退）——否则行会永久停在 reserved，用户连显式重试都点不到。
         // 用 token 条件释放：CAS 输家（token=None 或 token 不匹配）零副作用退出。
+        //
+        // **R03-2：无主（token=None）时也不推进屏障占位。** 本次从未认领，库里同
+        // item 的 `committed=0` 必属另一次派发——推进它会把别人的「等起跑观察」
+        // 判成已消费（后继被提前放行）。只有本次持有占位才有资格结算它。
         FlushOutcome::Suspended | FlushOutcome::Deferred => {
-            if let Some(token) = reserved_token {
-                // 释放失败/不属于本次 → 行保持 reserved（保守：不可自动重领），只记日志
-                let _ = inject_queue::release_dispatch_reserved_conn(conn, item.id, token);
+            match reserved_token {
+                Some(token) => {
+                    // 释放失败/不属于本次 → 行保持 reserved（保守：不可自动重领），只记日志
+                    let _ = inject_queue::release_dispatch_reserved_conn(conn, item.id, token);
+                    finalize_own_placeholder(conn);
+                }
+                None => {
+                    log::debug!(
+                        "R03-2 结算：无主 Deferred/Suspended（会话 {} item={}）——不推进屏障占位（本次从未认领）",
+                        item.session_id,
+                        item.id
+                    );
+                }
             }
-            finalize_own_placeholder(conn);
             Ok(())
         }
         FlushOutcome::Held(reason) => {
@@ -3180,7 +3278,18 @@ mod tests {
     }
 
     /// 会话夹具（字段形状对齐 server.rs 既有测试构造）
+    ///
+    /// `turn_termination` 映射：`Idle | Finished → Completed`，其余 `Unknown`。
+    /// 理由（brief 指定的唯一例外）：镜像 claude 解析器语义——assistant 正文尾
+    /// Idle = 已完成的回合。既有自动接力用例的会话状态本就是「自然终态」，不得因
+    /// 新增证据字段被误伤；取消/失败等反例必须由用例**显式**声明。
     fn sess(id: &str, status: SessionStatus, pid: u32) -> Session {
+        let turn_termination = match status {
+            SessionStatus::Idle | SessionStatus::Finished => {
+                crate::session::TurnTermination::Completed
+            }
+            _ => crate::session::TurnTermination::Unknown,
+        };
         Session {
             id: id.into(),
             agent_type: AgentType::Claude,
@@ -3190,6 +3299,7 @@ mod tests {
             git_branch: None,
             github_url: None,
             status,
+            turn_termination,
             last_message: None,
             last_message_role: None,
             last_message_subagent_report: false,
@@ -3256,12 +3366,23 @@ mod tests {
     /// 改某会话状态（D23 边沿向量驱动；找不到即测试夹具错误，直接 panic）。
     /// 快照状态**不再**参与闸门推进（review 修复轮次 2：闸门只信事件产生序），故本
     /// 辅助只改状态，不需要同步时间戳。
+    ///
+    /// **R03-2**：与 [`sess`] 同口径同步 `turn_termination`（`Idle|Finished →
+    /// Completed`，其余 `Unknown`）——状态跃迁夹具模拟的就是解析器产出的新状态，
+    /// 不映射会让既有「Waiting → Idle 才派」用例因证据仍是 `Unknown` 而误红。
+    /// 需要取消/失败/会话终结的反例必须随后用 [`set_termination`] 显式声明。
     fn set_status(sessions: &LiveSessions, id: &str, status: SessionStatus) {
         let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = list.iter_mut().find(|s| s.id == id) else {
             panic!("会话夹具不存在：{id}")
         };
-        session.status = status;
+        session.status = status.clone();
+        session.turn_termination = match status {
+            SessionStatus::Idle | SessionStatus::Finished => {
+                crate::session::TurnTermination::Completed
+            }
+            _ => crate::session::TurnTermination::Unknown,
+        };
     }
 
     /// 改某会话 pid（F03 目标变化场景：等停期间终端目标换人）
@@ -3271,6 +3392,19 @@ mod tests {
             panic!("会话夹具不存在：{id}")
         };
         session.pid = pid;
+    }
+
+    /// 改某会话的回合结束证据（R03-2：显式声明取消/失败/会话终结/未知）
+    fn set_termination(
+        sessions: &LiveSessions,
+        id: &str,
+        termination: crate::session::TurnTermination,
+    ) {
+        let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = list.iter_mut().find(|s| s.id == id) else {
+            panic!("会话夹具不存在：{id}")
+        };
+        session.turn_termination = termination;
     }
 
     /// 直接写会话的 `last_activity_at`——用于证明快照活动时间**不参与**闸门判定
@@ -6698,7 +6832,11 @@ mod tests {
 
         // 审批框在场：Waiting 不是自然终态（R03：WaitingForUser）
         assert_eq!(
-            natural_terminal_evidence(&SessionStatus::Waiting, Some(true)),
+            natural_terminal_evidence(
+                &SessionStatus::Waiting,
+                Some(true),
+                crate::session::TurnTermination::Unknown,
+            ),
             NaturalTerminal::WaitingForUser
         );
         assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
@@ -6719,7 +6857,11 @@ mod tests {
         // 「无对话框」只能排除 WaitingForUser，证明不了回合自然结束（R03）
         *present.lock().unwrap() = false;
         assert_eq!(
-            natural_terminal_evidence(&SessionStatus::Waiting, Some(false)),
+            natural_terminal_evidence(
+                &SessionStatus::Waiting,
+                Some(false),
+                crate::session::TurnTermination::Unknown,
+            ),
             NaturalTerminal::Undeterminable
         );
         assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Deferred);
@@ -10181,33 +10323,53 @@ mod tests {
         use crate::session::model::SessionStatus::*;
         // ① Waiting 一律不是自然终态：有无对话框证据都不得 `NaturalComplete`
         assert_eq!(
-            natural_terminal_evidence(&Waiting, None),
+            natural_terminal_evidence(&Waiting, None, crate::session::TurnTermination::Unknown),
             NaturalTerminal::Undeterminable,
             "Waiting + 屏读不可用 → 无法证明自然结束"
         );
         assert_eq!(
-            natural_terminal_evidence(&Waiting, Some(false)),
+            natural_terminal_evidence(
+                &Waiting,
+                Some(false),
+                crate::session::TurnTermination::Unknown
+            ),
             NaturalTerminal::Undeterminable,
             "Waiting + 确认无对话框 → 仍无法证明是自然结束（可能是主动停止/失败/取消）"
         );
         assert_eq!(
-            natural_terminal_evidence(&Waiting, Some(true)),
+            natural_terminal_evidence(
+                &Waiting,
+                Some(true),
+                crate::session::TurnTermination::Unknown
+            ),
             NaturalTerminal::WaitingForUser,
             "Waiting + 编号选项对话框在场 → 等用户裁决（审批/答题/计划批准）"
         );
         // ② 明确完成态：`None` 也放行（macOS 无屏读不能让自动接力永久停用）
         for status in [Idle, Finished] {
             assert_eq!(
-                natural_terminal_evidence(&status, None),
+                natural_terminal_evidence(
+                    &status,
+                    None,
+                    crate::session::TurnTermination::Completed
+                ),
                 NaturalTerminal::NaturalComplete,
                 "{status:?} + 无屏读 → 完成态本身即证据"
             );
             assert_eq!(
-                natural_terminal_evidence(&status, Some(false)),
+                natural_terminal_evidence(
+                    &status,
+                    Some(false),
+                    crate::session::TurnTermination::Completed
+                ),
                 NaturalTerminal::NaturalComplete
             );
             assert_eq!(
-                natural_terminal_evidence(&status, Some(true)),
+                natural_terminal_evidence(
+                    &status,
+                    Some(true),
+                    crate::session::TurnTermination::Completed
+                ),
                 NaturalTerminal::WaitingForUser,
                 "{status:?} 但对话框在场 → 仍不得自动接力"
             );
@@ -10216,7 +10378,11 @@ mod tests {
         for status in [Processing, Thinking, Compacting] {
             for dialog in [None, Some(false), Some(true)] {
                 assert_eq!(
-                    natural_terminal_evidence(&status, dialog),
+                    natural_terminal_evidence(
+                        &status,
+                        dialog,
+                        crate::session::TurnTermination::Unknown
+                    ),
                     NaturalTerminal::Undeterminable,
                     "{status:?}/{dialog:?}"
                 );
@@ -10479,11 +10645,21 @@ mod tests {
 
         // 判据原因（返回值面断言）：Waiting + 无屏读证据 = undeterminable
         assert_eq!(
-            natural_terminal_evidence(&SessionStatus::Waiting, None).reason(),
+            natural_terminal_evidence(
+                &SessionStatus::Waiting,
+                None,
+                crate::session::TurnTermination::Unknown,
+            )
+            .reason(),
             "undeterminable"
         );
         assert_eq!(
-            natural_terminal_evidence(&SessionStatus::Waiting, Some(false)).reason(),
+            natural_terminal_evidence(
+                &SessionStatus::Waiting,
+                Some(false),
+                crate::session::TurnTermination::Unknown,
+            )
+            .reason(),
             "undeterminable"
         );
 
@@ -10528,5 +10704,325 @@ mod tests {
             vec!["断线保留".to_string()],
             "行仍在 pending 等会话回来"
         );
+    }
+
+    // ===== R03-2（2026-11-27）：自动接力只认 Completed 终态证据 =====
+    //
+    // 判据：`Idle|Finished` + 对话框不在场 **且** `turn_termination == Completed`
+    // 才是 `NaturalComplete`；其余 termination（aborted/failed/session_ended/
+    // unknown）一律 `Undeterminable`（零自动出站）。`Waiting` 与运行中三态的规则
+    // 不变——`Waiting` 永远不是自然终态。
+
+    /// 纯判据矩阵：状态 × termination × 对话框三态。
+    #[test]
+    fn natural_terminal_evidence_requires_completed() {
+        use crate::session::model::SessionStatus::*;
+        use crate::session::TurnTermination;
+
+        // ① 只有 Completed 放行
+        for status in [Idle, Finished] {
+            for dialog in [None, Some(false)] {
+                assert_eq!(
+                    natural_terminal_evidence(&status, dialog, TurnTermination::Completed),
+                    NaturalTerminal::NaturalComplete,
+                    "{status:?}/{dialog:?}/Completed 必须放行"
+                );
+            }
+            // 非 Completed → Undeterminable（即使状态是明确完成态、对话框不在场）
+            for termination in [
+                TurnTermination::Aborted,
+                TurnTermination::Failed,
+                TurnTermination::SessionEnded,
+                TurnTermination::Unknown,
+            ] {
+                for dialog in [None, Some(false)] {
+                    assert_eq!(
+                        natural_terminal_evidence(&status, dialog, termination),
+                        NaturalTerminal::Undeterminable,
+                        "{status:?}/{dialog:?}/{termination:?} 无法证明自然结束"
+                    );
+                }
+                // 对话框在场 → 仍是 WaitingForUser（优先于 termination 判据）
+                assert_eq!(
+                    natural_terminal_evidence(&status, Some(true), termination),
+                    NaturalTerminal::WaitingForUser,
+                    "{status:?}/Some(true)/{termination:?}"
+                );
+            }
+        }
+
+        // ② Waiting 规则不变：无论 termination 是什么都不放行
+        for termination in [
+            TurnTermination::Completed,
+            TurnTermination::Aborted,
+            TurnTermination::Failed,
+            TurnTermination::SessionEnded,
+            TurnTermination::Unknown,
+        ] {
+            assert_eq!(
+                natural_terminal_evidence(&Waiting, None, termination),
+                NaturalTerminal::Undeterminable,
+                "Waiting/{termination:?} 无屏读"
+            );
+            assert_eq!(
+                natural_terminal_evidence(&Waiting, Some(false), termination),
+                NaturalTerminal::Undeterminable,
+                "Waiting/{termination:?} 无对话框"
+            );
+            assert_eq!(
+                natural_terminal_evidence(&Waiting, Some(true), termination),
+                NaturalTerminal::WaitingForUser,
+                "Waiting/{termination:?} 对话框在场"
+            );
+        }
+
+        // ③ 运行中三态不变
+        for status in [Processing, Thinking, Compacting] {
+            for termination in [TurnTermination::Completed, TurnTermination::Unknown] {
+                assert_eq!(
+                    natural_terminal_evidence(&status, None, termination),
+                    NaturalTerminal::Undeterminable,
+                    "{status:?}/{termination:?}"
+                );
+            }
+        }
+    }
+
+    // ===== R03-2 队列集成（自动路径）：证据不足 → 零出站 =====
+    //
+    // 反例口径（brief）：injector 正文 0 次、队首仍在、屏障/审计逐字段不变。
+    // 正例口径：只派队首 1 条、后继未动。所有用例使用**独立 session id**，避免
+    // INFLIGHT 进程级串扰。
+
+    /// 反例公共装配：给定 termination，断言四条自动唤醒路径全部零出站。
+    fn assert_no_auto_relay(
+        tag: &str,
+        status: SessionStatus,
+        termination: crate::session::TurnTermination,
+        pid: u32,
+    ) {
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess(&format!("s-r03r2-{tag}"), status, pid)]);
+        let sid = format!("s-r03r2-{tag}");
+        set_termination(&live, &sid, termination);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let sid = format!("s-r03r2-{tag}");
+        st.store.with(|c| {
+            enq(c, &sid, "B 首条");
+            enq(c, &sid, "C 后继");
+        });
+
+        assert_eq!(
+            flush_one_auto(&st, &sid),
+            FlushOutcome::Deferred,
+            "{tag}: 证据不足不得自动出站"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(
+            fake.recorded().is_empty(),
+            "{tag}: 正文必须零次（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["B 首条".to_string(), "C 后继".to_string()],
+            "{tag}: 队首与后继都必须仍在 pending"
+        );
+        assert_eq!(audit_count(&st), 0, "{tag}: 零出站 = 零审计");
+        assert!(
+            gate_state(&st, &sid).is_none(),
+            "{tag}: 未认领 → 不得写屏障行"
+        );
+    }
+
+    /// kimi 取消（`turn.ended(reason=cancelled)`）：Idle 绿但证据是 Aborted → 零出站。
+    #[test]
+    fn r03r2_kimi_cancelled_idle_does_not_relay() {
+        assert_no_auto_relay(
+            "kimicancel",
+            SessionStatus::Idle,
+            crate::session::TurnTermination::Aborted,
+            7301,
+        );
+    }
+
+    /// opencode 中止（`aborted` 错误）：Idle 绿但证据是 Aborted → 零出站。
+    #[test]
+    fn r03r2_opencode_aborted_idle_does_not_relay() {
+        assert_no_auto_relay(
+            "ocabort",
+            SessionStatus::Idle,
+            crate::session::TurnTermination::Aborted,
+            7302,
+        );
+    }
+
+    /// claude `SessionEnd`：Finished 但那是**会话终结**，不是回合完成 → 零出站。
+    #[test]
+    fn r03r2_claude_session_end_finished_does_not_relay() {
+        assert_no_auto_relay(
+            "claudesend",
+            SessionStatus::Finished,
+            crate::session::TurnTermination::SessionEnded,
+            7303,
+        );
+    }
+
+    /// codex `<turn_aborted>` 墓碑：Idle 但证据是 Aborted → 零出站。
+    #[test]
+    fn r03r2_codex_turn_aborted_does_not_relay() {
+        assert_no_auto_relay(
+            "codextomb",
+            SessionStatus::Idle,
+            crate::session::TurnTermination::Aborted,
+            7304,
+        );
+    }
+
+    /// **正例**：`Idle` + `Completed` + 无对话框 → 只派队首一条，后继留队。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r2_completed_turn_relays_head_once() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let now = chrono::Utc::now().timestamp_millis();
+        let fake = FakeInjector::ok();
+        let sid = "s-r03r2-completed";
+        let live = live_sessions(vec![sess(sid, SessionStatus::Idle, 7305)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let (b_id, _c_id) = st
+            .store
+            .with(|c| (enq(c, sid, "B 首条"), enq(c, sid, "C 后继")));
+
+        assert_eq!(flush_one_auto(&st, sid), FlushOutcome::Sent);
+        assert_eq!(
+            fake.recorded(),
+            vec![(7305u32, "B 首条".to_string())],
+            "Completed + 无对话框 → 只派队首一条"
+        );
+        assert_eq!(
+            pending_contents(&st, sid),
+            vec!["C 后继".to_string()],
+            "后继未动（等 B 的回合）"
+        );
+        assert_eq!(audit_count(&st), 1, "恰一条审计");
+        let b = barrier_of(&st, sid).expect("派发后必须有屏障");
+        assert_eq!(b.item_id, b_id);
+        assert_eq!(b.phase, barrier::PHASE_AWAITING_TURN_START);
+
+        // 重复跃迁事件不得派后继（同一终态）
+        feed_events(&st, vec![transition(sid, "processing", "idle", now, 4)]).await;
+        assert_eq!(fake.recorded().len(), 1, "同一终态不得再派后继");
+        assert_eq!(pending_contents(&st, sid), vec!["C 后继".to_string()]);
+        assert_eq!(audit_count(&st), 1);
+    }
+
+    /// **降级快照**：自动路径必须先判快照健康度——降级 → Deferred，零认领零写入。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r2_degraded_snapshot_does_not_claim_or_inject() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let fake = FakeInjector::ok();
+        let sid = "s-r03r2-degraded";
+        let live = live_sessions(vec![sess(sid, SessionStatus::Idle, 7306)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let (b_id, _c_id) = st
+            .store
+            .with(|c| (enq(c, sid, "B 首条"), enq(c, sid, "C 后继")));
+
+        // 一次性覆盖缝：下一次自动路径读到「降级」
+        set_auto_snapshot_degraded_for_test(true);
+        assert_eq!(
+            flush_one_auto(&st, sid),
+            FlushOutcome::Deferred,
+            "降级快照不得作为自然终态证据"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "降级快照必须零正文（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, sid),
+            vec!["B 首条".to_string(), "C 后继".to_string()],
+            "零认领：两行都仍在 pending"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert!(gate_state(&st, sid).is_none(), "零认领 → 不得写屏障行");
+        // 未认领：队首行不得有派发占位（Zero-claim 的字段面证据）
+        let row = st
+            .store
+            .with(|c| inject_queue::get_conn(c, b_id).expect("行仍在"));
+        assert_eq!(row.dispatch_reserved_at, None, "零认领：不得写派发占位");
+        assert_eq!(row.dispatch_token, None, "零认领：不得写占位 token");
+        assert_eq!(row.sent_at, None, "零认领：不得 mark_sent");
+        assert_eq!(row.failed_reason, None, "零认领：不得 mark_failed");
+        assert_eq!(row.held_reason, None, "零认领：不得写 held");
+
+        // 覆盖缝是一次性的：下一次自动路径回到健康 → 正常派发
+        assert_eq!(flush_one_auto(&st, sid), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(7306u32, "B 首条".to_string())]);
+    }
+
+    /// **无主结算零写入**：`settle(Deferred, reserved_token=None)` 不得推进屏障占位。
+    ///
+    /// 场景：另一次派发的 `committed=0` 占位在库里（CAS 输家 / 他人抢占），本次
+    /// 从未认领（token=None）——推进它 = 篡改他人状态。逐字段比对屏障行完全不变。
+    #[test]
+    fn r03r2_unowned_deferred_leaves_placeholder_unchanged() {
+        let fake = FakeInjector::ok();
+        let sid = "s-r03r2-unowned";
+        let st = std::sync::Arc::new(state_full_plain(
+            live_sessions(vec![sess(sid, SessionStatus::Idle, 7307)]),
+            fake,
+        ));
+        let item_id = st.store.with(|c| enq(c, sid, "他人占位的行"));
+
+        // 铺一条「他人派发」的占位（committed=0 + 明确的旧纪元/boot/updated_at）
+        st.store
+            .with(|c| {
+                crate::database::dao::inject_relay_barrier::claim_barrier_placeholder_conn(
+                    c,
+                    sid,
+                    item_id,
+                    "claude",
+                    7,
+                    "boot-other",
+                    1111,
+                )
+            })
+            .unwrap();
+        let before = gate_state(&st, sid).expect("夹具屏障必须存在");
+
+        // 本次从未认领：token = None 的 Deferred 结算
+        let item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, item_id).expect("行存在"));
+        st.store
+            .with(|c| settle(c, &st, &item, false, FlushOutcome::Deferred, None))
+            .expect("无主 Deferred 结算必须 Ok（非失败）");
+
+        let after = gate_state(&st, sid).expect("屏障行不得被删除");
+        assert_eq!(after.item_id, before.item_id, "item_id 不得变");
+        assert_eq!(after.phase, before.phase, "phase 不得变");
+        assert_eq!(
+            after.dispatch_scan_epoch, before.dispatch_scan_epoch,
+            "dispatch_scan_epoch 不得变"
+        );
+        assert_eq!(after.boot_id, before.boot_id, "boot_id 不得变");
+        assert_eq!(after.committed, before.committed, "committed 不得变");
+        assert_eq!(
+            after.pending_turn_epoch, before.pending_turn_epoch,
+            "pending_turn_epoch 不得变"
+        );
+        assert_eq!(after.updated_at, before.updated_at, "updated_at 不得变");
+        assert_eq!(
+            after.committed,
+            crate::database::dao::inject_relay_barrier::COMMITTED_PLACEHOLDER,
+            "占位仍是占位（未被提升为已消费）"
+        );
+        assert_eq!(audit_count(&st), 0, "Deferred 不写审计");
     }
 }

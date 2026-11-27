@@ -501,6 +501,7 @@ fn codex_session(id: &str) -> Session {
         form: ProcessForm::App,
         jump_supported: false,
         unread: false,
+        turn_termination: crate::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
     }
 }

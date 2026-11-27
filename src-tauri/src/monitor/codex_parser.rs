@@ -196,8 +196,10 @@ fn codex_entry_kind(entry: &CodexEntry) -> AppEntryKind {
                     if codex_message_text(payload)
                         .is_some_and(|t| t.starts_with(CODEX_TURN_ABORTED_MARKER))
                     {
-                        // 回合终结信号（语义见函数文档）——不是「用户在等模型」
-                        AppEntryKind::TurnEnd
+                        // 回合终结信号（语义见函数文档）——不是「用户在等模型」。
+                        // R03-2：墓碑**不是完成**，单列 `TurnAborted`（颜色同 Idle，
+                        // 证据是 Aborted）。
+                        AppEntryKind::TurnAborted
                     } else {
                         AppEntryKind::UserMessage
                     }
@@ -667,6 +669,20 @@ fn session_from_digest(
     } else {
         status
     };
+    // R03-2：回合结束证据（尾部第一条语义条目即判据来源，与颜色判定同源倒扫）。
+    // - 尾部 `task_complete`（TurnEnd）→ Completed；
+    // - 尾部 `<turn_aborted>` 墓碑（TurnAborted）→ Aborted；
+    // - 其余（assistant 文本尾 / 工具尾 / 用户消息尾 / 无信号兜底）→ Unknown。
+    //
+    // 注意 assistant 文本尾在本工具**不**算完成证据：codex 的回合边界由 task_complete
+    // 承载，中间 assistant 消息（同一回合内）也会以文本尾出现，单凭文本无法证明「同一
+    // 回合自然结束」（回合守卫亦以此为据改判 Processing）。这比 claude 更保守，属
+    // 如实申报的停用面（见报告）。
+    let turn_termination = match tail_semantic_kind(&digest.kinds) {
+        Some(AppEntryKind::TurnEnd) => crate::session::TurnTermination::Completed,
+        Some(AppEntryKind::TurnAborted) => crate::session::TurnTermination::Aborted,
+        _ => crate::session::TurnTermination::Unknown,
+    };
 
     let project_name = project_name_from_path(&digest.project_path);
     // 卡片前缀统一 12 位 hex（按字符截取，多字节 id 不 panic）：UUIDv7 前 8 hex 只编码
@@ -729,6 +745,7 @@ fn session_from_digest(
         form: ProcessForm::Cli,                               // 由调用方设置
         jump_supported: jump_supported_for(ProcessForm::Cli), // 由调用方按进程形态覆盖
         unread: false, // 扫描出的活跃卡默认非未读；未读卡由 adapter 层合并
+        turn_termination,
         unread_turned_green_at_ms: None,
         title: Some(codex_title),
     })
@@ -1078,6 +1095,55 @@ mod app_status_fixture_tests {
             session.status,
             SessionStatus::Idle,
             "墓碑跳过后 task_complete 语义胜出 → 空闲（模式切换不再被误拦）"
+        );
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // 保留墓碑与 task_complete 的区分：墓碑（`<turn_aborted>`）= 用户打断 →
+    // `Aborted`；`task_complete` 收尾 → `Completed`。两者都判 Idle 绿（颜色语义
+    // 零改动），但只有后者可作为自动接力的终态证据。
+
+    /// 墓碑 → `Aborted`；`task_complete` 尾 → `Completed`。同一文件两种收尾分别断言
+    /// （判据不得退化成「Idle 即 Completed」）。
+    #[test]
+    fn turn_termination_codex_tombstone_is_aborted() {
+        use crate::session::TurnTermination;
+
+        // ① 正常完成：round_one 以 task_complete 收尾
+        let tmp = tempfile::tempdir().unwrap();
+        let f = write_rollout(tmp.path(), &round_one());
+        let completed = parse_codex_jsonl(&f, ProcessForm::App).unwrap();
+        assert_eq!(
+            completed.status,
+            SessionStatus::Idle,
+            "前提：task_complete 尾判 Idle"
+        );
+        assert_eq!(
+            completed.turn_termination,
+            TurnTermination::Completed,
+            "task_complete（真实回合完成事件）→ Completed"
+        );
+
+        // ② 打断：追加 `<turn_aborted>` 墓碑
+        let mut lines = round_one();
+        lines.push(user_msg(
+            "2026-09-06T05:42:00.000Z",
+            20,
+            "<turn_aborted> The user interrupted the previous turn on purpose.",
+        ));
+        let tmp2 = tempfile::tempdir().unwrap();
+        let f2 = write_rollout(tmp2.path(), &lines);
+        let aborted = parse_codex_jsonl(&f2, ProcessForm::App).unwrap();
+        assert_eq!(
+            aborted.status,
+            SessionStatus::Idle,
+            "前提：墓碑后仍判 Idle（颜色语义不改）"
+        );
+        assert_eq!(
+            aborted.turn_termination,
+            TurnTermination::Aborted,
+            "墓碑是回合被用户打断的证据 → Aborted（不是 Completed）"
         );
     }
 

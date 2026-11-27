@@ -281,6 +281,7 @@ fn codex_app_session() -> Session {
         form: ProcessForm::App,
         jump_supported: false,
         unread: false,
+        turn_termination: multi_agents_manager_lib::session::TurnTermination::Unknown,
         unread_turned_green_at_ms: None,
     }
 }

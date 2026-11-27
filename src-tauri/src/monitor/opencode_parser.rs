@@ -362,6 +362,28 @@ fn build_session_from_row(
                 tail,
             )
         });
+    // R03-2：回合结束证据（只填宿主已有事实，不改颜色）
+    // - abort 错误名（1.x MessageAbortedError / 2.x aborted）→ Aborted；
+    // - 其余 provider/未知 error → Failed（该类回合状态本就是 Waiting，仍零自动出站）；
+    // - 已判绿且末条是 assistant 回复（`TurnDone` 的 step-finish(stop) / 2.x idle
+    //   outcome=succeeded，或 Fallback 下的 assistant 文本尾）= 「assistant 回复完」→
+    //   Completed；
+    // - 其余（运行中 / 待决问答 / TurnFailed 残余面 / user 尾停车）→ Unknown。
+    let turn_termination = match last_error.as_ref() {
+        Some(e) if is_abort_error(&e.name) => crate::session::TurnTermination::Aborted,
+        Some(_) => crate::session::TurnTermination::Failed,
+        None => {
+            if tail == TailSignal::TurnFailed {
+                // 2.x idle 非成功收尾（宿主报告的失败收尾）
+                crate::session::TurnTermination::Failed
+            } else if status == SessionStatus::Idle && last_role.as_deref() == Some("assistant") {
+                // assistant 回复完（TurnDone / Fallback 文本尾）
+                crate::session::TurnTermination::Completed
+            } else {
+                crate::session::TurnTermination::Unknown
+            }
+        }
+    };
     let last_activity_at = ms_to_iso(time_updated);
 
     let title = title.unwrap_or("").to_string();
@@ -425,6 +447,7 @@ fn build_session_from_row(
         form: process.form,
         jump_supported: jump_supported_for(process.form),
         unread: false, // 扫描出的活跃卡默认非未读；未读卡由 adapter 层合并
+        turn_termination,
         unread_turned_green_at_ms: None,
         title: Some(title),
     })
@@ -1832,6 +1855,88 @@ mod v2_tests {
         // 端到端：该会话状态 Idle（idle 尾 finish 语义）且卡片文本是 user 尾
         assert_eq!(s.status, SessionStatus::Idle);
         assert_eq!(s.last_message.as_deref(), Some("刚输入的问题"));
+    }
+
+    // ===== R03-2（2026-11-27）：回合结束证据 =====
+    //
+    // 纪律（brief 改动 2）：只填**已有事实**——abort 错误名 → Aborted；provider
+    // error / TurnFailed → Failed；assistant 回复完（TurnDone / 纯文本尾）→
+    // Completed；其余 Unknown。既不新增探测，也不以时间猜。
+
+    /// opencode：`aborted` 错误 → `Aborted`；`idle outcome=succeeded` 收尾 →
+    /// `Completed`（两者都是 Idle 绿，颜色语义零变化）。
+    #[test]
+    fn turn_termination_opencode_aborted_vs_completed() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        v2_db(&db);
+        {
+            let conn = Connection::open(&db).unwrap();
+            // 会话 A：2.x aborted（`data.error.type = aborted`）
+            ins_session(&conn, "ses_abort", "E:/proj/abort", "会话 Abort", 5000);
+            ins_msg(
+                &conn,
+                "ma1",
+                "ses_abort",
+                "assistant",
+                1,
+                4100,
+                r#"{"time":{"created":4100},"content":[],"error":{"type":"aborted","message":"Aborted"}}"#,
+            );
+            // 会话 B：正常完成（idle + outcome=succeeded）
+            ins_session(&conn, "ses_done", "E:/proj/done", "会话 Done", 5000);
+            ins_msg(
+                &conn,
+                "mb1",
+                "ses_done",
+                "assistant",
+                1,
+                4100,
+                &assistant_data(r#"[{"type":"text","text":"完成了"}]"#, Some("stop")),
+            );
+            ins_msg(
+                &conn,
+                "mb2",
+                "ses_done",
+                "idle",
+                2,
+                4200,
+                r#"{"outcome":"succeeded"}"#,
+            );
+        }
+        let procs = vec![
+            fake_process(7201, "E:/proj/abort"),
+            fake_process(7202, "E:/proj/done"),
+        ];
+        let sessions = get_opencode_sessions_with_db(&db, &procs);
+        let by_id = |id: &str| {
+            sessions.iter().find(|s| s.id == id).unwrap_or_else(|| {
+                panic!(
+                    "缺会话 {id}（实际 {:?}）",
+                    sessions.iter().map(|s| &s.id).collect::<Vec<_>>()
+                )
+            })
+        };
+        let aborted = by_id("ses_abort");
+        assert_eq!(
+            aborted.status,
+            crate::session::SessionStatus::Idle,
+            "前提：aborted 仍判 Idle（颜色语义不改）"
+        );
+        assert_eq!(
+            aborted.turn_termination,
+            TurnTermination::Aborted,
+            "aborted 错误名是宿主明确报告的用户主动中止"
+        );
+
+        let done = by_id("ses_done");
+        assert_eq!(done.status, crate::session::SessionStatus::Idle);
+        assert_eq!(
+            done.turn_termination,
+            TurnTermination::Completed,
+            "idle outcome=succeeded / assistant 回复完毕 = 已完成回合"
+        );
     }
 
     /// v2 端到端：会话列表出卡 + 状态为 Idle（真实链路，替代旧 `no such table` 全断）
