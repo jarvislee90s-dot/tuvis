@@ -5241,6 +5241,25 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // R02 修复轮次 2（守卫 id 立规）：屏障提交失败端点用例独占（pid 53）。
+                // 不得复用 sess_send_ok——INFLIGHT 按裸 session_id 进程级占用。
+                inj_sess(
+                    "sess_r02_sendfail",
+                    crate::session::AgentType::Claude,
+                    53,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // R02 修复轮次 2：jump 屏障提交失败端点用例独占（pid 54）
+                inj_sess(
+                    "sess_r02_jumpfail",
+                    crate::session::AgentType::Claude,
+                    54,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -7553,8 +7572,8 @@ mod tests {
     /// **R02 修复轮次 1：`/session-send` 的 barrier 提交失败 → `unavailable`
     /// `{barrier_persist_failed}`**（正文已写入、行保留占位）。
     ///
-    /// 用 trigger 阻断屏障表的 **INSERT**：显式路径没有 claim 阶段，屏障由提交一次
-    /// 写成（行不存在 → INSERT 路径）→ 提交失败 → `HeldReserved`。
+    /// 用 trigger 阻断屏障表的 **UPDATE**：显式路径的占位预写（`INSERT`）通过，正文
+    /// 写入成功后的提交（upsert → `UPDATE`）失败 → `HeldReserved`。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -7566,9 +7585,9 @@ mod tests {
         store
             .with(|c| {
                 c.execute_batch(
-                    "CREATE TRIGGER block_barrier_insert
-                     BEFORE INSERT ON inject_relay_barriers
-                     BEGIN SELECT RAISE(ABORT, 'barrier insert blocked'); END;",
+                    "CREATE TRIGGER block_barrier_update
+                     BEFORE UPDATE ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier update blocked'); END;",
                 )
             })
             .unwrap();
@@ -7580,7 +7599,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_send_ok","text":"屏障提交会失败"}"#),
+                Some(r#"{"sessionId":"sess_r02_sendfail","text":"屏障提交会失败"}"#),
             ))
             .await
             .unwrap();
@@ -7603,8 +7622,8 @@ mod tests {
         );
         assert_eq!(
             fake.recorded(),
-            vec![(41u32, "屏障提交会失败".to_string())],
-            "正文必须恰写入一次"
+            vec![(53u32, "屏障提交会失败".to_string())],
+            "正文必须恰写入一次（越界：复用 sess_send_ok 会让并行套件串键）"
         );
         // 行：占位保留、sent/failed 均未写
         let item_id = v["itemId"].as_i64().unwrap();
@@ -7629,9 +7648,9 @@ mod tests {
         store
             .with(|c| {
                 c.execute_batch(
-                    "CREATE TRIGGER block_barrier_insert
-                     BEFORE INSERT ON inject_relay_barriers
-                     BEGIN SELECT RAISE(ABORT, 'barrier insert blocked'); END;",
+                    "CREATE TRIGGER block_barrier_update
+                     BEFORE UPDATE ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier update blocked'); END;",
                 )
             })
             .unwrap();
@@ -7641,7 +7660,7 @@ mod tests {
         let id = store.with(|c| {
             crate::database::dao::inject_queue::enqueue_conn(
                 c,
-                "sess_qj",
+                "sess_r02_jumpfail",
                 "claude",
                 "d",
                 "dev",
@@ -7649,7 +7668,8 @@ mod tests {
                 1000,
             )
         });
-        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id }).to_string();
+        let payload =
+            serde_json::json!({ "sessionId": "sess_r02_jumpfail", "itemId": id }).to_string();
         let r = app
             .oneshot(req(
                 "POST",
@@ -7671,8 +7691,8 @@ mod tests {
         assert_eq!(v["itemId"], id, "{body}");
         assert_eq!(
             fake.recorded(),
-            vec![(27u32, "插队屏障提交会失败".to_string())],
-            "正文恰一次"
+            vec![(54u32, "插队屏障提交会失败".to_string())],
+            "正文恰一次（独占会话，避免与其他 jump 用例串键）"
         );
         let row = store
             .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
