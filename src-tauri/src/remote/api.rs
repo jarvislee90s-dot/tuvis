@@ -844,7 +844,8 @@ pub async fn session_files(
         // 本端点算 file_key 用动作路径的**新鲜**快照（cwd 变更后旧快照会把 file_key
         // 算错），而 /file（api::read_file）仍用显示快照 session_source 定 cwd——
         // 分歧已接受，待后续收敛；两者都不使用消息流里的 pg.cwd
-        let preview_cwd = (st.fresh_session_source)()
+        let preview_cwd = st
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == sid)
@@ -1330,7 +1331,7 @@ fn endpoint_audit(
 /// 动作路径口径（Task 4）：走 fresh_session_source——会话定位之后紧跟写终端动作，
 /// 不能按陈旧快照的 pid/cwd 动手
 fn find_session_sync(st: &Arc<RemoteState>, session_id: &str) -> Option<crate::session::Session> {
-    (st.fresh_session_source)()
+    st.fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)
@@ -3255,7 +3256,8 @@ fn read_dialog_options_render_wait_with(
 /// id 跨工具撞名时取第一个匹配——契约如此。
 fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<ApproveScanHit> {
     // 动作路径：问答载荷组装前先取新鲜快照（按钮按下即写终端）
-    let session = (st.fresh_session_source)()
+    let session = st
+        .fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)?;
@@ -3935,7 +3937,8 @@ pub async fn session_approve(
     let lookup = match tokio::task::spawn_blocking(move || {
         // 复合键说明（Task 5 教训）：本端点无 agent_type 入参，快照里按 id 找第一个匹配；
         // id 跨工具撞名时取第一个匹配——契约如此。动作路径取新鲜快照（Task 4）
-        let Some(session) = (probe_st.fresh_session_source)()
+        let Some(session) = probe_st
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == probe_sid)
@@ -4526,7 +4529,8 @@ pub async fn session_plan_feedback(
     let probe_st = st.clone();
     let probe_sid = sid.clone();
     let lookup = match tokio::task::spawn_blocking(move || {
-        let Some(session) = (probe_st.fresh_session_source)()
+        let Some(session) = probe_st
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == probe_sid)
@@ -4850,7 +4854,8 @@ pub async fn session_close(
                             // Err 携带 (工具串, 原因)：工具串供审计（活快照命中才有，no_session 为空串）
     let outcome: Result<(String, ()), (String, String)> = tokio::task::spawn_blocking(move || {
         // 动作路径（远程杀进程前定位 pid）：取新鲜快照，绝不按旧 pid 杀进程
-        let Some(s) = (st2.fresh_session_source)()
+        let Some(s) = st2
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == sid2)
@@ -4938,7 +4943,8 @@ pub async fn session_hide(
     let st2 = st.clone();
     let outcome: Result<(), (String, String)> = tokio::task::spawn_blocking(move || {
         // 动作路径（软归档前确认 APP 会话在场）：取新鲜快照
-        let Some(s) = (st2.fresh_session_source)()
+        let Some(s) = st2
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == sid)
@@ -8185,7 +8191,8 @@ pub async fn session_open(
             // 复合键口径（Task 5 教训）：快照里按 id 找第一个匹配——契约如此
             // （mut：T3 信任归一在 spawn 前原地改写 project_path）。
             // 动作路径（远程 resume 开终端）：取新鲜快照，避免按已退出会话的旧记录开窗
-            let mut session = match (probe_st.fresh_session_source)()
+            let mut session = match probe_st
+                .fresh_session_source()
                 .sessions
                 .into_iter()
                 .find(|s| s.id == probe_sid)
@@ -8349,7 +8356,8 @@ struct ModeScanHit {
 /// [`read_axis_from_screen`] 单独读（权限组 current 见 `session_mode` 组载荷段）。
 fn mode_scan_sync(st: &Arc<RemoteState>, session_id: &str) -> Option<ModeScanHit> {
     // 动作路径（模式/审批控制前定位会话）：取新鲜快照
-    let session = (st.fresh_session_source)()
+    let session = st
+        .fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)?;
@@ -8891,7 +8899,8 @@ pub async fn session_mode_menu(
     let probe_st = st.clone();
     let probe_sid = sid.clone();
     let found = tokio::task::spawn_blocking(move || {
-        (probe_st.fresh_session_source)()
+        probe_st
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == probe_sid)
@@ -9525,7 +9534,8 @@ pub async fn session_mode_switch(
     let probe_st = st.clone();
     let probe_sid = sid.clone();
     let lookup = match tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let session = (probe_st.fresh_session_source)()
+        let session = probe_st
+            .fresh_session_source()
             .sessions
             .into_iter()
             .find(|s| s.id == probe_sid)
@@ -10683,7 +10693,7 @@ fn has_active_session_for(st: &Arc<RemoteState>, tool: &str, dir: &str) -> bool 
     if want.is_empty() {
         return false;
     }
-    (st.fresh_session_source)().sessions.iter().any(|s| {
+    st.fresh_session_source().sessions.iter().any(|s| {
         s.agent_type.tool_id() == tool
             && crate::monitor::cwd::normalize_cwd_for_match(&s.project_path) == want
     })

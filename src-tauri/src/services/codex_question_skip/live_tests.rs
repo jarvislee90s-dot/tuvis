@@ -960,7 +960,9 @@ async fn review_r2_same_hub_restart_watermark_advances_across_two_cycles() {
             subagent_message_source: Default::default(),
             capability_table: crate::inject::capability::new_table(),
             session_source: Box::new(empty_sessions),
-            fresh_session_source: Box::new(empty_sessions),
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from((empty_sessions)())
+            }),
             pairing_counter: Box::new(Vec::new),
             board_hidden_ids: Box::new(Vec::new),
             board_hidden_hide: Arc::new(|_| 0),
@@ -1074,7 +1076,9 @@ async fn run_hub_restart_check(check_sequence: bool) {
         subagent_message_source: Default::default(),
         capability_table: crate::inject::capability::new_table(),
         session_source: Box::new(empty_sessions),
-        fresh_session_source: Box::new(empty_sessions),
+        fresh_session_snapshot: Box::new(move || {
+            crate::adapter::scan_bus::FreshSnapshot::from((empty_sessions)())
+        }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0),

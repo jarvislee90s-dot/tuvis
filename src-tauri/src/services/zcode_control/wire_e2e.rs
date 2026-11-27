@@ -1781,10 +1781,12 @@ mod tests {
                     sessions: display_sessions.clone(),
                     waiting_count: 0,
                 }),
-                fresh_session_source: Box::new(move || SessionsResponse {
-                    total_count: fresh_sessions.len(),
-                    sessions: fresh_sessions.clone(),
-                    waiting_count: 0,
+                fresh_session_snapshot: Box::new(move || {
+                    crate::adapter::scan_bus::FreshSnapshot::from(SessionsResponse {
+                        total_count: fresh_sessions.len(),
+                        sessions: fresh_sessions.clone(),
+                        waiting_count: 0,
+                    })
                 }),
                 pairing_counter: Box::new(Vec::new),
                 board_hidden_ids: Box::new(Vec::new),

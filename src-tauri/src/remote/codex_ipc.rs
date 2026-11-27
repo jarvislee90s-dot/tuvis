@@ -3251,7 +3251,7 @@ pub(crate) fn find_session_sync(
     session_id: &str,
 ) -> Option<crate::session::Session> {
     // 动作路径需要新鲜快照（ensure_fresh），不得读显示层旧快照
-    (st.fresh_session_source)()
+    st.fresh_session_source()
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)

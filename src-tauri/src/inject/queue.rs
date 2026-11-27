@@ -430,6 +430,22 @@ fn barrier_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// **R03-3（Major 1）**：事件路径的「当前目标 pid」取自**当前动作路径快照**
+/// （事件本身不带 pid）。取不到（会话不在快照 / 工具不符）→ `0` = 不可核验，
+/// 调用方据此**不推进**（保守：宁可停用自动接力，也不让改绑会话借旧证据推进）。
+fn snapshot_pid_for(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    agent_type: &str,
+) -> u32 {
+    st.fresh_session_source()
+        .sessions
+        .into_iter()
+        .find(|s| s.id == session_id && s.agent_type.tool_id() == agent_type)
+        .map(|s| s.pid)
+        .unwrap_or(0)
+}
+
 /// 读 DB 屏障（None = 无在途接力；`Err` = 读失败，调用方必须按「状态未知」处置）。
 ///
 /// 生产路径一律用 `try_get_barrier_conn`：把读失败压成 None 等价于「无屏障」，会在
@@ -469,6 +485,7 @@ fn note_turn_running_event(
     session_id: &str,
     agent_type: &str,
     event_scan_epoch: u64,
+    current_pid: u32,
 ) {
     if event_scan_epoch == 0 {
         log::debug!(
@@ -476,17 +493,18 @@ fn note_turn_running_event(
         );
         return;
     }
+    // **R03-3（Major 1）**：事件路径拿不到当前快照 pid（`current_pid == 0`）→
+    // 不可核验 → 不推进（保守：宁可自动接力停用，也不让改绑后的会话借旧证据推进）。
+    if current_pid == 0 {
+        log::warn!(
+            "R02 自动接力：运行事件无目标 pid（会话 {session_id} 工具 {agent_type}）——不可核验，不推进屏障"
+        );
+        return;
+    }
     let now = barrier_now_ms();
     let current_boot = process_boot_id();
     match st.store.with(|conn| {
-        crate::database::dao::inject_relay_barrier::mark_barrier_turn_started_conn(
-            conn,
-            session_id,
-            agent_type,
-            event_scan_epoch as i64,
-            &current_boot,
-            now,
-        )
+        crate::database::dao::inject_relay_barrier::mark_barrier_turn_started_conn(conn, session_id, agent_type, event_scan_epoch as i64, &current_boot, current_pid as i64, now)
     }) {
         Ok(true) => log::debug!(
             "R02 接力屏障推进到 awaiting_terminal（会话 {session_id} 工具 {agent_type}，事件纪元 {event_scan_epoch}）"
@@ -513,6 +531,7 @@ fn barrier_gate_allows_auto(
     session_id: &str,
     item: &QueueRow,
     snapshot_ready: bool,
+    current_pid: u32,
 ) -> bool {
     use crate::database::dao::inject_relay_barrier::{
         COMMITTED_CONFIRMED, PHASE_AWAITING_TURN_START,
@@ -558,6 +577,18 @@ fn barrier_gate_allows_auto(
         );
         return false;
     }
+    // **R03-3（Major 1）：屏障必须绑定同一目标进程。** `target_pid <= 0`（老行 /
+    // 不可核验）或与当前快照 pid 不符（宿主改绑/重连）→ 不放行，Deferred + warn。
+    // 旧进程回合的终态不得为新进程的接力背书。
+    if barrier.target_pid <= 0 || current_pid == 0 || barrier.target_pid != current_pid as i64 {
+        log::warn!(
+            "R03-3 自动接力：屏障目标 pid（{}）与当前快照 pid（{}）不可核验/不一致（会话 {session_id} item={}）——不放行后继",
+            barrier.target_pid,
+            current_pid,
+            barrier.item_id
+        );
+        return false;
+    }
     true
 }
 
@@ -578,6 +609,7 @@ fn note_dispatch_started(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
     item: &QueueRow,
+    target_pid: u32,
 ) -> bool {
     use crate::database::dao::inject_relay_barrier::claim_barrier_placeholder_conn;
     let claim_epoch = crate::adapter::scan_bus::scan_epoch();
@@ -591,6 +623,7 @@ fn note_dispatch_started(
             &item.agent_type,
             claim_epoch as i64,
             &current_boot,
+            target_pid as i64,
             now,
         )
     }) {
@@ -615,6 +648,7 @@ fn note_dispatch_committed(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
     item: &QueueRow,
+    target_pid: u32,
 ) -> Result<(), String> {
     use crate::database::dao::inject_relay_barrier::commit_barrier_conn;
     // 只采样一次 epoch（DB 与后续判定用同一个值）。
@@ -625,15 +659,7 @@ fn note_dispatch_committed(
     run_before_commit_barrier_hook();
     st.store
         .with(|conn| {
-            commit_barrier_conn(
-                conn,
-                session_id,
-                item.id,
-                &item.agent_type,
-                epoch as i64,
-                &current_boot,
-                now,
-            )
+            commit_barrier_conn(conn, session_id, item.id, &item.agent_type, epoch as i64, &current_boot, target_pid as i64, now)
         })
         .map_err(|e| {
             log::error!(
@@ -773,15 +799,23 @@ struct DispatchCommitGuard<'a> {
     st: &'a crate::remote::server::RemoteState,
     session_id: &'a str,
     item_id: i64,
+    /// 本次派发目标的 pid（R03-3 / Major 1：屏障绑定目标，改绑即不推进）
+    target_pid: u32,
     committed: bool,
 }
 
 impl<'a> DispatchCommitGuard<'a> {
-    fn new(st: &'a crate::remote::server::RemoteState, session_id: &'a str, item_id: i64) -> Self {
+    fn new(
+        st: &'a crate::remote::server::RemoteState,
+        session_id: &'a str,
+        item_id: i64,
+        target_pid: u32,
+    ) -> Self {
         Self {
             st,
             session_id,
             item_id,
+            target_pid,
             committed: false,
         }
     }
@@ -794,7 +828,7 @@ impl<'a> DispatchCommitGuard<'a> {
             return Ok(());
         }
         self.committed = true;
-        note_dispatch_committed(self.st, self.session_id, item)
+        note_dispatch_committed(self.st, self.session_id, item, self.target_pid)
     }
 }
 
@@ -1133,7 +1167,21 @@ pub(crate) fn try_flush_with(
         }
         fresh
     } else {
-        (st.fresh_session_source)()
+        // **R03 修复轮 3（Blocker 1）：自动路径必须在写任何东西之前判健康度，
+        // 且必须与后面判定自然终态**用同一份**快照。** 显式 send/jump 是用户意图，
+        // 不受降级门约束（此处仅取数据）。
+        let snap = (st.fresh_session_snapshot)();
+        if auto_relay && snap.degraded {
+            // 任何认领/写入之前（零认领零写入）：降级产物不能证明「回合已结束」。
+            log::warn!(
+                "R03-3 自动接力：动作路径快照降级（会话 {}，epoch={}，龄 {:?}）——零认领零写入，等下次健康扫描",
+                item.session_id,
+                snap.epoch,
+                snap.scanned_at.elapsed()
+            );
+            return (FlushOutcome::Deferred, None);
+        }
+        snap.data
     };
     let Some(session) = sessions
         .sessions
@@ -1142,6 +1190,9 @@ pub(crate) fn try_flush_with(
     else {
         return (FlushOutcome::Suspended, None);
     };
+    // **R03-3（Major 1）**：本次派发目标 pid（= 决策所用快照里的 pid）。屏障的
+    // 占位/提交与后续「事件推进 / 放行」都以它为准；pid 变化即视为不可核验。
+    let snapshot_pid = session.pid;
     if is_running(&session.status) {
         // D23：运行中不是自然终态，常规路径不投递（等 agent 交回输入框）。
         // F01（修复轮次 2/3）：快照/扫表**不再推进闸门**——自动接力只由事件消费
@@ -1228,17 +1279,10 @@ pub(crate) fn try_flush_with(
         // 这样「Waiting 不是自然终态」「绿但不是 Completed 不放行」成为**结构性**
         // 约束，不会被后续在别处补的 if 分支绕过。
         //
-        // **R03-2：降级快照门**。自动路径（事件臂 / 扫表 / 启动对账）不得拿降级
-        // （或不存在）的扫描产物当「自然终态」证据：那是没有任何可采信内容的面，
-        // 据此放行等于把「无证据」当成「已结束」。位置在**任何认领/写入之前**
-        // （零认领零写入），且只作用于自动路径——用户显式 send/jump 不受限。
-        if auto_snapshot_degraded() {
-            log::warn!(
-                "R03-2 自动接力：快照降级或缺失（会话 {}）——零认领零写入，等下次健康扫描",
-                item.session_id
-            );
-            return (FlushOutcome::Deferred, None);
-        }
+        // **R03-2/R03-3：降级快照门的位置纪律**。降级判据已在取快照处（函数开头
+        // 非 jump 分支）完成——与后面判定自然终态消费的是**同一份**快照（Blocker 1
+        // 修复：旧实现在这里读 `scan_bus::snapshot()` 的第二份快照，超时降级时那份
+        // 多半健康，门形同虚设）。此处及以下只做证据判定，不再读任何全局快照。
         let dialog_present = dialog_presence(st, &session);
         let evidence =
             natural_terminal_evidence(&session.status, dialog_present, session.turn_termination);
@@ -1263,7 +1307,7 @@ pub(crate) fn try_flush_with(
         // 且可接普通消息」。上面的终态判据已经把非 `NaturalComplete` 全部挡掉，故此处
         // `snapshot_ready` 由同一判据派生（`matches!` 显式传入，判据对齐单一真源）。
         let snapshot_ready = matches!(evidence, NaturalTerminal::NaturalComplete);
-        if !barrier_gate_allows_auto(st, &item.session_id, item, snapshot_ready) {
+        if !barrier_gate_allows_auto(st, &item.session_id, item, snapshot_ready, snapshot_pid) {
             log::debug!(
                 "D23 自动接力：屏障不允许派后继（会话 {}）——等其开启的回合结束",
                 item.session_id
@@ -1274,7 +1318,8 @@ pub(crate) fn try_flush_with(
     // RAII 收口（review 修复轮次 5）：从 claim/占位成功起覆盖本函数全部返回路径。
     // 正文写入成功 → commit()；任何未提交返回（失败/中止/panic）→ Drop 调
     // note_dispatch_aborted，绝不把闸门留在 Dispatching，也绝不回落 Ready。
-    let mut dispatch = DispatchCommitGuard::new(st, item.session_id.as_str(), item.id);
+    let mut dispatch =
+        DispatchCommitGuard::new(st, item.session_id.as_str(), item.id, snapshot_pid);
     let spec = crate::inject::families::family_for(&item.agent_type)
         .unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let confirm_timeout = confirm_timeout_override.unwrap_or(spec.confirm_timeout_ms);
@@ -1419,7 +1464,7 @@ pub(crate) fn try_flush_with(
     };
     // **R02 修复轮次 5：占位预写在 reservation 成功之后、第一次终端写入之前。**
     // 预写失败 → 释放本次占位（带 token 条件，不影响他人）并零出站。
-    if !note_dispatch_started(st, &item.session_id, item) {
+    if !note_dispatch_started(st, &item.session_id, item, snapshot_pid) {
         let _ = st.store.with(|conn| {
             inject_queue::release_dispatch_reserved_conn(conn, item.id, &dispatch_token)
         });
@@ -1749,40 +1794,6 @@ fn set_post_stop_meta_for_test(meta: Option<(u64, bool)>) {
     TEST_POST_STOP_META.with(|c| c.set(meta));
 }
 
-// **R03-2 测试缝：自动路径的快照健康度覆盖**（一次性读取即清，缺省 `false` =
-// 健康——既有用例零改动）。与 `TEST_ENTRY_META` 同 take 语义：需要构造「降级
-// 快照 / 无快照」的用例显式置 `true`，读一次后自动回落缺省，不会污染后续用例。
-#[cfg(test)]
-thread_local! {
-    static TEST_AUTO_SNAPSHOT_DEGRADED: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn set_auto_snapshot_degraded_for_test(degraded: bool) {
-    TEST_AUTO_SNAPSHOT_DEGRADED.with(|c| c.set(Some(degraded)));
-}
-
-/// **R03-2：自动接力采信的快照是否不健康**（`true` = 降级 / 无快照 → 零出站）。
-///
-/// 语义：自动路径（事件臂 / 扫表 / 启动对账）不得拿降级快照当「自然终态」证据。
-/// 生产读 `scan_bus::snapshot()`——无快照或 `degraded` 一律保守判真；测试走一次性
-/// 线程内覆盖缝（缺省 `false` = 健康，既有用例不受影响）。
-#[cfg(not(test))]
-fn auto_snapshot_degraded() -> bool {
-    match crate::adapter::scan_bus::snapshot() {
-        Some(snap) => snap.degraded,
-        None => true, // 无快照 = 没有任何可采信的扫描产物（保守）
-    }
-}
-
-#[cfg(test)]
-fn auto_snapshot_degraded() -> bool {
-    TEST_AUTO_SNAPSHOT_DEGRADED
-        .with(|c| c.take())
-        .unwrap_or(false)
-}
-
 /// **入口快照**（显式 jump 的首次运行/空闲判定）：必须是 scanning 启动于
 /// `entry_barrier` 之后、非 degraded 的健康快照。缓存龄超限或 degraded 不得当作
 /// 空闲直发。
@@ -1796,7 +1807,7 @@ fn read_entry_snapshot(
     st: &crate::remote::server::RemoteState,
     entry_barrier: u64,
 ) -> (crate::session::SessionsResponse, u64, bool) {
-    let sessions = (st.fresh_session_source)();
+    let sessions = st.fresh_session_source();
     let (epoch, degraded) = TEST_ENTRY_META
         .with(|c| c.take())
         .unwrap_or((entry_barrier.saturating_add(1), false));
@@ -1827,7 +1838,7 @@ fn read_post_stop_snapshot(
     st: &crate::remote::server::RemoteState,
     barrier_epoch: u64,
 ) -> (crate::session::SessionsResponse, u64, bool) {
-    let sessions = (st.fresh_session_source)();
+    let sessions = st.fresh_session_source();
     let (epoch, degraded) = TEST_POST_STOP_META
         .with(|c| c.take())
         .unwrap_or((barrier_epoch.saturating_add(1), false));
@@ -2875,7 +2886,16 @@ fn collect_event_batch(
             // D23：运行事件 = 派发条开启的回合已起跑的唯一证据来源；只有扫描纪元
             // 严格晚于派发提交边界才推进闸门（注入完成前启动的扫描事件纪元更小，
             // 墙钟 ts 再新也不算）
-            note_turn_running_event(st, &ev.session_id, &ev.agent_type, ev.scan_epoch);
+            //
+            // **R03-3（Major 1）**：推进还必须绑定同一目标进程——pid 取自**当前
+            // 快照**（事件本身不带 pid）。取不到 → 0 → 不可核验 → 不推进。
+            note_turn_running_event(
+                st,
+                &ev.session_id,
+                &ev.agent_type,
+                ev.scan_epoch,
+                snapshot_pid_for(st, &ev.session_id, &ev.agent_type),
+            );
             // 更新的运行中观测 → 本拍不派发该会话（撤下可输入候选）；旧运行事件
             // （纪元不大于已入批的可输入事件）不改变批次判定
             batch
@@ -3277,19 +3297,13 @@ mod tests {
         }
     }
 
-    /// 会话夹具（字段形状对齐 server.rs 既有测试构造）
+    /// 会话夹具（字段形状对齐 server.rs 既有测试构造）。
     ///
-    /// `turn_termination` 映射：`Idle | Finished → Completed`，其余 `Unknown`。
-    /// 理由（brief 指定的唯一例外）：镜像 claude 解析器语义——assistant 正文尾
-    /// Idle = 已完成的回合。既有自动接力用例的会话状态本就是「自然终态」，不得因
-    /// 新增证据字段被误伤；取消/失败等反例必须由用例**显式**声明。
+    /// **回合结束证据恒为 `Unknown`**（R03 修复轮 3 / Blocker 2）：颜色是监控面的
+    /// 结论，不构成「回合自然完成」的证据。需要自动接力放行的用例必须用
+    /// [`set_termination`] / [`set_status_completed`] / [`sess_completed`]
+    /// 显式声明完成证据，并在用例注释写明「完成证据由夹具显式声明」。
     fn sess(id: &str, status: SessionStatus, pid: u32) -> Session {
-        let turn_termination = match status {
-            SessionStatus::Idle | SessionStatus::Finished => {
-                crate::session::TurnTermination::Completed
-            }
-            _ => crate::session::TurnTermination::Unknown,
-        };
         Session {
             id: id.into(),
             agent_type: AgentType::Claude,
@@ -3299,7 +3313,7 @@ mod tests {
             git_branch: None,
             github_url: None,
             status,
-            turn_termination,
+            turn_termination: crate::session::TurnTermination::Unknown,
             last_message: None,
             last_message_role: None,
             last_message_subagent_report: false,
@@ -3319,6 +3333,17 @@ mod tests {
     fn sess_kimi(id: &str, status: SessionStatus, pid: u32) -> Session {
         let mut s = sess(id, status, pid);
         s.agent_type = AgentType::Kimi;
+        s
+    }
+
+    /// **显式声明「本回合自然完成」的会话夹具**（R03-3 / Blocker 2）。
+    ///
+    /// 仅用于验证「自然终态 → 自动接力」的正例：调用点必须写明「完成证据由夹具
+    /// 显式声明」。任何依赖颜色推导完成的隐式假设都必须改成调用本辅助（或
+    /// [`set_termination`]），不允许恢复颜色→证据的映射。
+    fn sess_completed(id: &str, status: SessionStatus, pid: u32) -> Session {
+        let mut s = sess(id, status, pid);
+        s.turn_termination = crate::session::TurnTermination::Completed;
         s
     }
 
@@ -3367,22 +3392,37 @@ mod tests {
     /// 快照状态**不再**参与闸门推进（review 修复轮次 2：闸门只信事件产生序），故本
     /// 辅助只改状态，不需要同步时间戳。
     ///
-    /// **R03-2**：与 [`sess`] 同口径同步 `turn_termination`（`Idle|Finished →
-    /// Completed`，其余 `Unknown`）——状态跃迁夹具模拟的就是解析器产出的新状态，
-    /// 不映射会让既有「Waiting → Idle 才派」用例因证据仍是 `Unknown` 而误红。
-    /// 需要取消/失败/会话终结的反例必须随后用 [`set_termination`] 显式声明。
+    /// **R03 修复轮 3（Blocker 2 夹具纪律）**：**只改颜色，不动 `turn_termination`**。
+    /// 旧实现按 `Idle|Finished → Completed` 隐式晋升，等于把「颜色变绿」当成「回合
+    /// 自然完成」的证据——复审认定这把颜色升级成了完成事实。现在任何需要完成证据
+    /// 的用例必须用 [`set_status_completed`] / [`set_termination`] **显式**声明。
     fn set_status(sessions: &LiveSessions, id: &str, status: SessionStatus) {
         let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = list.iter_mut().find(|s| s.id == id) else {
             panic!("会话夹具不存在：{id}")
         };
-        session.status = status.clone();
-        session.turn_termination = match status {
-            SessionStatus::Idle | SessionStatus::Finished => {
-                crate::session::TurnTermination::Completed
-            }
-            _ => crate::session::TurnTermination::Unknown,
+        session.status = status;
+    }
+
+    /// 改某会话状态并**显式**声明「本回合自然完成」（R03-3 / Blocker 2）。
+    ///
+    /// 只能在验证「自然终态 → 自动接力」正例时使用：调用点须写明「完成证据由夹具
+    /// 显式声明」。**不得**把它折回 [`set_status`]——那是复审认定的
+    /// 「颜色升级成完成事实」缺陷形态。
+    fn set_status_completed(sessions: &LiveSessions, id: &str, status: SessionStatus) {
+        set_status(sessions, id, status);
+        set_termination(sessions, id, crate::session::TurnTermination::Completed);
+    }
+
+    /// 用另一份 Session 整体替换活体快照里的同名会话（端到端夹具：真实解析产物
+    /// 经 hook 变换后的结论进快照）。找不到即夹具错误。
+    fn replace_session(sessions: &LiveSessions, id: &str, replacement: Session) {
+        let mut list = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = list.iter_mut().find(|s| s.id == id) else {
+            panic!("会话夹具不存在：{id}")
         };
+        assert_eq!(slot.id, replacement.id, "替换必须同 id");
+        *slot = replacement;
     }
 
     /// 改某会话 pid（F03 目标变化场景：等停期间终端目标换人）
@@ -3432,7 +3472,11 @@ mod tests {
             subagent_source: std::collections::HashMap::new(),
             subagent_message_source: std::collections::HashMap::new(),
             session_source: Box::new(move || snapshot_of(&session_src)),
-            fresh_session_source: Box::new(move || snapshot_of(&fresh_src)),
+            // R03 修复轮 3（Blocker 1）：动作路径一次给出完整快照读（健康/非降级）。
+            // 降级门用例就地覆盖本字段注入 `degraded = true` 的假读。
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&fresh_src))
+            }),
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::Value::Null),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
@@ -4266,7 +4310,7 @@ mod tests {
     fn reconcile_flushes_pending_on_restart_like_state() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-rec", SessionStatus::Idle, 31)],
+            vec![sess_completed("s-rec", SessionStatus::Idle, 31)],
             fake.clone(),
         ));
         let item_id = st.store.with(|c| enq(c, "s-rec", "重启遗留消息"));
@@ -4317,7 +4361,7 @@ mod tests {
     fn periodic_sweep_flushes_when_pending_present() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-swp2", SessionStatus::Idle, 34)],
+            vec![sess_completed("s-swp2", SessionStatus::Idle, 34)],
             fake.clone(),
         ));
         st.store.with(|c| enq(c, "s-swp2", "兜底补投消息"));
@@ -5187,8 +5231,10 @@ mod tests {
         let sessions_for_fresh = sessions.clone();
         let mut st = state_full_plain(sessions, injector);
         st.store = store;
-        // 新进程的 fresh_session_source 也指向同一活体快照（状态不变）
-        st.fresh_session_source = Box::new(move || snapshot_of(&sessions_for_fresh));
+        // 新进程的 fresh 快照也指向同一活体快照（状态不变；健康/非降级）
+        st.fresh_session_snapshot = Box::new(move || {
+            crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&sessions_for_fresh))
+        });
         st
     }
 
@@ -6643,7 +6689,7 @@ mod tests {
         assert!(fake.recorded().is_empty(), "运行中零出站");
 
         // A 的单一自然终态 → 只派队首 B（实际出站调用 + 正文）
-        set_status(&live, "s-d23vec", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23vec", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6696,7 +6742,7 @@ mod tests {
         .await;
 
         // B 回合的自然终态 → 才派 C 一次
-        set_status(&live, "s-d23vec", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23vec", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23vec"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6726,7 +6772,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-d23edges", SessionStatus::Idle, 83)]);
+        let live = live_sessions(vec![sess_completed("s-d23edges", SessionStatus::Idle, 83)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -6773,7 +6819,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-d23edges", SessionStatus::Finished);
+        set_status_completed(&live, "s-d23edges", SessionStatus::Finished);
         assert_eq!(flush_one_auto(&st, "s-d23edges"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6878,7 +6924,7 @@ mod tests {
         );
 
         // 终端给出明确完成态（Idle）且对话框不在场 → 才是自然终态，派队首一条
-        set_status(&live, "s-d23dlg", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23dlg", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23dlg"), FlushOutcome::Sent);
         assert_eq!(fake.recorded(), vec![(84u32, "B 首条".to_string())]);
 
@@ -6897,7 +6943,7 @@ mod tests {
         let fake = FakeInjector::ok();
         // F03 后运行中的 claude 插队需先证实回合已停；本测专注显式动作占位终态的
         // 闸门语义，故用可输入态起手（显式 jump 仍消费当前终态）
-        let live = live_sessions(vec![sess("s-d23jmp", SessionStatus::Idle, 85)]);
+        let live = live_sessions(vec![sess_completed("s-d23jmp", SessionStatus::Idle, 85)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -6920,7 +6966,7 @@ mod tests {
         assert_eq!(fake.recorded(), vec![(85u32, "C 次条".to_string())]);
 
         // 显式派发后的同一拍不得自动派 B（C 开启的新回合未被观察）
-        set_status(&live, "s-d23jmp", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23jmp", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Deferred);
         sweep_if_pending(&st);
         reconcile_once(&st);
@@ -6941,7 +6987,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-d23jmp", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23jmp", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23jmp"), FlushOutcome::Sent);
         assert_eq!(
             fake.recorded(),
@@ -6994,7 +7040,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::failing("定位终端失败：pid 不存在");
-        let live = live_sessions(vec![sess("s-d23fail", SessionStatus::Idle, 87)]);
+        let live = live_sessions(vec![sess_completed("s-d23fail", SessionStatus::Idle, 87)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -7040,7 +7086,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-d23fail", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23fail", SessionStatus::Idle);
         assert!(matches!(
             flush_one_auto(&st, "s-d23fail"),
             FlushOutcome::Failed(_)
@@ -7060,7 +7106,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(1);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-d23exp", SessionStatus::Idle, 88)]);
+        let live = live_sessions(vec![sess_completed("s-d23exp", SessionStatus::Idle, 88)]);
         let st = std::sync::Arc::new(state_full(
             live.clone(),
             fake.clone(),
@@ -7100,7 +7146,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-d23exp", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23exp", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23exp"), FlushOutcome::Sent);
         assert_eq!(fake.recorded().len(), 3);
         assert_eq!(fake.recorded()[2].1, "D 三条");
@@ -7128,7 +7174,7 @@ mod tests {
 
         // kimi 运行中不派（黄态）；自然终态 → 只正文投递 B
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Deferred);
-        set_status(&live, "s-d23km", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23km", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
         assert_eq!(
             inj.ops(),
@@ -7153,7 +7199,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-d23km", SessionStatus::Idle);
+        set_status_completed(&live, "s-d23km", SessionStatus::Idle);
         assert_eq!(flush_one_auto(&st, "s-d23km"), FlushOutcome::Sent);
         assert_eq!(
             inj.ops(),
@@ -7195,7 +7241,7 @@ mod tests {
         });
 
         // A 的自然终态（快照可输入）→ 启动对账派 B；提交边界 = 当前纪元 10
-        set_status(&live, "s-f01", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01", SessionStatus::Idle);
         reconcile_once(&st);
         assert_eq!(
             fake.recorded(),
@@ -7267,7 +7313,7 @@ mod tests {
         // 且快照可输入——重放 A 的旧可输入事件（纪元 10 == 边界，不是提交后证据）。
         // 若可输入事件缺少纪元过滤，本事件会直接经「Waiting + AwaitingTerminal」派
         // C；断言它仍被拒、C 留队（独立验证该过滤）。
-        set_status(&live, "s-f01", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition("s-f01", "processing", "idle", future_ts, 10)],
@@ -7327,7 +7373,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01snap", SessionStatus::Idle, 93)]);
+        let live = live_sessions(vec![sess_completed("s-f01snap", SessionStatus::Idle, 93)]);
         // 活动时间故意取远期未来：证明它完全不参与闸门判定
         set_last_activity(&live, "s-f01snap", "2099-01-01T00:00:00Z");
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
@@ -7355,7 +7401,7 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "快照运行中不得投递");
 
         // ③ 后续扫表读到 Waiting：闸门仍 AwaitingTurnStart → C 不派（旧实现红灯点）
-        set_status(&live, "s-f01snap", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01snap", SessionStatus::Idle);
         sweep_if_pending(&st);
         assert_eq!(
             fake.recorded(),
@@ -7407,7 +7453,7 @@ mod tests {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01race", SessionStatus::Idle, 95)]);
+        let live = live_sessions(vec![sess_completed("s-f01race", SessionStatus::Idle, 95)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01race", "B 首条");
@@ -7425,14 +7471,14 @@ mod tests {
 
         // watcher 挂起时持有的旧快照纪元 2：恢复后用该纪元 diff 出 A 的旧事件
         let old_running = crate::remote::watcher::diff_transitions(
-            &[sess("s-f01race", SessionStatus::Idle, 95)],
+            &[sess_completed("s-f01race", SessionStatus::Idle, 95)],
             &[sess("s-f01race", SessionStatus::Processing, 95)],
             1_000,
             2,
         );
         let old_ready = crate::remote::watcher::diff_transitions(
             &[sess("s-f01race", SessionStatus::Processing, 95)],
-            &[sess("s-f01race", SessionStatus::Idle, 95)],
+            &[sess_completed("s-f01race", SessionStatus::Idle, 95)],
             1_000,
             2,
         );
@@ -7465,7 +7511,7 @@ mod tests {
             )],
         )
         .await;
-        set_status(&live, "s-f01race", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01race", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(5);
         feed_events(
             &st,
@@ -7510,7 +7556,7 @@ mod tests {
                 crate::adapter::scan_bus::set_scan_epoch_for_test(4);
             }
         }));
-        let live = live_sessions(vec![sess("s-f01epoch", SessionStatus::Idle, 98)]);
+        let live = live_sessions(vec![sess_completed("s-f01epoch", SessionStatus::Idle, 98)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01epoch", "B 首条");
@@ -7589,7 +7635,7 @@ mod tests {
 
         // epoch=6 看到 B 自然结束 → C 恰一次
         crate::adapter::scan_bus::set_scan_epoch_for_test(6);
-        set_status(&live, "s-f01epoch", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01epoch", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition("s-f01epoch", "processing", "idle", future_ts, 6)],
@@ -7638,7 +7684,7 @@ mod tests {
                 crate::adapter::scan_bus::set_scan_epoch_for_test(4);
             }
         }));
-        let live = live_sessions(vec![sess("s-f01expj", SessionStatus::Idle, 99)]);
+        let live = live_sessions(vec![sess_completed("s-f01expj", SessionStatus::Idle, 99)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         let b_id = st.store.with(|c| {
             let b = enq(c, "s-f01expj", "B 首条");
@@ -7660,7 +7706,7 @@ mod tests {
         assert_eq!(fake.recorded(), vec![(99u32, "B 首条".to_string())]);
         // 显式派发后终端回到可输入态；注入完成前启动的扫描（epoch=4）若被当作
         // 证据，其运行+就绪事件会直接派 C——提交边界=4 时两条都应被拒
-        set_status(&live, "s-f01expj", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01expj", SessionStatus::Idle);
         feed_events(
             &st,
             vec![
@@ -7688,7 +7734,7 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(6);
-        set_status(&live, "s-f01expj", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01expj", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition("s-f01expj", "processing", "idle", now, 6)],
@@ -7712,7 +7758,7 @@ mod tests {
         }));
         // F03 repair①：运行中 codex 由 steer_unverified 前置门拦截；本测钉 F01
         // 提交边界，故用可输入态（codex 键序分支同样执行）
-        let mut codex_session = sess("s-f01cxj", SessionStatus::Idle, 100);
+        let mut codex_session = sess_completed("s-f01cxj", SessionStatus::Idle, 100);
         codex_session.agent_type = AgentType::Codex;
         let live2 = live_sessions(vec![codex_session]);
         let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
@@ -7749,7 +7795,7 @@ mod tests {
             fake2.ops()
         );
         // 派发后终端回到可输入态；注入完成前启动的扫描（epoch=11）事件不得派 C
-        set_status(&live2, "s-f01cxj", SessionStatus::Idle);
+        set_status_completed(&live2, "s-f01cxj", SessionStatus::Idle);
         feed_events(
             &st2,
             vec![
@@ -7784,7 +7830,7 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(13);
-        set_status(&live2, "s-f01cxj", SessionStatus::Idle);
+        set_status_completed(&live2, "s-f01cxj", SessionStatus::Idle);
         feed_events(
             &st2,
             vec![transition_tool(
@@ -7819,7 +7865,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let (hook, started_rx, release_tx) = pausing_inject_hook();
         let fake = FakeInjector::ok_with_inject_hook(hook);
-        let live = live_sessions(vec![sess("s-f01winx", SessionStatus::Idle, 101)]);
+        let live = live_sessions(vec![sess_completed("s-f01winx", SessionStatus::Idle, 101)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01winx", "B 首条");
@@ -7913,7 +7959,7 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(7);
-        set_status(&live, "s-f01winx", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01winx", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition("s-f01winx", "processing", "idle", future_ts, 7)],
@@ -7941,7 +7987,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let (hook, started_rx, release_tx) = pausing_inject_hook();
         let fake = FakeInjector::ok_with_inject_hook(hook);
-        let live = live_sessions(vec![sess("s-f01wina", SessionStatus::Idle, 102)]);
+        let live = live_sessions(vec![sess_completed("s-f01wina", SessionStatus::Idle, 102)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01wina", "B 首条");
@@ -8004,7 +8050,7 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(7);
-        set_status(&live, "s-f01wina", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01wina", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition("s-f01wina", "processing", "idle", future_ts, 7)],
@@ -8033,7 +8079,7 @@ mod tests {
         let fake = FakeInjector::failing_key("esc");
         // F03 repair①：运行中 codex 由 steer_unverified 前置门拦截；本测钉 Tab 成功、
         // Esc 失败的提交收口，故用可输入态（键序分支照常执行）
-        let mut codex_session = sess("s-f01cxhalf", SessionStatus::Idle, 103);
+        let mut codex_session = sess_completed("s-f01cxhalf", SessionStatus::Idle, 103);
         codex_session.agent_type = AgentType::Codex;
         let live = live_sessions(vec![codex_session]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
@@ -8096,7 +8142,7 @@ mod tests {
         assert_eq!(gate_boundary(&st, "s-f01cxhalf"), Some(3));
 
         // 同一终态：sweep 不得派 C（活体快照置 Waiting，排除「运行中」保护）
-        set_status(&live, "s-f01cxhalf", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01cxhalf", SessionStatus::Idle);
         sweep_if_pending(&st);
         assert_eq!(
             fake.recorded(),
@@ -8144,7 +8190,7 @@ mod tests {
         )
         .await;
         crate::adapter::scan_bus::set_scan_epoch_for_test(5);
-        set_status(&live, "s-f01cxhalf", SessionStatus::Idle);
+        set_status_completed(&live, "s-f01cxhalf", SessionStatus::Idle);
         feed_events(
             &st,
             vec![transition_tool(
@@ -8178,7 +8224,7 @@ mod tests {
         // ① 边界 0：纪元 0 的可输入事件可作为首条终态
         crate::adapter::scan_bus::set_scan_epoch_for_test(0);
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-f01zero", SessionStatus::Idle, 96)]);
+        let live = live_sessions(vec![sess_completed("s-f01zero", SessionStatus::Idle, 96)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         st.store.with(|c| {
             enq(c, "s-f01zero", "B 首条");
@@ -8236,7 +8282,7 @@ mod tests {
         // ② 等值边界：派发提交纪元 2 → 边界 2；纪元 2 的事件不得推进
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         let fake2 = FakeInjector::ok();
-        let live2 = live_sessions(vec![sess("s-f01eq", SessionStatus::Idle, 97)]);
+        let live2 = live_sessions(vec![sess_completed("s-f01eq", SessionStatus::Idle, 97)]);
         let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), fake2.clone()));
         st2.store.with(|c| {
             enq(c, "s-f01eq", "B 首条");
@@ -8324,7 +8370,7 @@ mod tests {
         let _c_id = store.with(|c| enq(c, "s-r02", "C 后继"));
         let d_id = store.with(|c| enq(c, "s-r02", "D 必须留队"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02", SessionStatus::Idle, 2701)]);
+        let live = live_sessions(vec![sess_completed("s-r02", SessionStatus::Idle, 2701)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8388,7 +8434,7 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "运行事件本身不投递");
 
         // B 的自然终态：epoch 2 可输入事件 → C 恰一次，屏障改指 C
-        set_status(&live, "s-r02", SessionStatus::Idle);
+        set_status_completed(&live, "s-r02", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(&st2, vec![transition("s-r02", "processing", "idle", 0, 2)]).await;
         assert_eq!(
@@ -8476,7 +8522,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02term", "B 已起跑"));
         let c_id = store.with(|c| enq(c, "s-r02term", "C 等 B 终态"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02term", SessionStatus::Idle, 2702)]);
+        let live = live_sessions(vec![sess_completed("s-r02term", SessionStatus::Idle, 2702)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8539,7 +8585,7 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r02head", "C 队首"));
         let _d_id = store.with(|c| enq(c, "s-r02head", "D 队尾"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02head", SessionStatus::Idle, 2703)]);
+        let live = live_sessions(vec![sess_completed("s-r02head", SessionStatus::Idle, 2703)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8586,7 +8632,11 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02abort", "B 注入会失败"));
         let _c_id = store.with(|c| enq(c, "s-r02abort", "C 后继"));
         let fake = FakeInjector::failing("模拟注入失败");
-        let live = live_sessions(vec![sess("s-r02abort", SessionStatus::Idle, 2704)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r02abort",
+            SessionStatus::Idle,
+            2704,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8694,7 +8744,11 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02claimfail", SessionStatus::Idle, 2706)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r02claimfail",
+            SessionStatus::Idle,
+            2706,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8761,7 +8815,11 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02commitfail", SessionStatus::Idle, 2707)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r02commitfail",
+            SessionStatus::Idle,
+            2707,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8835,7 +8893,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02send", "B 显式发送"));
         let c_id = store.with(|c| enq(c, "s-r02send", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02send", SessionStatus::Idle, 2708)]);
+        let live = live_sessions(vec![sess_completed("s-r02send", SessionStatus::Idle, 2708)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8878,7 +8936,7 @@ mod tests {
             barrier_of(&st2, "s-r02send").unwrap().phase,
             crate::database::dao::inject_relay_barrier::PHASE_AWAITING_TERMINAL
         );
-        set_status(&live, "s-r02send", SessionStatus::Idle);
+        set_status_completed(&live, "s-r02send", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st2,
@@ -8910,7 +8968,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02jump", "B 插队发送"));
         let c_id = store.with(|c| enq(c, "s-r02jump", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02jump", SessionStatus::Idle, 2709)]);
+        let live = live_sessions(vec![sess_completed("s-r02jump", SessionStatus::Idle, 2709)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -8945,7 +9003,7 @@ mod tests {
             vec![transition("s-r02jump", "idle", "processing", 0, 1)],
         )
         .await;
-        set_status(&live, "s-r02jump", SessionStatus::Idle);
+        set_status_completed(&live, "s-r02jump", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(2);
         feed_events(
             &st2,
@@ -8977,7 +9035,7 @@ mod tests {
         let _b_id = store.with(|c| enq(c, "s-r02own", "B 已派"));
         let _c_id = store.with(|c| enq(c, "s-r02own", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02own", SessionStatus::Idle, 2710)]);
+        let live = live_sessions(vec![sess_completed("s-r02own", SessionStatus::Idle, 2710)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9021,7 +9079,11 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r02retract", "B 被撤回"));
         let c_id = store.with(|c| enq(c, "s-r02retract", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02retract", SessionStatus::Idle, 2711)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r02retract",
+            SessionStatus::Idle,
+            2711,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9079,6 +9141,7 @@ mod tests {
                 "claude",
                 "boot-A",
                 barrier::COMMITTED_CONFIRMED,
+                4242,
                 1000,
             )
             .unwrap()
@@ -9109,7 +9172,7 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r02fifo", "C 队首"));
         let d_id = store.with(|c| enq(c, "s-r02fifo", "D 队尾"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r02fifo", SessionStatus::Idle, 2713)]);
+        let live = live_sessions(vec![sess_completed("s-r02fifo", SessionStatus::Idle, 2713)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9328,7 +9391,11 @@ mod tests {
         let _b_id = store.with(|c| enq(c, "s-r2abortepoch", "B 注入会失败"));
         let _c_id = store.with(|c| enq(c, "s-r2abortepoch", "C 后继"));
         let fake = FakeInjector::failing("模拟注入失败");
-        let live = live_sessions(vec![sess("s-r2abortepoch", SessionStatus::Idle, 2722)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r2abortepoch",
+            SessionStatus::Idle,
+            2722,
+        )]);
         let mut st_plain = state_full_plain(live, fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9343,7 +9410,8 @@ mod tests {
         let b_item = store
             .with(|c| inject_queue::get_conn(c, _b_id))
             .expect("B 行必须可取");
-        assert!(note_dispatch_started(&st, "s-r2abortepoch", &b_item));
+        // 屏障 target_pid 必须等于活体会话的 pid（Major 1：事件推进按当前快照 pid 核验）
+        assert!(note_dispatch_started(&st, "s-r2abortepoch", &b_item, 2722));
         let claimed = barrier_of(&st, "s-r2abortepoch").expect("claim 必须写占位");
         assert_eq!(claimed.dispatch_scan_epoch, 10);
         assert_eq!(
@@ -9419,6 +9487,7 @@ mod tests {
                     "claude",
                     10,
                     "boot-A",
+                    4242,
                     1000,
                 )
             })
@@ -9435,6 +9504,7 @@ mod tests {
                     "claude",
                     "boot-A",
                     crate::database::dao::inject_relay_barrier::COMMITTED_CONFIRMED,
+                    4242,
                     1000,
                 )
             })
@@ -9508,7 +9578,11 @@ mod tests {
         let c_id = store.with(|c| enq(c, "s-r3abortfail", "C 注入会失败"));
         let d_id = store.with(|c| enq(c, "s-r3abortfail", "D 必须留队"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r3abortfail", SessionStatus::Idle, 2731)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r3abortfail",
+            SessionStatus::Idle,
+            2731,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9614,6 +9688,7 @@ mod tests {
                     "claude",
                     10,
                     "boot-A",
+                    4242,
                     1000,
                 )
             })
@@ -9685,7 +9760,7 @@ mod tests {
             .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r3race", SessionStatus::Idle, 2733)]);
+        let live = live_sessions(vec![sess_completed("s-r3race", SessionStatus::Idle, 2733)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9693,8 +9768,11 @@ mod tests {
         // 屏障已提交、边界 10
         store
             .with(|c| {
-                claim_barrier_placeholder_conn(c, "s-r3race", b_id, "claude", 10, "boot-A", 1000)?;
-                commit_barrier_conn(c, "s-r3race", b_id, "claude", 10, "boot-A", 1100)
+                // target_pid 必须等于活体会话 pid（Major 1：推进按当前快照 pid 核验）
+                claim_barrier_placeholder_conn(
+                    c, "s-r3race", b_id, "claude", 10, "boot-A", 2733, 1000,
+                )?;
+                commit_barrier_conn(c, "s-r3race", b_id, "claude", 10, "boot-A", 2733, 1100)
             })
             .unwrap();
 
@@ -9711,7 +9789,7 @@ mod tests {
         );
 
         // 终态 epoch=12 → C 恰一次
-        set_status(&live, "s-r3race", SessionStatus::Idle);
+        set_status_completed(&live, "s-r3race", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
@@ -9745,7 +9823,7 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r4win", "B 显式派发"));
         let _c_id = store.with(|c| enq(c, "s-r4win", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r4win", SessionStatus::Idle, 2741)]);
+        let live = live_sessions(vec![sess_completed("s-r4win", SessionStatus::Idle, 2741)]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9771,7 +9849,7 @@ mod tests {
         );
 
         // 终态 epoch=12 → C 恰一次（无第二次运行事件也不得卡死）
-        set_status(&live, "s-r4win", SessionStatus::Idle);
+        set_status_completed(&live, "s-r4win", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
@@ -9858,7 +9936,7 @@ mod tests {
             .with(|c| barrier::retract_with_barrier_conn(c, "s-r4held", b_id))
             .unwrap());
         clear_forced_held_item(&st, b_id);
-        set_status(&live, "s-r4held", SessionStatus::Idle);
+        set_status_completed(&live, "s-r4held", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         assert_eq!(
             flush_one_auto(&st, "s-r4held"),
@@ -9893,7 +9971,11 @@ mod tests {
         let b_id = store.with(|c| enq(c, "s-r5pending", "B 正文写入中"));
         let _c_id = store.with(|c| enq(c, "s-r5pending", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r5pending", SessionStatus::Idle, 2750)]);
+        let live = live_sessions(vec![sess_completed(
+            "s-r5pending",
+            SessionStatus::Idle,
+            2750,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -9906,7 +9988,16 @@ mod tests {
             let now = barrier_now_ms();
             let boot = process_boot_id();
             let advanced = hook_st.store.with(|c| {
-                barrier::mark_barrier_turn_started_conn(c, "s-r5pending", "claude", 11, &boot, now)
+                // target_pid 必须等于活体会话 pid（Major 1：推进按当前快照 pid 核验）
+                barrier::mark_barrier_turn_started_conn(
+                    c,
+                    "s-r5pending",
+                    "claude",
+                    11,
+                    &boot,
+                    2750,
+                    now,
+                )
             });
             assert!(
                 matches!(advanced, Ok(true)),
@@ -9940,7 +10031,7 @@ mod tests {
         );
 
         // epoch 12 终态 → C 派一次（不卡死）
-        set_status(&live, "s-r5pending", SessionStatus::Idle);
+        set_status_completed(&live, "s-r5pending", SessionStatus::Idle);
         crate::adapter::scan_bus::set_scan_epoch_for_test(12);
         feed_events(
             &st,
@@ -9985,9 +10076,9 @@ mod tests {
         store
             .with(|c| {
                 barrier::claim_barrier_placeholder_conn(
-                    c, "s-r5cas", b_id, "claude", 10, "boot-A", 1000,
+                    c, "s-r5cas", b_id, "claude", 10, "boot-A", 4242, 1000,
                 )?;
-                barrier::commit_barrier_conn(c, "s-r5cas", b_id, "claude", 10, "boot-A", 1100)
+                barrier::commit_barrier_conn(c, "s-r5cas", b_id, "claude", 10, "boot-A", 4242, 1100)
             })
             .unwrap();
         store
@@ -10105,6 +10196,7 @@ mod tests {
                     "claude",
                     "boot-A",
                     barrier::COMMITTED_CONFIRMED,
+                    4242,
                     1000,
                 )
             })
@@ -10142,6 +10234,7 @@ mod tests {
                     "claude",
                     10,
                     "boot-A",
+                    4242,
                     1000,
                 )
             })
@@ -10188,6 +10281,7 @@ mod tests {
                     "claude",
                     "boot-A",
                     crate::database::dao::inject_relay_barrier::COMMITTED_PLACEHOLDER,
+                    4242,
                     1000,
                 )
             })
@@ -10232,6 +10326,7 @@ mod tests {
                     "claude",
                     "boot-A",
                     crate::database::dao::inject_relay_barrier::COMMITTED_CONFIRMED,
+                    4242,
                     1000,
                 )
             })
@@ -10270,6 +10365,7 @@ mod tests {
                 tool,
                 "boot-A",
                 crate::database::dao::inject_relay_barrier::COMMITTED_CONFIRMED,
+                4242,
                 1000,
             )
             .unwrap()
@@ -10288,7 +10384,7 @@ mod tests {
         store.with(|c| enq(c, "s-r2zero", "B 已派"));
         store.with(|c| enq(c, "s-r2zero", "C 后继"));
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r2zero", SessionStatus::Idle, 2727)]);
+        let live = live_sessions(vec![sess_completed("s-r2zero", SessionStatus::Idle, 2727)]);
         let mut st_plain = state_full_plain(live, fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -10459,7 +10555,7 @@ mod tests {
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let now = chrono::Utc::now().timestamp_millis();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r03idle", SessionStatus::Idle, 3102)]);
+        let live = live_sessions(vec![sess_completed("s-r03idle", SessionStatus::Idle, 3102)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         let (b_id, _c_id) = st
             .store
@@ -10529,7 +10625,7 @@ mod tests {
         );
         assert!(fake.recorded().is_empty(), "Waiting 零出站");
 
-        set_status(&live, "s-r03seq", SessionStatus::Idle);
+        set_status_completed(&live, "s-r03seq", SessionStatus::Idle);
         assert_eq!(
             flush_one_auto(&st, "s-r03seq"),
             FlushOutcome::Sent,
@@ -10589,7 +10685,7 @@ mod tests {
 
         // ② 失败：Idle 上尝试派 B → 注入失败 → C 不得借同一终态被派出
         let failing = FakeInjector::failing("模拟注入失败");
-        let live2 = live_sessions(vec![sess("s-r03fail", SessionStatus::Idle, 3105)]);
+        let live2 = live_sessions(vec![sess_completed("s-r03fail", SessionStatus::Idle, 3105)]);
         let st2 = std::sync::Arc::new(state_full_plain(live2.clone(), failing.clone()));
         st2.store.with(|c| {
             enq(c, "s-r03fail", "B 首条");
@@ -10889,7 +10985,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         let fake = FakeInjector::ok();
         let sid = "s-r03r2-completed";
-        let live = live_sessions(vec![sess(sid, SessionStatus::Idle, 7305)]);
+        let live = live_sessions(vec![sess_completed(sid, SessionStatus::Idle, 7305)]);
         let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
         let (b_id, _c_id) = st
             .store
@@ -10918,26 +11014,52 @@ mod tests {
         assert_eq!(audit_count(&st), 1);
     }
 
-    /// **降级快照**：自动路径必须先判快照健康度——降级 → Deferred，零认领零写入。
+    /// **降级快照（R03-3 / Blocker 1）**：`fresh_session_snapshot` 返回
+    /// `degraded = true` 且携带一份「Idle + Completed」会话 → 自动路径必须零出站
+    /// （证据在数据里，但快照是降级的，不得采信）。
+    ///
+    /// 同时断言 `scan_bus` 里**已发布**的快照是健康的：证明降级门读的是
+    /// `fresh_session_snapshot` 这一次的产物，而不是全局 `snapshot()` 的第二份
+    /// 快照（旧缺陷：超时降级后全局快照仍健康 → 门形同虚设）。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn r03r2_degraded_snapshot_does_not_claim_or_inject() {
+    async fn r03r3_degraded_fresh_snapshot_does_not_claim_or_inject() {
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::set_scan_epoch_for_test(3);
         let fake = FakeInjector::ok();
-        let sid = "s-r03r2-degraded";
-        let live = live_sessions(vec![sess(sid, SessionStatus::Idle, 7306)]);
-        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        let sid = "s-r03r3-degraded-fresh";
+        // 完成证据由夹具显式声明（`sess_completed`）：数据面本身可放行，
+        // 只有快照健康度挡它。
+        let live = live_sessions(vec![sess_completed(sid, SessionStatus::Idle, 7406)]);
+        let mut st = state_full_plain(live.clone(), fake.clone());
+        let degraded_live = live.clone();
+        let degraded_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag_for_src = degraded_flag.clone();
+        st.fresh_session_snapshot = Box::new(move || {
+            let mut snap =
+                crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&degraded_live));
+            snap.degraded = flag_for_src.load(std::sync::atomic::Ordering::SeqCst);
+            snap
+        });
+        let st = std::sync::Arc::new(st);
         let (b_id, _c_id) = st
             .store
             .with(|c| (enq(c, sid, "B 首条"), enq(c, sid, "C 后继")));
 
-        // 一次性覆盖缝：下一次自动路径读到「降级」
-        set_auto_snapshot_degraded_for_test(true);
+        // 前置：全局已发布快照是**健康**的（旧实现从这里读 → 门失效）
+        let published =
+            crate::adapter::scan_bus::publish_for_test(|| crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            });
+        assert!(!published.degraded, "前置：全局已发布快照必须是健康快照");
+
+        // 降级门在**取快照处**（认领/写入之前）——零认领零写入
         assert_eq!(
             flush_one_auto(&st, sid),
             FlushOutcome::Deferred,
-            "降级快照不得作为自然终态证据"
+            "降级快照不得作为自然终态证据（即使数据里有 Idle + Completed）"
         );
         assert!(
             fake.recorded().is_empty(),
@@ -10961,9 +11083,11 @@ mod tests {
         assert_eq!(row.failed_reason, None, "零认领：不得 mark_failed");
         assert_eq!(row.held_reason, None, "零认领：不得写 held");
 
-        // 覆盖缝是一次性的：下一次自动路径回到健康 → 正常派发
+        // 同一条会话、同一份数据，快照恢复健康 → 立即正常派发
+        // （证明上一轮是被「降级」而非证据挡的）
+        degraded_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(flush_one_auto(&st, sid), FlushOutcome::Sent);
-        assert_eq!(fake.recorded(), vec![(7306u32, "B 首条".to_string())]);
+        assert_eq!(fake.recorded(), vec![(7406u32, "B 首条".to_string())]);
     }
 
     /// **无主结算零写入**：`settle(Deferred, reserved_token=None)` 不得推进屏障占位。
@@ -10990,6 +11114,7 @@ mod tests {
                     "claude",
                     7,
                     "boot-other",
+                    4242,
                     1111,
                 )
             })
@@ -11024,5 +11149,557 @@ mod tests {
             "占位仍是占位（未被提升为已消费）"
         );
         assert_eq!(audit_count(&st), 0, "Deferred 不写审计");
+    }
+
+    // ===== R03-3（Major 1）：屏障绑定派发目标 pid =====
+
+    /// **派发写入屏障时记录目标 pid**：自动派发 B 后，屏障行 `target_pid`
+    /// 必须等于派发时快照里的会话 pid（不是 0，也不是别的进程）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r3_barrier_records_dispatch_pid() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        crate::adapter::scan_bus::set_scan_epoch_for_test(3);
+        let fake = FakeInjector::ok();
+        let sid = "s-r03r3-dispatchpid";
+        // 完成证据由夹具显式声明（`sess_completed`）：本用例验证屏障字段，
+        // 需要能正常派出 B。
+        let live = live_sessions(vec![sess_completed(sid, SessionStatus::Idle, 7501)]);
+        let st = std::sync::Arc::new(state_full_plain(live.clone(), fake.clone()));
+        st.store.with(|c| {
+            enq(c, sid, "B 首条");
+            enq(c, sid, "C 后继");
+        });
+
+        assert_eq!(flush_one_auto(&st, sid), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(7501u32, "B 首条".to_string())]);
+
+        let barrier = barrier_of(&st, sid).expect("派发后必须有屏障");
+        assert_eq!(
+            barrier.target_pid, 7501,
+            "屏障必须记录派发时快照的 pid（Major 1：绑定目标进程）"
+        );
+
+        // 提交后（正文已写入）屏障仍绑同一 pid
+        assert_eq!(
+            barrier.committed,
+            barrier::COMMITTED_CONFIRMED,
+            "前提：正文已提交"
+        );
+    }
+
+    /// **pid 变化阻断自动接力**：屏障绑 pid=A，当前快照 pid=B →
+    /// ① 运行事件不推进屏障；② 屏障 `awaiting_terminal` 也不放行后继 C。
+    ///
+    /// 场景 = 宿主改绑/重连：会话 id 不变但进程换了。旧进程的回合证据不得为
+    /// 新进程的接力背书。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r3_pid_change_blocks_auto_relay() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let sid = "s-r03r3-pidchange";
+        let (b_id, _c_id) = store.with(|c| (enq(c, sid, "B 已派"), enq(c, sid, "C 后继")));
+        // B 已经派发（本用例只手工造屏障）：把 B 标 sent，让 C 成为队首
+        store
+            .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
+            .unwrap();
+        let fake = FakeInjector::ok();
+        // 当前快照的 pid = 7602（新进程）
+        // 完成证据由夹具显式声明（`sess_completed`）：唯一挡路的是 pid 不一致
+        let live = live_sessions(vec![sess_completed(sid, SessionStatus::Idle, 7602)]);
+        let mut st_plain = state_full_plain(live.clone(), fake.clone());
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+
+        // 屏障绑 A=7601（旧进程），已提交、已在 awaiting_terminal（旧回合已结束）
+        store
+            .with(|c| {
+                barrier::claim_barrier_placeholder_conn(
+                    c, sid, b_id, "claude", 10, "boot-A", 7601, 1000,
+                )?;
+                barrier::commit_barrier_conn(c, sid, b_id, "claude", 10, "boot-A", 7601, 1100)
+            })
+            .unwrap();
+        store
+            .with(|c| {
+                barrier::mark_barrier_turn_started_conn(c, sid, "claude", 11, "boot-A", 7601, 1200)
+            })
+            .unwrap();
+        let before = barrier_of(&st, sid).expect("夹具屏障必须存在");
+        assert_eq!(
+            before.phase,
+            barrier::PHASE_AWAITING_TERMINAL,
+            "前置：旧回合已结束"
+        );
+        assert_eq!(before.target_pid, 7601, "前置：屏障绑旧 pid");
+
+        // ① 运行事件（新快照 pid=7602）不得推进/改写屏障
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        feed_events(&st, vec![transition(sid, "idle", "processing", 0, 12)]).await;
+        let after_event = barrier_of(&st, sid).expect("屏障必须仍在");
+        assert_eq!(
+            after_event.updated_at, before.updated_at,
+            "pid 不一致的运行事件不得改写屏障（updated_at 不变）"
+        );
+        assert_eq!(
+            after_event.pending_turn_epoch, before.pending_turn_epoch,
+            "pid 不一致的运行事件不得记 pending 证据"
+        );
+
+        // ② 屏障放行门也必须拒绝：C 不得出站、留队、零审计
+        assert_eq!(
+            flush_one_auto(&st, sid),
+            FlushOutcome::Deferred,
+            "屏障 pid（7601）≠ 当前快照 pid（7602）→ 不放行后继"
+        );
+        sweep_if_pending(&st);
+        reconcile_once(&st);
+        assert!(
+            fake.recorded().is_empty(),
+            "pid 变化必须零出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert_eq!(
+            barrier_of(&st, sid).unwrap(),
+            after_event,
+            "自动路径不得改写屏障（逐字段）"
+        );
+
+        // 正例对照：进程回到屏障绑定的 pid（A）→ 立即放行 C 一次
+        set_pid(&live, sid, 7601);
+        assert_eq!(flush_one_auto(&st, sid), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(7601u32, "C 后继".to_string())]);
+    }
+
+    // ===== R03-3（Major 2）：真实解析产物 → 队列的误发链回归 =====
+    //
+    // 三条用例都**不手填 Session**：先让各工具的**真实解析器**从夹具文件/DB 产出
+    // Session（含它自己算出的 `turn_termination`），再把该 Session 放进队列场景，
+    // 预置「B 已派发 + 屏障 awaiting_terminal」前置状态，驱动事件臂 / 扫表 / 对账
+    // 三条自动路径（各一次），断言后继 C 正文 0 次（kimi/opencode）或恰 1 次
+    // （claude 的 Stop 正例）。
+
+    /// 预置「B 已派发 + 屏障 awaiting_terminal」的会话场景（Major 2 公共夹具）。
+    ///
+    /// 返回 (state, b_item_id)。语义：B 的回合已经起跑并被观察到（屏障
+    /// `awaiting_terminal`），所以当前快照里的终态**就是 B 回合的终态**——
+    /// 只有证据充分才允许派 C。
+    fn seed_dispatched_b_awaiting_terminal(
+        sid: &str,
+        sessions: Vec<Session>,
+        fake: std::sync::Arc<FakeInjector>,
+    ) -> (
+        std::sync::Arc<crate::remote::server::RemoteState>,
+        i64,
+        LiveSessions,
+    ) {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        // 队列行的工具必须与会话的**真实** agent_type 一致（否则屏障归属校验会
+        // 把用例挡在错误的原因上，掩盖真正的证据判据）
+        let agent_tool = sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.agent_type.tool_id().to_string())
+            .expect("夹具会话必须存在");
+        let (b_id, _c_id) = store.with(|c| {
+            (
+                inject_queue::enqueue_conn(
+                    c,
+                    sid,
+                    &agent_tool,
+                    "dev-1",
+                    "测试设备",
+                    "B 已派",
+                    1000,
+                ),
+                inject_queue::enqueue_conn(
+                    c,
+                    sid,
+                    &agent_tool,
+                    "dev-1",
+                    "测试设备",
+                    "C 后继",
+                    1000,
+                ),
+            )
+        });
+        // B 已派发（本夹具只手工造屏障）：标 sent 让它退出 pending，C 成为队首
+        store
+            .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
+            .unwrap();
+        let pid = sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.pid)
+            .expect("夹具会话必须存在");
+        let live = live_sessions(sessions);
+        let mut st_plain = state_full_plain(live.clone(), fake);
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        // 屏障：B 已提交（正文进了宿主）+ 已观察到回合起跑 + 绑当前 pid
+        store
+            .with(|c| {
+                let pid = pid as i64;
+                barrier::claim_barrier_placeholder_conn(
+                    c,
+                    sid,
+                    b_id,
+                    &agent_tool,
+                    10,
+                    "boot-A",
+                    pid,
+                    1000,
+                )?;
+                barrier::commit_barrier_conn(c, sid, b_id, &agent_tool, 10, "boot-A", pid, 1100)?;
+                barrier::mark_barrier_turn_started_conn(
+                    c,
+                    sid,
+                    &agent_tool,
+                    11,
+                    "boot-A",
+                    pid,
+                    1200,
+                )
+            })
+            .unwrap();
+        let b = store
+            .with(|c| barrier::get_barrier_conn(c, sid))
+            .expect("夹具屏障必须存在");
+        assert_eq!(
+            b.phase,
+            barrier::PHASE_AWAITING_TERMINAL,
+            "前置：B 的回合已起跑（屏障等其终态）"
+        );
+        (st, b_id, live)
+    }
+
+    /// 三条自动路径各驱动一次（事件臂用可输入跃迁；扫表/对账直接调）。
+    async fn drive_all_auto_paths(
+        st: &std::sync::Arc<crate::remote::server::RemoteState>,
+        sid: &str,
+    ) {
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        feed_events(st, vec![transition(sid, "processing", "idle", 0, 12)]).await;
+        sweep_if_pending(st);
+        reconcile_once(st);
+    }
+
+    /// **Major 2 ①：kimi 真实 wire 夹具（`turn.cancel → turn.ended(cancelled)`）**
+    /// 解析出 `Aborted` → 自动路径零出站、C 留队、屏障逐字段不变。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r3_kimi_cancelled_end_to_end_stays_queued() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home-cancel-e2e");
+        let session_dir = home
+            .join("sessions")
+            .join("wd_demo_0123456789ab")
+            .join("session_11111111-1111-1111-1111-111111111111");
+        std::fs::create_dir_all(session_dir.join("agents").join("main")).unwrap();
+        std::fs::write(
+            session_dir.join("state.json"),
+            r#"{"title":"E2E Cancel","createdAt":1754000000000,"updatedAt":1754000060000}"#,
+        )
+        .unwrap();
+        // 真实 wire 形态：用户提交 → 取消 → 宿主报告 cancelled
+        std::fs::write(
+            session_dir.join("agents").join("main").join("wire.jsonl"),
+            [
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.cancel","time":1782300901000}"#,
+                r#"{"type":"turn.ended","turnId":2,"reason":"cancelled","durationMs":100,"time":1782300901500}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "sessionDir": session_dir.to_string_lossy(),
+                    "workDir": "/work/demo",
+                })
+            ),
+        )
+        .unwrap();
+
+        // 真实解析产物（KIMI_CODE_HOME 注入，持解析器自己的串行锁）
+        let parsed = {
+            let _guard = crate::monitor::kimi_parser::HOME_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("KIMI_CODE_HOME", &home);
+            let out =
+                crate::monitor::kimi_parser::get_kimi_sessions(&[crate::adapter::AgentProcess {
+                    pid: 7701,
+                    cpu_usage: 0.0,
+                    cwd: Some(std::path::PathBuf::from("/work/demo")),
+                    exe: None,
+                    form: crate::session::ProcessForm::Cli,
+                }]);
+            std::env::remove_var("KIMI_CODE_HOME");
+            out
+        };
+        assert_eq!(parsed.len(), 1, "真实 wire 夹具必须解析出一张卡");
+        let sid = parsed[0].id.clone();
+        assert_eq!(
+            parsed[0].status,
+            SessionStatus::Idle,
+            "前提：kimi 取消后仍是 Idle（颜色语义不变）"
+        );
+        assert_eq!(
+            parsed[0].turn_termination,
+            crate::session::TurnTermination::Aborted,
+            "真实解析产物：turn.ended(cancelled) → Aborted"
+        );
+
+        let fake = FakeInjector::ok();
+        let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
+        let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
+
+        drive_all_auto_paths(&st, &sid).await;
+
+        assert!(
+            fake.recorded().is_empty(),
+            "kimi 取消（Aborted）不得自动出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert_eq!(
+            barrier_of(&st, &sid).expect("屏障必须仍在"),
+            before,
+            "屏障逐字段不变（item/phase/epoch/boot/committed/pending/pid/updated_at）"
+        );
+    }
+
+    /// **Major 2 ②：claude hook `Stop` → `Completed` → 自动接力只派 C 一次**。
+    ///
+    /// 真实链路：真实 JSONL 夹具（assistant 正文尾，解析器只给 `Unknown`）→ 真实
+    /// hook `Stop` 应用逻辑把它写成 `Completed`（grace 期内颜色仍是黄）→ grace
+    /// 过期转绿 → 队列自动路径放行 C 一次。
+    ///
+    /// 同时钉住两条判据必须**同时**满足：黄灯 + `Completed` 仍不放行（颜色不是
+    /// 终态），绿 + `Completed` 才放行。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r3_claude_stop_hook_completes_end_to_end() {
+        use crate::monitor::hooks::HookEvent;
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let pid = 7702;
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"sessionId":"sess-e2e-stop","cwd":"/work/demo","timestamp":"2026-01-01T00:00:00Z","#,
+                r#""type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"完成了"}]}}"#
+            ),
+        )
+        .unwrap();
+        let process = crate::adapter::AgentProcess {
+            pid,
+            cpu_usage: 0.0,
+            cwd: Some(std::path::PathBuf::from("/work/demo")),
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let parsed = crate::monitor::claude_parser::parse_claude_jsonl_for_test(
+            &jsonl,
+            "/work/demo",
+            &process,
+        )
+        .expect("真实 JSONL 夹具必须解析出会话");
+        assert_eq!(
+            parsed.status,
+            SessionStatus::Idle,
+            "前提：assistant 正文尾判 Idle"
+        );
+        assert_eq!(
+            parsed.turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "解析器层不再给完成证据（Blocker 2 收紧）"
+        );
+
+        // 真实 hook `Stop`（宿主宣告回合结束）→ Completed；grace 期内颜色仍是黄
+        let now = chrono::Utc::now().timestamp();
+        let stop = HookEvent {
+            event: "Stop".into(),
+            ts: now,
+            last_event_at: String::new(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        let mut session = parsed.clone();
+        let mut grace = std::collections::HashMap::new();
+        crate::adapter::apply_hook_event_for_test(&mut session, &stop, &mut grace, now);
+        assert_eq!(
+            session.turn_termination,
+            crate::session::TurnTermination::Completed,
+            "hook Stop 是唯一的 Claude 完成证据来源"
+        );
+        assert_eq!(
+            session.status,
+            SessionStatus::Processing,
+            "前提：Stop grace 期内保持黄灯（监控颜色语义不变）"
+        );
+        let sid = session.id.clone();
+        let fake = FakeInjector::ok();
+        let (st, b_id, live) =
+            seed_dispatched_b_awaiting_terminal(&sid, vec![session], fake.clone());
+
+        // ① 黄灯 + Completed：证据已到但颜色不是终态 → 零出站
+        drive_all_auto_paths(&st, &sid).await;
+        assert!(
+            fake.recorded().is_empty(),
+            "黄灯（Processing）+ Completed 仍不是自然终态（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 留队"
+        );
+
+        // ② grace 过期：停止事件老化 → 真实解析产物本来就 Idle，应用过期 Stop 仍
+        //    Completed（`apply_hook_event` 的过期分支把状态写 Idle）
+        let expired = HookEvent {
+            event: "Stop".into(),
+            ts: now - 3_600,
+            last_event_at: String::new(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        let mut session2 = parsed.clone();
+        crate::adapter::apply_hook_event_for_test(&mut session2, &expired, &mut grace, now);
+        assert_eq!(
+            session2.status,
+            SessionStatus::Idle,
+            "Stop 过期 → Idle（绿）"
+        );
+        assert_eq!(
+            session2.turn_termination,
+            crate::session::TurnTermination::Completed,
+            "Stop 过期后证据仍是 Completed（回合确已结束）"
+        );
+        // 把绿态放回活体快照（真实解析产物 + 应用过期 Stop 的结论）
+        replace_session(&live, &sid, session2);
+
+        drive_all_auto_paths(&st, &sid).await;
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(pid, "C 后继".to_string())],
+            "Stop 完成 + 绿 → 只派 C 一次"
+        );
+        assert!(pending_contents(&st, &sid).is_empty(), "C 已派，队列清空");
+        assert_eq!(audit_count(&st), 1, "恰一条 flush 审计");
+        let after = barrier_of(&st, &sid).expect("C 的屏障必须存在");
+        assert_ne!(after.item_id, b_id, "屏障改指 C");
+        // 同一终态再唤醒零额外出站
+        drive_all_auto_paths(&st, &sid).await;
+        assert_eq!(fake.recorded().len(), 1, "同一终态不得再派");
+    }
+
+    /// **Major 2 ③：opencode 真实 SQLite 夹具（`aborted` 错误）解析出 `Aborted`**
+    /// → 自动路径零出站、C 留队、屏障逐字段不变。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r3_opencode_abort_end_to_end_stays_queued() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        {
+            // 2.x 夹具：session_v2 + session_message（末条 assistant 带 aborted 错误）
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT,
+                     time_updated INTEGER, version TEXT, time_idle INTEGER, idle_outcome TEXT);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                     time_created INTEGER, time_updated INTEGER, data TEXT);
+                 CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 (id, project_id, directory, title, time_updated, version)
+                 VALUES ('ses-e2e-abort','p1','E:/proj/abort','E2E Abort',5000,'2.0.22')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES ('m-e2e-a1','ses-e2e-abort','assistant',1,4100,4100,?1)",
+                rusqlite::params![
+                    r#"{"time":{"created":4100},"content":[],"error":{"type":"aborted","message":"Aborted"}}"#
+                ],
+            )
+            .unwrap();
+        }
+        let process = crate::adapter::AgentProcess {
+            pid: 7703,
+            cpu_usage: 0.0,
+            cwd: Some(std::path::PathBuf::from("E:/proj/abort")),
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let parsed = crate::monitor::opencode_parser::get_opencode_sessions_with_db_for_test(
+            &db,
+            &[process],
+        );
+        assert_eq!(parsed.len(), 1, "真实 SQLite 夹具必须解析出一张卡");
+        let sid = parsed[0].id.clone();
+        assert_eq!(
+            parsed[0].status,
+            SessionStatus::Idle,
+            "前提：aborted 仍判 Idle（颜色语义不变）"
+        );
+        assert_eq!(
+            parsed[0].turn_termination,
+            crate::session::TurnTermination::Aborted,
+            "真实解析产物：aborted 错误 → Aborted"
+        );
+
+        let fake = FakeInjector::ok();
+        let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
+        let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
+
+        drive_all_auto_paths(&st, &sid).await;
+
+        assert!(
+            fake.recorded().is_empty(),
+            "opencode 中止（Aborted）不得自动出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert_eq!(
+            barrier_of(&st, &sid).expect("屏障必须仍在"),
+            before,
+            "屏障逐字段不变（item/phase/epoch/boot/committed/pending/pid/updated_at）"
+        );
     }
 }

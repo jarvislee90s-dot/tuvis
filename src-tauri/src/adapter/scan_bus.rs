@@ -46,6 +46,66 @@ pub struct SnapshotRead {
     pub data: SessionsResponse,
 }
 
+/// 动作路径快照读的**完整产物**（R03 修复轮 3 / Blocker 1）：`data` 与决策
+/// 元数据（`epoch` / `degraded` / `scanned_at`）来自**同一次** `ensure_fresh`
+/// 调用，调用方必须从本结构一次性取全部判据，**不得**再去读 `snapshot()` /
+/// `scan_bus::LAST` 的第二份快照——否则「超时降级」标记会被换成另一份（通常是
+/// 健康）快照的标记，降级门形同虚设。
+///
+/// 为什么不复用 [`SnapshotRead`]：那是 IPC 载荷（`Serialize`，无 `Instant`）；
+/// 本结构是进程内决策产物。字段语义一一对应，不引入第二套扫描语义。
+#[derive(Debug, Clone)]
+pub struct FreshSnapshot {
+    pub data: SessionsResponse,
+    /// 该次扫描**启动**时的纪元（与 `Snapshot::epoch` 同义）
+    pub epoch: u64,
+    /// 降级产物（补扫超时 / 上次超时产物）→ 不得当作「自然终态」证据
+    pub degraded: bool,
+    /// 扫描完成时刻（诊断/龄判定用）
+    pub scanned_at: Instant,
+}
+
+impl FreshSnapshot {
+    /// 由已发布快照派生（生产闭包唯一入口）
+    pub fn from_snapshot(snap: &Snapshot) -> Self {
+        Self {
+            data: snap.data.clone(),
+            epoch: snap.epoch,
+            degraded: snap.degraded,
+            scanned_at: snap.scanned_at,
+        }
+    }
+
+    /// 测试夹具：以给定数据构造「健康」快照读（`epoch = 0`、`degraded = false`）。
+    ///
+    /// 非 jump 路径只消费 `data` / `degraded`；entry/post-stop 的 epoch 判定另有
+    /// 测试覆盖缝，故 0 不参与任何断言。生产代码不使用本构造。
+    #[cfg(test)]
+    pub(crate) fn from_sessions(data: SessionsResponse) -> Self {
+        Self {
+            data,
+            epoch: 0,
+            degraded: false,
+            scanned_at: Instant::now(),
+        }
+    }
+}
+
+/// 测试/夹具便利：把一份会话载荷当作**健康**快照读（`epoch = 0`、
+/// `degraded = false`）。生产代码不得使用（生产只能来自 [`FreshSnapshot::from_snapshot`]，
+/// 否则降级标记又被绕开）。
+#[cfg(test)]
+impl From<SessionsResponse> for FreshSnapshot {
+    fn from(data: SessionsResponse) -> Self {
+        Self {
+            data,
+            epoch: 0,
+            degraded: false,
+            scanned_at: Instant::now(),
+        }
+    }
+}
+
 /// 触发一次扫描的原因（用于节流策略区分）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanReason {

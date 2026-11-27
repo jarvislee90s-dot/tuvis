@@ -213,6 +213,12 @@ fn codex_entry_kind(entry: &CodexEntry) -> AppEntryKind {
         Some("event_msg") => match payload.get("type").and_then(|v| v.as_str()) {
             Some("task_started") => AppEntryKind::TurnStart,
             Some("task_complete") => AppEntryKind::TurnEnd,
+            // **R03-3（Major 3）：codex 原生回合中止事件也必须单列。**
+            // 旧实现把 `turn_aborted` 归 `Other`（被跳过）——回滚/重试/用户取消时
+            // 宿主写的就是这条；跳过它会让尾扫穿过中止事件命中更早的
+            // `task_complete`，把「被中止的回合」读成「已完成」。颜色仍是 Idle
+            // （与 TurnEnd 同义），差异只在终止证据（Aborted）。
+            Some("turn_aborted") => AppEntryKind::TurnAborted,
             _ => AppEntryKind::Other, // token_count / item_completed / thread_settings_applied 等
         },
         _ => AppEntryKind::Other, // session_meta / token_usage_record / world_state / turn_context
@@ -992,6 +998,14 @@ mod app_status_fixture_tests {
         )
     }
 
+    /// **R03-3（Major 3）**：codex **原生** `event_msg.turn_aborted` 夹具
+    /// （不是 `<turn_aborted>` user 墓碑——那是另一种打断痕迹）。
+    fn native_turn_aborted(ts: &str, ordinal: u32) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","ordinal":{ordinal},"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1","reason":"interrupted"}}}}"#
+        )
+    }
+
     fn write_rollout(dir: &Path, lines: &[String]) -> PathBuf {
         let path =
             dir.join("rollout-2026-09-06T13-40-16-01a0753b-4fa9-7ab1-a245-7972b9ef2e41.jsonl");
@@ -1144,6 +1158,69 @@ mod app_status_fixture_tests {
             aborted.turn_termination,
             TurnTermination::Aborted,
             "墓碑是回合被用户打断的证据 → Aborted（不是 Completed）"
+        );
+    }
+
+    /// **R03-3（Major 3）：codex 原生 `event_msg.turn_aborted` 必须单列证据。**
+    ///
+    /// 旧实现归 `Other`（跳过）→ 尾扫穿过中止事件会命中更早的 `task_complete`，
+    /// 把「被中止的回合」读成「已完成」（自动接力的错误授权源）。
+    ///
+    /// 覆盖两种组合（尾扫顺序即真实顺序，**更晚者胜**）：
+    /// ① 只有 `turn_aborted` 收尾 → `Aborted`，颜色仍 `Idle`；
+    /// ② `task_complete` 在前、`turn_aborted` 在后 → `Aborted`（后者更晚）；
+    /// ③ `turn_aborted` 在前、`task_complete` 在后 → `Completed`（后者更晚）。
+    #[test]
+    fn r03r3_codex_native_turn_aborted_is_aborted() {
+        use crate::session::TurnTermination;
+
+        // ① 只有原生 turn_aborted
+        let mut lines = round_two_running();
+        lines.push(native_turn_aborted("2026-09-06T05:41:50.000Z", 19));
+        let tmp = tempfile::tempdir().unwrap();
+        let f = write_rollout(tmp.path(), &lines);
+        let only_aborted = parse_codex_jsonl(&f, ProcessForm::App).unwrap();
+        assert_eq!(
+            only_aborted.status,
+            SessionStatus::Idle,
+            "颜色回归：turn_aborted 与 task_complete 同判 Idle（监控语义不变）"
+        );
+        assert_eq!(
+            only_aborted.turn_termination,
+            TurnTermination::Aborted,
+            "原生 turn_aborted 是回合被中止的宿主事实 → Aborted（不得归 Other）"
+        );
+
+        // ② task_complete 在前、turn_aborted 在后 → 更晚者（中止）胜
+        let mut lines = round_one();
+        lines.push(task_complete("2026-09-06T05:41:43.151Z", 18));
+        lines.push(native_turn_aborted("2026-09-06T05:41:50.000Z", 19));
+        let tmp2 = tempfile::tempdir().unwrap();
+        let f2 = write_rollout(tmp2.path(), &lines);
+        let complete_then_abort = parse_codex_jsonl(&f2, ProcessForm::App).unwrap();
+        assert_eq!(
+            complete_then_abort.status,
+            SessionStatus::Idle,
+            "颜色回归：两个边界事件都判 Idle"
+        );
+        assert_eq!(
+            complete_then_abort.turn_termination,
+            TurnTermination::Aborted,
+            "更晚者胜：task_complete → turn_aborted，最终证据是 Aborted"
+        );
+
+        // ③ turn_aborted 在前、task_complete 在后 → 更晚者（完成）胜
+        let mut lines = round_two_running();
+        lines.push(native_turn_aborted("2026-09-06T05:41:40.000Z", 17));
+        lines.push(task_complete("2026-09-06T05:41:43.151Z", 18));
+        let tmp3 = tempfile::tempdir().unwrap();
+        let f3 = write_rollout(tmp3.path(), &lines);
+        let abort_then_complete = parse_codex_jsonl(&f3, ProcessForm::App).unwrap();
+        assert_eq!(abort_then_complete.status, SessionStatus::Idle);
+        assert_eq!(
+            abort_then_complete.turn_termination,
+            TurnTermination::Completed,
+            "更晚者胜：turn_aborted → task_complete，最终证据是 Completed"
         );
     }
 

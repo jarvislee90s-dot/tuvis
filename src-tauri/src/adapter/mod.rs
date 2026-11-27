@@ -211,6 +211,10 @@ fn apply_hook_event_to_session(
             };
             // 记录 grace 时间戳和时长，不直接改 status — 由 grace 判定综合决定
             grace.insert(session.pid, (event.ts, grace_secs));
+            // **R03-3（Blocker 2）：`Stop` = 宿主宣告本回合结束 → 唯一的 Claude
+            // `Completed` 来源。** 两态（grace 内保持黄 / 过期转绿）都是「回合确已
+            // 结束」，故都置 Completed；否则解析器层不再给任何完成证据。
+            session.turn_termination = crate::session::TurnTermination::Completed;
             if now_ts - event.ts < grace_secs {
                 // grace 期内：保持黄灯（覆盖 JSONL 推导的 Waiting/Idle）
                 if !matches!(
@@ -238,6 +242,11 @@ fn apply_hook_event_to_session(
         // 进入+完成两事件，F1：漏接会让审批后红灯永久不落）
         "PostToolUse" | "postToolUse" | "PostToolUseFailure" | "Interrupt" | "PermissionResult" => {
             grace.remove(&session.pid);
+            // **R03-3（Blocker 2）：旧回合的完成证据不得跨回合沿用。**
+            // `Interrupt` = 回合被用户中断（不是完成）；`PostToolUse*` / `PermissionResult`
+            // 是回合**内**事件——两者都必须把证据清回 `Unknown`，否则上一轮 `Stop`
+            // 留下的 `Completed` 会为这一轮的自动接力背书。
+            session.turn_termination = crate::session::TurnTermination::Unknown;
             HookMarkAction::Clear
         }
         // SessionEnd：会话终结=等待终结 → 清标记（F5②）；状态映射维持 Finished。
@@ -259,6 +268,21 @@ fn apply_hook_event_to_session(
                 "SessionEnd" | "sessionEnd" => Some(SessionStatus::Finished),
                 _ => None,
             };
+            // **R03-3（Blocker 2）：`PreToolUse` / `UserPromptSubmit` / `SessionStart`
+            // 都是回合**内**或回合**前**事件 → 上一轮留下的 `Completed` 必须清回
+            // `Unknown`（旧证据不得跨回合沿用）。`SessionEnd` 的 `SessionEnded` 由上面
+            // 专属分支写；其余未知事件不动证据（保持既有语义）。
+            if matches!(
+                event.event.as_str(),
+                "PreToolUse"
+                    | "preToolUse"
+                    | "UserPromptSubmit"
+                    | "userPromptSubmit"
+                    | "SessionStart"
+                    | "sessionStart"
+            ) {
+                session.turn_termination = crate::session::TurnTermination::Unknown;
+            }
             if let Some(status) = new_status {
                 log::debug!(
                     "Hook event {} → {:?} for pid={}",
@@ -279,6 +303,33 @@ fn apply_hook_event_to_session(
             }
         }
     }
+}
+
+/// **测试可见性缝（R03-3 / Major 2）**：把真实 hook 应用逻辑
+/// （[`apply_hook_event_to_session`]）暴露给跨模块端到端用例。生产路径不受影响。
+#[cfg(test)]
+pub(crate) fn apply_hook_event_for_test(
+    session: &mut Session,
+    event: &crate::monitor::hooks::HookEvent,
+    grace: &mut HashMap<u32, (i64, i64)>,
+    now_ts: i64,
+) -> HmActionForTest {
+    match apply_hook_event_to_session(session, event, grace, now_ts) {
+        HookMarkAction::Entry => HmActionForTest::Entry,
+        HookMarkAction::Clear => HmActionForTest::Clear,
+        HookMarkAction::None => HmActionForTest::None,
+        HookMarkAction::QuestionEntry => HmActionForTest::QuestionEntry,
+    }
+}
+
+/// [`apply_hook_event_for_test`] 的动作镜像（私有枚举不出模块）。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HmActionForTest {
+    Entry,
+    Clear,
+    None,
+    QuestionEntry,
 }
 
 /// 审批等待标记动作（hook 事件 → 标记持久化的桥）
@@ -3114,15 +3165,60 @@ mod tests {
             "会话终结不等于回合完成 → SessionEnded（自动接力不得采信）"
         );
 
-        // 非 SessionEnd 的 hook 分支不改写该字段（例：Stop / PostToolUse）
-        for name in ["Stop", "PostToolUse"] {
+        // **R03-3（Blocker 2）**：`Stop` 是唯一的 Claude `Completed` 来源；
+        // `PostToolUse` 属回合内事件 → 必须把证据清回 `Unknown`（旧证据不得跨回合沿用）
+        for (name, expected) in [
+            ("Stop", TurnTermination::Completed),
+            ("PostToolUse", TurnTermination::Unknown),
+        ] {
             let mut s = hook_sess(SessionStatus::Processing);
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev(name, now), &mut grace, now);
+            assert_eq!(
+                s.turn_termination, expected,
+                "{name}: Stop 宣告回合结束 → Completed；回合内事件 → Unknown"
+            );
+        }
+    }
+
+    /// **R03-3（Blocker 2）：Claude 完成证据只来自 hook `Stop`，且不得跨回合沿用。**
+    ///
+    /// 逐事件锁：`Stop`（grace 内/过期两态）→ `Completed`；`Interrupt` /
+    /// `UserPromptSubmit` / `PreToolUse` / `SessionStart` → 一律清回 `Unknown`
+    /// （旧回合证据不得为新一轮自动接力背书）；`SessionEnd` → `SessionEnded`。
+    #[test]
+    fn turn_termination_claude_stop_is_only_completed_source() {
+        use crate::session::TurnTermination;
+        let now = 10_000;
+
+        // ① Stop：grace 期内（黄）与过期（绿）都是「回合确已结束」→ Completed
+        for stop_ts in [now, now - 3_600] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev("Stop", stop_ts), &mut grace, now);
+            assert_eq!(
+                s.turn_termination,
+                TurnTermination::Completed,
+                "Stop(ts={stop_ts}) 是宿主宣告回合结束 → Completed"
+            );
+        }
+
+        // ② 回合内/前事件：从「上一轮已完成」状态出发 → 必须清回 Unknown
+        for name in [
+            "Interrupt",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "SessionStart",
+            "PostToolUse",
+        ] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            s.turn_termination = TurnTermination::Completed; // 上一轮 Stop 留下的证据
             let mut grace = HashMap::new();
             apply_hook_event_to_session(&mut s, &hook_ev(name, now), &mut grace, now);
             assert_eq!(
                 s.turn_termination,
                 TurnTermination::Unknown,
-                "{name} 不产生回合结束证据（保持原值）"
+                "{name} 不得让上一轮的 Completed 跨回合沿用"
             );
         }
     }

@@ -423,6 +423,11 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
     let mut last_message: Option<String> = None;
     let mut last_role: Option<String> = None;
     let mut last_ts: Option<i64> = None;
+    // R03-3（Blocker 2）：同轮最后一步的 finishReason 与最后 `turn.ended` 的 reason。
+    // `entry_signal` 只产出「该条目自身的证据」；「同轮出现过 error」必须看联合事实
+    // ——`turn.ended(reason=completed)` 也可能是错误收尾的宿主声明（伪造的完成）。
+    let mut last_step_finish: Option<String> = None;
+    let mut last_turn_end_reason: Option<String> = None;
 
     for line in recent.iter().rev() {
         let Ok(wire_entry) = serde_json::from_str::<KimiWireEntry>(line) else {
@@ -430,6 +435,17 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
         };
         if last_ts.is_none() {
             last_ts = wire_entry.time;
+        }
+        // 倒扫：第一次见到的即为最新——两个联合判据字段各取「最新一条」
+        if last_step_finish.is_none() {
+            if let Some(f) = step_finish_reason(&wire_entry) {
+                last_step_finish = Some(f);
+            }
+        }
+        if last_turn_end_reason.is_none() && wire_entry.etype.as_deref() == Some("turn.ended") {
+            // 缺 reason 也记为 Some("") ——「已见到最新 turn.ended」的事实，避免被更早
+            // 的带 reason 轮尾覆盖（跨回合沿用正是要防的错位）
+            last_turn_end_reason = Some(wire_entry.reason.clone().unwrap_or_default());
         }
         if last_message.is_none() {
             if let Some((text, role)) = entry_text(&wire_entry) {
@@ -450,6 +466,17 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
         }
     }
 
+    // R03-3（Blocker 2）：`turn.ended(reason=completed)` 的**联合判据**——
+    // 同轮出现过 `step.end(finishReason=error)`（或最新一步就是 error）→ 该轮是
+    // 错误收尾，宿主即便报 completed 也不得晋升 `Completed`；`Failed` 才如实。
+    // 只在证据本已 `Completed` 时改写（`Unknown`/`Aborted` 不动）。
+    if turn_termination == crate::session::TurnTermination::Completed
+        && last_turn_end_reason.as_deref() == Some("completed")
+        && last_step_finish.as_deref() == Some("error")
+    {
+        turn_termination = crate::session::TurnTermination::Failed;
+    }
+
     let last_message = last_message.map(|m| {
         if m.chars().count() > 100 {
             format!("{}...", m.chars().take(100).collect::<String>())
@@ -467,14 +494,30 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
     }
 }
 
+/// 条目若是 `context.append_loop_event` 的 `step.end`，返回其 `finishReason`
+/// （R03-3 联合判据用：同轮是否出现过错误收尾）。其它条目 → None。
+fn step_finish_reason(e: &KimiWireEntry) -> Option<String> {
+    if e.etype.as_deref()? != "context.append_loop_event" {
+        return None;
+    }
+    let event = e.event.as_ref()?;
+    if event.get("type")?.as_str()? != "step.end" {
+        return None;
+    }
+    event
+        .get("finishReason")
+        .and_then(|r| r.as_str())
+        .map(String::from)
+}
+
 /// 条目的「状态 + 回合结束证据」联合信号（R03-2）：None = 该条目不构成状态信号。
 ///
-/// 证据纪律（brief 改动 2）：只填宿主已明确报告的事实——
+/// 证据纪律（R03-3 / Blocker 2 收紧后）：只填宿主已明确报告的事实——
 /// - `turn.ended` 的 `reason` 是权威：`completed → Completed`、`cancelled → Aborted`、
 ///   缺省/其它 → `Unknown`（**不得**仅凭 `turn.ended` 事件本身填 `Completed`；
-///   `step.end(finishReason=error)` 之后那条无 reason 的 `turn.ended` 正落此列）；
-/// - assistant 纯文本回复完成（无工具调用）→ `Completed`（与 claude「assistant 正文尾
-///   = 已完成的回合」同源）；
+///   `step.end(finishReason=error)` 之后那条无 reason 的 `turn.ended` 正落此列）。
+///   「同轮出现过 error」的联合判据在 [`read_kimi_wire_digest`] 里统一裁决。
+/// - assistant 纯文本回复**不再**产生 `Completed`（文本是中间产物，见该分支注释）。
 /// - 其余全部 `Unknown`（`turn.cancel` / 审批等待 / 处理中都不是完成事实）。
 fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::TurnTermination)> {
     use crate::session::TurnTermination;
@@ -568,9 +611,11 @@ fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::Tur
                     if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
                         (Processing, TurnTermination::Unknown) // 带工具调用的 assistant 消息 → 工具将执行
                     } else {
-                        // 纯文本回复完成，等待输入（与 turn.ended 同语义）：
-                        // assistant 正文尾就是已完成的回合
-                        (Idle, TurnTermination::Completed)
+                        // **R03-3（Blocker 2）：assistant 纯文本尾不再晋升 `Completed`。**
+                        // 文本只是中间产物（同一回合内可多次出现），无法证明「同轮成功
+                        // 收尾」；完成声明只由 `turn.ended(reason=completed)` 承载。
+                        // 颜色仍是 Idle（监控面不变），证据为 `Unknown`（自动接力停用）。
+                        (Idle, TurnTermination::Unknown)
                     }
                 }
                 _ => return None,
@@ -949,7 +994,9 @@ mod tests {
     #[test]
     fn errored_turn_end_means_idle() {
         // step.end(finishReason=error) 后随 turn.ended(completed)：异常轮次结束也是
-        // 「答完等输入」——红灯只留给 interaction.request（审批/提问挂起）
+        // 「答完等输入」——红灯只留给 interaction.request（审批/提问挂起）。
+        // **R03-3（Blocker 2）**：颜色断言不变（Idle），但完成证据必须是 `Failed`
+        // ——同轮出现过 error，宿主那条 completed 不得当完成证据（自动接力停用）。
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("kimi-home");
         fs::create_dir_all(&home).unwrap();
@@ -967,6 +1014,82 @@ mod tests {
         let sessions = run_with_home(&home, || get_kimi_sessions(&[fake_process(1, &work_dir)]));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].status, SessionStatus::Idle);
+        assert_eq!(
+            sessions[0].turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "无 reason 的 turn.ended 本就没有完成声明（错误轮次也不得冒充 Completed）"
+        );
+    }
+
+    /// **R03-3（Blocker 2）**：同轮出现过 `step.end(finishReason=error)` 时，即使
+    /// `turn.ended(reason=completed)` 也不得晋升 `Completed` → 必须 `Failed`。
+    ///
+    /// 对照组：同一前序但无 error 步 → `Completed`（钉死判据是「同轮错误事实」而
+    /// 不是「有 step.end」本身）。
+    #[test]
+    fn turn_termination_kimi_error_turn_end_is_failed_not_completed() {
+        use crate::session::TurnTermination;
+        let run_case = |tag: &str, errored: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join(format!("kimi-home-failed-{tag}"));
+            fs::create_dir_all(&home).unwrap();
+            let mut lines = vec![
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300901000}"#,
+            ];
+            if errored {
+                lines.push(
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                );
+            } else {
+                lines.push(
+                    r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300902000}"#,
+                );
+            }
+            lines.push(r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#);
+            let (_, work_dir) = fixture_session(&home, "/work/demo", &lines);
+            let sessions = run_with_home(&home, || {
+                get_kimi_sessions(&[fake_process(7111, &work_dir)])
+            });
+            assert_eq!(sessions.len(), 1);
+            (sessions[0].status.clone(), sessions[0].turn_termination)
+        };
+
+        let (status_err, termination_err) = run_case("err", true);
+        assert_eq!(
+            status_err,
+            SessionStatus::Idle,
+            "前提：颜色语义不变（错误收尾也是 Idle）"
+        );
+        assert_eq!(
+            termination_err,
+            TurnTermination::Failed,
+            "同轮出现过 finishReason=error → 不是完成（宿主 completed 声明不得晋升）"
+        );
+
+        let (status_ok, termination_ok) = run_case("ok", false);
+        assert_eq!(status_ok, SessionStatus::Idle);
+        assert_eq!(
+            termination_ok,
+            TurnTermination::Completed,
+            "对照组：无错误步的 turn.ended(reason=completed) 是完成"
+        );
+    }
+
+    /// **R03-3（Blocker 2）**：kimi 错误收尾的会话零自动出站（端到端到队列判据的
+    /// 纯函数面：`Failed` 不属于 `NaturalComplete`）。
+    ///
+    /// 队列集成用例见 `inject::queue::tests::r03r3_*`（真实 wire 夹具 → 队列场景）。
+    #[test]
+    fn kimi_error_turn_end_is_not_completed_for_relay() {
+        use crate::inject::queue::{natural_terminal_evidence, NaturalTerminal};
+        use crate::session::TurnTermination;
+        // 颜色是 Idle（监控结论），证据是 Failed（宿主错误收尾）→ 判据必须拒绝接力
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Idle, Some(false), TurnTermination::Failed),
+            NaturalTerminal::Undeterminable,
+            "Failed 收尾不得被自动接力当成自然终态"
+        );
     }
 
     #[test]
@@ -1561,7 +1684,8 @@ mod tests {
             "turn.ended(reason=cancelled) 不得冒充 Completed"
         );
 
-        // assistant 纯文本尾（无 turn.ended）→ Completed
+        // assistant 纯文本尾（无 turn.ended）→ Idle 但证据 `Unknown`
+        // （R03-3：文本不是完成声明，自动接力停用）
         let home3 = tmp.path().join("kimi-home-3");
         fs::create_dir_all(&home3).unwrap();
         let (_, work_dir3) = fixture_session(
@@ -1579,12 +1703,12 @@ mod tests {
         assert_eq!(
             text_tail[0].status,
             SessionStatus::Idle,
-            "前提：assistant 纯文本尾判 Idle"
+            "前提：assistant 纯文本尾判 Idle（颜色语义不变）"
         );
         assert_eq!(
             text_tail[0].turn_termination,
-            TurnTermination::Completed,
-            "assistant 纯文本回复完成 = 已完成的回合"
+            TurnTermination::Unknown,
+            "assistant 纯文本只是中间产物，不再晋升 Completed（R03-3 收紧）"
         );
     }
 
@@ -1630,7 +1754,9 @@ mod tests {
             "无 reason 的 turn.ended 无完成证据 → Unknown（错误收尾不得冒充完成）"
         );
 
-        // 对照组：显式 reason=completed 才是宿主声明完成
+        // 对照组（R03-3 收紧后）：同轮有 error 步时，即使显式 reason=completed
+        // 也不得晋升完成 → `Failed`。真正的「无错误 + completed」正例见
+        // `turn_termination_kimi_error_turn_end_is_failed_not_completed` 的 ok 分支。
         let (status_completed, termination_completed) = run_case(
             "completed",
             r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
@@ -1638,8 +1764,8 @@ mod tests {
         assert_eq!(status_completed, SessionStatus::Idle);
         assert_eq!(
             termination_completed,
-            TurnTermination::Completed,
-            "判据必须是 reason（completed），不是 turn.ended 事件本身"
+            TurnTermination::Failed,
+            "同轮出现过 finishReason=error → 宿主的 completed 声明不得当完成证据"
         );
     }
 }

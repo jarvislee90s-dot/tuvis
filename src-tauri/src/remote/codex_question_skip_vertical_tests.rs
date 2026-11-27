@@ -538,7 +538,9 @@ fn remote_state_with_holder(
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: crate::inject::capability::new_table(),
         session_source: Box::new(move || read(&sessions_for_source)),
-        fresh_session_source: Box::new(move || read(&sessions_for_fresh)),
+        fresh_session_snapshot: Box::new(move || {
+            crate::adapter::scan_bus::FreshSnapshot::from(read(&sessions_for_fresh))
+        }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),

@@ -217,6 +217,12 @@ pub fn init(conn: &Connection) {
             agent_type          TEXT NOT NULL,
             boot_id             TEXT NOT NULL,
             committed           INTEGER NOT NULL DEFAULT 0,
+            -- target_pid = 本次派发目标的进程 pid（R03-3 / Major 1）。
+            -- 为什么需要：会话行（id）可能被宿主改绑/重连到新进程；屏障若只按
+            -- session_id 匹配，旧进程回合的起跑/终态会被当成新进程回合的证据，
+            -- 从而提前放行后继。0 = 不可核验（老行 / 事件路径拿不到快照 pid）→
+            -- 一律不推进、不放行（保守）。
+            target_pid          INTEGER NOT NULL DEFAULT 0,
             -- pending_turn_epoch = 「正文提交之前」就已观测到的回合起跑证据（扫描纪元）。
             -- 为什么需要：显式/自动派发的正文写入可能耗时（Esc + 等停 + 注入），
             -- 期间新扫描已经看到该条回合起跑。若只记录「提交之后」的事件，这条证据就

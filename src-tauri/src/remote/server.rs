@@ -561,6 +561,15 @@ pub type SubagentSourceFn =
 pub type SubagentMessageSourceFn =
     dyn Fn(&str, &str, usize) -> Result<crate::remote::content::MessagesPage, String> + Send + Sync;
 
+/// 动作路径快照读注入缝（R03 修复轮 3 / Blocker 1）：**一次调用**返回数据与全部
+/// 决策元数据（[`crate::adapter::scan_bus::FreshSnapshot`]）。生产实现 = 一次
+/// `scan_bus::ensure_fresh(2s, 3s)`；测试注入假源（零真实扫描）。
+///
+/// 为什么不能拆成两个缝（数据一个、健康度一个）：那样两次读取可能拿到**不同**的
+/// 快照（超时降级 vs 已发布的健康快照），降级门就会被健康快照骗过——这正是修复轮 2
+/// 的缺陷形态。
+pub type FreshSessionSnapshotFn = dyn Fn() -> crate::adapter::scan_bus::FreshSnapshot + Send + Sync;
+
 pub struct RemoteState {
     /// 会话数据源（P8 同源）：生产 = scan_bus::current_or_scan（读共享快照）；
     /// 测试注入。**显示路径**用本缝（不触发补扫，陈旧上限 = 扫描档位）
@@ -568,8 +577,14 @@ pub struct RemoteState {
     /// 动作路径专用：保证快照新鲜（显示路径仍用 session_source 读旧快照）。
     /// 生产 = scan_bus::ensure_fresh（龄超 2s 补扫并等待，上限 3s；超时降级用现有
     /// 快照并告警）。发送/中断/问答/恢复/会话定位等**会写终端**的端点和注入队列
-    /// 只消费本缝——绝不拿陈旧快照定位会话后动手
-    pub fresh_session_source: Box<dyn Fn() -> crate::session::SessionsResponse + Send + Sync>,
+    /// 只消费本缝——绝不拿陈旧快照定位会话后动手。
+    ///
+    /// **R03 修复轮 3（Blocker 1）**：一次调用同时给出 `data / epoch / degraded /
+    /// scanned_at`（[`FreshSessionSnapshotFn`]）。自动接力的降级门必须从**这一份**
+    /// 判，不得再读 `scan_bus::snapshot()`（那是另一份已发布快照，超时降级时多半
+    /// 是健康的 → 门形同虚设）。`fresh_session_source()` 方法在它之上取 `.data`，
+    /// 给所有只关心会话数据的既有消费方。
+    pub fresh_session_snapshot: Box<FreshSessionSnapshotFn>,
     /// C7 配对不确定信号缝（spec §5）：运行进程的 (工具, 项目) 表——/sessions 打标
     /// `pairingAmbiguous`、session-send 成功回执附 `pairingHint`（**只提示不拦截**）。
     /// 生产 = sysinfo 全量快照 + 桌面跳转门同款 `running_projects_from_processes`
@@ -702,6 +717,19 @@ pub struct RemoteState {
     /// （未推送），下发如实给 null。Clone 共享内部态；测试各自独立实例防互踩
     /// （capability_table 同款纪律）。
     pub desktop_language: super::language::LanguageSource,
+}
+
+impl RemoteState {
+    /// 动作路径的**会话数据**读（既有消费方通用入口）：内部调一次
+    /// `fresh_session_snapshot` 并取 `.data`。
+    ///
+    /// **纪律（R03 修复轮 3 / Blocker 1）**：需要健康度/纪元的调用方（注入队列自动
+    /// 接力的降级门）**必须直接调 `fresh_session_snapshot` 拿同一份**，不得用本方法
+    /// 取数据后再去读 `scan_bus::snapshot()`——那是另一份快照，超时降级时会被健康
+    /// 快照掩盖。
+    pub fn fresh_session_source(&self) -> crate::session::SessionsResponse {
+        (self.fresh_session_snapshot)().data
+    }
 }
 
 /// API 子路由：业务端点 + /pair/pin + 内层 fallback（未知 API 路径直接 403）+ gate 内层 layer。
@@ -1050,10 +1078,12 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(), // 内存库——测试不碰真实 ~/.tuvis
             // M7 Task 5：注入器缝——本组测试不触 flush 路径，用生产占位
@@ -1711,13 +1741,15 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(|| {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                crate::session::SessionsResponse {
-                    sessions: vec![],
-                    total_count: 42,
-                    waiting_count: 0,
-                }
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from({
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::session::SessionsResponse {
+                        sessions: vec![],
+                        total_count: 42,
+                        waiting_count: 0,
+                    }
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -2267,10 +2299,12 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -2705,10 +2739,12 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 0,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 0,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -2941,10 +2977,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -3274,10 +3312,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -3476,10 +3516,14 @@ mod tests {
                     total_count: 7,
                     waiting_count: 0,
                 }),
-                fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                    sessions: vec![],
-                    total_count: 7,
-                    waiting_count: 0,
+                fresh_session_snapshot: Box::new(move || {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            sessions: vec![],
+                            total_count: 7,
+                            waiting_count: 0,
+                        },
+                    )
                 }),
                 store: crate::remote::pairing::DeviceStore::memory(),
                 // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -4698,10 +4742,14 @@ mod tests {
                         total_count: 0,
                         waiting_count: 0,
                     }),
-                    fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                        sessions: vec![],
-                        total_count: 0,
-                        waiting_count: 0,
+                    fresh_session_snapshot: Box::new(move || {
+                        crate::adapter::scan_bus::FreshSnapshot::from(
+                            crate::session::SessionsResponse {
+                                sessions: vec![],
+                                total_count: 0,
+                                waiting_count: 0,
+                            },
+                        )
                     }),
                     store: crate::remote::pairing::DeviceStore::memory(),
                     // M7 Task 5：注入器缝——端点测试不触 flush 路径，用生产占位（Windows 为 Err 桩）
@@ -5277,10 +5325,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store,
             injector,
@@ -5526,10 +5576,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -5708,10 +5760,12 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            sessions: sessions.clone(),
-            total_count: sessions.len(),
-            waiting_count: 0,
+        s.fresh_session_snapshot = Box::new(move || {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: sessions.clone(),
+                total_count: sessions.len(),
+                waiting_count: 0,
+            })
         });
         s.pairing_counter = Box::new(move || processes.clone());
         st
@@ -7516,6 +7570,7 @@ mod tests {
                 "claude",
                 "boot-A",
                 inject_relay_barrier::COMMITTED_CONFIRMED,
+                4242,
                 1000,
             )
             .unwrap()
@@ -7531,6 +7586,7 @@ mod tests {
                 "claude",
                 "boot-A",
                 inject_relay_barrier::COMMITTED_CONFIRMED,
+                4242,
                 1000,
             )
             .unwrap()
@@ -9653,10 +9709,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -10702,10 +10760,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: adv,
@@ -13924,10 +13984,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -14455,15 +14517,17 @@ mod tests {
                 waiting_count: 0,
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_source = Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![inj_sess(
-                    "live-1",
-                    crate::session::AgentType::Codex,
-                    1,
-                    crate::session::SessionStatus::Waiting,
-                )],
-                total_count: 1,
-                waiting_count: 0,
+            s.fresh_session_snapshot = Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![inj_sess(
+                        "live-1",
+                        crate::session::AgentType::Codex,
+                        1,
+                        crate::session::SessionStatus::Waiting,
+                    )],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             });
             persist_device(&st, "arch");
             let app = crate::remote::server::router(st);
@@ -14610,10 +14674,12 @@ mod tests {
                 }
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-                total_count: sessions.len(),
-                waiting_count: 0,
-                sessions: sessions.clone(),
+            s.fresh_session_snapshot = Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                    sessions: sessions.clone(),
+                })
             });
             persist_device(&st, "bh");
             st
@@ -14718,10 +14784,14 @@ mod tests {
                     }
                 });
                 // 动作路径同源（Task 4）：镜像 session_source 的数据
-                s.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-                    total_count: 1,
-                    waiting_count: 0,
-                    sessions: sessions.clone(),
+                s.fresh_session_snapshot = Box::new(move || {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            total_count: 1,
+                            waiting_count: 0,
+                            sessions: sessions.clone(),
+                        },
+                    )
                 });
                 s.board_hidden_ids = Box::new(|| vec!["alive-hidden".into()]);
                 let seen = (chrono::Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
@@ -15217,10 +15287,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -15509,12 +15581,16 @@ mod tests {
                     waiting_count: 0,
                 })
             },
-            fresh_session_source: {
+            fresh_session_snapshot: {
                 let s = codex_sess.clone();
-                Box::new(move || crate::session::SessionsResponse {
-                    sessions: vec![s.clone()],
-                    total_count: 1,
-                    waiting_count: 0,
+                Box::new(move || {
+                    crate::adapter::scan_bus::FreshSnapshot::from(
+                        crate::session::SessionsResponse {
+                            sessions: vec![s.clone()],
+                            total_count: 1,
+                            waiting_count: 0,
+                        },
+                    )
                 })
             },
             store: crate::remote::pairing::DeviceStore::memory(),
@@ -16011,10 +16087,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -16077,10 +16155,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: FakeInjector::ok(),
@@ -16173,10 +16253,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: vec![session.clone()],
-                total_count: 1,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session.clone()],
+                    total_count: 1,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -17501,10 +17583,12 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_source: Box::new(move || crate::session::SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: sessions.clone(),
+                    total_count: sessions.len(),
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector,
@@ -18474,10 +18558,12 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -18643,10 +18729,12 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_source: Box::new(|| crate::session::SessionsResponse {
-                sessions: vec![],
-                total_count: 7,
-                waiting_count: 0,
+            fresh_session_snapshot: Box::new(move || {
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![],
+                    total_count: 7,
+                    waiting_count: 0,
+                })
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             injector: std::sync::Arc::new(crate::inject::engine::RealInjector),
@@ -18836,10 +18924,12 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        st.fresh_session_source = Box::new(move || crate::session::SessionsResponse {
-            total_count: sessions.len(),
-            waiting_count: 0,
-            sessions: sessions.clone(),
+        st.fresh_session_snapshot = Box::new(move || {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                total_count: sessions.len(),
+                waiting_count: 0,
+                sessions: sessions.clone(),
+            })
         });
         state
     }

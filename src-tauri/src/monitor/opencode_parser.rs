@@ -119,6 +119,16 @@ struct SessionRow {
     time_updated: i64,
 }
 
+/// **测试可见性缝（R03-3 / Major 2）**：真实 SQLite 夹具 → Session 的解析产物，
+/// 供跨模块端到端用例（`inject::queue`）使用。生产路径不受影响。
+#[cfg(test)]
+pub(crate) fn get_opencode_sessions_with_db_for_test(
+    db_path: &Path,
+    processes: &[AgentProcess],
+) -> Vec<Session> {
+    get_opencode_sessions_with_db(db_path, processes)
+}
+
 /// 获取 OpenCode 会话（生产入口：DB 固定在 ~/.local/share/opencode/opencode.db）。
 /// 扫描预算豁免说明（monitor::session_scan）：SQLite 查询即按 cwd 过滤、零进程已
 /// 空判早退（L1），无"全量历史重扫"问题，故不接 L2/L3
@@ -362,12 +372,13 @@ fn build_session_from_row(
                 tail,
             )
         });
-    // R03-2：回合结束证据（只填宿主已有事实，不改颜色）
+    // R03-2/R03-3：回合结束证据（只填宿主已有事实，不改颜色）
     // - abort 错误名（1.x MessageAbortedError / 2.x aborted）→ Aborted；
     // - 其余 provider/未知 error → Failed（该类回合状态本就是 Waiting，仍零自动出站）；
-    // - 已判绿且末条是 assistant 回复（`TurnDone` 的 step-finish(stop) / 2.x idle
-    //   outcome=succeeded，或 Fallback 下的 assistant 文本尾）= 「assistant 回复完」→
-    //   Completed；
+    // - **只有明确成功尾部**（`TailSignal::TurnDone`：2.x idle outcome=succeeded /
+    //   1.x step-finish(stop) / 2.x text+finish=stop）且末条是 assistant → `Completed`；
+    // - `TailSignal::Fallback`（无可判信号，含 assistant 纯文本尾 + 缺 finish）
+    //   **不再**推导 `Completed` → `Unknown`：那只是启发式绿，不是完成声明。
     // - 其余（运行中 / 待决问答 / TurnFailed 残余面 / user 尾停车）→ Unknown。
     let turn_termination = match last_error.as_ref() {
         Some(e) if is_abort_error(&e.name) => crate::session::TurnTermination::Aborted,
@@ -376,10 +387,14 @@ fn build_session_from_row(
             if tail == TailSignal::TurnFailed {
                 // 2.x idle 非成功收尾（宿主报告的失败收尾）
                 crate::session::TurnTermination::Failed
-            } else if status == SessionStatus::Idle && last_role.as_deref() == Some("assistant") {
-                // assistant 回复完（TurnDone / Fallback 文本尾）
+            } else if tail == TailSignal::TurnDone
+                && status == SessionStatus::Idle
+                && last_role.as_deref() == Some("assistant")
+            {
+                // 明确成功尾部（宿主报告 turn 已收尾）
                 crate::session::TurnTermination::Completed
             } else {
+                // Fallback / Running / WaitingForUser / user 尾：无完成声明
                 crate::session::TurnTermination::Unknown
             }
         }
@@ -1936,6 +1951,74 @@ mod v2_tests {
             done.turn_termination,
             TurnTermination::Completed,
             "idle outcome=succeeded / assistant 回复完毕 = 已完成回合"
+        );
+    }
+
+    /// **R03-3（Blocker 2）**：`Fallback`（无可判尾部信号，如 assistant 纯文本尾 +
+    /// 缺 `finish`）只产出启发式绿，**不是完成声明** → `Unknown`（自动接力停用）。
+    ///
+    /// 对照组：同一 `Fallback` 形态下**有** `finish=stop` 的 assistant 文本尾
+    /// → `TailSignal::TurnDone` → `Completed`（判据是「明确成功尾部」而不是颜色）。
+    #[test]
+    fn turn_termination_opencode_fallback_tail_is_unknown() {
+        use crate::session::TurnTermination;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("opencode.db");
+        v2_db(&db);
+        {
+            let conn = Connection::open(&db).unwrap();
+            // 会话 A：assistant 尾**无 content 元素** → tail_signal_v2 = Fallback
+            //（无任何可判尾部信号；状态由启发式判绿，证据只能是 Unknown）
+            ins_session(&conn, "ses_fb", "E:/proj/fb", "会话 Fallback", 5000);
+            ins_msg(
+                &conn,
+                "mfa1",
+                "ses_fb",
+                "assistant",
+                1,
+                4100,
+                &assistant_data("[]", None),
+            );
+            // 会话 B：assistant 文本尾 finish=stop → TurnDone
+            ins_session(&conn, "ses_stop", "E:/proj/stop", "会话 Stop", 5000);
+            ins_msg(
+                &conn,
+                "mfb1",
+                "ses_stop",
+                "assistant",
+                1,
+                4100,
+                &assistant_data(r#"[{"type":"text","text":"完成了"}]"#, Some("stop")),
+            );
+        }
+        let procs = vec![
+            fake_process(7211, "E:/proj/fb"),
+            fake_process(7212, "E:/proj/stop"),
+        ];
+        let sessions = get_opencode_sessions_with_db(&db, &procs);
+        let by_id = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("缺会话 {id}"))
+        };
+        let fb = by_id("ses_fb");
+        assert_eq!(
+            fb.status,
+            crate::session::SessionStatus::Idle,
+            "前提：Fallback + assistant 尾仍是 Idle（颜色语义不改）"
+        );
+        assert_eq!(
+            fb.turn_termination,
+            TurnTermination::Unknown,
+            "Fallback 只是启发式绿，不是完成声明 → Unknown"
+        );
+        let stop = by_id("ses_stop");
+        assert_eq!(stop.status, crate::session::SessionStatus::Idle);
+        assert_eq!(
+            stop.turn_termination,
+            TurnTermination::Completed,
+            "对照组：明确成功尾部（finish=stop）才是 Completed"
         );
     }
 

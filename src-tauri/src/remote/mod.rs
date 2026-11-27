@@ -754,22 +754,28 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // 补扫，陈旧上限 = 档位）
         session_source: Box::new(crate::adapter::scan_bus::current_or_scan),
         // 动作路径专用：保证快照新鲜——龄超 2s 补扫并等待（上限 3s）；超时按现有
-        // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）
-        fresh_session_source: Box::new(|| {
+        // 快照降级继续并告警（F3 degraded 标记：本任务只落日志，API 契约留待后续）。
+        //
+        // **R03 修复轮 3（Blocker 1）**：本闭包一次调用同时交出 data/epoch/degraded/
+        // scanned_at（`FreshSnapshot`）。自动接力的降级门从**这一份**判，不再去读
+        // `scan_bus::snapshot()` 的第二份快照——超时降级时那份多半是健康的，门会
+        // 形同虚设。
+        fresh_session_snapshot: Box::new(|| {
             let snap = crate::adapter::scan_bus::ensure_fresh(
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(3),
             );
             if snap.scanned_at.elapsed() > std::time::Duration::from_secs(2) {
                 log::warn!(
-                    "remote: 动作路径快照补扫超时（龄 {:?}），按 degraded 继续",
-                    snap.scanned_at.elapsed()
+                    "remote: 动作路径快照补扫超时（龄 {:?}，degraded={}），按降级继续",
+                    snap.scanned_at.elapsed(),
+                    snap.degraded
                 );
             }
             // F01（review 修复轮次 4）：派发闸门边界不再取本次决策快照版本，改为
             // 正文注入写入成功后读 `scan_bus::scan_epoch()`（见 queue 的
             // `note_dispatch_committed`）——注入完成前启动的扫描不得成为证据。
-            snap.data.clone()
+            crate::adapter::scan_bus::FreshSnapshot::from_snapshot(&snap)
         }),
         // C7 配对不确定信号缝（spec §5）：运行进程 (工具, 项目) 表 = sysinfo 全量
         // 快照 + 桌面跳转门同款收集函数（同一实现单点，桌面门零改动）。非 Windows

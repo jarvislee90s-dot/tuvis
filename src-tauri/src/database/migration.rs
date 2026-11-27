@@ -319,6 +319,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
              agent_type          TEXT NOT NULL,
              boot_id             TEXT NOT NULL,
              committed           INTEGER NOT NULL DEFAULT 0,
+             target_pid          INTEGER NOT NULL DEFAULT 0,
              pending_turn_epoch   INTEGER,
              updated_at          INTEGER NOT NULL
          );",
@@ -349,6 +350,13 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             (
                 "pending_turn_epoch",
                 "ALTER TABLE inject_relay_barriers ADD COLUMN pending_turn_epoch INTEGER",
+            ),
+            // R03-3（Major 1）：屏障绑定派发目标 pid。老行 DEFAULT 0 = 不可核验 →
+            // 推进条件与放行条件一律拒绝（保守：宁可停用自动接力，也不让改绑后的
+            // 会话借旧进程的证据放行后继）。幂等：`column_exists` 早退。
+            (
+                "target_pid",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN target_pid INTEGER NOT NULL DEFAULT 0",
             ),
         ] {
             if !column_exists(conn, "inject_relay_barriers", column) {
@@ -2504,5 +2512,61 @@ mod b1_hint_migration_tests {
         // 幂等：再跑一次不报错
         migrate(&conn).unwrap();
         assert!(table_exists(&conn, "inject_relay_barriers"));
+    }
+
+    /// **R03-3（Major 1）：老库（上一版屏障表无 `target_pid`）补列幂等**。
+    ///
+    /// 语义：老行的 `target_pid` 取 DEFAULT 0 = 不可核验 → 推进/放行一律拒绝
+    /// （保守：宁可停用自动接力，也不让改绑后的会话借旧证据放行后继）。
+    #[test]
+    fn inject_relay_barriers_migration_adds_target_pid_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        // 退回上一版形状：无 target_pid 列的表 + 一条已提交屏障老行
+        conn.execute_batch(
+            "DROP TABLE inject_relay_barriers;
+             CREATE TABLE inject_relay_barriers (
+                 session_id          TEXT PRIMARY KEY,
+                 item_id             INTEGER NOT NULL,
+                 phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
+                 dispatch_scan_epoch INTEGER NOT NULL,
+                 agent_type          TEXT NOT NULL,
+                 boot_id             TEXT NOT NULL,
+                 committed           INTEGER NOT NULL DEFAULT 0,
+                 pending_turn_epoch   INTEGER,
+                 updated_at          INTEGER NOT NULL
+             );
+             INSERT INTO inject_relay_barriers
+                 (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id,
+                  committed, pending_turn_epoch, updated_at)
+             VALUES ('s-old', 7, 'awaiting_terminal', 10, 'claude', 'boot-A', 1, NULL, 1000);",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "inject_relay_barriers", "target_pid"));
+
+        migrate(&conn).unwrap();
+        assert!(
+            column_exists(&conn, "inject_relay_barriers", "target_pid"),
+            "migrate 必须给老库补出 target_pid 列"
+        );
+        let pid: i64 = conn
+            .query_row(
+                "SELECT target_pid FROM inject_relay_barriers WHERE session_id = 's-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid, 0, "老行 target_pid = 0（不可核验，保守拒绝推进）");
+
+        // 幂等：再跑一次不报错、值不变
+        migrate(&conn).unwrap();
+        let pid2: i64 = conn
+            .query_row(
+                "SELECT target_pid FROM inject_relay_barriers WHERE session_id = 's-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid2, 0);
     }
 }

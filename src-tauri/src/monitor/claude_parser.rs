@@ -298,16 +298,14 @@ fn parse_claude_jsonl(
     };
 
     let project_name = project_name_from_path(project_path);
-    // R03-2：回合结束证据只由**解析器已有的状态结论**派生——`Idle` 在 claude 语义
-    // 里就是「assistant 正文尾、等输入」，即已完成的回合；其余状态一律 `Unknown`
-    //（`Waiting` 可能是审批/问答/中断，`Finished` 来自 hook 的会话终结，都不是本层
-    // 能证明的「自然完成」）。**不在 `status.rs::determine_status` 里加辅助判断**：
-    // 该函数保持纯状态判据，不承担自动接力的证据语义。
-    let turn_termination = if status == SessionStatus::Idle {
-        crate::session::TurnTermination::Completed
-    } else {
-        crate::session::TurnTermination::Unknown
-    };
+    // R03-3（Blocker 2）：**解析器派生的 `Idle` 不再自动 `Completed`**（一律
+    // `Unknown`）。理由：assistant 正文尾只能证明「模型写完了一段」，不能证明
+    // 「该回合以成功收尾」——`Interrupt` 之后同样会留下正文尾。完成声明只由 hook
+    // `Stop`（宿主宣告回合结束，见 `adapter::apply_hook_event_to_session`）承载。
+    //
+    // 代价（如实申报）：无 hook 的 Claude CLI 会话自动接力停用；用户仍可显式发送。
+    // **不改 `status.rs::determine_status`**：监控颜色语义保持不变。
+    let turn_termination = crate::session::TurnTermination::Unknown;
     Some(Session {
         id: session_id,
         agent_type: AgentType::Claude,
@@ -334,6 +332,17 @@ fn parse_claude_jsonl(
         unread_turned_green_at_ms: None,
         title: Some(session_title),
     })
+}
+
+/// **测试可见性缝（R03-3 / Major 2）**：把「真实 JSONL → Session」的解析产物暴露给
+/// 跨模块的端到端用例（`inject::queue` 的误发链回归）。生产路径不受影响。
+#[cfg(test)]
+pub(crate) fn parse_claude_jsonl_for_test(
+    jsonl_path: &Path,
+    project_path: &str,
+    process: &AgentProcess,
+) -> Option<Session> {
+    parse_claude_jsonl(jsonl_path, project_path, process)
 }
 
 #[cfg(test)]
@@ -405,6 +414,14 @@ mod title_tests {
         let session =
             parse_claude_jsonl(&jsonl, "/work/demo", &fake_process(1)).expect("应解析出会话");
         assert_eq!(session.status, crate::session::SessionStatus::Idle);
+        // **R03-3（Blocker 2）**：颜色仍是 Idle，但解析器**不再**把正文尾当完成证据
+        // ——正文尾只能证明「模型写完了一段」（`Interrupt` 后同样留下正文），
+        // 完成声明只由 hook `Stop` 承载。
+        assert_eq!(
+            session.turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "解析器派生的 Idle 不是完成证据（只有 hook Stop 才是）"
+        );
     }
 
     // ==== 2026-10-09 观察台 T7：lastMessage 子 agent 回报打标（同源谓词）====
