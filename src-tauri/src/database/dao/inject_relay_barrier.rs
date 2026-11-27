@@ -65,8 +65,9 @@ pub fn get_barrier_conn(conn: &Connection, session_id: &str) -> Option<RelayBarr
 
 /// 读全部屏障行（启动恢复/运维观察用；按 session_id 排序保证确定性）。
 ///
-/// **启动恢复不依赖它**：`claim_terminal_for_auto` 是逐会话读取的，重启后第一次自动
-/// 接力自然就会读到 DB 里的行。本函数只给测试与诊断面。
+/// **两处消费方**：① `inject::queue::restore_barriers_from_store`（`spawn_flush_loop`
+/// 启动对账前的批量恢复——重启后必须在首个 reconcile 之前把屏障灌进内存闸门，否则
+/// 对账会在同一个可输入快照上把后继派出去）；② 测试与诊断面。
 pub fn all_barriers_conn(conn: &Connection) -> Vec<RelayBarrier> {
     let sql = format!("SELECT {COLS} FROM inject_relay_barriers ORDER BY session_id ASC");
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -101,13 +102,7 @@ pub fn upsert_barrier_conn(
              phase = excluded.phase,
              dispatch_scan_epoch = excluded.dispatch_scan_epoch,
              updated_at = excluded.updated_at",
-        params![
-            session_id,
-            item_id,
-            phase,
-            dispatch_scan_epoch,
-            updated_at
-        ],
+        params![session_id, item_id, phase, dispatch_scan_epoch, updated_at],
     )?;
     Ok(())
 }
@@ -169,6 +164,45 @@ pub fn delete_barrier_for_item_conn(
         params![session_id, item_id],
     )?;
     Ok(affected > 0)
+}
+
+/// **自然终态放行后继的原子替换**：一次事务内 `DELETE` 该会话旧屏障 + `INSERT`
+/// 新条目的屏障（通常 `phase = awaiting_turn_start`）。
+///
+/// 为什么必须原子：放行 C 与「C 的屏障」是**同一次写**。若分成「先删旧屏障、再写新
+/// 屏障」两次提交，进程在两步之间崩溃就会留下「无屏障」——重启后 C 的回合起跑还没
+/// 被观察到，后继 D 又能在同一快照上被派出去（正是 R02 要消灭的缺陷形态）。
+///
+/// 用 `unchecked_transaction`（`&Connection` 而非 `&mut Connection`）：调用方在
+/// `DeviceStore::with` 的短临界区内只做 SQL，事务自提交/回滚，无嵌套事务。失败时
+/// 事务整体回滚（旧屏障保留在原状），调用方按「仍按进程内闸门放行」处置——行已有
+/// R01 的 `dispatch_reserved_at` 占位保护，不会双投。
+pub fn replace_barrier_for_terminal_claim_conn(
+    conn: &Connection,
+    session_id: &str,
+    new_item_id: i64,
+    phase: &str,
+    dispatch_scan_epoch: i64,
+    updated_at: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM inject_relay_barriers WHERE session_id = ?1",
+        [session_id],
+    )?;
+    tx.execute(
+        "INSERT INTO inject_relay_barriers
+             (session_id, item_id, phase, dispatch_scan_epoch, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            session_id,
+            new_item_id,
+            phase,
+            dispatch_scan_epoch,
+            updated_at
+        ],
+    )?;
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -263,5 +297,39 @@ mod tests {
             "未知 phase 必须被 CHECK 拒绝"
         );
         assert_eq!(get_barrier_conn(&c, "s1"), None);
+    }
+
+    /// 自然终态放行：一次事务内把旧屏障替换为新条目的 awaiting_turn_start。
+    /// 语义 = 「放行 C」与「C 的屏障」同一次写（没有「删了但新屏障没落」的窗口）。
+    #[test]
+    fn replace_barrier_is_delete_plus_insert() {
+        let c = mem();
+        // 无旧屏障的会话同样可用（等价 upsert）
+        replace_barrier_for_terminal_claim_conn(&c, "s1", 9, PHASE_AWAITING_TURN_START, 12, 2000)
+            .unwrap();
+        let b = get_barrier_conn(&c, "s1").unwrap();
+        assert_eq!(b.item_id, 9);
+        assert_eq!(b.phase, PHASE_AWAITING_TURN_START);
+        assert_eq!(b.dispatch_scan_epoch, 12);
+
+        // 有旧屏障：被完整替换（item/phase/epoch/updated_at 全刷新）
+        upsert_barrier_conn(&c, "s1", 7, PHASE_AWAITING_TERMINAL, 10, 1000).unwrap();
+        replace_barrier_for_terminal_claim_conn(&c, "s1", 11, PHASE_AWAITING_TURN_START, 20, 3000)
+            .unwrap();
+        let b = get_barrier_conn(&c, "s1").unwrap();
+        assert_eq!(b.item_id, 11);
+        assert_eq!(b.phase, PHASE_AWAITING_TURN_START);
+        assert_eq!(b.dispatch_scan_epoch, 20);
+        assert_eq!(b.updated_at, 3000);
+        assert_eq!(all_barriers_conn(&c).len(), 1, "每会话仍至多一行");
+
+        // 非法 phase 必须连同删除一起回滚（旧屏障不得丢）
+        assert!(
+            replace_barrier_for_terminal_claim_conn(&c, "s1", 13, "bogus_phase", 30, 4000).is_err(),
+            "非法 phase 必须被 CHECK 拒绝"
+        );
+        let b = get_barrier_conn(&c, "s1").expect("失败必须整体回滚（旧屏障仍在）");
+        assert_eq!(b.item_id, 11, "回滚后旧屏障原样保留");
+        assert_eq!(b.updated_at, 3000);
     }
 }

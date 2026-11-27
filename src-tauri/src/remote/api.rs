@@ -2537,6 +2537,49 @@ pub async fn session_queue_jump(
                 }),
             )
         }
+        // **R02：落账类失败的三个稳定码必须回带 itemId 的 unavailable**（与
+        // `/session-send` 同口径）。
+        //
+        // 缺陷形态：`settle` 的写失败经 `flush_given_with` 上抛成 `Failed(e)`，
+        // 端点原样落到通用 failed 臂（无 itemId、前端提示可重试且不轮询）。三种
+        // 形态各自语义：
+        // - `QUEUE_SENT_PERSIST_FAIL`：正文**已经写进终端**，sent_at 落账失败
+        //   （recovery 已尽力持久化）——用户必须看到那一行，且拿到「可能已发送，
+        //   勿重发」的警示；
+        // - `QUEUE_HELD_PERSIST_FAIL`：保留状态写不进库，行仍可见（只由进程内
+        //   forced-held 阻止自动重领）——用户需要撤回/编辑入口；
+        // - `QUEUE_FAILED_PERSIST_FAIL`：连失败状态都写不进库，行仍是 reserved/
+        //   pending——用户同样需要撤回/编辑入口。
+        // 三者都回 `unavailable{itemId,position,reason}`（reason 码见常量），前端
+        // 按码映射状态并持续轮询。
+        crate::inject::queue::FlushOutcome::Failed(e)
+            if e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL)
+                || e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL)
+                || e.contains(crate::inject::queue::ERR_QUEUE_FAILED_PERSIST_FAIL) =>
+        {
+            let reason = if e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL) {
+                crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED
+            } else if e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL) {
+                crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED
+            } else {
+                crate::inject::queue::REASON_FAILED_PERSIST_FAILED
+            };
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "itemId": item_id,
+                    "position": pos,
+                    "reason": reason,
+                }),
+            )
+        }
         crate::inject::queue::FlushOutcome::Failed(e) => failed_body(e),
         // Deferred/Suspended（含守卫忙让位/已被他方消费）：行保持 pending 或已退出，
         // 语义即排队——回查 pending 取该条目实时位次回执
@@ -2607,9 +2650,27 @@ pub async fn session_queue_retract(
             serde_json::json!({ "error": "not_found" }),
         );
     };
-    let removed = st
-        .store
-        .with(|c| crate::database::dao::inject_queue::retract_conn(c, &sid, item_id));
+    // **R02：撤回与删屏障同一个 store 临界区**。被屏障保护的行已被用户撤回 →
+    // 屏障失去对象，必须同批删除（否则该会话的自动接力会永远停在
+    // `awaiting_turn_start`：屏障指向一条不存在的行，任何运行事件都无法推进它）。
+    // 只删 item_id 匹配的那一行——期间若屏障已改指新条目，不能被这次清理误删。
+    let removed = st.store.with(|c| {
+        let removed = crate::database::dao::inject_queue::retract_conn(c, &sid, item_id);
+        if removed {
+            match crate::database::dao::inject_relay_barrier::delete_barrier_for_item_conn(
+                c, &sid, item_id,
+            ) {
+                Ok(true) => log::debug!(
+                    "R02 撤回：已删除指向 item={item_id} 的接力屏障（会话 {sid}）"
+                ),
+                Ok(false) => {}
+                Err(e) => log::error!(
+                    "R02 撤回：删接力屏障失败（会话 {sid} item={item_id}）：{e}——该会话自动接力可能停滞，需人工核对"
+                ),
+            }
+        }
+        removed
+    });
     if !removed {
         // 前查后竞态被他人删走：按 404 语义（DAO 二次校验未命中）
         return json_no_store(

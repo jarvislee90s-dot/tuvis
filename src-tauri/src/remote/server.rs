@@ -5202,6 +5202,45 @@ mod tests {
                     crate::session::SessionStatus::Waiting,
                 )
             },
+            {
+                // R02（守卫 id 立规）：/session-queue/jump 三码 unavailable 各自独占。
+                // 与 send_* 同规——INFLIGHT 按裸 session_id 进程级占用，共用 sess_a
+                // 会在并行套件里互相挤成 queued 假红。
+                // jump 时 sent 落账失败（pid 49）：正文写入成功但 sent_at 被阻断
+                inj_sess(
+                    "sess_jump_sentfail",
+                    crate::session::AgentType::Claude,
+                    49,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // jump 时 failed 落库失败（pid 50）：注入失败 + failed_reason 被阻断
+                inj_sess(
+                    "sess_jump_failpersist",
+                    crate::session::AgentType::Claude,
+                    50,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // R02 入场清理（守卫 id 立规）：queueOnly=false 直发对照专用（pid 51）
+                inj_sess(
+                    "sess_qonly_false",
+                    crate::session::AgentType::Claude,
+                    51,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
+            {
+                // R02 入场清理（守卫 id 立规）：斜杠命令裸注入专用（pid 52）
+                inj_sess(
+                    "sess_slash_bare",
+                    crate::session::AgentType::Claude,
+                    52,
+                    crate::session::SessionStatus::Waiting,
+                )
+            },
         ];
         Arc::new(RemoteState {
             ui_config_source: Box::new(|| None),
@@ -5959,6 +5998,10 @@ mod tests {
 
     /// D6 防回归对照：queueOnly 显式 false（与缺省同义）→ 可输入态直发行为不变
     /// （200 delivered + 注入器收到 compose 产物），既有调用面零漂移
+    ///
+    /// **R02 入场清理（守卫 id 立规）**：原用 `sess_a`（与 `send_delivers_when_input_ready`
+    /// 等并行用例共享）→ INFLIGHT 按裸 session_id 进程级占用，并行套件互相挤成
+    /// queued 假红。改为独占会话 `sess_qonly_false`（pid 51）。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -5974,7 +6017,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"普通发送","queueOnly":false}"#),
+                Some(r#"{"sessionId":"sess_qonly_false","text":"普通发送","queueOnly":false}"#),
             ))
             .await
             .unwrap();
@@ -5985,7 +6028,7 @@ mod tests {
         );
         assert_eq!(
             fake.recorded(),
-            vec![(11u32, "普通发送".to_string())],
+            vec![(51u32, "普通发送".to_string())],
             "queueOnly=false 直发行为不得漂移"
         );
     }
@@ -5995,6 +6038,10 @@ mod tests {
     /// **斜杠命令直发（可输入态）**：注入文本必须**裸**（无签名——问题 8 实锤：
     /// 前缀会毁掉 `/permissons`；后缀同样破坏命令与参数），审计 action=**slash**
     /// 且 device_name 在账（裁2：终端不留痕，溯源只此一处）。
+    ///
+    /// **R02 入场清理（守卫 id 立规）**：原用 `sess_a`（与 queueOnly=false 对照等
+    /// 并行用例共享）→ INFLIGHT 按裸 session_id 进程级占用，并行套件互相挤成
+    /// queued 假红。改为独占会话 `sess_slash_bare`（pid 52）。
     #[tokio::test]
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
@@ -6010,7 +6057,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_a","text":"/permissions"}"#),
+                Some(r#"{"sessionId":"sess_slash_bare","text":"/permissions"}"#),
             ))
             .await
             .unwrap();
@@ -6019,7 +6066,7 @@ mod tests {
         assert!(body.contains("\"status\":\"delivered\""), "{body}");
         assert_eq!(
             fake.recorded(),
-            vec![(11u32, "/permissions".to_string())],
+            vec![(52u32, "/permissions".to_string())],
             "斜杠命令必须裸注入（不加签名——签名会破坏命令解析）"
         );
         let audits = state
@@ -6035,7 +6082,7 @@ mod tests {
             audits[0].device_name, "测试设备",
             "slash 的溯源靠设备名在账"
         );
-        assert_eq!(audits[0].session_id, "sess_a");
+        assert_eq!(audits[0].session_id, "sess_slash_bare");
         assert_eq!(
             audits[0].summary, "/permissions",
             "摘要即裸命令原文（无签名可读）"
@@ -7263,8 +7310,232 @@ mod tests {
         assert!(body_string(r).await.contains("\"ok\":true"));
     }
 
-    /// **F03 repair② 端点映射**：运行中 claude 插队 + 屏读不可用（inject_state 的
-    /// `screen_probe` 恒 None）→ **零按键**（不得先 Esc）→ 200
+    /// **R02：`/session-queue/jump` 的 sent 落账失败必须回带 itemId 的
+    /// `unavailable{sent_persist_failed}`**（与 `/session-send` 同口径）。
+    ///
+    /// 缺陷形态：jump 路径的 `persist_sent_state` 失败经 `settle` 上抛成
+    /// `Failed(QUEUE_SENT_PERSIST_FAIL…)`，端点原样落到通用 failed 臂（无 itemId、
+    /// 前端提示可重试且不轮询）——而正文**已经写进终端**，用户既看不到那一行也拿
+    /// 不到「可能已发送，勿重发」的警示。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_on_sent_persist_failure_returns_unavailable() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 sent_at 写入（正文写入与 recovery 落库都放行）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_sent
+                     BEFORE UPDATE OF sent_at ON inject_queue
+                     WHEN NEW.sent_at IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'sent blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_jump_sentfail",
+                "claude",
+                "d",
+                "dev",
+                "插队正文已写出",
+                1000,
+            )
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_jump_sentfail", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "jump 的 sent 落账失败必须回带 itemId 的 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert_eq!(v["position"], 1, "recovery 行实时位次：{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(49u32, "插队正文已写出".to_string())],
+            "正文恰好写入一次"
+        );
+        // 行：recovery 已持久化、sent_at 未写（跨重启唯一证据）
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert_eq!(
+            row.recovery_reason.as_deref(),
+            Some(crate::inject::queue::RECOVERY_REASON_SENT_PERSIST_FAILED)
+        );
+        assert_eq!(row.sent_at, None);
+    }
+
+    /// **R02：`/session-queue/jump` 的 failed 落库失败必须回带 itemId 的
+    /// `unavailable{failed_persist_failed}`**（与 `/session-send` 同口径）。
+    ///
+    /// 缺陷形态：注入失败 → `mark_failed` 也写不进库（`QUEUE_FAILED_PERSIST_FAIL`）→
+    /// 行既没变 failed 也没变 sent，仍是 reserved/pending。端点若回通用 failed
+    /// （无 itemId、不轮询），行就永远不出现，用户无法撤回/编辑。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn session_queue_jump_on_failed_persist_failure_returns_unavailable() {
+        let fake = FakeInjector::failing("定位终端失败：模拟");
+        let store = crate::remote::pairing::DeviceStore::memory();
+        // 阻断 failed_reason 写入（行既不能变 failed，也不会变 sent）
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_failed
+                     BEFORE UPDATE OF failed_reason ON inject_queue
+                     WHEN NEW.failed_reason IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_jump_failpersist",
+                "claude",
+                "d",
+                "dev",
+                "插队失败落库也失败",
+                1000,
+            )
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_jump_failpersist", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "jump 的 failed 落库失败必须回带 itemId 的 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::REASON_FAILED_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "{body}");
+        assert_eq!(v["position"], 1, "{body}");
+        // 行仍在库里可见（未被藏成 failed）
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .expect("行保留");
+        assert_eq!(row.failed_reason, None);
+        assert_eq!(row.sent_at, None);
+    }
+
+    /// **R02：撤回被屏障保护的条目时，屏障行必须随之消失**（屏障失去对象）；
+    /// 且不得误删指向其它 item 的屏障。
+    #[tokio::test]
+    async fn session_queue_retract_clears_barrier_for_retracted_item() {
+        use crate::database::dao::inject_relay_barrier;
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_retract_bar",
+                "claude",
+                "d",
+                "dev",
+                "被屏障保护的行",
+                1000,
+            )
+        });
+        // 屏障指向该条目
+        state.store.with(|c| {
+            inject_relay_barrier::upsert_barrier_conn(
+                c,
+                "sess_retract_bar",
+                id,
+                inject_relay_barrier::PHASE_AWAITING_TURN_START,
+                10,
+                1000,
+            )
+            .unwrap()
+        });
+        // 另一个会话的屏障（指向别的 item）不得受影响
+        state.store.with(|c| {
+            inject_relay_barrier::upsert_barrier_conn(
+                c,
+                "sess_other_bar",
+                9999,
+                inject_relay_barrier::PHASE_AWAITING_TERMINAL,
+                10,
+                1000,
+            )
+            .unwrap()
+        });
+        let payload =
+            serde_json::json!({ "sessionId": "sess_retract_bar", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            state
+                .store
+                .with(|c| inject_relay_barrier::get_barrier_conn(c, "sess_retract_bar"))
+                .is_none(),
+            "被撤回条目的屏障必须删除（屏障失去对象）"
+        );
+        assert!(
+            state
+                .store
+                .with(|c| inject_relay_barrier::get_barrier_conn(c, "sess_other_bar"))
+                .is_some(),
+            "其它会话的屏障不得被误删"
+        );
+    }
+
     /// `{status:"unavailable", itemId, position, reason:"stop_unverifiable"}`；
     /// **正文零注入**、行 held（GET session-queue 仍可见且 state=held）、审计只有
     /// deferred 痕迹（不是 failed/ok）。
@@ -7449,9 +7720,12 @@ mod tests {
         assert!(fake.recorded_key_specs().is_empty());
     }
 
-    /// **F03 repair round 3 端点锁**：held 与 failed 两次 UPDATE 都失败 →
-    /// 端点必须回 failed{error}（不得报「已保留」），item 进入进程内强制 held；
-    /// 列表按 held 呈现；sweep/reconcile 不领取；显式 retract 可清。
+    /// **F03 repair round 3 端点锁 + R02 回执契约更新**：held 与 failed 两次 UPDATE
+    /// 都失败 → 端点必须回**可地址化**的 `unavailable{itemId,position,
+    /// reason:"held_persist_failed"}`（R02：三个落账失败码统一按 `/session-send`
+    /// 口径回 unavailable，旧口径的 `failed{error}` 让前端不轮询、行永远不出现），
+    /// item 进入进程内强制 held；列表按 held 呈现；sweep/reconcile 不领取；
+    /// 显式 retract 可清。
     #[tokio::test]
     async fn queue_held_double_persist_failure_forces_held_and_retract_clears() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -7508,11 +7782,17 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
-        assert!(body.contains("\"status\":\"failed\""), "{body}");
-        assert!(
-            body.contains("QUEUE_HELD_PERSIST_FAIL"),
-            "双写失败必须如实回错误：{body}"
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回可地址化 unavailable（R02 口径）：{body}"
         );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "reason 必须为 held_persist_failed：{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
         assert!(
             fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
             "零正文/零按键"
@@ -7662,8 +7942,17 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
-        assert!(body.contains("\"status\":\"failed\""), "{body}");
-        assert!(body.contains("QUEUE_SENT_PERSIST_FAIL"), "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "sent 落账失败必须回带 itemId 的 unavailable（R02 口径）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_SENT_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
         assert_eq!(
             fake.recorded(),
             vec![(30u32, "旧 held 重试正文".to_string())],
