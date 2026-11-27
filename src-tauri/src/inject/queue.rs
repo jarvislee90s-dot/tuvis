@@ -377,92 +377,77 @@ fn note_turn_running_event(
     }
 }
 
-/// 自动接力取用「当前自然终态」（修复轮次 4：**只读 DB，无内存闸门**）。
+/// 自动接力的**屏障门判定**（只读，不写任何东西；修复轮次 5 拆出）。
 ///
 /// 判定顺序：
-/// 1. 读屏障失败 → `Deferred`（不猜：把读错当「无屏障」会在重启后放过后继）；
+/// 1. 读屏障失败 → 不允许（不猜：把读错当「无屏障」会在重启后放过后继）；
 /// 2. 无屏障行 → 允许（F01「首条终态」例外：没有在途接力，可派一条）；
-/// 3. `awaiting_turn_start`（含 `committed=0`）→ `Deferred`（该条回合尚未被观察到
+/// 3. `awaiting_turn_start`（含 `committed=0`）→ 不允许（该条回合尚未被观察到
 ///    起跑；占位预写更不算）；
 /// 4. `awaiting_terminal` → 需 `committed==1` + `agent_type` 与本次条目一致 +
-///    `snapshot_ready`，三者缺一 `Deferred`；
-/// 5. 允许 → 写 `committed=0` 占位（替换旧行，单事务）；写失败 → `Deferred`（零出站）。
-fn claim_terminal_for_auto(
+///    `snapshot_ready`，三者缺一不允许。
+///
+/// **不写任何状态**：占位预写发生在 reservation 成功之后（见 `try_flush_with`），
+/// 这样 CAS 输家与所有零写入早退都不会碰屏障行。
+fn barrier_gate_allows_auto(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
     item: &QueueRow,
     snapshot_ready: bool,
 ) -> bool {
     use crate::database::dao::inject_relay_barrier::{
-        claim_barrier_placeholder_conn, COMMITTED_CONFIRMED, PHASE_AWAITING_TURN_START,
+        COMMITTED_CONFIRMED, PHASE_AWAITING_TURN_START,
     };
     let barrier = match read_barrier(st, session_id) {
         Ok(barrier) => barrier,
         Err(e) => {
-            log_barrier_error("read(auto-claim)", session_id, e);
+            log_barrier_error("read(auto-gate)", session_id, e);
             return false;
         }
     };
-    if let Some(barrier) = barrier.as_ref() {
-        if barrier.phase == PHASE_AWAITING_TURN_START {
-            log::debug!(
-                "R02 自动接力：屏障等待该条回合起跑（会话 {session_id} item={} committed={}）——本轮不派后继",
-                barrier.item_id,
-                barrier.committed
-            );
-            return false;
-        }
-        if barrier.committed != COMMITTED_CONFIRMED {
-            log::debug!(
-                "R02 自动接力：屏障未标记为已提交（committed={}，会话 {session_id} item={}）——本轮不派后继",
-                barrier.committed,
-                barrier.item_id
-            );
-            return false;
-        }
-        if barrier.agent_type != item.agent_type {
-            log::debug!(
-                "R02 自动接力：屏障归属工具（{}）与本次条目（{}）不一致（会话 {session_id}）——本轮不派后继",
-                barrier.agent_type,
-                item.agent_type
-            );
-            return false;
-        }
-        if !snapshot_ready {
-            log::debug!(
-                "R02 自动接力：屏障等待自然终态，但当前快照不能证明可接普通消息（会话 {session_id} item={}）——本轮不派后继",
-                barrier.item_id
-            );
-            return false;
-        }
+    let Some(barrier) = barrier else {
+        return true;
+    };
+    if barrier.phase == PHASE_AWAITING_TURN_START {
+        log::debug!(
+            "R02 自动接力：屏障等待该条回合起跑（会话 {session_id} item={} committed={}）——本轮不派后继",
+            barrier.item_id,
+            barrier.committed
+        );
+        return false;
     }
-    // 写占位预写（committed=0）：失败 → Deferred（零出站）
-    let claim_epoch = crate::adapter::scan_bus::scan_epoch();
-    let now = barrier_now_ms();
-    let current_boot = process_boot_id();
-    match st.store.with(|conn| {
-        claim_barrier_placeholder_conn(
-            conn,
-            session_id,
-            item.id,
-            &item.agent_type,
-            claim_epoch as i64,
-            &current_boot,
-            now,
-        )
-    }) {
-        Ok(()) => true,
-        Err(e) => {
-            log::error!(
-                "R02 接力屏障占位预写失败（会话 {session_id} item={}）：{e}——拒绝本次自动派发（零出站），等下次重试",
-                item.id
-            );
-            false
-        }
+    if barrier.committed != COMMITTED_CONFIRMED {
+        log::debug!(
+            "R02 自动接力：屏障未标记为已提交（committed={}，会话 {session_id} item={}）——本轮不派后继",
+            barrier.committed,
+            barrier.item_id
+        );
+        return false;
     }
+    if barrier.agent_type != item.agent_type {
+        log::debug!(
+            "R02 自动接力：屏障归属工具（{}）与本次条目（{}）不一致（会话 {session_id}）——本轮不派后继",
+            barrier.agent_type,
+            item.agent_type
+        );
+        return false;
+    }
+    if !snapshot_ready {
+        log::debug!(
+            "R02 自动接力：屏障等待自然终态，但当前快照不能证明可接普通消息（会话 {session_id} item={}）——本轮不派后继",
+            barrier.item_id
+        );
+        return false;
+    }
+    true
 }
 
 /// 显式派发（用户发送 / 插队）写占位预写（`committed = 0`，修复轮次 4：**只写 DB**）。
+///
+/// 显式路径不受屏障门限制，但同样要建立「本次派发的回合尚未被观察到起跑」的事实：
+/// - 本次条目可能不是队首，重启后 `next_pending_conn` 会直接返回 C —— 会话级屏障
+///   是唯一能挡住它的记录；
+/// - 正文写入成功后由 [`note_dispatch_committed`] 把它提升为 `committed=1`。/// 显式派发（用户发送 / 插队）写占位预写（`committed = 0`，修复轮次 4：**只写 DB**）。
 ///
 /// 显式路径不受屏障门限制，但同样要建立「本次派发的回合尚未被观察到起跑」的事实：
 /// - 本次条目可能不是队首，重启后 `next_pending_conn` 会直接返回 C —— 会话级屏障
@@ -517,6 +502,8 @@ fn note_dispatch_committed(
     let epoch = crate::adapter::scan_bus::scan_epoch();
     let now = barrier_now_ms();
     let current_boot = process_boot_id();
+    // 测试缝：在写库**之前**执行一次（构造「采样 → 事件到达 → 提交」的交错）
+    run_before_commit_barrier_hook();
     st.store
         .with(|conn| {
             commit_barrier_conn(
@@ -538,31 +525,74 @@ fn note_dispatch_committed(
         })
 }
 
-/// **单测用确定性故障缝（修复轮次 4）**：让**下一次** promote（占位提升）失败。
+/// **单测用确定性故障缝（修复轮次 5：按 session 绑定）**：让该会话的**下一次**
+/// promote（占位提升）失败。
 ///
-/// 为什么需要它：上一轮用「一次性 trigger」模拟 abort 的 promote 失败，但 SQLite 的
-/// `BEFORE UPDATE ... WHEN (SELECT ...) = 0` 在事务/语句预编译期求值，实际没有按预期
-/// 只挡一次（评审已证伪）。改用本缝：在 promote 调用点检查并按次清除，行为确定。
+/// 为什么按会话绑定：`cargo test` 默认多线程并行，进程级 bool 会被别的测试串用
+/// （评审 Important 3）。绑定 session_id 后，只有匹配的那一次调用消费并失败。
 ///
 /// 只影响 `promote`（`abort` 与 `settle` 共用），不影响 `claim`/`commit`。
 #[cfg(test)]
-static FAIL_NEXT_PROMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAIL_NEXT_PROMOTE_FOR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// 单测用：让下一次 promote 失败（一次性，读取即清除）。
+/// 单测用：让该会话的下一次 promote 失败（一次性，匹配即清除）。
 #[cfg(test)]
-pub(crate) fn fail_next_promote_for_test() {
-    FAIL_NEXT_PROMOTE.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn fail_next_promote_for_test(session_id: &str) {
+    *FAIL_NEXT_PROMOTE_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(session_id.to_string());
 }
 
 /// 消费一次故障缝（生产恒 false）。
-fn promote_failure_armed() -> bool {
+fn promote_failure_armed(session_id: &str) -> bool {
     #[cfg(test)]
     {
-        FAIL_NEXT_PROMOTE.swap(false, std::sync::atomic::Ordering::SeqCst)
+        let mut slot = FAIL_NEXT_PROMOTE_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_deref() == Some(session_id) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
     }
     #[cfg(not(test))]
     {
+        let _ = session_id;
         false
+    }
+}
+
+/// **单测用确定性故障缝（修复轮次 5）：在 `commit_barrier_conn` 被调用【之前】执行
+/// 一次**（用于构造「采样 epoch → 投喂运行事件 → 再写提交」的交错）。
+///
+/// 为什么必须在 DB 写之前：要复现的时序是「正文已写入、提交边界已采样，但提交写库
+/// 还没发生」——此时运行事件可能到达。若放在写之后，pending 证据已被提交消费掉，
+/// 就复现不了。
+#[cfg(test)]
+static BEFORE_COMMIT_BARRIER_WRITE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// 单测用：设置一次性「提交写库前」钩子。
+#[cfg(test)]
+pub(crate) fn set_before_commit_barrier_hook_for_test(hook: Box<dyn FnOnce() + Send>) {
+    *BEFORE_COMMIT_BARRIER_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+/// 消费「提交写库前」钩子（生产无事可做）。
+fn run_before_commit_barrier_hook() {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_COMMIT_BARRIER_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -575,7 +605,7 @@ fn promote_own_placeholder(
     item_id: i64,
     epoch: u64,
 ) -> rusqlite::Result<bool> {
-    if promote_failure_armed() {
+    if promote_failure_armed(session_id) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     crate::database::dao::inject_relay_barrier::promote_own_placeholder_conn(
@@ -679,6 +709,14 @@ fn event_is_after_dispatch(
     let Some(barrier) = barrier else {
         return true;
     };
+    // **修复轮次 5（Minor）：有屏障（含异代）时 epoch 0 一律 false**——0 = 无纪元
+    // 证据，不能当「晚于边界」。
+    if event_scan_epoch == 0 {
+        log::debug!(
+            "R02 自动接力：屏障存在但事件无扫描纪元（会话 {session_id}）——可输入事件不入批"
+        );
+        return false;
+    }
     if barrier.committed != crate::database::dao::inject_relay_barrier::COMMITTED_CONFIRMED {
         log::debug!(
             "R02 自动接力：屏障未提交（committed={}，会话 {session_id}）——可输入事件不入批",
@@ -686,8 +724,7 @@ fn event_is_after_dispatch(
         );
         return false;
     }
-    let same_boot = barrier.boot_id == process_boot_id();
-    if !same_boot {
+    if barrier.boot_id != process_boot_id() {
         return true;
     }
     event_scan_epoch > barrier.dispatch_scan_epoch.max(0) as u64
@@ -1047,6 +1084,15 @@ pub(crate) fn try_flush_with(
     //
     // 显式动作（用户发送/插队）**不受闸门限制**（用户意图 ≠ 自动接力），但同样
     // 占位当前终态，防止其后的自动唤醒路径在同一终态上再派后继。
+    // **R02 修复轮次 5（Important 2）：屏障门判定 / 预写全部移到 reservation 之后。**
+    //
+    // 为什么：预写屏障（committed=0）会覆盖该会话的屏障行。若放在 reservation 之前，
+    // CAS 输家（未占到行）也会覆盖掉赢家刚写的屏障（把 phase 重置成
+    // awaiting_turn_start），或者在没有 token 的早退路径上留下「本次从未派发」的屏障。
+    // 移到 `reserve_dispatch_item` 成功之后 → CAS 输家零副作用。
+    //
+    // 此处只保留「不写任何东西」的只读判据：自动接力必须先通过 DB 屏障门（否则
+    // 根本不该去认领），显式动作不受限制。
     if auto_relay {
         if dialog_blocks_auto_relay(st, &session) {
             log::info!(
@@ -1062,23 +1108,12 @@ pub(crate) fn try_flush_with(
         // snapshot_ready 恒 true——保留显式构造（判据与屏障语义对齐，未来若放开
         // 运行中自动路径不会被静默绕过）。
         let snapshot_ready = is_input_ready(&session.status) && !is_running(&session.status);
-        if !claim_terminal_for_auto(st, &item.session_id, item, snapshot_ready) {
+        if !barrier_gate_allows_auto(st, &item.session_id, item, snapshot_ready) {
             log::debug!(
-                "D23 自动接力：当前自然终态已派发过一条（会话 {}）——等其开启的回合结束再派后继",
+                "D23 自动接力：屏障不允许派后继（会话 {}）——等其开启的回合结束",
                 item.session_id
             );
             return (FlushOutcome::Deferred, None);
-        }
-    } else {
-        // R02 修复轮次 2（Critical）：显式路径也要预写占位（committed=0）。
-        // 预写失败 → **零出站**，行保留（`Held(barrier_persist_failed)`，端点回
-        // unavailable 且前端映射 unknown/held 由 reason 决定）。不能只靠进程内闸门：
-        // 本次条目可能不是队首，重启后 `next_pending_conn` 会直接返回 C 并派出去。
-        if !note_dispatch_started(st, &item.session_id, item) {
-            return (
-                FlushOutcome::Held(HELD_REASON_BARRIER_PERSIST_FAILED.to_string()),
-                None,
-            );
         }
     }
     // RAII 收口（review 修复轮次 5）：从 claim/占位成功起覆盖本函数全部返回路径。
@@ -1227,6 +1262,17 @@ pub(crate) fn try_flush_with(
         // 认领成功：token 交给调用方 → settle 用它做所有权条件
         Ok(Some(token)) => token,
     };
+    // **R02 修复轮次 5：占位预写在 reservation 成功之后、第一次终端写入之前。**
+    // 预写失败 → 释放本次占位（带 token 条件，不影响他人）并零出站。
+    if !note_dispatch_started(st, &item.session_id, item) {
+        let _ = st.store.with(|conn| {
+            inject_queue::release_dispatch_reserved_conn(conn, item.id, &dispatch_token)
+        });
+        return (
+            FlushOutcome::Held(HELD_REASON_BARRIER_PERSIST_FAILED.to_string()),
+            None,
+        );
+    }
     if esc_first {
         // ===== F03 repair round 2：barrier 在 **Stopped 之后**采样 =====
         //
@@ -1870,13 +1916,11 @@ pub(crate) fn settle(
     // - abort 的写失败由这里兜底（不再依赖 abort 的 UPDATE 成功）；
     // - 不存在「永不可推进的 committed=0」导致会话永久停滞。
     //
-    // **只在本次真的拥有该占位时做**（`reserved_token.is_some()` = R01 CAS 认领成功；
-    // item.id 由 DAO 的 `item_id = ?` 条件再校一次）：claim 输家（`None`）一律不动，
-    // 绝不改他人占位。
-    let finalize_own_placeholder = |conn: &rusqlite::Connection, token: Option<&str>| {
-        if token.is_none() {
-            return;
-        }
+    // **修复轮次 5：不再要求 token**。这三类 outcome 都**不可能**有正文写入
+    // （正文已写入只有 `Sent`/`Submitted`/`HeldReserved`），因此把该会话指向本行的
+    // `committed=0` 占位提升为已消费是安全的。DAO 侧 `item_id = ? AND committed = 0`
+    // 条件保证幂等，也不会碰已提交/他人条目。
+    let finalize_own_placeholder = |conn: &rusqlite::Connection| {
         let settle_epoch = crate::adapter::scan_bus::scan_epoch();
         match promote_own_placeholder(conn, &item.session_id, item.id, settle_epoch) {
             Ok(true) => log::debug!(
@@ -1906,7 +1950,7 @@ pub(crate) fn settle(
                 // 释放失败/不属于本次 → 行保持 reserved（保守：不可自动重领），只记日志
                 let _ = inject_queue::release_dispatch_reserved_conn(conn, item.id, token);
             }
-            finalize_own_placeholder(conn, reserved_token);
+            finalize_own_placeholder(conn);
             Ok(())
         }
         FlushOutcome::Held(reason) => {
@@ -1997,7 +2041,7 @@ pub(crate) fn settle(
                 }
             }
             clear_forced_held_item(st, item.id);
-            finalize_own_placeholder(conn, reserved_token);
+            finalize_own_placeholder(conn);
             audit(
                 conn,
                 if jump { "jump" } else { "flush" },
@@ -2061,7 +2105,7 @@ pub(crate) fn settle(
             // HeldReserved 不走本分支）→ 把这次终态标记为已消费是安全的，并让后续
             // 真实起跑事件能推进它（可恢复，不永久停滞）。带所有权条件
             // （见 `finalize_own_placeholder`）。
-            finalize_own_placeholder(conn, reserved_token);
+            finalize_own_placeholder(conn);
             audit(conn, "fail", &format!("failed:{e}"));
             Err(e)
         }
@@ -8426,10 +8470,12 @@ mod tests {
         let st = std::sync::Arc::new(st_plain);
         let id = store.with(|c| enq(c, "s-r02claimfail", "占位预写会失败"));
 
+        // 修复轮次 5：预写移到 reservation 之后 → 失败时回 `Held(barrier_persist_failed)`
+        // 并释放本次占位（行回到 pending）。关键是**零出站**，并且不留下屏障行。
         assert_eq!(
             flush_one_auto(&st, "s-r02claimfail"),
-            FlushOutcome::Deferred,
-            "预写失败必须 Deferred（不得出站）"
+            FlushOutcome::Held(HELD_REASON_BARRIER_PERSIST_FAILED.to_string()),
+            "预写失败必须非消费回执（不得出站）"
         );
         assert!(
             fake.recorded().is_empty(),
@@ -8441,10 +8487,16 @@ mod tests {
         assert_eq!(row.sent_at, None);
         assert_eq!(row.failed_reason, None);
         assert_eq!(row.dispatch_reserved_at, None);
+        // settle 把 Held 落成 held_reason → 行退出 pending 但**仍可见**（用户可重试/撤回）
         assert_eq!(
-            pending_contents(&st, "s-r02claimfail"),
+            visible_contents(&st, "s-r02claimfail"),
             vec!["占位预写会失败".to_string()],
-            "行仍留队等下次重试"
+            "行仍可见（held），可显式重试"
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-r02claimfail", "占位预写会失败").as_deref(),
+            Some(HELD_REASON_BARRIER_PERSIST_FAILED),
+            "held 原因必须是 barrier_persist_failed"
         );
         // 修复轮次 4：预写失败 → 无屏障行（DB 是唯一权威；不存在「只写了内存」）
         assert!(
@@ -9347,7 +9399,7 @@ mod tests {
 
         // ① abort 的 promote 被故障缝挡住 → 屏障仍 committed=0
         crate::adapter::scan_bus::set_scan_epoch_for_test(11);
-        fail_next_promote_for_test();
+        fail_next_promote_for_test("s-r4abort");
         note_dispatch_aborted(&st, "s-r4abort", id);
         let after_abort = barrier_of(&st, "s-r4abort").expect("屏障保留");
         assert_eq!(
@@ -9539,7 +9591,7 @@ mod tests {
             .expect("B 行必须可取");
 
         // abort 的 promote 被故障缝挡住（模拟「abort 写失败」）
-        fail_next_promote_for_test();
+        fail_next_promote_for_test("s-r4held");
         let outcome = flush_given_if_visible_confirmed(st.as_ref(), &b_item, true, true);
         assert_eq!(
             outcome,
@@ -9587,6 +9639,253 @@ mod tests {
             fake.recorded(),
             vec![(2742u32, "C 后继".to_string())],
             "Held 收口 + 显式撤回后 C 恰派一次"
+        );
+    }
+
+    /// **R02-轮5-1（Important 1）：提交写库前到达的起跑证据必须保留**。
+    ///
+    /// 交错（用 `set_before_commit_barrier_hook_for_test`）：
+    /// 1. 派发 B，提交边界采样到 epoch 10；
+    /// 2. **写库之前**投喂 epoch 11 的运行事件（正文写入期间新扫描已看到起跑）→ 该证据
+    ///    只能记进 `pending_turn_epoch`（此时 `committed=0`，不能推进 phase）；
+    /// 3. 提交写库 → 因 `pending(11) > commit(10)` → 初始 phase 直接
+    ///    `awaiting_terminal`；
+    /// 4. epoch 12 终态 → C 派一次（不得卡死）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r02_round5_pending_turn_evidence_survives_commit_window() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
+
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let b_id = store.with(|c| enq(c, "s-r5pending", "B 正文写入中"));
+        let _c_id = store.with(|c| enq(c, "s-r5pending", "C 后继"));
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r5pending", SessionStatus::Waiting, 2750)]);
+        let mut st_plain = state_full_plain(live.clone(), fake.clone());
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+
+        // 提交写库**之前**：模拟「正文写入期间扫描看到该条回合起跑」——直接调事件
+        // 消费路径的同一 DAO（hook 是同步闭包，不能 await 整个 batch）。
+        let hook_st = st.clone();
+        set_before_commit_barrier_hook_for_test(Box::new(move || {
+            crate::adapter::scan_bus::set_scan_epoch_for_test(11);
+            let now = barrier_now_ms();
+            let boot = process_boot_id();
+            let advanced = hook_st.store.with(|c| {
+                barrier::mark_barrier_turn_started_conn(c, "s-r5pending", "claude", 11, &boot, now)
+            });
+            assert!(
+                matches!(advanced, Ok(true)),
+                "提交前的起跑证据必须被记入 pending_turn_epoch（实际 {advanced:?}）"
+            );
+            // 该证据不得推进 phase（committed 仍是 0）
+            let inflight = hook_st
+                .store
+                .with(|c| barrier::try_get_barrier_conn(c, "s-r5pending").unwrap())
+                .expect("屏障仍在");
+            assert_eq!(inflight.pending_turn_epoch, Some(11));
+            assert_eq!(inflight.phase, barrier::PHASE_AWAITING_TURN_START);
+            assert_eq!(inflight.committed, barrier::COMMITTED_PLACEHOLDER);
+        }));
+
+        // 显式派发 B：采样 epoch 10 → 钩子投喂 event 11 → 写提交
+        assert_eq!(flush_one(&st, "s-r5pending", false), FlushOutcome::Sent);
+        assert_eq!(fake.recorded(), vec![(2750u32, "B 正文写入中".to_string())]);
+        let committed = barrier_of(&st, "s-r5pending").expect("屏障必须已提交");
+        assert_eq!(committed.item_id, b_id);
+        assert_eq!(committed.committed, barrier::COMMITTED_CONFIRMED);
+        assert_eq!(committed.dispatch_scan_epoch, 10, "边界仍是提交采样值");
+        assert_eq!(
+            committed.phase,
+            barrier::PHASE_AWAITING_TERMINAL,
+            "提交前到达的起跑证据（11 > 10）必须让初始 phase 直接是 awaiting_terminal"
+        );
+        assert_eq!(
+            committed.pending_turn_epoch, None,
+            "提交消费证据后必须清空 pending_turn_epoch"
+        );
+
+        // epoch 12 终态 → C 派一次（不卡死）
+        set_status(&live, "s-r5pending", SessionStatus::Waiting);
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        feed_events(
+            &st,
+            vec![transition("s-r5pending", "processing", "waiting", 0, 12)],
+        )
+        .await;
+        assert_eq!(
+            fake.recorded(),
+            vec![
+                (2750u32, "B 正文写入中".to_string()),
+                (2750u32, "C 后继".to_string())
+            ],
+            "证据保留后终态事件必须让 C 派一次"
+        );
+    }
+
+    /// **R02-轮5-2（Important 2）：CAS 输家前后屏障行完全不变**。
+    ///
+    /// 形态：会话已有提交过的屏障（指向 B）。C 行被另一写者占位（`dispatch_reserved_at`
+    /// 非空）→ 本次 `reserve_dispatch_item` 返回 None（CAS 输家）→ 必须零出站、
+    /// **不预写屏障**（屏障必须仍指向 B、仍是 committed=1、相位未变）。
+    #[test]
+    fn r02_round5_cas_loser_leaves_barrier_untouched() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r5cas", SessionStatus::Waiting, 2751)]);
+        let mut st_plain = state_full_plain(live, fake.clone());
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        let b_id = store.with(|c| enq(c, "s-r5cas", "B 已派"));
+        let c_id = store.with(|c| enq(c, "s-r5cas", "C 已被他人占位"));
+        // B 已 sent（退出 pending），C 被另一写者占位
+        store
+            .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
+            .unwrap();
+        assert!(store
+            .with(|c| inject_queue::claim_dispatch_reserved_conn(c, c_id, 2000))
+            .unwrap()
+            .is_some());
+        // 已有提交过的屏障（指向 B，awaiting_terminal）
+        store
+            .with(|c| {
+                barrier::claim_barrier_placeholder_conn(
+                    c, "s-r5cas", b_id, "claude", 10, "boot-A", 1000,
+                )?;
+                barrier::commit_barrier_conn(c, "s-r5cas", b_id, "claude", 10, "boot-A", 1100)
+            })
+            .unwrap();
+        store
+            .with(|c| {
+                c.execute(
+                    "UPDATE inject_relay_barriers SET phase = ?1 WHERE session_id = 's-r5cas'",
+                    [barrier::PHASE_AWAITING_TERMINAL],
+                )
+            })
+            .unwrap();
+        let before = barrier_of(&st, "s-r5cas").expect("屏障存在");
+
+        // 自动路径：队首 C 已被占位 → next_pending_conn 直接 None（更早返回）；
+        // 显式路径：jump C 会走 flush_given → reserve CAS 输家。
+        let c_item = store
+            .with(|c| inject_queue::get_conn(c, c_id))
+            .expect("C 行可取");
+        assert_eq!(
+            flush_given_if_visible_confirmed(st.as_ref(), &c_item, true, false),
+            FlushOutcome::Held(RESERVED_REASON_DISPATCH_RESERVED.to_string()),
+            "CAS 输家必须让位（零正文）"
+        );
+        assert!(fake.recorded().is_empty(), "零出站");
+        let after = barrier_of(&st, "s-r5cas").expect("屏障必须仍在");
+        assert_eq!(after, before, "CAS 输家前后屏障行必须完全一致");
+        assert_eq!(after.item_id, b_id, "屏障仍指向 B（未被 C 覆盖）");
+        assert_eq!(after.phase, barrier::PHASE_AWAITING_TERMINAL);
+        assert_eq!(after.committed, barrier::COMMITTED_CONFIRMED);
+    }
+
+    /// **R02-轮5-3（Important 2）：jump 非队首 + 未确认打断 Held；abort promote 被阻断
+    /// → settle 后 committed=1（可推进），不永久停滞**。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r02_round5_held_non_head_promotes_even_when_abort_write_fails() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(10);
+
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let b_id = store.with(|c| enq(c, "s-r5nonhead", "B 非队首被 jump"));
+        let _c_id = store.with(|c| enq(c, "s-r5nonhead", "C 队首"));
+        // 运行中 claude + 有屏读 + 已确认打断 + Esc 写入失败 → Held(esc_write_failed)，
+        // 零正文。选这条而非 interrupt_not_confirmed：后者在 reservation **之前**早退，
+        // 不会建立屏障（本用例要覆盖「已写占位后的 Held」）。
+        let fake = FakeInjector::failing_key("esc");
+        let live = live_sessions(vec![sess("s-r5nonhead", SessionStatus::Processing, 2752)]);
+        let mut st_plain = state_full(
+            live.clone(),
+            fake.clone(),
+            std::sync::Arc::new(|_, _, _| true),
+            std::sync::Arc::new(|_, _| None),
+        );
+        st_plain.screen_probe = std::sync::Arc::new(|_, _| Some(vec!["  idle".to_string()]));
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        let b_item = store
+            .with(|c| inject_queue::get_conn(c, b_id))
+            .expect("B 行可取");
+
+        // abort 的 promote 被（按会话绑定的）故障缝挡住
+        fail_next_promote_for_test("s-r5nonhead");
+        let outcome = flush_given_if_visible_confirmed(st.as_ref(), &b_item, true, true);
+        assert_eq!(
+            outcome,
+            FlushOutcome::Held(HELD_REASON_ESC_WRITE_FAILED.to_string()),
+            "Esc 写入失败必须零正文 Held"
+        );
+        assert!(fake.recorded().is_empty(), "零正文");
+
+        // settle 的 Held 分支补 promote（不要求 token）→ committed=1，可被推进
+        let promoted = barrier_of(&st, "s-r5nonhead").expect("屏障必须保留");
+        assert_eq!(promoted.item_id, b_id, "屏障指向本次条目 B");
+        assert_eq!(
+            promoted.committed,
+            barrier::COMMITTED_CONFIRMED,
+            "settle 必须补提升（不永久停滞）"
+        );
+        // 真实起跑事件可推进
+        crate::adapter::scan_bus::set_scan_epoch_for_test(11);
+        feed_events(
+            &st,
+            vec![transition("s-r5nonhead", "waiting", "processing", 0, 11)],
+        )
+        .await;
+        assert_eq!(
+            gate_phase(&st, "s-r5nonhead").as_deref(),
+            Some(barrier::PHASE_AWAITING_TERMINAL),
+            "补提升后屏障可被真实起跑事件推进"
+        );
+    }
+
+    /// **R02-轮5-4（Minor）：有屏障（含异代）时 `event_scan_epoch == 0` 一律 false**。
+    #[test]
+    fn r02_round5_zero_epoch_rejected_even_across_boot() {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess("s-r5zero", SessionStatus::Waiting, 2753)]);
+        let mut st_plain = state_full_plain(live, fake);
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        // 异代屏障（boot-A），当前 boot 是别代
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-B");
+        store
+            .with(|c| {
+                barrier::upsert_barrier_conn(
+                    c,
+                    "s-r5zero",
+                    1,
+                    barrier::PHASE_AWAITING_TERMINAL,
+                    10,
+                    "claude",
+                    "boot-A",
+                    barrier::COMMITTED_CONFIRMED,
+                    1000,
+                )
+            })
+            .unwrap();
+        assert!(
+            !event_is_after_dispatch(&st, "s-r5zero", 0),
+            "异代屏障下 epoch 0 也必须拒绝（0 = 无纪元证据）"
+        );
+        assert!(
+            event_is_after_dispatch(&st, "s-r5zero", 1),
+            "异代下非零纪元仍可放行（任意扫描都晚于旧进程）"
         );
     }
 

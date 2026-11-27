@@ -68,12 +68,14 @@ pub struct RelayBarrier {
     pub boot_id: String,
     /// [`COMMITTED_PLACEHOLDER`] = 占位预写；[`COMMITTED_CONFIRMED`] = 正文已提交
     pub committed: i64,
+    /// 「正文提交之前」观测到的回合起跑证据（扫描纪元）。提交时决定初始 phase 后清空
+    /// （见 [`commit_barrier_conn`]）。`None` = 尚无提交前证据。
+    pub pending_turn_epoch: Option<i64>,
     /// 最后写入的墙钟毫秒（只作运维观察）
     pub updated_at: i64,
 }
 
-const COLS: &str =
-    "session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, updated_at";
+const COLS: &str = "session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, pending_turn_epoch, updated_at";
 
 fn row_to_barrier(row: &rusqlite::Row) -> rusqlite::Result<RelayBarrier> {
     Ok(RelayBarrier {
@@ -84,7 +86,8 @@ fn row_to_barrier(row: &rusqlite::Row) -> rusqlite::Result<RelayBarrier> {
         agent_type: row.get(4)?,
         boot_id: row.get(5)?,
         committed: row.get(6)?,
-        updated_at: row.get(7)?,
+        pending_turn_epoch: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
@@ -148,8 +151,8 @@ pub fn upsert_barrier_conn(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO inject_relay_barriers
-             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, pending_turn_epoch, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
          ON CONFLICT(session_id) DO UPDATE SET
              item_id = excluded.item_id,
              phase = excluded.phase,
@@ -197,8 +200,8 @@ pub fn claim_barrier_placeholder_conn(
     )?;
     tx.execute(
         "INSERT INTO inject_relay_barriers
-             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, pending_turn_epoch, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
         params![
             session_id,
             item_id,
@@ -228,10 +231,30 @@ pub fn commit_barrier_conn(
     boot_id: &str,
     updated_at: i64,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    // **修复轮次 5（Important 1）：同一事务里读「提交前起跑证据」→ 决定初始 phase。**
+    //
+    // `pending_turn_epoch > commit_epoch` 表示该条回合在正文提交**之前**就已经起跑
+    // （提交前观测到、且比提交时刻的扫描边界更晚）→ 直接落 `awaiting_terminal`
+    // （不必再等一个「提交之后」的运行事件，否则可能永远等不到 → 卡死）。
+    // 随后清空 `pending_turn_epoch`（证据已消费）。
+    let tx = conn.unchecked_transaction()?;
+    let pending: Option<i64> = tx
+        .query_row(
+            "SELECT pending_turn_epoch FROM inject_relay_barriers WHERE session_id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let phase = if pending.unwrap_or(0) > dispatch_scan_epoch {
+        PHASE_AWAITING_TERMINAL
+    } else {
+        PHASE_AWAITING_TURN_START
+    };
+    tx.execute(
         "INSERT INTO inject_relay_barriers
-             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, pending_turn_epoch, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
          ON CONFLICT(session_id) DO UPDATE SET
              item_id = excluded.item_id,
              phase = excluded.phase,
@@ -239,11 +262,12 @@ pub fn commit_barrier_conn(
              agent_type = excluded.agent_type,
              boot_id = excluded.boot_id,
              committed = excluded.committed,
+             pending_turn_epoch = NULL,
              updated_at = excluded.updated_at",
         params![
             session_id,
             item_id,
-            PHASE_AWAITING_TURN_START,
+            phase,
             dispatch_scan_epoch,
             agent_type,
             boot_id,
@@ -251,7 +275,7 @@ pub fn commit_barrier_conn(
             updated_at
         ],
     )?;
-    Ok(())
+    tx.commit()
 }
 
 /// **条件推进**：把 `awaiting_turn_start`（且 `committed = 1`、`agent_type` 匹配）的
@@ -272,6 +296,28 @@ pub fn mark_barrier_turn_started_conn(
     current_boot_id: &str,
     updated_at: i64,
 ) -> rusqlite::Result<bool> {
+    // **修复轮次 5（Important 1）：`committed = 0` 时只记证据，不推进 phase。**
+    //
+    // 形态：正文写入可能耗时（Esc + 等停 + 注入），期间新扫描已看到该条回合起跑。
+    // 若不记下来，提交后屏障只知道「提交时刻」，这条真实起跑证据就丢了 → 屏障停在
+    // awaiting_turn_start，后继永久卡死（评审 Important 1）。
+    // 记进 `pending_turn_epoch`（取最大值），由 `commit_barrier_conn` 在**同一事务**
+    // 里读出来决定初始 phase，随即清空。
+    let placeholder = conn.execute(
+        "UPDATE inject_relay_barriers
+            SET pending_turn_epoch = MAX(COALESCE(pending_turn_epoch, 0), ?2), updated_at = ?3
+          WHERE session_id = ?1
+            AND agent_type = ?4
+            AND committed = ?5
+            AND ?2 > 0",
+        params![
+            session_id,
+            event_scan_epoch,
+            updated_at,
+            agent_type,
+            COMMITTED_PLACEHOLDER
+        ],
+    )?;
     let affected = conn.execute(
         "UPDATE inject_relay_barriers
             SET phase = ?2, updated_at = ?3
@@ -291,7 +337,8 @@ pub fn mark_barrier_turn_started_conn(
             event_scan_epoch
         ],
     )?;
-    Ok(affected > 0)
+    // 返回「本次是否有实质推进或记录」——两段任一命中即为 true（调用方只看日志）。
+    Ok(affected > 0 || placeholder > 0)
 }
 
 /// **把本次 claim 的占位提升为「已消费」**（修复轮次 3）：`committed: 0 → 1`，
@@ -462,31 +509,38 @@ mod tests {
     #[test]
     fn advance_requires_committed_agent_match_and_epoch() {
         let c = mem();
-        // 占位预写（committed=0）不得被推进，任何 boot 都不行
+        // 占位预写（committed=0）**不得推进 phase**（任何 boot 都不行）；修复轮次 5 起
+        // 该事件会被记进 `pending_turn_epoch`（返回值 true = 记录了证据），故这里断言
+        // 的是「phase 未变」而不是返回值。
         claim_barrier_placeholder_conn(&c, "s1", 7, "claude", 10, "boot-A", 1000).unwrap();
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1500).unwrap());
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-B", 1500).unwrap());
+        mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1500).unwrap();
+        mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-B", 1500).unwrap();
+        let placeholder = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
         assert_eq!(
-            try_get_barrier_conn(&c, "s1").unwrap().unwrap().phase,
-            PHASE_AWAITING_TURN_START
+            placeholder.phase, PHASE_AWAITING_TURN_START,
+            "占位阶段永不推进 phase（只记 pending 证据）"
         );
+        assert_eq!(placeholder.committed, COMMITTED_PLACEHOLDER);
 
-        // 提交后可推进；同代仍需 epoch 严格更大
-        commit_barrier_conn(&c, "s1", 7, "claude", 10, "boot-A", 1100).unwrap();
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "claude", 10, "boot-A", 1500).unwrap());
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "claude", 9, "boot-A", 1500).unwrap());
+        // 提交后可推进；同代仍需 epoch 严格更大。
+        // 换一个**没有提交前证据**的会话（s1 已有 pending=11，提交会直接落
+        // awaiting_terminal——见 `commit_uses_pending_epoch_to_choose_initial_phase`）。
+        claim_barrier_placeholder_conn(&c, "s2", 8, "claude", 10, "boot-A", 1000).unwrap();
+        commit_barrier_conn(&c, "s2", 8, "claude", 10, "boot-A", 1100).unwrap();
+        assert!(!mark_barrier_turn_started_conn(&c, "s2", "claude", 10, "boot-A", 1500).unwrap());
+        assert!(!mark_barrier_turn_started_conn(&c, "s2", "claude", 9, "boot-A", 1500).unwrap());
         // 工具不匹配 → 不推进（同 session_id 不同工具的事件）
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "codex", 99, "boot-A", 1500).unwrap());
-        assert!(mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1500).unwrap());
-        let b = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
+        assert!(!mark_barrier_turn_started_conn(&c, "s2", "codex", 99, "boot-A", 1500).unwrap());
+        assert!(mark_barrier_turn_started_conn(&c, "s2", "claude", 11, "boot-A", 1500).unwrap());
+        let b = try_get_barrier_conn(&c, "s2").unwrap().unwrap();
         assert_eq!(b.phase, PHASE_AWAITING_TERMINAL);
         assert_eq!(b.dispatch_scan_epoch, 10, "边界不得被推进事件改写");
         assert_eq!(b.updated_at, 1500);
 
         // 已是 awaiting_terminal → 再次推进不生效
-        assert!(!mark_barrier_turn_started_conn(&c, "s1", "claude", 12, "boot-A", 1600).unwrap());
+        assert!(!mark_barrier_turn_started_conn(&c, "s2", "claude", 12, "boot-A", 1600).unwrap());
         assert_eq!(
-            try_get_barrier_conn(&c, "s1").unwrap().unwrap().updated_at,
+            try_get_barrier_conn(&c, "s2").unwrap().unwrap().updated_at,
             1500
         );
         // 无屏障的会话 → 不建行
@@ -560,6 +614,97 @@ mod tests {
         // 行不存在 → false，屏障不动
         assert!(!retract_with_barrier_conn(&c, "s1", 123456).unwrap());
         assert!(get_barrier_conn(&c, "s1").is_some());
+    }
+
+    /// **修复轮次 5（Important 1）：`committed=0` 时推进只记 `pending_turn_epoch`**，
+    /// 不改 phase；取最大值（重复/更旧的事件不倒退）。
+    #[test]
+    fn advance_on_placeholder_records_pending_epoch_only() {
+        let c = mem();
+        claim_barrier_placeholder_conn(&c, "s1", 7, "claude", 10, "boot-A", 1000).unwrap();
+        assert!(mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1500).unwrap());
+        let b = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
+        assert_eq!(b.pending_turn_epoch, Some(11), "证据必须记入 pending");
+        assert_eq!(b.phase, PHASE_AWAITING_TURN_START, "占位阶段不得推进 phase");
+        assert_eq!(b.committed, COMMITTED_PLACEHOLDER);
+
+        // 更旧的证据不倒退
+        assert!(mark_barrier_turn_started_conn(&c, "s1", "claude", 9, "boot-A", 1600).unwrap());
+        assert_eq!(
+            try_get_barrier_conn(&c, "s1")
+                .unwrap()
+                .unwrap()
+                .pending_turn_epoch,
+            Some(11),
+            "pending 取最大值"
+        );
+        // 工具不匹配 → 不记录
+        assert!(!mark_barrier_turn_started_conn(&c, "s1", "codex", 20, "boot-A", 1700).unwrap());
+        assert_eq!(
+            try_get_barrier_conn(&c, "s1")
+                .unwrap()
+                .unwrap()
+                .pending_turn_epoch,
+            Some(11)
+        );
+    }
+
+    /// **修复轮次 5：提交时若 `pending_turn_epoch > commit_epoch` → 初始 phase 直接
+    /// `awaiting_terminal`，并清空 pending**；否则仍 `awaiting_turn_start`。
+    #[test]
+    fn commit_uses_pending_epoch_to_choose_initial_phase() {
+        // ① pending(11) > commit(10) → awaiting_terminal
+        let c = mem();
+        claim_barrier_placeholder_conn(&c, "s1", 7, "claude", 10, "boot-A", 1000).unwrap();
+        mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1100).unwrap();
+        commit_barrier_conn(&c, "s1", 7, "claude", 10, "boot-A", 1200).unwrap();
+        let b = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
+        assert_eq!(
+            b.phase, PHASE_AWAITING_TERMINAL,
+            "提交前到达的起跑证据必须让初始 phase 直接是 awaiting_terminal"
+        );
+        assert_eq!(b.pending_turn_epoch, None, "证据消费后必须清空");
+        assert_eq!(b.committed, COMMITTED_CONFIRMED);
+        assert_eq!(b.dispatch_scan_epoch, 10, "边界仍是提交采样值");
+
+        // ② 无 pending → awaiting_turn_start
+        let c2 = mem();
+        claim_barrier_placeholder_conn(&c2, "s2", 9, "claude", 10, "boot-A", 1000).unwrap();
+        commit_barrier_conn(&c2, "s2", 9, "claude", 10, "boot-A", 1200).unwrap();
+        assert_eq!(
+            try_get_barrier_conn(&c2, "s2").unwrap().unwrap().phase,
+            PHASE_AWAITING_TURN_START
+        );
+
+        // ③ pending(10) 不 > commit(10) → awaiting_turn_start（严格大于才提前）
+        let c3 = mem();
+        claim_barrier_placeholder_conn(&c3, "s3", 11, "claude", 10, "boot-A", 1000).unwrap();
+        mark_barrier_turn_started_conn(&c3, "s3", "claude", 10, "boot-A", 1100).unwrap();
+        commit_barrier_conn(&c3, "s3", 11, "claude", 10, "boot-A", 1200).unwrap();
+        assert_eq!(
+            try_get_barrier_conn(&c3, "s3").unwrap().unwrap().phase,
+            PHASE_AWAITING_TURN_START,
+            "pending == commit 不提前（严格大于）"
+        );
+    }
+
+    /// **修复轮次 5：claim 预写会清空上一轮的 `pending_turn_epoch`**（新派发不继承旧证据）。
+    #[test]
+    fn claim_clears_stale_pending_epoch() {
+        let c = mem();
+        claim_barrier_placeholder_conn(&c, "s1", 7, "claude", 10, "boot-A", 1000).unwrap();
+        mark_barrier_turn_started_conn(&c, "s1", "claude", 11, "boot-A", 1100).unwrap();
+        assert_eq!(
+            try_get_barrier_conn(&c, "s1")
+                .unwrap()
+                .unwrap()
+                .pending_turn_epoch,
+            Some(11)
+        );
+        claim_barrier_placeholder_conn(&c, "s1", 9, "claude", 20, "boot-A", 1300).unwrap();
+        let b = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
+        assert_eq!(b.item_id, 9);
+        assert_eq!(b.pending_turn_epoch, None, "新派发不得继承旧证据");
     }
 
     /// CHECK 约束挡住非法 phase（schema 防线）

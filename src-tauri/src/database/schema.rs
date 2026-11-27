@@ -217,6 +217,12 @@ pub fn init(conn: &Connection) {
             agent_type          TEXT NOT NULL,
             boot_id             TEXT NOT NULL,
             committed           INTEGER NOT NULL DEFAULT 0,
+            -- pending_turn_epoch = 「正文提交之前」就已观测到的回合起跑证据（扫描纪元）。
+            -- 为什么需要：显式/自动派发的正文写入可能耗时（Esc + 等停 + 注入），
+            -- 期间新扫描已经看到该条回合起跑。若只记录「提交之后」的事件，这条证据就
+            -- 丢了，屏障会停在 awaiting_turn_start → 后继永久卡死。提交时用它决定
+            -- 初始 phase 并立即清空（见 `commit_barrier_conn`）。
+            pending_turn_epoch   INTEGER,
             updated_at          INTEGER NOT NULL
         );
         -- ===== Codex Desktop IPC：持久动作账本 =====

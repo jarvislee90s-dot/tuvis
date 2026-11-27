@@ -319,6 +319,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
              agent_type          TEXT NOT NULL,
              boot_id             TEXT NOT NULL,
              committed           INTEGER NOT NULL DEFAULT 0,
+             pending_turn_epoch   INTEGER,
              updated_at          INTEGER NOT NULL
          );",
     )
@@ -344,6 +345,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             (
                 "committed",
                 "ALTER TABLE inject_relay_barriers ADD COLUMN committed INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "pending_turn_epoch",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN pending_turn_epoch INTEGER",
             ),
         ] {
             if !column_exists(conn, "inject_relay_barriers", column) {
