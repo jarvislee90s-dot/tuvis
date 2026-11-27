@@ -1977,6 +1977,7 @@ mod tests {
                 flap_from_subagent_activity: false,
                 ts: 42,
                 scan_epoch: 3,
+                source_pid: 0,
             })
             .unwrap();
         let second = next_frame(&mut body).await;

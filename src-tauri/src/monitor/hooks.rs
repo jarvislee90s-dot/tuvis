@@ -1509,6 +1509,39 @@ mod event_channel_tests {
         assert!(!m.contains_key("0f1e2d3c-4b5a"));
     }
 
+    /// **R03-4（Major B）契约锁：Claude 自动接力的 Stop 窗口 = 30s TTL 内被扫描观察到。**
+    ///
+    /// 生产路径（`read_hook_events`）只放行 `now - ts < 30` 的事件——**没有**跨扫描
+    /// 保留旧 Stop 记忆的机制。因此「Claude 自动接力」的可用窗口就是「Stop 落盘后
+    /// 30s 内的某次扫描恰好看到它」；超出窗口（无论 grace 是否已过期）→ 该轮没有完成
+    /// 证据 → 自动接力停用（`turn_termination` 保持 `Unknown`）。
+    ///
+    /// 本用例是**生产读侧**的直接证据：同一份目录里，`now - 1` 的 Stop 被读出、
+    /// `now - 60` 的 Stop 被丢弃。
+    #[test]
+    fn r03r4_claude_stop_telemetry_window_is_thirty_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let write = |name: &str, age: i64| {
+            let body = format!(
+                r#"{{"event":"Stop","session_id":"{name}","cwd":"/tmp","ts":{},"last_event_at":"2026-09-20T00:00:00Z"}}"#,
+                now - age
+            );
+            std::fs::write(dir.path().join(format!("{name}.json")), body).unwrap();
+        };
+        write("claude-fresh", 1);
+        write("claude-stale", 60);
+        let events = read_hook_events_from(dir.path());
+        assert!(
+            events.contains_key("claude-fresh"),
+            "TTL 内（now - 1）的 Stop 必须被生产读侧放行（自动接力窗口的下界）"
+        );
+        assert!(
+            !events.contains_key("claude-stale"),
+            "TTL 外（now - 60）的 Stop 必须被丢弃——没有跨扫描保留机制（停用面）"
+        );
+    }
+
     #[test]
     fn script_uses_session_id_key_and_has_no_marker_block() {
         // spec 改动三：hook 周期注入退役；事件键 session_id 化（脚本内容回归锁）

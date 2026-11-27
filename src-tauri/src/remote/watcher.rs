@@ -22,7 +22,7 @@ const VERSION_POLL: Duration = Duration::from_millis(500);
 /// 跃迁事件（wire 形状 = 移动端契约，评审 Important 1 修复）：字段一律 camelCase
 /// 序列化（与 Session 同款 rename_all）——Task 6 前端按 ev.sessionId / ev.agentType /
 /// ev.projectName / ev.lastMessage 读取，snake_case 会静默 undefined
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransitionEvent {
     pub session_id: String,
@@ -46,6 +46,14 @@ pub struct TransitionEvent {
     /// `#[serde(default)]` 保持 wire 兼容：消费端忽略该字段无影响。
     #[serde(default)]
     pub scan_epoch: u64,
+    /// **R03-4（Major A）：产生该跃迁的会话 pid**，与 `scan_epoch` **同源**——都在
+    /// `diff_transitions` 的同一轮迭代里从**同一份快照**的同一个 `Session` 取出。
+    ///
+    /// 语义：`0` = 无身份（手工构造 / 旧 wire 回放 / 该会话当时没有 pid）。屏障推进
+    /// 只接受 `source_pid != 0 && source_pid == barrier.target_pid`——**不得**在消费
+    /// 时另取一份快照的 pid 来「补齐」（那会让旧事件借当前 pid 推进屏障）。
+    #[serde(default)]
+    pub source_pid: u32,
 }
 
 /// 事件通道单例槽：通道全进程唯一（RemoteState 装配与扫描循环共用同一 sender）
@@ -185,6 +193,8 @@ pub fn diff_transitions(
                     flap_from_subagent_activity: c.flap_from_subagent_activity,
                     ts: now,
                     scan_epoch,
+                    // R03-4（Major A）：与 scan_epoch 同一份快照、同一个会话取 pid
+                    source_pid: c.pid,
                 })
             } else {
                 None
@@ -255,6 +265,7 @@ mod tests {
             flap_from_subagent_activity: false,
             ts: 1,
             scan_epoch: 0,
+            source_pid: 0,
         }
     }
 
@@ -443,6 +454,41 @@ mod tests {
             a.same_channel(&b),
             "event_sender 必须返回全进程唯一通道（Task 6 的 SSE 订阅依赖此不变量）"
         );
+    }
+
+    /// **R03-4（Major A）：事件 pid 与扫描纪元必须来自同一份快照。**
+    ///
+    /// `diff_transitions` 的 `curr` 就是那一份快照的数据；`source_pid` 取自同一个
+    /// `Session`，不能是另一份快照的 pid（宿主改绑时那会让旧事件借新 pid 推进屏障）。
+    #[test]
+    fn diff_stamps_source_pid_from_same_snapshot() {
+        let mut prev = session("s", SessionStatus::Idle, "p");
+        prev.pid = 991;
+        let mut curr = session("s", SessionStatus::Processing, "p");
+        curr.pid = 1234;
+        let events = diff_transitions(&[prev], &[curr], 7, 5);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].source_pid, 1234,
+            "source_pid 必须取 curr（同一份快照）里该会话的 pid"
+        );
+        // 同一时刻的 pid=0（会话在册但无存活进程）原样透传 → 消费侧据此不推进
+        let mut curr0 = session("s", SessionStatus::Processing, "p");
+        curr0.pid = 0;
+        let events = diff_transitions(&[session("s", SessionStatus::Idle, "p")], &[curr0], 7, 5);
+        assert_eq!(
+            events[0].source_pid, 0,
+            "无 pid 会话必须如实打 0（不得补猜）"
+        );
+    }
+
+    /// wire 兼容：旧事件（无 `sourcePid` 键）反序列化后为 0，而不是报错。
+    #[test]
+    fn transition_event_source_pid_defaults_to_zero_on_legacy_wire() {
+        let legacy = r#"{"sessionId":"s1","agentType":"claude","from":"idle","to":"processing","projectName":"p","lastMessage":null,"flapFromSubagentActivity":false,"ts":1,"scanEpoch":9}"#;
+        let ev: TransitionEvent = serde_json::from_str(legacy).expect("旧 wire 必须可解析");
+        assert_eq!(ev.scan_epoch, 9);
+        assert_eq!(ev.source_pid, 0, "缺失 sourcePid → 0（无身份，不推进屏障）");
     }
 
     /// 幂等启动内核（评审 Minor ③ 自愈版）：循环存活期间重复 start 必须复用既有任务、

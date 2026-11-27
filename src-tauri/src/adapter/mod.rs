@@ -211,10 +211,35 @@ fn apply_hook_event_to_session(
             };
             // 记录 grace 时间戳和时长，不直接改 status — 由 grace 判定综合决定
             grace.insert(session.pid, (event.ts, grace_secs));
-            // **R03-3（Blocker 2）：`Stop` = 宿主宣告本回合结束 → 唯一的 Claude
-            // `Completed` 来源。** 两态（grace 内保持黄 / 过期转绿）都是「回合确已
-            // 结束」，故都置 Completed；否则解析器层不再给任何完成证据。
-            session.turn_termination = crate::session::TurnTermination::Completed;
+            // **R03-4（Blocker B）：`Stop` 的完成证据只对 Claude 生效。**
+            //
+            // 为什么要按工具分：codex 自己也注册 `Stop` hook，而 codex 的 rollout/
+            // thread 已给出权威的 `Aborted`/`Failed`。无条件把 Stop 当完成会把这些
+            // 原生结论覆盖成 `Completed` → grace 后给出 `Idle + Completed` → 队列
+            // 看到「可放行的自然终态」并误派后继。
+            //
+            // 两层防御：
+            // 1) 只有 Claude 的 `Stop` 才是「唯一的 Claude 完成来源」（其余工具保持
+            //    解析器已给的证据，`Unknown` 也不动）；
+            // 2) 任何工具上已判定 `Aborted`/`Failed`/`SessionEnded` 的证据一律不得被
+            //    提升为 `Completed`（先读旧值再决定，防御性断言式实现）。
+            // 颜色语义（grace 黄 → 过期绿）对所有工具保持原样，本改动只碰证据字段。
+            {
+                use crate::session::TurnTermination;
+                let prior = session.turn_termination;
+                let protected = matches!(
+                    prior,
+                    TurnTermination::Aborted
+                        | TurnTermination::Failed
+                        | TurnTermination::SessionEnded
+                );
+                if session.agent_type == AgentType::Claude
+                    && !protected
+                    && prior != TurnTermination::Completed
+                {
+                    session.turn_termination = TurnTermination::Completed;
+                }
+            }
             if now_ts - event.ts < grace_secs {
                 // grace 期内：保持黄灯（覆盖 JSONL 推导的 Waiting/Idle）
                 if !matches!(
@@ -3219,6 +3244,84 @@ mod tests {
                 s.turn_termination,
                 TurnTermination::Unknown,
                 "{name} 不得让上一轮的 Completed 跨回合沿用"
+            );
+        }
+    }
+
+    /// **R03-4（Blocker B）①：codex 的 `Stop` hook 不得覆盖解析器已判定的 `Aborted`。**
+    ///
+    /// codex 自己也注册 `Stop` hook（rollout 尾有 `turn_aborted` → `Aborted`）。旧实现
+    /// 对所有工具无条件置 `Completed` → grace 后 `Idle + Completed` → 队列误派后继。
+    #[test]
+    fn r03r4_codex_stop_hook_does_not_override_aborted() {
+        use crate::session::TurnTermination;
+        let now = 10_000;
+        for prior in [
+            TurnTermination::Aborted,
+            TurnTermination::Failed,
+            TurnTermination::SessionEnded,
+        ] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            s.agent_type = AgentType::Codex;
+            s.turn_termination = prior;
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev("Stop", now), &mut grace, now);
+            assert_eq!(
+                s.turn_termination, prior,
+                "codex 上 Stop 不得覆盖解析器证据（{prior:?} 必须原样保留）"
+            );
+        }
+        // 防御层②：即使是 Claude（Stop 是它的完成来源），已判定的中止/失败也不得被
+        // 提升成完成（任何工具同一纪律）。
+        let mut s = hook_sess(SessionStatus::Processing);
+        s.turn_termination = TurnTermination::Aborted;
+        let mut grace = HashMap::new();
+        apply_hook_event_to_session(&mut s, &hook_ev("Stop", now), &mut grace, now);
+        assert_eq!(
+            s.turn_termination,
+            TurnTermination::Aborted,
+            "任何工具上 Aborted 都不得被 Stop 覆盖为 Completed"
+        );
+    }
+
+    /// **R03-4（Blocker B）②：Claude 的 `Stop` 仍是 `Completed` 的正例（防过度收紧）。**
+    #[test]
+    fn r03r4_claude_stop_hook_yields_completed() {
+        use crate::session::TurnTermination;
+        let now = 10_000;
+        // 前置证据为 Unknown（解析器不给完成证据）→ Stop 提升为 Completed
+        for (stop_ts, expect_status) in [
+            (now, SessionStatus::Processing),
+            (now - 3_600, SessionStatus::Idle),
+        ] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            assert_eq!(s.agent_type, AgentType::Claude, "hook_sess 默认 Claude");
+            assert_eq!(s.turn_termination, TurnTermination::Unknown);
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev("Stop", stop_ts), &mut grace, now);
+            assert_eq!(
+                s.turn_termination,
+                TurnTermination::Completed,
+                "Claude 的 Stop(ts={stop_ts}) 是唯一完成来源 → Completed"
+            );
+            assert_eq!(s.status, expect_status, "颜色语义不变：grace 内黄 / 过期绿");
+        }
+        // 其它工具的 Unknown 也**不**被 Stop 提升（只有 Claude 的 Stop 是完成声明）
+        for tool in [
+            AgentType::Codex,
+            AgentType::Kimi,
+            AgentType::OpenCode,
+            AgentType::Dsh,
+        ] {
+            let mut s = hook_sess(SessionStatus::Processing);
+            s.agent_type = tool.clone();
+            s.turn_termination = TurnTermination::Unknown;
+            let mut grace = HashMap::new();
+            apply_hook_event_to_session(&mut s, &hook_ev("Stop", now), &mut grace, now);
+            assert_eq!(
+                s.turn_termination,
+                TurnTermination::Unknown,
+                "{tool:?} 的 Stop 不产生完成证据（保持 Unknown）"
             );
         }
     }

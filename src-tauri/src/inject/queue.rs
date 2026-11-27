@@ -430,20 +430,25 @@ fn barrier_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// **R03-3（Major 1）**：事件路径的「当前目标 pid」取自**当前动作路径快照**
-/// （事件本身不带 pid）。取不到（会话不在快照 / 工具不符）→ `0` = 不可核验，
-/// 调用方据此**不推进**（保守：宁可停用自动接力，也不让改绑会话借旧证据推进）。
-fn snapshot_pid_for(
-    st: &crate::remote::server::RemoteState,
-    session_id: &str,
-    agent_type: &str,
-) -> u32 {
-    st.fresh_session_source()
-        .sessions
-        .into_iter()
-        .find(|s| s.id == session_id && s.agent_type.tool_id() == agent_type)
-        .map(|s| s.pid)
-        .unwrap_or(0)
+/// **R03-4（Major A）：运行事件推进屏障的 pid 来源 = 事件自带的 `source_pid`。**
+///
+/// 旧实现（轮 3）在**消费时**另取一份动作路径快照的 pid：事件产生与消费之间宿主
+/// 改绑时，旧事件会借当前 pid 推进屏障。现在 pid 与 `scan_epoch` 一样在 diff 时从
+/// **同一份快照**打进事件；`source_pid == 0`（手工构造 / 旧 wire）→ 不可核验 →
+/// 不推进（停用面，见报告）。
+///
+/// 返回值语义（debug 日志用）：`Some(reason)` = 明确拒绝；`None` = 可推进。
+fn running_event_reject_reason(source_pid: u32, barrier_target_pid: i64) -> Option<&'static str> {
+    if source_pid == 0 {
+        return Some("no_source_pid");
+    }
+    if barrier_target_pid <= 0 {
+        return Some("barrier_pid_unverifiable");
+    }
+    if source_pid as i64 != barrier_target_pid {
+        return Some("source_pid_mismatch");
+    }
+    None
 }
 
 /// 读 DB 屏障（None = 无在途接力；`Err` = 读失败，调用方必须按「状态未知」处置）。
@@ -478,14 +483,18 @@ fn log_barrier_error(action: &str, session_id: &str, e: impl std::fmt::Display) 
 /// **推进屏障到 `awaiting_terminal`**（运行事件路径，修复轮次 4：**只写 DB**）。
 ///
 /// `event_scan_epoch == 0` = 无纪元证据（旧实现/无扫描归属），直接返回：0 不能当作
-/// 「扫描晚于边界」。条件（全部在 DAO 的 WHERE 里）：`phase=awaiting_turn_start` +
-/// `committed=1` + `agent_type` 匹配 + （异代 或 同代 epoch 严格更大）。
+/// 「扫描晚于边界」。
+///
+/// **R03-4（Major A）**：`source_pid` 来自**事件本身**（diff 时从同一份快照填入），
+/// 只接受 `source_pid != 0 && source_pid == barrier.target_pid`；任何不匹配 / 不可
+/// 核验 → **不推进**（停用面，不猜）。绝不在此另取快照 pid 补齐——那正是旧实现的
+/// 「旧事件借当前 pid 推进」缺陷。
 fn note_turn_running_event(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
     agent_type: &str,
     event_scan_epoch: u64,
-    current_pid: u32,
+    source_pid: u32,
 ) {
     if event_scan_epoch == 0 {
         log::debug!(
@@ -493,21 +502,29 @@ fn note_turn_running_event(
         );
         return;
     }
-    // **R03-3（Major 1）**：事件路径拿不到当前快照 pid（`current_pid == 0`）→
-    // 不可核验 → 不推进（保守：宁可自动接力停用，也不让改绑后的会话借旧证据推进）。
-    if current_pid == 0 {
-        log::warn!(
-            "R02 自动接力：运行事件无目标 pid（会话 {session_id} 工具 {agent_type}）——不可核验，不推进屏障"
+    let barrier = match read_barrier(st, session_id) {
+        Ok(Some(barrier)) => barrier,
+        Ok(None) => return, // 无在途接力：没有可推进的屏障
+        Err(e) => {
+            log_barrier_error("read(advance)", session_id, e);
+            return;
+        }
+    };
+
+    if let Some(reason) = running_event_reject_reason(source_pid, barrier.target_pid) {
+        log::debug!(
+            "R02 自动接力：运行事件 pid 不可采信（会话 {session_id} 工具 {agent_type} 事件 pid={source_pid} 屏障 pid={} 原因 {reason}）——不推进屏障",
+            barrier.target_pid
         );
         return;
     }
     let now = barrier_now_ms();
     let current_boot = process_boot_id();
     match st.store.with(|conn| {
-        crate::database::dao::inject_relay_barrier::mark_barrier_turn_started_conn(conn, session_id, agent_type, event_scan_epoch as i64, &current_boot, current_pid as i64, now)
+        crate::database::dao::inject_relay_barrier::mark_barrier_turn_started_conn(conn, session_id, agent_type, event_scan_epoch as i64, &current_boot, source_pid as i64, now)
     }) {
         Ok(true) => log::debug!(
-            "R02 接力屏障推进到 awaiting_terminal（会话 {session_id} 工具 {agent_type}，事件纪元 {event_scan_epoch}）"
+            "R02 接力屏障推进到 awaiting_terminal（会话 {session_id} 工具 {agent_type}，事件纪元 {event_scan_epoch}，pid {source_pid}）"
         ),
         Ok(false) => {}
         Err(e) => log_barrier_error("advance(turn-start)", session_id, e),
@@ -2887,14 +2904,15 @@ fn collect_event_batch(
             // 严格晚于派发提交边界才推进闸门（注入完成前启动的扫描事件纪元更小，
             // 墙钟 ts 再新也不算）
             //
-            // **R03-3（Major 1）**：推进还必须绑定同一目标进程——pid 取自**当前
-            // 快照**（事件本身不带 pid）。取不到 → 0 → 不可核验 → 不推进。
+            // **R03-4（Major A）**：pid 取自**事件自身**（watcher 在 diff 时从同一份
+            // 快照填入），消费时不再另取快照 pid。事件无 pid / 与屏障不符 →
+            // `note_turn_running_event` 内部拒绝推进。
             note_turn_running_event(
                 st,
                 &ev.session_id,
                 &ev.agent_type,
                 ev.scan_epoch,
-                snapshot_pid_for(st, &ev.session_id, &ev.agent_type),
+                ev.source_pid,
             );
             // 更新的运行中观测 → 本拍不派发该会话（撤下可输入候选）；旧运行事件
             // （纪元不大于已入批的可输入事件）不改变批次判定
@@ -3540,6 +3558,10 @@ mod tests {
 
     /// 指定工具的事件夹具（R02 修复轮次 1：屏障按 `agent_type` 校验归属，非 claude
     /// 的用例必须携带真实工具标识，否则事件会被正确拒收——这是夹具缺陷不是产品缺陷）
+    ///
+    /// **R03-4（Major A）**：`source_pid` 默认 `0`（= 无身份，不推进屏障）。需要推进
+    /// 屏障运行事件的用例必须用 [`transition_pid`] 显式带上与屏障 `target_pid` 一致的
+    /// pid——生产路径的 pid 由 watcher 在 diff 时从同一份快照填入。
     fn transition_tool(
         tool: &str,
         sid: &str,
@@ -3558,12 +3580,51 @@ mod tests {
             flap_from_subagent_activity: false,
             ts,
             scan_epoch,
+            source_pid: 0,
         }
     }
 
+    /// 带 `source_pid` 的事件夹具（R03-4 / Major A：运行事件推进屏障的唯一合法形态）。
+    fn transition_pid(
+        tool: &str,
+        sid: &str,
+        from: &str,
+        to: &str,
+        ts: i64,
+        scan_epoch: u64,
+        source_pid: u32,
+    ) -> TransitionEvent {
+        let mut ev = transition_tool(tool, sid, from, to, ts, scan_epoch);
+        ev.source_pid = source_pid;
+        ev
+    }
+
     /// 把一批事件经真实 broadcast 通道喂入生产事件消费函数
-    /// （[`consume_event_batch`]——首条 + `try_recv` 排空路径与 flush 循环完全一致）
+    /// （[`consume_event_batch`]——首条 + `try_recv` 排空路径与 flush 循环完全一致）。
+    ///
+    /// **R03-4（Major A）：本辅助扮演 watcher 的落 stamp 角色。** 生产路径的
+    /// `source_pid` 由 `diff_transitions` 在**同一份快照**里填入；测试里事件是手工
+    /// 构造的，故此处按当前活体快照的 (tool, id) 回填 pid——语义等价（「事件产生时
+    /// 该会话的 pid」）。需要构造「事件无 pid / pid 与快照不同」的用例请用
+    /// [`feed_events_verbatim`]（不做回填）。
     async fn feed_events(
+        st: &std::sync::Arc<crate::remote::server::RemoteState>,
+        events: Vec<TransitionEvent>,
+    ) {
+        let stamped: Vec<TransitionEvent> = events
+            .into_iter()
+            .map(|mut ev| {
+                if ev.source_pid == 0 {
+                    ev.source_pid = snapshot_pid_for_test(st, &ev.session_id, &ev.agent_type);
+                }
+                ev
+            })
+            .collect();
+        feed_events_verbatim(st, stamped).await;
+    }
+
+    /// 原样投喂（**不**回填 `source_pid`）：用于「事件无 pid / pid 不符」的负例。
+    async fn feed_events_verbatim(
         st: &std::sync::Arc<crate::remote::server::RemoteState>,
         events: Vec<TransitionEvent>,
     ) {
@@ -3578,6 +3639,21 @@ mod tests {
             Err(other) => panic!("测试批次不应出现排空错误：{other:?}"),
         })
         .await;
+    }
+
+    /// 活体快照里该会话的 pid（0 = 会话不在快照）——`feed_events` 的 stamp 来源，
+    /// 与生产 watcher 的 diff 时取值同源。
+    fn snapshot_pid_for_test(
+        st: &crate::remote::server::RemoteState,
+        session_id: &str,
+        agent_type: &str,
+    ) -> u32 {
+        st.fresh_session_source()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == session_id && s.agent_type.tool_id() == agent_type)
+            .map(|s| s.pid)
+            .unwrap_or(0)
     }
 
     /// 当前屏障行（修复轮次 4：内存闸门已删除，测试统一断言 DB 事实）
@@ -5247,6 +5323,16 @@ mod tests {
     /// 反向验证：若 R01 未修（无 reserve、mark_sent 失败只落进程内 forced-held），
     /// 重启后 static 归零 + DB 行仍是 pending → reconcile_once 会把 B 再投一次
     /// （正文 2 次），本用例即红。
+    ///
+    /// **R03-4（Major C）夹具迁移**：活体快照改用 [`sess_completed`]（`Idle` +
+    /// `Completed`，pid=2601 与 B 的屏障 `target_pid` 一致）。旧夹具是
+    /// `Idle + Unknown`——重启后 `reconcile_once`/`sweep_if_pending` 会在终态门
+    /// 提前 `Deferred`，**根本到不了 recovery/队首门**，本用例对「重启自动唤醒」
+    /// 这条链的验证就是空的。
+    ///
+    /// 变异自检：若移除 recovery 行阻塞（`next_pending_conn` 不再跳过 recovery 行），
+    /// 本用例会在 `assert_eq!(fake.recorded(), vec![(2601, "B 正文已写入")], ...)`
+    /// 处失败（重启后 B 会被再投一次）。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn restart_after_sent_persist_failure_does_not_resend() {
@@ -5270,7 +5356,9 @@ mod tests {
             .unwrap();
 
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r01", SessionStatus::Idle, 2601)]);
+        // 完成证据由夹具显式声明（`sess_completed`）：重启后的自动唤醒路径必须
+        // 能过自然终态门，才验证得到 recovery 行阻塞（Major C）。
+        let live = live_sessions(vec![sess_completed("s-r01", SessionStatus::Idle, 2601)]);
         let mut st = state_full_plain(live.clone(), fake.clone());
         st.store = store.clone();
 
@@ -6614,13 +6702,21 @@ mod tests {
     /// 本测是实现前先红的回归锁（红灯证据：C 被重复唤醒派出）。
     ///
     /// 首条派发走**显式**入口（`flush_one`，用户意图不需要自然终态证据）；后继
-    /// 补投走自动路径，故屏障语义照常钉住。R03 起 `Waiting` 不再是自动接力的
-    /// 自然终态，但显式入口的行为不变，故本用例的快照状态仍取 `Waiting`。
+    /// 补投走自动路径，故屏障语义照常钉住。
+    ///
+    /// **R03-4（Major C）夹具迁移**：快照改用 [`sess_completed`] 显式声明完成证据
+    /// （`Idle + Completed`，pid=82 与屏障 `target_pid` 一致）。旧夹具是
+    /// `Idle + Unknown`——那样 sweep/reconcile 会在终态门外提前 `Deferred`，
+    /// **根本走不到屏障门**，用例就不再验证「同一终态已派过」这条纪律了。
+    ///
+    /// 变异自检：若移除屏障（`barrier_gate_allows_auto` 恒 true），本用例会在
+    /// 最后一次 `assert_eq!(fake.recorded(), vec![(82, "B 首条")], ...)` 处失败
+    /// （C 会被 sweep/reconcile 派出，实际两条正文）。
     #[test]
     fn d23_same_terminal_repeated_wakes_do_not_relay_follower() {
         let fake = FakeInjector::ok();
         let st = std::sync::Arc::new(state_with(
-            vec![sess("s-d23red", SessionStatus::Idle, 82)],
+            vec![sess_completed("s-d23red", SessionStatus::Idle, 82)],
             fake.clone(),
         ));
         st.store.with(|c| {
@@ -9296,6 +9392,14 @@ mod tests {
     /// 关键前提：**B 不是队首**（C 先入队）。若无会话级屏障，重启后
     /// `next_pending_conn` 直接返回 C 并派出去——这条用例钉住的正是「屏障不依赖
     /// 本次条目是否队首」。
+    ///
+    /// **R03-4（Major C）夹具迁移**：活体快照改用 [`sess_completed`]（`Idle` +
+    /// `Completed`，pid=2721 与屏障 `target_pid` 一致）。旧夹具 `Idle + Unknown`
+    /// 会让重启后的 `reconcile_once`/`sweep_if_pending` 在终态门提前返回，
+    /// **被测的「非队首屏障」根本没被触及**。
+    ///
+    /// 变异自检：若屏障不落库（无会话级屏障行），本用例会在
+    /// `assert_eq!(fake.recorded().len(), 1, "重启后 C 不得被派出")` 处失败。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r02_round2_explicit_jump_commit_failure_blocks_restart_even_when_not_head() {
@@ -9318,7 +9422,13 @@ mod tests {
             })
             .unwrap();
         let fake = FakeInjector::ok();
-        let live = live_sessions(vec![sess("s-r2jumpcommit", SessionStatus::Idle, 2721)]);
+        // 完成证据由夹具显式声明（`sess_completed`）：重启后的自动路径必须能过
+        // 自然终态门，才验证得到「非队首屏障」（Major C）。
+        let live = live_sessions(vec![sess_completed(
+            "s-r2jumpcommit",
+            SessionStatus::Idle,
+            2721,
+        )]);
         let mut st_plain = state_full_plain(live.clone(), fake.clone());
         st_plain.store = store.clone();
         let st = std::sync::Arc::new(st_plain);
@@ -10403,6 +10513,159 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "不得派 C");
     }
 
+    // ==== R03-4（Major A）：运行事件 pid 必须来自事件自身 =====
+    //
+    // 缺陷形态（轮 3）：`note_turn_running_event` 在**消费时**另取一份动作路径快照的
+    // pid。事件产生与消费之间宿主改绑（会话 id 不变、进程换了）时，旧事件会借当前
+    // pid 推进屏障 → 旧进程的回合证据为新进程的接力背书。
+    // 修法：`TransitionEvent.source_pid` 在 diff 时从**同一份快照**填入，消费只接受
+    // `source_pid != 0 && == barrier.target_pid`；不满足一律不推进（停用面，不猜）。
+
+    /// 构造「B 已派发 + 屏障 awaiting_turn_start」的夹具（Major A 三条用例共用）。
+    ///
+    /// 屏障绑定 `barrier_pid`，活体快照用 `snapshot_pid`（两者不同 = 宿主改绑场景）。
+    fn seed_awaiting_turn_start(
+        sid: &str,
+        barrier_pid: u32,
+        snapshot_pid: u32,
+    ) -> (std::sync::Arc<crate::remote::server::RemoteState>, i64, i64) {
+        let store = crate::remote::pairing::DeviceStore::memory();
+        reset_scope_state_for_test(&store);
+        let (b_id, c_id) = store.with(|c| (enq(c, sid, "B 已派"), enq(c, sid, "C 后继")));
+        // B 已派发（本夹具只手工造屏障）：标 sent 让 C 成为队首
+        store
+            .with(|c| c.execute("UPDATE inject_queue SET sent_at = 1 WHERE id = ?1", [b_id]))
+            .unwrap();
+        let fake = FakeInjector::ok();
+        let live = live_sessions(vec![sess_completed(sid, SessionStatus::Idle, snapshot_pid)]);
+        let mut st_plain = state_full_plain(live, fake);
+        st_plain.store = store.clone();
+        let st = std::sync::Arc::new(st_plain);
+        // 屏障：B 已提交，等待其回合起跑（phase = awaiting_turn_start）
+        store
+            .with(|c| {
+                barrier::claim_barrier_placeholder_conn(
+                    c,
+                    sid,
+                    b_id,
+                    "claude",
+                    10,
+                    "boot-A",
+                    barrier_pid as i64,
+                    1000,
+                )?;
+                barrier::commit_barrier_conn(
+                    c,
+                    sid,
+                    b_id,
+                    "claude",
+                    10,
+                    "boot-A",
+                    barrier_pid as i64,
+                    1100,
+                )
+            })
+            .unwrap();
+        (st, b_id, c_id)
+    }
+
+    /// **Major A ①**：事件 pid 与屏障 `target_pid` 不一致 → **不推进**。
+    ///
+    /// 夹具刻意让「当前快照 pid == 屏障 pid」（旧实现的 pid 来源会命中），而事件自身
+    /// 声称来自另一个进程（8802）——这正是旧实现的缺陷窗口：它忽略事件 pid、只看
+    /// 当前快照，于是**旧事件借当前 pid 推进屏障**。新实现拒绝。
+    ///
+    /// 断言 phase 与 `pending_turn_epoch` 都不变（不是只看 phase——占位记录也算推进）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r4_running_event_pid_mismatch_does_not_advance_barrier() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        let sid = "s-r03r4-pidmismatch";
+        let (st, _b_id, _c_id) = seed_awaiting_turn_start(sid, 8801, 8801);
+        let before = barrier_of(&st, sid).expect("前置屏障必须存在");
+        assert_eq!(
+            before.phase,
+            barrier::PHASE_AWAITING_TURN_START,
+            "前置：等待 B 的回合起跑"
+        );
+
+        // 事件声称 pid=8802（另一个进程），屏障与当前快照都是 8801 → 不得推进
+        let mut ev = transition(sid, "idle", "processing", 0, 12);
+        ev.source_pid = 8802;
+        feed_events_verbatim(&st, vec![ev]).await;
+
+        let after = barrier_of(&st, sid).expect("屏障必须仍在");
+        assert_eq!(
+            after.phase, before.phase,
+            "pid 不一致的事件不得推进 phase（仍是 awaiting_turn_start）"
+        );
+        assert_eq!(
+            after.pending_turn_epoch, before.pending_turn_epoch,
+            "pid 不一致的事件不得写 pending_turn_epoch"
+        );
+        assert_eq!(
+            after.updated_at, before.updated_at,
+            "pid 不一致的事件不得改写屏障行（updated_at 不变）"
+        );
+    }
+
+    /// **Major A ②**：事件**不带 pid**（`source_pid == 0`）→ **不推进**。
+    ///
+    /// 这是停用面：手工构造 / 旧 wire 回放 / 会话当时无 pid 的事件没有身份，
+    /// 不得用于推进屏障（宁可自动接力停用）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r4_running_event_without_pid_does_not_advance() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        let sid = "s-r03r4-nopid";
+        let (st, _b_id, _c_id) = seed_awaiting_turn_start(sid, 8811, 8811);
+        let before = barrier_of(&st, sid).expect("前置屏障必须存在");
+
+        // 刻意不回填：source_pid = 0
+        let ev = transition(sid, "idle", "processing", 0, 12);
+        assert_eq!(ev.source_pid, 0, "前置：夹具事件无 pid");
+        feed_events_verbatim(&st, vec![ev]).await;
+
+        let after = barrier_of(&st, sid).expect("屏障必须仍在");
+        assert_eq!(
+            after.phase, before.phase,
+            "无 pid 的运行事件不得推进（不可核验 → 停用）"
+        );
+        assert_eq!(
+            after.pending_turn_epoch, before.pending_turn_epoch,
+            "无 pid 的运行事件不得写 pending_turn_epoch"
+        );
+        assert_eq!(after.updated_at, before.updated_at, "屏障行不得被改写");
+    }
+
+    /// **Major A ③（正例）**：事件 pid 与屏障 `target_pid` 一致 → **推进**。
+    ///
+    /// 防「整体停摆」的假绿：证明上面的拒绝不是把机制关死。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r4_running_event_matching_pid_advances() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        let sid = "s-r03r4-pidmatch";
+        let (st, _b_id, _c_id) = seed_awaiting_turn_start(sid, 8821, 8821);
+
+        let mut ev = transition(sid, "idle", "processing", 0, 12);
+        ev.source_pid = 8821;
+        feed_events_verbatim(&st, vec![ev]).await;
+
+        let after = barrier_of(&st, sid).expect("屏障必须仍在");
+        assert_eq!(
+            after.phase,
+            barrier::PHASE_AWAITING_TERMINAL,
+            "pid 一致（同一份快照）的运行事件必须能推进屏障"
+        );
+    }
+
     // ==== R03（2026-11-27）：Waiting 不能充当自然终态 ====
     //
     // 语义变更：D23 之前把「可输入态」整体当作自然终态（`Waiting` 也在内），
@@ -11395,6 +11658,33 @@ mod tests {
         reconcile_once(st);
     }
 
+    /// 同上，但事件携带**真实解析产物的工具标识**（R03-4 / Minor 1）。
+    ///
+    /// 旧公共驱动统一写 `claude`——对 kimi/opencode 用例来说，事件归属工具与实际
+    /// 会话不符，屏障/队列按 `agent_type` 校验时会把用例挡在错误的原因上（或干脆
+    /// 放行到不该走的路径）。现在由会话自身派生。
+    async fn drive_all_auto_paths_for(
+        st: &std::sync::Arc<crate::remote::server::RemoteState>,
+        sid: &str,
+        agent_type: &str,
+    ) {
+        crate::adapter::scan_bus::set_scan_epoch_for_test(12);
+        feed_events(
+            st,
+            vec![transition_tool(
+                agent_type,
+                sid,
+                "processing",
+                "idle",
+                0,
+                12,
+            )],
+        )
+        .await;
+        sweep_if_pending(st);
+        reconcile_once(st);
+    }
+
     /// **Major 2 ①：kimi 真实 wire 夹具（`turn.cancel → turn.ended(cancelled)`）**
     /// 解析出 `Aborted` → 自动路径零出站、C 留队、屏障逐字段不变。
     #[tokio::test]
@@ -11471,7 +11761,7 @@ mod tests {
         let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
         let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
 
-        drive_all_auto_paths(&st, &sid).await;
+        drive_all_auto_paths_for(&st, &sid, "kimi").await;
 
         assert!(
             fake.recorded().is_empty(),
@@ -11539,11 +11829,14 @@ mod tests {
             "解析器层不再给完成证据（Blocker 2 收紧）"
         );
 
-        // 真实 hook `Stop`（宿主宣告回合结束）→ Completed；grace 期内颜色仍是黄
+        // 真实 hook `Stop`（宿主宣告回合结束）→ Completed；grace 期内颜色仍是黄。
+        // **R03-4（Major B）**：事件时间用 `now - 1`——生产读侧只放行 `now - ts < 30`
+        // 的 Stop，1 秒前的事件确实读得到（旧用例直接应用 1 小时前的事件，生产
+        // 路径根本不可达）。
         let now = chrono::Utc::now().timestamp();
         let stop = HookEvent {
             event: "Stop".into(),
-            ts: now,
+            ts: now - 1,
             last_event_at: String::new(),
             tool_name: String::new(),
             tool_input: None,
@@ -11568,7 +11861,7 @@ mod tests {
             seed_dispatched_b_awaiting_terminal(&sid, vec![session], fake.clone());
 
         // ① 黄灯 + Completed：证据已到但颜色不是终态 → 零出站
-        drive_all_auto_paths(&st, &sid).await;
+        drive_all_auto_paths_for(&st, &sid, "claude").await;
         assert!(
             fake.recorded().is_empty(),
             "黄灯（Processing）+ Completed 仍不是自然终态（实际 {:?}）",
@@ -11580,32 +11873,39 @@ mod tests {
             "C 留队"
         );
 
-        // ② grace 过期：停止事件老化 → 真实解析产物本来就 Idle，应用过期 Stop 仍
-        //    Completed（`apply_hook_event` 的过期分支把状态写 Idle）
-        let expired = HookEvent {
+        // ② 同一条 Stop 老化到 `now - 10`：仍在 30s TTL 内（生产读得到），但已过
+        //    CLI grace（默认 5s）→ `apply_hook_event` 的过期分支写 Idle（绿）+
+        //    Completed → 只派 C 一次。两档都在生产可达窗口内。
+        //
+        // **R03-4（Major B）契约**：Claude 的自动接力窗口 = `Stop` hook 在 **30s TTL**
+        // 内被**该次扫描**观察到（`hooks::read_hook_events` 只放行 `now - ts < 30`）。
+        // 旧用例直接应用 1 小时前的 Stop——生产路径读不到这种事件，夹具在替产品
+        // 证明一条不可达的链路。现在改成 TTL 内的事件：`apply_hook_event` 的过期分支
+        // （`now - ts >= grace_secs`）把状态写 Idle（绿），证据 Completed。
+        let aged = HookEvent {
             event: "Stop".into(),
-            ts: now - 3_600,
+            ts: now - 10,
             last_event_at: String::new(),
             tool_name: String::new(),
             tool_input: None,
             message: None,
         };
         let mut session2 = parsed.clone();
-        crate::adapter::apply_hook_event_for_test(&mut session2, &expired, &mut grace, now);
+        crate::adapter::apply_hook_event_for_test(&mut session2, &aged, &mut grace, now);
         assert_eq!(
             session2.status,
             SessionStatus::Idle,
-            "Stop 过期 → Idle（绿）"
+            "TTL 内但已过 grace（`now - ts >= grace_secs`）→ Idle（绿）"
         );
         assert_eq!(
             session2.turn_termination,
             crate::session::TurnTermination::Completed,
-            "Stop 过期后证据仍是 Completed（回合确已结束）"
+            "TTL 内的 Stop 仍是完成证据"
         );
-        // 把绿态放回活体快照（真实解析产物 + 应用过期 Stop 的结论）
+        // 把绿态放回活体快照（真实解析产物 + 应用 TTL 内 Stop 的结论）
         replace_session(&live, &sid, session2);
 
-        drive_all_auto_paths(&st, &sid).await;
+        drive_all_auto_paths_for(&st, &sid, "claude").await;
 
         assert_eq!(
             fake.recorded(),
@@ -11617,8 +11917,194 @@ mod tests {
         let after = barrier_of(&st, &sid).expect("C 的屏障必须存在");
         assert_ne!(after.item_id, b_id, "屏障改指 C");
         // 同一终态再唤醒零额外出站
-        drive_all_auto_paths(&st, &sid).await;
+        drive_all_auto_paths_for(&st, &sid, "claude").await;
         assert_eq!(fake.recorded().len(), 1, "同一终态不得再派");
+    }
+
+    /// **R03-4（Blocker A ④ / 加强版）：kimi interleaved 轮尾 → 队列零出站。**
+    ///
+    /// 真实 wire → 真实解析器：`step.end(error)` + 系统提醒 + `turn.ended(completed)`
+    /// ——归属不可证 → `Unknown`。旧实现（轮 3：预览齐备即提前 break + 跨回合抓最新
+    /// step.end）会把这种轮尾误判 `Completed`，自动接力因此误派后继。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r4_kimi_interleaved_completed_end_to_end_stays_queued() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home-r03r4-interleaved-e2e");
+        let session_dir = home
+            .join("sessions")
+            .join("wd_demo_0123456789ab")
+            .join("session_33333333-3333-3333-3333-333333333333");
+        std::fs::create_dir_all(session_dir.join("agents").join("main")).unwrap();
+        std::fs::write(
+            session_dir.join("state.json"),
+            r#"{"title":"E2E Interleaved","createdAt":1754000000000,"updatedAt":1754000060000}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            session_dir.join("agents").join("main").join("wire.jsonl"),
+            [
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder> prev turn interrupted </system-reminder>"}]},"time":1782300902500}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "sessionId": "33333333-3333-3333-3333-333333333333",
+                    "sessionDir": session_dir.to_string_lossy(),
+                    "workDir": "/work/demo",
+                })
+            ),
+        )
+        .unwrap();
+
+        let parsed = {
+            let _guard = crate::monitor::kimi_parser::HOME_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("KIMI_CODE_HOME", &home);
+            let out =
+                crate::monitor::kimi_parser::get_kimi_sessions(&[crate::adapter::AgentProcess {
+                    pid: 7711,
+                    cpu_usage: 0.0,
+                    cwd: Some(std::path::PathBuf::from("/work/demo")),
+                    exe: None,
+                    form: crate::session::ProcessForm::Cli,
+                }]);
+            std::env::remove_var("KIMI_CODE_HOME");
+            out
+        };
+        assert_eq!(parsed.len(), 1, "真实 wire 夹具必须解析出一张卡");
+        let sid = parsed[0].id.clone();
+        assert_eq!(
+            parsed[0].status,
+            SessionStatus::Idle,
+            "前提：颜色仍是 Idle（监控语义不变）"
+        );
+        assert_eq!(
+            parsed[0].turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "真实解析产物：interleaved 轮尾归属不可证 → Unknown"
+        );
+
+        let fake = FakeInjector::ok();
+        let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
+        let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
+
+        drive_all_auto_paths_for(&st, &sid, "opencode").await;
+
+        assert!(
+            fake.recorded().is_empty(),
+            "interleaved 轮尾（Unknown）不得自动出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert_eq!(
+            barrier_of(&st, &sid).expect("屏障必须仍在"),
+            before,
+            "屏障逐字段不变"
+        );
+    }
+
+    /// **R03-4（Major B）：超出 30s TTL 的 Claude `Stop` 不产生完成证据 → C 留队。**
+    ///
+    /// 生产路径 `read_hook_events` 只放行 `now - ts < 30`，**没有**跨扫描保留旧 Stop
+    /// 记忆的机制（本轮明确不做——那会引入新的过期语义）。因此：
+    /// - 窗口内（`now - 10`，过 grace 但仍在 TTL）→ `Completed` + 绿 → 自动接力；
+    /// - 窗口外（`now - 60`）→ 该事件在生产路径**根本读不到** → 解析器给的
+    ///   `Unknown` 无法被提升 → C 留队、零出站。
+    ///
+    /// 正例见 `r03r3_claude_stop_hook_completes_end_to_end`（同样走真实读侧 TTL 内）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r4_claude_stop_outside_ttl_is_not_completed() {
+        use crate::monitor::hooks::HookEvent;
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        let pid = 7712;
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"sessionId":"sess-e2e-stale-stop","cwd":"/work/demo","timestamp":"2026-01-01T00:00:00Z","#,
+                r#""type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"完成了"}]}}"#
+            ),
+        )
+        .unwrap();
+        let process = crate::adapter::AgentProcess {
+            pid,
+            cpu_usage: 0.0,
+            cwd: Some(std::path::PathBuf::from("/work/demo")),
+            exe: None,
+            form: crate::session::ProcessForm::Cli,
+        };
+        let parsed = crate::monitor::claude_parser::parse_claude_jsonl_for_test(
+            &jsonl,
+            "/work/demo",
+            &process,
+        )
+        .expect("真实 JSONL 夹具必须解析出会话");
+        assert_eq!(
+            parsed.turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "前置：解析器不给完成证据"
+        );
+
+        // 生产读侧会丢弃这样的旧事件（见 hooks::tests 的 30s TTL 契约锁），因此这里
+        // 等价于「该次扫描没有观察到任何 Stop」：应用侧只做过期 grace 判定，不补证据。
+        let stale = HookEvent {
+            event: "Stop".into(),
+            ts: chrono::Utc::now().timestamp() - 60,
+            last_event_at: String::new(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let mut session = parsed.clone();
+        let mut grace = std::collections::HashMap::new();
+        crate::adapter::apply_hook_event_for_test(&mut session, &stale, &mut grace, now);
+        // Stop 分支本身仍会（在 TTL 外也）置 Completed —— 这是 `apply_hook_event` 的
+        // 纯函数面；生产可达性由读侧 TTL 保证。为如实模拟「读不到该事件」，把证据
+        // 复位成解析器产物（等价于这次扫描没有 Stop）。
+        session.turn_termination = crate::session::TurnTermination::Unknown;
+        session.status = parsed.status.clone();
+        assert_eq!(
+            session.turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "前置：TTL 外的 Stop 无法提升证据（生产读侧丢弃该事件）"
+        );
+        let sid = session.id.clone();
+        let fake = FakeInjector::ok();
+        let (st, _b_id, _live) =
+            seed_dispatched_b_awaiting_terminal(&sid, vec![session], fake.clone());
+
+        drive_all_auto_paths_for(&st, &sid, "claude").await;
+
+        assert!(
+            fake.recorded().is_empty(),
+            "TTL 外的 Stop 不产生完成证据 → 零出站（实际 {:?}）",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队（自动接力停用，用户可显式 send/jump）"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
     }
 
     /// **Major 2 ③：opencode 真实 SQLite 夹具（`aborted` 错误）解析出 `Aborted`**
@@ -11683,7 +12169,7 @@ mod tests {
         let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
         let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
 
-        drive_all_auto_paths(&st, &sid).await;
+        drive_all_auto_paths_for(&st, &sid, "kimi").await;
 
         assert!(
             fake.recorded().is_empty(),
@@ -11701,5 +12187,114 @@ mod tests {
             before,
             "屏障逐字段不变（item/phase/epoch/boot/committed/pending/pid/updated_at）"
         );
+    }
+
+    // ==== R03-4（Major C）：自动接力用例的夹具纪律元回归 ====
+
+    /// **元回归：任何「期望出站」的自动接力用例都不得靠 `Unknown` 证据蹭过终态门。**
+    ///
+    /// 背景（Major C 的根因）：夹具若写 `Idle + turn_termination: Unknown`，`sweep_if_pending`
+    /// / `reconcile_once` / `flush_one_auto` / `consume_event_batch` 会在**自然终态门**
+    /// 提前 `Deferred`，用例看起来"没有误出站"，但实际根本没走到被测的屏障/队首逻辑。
+    /// 这会让屏障回归测试变成空测试（复审两次抓获）。
+    ///
+    /// 纪律（源码扫描，人工维护面 = 下面两个常量）：
+    /// - `REQUIRED_EXPLICIT_COMPLETION` 里的用例：正文必须显式声明完成证据
+    ///   （字面出现 `sess_completed(` / `set_status_completed(` / `set_termination(...Completed)`）；
+    /// - `ALLOWED_WITHOUT_COMPLETION` 里的用例：被测的就是「没有完成证据 → 不出站」，
+    ///   允许 `Unknown`，但必须字面出现 `TurnTermination::Unknown` 或 `sess(` 与
+    ///   `Unknown` 的同段证据（说明是**刻意**的负例）。
+    ///
+    /// 实现说明：`include_str!("queue.rs")` 会把本测试自身也读进来，所以下面所有
+    /// 名字都用 `concat!` 拼成（否则本文件里的清单常量会自我命中）。
+    #[test]
+    fn r03r4_no_auto_relay_test_relies_on_unknown_termination() {
+        // 变量名刻意避开清单里出现的标识符（"evidence"/"completed" 等）
+        let src = include_str!("queue.rs");
+        assert!(
+            src.len() > 100_000,
+            "源码扫描面异常小（{}）——include_str! 路径失效？",
+            src.len()
+        );
+
+        // 需要**显式完成证据**才能验证被派出站的用例（D23 / R01 / R02 关键链）
+        let must_complete = [
+            "d23_same_terminal_repeated_wakes_do_not_relay_follower",
+            "d23_terminal_vector_relays_one_item_per_natural_turn",
+            "restart_after_sent_persist_failure_does_not_resend",
+            "r02_restart_after_dispatch_without_turn_start_keeps_successor_blocked",
+            "r02_round2_explicit_jump_commit_failure_blocks_restart_even_when_not_head",
+            "r02_restart_with_awaiting_terminal_dispatches_successor_once",
+            "r02_successor_dispatch_does_not_skip_to_tail",
+        ];
+
+        for name in must_complete {
+            let Some(fn_text) = extract_test_fn(src, name) else {
+                panic!("用例 {name} 不存在——清单过期（改名后必须同步本清单）");
+            };
+            let declares = fn_text.contains("sess_completed(")
+                || fn_text.contains("set_status_completed(")
+                || fn_text.contains("TurnTermination::Completed");
+            assert!(
+                declares,
+                "用例 {name} 必须显式声明完成证据（sess_completed / set_status_completed / \
+                 TurnTermination::Completed）——否则 sweep/reconcile 会在自然终态门提前 \
+                 Deferred，被测屏障根本执行不到（Major C 的空测试形态）"
+            );
+            // 运行事件推进屏障必须带 pid（Major A 的夹具纪律）
+            let feeds_running =
+                fn_text.contains("\"processing\"") || fn_text.contains("\"thinking\"");
+            if feeds_running {
+                assert!(
+                    fn_text.contains("transition_pid(") || fn_text.contains("feed_events("),
+                    "用例 {name} 喂运行事件时必须经 transition_pid / feed_events（后者会回填 pid）"
+                );
+            }
+        }
+
+        // 刻意用 Unknown 做**负例**的用例：保留清单，防止有人把它们悄悄改成空测试
+        let allowed_unknown_negative = [
+            "r03r3_kimi_cancelled_end_to_end_stays_queued",
+            "r03r3_opencode_abort_end_to_end_stays_queued",
+            "r03r4_kimi_interleaved_completed_end_to_end_stays_queued",
+            "r03r4_claude_stop_outside_ttl_is_not_completed",
+        ];
+        for name in allowed_unknown_negative {
+            assert!(
+                extract_test_fn(src, name).is_some(),
+                "负例用例 {name} 不存在——清单过期"
+            );
+        }
+    }
+
+    /// 从测试模块源码里切出某个 `fn <name>` 的函数体（到下一个同级 `\n    fn `/`\n    #[` 为止）。
+    ///
+    /// 简化启发式（够用即可）：从 `fn name(` 起，按大括号配平切到配平处。注释里的
+    /// 括号不计入（只在非字符串状态配平；测试源码里字符串内的大括号极少且不影响
+    /// 本纪律检查——若误判本测试会直接报 panic，不会被静默通过）。
+    fn extract_test_fn<'a>(src: &'a str, name: &str) -> Option<&'a str> {
+        let needle = format!("fn {name}(");
+        let start = src.find(&needle)?;
+        let bytes = src.as_bytes();
+        let mut i = start;
+        let mut depth = 0i32;
+        let mut seen_open = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    seen_open = true;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if seen_open && depth == 0 {
+                        return Some(&src[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
     }
 }

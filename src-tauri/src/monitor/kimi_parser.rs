@@ -10,7 +10,8 @@
 // 会话定位：以 session_index.jsonl 的 workDir 与进程 cwd 归一化匹配（workDirKey 的
 // slug+sha256 不可逆算，索引是唯一稳定映射）；每个进程取 mtime 最新的会话（一进程一卡）。
 //
-// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_signal，含回合结束证据），
+// 状态判定：扫 wire.jsonl 尾部取最新一条有效信号（见 entry_status，只出颜色），
+// 回合结束证据由 completion_evidence 独立扫描（R03-4：两者解耦）。
 // 兜底按文件 60s 内是否有改动（与既有工具 file_recently_modified 同语义）。
 
 use super::cwd::normalize_cwd_for_match;
@@ -154,7 +155,24 @@ struct KimiWireEntry {
     /// context.append_loop_event：{type, part, finishReason, ...}（结构随事件变化，用 Value 挖取）
     event: Option<serde_json::Value>,
     /// turn.ended 的结束原因（宿主明确报告：`completed` / `cancelled`；缺省容忍）
+    ///
+    /// **R03-4（Blocker A）**：取法必须容错——真实 wire 里该字段可能是数字/对象/
+    /// 布尔（版本漂移或宿主内部错误）。声明成 `Option<String>` 会让**整行**反序列化
+    /// 失败 → 该条 `turn.ended` 被静默丢弃 → 状态回落到更早条目、证据凭空消失。
+    /// 现在任何 JSON 形态都能解析，只有字符串形态才算 reason（其余按缺失处理）。
+    #[serde(default, deserialize_with = "lenient_opt_string")]
     reason: Option<String>,
+}
+
+/// 宽松可选字符串反序列化：非字符串（数字/对象/布尔/null）→ `None`，不报错。
+/// 语义：**只认字符串事实**，不把数值/对象猜成字符串。
+fn lenient_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| v.as_str().map(String::from)))
 }
 
 #[derive(Deserialize)]
@@ -314,8 +332,9 @@ pub(crate) fn resolve_session_dir(root: &KimiDataRoot, session_dir: &str) -> Pat
 /// wire.jsonl 内容摘要（L2 缓存产物）：状态/消息/角色/时间戳全部由文件内容决定
 struct KimiWireDigest {
     status: Option<SessionStatus>,
-    /// R03-2：与 `status` 同源产出的回合结束证据（只有 `turn.ended(reason=completed)`
-    /// 与 assistant 纯文本尾是 `Completed`；取消/无 reason 见 `entry_signal`）
+    /// R03-4（Blocker A）：回合结束证据，由 [`completion_evidence`] **独立**扫描得出
+    /// （与预览字段的提前 `break` 完全解耦）。只有 `turn.ended(reason=completed)` 且
+    /// 紧邻前条不是 error 步才 `Completed`；无法归因一律 `Unknown`。
     turn_termination: crate::session::TurnTermination,
     last_message: Option<String>,
     last_role: Option<String>,
@@ -419,15 +438,9 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
     let recent = read_recent_lines(wire, RECENT_LINES);
 
     let mut status: Option<SessionStatus> = None;
-    let mut turn_termination = crate::session::TurnTermination::Unknown;
     let mut last_message: Option<String> = None;
     let mut last_role: Option<String> = None;
     let mut last_ts: Option<i64> = None;
-    // R03-3（Blocker 2）：同轮最后一步的 finishReason 与最后 `turn.ended` 的 reason。
-    // `entry_signal` 只产出「该条目自身的证据」；「同轮出现过 error」必须看联合事实
-    // ——`turn.ended(reason=completed)` 也可能是错误收尾的宿主声明（伪造的完成）。
-    let mut last_step_finish: Option<String> = None;
-    let mut last_turn_end_reason: Option<String> = None;
 
     for line in recent.iter().rev() {
         let Ok(wire_entry) = serde_json::from_str::<KimiWireEntry>(line) else {
@@ -436,17 +449,6 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
         if last_ts.is_none() {
             last_ts = wire_entry.time;
         }
-        // 倒扫：第一次见到的即为最新——两个联合判据字段各取「最新一条」
-        if last_step_finish.is_none() {
-            if let Some(f) = step_finish_reason(&wire_entry) {
-                last_step_finish = Some(f);
-            }
-        }
-        if last_turn_end_reason.is_none() && wire_entry.etype.as_deref() == Some("turn.ended") {
-            // 缺 reason 也记为 Some("") ——「已见到最新 turn.ended」的事实，避免被更早
-            // 的带 reason 轮尾覆盖（跨回合沿用正是要防的错位）
-            last_turn_end_reason = Some(wire_entry.reason.clone().unwrap_or_default());
-        }
         if last_message.is_none() {
             if let Some((text, role)) = entry_text(&wire_entry) {
                 last_message = Some(text);
@@ -454,11 +456,8 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
             }
         }
         if status.is_none() {
-            // R03-2：状态与回合结束证据**同源产出**（同一 entry 决定两者），
-            // 避免「状态取自 A、证据取自 B」的错位
-            if let Some((st, termination)) = entry_signal(&wire_entry) {
+            if let Some(st) = entry_status(&wire_entry) {
                 status = Some(st);
-                turn_termination = termination;
             }
         }
         if status.is_some() && last_message.is_some() && last_ts.is_some() {
@@ -466,16 +465,11 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
         }
     }
 
-    // R03-3（Blocker 2）：`turn.ended(reason=completed)` 的**联合判据**——
-    // 同轮出现过 `step.end(finishReason=error)`（或最新一步就是 error）→ 该轮是
-    // 错误收尾，宿主即便报 completed 也不得晋升 `Completed`；`Failed` 才如实。
-    // 只在证据本已 `Completed` 时改写（`Unknown`/`Aborted` 不动）。
-    if turn_termination == crate::session::TurnTermination::Completed
-        && last_turn_end_reason.as_deref() == Some("completed")
-        && last_step_finish.as_deref() == Some("error")
-    {
-        turn_termination = crate::session::TurnTermination::Failed;
-    }
+    // **R03-4（Blocker A）：完成证据独立扫描，与上面的预览提前 `break` 完全解耦。**
+    // 旧实现倒扫时顺手抓「最新 step.end」与「最新 turn.ended」，且预览字段齐备即
+    // 提前 break——三字段齐备时错误步会被漏看，导致 Completed 误判（自动接力误放行）。
+    // 现在证据扫描只扫到第一条 `turn.ended` 为止，判据见 [`completion_evidence`]。
+    let turn_termination = completion_evidence(&recent);
 
     let last_message = last_message.map(|m| {
         if m.chars().count() > 100 {
@@ -494,37 +488,148 @@ fn read_kimi_wire_digest(wire: &Path) -> KimiWireDigest {
     }
 }
 
-/// 条目若是 `context.append_loop_event` 的 `step.end`，返回其 `finishReason`
-/// （R03-3 联合判据用：同轮是否出现过错误收尾）。其它条目 → None。
-fn step_finish_reason(e: &KimiWireEntry) -> Option<String> {
-    if e.etype.as_deref()? != "context.append_loop_event" {
-        return None;
+/// **R03-4（Blocker A）：回合结束证据的**独立**判定（与预览字段的提前 `break` 解耦）。
+///
+/// 只扫到**第一条** `turn.ended` 为止（更早的轮尾不参与：跨回合沿用正是要防的错位）。
+/// 白名单纪律（不做回合重建，无法归因一律 `Unknown`）：
+///
+/// | 条件 | 证据 |
+/// | --- | --- |
+/// | `reason == "completed"` ∧ 本回合段内无 `step.end` | `Completed` |
+/// | `reason == "completed"` ∧ `step.end` **紧邻其前** ∧ `finishReason != "error"` | `Completed` |
+/// | `reason == "completed"` ∧ `step.end` 紧邻其前 ∧ `finishReason == "error"` | `Failed` |
+/// | `reason == "completed"` ∧ 段内有 `step.end` 但不紧邻（中间夹条目） | `Unknown` |
+/// | `reason == "completed"` ∧ 紧邻 `step.end` 缺/非字符串 finishReason | `Unknown` |
+/// | `reason` 为失败类（`error` / `failed`） | `Failed` |
+/// | `reason == "cancelled"` | `Aborted` |
+/// | 无 reason ∧ 紧邻 `step.end.finishReason == "error"` | `Failed` |
+/// | 其它（含缺 reason、中间夹条目） | `Unknown` |
+///
+/// **为什么必须看「紧邻」而不是「同轮出现过」**：倒扫分别取「最新 step.end」与
+/// 「最新 turn.ended」不保证同回合（其间可能插入系统提醒等条目）。只要段内有
+/// `step.end` 却不紧邻，两者归属就无法证明 → 不猜（`Unknown`，自动接力停用）；
+/// 这既不会把错误轮当完成，也不会把正常轮误判失败。回合段边界 = 上一条
+/// `turn.ended`（不含）→ 上一轮的 error 步不会污染本轮判定。
+fn completion_evidence(lines: &[String]) -> crate::session::TurnTermination {
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let Ok(entry) = serde_json::from_str::<KimiWireEntry>(line) else {
+            continue;
+        };
+        if entry.etype.as_deref() != Some("turn.ended") {
+            continue;
+        };
+        return turn_ended_evidence(&entry, lines, idx);
     }
-    let event = e.event.as_ref()?;
-    if event.get("type")?.as_str()? != "step.end" {
-        return None;
-    }
-    event
-        .get("finishReason")
-        .and_then(|r| r.as_str())
-        .map(String::from)
+    crate::session::TurnTermination::Unknown
 }
 
-/// 条目的「状态 + 回合结束证据」联合信号（R03-2）：None = 该条目不构成状态信号。
-///
-/// 证据纪律（R03-3 / Blocker 2 收紧后）：只填宿主已明确报告的事实——
-/// - `turn.ended` 的 `reason` 是权威：`completed → Completed`、`cancelled → Aborted`、
-///   缺省/其它 → `Unknown`（**不得**仅凭 `turn.ended` 事件本身填 `Completed`；
-///   `step.end(finishReason=error)` 之后那条无 reason 的 `turn.ended` 正落此列）。
-///   「同轮出现过 error」的联合判据在 [`read_kimi_wire_digest`] 里统一裁决。
-/// - assistant 纯文本回复**不再**产生 `Completed`（文本是中间产物，见该分支注释）。
-/// - 其余全部 `Unknown`（`turn.cancel` / 审批等待 / 处理中都不是完成事实）。
-fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::TurnTermination)> {
+/// `step.end` 探针：`NotStepEnd` = 该条目不是 step.end；`Finish(v)` = 是 step.end，
+/// `v` 为其 `finishReason` 字符串（缺失/非字符串 → None，不可核验）。
+enum StepEndProbe {
+    NotStepEnd,
+    Finish(Option<String>),
+}
+
+fn step_end_probe(e: &KimiWireEntry) -> StepEndProbe {
+    if e.etype.as_deref() != Some("context.append_loop_event") {
+        return StepEndProbe::NotStepEnd;
+    }
+    let Some(event) = e.event.as_ref() else {
+        return StepEndProbe::NotStepEnd;
+    };
+    if event.get("type").and_then(|t| t.as_str()) != Some("step.end") {
+        return StepEndProbe::NotStepEnd;
+    }
+    StepEndProbe::Finish(
+        event
+            .get("finishReason")
+            .and_then(|r| r.as_str())
+            .map(String::from),
+    )
+}
+
+/// 「本回合段内最近 step.end」的归属结论
+enum StepEndAttribution {
+    /// 段内没有任何 step.end（合法：宿主可能省略）
+    Absent,
+    /// 最近的 step.end **紧邻** `turn.ended` 之前，携带其 finishReason（可 None）
+    Adjacent(Option<String>),
+    /// 段内有 step.end，但中间夹了其它条目 → 无法归因
+    Ambiguous,
+}
+
+/// 定位 `turn.ended` 所在回合段内最近 `step.end` 的归属（倒扫，段边界 = 上一条
+/// `turn.ended`，不含）。
+fn step_end_attribution(lines: &[String], turn_ended_idx: usize) -> StepEndAttribution {
+    let mut distance = 0usize;
+    for idx in (0..turn_ended_idx).rev() {
+        let Ok(entry) = serde_json::from_str::<KimiWireEntry>(&lines[idx]) else {
+            // 损坏行同样算「中间有条目」——它可能正是被吞掉的 step.end
+            distance += 1;
+            continue;
+        };
+        if entry.etype.as_deref() == Some("turn.ended") {
+            break; // 上一回合边界：本回合段内无 step.end
+        }
+        match step_end_probe(&entry) {
+            StepEndProbe::Finish(finish) => {
+                return if distance == 0 {
+                    StepEndAttribution::Adjacent(finish)
+                } else {
+                    StepEndAttribution::Ambiguous
+                };
+            }
+            StepEndProbe::NotStepEnd => distance += 1,
+        }
+    }
+    StepEndAttribution::Absent
+}
+
+/// 单条 `turn.ended` 的证据裁决（纯函数，判据表见 [`completion_evidence`]）。
+fn turn_ended_evidence(
+    entry: &KimiWireEntry,
+    lines: &[String],
+    turn_ended_idx: usize,
+) -> crate::session::TurnTermination {
     use crate::session::TurnTermination;
+    let attribution = step_end_attribution(lines, turn_ended_idx);
+    match entry.reason.as_deref() {
+        Some("completed") => match attribution {
+            // 段内无 step.end：宿主省略了步边界，`completed` 是可采信的声明
+            StepEndAttribution::Absent => TurnTermination::Completed,
+            // 紧邻一步明确非 error → 成功收尾
+            StepEndAttribution::Adjacent(Some(f)) if f != "error" => TurnTermination::Completed,
+            // 紧邻一步就是 error → 该轮是错误收尾（可归因的失败）
+            StepEndAttribution::Adjacent(Some(_)) => TurnTermination::Failed,
+            // 紧邻 step.end 的 finishReason 缺失/非字符串：无法核验「不是 error」
+            StepEndAttribution::Adjacent(None) => TurnTermination::Unknown,
+            // 中间夹了其它条目 → 无法归因（既不判完成也不判失败）
+            StepEndAttribution::Ambiguous => TurnTermination::Unknown,
+        },
+        Some("error") | Some("failed") => TurnTermination::Failed,
+        Some("cancelled") => TurnTermination::Aborted,
+        // 缺 reason / 其它未知取值：宿主没给可采信的声明；唯一可归因的失败形态是
+        // 紧邻一步明确 error
+        _ => match attribution {
+            StepEndAttribution::Adjacent(Some(f)) if f == "error" => TurnTermination::Failed,
+            _ => TurnTermination::Unknown,
+        },
+    }
+}
+
+/// 条目的「状态」信号（R03-4：**只出颜色，不出完成证据**）。
+///
+/// 颜色纪律（与历史行为逐条一致）：`turn.ended` 映射 Idle（答完等输入）、
+/// `turn.cancel` 映射 Waiting、assistant 纯文本映射 Idle……颜色语义由本函数独占，
+/// 完成证据由 [`completion_evidence`] 独占——两者不再在同一次倒扫里混取。
+///
+/// assistant 纯文本回复**不产生完成证据**（文本是中间产物；完成声明只由
+/// `turn.ended(reason=completed)` 承载，见 [`turn_ended_evidence`]）。
+fn entry_status(e: &KimiWireEntry) -> Option<SessionStatus> {
     use SessionStatus::*;
     let signal = match e.etype.as_deref()? {
         // 压缩进行中（未见 complete/cancel 即停在 begin）
-        "full_compaction.begin" => (Compacting, TurnTermination::Unknown),
+        "full_compaction.begin" => Compacting,
         // 压缩已完成/取消：压缩点本身不是状态信号，继续前扫
         "full_compaction.complete"
         | "full_compaction.cancel"
@@ -534,17 +639,17 @@ fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::Tur
             let event = e.event.as_ref()?;
             match event.get("type")?.as_str()? {
                 // 工具执行中 / LLM 步进中 → 处理中
-                "tool.call" | "step.begin" => (Processing, TurnTermination::Unknown),
+                "tool.call" | "step.begin" => Processing,
                 "content.part" => match event.pointer("/part/type").and_then(|t| t.as_str()) {
-                    Some("think") => (Thinking, TurnTermination::Unknown),
-                    Some("text") => (Processing, TurnTermination::Unknown), // 回复流式输出中
+                    Some("think") => Thinking,
+                    Some("text") => Processing, // 回复流式输出中
                     _ => return None,
                 },
                 "step.end" => {
                     // finishReason=tool_use：本步以工具调用结束，后续还有步骤 → Processing
                     // end_turn：轮次边界，继续前扫找轮次级信号
                     if event.get("finishReason").and_then(|r| r.as_str()) == Some("tool_use") {
-                        (Processing, TurnTermination::Unknown)
+                        Processing
                     } else {
                         return None;
                     }
@@ -555,36 +660,27 @@ fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::Tur
             }
         }
         // 用户刚提交输入，Agent 开始工作
-        "turn.prompt" | "turn.steer" => (Thinking, TurnTermination::Unknown),
+        "turn.prompt" | "turn.steer" => Thinking,
         // 用户打断，回到输入态（取消事实归 turn.ended 的 reason 承载）
-        "turn.cancel" => (Waiting, TurnTermination::Unknown),
+        "turn.cancel" => Waiting,
         // 一轮结束：与 Claude 解析器对齐（assistant 纯文本完成 → Idle），
         // 不再映射 Waiting——旧映射导致每轮正常回答结束都亮红灯（实测反馈问题 4）。
         // 真实 v0.39.x 轮尾序列为 … → content.part → step.end(end_turn) → turn.ended →
         // token_counting.turn_recorded；turn.ended(reason=completed) 即「答完待输入」。
         // usage.record 不映射：它先于流式输出出现，映射会让轮次进行中瞬态误标
         // （闪一下）；只产生 usage.record 的旧版本轮尾将保持 Processing，属已知旧版限制。
-        //
-        // **R03-2**：`reason` 是宿主报告，决定证据（completed/cancelled/缺省）。
-        "turn.ended" => {
-            let termination = match e.reason.as_deref() {
-                Some("completed") => TurnTermination::Completed,
-                Some("cancelled") => TurnTermination::Aborted,
-                _ => TurnTermination::Unknown,
-            };
-            (Idle, termination)
-        }
+        "turn.ended" => Idle,
         // 真正的「等待用户批准/回答提问」信号（实机 wire.jsonl 取证）：
         // kind=approval（工具审批）/ kind=question（向用户提问）→ 红灯
-        "interaction.request" => (Waiting, TurnTermination::Unknown),
+        "interaction.request" => Waiting,
         // 用户已处理（批准/回答/拒绝）：恢复执行
-        "interaction.resolved" => (Processing, TurnTermination::Unknown),
+        "interaction.resolved" => Processing,
         // LLM 请求在飞
-        "llm.request" => (Processing, TurnTermination::Unknown),
+        "llm.request" => Processing,
         // 权限放行后继续执行
-        "permission.record_approval_result" => (Processing, TurnTermination::Unknown),
+        "permission.record_approval_result" => Processing,
         // 目标模式轮次进行中
-        "goal.create" | "goal.update" => (Processing, TurnTermination::Unknown),
+        "goal.create" | "goal.update" => Processing,
         "context.append_message" => {
             let msg = e.message.as_ref()?;
             match msg.role.as_deref() {
@@ -604,18 +700,18 @@ fn entry_signal(e: &KimiWireEntry) -> Option<(SessionStatus, crate::session::Tur
                     if is_reminder {
                         return None;
                     } else {
-                        (Thinking, TurnTermination::Unknown)
+                        Thinking
                     }
                 }
                 Some("assistant") => {
                     if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-                        (Processing, TurnTermination::Unknown) // 带工具调用的 assistant 消息 → 工具将执行
+                        Processing // 带工具调用的 assistant 消息 → 工具将执行
                     } else {
                         // **R03-3（Blocker 2）：assistant 纯文本尾不再晋升 `Completed`。**
                         // 文本只是中间产物（同一回合内可多次出现），无法证明「同轮成功
                         // 收尾」；完成声明只由 `turn.ended(reason=completed)` 承载。
                         // 颜色仍是 Idle（监控面不变），证据为 `Unknown`（自动接力停用）。
-                        (Idle, TurnTermination::Unknown)
+                        Idle
                     }
                 }
                 _ => return None,
@@ -905,7 +1001,7 @@ mod tests {
     fn usage_record_alone_keeps_processing() {
         // 旧版已知限制：旧版本轮尾只产生 usage.record（无 turn.ended）。因
         // usage.record 在 v0.39.x 先于流式输出出现、映射它会让轮次进行中瞬态
-        // 误标 Waiting，故不再映射——旧版轮尾将保持 Processing（见 entry_signal）。
+        // 误标 Waiting，故不再映射——旧版轮尾将保持 Processing（见 entry_status）。
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("kimi-home");
         fs::create_dir_all(&home).unwrap();
@@ -993,10 +1089,11 @@ mod tests {
 
     #[test]
     fn errored_turn_end_means_idle() {
-        // step.end(finishReason=error) 后随 turn.ended(completed)：异常轮次结束也是
+        // step.end(finishReason=error) 后随 turn.ended（无 reason）：异常轮次结束也是
         // 「答完等输入」——红灯只留给 interaction.request（审批/提问挂起）。
-        // **R03-3（Blocker 2）**：颜色断言不变（Idle），但完成证据必须是 `Failed`
-        // ——同轮出现过 error，宿主那条 completed 不得当完成证据（自动接力停用）。
+        // **R03-3（Blocker 2）**：颜色断言不变（Idle），但完成证据绝不是 `Completed`。
+        // **R03-4（Blocker A）**：紧邻前条明确是 error 步 → 这是**可归因的失败**，
+        // 证据 `Failed`（不是 Unknown——修正轮 3 把可归因失败降级成不可归因的做法）。
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("kimi-home");
         fs::create_dir_all(&home).unwrap();
@@ -1016,8 +1113,8 @@ mod tests {
         assert_eq!(sessions[0].status, SessionStatus::Idle);
         assert_eq!(
             sessions[0].turn_termination,
-            crate::session::TurnTermination::Unknown,
-            "无 reason 的 turn.ended 本就没有完成声明（错误轮次也不得冒充 Completed）"
+            crate::session::TurnTermination::Failed,
+            "紧邻的 step.end(error) 是可归因的失败 → Failed（绝不 Completed）"
         );
     }
 
@@ -1712,12 +1809,12 @@ mod tests {
         );
     }
 
-    /// kimi：`step.end(finishReason=error)` 之后**无 reason** 的 `turn.ended`
-    /// 不得判 `Completed`——该轮以错误收尾，但宿主没有给出可采信的完成声明。
+    /// kimi：`step.end(finishReason=error)` **紧邻**之后的无 reason `turn.ended`
+    /// 不得判 `Completed`，但它是**可归因的失败** → `Failed`（不是 `Unknown`）。
     ///
-    /// 对照组（同一前序，`reason: completed`）必须是 `Completed`：本用例因此真正
-    /// 钉住「判据是 `reason` 而不是 `turn.ended` 事件本身」（否则实现可以只看到
-    /// `turn.ended` 就填 `Completed`，本用例会当场红）。
+    /// **R03-4（Blocker A）判据收紧**：轮 3 把「可归因失败」也压成 `Unknown`，本轮按
+    /// 任务书原文恢复两档——`Failed` 只保留在「`reason` 明确失败类」或「紧邻
+    /// step.end=error」两种可归因情形；**无法归因**才 `Unknown`。
     #[test]
     fn turn_termination_kimi_error_turn_end_is_unknown() {
         use crate::session::TurnTermination;
@@ -1750,12 +1847,12 @@ mod tests {
         );
         assert_eq!(
             termination_no_reason,
-            TurnTermination::Unknown,
-            "无 reason 的 turn.ended 无完成证据 → Unknown（错误收尾不得冒充完成）"
+            TurnTermination::Failed,
+            "紧邻 step.end=error 是可归因的失败 → Failed（不得 Completed）"
         );
 
-        // 对照组（R03-3 收紧后）：同轮有 error 步时，即使显式 reason=completed
-        // 也不得晋升完成 → `Failed`。真正的「无错误 + completed」正例见
+        // 对照组：同轮有 error 步且显式 reason=completed 也不得晋升完成 → `Failed`。
+        // 真正的「无错误 + completed」正例见
         // `turn_termination_kimi_error_turn_end_is_failed_not_completed` 的 ok 分支。
         let (status_completed, termination_completed) = run_case(
             "completed",
@@ -1766,6 +1863,176 @@ mod tests {
             termination_completed,
             TurnTermination::Failed,
             "同轮出现过 finishReason=error → 宿主的 completed 声明不得当完成证据"
+        );
+    }
+
+    // ===== R03-4（Blocker A）：回合归属不可靠 → 收窄到 Unknown =====
+    //
+    // 共同纪律：**不重建回合**。只要「宿主的 completed 声明」与「同回合的错误事实」
+    // 之间的归属无法证明（中间夹了其它条目 / 上一轮的 error / 非字符串 reason），
+    // 就一律 `Unknown`（自动接力停用），不用启发式救回。
+
+    /// 解析夹具辅助：写入 wire 并把 `turn_termination` 取出来
+    fn termination_of(tag: &str, lines: &[&str], pid: u32) -> crate::session::TurnTermination {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(format!("kimi-home-r03r4-{tag}"));
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(&home, "/work/demo", lines);
+        let sessions = run_with_home(&home, || get_kimi_sessions(&[fake_process(pid, &work_dir)]));
+        assert_eq!(sessions.len(), 1, "夹具必须解析出一张卡（{tag}）");
+        sessions[0].turn_termination
+    }
+
+    /// **R03-4 / Blocker A ①**：同轮 `step.end(error)` 与 `turn.ended(completed)`
+    /// 之间插入系统提醒等条目 → 归属不可证明 → `Unknown`（不是 `Completed`，
+    /// 也不是 `Failed`）。
+    ///
+    /// 旧实现（轮 3）的缺陷形态：预览字段齐备即提前 `break`，`step.end(error)` 根本
+    /// 没被看到 → 误判 `Completed` → 自动接力把失败回合当成功放行。
+    #[test]
+    fn r03r4_kimi_interleaved_error_then_completed_is_unknown() {
+        use crate::session::TurnTermination;
+        let got = termination_of(
+            "interleaved",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                // 中间插一条系统提醒（真实 wire 形态：打断收尾时宿主追加）
+                r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder> prev turn interrupted </system-reminder>"}]},"time":1782300902500}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7201,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "error 步与 completed 声明之间夹了其它条目 → 归属不可证 → Unknown（不猜）"
+        );
+    }
+
+    /// **R03-4 / Blocker A ②**：上一轮的 error 步不得污染本轮的干净 completed。
+    ///
+    /// 旧实现的缺陷形态：倒扫分别取「最新 step.end」与「最新 turn.ended」（无回合
+    /// 边界），本轮无 `step.end` 时会拾到**上一轮**的 error → 把正常成功误判 `Failed`。
+    #[test]
+    fn r03r4_kimi_previous_round_error_does_not_poison_success() {
+        use crate::session::TurnTermination;
+        // 形态 A：本轮有助手正文（预览字段在本轮内即齐备）
+        let got = termination_of(
+            "prevround",
+            &[
+                // 第 1 轮：错误收尾
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"first"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#,
+                r#"{"type":"turn.ended","reason":"error","time":1782300902000}"#,
+                // 第 2 轮：干净成功，本轮没有 step.end（宿主省略步边界）
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"second"}],"time":1782300903000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"好了"}},"time":1782300904000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300905000}"#,
+            ],
+            7202,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Completed,
+            "本轮段内无 step.end → completed 可采信；上一轮的 error 不得跨回合污染"
+        );
+
+        // 形态 B（真正能钉住「回合段边界」的形态）：本轮没有任何可展示文本/提示，
+        // 旧实现的预览 break 不会在本轮内发生 → 倒扫会一路穿过本轮、拾到上一轮的
+        // error 步 → 误判 `Failed`。新实现以「上一条 turn.ended」为段边界 → `Completed`。
+        let got_b = termination_of(
+            "prevround-notext",
+            &[
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300901000}"#,
+                r#"{"type":"turn.ended","reason":"error","time":1782300902000}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300905000}"#,
+            ],
+            7206,
+        );
+        assert_eq!(
+            got_b,
+            TurnTermination::Completed,
+            "本轮段内（上一条 turn.ended 之后）无 step.end → Completed；上一轮 error 步不得越界污染"
+        );
+    }
+
+    /// **R03-4 / Blocker A ③**：`reason` 非字符串（数字/对象/布尔）→ 按 `None` 处理，
+    /// 整行不得被丢弃。
+    ///
+    /// 旧实现声明 `Option<String>` → 整行反序列化失败 → 该条 `turn.ended` 被静默丢弃
+    /// → 状态回落到更早条目（这里会落到 `turn.cancel` 的 Waiting）、证据凭空消失。
+    #[test]
+    fn r03r4_kimi_non_string_reason_is_unknown_not_dropped() {
+        use crate::session::TurnTermination;
+        // 数字形态 reason：按缺失处理 → 无完成证据
+        let got = termination_of(
+            "reasonnum",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":42,"time":1782300903000}"#,
+            ],
+            7203,
+        );
+        assert_eq!(
+            got,
+            TurnTermination::Unknown,
+            "非字符串 reason 视为缺失 → Unknown（不是 Completed）"
+        );
+
+        // 行未被丢弃的证明：状态仍由该条 turn.ended 决定为 Idle。
+        // （若整行被丢，倒扫会命中 turn.prompt → Thinking。）
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home-r03r4-reasonobj");
+        fs::create_dir_all(&home).unwrap();
+        let (_, work_dir) = fixture_session(
+            &home,
+            "/work/demo",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"turn.ended","reason":{"kind":"completed"},"time":1782300903000}"#,
+            ],
+        );
+        let sessions = run_with_home(&home, || {
+            get_kimi_sessions(&[fake_process(7204, &work_dir)])
+        });
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].status,
+            SessionStatus::Idle,
+            "非字符串 reason 的行不得被丢弃（状态仍取该条 turn.ended → Idle）"
+        );
+        assert_eq!(
+            sessions[0].turn_termination,
+            TurnTermination::Unknown,
+            "对象形态 reason 同样视为缺失"
+        );
+    }
+
+    /// **R03-4 / Blocker A ④（加强版）**：wire → 真实解析 → 队列零出站。
+    ///
+    /// 用 interleaved 变体（error 步 + 系统提醒 + completed 声明）——旧实现会把这
+    /// 种轮尾误判 `Completed` 并自动接力放行后继。端到端队列断言见
+    /// `inject::queue::tests::r03r4_kimi_interleaved_completed_end_to_end_stays_queued`。
+    #[test]
+    fn r03r4_kimi_interleaved_completed_is_not_natural_complete() {
+        use crate::inject::queue::{natural_terminal_evidence, NaturalTerminal};
+        use crate::session::TurnTermination;
+        let got = termination_of(
+            "interleaved-natural",
+            &[
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"error"},"time":1782300902000}"#,
+                r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder> x </system-reminder>"}]},"time":1782300902500}"#,
+                r#"{"type":"turn.ended","reason":"completed","time":1782300903000}"#,
+            ],
+            7205,
+        );
+        assert_eq!(got, TurnTermination::Unknown, "前置：归属不可证 → Unknown");
+        assert_eq!(
+            natural_terminal_evidence(&SessionStatus::Idle, Some(false), got),
+            NaturalTerminal::Undeterminable,
+            "Unknown 不得被自动接力当成自然终态"
         );
     }
 }
