@@ -363,6 +363,16 @@ pub fn app_data_home() -> std::path::PathBuf {
                 return std::path::PathBuf::from(home);
             }
         }
+        // **R03-5（测试 hermetic 兜底）**：lib 单测是独立 crate、不经 `tests/support.rs`
+        // 的 `TUVIS_HOME` 重定向 ⇒ 没有本分支时，任何走 `read_hook_events()`（生产读侧）
+        // 的用例都会读写用户**真实** `~/.tuvis/events`。与 `database::connection` 的
+        // 同名兜底同形（2026-10-03 账本事故的两侧纪律）。
+        //
+        // 形态纪律：仍在 `cfg!(debug_assertions)` 门控之内（release 不会被重定向）；
+        // 不得改成 panic（会打断既有用例）；helper 二进制（`tuvis-hook-listener`）
+        // 走的是非 test 构建，本分支在那边不存在，写读两侧的 `TUVIS_HOME` 语义不变。
+        #[cfg(test)]
+        return std::env::temp_dir().join(format!("tuvis-test-{}", std::process::id()));
     }
     dirs::home_dir().unwrap_or_default()
 }

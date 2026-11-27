@@ -774,6 +774,17 @@ fn parse_codex_jsonl(jsonl_path: &Path, process_form: ProcessForm) -> Option<Ses
     session_from_digest(d, process_form, file_age_secs)
 }
 
+/// **测试可见性缝（R03-5 / 测试严谨性补齐）**：把「真实 rollout → Session」的解析产物
+/// 暴露给跨模块的端到端用例（`inject::queue` 的「rollout Aborted + Stop hook → 队列」
+/// 组合链）。生产路径不受影响（生产走 digest + `session_from_digest` 管线）。
+#[cfg(test)]
+pub(crate) fn parse_codex_jsonl_for_test(
+    jsonl_path: &Path,
+    process_form: ProcessForm,
+) -> Option<Session> {
+    parse_codex_jsonl(jsonl_path, process_form)
+}
+
 #[cfg(test)]
 mod title_tests {
     use super::*;

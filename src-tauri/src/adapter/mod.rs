@@ -2921,7 +2921,33 @@ mod tests {
     #[test]
     fn stop_expired_maps_idle_not_waiting() {
         // 污染层①退役回归锁：Stop 过期 → Idle（原版产 Waiting=「不落红」假红，
-        // 计划 T3 裁决退役——「任务完成后不再假红 25 秒」）
+        // 计划 T3 裁决退役——「任务完成后不再假红 25 秒」）。
+        //
+        // **R03-5（测试严谨性 ④）**：事件时间改为 `now - 10`——仍在生产读侧 30s TTL
+        // 内（`hooks::read_hook_events` 只放行 `now - ts < 30`），但已过 CLI grace
+        // 默认 5s → 走「过期」分支。旧的 `now - 3600` 是**生产路径读不到**的样本：
+        // 它替产品证明了一条不可达的链路（复审点名）。历史 1 小时样本保留在
+        // `stop_expired_maps_idle_not_waiting_legacy_hour_old_sample`，明确标注
+        // 「历史样本，不参与 TTL 契约」。
+        let mut s = hook_sess(SessionStatus::Processing);
+        let mut grace = HashMap::new();
+        let now = 10_000;
+        let action =
+            apply_hook_event_to_session(&mut s, &hook_ev("Stop", now - 10), &mut grace, now);
+        assert_eq!(action, HookMarkAction::Clear, "Stop 属清除清单");
+        assert!(
+            matches!(s.status, SessionStatus::Idle),
+            "Stop 过期必须 Idle（退役后不假红），实际 {:?}",
+            s.status
+        );
+    }
+
+    /// **历史样本，不参与 TTL 契约**：`now - 3600` 的 Stop 在纯函数面上仍走「过期」
+    /// 分支（`now - ts >= grace_secs`），但它**在生产路径读不到**（30s TTL）——保留
+    /// 本用例只为锁住「过期分支不依赖具体差值」这一纯函数语义，**不得**据此宣称
+    /// Claude 自动接力在 1 小时前的事件上可用。
+    #[test]
+    fn stop_expired_maps_idle_not_waiting_legacy_hour_old_sample() {
         let mut s = hook_sess(SessionStatus::Processing);
         let mut grace = HashMap::new();
         let now = 10_000;
@@ -2930,8 +2956,7 @@ mod tests {
         assert_eq!(action, HookMarkAction::Clear, "Stop 属清除清单");
         assert!(
             matches!(s.status, SessionStatus::Idle),
-            "Stop 过期必须 Idle（退役后不假红），实际 {:?}",
-            s.status
+            "历史样本：过期分支与差值无关（生产可达性由读侧 TTL 保证）"
         );
     }
 
@@ -3216,8 +3241,10 @@ mod tests {
         use crate::session::TurnTermination;
         let now = 10_000;
 
-        // ① Stop：grace 期内（黄）与过期（绿）都是「回合确已结束」→ Completed
-        for stop_ts in [now, now - 3_600] {
+        // ① Stop：grace 期内（黄）与过期（绿）都是「回合确已结束」→ Completed。
+        // **R03-5（测试严谨性 ④）**：两档都必须在生产读侧 30s TTL 内
+        // （`now` 与 `now - 10`）——旧样本用 `now - 3_600`，生产路径读不到该事件。
+        for stop_ts in [now, now - 10] {
             let mut s = hook_sess(SessionStatus::Processing);
             let mut grace = HashMap::new();
             apply_hook_event_to_session(&mut s, &hook_ev("Stop", stop_ts), &mut grace, now);
@@ -3289,10 +3316,13 @@ mod tests {
     fn r03r4_claude_stop_hook_yields_completed() {
         use crate::session::TurnTermination;
         let now = 10_000;
-        // 前置证据为 Unknown（解析器不给完成证据）→ Stop 提升为 Completed
+        // 前置证据为 Unknown（解析器不给完成证据）→ Stop 提升为 Completed。
+        // **R03-5（测试严谨性 ④）**：两档都必须在生产读侧 30s TTL 内（`now` /
+        // `now - 10`，后者已过 CLI grace 默认 5s → 绿）——旧样本 `now - 3_600`
+        // 在生产路径读不到。
         for (stop_ts, expect_status) in [
             (now, SessionStatus::Processing),
-            (now - 3_600, SessionStatus::Idle),
+            (now - 10, SessionStatus::Idle),
         ] {
             let mut s = hook_sess(SessionStatus::Processing);
             assert_eq!(s.agent_type, AgentType::Claude, "hook_sess 默认 Claude");
