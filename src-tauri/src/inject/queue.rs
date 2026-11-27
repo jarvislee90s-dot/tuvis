@@ -11691,8 +11691,13 @@ mod tests {
         agent_type
     }
 
-    /// **Major 2 ①：kimi 真实 wire 夹具（`turn.cancel → turn.ended(cancelled)`）**
-    /// 解析出 `Aborted` → 自动路径零出站、C 留队、屏障逐字段不变。
+    /// **Major 2 ①（R03-6 情形 B 更新）：kimi 真实 wire 夹具
+    /// （`turn.cancel → turn.ended(cancelled)`）解析出 `Unknown` → 自动路径零出站、
+    /// C 留队、屏障逐字段不变。**
+    ///
+    /// 停用前它解析成 `Aborted`；情形 B 下 Kimi 证据面整体停用，`turn.cancel` 不再
+    /// 映射任何终态证据——**负例结论不变**（零出站），只是原因从「Aborted」变成
+    /// 「无回合身份」。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r03r3_kimi_cancelled_end_to_end_stays_queued() {
@@ -11759,16 +11764,16 @@ mod tests {
         );
         assert_eq!(
             parsed[0].turn_termination,
-            crate::session::TurnTermination::Aborted,
-            "真实解析产物：turn.ended(cancelled) → Aborted"
+            crate::session::TurnTermination::Unknown,
+            "情形 B：turn.ended(cancelled) 不再映射 Aborted（Kimi 证据面整体停用）"
         );
 
         let fake = FakeInjector::ok();
         let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
         let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
 
-        // 负例：真实解析产物是 `Aborted`（夹具显式声明，编译期强制）
-        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Aborted).await;
+        // 负例：真实解析产物是 `Unknown`（夹具显式声明，编译期强制）
+        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Unknown).await;
         assert_eq!(
             tool_id, "kimi",
             "事件归属必须取自解析产物（kimi），不得写死或互换"
@@ -11776,7 +11781,7 @@ mod tests {
 
         assert!(
             fake.recorded().is_empty(),
-            "kimi 取消（Aborted）不得自动出站（实际 {:?}）",
+            "kimi 取消（无回合身份 → Unknown）不得自动出站（实际 {:?}）",
             fake.recorded()
         );
         assert_eq!(
@@ -11934,11 +11939,12 @@ mod tests {
         assert_eq!(fake.recorded().len(), 1, "同一终态不得再派");
     }
 
-    /// **R03-4（Blocker A ④ / 加强版）：kimi interleaved 轮尾 → 队列零出站。**
+    /// **R03-4（Blocker A ④ / 加强版）（R03-6 情形 B 更新）：kimi interleaved 轮尾
+    /// → 队列零出站。**
     ///
-    /// 真实 wire → 真实解析器：`step.end(error)` + 系统提醒 + `turn.ended(completed)`
-    /// ——归属不可证 → `Unknown`。旧实现（轮 3：预览齐备即提前 break + 跨回合抓最新
-    /// step.end）会把这种轮尾误判 `Completed`，自动接力因此误派后继。
+    /// 真实 wire → 真实解析器：`step.end(error)` + 系统提醒 + `turn.ended(completed)`。
+    /// 停用前它解析成 `Failed`（可归因的矛盾形态）；情形 B 下证据面整体停用 →
+    /// `Unknown`。**零出站的结论不变**，只是不再需要「Failed 不放行」这条判据来挡它。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r03r4_kimi_interleaved_completed_end_to_end_stays_queued() {
@@ -12004,17 +12010,17 @@ mod tests {
         );
         assert_eq!(
             parsed[0].turn_termination,
-            crate::session::TurnTermination::Failed,
-            "真实解析产物：段内 error 步 + completed 声明 → 可归因的 Failed"
+            crate::session::TurnTermination::Unknown,
+            "情形 B：段内 error 步 + completed 声明 → Unknown（不再判 Failed）"
         );
 
         let fake = FakeInjector::ok();
         let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
         let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
 
-        // R03-5：事件归属工具取自解析产物（kimi，不是 opencode）；证据是
-        // 段内 error 步 + completed 声明 → 可归因的 `Failed`（不放行）
-        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Failed).await;
+        // R03-6：事件归属工具取自解析产物（kimi，不是 opencode）；证据是 `Unknown`
+        // （Kimi 整体停用自动接力）
+        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Unknown).await;
         assert_eq!(
             tool_id, "kimi",
             "事件归属必须取自解析产物（kimi，不是 opencode）"
@@ -12022,7 +12028,7 @@ mod tests {
 
         assert!(
             fake.recorded().is_empty(),
-            "interleaved 轮尾（Failed）不得自动出站（实际 {:?}）",
+            "interleaved 轮尾（Unknown）不得自动出站（实际 {:?}）",
             fake.recorded()
         );
         assert_eq!(
@@ -12538,115 +12544,6 @@ mod tests {
         );
     }
 
-    /// **R03-5 正例（恢复复审实测的 11/14）：真实 wire 轮尾 → 队列只派 C 一次。**
-    ///
-    /// 真实 wire 形态（本机 44 个 wire 里 14 条 `turn.ended(completed)` 的 11 条）：
-    /// `step.end(end_turn) → agent.message.appended → agent.turn.ended → turn.ended(completed)`。
-    /// R03-4 的「物理紧邻」判据把它们全判 `Unknown`（自动接力停用）。R03-5 分段归属
-    /// 恢复为 `Completed` → 队列派出后继 C **一次**。
-    ///
-    /// 这条用例是「不得过度收窄」的验收证据（任务书必答题）：若实现无法区分真实
-    /// 轮尾与失败轮尾，本用例会红（C 不派）。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn r03r5_kimi_real_tail_completes_and_relays_once() {
-        let _scan_guard = crate::adapter::scan_bus::test_guard();
-        set_process_boot_for_test("boot-A");
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("kimi-home-r03r5-real-tail-e2e");
-        let session_dir = home
-            .join("sessions")
-            .join("wd_demo_0123456789ab")
-            .join("session_44444444-4444-4444-4444-444444444444");
-        std::fs::create_dir_all(session_dir.join("agents").join("main")).unwrap();
-        std::fs::write(
-            session_dir.join("state.json"),
-            r#"{"title":"E2E Real Tail","createdAt":1754000000000,"updatedAt":1754000060000}"#,
-        )
-        .unwrap();
-        // 真实 v0.39.x 轮尾形态（逐字取本机 wire 的字段集合）
-        std::fs::write(
-            session_dir.join("agents").join("main").join("wire.jsonl"),
-            [
-                r#"{"type":"turn.prompt","agentId":"main","turnId":1,"input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
-                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300901000}"#,
-                r#"{"type":"llm.request","time":1782300901100}"#,
-                r#"{"type":"usage.record","time":1782300901200}"#,
-                r#"{"type":"token_counting.measured","time":1782300901250}"#,
-                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"done"}},"time":1782300901300}"#,
-                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901400}"#,
-                r#"{"type":"agent.message.appended","message":{"message":{"role":"assistant","content":[{"type":"text","text":"done"}],"toolCalls":[]}},"time":1782300901500}"#,
-                r#"{"type":"agent.turn.ended","turnId":1,"outcome":"done","time":1782300901600}"#,
-                r#"{"type":"turn.ended","agentId":"main","turnId":1,"reason":"completed","durationMs":1600,"time":1782300901700}"#,
-                r#"{"type":"token_counting.turn_recorded","time":1782300901800}"#,
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            home.join("session_index.jsonl"),
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "sessionId": "44444444-4444-4444-4444-444444444444",
-                    "sessionDir": session_dir.to_string_lossy(),
-                    "workDir": "/work/demo",
-                })
-            ),
-        )
-        .unwrap();
-
-        let parsed = {
-            let _guard = crate::monitor::kimi_parser::HOME_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("KIMI_CODE_HOME", &home);
-            let out =
-                crate::monitor::kimi_parser::get_kimi_sessions(&[crate::adapter::AgentProcess {
-                    pid: 8902,
-                    cpu_usage: 0.0,
-                    cwd: Some(std::path::PathBuf::from("/work/demo")),
-                    exe: None,
-                    form: crate::session::ProcessForm::Cli,
-                }]);
-            std::env::remove_var("KIMI_CODE_HOME");
-            out
-        };
-        assert_eq!(parsed.len(), 1, "真实 wire 夹具必须解析出一张卡");
-        let sid = parsed[0].id.clone();
-        assert_eq!(
-            parsed[0].status,
-            SessionStatus::Idle,
-            "前提：颜色仍是 Idle（监控语义不变）"
-        );
-        assert_eq!(
-            parsed[0].turn_termination,
-            crate::session::TurnTermination::Completed,
-            "真实轮尾（夹 agent.message.appended / agent.turn.ended）→ Completed（恢复 11/14）"
-        );
-
-        let fake = FakeInjector::ok();
-        let (st, b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
-
-        // 事件归属工具取自解析产物（kimi）
-        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Completed).await;
-        assert_eq!(tool_id, "kimi", "事件归属必须取自解析产物（kimi）");
-
-        assert_eq!(
-            fake.recorded(),
-            vec![(8902u32, "C 后继".to_string())],
-            "真实轮尾 Completed → 只派 C 一次"
-        );
-        assert!(pending_contents(&st, &sid).is_empty(), "C 已派，队列清空");
-        assert_eq!(audit_count(&st), 1, "恰一条 flush 审计");
-        let after = barrier_of(&st, &sid).expect("C 的屏障必须存在");
-        assert_ne!(after.item_id, b_id, "屏障改指 C");
-
-        // 同一终态再唤醒零额外出站（防止重复派发）
-        drive_auto_relay(&st, &sid, crate::session::TurnTermination::Completed).await;
-        assert_eq!(fake.recorded().len(), 1, "同一终态不得再派");
-    }
-
     /// **R03-5 负例锁：`Unknown` 证据 → 自动路径零出站（injector 正文 0 次）。**
     ///
     /// 夹具显式声明 `Unknown`（`sess(...)` 的默认证据），驱动后断言：
@@ -12690,5 +12587,127 @@ mod tests {
             "C 必须留队"
         );
         assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+    }
+
+    // ==== R03-6（情形 B）：Kimi 自动接力整体停用 ====
+    //
+    // 决定依据 = 真实 wire 只读普查（详见 task-3-report-r6.md 第一节）：四类回合
+    // 边界条目的 `turnId` 可用性不满足情形 A 前提（turn.prompt 194/207 缺失、
+    // turn.steer 15/15 缺失、turn.cancel 14/14 缺失）。没有回合身份 → 行序归属
+    // 不可证 → Kimi `turn_termination` 恒 `Unknown` → 自动接力永不启动。
+    // 显式 send/jump 不走本判据，不受影响。
+
+    /// **R03-6 必做测试 ②：真实 wire 夹具 → Kimi 自动接力永不启动。**
+    ///
+    /// 夹具用**真实轮尾形态**（`step.end(end_turn) → agent.message.appended →
+    /// agent.turn.ended → turn.ended(completed)`，逐字取本机 wire 的字段集合），
+    /// 即 R03-5 曾判 `Completed` 的那一组。情形 B 下它必须解析成 `Unknown`：
+    ///
+    /// - 解析层：`turn_termination == Unknown`（无回合身份 → 无终态证据）；
+    /// - 队列层：三条自动路径（事件臂 / 扫表 / 启动对账）全部不派 C；
+    /// - 副作用面：injector 正文 0 次、C 留队、零审计、屏障逐字段不变。
+    ///
+    /// 这是「停用面」的端到端证据：不是「颜色 → 证据」的隐式晋升被堵，而是
+    /// **Kimi 这整条自动接力都不再有可放行的证据形态**。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn r03r6_kimi_auto_relay_never_fires_without_turn_identity() {
+        let _scan_guard = crate::adapter::scan_bus::test_guard();
+        set_process_boot_for_test("boot-A");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("kimi-home-r03r6-no-identity-e2e");
+        let session_dir = home
+            .join("sessions")
+            .join("wd_demo_0123456789ab")
+            .join("session_55555555-5555-5555-5555-555555555555");
+        std::fs::create_dir_all(session_dir.join("agents").join("main")).unwrap();
+        std::fs::write(
+            session_dir.join("state.json"),
+            r#"{"title":"E2E No Turn Identity","createdAt":1754000000000,"updatedAt":1754000060000}"#,
+        )
+        .unwrap();
+        // 真实 v0.39.x 轮尾（R03-5 曾据此恢复 11/14）；turn.prompt 刻意不带 turnId
+        // ——这正是普查里 194/207 的多数形态。
+        std::fs::write(
+            session_dir.join("agents").join("main").join("wire.jsonl"),
+            [
+                r#"{"type":"turn.prompt","input":[{"type":"text","text":"hi"}],"time":1782300900000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.begin"},"time":1782300901000}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"content.part","part":{"type":"text","text":"done"}},"time":1782300901300}"#,
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"end_turn"},"time":1782300901400}"#,
+                r#"{"type":"agent.message.appended","message":{"message":{"role":"assistant","content":[{"type":"text","text":"done"}],"toolCalls":[]}},"time":1782300901500}"#,
+                r#"{"type":"agent.turn.ended","turnId":1,"outcome":"done","time":1782300901600}"#,
+                r#"{"type":"turn.ended","agentId":"main","turnId":1,"reason":"completed","durationMs":1600,"time":1782300901700}"#,
+                r#"{"type":"token_counting.turn_recorded","time":1782300901800}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "sessionId": "55555555-5555-5555-5555-555555555555",
+                    "sessionDir": session_dir.to_string_lossy(),
+                    "workDir": "/work/demo",
+                })
+            ),
+        )
+        .unwrap();
+
+        let parsed = {
+            let _guard = crate::monitor::kimi_parser::HOME_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("KIMI_CODE_HOME", &home);
+            let out =
+                crate::monitor::kimi_parser::get_kimi_sessions(&[crate::adapter::AgentProcess {
+                    pid: 8908,
+                    cpu_usage: 0.0,
+                    cwd: Some(std::path::PathBuf::from("/work/demo")),
+                    exe: None,
+                    form: crate::session::ProcessForm::Cli,
+                }]);
+            std::env::remove_var("KIMI_CODE_HOME");
+            out
+        };
+        assert_eq!(parsed.len(), 1, "真实 wire 夹具必须解析出一张卡");
+        let sid = parsed[0].id.clone();
+        assert_eq!(
+            parsed[0].status,
+            SessionStatus::Idle,
+            "前提：颜色仍是 Idle（监控语义不变）"
+        );
+        assert_eq!(
+            parsed[0].turn_termination,
+            crate::session::TurnTermination::Unknown,
+            "情形 B：Kimi 无可靠回合身份 → 解析产物证据恒 Unknown（真实轮尾也不例外）"
+        );
+
+        let fake = FakeInjector::ok();
+        let (st, _b_id, _live) = seed_dispatched_b_awaiting_terminal(&sid, parsed, fake.clone());
+        let before = barrier_of(&st, &sid).expect("前置屏障必须存在");
+
+        // 三条自动路径各驱动一次；显式声明 Unknown（编译期强制，与解析产物一致）
+        let tool_id = drive_auto_relay(&st, &sid, crate::session::TurnTermination::Unknown).await;
+        assert_eq!(tool_id, "kimi", "事件归属必须取自解析产物（kimi）");
+
+        assert!(
+            fake.recorded().is_empty(),
+            "情形 B：Kimi 无回合身份 → 自动接力永不启动（正文 0 次），实际 {:?}",
+            fake.recorded()
+        );
+        assert_eq!(
+            pending_contents(&st, &sid),
+            vec!["C 后继".to_string()],
+            "C 必须留队"
+        );
+        assert_eq!(audit_count(&st), 0, "零出站 = 零审计");
+        assert_eq!(
+            barrier_of(&st, &sid).expect("屏障必须仍在"),
+            before,
+            "屏障逐字段不变（item/phase/epoch/boot/committed/pending/pid/updated_at）"
+        );
     }
 }
