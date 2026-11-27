@@ -194,6 +194,15 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("MIGRATE_FAIL: {}", e))?;
     }
+    // R03 第 7 修轮：官方回合终态结果必须跨重启保留。旧行 NULL = 升级前
+    // 未记录结果，由读取侧保守暂停，不得把「统一 terminal」猜成 success。
+    if !column_exists(conn, "zcode_send_queue", "result_type") {
+        conn.execute(
+            "ALTER TABLE zcode_send_queue ADD COLUMN result_type TEXT",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_ZCODE_QUEUE_RESULT_TYPE_FAIL: {}", e))?;
+    }
 
     // tps_point.cadence_ms（独立复核 R11）：老库的点表无此列 → 补加可空列（旧行 NULL = 无节奏信息，
     // 前端不据此断线）；schema::init 的 CREATE IF NOT EXISTS 对已存在表不生效，须 ALTER 补齐
@@ -939,6 +948,40 @@ mod tests {
                 Some("turn-a".into())
             )
         );
+    }
+
+    #[test]
+    fn r03r7_zcode_queue_result_type_migration_is_idempotent_and_preserves_facts() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        conn.execute_batch("ALTER TABLE zcode_send_queue DROP COLUMN result_type")
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO zcode_send_queue \
+             (request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,created_at,state,item_version,receipt) \
+             VALUES ('r03r7-old','r03r7-old-item','hash','r03r7-device','r03r7-migration-session','phone','/synthetic','body',1,1,1,'accepted',2,'{\"sendAdmission\":{\"delivery\":\"startNow\",\"inputId\":\"r03r7-input\"},\"_queueTerminal\":true}')",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('zcode_send_queue') WHERE name='result_type' AND type='TEXT' AND [notnull]=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1, "旧库与新库都必须恰好一列可空 result_type");
+        let row: (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT result_type,state,receipt FROM zcode_send_queue WHERE item_id='r03r7-old-item'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, None, "旧统一 terminal 不得被猜成 success");
+        assert_eq!(row.1, "accepted");
+        assert!(row.2.contains("\"_queueTerminal\":true"));
     }
 
     #[test]

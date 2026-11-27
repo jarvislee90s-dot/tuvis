@@ -221,6 +221,12 @@ impl SqlLocalQueueStore {
             expiry_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn with_test_conn<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> R {
+        self.store
+            .with(|conn| Ok::<R, rusqlite::Error>(f(conn)))
+            .expect("test store")
+    }
     pub(crate) fn expiry_changed(&self) -> &tokio::sync::Notify {
         &self.expiry_changed
     }
@@ -703,6 +709,9 @@ impl SqlLocalQueueStore {
             }
             let changed = tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND version=?2", rusqlite::params![key.session_id,version]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
+            // R03 第 7 修轮：显式 resume 是对 cancelled/failed 历史结果的知情
+            // 恢复；清结果闸标记，使后续自动派发不被同一旧终态再次冻结。
+            tx.execute("UPDATE zcode_send_queue SET result_type=NULL WHERE session_id=?1 AND state='accepted'", [&key.session_id]).map_err(|_| err())?;
             tx.execute("INSERT INTO zcode_queue_operations(request_id,kind,payload_hash,device_id,item_id,expected_version,result_version,expires_at) VALUES (?1,'resume',?2,?3,?4,?5,?6,9223372036854775807)", rusqlite::params![request_id,hash,actor.device_id,key.session_id,version,version+1]).map_err(|_| err())?;
             super::super::audit::record_start_conn(&tx, chrono::Utc::now().timestamp_millis(), &actor.device_id, &actor.device_name, &key.session_id, "queue_resume", "resume").map_err(|_| err())?;
             tx.commit().map_err(|_| err())?;
@@ -1254,7 +1263,32 @@ impl SqlLocalQueueStore {
             object.insert("_queueRevision".into(), observation.revision.into());
             if let Some(execution) = &observation.execution_id { object.insert("_queueExecution".into(), execution.clone().into()); }
             if observation.terminal { object.insert("_queueTerminal".into(), true.into()); }
-            tx.execute("UPDATE zcode_send_queue SET receipt=?1 WHERE item_id=?2", rusqlite::params![value.to_string(), item]).map_err(|_| err())?;
+            if let Some(result_type) = &observation.result_type {
+                object.insert("_queueResultType".into(), result_type.clone().into());
+            }
+            let result_type = observation.result_type.as_deref().filter(|result| !result.is_empty());
+            tx.execute(
+                "UPDATE zcode_send_queue SET receipt=?1,result_type=?2 WHERE item_id=?3",
+                rusqlite::params![value.to_string(), result_type, item],
+            ).map_err(|_| err())?;
+            if observation.terminal {
+                let reason = match result_type {
+                    Some("success") => None,
+                    Some("cancelled") => Some("previous_turn_cancelled"),
+                    Some("failed") => Some("previous_turn_failed"),
+                    _ => Some("previous_turn_unknown"),
+                };
+                if let Some(reason) = reason {
+                    tx.execute(
+                        "INSERT INTO zcode_queue_state(session_id,version,auto_drain,pause_reason) VALUES (?1,1,0,?2) ON CONFLICT(session_id) DO UPDATE SET version=version+1,auto_drain=0,pause_reason=?2",
+                        rusqlite::params![key.session_id, reason],
+                    ).map_err(|_| err())?;
+                    super::super::audit::record_start_conn(
+                        &tx, chrono::Utc::now().timestamp_millis(), "", "Tuvis",
+                        &key.session_id, "queue_terminal_blocked", reason,
+                    ).map_err(|_| err())?;
+                }
+            }
             tx.commit().map_err(|_| err())?;
             Ok(observation.terminal)
         })
@@ -3887,7 +3921,8 @@ mod tests {
                         execution_id: None,
                         terminal: true,
                         revision: 100,
-                        generation: 0
+                        generation: 0,
+                        result_type: Some("success".into()),
                     }
                 )
                 .unwrap(),
@@ -4146,6 +4181,7 @@ mod tests {
             terminal: true,
             revision: 3,
             generation: 1,
+            result_type: Some("success".into()),
         };
         assert!(!store.observe_execution(&key, &wrong).unwrap());
         assert!(store.claim_next(&key, &target, 5).unwrap().is_none());
@@ -4155,10 +4191,12 @@ mod tests {
             terminal: false,
             revision: 4,
             generation: 1,
+            result_type: None,
         };
         assert!(!store.observe_execution(&key, &started).unwrap());
         let wrong_generation = ExecutionObservation {
             terminal: true,
+            result_type: Some("success".into()),
             revision: 5,
             generation: 2,
             ..started.clone()
@@ -4167,6 +4205,7 @@ mod tests {
         let wrong_execution = ExecutionObservation {
             execution_id: Some("E-other".into()),
             terminal: true,
+            result_type: Some("success".into()),
             revision: 5,
             ..started.clone()
         };
@@ -4174,6 +4213,7 @@ mod tests {
         assert!(store.claim_next(&key, &target, 5).unwrap().is_none());
         let done = ExecutionObservation {
             terminal: true,
+            result_type: Some("success".into()),
             revision: 6,
             ..started
         };

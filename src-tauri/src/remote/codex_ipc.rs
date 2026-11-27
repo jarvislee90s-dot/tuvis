@@ -1925,10 +1925,10 @@ async fn native_unknown_mirror_reconcile(
 ///
 /// 停止/取消端点建立的暂停行（interrupt_pending / interrupt_accepted /
 /// interrupt_uncertain / cancel_pending）绑定其等待的目标回合（pause_turn_id =
-/// expectedTurnId 安全阀）。当该回合拿到终态证据时，停止已生效、队列不再需要为
-/// 「停止在途」冻结——逐行清除（只动该行自己的 token），随后 flush 按 FIFO 自然
-/// 接力。证据门与 router 的 `release_turn_if_complete` 同源：投影非 stale +
-/// runtime idle/failed + 该 Turn 实体以终态在场（completed/failed/interrupted）；
+/// expectedTurnId 安全阀）。Completed 表示停止已生效且回合成功，可逐行清除；
+/// Failed/Interrupted 仍保持停止暂停，等待用户显式恢复/重试。证据门与 router 的
+/// `release_turn_if_complete` 同源：投影非 stale + runtime idle/failed + 该 Turn
+/// 实体以终态在场（completed/failed/interrupted）；
 /// **回合未终态 = 停止未生效 → 暂停保持**。未绑定回合的暂停行（旧行/取不到阀值
 /// 的 cancel）保守保留，仅显式 resume 可清。非停止类暂停行不受影响。
 /// 返回是否有行被清除（调用方据此重发布投影）。
@@ -1959,6 +1959,11 @@ async fn auto_release_stop_pauses(
         };
         if !hub.adapter.turn_evidence_terminal(key, turn) {
             continue; // 停止未生效/结果仍未知：暂停保持
+        }
+        if hub.adapter.turn_outcome(key, turn)
+            != crate::services::codex_desktop_ipc::mirror::TurnOutcome::Completed
+        {
+            continue; // 失败/打断已终止，但停止暂停只由用户显式恢复
         }
         match hub.router.store().clear_queue_pause_owned(key, token) {
             Ok(true) => {
@@ -2330,6 +2335,13 @@ impl DesktopDispatch for AdapterDispatch {
     fn turn_evidence_terminal(&self, key: &ThreadKey, turn_id: &str) -> bool {
         self.adapter.turn_evidence_terminal(key, turn_id)
     }
+    fn turn_outcome(
+        &self,
+        key: &ThreadKey,
+        turn_id: &str,
+    ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
+        self.adapter.turn_outcome(key, turn_id)
+    }
     fn send_gate_fresh(&self, key: &ThreadKey) -> crate::services::codex_control::BoxSendGateFut {
         let this = self.clone();
         let key = key.clone();
@@ -2351,7 +2363,10 @@ impl DesktopDispatch for AdapterDispatch {
             composed_text,
             client_message_id,
             deadline,
-            None,
+            SendWriteContext {
+                frame: None,
+                auto_relay: AutoRelayWriteGate::explicit(),
+            },
         )
     }
     /// S3：在收尾预算内轮询迟到槽位（RPC 超时后捕获的迟到回执）——主体在固有
@@ -2408,6 +2423,31 @@ impl DesktopDispatch for AdapterDispatch {
     }
 }
 
+struct SendWriteContext {
+    frame: Option<crate::services::codex_desktop_ipc::types::FrameWriteContext>,
+    auto_relay: AutoRelayWriteGate,
+}
+
+struct AutoRelayWriteGate {
+    recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+}
+
+impl AutoRelayWriteGate {
+    fn explicit() -> Self {
+        Self { recheck: None }
+    }
+
+    fn automatic(
+        recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+    ) -> Self {
+        Self { recheck }
+    }
+
+    fn blocked_reason(&self) -> Option<&'static str> {
+        self.recheck.as_ref().and_then(|recheck| recheck())
+    }
+}
+
 impl AdapterDispatch {
     /// Task5：send_text 业务主体（带租约钩子伴随）——业务语义（ensure → 忙态复核
     /// → compat 许可 → start-turn → Turn 关联/身份核验）与升级前逐字一致；`hook`
@@ -2421,10 +2461,13 @@ impl AdapterDispatch {
         composed_text: &str,
         client_message_id: &str,
         deadline: crate::services::codex_desktop_ipc::budget::Deadline,
-        write_context: Option<crate::services::codex_desktop_ipc::types::FrameWriteContext>,
+        write_context: SendWriteContext,
     ) -> crate::services::codex_control::BoxDispatchFut {
+        let auto_relay_gate = write_context.auto_relay;
+        let write_context = write_context.frame;
         let adapter = self.adapter.clone();
         let key = key.clone();
+        let store = self.store.clone();
         let composed = composed_text.to_string();
         let cmid = client_message_id.to_string();
         let action_id = action_id.to_string();
@@ -2457,6 +2500,91 @@ impl AdapterDispatch {
                     ),
                     revision: adapter.projection(&key).await.revision,
                 };
+            }
+            // R03 第 7 修轮：自动接力在真正 start-turn 前重读上一回合结果；
+            // Failed/Interrupted/Unknown 一律零出站。显式 send/retry/takeover
+            // 走 automatic=false，不受此门限制。
+            if auto_relay_gate.recheck.is_some() {
+                let outcome_gate_required = if store
+                    .with(|conn| {
+                        crate::database::dao::codex_actions::queue_pause_conn(conn, &key.thread_id)
+                            .map(|pause| pause.is_some())
+                    })
+                    .is_ok_and(|paused| paused)
+                {
+                    false
+                } else {
+                    adapter.latest_terminal_turn(&key).is_some()
+                };
+                if outcome_gate_required {
+                    if let Some(reason) = auto_relay_gate.blocked_reason() {
+                        return DispatchOutcome {
+                            delivery: Delivery::NotSent,
+                            envelope_id: None,
+                            turn_id: None,
+                            reason_code: Some(reason.to_string()),
+                            revision: adapter.projection(&key).await.revision,
+                        };
+                    }
+                }
+                let previous = adapter.latest_terminal_turn(&key);
+                if let Some(turn_id) = previous.as_deref() {
+                    let blocked = match adapter.turn_outcome(&key, turn_id) {
+                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Completed => None,
+                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Failed => {
+                            Some(crate::services::codex_control::router::RELAY_BLOCKED_TURN_FAILED_REASON)
+                        }
+                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Interrupted => {
+                            Some(crate::services::codex_control::router::RELAY_BLOCKED_TURN_INTERRUPTED_REASON)
+                        }
+                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown => {
+                            Some("relay_blocked_turn_unknown")
+                        }
+                    };
+                    if let Some(reason) = blocked {
+                        if store
+                            .with(|conn| {
+                                crate::database::dao::codex_actions::queue_pause_conn(
+                                    conn,
+                                    &key.thread_id,
+                                )
+                                .map(|pause| pause.is_some())
+                            })
+                            .is_ok_and(|paused| paused)
+                        {
+                            return DispatchOutcome {
+                                delivery: Delivery::NotSent,
+                                envelope_id: None,
+                                turn_id: None,
+                                reason_code: Some(reason.to_string()),
+                                revision: adapter.projection(&key).await.revision,
+                            };
+                        }
+                        let token = crate::services::codex_desktop_ipc::types::new_uuid();
+                        if let Err(e) = store.with(|conn| {
+                            crate::database::dao::codex_actions::set_queue_pause_conn(
+                                conn,
+                                &key.thread_id,
+                                reason,
+                                &token,
+                                Some(turn_id),
+                                crate::services::codex_control::queue::now_ms(),
+                            )
+                        }) {
+                            log::error!(
+                                "codex_ipc: 自动接力结果门暂停落行失败（保守留队）thread={} turn={turn_id} err={e}",
+                                key.thread_id
+                            );
+                        }
+                        return DispatchOutcome {
+                            delivery: Delivery::NotSent,
+                            envelope_id: None,
+                            turn_id: None,
+                            reason_code: Some(reason.to_string()),
+                            revision: adapter.projection(&key).await.revision,
+                        };
+                    }
+                }
             }
             // #172/T8：兼容发送走**同一 start_turn 路径**（wire 形态不变），只是把
             // 「写能力未取证」这一道能力门在用户显式开启后放开。
@@ -2810,7 +2938,10 @@ impl crate::services::codex_control::router::LeasedDispatch for AdapterDispatch 
             composed_text,
             client_message_id,
             deadline,
-            Some(write_context),
+            SendWriteContext {
+                frame: Some(write_context),
+                auto_relay: AutoRelayWriteGate::automatic(context.auto_relay_recheck.clone()),
+            },
         )
     }
     fn answer_async_ordinary(

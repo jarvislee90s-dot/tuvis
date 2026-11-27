@@ -83,6 +83,8 @@ struct FakeDispatch {
     sends: Mutex<Vec<SendRecord>>,
     responds: Mutex<Vec<(ThreadKey, String, String)>>,
     terminal_turns: Mutex<std::collections::HashSet<String>>,
+    /// R03 第 7 修轮：终态与可接力结果分离；终态集合仍驱动既有屏障核销语义。
+    turn_outcomes: Mutex<std::collections::HashMap<String, &'static str>>,
     /// 派发门（PR #165 事项①测试）：Some = send_text 在门打开前挂起（模拟分钟级/
     /// RPC 级在飞派发，guard 由其持有），None = 立即返回。
     send_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -153,6 +155,7 @@ impl FakeDispatch {
             sends: Mutex::new(Vec::new()),
             responds: Mutex::new(Vec::new()),
             terminal_turns: Mutex::new(std::collections::HashSet::new()),
+            turn_outcomes: Mutex::new(std::collections::HashMap::new()),
             send_gate: Mutex::new(None),
             busy_before_write: AtomicBool::new(false),
             pre_write_checks: Mutex::new(0),
@@ -239,6 +242,18 @@ impl FakeDispatch {
             .lock()
             .unwrap()
             .insert(turn_id.to_string());
+    }
+
+    /// R03 第 7 修轮：旧测试的「终态」正例统一按 Completed 表达；新负例显式
+    /// 设置 Failed/Interrupted，避免终态集合与接力结果再次合并。
+    fn set_turn_outcome(&self, turn_id: &str, outcome: &'static str) {
+        self.turn_outcomes
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), outcome);
+        if outcome != "unknown" {
+            self.set_terminal_turn(turn_id);
+        }
     }
 
     /// C1：撤销终态证据（turn 回到 inProgress / 不在场）
@@ -362,6 +377,29 @@ impl DesktopDispatch for FakeDispatch {
     /// C1：绑定 turnId 的终态证据（测试显式登记；未登记 = 无证据 = 不释放）
     fn turn_evidence_terminal(&self, _key: &ThreadKey, turn_id: &str) -> bool {
         self.terminal_turns.lock().unwrap().contains(turn_id)
+    }
+
+    fn turn_outcome(
+        &self,
+        _key: &ThreadKey,
+        turn_id: &str,
+    ) -> multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome {
+        use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+        if !self.terminal_turns.lock().unwrap().contains(turn_id) {
+            return TurnOutcome::Unknown;
+        }
+        match self
+            .turn_outcomes
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .copied()
+            .unwrap_or("completed")
+        {
+            "failed" => TurnOutcome::Failed,
+            "interrupted" => TurnOutcome::Interrupted,
+            _ => TurnOutcome::Completed,
+        }
     }
 
     fn send_text(
@@ -6740,6 +6778,186 @@ async fn queue_owner_stale_converge_snapshot_keeps_new_active() {
     );
     assert_eq!(h.dispatch.send_count(), 2, "旧快照不得使 C 并发写出");
     assert!(h.router.force_clear_turn_limit(&h.key, "converge-b"));
+}
+
+// ============================================================
+// R03 第 7 修轮：终止 ≠ 可自动接力
+// ============================================================
+
+async fn r03r7_codex_failed_or_interrupted_relay(
+    outcome: &'static str,
+    pause_reason: &'static str,
+    thread_id: &'static str,
+) {
+    let mut h = harness_with(FakeDispatch::accepted_turn("r03r7-source-turn", None));
+    h.key.thread_id = thread_id.into();
+    completed(
+        h.router
+            .send(
+                h.ctx("r03r7-source", ActionKind::Send),
+                "源消息".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    queued(
+        h.router
+            .send(
+                h.ctx("r03r7-next", ActionKind::Send),
+                "后继消息".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch.set_turn_outcome("r03r7-source-turn", outcome);
+    assert!(
+        h.router
+            .release_turn_if_complete(&h.key, &minimal_projection(thread_id, "idle")),
+        "Failed/Interrupted 也是终态，必须先核销顺序屏障"
+    );
+    assert!(!h.store.has_compat_fence(&h.key).unwrap());
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "{outcome} 不得自动派后继"
+    );
+    assert_eq!(h.state_of("r03r7-next"), ActionState::Queued);
+    let pause = h.store.queue_pause(&h.key).unwrap().unwrap();
+    assert_eq!(pause.pause_reason, pause_reason);
+    assert_eq!(h.dispatch.send_count(), 1, "只有源消息真实出站");
+}
+
+#[tokio::test]
+async fn r03r7_codex_thread_failed_does_not_auto_flush() {
+    r03r7_codex_failed_or_interrupted_relay(
+        "failed",
+        "relay_blocked_turn_failed",
+        "r03r7-codex-failed-thread",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn r03r7_codex_thread_interrupted_does_not_auto_flush() {
+    r03r7_codex_failed_or_interrupted_relay(
+        "interrupted",
+        "relay_blocked_turn_interrupted",
+        "r03r7-codex-interrupted-thread",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn r03r7_codex_thread_completed_still_auto_flushes() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("r03r7-completed-turn", None));
+    h.key.thread_id = "r03r7-codex-completed-thread".into();
+    completed(
+        h.router
+            .send(
+                h.ctx("r03r7-completed-source", ActionKind::Send),
+                "源消息".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    queued(
+        h.router
+            .send(
+                h.ctx("r03r7-completed-next", ActionKind::Send),
+                "后继消息".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch
+        .set_turn_outcome("r03r7-completed-turn", "completed");
+    assert!(h.router.release_turn_if_complete(
+        &h.key,
+        &minimal_projection("r03r7-codex-completed-thread", "idle")
+    ));
+    let out = h
+        .router
+        .flush_thread(&h.key)
+        .await
+        .expect("Completed 仍可自动接力");
+    assert_eq!(completed(out).action_id, "r03r7-completed-next");
+    assert_eq!(h.dispatch.send_count(), 2);
+    assert!(h.store.queue_pause(&h.key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn r03r7_codex_stop_pause_survives_failed_turn() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("r03r7-stop-turn", None));
+    h.key.thread_id = "r03r7-codex-stop-thread".into();
+    completed(
+        h.router
+            .send(
+                h.ctx("r03r7-stop-source", ActionKind::Send),
+                "源消息".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    h.store
+        .set_queue_pause(
+            &h.key,
+            "interrupt_accepted",
+            "r03r7-stop-token",
+            Some("r03r7-stop-turn"),
+        )
+        .unwrap();
+    queued(
+        h.router
+            .send(
+                h.ctx("r03r7-stop-next", ActionKind::Send),
+                "停止后的后继".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch.set_turn_outcome("r03r7-stop-turn", "failed");
+    assert!(h.router.release_turn_if_complete(
+        &h.key,
+        &minimal_projection("r03r7-codex-stop-thread", "idle")
+    ));
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    let pause = h.store.queue_pause(&h.key).unwrap().unwrap();
+    assert_eq!(pause.pause_reason, "interrupt_accepted");
+    assert_eq!(h.state_of("r03r7-stop-next"), ActionState::Queued);
+    assert_eq!(h.dispatch.send_count(), 1);
+    assert!(
+        !h.store.has_compat_fence(&h.key).unwrap(),
+        "Failed 核销屏障，但停止暂停必须保留"
+    );
+    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+    assert!(h.store.queue_pause(&h.key).unwrap().is_none());
+    let unresolved = h.store.has_unresolved_unknown_without_turn(&h.key).unwrap();
+    assert!(!unresolved, "恢复后仍有未决 unknown");
+    let gate = h.dispatch.send_gate(&h.key);
+    assert!(!gate.clone().blocks(), "恢复后守卫仍阻断: {gate:?}");
+    let next = h.store.next_queued(&h.key).unwrap();
+    assert!(next.is_some(), "恢复后后继必须仍在队列");
+    let remaining_turn: Option<String> = h.conn.lock().unwrap().query_row(
+        "SELECT compat_turn_id FROM codex_actions WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' AND compat_turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
+        [&h.key.thread_id], |r| r.get::<_, Option<String>>(0)
+    ).ok().flatten();
+    assert_eq!(remaining_turn, None, "显式恢复必须清历史结果闸");
+    let outcome = h.dispatch.turn_outcome(&h.key, "r03r7-stop-turn");
+    assert_eq!(
+        outcome,
+        multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome::Failed
+    );
+    let out = h
+        .router
+        .flush_thread(&h.key)
+        .await
+        .expect("用户显式恢复后可接力");
+    assert_eq!(completed(out).action_id, "r03r7-stop-next");
 }
 
 /// P9b（2026-10-31 第五次实机）：同线程多条已受理屏障时，终态释放只清内存里

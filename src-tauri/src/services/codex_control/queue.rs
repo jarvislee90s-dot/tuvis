@@ -1028,6 +1028,26 @@ impl ActionStore {
         .flatten()
     }
 
+    /// R03 第 7 修轮：自动接力结果门的最近已派发 Turn 身份。与 compat fence
+    /// 的在册状态解耦—— Failed/Interrupted 核销屏障后仍须保留结果闸，且只取
+    /// 真正经 A 路写出的普通发送，避免历史未知屏障误冻新会话。
+    pub(crate) fn latest_turn_bound_action(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<Option<String>, StoreError> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT compat_turn_id FROM codex_actions \
+                 WHERE thread_id = ?1 AND kind = 'send' AND route = 'desktop_ipc' \
+                   AND compat_turn_id IS NOT NULL \
+                 ORDER BY seq DESC LIMIT 1",
+                [&key.thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .map_err(db_err)
+        })
+    }
+
     /// S4 人工继续（设计 §6.2）：撤销旧动作尚未取得的首次写出权 + 解除屏障 +
     /// 建唯一后继，**同一持久事务**内一致完成（DAO 层定序保证中间态不可见）。
     ///
@@ -1646,11 +1666,22 @@ impl ActionStore {
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
-            let cleared = dao::clear_queue_pause_conn(c, &key.thread_id).map_err(db_err)?;
-            let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
-            let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
+            let tx = c.unchecked_transaction().map_err(db_err)?;
+            let cleared = dao::clear_queue_pause_conn(&tx, &key.thread_id).map_err(db_err)?;
+            // R03 第 7 修轮：显式恢复是用户对历史 Failed/Interrupted 的知情
+            // 裁决；清暂停即授权后续自动派发，不再被旧结果闸重复拦截。
+            tx.execute(
+                "UPDATE codex_actions SET compat_turn_id=NULL \
+                 WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' \
+                   AND compat_turn_id IS NOT NULL AND compat_outstanding=0",
+                [&key.thread_id],
+            )
+            .map_err(db_err)?;
+            let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
+            let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
                 .map_err(db_err)?
                 .is_empty();
+            tx.commit().map_err(db_err)?;
             Ok((cleared, running, persistent))
         });
         finish_stop_write(ticket, result)

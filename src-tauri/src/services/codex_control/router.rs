@@ -114,6 +114,8 @@ pub const MANUAL_RESUME_REVOKED_REASON: &str = "manual_resume_revoked";
 /// S4 理由码：人工继续事务对**派发在飞**（reserved）旧动作的定格回执——结果不确定
 /// 事实保持（Unknown），未来首次写出权已同步撤销。
 pub const MANUAL_RESUME_DURING_DISPATCH_REASON: &str = "manual_resume_during_dispatch";
+pub(crate) const RELAY_BLOCKED_TURN_FAILED_REASON: &str = "relay_blocked_turn_failed";
+pub(crate) const RELAY_BLOCKED_TURN_INTERRUPTED_REASON: &str = "relay_blocked_turn_interrupted";
 
 // ============================================================
 // 派发缝与输出类型
@@ -300,6 +302,15 @@ pub trait DesktopDispatch: Send + Sync {
         let _ = (key, turn_id);
         false
     }
+
+    /// R03 第 7 修轮：终态结果与自动接力资格分离。缺省 Unknown 保持保守不放行。
+    fn turn_outcome(
+        &self,
+        _key: &ThreadKey,
+        _turn_id: &str,
+    ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
+        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
+    }
 }
 
 /// Task5（2026-11-11 队列占位与强制插队 TDD）：真实 writer 串行租约——现有
@@ -332,11 +343,21 @@ pub(crate) struct LeasedAnswerContext {
 /// 载体（crate::services::codex_desktop_ipc::types），租约仍强捕 Frame 至实际
 /// write 完，准入标记随帧进 writer（预 claim 点 try_admit / Claimed 臂
 /// mark_claimed）。
+/// Task5：带串行租约的派发伴随上下文（替换 `LeasedDispatch::
+/// send_text_ordinary` 尾部的裸租约参数）：租约 + 调度准入 marker 复核钩子 +
+/// 准入标记成组传递——生产 `AdapterDispatch` 合成私有 `FrameWriteContext`
+/// 载体（crate::services::codex_desktop_ipc::types），租约仍强捕 Frame 至实际
+/// write 完，准入标记随帧进 writer（预 claim 点 try_admit / Claimed 臂
+/// mark_claimed）。
 pub(crate) struct LeasedSendContext {
     pub(crate) lease: WriterLease,
     pub(crate) priority_recheck: crate::services::codex_desktop_ipc::types::InteractionRecheck,
     pub(crate) admission:
         std::sync::Arc<crate::services::codex_desktop_ipc::types::AttemptAdmission>,
+    /// R03 第 7 修轮：仅自动接力携带；Some(reason) = 上一回合不是
+    /// Completed，写边界必须零出站。显式路径恒 None。
+    pub(crate) auto_relay_recheck:
+        Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
 }
 
 /// Task5：带串行租约的派发伴随缝（crate 内）。生产 `AdapterDispatch`（remote 层）
@@ -1090,6 +1111,104 @@ impl CodexControlRouter {
         }
     }
 
+    /// R03 第 7 修轮：终止不等于可自动接力。Failed/Interrupted 核销屏障后仍
+    /// 建立持久暂停；用户显式 resume/retry 经既有通道清除。
+    fn pause_after_noncompleted_turn(&self, key: &ThreadKey, turn_id: &str) {
+        use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
+        if self
+            .store
+            .queue_pause(key)
+            .is_ok_and(|pause| pause.is_some())
+        {
+            return; // 已有停止/人工暂停：原原因与所有权都不覆盖
+        }
+        // 读失败不覆盖未知暂停；auto_relay_block_reason 仍会保守冻结本次接力。
+        let reason = match self.dispatch.turn_outcome(key, turn_id) {
+            TurnOutcome::Failed => Some(RELAY_BLOCKED_TURN_FAILED_REASON),
+            TurnOutcome::Interrupted => Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
+            TurnOutcome::Completed | TurnOutcome::Unknown => None,
+        };
+        let Some(reason) = reason else {
+            return;
+        };
+        let token = crate::services::codex_desktop_ipc::types::new_uuid();
+        match self
+            .store
+            .set_queue_pause(key, reason, &token, Some(turn_id))
+        {
+            Ok(_) => log::info!(
+                "codex_control: 回合未成功完成，自动接力暂停 action_turn={turn_id} reason={reason}"
+            ),
+            Err(e) => log::error!(
+                "codex_control: 非完成回合暂停落行失败（保守停止接力）turn={turn_id} reason={reason} err={e}"
+            ),
+        }
+    }
+
+    /// 自动接力的最后一道结果门：已有终止事实但结果不是 Completed 时，在
+    /// reserve/写帧之前冻结。未知结果同样保守； Completed 与无旧回合的正常
+    /// 首条发送不受影响。显式 send/retry/takeover 不调用本方法。
+    fn auto_relay_block_reason(&self, key: &ThreadKey) -> Option<&'static str> {
+        if self.queue_paused_or_fallback(key) {
+            return None; // 暂停冻结已在上游生效；显式恢复后不借历史结果再次拒发
+        }
+        self.auto_relay_block_reason_at(key, self.last_terminal_turn_id(key))
+    }
+
+    fn last_terminal_turn_id(&self, key: &ThreadKey) -> Option<String> {
+        self.turn_limit_snapshot(key)
+            .and_then(|snapshot| snapshot.turn_id)
+            .or_else(|| {
+                self.store
+                    .stop_pause_rows(key)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().rev().find_map(|(_, turn)| turn))
+            })
+            .or_else(|| self.store.latest_turn_bound_action(key).ok().flatten())
+    }
+
+    fn auto_relay_block_reason_at(
+        &self,
+        key: &ThreadKey,
+        turn_id: Option<String>,
+    ) -> Option<&'static str> {
+        use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
+        let turn_id = turn_id?;
+        match self.dispatch.turn_outcome(key, &turn_id) {
+            TurnOutcome::Failed => {
+                self.pause_after_noncompleted_turn(key, &turn_id);
+                Some(RELAY_BLOCKED_TURN_FAILED_REASON)
+            }
+            TurnOutcome::Interrupted => {
+                self.pause_after_noncompleted_turn(key, &turn_id);
+                Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON)
+            }
+            TurnOutcome::Unknown => Some("relay_blocked_turn_unknown"),
+            TurnOutcome::Completed => None,
+        }
+    }
+
+    /// 写给 AdapterDispatch 的自动派发复核闭包。Turn 身份在 reserve/mark 之前
+    /// 冻结；闭包只读 outcome，不重写暂停（pause 已由 settle/flush 入口落行）。
+    fn auto_relay_outcome_recheck(
+        &self,
+        key: &ThreadKey,
+    ) -> std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> {
+        use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
+        let key = key.clone();
+        let turn_id = self.last_terminal_turn_id(&key);
+        let dispatch = self.dispatch.clone();
+        std::sync::Arc::new(move || match turn_id.as_deref() {
+            None => None,
+            Some(turn_id) => match dispatch.turn_outcome(&key, turn_id) {
+                TurnOutcome::Failed => Some(RELAY_BLOCKED_TURN_FAILED_REASON),
+                TurnOutcome::Interrupted => Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
+                TurnOutcome::Unknown => Some("relay_blocked_turn_unknown"),
+                TurnOutcome::Completed => None,
+            },
+        })
+    }
+
     /// R04：暂停判定的对外只读口径（与 flush/越队同源单点；读失败保守按已暂停
     /// ——「暂停状态不可判」不得放行越队）。优先处理端点在 Clear 臂用本判定限制
     /// 「空闲且已暂停」的单次越队。
@@ -1576,6 +1695,7 @@ impl CodexControlRouter {
                 if !self.dispatch.turn_evidence_terminal(key, turn_id) {
                     continue; // 该回合未终态：保留
                 }
+                self.pause_after_noncompleted_turn(key, turn_id);
                 match self.commit_verified_complete(key, &f.action_id, turn_id, None) {
                     Ok(true) => released += 1,
                     // 已取写权的 Reserved 动作暂缓核销。
@@ -1603,6 +1723,7 @@ impl CodexControlRouter {
                 .turn_id
                 .clone()
                 .expect("memory_releasable 已保证绑定 turnId");
+            self.pause_after_noncompleted_turn(key, &turn_id);
             match self.commit_verified_complete(key, &t.action_id, &turn_id, None) {
                 Ok(true) => cleared = self.clear_active_observed(key, &t.owner, &t.action_id),
                 // 核销暂缓，保留现行 book。
@@ -1821,7 +1942,10 @@ impl CodexControlRouter {
         }
         // 真正派发（写出前的第二道门在 dispatch_head 内：新鲜守卫 + 设备 + 屏障）；
         // guard 活到本函数结束 = 派发全程持锁（决策+派发串行化）
-        match self.dispatch_head(&head, false, front, &mut lease).await {
+        match self
+            .dispatch_head(&head, false, false, front, &mut lease)
+            .await
+        {
             HeadOutcome::Terminal(o) => o,
             HeadOutcome::Refused(r) | HeadOutcome::Lost(r) => RouterOutcome::Completed(r),
             HeadOutcome::DbBlocked => not_sent_completed(&ctx.action_id, "store_error"),
@@ -1918,7 +2042,10 @@ impl CodexControlRouter {
             return queued_outcome(&ctx.action_id, view);
         };
         // _guard 活到本函数结束 = 越队派发全程持锁（与普通路径同一线程锁）
-        match self.dispatch_head(&head, true, front, &mut lease).await {
+        match self
+            .dispatch_head(&head, true, false, front, &mut lease)
+            .await
+        {
             HeadOutcome::Terminal(o) => o,
             HeadOutcome::Refused(r) | HeadOutcome::Lost(r) => RouterOutcome::Completed(r),
             HeadOutcome::DbBlocked => not_sent_completed(&ctx.action_id, "store_error"),
@@ -3230,6 +3357,12 @@ impl CodexControlRouter {
         if self.dispatch.send_gate(key).blocks() {
             return None;
         }
+        // R03 第 7 修轮：即使旧屏障已被终止证据核销，Failed/Interrupted 也不
+        // 允许无人操作地派后继；显式 retry/takeover 走独立入口，不经本闸。
+        if let Some(reason) = self.auto_relay_block_reason(key) {
+            log::info!("codex_control: 自动接力被回合结果冻结 reason={reason}");
+            return None;
+        }
         loop {
             let head = match self.store.next_queued(key) {
                 Ok(Some(h)) => h,
@@ -3249,6 +3382,12 @@ impl CodexControlRouter {
                 );
                 return None;
             }
+            // 拒发/撤回后继续看下一条时，旧 Turn 身份可能已被上一轮核销；
+            // 每条候选都重新过结果门，不能只在 flush 入口检查一次。
+            if let Some(reason) = self.auto_relay_block_reason(key) {
+                log::info!("codex_control: 队首自动接力被回合结果冻结 reason={reason}");
+                return None;
+            }
             // D23（2026-11-26 复审裁决）：本 Thread 存在**未决 unknown**（无回合
             // 身份、保守屏障在册且未经人工解除）→ 自动接力停在这里，不得跳过它去
             // 派后继。该 unknown 不在 queued（永不自动重发），但它证明上一回合可能
@@ -3265,7 +3404,7 @@ impl CodexControlRouter {
                 }
             }
             match self
-                .dispatch_head(&head, false, Deadline::none(), &mut lease)
+                .dispatch_head(&head, false, true, Deadline::none(), &mut lease)
                 .await
             {
                 HeadOutcome::Terminal(o) => return Some(o),
@@ -3304,6 +3443,7 @@ impl CodexControlRouter {
         &self,
         head: &QueuedAction,
         grant_consume: bool,
+        automatic: bool,
         front: Deadline,
         lease: &mut Option<WriterLease>,
     ) -> HeadOutcome {
@@ -3365,6 +3505,7 @@ impl CodexControlRouter {
             head,
             front,
             grant_consume,
+            automatic,
             lease,
             ReservationIntent {
                 reservation: None,
@@ -3588,6 +3729,7 @@ impl CodexControlRouter {
             head,
             front,
             false,
+            false,
             lease,
             ReservationIntent {
                 reservation: Some(&reservation),
@@ -3604,11 +3746,13 @@ impl CodexControlRouter {
     /// 共享进 Frame 钩子链）→ 任务内自结算落账。`reservation` = 接管预约证明
     ///（Some 时不得再走通用 reserve/consume；调用方已保证目标一致，此处仍防御
     /// 绑定）。D23 起本主体不再接受批次正文——每条动作只携带自己的冻结 wire。
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_head_reserved(
         &self,
         head: &QueuedAction,
         front: Deadline,
         grant_consume: bool,
+        automatic: bool,
         lease: &mut Option<WriterLease>,
         ctx: ReservationIntent<'_>,
     ) -> HeadOutcome {
@@ -3722,10 +3866,18 @@ impl CodexControlRouter {
         let priority_admission =
             self.create_priority_admission(&head.ctx.key, ctx.reservation.is_some());
         let priority_recheck = Self::create_priority_recheck(&priority_admission);
+        // R03 第 7 修轮：只有 flush 自动接力需要 Completed 结果门；普通显式
+        // send/bypass 与 selected takeover 不受此门限制。闭包随真实派发任务
+        // 进入 AdapterDispatch 的写边界，避免 ensure/排队后旧结果变化穿透。
+        let auto_relay_recheck = automatic.then(|| self.auto_relay_outcome_recheck(&head.ctx.key));
+        // 非生产假体不实现租约伴随面；automatic 标记仍透传，使其写前门可观测。
+        let dispatch_for_gate = std::sync::Arc::clone(&dispatch);
+        let automatic_for_gate = automatic;
+        let gate_key = head.ctx.key.clone();
         let task = tokio::spawn(async move {
             // 派发全程受收尾预算约束；到期按「可能已写出」收尾（unknown），绝不 NotSent
             let _lease_keepalive = lease_taken.clone();
-            let send_fut = match (leased.as_ref(), lease_taken.as_ref()) {
+            let send_fut: BoxDispatchFut = match (leased.as_ref(), lease_taken.as_ref()) {
                 (Some(d), Some(l)) => d.send_text_ordinary(
                     &head2.ctx.key,
                     &head2.ctx.action_id,
@@ -3736,15 +3888,48 @@ impl CodexControlRouter {
                         lease: l.clone(),
                         priority_recheck: priority_recheck.clone(),
                         admission: std::sync::Arc::clone(&priority_admission),
+                        auto_relay_recheck: auto_relay_recheck.clone(),
                     },
                 ),
-                _ => dispatch.send_text(
-                    &head2.ctx.key,
-                    &head2.ctx.action_id,
-                    &composed2,
-                    &head2.client_message_id,
-                    wrap,
-                ),
+                _ => Box::pin({
+                    let head_for_send = head2.clone();
+                    let composed_for_send = composed2.clone();
+                    async move {
+                        let outcome = if automatic_for_gate {
+                            match auto_relay_recheck.as_ref().and_then(|check| check()) {
+                                Some(reason) => DispatchOutcome {
+                                    delivery: Delivery::NotSent,
+                                    envelope_id: None,
+                                    turn_id: None,
+                                    reason_code: Some(reason.to_string()),
+                                    revision: None,
+                                },
+                                None => {
+                                    dispatch_for_gate
+                                        .send_text(
+                                            &gate_key,
+                                            &head_for_send.ctx.action_id,
+                                            &composed_for_send,
+                                            &head_for_send.client_message_id,
+                                            wrap,
+                                        )
+                                        .await
+                                }
+                            }
+                        } else {
+                            dispatch_for_gate
+                                .send_text(
+                                    &gate_key,
+                                    &head_for_send.ctx.action_id,
+                                    &composed_for_send,
+                                    &head_for_send.client_message_id,
+                                    wrap,
+                                )
+                                .await
+                        };
+                        outcome
+                    }
+                }),
             };
             let mut outcome = match wrap.within(send_fut).await {
                 Ok(o) => o,

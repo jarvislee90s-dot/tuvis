@@ -1243,6 +1243,7 @@ impl ZcodeQueueService {
                         terminal: false,
                         revision,
                         generation: view.generation,
+                        result_type: None,
                     });
                 }
             }
@@ -1255,6 +1256,7 @@ impl ZcodeQueueService {
                     terminal: true,
                     revision,
                     generation: view.generation,
+                    result_type: Some(terminal.result_type.clone()),
                 });
             }
         }
@@ -3408,7 +3410,8 @@ mod tests {
                     execution_id: None,
                     terminal: true,
                     revision: 100,
-                    generation: 1
+                    generation: 1,
+                    result_type: Some("success".into()),
                 }
             )
             .unwrap());
@@ -8854,6 +8857,15 @@ mod tests {
             });
             self.revision.store(revision, Ordering::SeqCst);
         }
+        fn set_terminal_result(&self, input_id: &str, revision: u64, result_type: &str) {
+            *self.active.lock().unwrap() = vec![];
+            *self.terminal.lock().unwrap() = Some(ExecutionTerminal {
+                input_id: input_id.into(),
+                result_type: result_type.into(),
+                revision,
+            });
+            self.revision.store(revision, Ordering::SeqCst);
+        }
     }
 
     impl QueueHostPort for D23TurnHost {
@@ -8924,6 +8936,161 @@ mod tests {
         ) -> BoxFuture<'a, ZResult<Option<ActionReceipt>>> {
             self.inner.receipt(action, device)
         }
+    }
+
+    async fn r03r7_zcode_terminal_relay(result_type: &str, session_id: &str, pause_reason: &str) {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: session_id.into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A"]);
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        *host.active.lock().unwrap() = vec![turn_work("A-input", "A")];
+        host.revision.store(2, Ordering::SeqCst);
+        host.set_terminal_result("A-input", 3, result_type);
+        svc.flush_one(&key).await.unwrap();
+        let view = store.view(&actor, &key).unwrap();
+        assert_eq!(queued_previews(&view), vec!["B", "C"]);
+        assert_eq!(view.pause_reason.as_deref(), Some(pause_reason));
+        assert!(!view.auto_drain);
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["A"],
+            "{result_type} 不得自动派 B/C"
+        );
+        let terminal_result: Option<String> = store.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' ORDER BY seq LIMIT 1",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+        });
+        assert_eq!(terminal_result.as_deref(), Some(result_type));
+        svc.resume(&actor, &key, "r03r7-explicit-resume", view.version)
+            .await
+            .unwrap();
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A", "B"]);
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_cancelled_terminal_keeps_relay_paused() {
+        r03r7_zcode_terminal_relay(
+            "cancelled",
+            "r03r7-zcode-cancelled-session",
+            "previous_turn_cancelled",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_failed_terminal_keeps_relay_paused() {
+        r03r7_zcode_terminal_relay(
+            "failed",
+            "r03r7-zcode-failed-session",
+            "previous_turn_failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_success_terminal_releases_relay() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = Arc::new(ZcodeQueueService::new(
+            store.clone(),
+            host.clone(),
+            Arc::new(Gate),
+        ));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "r03r7-zcode-success-session".into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        enqueue_text(&svc, &key, "B").await;
+        host.set_turn(vec![turn_work("A-input", "A")], 2);
+        host.set_terminal_result("A-input", 3, "success");
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A", "B"]);
+        let view = store.view(&actor, &key).unwrap();
+        assert!(view.auto_drain);
+        assert_eq!(view.pause_reason, None);
+        assert!(view.items.is_empty());
+        let result: Option<String> =
+            store.with_test_conn(|conn| {
+                conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted'",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+            });
+        assert_eq!(result.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn r03r7_zcode_result_type_survives_restart() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "r03r7-phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "r03r7-zcode-restart-session".into(),
+        };
+        enqueue_text(&svc, &key, "A").await;
+        svc.flush_one(&key).await.unwrap();
+        enqueue_text(&svc, &key, "B").await;
+        host.set_turn(vec![turn_work("A-input", "A")], 2);
+        host.set_terminal_result("A-input", 3, "cancelled");
+        svc.flush_one(&key).await.unwrap();
+        let before = store.view(&actor, &key).unwrap();
+        assert!(!before.auto_drain);
+        assert_eq!(
+            before.pause_reason.as_deref(),
+            Some("previous_turn_cancelled")
+        );
+
+        let restarted = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        restarted.recover().await.unwrap();
+        let after = store.view(&actor, &key).unwrap();
+        assert!(!after.auto_drain, "重启后仍须暂停，不得退化为统一 terminal");
+        assert_eq!(
+            after.pause_reason.as_deref(),
+            Some("previous_turn_cancelled")
+        );
+        assert_eq!(queued_previews(&after), vec!["B"]);
+        let persisted: Option<String> =
+            store.with_test_conn(|conn| {
+                conn.query_row(
+                "SELECT result_type FROM zcode_send_queue WHERE session_id=?1 AND state='accepted'",
+                [&key.session_id], |row| row.get::<_, Option<String>>(0),
+            ).unwrap()
+            });
+        assert_eq!(persisted.as_deref(), Some("cancelled"));
+        for _ in 0..2 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["A"]);
     }
 
     /// 共同顺序向量：A 运行中入队 B、C；A 的可确认自然终态只放 B；重复终态/

@@ -6880,6 +6880,32 @@ impl DesktopIpcAdapter {
         }
     }
 
+    /// R03 第 7 修轮：自动接力只认 Completed；失败/打断仍保留独立终止结果。
+    pub fn turn_outcome(&self, key: &ThreadKey, turn_id: &str) -> super::mirror::TurnOutcome {
+        match self.inner.mirrors.try_lock() {
+            Ok(mirrors) => mirrors
+                .get(key)
+                .map(|m| m.turn_outcome(turn_id))
+                .unwrap_or(super::mirror::TurnOutcome::Unknown),
+            Err(_) => super::mirror::TurnOutcome::Unknown,
+        }
+    }
+
+    /// 当前镜像最近一个终止 Turn；无新鲜终止实体时 None。
+    pub fn latest_terminal_turn(&self, key: &ThreadKey) -> Option<String> {
+        match self.inner.mirrors.try_lock() {
+            Ok(mirrors) => mirrors.get(key).and_then(|mirror| {
+                let view = super::history_view::HistoryView::new(mirror.observation_state()?);
+                view.turns()
+                    .into_iter()
+                    .rev()
+                    .find(|turn| mirror.turn_is_terminal(turn.turn_id))
+                    .map(|turn| turn.turn_id.to_owned())
+            }),
+            Err(_) => None,
+        }
+    }
+
     /// 退出跟随（2026-10-17 复审 C4 收口：最后一引用退出 = 真正退场）——
     /// 向 Desktop 声明 `following:false`、回收 owner lease（后续该 owner 的帧无
     /// 授权可套）、删除镜像（字节账本随 Drop 释放；卸载后的帧**不复活镜像**）。

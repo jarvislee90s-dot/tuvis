@@ -238,4 +238,6 @@ pub(crate) struct ExecutionObservation {
     pub terminal: bool,
     pub revision: u64,
     pub generation: u64,
+    /// R03 第 7 修轮：终态结果必须穿过服务/store/DB；未终态观察为 None。
+    pub result_type: Option<String>,
 }

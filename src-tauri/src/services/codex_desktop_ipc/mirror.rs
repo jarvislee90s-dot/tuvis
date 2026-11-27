@@ -82,6 +82,15 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+/// 单个 Turn 的终止结果。终态用于核销屏障；只有 Completed 允许自动接力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+    Unknown,
+}
+
 /// 单 Thread 镜像字节预算。
 pub const MIRROR_BUDGET: usize = 16 * 1024 * 1024;
 /// 全体镜像总字节预算（2026-10-17 复审 C4）：所有 ThreadMirror 保留状态的合计上限
@@ -1634,13 +1643,27 @@ impl ThreadMirror {
     /// 置 `interrupted`（打包产物中 `t.status = "interrupted"` 实证）。它**是**终态
     /// ——回合已结束，不会再有后续输出。不认它的话：远程打断 → 回合变 interrupted →
     /// 终态门不认 → 屏障永久在册 → 队列永远暂停（比打断前更糟：用户以为已解围）。
-    /// 认它之后链路闭环：打断 → 终态证据 → 屏障释放 → 队列接力下一条。
+    /// 认它之后链路闭环：打断 → 终态证据 → 屏障释放（避免永久挂起）；是否允许
+    /// 自动接力由 [`Self::turn_outcome`] 单独裁决，Interrupted 不放行后继。
     pub fn turn_is_terminal(&self, turn_id: &str) -> bool {
         !self.stale
             && matches!(
                 self.turn_status(turn_id).as_deref(),
                 Some("completed") | Some("failed") | Some("interrupted")
             )
+    }
+
+    /// 终止结果与自动接力资格分离：Failed/Interrupted 虽已终止，仍不得自动派后继。
+    pub fn turn_outcome(&self, turn_id: &str) -> TurnOutcome {
+        if self.stale {
+            return TurnOutcome::Unknown;
+        }
+        match self.turn_status(turn_id).as_deref() {
+            Some("completed") => TurnOutcome::Completed,
+            Some("failed") => TurnOutcome::Failed,
+            Some("interrupted") => TurnOutcome::Interrupted,
+            _ => TurnOutcome::Unknown,
+        }
     }
 
     /// P1 弱证据：指定 Turn 内正文 hash 等于给定值的 userMessage 条数（0/1/多）。
