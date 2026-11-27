@@ -1995,6 +1995,35 @@ pub async fn session_send(
                     serde_json::json!({ "status": "failed", "error": e }),
                 )
             }
+            // **R02 修复轮次 1：正文已写入但接力屏障提交失败** → 必须回带 itemId 的
+            // `unavailable{barrier_persist_failed}`（前端映射 unknown 并持续轮询）。
+            // 落到通用 failed 臂会让前端提示「可重试」并停止轮询，而正文其实已经在
+            // 终端里；行也仍然保留占位（重启后阻塞后继）。
+            crate::inject::queue::FlushOutcome::HeldReserved(reason) if owns_result => {
+                let pos = st.store.with(|c| {
+                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                        .iter()
+                        .position(|i| i.id == item_id)
+                        .map_or(0, |p| p as i64 + 1)
+                });
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "itemId": item_id,
+                        "position": pos,
+                        "reason": reason,
+                    }),
+                )
+            }
+            // 不是本次条目（队首是更早的 B）：新条目 C 正常排队
+            crate::inject::queue::FlushOutcome::HeldReserved(reason) => {
+                log::info!(
+                    "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队；队首屏障提交失败={reason}",
+                    dispatch.attempted_item_id
+                );
+                queued_receipt(&st, &sid, item_id)
+            }
             // **R01 修复轮 1（Important 2）：Held 不再并入 queued**。
             // Held 的语义是「本次未发送、行已被服务端保留」——把正文确定没写进去
             // （reserve_persist_failed / 各种 stop 证据不足）回成 queued，前端会乐观
@@ -2537,6 +2566,26 @@ pub async fn session_queue_jump(
                 }),
             )
         }
+        // **R02 修复轮次 1：正文已写入但接力屏障提交失败** → `unavailable`
+        // `{barrier_persist_failed}`（前端映射 unknown、持续轮询；行保留占位，
+        // 重启后仍阻塞后继）。
+        crate::inject::queue::FlushOutcome::HeldReserved(reason) => {
+            let pos = st.store.with(|c| {
+                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
+            });
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "unavailable",
+                    "itemId": item_id,
+                    "position": pos,
+                    "reason": reason,
+                }),
+            )
+        }
         // **R02：落账类失败的三个稳定码必须回带 itemId 的 unavailable**（与
         // `/session-send` 同口径）。
         //
@@ -2650,27 +2699,20 @@ pub async fn session_queue_retract(
             serde_json::json!({ "error": "not_found" }),
         );
     };
-    // **R02：撤回与删屏障同一个 store 临界区**。被屏障保护的行已被用户撤回 →
-    // 屏障失去对象，必须同批删除（否则该会话的自动接力会永远停在
-    // `awaiting_turn_start`：屏障指向一条不存在的行，任何运行事件都无法推进它）。
-    // 只删 item_id 匹配的那一行——期间若屏障已改指新条目，不能被这次清理误删。
+    // **R02（修复轮次 1）：撤回 = 删队列行 + 删屏障，同一事务**。被屏障保护的行被
+    // 用户撤回后屏障失去对象（那条回合永远不会起跑），分成两次写会留下「行没了但
+    // 屏障还在」的崩溃窗口 = 该会话自动接力永久停滞。只删 item_id 匹配的屏障行。
     let removed = st.store.with(|c| {
-        let removed = crate::database::dao::inject_queue::retract_conn(c, &sid, item_id);
-        if removed {
-            match crate::database::dao::inject_relay_barrier::delete_barrier_for_item_conn(
-                c, &sid, item_id,
-            ) {
-                Ok(true) => log::debug!(
-                    "R02 撤回：已删除指向 item={item_id} 的接力屏障（会话 {sid}）"
-                ),
-                Ok(false) => {}
-                Err(e) => log::error!(
-                    "R02 撤回：删接力屏障失败（会话 {sid} item={item_id}）：{e}——该会话自动接力可能停滞，需人工核对"
-                ),
-            }
-        }
-        removed
+        crate::database::dao::inject_relay_barrier::retract_with_barrier_conn(c, &sid, item_id)
     });
+    let removed = match removed {
+        Ok(removed) => removed,
+        Err(e) => {
+            log::error!("R02 撤回：删除队列行与屏障的事务失败（会话 {sid} item={item_id}）：{e}");
+            // 事务已回滚：行仍在，按存储故障回 failed（可重试）
+            return failed_body(format!("RAPI_RETRACT_FAIL: 撤回写入失败：{e}"));
+        }
+    };
     if !removed {
         // 前查后竞态被他人删走：按 404 语义（DAO 二次校验未命中）
         return json_no_store(
@@ -2680,6 +2722,9 @@ pub async fn session_queue_retract(
     }
     // F03 repair round 3：显式撤回/编辑可清进程内强制 held（双写失败兜底）
     crate::inject::queue::clear_forced_held_item(&st, item_id);
+    // R02 修复轮次 1：屏障行已随事务删除 → 同进程闸门也必须解除，否则该会话的自动
+    // 接力不重启就不会恢复（闸门停在指向已不存在条目的 awaiting_turn_start）。
+    crate::inject::queue::clear_gate_for_retracted_item(&st, &sid, item_id);
     endpoint_audit(
         &st,
         &device_id,

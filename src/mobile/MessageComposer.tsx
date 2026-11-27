@@ -428,6 +428,11 @@ function localStateForUnavailable(reason: string): QueueItemView["state"] {
     // （绝不能落 held：held 暗示「可显式重试」，而这条可能已经被尝试过）
     case "failed_persist_failed":
       return "unknown";
+    // R02 修复轮次 1：正文已写入但接力屏障提交失败——行仍保留派发占位
+    // （dispatch_reserved_at 非空），重启后队首仍是它。真实状态未知 → unknown
+    // （同样不能落 held：held 会让用户以为可以安全重试，实际正文可能已在终端里）
+    case "barrier_persist_failed":
+      return "unknown";
     case "dispatch_reserved":
       return "reserved";
     default:
@@ -466,6 +471,8 @@ function jumpUnavailableCopy(reason: string): string {
       return i18n.t("mobile.composer.jumpUnavailableSentPersistFailed");
     case "failed_persist_failed":
       return i18n.t("mobile.composer.jumpUnavailableFailedPersistFailed");
+    case "barrier_persist_failed":
+      return i18n.t("mobile.composer.jumpUnavailableBarrierPersistFailed");
     default:
       return i18n.t("mobile.composer.jumpUnavailable");
   }

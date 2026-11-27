@@ -7322,7 +7322,7 @@ mod tests {
         not(any(windows, target_os = "macos")),
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
-    async fn session_queue_jump_on_sent_persist_failure_returns_unavailable() {
+    async fn r02_jump_on_sent_persist_failure_returns_unavailable() {
         let fake = FakeInjector::ok();
         let store = crate::remote::pairing::DeviceStore::memory();
         // 阻断 sent_at 写入（正文写入与 recovery 落库都放行）
@@ -7402,7 +7402,7 @@ mod tests {
         not(any(windows, target_os = "macos")),
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
-    async fn session_queue_jump_on_failed_persist_failure_returns_unavailable() {
+    async fn r02_jump_on_failed_persist_failure_returns_unavailable() {
         let fake = FakeInjector::failing("定位终端失败：模拟");
         let store = crate::remote::pairing::DeviceStore::memory();
         // 阻断 failed_reason 写入（行既不能变 failed，也不会变 sent）
@@ -7466,7 +7466,7 @@ mod tests {
     /// **R02：撤回被屏障保护的条目时，屏障行必须随之消失**（屏障失去对象）；
     /// 且不得误删指向其它 item 的屏障。
     #[tokio::test]
-    async fn session_queue_retract_clears_barrier_for_retracted_item() {
+    async fn r02_retract_clears_barrier_for_retracted_item() {
         use crate::database::dao::inject_relay_barrier;
         let fake = FakeInjector::ok();
         let state = inject_state(fake.clone());
@@ -7491,6 +7491,9 @@ mod tests {
                 id,
                 inject_relay_barrier::PHASE_AWAITING_TURN_START,
                 10,
+                "claude",
+                "boot-A",
+                inject_relay_barrier::COMMITTED_CONFIRMED,
                 1000,
             )
             .unwrap()
@@ -7503,6 +7506,9 @@ mod tests {
                 9999,
                 inject_relay_barrier::PHASE_AWAITING_TERMINAL,
                 10,
+                "claude",
+                "boot-A",
+                inject_relay_barrier::COMMITTED_CONFIRMED,
                 1000,
             )
             .unwrap()
@@ -7534,6 +7540,145 @@ mod tests {
                 .is_some(),
             "其它会话的屏障不得被误删"
         );
+        // R02 修复轮次 1：撤回 = 删行 + 删屏障同一事务
+        assert!(
+            state
+                .store
+                .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+                .is_none(),
+            "撤回后队列行必须消失"
+        );
+    }
+
+    /// **R02 修复轮次 1：`/session-send` 的 barrier 提交失败 → `unavailable`
+    /// `{barrier_persist_failed}`**（正文已写入、行保留占位）。
+    ///
+    /// 用 trigger 阻断屏障表的 **INSERT**：显式路径没有 claim 阶段，屏障由提交一次
+    /// 写成（行不存在 → INSERT 路径）→ 提交失败 → `HeldReserved`。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_send_reports_unavailable_when_barrier_commit_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_barrier_insert
+                     BEFORE INSERT ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier insert blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_send_ok","text":"屏障提交会失败"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "屏障提交失败必须回可地址化 unavailable：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_BARRIER_PERSIST_FAILED,
+            "{body}"
+        );
+        assert!(v["itemId"].as_i64().is_some_and(|id| id > 0), "{body}");
+        assert!(
+            v["position"].as_i64().is_some_and(|p| p >= 1),
+            "行仍可见（保留占位）：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(41u32, "屏障提交会失败".to_string())],
+            "正文必须恰写入一次"
+        );
+        // 行：占位保留、sent/failed 均未写
+        let item_id = v["itemId"].as_i64().unwrap();
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, item_id))
+            .expect("行保留");
+        assert!(row.dispatch_reserved_at.is_some(), "占位必须保留");
+        assert_eq!(row.sent_at, None);
+        assert_eq!(row.failed_reason, None);
+    }
+
+    /// **R02 修复轮次 1：`/session-queue/jump` 的 barrier 提交失败 → `unavailable`
+    /// `{barrier_persist_failed}`**（同口径）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn r02_jump_reports_unavailable_when_barrier_commit_fails() {
+        let fake = FakeInjector::ok();
+        let store = crate::remote::pairing::DeviceStore::memory();
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_barrier_insert
+                     BEFORE INSERT ON inject_relay_barriers
+                     BEGIN SELECT RAISE(ABORT, 'barrier insert blocked'); END;",
+                )
+            })
+            .unwrap();
+        let state = inject_state_with_store(fake.clone(), store.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let id = store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_qj",
+                "claude",
+                "d",
+                "dev",
+                "插队屏障提交会失败",
+                1000,
+            )
+        });
+        let payload = serde_json::json!({ "sessionId": "sess_qj", "itemId": id }).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(v["status"], "unavailable", "{body}");
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_BARRIER_PERSIST_FAILED,
+            "{body}"
+        );
+        assert_eq!(v["itemId"], id, "{body}");
+        assert_eq!(
+            fake.recorded(),
+            vec![(27u32, "插队屏障提交会失败".to_string())],
+            "正文恰一次"
+        );
+        let row = store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, id))
+            .unwrap();
+        assert!(row.dispatch_reserved_at.is_some());
+        assert_eq!(row.sent_at, None);
     }
 
     /// `{status:"unavailable", itemId, position, reason:"stop_unverifiable"}`；

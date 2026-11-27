@@ -201,12 +201,22 @@ pub fn init(conn: &Connection) {
         --                         无编号选项对话框；Waiting 的收紧属 R03）才放行下一条。
         -- dispatch_scan_epoch = 最近一次派发提交时的 scan_bus 扫描纪元边界（F01 语义：
         --   running/terminal 事件必须严格晚于它，才算「该条派发之后」的证据）。
+        -- agent_type = 被保护条目的工具标识（事件归属校验：同 session_id 但不同工具
+        --   的会话（id 只在工具内唯一）的事件不得推进本屏障）。
+        -- boot_id = 写入该行的**进程代际**（`inject::queue::process_boot_id`）。进程代际
+        --   不同 → 新进程的任意一次扫描都算「提交之后」（扫描纪元在后代进程里从低值
+        --   重新计数，跨代比较纪元无意义）；同代才严格比较 epoch。
+        -- committed = 0 = **占位预写**（claim 时写入，正文尚未提交；重启后必须阻止后继
+        --   且不得被事件推进）；1 = 正文已提交（可被事件推进到 awaiting_terminal）。
         -- updated_at = 最后一次写入的墙钟毫秒（只作运维观察，不参与任何判定）。
         CREATE TABLE IF NOT EXISTS inject_relay_barriers (
             session_id          TEXT PRIMARY KEY,
             item_id             INTEGER NOT NULL,
             phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
             dispatch_scan_epoch INTEGER NOT NULL,
+            agent_type          TEXT NOT NULL,
+            boot_id             TEXT NOT NULL,
+            committed           INTEGER NOT NULL DEFAULT 0,
             updated_at          INTEGER NOT NULL
         );
         -- ===== Codex Desktop IPC：持久动作账本 =====

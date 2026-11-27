@@ -316,10 +316,43 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
              item_id             INTEGER NOT NULL,
              phase               TEXT NOT NULL CHECK(phase IN ('awaiting_turn_start','awaiting_terminal')),
              dispatch_scan_epoch INTEGER NOT NULL,
+             agent_type          TEXT NOT NULL,
+             boot_id             TEXT NOT NULL,
+             committed           INTEGER NOT NULL DEFAULT 0,
              updated_at          INTEGER NOT NULL
          );",
     )
     .map_err(|e| format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 建接力屏障表失败: {e}"))?;
+    // R02 修复轮次 1（2026-11-27）：屏障表补三列——agent_type（事件归属）/ boot_id
+    // （进程代际）/ committed（0=占位预写、1=正文已提交）。上一版建出的表只有前五列，
+    // 这里逐列幂等补；新表由上面的 `CREATE TABLE` 直接带齐，`column_exists` 早退。
+    //
+    // **老库（含上一版建出的屏障表）的旧行**：`agent_type` / `boot_id` 用空串填充、
+    // `committed` 用 DEFAULT 0（= 占位预写）。语义保守：空 boot_id 与任何真实 boot
+    // 都不同 → 视为「上一个进程代际」，事件可直接推进；committed=0 要求先经提交
+    // 落账，最坏情形是该会话停滞到下一次真实跃迁/显式动作，绝不提前放行后继。
+    if table_exists(conn, "inject_relay_barriers") {
+        for (column, ddl) in [
+            (
+                "agent_type",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN agent_type TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "boot_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "committed",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN committed INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !column_exists(conn, "inject_relay_barriers", column) {
+                conn.execute(ddl, []).map_err(|e| {
+                    format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 补 {column} 列失败: {e}")
+                })?;
+            }
+        }
+    }
     // S1（2026-10-23 设计 §3.2）：成功证据与最近失败观测分离——补两列成功证据列。
     // 幂等可重入；**不改任何旧行的既有列值**（「老数据」由读侧 has_evidence 按
     // state∈probed|verified 兼容识别，写侧失败观测落账时按旧值提升，见 DAO）。
