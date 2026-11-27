@@ -294,6 +294,54 @@ pub fn mark_barrier_turn_started_conn(
     Ok(affected > 0)
 }
 
+/// **把本次 claim 的占位提升为「已消费」**（修复轮次 3）：`committed: 0 → 1`，
+/// 同时把 `dispatch_scan_epoch` 写成**提升时刻**的扫描纪元、`boot_id` 刷新为当前
+/// 进程代际。
+///
+/// 用于两条「正文确定未写入」的收口：
+/// - `settle` 的 `Failed` 分支（注入失败/确认失败）；
+/// - `note_dispatch_aborted`（中止）——若那次写失败，由 settle 补做（本条幂等）。
+///
+/// 为什么不删除：这次尝试已消费当前自然终态（D23 语义），屏障必须继续挡住后继，
+/// 直到观察到**下一次**真实回合起跑。若删掉，重启后的启动对账会拿同一个可输入
+/// 快照把后继派出去。
+///
+/// 为什么必须同时改 epoch：若沿用 claim 时的旧边界，注入期间启动的扫描
+/// （epoch 在 claim 与结算之间）满足 `epoch > claim_epoch` → 会把这个「正文未写入」
+/// 的占位推进到 `awaiting_terminal`，随后后继被放出去。用结算时刻的 epoch 后，
+/// 那些旧扫描一律 `≤ 边界` 被拒，只有结算之后才启动的扫描（真正观测到下一回合）
+/// 才能推进——**可恢复，不永久停滞**。
+///
+/// 条件 `item_id = ?2 AND committed = 0`：已提交的屏障（正文已在宿主里）与指向其它
+/// 条目的屏障一律不动。返回是否真的写到了那一行。
+pub fn promote_own_placeholder_conn(
+    conn: &Connection,
+    session_id: &str,
+    item_id: i64,
+    dispatch_scan_epoch: i64,
+    current_boot_id: &str,
+    updated_at: i64,
+) -> rusqlite::Result<bool> {
+    let affected = conn.execute(
+        "UPDATE inject_relay_barriers
+            SET committed = ?3,
+                dispatch_scan_epoch = ?4,
+                boot_id = ?5,
+                updated_at = ?6
+          WHERE session_id = ?1 AND item_id = ?2 AND committed = ?7",
+        params![
+            session_id,
+            item_id,
+            COMMITTED_CONFIRMED,
+            dispatch_scan_epoch,
+            current_boot_id,
+            updated_at,
+            COMMITTED_PLACEHOLDER
+        ],
+    )?;
+    Ok(affected > 0)
+}
+
 /// 删除屏障（**只在「被屏障保护的行已不存在」的对账清理，以及单测**中使用）。
 ///
 /// 生产放行后继**不走删除**：claim 成功后会立刻原子替换为新条目的占位预写，这样
