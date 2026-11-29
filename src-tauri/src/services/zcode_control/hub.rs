@@ -679,6 +679,14 @@ fn state_word(state: CapabilityState) -> &'static str {
 /// - `bind_session`／`session`／`execute` 的 `BoundTarget` 由 Hub 在当前代际内现绑，
 ///   后端不缓存目标，也不接受调用方自报的 workspace。
 pub trait HubBackend: Send + Sync {
+    /// **C01 / R04**：入站 `data` 帧「已交给事件泵、Hub 尚未应用」的计数器。
+    ///
+    /// 事件泵在 `bridge.on_data(...)` 返回后递减；写帧复核要求为 0。
+    /// 默认返回 `None`（假后端没有入站泵）。
+    fn pending_inbound(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        None
+    }
+
     /// 走一次官方授权（打开系统浏览器 → 回环回调 → JWT 只入内存）。
     fn authorize<'a>(
         &'a self,
@@ -775,6 +783,7 @@ pub trait HubBackend: Send + Sync {
         _body: &'a super::command::PreparedSend,
         _held: Option<&'a super::types::HeldQueueChoice>,
         _expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
+        _stop_already_confirmed: bool,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async { Err(ZcodeError::of(codes::NOT_READY).into()) })
     }
@@ -1130,6 +1139,10 @@ fn bridge_with_host_build(
 }
 
 impl HubBackend for PartsBackend {
+    fn pending_inbound(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        Some(self.relay.pending_inbound().clone())
+    }
+
     fn bridge_epoch(&self) -> Option<u64> {
         Some(self.projection_generation.load(Ordering::SeqCst))
     }
@@ -1248,10 +1261,18 @@ impl HubBackend for PartsBackend {
         body: &'a super::command::PreparedSend,
         held: Option<&'a super::types::HeldQueueChoice>,
         expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async move {
             self.sender
-                .execute_prepared_send(ctx, target, body, held, expected_queue)
+                .execute_prepared_send(
+                    ctx,
+                    target,
+                    body,
+                    held,
+                    expected_queue,
+                    stop_already_confirmed,
+                )
                 .await
         })
     }
@@ -2336,7 +2357,7 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_send_prepared_with_expectation(ctx, target, body, held, None)
+        self.queue_send_prepared_with_expectation(ctx, target, body, held, None, false)
             .await
     }
     /// 插队发送：手动/自动排水契约不变，额外把动作前已核验的官方队列身份带进
@@ -2349,8 +2370,16 @@ impl ZcodeHub {
         held: Option<&super::types::HeldQueueChoice>,
         expected_queue: &super::local_queue::types::PriorityQueueExpectation,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_send_prepared_with_expectation(ctx, target, body, held, Some(expected_queue))
-            .await
+        self.queue_send_prepared_with_expectation(
+            ctx,
+            target,
+            body,
+            held,
+            Some(expected_queue),
+            // 插队发送：停止已经写出并确认（见 `send_prepared_priority`）。
+            true,
+        )
+        .await
     }
     async fn queue_send_prepared_with_expectation(
         &self,
@@ -2359,6 +2388,7 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
     ) -> super::command::PreparedResult<ActionReceipt> {
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
@@ -2393,7 +2423,14 @@ impl ZcodeHub {
             return Err(ZcodeError::of(codes::ATTACHMENT_MISSING).into());
         }
         self.backend
-            .execute_prepared(ctx, &current, body, held, expected_queue)
+            .execute_prepared(
+                ctx,
+                &current,
+                body,
+                held,
+                expected_queue,
+                stop_already_confirmed,
+            )
             .await
     }
     pub(crate) async fn queue_refresh_target(&self, key: &TargetKey) -> ZResult<BoundTarget> {
@@ -2742,6 +2779,9 @@ impl ZcodeHub {
         // T5/T6 首次确认：事件泵把新投影喂给登记表（send/model/thought 与
         // pending 卡式能力的观察点）。
         let confirmations = self.confirmations.clone();
+        // C01 / R04：入站帧「已接收但未应用」计数——泵内应用完成后递减，
+        // 写帧复核要求为 0（见 `RelaySink::has_unapplied_inbound`）。
+        let pending_inbound = self.backend.pending_inbound();
         #[cfg(test)]
         let kicked_intent_probe = self.kicked_intent_probe.clone();
         tokio::spawn(async move {
@@ -2770,6 +2810,11 @@ impl ZcodeHub {
                             changed,
                             catalog_refresh,
                         } = bridge.on_data(payload).await;
+                        // 该帧已应用到桥投影：递减「待应用」计数（与 `emit_data`
+                        // 的 `fetch_add` 严格配对；应用完成后才允许写帧复核通过）。
+                        if let Some(counter) = &pending_inbound {
+                            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         // 先发布本帧造成的变化（含错误帧把会话标成不新鲜的降级视图）；
                         // 代际/配对闸在 apply_relay_session 内复核。
                         for view in changed {
@@ -5806,6 +5851,7 @@ mod tests {
             body: &'a super::super::command::PreparedSend,
             _held: Option<&'a super::super::types::HeldQueueChoice>,
             _expected_queue: Option<&'a super::super::local_queue::types::PriorityQueueExpectation>,
+            _stop_already_confirmed: bool,
         ) -> BoxFuture<'a, super::super::command::PreparedResult<ActionReceipt>> {
             self.prepared_texts
                 .lock()

@@ -4289,8 +4289,16 @@ fn submit_rpc_frame_locked(
         .ok_or_else(stale)?;
     let bytes = encode_call(id, channel, method, args)?;
     let next = counters.get(bridge_id).copied().unwrap_or_default();
-    let seq = next.seq.saturating_add(1);
-    let message_seq = next.message_seq.saturating_add(1);
+    // **序号欠账回退**（review 第 5 轮新增破坏）：上一帧若在写出前被复核拒绝，
+    // 它消耗的 `seq` 并没有真正发出，而对端强制 `seq == previous + 1`。
+    // 这里把欠账一次性冲掉，使本次编码落在对端期望的下一个序号上。
+    let skipped = shared.relay.skipped_outbound().map_or(0, |counter| {
+        counter.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }) as u64;
+    let base_seq = next.seq.saturating_sub(skipped);
+    let base_message_seq = next.message_seq.saturating_sub(skipped);
+    let seq = base_seq.saturating_add(1);
+    let message_seq = base_message_seq.saturating_add(1);
     let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
     // **写出前复核**：连接任务在 `send_json` 紧邻之前调用它。入站增量由事件泵
     // 异步应用，只核入队时机会留下「排队期间被漂移穿透」的窗口。
@@ -4307,7 +4315,7 @@ fn submit_rpc_frame_locked(
         });
     shared
         .relay
-        .try_send_data_sync_with_recheck(frame, Some(recheck))?;
+        .try_send_data_sync_with_recheck(frame, Some(recheck), None)?;
     let counter = counters.entry(bridge_id.to_owned()).or_default();
     counter.seq = seq;
     counter.message_seq = message_seq;

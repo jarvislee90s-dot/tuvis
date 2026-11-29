@@ -261,6 +261,16 @@ struct Shared {
     events: mpsc::Sender<RelayEvent>,
     /// Data 溢出信号（State 溢出走背压，不置位）。
     lag: RelayLag,
+    /// **C01 / R04**：已交给事件泵、但 Hub **尚未应用**的入站 `data` 帧计数。
+    ///
+    /// 连接任务把入站帧 `try_send` 进事件泵后即可处理下一条 `SendData`；此时帧
+    /// 还在队列里、桥投影尚未包含该增量。写帧复核要求此计数为 0（保守拒发）。
+    pending_inbound: Arc<std::sync::atomic::AtomicUsize>,
+    /// **C01 / R04**：被「写出前复核」拒绝、因而**未真正写出**的出站帧数。
+    ///
+    /// 这类帧在编码时已消耗 `seq`/`messageSeq`，而对端强制 `seq == previous + 1`；
+    /// 桥在下一次编码时按这个欠账回退起始序号，保持序列连续。
+    skipped_outbound: Arc<std::sync::atomic::AtomicUsize>,
     ws_origin: String,
     timing: RelayTiming,
     state: Mutex<InnerState>,
@@ -410,6 +420,8 @@ impl RelayClient {
                 auth,
                 events,
                 lag: RelayLag::default(),
+                pending_inbound: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                skipped_outbound: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 ws_origin,
                 timing,
                 state: Mutex::new(InnerState {
@@ -627,6 +639,16 @@ impl RelayClient {
     }
 
     /// 发送一条 `data` 帧；仅 `matched` 后允许，未配对返回错误且不写帧。
+    /// **C01 / R04**：入站「已交给事件泵、尚未应用」的帧计数（写帧复核要求为 0）。
+    pub fn pending_inbound(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
+        &self.shared.pending_inbound
+    }
+
+    /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
+    pub fn skipped_outbound(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
+        &self.shared.skipped_outbound
+    }
+
     pub async fn send_data(&self, payload: Value) -> ZResult<()> {
         let (live, generation) = {
             let inner = self.shared.lock();
@@ -721,7 +743,7 @@ impl RelaySink for RelayClient {
 
     /// C01：同步入队（不 await），供持锁调用方在复核通过的同一临界区内提交。
     fn try_send_data_sync(&self, payload: Value) -> ZResult<()> {
-        self.try_send_data_sync_with_recheck(payload, None)
+        self.try_send_data_sync_with_recheck(payload, None, None)
     }
 
     /// C01：同步入队 + 写出前复核（插队写帧专用）。
@@ -729,6 +751,7 @@ impl RelaySink for RelayClient {
         &self,
         payload: Value,
         pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        _seq_rollback: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> ZResult<()> {
         let (live, generation) = {
             let inner = self.shared.lock();
@@ -880,11 +903,18 @@ impl Shared {
                 return;
             }
         }
+        // 先记「待应用」再入队（若先入队，Hub 可能已应用并递减，导致少减一次）。
+        self.pending_inbound.fetch_add(1, Ordering::SeqCst);
         match self.events.try_send(RelayEvent::Data(payload)) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => self.lag.set(),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.pending_inbound.fetch_sub(1, Ordering::SeqCst);
+                self.lag.set();
+            }
             // 消费端已消失：无人可通知，忽略。
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.pending_inbound.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -915,6 +945,8 @@ impl ConnectionTask {
         // C01：写出前的最后一道队列复核（紧邻 send_json，之后不再有 await 点）。
         if let Some(recheck) = pre_write_recheck {
             if recheck().is_some() {
+                // 该帧已消耗序号但不会写出：记账，供桥在下次编码时回退。
+                self.shared.skipped_outbound.fetch_add(1, Ordering::SeqCst);
                 return Err(ZcodeError::of(codes::NOT_READY));
             }
         }
@@ -3689,6 +3721,76 @@ mod tests {
             .await
             .expect("复核通过应写出");
         wait_until(|| fake_relay.data_payloads().len() == 2, "复核通过 data").await;
+
+        client.disconnect().await;
+    }
+
+    /// **C01 / R04（review 第 5 轮新增破坏）**：写前复核拒绝的帧不得让对端
+    /// 看到序号缺口。
+    ///
+    /// 对端强制 `seq == previous + 1`。被拒帧在编码时已消耗序号，因此在
+    /// `send_data_frame` 里记账，桥在下次编码时按欠账回退。
+    #[tokio::test]
+    async fn c01_rejected_frame_records_seq_debt_for_next_encoding() {
+        let fake_auth = FakeAuthHttp::start().await;
+        fake_auth.set_tokens(&[SYNTHETIC_TOKEN_1, SYNTHETIC_TOKEN_2]);
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let client = relay_client(auth, events, &fake_relay.origin);
+        assert!(client
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+        client.disconnect().await;
+        let generation = client.view().generation;
+
+        let socket = raw_auth_socket(&fake_relay.origin, "c01-seq-debt").await;
+        let (sink, source) = socket.split();
+        let (commands, commands_rx) = mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let mut task = ConnectionTask {
+            shared: client.shared.clone(),
+            sink,
+            source,
+            device: route_for("c01-seq-debt", None, "Raw"),
+            generation,
+            paired: Arc::new(AtomicBool::new(true)),
+            commands: commands_rx,
+            shutdown: shutdown_rx,
+            handshake: None,
+            closed: None,
+            terminal: false,
+        };
+        let _commands = commands;
+
+        let debt = client.skipped_outbound();
+        assert_eq!(debt.load(Ordering::SeqCst), 0, "初始无欠账");
+
+        let drifted: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
+            Arc::new(|| Some("queue_identity_changed"));
+        let err = task
+            .send_data_frame(generation, json!({"seq": 1}), true, Some(&drifted))
+            .await
+            .expect_err("复核失败必须零帧");
+        assert_eq!(err.code, codes::NOT_READY);
+        assert_eq!(
+            debt.load(Ordering::SeqCst),
+            1,
+            "被拒帧必须登记 1 个序号欠账，供下次编码回退"
+        );
+
+        // 复核通过时不再增账。
+        let ok: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(|| None);
+        task.send_data_frame(generation, json!({"seq": 2}), true, Some(&ok))
+            .await
+            .expect("复核通过应写出");
+        assert_eq!(debt.load(Ordering::SeqCst), 1, "成功写出不增账");
 
         client.disconnect().await;
     }

@@ -1108,12 +1108,21 @@ impl CommandSender {
                 false,
                 held_queue.as_ref(),
                 None,
+                false,
             )
             .await;
         self.record(&receipt);
         Ok(receipt)
     }
 
+    /// `stop_already_confirmed`：本插队事务的**停止已经写出并确认**。
+    ///
+    /// 它改变「确证零 send」的结算语义（C01 / R04，review 第 5 轮 Blocker 2）：
+    /// - `false`（空闲直发）：零 send = 动作失败，本地项回排队即可；
+    /// - `true`（停止已确认）：零 send 不得落 `Failed` 并清掉人工复核屏障——
+    ///   前序回合已经被打断，用户需要知道「停都停了、消息没发」，按 `Unknown`
+    ///   留队。因此这里返回 `BeforeWrite(INVALID_ACTION)`，由服务层既有的
+    ///   「确认停止后写前拒发」分支收口（operation Unknown + item Queued）。
     pub(crate) async fn execute_prepared_send(
         &self,
         ctx: &ActionContext,
@@ -1121,6 +1130,7 @@ impl CommandSender {
         prepared: &PreparedSend,
         held_queue: Option<&HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
     ) -> PreparedResult<ActionReceipt> {
         let action = ControlAction::Send {
             session_id: target.session_id.clone(),
@@ -1192,6 +1202,7 @@ impl CommandSender {
                 true,
                 held.as_ref(),
                 expected_queue,
+                stop_already_confirmed,
             )
             .await;
         self.actions
@@ -2660,6 +2671,7 @@ impl CommandSender {
         start_now: bool,
         held_queue: Option<&HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        stop_already_confirmed: bool,
     ) -> ActionReceipt {
         let mut payload = serde_json::json!({ "text": text });
         if queue_delivery {
@@ -2705,14 +2717,22 @@ impl CommandSender {
                 // queued），`Submitted(Err)` 才归 Unknown（可能已写出）。
                 match call {
                     super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        // 停止已确认时用 `INVALID_ACTION` 作为 reason：
+                        // `execute_prepared_send` 会把它翻译成 `BeforeWrite(INVALID_ACTION)`，
+                        // 服务层据此走「确认停止后写前拒发」分支（operation Unknown、
+                        // 本地项 Queued、保留复核屏障）。空闲直发仍落 `SendFailed`。
                         return ActionReceipt {
                             action_id: ctx.action_id.clone(),
                             session_id: target.session_id.clone(),
                             generation: target.generation,
                             state: ActionState::SendFailed,
-                            reason_code: Some(error.code),
+                            reason_code: Some(if stop_already_confirmed {
+                                codes::INVALID_ACTION.to_owned()
+                            } else {
+                                error.code
+                            }),
                             send_admission: None,
-                        }
+                        };
                     }
                     super::types::QueueGuardedCall::Submitted(result) => result,
                 }
@@ -6845,7 +6865,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             let receipt = sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None, false)
                 .await
                 .unwrap();
             assert_eq!(
@@ -6856,14 +6876,14 @@ mod tests {
             assert_eq!(fake.envelope(0)["payload"]["requestedDelivery"], "startNow");
             assert_eq!(
                 sender
-                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None)
+                    .execute_prepared_send(&ctx("frozen"), &target(), &first, None, None, false)
                     .await
                     .unwrap(),
                 receipt
             );
             let changed = freeze_send_text("Phone", "other", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None, None)
+                .execute_prepared_send(&ctx("frozen"), &target(), &changed, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 1);
@@ -6879,19 +6899,19 @@ mod tests {
                 .with_stop(busy)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(busy_sender
-                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None, None)
+                .execute_prepared_send(&ctx("busy"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             let unavailable =
                 sender(&fake, &store).with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(unavailable
-                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None, None)
+                .execute_prepared_send(&ctx("unavailable"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(disabled
-                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None, None)
+                .execute_prepared_send(&ctx("disabled"), &target(), &prepared, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);
@@ -6921,6 +6941,7 @@ mod tests {
                     &prepared,
                     None,
                     Some(&expected),
+                    false,
                 )
                 .await;
             assert!(
@@ -6951,6 +6972,7 @@ mod tests {
                     &prepared,
                     None,
                     Some(&expected),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -6966,7 +6988,7 @@ mod tests {
             let idle = FakeSessions::new(Ok(view(Some(control(vec![])), true)));
             let disabled = sender(&fake, &store).with_stop(idle);
             assert!(
-                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None,None).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
+                matches!(disabled.execute_prepared_send(&ctx("before"),&target(),&prepared,None,None,false).await, Err(PreparedDispatchError::BeforeWrite(error)) if error.is(codes::NEEDS_EVIDENCE))
             );
             assert_eq!(fake.wire(), 0);
             store.with(|c|c.execute_batch("CREATE TRIGGER synthetic_fail_result BEFORE UPDATE ON zcode_actions BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap());
@@ -6975,7 +6997,7 @@ mod tests {
                 .with_stop(idle)
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             assert!(
-                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None,None).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
+                matches!(enabled.execute_prepared_send(&ctx("after"),&target(),&prepared,None,None,false).await, Err(PreparedDispatchError::MayHaveWritten(error)) if error.is(codes::STORAGE_FAILED))
             );
             assert_eq!(fake.wire(), 1);
         }
@@ -6990,7 +7012,7 @@ mod tests {
                 .with_capabilities(CapabilityPolicy::verified_fixture());
             let first = freeze_send_text("Phone", "hello", true).unwrap();
             assert!(sender
-                .execute_prepared_send(&ctx("failed"), &target(), &first, None, None)
+                .execute_prepared_send(&ctx("failed"), &target(), &first, None, None, false)
                 .await
                 .is_err());
             assert_eq!(fake.wire(), 0);
@@ -10220,6 +10242,7 @@ mod tests {
                     .unwrap(),
                     None,
                     Some(&expectation),
+                    false,
                 )
                 .await
                 .expect_err("残损投影不得进入发送写帧");

@@ -221,9 +221,26 @@ pub trait RelaySink: Send + Sync {
     fn try_send_data_sync_with_recheck(
         &self,
         payload: Value,
-        _pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        _seq_rollback: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> ZResult<()> {
+        let _ = pre_write_recheck;
         self.try_send_data_sync(payload)
+    }
+
+    /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
+    ///
+    /// 默认 `None`（假体没有真实写窗口，不需要回退序号）。
+    fn skipped_outbound(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        None
+    }
+
+    /// **C01 / R04**：是否仍有「已交给事件泵、但 Hub 尚未应用」的入站帧。
+    ///
+    /// 写帧复核必须要求为 `false`：投影此时还不包含那些增量，读它得出的
+    /// 「队列仍然完整」不可信。默认 `false`（假体没有入站泵）。
+    fn has_unapplied_inbound(&self) -> bool {
+        false
     }
 }
 
