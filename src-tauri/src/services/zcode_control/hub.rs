@@ -1140,7 +1140,7 @@ fn bridge_with_host_build(
 
 impl HubBackend for PartsBackend {
     fn pending_inbound(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
-        Some(self.relay.pending_inbound().clone())
+        Some(self.relay.pending_inbound_counter().clone())
     }
 
     fn bridge_epoch(&self) -> Option<u64> {

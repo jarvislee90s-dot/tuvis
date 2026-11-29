@@ -638,17 +638,14 @@ impl RelayClient {
         }
     }
 
-    /// 发送一条 `data` 帧；仅 `matched` 后允许，未配对返回错误且不写帧。
     /// **C01 / R04**：入站「已交给事件泵、尚未应用」的帧计数（写帧复核要求为 0）。
-    pub fn pending_inbound(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
+    ///
+    /// 供 `HubBackend::pending_inbound` 取用；trait 侧另有 `has_unapplied_inbound`。
+    pub fn pending_inbound_counter(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
         &self.shared.pending_inbound
     }
 
-    /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
-    pub fn skipped_outbound(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
-        &self.shared.skipped_outbound
-    }
-
+    /// 发送一条 `data` 帧；仅 `matched` 后允许，未配对返回错误且不写帧。
     pub async fn send_data(&self, payload: Value) -> ZResult<()> {
         let (live, generation) = {
             let inner = self.shared.lock();
@@ -744,6 +741,21 @@ impl RelaySink for RelayClient {
     /// C01：同步入队（不 await），供持锁调用方在复核通过的同一临界区内提交。
     fn try_send_data_sync(&self, payload: Value) -> ZResult<()> {
         self.try_send_data_sync_with_recheck(payload, None, None)
+    }
+
+    /// C01：入站「已交给事件泵、尚未应用」计数（写帧复核要求为 0）。
+    ///
+    /// 必须**覆盖** trait：bridge 经 `Arc<dyn RelaySink>` 调用，继承默认值会拿到
+    /// `false`，闸门等于没接（第 6 轮复审抓到的正是这一点）。
+    fn has_unapplied_inbound(&self) -> bool {
+        self.shared.pending_inbound.load(Ordering::SeqCst) != 0
+    }
+
+    /// C01：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
+    ///
+    /// 同样必须覆盖 trait —— 否则 bridge 的冲销逻辑拿到 `None` 而静默失效。
+    fn skipped_outbound(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        Some(&self.shared.skipped_outbound)
     }
 
     /// C01：同步入队 + 写出前复核（插队写帧专用）。
@@ -3769,7 +3781,8 @@ mod tests {
         };
         let _commands = commands;
 
-        let debt = client.skipped_outbound();
+        // 经 trait 取值（与 bridge 的调用路径一致，不绕固有方法）。
+        let debt = RelaySink::skipped_outbound(&client).expect("生产实现必须提供欠账计数");
         assert_eq!(debt.load(Ordering::SeqCst), 0, "初始无欠账");
 
         let drifted: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
@@ -3793,6 +3806,55 @@ mod tests {
         assert_eq!(debt.load(Ordering::SeqCst), 1, "成功写出不增账");
 
         client.disconnect().await;
+    }
+
+    /// **C01（第 6 轮复审）**：闸门必须真的接在生产 `RelaySink` 上。
+    ///
+    /// 上一轮我犯了三类同类错误：trait 方法没有生产实现覆盖、闭包没调用它、
+    /// 改了字段却改错分支。这条直接对"接线"断言，防止再退化。
+    #[tokio::test]
+    async fn c01_queue_gate_wiring_is_live_on_production_relay() {
+        let fake_auth = FakeAuthHttp::start().await;
+        fake_auth.set_tokens(&[SYNTHETIC_TOKEN_1, SYNTHETIC_TOKEN_2]);
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let client = relay_client(auth, events, &fake_relay.origin);
+
+        // ① 生产实现必须覆盖 skipped_outbound（否则 bridge 拿到 None，冲销永不执行）。
+        let debt = RelaySink::skipped_outbound(&client);
+        assert!(
+            debt.is_some(),
+            "生产 relay 必须提供序号欠账计数，否则 bridge 的冲销是死代码"
+        );
+
+        // ② 入站闸：0 放行、>0 拒发（第 6 轮复审的可执行反例）。
+        assert!(
+            !RelaySink::has_unapplied_inbound(&client),
+            "无待应用入站帧时不得拒发"
+        );
+        client
+            .pending_inbound_counter()
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            RelaySink::has_unapplied_inbound(&client),
+            "存在待应用入站帧时必须拒发"
+        );
+        client
+            .pending_inbound_counter()
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // ③ 欠账可被 bridge 以 swap(0) 消费。
+        debt.expect("counter")
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let consumed = RelaySink::skipped_outbound(&client)
+            .expect("counter")
+            .swap(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(consumed, 2, "欠账必须能被读走并清零");
     }
 
     /// 已配对后收到 KICKED：Conflict 终态、零重连、心跳停止。

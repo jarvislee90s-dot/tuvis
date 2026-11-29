@@ -1110,7 +1110,12 @@ impl CommandSender {
                 None,
                 false,
             )
-            .await;
+            .await
+            .map_err(|error| match error {
+                // 普通发送不区分写前/写后阶段：沿用既有「端口错误」归类。
+                PreparedDispatchError::BeforeWrite(error)
+                | PreparedDispatchError::MayHaveWritten(error) => error,
+            })?;
         self.record(&receipt);
         Ok(receipt)
     }
@@ -1204,7 +1209,7 @@ impl CommandSender {
                 expected_queue,
                 stop_already_confirmed,
             )
-            .await;
+            .await?;
         self.actions
             .record_result(&receipt)
             .map_err(PreparedDispatchError::MayHaveWritten)?;
@@ -2672,7 +2677,7 @@ impl CommandSender {
         held_queue: Option<&HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
         stop_already_confirmed: bool,
-    ) -> ActionReceipt {
+    ) -> PreparedResult<ActionReceipt> {
         let mut payload = serde_json::json!({ "text": text });
         if queue_delivery {
             payload["requestedDelivery"] = Value::from(REQUESTED_DELIVERY_QUEUE);
@@ -2717,22 +2722,18 @@ impl CommandSender {
                 // queued），`Submitted(Err)` 才归 Unknown（可能已写出）。
                 match call {
                     super::types::QueueGuardedCall::NotSubmitted(error) => {
-                        // 停止已确认时用 `INVALID_ACTION` 作为 reason：
-                        // `execute_prepared_send` 会把它翻译成 `BeforeWrite(INVALID_ACTION)`，
-                        // 服务层据此走「确认停止后写前拒发」分支（operation Unknown、
-                        // 本地项 Queued、保留复核屏障）。空闲直发仍落 `SendFailed`。
-                        return ActionReceipt {
-                            action_id: ctx.action_id.clone(),
-                            session_id: target.session_id.clone(),
-                            generation: target.generation,
-                            state: ActionState::SendFailed,
-                            reason_code: Some(if stop_already_confirmed {
-                                codes::INVALID_ACTION.to_owned()
-                            } else {
-                                error.code
-                            }),
-                            send_admission: None,
+                        // **第 6 轮复审 Blocker 2**：确证零写必须以 `Err(BeforeWrite)`
+                        // 到达服务层 —— 它按「阶段」而不是按收据状态分流。
+                        //
+                        // 停止已确认时用 `INVALID_ACTION` 作为码，服务层据此走
+                        // 「确认停止后写前拒发」分支（operation Unknown、本地项
+                        // Queued、保留复核屏障）。空闲直发沿用原码（`SendFailed`）。
+                        let code = if stop_already_confirmed {
+                            ZcodeError::of(codes::INVALID_ACTION)
+                        } else {
+                            error
                         };
+                        return Err(PreparedDispatchError::BeforeWrite(code));
                     }
                     super::types::QueueGuardedCall::Submitted(result) => result,
                 }
@@ -2758,7 +2759,7 @@ impl CommandSender {
             // 但没有受理对象的 ACK 一律 unknown，草稿/附件保留。
             Ok(ack) => classify_send_ack(&ack, &command_id),
         };
-        ActionReceipt {
+        Ok(ActionReceipt {
             action_id: ctx.action_id.clone(),
             session_id: target.session_id.clone(),
             generation: target.generation,
@@ -2768,7 +2769,7 @@ impl CommandSender {
                 delivery,
                 input_id: command_id,
             }),
-        }
+        })
     }
 }
 
@@ -3026,6 +3027,9 @@ mod tests {
         observed_timeouts: Mutex<Vec<Duration>>,
         /// 在途 future 被调用方取消过（生产上等价于桥 pending 泄漏）。
         cancelled: AtomicBool,
+        /// **C01**：guarded 调用是否返回「确证未提交」（零帧）。
+        /// 用于验证服务层把「停止已确认 + 零 send」结算为 Unknown + 留队。
+        guarded_not_submitted: AtomicBool,
     }
 
     impl FakeBridge {
@@ -3040,6 +3044,7 @@ mod tests {
                 gated: false,
                 observed_timeouts: Mutex::new(Vec::new()),
                 cancelled: AtomicBool::new(false),
+                guarded_not_submitted: AtomicBool::new(false),
             })
         }
 
@@ -3054,6 +3059,7 @@ mod tests {
                 gated: true,
                 observed_timeouts: Mutex::new(Vec::new()),
                 cancelled: AtomicBool::new(false),
+                guarded_not_submitted: AtomicBool::new(false),
             })
         }
 
@@ -3101,6 +3107,12 @@ mod tests {
             _requires_choice: bool,
         ) -> BoxFuture<'a, crate::services::zcode_control::types::QueueGuardedCall> {
             Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    // 确证零写路径：不记录帧、不递增 wire。
+                    return crate::services::zcode_control::types::QueueGuardedCall::NotSubmitted(
+                        ZcodeError::of(codes::NOT_READY),
+                    );
+                }
                 let result = CommandPort::call(self, target, channel, method, args, timeout).await;
                 // 假体没有「入队后又超时」的分离：一律按已提交语义返回。
                 crate::services::zcode_control::types::QueueGuardedCall::Submitted(result)
@@ -10140,6 +10152,131 @@ mod tests {
                 "已提交的帧即便 ACK 超时也必须报告「已提交」，否则会被当成零写并重发"
             );
             assert!(result.is_err());
+        }
+
+        /// **C01（第 6 轮复审 Blocker 2）**：`NotSubmitted` 必须以
+        /// `BeforeWrite(INVALID_ACTION)` 的形式到达服务层。
+        ///
+        /// 上一轮我把码塞进 `reason_code` 却仍返回 `Ok(SendFailed)` 收据——
+        /// 服务层按「阶段」分流，根本不看那个字段，于是插队操作会落 `Failed`
+        /// 并清掉复核屏障。这条直接断言阶段。
+        #[tokio::test]
+        async fn c01_not_submitted_becomes_before_write_when_stop_confirmed() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(
+                        vec![item("queue_a", 0, "queued")],
+                        0,
+                        true,
+                        Some("startNow"),
+                    );
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+
+            let error = sender
+                .execute_prepared_send(
+                    &ctx("c01-not-submitted"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    Some(&expectation),
+                    true, // 停止已确认
+                )
+                .await
+                .expect_err("确证零写不得返回 Ok(receipt)");
+
+            let crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(e) =
+                error
+            else {
+                panic!("停止已确认的零写必须归 BeforeWrite（服务层据此落 Unknown + 留队）");
+            };
+            assert_eq!(
+                e.code,
+                codes::INVALID_ACTION,
+                "该分支依赖既有 INVALID_ACTION 口径"
+            );
+            assert_eq!(fake.wire(), 0, "确证零写：零帧");
+            // 预留行可能已建（本路径在 reserve 之后才拒发），这里只锁
+            // 「阶段正确 + 零帧」，行数由服务层的收口负责。
+        }
+
+        /// 空闲直发（未确认 stop）的零写仍落 `SendFailed`，不得被改成 Unknown。
+        #[tokio::test]
+        async fn c01_not_submitted_stays_send_failed_for_idle_direct_send() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(
+                        vec![item("queue_a", 0, "queued")],
+                        0,
+                        true,
+                        Some("startNow"),
+                    );
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("c01-not-submitted-idle"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    Some(&expectation),
+                    false, // 空闲直发
+                )
+                .await;
+            // 关键不变量：确证零写**绝不**产出 accepted 类收据。
+            match result {
+                Ok(receipt) => assert_eq!(
+                    receipt.state,
+                    ActionState::SendFailed,
+                    "空闲直发零写只能是 SendFailed（本地项回排队），不得变成 Unknown/Accepted"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(
+                        error,
+                    ),
+                ) => assert_ne!(
+                    error.code,
+                    codes::INVALID_ACTION,
+                    "空闲直发不得复用「停止已确认」的 INVALID_ACTION 口径"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::MayHaveWritten(
+                        _,
+                    ),
+                ) => panic!("确证零写不得报「可能已写出」"),
+            }
+            assert_eq!(fake.wire(), 0);
         }
 
         /// **C01（review 第 2 轮 Major 4）**：直接锁住 `projection_consistent()` 的

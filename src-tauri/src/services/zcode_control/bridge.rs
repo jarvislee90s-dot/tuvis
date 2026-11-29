@@ -4289,24 +4289,34 @@ fn submit_rpc_frame_locked(
         .ok_or_else(stale)?;
     let bytes = encode_call(id, channel, method, args)?;
     let next = counters.get(bridge_id).copied().unwrap_or_default();
-    // **序号欠账回退**（review 第 5 轮新增破坏）：上一帧若在写出前被复核拒绝，
-    // 它消耗的 `seq` 并没有真正发出，而对端强制 `seq == previous + 1`。
-    // 这里把欠账一次性冲掉，使本次编码落在对端期望的下一个序号上。
-    let skipped = shared.relay.skipped_outbound().map_or(0, |counter| {
+    // **序号欠账**（第 6 轮复审 Major）：被写出前复核拒绝的帧从未发出，但计数器
+    // 在入队时已经前移。对端强制 `seq == previous + 1`，所以下一帧必须**复用**
+    // 被跳过的那个值，而不是继续前进。
+    //
+    // 记 `last_committed = next.seq`（已提交的最大序号），`debt` = 其中末尾
+    // 从未真正发出的帧数。下一个要发出去的序号 = `last_committed - debt + 1`。
+    // 用 `min` 夹住下界，避免历史欠账把序号压到 0 或倒退。
+    let debt = shared.relay.skipped_outbound().map_or(0, |counter| {
         counter.swap(0, std::sync::atomic::Ordering::SeqCst)
     }) as u64;
-    let base_seq = next.seq.saturating_sub(skipped);
-    let base_message_seq = next.message_seq.saturating_sub(skipped);
-    let seq = base_seq.saturating_add(1);
-    let message_seq = base_message_seq.saturating_add(1);
+    let debt = debt.min(next.seq.saturating_sub(1));
+    let seq = next.seq.saturating_sub(debt).saturating_add(1);
+    let message_seq = next.message_seq.saturating_sub(debt).saturating_add(1);
     let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
     // **写出前复核**：连接任务在 `send_json` 紧邻之前调用它。入站增量由事件泵
     // 异步应用，只核入队时机会留下「排队期间被漂移穿透」的窗口。
     let recheck_shared = shared.clone();
     let recheck_session = session_id.to_owned();
     let recheck_expected = expected.clone();
+    let recheck_relay = shared.relay.clone();
     let recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
         std::sync::Arc::new(move || {
+            // **第 6 轮复审 Blocker 1**：入站帧可能已交给事件泵但 Hub 尚未应用，
+            // 此时投影不含该增量 —— 读它得到的「队列仍完整」不可信，必须拒发。
+            // （上一轮只加了计数、闭包没读它，等于没接。）
+            if recheck_relay.has_unapplied_inbound() {
+                return Some("inbound_not_applied");
+            }
             let guard = lock(&recheck_shared.state);
             let ok = guard.sessions.get(&recheck_session).is_some_and(|entry| {
                 entry.projection.is_ready() && recheck_expected.matches(&entry.projection.view())
@@ -4316,6 +4326,7 @@ fn submit_rpc_frame_locked(
     shared
         .relay
         .try_send_data_sync_with_recheck(frame, Some(recheck), None)?;
+    // 提交「实际发出去的序号」：即使这一次用欠账把序号压回去了，下一帧也从这里继续。
     let counter = counters.entry(bridge_id.to_owned()).or_default();
     counter.seq = seq;
     counter.message_seq = message_seq;
