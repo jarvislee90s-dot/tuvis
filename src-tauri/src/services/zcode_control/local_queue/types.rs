@@ -146,7 +146,7 @@ impl PriorityQueueExpectation {
         }
         match view.input_routing.as_ref()?.mode.as_str() {
             "choice" => Some(true),
-            "auto" => Some(false),
+            "startNow" | "enqueue" | "guide" => Some(false),
             _ => None,
         }
     }

@@ -6025,6 +6025,13 @@ mod tests {
         })
     }
 
+    fn start_now_routing() -> Option<crate::services::zcode_control::types::InputRoutingView> {
+        Some(crate::services::zcode_control::types::InputRoutingView {
+            mode: "startNow".into(),
+            reason_code: None,
+        })
+    }
+
     fn held_queue_choice(disposition: HeldQueueDisposition, ids: &[&str]) -> HeldQueueChoice {
         HeldQueueChoice {
             disposition,
@@ -6152,7 +6159,7 @@ mod tests {
         }]);
         *host.queue.lock().unwrap() = (
             Some(InputRoutingView {
-                mode: "auto".into(),
+                mode: "startNow".into(),
                 reason_code: None,
             }),
             official_queue_items(&["q1"]),
@@ -6262,7 +6269,7 @@ mod tests {
         }]);
         *host.queue.lock().unwrap() = (
             Some(InputRoutingView {
-                mode: "auto".into(),
+                mode: "startNow".into(),
                 reason_code: None,
             }),
             official_queue_items(&["q-same", "q-same"]),
@@ -6470,8 +6477,9 @@ mod tests {
             kind: "primaryTurn".into(),
             foreground_execution_id: Some("A".into()),
         }]);
-        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
-        *host.after_stop_queue.lock().unwrap() = Some((None, official_queue_items(&["q2"])));
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
+        *host.after_stop_queue.lock().unwrap() =
+            Some((start_now_routing(), official_queue_items(&["q2"])));
         let actor = QueueActor {
             device_id: "d".into(),
             device_name: "phone".into(),
@@ -6509,7 +6517,7 @@ mod tests {
             kind: "primaryTurn".into(),
             foreground_execution_id: Some("A".into()),
         }]);
-        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
         host.send_before_write_mismatch
             .store(true, Ordering::SeqCst);
         let actor = QueueActor {
@@ -6557,7 +6565,7 @@ mod tests {
             kind: "primaryTurn".into(),
             foreground_execution_id: Some("A".into()),
         }]);
-        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1"]));
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
         host.send_before_write_mismatch
             .store(true, Ordering::SeqCst);
         let original = QueueActor {

@@ -5689,8 +5689,16 @@ mod tests {
             let fake = FakeBridge::new(Reply::Body(accepted_body()));
             let mut first = view(Some(observed(&["E-existing"])));
             first.queue = queue_view(&["q1", "q2"]);
+            first.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
             let mut second = view(Some(observed(&["E-existing"])));
             second.queue = queue_view(&["q1", "q2"]);
+            second.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
             let stop = FakeStop::sequence(vec![first, second]);
             let expected = PriorityQueueExpectation {
                 known: true,
@@ -5719,8 +5727,16 @@ mod tests {
             let fake = FakeBridge::new(Reply::Body(accepted_body()));
             let mut first = view(Some(observed(&["E-existing"])));
             first.queue = queue_view(&["q1"]);
+            first.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
             let mut second = view(Some(observed(&["E-existing"])));
             second.queue = queue_view(&["q2"]);
+            second.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
             let stop = FakeStop::sequence(vec![first, second]);
             let expected = PriorityQueueExpectation {
                 known: true,
@@ -6635,6 +6651,10 @@ mod tests {
                     .collect(),
                 ..Default::default()
             };
+            view.input_routing = Some(crate::services::zcode_control::types::InputRoutingView {
+                mode: "startNow".into(),
+                reason_code: None,
+            });
             view
         }
 
