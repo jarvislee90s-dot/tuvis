@@ -198,6 +198,20 @@ impl ConnectionView {
 pub trait RelaySink: Send + Sync {
     /// 发送一条 `data` 帧（未配对等失败以冻结码返回，不携带底层原因）。
     fn send_data(&self, payload: Value) -> BoxFuture<'_, ZResult<()>>;
+
+    /// **C01 / R04**：把「已复核通过 → 帧已入写队列」压成同步原子提交。
+    ///
+    /// 调用方**已持有桥状态锁**时用它替代 [`Self::send_data`]：入站增量在同一把
+    /// 锁内应用，因此入队之后到达的漂移必然晚于本次提交，不可能改变已写帧。
+    ///
+    /// 返回 `Ok(())` = 帧**已入队**（写出结论由回执路径负责）；
+    /// `Err(_)` = 未入队（未配对 / 队列满 / 离线），**确证零写**。
+    ///
+    /// 默认实现让同步入口不可用（`not_ready`）——假体/旧实现保持原语义；
+    /// 生产实现（`RelayClient`）覆盖它。
+    fn try_send_data_sync(&self, _payload: Value) -> ZResult<()> {
+        Err(ZcodeError::of(codes::NOT_READY))
+    }
 }
 
 // ---------------------------------------------------------------------------

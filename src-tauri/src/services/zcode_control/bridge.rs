@@ -4107,26 +4107,66 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
             } => {
                 // 就绪闸在 actor 内、真正写帧前复核：`call` 的预检之后若发生
                 // 并发缺口，这里必须以 `not_ready` 收口且零写（quality I-4）。
-                let ready = match &guard {
-                    Some(guard) => {
-                        let inner = lock(&shared.state);
-                        guard_permits_write(&inner, guard)
+                //
+                // **C01 / R04（第 2 轮 review Blocker）**：带队列期待值时，复核与
+                // 「帧已入 relay 队列」必须在**同一个 `Shared.state` 临界区**内完成。
+                // 入站增量由 `handle_data` 在同一把锁内应用，因此锁内入队之后到达的
+                // 漂移必然晚于本次提交，不可能改变已写帧。无期待值的路径维持原序。
+                let result = match &guard {
+                    Some(guard) if guard.queue_expectation.is_some() => {
+                        // 复核 + 编码 + relay 入队全在同一临界区（同步、无 await）。
+                        let submitted = {
+                            let mut inner = lock(&shared.state);
+                            if !guard_permits_write(&inner, guard) {
+                                Err(ZcodeError::of(codes::NOT_READY))
+                            } else {
+                                encode_rpc_frame_locked(
+                                    &mut inner,
+                                    &mut counters,
+                                    &bridge_id,
+                                    id,
+                                    &channel,
+                                    &method,
+                                    args,
+                                )
+                                .and_then(|payload| shared.relay.try_send_data_sync(payload))
+                            }
+                        };
+                        match submitted {
+                            // 写出结论由 relay 自己的回执/离线路径收口，与无锁路径一致。
+                            Ok(()) => Ok(()),
+                            Err(error) => Err(error),
+                        }
                     }
-                    None => true,
-                };
-                let result = if ready {
-                    send_rpc_frame(
-                        &shared,
-                        &mut counters,
-                        &bridge_id,
-                        id,
-                        &channel,
-                        &method,
-                        args,
-                    )
-                    .await
-                } else {
-                    Err(ZcodeError::of(codes::NOT_READY))
+                    Some(guard) => {
+                        let ready = guard_permits_write(&lock(&shared.state), guard);
+                        if ready {
+                            send_rpc_frame(
+                                &shared,
+                                &mut counters,
+                                &bridge_id,
+                                id,
+                                &channel,
+                                &method,
+                                args,
+                            )
+                            .await
+                        } else {
+                            Err(ZcodeError::of(codes::NOT_READY))
+                        }
+                    }
+                    None => {
+                        send_rpc_frame(
+                            &shared,
+                            &mut counters,
+                            &bridge_id,
+                            id,
+                            &channel,
+                            &method,
+                            args,
+                        )
+                        .await
+                    }
                 };
                 let _ = reply.send(result);
             }
@@ -4181,6 +4221,33 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
             Command::Reset => counters.clear(),
         }
     }
+}
+
+/// **C01 / R04（第 2 轮 review Blocker）**：在**已持桥状态锁**时编码一条 RPC 帧。
+///
+/// 与 [`emit_rpc_frame`] 的编码部分逐字一致（同一 `encode_call` / seq 分配 /
+/// `encode_frame`），差别只有两点：
+/// - 桥身份从已持锁的 `inner` 直接取（不再二次加锁）；
+/// - 只产出 relay 载荷，入队由调用方在同一临界区内完成。
+fn encode_rpc_frame_locked(
+    inner: &mut Inner,
+    counters: &mut HashMap<String, SeqCounters>,
+    bridge_id: &str,
+    id: u32,
+    channel: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> ZResult<Value> {
+    let identity = inner
+        .bridges
+        .get(bridge_id)
+        .map(|bridge| bridge.identity.clone())
+        .ok_or_else(stale)?;
+    let bytes = encode_call(id, channel, method, args)?;
+    let counter = counters.entry(bridge_id.to_owned()).or_default();
+    counter.seq = counter.seq.saturating_add(1);
+    counter.message_seq = counter.message_seq.saturating_add(1);
+    encode_frame(&identity, counter.seq, counter.message_seq, &bytes)
 }
 
 async fn send_rpc_frame(

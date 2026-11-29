@@ -711,6 +711,30 @@ impl RelaySink for RelayClient {
     fn send_data(&self, payload: Value) -> futures::future::BoxFuture<'_, ZResult<()>> {
         Box::pin(async move { RelayClient::send_data(self, payload).await })
     }
+
+    /// C01：同步入队（不 await），供持锁调用方在复核通过的同一临界区内提交。
+    fn try_send_data_sync(&self, payload: Value) -> ZResult<()> {
+        let (live, generation) = {
+            let inner = self.shared.lock();
+            match &inner.live {
+                Some(live)
+                    if inner.view.state == ConnectionState::Paired
+                        && live.paired.load(Ordering::SeqCst) =>
+                {
+                    (live.clone(), inner.generation)
+                }
+                _ => return Err(ZcodeError::of(codes::NOT_READY)),
+            }
+        };
+        let (reply, _reply_rx) = oneshot::channel();
+        live.commands
+            .try_send(Command::SendData {
+                generation,
+                payload,
+                reply,
+            })
+            .map_err(|_| ZcodeError::offline())
+    }
 }
 
 impl Shared {

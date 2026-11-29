@@ -1491,7 +1491,16 @@ impl CommandSender {
                     .await
             }
         }
-        .map_err(PreparedDispatchError::MayHaveWritten)?;
+        .map_err(|error| {
+            // C01（第 2 轮 review Major）：带队列期待值时的拒绝（not_ready）
+            // 发生在 relay 入队之前 = **确证零帧**，不能按「可能已写出」收口
+            // （否则零 stop 却进人工核对）。无期待值的原路径语义不变。
+            if expected_queue.is_some() && error.is(codes::NOT_READY) {
+                PreparedDispatchError::BeforeWrite(error)
+            } else {
+                PreparedDispatchError::MayHaveWritten(error)
+            }
+        })?;
         let (state, reason_code) = classify_ack(&ack);
         let mut receipt = self.make_receipt(ctx, target, state, reason_code);
         if receipt.state == ActionState::Accepted {
@@ -2704,8 +2713,15 @@ impl CommandSender {
         };
         let (state, reason_code, delivery) = match ack_result {
             Err(error) => {
-                let (state, reason_code) = classify_port_error(&error);
-                (state, reason_code, None)
+                // C01（第 2 轮 review Major）：带期待值的插队发送若在入队前被拒
+                // （not_ready）= 确证零帧 → SendFailed（服务层按既有写前失败路径
+                // 把本地项放回 queued），而不是 Unknown（会被误记成可能已写出）。
+                if expected_queue.is_some() && error.is(codes::NOT_READY) {
+                    (ActionState::SendFailed, Some(error.code), None)
+                } else {
+                    let (state, reason_code) = classify_port_error(&error);
+                    (state, reason_code, None)
+                }
             }
             // 发送成功只认完整 `inputAccepted` 四元组（F2）：仅 `status=accepted`
             // 但没有受理对象的 ACK 一律 unknown，草稿/附件保留。
@@ -10042,6 +10058,60 @@ mod tests {
                 !two.matches(&duplicated),
                 "重复 ID 无法唯一标定两项，不得通过复核"
             );
+        }
+
+        /// **C01（review 第 2 轮 Major 4）**：直接锁住 `projection_consistent()` 的
+        /// 完整性条件本身。
+        ///
+        /// 上一轮的 `matches` 用例在移除「完整性条件」后仍会绿——因为
+        /// `matches` 还会经 `requires_choice()` → `decision_grade()` 再拒一次。
+        /// 那等于用另一道门替这道门背书。这里对判据本身断言，变异才会被抓到。
+        #[test]
+        fn c01_projection_consistent_tracks_unparsed_and_duplicate_ids() {
+            let complete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                complete.queue.projection_consistent(),
+                "完整投影必须一致（否则本用例是空断言）"
+            );
+            assert!(complete.queue.decision_grade());
+
+            // 唯一变量 = 丢条数。
+            let incomplete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !incomplete.queue.projection_consistent(),
+                "存在未解析条目时判据必须为 false（移除完整性条件即失败）"
+            );
+            assert!(!incomplete.queue.decision_grade());
+
+            // 唯一变量 = 重复 ID（条数未丢）。
+            let duplicated = view_with(
+                vec![item("queue_a", 0, "queued"), item("queue_a", 1, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !duplicated.queue.projection_consistent(),
+                "重复 ID 时判据必须为 false"
+            );
+
+            // 未宣告队列：旧宿主语义（`known=false` 本身不算矛盾）。
+            let absent = view_with(Vec::new(), 0, false, None);
+            assert!(
+                absent.queue.projection_consistent(),
+                "未宣告队列不得被当成矛盾（否则 37 个既有空闲直发正例会破）"
+            );
+            assert!(!absent.queue.decision_grade(), "但不足作写入决策");
         }
 
         /// **C01 / R04-A2**：普通发送在队列投影残损时零帧（且先于公共校验）。
