@@ -61,11 +61,8 @@ fn validated_held_queue(
     if !view.queue.known {
         return Err(super::super::types::ZcodeError::of(codes::NOT_READY));
     }
-    let requires_choice = view
-        .input_routing
-        .as_ref()
-        .is_some_and(|routing| routing.mode == "choice")
-        && !view.queue.items.is_empty();
+    let requires_choice = PriorityQueueExpectation::requires_choice(view)
+        .ok_or_else(|| super::super::types::ZcodeError::of(codes::NOT_READY))?;
     match (held, requires_choice) {
         (None, true) | (Some(_), false) => {
             Err(super::super::types::ZcodeError::of(codes::INVALID_ACTION))
@@ -6180,6 +6177,152 @@ mod tests {
         .await;
         assert_eq!(error.code, codes::INVALID_ACTION);
         assert_zero_ports_and_item_queued(&host, &store, &actor, &item.item_id);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_r04_missing_input_routing_with_non_empty_official_queue_never_stops_or_sends(
+    ) {
+        // R04：官方队列非空但 `inputRouting` 缺失 = 处置要求未知（不是「无需处置」）。
+        // 无法证明 choice/keep/clear 语义时必须在任何 stop/send 前拒绝；官方队列
+        // 不是空队列，不得据此先停当前回合再发所选项。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (None, official_queue_items(&["q1", "q2"]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "路由未知时不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "路由未知时不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("缺 inputRouting 且官方队列非空必须在任何 stop/send 前拒绝"),
+            Err(error) => error,
+        };
+        // R04 只约束「不得先停/发送」「剩余项原顺序」。拒绝码沿用既有冻结码即可：
+        // 本服务当前按 invalid_action（手机刷新后重新选择）拒绝，未知队列仍是
+        // not_ready；两者都是显式拒绝，绝不等于放行。
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "缺 inputRouting 必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let positions: Vec<u32> = view
+            .items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3], "队位不得被改序");
+        let _ = (b, d);
+    }
+
+    #[tokio::test]
+    async fn d23_jump_r04_duplicate_official_input_ids_never_stop_or_send() {
+        // R04：官方队列返回重复 `inputId` 时身份不完整（同一 ID 不能唯一标定两项）。
+        // 路由已给出（auto）且不要求 heldQueue，但重复 ID 仍不得被当成可核对队列；
+        // 必须在任何 stop/send 前拒绝，并保持本地 B/C/D 原顺序。
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (
+            Some(InputRoutingView {
+                mode: "auto".into(),
+                reason_code: None,
+            }),
+            official_queue_items(&["q-same", "q-same"]),
+        );
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "官方输入 ID 重复时不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "官方输入 ID 重复时不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("重复官方输入 ID 必须在任何 stop/send 前拒绝"),
+            Err(error) => error,
+        };
+        // 重复 ID 让队列身份不完整，本服务按 invalid_action 拒绝（未知队列仍为
+        // not_ready）；两者都是显式拒绝，绝不等于放行。
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "重复官方输入 ID 必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let positions: Vec<u32> = view
+            .items
+            .iter()
+            .filter(|item| item.state == QueueItemState::Queued)
+            .map(|item| item.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3], "队位不得被改序");
+        let _ = (b, d);
     }
 
     #[tokio::test]

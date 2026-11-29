@@ -1,5 +1,5 @@
 /**
- * 回归测试（round-56 / elytron 静态发现）：
+ * 回归：取回排队消息时，上传中的附件也属于当前草稿。
  * ZCode 本地待发「编辑/取回」只在草稿有文字或**就绪**附件时才询问如何处置。
  * 若用户手上只有**上传中**（或失败）附件、正文为空，点「编辑」会跳过确认并直接
  * POST /local-queue/edit；返回后 `applyEditResult(..., false)` 用取回快照覆盖
@@ -15,7 +15,6 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import i18n from "@/i18n";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
   ZCODE_CONNECTION_PATH,

@@ -127,6 +127,30 @@ pub(crate) struct PriorityQueueExpectation {
 }
 
 impl PriorityQueueExpectation {
+    /// 已知非空队列必须同时具备唯一的输入身份和可判定的处置模式。
+    pub(crate) fn requires_choice(view: &super::super::types::SessionView) -> Option<bool> {
+        if !view.queue.known {
+            return None;
+        }
+        if view.queue.items.is_empty() {
+            return Some(false);
+        }
+        let mut ids = std::collections::HashSet::new();
+        if !view
+            .queue
+            .items
+            .iter()
+            .all(|item| !item.input_id.is_empty() && ids.insert(item.input_id.as_str()))
+        {
+            return None;
+        }
+        match view.input_routing.as_ref()?.mode.as_str() {
+            "choice" => Some(true),
+            "auto" => Some(false),
+            _ => None,
+        }
+    }
+
     pub(crate) fn capture(
         view: &super::super::types::SessionView,
         held: Option<super::super::types::HeldQueueChoice>,
@@ -160,11 +184,9 @@ impl PriorityQueueExpectation {
         if !same_ids {
             return false;
         }
-        let requires_choice = view
-            .input_routing
-            .as_ref()
-            .is_some_and(|routing| routing.mode == "choice")
-            && !view.queue.items.is_empty();
+        let Some(requires_choice) = Self::requires_choice(view) else {
+            return false;
+        };
         match &self.held {
             Some(choice) => requires_choice && choice.expected_queue_item_ids == self.item_ids,
             None => !requires_choice,
