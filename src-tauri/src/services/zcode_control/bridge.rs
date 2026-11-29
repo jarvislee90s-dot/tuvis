@@ -273,7 +273,7 @@ struct RpcGuard {
 }
 
 /// 每桥出站计数（actor 独占；`seq`/`messageSeq` 从 1 起）。
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct SeqCounters {
     seq: u64,
     message_seq: u64,
@@ -1723,7 +1723,8 @@ impl BridgeManager {
         timeout: Duration,
         queue_item_ids: Vec<String>,
         requires_choice: bool,
-    ) -> ZResult<Value> {
+    ) -> super::types::QueueGuardedCall {
+        use super::types::QueueGuardedCall;
         // 用纯数据重建判据：`known` 必为 true（调用方只在已知队列上传期望），
         // `held` 用一个「与 ids 完全一致」的占位选择表达「要求处置」。
         let expectation = super::local_queue::types::PriorityQueueExpectation {
@@ -1741,15 +1742,18 @@ impl BridgeManager {
         let (bridge_id, needs_resync) = {
             let inner = lock(&self.shared.state);
             if inner.generation != target.bridge_generation() {
-                return Err(stale());
+                return QueueGuardedCall::NotSubmitted(stale());
             }
             let Some(entry) = inner.sessions.get(&target.session_id) else {
-                return Err(ZcodeError::of(codes::NO_SESSION));
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NO_SESSION));
             };
             (entry.bridge_id.clone(), entry.needs_resync)
         };
         if needs_resync {
-            self.shared.resync(target, &self.resync).await?;
+            match self.shared.resync(target, &self.resync).await {
+                Ok(()) => {}
+                Err(error) => return QueueGuardedCall::NotSubmitted(error),
+            }
         }
         {
             let inner = lock(&self.shared.state);
@@ -1757,7 +1761,7 @@ impl BridgeManager {
                 entry.projection.is_ready() && expectation.matches(&entry.projection.view())
             });
             if !ready {
-                return Err(ZcodeError::of(codes::NOT_READY));
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
             }
         }
         let guard = RpcGuard {
@@ -1765,11 +1769,16 @@ impl BridgeManager {
             generation: target.bridge_generation(),
             queue_expectation: Some(Box::new(expectation)),
         };
-        let message = self
+        let (admitted, result) = self
             .shared
-            .rpc_call(&bridge_id, channel, method, args, timeout, Some(guard))
-            .await?;
-        Ok(message.body)
+            .rpc_call_tracked(&bridge_id, channel, method, args, timeout, Some(guard))
+            .await;
+        match result {
+            Ok(message) if admitted => QueueGuardedCall::Submitted(Ok(message.body)),
+            Err(error) if !admitted => QueueGuardedCall::NotSubmitted(error),
+            // 已进入 actor 队列：任何失败（含 ACK 超时）都不能当作零写。
+            other => QueueGuardedCall::Submitted(other.map(|message| message.body)),
+        }
     }
 
     /// 测试观测：单会话的暂存/重同步计数（证据只落数值）。
@@ -3293,7 +3302,34 @@ impl Shared {
         timeout: Duration,
         guard: Option<RpcGuard>,
     ) -> ZResult<ChannelMessage> {
-        let (id, receiver) = self.register_rpc(bridge_id)?;
+        self.rpc_call_tracked(bridge_id, channel, method, args, timeout, guard)
+            .await
+            .1
+    }
+
+    /// **C01 / R04**：与 `rpc_call` 同一条路径，额外报告「是否已进入 actor 队列」。
+    ///
+    /// 返回 `(admitted, result)`：
+    /// - `admitted == false` → 帧从未进入 actor 队列（relay 命令队列满 / 注册失败），
+    ///   **确证零写**；`result` 一定是 `Err`。
+    /// - `admitted == true` → 帧已在 actor 队列（可能已写 socket）；此后任何 `Err`
+    ///   （含 ACK 超时）都必须按「可能已写出」结算，绝不重发。
+    ///
+    /// 为什么不能用错误码代替：`not_ready` 同时被用于「未入队」和「等应答超时」，
+    /// 前者零写、后者可能已执行，混用会导致重复投递。
+    async fn rpc_call_tracked(
+        &self,
+        bridge_id: &str,
+        channel: &str,
+        method: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+        guard: Option<RpcGuard>,
+    ) -> (bool, ZResult<ChannelMessage>) {
+        let (id, receiver) = match self.register_rpc(bridge_id) {
+            Ok(pair) => pair,
+            Err(error) => return (false, Err(error)),
+        };
         let (reply_sender, reply_receiver) = oneshot::channel();
         let fail_fast = guard.is_some();
         let queued = if fail_fast {
@@ -3326,7 +3362,8 @@ impl Shared {
         };
         if !queued {
             self.unregister_rpc(bridge_id, id);
-            return Err(ZcodeError::offline());
+            // 未进入 actor 队列 = 确证零写。
+            return (false, Err(ZcodeError::offline()));
         }
         let wait = async move {
             match reply_receiver.await {
@@ -3336,7 +3373,8 @@ impl Shared {
             }
             receiver.await.map_err(|_| ZcodeError::offline())
         };
-        match tokio::time::timeout(timeout, wait).await {
+        // 从这里开始帧已在 actor 队列：任何失败都是「已提交但结果不明」。
+        let result = match tokio::time::timeout(timeout, wait).await {
             Ok(Ok(message)) => {
                 if message.message_type == RESPONSE_TYPE_PROMISE_ERROR {
                     // 上游原文（可能含路径/正文）绝不下发，只映射冻结码。
@@ -3369,7 +3407,8 @@ impl Shared {
                 self.unregister_rpc(bridge_id, id);
                 Err(ZcodeError::of(codes::NOT_READY))
             }
-        }
+        };
+        (true, result)
     }
 
     async fn send_listen(
@@ -4114,29 +4153,25 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                 // 漂移必然晚于本次提交，不可能改变已写帧。无期待值的路径维持原序。
                 let result = match &guard {
                     Some(guard) if guard.queue_expectation.is_some() => {
-                        // 复核 + 编码 + relay 入队全在同一临界区（同步、无 await）。
+                        // 复核 + 编码 + relay 入队 + 序号前移全在同一临界区（无 await）。
                         let submitted = {
                             let mut inner = lock(&shared.state);
                             if !guard_permits_write(&inner, guard) {
                                 Err(ZcodeError::of(codes::NOT_READY))
                             } else {
-                                encode_rpc_frame_locked(
+                                submit_rpc_frame_locked(
                                     &mut inner,
                                     &mut counters,
+                                    &shared.relay,
                                     &bridge_id,
                                     id,
                                     &channel,
                                     &method,
                                     args,
                                 )
-                                .and_then(|payload| shared.relay.try_send_data_sync(payload))
                             }
                         };
-                        match submitted {
-                            // 写出结论由 relay 自己的回执/离线路径收口，与无锁路径一致。
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(error),
-                        }
+                        submitted
                     }
                     Some(guard) => {
                         let ready = guard_permits_write(&lock(&shared.state), guard);
@@ -4223,31 +4258,38 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
     }
 }
 
-/// **C01 / R04（第 2 轮 review Blocker）**：在**已持桥状态锁**时编码一条 RPC 帧。
+/// **C01 / R04**：在**已持桥状态锁**时完成「编码 + relay 入队 + 序号前移」。
 ///
-/// 与 [`emit_rpc_frame`] 的编码部分逐字一致（同一 `encode_call` / seq 分配 /
-/// `encode_frame`），差别只有两点：
-/// - 桥身份从已持锁的 `inner` 直接取（不再二次加锁）；
-/// - 只产出 relay 载荷，入队由调用方在同一临界区内完成。
-fn encode_rpc_frame_locked(
+/// 三段必须在同一临界区里一次做完：
+/// - 入站增量（`handle_data`）用同一把锁，因此入队之后到达的漂移不可能改已提交帧；
+/// - 序号只在**确认入队成功后**前移，`try_send` 失败（队列满/未配对）不消耗序号，
+///   否则恢复容量后首帧会跳号（第 3 轮 review Major）。
+#[allow(clippy::too_many_arguments)]
+fn submit_rpc_frame_locked(
     inner: &mut Inner,
     counters: &mut HashMap<String, SeqCounters>,
+    relay: &Arc<dyn RelaySink>,
     bridge_id: &str,
     id: u32,
     channel: &str,
     method: &str,
     args: Vec<Value>,
-) -> ZResult<Value> {
+) -> Result<(), ZcodeError> {
     let identity = inner
         .bridges
         .get(bridge_id)
         .map(|bridge| bridge.identity.clone())
         .ok_or_else(stale)?;
     let bytes = encode_call(id, channel, method, args)?;
+    let next = counters.get(bridge_id).copied().unwrap_or_default();
+    let seq = next.seq.saturating_add(1);
+    let message_seq = next.message_seq.saturating_add(1);
+    let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
+    relay.try_send_data_sync(frame)?;
     let counter = counters.entry(bridge_id.to_owned()).or_default();
-    counter.seq = counter.seq.saturating_add(1);
-    counter.message_seq = counter.message_seq.saturating_add(1);
-    encode_frame(&identity, counter.seq, counter.message_seq, &bytes)
+    counter.seq = seq;
+    counter.message_seq = message_seq;
+    Ok(())
 }
 
 async fn send_rpc_frame(

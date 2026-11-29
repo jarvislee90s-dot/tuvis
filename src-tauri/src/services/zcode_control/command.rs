@@ -1462,12 +1462,15 @@ impl CommandSender {
             "payload": { "expectedForegroundExecutionId": execution_id }, "issuedAt": now_ms(),
         });
         // C01（review Blocker 1）：插队停止把队列身份一路带到真正写帧前。
-        // `confirm_view` 复核与 actor 写帧之间仍有窗口；`call_with_queue_expectation`
-        // 会让 actor 在 `send_rpc_frame` 之前用当前投影再核一次，漂移即零写。
-        // 手动停止（无期待值）保持原 `call` 路径不变。
+        // `confirm_view` 复核与 actor 写帧之间仍有窗口；带期待值时 actor 在
+        // 同一临界区内完成「复核 + 编码 + relay 入队」。
+        //
+        // 结果按**类型**分流（不按错误码猜）：`NotSubmitted` = 确证零写 → `BeforeWrite`；
+        // `Submitted` = 已入写队列，其后任何失败（含 ACK 超时）一律 `MayHaveWritten`。
         let ack = match expected_queue {
             Some(expected) => {
-                self.bridge
+                let call = self
+                    .bridge
                     .call_with_queue_expectation(
                         target,
                         AGENT_CHANNEL,
@@ -1477,30 +1480,26 @@ impl CommandSender {
                         &expected.item_ids,
                         expected.required_choice(),
                     )
-                    .await
+                    .await;
+                let (submitted, result) = call.into_parts();
+                match (submitted, result) {
+                    (false, Err(error)) => return Err(PreparedDispatchError::BeforeWrite(error)),
+                    (_, Ok(value)) => value,
+                    (true, Err(error)) => return Err(PreparedDispatchError::MayHaveWritten(error)),
+                }
             }
-            None => {
-                self.bridge
-                    .call(
-                        target,
-                        AGENT_CHANNEL,
-                        AGENT_SEND_COMMAND_METHOD,
-                        vec![envelope],
-                        self.ack_timeout,
-                    )
-                    .await
-            }
-        }
-        .map_err(|error| {
-            // C01（第 2 轮 review Major）：带队列期待值时的拒绝（not_ready）
-            // 发生在 relay 入队之前 = **确证零帧**，不能按「可能已写出」收口
-            // （否则零 stop 却进人工核对）。无期待值的原路径语义不变。
-            if expected_queue.is_some() && error.is(codes::NOT_READY) {
-                PreparedDispatchError::BeforeWrite(error)
-            } else {
-                PreparedDispatchError::MayHaveWritten(error)
-            }
-        })?;
+            None => self
+                .bridge
+                .call(
+                    target,
+                    AGENT_CHANNEL,
+                    AGENT_SEND_COMMAND_METHOD,
+                    vec![envelope],
+                    self.ack_timeout,
+                )
+                .await
+                .map_err(PreparedDispatchError::MayHaveWritten)?,
+        };
         let (state, reason_code) = classify_ack(&ack);
         let mut receipt = self.make_receipt(ctx, target, state, reason_code);
         if receipt.state == ActionState::Accepted {
@@ -2685,9 +2684,11 @@ impl CommandSender {
         });
         // 完整 ACK 校验通过后才持久化宿主的实际投递结论。
         // C01（review Blocker 1）：插队发送同样把队列身份带到 actor 写帧前。
+        // C01：带期待值时用类型化结果区分「确证未提交」与「已提交但结果不明」。
         let ack_result = match expected_queue {
             Some(expected) => {
-                self.bridge
+                let call = self
+                    .bridge
                     .call_with_queue_expectation(
                         target,
                         AGENT_CHANNEL,
@@ -2697,7 +2698,14 @@ impl CommandSender {
                         &expected.item_ids,
                         expected.required_choice(),
                     )
-                    .await
+                    .await;
+                let (submitted, result) = call.into_parts();
+                match (submitted, result) {
+                    (false, Err(error)) => Err(error),
+                    (_, Ok(value)) => Ok(value),
+                    // 已提交：哪怕回调 Err（ACK 超时）也按「可能已写出」处理。
+                    (true, Err(error)) => Err(error),
+                }
             }
             None => {
                 self.bridge
@@ -2713,15 +2721,8 @@ impl CommandSender {
         };
         let (state, reason_code, delivery) = match ack_result {
             Err(error) => {
-                // C01（第 2 轮 review Major）：带期待值的插队发送若在入队前被拒
-                // （not_ready）= 确证零帧 → SendFailed（服务层按既有写前失败路径
-                // 把本地项放回 queued），而不是 Unknown（会被误记成可能已写出）。
-                if expected_queue.is_some() && error.is(codes::NOT_READY) {
-                    (ActionState::SendFailed, Some(error.code), None)
-                } else {
-                    let (state, reason_code) = classify_port_error(&error);
-                    (state, reason_code, None)
-                }
+                let (state, reason_code) = classify_port_error(&error);
+                (state, reason_code, None)
             }
             // 发送成功只认完整 `inputAccepted` 四元组（F2）：仅 `status=accepted`
             // 但没有受理对象的 ACK 一律 unknown，草稿/附件保留。
@@ -2805,15 +2806,13 @@ impl CommandPort for BridgeManager {
         timeout: Duration,
         queue_item_ids: &'a [String],
         requires_choice: bool,
-    ) -> BoxFuture<'a, ZResult<Value>> {
+    ) -> BoxFuture<'a, super::types::QueueGuardedCall> {
         Box::pin(async move {
-            let mut args = args.into_iter();
-            let envelope = args
-                .next()
-                .ok_or_else(|| ZcodeError::of(codes::INVALID_ACTION))?;
-            if args.next().is_some() {
-                return Err(ZcodeError::of(codes::INVALID_ACTION));
-            }
+            let Some(envelope) = args.into_iter().next() else {
+                return super::types::QueueGuardedCall::NotSubmitted(ZcodeError::of(
+                    codes::INVALID_ACTION,
+                ));
+            };
             let mut params = Map::new();
             params.insert(
                 "workspacePath".to_owned(),
@@ -3052,6 +3051,25 @@ mod tests {
     }
 
     impl CommandPort for FakeBridge {
+        /// C01：假体显式选择支持队列闸——它没有真实出站窗口，直接转发即可
+        /// （默认实现是 fail-closed 的「未提交」，会让既有正例凭空失败）。
+        fn call_with_queue_expectation<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+            _queue_item_ids: &'a [String],
+            _requires_choice: bool,
+        ) -> BoxFuture<'a, crate::services::zcode_control::types::QueueGuardedCall> {
+            Box::pin(async move {
+                let result = CommandPort::call(self, target, channel, method, args, timeout).await;
+                // 假体没有「入队后又超时」的分离：一律按已提交语义返回。
+                crate::services::zcode_control::types::QueueGuardedCall::Submitted(result)
+            })
+        }
+
         fn call<'a>(
             &'a self,
             target: &'a BoundTarget,
@@ -10060,6 +10078,31 @@ mod tests {
             );
         }
 
+        /// **C01（第 3 轮 review）**：ACK 超时不得被当成「确证未提交」。
+        ///
+        /// `rpc_call` 在等应答超时后返回 `not_ready`，但那时帧**已经写出**。
+        /// 若按错误码推断「没写过」，插队发送会把本地项放回队列 → 重复投递。
+        /// 这里锁住类型化区分：`Submitted(Err(..))` 必须被当成「可能已写出」。
+        #[test]
+        fn c01_submitted_ack_timeout_is_not_zero_write() {
+            use crate::services::zcode_control::types::QueueGuardedCall;
+
+            // 未进队列：确证零写。
+            let not_submitted = QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
+            let (submitted, result) = not_submitted.into_parts();
+            assert!(!submitted, "NotSubmitted 必须报告「未提交」");
+            assert!(result.is_err());
+
+            // 已进队列但 ACK 超时：必须报告「已提交」。
+            let timed_out = QueueGuardedCall::Submitted(Err(ZcodeError::of(codes::NOT_READY)));
+            let (submitted, result) = timed_out.into_parts();
+            assert!(
+                submitted,
+                "已提交的帧即便 ACK 超时也必须报告「已提交」，否则会被当成零写并重发"
+            );
+            assert!(result.is_err());
+        }
+
         /// **C01（review 第 2 轮 Major 4）**：直接锁住 `projection_consistent()` 的
         /// 完整性条件本身。
         ///
@@ -10162,8 +10205,7 @@ mod tests {
                     Some(&expectation),
                 )
                 .await
-                .err()
-                .expect("残损投影不得进入发送写帧");
+                .expect_err("残损投影不得进入发送写帧");
             let crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(error) =
                 err
             else {

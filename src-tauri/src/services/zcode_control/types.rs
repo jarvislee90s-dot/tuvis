@@ -658,15 +658,18 @@ pub trait CommandPort: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'a, ZResult<Value>>;
 
-    /// **C01 / R04**：插队写帧专用入口——把官方队列身份一路带到真正写帧前。
+    /// **C01 / R04**：插队写帧专用入口——把官方队列身份一路带到真正写帧前，
+    /// 并**明确区分**「确证未提交」与「已提交但结果不明」。
+    ///
+    /// 为什么必须用类型而不是错误码区分：`rpc_call` 在等应答超时后也返回
+    /// `not_ready`，而此时帧早已写出、宿主可能已执行。若按错误码推断「没写过」，
+    /// 停机会被记成零写、发送项会被放回队列**导致重复投递**。
     ///
     /// 参数用**纯数据**（有序 `inputId` 列表 + 是否要求处置），不暴露内部类型：
     /// 该 trait 是生产注入面，不能让 `pub(crate)` 结构泄漏到公开签名。
     ///
-    /// 默认实现忽略队列身份、退化为 [`Self::call`]：假体/旧实现保持原语义
-    /// （它们没有真实出站窗口，不需要额外的写前复核）。生产实现
-    /// （`BridgeManager`）必须把它塞进 actor 就绪闸，在 `send_rpc_frame` 之前
-    /// 用**当前投影**复核；漂移即零写。
+    /// **默认实现直接拒绝**（`not_ready`）：假体必须显式选择「支持队列闸」还是
+    /// 「不支持」，不允许编译通过却静默丢掉期待值。
     #[allow(clippy::too_many_arguments)]
     fn call_with_queue_expectation<'a>(
         &'a self,
@@ -677,8 +680,31 @@ pub trait CommandPort: Send + Sync {
         timeout: Duration,
         _queue_item_ids: &'a [String],
         _requires_choice: bool,
-    ) -> BoxFuture<'a, ZResult<Value>> {
-        self.call(target, channel, method, args, timeout)
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        let _ = (target, channel, method, args, timeout);
+        Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
+    }
+}
+
+/// **C01 / R04**：插队写帧的两类结果——必须能区分，不能靠错误码猜。
+#[derive(Debug)]
+pub enum QueueGuardedCall {
+    /// 帧**确证未进入**写队列（队列身份复核失败 / relay 队列满 / 未配对）。
+    /// 调用方可安全保留待发、按零写出结算。
+    NotSubmitted(ZcodeError),
+    /// 帧**已提交**到写队列（此后不再受队列复核保护）。
+    /// `Ok(body)` = 收到官方应答；`Err(error)` = 提交后应答未知（含 ACK 超时）,
+    /// 必须按「可能已写出」结算，绝不重发。
+    Submitted(ZResult<Value>),
+}
+
+impl QueueGuardedCall {
+    /// 归一成 `(是否已提交, 结果)`，供调用方按既有 `MayHaveWritten` 语义分流。
+    pub fn into_parts(self) -> (bool, ZResult<Value>) {
+        match self {
+            Self::NotSubmitted(error) => (false, Err(error)),
+            Self::Submitted(result) => (true, result),
+        }
     }
 }
 

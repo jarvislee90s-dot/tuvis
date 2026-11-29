@@ -1298,8 +1298,8 @@ mod tests {
     /// 进入写侧 CAS。
     ///
     /// 反例（修复前）：`parse_queue` 对坏条目 `continue`，最后照旧 `known: true`
-    /// + 少了几条的 `items`；`PriorityQueueExpectation::capture` 把残缺 ID 列表
-    /// 记为期望值，`matches` 拿同一份残缺投影再比就能通过。
+    /// 且少了几条 `items`；`PriorityQueueExpectation::capture` 把残缺 ID 列表记为
+    /// 期望值，`matches` 拿同一份残缺投影再比就能通过。
     #[test]
     fn c01_incomplete_official_queue_is_not_decision_grade() {
         // 三条里中间一条缺 `queueItemId`：可展示条目 = 2，丢条 = 1。
