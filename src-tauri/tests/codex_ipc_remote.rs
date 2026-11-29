@@ -32975,8 +32975,17 @@ async fn followup_real_mirror_newer_unknown_blocks_start_turn_and_keeps_queue() 
 
 #[tokio::test]
 async fn followup_real_mirror_latest_completed_relays_exactly_one_start_turn() {
+    assert_latest_completed_relays("actual-turn").await;
+}
+
+#[tokio::test]
+async fn followup_real_mirror_new_host_success_relays_after_older_settled_tuvis_turn() {
+    assert_latest_completed_relays("older-turn").await;
+}
+
+async fn assert_latest_completed_relays(settled_tuvis_turn: &str) {
     let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
-    followup_seed_settled_prior(&f, "followup-real-success", "actual-turn");
+    followup_seed_settled_prior(&f, "followup-real-success", settled_tuvis_turn);
     let mut peer = f.peer.take().unwrap();
     followup_ensure_two_turns(&f, &mut peer, "completed").await;
 

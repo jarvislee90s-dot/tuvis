@@ -1598,15 +1598,26 @@ impl ActionStore {
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
-            let inserted = dao::set_queue_pause_conn(
-                c,
-                &key.thread_id,
-                pause_reason,
-                pause_token,
-                pause_turn_id,
-                now_ms(),
-            )
-            .map_err(db_err)?;
+            // 同一连接锁内检查用户已核对的前序，迟到对账不得重新挂起该事实。
+            let resumed = match pause_turn_id {
+                Some(turn_id) => {
+                    Self::relay_outcome_was_resumed_conn(c, key, turn_id, pause_reason)?
+                }
+                None => false,
+            };
+            let inserted = if resumed {
+                false
+            } else {
+                dao::set_queue_pause_conn(
+                    c,
+                    &key.thread_id,
+                    pause_reason,
+                    pause_token,
+                    pause_turn_id,
+                    now_ms(),
+                )
+                .map_err(db_err)?
+            };
             let running = dao::thread_stop_running_conn(c, &key.thread_id).map_err(db_err)?;
             let persistent = !dao::stop_pause_rows_conn(c, &key.thread_id)
                 .map_err(db_err)?
@@ -1675,19 +1686,26 @@ impl ActionStore {
         turn_id: &str,
         reason: &str,
     ) -> bool {
-        self.with(|c| {
-            let value = crate::database::dao::settings::try_get_setting_conn(
-                c,
-                &Self::relay_resume_setting_key(key),
-            )
-            .map_err(db_err)?;
-            Ok(value
-                .and_then(|value| serde_json::from_str::<(String, String)>(&value).ok())
-                .is_some_and(|(saved_turn, saved_reason)| {
-                    saved_turn == turn_id && saved_reason == reason
-                }))
-        })
-        .unwrap_or(false)
+        self.with(|c| Self::relay_outcome_was_resumed_conn(c, key, turn_id, reason))
+            .unwrap_or(false)
+    }
+
+    fn relay_outcome_was_resumed_conn(
+        conn: &Connection,
+        key: &ThreadKey,
+        turn_id: &str,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        let value = crate::database::dao::settings::try_get_setting_conn(
+            conn,
+            &Self::relay_resume_setting_key(key),
+        )
+        .map_err(db_err)?;
+        Ok(value
+            .and_then(|value| serde_json::from_str::<(String, String)>(&value).ok())
+            .is_some_and(|(saved_turn, saved_reason)| {
+                saved_turn == turn_id && saved_reason == reason
+            }))
     }
 
     /// 用户显式「继续发送」：只解除用户核对的那条暂停（唯一出口）。
@@ -2379,6 +2397,27 @@ mod tests {
     use super::*;
 
     const THREAD: &str = "0f1e2d3c-1111-4222-8333-444455556666";
+
+    #[test]
+    fn same_failed_turn_cannot_repause_after_explicit_resume() {
+        let store = ActionStore::new(DeviceStore::memory());
+        let key = key();
+        let reason = super::super::router::RELAY_BLOCKED_TURN_FAILED_REASON;
+        assert!(store
+            .set_queue_pause(&key, reason, "pause-1", Some("turn-a"))
+            .unwrap());
+        assert_eq!(
+            store.clear_queue_pause(&key, Some("pause-1")).unwrap(),
+            QueuePauseClear::Cleared
+        );
+        assert!(!store
+            .set_queue_pause(&key, reason, "late-pause", Some("turn-a"))
+            .unwrap());
+        assert!(store.queue_pause(&key).unwrap().is_none());
+        assert!(store
+            .set_queue_pause(&key, reason, "pause-2", Some("turn-b"))
+            .unwrap());
+    }
 
     #[test]
     fn async_active_store_residual_effect_target_never_records_idle_success() {

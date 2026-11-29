@@ -1178,9 +1178,21 @@ impl CodexControlRouter {
     }
 
     fn relay_predecessor(&self, key: &ThreadKey) -> Option<Option<String>> {
-        match self.last_terminal_turn_id(key) {
-            Some(turn_id) => Some(Some(turn_id)),
-            None => self.dispatch.relay_predecessor(key),
+        match self.dispatch.relay_predecessor(key)? {
+            Some(actual_turn) => {
+                // 旧的已结算动作不是当前宿主前序。未结清的本地屏障仍须另行核对，
+                // 不能让一个更新的宿主回合完成替旧屏障放行。
+                if self
+                    .store
+                    .outstanding_native_turn_id(key)
+                    .ok()?
+                    .is_some_and(|bound| bound != actual_turn)
+                {
+                    return None;
+                }
+                Some(Some(actual_turn))
+            }
+            None => Some(self.last_terminal_turn_id(key)),
         }
     }
 
