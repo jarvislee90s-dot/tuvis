@@ -406,8 +406,12 @@ fn parse_queue(value: &Value) -> QueueView {
         .filter(|reason| matches!(*reason, "stopped" | "manual" | "error"))
         .map(str::to_owned);
     let mut queue_items = Vec::with_capacity(items.len());
+    // R04：丢条计数。任何一条不能完整解析，本份队列的 `inputId` 序列就不是官方
+    // 完整有序队列——展示面照旧只渲染能解析的条目，但写侧必须靠这个数拒绝。
+    let mut unparsed_items = 0usize;
     for item in items {
         let Some(record) = item.as_object() else {
+            unparsed_items += 1;
             continue;
         };
         let Some(input_id) = record
@@ -415,9 +419,11 @@ fn parse_queue(value: &Value) -> QueueView {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         else {
+            unparsed_items += 1;
             continue;
         };
         let Some(text) = record.get("text").and_then(Value::as_str) else {
+            unparsed_items += 1;
             continue;
         };
         let position = record
@@ -459,6 +465,9 @@ fn parse_queue(value: &Value) -> QueueView {
         });
     }
     QueueView {
+        // R04：丢条数照实上报；> 0 时写侧必须拒绝（`decision_grade`）。
+        // 已解析条目仍下发供展示——前端不得因此把整份队列显示成空。
+        unparsed_items,
         known: true,
         paused: Some(!auto_drain),
         pause_reason,
@@ -1265,6 +1274,84 @@ mod tests {
         let queue = projection.view().queue;
         assert!(!queue.known, "缺 autoDrain 的坏形状必须按未宣告处理");
         assert_eq!(queue.paused, None, "不得把未知暂停猜成未暂停");
+    }
+
+    /// **C01 / R04-A1**：官方 `items` 里混入无法解析的条目时，投影**仍可展示**
+    /// 已解析条目，但必须记为「不完整」——不得让残缺列表冒充「完整有序队列」
+    /// 进入写侧 CAS。
+    ///
+    /// 反例（修复前）：`parse_queue` 对坏条目 `continue`，最后照旧 `known: true`
+    /// + 少了几条的 `items`；`PriorityQueueExpectation::capture` 把残缺 ID 列表
+    /// 记为期望值，`matches` 拿同一份残缺投影再比就能通过。
+    #[test]
+    fn c01_incomplete_official_queue_is_not_decision_grade() {
+        // 三条里中间一条缺 `queueItemId`：可展示条目 = 2，丢条 = 1。
+        let queue = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                {"text": "no identity", "kind": "sendText"},
+                queue_item("queue_c", "third", 2),
+            ],
+            "autoDrain": true
+        }));
+        assert!(queue.known, "宿主宣告了 queue → 展示面仍按已知处理");
+        assert_eq!(queue.items.len(), 2, "可展示条目只含能解析的两条");
+        assert_eq!(queue.unparsed_items, 1, "必须记录丢了几条，不能静默跳过");
+        assert!(
+            !queue.decision_grade(),
+            "有未解析条目的队列不得作为写入决策依据"
+        );
+
+        // 反向：三条全部可解析 → 完整，可用于写入决策。
+        let complete = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                queue_item("queue_b", "second", 1),
+                queue_item("queue_c", "third", 2),
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(complete.unparsed_items, 0, "全部可解析 = 完整");
+        assert!(complete.decision_grade(), "完整队列可用于写入决策");
+
+        // 缺 `text` 同样算丢条（正文是必需字段）。
+        let missing_text = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_a", "first", 0),
+                {"queueItemId": "queue_b", "kind": "sendText"},
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(missing_text.unparsed_items, 1, "缺 text 也算未解析条目");
+        assert!(!missing_text.decision_grade());
+
+        // 非对象条目同样算丢条。
+        let not_object = super::parse_queue(&json!({
+            "items": ["not-an-object", queue_item("queue_a", "first", 0)],
+            "autoDrain": true
+        }));
+        assert_eq!(not_object.unparsed_items, 1, "非对象条目也算未解析");
+        assert!(!not_object.decision_grade());
+
+        // 重复 `queueItemId`：条数没丢，但身份不唯一 → 同样不是决策级。
+        let duplicated = super::parse_queue(&json!({
+            "items": [
+                queue_item("queue_same", "first", 0),
+                queue_item("queue_same", "second", 1),
+            ],
+            "autoDrain": true
+        }));
+        assert_eq!(duplicated.unparsed_items, 0, "两条都解析成功");
+        assert!(
+            !duplicated.decision_grade(),
+            "重复 ID 无法唯一标定两项，不得作为写入决策依据"
+        );
+
+        // 未知队列永远不是决策级（未知 ≠ 空）。
+        assert!(
+            !super::QueueView::default().decision_grade(),
+            "未知队列不得作为写入决策依据"
+        );
     }
 
     #[test]

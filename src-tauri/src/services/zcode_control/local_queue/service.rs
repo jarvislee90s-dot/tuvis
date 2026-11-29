@@ -61,6 +61,14 @@ fn validated_held_queue(
     if !view.queue.known {
         return Err(super::super::types::ZcodeError::of(codes::NOT_READY));
     }
+    // R04（C01）：**丢条的投影不是完整有序队列**。缺 `queueItemId`/`text` 的官方
+    // 条目会被 `parse_queue` 跳过——若只查 `known`，残缺的 `items` 会被
+    // `PriorityQueueExpectation::capture` 当成身份、并在 `matches` 里用同一份残缺
+    // 投影自证一致。这里要求投影不残损（`projection_consistent`：`known` 且
+    // 无丢条、ID 唯一），否则一律按未就绪拒绝（零 stop / 零 send / 本地项保持待发）。
+    if !view.queue.projection_consistent() {
+        return Err(super::super::types::ZcodeError::of(codes::NOT_READY));
+    }
     let requires_choice = PriorityQueueExpectation::requires_choice(view)
         .ok_or_else(|| super::super::types::ZcodeError::of(codes::NOT_READY))?;
     match (held, requires_choice) {
@@ -1823,6 +1831,7 @@ mod tests {
                         selection: None,
                         capabilities,
                         queue: QueueView {
+                            unparsed_items: 0,
                             known: true,
                             paused: Some(false),
                             ..Default::default()
@@ -2698,6 +2707,7 @@ mod tests {
                             selection: None,
                             capabilities,
                             queue: QueueView {
+                                unparsed_items: 0,
                                 known: true,
                                 paused: Some(false),
                                 ..Default::default()
@@ -2946,6 +2956,7 @@ mod tests {
                             selection: None,
                             capabilities,
                             queue: QueueView {
+                                unparsed_items: 0,
                                 known: true,
                                 paused: Some(false),
                                 ..Default::default()
@@ -5636,6 +5647,9 @@ mod tests {
         send_expectations: Mutex<Vec<PriorityQueueExpectation>>,
         /// F06 轮 2：模拟命令层在最终写前发现队列漂移并 BeforeWrite 拒绝。
         send_before_write_mismatch: std::sync::atomic::AtomicBool,
+        /// **C01**：把当次视图标记为「有 N 条官方条目未解析」（丢条投影）。
+        /// `0` = 完整投影；`> 0` 时插队路径必须在任何 stop/send 之前拒绝。
+        unparsed: std::sync::atomic::AtomicUsize,
     }
 
     impl QueueHostPort for TurnShapeHost {
@@ -5656,6 +5670,7 @@ mod tests {
                 bound.view.input_routing = routing;
                 bound.view.queue.items = items;
                 bound.view.queue.known = self.queue_known.load(Ordering::SeqCst);
+                bound.view.queue.unparsed_items = self.unparsed.load(Ordering::SeqCst);
                 Ok(bound)
             })
         }
@@ -5790,6 +5805,7 @@ mod tests {
             sent_held: Mutex::new(vec![]),
             send_expectations: Mutex::new(vec![]),
             send_before_write_mismatch: std::sync::atomic::AtomicBool::new(false),
+            unparsed: std::sync::atomic::AtomicUsize::new(0),
         });
         let svc = Arc::new(ZcodeQueueService::new(
             store.clone(),
@@ -6466,6 +6482,127 @@ mod tests {
             "未发送的本地项必须保持待发（人工核对后由用户处置）"
         );
         assert!(host.sent_held.lock().unwrap().is_empty(), "send 端口零调用");
+    }
+
+    /// **C01 / R04-A3**：首次新鲜视图的队列投影**丢条**（官方 `items` 里有条目
+    /// 解析不出来）时，插队必须在任何 stop/send 之前拒绝。
+    ///
+    /// 反例（修复前）：`validated_held_queue` 只查 `queue.known`，而
+    /// `PriorityQueueExpectation::capture` 会把**残缺**的 ID 列表当作期望身份；
+    /// 于是一个「官方队列比手机看到的多一条」的现场会被当成完整队列放行，
+    /// 先停当前回合、再发出所选消息。
+    #[tokio::test]
+    async fn c01_incomplete_official_queue_never_stops_or_sends() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        // 展示面看到一条，但官方还有一条解析不出来（丢条投影）。
+        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1"]));
+        host.unparsed.store(1, Ordering::SeqCst);
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let b = enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        let d = enqueue_priority_item(&svc, &actor, "D", "D").await;
+
+        let result = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await;
+        assert!(
+            host.stop_executions.lock().unwrap().is_empty(),
+            "丢条投影下不得先停止当前回合，实际 stop: {:?}",
+            host.stop_executions.lock().unwrap()
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            0,
+            "丢条投影下不得发送所选项"
+        );
+        let error = match result {
+            Ok(_) => panic!("丢条投影必须在任何 stop/send 之前拒绝"),
+            Err(error) => error,
+        };
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::INVALID_ACTION),
+            "丢条投影必须显式拒绝，实际: {error:?}"
+        );
+        assert_eq!(
+            queued_item_state(&store, &actor, &c.item_id),
+            Some(QueueItemState::Queued),
+            "被拒绝的所选项必须保持待发"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued_previews(&view),
+            vec!["B", "C", "D"],
+            "拒绝后 B/C/D 必须完整保持原顺序"
+        );
+        let _ = (b, d);
+    }
+
+    /// **C01 正例**：投影完整时插队仍然「最多停一次、只发所选一条」（防过度收紧）。
+    #[tokio::test]
+    async fn c01_complete_official_queue_priority_stops_once_and_sends_selected() {
+        let (svc, host, store) = turn_shape_setup(vec![ActiveWork {
+            source_command_id: None,
+            kind: "primaryTurn".into(),
+            foreground_execution_id: Some("A".into()),
+        }]);
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&[]));
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        enqueue_priority_item(&svc, &actor, "B", "B").await;
+        let c = enqueue_priority_item(&svc, &actor, "C", "C").await;
+        enqueue_priority_item(&svc, &actor, "D", "D").await;
+
+        let operation = svc
+            .prioritize(&actor, confirm_stop_cmd(&c, Some("A")))
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.state,
+            super::super::types::QueueOperationState::Completed
+        );
+        assert_eq!(
+            *host.stop_executions.lock().unwrap(),
+            vec!["A".to_owned()],
+            "恰好停止一次当前回合"
+        );
+        assert_eq!(
+            host.send_calls.load(Ordering::SeqCst),
+            1,
+            "只发送所选的那一条"
+        );
+        let view = store
+            .view(
+                &actor,
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            view.items
+                .iter()
+                .filter(|item| item.state == QueueItemState::Queued)
+                .map(|item| item.text_preview.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B", "D"],
+            "其余项保持原顺序"
+        );
     }
 
     #[tokio::test]

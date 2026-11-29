@@ -5785,6 +5785,7 @@ mod tests {
                     capabilities: CapabilityView::default(),
                     queue: if queue_ready {
                         QueueView {
+                            unparsed_items: 0,
                             known: true,
                             paused: Some(false),
                             ..Default::default()
@@ -8058,6 +8059,7 @@ mod tests {
             selection: None,
             capabilities: CapabilityView::default(),
             queue: QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 pause_reason: None,
@@ -8119,6 +8121,7 @@ mod tests {
             selection: None,
             capabilities: send_policy(),
             queue: QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 pause_reason: None,
@@ -8208,6 +8211,7 @@ mod tests {
             selection: None,
             capabilities: CapabilityView::default(),
             queue: QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 pause_reason: None,
@@ -8231,6 +8235,7 @@ mod tests {
             selection: None,
             capabilities: send_policy(),
             queue: QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 pause_reason: None,
@@ -8285,6 +8290,7 @@ mod tests {
             selection: None,
             capabilities: send_policy(),
             queue: QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(true),
                 pause_reason: Some("stopped".into()),
@@ -9737,6 +9743,7 @@ mod tests {
         // 注入一份「宿主宣告了队列」的视图（真实投影面同形）：GET 路径自身不带
         // 队列快照（假后端的会话视图是空投影），这里只验证降级语义。
         let queued = QueueView {
+            unparsed_items: 0,
             known: true,
             paused: Some(true),
             pause_reason: Some("stopped".into()),

@@ -129,20 +129,14 @@ pub(crate) struct PriorityQueueExpectation {
 impl PriorityQueueExpectation {
     /// 已知非空队列必须同时具备唯一的输入身份和可判定的处置模式。
     pub(crate) fn requires_choice(view: &super::super::types::SessionView) -> Option<bool> {
-        if !view.queue.known {
+        // R04（C01）：丢条/重复 ID 的投影不是完整有序队列 → 处置不可判定。
+        // `decision_grade()` 已同时覆盖 `known` 与唯一非空 ID，故这里先用它，
+        // 再判空集与路由模式。
+        if !view.queue.decision_grade() {
             return None;
         }
         if view.queue.items.is_empty() {
             return Some(false);
-        }
-        let mut ids = std::collections::HashSet::new();
-        if !view
-            .queue
-            .items
-            .iter()
-            .all(|item| !item.input_id.is_empty() && ids.insert(item.input_id.as_str()))
-        {
-            return None;
         }
         match view.input_routing.as_ref()?.mode.as_str() {
             "choice" => Some(true),
@@ -172,6 +166,11 @@ impl PriorityQueueExpectation {
         // 捕获时未知、或复核时未知都不是一致事实；不能把 unknown==unknown
         // 当成可写 CAS 通过。此判断同时覆盖停止前与停止后的最终端口复核。
         if !self.known || !view.queue.known || view.queue.known != self.known {
+            return false;
+        }
+        // R04（C01）：复核时投影丢条/ID 重复 → 这不是「同一份完整有序队列」，
+        // 即使条目数恰好相同也不得通过（同一份残缺投影自证一致是本轮要关的洞）。
+        if !view.queue.projection_consistent() {
             return false;
         }
         let same_ids = view.queue.items.len() == self.item_ids.len()

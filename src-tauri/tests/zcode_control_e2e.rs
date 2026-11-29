@@ -297,6 +297,7 @@ async fn queue_actions_and_held_queue_send_cross_http_once_each() {
         selection: None,
         capabilities: CapabilityView::default(),
         queue: QueueView {
+            unparsed_items: 0,
             known: true,
             paused: Some(true),
             pause_reason: Some("stopped".to_owned()),

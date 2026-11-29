@@ -1358,12 +1358,66 @@ pub struct QueueView {
     #[serde(default)]
     pub pause_reason: Option<String>,
     pub items: Vec<QueueItemView>,
+    /// **R04：投影完整性** —— 官方 `items` 里有多少条**没能解析**（缺 `queueItemId` /
+    /// 缺 `text` / 条目不是对象）。
+    ///
+    /// 展示面可以照常只渲染已解析条目；但**写入决策**必须先看这个数：
+    /// 只要 `> 0`，本份队列的 `inputId` 序列就不是官方完整有序队列，
+    /// 任何 stop/send 的 CAS 期望值都不可信（`PriorityQueueExpectation::capture`
+    /// 会把残缺列表当身份）→ 写前一律拒绝。
+    ///
+    /// `#[serde(default)]`：旧载荷 / 旧快照没有该字段 = 0（视为完整），
+    /// 保持既有反序列化兼容；生产投影（`parse_queue`）总会在有丢条时置正值。
+    #[serde(default)]
+    pub unparsed_items: usize,
     /// 队列写操作的运行时资格（官方 `state.availability` 的白名单投影）。
     ///
     /// 默认 `known=false`（全关）：旧载荷/坏形状/投影降级都落到这里，调用方必须
     /// 当作「不可写」。它只是**必要条件之一**——写操作还要过能力闸与新鲜队列复核。
     #[serde(default)]
     pub availability: QueueActionAvailability,
+}
+
+impl QueueView {
+    /// **R04：本份队列能否作为写入决策依据**。
+    ///
+    /// 三个条件缺一不可：
+    /// - `known`：宿主宣告过队列（未知 ≠ 空队列）；
+    /// - `unparsed_items == 0`：没有丢条（丢条的列表不是完整有序队列）；
+    /// - 已解析条目的 `input_id` 唯一且非空（同一 ID 不能唯一标定两项）。
+    ///
+    /// 注意：**不含** `paused` —— 暂停状态不参与身份比较（既有口径），
+    /// 它另有自己的闸。展示面不需要调用本函数。
+    pub fn decision_grade(&self) -> bool {
+        if !self.known || self.unparsed_items != 0 {
+            return false;
+        }
+        self.has_unique_item_ids()
+    }
+
+    /// **R04（C01）：投影是否自相矛盾到不可作任何写入依据**。
+    ///
+    /// 与 [`Self::decision_grade`] 的区别只在一处：**`known=false` 不算矛盾**。
+    /// 旧宿主/旧载荷从不宣告 `queue`，此时「队列里有什么」不可知，但也没有
+    /// 任何残损的 `inputId` 序列会被当成身份——这类宿主既有的空闲直发语义
+    /// 必须保留（`command::tests::*` 里大量 `input_routing: None` 的正例）。
+    ///
+    /// 真正必须拒绝的是：**宿主宣告了队列，却给出了不可用的条目序列**
+    /// （丢条 / ID 重复 / 空 ID）。
+    pub fn projection_consistent(&self) -> bool {
+        if !self.known {
+            return true;
+        }
+        self.unparsed_items == 0 && self.has_unique_item_ids()
+    }
+
+    /// 已解析条目是否具备唯一非空 `input_id`（同一 ID 不能唯一标定两项）。
+    fn has_unique_item_ids(&self) -> bool {
+        let mut ids = std::collections::HashSet::with_capacity(self.items.len());
+        self.items
+            .iter()
+            .all(|item| !item.input_id.is_empty() && ids.insert(item.input_id.as_str()))
+    }
 }
 
 /// 同一订阅中经关联标识确认的最小回合终态。
@@ -1620,6 +1674,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(true),
                     pause_reason: Some("stopped".to_owned()),

@@ -431,6 +431,22 @@ fn resolve_held_queue(
             && view.generation == target.bridge_generation()
             && view.ready
     });
+    // R04（C01-A2）：普通发送要求新鲜视图的队列投影**自相矛盾时**拒绝。
+    //
+    // 旧实现只看 `input_routing.mode == "choice" && !items.is_empty()`，于是：
+    // - `queue.known == false`（投影未解析/宿主未宣告）被当成「没有要处置的项」；
+    // - 丢条投影被当成完整队列。
+    // 但「宿主从不宣告 queue」的旧语义必须保留（空闲直发），故判据用
+    // `projection_consistent()`：它只在 `known` 且条目序列残损时拒绝，
+    // 不会把 `known=false` 的旧宿主一并打死。
+    //
+    // 需要「处置决定」的场景（choice + 非空）另由下面的 `requires_choice` 承接，
+    // 那里对 `known=false` 仍按既有语义（`None` 路由 → invalid_action）。
+    if let Some(view) = fresh {
+        if !view.queue.projection_consistent() {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+    }
     let requires_choice = fresh.is_some_and(|view| {
         view.input_routing
             .as_ref()
@@ -448,6 +464,14 @@ fn resolve_held_queue(
     let Some(view) = fresh else {
         return Err(ZcodeError::of(codes::NOT_READY));
     };
+    // R04（C01-A2）：处置比对的**依据**必须是自洽投影。
+    // 旧实现直接拿 `view.queue.items` 比 ID——丢条/重复 ID 的残缺投影会被当成
+    // 完整队列，与「同一份残缺投影自证一致」的插队路径同根。
+    // 这里放在 `fresh` 已确认之后（保留「无新鲜视图 = not_ready」的既有契约），
+    // 命中残损投影时同样按 not_ready 拒绝：这是「无法核对」而非「请求不合法」。
+    if !view.queue.projection_consistent() {
+        return Err(ZcodeError::of(codes::NOT_READY));
+    }
     if !requires_choice {
         return Err(invalid_action());
     }
@@ -662,6 +686,13 @@ fn queue_write_payload(
         return Err(ZcodeError::of(codes::STALE_GENERATION));
     }
     if !view.ready {
+        return Err(ZcodeError::of(codes::NOT_READY));
+    }
+    // **C01 / R04-A2**：队列项的撤回/重排/立即执行与恢复都按 `queue.items` 定位目标。
+    // 投影有未解析条目时，手机看到的队列比宿主少几条——此时的「目标项存在」
+    // 与「项序号」都不能作为写依据（同一条目可能已被丢弃或位置已变）。
+    // 统一在任何队列写帧之前按 not_ready 拒绝：这是「无法核对」，不是「请求不合法」。
+    if !view.queue.projection_consistent() {
         return Err(ZcodeError::of(codes::NOT_READY));
     }
     match action {
@@ -5334,6 +5365,7 @@ mod tests {
         /// F06 轮 1：带官方队列条目的新鲜视图（非 choice 形态）。
         fn queue_view(ids: &[&str]) -> QueueView {
             QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 items: ids
@@ -6635,6 +6667,7 @@ mod tests {
         fn idle_with_queue(ids: &[&str]) -> SessionView {
             let mut view = view(Some(control(vec![])), true);
             view.queue = QueueView {
+                unparsed_items: 0,
                 known: true,
                 paused: Some(false),
                 items: ids
@@ -7042,6 +7075,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(false),
                     pause_reason: None,
@@ -8909,8 +8943,10 @@ mod tests {
     mod queue_write {
         use super::*;
 
+        use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::{
-            CapabilityPolicy, QueueActionAvailability, QueueItemView, QueueView, SessionView,
+            CapabilityPolicy, InputRoutingView, QueueActionAvailability, QueueItemView, QueueView,
+            SessionView,
         };
 
         /// 只读队列投影的 fake 端口（记录读次数，验证「闸关闭时零读取」）。
@@ -8992,6 +9028,7 @@ mod tests {
                 selection: None,
                 capabilities: CapabilityView::default(),
                 queue: QueueView {
+                    unparsed_items: 0,
                     known: true,
                     paused: Some(paused),
                     pause_reason: paused.then(|| "stopped".to_owned()),
@@ -9001,6 +9038,23 @@ mod tests {
                 execution_terminal: None,
                 input_routing: None,
             }
+        }
+
+        /// C01：可控 `unparsed_items` 与路由的视图构造（复现「丢条投影」与「未知队列」）。
+        fn view_with(
+            items: Vec<QueueItemView>,
+            unparsed_items: usize,
+            known: bool,
+            routing: Option<&str>,
+        ) -> SessionView {
+            let mut view = view(items, false, availability(true, true));
+            view.queue.unparsed_items = unparsed_items;
+            view.queue.known = known;
+            view.input_routing = routing.map(|mode| InputRoutingView {
+                mode: mode.to_owned(),
+                reason_code: None,
+            });
+            view
         }
 
         /// 闸已开（测试夹具）+ 队列读面已装配的 sender。
@@ -9756,6 +9810,105 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, codes::NOT_READY);
             assert_eq!(fake.wire(), 0);
+            assert_eq!(row_count(&store), 0);
+        }
+
+        /// **C01 / R04-A2**：投影有未解析条目时，队列写动作必须零帧拒绝。
+        ///
+        /// 修复前的路径本来就有「聚合 ID 唯一」检查，但那只覆盖**已解析**条目：
+        /// 丢掉一条后剩下的 `queue_a` 依然唯一，于是撤回/即时发送会照样发出
+        /// ——而手机看到的队列其实比宿主少一条。
+        #[tokio::test]
+        async fn c01_incomplete_queue_projection_blocks_queue_writes() {
+            for unparsed in [1usize, 2] {
+                let store = DeviceStore::memory();
+                let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+                let port = FakeQueuePort::new(view_with(
+                    vec![item("queue_a", 0, "queued")],
+                    unparsed,
+                    true,
+                    Some("startNow"),
+                ));
+                let sender = open_sender(&fake, &store, &port);
+
+                let err = sender
+                    .execute(&ctx("q-incomplete"), &target(), &delete_action("queue_a"))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    codes::NOT_READY,
+                    "丢条投影（{unparsed} 条未解析）必须按无法核对拒绝，而不是照常写"
+                );
+                assert_eq!(fake.wire(), 0, "丢条投影下不得产生任何帧");
+                assert_eq!(row_count(&store), 0, "丢条投影下不得预留任何动作行");
+            }
+        }
+
+        /// **C01 / R04-A2 正例**：投影完整时队列写照常只发一帧（防过度收紧）。
+        #[tokio::test]
+        async fn c01_complete_queue_projection_still_writes_once() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            let port = FakeQueuePort::new(view_with(
+                vec![item("queue_a", 0, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            ));
+            let sender = open_sender(&fake, &store, &port);
+
+            let receipt = sender
+                .execute(&ctx("q-complete"), &target(), &delete_action("queue_a"))
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ActionState::Accepted);
+            assert_eq!(fake.wire(), 1, "完整投影下恰好一帧");
+            assert_eq!(row_count(&store), 1);
+        }
+
+        /// **C01 / R04-A3**：停止写帧前的复核视图若变残损 → 零 stop 帧。
+        ///
+        /// `PriorityQueueExpectation::matches` 现在要求复核视图 `projection_consistent`；
+        /// 初检完整、写帧前掉一条时，停止动作必须在写前被拒。
+        #[tokio::test]
+        async fn c01_known_queue_becoming_incomplete_before_write_blocks_stop() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            let port = FakeQueuePort::new(view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("choice"),
+            ));
+            let sender = open_sender(&fake, &store, &port);
+
+            // 期望值按「完整」捕获（`unparsed=0`），复核视图却是残损的。
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned(), "queue_b".to_owned()],
+                held: None,
+            };
+            assert!(
+                !expectation.matches(&port.view),
+                "残损投影不得通过写帧前的队列身份复核"
+            );
+
+            // 端到端落点：带期望的停止写帧本身也必须零帧。
+            let ended = sender
+                .execute_stop_staged(
+                    &ctx("q-stop-incomplete"),
+                    &target(),
+                    &ControlAction::Stop {
+                        session_id: SESSION.to_owned(),
+                        generation: GEN,
+                        expected_foreground_execution_id: "exec-a".to_owned(),
+                    },
+                    Some(&expectation),
+                )
+                .await;
+            assert!(ended.is_err(), "残损投影下停止写帧必须被拒");
+            assert_eq!(fake.wire(), 0, "拒绝必须发生在任何 stop 帧之前");
             assert_eq!(row_count(&store), 0);
         }
     }
