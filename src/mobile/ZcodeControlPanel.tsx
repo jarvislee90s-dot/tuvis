@@ -1389,6 +1389,10 @@ export default function ZcodeControlPanel({
       )
       .join("\u0001");
 
+  // 上传中或失败的附件仍属于当前草稿，不能被取回的快照静默替换。
+  const hasDraftToProtect = () =>
+    draftRef.current.trim().length > 0 || attachmentsRef.current.length > 0;
+
   const runLocalEdit = (
     itemId: string,
     version: number,
@@ -1408,9 +1412,7 @@ export default function ZcodeControlPanel({
           return;
         }
         if (
-          (intent === "auto" &&
-            (draftRef.current.trim().length > 0 ||
-              attachmentsRef.current.some((a) => a.status === "ready"))) ||
+          (intent === "auto" && hasDraftToProtect()) ||
           (intent === "replace" &&
             expectedReplace !== undefined &&
             (draftRef.current !== expectedReplace.text ||
@@ -1434,10 +1436,7 @@ export default function ZcodeControlPanel({
   const handleLocalEdit = (itemId: string, version: number) => {
     if (!localQueueWritable || inFlightRef.current) return;
     // 先处理已知草稿冲突：取消时零 edit POST，原排队项不被撤回、也不产生快照。
-    if (
-      draftRef.current.trim().length > 0 ||
-      attachmentsRef.current.some((a) => a.status === "ready")
-    ) {
+    if (hasDraftToProtect()) {
       setLocalQueueError(null);
       setEditPreflight({ itemId, version });
       return;
@@ -1453,10 +1452,7 @@ export default function ZcodeControlPanel({
     void getZcodeEditSnapshot(requestId)
       .then((result) => {
         if (!aliveRef.current) return;
-        if (
-          draftRef.current.trim().length > 0 ||
-          attachmentsRef.current.some((a) => a.status === "ready")
-        ) {
+        if (hasDraftToProtect()) {
           setEditConflict({ requestId, result });
         } else {
           applyEditResult(result, false);
