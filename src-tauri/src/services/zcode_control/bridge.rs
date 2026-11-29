@@ -4160,14 +4160,19 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                                 Err(ZcodeError::of(codes::NOT_READY))
                             } else {
                                 submit_rpc_frame_locked(
+                                    &shared,
                                     &mut inner,
                                     &mut counters,
-                                    &shared.relay,
                                     &bridge_id,
                                     id,
                                     &channel,
                                     &method,
                                     args,
+                                    &guard.session_id,
+                                    guard
+                                        .queue_expectation
+                                        .as_ref()
+                                        .expect("guarded arm requires an expectation"),
                                 )
                             }
                         };
@@ -4266,14 +4271,16 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
 ///   否则恢复容量后首帧会跳号（第 3 轮 review Major）。
 #[allow(clippy::too_many_arguments)]
 fn submit_rpc_frame_locked(
+    shared: &Arc<Shared>,
     inner: &mut Inner,
     counters: &mut HashMap<String, SeqCounters>,
-    relay: &Arc<dyn RelaySink>,
     bridge_id: &str,
     id: u32,
     channel: &str,
     method: &str,
     args: Vec<Value>,
+    session_id: &str,
+    expected: &super::local_queue::types::PriorityQueueExpectation,
 ) -> Result<(), ZcodeError> {
     let identity = inner
         .bridges
@@ -4285,7 +4292,22 @@ fn submit_rpc_frame_locked(
     let seq = next.seq.saturating_add(1);
     let message_seq = next.message_seq.saturating_add(1);
     let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
-    relay.try_send_data_sync(frame)?;
+    // **写出前复核**：连接任务在 `send_json` 紧邻之前调用它。入站增量由事件泵
+    // 异步应用，只核入队时机会留下「排队期间被漂移穿透」的窗口。
+    let recheck_shared = shared.clone();
+    let recheck_session = session_id.to_owned();
+    let recheck_expected = expected.clone();
+    let recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
+        std::sync::Arc::new(move || {
+            let guard = lock(&recheck_shared.state);
+            let ok = guard.sessions.get(&recheck_session).is_some_and(|entry| {
+                entry.projection.is_ready() && recheck_expected.matches(&entry.projection.view())
+            });
+            (!ok).then_some("queue_identity_changed")
+        });
+    shared
+        .relay
+        .try_send_data_sync_with_recheck(frame, Some(recheck))?;
     let counter = counters.entry(bridge_id.to_owned()).or_default();
     counter.seq = seq;
     counter.message_seq = message_seq;

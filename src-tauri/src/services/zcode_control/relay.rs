@@ -197,6 +197,12 @@ enum Command {
         /// `send_data` 捕获的代际；actor 写帧前必须与当前代际复核。
         generation: u64,
         payload: Value,
+        /// **C01 / R04**：写出前的最后一道判定（仅插队写帧携带）。
+        ///
+        /// 在 `send_json` **紧邻之前**执行：入站帧经 `emit_data` 交给事件泵、
+        /// 由 Hub 异步应用，若判定放在更早的位置，排队期间仍可能被漂移穿透。
+        /// 返回 `Some(reason)` = 拒绝写出（确证零帧）。
+        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
         reply: oneshot::Sender<ZResult<()>>,
     },
 }
@@ -644,6 +650,7 @@ impl RelayClient {
             live.commands.send(Command::SendData {
                 generation,
                 payload,
+                pre_write_recheck: None,
                 reply,
             }),
         )
@@ -714,6 +721,15 @@ impl RelaySink for RelayClient {
 
     /// C01：同步入队（不 await），供持锁调用方在复核通过的同一临界区内提交。
     fn try_send_data_sync(&self, payload: Value) -> ZResult<()> {
+        self.try_send_data_sync_with_recheck(payload, None)
+    }
+
+    /// C01：同步入队 + 写出前复核（插队写帧专用）。
+    fn try_send_data_sync_with_recheck(
+        &self,
+        payload: Value,
+        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+    ) -> ZResult<()> {
         let (live, generation) = {
             let inner = self.shared.lock();
             match &inner.live {
@@ -731,6 +747,7 @@ impl RelaySink for RelayClient {
             .try_send(Command::SendData {
                 generation,
                 payload,
+                pre_write_recheck,
                 reply,
             })
             .map_err(|_| ZcodeError::offline())
@@ -887,12 +904,19 @@ impl ConnectionTask {
         generation: u64,
         payload: Value,
         matched: bool,
+        pre_write_recheck: Option<&std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
     ) -> ZResult<()> {
         if generation != self.generation || !self.shared.is_current(generation) {
             return Err(ZcodeError::of(codes::STALE_GENERATION));
         }
         if !matched || !self.paired.load(Ordering::SeqCst) {
             return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        // C01：写出前的最后一道队列复核（紧邻 send_json，之后不再有 await 点）。
+        if let Some(recheck) = pre_write_recheck {
+            if recheck().is_some() {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
         }
         let frame = json!({
             "type": "data",
@@ -1059,8 +1083,20 @@ async fn run_connection(mut task: ConnectionTask) {
             }
             command = task.commands.recv() => {
                 match command {
-                    Some(Command::SendData { generation, payload, reply }) => {
-                        let result = task.send_data_frame(generation, payload, session.matched).await;
+                    Some(Command::SendData {
+                        generation,
+                        payload,
+                        pre_write_recheck,
+                        reply,
+                    }) => {
+                        let result = task
+                            .send_data_frame(
+                                generation,
+                                payload,
+                                session.matched,
+                                pre_write_recheck.as_ref(),
+                            )
+                            .await;
                         let _ = reply.send(result);
                         if task.terminal {
                             // 写失败已收口为离线终态：actor 不再消费任何命令。
@@ -3556,7 +3592,7 @@ mod tests {
         };
         let _commands = commands;
 
-        task.send_data_frame(generation, json!({"seq": 1}), true)
+        task.send_data_frame(generation, json!({"seq": 1}), true, None)
             .await
             .expect("当前代际应写出");
         wait_until(|| fake_relay.data_payloads().len() == 1, "当前代际 data").await;
@@ -3564,12 +3600,97 @@ mod tests {
         client.disconnect().await; // 推进代际（无 live，只换代）
         assert!(client.view().generation > generation);
         let err = task
-            .send_data_frame(generation, json!({"seq": 2}), true)
+            .send_data_frame(generation, json!({"seq": 2}), true, None)
             .await
             .expect_err("旧代际必须丢帧");
         assert_eq!(err.code, codes::STALE_GENERATION);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(fake_relay.data_payloads().len(), 1, "旧代际不得写帧");
+    }
+
+    /// **C01 / R04（review 第 3 轮 Blocker 1）**：写出前的最后一道复核必须能
+    /// 拦下「已入队、写 socket 前才到达」的队列漂移。
+    ///
+    /// 这正是复审给出的可复现时序：帧已进连接命令队列，随后一条连续增量把队列
+    /// 改残损，再放行写出。旧实现只核代际与配对，会照写 1 帧。
+    #[tokio::test]
+    async fn c01_pre_write_recheck_blocks_frame_when_queue_drifted_after_enqueue() {
+        let fake_auth = FakeAuthHttp::start().await;
+        fake_auth.set_tokens(&[SYNTHETIC_TOKEN_1, SYNTHETIC_TOKEN_2]);
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let client = relay_client(auth, events, &fake_relay.origin);
+        assert!(client
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+        client.disconnect().await;
+        let generation = client.view().generation;
+
+        // 每次断言都用一条独立 socket（不同 sid，避免 owner 干扰）。
+        let make_task = |raw_sid: &'static str| {
+            let origin = fake_relay.origin.clone();
+            let shared = client.shared.clone();
+            async move {
+                let socket = raw_auth_socket(&origin, raw_sid).await;
+                let (sink, source) = socket.split();
+                let (commands, commands_rx) = mpsc::channel(1);
+                let (_shutdown, shutdown_rx) = oneshot::channel();
+                let task = ConnectionTask {
+                    shared,
+                    sink,
+                    source,
+                    device: route_for(raw_sid, None, "Raw"),
+                    generation,
+                    paired: Arc::new(AtomicBool::new(true)),
+                    commands: commands_rx,
+                    shutdown: shutdown_rx,
+                    handshake: None,
+                    closed: None,
+                    terminal: false,
+                };
+                (task, commands, _shutdown)
+            }
+        };
+
+        // ① 无复核：照写（证明本用例不是空断言）。
+        let (mut task, _c1, _s1) = make_task("c01-raw-a").await;
+        task.send_data_frame(generation, json!({"seq": 1}), true, None)
+            .await
+            .expect("无复核时应写出");
+        wait_until(|| fake_relay.data_payloads().len() == 1, "基线 data").await;
+
+        // ② 复核失败（模拟入队后队列被改残损）：零帧。
+        let drifted: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
+            Arc::new(|| Some("queue_identity_changed"));
+        let (mut task, _c2, _s2) = make_task("c01-raw-b").await;
+        let err = task
+            .send_data_frame(generation, json!({"seq": 2}), true, Some(&drifted))
+            .await
+            .expect_err("写出前复核失败必须零帧");
+        assert_eq!(err.code, codes::NOT_READY);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            fake_relay.data_payloads().len(),
+            1,
+            "复核拒绝后不得多写一帧"
+        );
+
+        // ③ 复核通过：照写。
+        let ok: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(|| None);
+        let (mut task, _c3, _s3) = make_task("c01-raw-c").await;
+        task.send_data_frame(generation, json!({"seq": 3}), true, Some(&ok))
+            .await
+            .expect("复核通过应写出");
+        wait_until(|| fake_relay.data_payloads().len() == 2, "复核通过 data").await;
+
+        client.disconnect().await;
     }
 
     /// 已配对后收到 KICKED：Conflict 终态、零重连、心跳停止。

@@ -2699,12 +2699,22 @@ impl CommandSender {
                         expected.required_choice(),
                     )
                     .await;
-                let (submitted, result) = call.into_parts();
-                match (submitted, result) {
-                    (false, Err(error)) => Err(error),
-                    (_, Ok(value)) => Ok(value),
-                    // 已提交：哪怕回调 Err（ACK 超时）也按「可能已写出」处理。
-                    (true, Err(error)) => Err(error),
+                // **C01（review 第 3 轮 Blocker 2）**：确证零写必须以**确定失败状态**
+                // 到达服务层，否则会被与 ACK 超时混为一谈。这里把 `NotSubmitted`
+                // 直接映射成 `SendFailed`（服务层按既有写前失败路径把本地项放回
+                // queued），`Submitted(Err)` 才归 Unknown（可能已写出）。
+                match call {
+                    super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        return ActionReceipt {
+                            action_id: ctx.action_id.clone(),
+                            session_id: target.session_id.clone(),
+                            generation: target.generation,
+                            state: ActionState::SendFailed,
+                            reason_code: Some(error.code),
+                            send_admission: None,
+                        }
+                    }
+                    super::types::QueueGuardedCall::Submitted(result) => result,
                 }
             }
             None => {
@@ -2808,11 +2818,18 @@ impl CommandPort for BridgeManager {
         requires_choice: bool,
     ) -> BoxFuture<'a, super::types::QueueGuardedCall> {
         Box::pin(async move {
-            let Some(envelope) = args.into_iter().next() else {
+            // 与普通 `call` 同一校验：恰好一个信封，多余参数一律拒绝（零帧）。
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
                 return super::types::QueueGuardedCall::NotSubmitted(ZcodeError::of(
                     codes::INVALID_ACTION,
                 ));
             };
+            if args.next().is_some() {
+                return super::types::QueueGuardedCall::NotSubmitted(ZcodeError::of(
+                    codes::INVALID_ACTION,
+                ));
+            }
             let mut params = Map::new();
             params.insert(
                 "workspacePath".to_owned(),

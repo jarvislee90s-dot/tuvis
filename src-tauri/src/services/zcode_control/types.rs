@@ -212,6 +212,19 @@ pub trait RelaySink: Send + Sync {
     fn try_send_data_sync(&self, _payload: Value) -> ZResult<()> {
         Err(ZcodeError::of(codes::NOT_READY))
     }
+
+    /// **C01 / R04**：同步入队 + **写出前**最后一道复核（插队写帧专用）。
+    ///
+    /// 默认实现忽略复核并退化为 [`Self::try_send_data_sync`]（假体没有真实写窗口）。
+    /// 生产实现必须在 `send_json` 紧邻之前执行复核：入站帧由事件泵异步应用，
+    /// 只核入队时机会留下「排队期间被漂移穿透」的窗口。
+    fn try_send_data_sync_with_recheck(
+        &self,
+        payload: Value,
+        _pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+    ) -> ZResult<()> {
+        self.try_send_data_sync(payload)
+    }
 }
 
 // ---------------------------------------------------------------------------
