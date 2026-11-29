@@ -14,7 +14,16 @@
 //   里也不渲染）。
 // - **回执如实**：只有 confirmed 才显示「已生效」；accepted/unknown/failed 保留
 //   最后已知真实值，并给出重新核对入口。迟到的旧会话写入结果不得贴到新会话。
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, SlidersHorizontal } from "lucide-react";
 import i18n from "@/i18n";
@@ -30,6 +39,17 @@ import {
   type SessionModeView,
 } from "./api";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  beginSessionOptionRead,
+  finishSessionOptionOperation,
+  isSessionOptionOperationBusy,
+  sessionOptionOperationRevision,
+  sessionOptionOperationStoreRevision,
+  shouldAcceptSessionOptionRead,
+  subscribeSessionOptionOperations,
+} from "./session-option-operations";
 import type { CollaborationMode, SelectionView } from "@/lib/api/zcodeControl";
 import { modeGroups } from "./ModeBar";
 
@@ -1409,6 +1429,17 @@ export function TerminalSessionOptions({
   const lastNoticeRef = useRef<string | null>(null);
   /** 写后读同步信号的上次值（首次挂载不重复请求）。 */
   const lastRefreshSignalRef = useRef(refreshSignal);
+  useSyncExternalStore(
+    subscribeSessionOptionOperations,
+    sessionOptionOperationStoreRevision,
+    sessionOptionOperationStoreRevision
+  );
+  const sharedBusy = isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+  const sharedOperationRevision = sessionOptionOperationRevision(
+    session.id,
+    TERMINAL_MODE_OPERATION_CHANNEL
+  );
+  const lastSharedReadRevisionRef = useRef(sharedOperationRevision);
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
@@ -1417,10 +1448,16 @@ export function TerminalSessionOptions({
   const load = useCallback(
     async (keepOnError = false): Promise<boolean> => {
       const seq = ++readSeqRef.current;
+      const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
       try {
         const next = await fetchSessionMode(session.id);
-        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+        if (
+          aliveRef.current &&
+          sessionRef.current === session.id &&
+          seq === readSeqRef.current &&
+          shouldAcceptSessionOptionRead(ticket)
+        ) {
           setView(next);
           // F09 修复轮 4：GET 成功 ≠ 核对成功。HTTP 200 但重投影后字段 current
           // 仍为 null（模式未知/无机制/空结构）说明权威值没落地，返回 false，
@@ -1457,6 +1494,15 @@ export function TerminalSessionOptions({
       if (aliveRef.current && refreshSeqRef.current === seq) setRefreshing(false);
     }
   }, [load]);
+
+  // 另一入口完成写后，按 operation revision 做一次有序回读。开始写时不读；
+  // owner 自己的 handleApply 已在下面直接回读并推进本 ref，故不会重复刷新。
+  useEffect(() => {
+    if (lastSharedReadRevisionRef.current === sharedOperationRevision || sharedBusy || disabled)
+      return;
+    lastSharedReadRevisionRef.current = sharedOperationRevision;
+    void refreshOptions();
+  }, [sharedOperationRevision, sharedBusy, disabled, refreshOptions]);
 
   /** 打开 Sheet 的权威重读（结果由 Slot 的 refreshing 状态呈现，调用方不关心成败）。 */
   const handleOpen = useCallback(() => {
@@ -1543,6 +1589,14 @@ export function TerminalSessionOptions({
   ): Promise<readonly SessionOptionWriteOutcome[]> => {
     const requestSession = session.id;
     const pairingEpochAtStart = currentPairingEpoch();
+    const operation = beginSessionOptionOperation(requestSession, TERMINAL_MODE_OPERATION_CHANNEL);
+    if (operation === null) {
+      return changes.map((change) => ({
+        key: change.key,
+        state: "failed" as const,
+        message: i18n.t("mobile.sessionOptions.actionBusy"),
+      }));
+    }
     setBusy(true);
     const outcomes: SessionOptionWriteOutcome[] = [];
     try {
@@ -1600,14 +1654,27 @@ export function TerminalSessionOptions({
         outcomes.some((outcome) => outcome.state === "confirmed" || outcome.state === "accepted")
       ) {
         try {
+          const ticket = beginSessionOptionRead(
+            requestSession,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            operation
+          );
           const next = await fetchSessionMode(requestSession);
-          if (aliveRef.current && sessionRef.current === requestSession) setView(next);
+          if (
+            aliveRef.current &&
+            sessionRef.current === requestSession &&
+            shouldAcceptSessionOptionRead(ticket)
+          ) {
+            setView(next);
+          }
         } catch {
           /* 回读失败：保留已知值，由用户重新核对 */
         }
       }
+      lastSharedReadRevisionRef.current = operation.revision;
       return outcomes;
     } finally {
+      finishSessionOptionOperation(operation);
       if (aliveRef.current && sessionRef.current === requestSession) setBusy(false);
     }
   };
@@ -1618,7 +1685,7 @@ export function TerminalSessionOptions({
       toolLabel={toolLabel}
       sessionLabel={sessionLabel}
       options={options}
-      busy={busy}
+      busy={busy || sharedBusy}
       refreshing={refreshing}
       onApply={handleApply}
       onRecheck={refreshOptions}

@@ -71,6 +71,7 @@ type OpenReply =
 interface FetchOptions {
   openReply?: OpenReply;
   openThrows?: boolean;
+  hostId?: string;
 }
 
 let calls: FetchCall[] = [];
@@ -91,7 +92,12 @@ function installFetch(options: FetchOptions = {}) {
       calls.push({ url, init });
       if (url.includes("/m/api/v1/host")) {
         return jsonResponse({
-          host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+          host: {
+            name: "JARVIS-Mac",
+            platform: "macos",
+            version: "0.4.1",
+            ...(options.hostId ? { hostId: options.hostId } : {}),
+          },
           enabledTools: ["claude", "codex"],
           installedTools: ["claude", "codex", "kimi", "opencode"],
         });
@@ -121,10 +127,12 @@ function archivedCalls(): FetchCall[] {
   return calls.filter((call) => call.url.includes("/sessions-archived"));
 }
 
-function renderWorkspace(tier: WidthTier = 1) {
+function renderWorkspace(tier: WidthTier = 1, hostId: string | null = null) {
   const onExit = vi.fn();
   const onUnpaired = vi.fn();
-  const view = render(<ArchiveWorkspace tier={tier} onExit={onExit} onUnpaired={onUnpaired} />);
+  const view = render(
+    <ArchiveWorkspace tier={tier} hostId={hostId} onExit={onExit} onUnpaired={onUnpaired} />
+  );
   return { ...view, onExit, onUnpaired };
 }
 
@@ -171,7 +179,7 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     expect(request.url).toContain("/m/api/v1/session-open");
     const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
     // 原会话身份原样透传；没有首句、消息正文或新建会话字段
-    expect(body).toEqual({ sessionId: "dead-1" });
+    expect(body).toEqual({ sessionId: "dead-1", agentType: "codex" });
     expect(body).not.toHaveProperty("firstMessage");
     expect(body).not.toHaveProperty("message");
     expect(calls.some((call) => call.url.includes("/session-create"))).toBe(false);
@@ -183,6 +191,22 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     expect(onExit).not.toHaveBeenCalled();
     expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/恢复成功|已恢复/)).toBeNull();
+  });
+
+  it("R05：历史恢复只使用 App 已核对的 hostId，独立晚到 /host 不得换绑目标", async () => {
+    installFetch({ hostId: "host-b-late-unconfirmed" });
+    renderWorkspace(1, "host-a-confirmed");
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("session-open"));
+    await waitFor(() => expect(resumeCalls()).toHaveLength(1));
+    const body = JSON.parse(String(resumeCalls()[0].init?.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      sessionId: "dead-1",
+      agentType: "codex",
+      expectedHostId: "host-a-confirmed",
+    });
+    expect(body.expectedHostId).not.toBe("host-b-late-unconfirmed");
   });
 
   it("信任提示阻断可识别：opening 回执带 trustPromptExpected 时显示主机处理位置", async () => {

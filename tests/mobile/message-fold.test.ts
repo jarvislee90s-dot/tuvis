@@ -5,18 +5,38 @@
 // 取证结论保持逐工具折叠。
 import { describe, expect, it } from "vitest";
 import {
-  projectTurnActivity,
+  projectTurnActivity as projectTurnActivityWithEligibility,
   turnActivityEntryKey,
   turnActivitySegmentKey,
   type TurnActivityMessage,
   type TurnActivityMessageRow,
+  type TurnActivityPending,
   type TurnActivityProjection,
+  type TurnActivityProjectionOptions,
   type TurnActivitySegmentRow,
 } from "@/mobile/message-fold";
+
+const SYNTHETIC_SOURCE = { kind: "synthetic", contentState: "ready", stale: false } as const;
+
+function projectTurnActivity<
+  M extends TurnActivityMessage,
+  P extends TurnActivityPending = TurnActivityPending,
+>(
+  sessionId: string,
+  messages: readonly M[],
+  options: TurnActivityProjectionOptions<P> = {}
+): TurnActivityProjection<M, P> {
+  return projectTurnActivityWithEligibility(sessionId, messages, {
+    source: SYNTHETIC_SOURCE,
+    ...options,
+  });
+}
 
 interface TestMessage extends TurnActivityMessage {
   /** 仅用于断言原顺序；投影不消费正文。 */
   content: string;
+  id?: string;
+  commandExecution?: unknown;
 }
 
 function m(seq: number, kind: string, extra: Partial<TestMessage> = {}): TestMessage {
@@ -58,6 +78,275 @@ function messageRowsOf(projection: TurnActivityProjection<TestMessage>) {
 function perToolRowsOf(projection: TurnActivityProjection<TestMessage>) {
   return messageRowsOf(projection).filter((row) => row.perToolFold);
 }
+
+describe("projectTurnActivity：UI-A Codex 生产资格（DERIVED）", () => {
+  const codexSource = {
+    kind: "codexDesktop",
+    contentState: "ready",
+    stale: false,
+    freshMessageIds: new Set(["u1", "exec1", "exec2", "steer1", "a1", "mystery"]),
+    freshTurnIds: new Set(["turn-codex"]),
+  } as const;
+
+  function codexMessage(
+    id: string,
+    kind: string,
+    extra: Partial<TestMessage> & { commandExecution?: unknown } = {}
+  ): TestMessage {
+    return {
+      ...m(0, kind, {
+        id,
+        turnId: "turn-codex",
+        turnStatus: "inProgress",
+        ...extra,
+      }),
+      id,
+    } as TestMessage;
+  }
+
+  it("结构化 commandExecution 才可入外层；steering 与最终正文保持可见", () => {
+    const messages = [
+      codexMessage("u1", "userMessage"),
+      codexMessage("exec1", "commandExecution", {
+        commandExecution: {
+          command: "pnpm test",
+          cwd: "/workspace",
+          output: "ok",
+          status: "completed",
+          exitCode: 0,
+          redacted: false,
+          truncated: false,
+        },
+      }),
+      codexMessage("steer1", "steeringUserMessage", { role: "user" }),
+      codexMessage("exec2", "commandExecution", {
+        commandExecution: {
+          command: "pnpm build",
+          cwd: "/workspace",
+          output: null,
+          status: "inProgress",
+          exitCode: null,
+          redacted: false,
+          truncated: false,
+        },
+      }),
+      codexMessage("a1", "agentMessage"),
+    ];
+    const projection = projectTurnActivity("sess-codex", messages, { source: codexSource });
+
+    expect(projection.rows.map((row) => row.type)).toEqual([
+      "message",
+      "segment",
+      "message",
+      "segment",
+      "message",
+    ]);
+    const segments = segmentsOf(projection);
+    expect(segments[0].messages.map((message) => message.id)).toEqual(["exec1"]);
+    expect(segments[1].messages.map((message) => message.id)).toEqual(["exec2"]);
+    expect(messageRowsOf(projection).map((row) => row.message.kind)).toEqual([
+      "userMessage",
+      "steeringUserMessage",
+      "agentMessage",
+    ]);
+  });
+
+  it("缺 item id / 未知 item / 非 ready 或 stale 来源时逐工具降级，不把失败或取消当成功", () => {
+    const valid = codexMessage("exec1", "commandExecution", {
+      commandExecution: { command: "pwd", status: "failed" },
+      turnStatus: "failed",
+    });
+    const base = [
+      codexMessage("u1", "userMessage", { turnStatus: "failed" }),
+      valid,
+      codexMessage("a1", "agentMessage", { turnStatus: "failed" }),
+    ];
+    for (const source of [
+      { ...codexSource, contentState: "partial" as const },
+      { ...codexSource, stale: true },
+    ]) {
+      const projection = projectTurnActivity("sess-codex", base, { source });
+      expect(projection.hasSegments).toBe(false);
+      expect(perToolRowsOf(projection).map((row) => row.message.id)).toEqual(["exec1"]);
+      expect(statusRows(projection)[0]).toMatchObject({ status: "failed" });
+    }
+    for (const messages of [
+      [base[0], { ...valid, id: undefined }, base[2]],
+      [base[0], valid, codexMessage("mystery", "collabToolCall"), base[2]],
+    ]) {
+      const projection = projectTurnActivity("sess-codex", messages as TestMessage[], {
+        source: codexSource,
+      });
+      expect(projection.hasSegments).toBe(false);
+    }
+  });
+
+  it("pending 以 turnId+itemId 落在操作项之后且不被折叠；缺归属时卡片仍可见但整回合降级", () => {
+    const messages = [
+      codexMessage("u1", "userMessage"),
+      codexMessage("exec1", "commandExecution", {
+        commandExecution: { command: "rm --dry-run", status: "inProgress" },
+      }),
+      codexMessage("a1", "agentMessage"),
+    ];
+    const pending = [
+      { requestKey: "n:7", turnId: "turn-codex", itemId: "exec1" },
+      { requestKey: "n:8", turnId: null, itemId: null },
+    ];
+    const projection = projectTurnActivity("sess-codex", messages, {
+      source: codexSource,
+      pending,
+    });
+
+    expect(projection.rows.map((row) => row.type)).toEqual([
+      "message",
+      "message",
+      "pending",
+      "message",
+      "pending",
+    ]);
+    expect(projection.hasSegments).toBe(false);
+    const pendingRows = projection.rows.filter((row) => row.type === "pending");
+    expect(pendingRows.map((row) => row.pending.requestKey)).toEqual(["n:7", "n:8"]);
+    expect(perToolRowsOf(projection).map((row) => row.message.id)).toEqual(["exec1"]);
+  });
+
+  it("尾窗同 id 新状态覆盖缓存；completed 只在当前尾窗事实下生成摘要", async () => {
+    const { mergeCodexHistoryWithRetained } = await import("@/mobile/codex-history");
+    const cached = [
+      codexMessage("u1", "userMessage", { turnStatus: "inProgress" }),
+      codexMessage("exec1", "commandExecution", {
+        turnStatus: "inProgress",
+        commandExecution: { command: "pnpm test", status: "inProgress" },
+      }),
+      codexMessage("a1", "agentMessage", { turnStatus: "inProgress" }),
+    ];
+    const completed = cached.map((message) => ({ ...message, turnStatus: "completed" }));
+    const merged = mergeCodexHistoryWithRetained(
+      completed,
+      [
+        {
+          anchorToken: "token",
+          beforeId: null,
+          messages: cached,
+          nextBefore: null,
+          nextToken: "",
+          bytes: 1,
+        },
+      ],
+      [],
+      "token"
+    );
+    const projection = projectTurnActivity("sess-codex", merged, { source: codexSource });
+    expect(merged.map((message) => `${message.id}:${message.turnStatus}`)).toEqual([
+      "u1:completed",
+      "exec1:completed",
+      "a1:completed",
+    ]);
+    expect(segmentsOf(projection)[0].status).toBe("completed");
+  });
+
+  it("缓存独有 Turn 的状态不是当前事实：不折叠，也不显示过期 running/failed", () => {
+    for (const turnStatus of ["inProgress", "failed"] as const) {
+      const messages = [
+        codexMessage("u1", "userMessage", { turnStatus }),
+        codexMessage("exec1", "commandExecution", {
+          turnStatus,
+          commandExecution: { command: "pwd", status: "completed" },
+        }),
+        codexMessage("a1", "agentMessage", { turnStatus }),
+      ];
+      const projection = projectTurnActivity("sess-codex", messages, {
+        source: { ...codexSource, freshMessageIds: new Set(), freshTurnIds: new Set() },
+      });
+      expect(projection.hasSegments).toBe(false);
+      expect(statusRows(projection)).toHaveLength(0);
+      expect(perToolRowsOf(projection).map((row) => row.message.id)).toEqual(["exec1"]);
+    }
+  });
+
+  it("缓存 Turn 无新鲜状态时，当前 pending 的失败事实仍直接可见", () => {
+    const messages = [
+      codexMessage("u1", "userMessage", { turnStatus: "inProgress" }),
+      codexMessage("exec1", "commandExecution", {
+        turnStatus: "inProgress",
+        commandExecution: { command: "pwd", status: "inProgress" },
+      }),
+      codexMessage("a1", "agentMessage", { turnStatus: "inProgress" }),
+    ];
+    const projection = projectTurnActivity("sess-codex", messages, {
+      source: { ...codexSource, freshMessageIds: new Set(), freshTurnIds: new Set() },
+      pending: [{ requestKey: "n:9", turnId: "turn-codex", itemId: "exec1", turnStatus: "failed" }],
+    });
+    expect(projection.hasSegments).toBe(false);
+    expect(statusRows(projection)).toHaveLength(1);
+    expect(statusRows(projection)[0]).toMatchObject({ turnId: "turn-codex", status: "failed" });
+  });
+
+  it("pending 缺 turnId 或 turnId/itemId 跨 Turn 冲突时只能末尾显示，不挂进错误 Turn", () => {
+    for (const pending of [
+      [{ requestKey: "missing-turn", turnId: null, itemId: "exec1" }],
+      [{ requestKey: "wrong-turn", turnId: "turn-other", itemId: "exec1" }],
+    ]) {
+      const messages = [
+        codexMessage("u1", "userMessage"),
+        codexMessage("exec1", "commandExecution", {
+          commandExecution: { command: "pwd", status: "inProgress" },
+        }),
+        codexMessage("a1", "agentMessage"),
+      ];
+      const projection = projectTurnActivity("sess-codex", messages, {
+        source: codexSource,
+        pending,
+      });
+      expect(projection.hasSegments).toBe(false);
+      expect(projection.rows.map((row) => row.type)).toEqual([
+        "message",
+        "message",
+        "message",
+        "pending",
+      ]);
+      expect(perToolRowsOf(projection).map((row) => row.message.id)).toEqual(["exec1"]);
+    }
+  });
+
+  it("无 turnId 的未知/子代理项撤销相邻 Turn 外层资格，前后工具都逐项降级", () => {
+    const unknown = { ...codexMessage("unknown", "collabToolCall"), turnId: undefined };
+    const messages = [
+      codexMessage("u1", "userMessage"),
+      codexMessage("exec1", "commandExecution", {
+        commandExecution: { command: "one", status: "inProgress" },
+      }),
+      unknown,
+      codexMessage("exec2", "commandExecution", {
+        commandExecution: { command: "two", status: "inProgress" },
+      }),
+      codexMessage("a1", "agentMessage"),
+    ];
+    const projection = projectTurnActivity("sess-codex", messages, { source: codexSource });
+    expect(projection.hasSegments).toBe(false);
+    expect(perToolRowsOf(projection).map((row) => row.message.id)).toEqual(["exec1", "exec2"]);
+    expect(messageRowsOf(projection).some((row) => row.message.kind === "collabToolCall")).toBe(
+      true
+    );
+  });
+
+  it("重复或缺失 requestKey 不产生重复 pending row key", () => {
+    const messages = [codexMessage("u1", "userMessage")];
+    const pending = [
+      { requestKey: "same", turnId: null, itemId: null },
+      { requestKey: "same", turnId: "turn-other", itemId: "other" },
+      { requestKey: "", turnId: null, itemId: null },
+      { requestKey: "", turnId: "turn-other", itemId: "other" },
+    ];
+    const projection = projectTurnActivity("sess-codex", messages, {
+      source: codexSource,
+      pending,
+    });
+    const keys = projection.rows.filter((row) => row.type === "pending").map((row) => row.key);
+    expect(new Set(keys).size).toBe(4);
+  });
+});
 
 describe("projectTurnActivity：主序列与段身份（SYNTHETIC）", () => {
   const turn = (status: string): TestMessage[] => [

@@ -14,6 +14,35 @@ pub fn set_setting(key: &str, value: &str) {
     set_setting_conn(&conn, key, value);
 }
 
+/// 读取或持久化一个安装级标识。生成与首次写入在同一把 DB 锁内完成；
+/// 写入失败必须上抛，调用方不得把未持久化的随机值冒充跨重启稳定身份。
+pub fn get_or_create_persistent_id(
+    key: &str,
+    generate: impl FnOnce() -> String,
+) -> Result<String, String> {
+    let conn = DB.lock().unwrap();
+    get_or_create_persistent_id_conn(&conn, key, generate)
+}
+
+pub(crate) fn get_or_create_persistent_id_conn(
+    conn: &Connection,
+    key: &str,
+    generate: impl FnOnce() -> String,
+) -> Result<String, String> {
+    if let Some(existing) = try_get_setting_conn(conn, key)
+        .map_err(|e| format!("SETTINGS_PERSISTENT_ID_READ_FAIL: 读取持久标识失败（{key}）：{e}"))?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(existing);
+    }
+    let generated = generate();
+    try_set_setting_conn(conn, key, &generated).map_err(|e| {
+        format!("SETTINGS_PERSISTENT_ID_WRITE_FAIL: 持久标识写入失败（{key}）：{e}")
+    })?;
+    Ok(generated)
+}
+
 /// 连接级实现（供 DeviceStore.with 短临界区与单测直连内存库，与 session.rs 的 *_conn
 /// 模式一致）：调用方持锁传入 conn，本函数不自取任何锁
 pub(crate) fn get_setting_conn(conn: &Connection, key: &str) -> Option<String> {
@@ -79,6 +108,32 @@ mod tests {
             get_setting_conn(&conn, "ui_theme").as_deref(),
             Some("light"),
             "同 key 覆盖写"
+        );
+    }
+
+    #[test]
+    fn r05_persistent_id_reuses_same_database_value_and_checks_writes() {
+        let conn = mem();
+        let mut generated = 0;
+        let first = get_or_create_persistent_id_conn(&conn, "remote.host_id", || {
+            generated += 1;
+            "host-stable-a".to_string()
+        })
+        .unwrap();
+        let second = get_or_create_persistent_id_conn(&conn, "remote.host_id", || {
+            generated += 1;
+            "host-stable-b".to_string()
+        })
+        .unwrap();
+        assert_eq!(first, "host-stable-a");
+        assert_eq!(second, first, "同一持久库不得重新生成主机身份");
+        assert_eq!(generated, 1);
+
+        let broken = Connection::open_in_memory().unwrap();
+        assert!(
+            get_or_create_persistent_id_conn(&broken, "remote.host_id", || "unstable".into())
+                .is_err(),
+            "settings 不可用必须 fail-closed，不能暴露未持久化身份"
         );
     }
 

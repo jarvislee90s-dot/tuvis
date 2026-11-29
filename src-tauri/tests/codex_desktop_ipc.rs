@@ -476,6 +476,50 @@ async fn pre_write_snapshot_reports_busy_and_known_turns() {
     assert!(adapter.pre_write_snapshot(&key).0, "active 时必须报忙");
 }
 
+#[tokio::test]
+async fn followup_latest_terminal_turn_never_skips_actual_newer_unknown() {
+    for latest_status in ["inProgress", "futureUnknown"] {
+        let (io, mut peer) = ScriptedPeer::new();
+        let adapter = DesktopIpcAdapter::new(
+            std::sync::Arc::new(TestConnector::new(test_endpoint("macos", MACOS_BUILD), io)),
+            profile_for("macos", MACOS_BUILD).unwrap(),
+        );
+        let key = tkey("followup-latest-turn");
+        let task = {
+            let adapter = adapter.clone();
+            let key = key.clone();
+            tokio::spawn(async move { adapter.ensure_thread(&key).await })
+        };
+        let snapshot = serde_json::json!({
+            "type": "snapshot", "revision": 10,
+            "conversationState": {
+                "turns": [], "requests": [], "threadRuntimeStatus": {"type": "idle"},
+                "turnHistory": codex_fixture::canonical_turn_history(
+                    serde_json::json!({
+                        "t-old": {"id":"t-old","type":"turn","status":"completed","items":["u-old"]},
+                        "u-old": {"id":"u-old","type":"user_message","text":"older success"},
+                        "t-latest": {"id":"t-latest","type":"turn","status":latest_status,"items":["u-latest"]},
+                        "u-latest": {"id":"u-latest","type":"user_message","text":"actual predecessor"}
+                    }),
+                    serde_json::json!(["t-old", "t-latest"])
+                )
+            }
+        });
+        drive_follow(&mut peer, "followup-latest-turn", "owner-1", snapshot, true).await;
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("ensure in time")
+            .expect("join")
+            .expect("fresh");
+        assert_eq!(
+            adapter.latest_terminal_turn(&key).as_deref(),
+            None,
+            "{latest_status}: 不得越过实际最新前序去找 t-old 的 completed"
+        );
+        adapter.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn request_parked_on_handshake_wakes_when_handshake_fails() {
     let (io, mut peer) = ScriptedPeer::new();
@@ -5201,6 +5245,7 @@ fn artifacts_serialized_window_counts_commas_for_retained_non_newest_message() {
         ts: None,
         turn_id: Some("t".into()),
         turn_status: None,
+        command_execution: None,
         artifacts: Vec::new(),
         turn_image_count: 0,
         omitted_artifact_count: 0,
@@ -5287,6 +5332,9 @@ fn turn_status_field_is_backward_compatible_in_both_directions() {
     let old_view: OldClientMessage = serde_json::from_value(serde_json::to_value(&new).unwrap())
         .expect("旧客户端必须忽略未知 turnStatus");
     assert_eq!(old_view.id, "m-new");
+    assert_eq!(old_view.role, "assistant");
+    assert_eq!(old_view.kind, "agentMessage");
+    assert_eq!(old_view.text, "new");
     assert_eq!(old_view.turn_id.as_deref(), Some("t2"));
     // 旧客户端看不到任何终态结论（结构体里没有该字段）——不会把未知当成功。
 }
@@ -7080,4 +7128,188 @@ async fn late_slot_capacity_refuses_mutation_before_write() {
     assert_eq!(f3["method"], "thread-owner-discovery");
     let _ = tokio::time::timeout(Duration::from_secs(2), t3).await;
     conn.shutdown().await;
+}
+
+// ============================================================
+// UI-A：canonical 执行项 / 插话 / pending 归属（生产 ThreadMirror 同源）
+// ============================================================
+
+mod ui_a_projection {
+    use multi_agents_manager_lib::services::codex_desktop_ipc::{
+        mirror::ThreadMirror,
+        types::{CapabilitySet, OwnerLease, ThreadKey},
+    };
+    use serde_json::{json, Value};
+
+    fn key() -> ThreadKey {
+        ThreadKey {
+            host_id: "local".into(),
+            thread_id: "ui-a".into(),
+        }
+    }
+
+    fn lease() -> OwnerLease {
+        OwnerLease {
+            key: key(),
+            client_id: "owner".into(),
+            epoch: 1,
+            generation: 1,
+        }
+    }
+
+    fn caps() -> CapabilitySet {
+        CapabilitySet {
+            send: true,
+            state: true,
+            command: true,
+            permissions: true,
+            blocking_input: true,
+            interrupt: true,
+        }
+    }
+
+    fn state(turn: Value, requests: Vec<Value>) -> Value {
+        json!({
+            "turns": [], "requests": requests,
+            "threadRuntimeStatus": {"type": "idle"},
+            "turnHistory": {"kind": "canonical", "history": {
+                "isComplete": true,
+                "entitiesByKey": {"turn:t1": turn},
+                "islands": [{"entries": [{"key": "turn:t1", "value": "turn:t1"}]}]
+            }}
+        })
+    }
+
+    fn mirror_of(change: Value) -> ThreadMirror {
+        let mut mirror = ThreadMirror::new(key());
+        mirror.apply(&lease(), &change).expect("snapshot");
+        mirror
+    }
+
+    fn turn(items: Vec<Value>, status: &str) -> Value {
+        json!({"turnId": "t1", "status": status, "items": items})
+    }
+
+    fn command(output: Value, status: &str) -> Value {
+        json!({
+            "type": "commandExecution", "id": "exec1",
+            "command": "pnpm test", "cwd": "/workspace", "processId": "1234",
+            "source": "unifiedExecStartup", "status": status,
+            "aggregatedOutput": output, "exitCode": if status == "completed" { 0 } else { 1 },
+            "durationMs": 123
+        })
+    }
+
+    #[test]
+    fn command_steering_pending_share_identity_across_tail_page_and_reconnect() {
+        let change = json!({"type": "snapshot", "revision": 7, "conversationState": state(
+            turn(vec![
+                json!({"type":"userMessage","id":"u1","content":[{"type":"text","text":"开始"}]}),
+                command(json!(" assertion failed "), "failed"),
+                json!({"type":"steeringUserMessage","id":"steer1","status":"accepted",
+                       "input":[{"type":"text","text":"补充约束","text_elements":[]}]}),
+                json!({"type":"agentMessage","id":"a1","text":"最终交付"}),
+            ], "failed"),
+            vec![json!({"id":7,"method":"item/commandExecution/requestApproval","params":{
+                "turnId":"t1","itemId":"exec1","command":"pnpm test","cwd":"/workspace"
+            }})]
+        )});
+        let mut mirror = mirror_of(change.clone());
+        let tail = mirror.project(caps());
+        assert_eq!(
+            tail.messages.len(),
+            4,
+            "执行项与插话都不得再落 unsupported 占位"
+        );
+        assert_eq!(tail.messages[1].kind, "commandExecution");
+        assert_eq!(tail.messages[2].kind, "steeringUserMessage");
+        assert_eq!(tail.messages[2].role, "user");
+        assert_eq!(tail.messages[2].text, "补充约束");
+        let execution = tail.messages[1]
+            .command_execution
+            .as_ref()
+            .expect("结构化执行项");
+        assert_eq!(execution.command.as_deref(), Some("pnpm test"));
+        assert_eq!(execution.cwd.as_deref(), Some("/workspace"));
+        assert_eq!(execution.output.as_deref(), Some(" assertion failed "));
+        assert_eq!(execution.status.as_deref(), Some("failed"));
+        assert_eq!(execution.exit_code, Some(1));
+        assert!(!execution.redacted);
+        assert!(!execution.truncated);
+        let wire = serde_json::to_string(&tail).unwrap();
+        assert!(!wire.contains("processId"));
+        assert!(!wire.contains("unifiedExecStartup"));
+        assert!(
+            !wire.contains("durationMs"),
+            "item/turn 时长语义未验，不下发"
+        );
+        assert_eq!(tail.pending[0].turn_id.as_deref(), Some("t1"));
+        assert_eq!(tail.pending[0].item_id.as_deref(), Some("exec1"));
+        assert_eq!(tail.pending[0].turn_status.as_deref(), Some("failed"));
+
+        let page = mirror.messages_page(Some("a1"), &tail.history_token, 50);
+        assert_eq!(page.messages.len(), 3);
+        for projected in page.messages.iter().chain(tail.messages.iter()) {
+            let original = tail.messages.iter().find(|m| m.id == projected.id).unwrap();
+            assert_eq!(projected.turn_id, original.turn_id);
+            assert_eq!(projected.turn_status, original.turn_status);
+            assert_eq!(projected.command_execution, original.command_execution);
+        }
+        mirror.apply(&lease(), &change).expect("同帧重放");
+        let reconnected = mirror.project(caps());
+        assert_eq!(reconnected.messages, tail.messages);
+        assert_eq!(reconnected.pending, tail.pending);
+    }
+
+    #[test]
+    fn command_projection_redacts_secrets_and_bounds_output_without_success_guess() {
+        let long = "x".repeat(80 * 1024);
+        let output = format!("Authorization: Bearer super-secret\nTOKEN=another-secret\n{long}");
+        let mirror = mirror_of(
+            json!({"type":"snapshot","revision":1,"conversationState":state(
+                turn(vec![command(json!(output), "failed")], "failed"), vec![]
+            )}),
+        );
+        let projected = mirror.project(caps());
+        let execution = projected.messages[0].command_execution.as_ref().unwrap();
+        let serialized = serde_json::to_string(execution).unwrap();
+        assert!(!serialized.contains("super-secret"));
+        assert!(!serialized.contains("another-secret"));
+        assert!(execution.redacted);
+        assert!(execution.truncated);
+        assert!(execution.output.as_deref().unwrap().len() <= 32 * 1024 + 256);
+        assert_eq!(execution.status.as_deref(), Some("failed"));
+        assert_eq!(projected.messages[0].turn_status.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn observed_windows_command_execution_golden_projects_safe_structure() {
+        // OBSERVED（仓内脱敏实机夹具）：Windows 26.1013.4894.0，不是本次真机重抓。
+        let change: Value = serde_json::from_str(include_str!(
+            "fixtures/codex-desktop-ipc/observed/windows-4894-snapshot.sanitized.json"
+        ))
+        .unwrap();
+        let mirror = mirror_of(change);
+        let projected = mirror.project(caps());
+        let commands: Vec<_> = projected
+            .messages
+            .iter()
+            .filter(|message| message.kind == "commandExecution")
+            .collect();
+        assert_eq!(commands.len(), 4, "OBSERVED 金样的四个执行项全部保留");
+        assert!(commands.iter().all(|message| {
+            message.command_execution.as_ref().is_some_and(|execution| {
+                execution.command.as_deref() == Some("<synthetic command>")
+                    && execution.cwd.as_deref() == Some("C:\\Temp\\probe-project")
+            })
+        }));
+        assert!(commands.iter().any(|message| {
+            message.command_execution.as_ref().is_some_and(|execution| {
+                execution.status.as_deref() == Some("failed") && execution.exit_code == Some(1)
+            })
+        }));
+        let wire = serde_json::to_string(&projected).unwrap();
+        assert!(!wire.contains("processId"));
+        assert!(!wire.contains("unifiedExecStartup"));
+    }
 }

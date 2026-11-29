@@ -75,9 +75,19 @@ pub struct RelayBarrier {
     pub pending_turn_epoch: Option<i64>,
     /// 最后写入的墙钟毫秒（只作运维观察）
     pub updated_at: i64,
+    /// 放行本条之前所消费的真实前序 turn；缺失时不得自动放行。
+    pub previous_turn_id: Option<String>,
+    /// 本条实际开启的 turn；只有同源 dispatch 关联能绑定。
+    pub target_turn_id: Option<String>,
+    /// 正文提交前已观察到的本条 turn，提交时原子消费。
+    pub pending_turn_id: Option<String>,
+    /// 宿主/接入通道身份；空串表示旧行或不可核验。
+    pub source_channel: String,
+    /// 宿主回连到本地派发动作的关联 ID，不由 PID/扫描纪元推导。
+    pub dispatch_action_id: String,
 }
 
-const COLS: &str = "session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, target_pid, pending_turn_epoch, updated_at";
+const COLS: &str = "session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, target_pid, pending_turn_epoch, updated_at, previous_turn_id, target_turn_id, pending_turn_id, source_channel, dispatch_action_id";
 
 fn row_to_barrier(row: &rusqlite::Row) -> rusqlite::Result<RelayBarrier> {
     Ok(RelayBarrier {
@@ -91,6 +101,11 @@ fn row_to_barrier(row: &rusqlite::Row) -> rusqlite::Result<RelayBarrier> {
         target_pid: row.get(7)?,
         pending_turn_epoch: row.get(8)?,
         updated_at: row.get(9)?,
+        previous_turn_id: row.get(10)?,
+        target_turn_id: row.get(11)?,
+        pending_turn_id: row.get(12)?,
+        source_channel: row.get(13)?,
+        dispatch_action_id: row.get(14)?,
     })
 }
 
@@ -204,6 +219,36 @@ pub fn claim_barrier_placeholder_conn(
     target_pid: i64,
     updated_at: i64,
 ) -> rusqlite::Result<()> {
+    claim_barrier_placeholder_with_relay_conn(
+        conn,
+        session_id,
+        item_id,
+        agent_type,
+        dispatch_scan_epoch,
+        boot_id,
+        target_pid,
+        updated_at,
+        None,
+        "",
+        "",
+    )
+}
+
+/// 生产专用：占位同时持久化前序 turn、通道与本次 dispatch 关联。
+#[allow(clippy::too_many_arguments)]
+pub fn claim_barrier_placeholder_with_relay_conn(
+    conn: &Connection,
+    session_id: &str,
+    item_id: i64,
+    agent_type: &str,
+    dispatch_scan_epoch: i64,
+    boot_id: &str,
+    target_pid: i64,
+    updated_at: i64,
+    previous_turn_id: Option<&str>,
+    source_channel: &str,
+    dispatch_action_id: &str,
+) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM inject_relay_barriers WHERE session_id = ?1",
@@ -211,8 +256,8 @@ pub fn claim_barrier_placeholder_conn(
     )?;
     tx.execute(
         "INSERT INTO inject_relay_barriers
-             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, target_pid, pending_turn_epoch, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
+             (session_id, item_id, phase, dispatch_scan_epoch, agent_type, boot_id, committed, target_pid, pending_turn_epoch, updated_at, previous_turn_id, target_turn_id, pending_turn_id, source_channel, dispatch_action_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, NULL, NULL, ?11, ?12)",
         params![
             session_id,
             item_id,
@@ -222,7 +267,10 @@ pub fn claim_barrier_placeholder_conn(
             boot_id,
             COMMITTED_PLACEHOLDER,
             target_pid,
-            updated_at
+            updated_at,
+            previous_turn_id,
+            source_channel,
+            dispatch_action_id,
         ],
     )?;
     tx.commit()
@@ -254,15 +302,15 @@ pub fn commit_barrier_conn(
     // （不必再等一个「提交之后」的运行事件，否则可能永远等不到 → 卡死）。
     // 随后清空 `pending_turn_epoch`（证据已消费）。
     let tx = conn.unchecked_transaction()?;
-    let pending: Option<i64> = tx
+    let pending: Option<(Option<i64>, Option<String>)> = tx
         .query_row(
-            "SELECT pending_turn_epoch FROM inject_relay_barriers WHERE session_id = ?1",
+            "SELECT pending_turn_epoch, pending_turn_id FROM inject_relay_barriers WHERE session_id = ?1",
             [session_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
-    let phase = if pending.unwrap_or(0) > dispatch_scan_epoch {
+        .optional()?;
+    let (pending_epoch, pending_turn_id) = pending.unwrap_or((None, None));
+    let phase = if pending_turn_id.is_some() || pending_epoch.unwrap_or(0) > dispatch_scan_epoch {
         PHASE_AWAITING_TERMINAL
     } else {
         PHASE_AWAITING_TURN_START
@@ -279,7 +327,9 @@ pub fn commit_barrier_conn(
              boot_id = excluded.boot_id,
              committed = excluded.committed,
              target_pid = excluded.target_pid,
+             target_turn_id = COALESCE(pending_turn_id, target_turn_id),
              pending_turn_epoch = NULL,
+             pending_turn_id = NULL,
              updated_at = excluded.updated_at",
         params![
             session_id,
@@ -296,6 +346,84 @@ pub fn commit_barrier_conn(
     tx.commit()
 }
 
+/// 用同源 dispatch + turn + channel 绑定本条真实回合。PID/epoch 只作辅助校验，
+/// 绝不能替代 `origin_action_id`。首张可核对帧（运行或终态）都可完成绑定。
+#[allow(clippy::too_many_arguments)]
+pub fn bind_relay_turn_conn(
+    conn: &Connection,
+    session_id: &str,
+    agent_type: &str,
+    turn_id: &str,
+    source_channel: &str,
+    origin_action_id: &str,
+    event_scan_epoch: i64,
+    _current_boot_id: &str,
+    current_pid: i64,
+    updated_at: i64,
+) -> rusqlite::Result<bool> {
+    if turn_id.is_empty()
+        || source_channel.is_empty()
+        || origin_action_id.is_empty()
+        || current_pid <= 0
+    {
+        return Ok(false);
+    }
+    let placeholder = conn.execute(
+        "UPDATE inject_relay_barriers
+            SET pending_turn_id = ?2,
+                pending_turn_epoch = MAX(COALESCE(pending_turn_epoch, 0), ?3),
+                updated_at = ?4
+          WHERE session_id = ?1
+            AND agent_type = ?5
+            AND committed = ?6
+            AND phase = ?7
+            AND target_turn_id IS NULL
+            AND (previous_turn_id IS NULL OR previous_turn_id <> ?2)
+            AND source_channel = ?8
+            AND dispatch_action_id = ?9
+            AND target_pid = ?10",
+        params![
+            session_id,
+            turn_id,
+            event_scan_epoch,
+            updated_at,
+            agent_type,
+            COMMITTED_PLACEHOLDER,
+            PHASE_AWAITING_TURN_START,
+            source_channel,
+            origin_action_id,
+            current_pid,
+        ],
+    )?;
+    let confirmed = conn.execute(
+        "UPDATE inject_relay_barriers
+            SET phase = ?2, target_turn_id = ?3, pending_turn_id = NULL,
+                pending_turn_epoch = NULL, updated_at = ?4
+          WHERE session_id = ?1
+            AND agent_type = ?5
+            AND committed = ?6
+            AND phase = ?7
+            AND target_turn_id IS NULL
+            AND (previous_turn_id IS NULL OR previous_turn_id <> ?3)
+            AND source_channel = ?8
+            AND dispatch_action_id = ?9
+            AND target_pid = ?10",
+        params![
+            session_id,
+            PHASE_AWAITING_TERMINAL,
+            turn_id,
+            updated_at,
+            agent_type,
+            COMMITTED_CONFIRMED,
+            PHASE_AWAITING_TURN_START,
+            source_channel,
+            origin_action_id,
+            current_pid,
+        ],
+    )?;
+    Ok(placeholder > 0 || confirmed > 0)
+}
+
 /// **条件推进**：把 `awaiting_turn_start`（且 `committed = 1`、`agent_type` 匹配）的
 /// 屏障推进到 `awaiting_terminal`。否则一行不写。
 ///
@@ -306,6 +434,7 @@ pub fn commit_barrier_conn(
 ///   的事件不得把屏障提前推进）。
 ///
 /// 返回是否真的推进（false = 没有匹配行，调用方无需处理）。
+#[cfg(test)]
 pub fn mark_barrier_turn_started_conn(
     conn: &Connection,
     session_id: &str,
@@ -753,6 +882,88 @@ mod tests {
         let b = try_get_barrier_conn(&c, "s1").unwrap().unwrap();
         assert_eq!(b.item_id, 9);
         assert_eq!(b.pending_turn_epoch, None, "新派发不得继承旧证据");
+    }
+
+    #[test]
+    fn r02_followup_binding_requires_same_origin_and_survives_commit() {
+        let conn = mem();
+        claim_barrier_placeholder_with_relay_conn(
+            &conn,
+            "s-relay-origin",
+            9,
+            "claude",
+            10,
+            "boot-A",
+            4242,
+            1000,
+            Some("turn-A"),
+            "fixture-cli",
+            "dispatch-B",
+        )
+        .unwrap();
+        assert!(bind_relay_turn_conn(
+            &conn,
+            "s-relay-origin",
+            "claude",
+            "turn-B",
+            "fixture-cli",
+            "dispatch-B",
+            11,
+            "boot-A",
+            4242,
+            1100,
+        )
+        .unwrap());
+        let pending = get_barrier_conn(&conn, "s-relay-origin").unwrap();
+        assert_eq!(pending.phase, PHASE_AWAITING_TURN_START);
+        assert_eq!(pending.pending_turn_id.as_deref(), Some("turn-B"));
+        commit_barrier_conn(
+            &conn,
+            "s-relay-origin",
+            9,
+            "claude",
+            10,
+            "boot-A",
+            4242,
+            1200,
+        )
+        .unwrap();
+        let bound = get_barrier_conn(&conn, "s-relay-origin").unwrap();
+        assert_eq!(bound.phase, PHASE_AWAITING_TERMINAL);
+        assert_eq!(bound.target_turn_id.as_deref(), Some("turn-B"));
+        assert_eq!(bound.pending_turn_id, None);
+
+        assert!(!bind_relay_turn_conn(
+            &conn,
+            "s-relay-origin",
+            "claude",
+            "turn-X",
+            "fixture-cli",
+            "dispatch-B",
+            12,
+            "boot-A",
+            4242,
+            1300,
+        )
+        .unwrap());
+        assert_eq!(
+            get_barrier_conn(&conn, "s-relay-origin").unwrap(),
+            bound,
+            "已绑定 B 后不得被同通道 X 重绑"
+        );
+        assert!(!bind_relay_turn_conn(
+            &conn,
+            "s-relay-origin",
+            "claude",
+            "turn-other",
+            "fixture-cli",
+            "somebody-else",
+            12,
+            "boot-A",
+            4242,
+            1300,
+        )
+        .unwrap());
     }
 
     /// CHECK 约束挡住非法 phase（schema 防线）

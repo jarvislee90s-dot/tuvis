@@ -159,7 +159,7 @@ async function attachOneFile(responder?: (xhr: FakeXHR) => void) {
   fireEvent.change(screen.getByTestId("zcode-attachment-input"), {
     target: { files: [makeFile()] },
   });
-  await waitFor(() => expect(screen.getByTestId("zcode-attachment")).toBeTruthy());
+  await waitFor(() => expect(screen.getAllByTestId("zcode-attachment").length).toBeGreaterThan(0));
 }
 
 beforeEach(() => {
@@ -235,6 +235,62 @@ describe("ZCode 面板：附件接入（三轮 C）", () => {
     );
     expect(texts[1]).toBe("B");
     expect(texts[1]).not.toContain("<image path=");
+  });
+
+  it("r07_zcode_attachment_batches：只清本批附件，上传中与同名重加的新 ID 均保留", async () => {
+    const waiters: string[] = [];
+    let releaseActions: ((actionId: string) => void) | null = null;
+    installXhr();
+    fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/m/api/v1/zcode/connection")) return json(connection());
+      if (url.startsWith("/m/api/v1/zcode/session?")) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        waiters.push(body.actionId);
+        return new Promise((resolve) => {
+          releaseActions = (id: string) => resolve(json({ actionId: id, state: "accepted" }));
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ZcodeControlPanel sessionId={SID} />);
+    const draft = (await screen.findByTestId("zcode-draft")) as HTMLTextAreaElement;
+    await attachOneFile();
+    fireEvent.change(draft, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("zcode-send"));
+    await waitFor(() => expect(waiters).toHaveLength(1));
+
+    let pendingUpload: FakeXHR | null = null;
+    await attachOneFile((xhr) => {
+      pendingUpload = xhr;
+    });
+    expect(
+      screen.getAllByTestId("zcode-attachment").some((node) => node.dataset.status === "uploading")
+    ).toBe(true);
+    await act(async () => releaseActions?.(waiters[0]));
+    await waitFor(() => expect(screen.getAllByTestId("zcode-attachment")).toHaveLength(1));
+    expect(screen.getByTestId("zcode-attachment").dataset.status).toBe("uploading");
+
+    await act(async () => {
+      pendingUpload?.respond(200, JSON.stringify({ path: "/tmp/b.png", size: 1 }));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("zcode-attachment").dataset.status).toBe("ready")
+    );
+    fireEvent.change(draft, { target: { value: "B" } });
+    fireEvent.click(screen.getByTestId("zcode-send"));
+    await waitFor(() => expect(waiters).toHaveLength(2));
+
+    fireEvent.click(screen.getByTestId("zcode-attachment-remove"));
+    await attachOneFile();
+    await act(async () => releaseActions?.(waiters[1]));
+    await waitFor(() =>
+      expect(screen.getByTestId("zcode-attachment").dataset.status).toBe("ready")
+    );
+    expect(screen.getAllByTestId("zcode-attachment")).toHaveLength(1);
+    expect(waiters).toHaveLength(2);
   });
 
   it("二轮 P2-1：离开页面（组件卸载）取消在途上传", async () => {

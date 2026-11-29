@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import { toneTokens } from "./InteractiveCard";
@@ -13,6 +13,16 @@ import {
   type SessionModeView,
 } from "./api";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  beginSessionOptionRead,
+  finishSessionOptionOperation,
+  isSessionOptionOperationBusy,
+  sessionOptionOperationStoreRevision,
+  shouldAcceptSessionOptionRead,
+  subscribeSessionOptionOperations,
+} from "./session-option-operations";
 
 /** 模式栏（批次丙 T6；批次丁 T4 扩二维与回读全开）。
  *
@@ -40,6 +50,8 @@ import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 export interface ModeBarReceipt {
   kind: "ok" | "error";
   text: string;
+  /** 真实写操作身份：相同文案的两次成功不得被文本去重。 */
+  operationId: number;
 }
 
 export default function ModeBar({
@@ -59,12 +71,19 @@ export default function ModeBar({
   const [error, setError] = useState<string | null>(null);
   /** 切档回执提示（成功后展示；verified=false 时是人工核对提示） */
   const [receipt, setReceipt] = useState<string | null>(null);
+  useSyncExternalStore(
+    subscribeSessionOptionOperations,
+    sessionOptionOperationStoreRevision,
+    sessionOptionOperationStoreRevision
+  );
+  const sharedBusy = isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
 
   useEffect(() => {
     let alive = true;
+    const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
     fetchSessionMode(session.id)
       .then((v) => {
-        if (alive) setView(v);
+        if (alive && shouldAcceptSessionOptionRead(ticket)) setView(v);
       })
       .catch(() => {
         /* 拉取失败静默自隐（approve/question 同惯例） */
@@ -84,6 +103,9 @@ export default function ModeBar({
 
   const handleSwitch = useCallback(
     async (target: MamMode, group?: ModeGroupId) => {
+      const pairingEpochAtStart = currentPairingEpoch();
+      const operation = beginSessionOptionOperation(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+      if (operation === null) return;
       setBusy(true);
       onBusyChange?.(true);
       setError(null);
@@ -92,13 +114,12 @@ export default function ModeBar({
       // composer 工具带接管卸载，effect 不会再有机会跑；父层会话级状态仍能收到。
       const reportError = (text: string) => {
         setError(text);
-        onReceiptChange?.({ kind: "error", text });
+        onReceiptChange?.({ kind: "error", text, operationId: operation.id });
       };
       const reportReceipt = (text: string, kind: "ok" | "error") => {
         setReceipt(text);
-        onReceiptChange?.({ kind, text });
+        onReceiptChange?.({ kind, text, operationId: operation.id });
       };
-      const pairingEpochAtStart = currentPairingEpoch();
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         // 旧后端（无 groups 字段）回落出来的那组是前端**合成的**——它的 id 不是
@@ -118,7 +139,13 @@ export default function ModeBar({
             // 不存在（点切换必然发键），hint 只剩命中/不符/未生效三态。
             reportReceipt(res.hint ?? i18n.t("mobile.mode.switched"), "ok");
             try {
-              setView(await fetchSessionMode(session.id));
+              const ticket = beginSessionOptionRead(
+                session.id,
+                TERMINAL_MODE_OPERATION_CHANNEL,
+                operation
+              );
+              const next = await fetchSessionMode(session.id);
+              if (shouldAcceptSessionOptionRead(ticket)) setView(next);
             } catch {
               /* 回读失败不清回执（切换本身已投递且已核实） */
             }
@@ -167,6 +194,7 @@ export default function ModeBar({
           reportError(String(e));
         }
       } finally {
+        finishSessionOptionOperation(operation);
         setBusy(false);
         onBusyChange?.(false);
       }
@@ -200,7 +228,7 @@ export default function ModeBar({
           key={g.id}
           group={g}
           showGroupLabel={groups.length > 1}
-          busy={busy || questionPending}
+          busy={busy || sharedBusy || questionPending}
           onSwitch={(target) => handleSwitch(target, g.id)}
         />
       ))}

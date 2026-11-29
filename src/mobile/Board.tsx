@@ -25,8 +25,15 @@ import {
 import CreateSessionSheet from "./CreateSessionSheet";
 import logoLight from "./assets/logo-light.png";
 import logoDark from "./assets/logo-dark.png";
-import { closeSession, connectEvents, fetchSessions, hideSession, type HostPayload } from "./api";
-import { currentAccent, toggleTheme } from "./theme";
+import {
+  closeSession,
+  connectEvents,
+  fetchHost,
+  fetchSessions,
+  hideSession,
+  type HostPayload,
+} from "./api";
+import { currentAccent, currentUiConfigRevision, subscribeUiConfig, toggleTheme } from "./theme";
 import { applyConnectLanguage, fetchConnectPayload, switchMobileLanguage } from "./language";
 import { playCompletionChime, toggleSoundEnabled } from "./sound";
 import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
@@ -62,8 +69,9 @@ import {
   loadBoardPreferences,
   moveProjectGroupRelativeTo,
   moveProjectGroupTo,
-  saveBoardPreferences,
+  saveBoardPreferenceOperation,
   togglePinnedSession,
+  type BoardPreferenceOperation,
   type BoardPreferences,
 } from "./board-preferences";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -144,28 +152,7 @@ type PreferenceField = "sort" | "density" | "pinned" | "projectOrder";
 /** F08：/host 到达前的用户动作（仅内存日志，装载时按发生顺序重放到磁盘记录上）。
  *  置顶/移组不能用「早动作后的整字段快照」覆盖磁盘——那会吞掉磁盘里其它置顶/组序；
  *  排序/密度是单值字段，仍走 earlyPreferenceFieldsRef 的整字段覆盖。 */
-type EarlyPreferenceOp =
-  | {
-      kind: "pin";
-      /** 会话稳定身份 `agentType:id`（pinned 记录键） */
-      key: string;
-      /** 动作后的目标态（true=置顶 / false=取消）：重放按目标态 set/delete，
-       *  不按磁盘当前状态取反——「先置顶再取消」必须最终取消。 */
-      pinned: boolean;
-      /** 动作时刻：置顶时写入 pinned 记录（保持置顶区按时刻排序语义） */
-      at: number;
-    }
-  | {
-      kind: "moveProject";
-      movedPath: string;
-      targetPath: string;
-      /** 动作时按可见组顺序算出的目标方位：true=插到 target 前、false=插到 target 后。
-       *  重放按方位插入，不按合并后下标推断（磁盘已满足方位时保持同方位）。 */
-      before: boolean;
-      /** 动作时的可见项目组（显示顺序）：重放时把磁盘未保存的组按此顺序追加，
-       *  否则磁盘 projectOrder 为空/缺少新组时，早动作会丢组或跳序。 */
-      visibleProjectPaths: readonly string[];
-    };
+type EarlyPreferenceOp = Extract<BoardPreferenceOperation, { kind: "pin" | "moveProject" }>;
 
 /** 项目组拖拽会话：handle/pointerId 用于松手/取消时释放指针捕获 */
 interface ProjectDragSession {
@@ -242,12 +229,17 @@ interface BoardProps {
   onHostIdentity?: (fingerprint: string) => void;
   /** 卡片点击回调（M3 Task 8）：进入会话详情；缺省时卡片不可点（既有测试/用法不受影响） */
   onOpenSession?: (session: Session) => void;
+  /** 当前会话稳定身份（agentType:id）；只驱动选中呈现，不改变打开行为。 */
+  selectedSessionKey?: string | null;
   /** 历史入口点击回调（历史会话区 spec §7.1）：进入归档历史页 */
   onOpenHistory: () => void;
   /** T1 活状态流：看板数据每拍更新（SSE 快照/跃迁、降级 3s 轮询、30s 对账）时
    *  上报当前会话列表。App 据此把进入详情时定格的 selected 快照按会话身份对齐到
    *  活会话——停留详情页期间状态自动更新（红卡/总结横幅自动切换），不另起轮询 */
   onSessionsChanged?: (sessions: Session[]) => void;
+  /** R08：原创建请求是否仍在跟踪。App 持有该生命周期，Sheet 关闭只隐藏。 */
+  createRequestActive?: boolean;
+  onCreateRequestActiveChange?: (active: boolean) => void;
 }
 
 // 移动看板：主通道为 SSE（快照首帧 + 跃迁增量），断流 2 次降级为 3s 轮询。
@@ -259,9 +251,12 @@ export default function Board({
   onPaired,
   onUnpaired,
   onOpenSession,
+  selectedSessionKey = null,
   onOpenHistory,
   onSessionsChanged,
   onHostIdentity,
+  createRequestActive,
+  onCreateRequestActiveChange,
 }: BoardProps) {
   const [data, setData] = useState<SessionsResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -386,9 +381,18 @@ export default function Board({
     setLang(next);
     void switchMobileLanguage(next);
   };
-  // 新建会话面板开关（Phase C C11）：开 = 全屏浮层 CreateSessionSheet（条件渲染，
-  // 挂载即拉目录候选，关闭即卸载停轮询——无常驻成本）
+  // 新建面板尚未受理时关闭即卸载；原请求开始跟踪后由 App 的 active 状态保留挂载，
+  // 关闭 Sheet 只隐藏，重开继续同一 requestId。
   const [createOpen, setCreateOpen] = useState(false);
+  const [localCreateActive, setLocalCreateActive] = useState(false);
+  const createActive = createRequestActive ?? localCreateActive;
+  const setCreateActive = useCallback(
+    (active: boolean) => {
+      setLocalCreateActive(active);
+      onCreateRequestActiveChange?.(active);
+    },
+    [onCreateRequestActiveChange]
+  );
   // 上次实际响铃记录：同会话 5 秒内重复翻转到绿色只响一次（防状态抖动连响）。
   // 口径照抄桌面 useNotification 的 lastNotified——消费者侧 UI 层防抖兜底，
   // 与 SessionWatcher 层的跃迁去重（铁律 4）不冲突：那层去的是「状态边沿」，
@@ -440,7 +444,8 @@ export default function Board({
     (
       fields: readonly PreferenceField[],
       updater: (prev: BoardPreferences) => BoardPreferences,
-      earlyOps?: readonly EarlyPreferenceOp[]
+      earlyOps?: readonly EarlyPreferenceOp[],
+      operations?: readonly BoardPreferenceOperation[]
     ) => {
       const next = updater(preferencesRef.current);
       if (next === preferencesRef.current) return;
@@ -451,7 +456,13 @@ export default function Board({
         if (earlyOps && earlyOps.length > 0) earlyOpsRef.current.push(...earlyOps);
       }
       const fingerprint = persistFingerprintRef.current;
-      if (fingerprint !== null) saveBoardPreferences(fingerprint, next);
+      if (fingerprint !== null && operations !== undefined) {
+        for (const operation of operations) {
+          void saveBoardPreferenceOperation(fingerprint, operation).catch(() => {
+            // 存储/锁不可用时保留本页内存态；不得退化成陈旧全量覆盖。
+          });
+        }
+      }
     },
     []
   );
@@ -751,17 +762,33 @@ export default function Board({
       if (!alive || degradedRef.current || activeArchiveTokensRef.current.size > 0) return;
       if (eventStopRef.current) return;
       const generation = ++eventGenerationRef.current;
+      let epochAtConnection = currentPairingEpoch();
       eventStopRef.current = connectEvents(
         (snapshot) => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           handleSnapshot(snapshot);
+          // 首拍可能触发 null→paired 的合法代际推进；连接仍属这次新配对，
+          // 后续事件跟随刚确认的代际。A→B 则会在上面的检查直接丢弃。
+          epochAtConnection = currentPairingEpoch();
         },
         (event) => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           handleTransition(event);
         },
         () => {
-          if (generation !== eventGenerationRef.current) return;
+          if (
+            generation !== eventGenerationRef.current ||
+            !isPairingEpochCurrent(epochAtConnection)
+          )
+            return;
           degradedRef.current = true;
           setDegraded(true);
         }
@@ -878,6 +905,8 @@ export default function Board({
           // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
           // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
           onHostIdentityRef.current?.(fingerprint);
+          // A→B 复核时旧 SSE 已被关闭；在已核对的新 host 上重新建立事件通道。
+          startEventsRef.current?.();
           const loaded = loadBoardPreferences(fingerprint);
           // F08：偏好只装载/重放一次——重复 /host 回执（重试成功等）不再回写磁盘记录，
           // 避免覆盖装载后已提交（并已落盘）的新动作。
@@ -917,15 +946,23 @@ export default function Board({
                 };
               }
             }
+            const earlyWrites: BoardPreferenceOperation[] = [];
+            if (earlyFields.has("sort"))
+              earlyWrites.push({ kind: "view", field: "sort", value: early.view.sort });
+            if (earlyFields.has("density"))
+              earlyWrites.push({ kind: "view", field: "density", value: early.view.density });
+            earlyWrites.push(...earlyOps);
             hostLoadedRef.current = true;
             earlyFields.clear();
             earlyOpsRef.current = [];
             persistFingerprintRef.current = loaded.canPersist ? fingerprint : null;
             preferencesRef.current = merged;
             setPreferences(merged);
-            // 早动作是用户动作的延续：主机确认后立即补写一次（仅在确有早动作时）
+            // 早动作同样逐操作合并；即使另一标签页刚写过，也不得全量覆盖。
             if (hadEarlyActions && loaded.canPersist) {
-              saveBoardPreferences(fingerprint, merged);
+              for (const operation of earlyWrites) {
+                void saveBoardPreferenceOperation(fingerprint, operation).catch(() => {});
+              }
             }
           }
         })
@@ -944,6 +981,49 @@ export default function Board({
       requestController = null;
     };
   }, [hostRetryNonce]);
+
+  // R05：配对 cookie 在同一 origin 换宿主后仍可能有效。低频复核稳定 hostId；
+  // 发现 A→B 时先关闭旧核对面板，再走既有 host 装载链，让 App 推进配对代际、
+  // 清理选中/草稿/偏好。单飞 + 请求时代际门保证旧 GET 不会把新主机回写成 A。
+  useEffect(() => {
+    if (host === null) return;
+    let alive = true;
+    let inFlight = false;
+    const revalidate = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      const epochAtStart = currentPairingEpoch();
+      try {
+        const payload = await fetchHost();
+        if (!alive || !isPairingEpochCurrent(epochAtStart)) return;
+        if (payload === null || !isValidHostIdentity(payload.host)) return;
+        if (boardHostFingerprint(payload.host) === boardHostFingerprint(host)) return;
+        // 已经拿到可信 B 载荷：立即推进 App 代际，不能等第二次 GET。
+        stopEventsRef.current?.();
+        onHostIdentityRef.current?.(boardHostFingerprint(payload.host));
+        dataRef.current = null;
+        dataRevisionRef.current += 1;
+        setData(null);
+        setCreateOpen(false);
+        setCreateActive(false);
+        hostLoadedRef.current = false;
+        earlyPreferenceFieldsRef.current.clear();
+        earlyOpsRef.current = [];
+        persistFingerprintRef.current = null;
+        setHost(null);
+        setHostRetryNonce((nonce) => nonce + 1);
+      } catch {
+        // 既有的看板数据通道继续工作；下一轮再核对，不把网络抖动误判成换绑。
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void revalidate(), RECONCILE_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [host, setCreateActive]);
 
   // T03/T04 投影：工具过滤（既有）→ 排序/分组/置顶纯函数。排序/密度/置顶/组序切换
   // 只重算这份内存视图，不改 lastActivityAt、不重建会话数组语义、不触发任何网络读取。
@@ -965,10 +1045,20 @@ export default function Board({
 
   /** 排序/密度切换：两项互不影响，任一改动都即时落偏好（宿主已知时）。 */
   const updateView = (patch: Partial<BoardViewMode>) => {
-    commitPreferences(Object.keys(patch) as PreferenceField[], (prev) => ({
-      ...prev,
-      view: { ...prev.view, ...patch },
-    }));
+    const operations: BoardPreferenceOperation[] = [];
+    if (patch.sort !== undefined)
+      operations.push({ kind: "view", field: "sort", value: patch.sort });
+    if (patch.density !== undefined)
+      operations.push({ kind: "view", field: "density", value: patch.density });
+    commitPreferences(
+      Object.keys(patch) as PreferenceField[],
+      (prev) => ({
+        ...prev,
+        view: { ...prev.view, ...patch },
+      }),
+      undefined,
+      operations
+    );
   };
 
   /** 置顶开关：置顶时刻只在用户动作时取；活动/状态跃迁不刷新它。
@@ -980,13 +1070,15 @@ export default function Board({
       const at = Date.now();
       const key = sessionIdentityKey(session);
       const pinned = !isSessionPinned(preferencesRef.current.pinned, session);
+      const operation: EarlyPreferenceOp = { kind: "pin", key, pinned, at };
       commitPreferences(
         ["pinned"],
         (prev) => ({
           ...prev,
           pinned: togglePinnedSession(prev.pinned, session, at),
         }),
-        [{ kind: "pin", key, pinned, at }]
+        [operation],
+        [operation]
       );
     },
     [commitPreferences]
@@ -1003,23 +1095,25 @@ export default function Board({
     const from = visiblePaths.indexOf(movedPath);
     const to = visiblePaths.indexOf(targetPath);
     const before = from !== -1 && to !== -1 && from !== to ? from > to : null;
+    const operation: EarlyPreferenceOp | undefined =
+      before === null
+        ? undefined
+        : {
+            kind: "moveProject",
+            movedPath,
+            targetPath,
+            before,
+            visibleProjectPaths: visiblePaths,
+          };
+    const operations = operation === undefined ? undefined : [operation];
     commitPreferences(
       ["projectOrder"],
       (prev) => ({
         ...prev,
         projectOrder: moveProjectGroupTo(prev.projectOrder, visiblePaths, movedPath, targetPath),
       }),
-      before === null
-        ? undefined
-        : [
-            {
-              kind: "moveProject",
-              movedPath,
-              targetPath,
-              before,
-              visibleProjectPaths: visiblePaths,
-            },
-          ]
+      operations,
+      operations
     );
   };
   useEffect(() => {
@@ -1085,7 +1179,9 @@ export default function Board({
   const langToggleLabel = i18n.t(
     lang === "zh" ? "mobile.language.toggleToEn" : "mobile.language.toggleToZh"
   );
-  // 品牌点缀方式（外观配置器，spec §5）：edge/top/tint/none；无配置 → edge
+  // 品牌点缀方式（外观配置器，spec §5）：edge/top/tint/none；无配置 → edge。
+  // 只订阅 UiConfig revision：accent-only 晚到也刷新本组件，不重建 App/工作区。
+  useSyncExternalStore(subscribeUiConfig, currentUiConfigRevision, currentUiConfigRevision);
   const accent = currentAccent();
   // chips 选中/未选中的两态类（全部钮与工具钮共用同一套口径）
   const chipCls = (on: boolean) =>
@@ -1232,20 +1328,28 @@ export default function Board({
     const edge =
       theme === "dark" ? TOOL_BRAND_COLORS_DARK[s.agentType] : TOOL_BRAND_COLORS[s.agentType];
     const title = sessionTitle(s);
+    const selected = selectedSessionKey === boardSessionKey(s);
     return (
       <li
         key={`${s.agentType}-${s.id}`}
         data-testid={`session-${s.agentType}-${s.id}`}
         data-session-key={boardSessionKey(s)}
+        data-selected={selected ? "true" : "false"}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
         className={`relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
           accent === "edge" ? "pl-4" : ""
         } ${onOpenSession ? "cursor-pointer" : ""}`}
         style={{
-          borderColor:
-            accent === "tint" ? `color-mix(in srgb, ${edge} 28%, var(--cb))` : "var(--cb)",
-          background:
-            accent === "tint" ? `color-mix(in srgb, ${edge} 7%, var(--cbg))` : "var(--cbg)",
+          borderColor: selected
+            ? "var(--accent-edge)"
+            : accent === "tint"
+              ? `color-mix(in srgb, ${edge} 28%, var(--cb))`
+              : "var(--cb)",
+          background: selected
+            ? "var(--selected)"
+            : accent === "tint"
+              ? `color-mix(in srgb, ${edge} 7%, var(--cbg))`
+              : "var(--cbg)",
           boxShadow: "var(--sh)",
         }}
       >
@@ -1276,6 +1380,7 @@ export default function Board({
               : undefined
           }
           disabled={!onOpenSession}
+          aria-current={selected ? "page" : undefined}
           className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
         >
           {/* 右上角置顶+关闭两个动作：常规 2×32px，触屏 2×44px+2px gap=90px。
@@ -1322,15 +1427,22 @@ export default function Board({
     const meta = showProject && s.projectName ? `${tool} · ${s.projectName}` : tool;
     const title = sessionTitle(s);
     const openLabel = openSessionLabel(s);
+    const selected = selectedSessionKey === boardSessionKey(s);
     return (
       <li
         key={`${s.agentType}-${s.id}`}
         data-testid={`session-${s.agentType}-${s.id}`}
         data-session-key={boardSessionKey(s)}
+        data-selected={selected ? "true" : "false"}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
         className={`flex items-center gap-0.5 border-b border-[var(--stroke-subtle)] px-0.5 py-0.5 last:border-b-0 ${
           onOpenSession ? "cursor-pointer" : ""
         }`}
+        style={
+          selected
+            ? { background: "var(--selected)", boxShadow: "inset 2px 0 0 var(--accent-edge)" }
+            : undefined
+        }
       >
         <button
           type="button"
@@ -1345,6 +1457,7 @@ export default function Board({
           }
           disabled={!onOpenSession}
           aria-label={openLabel}
+          aria-current={selected ? "page" : undefined}
           title={openLabel}
           className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left ${
             onOpenSession ? "cursor-pointer" : ""
@@ -1629,8 +1742,8 @@ export default function Board({
       </header>
       {/* 标题行右端常驻 P8f 主题切换 + 提示音开关（不随 host 拉取成败进退）：
           图标 + 可达名描述「点下去切到什么」，aria-label 供测试与无障碍精确定位。
-          栏宽 < 480 时收为紧凑页头：标题单行、新建/历史只留图标、隐藏计数，
-          声音/主题/语言三个图标保持可达（ab/abc 的窄甲栏同样适用）。 */}
+          栏宽 < 480 时收为紧凑页头：标题单行、隐藏计数；新建/历史在桌面窄栏
+          保留短名称，窄视口才只留图标。声音/主题/语言三个图标保持可达。 */}
       <header
         className={
           compactHeader
@@ -1658,7 +1771,8 @@ export default function Board({
                 aria-label={i18n.t("mobile.board.createAria")}
                 title={i18n.t("mobile.board.createAria")}
               >
-                <Plus size={15} aria-hidden="true" />
+                <Plus size={15} aria-hidden="true" className="min-[480px]:hidden" />
+                <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.create")}</span>
               </button>
               <button
                 type="button"
@@ -1668,7 +1782,8 @@ export default function Board({
                 aria-label={i18n.t("mobile.board.historyAria")}
                 title={i18n.t("mobile.board.historyAria")}
               >
-                <Archive size={15} aria-hidden="true" />
+                <Archive size={15} aria-hidden="true" className="min-[480px]:hidden" />
+                <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.history")}</span>
               </button>
             </>
           ) : (
@@ -1889,15 +2004,19 @@ export default function Board({
       {/* 新建会话面板（Phase C C11）：全屏浮层。受管名单（P8d host 载荷）+ 安装探测
           名单（P1-9）与看板快照透传——done 后等新卡上板即以真实 Session 复用
           onOpenSession（App.setSelected）跳详情，不新造路由 */}
-      {createOpen && (
-        <CreateSessionSheet
-          enabledTools={enabledTools}
-          installedTools={installedTools}
-          boardSessions={data?.sessions ?? []}
-          hostName={host?.name ?? null}
-          onOpenSession={onOpenSession}
-          onClose={() => setCreateOpen(false)}
-        />
+      {(createOpen || createActive) && (
+        <div hidden={!createOpen}>
+          <CreateSessionSheet
+            enabledTools={enabledTools}
+            installedTools={installedTools}
+            boardSessions={data?.sessions ?? []}
+            hostName={host?.name ?? null}
+            hostId={host?.hostId ?? null}
+            onOpenSession={onOpenSession}
+            onActivityChange={setCreateActive}
+            onClose={() => setCreateOpen(false)}
+          />
+        </div>
       )}
     </div>
   );

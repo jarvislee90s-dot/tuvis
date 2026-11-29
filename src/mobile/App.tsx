@@ -11,6 +11,7 @@ import { Toaster, toast } from "sonner";
 import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft, Settings } from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
+import { sessionIdentityKey } from "./board-logic";
 import PairPage from "./PairPage";
 import RemoteSettings from "./RemoteSettings";
 import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
@@ -137,6 +138,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** T06 修复：发送区阻断/失败/结果未知（由 SessionDetail 的 composer 上报） */
   const [conversationAttention, setConversationAttention] = useState(false);
+  /** R08：创建请求跟踪归 App 所有，Sheet 开关/卸载不丢原请求；换主机立即作废。 */
+  const [createRequestActive, setCreateRequestActive] = useState(false);
   const workspaceGridRef = useRef<HTMLDivElement>(null);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
   const layoutTriggerRef = useRef<HTMLButtonElement>(null);
@@ -469,6 +472,7 @@ export default function App() {
    *  持有旧 store，迟到写入碰不到下一台主机。 */
   const resetWorkspaceForNewHost = useCallback(() => {
     setSelected(null);
+    setCreateRequestActive(false);
     setConversationAttention(false);
     setSettingsOpen(false);
     setHistoryOpen(false);
@@ -513,16 +517,18 @@ export default function App() {
     [resetWorkspaceForNewHost]
   );
   /** Board 的 /host 载荷到达（或身份变化）：切换到「origin + 指纹」的隔离 scope。
-   *  身份从非空变成另一个值 = 同一次页面生命周期内换了主机（防御性作废旧上下文）；
-   *  null→首个指纹是正常配对确认，不清任何东西（此时本就不该有选中）。
-   *  F05 修复轮 3：**主机身份确认不递增 pairing epoch**——首次 /host 晚到不得打断
-   *  正在进行的归档/SSE 收尾；代际只由 handleUnpaired 与真正的新配对 onPaired 推进。
+   *  null→首个指纹是正常配对确认，不打断正在进行的归档/SSE 收尾；
+   *  已确认的 A→B 则必须推进 pairing epoch 并作废旧上下文，阻止旧写回执落入 B。
    *  paired=false 期间忽略迟到响应（旧 Board 卸载竞态）。 */
   const handleHostIdentity = useCallback(
     (fingerprint: string) => {
       if (pairedRef.current === false) return;
       if (hostIdentityRef.current === fingerprint) return;
-      if (hostIdentityRef.current !== null) resetWorkspaceForNewHost();
+      if (hostIdentityRef.current !== null) {
+        // 首次身份确认不打断在途操作；已确认的 A→B 必须同时作废旧回执。
+        advancePairingEpoch();
+        resetWorkspaceForNewHost();
+      }
       hostIdentityRef.current = fingerprint;
       setHostIdentity(fingerprint);
       const hostScope = remotePreferencesHostScope(workspaceOrigin, fingerprint);
@@ -897,8 +903,11 @@ export default function App() {
                 onUnpaired={handleUnpaired}
                 onHostIdentity={handleHostIdentity}
                 onOpenSession={handleOpenSession}
+                selectedSessionKey={selected === null ? null : sessionIdentityKey(selected)}
                 onOpenHistory={onOpenHistory}
                 onSessionsChanged={handleSessionsChanged}
+                createRequestActive={createRequestActive}
+                onCreateRequestActiveChange={setCreateRequestActive}
               />
             </div>
             {/* 乙/丙：唯一 SessionDetail 实例（切会话才按 workspaceKey 重挂；
@@ -940,6 +949,7 @@ export default function App() {
           tier={layoutState.tier}
           onExit={() => setHistoryOpen(false)}
           onUnpaired={handleUnpaired}
+          hostId={hostIdentity}
         />
       )}
       {/* M5 P3-b：null（探测中）与 false（未配对）分診——探测期渲染连接指示器，

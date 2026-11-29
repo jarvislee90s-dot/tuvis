@@ -264,10 +264,13 @@ export function ArchiveWorkspace({
   tier,
   onExit,
   onUnpaired,
+  hostId = null,
 }: {
   tier: WidthTier;
   onExit: () => void;
   onUnpaired: (epoch: number) => void;
+  /** 只接受 App 已核对的主机身份；本组件不得独立换绑恢复目标。 */
+  hostId?: string | null;
 }) {
   const wide = tier >= 2;
   const [viewing, setViewing] = useState<ArchivedSession | null>(null);
@@ -355,6 +358,7 @@ export function ArchiveWorkspace({
               embedded
               active={viewing !== null}
               hostName={hostName}
+              hostId={hostId}
             />
           </div>
         )}

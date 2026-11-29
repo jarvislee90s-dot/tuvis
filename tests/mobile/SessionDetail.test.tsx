@@ -7,6 +7,7 @@ import SessionDetail, { isPlanPending } from "@/mobile/SessionDetail";
 import type { SessionFileEntry, SessionMessage, SessionModeView, SubagentView } from "@/mobile/api";
 import { BOOKMARK_COLORS, clearBookmarks, messageAnchor } from "@/mobile/bookmarks";
 import { MockEventSource } from "./eventSourceMock";
+import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
 import type { Session } from "@/types/session";
 import planPendingCases from "../fixtures/plan_pending_cases.json";
 
@@ -145,6 +146,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   routes = {};
+  resetSessionOptionOperationsForTests();
   // 书签 store 用例间隔离（模块级单例 + localStorage 镜像，不清理会串场——
   // 如上一个用例占用了某颜色，下一个用例的调色板里该色就变置灰不可点）
   clearBookmarks("sess-1");

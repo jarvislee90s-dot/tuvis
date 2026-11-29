@@ -206,6 +206,8 @@ export interface CodexQueueView {
   /** S2：打断后持久暂停状态（serde default 向后兼容；唯一解除出口 = /codex/queue/resume）。 */
   queuePaused?: boolean;
   queuePauseReason?: string | null;
+  /** 当前展示的最早暂停的稳定身份；恢复请求必须原样回传。旧后端缺省 = 不可定向恢复。 */
+  queuePauseToken?: string | null;
 }
 
 /** 「已进入桌面队列」发送回执 chip（MessageComposer 持有；actionId 是对账锚）。 */
@@ -271,6 +273,18 @@ export interface ProjectedArtifact {
   unavailableReason: string | null;
 }
 
+/** UI-A：canonical commandExecution 的安全结构化投影。字段值已经由服务端
+ *  脱敏/有界化；status 是 item 原始标量，不能映射成 Turn 成功。 */
+export interface ProjectedCommandExecution {
+  command: string | null;
+  cwd: string | null;
+  output: string | null;
+  status: string | null;
+  exitCode: number | null;
+  redacted: boolean;
+  truncated: boolean;
+}
+
 /** 投影消息（正文条目）。附件字段为兼容扩展：旧载荷缺省时由
  *  `asThreadProjection` 归一化为空数组/0/null，不崩溃。 */
 export interface ProjectedMessage {
@@ -288,6 +302,8 @@ export interface ProjectedMessage {
    *  换成 `sha256:<hex>` 摘要（按未知处理）。该字段不参与历史 token，缓存页可能
    *  保留旧状态——T16 消费时必须限定当前尾窗/新鲜帧，不得把缓存值当实时终态。 */
   turnStatus?: string | null;
+  /** UI-A：执行项安全结构；旧载荷/脏结构 → undefined，不以 text 猜参数或成功。 */
+  commandExecution?: ProjectedCommandExecution;
   /** 结构化附件；旧载荷缺省 → []。 */
   artifacts?: ProjectedArtifact[];
   /** 完整 canonical 回合的图片卡总数（尾窗裁剪不改变；UI 12 图限额另行展示）。 */
@@ -442,6 +458,11 @@ export interface PendingView {
   fileSummary?: string | null;
   permissionSummary: string | null;
   questions: QuestionView[];
+  /** UI-A：请求参数中稳定回合/item 身份；缺省或脏值 = 无归属，不从 requestKey 猜。 */
+  turnId?: string | null;
+  itemId?: string | null;
+  /** 同源 Turn 的原始状态；没有明确 turnId 时不单独给出。 */
+  turnStatus?: string | null;
 }
 
 /** 内容健康状态（2026-10-18 形态适配）：与写能力（availability）正交——
@@ -582,6 +603,51 @@ async function toApiError(path: string, r: Response): Promise<ApiError> {
  *  拿不到真值宁可报错也不把 loading/unsupported 冒充成 ready 空会话）。 */
 const CONTENT_STATES = new Set(["loading", "ready", "partial", "unsupported"]);
 
+function nonEmptyDtoString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function asCommandExecution(raw: unknown): ProjectedCommandExecution | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const nullableString = (input: unknown): input is string | null =>
+    input === null || typeof input === "string";
+  if (
+    !nullableString(value.command) ||
+    !nullableString(value.cwd) ||
+    !nullableString(value.output) ||
+    !nullableString(value.status) ||
+    !(
+      value.exitCode === null ||
+      (typeof value.exitCode === "number" && Number.isInteger(value.exitCode))
+    ) ||
+    typeof value.redacted !== "boolean" ||
+    typeof value.truncated !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    command: value.command,
+    cwd: value.cwd,
+    output: value.output,
+    status: value.status,
+    exitCode: value.exitCode as number | null,
+    redacted: value.redacted,
+    truncated: value.truncated,
+  };
+}
+
+function normalizePendingView(pending: PendingView): PendingView {
+  const turnId = nonEmptyDtoString(pending.turnId);
+  const itemId = nonEmptyDtoString(pending.itemId);
+  return {
+    ...pending,
+    turnId,
+    itemId,
+    turnStatus: turnId === undefined ? undefined : nonEmptyDtoString(pending.turnStatus),
+  };
+}
+
 /** 消息兼容归一化（2026-10-20 Task 3）：`turnId`/`turnStatus`/`artifacts`/
  *  `turnImageCount`/`omittedArtifactCount` 是兼容扩展，旧载荷缺省时补 null/[]/0；
  *  其他字段原样保留。缺省 ≠ 服务端省略：`omittedArtifactCount` 只由后端预算给出，
@@ -596,6 +662,7 @@ function normalizeProjectedMessage(message: ProjectedMessage): ProjectedMessage 
       typeof message.turnStatus === "string" && message.turnStatus.length > 0
         ? message.turnStatus
         : undefined,
+    commandExecution: asCommandExecution(message.commandExecution),
     artifacts: Array.isArray(message.artifacts) ? message.artifacts : [],
     turnImageCount:
       typeof message.turnImageCount === "number" && message.turnImageCount >= 0
@@ -782,6 +849,7 @@ function asThreadProjection(v: unknown): ThreadProjection {
     // 历史代际 token 是兼容扩展：旧载荷缺省补空串（服务端新载荷恒序列化）。
     historyToken: typeof p.historyToken === "string" ? p.historyToken : "",
     messages: p.messages.map(normalizeProjectedMessage),
+    pending: p.pending.map(normalizePendingView),
     // 探测事实（#172/T9a）：老后端不下发 → undefined；下发但形状脏 → 归一。
     // 归一放在守卫之后：投影的**主干**字段缺失仍然按残缺载荷报错（不拿半截 DTO
     // 渲染界面），而探测事实是**附加**只读字段，脏值只降级不致命。
@@ -1325,18 +1393,20 @@ export async function manualResumeCodexAction(
 }
 
 /**
- * 恢复被打断暂停的发送队列（S2：暂停的**唯一**解除出口；幂等——未暂停同样 200
- * `{ok, paused:false}`）。
+ * 恢复用户已核对的那条暂停（S2：暂停的**唯一**解除出口）。`pauseToken` 来自同一份
+ * 队列视图；目标被其他暂停替代时服务端 409，不得改清新暂停。无暂停的重复请求仍
+ * 幂等返回 200 `{ok, paused:false}`。
  */
 export async function resumeCodexQueue(
-  sessionId: string
+  sessionId: string,
+  pauseToken: string
 ): Promise<{ ok: boolean; paused: boolean }> {
   let r: Response;
   try {
     r = await fetch(CODEX_QUEUE_RESUME_PATH, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({ sessionId, pauseToken }),
     });
   } catch (e) {
     throw networkFail("codex/queue/resume", e);

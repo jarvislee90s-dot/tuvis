@@ -334,14 +334,20 @@ fn fixture() -> Fixture {
                 }
             })
         },
-        fresh_session_source: {
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
             Box::new(move || {
                 let list = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                SessionsResponse {
-                    total_count: list.len(),
-                    sessions: list,
-                    waiting_count: 0,
+                multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: SessionsResponse {
+                        total_count: list.len(),
+                        sessions: list,
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
                 }
             })
         },

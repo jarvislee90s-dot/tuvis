@@ -387,6 +387,14 @@ pub struct CodexQueueView {
         rename = "queuePauseReason"
     )]
     pub queue_pause_reason: Option<String>,
+    /// 用户当前核对的最早暂停的稳定身份（现有 pause_token）。恢复请求必须原样
+    /// 回传；老库 NULL 行/旧载荷缺省 = None，前端不得猜测清除任意暂停。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "queuePauseToken"
+    )]
+    pub queue_pause_token: Option<String>,
 }
 
 /// 官方 Desktop 持有租约：owner 身份随连接生命周期变化（spec F6），epoch 由
@@ -764,6 +772,23 @@ pub enum ContentState {
     Unsupported,
 }
 
+/// UI-A：canonical `commandExecution` 的安全结构化投影。只含命令、工作目录、
+/// 聚合输出、item 原始状态与退出码；不携带 processId/source/原始 action 等内部字段。
+/// `status` 不映射 Turn 成功；`durationMs` 语义未验，刻意不投影。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedCommandExecution {
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub output: Option<String>,
+    pub status: Option<String>,
+    pub exit_code: Option<i64>,
+    /// 任一文本字段发生敏感赋值脱敏即为 true（不说明脱敏原文）。
+    pub redacted: bool,
+    /// 任一文本字段超过服务端上限即为 true；正文已有显式截断标记。
+    pub truncated: bool,
+}
+
 /// 投影消息（正文条目）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -790,6 +815,9 @@ pub struct ProjectedMessage {
     /// 保留旧状态（T16 消费时必须定义新鲜度规则）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_status: Option<String>,
+    /// UI-A：`commandExecution` 的结构化安全内容；其它 item/旧载荷为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_execution: Option<ProjectedCommandExecution>,
     /// 结构化附件（每消息 ≤128；省略见 `omitted_artifact_count`）。
     #[serde(default)]
     pub artifacts: Vec<ProjectedArtifact>,
@@ -945,6 +973,14 @@ pub struct PendingView {
     #[serde(rename = "permissionSummary")]
     pub permission_summary: Option<String>,
     pub questions: Vec<QuestionView>,
+    /// UI-A：pending 请求 params 自带的稳定归属；缺失/空串 = None，不从 requestKey 猜。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// 与该 turnId 同源且无歧义的原始 Turn 状态；未知/冲突为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<String>,
 }
 
 /// 结构化问题（Plan blocking input）。`is_secret` 的回答不入审计/日志/错误文本。
@@ -1287,6 +1323,7 @@ mod tests {
             can_interrupt: false,
             queue_paused: false,
             queue_pause_reason: None,
+            queue_pause_token: None,
         };
         let v = serde_json::to_value(&view).unwrap();
         assert!(v["actions"][0]["actionId"].is_string());

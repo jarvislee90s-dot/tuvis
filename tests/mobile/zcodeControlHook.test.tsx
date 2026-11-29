@@ -1579,3 +1579,83 @@ describe("useZcodeControl：本地待发队列", () => {
     expect(result.current.localQueue?.version).toBe(3);
   });
 });
+
+describe("R10 ZCode 会话级共享写门与有序回读", () => {
+  it("两个独立 hook 实例的同会话第二写被 owner 拒绝，POST 只有一次", async () => {
+    const gate = deferred<Response>();
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") return gate.promise;
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const first = renderHook(() => useZcodeControl(SID));
+    const second = renderHook(() => useZcodeControl(SID));
+    await flush();
+    act(() => {
+      void first.result.current.submit(sendAction).catch(() => {});
+    });
+    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    act(() => {
+      void second.result.current.submit(sendAction).catch(() => {});
+    });
+    await flush();
+    expect(postedActions()).toHaveLength(1);
+    await act(async () => {
+      gate.resolve(
+        json({
+          actionId: postedActions()[0].actionId,
+          sessionId: SID,
+          generation: 3,
+          state: "accepted",
+          reasonCode: null,
+        } satisfies ActionReceipt)
+      );
+    });
+  });
+
+  it("旧 GET 在写确认后到达必须作废，owner 后续有序回读可落地", async () => {
+    const oldGet = deferred<Response>();
+    let sessionGets = 0;
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+        sessionGets += 1;
+        if (sessionGets === 2) return oldGet.promise;
+        if (sessionGets >= 3) return json(sessionView({ revision: 14 }));
+        return json(sessionView({ revision: 12 }));
+      }
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        return json({
+          actionId: body.actionId,
+          sessionId: SID,
+          generation: 3,
+          state: "accepted",
+          reasonCode: null,
+        } satisfies ActionReceipt);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const { result } = renderHook(() => useZcodeControl(SID));
+    await flush();
+    expect(result.current.session?.revision).toBe(12);
+    let oldRefresh!: Promise<SessionView | null>;
+    act(() => {
+      oldRefresh = result.current.refresh();
+    });
+    await waitFor(() => expect(sessionGets).toBe(2));
+    await act(async () => {
+      await result.current.submit(sendAction);
+    });
+    await act(async () => {
+      oldGet.resolve(json(sessionView({ revision: 13 })));
+    });
+    await oldRefresh;
+    expect(result.current.session?.revision).toBe(12);
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.session?.revision).toBe(14);
+  });
+});

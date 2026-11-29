@@ -198,6 +198,12 @@ function installFetch() {
         { status: 200 }
       );
     }
+    if (url.includes("/codex/queue/edit")) {
+      const body = JSON.parse(String(init?.body)) as { actionId: string };
+      return new Response(JSON.stringify({ actionId: body.actionId, text: "队列原文" }), {
+        status: 200,
+      });
+    }
     if (url.includes("/codex/queue")) {
       if (routes.queueFailAfterInitial && routes.queue?.length === 0) {
         return new Response(JSON.stringify({ error: "internal" }), { status: 500 });
@@ -1935,6 +1941,30 @@ describe("queue resolution reason", () => {
       expect(prioritizeBodies()).toHaveLength(1);
     }
   );
+
+  it("ui_b_edit_requires_confirmation_before_retract_when_draft_exists", async () => {
+    installFetch();
+    routes.queue = [
+      queueView([action({ actionId: "a1", position: 1, textPreview: "队列原文" })]),
+      queueView([]),
+    ];
+    const onEditDraft = vi.fn();
+    await renderAndExpand(<CodexQueuePanel sessionId="s1" hasDraft onEditDraft={onEditDraft} />);
+    const editCalls = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/codex/queue/edit"));
+
+    fireEvent.click(await screen.findByTestId("codex-queue-edit-a1"));
+    expect(await screen.findByTestId("codex-queue-edit-confirm-a1")).toBeTruthy();
+    expect(editCalls()).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("codex-queue-edit-confirm-cancel-a1"));
+    expect(editCalls()).toHaveLength(0);
+    expect(onEditDraft).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("codex-queue-edit-a1"));
+    fireEvent.click(await screen.findByTestId("codex-queue-edit-confirm-yes-a1"));
+    await waitFor(() => expect(editCalls()).toHaveLength(1));
+    expect(onEditDraft).toHaveBeenCalledWith({ sessionId: "s1", actionId: "a1", text: "队列原文" });
+  });
 
   it("queue_resolution_reason_double_click_posts_once", async () => {
     installFetch();

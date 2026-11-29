@@ -420,6 +420,12 @@ pub struct CreateTaskShared {
     pub session_id: Option<String>,
     /// 起窗后锚定的 TUI pid
     pub spawned_pid: Option<u32>,
+    /// R08：数字 taskId 只是游标，必须同时匹配原请求与工具才可被查询认领。
+    pub request_id: Option<String>,
+    pub tool: Option<String>,
+    pub project_path: Option<String>,
+    /// true = 可能已起窗/写首句但结果未被权威确认，禁止普通重试。
+    pub uncertain: bool,
 }
 
 /// 远程新建会话任务簿 + create 域缝束（C6）。
@@ -508,6 +514,16 @@ impl CreateTaskHub {
     /// 单飞占位（原子）：无在飞任务时登记新任务并返回 id；有在飞（phase ≠
     /// done/failed）→ None。终态任务保留在账本（可查、不占额度）。
     pub fn reserve(&self) -> Option<u64> {
+        self.reserve_for(None, None, None)
+    }
+
+    /// 带原请求身份的单飞占位；旧测试/旧客户端经 [`reserve`] 保持原调用面。
+    pub fn reserve_for(
+        &self,
+        request_id: Option<String>,
+        tool: Option<String>,
+        project_path: Option<String>,
+    ) -> Option<u64> {
         let mut m = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if m.values().any(|t| t.phase != "done" && t.phase != "failed") {
             return None;
@@ -523,6 +539,10 @@ impl CreateTaskHub {
                 detail: None,
                 session_id: None,
                 spawned_pid: None,
+                request_id,
+                tool,
+                project_path,
+                uncertain: false,
             },
         );
         Some(id)
@@ -1103,7 +1123,7 @@ mod tests {
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),
@@ -1141,6 +1161,19 @@ mod tests {
 
     async fn body_string(b: axum::http::Response<Body>) -> String {
         String::from_utf8(b.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    /// 测试查询串的 UTF-8 percent-encoding（不新增 crate 依赖）。
+    fn query_encode_for_test(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
     }
 
     /// C6：create 缝束缺省测试装配（安装探测恒真 / pid 锚定即时 Ok(4242) / 物化
@@ -1282,8 +1315,45 @@ mod tests {
         cookie: Option<&str>,
         body: Option<&str>,
     ) -> axum::http::Request<Body> {
+        let bound_body = body.map(|raw| {
+            if !uri.ends_with("/session-open") && !uri.ends_with("/session-create") {
+                return raw.to_string();
+            }
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return raw.to_string();
+            };
+            let Some(object) = value.as_object_mut() else {
+                return raw.to_string();
+            };
+            object
+                .entry("expectedHostId".to_string())
+                .or_insert_with(|| serde_json::json!("test-host-stable"));
+            if uri.ends_with("/session-create") {
+                static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let request_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                object.entry("requestId".to_string()).or_insert_with(|| {
+                    serde_json::json!(format!("test-create-request-{request_id}"))
+                });
+            }
+            if uri.ends_with("/session-open") {
+                let session_id = object
+                    .get("sessionId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let agent_type = match session_id {
+                    "sess_o" => "workbuddy",
+                    "dead-9" => "codex",
+                    _ => "claude",
+                };
+                object
+                    .entry("agentType".to_string())
+                    .or_insert_with(|| serde_json::json!(agent_type));
+            }
+            value.to_string()
+        });
         let mut b = axum::http::Request::builder().method(method).uri(uri);
-        if body.is_some() {
+        if bound_body.is_some() {
             b = b.header("content-type", "application/json");
         }
         if let Some(c) = cookie {
@@ -1294,8 +1364,8 @@ mod tests {
         b = b.extension(axum::extract::ConnectInfo(
             "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
         ));
-        b.body(match body {
-            Some(s) => Body::from(s.to_string()),
+        b.body(match bound_body {
+            Some(s) => Body::from(s),
             None => Body::empty(),
         })
         .unwrap()
@@ -7952,6 +8022,10 @@ mod tests {
     /// item 进入进程内强制 held；列表按 held 呈现；sweep/reconcile 不领取；
     /// 显式 retract 可清。
     #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
     async fn queue_held_double_persist_failure_forces_held_and_retract_clears() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn);
@@ -7984,8 +8058,8 @@ mod tests {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["status"], "queued", "FIRST session-send 回执：{v}");
         let id = v["itemId"].as_i64().unwrap();
-        assert_eq!(v["status"], "queued");
 
         // 运行中 claude + 无屏读 → Held(stop_unverifiable)；settle 写 held 失败、
         // 降级写 failed 也失败 → 强制 held + 明确错误
@@ -8056,6 +8130,121 @@ mod tests {
         let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
         let r = app
             .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(body_string(r).await.contains("\"ok\":true"));
+        assert!(
+            !crate::inject::queue::is_forced_held_item(&state, id),
+            "显式撤回必须清除强制 held"
+        );
+    }
+
+    /// 与上方 HTTP 全链用例共享同一故障形态，但直接持久化队首，避开仅负责
+    /// `/session-send` 的 routing 平台门。真实 jump / 列表 / sweep / reconcile /
+    /// retract 均经 HTTP 或生产队列入口执行，Linux 也必须实际跑完这些断言。
+    #[tokio::test]
+    async fn queue_held_double_persist_failure_jump_and_retract_linux_executable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_held
+             BEFORE UPDATE OF held_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'held blocked'); END;
+             CREATE TRIGGER block_failed
+             BEFORE UPDATE OF failed_reason ON inject_queue
+             BEGIN SELECT RAISE(ABORT, 'failed blocked'); END;",
+        )
+        .unwrap();
+        let store = crate::remote::pairing::DeviceStore::Owned(std::sync::Arc::new(
+            std::sync::Mutex::new(conn),
+        ));
+        let fake = FakeInjector::ok();
+        let state = inject_state_with_store(fake.clone(), store);
+        persist_named_device(&state, "mm", "测试设备");
+        let id = state.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_b",
+                "claude",
+                "mm",
+                "测试设备",
+                "双写失败保留",
+                1,
+            )
+        });
+        assert!(id > 0);
+        let app = router(state.clone());
+        let payload = serde_json::json!({
+            "sessionId": "sess_b",
+            "itemId": id,
+            "interruptConfirmed": true,
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=mm"),
+                Some(&payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(
+            v["status"], "unavailable",
+            "双写失败必须回可地址化 unavailable（R02 口径）：{body}"
+        );
+        assert_eq!(
+            v["reason"],
+            crate::inject::queue::HELD_REASON_HELD_PERSIST_FAILED,
+            "reason 必须为 held_persist_failed：{body}"
+        );
+        assert_eq!(v["itemId"], id, "回执必须指向被尝试的条目：{body}");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "零正文/零按键"
+        );
+        assert!(
+            crate::inject::queue::is_forced_held_item(&state, id),
+            "DB 双写失败后必须进入进程内强制 held"
+        );
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-queue?session_id=sess_b",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        assert!(body.contains("\"state\":\"held\""), "{body}");
+        assert!(body.contains("held_persist_failed"), "{body}");
+
+        crate::inject::queue::sweep_if_pending(&state);
+        crate::inject::queue::reconcile_once(&state);
+        assert!(
+            fake.recorded().is_empty(),
+            "强制 held 行不得被自动路径重新领取：{:?}",
+            fake.recorded()
+        );
+        assert!(crate::inject::queue::is_forced_held_item(&state, id));
+
+        let payload = serde_json::json!({ "sessionId": "sess_b", "itemId": id }).to_string();
+        let r = app
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-queue/retract",
@@ -14004,7 +14193,12 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "linux" },
+                    "enabledTools": ["claude", "codex", "workbuddy"]
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -14031,6 +14225,79 @@ mod tests {
         })
     }
 
+    /// R05：恢复动作同样先核对真实 hostId，错误主机不得调用恢复 spawner。
+    #[tokio::test]
+    async fn r05_open_rejects_confirmed_host_mismatch_before_spawn() {
+        let spawner_rec = RecordingSpawner::new();
+        let mut state = open_state(spawner_rec.seam());
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .host_source = Box::new(|| {
+            serde_json::json!({
+                "host": { "hostId": "host-b-stable", "name": "same-name", "platform": "linux" },
+                "enabledTools": ["claude"]
+            })
+        });
+        persist_named_device(&state, "dev-r05-open", "手机R05");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=dev-r05-open"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_m",
+                        "expectedHostId": "host-a-stable",
+                        "agentType": "claude"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(
+            spawner_rec.recorded().is_empty(),
+            "host 不匹配时恢复 spawn 必须为零"
+        );
+    }
+
+    #[tokio::test]
+    async fn r05_open_missing_host_or_tool_identity_fails_closed_before_spawn() {
+        let spawner_rec = RecordingSpawner::new();
+        let mut missing_host = open_state(spawner_rec.seam());
+        std::sync::Arc::get_mut(&mut missing_host)
+            .expect("独占 state")
+            .host_source = Box::new(|| serde_json::Value::Null);
+        persist_named_device(&missing_host, "dev-r05-missing-host", "手机R05");
+        let response = router(missing_host)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=dev-r05-missing-host"),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"","agentType":""}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+
+        let valid_host = open_state(spawner_rec.seam());
+        persist_named_device(&valid_host, "dev-r05-missing-tool", "手机R05");
+        let response = router(valid_host)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open",
+                Some("mam_device=dev-r05-missing-tool"),
+                Some(
+                    r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":""}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(spawner_rec.recorded().is_empty());
+    }
+
     /// 一键 resume 出手：200 opening + no-store + spawner 收到命令表产物 +
     /// 审计 action=open result=ok；无 cookie → 403（PIN gate 照旧覆盖）
     #[tokio::test]
@@ -14050,7 +14317,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 None,
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14066,7 +14333,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14131,7 +14398,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_n"}"#),
+                Some(r#"{"sessionId":"sess_n","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14171,7 +14438,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14226,7 +14493,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14265,7 +14532,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_o"}"#),
+                Some(r#"{"sessionId":"sess_o","expectedHostId":"test-host-stable","agentType":"workbuddy"}"#),
             ))
             .await
             .unwrap();
@@ -14290,7 +14557,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_zzz"}"#),
+                Some(r#"{"sessionId":"sess_zzz","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14329,7 +14596,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14387,7 +14654,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-open",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m"}"#),
+                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
             .await
             .unwrap();
@@ -14908,7 +15175,7 @@ mod tests {
                     "POST",
                     "/m/api/v1/session-close",
                     Some("mam_device=bh"),
-                    Some(r#"{"sessionId":"ghost"}"#),
+                    Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
                 .await
                 .unwrap();
@@ -15228,7 +15495,7 @@ mod tests {
                     "POST",
                     "/m/api/v1/session-open",
                     Some("mam_device=arch"),
-                    Some(r#"{"sessionId":"dead-9"}"#),
+                    Some(r#"{"sessionId":"dead-9","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
                 .await
                 .unwrap();
@@ -15253,7 +15520,7 @@ mod tests {
                     "POST",
                     "/m/api/v1/session-open",
                     Some("mam_device=arch"),
-                    Some(r#"{"sessionId":"ghost"}"#),
+                    Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
                 .await
                 .unwrap();
@@ -17572,6 +17839,12 @@ mod tests {
         sessions: Vec<crate::session::Session>,
         archive: Vec<crate::database::SessionArchiveRow>,
     ) -> Arc<RemoteState> {
+        let mut host = host;
+        if let Some(host_object) = host.get_mut("host").and_then(|value| value.as_object_mut()) {
+            host_object
+                .entry("hostId".to_string())
+                .or_insert_with(|| serde_json::json!("test-host-stable"));
+        }
         let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<String>>>> =
             std::sync::Arc::new(std::sync::Mutex::new(screens.into()));
         let q = queue.clone();
@@ -17634,7 +17907,7 @@ mod tests {
     /// 缺省 host 载荷（enabledTools 含 claude——合法用例的工具门放行形态）
     fn create_host_default() -> serde_json::Value {
         serde_json::json!({
-            "host": { "name": "test-host", "platform": "windows", "version": "0.0.0-test" },
+            "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "windows", "version": "0.0.0-test" },
             "enabledTools": ["claude"]
         })
     }
@@ -17657,6 +17930,511 @@ mod tests {
         state
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 100))
+    }
+
+    /// R05：A 的核对确认到达实际 B 时，必须在 mkdir / spawn / 首句之前拒绝。
+    #[tokio::test]
+    async fn r05_create_rejects_confirmed_host_mismatch_before_side_effects() {
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            serde_json::json!({
+                "host": { "hostId": "host-b-stable", "name": "same-name", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-r05-create", "手机R05");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r05-host-mismatch-must-not-exist");
+        let _ = std::fs::remove_dir_all(&target);
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r05-create"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": target.display().to_string(),
+                        "expectedHostId": "host-a-stable"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(!target.exists(), "host 不匹配时 mkdir 必须为零");
+    }
+
+    /// R08：持久 requestId 才拥有原创建；重启复用数字 taskId 不得再 spawn 或误认领。
+    #[tokio::test]
+    async fn r08_create_request_id_survives_restart_without_duplicate_side_effects() {
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sess-r08-original".to_string()]
+        })));
+        let host = serde_json::json!({
+            "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+            "enabledTools": ["claude"]
+        });
+        let mut state = create_state(
+            hub,
+            FakeInjector::ok(),
+            vec![
+                vec!["manual mode on · ? for shortcuts".to_string()],
+                vec!["manual mode on · ? for shortcuts".to_string()],
+            ],
+            host.clone(),
+            vec![],
+            vec![],
+        );
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-r08", "手机R08");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r08-original-request");
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": target.display().to_string(),
+            "firstMessage": "hello-r08",
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-original"
+        })
+        .to_string();
+        let first = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let accepted: serde_json::Value = serde_json::from_str(&body_string(first).await).unwrap();
+        assert_eq!(accepted["requestId"], "req-r08-original");
+        wait_terminal(state.create_hub.as_ref(), 1);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut restarted = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            host,
+            vec![],
+            vec![],
+        );
+        let restart_spawn_count = spawned.clone();
+        let restarted_mut = std::sync::Arc::get_mut(&mut restarted).expect("独占 restarted");
+        restarted_mut.store = state.store.clone();
+        restarted_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                restart_spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        let replay = router(restarted.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replayed: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replayed["requestId"], "req-r08-original");
+        assert_eq!(replayed["taskId"], accepted["taskId"]);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 宿主重启后复用数字 1 给另一请求；原 requestId 仍只能读原账本。
+        assert_eq!(
+            restarted.create_hub.reserve_for(
+                Some("req-r08-new-owner".into()),
+                Some("codex".into()),
+                Some("/tmp/new-owner".into())
+            ),
+            Some(1)
+        );
+        let status = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 200);
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["requestId"], "req-r08-original");
+        assert_eq!(status["sessionId"], "sess-r08-original");
+
+        let wrong_tool = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=codex&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_tool.status(), 404, "同 requestId 错工具不得认领");
+        let wrong_path = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-r08-stable&tool=claude&projectPath=%2Ftmp%2Fother",
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_path.status(), 404, "同 requestId 错目录不得认领");
+        let wrong_host = router(restarted)
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-r08-original&expectedHostId=host-other&tool=claude&projectPath={}",
+                    query_encode_for_test(target.to_string_lossy().as_ref())
+                ),
+                Some("mam_device=dev-r08"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_host.status(), 409, "同 requestId 错主机不得认领");
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[tokio::test]
+    async fn r08_concurrent_replay_reserves_and_persists_once() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sess-r08-concurrent".to_string()]
+        })));
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec!["manual mode on · ? for shortcuts".to_string()],
+                vec!["manual mode on · ? for shortcuts".to_string()],
+            ],
+            serde_json::json!({
+                "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_scan = entered.clone();
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_scan = release.clone();
+        let state_mut = std::sync::Arc::get_mut(&mut state).expect("独占 state");
+        state_mut.fresh_session_snapshot = Box::new(move || {
+            if entered_scan.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                while !release_scan.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            })
+        });
+        state_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        persist_named_device(&state, "dev-r08-concurrent", "手机R08");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("r08-concurrent-request");
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": target.display().to_string(),
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-concurrent"
+        })
+        .to_string();
+        let first = tokio::spawn(router(state.clone()).oneshot(req(
+            "POST",
+            "/m/api/v1/session-create",
+            Some("mam_device=dev-r08-concurrent"),
+            Some(&body),
+        )));
+        for _ in 0..100 {
+            if entered.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second = tokio::spawn(router(state.clone()).oneshot(req(
+            "POST",
+            "/m/api/v1/session-create",
+            Some("mam_device=dev-r08-concurrent"),
+            Some(&body),
+        )));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "第二请求不得越过原请求查账/占位临界区"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(second.status(), 200);
+        let first: serde_json::Value = serde_json::from_str(&body_string(first).await).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&body_string(second).await).unwrap();
+        assert_eq!(first["taskId"], second["taskId"]);
+        assert_eq!(first["requestId"], "req-r08-concurrent");
+        wait_terminal(hub.as_ref(), 1);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[tokio::test]
+    async fn r08_panic_after_spawn_is_persistent_unknown_and_replay_does_not_respawn() {
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hub = CreateTaskHub::stub();
+        hub.pid_finder = Box::new(|_, _| panic!("R08 forced panic after terminal spawn"));
+        let hub = std::sync::Arc::new(hub);
+        let host = serde_json::json!({
+            "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+            "enabledTools": ["claude"]
+        });
+        let mut state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![],
+            host.clone(),
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawned.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-r08-panic", "手机R08");
+        let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
+        let dir = td.path().join("panic").to_string_lossy().to_string();
+        let body = serde_json::json!({
+            "tool": "claude",
+            "projectPath": dir,
+            "firstMessage": "panic-must-not-retry",
+            "expectedHostId": "host-r08-stable",
+            "requestId": "req-r08-panic"
+        })
+        .to_string();
+        let accepted = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08-panic"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), 200);
+        let accepted: serde_json::Value =
+            serde_json::from_str(&body_string(accepted).await).unwrap();
+
+        // 等 Tokio watcher 接收 JoinError；同步 wait_terminal 会挡住 current_thread 调度。
+        let mut task = None;
+        for _ in 0..300 {
+            if let Some(current) = hub.snapshot(1).filter(|task| task.phase == "failed") {
+                task = Some(current);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let task = task.expect("panic watcher 必须收口原任务");
+        assert!(task.uncertain, "已 spawn 后 panic 只能结果待核对");
+        assert!(task
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("结果待核对"));
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let status_query = format!(
+            "/m/api/v1/session-create/status?requestId=req-r08-panic&expectedHostId=host-r08-stable&tool=claude&projectPath={}",
+            query_encode_for_test(&dir)
+        );
+        let status = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &status_query,
+                Some("mam_device=dev-r08-panic"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["uncertain"], true, "{status}");
+
+        // 同一持久库、空内存任务簿模拟重启：不得靠旧内存相位才看到 unknown。
+        let mut restarted = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            host,
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawned.clone();
+        let restarted_mut = std::sync::Arc::get_mut(&mut restarted).expect("独占 restarted");
+        restarted_mut.store = state.store.clone();
+        restarted_mut.resume_spawner =
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        let persisted = router(restarted.clone())
+            .oneshot(req(
+                "GET",
+                &status_query,
+                Some("mam_device=dev-r08-panic"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&body_string(persisted).await).unwrap();
+        assert_eq!(persisted["phase"], "failed");
+        assert_eq!(persisted["uncertain"], true, "{persisted}");
+        assert!(persisted["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("结果待核对"));
+
+        // 客户端拿到 unknown 后不得普通重试；即便原请求因响应丢失而重放，也只能回原账。
+        let replay = router(restarted)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-r08-panic"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replayed: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replayed["requestId"], accepted["requestId"]);
+        assert_eq!(replayed["taskId"], accepted["taskId"]);
+        assert_eq!(
+            spawned.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "panic 后原请求重放不得再次 spawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn r08_restarted_nonterminal_request_is_unknown_not_reused_live_task() {
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let state = create_state(
+            hub.clone(),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            serde_json::json!({
+                "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
+                "enabledTools": ["claude"]
+            }),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-r08-restart", "手机R08");
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-r08-restart",
+                &serde_json::json!({
+                    "request_id": "req-r08-restart",
+                    "task_id": 1,
+                    "host_id": "host-r08-stable",
+                    "tool": "claude",
+                    "project_path": "/tmp/original",
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "waiting_materialize",
+                    "detail": null,
+                    "session_id": null,
+                    "spawned_pid": 4242
+                })
+                .to_string(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            hub.reserve_for(
+                Some("req-new-owner".into()),
+                Some("claude".into()),
+                Some("/tmp/new-owner".into())
+            ),
+            Some(1)
+        );
+        hub.update(1, |task| {
+            task.phase = "done".into();
+            task.session_id = Some("sess-different-owner".into());
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?requestId=req-r08-restart&expectedHostId=host-r08-stable&tool=claude&projectPath=%2Ftmp%2Foriginal",
+                Some("mam_device=dev-r08-restart"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["phase"], "failed");
+        assert_eq!(body["uncertain"], true);
+        assert_eq!(body["sessionId"], serde_json::Value::Null);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("结果待核对"),
+            "重启后原任务只能如实变成结果待核对：{body}"
+        );
+        let numeric = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-create/status?taskId=1",
+                Some("mam_device=dev-r08-restart"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(numeric.status(), 404, "数字同号新任务不得被旧客户端认领");
     }
 
     /// ① 校验链：非 ASCII 路径 400（reasonCode=non_ascii_path）+ trim 契约（合法
@@ -17682,8 +18460,13 @@ mod tests {
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6a"),
                 Some(
-                    &serde_json::json!({"tool": "claude", "projectPath": r"E:\项目\demo"})
-                        .to_string(),
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": r"E:\项目\demo",
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6a-non-ascii"
+                    })
+                    .to_string(),
                 ),
             ))
             .await
@@ -17716,7 +18499,9 @@ mod tests {
                 Some(
                     &serde_json::json!({
                         "tool": "claude",
-                        "projectPath": format!("  {}  ", target.display())
+                        "projectPath": format!("  {}  ", target.display()),
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6a-trim"
                     })
                     .to_string(),
                 ),
@@ -17797,7 +18582,9 @@ mod tests {
                 Some(
                     &serde_json::json!({
                         "tool": "claude",
-                        "projectPath": lnk.display().to_string()
+                        "projectPath": lnk.display().to_string(),
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-p12-junction"
                     })
                     .to_string(),
                 ),
@@ -17842,7 +18629,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6i1"),
-                Some(&serde_json::json!({"tool": "claude", "projectPath": bad_path}).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": bad_path,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6i1-blacklisted"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -17882,7 +18677,9 @@ mod tests {
                     &serde_json::json!({
                         "tool": "claude",
                         "projectPath": td.path().join("proj").to_string_lossy(),
-                        "firstMessage": oversized
+                        "firstMessage": oversized,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6f-first-message"
                     })
                     .to_string(),
                 ),
@@ -17904,8 +18701,13 @@ mod tests {
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6f"),
                 Some(
-                    &serde_json::json!({ "tool": "claude", "projectPath": oversized_path })
-                        .to_string(),
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": oversized_path,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6f-long-path"
+                    })
+                    .to_string(),
                 ),
             ))
             .await
@@ -17921,7 +18723,7 @@ mod tests {
     async fn create_tool_gate_requires_whitelist_enabled_and_installed() {
         // enabledTools 关（host_source 同源数据源）
         let host_off = serde_json::json!({
-            "host": { "name": "t", "platform": "windows", "version": "0" },
+            "host": { "hostId": "test-host-stable", "name": "t", "platform": "windows", "version": "0" },
             "enabledTools": []
         });
         let state = create_state(
@@ -17940,7 +18742,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b"),
-                Some(r#"{"tool":"claude","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"claude","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-disabled"}"#,
+                ),
             ))
             .await
             .unwrap();
@@ -17966,7 +18770,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b2"),
-                Some(r#"{"tool":"claude","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"claude","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-not-installed"}"#,
+                ),
             ))
             .await
             .unwrap();
@@ -17976,7 +18782,7 @@ mod tests {
 
         // 白名单外（workbuddy 不在 create 四家表）
         let host_wb = serde_json::json!({
-            "host": { "name": "t", "platform": "windows", "version": "0" },
+            "host": { "hostId": "test-host-stable", "name": "t", "platform": "windows", "version": "0" },
             "enabledTools": ["workbuddy"]
         });
         let state3 = create_state(
@@ -17993,7 +18799,9 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6b3"),
-                Some(r#"{"tool":"workbuddy","projectPath":"E:\\gate\\proj"}"#),
+                Some(
+                    r#"{"tool":"workbuddy","projectPath":"E:\\gate\\proj","expectedHostId":"test-host-stable","requestId":"req-c6b-not-whitelisted"}"#,
+                ),
             ))
             .await
             .unwrap();
@@ -18047,8 +18855,15 @@ mod tests {
         let td = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir_in");
         let dir = td.path().join("proj").to_string_lossy().to_string();
         let dir_other = td.path().join("other").to_string_lossy().to_string();
-        let payload =
-            |p: &str| serde_json::json!({ "tool": "claude", "projectPath": p }).to_string();
+        let payload = |p: &str, request_id: &str| {
+            serde_json::json!({
+                "tool": "claude",
+                "projectPath": p,
+                "expectedHostId": "test-host-stable",
+                "requestId": request_id
+            })
+            .to_string()
+        };
 
         let r = app
             .clone()
@@ -18056,7 +18871,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir)),
+                Some(&payload(&dir, "req-c6c-first")),
             ))
             .await
             .unwrap();
@@ -18080,7 +18895,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir_other)),
+                Some(&payload(&dir_other, "req-c6c-second")),
             ))
             .await
             .unwrap();
@@ -18092,6 +18907,7 @@ mod tests {
         let _ = release_tx.send(());
         let t = wait_terminal(&hub, 1);
         assert_eq!(t.phase, "failed");
+        assert!(t.uncertain, "物化超时可能已写首句，只能结果待核对");
         assert!(t.detail.as_deref().unwrap_or_default().contains("物化超时"));
 
         let r3 = app
@@ -18099,7 +18915,7 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6c"),
-                Some(&payload(&dir)),
+                Some(&payload(&dir, "req-c6c-third")),
             ))
             .await
             .unwrap();
@@ -18159,7 +18975,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6d"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6d-status"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -18169,8 +18993,9 @@ mod tests {
         let t = wait_terminal(&hub, 1);
         assert_eq!(t.phase, "done");
 
-        // 终态快照：sessionId = 物化回读、spawnedPid = 锚定假体 4242
-        let r = app
+        // 纯数字 taskId 不再是合法查询身份，即使当前内存中确有该任务。
+        let numeric = app
+            .clone()
             .oneshot(req(
                 "GET",
                 "/m/api/v1/session-create/status?taskId=1",
@@ -18179,11 +19004,32 @@ mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(numeric.status(), 404);
+
+        // 全绑定终态快照：requestId + host + tool + projectPath。
+        let request_id = v["requestId"].as_str().expect("受理必须返回原 requestId");
+        let r = app
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId={request_id}&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(&dir)
+                ),
+                Some("mam_device=dev-c6d"),
+                None,
+            ))
+            .await
+            .unwrap();
         assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["phase"], "done", "{v}");
-        assert_eq!(v["sessionId"], "sid-c6-ok", "{v}");
-        assert_eq!(v["spawnedPid"], 4242, "pid 锚定缝假体值透出：{v}");
+        let snapshot: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(snapshot["phase"], "done", "{snapshot}");
+        assert_eq!(snapshot["sessionId"], "sid-c6-ok", "{snapshot}");
+        assert_eq!(
+            snapshot["spawnedPid"], 4242,
+            "pid 锚定缝假体值透出：{snapshot}"
+        );
+        assert_eq!(snapshot["projectPath"], dir, "{snapshot}");
+        assert_eq!(snapshot["uncertain"], false, "{snapshot}");
     }
 
     /// ⑤ 审计三类行（内存库可查，设备名 = 发起设备 cookie 名）：
@@ -18221,7 +19067,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6e"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6e-success"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -18290,7 +19144,15 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-create",
                 Some("mam_device=dev-c6e2"),
-                Some(&serde_json::json!({ "tool": "claude", "projectPath": dir2 }).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir2,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c6e-failure"
+                    })
+                    .to_string(),
+                ),
             ))
             .await
             .unwrap();
@@ -18577,7 +19439,7 @@ mod tests {
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),
@@ -18748,7 +19610,7 @@ mod tests {
             screen_probe: std::sync::Arc::new(|_, _| None),
             host_source: Box::new(|| {
                 serde_json::json!({
-                    "host": { "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                    "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
                     "enabledTools": ["claude"]
                 })
             }),

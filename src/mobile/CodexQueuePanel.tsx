@@ -319,8 +319,11 @@ export default function CodexQueuePanel({
   onQueueStateChanged,
   turnControl,
   onEditDraft,
+  hasDraft = false,
 }: {
   onEditDraft?: (draft: { sessionId: string; actionId: string; text: string }) => void;
+  /** 当前 Composer 是否有正文或附件草稿；true 时必须先确认再执行撤回取回。 */
+  hasDraft?: boolean;
   sessionId: string;
   /** R11：外部刷新信号（单调递增 tick）。每次递增 → 去抖重拉一次队列视图；
    *  触发源：a) 投影跃迁（SessionDetail）；b) 发送入队回执（MessageComposer）。
@@ -344,6 +347,8 @@ export default function CodexQueuePanel({
   const [resumeBusy, setResumeBusy] = useState(false);
   /** T06：优先处理的确认臂（哪个 queued 行处于确认态；未确认不发任何请求） */
   const [prioritizeArmedId, setPrioritizeArmedId] = useState<string | null>(null);
+  /** 取回编辑的草稿冲突确认目标；确认前不得调用 editCodexQueueMessage。 */
+  const [editArmedId, setEditArmedId] = useState<string | null>(null);
   /** C04（队列展示收纳）：默认折叠成一行摘要；展开才渲染消息行/暂停说明/恢复/
    *  解除臂。收起只隐藏界面——armed 确认、在途操作、note 都保留在组件状态里，
    *  切换本身不触发任何请求、不清暂停。新消息入队只经 refreshSignal 更新计数。 */
@@ -438,6 +443,15 @@ export default function CodexQueuePanel({
     };
   }, [sessionId, load]);
 
+  useEffect(() => {
+    if (
+      editArmedId !== null &&
+      !view?.actions.some((action) => action.actionId === editArmedId && action.state === "queued")
+    ) {
+      setEditArmedId(null);
+    }
+  }, [view, editArmedId]);
+
   // R11 + C6：外部触发 → 去抖合并重拉（信号为 0 = 尚无外部触发，不拉）。
   // 去抖带 maxWait 上限：流式 revision 每 ~100ms 推进会不断重置去抖——自首个
   // 未处理触发起超过 QUEUE_REFRESH_MAX_WAIT_MS 即立即重拉（入队条目在明确上限
@@ -460,6 +474,8 @@ export default function CodexQueuePanel({
   }, [refreshSignal, load]);
 
   const edit = async (actionId: string) => {
+    const target = view?.actions.find((action) => action.actionId === actionId);
+    if (target?.state !== "queued" || (hasDraft && editArmedId !== actionId)) return;
     if (busyId !== null || forceBusy || prioritizeBusyId !== null) return;
     const sid = sessionId;
     setBusyId(actionId);
@@ -481,6 +497,14 @@ export default function CodexQueuePanel({
         await load();
       }
     }
+  };
+
+  const requestEdit = (actionId: string) => {
+    if (hasDraft) {
+      setEditArmedId(actionId);
+      return;
+    }
+    void edit(actionId);
   };
 
   const retract = useCallback(
@@ -548,14 +572,15 @@ export default function CodexQueuePanel({
     }
   }, [busyId, forceBusy, view, load]);
 
-  // S5：恢复被打断暂停的队列（唯一解除出口；幂等——未暂停同样 200 paused:false）。
-  // 成功/失败都重拉：暂停态以服务端为唯一权威。
+  // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
+  // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
-    if (resumeBusy) return;
+    const pauseToken = view?.queuePauseToken;
+    if (resumeBusy || !pauseToken) return;
     setResumeBusy(true);
     setNote(null);
     try {
-      await resumeCodexQueue(sessionId);
+      await resumeCodexQueue(sessionId, pauseToken);
     } catch (e) {
       const message = e instanceof ApiError ? apiErrorReason(e) : String(e);
       setNote(i18n.t("mobile.codex.queue.resumeFailed", { message }));
@@ -565,7 +590,7 @@ export default function CodexQueuePanel({
       // F8：暂停解除 → 同页 composer 的 send-info（queuePaused）已过期，通知重拉
       onQueueStateChanged?.();
     }
-  }, [resumeBusy, sessionId, load, onQueueStateChanged]);
+  }, [resumeBusy, sessionId, view?.queuePauseToken, load, onQueueStateChanged]);
 
   // T06：已入队消息的显式优先处理（POST /codex/queue/prioritize，两步确认）——
   // 「插队」越队派发的是**原 queued 行**（原 actionId/原文/原 cmid；后端
@@ -790,7 +815,7 @@ export default function CodexQueuePanel({
                 <button
                   type="button"
                   data-testid="codex-queue-resume"
-                  disabled={resumeBusy || forceBusy}
+                  disabled={resumeBusy || forceBusy || !view.queuePauseToken}
                   onClick={() => {
                     void resumeQueue();
                   }}
@@ -916,7 +941,7 @@ export default function CodexQueuePanel({
                     data-testid={`codex-queue-edit-${a.actionId}`}
                     disabled={busyId !== null || forceBusy || prioritizeBusyId !== null}
                     onClick={() => {
-                      void edit(a.actionId);
+                      void requestEdit(a.actionId);
                     }}
                     className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
                   >
@@ -940,6 +965,38 @@ export default function CodexQueuePanel({
               </li>
             ))}
           </ul>
+          {editArmedId !== null && (
+            <div
+              role="alertdialog"
+              data-testid={`codex-queue-edit-confirm-${editArmedId}`}
+              aria-label={i18n.t("mobile.composer.queue.confirmAria")}
+              className="mt-1 flex w-full flex-wrap items-center gap-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-300"
+            >
+              <span>{i18n.t("mobile.composer.queue.editConfirmText")}</span>
+              <button
+                type="button"
+                data-testid={`codex-queue-edit-confirm-yes-${editArmedId}`}
+                disabled={busyId !== null || forceBusy || prioritizeBusyId !== null}
+                onClick={() => {
+                  const actionId = editArmedId;
+                  setEditArmedId(null);
+                  void edit(actionId);
+                }}
+                className="rounded-full bg-amber-600 px-2 py-0.5 font-semibold text-white disabled:opacity-40 dark:bg-amber-500"
+              >
+                {i18n.t("mobile.composer.queue.editConfirmAction")}
+              </button>
+              <button
+                type="button"
+                data-testid={`codex-queue-edit-confirm-cancel-${editArmedId}`}
+                disabled={busyId !== null}
+                onClick={() => setEditArmedId(null)}
+                className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-[var(--tx)] disabled:opacity-40"
+              >
+                {i18n.t("mobile.composer.queue.cancel")}
+              </button>
+            </div>
+          )}
           {/* T06：优先处理确认臂（两步确认；文案按运行态分流——运行中披露停止风险，
           暂停空闲只确认越队；未确认不发任何请求） */}
           {(() => {

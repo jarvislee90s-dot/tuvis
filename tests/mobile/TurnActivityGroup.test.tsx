@@ -34,6 +34,8 @@ afterEach(() => {
 interface FixtureMessage extends TurnActivityMessage {
   content: string;
   collapsed: boolean;
+  id?: string;
+  commandExecution?: unknown;
 }
 
 function msg(
@@ -46,7 +48,10 @@ function msg(
     ts: 1000,
     content: overrides.kind,
     // 沿用 wire 默认：thinking / tool-call 折叠，tool-result 展开。
-    collapsed: overrides.kind === "thinking" || overrides.kind === "tool-call",
+    collapsed:
+      overrides.kind === "thinking" ||
+      overrides.kind === "tool-call" ||
+      overrides.kind === "commandExecution",
   };
   return {
     ...base,
@@ -63,6 +68,7 @@ function groupElement(
   return (
     <TurnActivityGroup
       sessionId="sess-1"
+      source={{ kind: "synthetic", contentState: "ready", stale: false }}
       messages={messages}
       durationByTurn={durationByTurn}
       renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
@@ -756,6 +762,201 @@ describe("TurnActivityGroup：摘要与批量操作（SYNTHETIC）", () => {
 });
 
 // ---------------------------------------------------------------------------
+// UI-A：Codex 生产资格与操作卡（DERIVED，不冒充真机）
+// ---------------------------------------------------------------------------
+
+describe("TurnActivityGroup：UI-A Codex 生产接线面", () => {
+  const source = {
+    kind: "codexDesktop",
+    contentState: "ready",
+    stale: false,
+    freshMessageIds: new Set(["u1", "exec1", "exec2", "exec3", "steer1", "a1"]),
+    freshTurnIds: new Set(["t"]),
+  } as const;
+
+  it("显式来源合格才折叠；未传来源时即便字段形似也保持逐工具", () => {
+    const messages = [
+      msg({ seq: 0, kind: "user", content: "无资格用户", turnId: "t", turnStatus: "completed" }),
+      msg({
+        seq: 1,
+        kind: "tool-call",
+        content: "无资格工具",
+        turnId: "t",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 2,
+        kind: "assistant",
+        content: "无资格正文",
+        turnId: "t",
+        turnStatus: "completed",
+      }),
+    ];
+    render(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        messages={messages}
+        renderBody={(message) => <span>{message.content}</span>}
+      />
+    );
+    expect(segmentToggles()).toHaveLength(0);
+    expect(screen.getByTestId("turn-activity-message-toggle-1")).toBeTruthy();
+  });
+
+  it("commandExecution 内外两层可开；steering、pending 和最终正文始终在外层之外", () => {
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        id: "u1",
+        kind: "userMessage",
+        role: "user",
+        content: "开始",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 1,
+        id: "exec1",
+        kind: "commandExecution",
+        content: "$ pnpm test\n输出",
+        turnId: "t",
+        turnStatus: "inProgress",
+        commandExecution: {
+          command: "pnpm test",
+          cwd: "/workspace",
+          output: "输出",
+          status: "inProgress",
+          exitCode: null,
+          redacted: false,
+          truncated: false,
+        },
+      }),
+      msg({
+        seq: 2,
+        id: "steer1",
+        kind: "steeringUserMessage",
+        role: "user",
+        content: "补充约束",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 3,
+        id: "a1",
+        kind: "agentMessage",
+        content: "最终交付",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+    ];
+    render(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        source={source}
+        messages={messages}
+        pending={[{ requestKey: "n:7", turnId: "t", itemId: "exec1" }]}
+        renderBody={(message) => <span>{message.content}</span>}
+        renderPending={(pending) => <button type="button">审批 {pending.requestKey}</button>}
+      />
+    );
+
+    expect(screen.getByText("补充约束")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "审批 n:7" })).toBeTruthy();
+    expect(screen.getByText("最终交付")).toBeTruthy();
+    expect(screen.queryByText(/\$ pnpm test/)).toBeNull();
+    fireEvent.click(segmentToggle("t", 1));
+    expect(screen.queryByText(/\$ pnpm test/)).toBeNull();
+    fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-t-1-0"));
+    expect(screen.getByText(/\$ pnpm test/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "审批 n:7" })).toBeTruthy();
+  });
+
+  it("pending 改变分段边界时，稳定 item 键保留原执行项的外层/内层开合", () => {
+    const execution = (seq: number, id: string, content: string): FixtureMessage =>
+      msg({
+        seq,
+        id,
+        kind: "commandExecution",
+        content,
+        turnId: "t",
+        turnStatus: "inProgress",
+        commandExecution: {
+          command: content,
+          cwd: "/workspace",
+          output: null,
+          status: "inProgress",
+          exitCode: null,
+          redacted: false,
+          truncated: false,
+        },
+      });
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        id: "u1",
+        kind: "userMessage",
+        role: "user",
+        content: "开始",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+      execution(1, "exec1", "one"),
+      execution(2, "exec2", "two"),
+      msg({
+        seq: 3,
+        id: "steer1",
+        kind: "steeringUserMessage",
+        role: "user",
+        content: "插话",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+      execution(4, "exec3", "three"),
+      msg({
+        seq: 5,
+        id: "a1",
+        kind: "agentMessage",
+        content: "正文",
+        turnId: "t",
+        turnStatus: "inProgress",
+      }),
+    ];
+    const element = (pending: { requestKey: string; turnId: string; itemId: string }[] = []) => (
+      <TurnActivityGroup
+        sessionId="sess-1"
+        source={source}
+        messages={messages}
+        pending={pending}
+        renderBody={(message) => <span>{message.content}</span>}
+        renderPending={(card) => <span>审批 {card.requestKey}</span>}
+      />
+    );
+    const view = render(element());
+    fireEvent.click(segmentToggle("t", 1));
+    fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-t-1-1"));
+    expect(screen.getByText("two")).toBeTruthy();
+    fireEvent.click(segmentToggle("t", 2));
+    fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-t-2-0"));
+    expect(screen.getByText("three")).toBeTruthy();
+    const exec3Key = segmentContainer("t", 2).getAttribute("data-segment-key");
+
+    view.rerender(element([{ requestKey: "n:7", turnId: "t", itemId: "exec1" }]));
+    expect(screen.getByText("审批 n:7")).toBeTruthy();
+    expect(segmentContainer("t", 3).getAttribute("data-segment-key")).toBe(exec3Key);
+    expect(segmentToggle("t", 3).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("three")).toBeTruthy();
+    fireEvent.click(segmentToggle("t", 2));
+    expect(screen.getByText("two")).toBeTruthy();
+
+    view.rerender(element());
+    expect(segmentToggle("t", 1).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("two")).toBeTruthy();
+    expect(segmentToggle("t", 2).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("three")).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 5. 英文复数（M5 补齐）
 // ---------------------------------------------------------------------------
 
@@ -815,9 +1016,9 @@ describe("TurnActivityGroup：英文计数复数（SYNTHETIC）", () => {
 // ---------------------------------------------------------------------------
 
 describe("TurnActivitySamples：开发样板", () => {
-  it("明确标注合成样例，并挂载生产组件", () => {
+  it("明确标注合成样例；未传来源资格时同样默认逐工具降级", () => {
     render(<TurnActivitySamples />);
     expect(screen.getByText("合成样例，非真实来源")).toBeTruthy();
-    expect(screen.getAllByTestId(/^turn-activity-segment-toggle-/).length).toBeGreaterThan(0);
+    expect(screen.queryAllByTestId(/^turn-activity-segment-toggle-/)).toHaveLength(0);
   });
 });

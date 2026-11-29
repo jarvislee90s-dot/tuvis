@@ -10,6 +10,7 @@ import {
   currentRemotePreferences,
   isRemotePreferencesPending,
   persistedRemotePreferences,
+  remotePreferencesKey,
   updateRemotePreferences,
 } from "./remote-preferences";
 
@@ -47,6 +48,7 @@ export function getInitialTheme(): Theme {
  * 来自 remote-preferences 的 host 槽位，但此入口绝不写偏好/旧镜像。
  */
 export function applyRemoteTheme(theme: Theme = currentRemotePreferences().theme): Theme {
+  syncUiConfigScope();
   const dark = theme === "dark";
   document.documentElement.classList.toggle("dark", dark);
   applyUiAttrs(dark);
@@ -95,6 +97,17 @@ export type NightSkin = (typeof NIGHT_SKINS)[number];
 export const PRODUCTION_SKINS: readonly (DaySkin | NightSkin)[] = [...DAY_SKINS, ...NIGHT_SKINS];
 
 const UI_KEY = "mam-ui-config";
+const PENDING_UI_CONFIG_SCOPE = "pending";
+
+/** 非主机的旧测试/兼容 scope 沿用原 key；真实 origin|hostId 使用独立槽位。 */
+function currentUiConfigScope(): string {
+  return isRemotePreferencesPending() ? PENDING_UI_CONFIG_SCOPE : remotePreferencesKey();
+}
+
+function mirrorKeyForScope(scope: string): string | null {
+  if (scope === PENDING_UI_CONFIG_SCOPE) return null;
+  return scope.includes("|") ? `${UI_KEY}:v2:${scope}` : UI_KEY;
+}
 
 /** 配置来源：host = 本会话服务器下发；mirror = 最近收到/镜像配置；default = 无配置 */
 export type UiConfigSource = "host" | "mirror" | "default";
@@ -102,6 +115,7 @@ export type UiConfigSource = "host" | "mirror" | "default";
 // 当前生效配置（null = 无配置 → data 属性缺省 = mobile.css 默认纸感对/标准/12px）
 let activeUiConfig: UiConfig | null = null;
 let activeUiConfigSource: UiConfigSource = "default";
+let activeUiConfigScope: string | null = null;
 
 /** UiConfig 变化订阅（设置页摘要需在 /ui-config 晚到后即时刷新，无需重开页面） */
 const uiConfigListeners = new Set<() => void>();
@@ -129,6 +143,7 @@ export function currentUiConfigRevision(): number {
 export function resetUiConfigForTests(): void {
   activeUiConfig = null;
   activeUiConfigSource = "default";
+  activeUiConfigScope = null;
   notifyUiConfigChange();
 }
 
@@ -136,8 +151,13 @@ export function resetUiConfigForTests(): void {
  *  后必须重跑——白天/夜间用的是配置里的两张不同皮肤表 */
 function applyUiAttrs(dark: boolean): void {
   const cfg = activeUiConfig;
-  if (!cfg) return;
   const el = document.documentElement;
+  if (!cfg) {
+    delete el.dataset.skin;
+    delete el.dataset.fontTheme;
+    delete el.dataset.radius;
+    return;
+  }
   el.dataset.skin = dark ? cfg.nightSkin : cfg.daySkin;
   el.dataset.fontTheme = cfg.font;
   el.dataset.radius = String(cfg.radius);
@@ -147,7 +167,10 @@ function applyUiAttrs(dark: boolean): void {
  *  Partial 校验：daySkin/nightSkin 缺失即视为无效（镜像不完整宁用默认，不猜） */
 function readSavedUiConfig(): UiConfig | null {
   try {
-    const raw = localStorage.getItem(UI_KEY);
+    const scope = activeUiConfigScope ?? currentUiConfigScope();
+    const key = mirrorKeyForScope(scope);
+    if (key === null) return null;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const v = JSON.parse(raw) as Partial<UiConfig>;
     if (typeof v.daySkin !== "string" || typeof v.nightSkin !== "string") return null;
@@ -163,6 +186,21 @@ function readSavedUiConfig(): UiConfig | null {
   }
 }
 
+/** scope 切换时先隔离 active 状态；只允许读取新 scope 自己的镜像。 */
+function syncUiConfigScope(): void {
+  const nextScope = currentUiConfigScope();
+  if (activeUiConfigScope === nextScope) return;
+  activeUiConfigScope = nextScope;
+  activeUiConfig = null;
+  activeUiConfigSource = "default";
+  const saved = readSavedUiConfig();
+  if (saved) {
+    activeUiConfig = saved;
+    activeUiConfigSource = "mirror";
+  }
+  notifyUiConfigChange();
+}
+
 /** 应用配置（服务器值或镜像）：写镜像 + 记 active + 按当前模式设属性。幂等。
  *  cfg=null（服务器 403/失败回退口径）：**不闪变不假清**——若本会话已应用过
  *  host/mirror 配置，保留同一 active 配置并把来源降为 mirror（屏幕继续用镜像
@@ -170,6 +208,7 @@ function readSavedUiConfig(): UiConfig | null {
  *  default。DOM data 属性一律保持现状。
  *  T07：内部区分来源（host / mirror），公开 applyUiConfig 语义不变（服务器值 = host）。 */
 function applyUiConfigInternal(cfg: UiConfig | null, source: UiConfigSource): void {
+  syncUiConfigScope();
   if (!cfg) {
     activeUiConfigSource = activeUiConfig !== null ? "mirror" : "default";
     notifyUiConfigChange();
@@ -178,7 +217,8 @@ function applyUiConfigInternal(cfg: UiConfig | null, source: UiConfigSource): vo
   activeUiConfig = cfg;
   activeUiConfigSource = source;
   try {
-    localStorage.setItem(UI_KEY, JSON.stringify(cfg));
+    const key = mirrorKeyForScope(currentUiConfigScope());
+    if (key !== null) localStorage.setItem(key, JSON.stringify(cfg));
   } catch {
     // 隐私模式/配额：持久化放弃，本会话仍生效（与主题 toggle 同口径）
   }
@@ -194,8 +234,15 @@ export function applyUiConfig(cfg: UiConfig | null): void {
 /** 初始应用：mobile.html 防闪脚本已按镜像先行（首帧前）；此处为权威应用点
  *  （与 applyInitialTheme 同刻执行），随后 main 流程用服务器值覆写 */
 export function applyInitialUiConfig(): void {
+  syncUiConfigScope();
+  // applyInitialTheme 可能已同步过同一 scope；镜像在其后写入时，初始化仍需读取。
+  // 只把实际存在的镜像标为 mirror；缺失时保持 active/null 与 default，不冒充主机下发。
   const saved = readSavedUiConfig();
-  if (saved) applyUiConfigInternal(saved, "mirror");
+  if (saved) {
+    applyUiConfigInternal(saved, "mirror");
+    return;
+  }
+  applyUiAttrs(document.documentElement.classList.contains("dark"));
 }
 
 /** 当前生效配置（只读访问；首次服务器值到达前可能来自镜像或为 null） */

@@ -3,14 +3,12 @@
 // 边界（spec §4 + T15 取证结论）：
 // - 只消费来源已提供的既有消息字段与调用方显式给出的可靠时长；不新增协议、
 //   不读颜色、不用时间/长度猜回合。
-// - 已知执行类消息（thinking / tool-call / tool-result）只有在「连续整段共享同一
-//   个非空 turnId，且该回合在可见窗口里以 user 开头」时才收进外层执行段；用户、
-//   计划、正文、审批/问答/未知类别、身份不可靠的条目一律原样可见。
-// - 真实审批 / 问答 / 子代理操作卡由调用方在消息流之外渲染（产品现有架构即如此）；
-//   本组件不吞未知类别，也不把等待、失败或阻断藏进收起段。
-// - **产品接入保持关闭**：T15 证据（docs/engineering/evidence/remote-web-turn-grouping.md）
-//   表明本轮没有任何来源同时满足稳定回合身份、可靠终态与充分内容归属。本组件只供
-//   开发样板与测试使用，直到逐来源补齐证据后再接产品。
+// - 已知执行类消息只有在显式来源合格、连续整段共享同一 turnId、回合起点和全部
+//   关键内容归属都明确时才收进外层；用户、插话、正文、pending、未知类别一律可见。
+// - UI-A：Codex commandExecution 必须有结构化 item；pending 以 turnId+itemId 落在
+//   对应项之后并成为分段边界。缺 id、partial/stale、未知 item/无归属卡均逐工具降级。
+// - `useCodexThread().turnActivity` 是生产接入口；本组件不再只供 Gallery。真实宿主
+//   不存在时只证明投影/组件契约，不宣称真机验收。
 import { useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -18,19 +16,31 @@ import {
   collapsedLabel,
   projectTurnActivity,
   turnActivityEntryKey,
+  turnActivityItemEntryKey,
   type TurnActivityBlockedStatus,
   type TurnActivityDurationSource,
   type TurnActivityMessage,
+  type TurnActivityPending,
+  type TurnActivitySource,
   type TurnActivitySegmentRow,
   type TurnActivityStatus,
 } from "./message-fold";
 
-export interface TurnActivityGroupProps<M extends TurnActivityMessage> {
+export interface TurnActivityGroupProps<
+  M extends TurnActivityMessage,
+  P extends TurnActivityPending = TurnActivityPending,
+> {
   /** 稳定会话身份（展开状态键的一部分；换会话必须换值）。 */
   sessionId: string;
   messages: readonly M[];
+  /** 生产来源资格；未传/非 ready/stale 时逐工具降级。 */
+  source?: TurnActivitySource;
+  /** 当前操作卡；按 turnId+itemId 插入对应执行项之后。 */
+  pending?: readonly P[];
   /** 正文渲染器：沿用调用方现有逐 kind 渲染（Markdown / 计划卡 / 工具参数）。 */
   renderBody: (message: M) => ReactNode;
+  /** 操作卡渲染器；缺省只显示 requestKey，调用方生产接入应提供既有交互卡。 */
+  renderPending?: (pending: P) => ReactNode;
   /** 调用方显式提供的可靠时长；缺失/非法 → 摘要省略时长（绝不用当前时间补）。 */
   durationByTurn?: TurnActivityDurationSource;
   className?: string;
@@ -49,28 +59,38 @@ function emptyOpenState(sessionId: string): OpenState {
   return { sessionId, segments: new Set(), entries: new Map() };
 }
 
+function messageDomId(message: TurnActivityMessage): string {
+  return message.id ?? String(message.seq ?? "unknown");
+}
+
 function segmentPrefixKey(status: TurnActivityStatus | null): string {
   if (status === "completed") return "mobile.turnActivity.worked";
   if (status === "inProgress") return "mobile.turnActivity.running";
   return "mobile.turnActivity.activity";
 }
 
-export default function TurnActivityGroup<M extends TurnActivityMessage>({
+export default function TurnActivityGroup<
+  M extends TurnActivityMessage,
+  P extends TurnActivityPending = TurnActivityPending,
+>({
   sessionId,
   messages,
+  source,
+  pending = [],
   renderBody,
+  renderPending,
   durationByTurn,
   className = "",
   testId = "turn-activity",
-}: TurnActivityGroupProps<M>) {
+}: TurnActivityGroupProps<M, P>) {
   const { t } = useTranslation();
   const [openState, setOpenState] = useState<OpenState>(() => emptyOpenState(sessionId));
   // 换会话即视为无手动态（不沿用上一会话的展开键）；不额外 setState，避免闪烁。
   const current = openState.sessionId === sessionId ? openState : emptyOpenState(sessionId);
 
   const projection = useMemo(
-    () => projectTurnActivity(sessionId, messages, { durationByTurn }),
-    [sessionId, messages, durationByTurn]
+    () => projectTurnActivity(sessionId, messages, { source, pending, durationByTurn }),
+    [sessionId, messages, source, pending, durationByTurn]
   );
   const segmentRows = useMemo(
     () => projection.rows.filter((row): row is TurnActivitySegmentRow<M> => row.type === "segment"),
@@ -213,6 +233,19 @@ export default function TurnActivityGroup<M extends TurnActivityMessage>({
             );
           }
 
+          if (row.type === "pending") {
+            return (
+              <div
+                key={row.key}
+                role="listitem"
+                data-testid={`turn-activity-pending-${row.pending.requestKey}`}
+                data-turn-id={row.turnId ?? undefined}
+              >
+                {renderPending ? renderPending(row.pending) : row.pending.requestKey}
+              </div>
+            );
+          }
+
           if (row.type === "message") {
             if (row.perToolFold) {
               return (
@@ -220,8 +253,8 @@ export default function TurnActivityGroup<M extends TurnActivityMessage>({
                   {renderFoldedMessage(
                     row.message,
                     row.key,
-                    `turn-activity-message-${row.message.seq}`,
-                    `turn-activity-message-toggle-${row.message.seq}`
+                    `turn-activity-message-${messageDomId(row.message)}`,
+                    `turn-activity-message-toggle-${messageDomId(row.message)}`
                   )}
                 </div>
               );
@@ -230,7 +263,7 @@ export default function TurnActivityGroup<M extends TurnActivityMessage>({
               <div
                 key={row.key}
                 role="listitem"
-                data-testid={`turn-activity-message-${row.message.seq}`}
+                data-testid={`turn-activity-message-${messageDomId(row.message)}`}
                 data-kind={row.message.kind}
                 data-seq={row.message.seq}
               >
@@ -275,7 +308,10 @@ export default function TurnActivityGroup<M extends TurnActivityMessage>({
                   className="mt-1 space-y-1 pl-2"
                 >
                   {row.messages.map((message, entryIndex) => {
-                    const entryKey = turnActivityEntryKey(row.key, entryIndex);
+                    const entryKey =
+                      source?.kind === "codexDesktop" && message.id
+                        ? turnActivityItemEntryKey(row.sessionId, row.turnId, message.id)
+                        : turnActivityEntryKey(row.key, entryIndex);
                     const containerTestId = `turn-activity-entry-${row.turnId}-${row.segmentIndex}-${entryIndex}`;
                     const toggleTestId = `turn-activity-entry-toggle-${row.turnId}-${row.segmentIndex}-${entryIndex}`;
                     return renderFoldedMessage(message, entryKey, containerTestId, toggleTestId);

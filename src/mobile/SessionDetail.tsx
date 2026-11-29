@@ -37,6 +37,7 @@ import {
 import ApproveCard from "./ApproveCard";
 import PlanFeedbackBar from "./PlanFeedbackBar";
 import { collapsedLabel, isProcessKind } from "./message-fold";
+import TurnActivityGroup from "./TurnActivityGroup";
 import { useMessageRenderers } from "./message-render";
 import ModeBar, { type ModeBarReceipt } from "./ModeBar";
 import SubagentChips from "./SubagentChips";
@@ -54,6 +55,7 @@ import {
   fetchCodexAdaptStatus,
   updateCodexAdaptSettings,
   type CodexAsyncQuestionView,
+  type ProjectedMessage,
 } from "./codexIpcApi";
 import {
   groupIdentityKey,
@@ -704,11 +706,12 @@ export default function SessionDetail({
   }>(() => ({ sessionId: session.id, receipt: null, busy: false }));
   /** 旧条成功回执 → 递增一次，通知已挂载的工具带重新 GET（写后读同步）。 */
   const [modeSyncTick, setModeSyncTick] = useState(0);
-  /** 上一次回执身份（去重 + 只对「新成功回执」触发同步，StrictMode 双跑也安全）。 */
+  /** 上一次回执身份（operationId 优先；旧载荷以 kind/text 兼容去重，StrictMode 双跑安全）。 */
   const lastModeReceiptRef = useRef<{
     sessionId: string;
     kind: ModeBarReceipt["kind"];
     text: string;
+    operationId?: number;
   } | null>(null);
   const currentModeReceiptReport =
     modeReceiptReport.sessionId === session.id
@@ -721,15 +724,18 @@ export default function SessionDetail({
       // null 不清会话级回执（旧条卸载/开始新切换都不代表上一回执失效）
       if (receipt === null) return;
       const previousReceipt = lastModeReceiptRef.current;
+      const operationId = (receipt as ModeBarReceipt & { operationId?: number }).operationId;
       const isNew =
         previousReceipt === null ||
         previousReceipt.sessionId !== session.id ||
-        previousReceipt.kind !== receipt.kind ||
-        previousReceipt.text !== receipt.text;
+        (operationId !== undefined
+          ? previousReceipt.operationId !== operationId
+          : previousReceipt.kind !== receipt.kind || previousReceipt.text !== receipt.text);
       lastModeReceiptRef.current = {
         sessionId: session.id,
         kind: receipt.kind,
         text: receipt.text,
+        operationId,
       };
       setModeReceiptReport((previous) => {
         if (
@@ -781,6 +787,8 @@ export default function SessionDetail({
   // 由 App 持有的 store 恢复；这里不再维护 per-session 的本地 map。
   const [editDrafts, setEditDrafts] = useState<ComposerDraftRequest[]>([]);
   const editDraft = editDrafts.find((draft) => draft.sessionId === session.id);
+  const [composerHasDraft, setComposerHasDraft] = useState(false);
+  useEffect(() => setComposerHasDraft(false), [session.id]);
   const enqueueEditDraft = useCallback((draft: ComposerDraftRequest) => {
     setEditDrafts((current) => [...current, draft]);
   }, []);
@@ -1226,6 +1234,55 @@ export default function SessionDetail({
     (codexState.availability === "controllable" ||
       codexState.availability === "send_only" ||
       codexState.availability === "read_only");
+  // 一次性归属在 effect 提交后写入，render 只读已提交状态；不在 render 中写 ref，
+  // 未提交的并发渲染不会污染后续 timeline/dock 归属。
+  const [pendingAssignments, setPendingAssignments] = useState<Record<string, "timeline" | "dock">>(
+    {}
+  );
+  useEffect(() => {
+    setPendingAssignments((current) => {
+      const next = { ...current };
+      let changed = false;
+      const messages = codex.turnActivity.messages;
+      for (const pending of inbox.pending) {
+        const assignmentKey = `${session.id}:${pending.requestKey}`;
+        if (next[assignmentKey] !== undefined) continue;
+        const exactMatches = messages.filter(
+          (message) => message.turnId === pending.turnId && message.id === pending.itemId
+        );
+        const allItemMatches = messages.filter((message) => message.id === pending.itemId);
+        next[assignmentKey] =
+          pending.turnId != null &&
+          pending.itemId != null &&
+          exactMatches.length === 1 &&
+          allItemMatches.length === 1
+            ? "timeline"
+            : "dock";
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [session.id, inbox.pending, codex.turnActivity.messages]);
+  const pendingTimelineKeys = useMemo(
+    () =>
+      new Set(
+        Object.entries(pendingAssignments).flatMap(([key, assignment]) =>
+          assignment === "timeline" ? [key.slice(session.id.length + 1)] : []
+        )
+      ),
+    [pendingAssignments]
+  );
+  const pendingForTimeline = useMemo(
+    () => inbox.pending.filter((pending) => pendingTimelineKeys.has(pending.requestKey)),
+    [inbox.pending, pendingTimelineKeys]
+  );
+  const pendingForDock = useMemo(
+    () =>
+      inbox.pending.filter(
+        (pending) => pendingAssignments[`${session.id}:${pending.requestKey}`] === "dock"
+      ),
+    [inbox.pending, pendingAssignments, session.id]
+  );
   // R07（能力事实同源 + 真实重连展示）：页面同版 `effectiveOperations` 是工具栏与
   // 适配详情**共同**的事实源。展示缓存按 `capabilityIdentity` 键控——同一完整目标
   // 在真实重连（stale、证据槽换代失配）期间沿用上次支持展示；identity 变化即清。
@@ -2604,7 +2661,7 @@ export default function SessionDetail({
           {/* 2026-10-28 用户裁决：只展示当前有效交互卡——当前可答组，或本机
               已发出过动作的待核对组；已答/无锚 unknown 不再有历史入口。 */}
           {codexProjectionActive && (
-            <div data-testid="codex-dock-cards" className="contents">
+            <div data-testid="codex-question-dock-cards" className="contents">
               {/* 2026-11-04：已收纳组恢复入口——收纳只隐藏本机展示，误点可撤销。 */}
               {inbox.archivedGroups.length > 0 && (
                 <button
@@ -2630,14 +2687,13 @@ export default function SessionDetail({
                   <span className="underline">{i18n.t("mobile.codex.async.restoreGroup")}</span>
                 </button>
               )}
-              {inbox.pending.map((p) => {
+              {pendingForDock.map((p) => {
                 const marker = pendingCollapseKey(p.requestKey, p.contextToken);
                 const collapsed = pendingIsCollapsed(p.requestKey, p.contextToken);
                 return (
                   <div
                     key={`codex-pending-${session.id}-${p.requestKey}`}
                     ref={(el) => {
-                      // T4-A：展开后焦点回该卡（最近一次展开的请求）。
                       if (el && justExpandedMarker.current === marker) {
                         justExpandedMarker.current = null;
                         el.focus();
@@ -2645,8 +2701,6 @@ export default function SessionDetail({
                     }}
                     tabIndex={-1}
                   >
-                    {/* T4-B：hidden 只切换可见性——卡片父子链稳定，同页收起/
-                        展开不重挂载（草稿、题号、在途状态保留）。 */}
                     <div hidden={collapsed}>
                       <PendingRequestCard
                         sessionId={session.id}
@@ -2664,7 +2718,6 @@ export default function SessionDetail({
                         type="button"
                         data-testid="codex-pending-local-restore"
                         ref={(el) => {
-                          // T4-A：收起后焦点移到可见的展开入口（不落在被隐藏节点上）。
                           if (el && justCollapsedMarker.current === marker) {
                             justCollapsedMarker.current = null;
                             el.focus();
@@ -2817,6 +2870,7 @@ export default function SessionDetail({
             refreshSignal={queueTick}
             onQueueStateChanged={bumpSendInfo}
             onEditDraft={enqueueEditDraft}
+            hasDraft={composerHasDraft}
             turnControl={appForm ? codexTurnControl : undefined}
           />
           {!codexProjectionActive && !isSummary && !appForm && (
@@ -2930,7 +2984,9 @@ export default function SessionDetail({
         sessionId={session.id}
         sessionLabel={session.title ?? session.projectName}
         draftText={workspaceState.draft}
+        draftVersion={workspaceState.draftVersion}
         onDraftTextChange={changeDraftText}
+        onClearSubmittedDraft={clearSubmittedDraft}
         onAttentionChange={setConversationAttention}
       />
     ) : (
@@ -2941,6 +2997,7 @@ export default function SessionDetail({
         draftVersion={workspaceState.draftVersion}
         onDraftTextChange={changeDraftText}
         onClearSubmittedDraft={clearSubmittedDraft}
+        onDraftPresenceChange={setComposerHasDraft}
         key={`composer-${session.id}`}
         session={session}
         onQueueChanged={bumpQueue}
@@ -2955,6 +3012,80 @@ export default function SessionDetail({
         sessionOptionsSyncSignal={modeSyncTick}
       />
     );
+
+  const renderCodexMessage = (m: ProjectedMessage): ReactNode => {
+    const ctx = artifactContexts.get(m.id);
+    const hasArtifacts = (m.artifacts?.length ?? 0) > 0;
+    const hasOmittedArtifacts = (m.omittedArtifactCount ?? 0) > 0;
+    const hasStructuredCommand = m.kind === "commandExecution" && m.commandExecution !== undefined;
+    const isUser = m.role === "user";
+    return (
+      <div
+        data-testid={`codex-msg-${m.id}`}
+        data-message-id={m.id}
+        data-role={m.role}
+        data-kind={m.kind}
+        className={`${isUser ? "flex flex-col items-end" : "flex flex-col items-start"} data-[jump-hit=true]:rounded-xl data-[jump-hit=true]:bg-amber-500/10 data-[jump-hit=true]:ring-2 data-[jump-hit=true]:ring-amber-500/70`}
+      >
+        {m.interactionAnswer ? (
+          <AnswerBubble answer={m.interactionAnswer} messageId={m.id} />
+        ) : null}
+        {!hasStructuredCommand && m.text !== "" && (
+          <div
+            className={
+              isUser
+                ? "max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2 text-sm text-[var(--tx)]"
+                : "max-w-[85%] rounded-2xl bg-[var(--cb)]/60 px-3 py-2 text-sm text-[var(--tx)]"
+            }
+          >
+            {m.role === "user" || m.role === "assistant" ? (
+              <div className="md-body">{renderMarkdown(m.text)}</div>
+            ) : (
+              <div className="whitespace-pre-wrap">{renderLinkifiedText(m.text)}</div>
+            )}
+          </div>
+        )}
+        {hasStructuredCommand && m.commandExecution !== undefined && (
+          <div
+            data-testid={`codex-command-${m.id}`}
+            className="mt-1 max-w-full rounded-lg border border-[var(--cb)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--tx)]"
+          >
+            {m.commandExecution.command !== null && (
+              <pre className="overflow-x-auto font-mono break-words whitespace-pre-wrap">
+                <code>{m.commandExecution.command}</code>
+              </pre>
+            )}
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[var(--mut)]">
+              {m.commandExecution.cwd !== null && <span>{m.commandExecution.cwd}</span>}
+              {m.commandExecution.status !== null && <span>{m.commandExecution.status}</span>}
+              {m.commandExecution.exitCode !== null && (
+                <span>exit {m.commandExecution.exitCode}</span>
+              )}
+            </div>
+            {m.commandExecution.output !== null && (
+              <pre
+                data-testid={`codex-command-output-${m.id}`}
+                className="mt-2 max-h-60 overflow-auto font-mono break-words whitespace-pre-wrap"
+              >
+                <code>{m.commandExecution.output}</code>
+              </pre>
+            )}
+          </div>
+        )}
+        {(hasArtifacts || hasOmittedArtifacts) && ctx !== undefined && (
+          <div className="mt-1 w-full">
+            <ProjectedArtifacts
+              message={m}
+              context={ctx}
+              openFile={openFile}
+              images={artifactImages}
+              onOpenFilePanel={showFilePanel}
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
 
   // 消息区（split 布局复用同一份 JSX）
   const messageArea = (
@@ -2987,74 +3118,71 @@ export default function SessionDetail({
                     : i18n.t("mobile.detail.stateUnsupported")}
               </p>
             )}
-          {codex.loadedMessages.length === 0 ? (
-            codexState.contentState === "ready" ? (
-              <p className="py-16 text-center text-sm text-[var(--mut)]">
-                {i18n.t("mobile.detail.noMessages")}
-              </p>
-            ) : null
-          ) : (
-            // 消息正文走既有 renderMarkdown / renderLinkifiedText：文件池已知路径
-            // 继续可点（不新增 basename 推断）；附件卡片复用同一个 openFile。
-            // 列表以 loadedMessages 为准（Task 5：尾窗 + 已合并更早页，最新在最后），
-            // 翻页合并后自然出现，不在这里另造无界「加载更多」循环（Task 7 拥有
-            // 有界查找，且 Task 5 没有终点信号）。
-            // 注意（Task 6 复审 I1）：split/split-h 与 fullscreen 是不同 React 子树，
-            // 切换布局会卸载并重建本消息列——图片资源随之释放并在重建后重新读取，
-            // FilePreview 也会重挂载再读一次。这是既有布局结构的行为，本任务按
-            // 「沿用现状」保留；消除需布局级提升资源，已登记为后续项。
-            <ul className="space-y-2 pb-4">
-              {codex.loadedMessages.map((m) => {
-                const ctx = artifactContexts.get(m.id);
-                const hasArtifacts = (m.artifacts?.length ?? 0) > 0;
-                // 服务端预算可能把附件全部省略：此时仍需渲染消息级提示（组件内判空）
-                const hasOmittedArtifacts = (m.omittedArtifactCount ?? 0) > 0;
-                const isUser = m.role === "user";
-                return (
-                  <li
-                    key={m.id}
-                    data-testid={`codex-msg-${m.id}`}
-                    data-message-id={m.id}
-                    data-role={m.role}
-                    data-kind={m.kind}
-                    className={`${
-                      isUser ? "flex flex-col items-end" : "flex flex-col items-start"
-                    } data-[jump-hit=true]:rounded-xl data-[jump-hit=true]:bg-amber-500/10 data-[jump-hit=true]:ring-2 data-[jump-hit=true]:ring-amber-500/70`}
-                  >
-                    {m.interactionAnswer ? (
-                      <AnswerBubble answer={m.interactionAnswer} messageId={m.id} />
-                    ) : null}
-                    {m.text !== "" && (
-                      <div
-                        className={
-                          isUser
-                            ? "max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2 text-sm text-[var(--tx)]"
-                            : "max-w-[85%] rounded-2xl bg-[var(--cb)]/60 px-3 py-2 text-sm text-[var(--tx)]"
+          {codex.loadedMessages.length === 0 &&
+          codexState.contentState === "ready" &&
+          inbox.pending.length === 0 ? (
+            <p className="py-16 text-center text-sm text-[var(--mut)]">
+              {i18n.t("mobile.detail.noMessages")}
+            </p>
+          ) : null}
+          <TurnActivityGroup
+            sessionId={session.id}
+            messages={codex.turnActivity.messages}
+            source={codex.turnActivity.source}
+            // 所有 pending 都归入同一个持久子树：空窗不搬家、requestKey 不重复，
+            // 未归属/降级卡也保持可见并保留跳过/恢复与草稿状态。
+            pending={pendingForTimeline}
+            renderBody={renderCodexMessage}
+            renderPending={(pending) => {
+              const marker = pendingCollapseKey(pending.requestKey, pending.contextToken);
+              const collapsed = pendingIsCollapsed(pending.requestKey, pending.contextToken);
+              return (
+                <div
+                  ref={(el) => {
+                    if (el && justExpandedMarker.current === marker) {
+                      justExpandedMarker.current = null;
+                      el.focus();
+                    }
+                  }}
+                  tabIndex={-1}
+                >
+                  <div hidden={collapsed}>
+                    <PendingRequestCard
+                      sessionId={session.id}
+                      request={pending}
+                      writeLocked={codexState.stale}
+                      onLocalSkip={
+                        pending.kind === "user_input"
+                          ? () => pendingSkip(pending.requestKey, pending.contextToken)
+                          : undefined
+                      }
+                    />
+                  </div>
+                  {collapsed && (
+                    <button
+                      type="button"
+                      data-testid="codex-pending-local-restore"
+                      ref={(el) => {
+                        if (el && justCollapsedMarker.current === marker) {
+                          justCollapsedMarker.current = null;
+                          el.focus();
                         }
-                      >
-                        {m.role === "user" || m.role === "assistant" ? (
-                          <div className="md-body">{renderMarkdown(m.text)}</div>
-                        ) : (
-                          <div className="whitespace-pre-wrap">{renderLinkifiedText(m.text)}</div>
-                        )}
-                      </div>
-                    )}
-                    {(hasArtifacts || hasOmittedArtifacts) && ctx !== undefined && (
-                      <div className="mt-1 w-full">
-                        <ProjectedArtifacts
-                          message={m}
-                          context={ctx}
-                          openFile={openFile}
-                          images={artifactImages}
-                          onOpenFilePanel={showFilePanel}
-                        />
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+                      }}
+                      onClick={() => {
+                        justExpandedMarker.current = marker;
+                        pendingRestore(pending.requestKey, pending.contextToken);
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
+                    >
+                      <span>{i18n.t("mobile.codex.pending.localRestore")}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            }}
+            className="pb-4"
+            testId="codex-turn-activity"
+          />
         </div>
       )}
       {/* 总结模式提示行（Bug 8）：仅总结模式且有可折叠过程消息时出现。
@@ -3377,7 +3505,7 @@ export default function SessionDetail({
   // 外壳模式下对话子树**始终挂载**（hidden 只切可见性）——布局切换不重建
   // MessageScrollArea，T05 的滚动位置与草稿 DOM 不被分支交换吞掉。
   const conversationContent = (
-    <>
+    <div data-testid="codex-dock-cards" className="contents">
       {bookmarkBar}
       {/* Task 7 定位状态条（搜索/命中/未命中/失败；失败可重试、可返回原预览） */}
       {jumpBanner}
@@ -3404,7 +3532,7 @@ export default function SessionDetail({
           T7.2：ZCode 会话改挂统一控制面板（composerArea 的选择逻辑见其定义处）；
           非 ZCode 会话的 composer 不再接收 agentType（ZCode 分支已删除）。 */}
       {composerArea}
-    </>
+    </div>
   );
 
   /** 详情栏内容（预览未打开时为 null）。外壳与 legacy 分屏/全屏共用同一份结构：

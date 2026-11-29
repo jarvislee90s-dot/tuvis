@@ -145,6 +145,8 @@ interface MessageComposerProps {
   /** F04：条件清稿（参数 = 提交时冻结的草稿版本）。共享 store 在场时由 store
    *  现读现判（跨挂载保护）；未提供时退回组件内本地版本门（独立用法）。 */
   onClearSubmittedDraft?: (submittedVersion: number) => void;
+  /** 上报正文或附件草稿是否存在，供 CodexQueuePanel 在撤回取回前保护现场。 */
+  onDraftPresenceChange?: (hasDraft: boolean) => void;
   /** 发送回执触发的队列刷新信号（2026-10-20 复审 P2）：本地队列可见性不依赖
    *  Desktop 必须产生新帧——queued / desktop_ipc 回执都会让队列视图变化。 */
   onQueueChanged?: () => void;
@@ -388,6 +390,11 @@ const FREETEXT_WITH_ATTACHMENT_RECEIPT = "mobile.composer.freetextWithAttachment
  *  （不足则全显）。仅用于展示；「修改」放回正文只剥签名、保留附件标记行。
  *  签名/附件正则与剥离占位逻辑单源于 ./messagePreview（P4 抽出，队列面板行预览
  *  共用同一份正则，两处口径不得漂移）。 */
+function queueItemNeedsReview(item: QueueItemView): boolean {
+  const state = item.state ?? "pending";
+  return state === "reserved" || state === "unknown" || item.reason === "sent_persist_failed";
+}
+
 function queueItemPreview(content: string): string {
   const body = previewBody(content);
   return body.length > PREVIEW_MAX_CHARS ? `${body.slice(0, PREVIEW_MAX_CHARS)}…` : body;
@@ -528,6 +535,7 @@ export default function MessageComposer({
   onDraftTextChange,
   draftVersion,
   onClearSubmittedDraft,
+  onDraftPresenceChange,
   showSessionOptions = false,
   onSessionOptionsAvailabilityChange,
   onSessionOptionsNoticeChange,
@@ -552,6 +560,15 @@ export default function MessageComposer({
    *  发送时仅 ready 的拼内联标记行，failed 不上送（用户裁决：不做通用美化，
    *  附件路径是给 agent 读的） */
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  useEffect(() => {
+    onDraftPresenceChange?.(text.trim() !== "" || attachments.length > 0);
+  }, [text, attachments, onDraftPresenceChange]);
+  useEffect(
+    () => () => {
+      onDraftPresenceChange?.(false);
+    },
+    [onDraftPresenceChange]
+  );
   /** 附件「?」说明展开态（2026-09-20 知情披露）：点开才显示，不平铺常驻 */
   const [attachHintOpen, setAttachHintOpen] = useState(false);
   /** 会话无项目目录（服务端 404 no_cwd 一次即知）：禁用上传钮（与 R5 禁用口径同源） */
@@ -576,6 +593,8 @@ export default function MessageComposer({
   /** F03：运行中「立即发送」的打断确认目标（null = 无待确认）。
    *  只有 running（processing/thinking/compacting）才置位；取消即清空、零请求。 */
   const [jumpConfirmItem, setJumpConfirmItem] = useState<QueueItemView | null>(null);
+  /** 取回编辑的草稿替换确认目标；确认前不得调用撤回。 */
+  const [recallConfirmItem, setRecallConfirmItem] = useState<QueueItemView | null>(null);
   /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
   const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
@@ -619,6 +638,8 @@ export default function MessageComposer({
     draftVersion: number;
     /** 组件本地草稿版本（正文 + 附件等本地变更；清附件用——附件不在共享 store） */
     localDraftVersion: number;
+    /** 本动作实际携带的附件身份（只按 ID 清理，不按名称或全量清空） */
+    attachmentIds: string[];
   } | null>(null);
   /** Q2：草稿版本号——用户编辑正文/附件即前移。后继实际提交的是原动作的原文，
    *  只有「发起人工继续后未再编辑」的草稿（= 仍是实际提交的那份）才允许被
@@ -643,6 +664,12 @@ export default function MessageComposer({
     },
     [onClearSubmittedDraft, setText]
   );
+  const clearSubmittedAttachments = useCallback((submittedIds: readonly string[]) => {
+    if (submittedIds.length === 0) return;
+    const submitted = new Set(submittedIds);
+    // 只清本动作实际携带的附件 ID；等待期新增、上传中或同名重加的新 ID 均保留。
+    setAttachments((current) => current.filter((attachment) => !submitted.has(attachment.id)));
+  }, []);
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
   const pendingEdit = onEditDraftConsumed
     ? editDraft?.sessionId === session.id && text.length > 0
@@ -687,10 +714,21 @@ export default function MessageComposer({
   // F03：确认框指向的条目若已离开队列（他端撤回/派发/轮询收敛）→ 收起悬空确认，
   // 绝不自动执行（与 QueuedMessageActions 的 pendingConfirm 清理同口径）
   useEffect(() => {
-    if (jumpConfirmItem !== null && !queueItems.some((i) => i.id === jumpConfirmItem.id)) {
+    const jumpCurrent = queueItems.find((item) => item.id === jumpConfirmItem?.id);
+    if (
+      jumpConfirmItem !== null &&
+      (jumpCurrent === undefined || queueItemNeedsReview(jumpCurrent))
+    ) {
       setJumpConfirmItem(null);
     }
-  }, [queueItems, jumpConfirmItem]);
+    const recallCurrent = queueItems.find((item) => item.id === recallConfirmItem?.id);
+    if (
+      recallConfirmItem !== null &&
+      (recallCurrent === undefined || queueItemNeedsReview(recallCurrent))
+    ) {
+      setRecallConfirmItem(null);
+    }
+  }, [queueItems, jumpConfirmItem, recallConfirmItem]);
   /** codexQueued 回执最近一次设置/更换的时刻（2026-10-22 复审 Important-1，与
    *  queueMutatedAtRef 同款 I1 时序防御）：忙线程连发时新 receipt 以新 actionId
    *  原子换入，此前发起的 /codex/queue tick 快照必不含新锚——若放行会把「刚入队」
@@ -1022,6 +1060,9 @@ export default function MessageComposer({
     // 计时器、转圈与回执槽（finally 一并承担所有出口的计时器清理）。
     // 附件标记行与 actionId 在点击时一次算定（handleSend 闭包已把 text/attachments
     // 定格在点击帧——与探测后计算逐字等价）。
+    const submittedAttachmentIds = attachments
+      .filter((a) => a.status === "ready" && a.path)
+      .map((a) => a.id);
     const markup = attachments
       .filter((a) => a.status === "ready" && a.path)
       .map((a) => (a.isImage ? `<image path="${a.path}">` : `<file path="${a.path}">`))
@@ -1088,6 +1129,7 @@ export default function MessageComposer({
           pairingEpoch: pairingEpochAtStart,
           draftVersion: submittedDraftVersion,
           localDraftVersion: localSubmittedDraftVersion,
+          attachmentIds: submittedAttachmentIds,
         };
       }, FRONT_DEADLINE_MS);
       deadlineTimerRef.current = { epoch: myEpoch, timer: myTimer };
@@ -1165,7 +1207,10 @@ export default function MessageComposer({
         if (staleEpoch() || stalePairing()) return;
         if (myExpired) {
           // F04 修复轮 1：晚到的真实成功（key_sent）仍条件清稿，其余一律不动
-          if (res.status === "key_sent") clearSubmittedDraftText(submittedDraftVersion);
+          if (res.status === "key_sent") {
+            clearSubmittedDraftText(submittedDraftVersion);
+            clearSubmittedAttachments(submittedAttachmentIds);
+          }
           return;
         }
         if (res.status === "key_sent") {
@@ -1179,6 +1224,7 @@ export default function MessageComposer({
           // 没发出去）。**不提供重试语义**（TUI 那份无法撤回，重按 = 重发）。
           // F04：条件清稿——只有草稿仍是本次提交的那份才清（等待期/重挂后的新稿保留）
           clearSubmittedDraftText(submittedDraftVersion);
+          clearSubmittedAttachments(submittedAttachmentIds);
           setReceipt(res.verified === true ? { kind: "delivered" } : { kind: "submitted" });
         } else {
           // failed：分诊与卡内同源——`aborted:true` 是阶段机中止（带段名，卡内
@@ -1212,25 +1258,28 @@ export default function MessageComposer({
         // 条件清稿（版本相等才清，等待期/重挂后的新稿保留）；UI 回执与待确认
         // 面板一律不动（面板是唯一呈现，迟到回执不得覆盖）。失败/未知/未送达
         // 不产生任何副作用。
-        if (isConfirmedSuccess(res)) clearSubmittedDraftText(submittedDraftVersion);
+        if (isConfirmedSuccess(res)) {
+          clearSubmittedDraftText(submittedDraftVersion);
+          clearSubmittedAttachments(submittedAttachmentIds);
+        }
         return;
       }
       if (res.status === "delivered") {
         // F04：成功清稿走版本门（提交后输入的新稿不被迟到回执清掉）；附件仍属
         // 本地态，成功即清（不受共享草稿版本影响）
         clearSubmittedDraftText(submittedDraftVersion);
-        setAttachments([]);
+        clearSubmittedAttachments(submittedAttachmentIds);
         setReceipt({ kind: "delivered" });
       } else if (res.status === "submitted") {
         // D7/T3 中性回执：注入 Ok + 戳未中 + 屏读无滞留草稿 = 已被 TUI 收进内部
         // 队列。消息已离开前端 → 输入框/附件清空对齐 delivered 口径；不提供重试
         // （TUI 那份无法撤回，重按发送 = 双发——可重试语义仅属于 failed 态）
         clearSubmittedDraftText(submittedDraftVersion);
-        setAttachments([]);
+        clearSubmittedAttachments(submittedAttachmentIds);
         setReceipt({ kind: "submitted" });
       } else if (res.status === "queued") {
         clearSubmittedDraftText(submittedDraftVersion);
-        setAttachments([]);
+        clearSubmittedAttachments(submittedAttachmentIds);
         // I1：本地「该条在队」认知自此成立——此前发起的在途 tick 快照可能不含
         // 本条，不得据此判 gone / 整表覆盖（时序防御见 queueMutatedAtRef 声明处）
         queueMutatedAtRef.current = Date.now();
@@ -1256,7 +1305,7 @@ export default function MessageComposer({
         // 清稿（消息已交给服务端保管在队列里）、保留回执原因、**不**往本地列表
         // 插行——权威列表由挂载/轮询拉到，届时按后端 state 如实渲染。
         clearSubmittedDraftText(submittedDraftVersion);
-        setAttachments([]);
+        clearSubmittedAttachments(submittedAttachmentIds);
         queueMutatedAtRef.current = Date.now();
         // 新回执 = 新的观察对象，`seen` 从 false 起（是否已进权威列表由对账决定）
         setReceipt({
@@ -1287,7 +1336,7 @@ export default function MessageComposer({
         // - not_sent/rejected = 明确未送达（保留草稿；重试 = 建新动作并展示关联）。
         if (res.receipt.delivery === "accepted") {
           clearSubmittedDraftText(submittedDraftVersion);
-          setAttachments([]);
+          clearSubmittedAttachments(submittedAttachmentIds);
         }
         // 2026-10-20 复审 P2：Unknown 的「待核对动作」与「下一条新草稿」生命周期
         // 分离——保留回执里的 actionId 供核对，但**新一次发送必须生成新 ID**，
@@ -1309,6 +1358,7 @@ export default function MessageComposer({
             pairingEpoch: pairingEpochAtStart,
             draftVersion: submittedDraftVersion,
             localDraftVersion: localSubmittedDraftVersion,
+            attachmentIds: submittedAttachmentIds,
           };
         } else {
           const linkedFrom = retriedFromRef.current;
@@ -1322,7 +1372,7 @@ export default function MessageComposer({
         // 先前移对账时刻（复审 Important-1）：在途旧 tick 快照不得清掉新 chip。
         codexReceiptSetAtRef.current = Date.now();
         clearSubmittedDraftText(submittedDraftVersion);
-        setAttachments([]);
+        clearSubmittedAttachments(submittedAttachmentIds);
         codexActionIdRef.current = null;
         codexActionPayloadRef.current = null;
         setReceipt({
@@ -1335,7 +1385,7 @@ export default function MessageComposer({
         // 兼容通道回执（每回合 spawn）：ok/queued 即消息已交给 CLI；失败如实展示原因
         if (res.receipt.status === "ok" || res.receipt.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);
-          setAttachments([]);
+          clearSubmittedAttachments(submittedAttachmentIds);
           codexActionIdRef.current = null;
           codexActionPayloadRef.current = null;
         }
@@ -1378,6 +1428,7 @@ export default function MessageComposer({
             pairingEpoch: pairingEpochAtStart,
             draftVersion: submittedDraftVersion,
             localDraftVersion: localSubmittedDraftVersion,
+            attachmentIds: submittedAttachmentIds,
           };
           return;
         }
@@ -1411,6 +1462,7 @@ export default function MessageComposer({
           pairingEpoch: pairingEpochAtStart,
           draftVersion: submittedDraftVersion,
           localDraftVersion: localSubmittedDraftVersion,
+          attachmentIds: submittedAttachmentIds,
         };
       } else {
         setReceipt({ kind: "failed", error: String(e) });
@@ -1435,6 +1487,7 @@ export default function MessageComposer({
     onQueueChanged,
     draftVersion,
     clearSubmittedDraftText,
+    clearSubmittedAttachments,
   ]);
 
   // S5：明确未送达后的「重试」——创建**关联的新动作**（新 actionId），不永远重放
@@ -1451,6 +1504,29 @@ export default function MessageComposer({
       void handleSend();
     },
     [sending, busy, handleSend]
+  );
+
+  // 自动查账或人工核对已证明原动作送达：只消解原 Unknown 与原提交批次，
+  // 不为已送达原稿重新开放发送，也不清等待期的新正文/附件。
+  const handleDeliveryConfirmed = useCallback(
+    (actionId: string) => {
+      const owner = codexRecoveryOwnerRef.current;
+      if (
+        owner === null ||
+        owner.actionId !== actionId ||
+        owner.epoch !== sendEpochRef.current ||
+        !isPairingEpochCurrent(owner.pairingEpoch)
+      ) {
+        return;
+      }
+      clearSubmittedDraftText(owner.draftVersion);
+      clearSubmittedAttachments(owner.attachmentIds);
+      codexActionIdRef.current = null;
+      codexActionPayloadRef.current = null;
+      codexRecoveryOwnerRef.current = null;
+      setReceipt({ kind: "delivered" });
+    },
+    [clearSubmittedDraftText, clearSubmittedAttachments]
   );
 
   // W2（复审 round 5）：人工继续后继的真实结果按五分类接管。resumed 响应的
@@ -1480,12 +1556,11 @@ export default function MessageComposer({
       ) {
         return;
       }
-      // Q2 草稿版本门（F04 拆两个版本面）：
-      // - 正文：交给共享 store 的版本门（clearSubmittedDraftText 现读现判）——
-      //   旧面板卸载后的迟到回调清不掉重挂后输入的新稿；
-      // - 附件：只在**本地**版本面比对（附件不在共享 store）。提交后任何本地草稿
-      //   变更（正文或附件）都意味着现场已不是实际提交的那份 → 不代清附件。
-      const attachmentsUnchanged = owner.localDraftVersion === draftVersionRef.current;
+      if (info.send === null || (info.send.receipt === undefined && info.send.queued !== true)) {
+        // already_resumed / 空 send：面板会把核对锚切到后继，owner 必须同步转移；
+        // 保留原 epoch、配对代际、草稿版本与附件批次，后继 delivered 才可结算原 Unknown。
+        codexRecoveryOwnerRef.current = { ...owner, actionId: info.successorActionId };
+      }
       codexActionIdRef.current = null;
       codexActionPayloadRef.current = null;
       const r = info.send?.receipt;
@@ -1500,7 +1575,7 @@ export default function MessageComposer({
         // 条件清空）；附件继续走**本地**规则——本地草稿版本变化（含只增附件）不代清。
         codexReceiptSetAtRef.current = Date.now();
         clearSubmittedDraftText(owner.draftVersion);
-        if (attachmentsUnchanged) setAttachments([]);
+        clearSubmittedAttachments(owner.attachmentIds);
         setReceipt({
           kind: "codexQueued",
           position: info.send.position ?? 0,
@@ -1512,8 +1587,9 @@ export default function MessageComposer({
         // F04 修复轮 1：人工继续 accepted = 后继已受理（明确成功面）——旧稿不应
         // 继续留在输入框。用**原提交版本**走共享条件清稿：版本相等清空、版本
         // 变化（等待期/重挂后新输入）保留。面板「已重新发送」呈现不变（本回调
-        // 不碰回执槽）；附件不进此分支（保持既有本地处置）。
+        // 不碰回执槽）；附件同样只清原动作批次。
         clearSubmittedDraftText(owner.draftVersion);
+        clearSubmittedAttachments(owner.attachmentIds);
       } else if (r && r.delivery === "unknown_delivery") {
         // 后继结果未知 → 面板按**后继 ID** 重挂（F7 隔离）：核对沿后继、只核对
         // 不自动重发；父子关联行 + 理由码随后继回执
@@ -1537,12 +1613,13 @@ export default function MessageComposer({
           pairingEpoch: owner.pairingEpoch,
           draftVersion: owner.draftVersion,
           localDraftVersion: owner.localDraftVersion,
+          attachmentIds: owner.attachmentIds,
         };
       }
       // accepted：面板保留「已重新发送」；send 无 receipt 且未排队：面板呈现
       // 「此前已创建后继…待查」——两种都不在此换回执
     },
-    [onQueueChanged, clearSubmittedDraftText]
+    [onQueueChanged, clearSubmittedDraftText, clearSubmittedAttachments]
   );
 
   // S5/F6：卸载清理当前发送的 30 秒计时器（挂起 promise 的迟到回调经代际/闭包
@@ -1567,7 +1644,13 @@ export default function MessageComposer({
   //   拿不到「真不在队」的证据就不落终态；行缺失时补回（含他从桌面排、本端无
   //   回执的条目），避免按钮丢失后排队条目在 UI 上失控
   const reconcileQueued = useCallback(
-    async (itemId: number, prevPosition: number, prevContent: string, onGone: () => void) => {
+    async (
+      itemId: number,
+      prevPosition: number,
+      prevContent: string,
+      onGone: () => void,
+      options?: { reinsertOnError?: boolean }
+    ) => {
       try {
         const items = await fetchQueue(session.id);
         const mine = items.find((i) => i.id === itemId);
@@ -1598,6 +1681,10 @@ export default function MessageComposer({
           onGone();
         }
       } catch {
+        if (options?.reinsertOnError === false) {
+          // 只读核对失败不合成任何行，尤其不把已消失的保护态行伪造成 pending。
+          return;
+        }
         // 保守恢复也是一次本地认知落地（「该条仍在队」）：同样作废此前在途旧快照
         queueMutatedAtRef.current = Date.now();
         setReceipt({ kind: "queued", itemId, position: prevPosition, content: prevContent });
@@ -1618,10 +1705,34 @@ export default function MessageComposer({
     [session.id]
   );
 
+  /** 只读核对：不发 stop/send/retract；reserved/unknown 未澄清前不提供普通重投。 */
+  const handleRecheck = useCallback(
+    async (item: QueueItemView) => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        await reconcileQueued(
+          item.id,
+          item.position,
+          item.content,
+          () => setReceipt({ kind: "gone", message: GONE_RETRACT_MESSAGE }),
+          { reinsertOnError: false }
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, reconcileQueued]
+  );
+
   // D8 参数化（按条操作，不再读 receipt.itemId——桌面端/他端排的队同样可插队）。
   // busy 加闸单点保留：同一时刻至多一个排队操作在途
   const handleJump = useCallback(
     async (item: QueueItemView, interruptConfirmed = false) => {
+      if (queueItemNeedsReview(item)) {
+        setJumpConfirmItem(null);
+        return;
+      }
       if (busy) return;
       const { id: itemId, position, content } = item;
       setBusy(true);
@@ -1738,6 +1849,7 @@ export default function MessageComposer({
    *  条目 */
   const handleRetract = useCallback(
     async (item: QueueItemView) => {
+      if (queueItemNeedsReview(item)) return;
       if (busy) return;
       await retractWithOutcome(item.id, item.position, item.content, () => setReceipt(null));
     },
@@ -1752,13 +1864,20 @@ export default function MessageComposer({
    *  D6：确认出队后置 queueOnlyNext——修改后的重发一律入队（防「文件说闲、
    *  TUI 实忙」窗口变相插队）；忙时失败/复核失败条目仍在队（onConfirmed 不触发）
    *  则不置标志，取消「修改」意图后的排队视图照旧 */
-  const handleEdit = useCallback(
+  const retractForEdit = useCallback(
     async (item: QueueItemView) => {
+      if (queueItemNeedsReview(item)) {
+        setRecallConfirmItem(null);
+        return;
+      }
       if (busy) return;
       await retractWithOutcome(item.id, item.position, item.content, () => {
         // Q2：「修改」回填 = 草稿被整体替换（版本前移）
         draftVersionRef.current += 1;
         setText(stripMobileSignature(item.content).slice(0, MAX_SEND_CHARS));
+        // 用户确认替换整个草稿后，旧附件才随草稿一起替换；队列正文中的
+        // 附件标记仍指向原落盘文件。与发送成功的批次清理不是同一语义。
+        setAttachments([]);
         setQueueOnlyNext(true);
         setReceipt(null);
         inputRef.current?.focus();
@@ -1767,12 +1886,27 @@ export default function MessageComposer({
     [busy, retractWithOutcome, setText]
   );
 
+  const handleEdit = useCallback(
+    (item: QueueItemView) => {
+      if (queueItemNeedsReview(item)) return;
+      if (busy) return;
+      if (text.trim() !== "" || attachments.length > 0) {
+        // 先保护现场：用户确认替换之前，撤回请求与本地改写都为零。
+        setRecallConfirmItem(item);
+        return;
+      }
+      void retractForEdit(item);
+    },
+    [busy, text, attachments.length, retractForEdit]
+  );
+
   // 附件上传（2026-09-20）：逐个上传 → chips 状态机（uploading → ready/failed）。
   // 404 no_cwd 一次即置 noCwd（会话无项目目录，+ 钮禁用——与 R5 禁用口径同源）；
   // 403 设备失效抛 ApiError(403, "设备已失效…") → failed chip（Board 侧另有 403
   // 全局判废通道，此处不重复处理）
   const addFiles = useCallback(
     async (files: File[]) => {
+      if (busy) return;
       // F05 修复轮 2：整批上传冻结配对代际；换主机后不再上传后续附件、不写回执
       const pairingEpochAtStart = currentPairingEpoch();
       for (const f of files) {
@@ -1844,18 +1978,22 @@ export default function MessageComposer({
         }
       }
     },
-    [session.id]
+    [session.id, busy]
   );
 
-  const removeAttachment = useCallback((id: string) => {
-    // Q2：附件移除也是草稿变更（版本前移）
-    draftVersionRef.current += 1;
-    // 上传中移除 = 取消：中断在途传输（XHR abort），防止白传到底（2026-09-20 用户反馈）
-    uploadCtrlsRef.current.get(id)?.abort();
-    uploadCtrlsRef.current.delete(id);
-    uploadFirstSampleRef.current.delete(id);
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
-  }, []);
+  const removeAttachment = useCallback(
+    (id: string) => {
+      if (busy) return;
+      // Q2：附件移除也是草稿变更（版本前移）
+      draftVersionRef.current += 1;
+      // 上传中移除 = 取消：中断在途传输（XHR abort），防止白传到底（2026-09-20 用户反馈）
+      uploadCtrlsRef.current.get(id)?.abort();
+      uploadCtrlsRef.current.delete(id);
+      uploadFirstSampleRef.current.delete(id);
+      setAttachments((prev) => prev.filter((a) => a.id !== id));
+    },
+    [busy]
+  );
 
   /** 粘贴图片（2026-09-20）：clipboard 里的图片文件走同上传链路（桌面浏览器粘贴
    *  最顺；移动端以 + 钮文件选择为主）。非图片粘贴放行默认文本行为 */
@@ -2187,6 +2325,7 @@ export default function MessageComposer({
             onRetryNewAction={retryNotSent}
             onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
             onSuccessorResolved={handleSuccessorResolved}
+            onDeliveryConfirmed={handleDeliveryConfirmed}
           />
         </div>
       )}
@@ -2235,7 +2374,10 @@ export default function MessageComposer({
                 item.reason === "sent_persist_failed" || state === "unknown";
               // reserved：另一次派发在进行（或上次崩溃遗留）——后端会拒绝，前端
               // 先禁用按钮避免无意义往返。
-              const jumpDisabled = busy || sending || sentPersistFailed || reserved;
+              // reserved / unknown / sent_persist_failed：是否写出或 owner 未澄清，
+              // 普通 jump/edit/retract 全部关闭，只允许只读核对。
+              const reviewRequired = queueItemNeedsReview(item);
+              const jumpDisabled = busy || sending || reviewRequired;
               return (
                 <li
                   key={item.id}
@@ -2301,6 +2443,19 @@ export default function MessageComposer({
                       {jumpUnavailableCopy(item.reason)}
                     </span>
                   )}
+                  {reviewRequired && (
+                    <button
+                      type="button"
+                      data-testid={`queue-recheck-${item.id}`}
+                      disabled={busy || sending}
+                      onClick={() => void handleRecheck(item)}
+                      className="rounded-full border border-[var(--cb)] px-2 py-0.5 text-xs text-[var(--tx)] disabled:opacity-40"
+                    >
+                      {i18n.t(
+                        busy ? "mobile.composer.queue.rechecking" : "mobile.composer.queue.recheck"
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="queue-jump"
@@ -2321,7 +2476,7 @@ export default function MessageComposer({
                   <button
                     type="button"
                     data-testid="queue-edit"
-                    disabled={busy || sending}
+                    disabled={busy || sending || reviewRequired}
                     onClick={() => {
                       void handleEdit(item);
                     }}
@@ -2332,7 +2487,7 @@ export default function MessageComposer({
                   <button
                     type="button"
                     data-testid="queue-retract"
-                    disabled={busy || sending}
+                    disabled={busy || sending || reviewRequired}
                     onClick={() => {
                       void handleRetract(item);
                     }}
@@ -2347,6 +2502,40 @@ export default function MessageComposer({
           <p data-testid="queue-hint" className="mt-1 text-[11px] text-[var(--mut)]">
             {i18n.t("mobile.composer.queueHint")}
           </p>
+        </div>
+      )}
+      {recallConfirmItem !== null && (
+        <div
+          role="alertdialog"
+          aria-label={i18n.t("mobile.composer.queue.confirmAria")}
+          data-testid="queue-recall-confirm"
+          className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <p>{i18n.t("mobile.composer.queue.editConfirmText")}</p>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="queue-recall-confirm-yes"
+              disabled={busy || sending}
+              onClick={() => {
+                const item = recallConfirmItem;
+                setRecallConfirmItem(null);
+                void retractForEdit(item);
+              }}
+              className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-800 disabled:opacity-40 dark:text-amber-200"
+            >
+              {i18n.t("mobile.composer.queue.editConfirmAction")}
+            </button>
+            <button
+              type="button"
+              data-testid="queue-recall-confirm-cancel"
+              disabled={busy || sending}
+              onClick={() => setRecallConfirmItem(null)}
+              className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)] disabled:opacity-40"
+            >
+              {i18n.t("mobile.composer.queue.cancel")}
+            </button>
+          </div>
         </div>
       )}
       {/* F03：运行中「立即发送」的打断确认（Inline 对话框，非模态——移动端输入区
@@ -2449,6 +2638,7 @@ export default function MessageComposer({
                     <button
                       type="button"
                       data-testid={`attach-remove-${a.id}`}
+                      disabled={busy}
                       aria-label={i18n.t("mobile.composer.removeAttachmentAria", { name: a.name })}
                       onClick={() => removeAttachment(a.id)}
                       className="text-[var(--mut)] hover:text-[var(--mut)]"
@@ -2502,7 +2692,7 @@ export default function MessageComposer({
         }}
         onPaste={handlePaste}
         rows={2}
-        disabled={!injectable}
+        disabled={!injectable || busy}
         placeholder={
           !injectable
             ? i18n.t("mobile.composer.sendDisabledFallback")
@@ -2526,6 +2716,7 @@ export default function MessageComposer({
             multiple
             className="hidden"
             data-testid="attach-file-input"
+            disabled={busy}
             onChange={(e) => {
               const fs = Array.from(e.target.files ?? []);
               e.target.value = "";
@@ -2537,7 +2728,7 @@ export default function MessageComposer({
             data-testid="attach-add"
             aria-label={i18n.t("mobile.composer.attachAddAria")}
             aria-expanded={attachHintOpen}
-            disabled={!injectable || noCwd}
+            disabled={!injectable || noCwd || busy}
             title={
               noCwd
                 ? i18n.t("mobile.composer.attachAddTitleNoCwd")

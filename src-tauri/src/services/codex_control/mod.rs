@@ -30,7 +30,7 @@ pub use crate::services::codex_desktop_ipc::types::{
 pub use queue::{
     payload_hash, reconcile_compat_fence, reconcile_compat_fence_with, wire_text_hash,
     ActionPayload, ActionStore, BarrierRelease, CompatFence, ManualResume, QueuePause,
-    QueuedAction, StoreError, TurnBinding,
+    QueuePauseClear, QueuedAction, StoreError, TurnBinding,
 };
 /// 终审 R2：写右判定闭包（生产注入 connection 的形状；adapter 转发缝消费）。
 pub type WriteGuardVerdictChecker =

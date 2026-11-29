@@ -1,8 +1,9 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import { MockEventSource } from "./eventSourceMock";
 import type { SessionsResponse } from "@/types/session";
+import { currentPairingEpoch } from "@/mobile/pairing-epoch";
 
 // 文案走 mobile.pair.* / mobile.board.* 双语键后按 zh 断言（QuestionCard.test 同款：
 // 显式引入并固定中文）。App 渲染 Board 会拉 /host 做连接时语言重评估（无语言字段 →
@@ -77,5 +78,82 @@ describe("App 配对状态机：探测成功 → 配对页卸载（已配对设�
     expect(await screen.findByText(/网络连接失败/)).toBeTruthy();
     // 配对页仍在：网络异常不得触发 null→true 翻转
     expect(screen.getByText("兔维斯 远程接入")).toBeTruthy();
+  });
+
+  it("R05：同页同名主机 A→B 以稳定 hostId 推进代际并作废旧确认", async () => {
+    vi.useFakeTimers();
+    let hostCalls = 0;
+    let resolveCreate: ((response: Response) => void) | null = null;
+    installSse(okSessions(0));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/m/api/v1/host") {
+          hostCalls += 1;
+          const hostId = hostCalls === 1 ? "host-a" : "host-b";
+          return new Response(
+            JSON.stringify({
+              host: {
+                name: "same-name",
+                platform: "linux",
+                version: "1.0.0",
+                bootId: hostId,
+                hostId,
+              },
+              enabledTools: ["claude"],
+              installedTools: ["claude"],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/create-projects")) {
+          return new Response('{"projects":[]}', { status: 200 });
+        }
+        if (url === "/m/api/v1/session-create") {
+          return new Promise<Response>((resolve) => {
+            resolveCreate = resolve;
+          });
+        }
+        return new Response(JSON.stringify(okSessions(0)), { status: 200 });
+      })
+    );
+
+    try {
+      render(<App />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getAllByTestId("create-open")[0]);
+      fireEvent.click(screen.getByTestId("create-tool-claude"));
+      fireEvent.click(screen.getByTestId("create-manual-toggle"));
+      fireEvent.change(screen.getByTestId("create-manual-input"), {
+        target: { value: "/tmp/r05" },
+      });
+      fireEvent.click(screen.getByTestId("create-submit"));
+      const epochAtConfirmation = currentPairingEpoch();
+      fireEvent.click(screen.getByTestId("create-confirm"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(hostCalls).toBeGreaterThanOrEqual(2);
+      expect(currentPairingEpoch()).toBeGreaterThan(epochAtConfirmation);
+      expect(screen.queryByTestId("create-sheet")).toBeNull();
+
+      await act(async () => {
+        resolveCreate?.(new Response('{"taskId":1,"hasActiveSession":false}', { status: 200 }));
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId("create-sheet")).toBeNull();
+    } finally {
+      resolveCreate?.(new Response("{}", { status: 500 }));
+      vi.useRealTimers();
+    }
   });
 });

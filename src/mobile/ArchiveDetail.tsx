@@ -29,6 +29,7 @@ const MAX_LIMIT = 1000;
  *  门的文案）；no_cwd=主机侧原目录不可用（同样禁用入口，不给假路径）；其余透传
  *  后端原文。文案走 mobile.archive.* 双语键（M5；reason 段含后端/resume-gate 原文） */
 function resumeFailureCopy(error: string | null | undefined): string {
+  if (error === "host_changed") return i18n.t("mobile.workspace.hostIdentityPending");
   if (error === "no_session") return i18n.t("mobile.archive.gone");
   if (error === "no_resume_command")
     return i18n.t("mobile.archive.resumeFailed", { reason: resumeUnsupportedReason() });
@@ -60,6 +61,7 @@ export default function ArchiveDetail({
   embedded = false,
   active = true,
   hostName = null,
+  hostId = null,
 }: {
   session: ArchivedSession;
   onBack: () => void;
@@ -72,6 +74,8 @@ export default function ArchiveDetail({
   active?: boolean;
   /** 已配对主机名（操作说明用；null = 未取到，显示中性文案） */
   hostName?: string | null;
+  /** 恢复写请求绑定的持久主机身份。 */
+  hostId?: string | null;
 }) {
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   const [truncated, setTruncated] = useState(false);
@@ -266,7 +270,7 @@ export default function ArchiveDetail({
     try {
       // 既有 sessionOpen 契约：只带原会话身份（主机按会话查找登记行里的工具/目录），
       // 不携带首句/正文/新建字段。不乐观跳看板——回执只决定状态展示。
-      const r = await sessionOpen(session.sessionId);
+      const r = await sessionOpen(session.sessionId, hostId ?? undefined, session.agentType);
       if (!isPairingEpochCurrent(epochAtStart)) return;
       if (r.status === "opening") {
         // T3 未信任预检：主机将弹终端信任提示，手机注入答不了。状态条如实显示

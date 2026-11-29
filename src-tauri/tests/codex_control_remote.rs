@@ -11,8 +11,8 @@ use multi_agents_manager_lib::remote::pairing::{
 use multi_agents_manager_lib::services::codex_control::{
     payload_hash, reconcile_compat_fence_with, wire_text_hash, ActionContext, ActionKind,
     ActionPayload, ActionState, ActionStore, BarrierRelease, CodexControlRouter, CompatFence,
-    ControlRoute, Delivery, DesktopDispatch, DispatchOutcome, PendingAction, RouterOutcome,
-    SendGate, StoreError,
+    ControlRoute, Delivery, DesktopDispatch, DispatchOutcome, PendingAction, QueuePauseClear,
+    RouterOutcome, SendGate, StoreError,
 };
 use multi_agents_manager_lib::services::codex_desktop_ipc::types::{
     ActionReceipt, CodexActionView, ProtocolError, ThreadKey, ThreadProjection,
@@ -75,6 +75,7 @@ struct SendRecord {
 /// 终态在场）——release 判定必须先经此证据，缺省空集 = 无证据（保守不释放）。
 /// 写边界撤销检查缝的类型别名（clippy type_complexity：双层 Arc + dyn Fn 收口）
 type RevokeCheck = Arc<Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>>;
+type OutcomeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 struct FakeDispatch {
     busy: AtomicBool,
@@ -85,12 +86,19 @@ struct FakeDispatch {
     terminal_turns: Mutex<std::collections::HashSet<String>>,
     /// R03 第 7 修轮：终态与可接力结果分离；终态集合仍驱动既有屏障核销语义。
     turn_outcomes: Mutex<std::collections::HashMap<String, &'static str>>,
+    /// §12.1：Some(None) = 镜像不可用/锁/错误；Some(Some(id)) = 当前实际最新 Turn。
+    /// 未武装时假体退化为按绑定期望 Turn 读取（既有测试保持原语义）。
+    latest_turn_override: Mutex<Option<Option<String>>>,
+    /// §12.1：在 outcome 读取点制造确定性的暂停交错。
+    outcome_hook: OutcomeHook,
     /// 派发门（PR #165 事项①测试）：Some = send_text 在门打开前挂起（模拟分钟级/
     /// RPC 级在飞派发，guard 由其持有），None = 立即返回。
     send_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// 写前忙（模拟 adapter 在 ensure 后、真正 start-turn 前判定 busy）：send_text
     /// **不记录** start-turn 调用，只返回 `NotSent(busy_before_write)`。
     busy_before_write: AtomicBool,
+    /// §12.1：其他写前拒发原因，同样在任何 start_turn 记录之前返回。
+    not_sent_before_write_reason: Mutex<Option<String>>,
     /// 写前忙检查次数（对应 adapter 的 pre_write_snapshot 调用）。
     pre_write_checks: Mutex<usize>,
     /// S2 发送守卫注入缝（flush/dispatch 的 send_gate 消费）：Some = 覆盖默认判定。
@@ -156,8 +164,11 @@ impl FakeDispatch {
             responds: Mutex::new(Vec::new()),
             terminal_turns: Mutex::new(std::collections::HashSet::new()),
             turn_outcomes: Mutex::new(std::collections::HashMap::new()),
+            latest_turn_override: Mutex::new(None),
+            outcome_hook: Arc::new(Mutex::new(None)),
             send_gate: Mutex::new(None),
             busy_before_write: AtomicBool::new(false),
+            not_sent_before_write_reason: Mutex::new(None),
             pre_write_checks: Mutex::new(0),
             gate_override: Mutex::new(None),
             late_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -232,6 +243,10 @@ impl FakeDispatch {
         self.busy_before_write.store(b, Ordering::SeqCst);
     }
 
+    fn set_not_sent_before_write(&self, reason: &str) {
+        *self.not_sent_before_write_reason.lock().unwrap() = Some(reason.to_string());
+    }
+
     fn pre_write_check_count(&self) -> usize {
         *self.pre_write_checks.lock().unwrap()
     }
@@ -254,6 +269,14 @@ impl FakeDispatch {
         if outcome != "unknown" {
             self.set_terminal_turn(turn_id);
         }
+    }
+
+    fn set_latest_turn_override(&self, turn_id: Option<&str>) {
+        *self.latest_turn_override.lock().unwrap() = Some(turn_id.map(str::to_owned));
+    }
+
+    fn set_outcome_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.outcome_hook.lock().unwrap() = Some(hook);
     }
 
     /// C1：撤销终态证据（turn 回到 inProgress / 不在场）
@@ -385,6 +408,9 @@ impl DesktopDispatch for FakeDispatch {
         turn_id: &str,
     ) -> multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome {
         use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+        if let Some(hook) = self.outcome_hook.lock().unwrap().clone() {
+            hook();
+        }
         if !self.terminal_turns.lock().unwrap().contains(turn_id) {
             return TurnOutcome::Unknown;
         }
@@ -399,6 +425,21 @@ impl DesktopDispatch for FakeDispatch {
             "failed" => TurnOutcome::Failed,
             "interrupted" => TurnOutcome::Interrupted,
             _ => TurnOutcome::Completed,
+        }
+    }
+
+    fn latest_turn_outcome(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: &str,
+    ) -> multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome {
+        use multi_agents_manager_lib::services::codex_desktop_ipc::mirror::TurnOutcome;
+        match self.latest_turn_override.lock().unwrap().clone() {
+            None => self.turn_outcome(key, expected_turn_id),
+            Some(Some(actual)) if actual == expected_turn_id => {
+                self.turn_outcome(key, expected_turn_id)
+            }
+            Some(Some(_)) | Some(None) => TurnOutcome::Unknown,
         }
     }
 
@@ -423,6 +464,17 @@ impl DesktopDispatch for FakeDispatch {
                         multi_agents_manager_lib::services::codex_control::BUSY_BEFORE_WRITE_REASON
                             .to_string(),
                     ),
+                    revision: None,
+                }
+            });
+        }
+        if let Some(reason) = self.not_sent_before_write_reason.lock().unwrap().clone() {
+            return Box::pin(async move {
+                DispatchOutcome {
+                    delivery: Delivery::NotSent,
+                    envelope_id: None,
+                    turn_id: None,
+                    reason_code: Some(reason),
                     revision: None,
                 }
             });
@@ -598,6 +650,18 @@ impl Harness {
     }
 }
 
+/// 测试中的正常用户恢复：读取当前展示的暂停身份，再按该身份执行生产服务操作。
+fn clear_current_pause(h: &Harness) -> QueuePauseClear {
+    let pause_token = h
+        .store
+        .queue_pause(&h.key)
+        .expect("query pause identity")
+        .and_then(|pause| pause.pause_token);
+    h.store
+        .clear_queue_pause(&h.key, pause_token.as_deref())
+        .expect("clear pause")
+}
+
 fn queued(view: RouterOutcome) -> (String, usize) {
     match view {
         RouterOutcome::Queued {
@@ -651,6 +715,7 @@ fn projection_with_rev(thread_id: &str, status: &str, revision: u64) -> ThreadPr
         ts: None,
         turn_id: None,
         turn_status: None,
+        command_execution: None,
         artifacts: Vec::new(),
         turn_image_count: 0,
         omitted_artifact_count: 0,
@@ -2843,7 +2908,7 @@ async fn queue_pause_blocks_flush_and_survives_restart() {
     );
 
     // 用户显式「继续发送」→ 恢复 FIFO 接力（D23：本次只派队首一条）
-    assert!(h.store.clear_queue_pause(&h.key).expect("resume"));
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
     let out = h.router.flush_thread(&h.key).await.expect("resumed relay");
     assert_eq!(completed(out).action_id, a, "恢复后按 FIFO 派发队首");
     assert_eq!(
@@ -3323,7 +3388,7 @@ async fn bypass_grant_consumed_then_busy_requeue_keeps_fifo_order() {
     // ⑤ 写前忙解除 + 显式恢复队列 → D23 只派 FIFO 队首 old-a；byp-2 不凭「曾经
     //    越队」二次插队（一次授权只买一次插队），仍排在 old-b 之后待发。
     h.dispatch.set_busy_before_write(false);
-    assert!(h.store.clear_queue_pause(&h.key).expect("resume"));
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
     let out = h.router.flush_thread(&h.key).await.expect("恢复后接力队首");
     assert_eq!(completed(out).delivery, Delivery::Accepted);
     assert_eq!(h.dispatch.recorded_composed(), vec!["旧一"]);
@@ -3611,7 +3676,7 @@ async fn pause_never_auto_resumes_on_turn_completion() {
     );
     assert_eq!(h.state_of(&q), ActionState::Queued);
     // 显式 resume 后接力
-    h.store.clear_queue_pause(&h.key).unwrap();
+    let _ = clear_current_pause(&h);
     let out = h.router.flush_thread(&h.key).await.expect("resumed");
     assert_eq!(completed(out).action_id, q);
 }
@@ -5683,7 +5748,7 @@ async fn d23_unknown_turn_is_not_natural_terminal_and_never_relays_next() {
         "显式停止在途不得接力 C"
     );
     assert_eq!(h.state_of("unk-c"), ActionState::Queued);
-    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
 
     // 下一次自然事件（fresh idle 投影 + flush）恢复逐回合接力：恰好派 C 一次。
     let _ = h
@@ -5756,7 +5821,7 @@ async fn d23_pending_approval_question_and_stop_are_not_natural_terminal() {
     assert!(h.store.queue_pause(&h.key).unwrap().is_some(), "暂停保持");
 
     // 闸解除 → 只恢复一条（B），C 继续等 B 开启的回合终态。
-    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
     h.dispatch.set_outcome(DispatchOutcome {
         delivery: Delivery::Accepted,
         envelope_id: Some("env-b".into()),
@@ -6934,7 +6999,7 @@ async fn r03r7_codex_stop_pause_survives_failed_turn() {
         !h.store.has_compat_fence(&h.key).unwrap(),
         "Failed 核销屏障，但停止暂停必须保留"
     );
-    assert!(h.store.clear_queue_pause(&h.key).unwrap());
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
     assert!(h.store.queue_pause(&h.key).unwrap().is_none());
     let unresolved = h.store.has_unresolved_unknown_without_turn(&h.key).unwrap();
     assert!(!unresolved, "恢复后仍有未决 unknown");
@@ -7064,6 +7129,385 @@ async fn p9b_release_clears_all_terminal_accepted_barriers_on_thread() {
     assert!(
         h.store.compat_fences(&h.key).unwrap().is_empty(),
         "所有回合都已终态的屏障必须全部释放（只剩最后一条 = 前面的永久残留并锁死后续操作）"
+    );
+}
+
+// ============================================================
+// Follow-up §12.1：实际前序、并发暂停与写前留队
+// ============================================================
+
+async fn seed_completed_relay_predecessor(h: &mut Harness, prefix: &str) {
+    let source = format!("{prefix}-source");
+    let next = format!("{prefix}-next");
+    let turn = format!("{prefix}-turn");
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some(format!("{prefix}-env")),
+        turn_id: Some(turn.clone()),
+        reason_code: None,
+        revision: None,
+    });
+    completed(
+        h.router
+            .send(
+                h.ctx(&source, ActionKind::Send),
+                source.clone(),
+                false,
+                false,
+            )
+            .await,
+    );
+    queued(
+        h.router
+            .send(h.ctx(&next, ActionKind::Send), next.clone(), true, false)
+            .await,
+    );
+    h.dispatch.set_turn_outcome(&turn, "completed");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(&h.key.thread_id, "idle")));
+    assert_eq!(h.dispatch.writes(), 1, "夹具只写源消息一次");
+}
+
+#[tokio::test]
+async fn followup_codex_relay_never_skips_newer_unknown_for_older_success() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("followup-unknown-turn", None));
+    seed_completed_relay_predecessor(&mut h, "followup-unknown").await;
+    h.dispatch
+        .set_latest_turn_override(Some("actual-newer-unknown"));
+
+    assert!(
+        h.router.flush_thread(&h.key).await.is_none(),
+        "实际最新前序未知时，不得越过它消费更旧 completed"
+    );
+    assert_eq!(h.dispatch.send_count(), 1, "实际 start_turn 仍只有源消息");
+    assert_eq!(h.dispatch.writes(), 1, "真实出站计数仍为 1");
+    assert_eq!(h.state_of("followup-unknown-next"), ActionState::Queued);
+    assert_eq!(
+        h.store.next_queued(&h.key).unwrap().unwrap().ctx.action_id,
+        "followup-unknown-next",
+        "原队首与 FIFO 顺序保留"
+    );
+}
+
+#[tokio::test]
+async fn followup_codex_relay_mirror_unavailable_locked_or_error_never_relays() {
+    for case in ["unavailable", "locked", "error"] {
+        let mut h = harness_with(FakeDispatch::accepted_turn("followup-mirror-turn", None));
+        let prefix = format!("followup-mirror-{case}");
+        seed_completed_relay_predecessor(&mut h, &prefix).await;
+        // Some(None)：镜像缺失、try_lock 失败或读取错误，均不是“没有前序”。
+        h.dispatch.set_latest_turn_override(None);
+
+        assert!(
+            h.router.flush_thread(&h.key).await.is_none(),
+            "{case}: 镜像事实不可用不得放行"
+        );
+        assert_eq!(
+            h.dispatch.send_count(),
+            1,
+            "{case}: start_turn 必须为零增量"
+        );
+        assert_eq!(h.state_of(&format!("{prefix}-next")), ActionState::Queued);
+    }
+}
+
+#[tokio::test]
+async fn followup_codex_pause_before_claim_keeps_head_and_zero_write() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("followup-pre-claim-turn", None));
+    seed_completed_relay_predecessor(&mut h, "followup-pre-claim").await;
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_hook = calls.clone();
+    let store = h.store.clone();
+    let key = h.key.clone();
+    h.dispatch.set_outcome_hook(Arc::new(move || {
+        let mut calls = calls_hook.lock().unwrap();
+        if *calls == 0 {
+            store
+                .set_queue_pause(
+                    &key,
+                    "interrupt_pending",
+                    "pause-before-claim",
+                    Some("followup-pre-claim-turn"),
+                )
+                .unwrap();
+        }
+        *calls += 1;
+    }));
+
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 1, "领取前暂停：start_turn 零增量");
+    assert_eq!(h.state_of("followup-pre-claim-next"), ActionState::Queued);
+    assert_eq!(
+        h.store.queue_pause(&h.key).unwrap().unwrap().pause_reason,
+        "interrupt_pending"
+    );
+}
+
+#[tokio::test]
+async fn followup_codex_pause_after_claim_keeps_head_and_zero_write() {
+    let mut h = harness_with(FakeDispatch::accepted_turn(
+        "followup-post-claim-turn",
+        None,
+    ));
+    seed_completed_relay_predecessor(&mut h, "followup-post-claim").await;
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_hook = calls.clone();
+    let store = h.store.clone();
+    let key = h.key.clone();
+    h.dispatch.set_outcome_hook(Arc::new(move || {
+        let mut calls = calls_hook.lock().unwrap();
+        // flush 入口与队首循环各读取一次；第三次发生在 reserved 后的写前复核。
+        if *calls == 2 {
+            store
+                .set_queue_pause(
+                    &key,
+                    "interrupt_pending",
+                    "pause-after-claim",
+                    Some("followup-post-claim-turn"),
+                )
+                .unwrap();
+        }
+        *calls += 1;
+    }));
+
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(*calls.lock().unwrap(), 3, "必须走到领取后的写前复核");
+    assert_eq!(h.dispatch.send_count(), 1, "领取后暂停：start_turn 零增量");
+    assert_eq!(h.state_of("followup-post-claim-next"), ActionState::Queued);
+    assert_eq!(
+        h.store.queue_pause(&h.key).unwrap().unwrap().pause_reason,
+        "interrupt_pending"
+    );
+}
+
+#[tokio::test]
+async fn followup_codex_automatic_prewrite_refusal_requeues_not_rejects() {
+    let mut h = harness_with(FakeDispatch::accepted_turn("followup-refusal-turn", None));
+    seed_completed_relay_predecessor(&mut h, "followup-refusal").await;
+    h.dispatch
+        .set_not_sent_before_write("relay_blocked_turn_unknown");
+
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 1, "拒发发生在 start_turn 之前");
+    assert_eq!(h.dispatch.writes(), 1, "真实出站只有源消息");
+    assert_eq!(
+        h.state_of("followup-refusal-next"),
+        ActionState::Queued,
+        "确证未写出的自动接力项不得结算 Rejected"
+    );
+    assert_eq!(
+        h.store.next_queued(&h.key).unwrap().unwrap().raw_text,
+        "followup-refusal-next"
+    );
+}
+
+#[tokio::test]
+async fn followup_codex_same_failed_result_does_not_repause_after_resume() {
+    let h = harness_with(FakeDispatch::accepted_turn("older-success-turn", None));
+    completed(
+        h.router
+            .send(
+                h.ctx("older-success", ActionKind::Send),
+                "older".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    h.dispatch
+        .set_turn_outcome("older-success-turn", "completed");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(&h.key.thread_id, "idle")));
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("failed-env".into()),
+        turn_id: Some("actual-failed-turn".into()),
+        reason_code: None,
+        revision: None,
+    });
+    completed(
+        h.router
+            .send(
+                h.ctx("actual-failed", ActionKind::Send),
+                "failed".into(),
+                false,
+                false,
+            )
+            .await,
+    );
+    queued(
+        h.router
+            .send(
+                h.ctx("resume-next", ActionKind::Send),
+                "next".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch.set_turn_outcome("actual-failed-turn", "failed");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(&h.key.thread_id, "failed")));
+    assert_eq!(
+        h.store.queue_pause(&h.key).unwrap().unwrap().pause_reason,
+        "relay_blocked_turn_failed"
+    );
+
+    assert_eq!(clear_current_pause(&h), QueuePauseClear::Cleared);
+    h.dispatch
+        .set_latest_turn_override(Some("actual-failed-turn"));
+    h.dispatch.set_outcome(DispatchOutcome {
+        delivery: Delivery::Accepted,
+        envelope_id: Some("next-env".into()),
+        turn_id: Some("next-turn".into()),
+        reason_code: None,
+        revision: None,
+    });
+    let relayed = h.router.flush_thread(&h.key).await;
+    assert!(
+        relayed.is_some(),
+        "同一失败事实经人工恢复后不得借更旧成功重新挂起"
+    );
+    assert_eq!(
+        h.dispatch.writes(),
+        3,
+        "老成功、失败、恢复后的队首各一次，无额外重发"
+    );
+    assert_eq!(h.state_of("resume-next"), ActionState::Accepted);
+    assert!(h.store.queue_pause(&h.key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn followup_codex_resume_only_clears_same_pause_fact() {
+    let h = harness_with(FakeDispatch::accepted_turn("followup-resume-turn", None));
+    let source = "followup-resume-source";
+    completed(
+        h.router
+            .send(h.ctx(source, ActionKind::Send), source.into(), false, false)
+            .await,
+    );
+    queued(
+        h.router
+            .send(
+                h.ctx("followup-resume-next", ActionKind::Send),
+                "next".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch
+        .set_turn_outcome("followup-resume-turn", "failed");
+    assert!(h
+        .router
+        .release_turn_if_complete(&h.key, &minimal_projection(&h.key.thread_id, "failed")));
+    let old_pause: (i64, String) = h.conn.lock().unwrap().query_row(
+        "SELECT rowid, pause_token FROM codex_queue_pause WHERE thread_id=?1 ORDER BY rowid LIMIT 1",
+        [&h.key.thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    h.store
+        .set_queue_pause(
+            &h.key,
+            "interrupt_pending",
+            "newer-pause-token",
+            Some("newer-live-turn"),
+        )
+        .unwrap();
+
+    assert_eq!(
+        h.store
+            .clear_queue_pause(&h.key, Some(old_pause.1.as_str()))
+            .unwrap(),
+        QueuePauseClear::Cleared
+    );
+    let remaining: Vec<(i64, String, Option<String>)> = {
+        let conn = h.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rowid, pause_token, pause_turn_id FROM codex_queue_pause WHERE thread_id=?1 ORDER BY rowid",
+        ).unwrap();
+        stmt.query_map([&h.key.thread_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert_eq!(remaining.len(), 1, "旧暂停 {old_pause:?} 不得误清更新暂停");
+    assert_eq!(remaining[0].1, "newer-pause-token");
+    assert_eq!(remaining[0].2.as_deref(), Some("newer-live-turn"));
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 1, "更新暂停仍在，后继零出站");
+    assert_eq!(h.state_of("followup-resume-next"), ActionState::Queued);
+}
+
+#[tokio::test]
+async fn followup_codex_late_resume_cannot_clear_replacement_pause() {
+    let h = harness();
+    h.dispatch.set_busy(true);
+    queued(
+        h.router
+            .send(
+                h.ctx("late-resume-next", ActionKind::Send),
+                "next".into(),
+                true,
+                false,
+            )
+            .await,
+    );
+    h.dispatch.set_busy(false);
+    h.store
+        .set_queue_pause(&h.key, "interrupt_pending", "pause-p1", Some("turn-p1"))
+        .unwrap();
+
+    // 另一标签先清掉用户看到的 P1；随后新 Turn 建立不同的 P2。
+    assert!(h.store.clear_queue_pause_owned(&h.key, "pause-p1").unwrap());
+    h.store
+        .set_queue_pause(&h.key, "interrupt_pending", "pause-p2", Some("turn-p2"))
+        .unwrap();
+
+    assert_eq!(
+        h.store.clear_queue_pause(&h.key, Some("pause-p1")).unwrap(),
+        QueuePauseClear::Stale,
+        "迟到的 P1 恢复必须 fail-closed"
+    );
+    let current = h.store.queue_pause(&h.key).unwrap().unwrap();
+    assert_eq!(current.pause_token.as_deref(), Some("pause-p2"));
+    assert!(h.router.flush_thread(&h.key).await.is_none());
+    assert_eq!(h.dispatch.send_count(), 0, "P2 必须继续收住后继出站");
+    assert_eq!(h.state_of("late-resume-next"), ActionState::Queued);
+}
+
+#[tokio::test]
+async fn followup_codex_resume_same_pause_and_replay_are_safe() {
+    let h = harness();
+    h.store
+        .set_queue_pause(&h.key, "interrupt_pending", "pause-p1", None)
+        .unwrap();
+
+    assert_eq!(
+        h.store.clear_queue_pause(&h.key, None).unwrap(),
+        QueuePauseClear::IdentityRequired,
+        "旧客户端缺身份不得清除当前暂停"
+    );
+    assert!(h.store.queue_pause(&h.key).unwrap().is_some());
+    assert_eq!(
+        h.store.clear_queue_pause(&h.key, Some("pause-p1")).unwrap(),
+        QueuePauseClear::Cleared,
+        "正常恢复用户核对的 P1"
+    );
+    assert_eq!(
+        h.store.clear_queue_pause(&h.key, Some("pause-p1")).unwrap(),
+        QueuePauseClear::NotPaused,
+        "同一 P1 在无新暂停时重复恢复保持幂等"
+    );
+    assert_eq!(
+        h.store.clear_queue_pause(&h.key, None).unwrap(),
+        QueuePauseClear::NotPaused,
+        "旧客户端在无暂停时也可安全完成重复请求"
     );
 }
 

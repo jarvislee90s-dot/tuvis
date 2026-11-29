@@ -145,7 +145,9 @@ impl PriorityQueueExpectation {
 
     /// 新视图是否仍保持同一官方队列身份与处置资格（不比较暂停状态）。
     pub(crate) fn matches(&self, view: &super::super::types::SessionView) -> bool {
-        if view.queue.known != self.known {
+        // 捕获时未知、或复核时未知都不是一致事实；不能把 unknown==unknown
+        // 当成可写 CAS 通过。此判断同时覆盖停止前与停止后的最终端口复核。
+        if !self.known || !view.queue.known || view.queue.known != self.known {
             return false;
         }
         let same_ids = view.queue.items.len() == self.item_ids.len()
@@ -231,7 +233,8 @@ pub(crate) struct PriorityRecovery {
     pub execution_id: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ExecutionObservation {
     pub input_id: String,
     pub execution_id: Option<String>,

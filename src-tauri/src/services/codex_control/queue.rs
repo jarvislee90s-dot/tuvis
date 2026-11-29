@@ -260,14 +260,14 @@ fn db_err(e: rusqlite::Error) -> StoreError {
 }
 
 /// B-R2：Stop 写点统一收尾——写+同连接读回成功 → 提交两项完整事实；
-/// 失败 → 保守 Unknown（不假恢复）。value = 各写点既有布尔语义。
-fn finish_stop_write(
+/// 失败 → 保守 Unknown（不假恢复）。value = 各写点既有返回值语义。
+fn finish_stop_write<T>(
     ticket: Option<(
         std::sync::Arc<crate::services::codex_question_skip::live::QuestionSkipLive>,
         crate::services::codex_question_skip::live::FactUpdate,
     )>,
-    result: Result<(bool, bool, bool), StoreError>,
-) -> Result<bool, StoreError> {
+    result: Result<(T, bool, bool), StoreError>,
+) -> Result<T, StoreError> {
     match result {
         Ok((value, running, persistent)) => {
             if let Some((live, update)) = ticket {
@@ -1652,37 +1652,92 @@ impl ActionStore {
         self.with(|c| {
             Ok(dao::queue_pause_conn(c, &key.thread_id)
                 .map_err(db_err)?
-                .map(|(paused_at, pause_reason)| QueuePause {
+                .map(|(paused_at, pause_reason, pause_token)| QueuePause {
                     paused_at,
                     pause_reason,
+                    pause_token,
                 }))
         })
     }
 
-    /// 用户显式「继续发送」：解除暂停（唯一出口）。返回是否确有暂停被解除。
-    /// Source/live：先 begin Stop 更新；仅真实解除才提交 persistent=Some(false)。
-    pub fn clear_queue_pause(&self, key: &ThreadKey) -> Result<bool, StoreError> {
+    /// 用户显式「继续发送」：只解除用户核对的那条暂停（唯一出口）。
+    /// `pause_token=None` 仅允许无暂停时的幂等重放；仍有暂停时 fail-closed，
+    /// 旧客户端不得借缺省身份清除“当前任意暂停”。目标已消失且另有暂停时返回
+    /// [`QueuePauseClear::Stale`]，不得误清替代暂停或核销其结果事实。
+    /// Source/live：先 begin Stop 更新；所有分支同连接读回两项完整事实。
+    pub fn clear_queue_pause(
+        &self,
+        key: &ThreadKey,
+        pause_token: Option<&str>,
+    ) -> Result<QueuePauseClear, StoreError> {
         // B-R2：与 clear_queue_pause_owned 同口径——清除后读回两项完整事实。
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
             let tx = c.unchecked_transaction().map_err(db_err)?;
-            let cleared = dao::clear_queue_pause_conn(&tx, &key.thread_id).map_err(db_err)?;
-            // R03 第 7 修轮：显式恢复是用户对历史 Failed/Interrupted 的知情
-            // 裁决；清暂停即授权后续自动派发，不再被旧结果闸重复拦截。
-            tx.execute(
-                "UPDATE codex_actions SET compat_turn_id=NULL \
-                 WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' \
-                   AND compat_turn_id IS NOT NULL AND compat_outstanding=0",
-                [&key.thread_id],
-            )
-            .map_err(db_err)?;
+            // 身份来自现有复合主键 (thread_id, pause_token)，不是执行时重新选择的
+            // “最早行”。查找、删除、旧结果核销与余量读回均在同一事务内完成。
+            let pause = match pause_token {
+                Some(token) => tx
+                    .query_row(
+                        "SELECT pause_turn_id FROM codex_queue_pause \
+                         WHERE thread_id=?1 AND pause_token=?2",
+                        rusqlite::params![&key.thread_id, token],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?,
+                None => None,
+            };
+            let Some(pause_turn_id) = pause else {
+                let has_pause: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id=?1)",
+                        [&key.thread_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                let outcome = match (pause_token, has_pause) {
+                    (_, false) => QueuePauseClear::NotPaused,
+                    (None, true) => QueuePauseClear::IdentityRequired,
+                    (Some(_), true) => QueuePauseClear::Stale,
+                };
+                let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
+                let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
+                    .map_err(db_err)?
+                    .is_empty();
+                tx.commit().map_err(db_err)?;
+                return Ok((outcome, running, persistent));
+            };
+            let token = pause_token.expect("matched pause always has an identity");
+            let cleared =
+                dao::clear_queue_pause_owned_conn(&tx, &key.thread_id, token).map_err(db_err)?;
+            // 核销到这条暂停 Turn 对应动作为止的旧结果：更旧成功不能在该事实
+            // 恢复后重新成为接力依据；更大 seq 的动作与更新暂停绝不受影响。
+            if let Some(turn_id) = pause_turn_id {
+                tx.execute(
+                    "UPDATE codex_actions SET compat_turn_id=NULL \
+                     WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' \
+                       AND compat_outstanding=0 AND seq <= COALESCE((\
+                         SELECT MAX(seq) FROM codex_actions \
+                         WHERE thread_id=?1 AND compat_turn_id=?2\
+                       ), -1)",
+                    rusqlite::params![&key.thread_id, turn_id],
+                )
+                .map_err(db_err)?;
+            }
             let running = dao::thread_stop_running_conn(&tx, &key.thread_id).map_err(db_err)?;
             let persistent = !dao::stop_pause_rows_conn(&tx, &key.thread_id)
                 .map_err(db_err)?
                 .is_empty();
             tx.commit().map_err(db_err)?;
-            Ok((cleared, running, persistent))
+            let outcome = if cleared {
+                QueuePauseClear::Cleared
+            } else {
+                // 同一连接刚读到目标，正常不可达；仍保守按过期处理，绝不改删他行。
+                QueuePauseClear::Stale
+            };
+            Ok((outcome, running, persistent))
         });
         finish_stop_write(ticket, result)
     }
@@ -2007,11 +2062,26 @@ pub struct TurnBinding {
     pub turn_id: Option<String>,
 }
 
+/// 用户恢复一条已核对暂停的原子结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePauseClear {
+    /// 指定的暂停事实确已解除。
+    Cleared,
+    /// 当前没有任何暂停；同目标重复请求保持幂等成功。
+    NotPaused,
+    /// 旧客户端未携带身份，但仍有暂停；拒绝猜测清除目标。
+    IdentityRequired,
+    /// 指定暂停已消失且另有暂停；拒绝清除替代事实。
+    Stale,
+}
+
 /// S2：Thread 队列暂停状态（`codex_queue_pause` 行；队列视图与打断回执消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePause {
     pub paused_at: i64,
     pub pause_reason: String,
+    /// 现有持久主键的一部分；老库 NULL 行没有可定向恢复的身份。
+    pub pause_token: Option<String>,
 }
 
 fn view_of(c: &Connection, row: dao::ActionRow) -> rusqlite::Result<CodexActionView> {

@@ -35,7 +35,7 @@ use crate::remote::pairing::DeviceStore;
 use crate::services::codex_control::{
     reconcile_compat_fence, ActionContext, ActionKind, ActionStore, BarrierRelease,
     CodexControlRouter, CompatFence, Delivery, DesktopDispatch, DispatchOutcome, PendingAction,
-    PrioritizeOutcome, RouterOutcome, SendGate,
+    PrioritizeOutcome, QueuePauseClear, RouterOutcome, SendGate,
 };
 use crate::services::codex_desktop_ipc::adapter::{
     Connector, DesktopIpcAdapter, ProductionConnector,
@@ -2342,6 +2342,13 @@ impl DesktopDispatch for AdapterDispatch {
     ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
         self.adapter.turn_outcome(key, turn_id)
     }
+    fn latest_turn_outcome(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: &str,
+    ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
+        self.adapter.latest_turn_outcome(key, expected_turn_id)
+    }
     fn send_gate_fresh(&self, key: &ThreadKey) -> crate::services::codex_control::BoxSendGateFut {
         let this = self.clone();
         let key = key.clone();
@@ -2467,7 +2474,6 @@ impl AdapterDispatch {
         let write_context = write_context.frame;
         let adapter = self.adapter.clone();
         let key = key.clone();
-        let store = self.store.clone();
         let composed = composed_text.to_string();
         let cmid = client_message_id.to_string();
         let action_id = action_id.to_string();
@@ -2501,89 +2507,18 @@ impl AdapterDispatch {
                     revision: adapter.projection(&key).await.revision,
                 };
             }
-            // R03 第 7 修轮：自动接力在真正 start-turn 前重读上一回合结果；
-            // Failed/Interrupted/Unknown 一律零出站。显式 send/retry/takeover
-            // 走 automatic=false，不受此门限制。
+            // §12.1：router 闭包已绑定实际最新前序，并在 outcome 读取前后复核暂停。
+            // 这里必须无条件执行，不能因“已经暂停”跳过写前拒发；自动路径的 NotSent
+            // 由 router 回原队，显式 send/retry/takeover 不携带此门。
             if auto_relay_gate.recheck.is_some() {
-                let outcome_gate_required = if store
-                    .with(|conn| {
-                        crate::database::dao::codex_actions::queue_pause_conn(conn, &key.thread_id)
-                            .map(|pause| pause.is_some())
-                    })
-                    .is_ok_and(|paused| paused)
-                {
-                    false
-                } else {
-                    adapter.latest_terminal_turn(&key).is_some()
-                };
-                if outcome_gate_required {
-                    if let Some(reason) = auto_relay_gate.blocked_reason() {
-                        return DispatchOutcome {
-                            delivery: Delivery::NotSent,
-                            envelope_id: None,
-                            turn_id: None,
-                            reason_code: Some(reason.to_string()),
-                            revision: adapter.projection(&key).await.revision,
-                        };
-                    }
-                }
-                let previous = adapter.latest_terminal_turn(&key);
-                if let Some(turn_id) = previous.as_deref() {
-                    let blocked = match adapter.turn_outcome(&key, turn_id) {
-                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Completed => None,
-                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Failed => {
-                            Some(crate::services::codex_control::router::RELAY_BLOCKED_TURN_FAILED_REASON)
-                        }
-                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Interrupted => {
-                            Some(crate::services::codex_control::router::RELAY_BLOCKED_TURN_INTERRUPTED_REASON)
-                        }
-                        crate::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown => {
-                            Some("relay_blocked_turn_unknown")
-                        }
+                if let Some(reason) = auto_relay_gate.blocked_reason() {
+                    return DispatchOutcome {
+                        delivery: Delivery::NotSent,
+                        envelope_id: None,
+                        turn_id: None,
+                        reason_code: Some(reason.to_string()),
+                        revision: adapter.projection(&key).await.revision,
                     };
-                    if let Some(reason) = blocked {
-                        if store
-                            .with(|conn| {
-                                crate::database::dao::codex_actions::queue_pause_conn(
-                                    conn,
-                                    &key.thread_id,
-                                )
-                                .map(|pause| pause.is_some())
-                            })
-                            .is_ok_and(|paused| paused)
-                        {
-                            return DispatchOutcome {
-                                delivery: Delivery::NotSent,
-                                envelope_id: None,
-                                turn_id: None,
-                                reason_code: Some(reason.to_string()),
-                                revision: adapter.projection(&key).await.revision,
-                            };
-                        }
-                        let token = crate::services::codex_desktop_ipc::types::new_uuid();
-                        if let Err(e) = store.with(|conn| {
-                            crate::database::dao::codex_actions::set_queue_pause_conn(
-                                conn,
-                                &key.thread_id,
-                                reason,
-                                &token,
-                                Some(turn_id),
-                                crate::services::codex_control::queue::now_ms(),
-                            )
-                        }) {
-                            log::error!(
-                                "codex_ipc: 自动接力结果门暂停落行失败（保守留队）thread={} turn={turn_id} err={e}",
-                                key.thread_id
-                            );
-                        }
-                        return DispatchOutcome {
-                            delivery: Delivery::NotSent,
-                            envelope_id: None,
-                            turn_id: None,
-                            reason_code: Some(reason.to_string()),
-                            revision: adapter.projection(&key).await.revision,
-                        };
-                    }
                 }
             }
             // #172/T8：兼容发送走**同一 start_turn 路径**（wire 形态不变），只是把
@@ -5061,12 +4996,12 @@ pub async fn queue_view(
         }
     };
     // S2：持久暂停状态随视图下发（前端渲染「队列已暂停 + 恢复/先发送」入口）。
-    let (queue_paused, queue_pause_reason) = match store.queue_pause(&key) {
-        Ok(Some(p)) => (true, Some(p.pause_reason)),
-        Ok(None) => (false, None),
+    let (queue_paused, queue_pause_reason, queue_pause_token) = match store.queue_pause(&key) {
+        Ok(Some(p)) => (true, Some(p.pause_reason), p.pause_token),
+        Ok(None) => (false, None, None),
         Err(e) => {
             log::error!("codex/queue 暂停状态读取失败: {e}");
-            (false, None)
+            (false, None, None)
         }
     };
     let view = CodexQueueView {
@@ -5087,6 +5022,7 @@ pub async fn queue_view(
             .allows(crate::services::codex_desktop_ipc::capability::CodexOperation::Interrupt),
         queue_paused,
         queue_pause_reason,
+        queue_pause_token,
     };
     json_no_store(
         StatusCode::OK,
@@ -5352,6 +5288,10 @@ pub async fn queue_force_continue(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueResumeReq {
     pub session_id: String,
+    /// 用户在队列视图核对的暂停身份。旧客户端可缺省，但仍有暂停时服务层会
+    /// fail-closed；不得退化为清除当前任意暂停。
+    #[serde(default)]
+    pub pause_token: Option<String>,
 }
 
 /// POST /m/api/v1/codex/queue/resume：**用户显式「继续发送」**——清除该 Thread 的
@@ -5359,7 +5299,8 @@ pub struct QueueResumeReq {
 /// 这是暂停的**唯一**解除出口（设计 §4.3「只有用户明确『继续发送』才恢复」）。
 ///
 /// - 鉴权：gated nest 内层 gate 结构性覆盖 + 设备 cookie；会话/thread 不可解析 → 404；
-/// - 幂等：未暂停时同样 200 `{ok:true, paused:false}`（零写入零审计）；
+/// - 幂等：同一 `pauseToken` 重放且当前无暂停时同样 200 `{ok:true, paused:false}`
+///   （零写入零审计）；目标已换成另一暂停 → 409，缺身份且仍暂停 → 409；
 /// - 解除成功：单条 write_audit（action=`codex_queue_resume`）+ notify_settled 接力。
 pub async fn queue_resume(
     State(st): State<Arc<RemoteState>>,
@@ -5372,6 +5313,10 @@ pub async fn queue_resume(
     };
     let session_id = req.session_id.trim().to_string();
     if session_id.is_empty() {
+        return bad_request();
+    }
+    let pause_token = req.pause_token.map(|token| token.trim().to_string());
+    if pause_token.as_deref().is_some_and(str::is_empty) {
         return bad_request();
     }
     let Some((device_id, device_name)) = device_identity(st.as_ref(), &headers) else {
@@ -5397,8 +5342,8 @@ pub async fn queue_resume(
         return not_found();
     };
     let store = st.codex_control.router.store();
-    match store.clear_queue_pause(&key) {
-        Ok(true) => {
+    match store.clear_queue_pause(&key, pause_token.as_deref()) {
+        Ok(QueuePauseClear::Cleared) => {
             // 审计 ctx 的 kind 仅落 ActionContext 形参（resume 不写动作账本，
             // summary 不含 kind）；用 Interrupt 表达「队列控制动作」语义最近。
             codex_audit(
@@ -5424,14 +5369,28 @@ pub async fn queue_resume(
                 .republish_thread_projection(&key)
                 .await;
             log::info!("codex_ipc: 用户显式恢复队列 thread={}", key.thread_id);
+            let paused = store.queue_pause(&key).map(|p| p.is_some()).unwrap_or(true);
             json_no_store(
                 StatusCode::OK,
-                serde_json::json!({ "ok": true, "paused": false }),
+                serde_json::json!({ "ok": true, "paused": paused }),
             )
         }
-        Ok(false) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "ok": true, "paused": false }),
+        Ok(QueuePauseClear::NotPaused) => {
+            let paused = store.queue_pause(&key).map(|p| p.is_some()).unwrap_or(true);
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "paused": paused }),
+            )
+        }
+        Ok(QueuePauseClear::IdentityRequired) => error_body(
+            StatusCode::CONFLICT,
+            "queue_pause_identity_required",
+            Some("CODEX_QUEUE_PAUSE_IDENTITY_REQUIRED: 请刷新队列后恢复你核对的暂停"),
+        ),
+        Ok(QueuePauseClear::Stale) => error_body(
+            StatusCode::CONFLICT,
+            "queue_pause_changed",
+            Some("CODEX_QUEUE_PAUSE_CHANGED: 原暂停已变化，请刷新后重新核对"),
         ),
         Err(e) => {
             log::error!("codex/queue/resume 解除暂停失败: {e}");

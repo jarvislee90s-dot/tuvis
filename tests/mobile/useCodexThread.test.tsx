@@ -268,6 +268,84 @@ describe("useCodexThread：SSE 订阅（Task 9）", () => {
   });
 });
 
+describe("useCodexThread：UI-A turnActivity 生产接入口", () => {
+  it("同 id 尾窗新状态覆盖旧帧，pending 只取当前帧，partial/stale 明确降级", async () => {
+    installFetch();
+    const { result } = renderHook(() => useCodexThread("s1", true));
+    const es = MockEventSource.latest();
+    const executing = msg("exec1", {
+      kind: "commandExecution",
+      role: "system",
+      turnId: "t1",
+      turnStatus: "inProgress",
+      commandExecution: {
+        command: "pnpm test",
+        cwd: "/workspace",
+        output: null,
+        status: "inProgress",
+        exitCode: null,
+        redacted: false,
+        truncated: false,
+      },
+    });
+    es.emit(
+      "snapshot",
+      projection({
+        revision: 1,
+        messages: [executing],
+        pending: [{ requestKey: "old" } as never],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.messages[0].turnStatus).toBe("inProgress");
+    expect(result.current.turnActivity.pending[0].requestKey).toBe("old");
+
+    es.emit(
+      "state",
+      projection({
+        revision: 2,
+        messages: [{ ...executing, turnStatus: "completed" }],
+        pending: [{ requestKey: "current", turnId: "t1", itemId: "exec1" } as never],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.messages[0]).toMatchObject({
+      id: "exec1",
+      turnId: "t1",
+      turnStatus: "completed",
+    });
+    expect(result.current.turnActivity.source).toMatchObject({
+      kind: "codexDesktop",
+      contentState: "ready",
+      stale: false,
+    });
+    const freshSource = result.current.turnActivity.source;
+    if (freshSource.kind !== "codexDesktop") throw new Error("expected codex source");
+    expect(freshSource.freshMessageIds.has("exec1")).toBe(true);
+    expect(freshSource.freshTurnIds.has("t1")).toBe(true);
+    expect(result.current.turnActivity.pending.map((card) => card.requestKey)).toEqual(["current"]);
+
+    es.emit(
+      "state",
+      projection({
+        revision: 3,
+        contentState: "partial",
+        stale: true,
+        messages: [{ ...executing, turnStatus: "completed" }],
+        pending: [],
+      })
+    );
+    await act(async () => {});
+    expect(result.current.turnActivity.source).toMatchObject({
+      kind: "codexDesktop",
+      contentState: "partial",
+      stale: true,
+    });
+    expect(result.current.turnActivity.messages).toHaveLength(1);
+    expect(result.current.turnActivity.pending).toEqual([]);
+  });
+});
+
 describe("useCodexThread：3 次失败降级轮询（transport=poll）", () => {
   it("degrade_after_three_failures：SSE 连续 3 次失败 → 3s GET 轮询接管并更新 state", async () => {
     installFetch();

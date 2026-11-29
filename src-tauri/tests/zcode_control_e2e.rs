@@ -605,7 +605,7 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
             sessions,
         }
     });
-    let fresh_session_source = Box::new(move || {
+    let fresh_session_snapshot = Box::new(move || {
         let sessions: Vec<Session> = build_sessions(
             &roots_for_fresh,
             &host_for_fresh,
@@ -615,10 +615,16 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
             .iter()
             .filter(|s| matches!(s.status, SessionStatus::Waiting))
             .count();
-        SessionsResponse {
-            total_count: sessions.len(),
-            waiting_count,
-            sessions,
+        multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+            data: SessionsResponse {
+                total_count: sessions.len(),
+                waiting_count,
+                sessions,
+            },
+            epoch: 1,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
         }
     });
     let msg_home = home.to_path_buf();
@@ -637,7 +643,7 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
-        fresh_session_source,
+        fresh_session_snapshot,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
         board_hidden_hide: Arc::new(|_| 0usize),

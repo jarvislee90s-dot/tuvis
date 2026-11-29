@@ -6891,18 +6891,48 @@ impl DesktopIpcAdapter {
         }
     }
 
-    /// 当前镜像最近一个终止 Turn；无新鲜终止实体时 None。
+    /// 当前镜像的**实际最新 Turn**若已终止则返回其 id；最新实体活动、状态未知、
+    /// 镜像 stale/缺失/锁被占时均为 None。绝不倒扫越过实际前序去找更旧成功。
     pub fn latest_terminal_turn(&self, key: &ThreadKey) -> Option<String> {
         match self.inner.mirrors.try_lock() {
             Ok(mirrors) => mirrors.get(key).and_then(|mirror| {
+                if mirror.is_stale() {
+                    return None;
+                }
                 let view = super::history_view::HistoryView::new(mirror.observation_state()?);
-                view.turns()
-                    .into_iter()
-                    .rev()
-                    .find(|turn| mirror.turn_is_terminal(turn.turn_id))
-                    .map(|turn| turn.turn_id.to_owned())
+                let latest = view.turns().into_iter().next_back()?;
+                mirror
+                    .turn_is_terminal(latest.turn_id)
+                    .then(|| latest.turn_id.to_owned())
             }),
             Err(_) => None,
+        }
+    }
+
+    /// §12.1：期望前序仍须是当前 canonical 序列的最新实体，才采用它自己的结果。
+    /// 任何更新实体（含未知状态）、空镜像、stale、锁冲突或读取错误都保守 Unknown。
+    pub fn latest_turn_outcome(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: &str,
+    ) -> super::mirror::TurnOutcome {
+        match self.inner.mirrors.try_lock() {
+            Ok(mirrors) => mirrors
+                .get(key)
+                .and_then(|mirror| {
+                    if mirror.is_stale() {
+                        return None;
+                    }
+                    let state = mirror.observation_state()?;
+                    let latest = super::history_view::HistoryView::new(state)
+                        .turns()
+                        .into_iter()
+                        .next_back()?;
+                    (latest.turn_id == expected_turn_id)
+                        .then(|| mirror.turn_outcome(expected_turn_id))
+                })
+                .unwrap_or(super::mirror::TurnOutcome::Unknown),
+            Err(_) => super::mirror::TurnOutcome::Unknown,
         }
     }
 
@@ -11056,6 +11086,9 @@ mod blocking_answer_validation_tests {
             file_summary: None,
             permission_summary: None,
             questions,
+            turn_id: None,
+            item_id: None,
+            turn_status: None,
         };
         RespondSnapshot {
             caps: CapabilitySet {
@@ -11210,6 +11243,9 @@ mod blocking_answer_validation_tests {
             file_summary: None,
             permission_summary: None,
             questions: Vec::new(),
+            turn_id: None,
+            item_id: None,
+            turn_status: None,
         };
         let snap = RespondSnapshot {
             caps: CapabilitySet {

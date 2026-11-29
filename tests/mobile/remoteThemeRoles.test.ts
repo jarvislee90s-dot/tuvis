@@ -145,6 +145,12 @@ function relativeLuminance(color: Rgb): number {
   return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
 }
 
+function contrastRatio(a: Rgb, b: Rgb): number {
+  const high = Math.max(relativeLuminance(a), relativeLuminance(b));
+  const low = Math.min(relativeLuminance(a), relativeLuminance(b));
+  return (high + 0.05) / (low + 0.05);
+}
+
 function normalizeHex(value: string | undefined): string {
   if (!value) throw new Error("缺少 hex 颜色");
   return value.trim().toLowerCase();
@@ -266,6 +272,19 @@ describe("T01 语义角色", () => {
     expect(normalizeHex(skinPalette("lpaper")["--cbg"])).toBe("#fffdf8");
     expect(normalizeHex(skinPalette("npaper")["--pg"])).toBe("#271d0f");
     expect(normalizeHex(skinPalette("npaper")["--cbg"])).toBe("#3a2c1a");
+  });
+
+  it("默认暖纸对的弱文字在页面与卡片底上均达到普通文字对比度", () => {
+    for (const skin of ["lpaper", "npaper"]) {
+      const palette = skinPalette(skin);
+      const muted = parseHexColor(palette["--mut"]);
+      for (const surface of ["--pg", "--cbg"] as const) {
+        expect(
+          contrastRatio(muted, parseHexColor(palette[surface])),
+          `${skin}: --mut 在 ${surface} 上应可辨`
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 
   it("表面层次方向与顺序：board 最暗、detail 居中、conversation 最亮、overlay 不暗于对话", () => {

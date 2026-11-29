@@ -26,7 +26,7 @@ use multi_agents_manager_lib::remote::pairing::{
 use multi_agents_manager_lib::remote::server::{router, RemoteState};
 use multi_agents_manager_lib::services::codex_control::{
     payload_hash, ActionContext, ActionKind, ActionPayload, ActionReceipt, ActionState,
-    ActionStore, ControlRoute, Delivery, ThreadKey,
+    ActionStore, ControlRoute, Delivery, QueuePauseClear, ThreadKey,
 };
 use multi_agents_manager_lib::services::codex_desktop_ipc::adapter::{
     Connector, DesktopIpcAdapter,
@@ -500,13 +500,21 @@ fn fixture_on(
         },
         // 动作路径同源（Task 4）：镜像 session_source 的数据，保证动作端点测试
         // 切到新鲜源后仍能定位会话
-        fresh_session_source: {
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
-            Box::new(move || SessionsResponse {
-                sessions: sessions.clone(),
-                total_count: sessions.len(),
-                waiting_count: 0,
-            })
+            Box::new(
+                move || multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: SessionsResponse {
+                        sessions: sessions.clone(),
+                        total_count: sessions.len(),
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
+                },
+            )
         },
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),
@@ -566,6 +574,28 @@ impl Fixture {
             host_id: "local".into(),
             thread_id: THREAD.into(),
         }
+    }
+
+    fn pause_token(&self) -> Option<String> {
+        self.hub_store()
+            .queue_pause(&self.thread_key())
+            .expect("query pause identity")
+            .and_then(|pause| pause.pause_token)
+    }
+
+    fn queue_resume_body(&self) -> String {
+        serde_json::json!({
+            "sessionId": THREAD,
+            "pauseToken": self.pause_token(),
+        })
+        .to_string()
+    }
+
+    fn clear_current_pause(&self) -> QueuePauseClear {
+        let pause_token = self.pause_token();
+        self.hub_store()
+            .clear_queue_pause(&self.thread_key(), pause_token.as_deref())
+            .expect("clear pause")
     }
 
     fn codex_audits(&self) -> Vec<multi_agents_manager_lib::database::dao::write_audit::AuditRow> {
@@ -3717,7 +3747,7 @@ async fn production_chain_send_busy_queue_then_idle_relay() {
                             "turn-chain-1": { "id": "turn-chain-1", "type": "turn", "status": "completed", "items": ["u9"] },
                             "t9": { "id": "t9", "type": "turn", "status": "completed", "items": ["u9"] },
                             "u9": { "id": "u9", "type": "user_message", "text": "全链第一条 [mobile iPhone]", "ts": 9 }
-                        }), serde_json::json!([{ "entries": ["turn-chain-1", "t9"] }]))
+                        }), serde_json::json!([{ "entries": ["t9", "turn-chain-1"] }]))
                 }
             }
         }
@@ -4430,7 +4460,7 @@ async fn p2_unknown_residue_allows_explicit_prioritize() {
 // P3（2026-10-30 用户裁决）：停止类暂停的终态自动解除与队列自然接力
 // ============================================================
 
-/// P3 正例：打断受理（暂停行绑定目标回合）→ 该回合以终态在场（interrupted +
+/// P3 正例：打断受理（暂停行绑定目标回合）→ 该回合成功完成（completed +
 /// runtime idle）→ settle 自动清除停止类暂停行并按 FIFO 自然接力（无需 resume）。
 #[tokio::test]
 async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
@@ -4499,7 +4529,7 @@ async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
         "暂停行必须绑定本次停止等待的目标回合"
     );
 
-    // ③ 被停回合终态到场（interrupted + runtime idle）→ settle 自动解除 + FIFO 接力
+    // ③ 被停回合成功完成（completed + runtime idle）→ settle 自动解除 + FIFO 接力
     peer.send(&serde_json::json!({
         "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
         "sourceClientId": "owner-1",
@@ -4512,7 +4542,7 @@ async fn p3_stop_pause_auto_releases_on_turn_terminal_and_relays_fifo() {
                     "threadRuntimeStatus": { "type": "idle" },
                     "turnHistory": codex_fixture::canonical_turn_history(
                         serde_json::json!({
-                            "t-live": { "id": "t-live", "type": "turn", "status": "interrupted", "items": ["u-live"] },
+                            "t-live": { "id": "t-live", "type": "turn", "status": "completed", "items": ["u-live"] },
                             "u-live": { "id": "u-live", "type": "user_message", "text": "seed", "ts": 1 }
                         }),
                         serde_json::json!([{ "entries": ["t-live"] }])
@@ -4685,7 +4715,7 @@ async fn p3_auto_release_only_stop_class_pauses() {
                     "threadRuntimeStatus": { "type": "idle" },
                     "turnHistory": codex_fixture::canonical_turn_history(
                         serde_json::json!({
-                            "t-live": { "id": "t-live", "type": "turn", "status": "interrupted", "items": ["u-live"] },
+                            "t-live": { "id": "t-live", "type": "turn", "status": "completed", "items": ["u-live"] },
                             "u-live": { "id": "u-live", "type": "user_message", "text": "seed", "ts": 1 }
                         }),
                         serde_json::json!([{ "entries": ["t-live"] }])
@@ -8601,13 +8631,9 @@ async fn send_info_reports_native_pending_and_queue_paused() {
     // 【Gate D Minor-2 钉子（S6 修正轮 2 补）】显式 resume（恢复队列端点的落点）
     // → 回到「未暂停」形态：send-info 不带 queuePaused 字段（serde 缺省 =
     // false 的区分面——暂停中的 true 与恢复后的缺位不得混淆）
-    assert!(
-        f.state
-            .codex_control
-            .router
-            .store()
-            .clear_queue_pause(&f.thread_key())
-            .unwrap(),
+    assert_eq!(
+        f.clear_current_pause(),
+        QueuePauseClear::Cleared,
         "resume 清除在册暂停行"
     );
     let r = f
@@ -8846,7 +8872,7 @@ async fn interrupt_accepted_pauses_queue_resume_and_bypass_flow() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -8923,6 +8949,128 @@ async fn interrupt_accepted_pauses_queue_resume_and_bypass_flow() {
             .state,
         ActionState::Accepted,
         "resume 后旧队列队首按 FIFO 接力"
+    );
+    drop(sse);
+}
+
+/// 最终独立 review：页面核对的 P1 被另一标签先清，新 Turn 随后建立 P2 时，
+/// 迟到的 P1 resume 必须 409，且不得清 P2、写恢复审计、notify_settled 或放出队列。
+#[tokio::test]
+async fn queue_resume_late_pause_identity_never_settles_replacement_pause() {
+    let mut f = fixture_ipc_interrupt(vec![codex_app_session(THREAD)]);
+    let mut peer = f.peer.take().unwrap();
+    let (sse, _) = sse_hold_ensure(&f, &mut peer, THREAD, vec![], "active").await;
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-send",
+            Some(COOKIE),
+            Some(send_body(
+                "迟到恢复仍应排队",
+                Some("act-late-resume"),
+                false,
+            )),
+        ))
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["status"], "codex_queued", "{v}");
+
+    f.hub_store()
+        .set_queue_pause(
+            &f.thread_key(),
+            "interrupt_pending",
+            "pause-p1",
+            Some("turn-p1"),
+        )
+        .unwrap();
+    // idle 下若错误 settle 就具备真实出站条件；P1 本身仍应收住队列。
+    push_snapshot(&mut peer, THREAD, 11, "idle", vec![]).await;
+    wait_snapshot_applied(&f, 11, true).await;
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "GET",
+            &format!("/m/api/v1/codex/queue?session_id={THREAD}"),
+            Some(COOKIE),
+            None,
+        ))
+        .await
+        .unwrap();
+    let qv: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    let p1 = qv["queuePauseToken"].as_str().unwrap().to_string();
+    assert_eq!(p1, "pause-p1", "生产队列视图必须下发用户核对的身份: {qv}");
+
+    assert!(f
+        .hub_store()
+        .clear_queue_pause_owned(&f.thread_key(), &p1)
+        .unwrap());
+    f.hub_store()
+        .set_queue_pause(
+            &f.thread_key(),
+            "interrupt_pending",
+            "pause-p2",
+            Some("turn-p2"),
+        )
+        .unwrap();
+    let _ = drain_frames(&mut peer).await;
+
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/resume",
+            Some(COOKIE),
+            Some(serde_json::json!({ "sessionId": THREAD, "pauseToken": p1 }).to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["error"], "queue_pause_changed", "{v}");
+    assert_eq!(f.pause_token().as_deref(), Some("pause-p2"));
+
+    // 旧客户端缺身份同样只能安全拒绝，不得把 P2 当作缺省目标。
+    let r = f
+        .app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/codex/queue/resume",
+            Some(COOKIE),
+            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(v["error"], "queue_pause_identity_required", "{v}");
+
+    let frames = drain_frames(&mut peer).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["method"] != "thread-follower-start-turn"),
+        "409 不得触发 settle/接力出站: {frames:?}"
+    );
+    assert_eq!(f.pause_token().as_deref(), Some("pause-p2"));
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("act-late-resume", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued
+    );
+    assert!(
+        f.codex_audits()
+            .iter()
+            .all(|audit| audit.action != "codex_queue_resume"),
+        "失败恢复不得写成功审计"
     );
     drop(sse);
 }
@@ -10713,7 +10861,7 @@ async fn idle_takeover_fixture(paused: bool, empty_fence: bool) -> (Fixture, Scr
             .set_queue_pause(&f.thread_key(), "interrupt_accepted", "take-pause", None)
             .unwrap();
     } else {
-        f.hub_store().clear_queue_pause(&f.thread_key()).unwrap();
+        assert_eq!(f.clear_current_pause(), QueuePauseClear::NotPaused);
     }
     if empty_fence {
         orphan_clear_fixture_fence(&f);
@@ -11734,7 +11882,7 @@ async fn takeover_lifecycle_late_receipt_consumed_after_successor_owns_turn() {
 #[tokio::test]
 async fn takeover_lifecycle_second_takeover_succeeds_without_process_restart() {
     let (f, mut peer, client_id) = idle_takeover_fixture(true, false).await;
-    assert!(f.hub_store().clear_queue_pause(&f.thread_key()).unwrap());
+    assert_eq!(f.clear_current_pause(), QueuePauseClear::Cleared);
     assert!(f
         .hub_store()
         .set_queue_pause(&f.thread_key(), "user_hold", "take-pause", None)
@@ -15640,19 +15788,16 @@ async fn r2_close_during_queue_blocked_at_write_right() {
         .await;
     gate.notify_waiters();
 
-    // 队首动作明确零投递终态（NotSent capability_unverified）
-    let view = wait_action_state(
-        &f,
-        "act-r2c",
-        ActionState::Rejected,
-        Duration::from_secs(10),
-    )
-    .await;
-    assert_eq!(
-        view.receipt.as_ref().and_then(|r| r.reason_code.as_deref()),
-        Some("capability_unverified"),
-        "{view:?}"
-    );
+    // 自动接力在写前被拒（capability_unverified）后保留原 actionId 回队，不结算
+    // Rejected；reserved → queued 的跃迁证明 writer 已完成本次拒发收尾。
+    wait_action_state(&f, "act-r2c", ActionState::Queued, Duration::from_secs(10)).await;
+    let queued = f
+        .hub_store()
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .expect("自动 NotSent 必须保留原队首");
+    assert_eq!(queued.ctx.action_id, "act-r2c");
+    assert_eq!(queued.raw_text, "R2 排队期间关闭");
     assert_eq!(
         count_start_turn_frames(&mut peer).await,
         0,
@@ -16404,7 +16549,7 @@ async fn t2_resume_between_pre_and_acceptance_keeps_user_priority() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -16655,7 +16800,7 @@ async fn t4_pause_state_reaches_sse_without_desktop_frames() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -16810,7 +16955,7 @@ async fn v1_paused_settle_quiesces_and_resume_still_reaches() {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -19064,7 +19209,7 @@ async fn q1_resume_via_endpoint(f: &Fixture) -> serde_json::Value {
             "POST",
             "/m/api/v1/codex/queue/resume",
             Some(COOKIE),
-            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+            Some(f.queue_resume_body()),
         ))
         .await
         .unwrap();
@@ -19125,6 +19270,8 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
     //    缝内 resume 经独立 OS 线程 + 测试 runtime block_on 驱动（W1 同款）。——
     let app = f.app.clone();
     let test_handle = tokio::runtime::Handle::current();
+    let resume_store = f.hub_store();
+    let resume_key = f.thread_key();
     let fire = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fire2 = fire.clone();
     f.state
@@ -19137,6 +19284,15 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
             }
             let app2 = app.clone();
             let h = test_handle.clone();
+            let pause_token = resume_store
+                .queue_pause(&resume_key)
+                .expect("query in-flight pause identity")
+                .and_then(|pause| pause.pause_token);
+            let body = serde_json::json!({
+                "sessionId": THREAD,
+                "pauseToken": pause_token.as_deref(),
+            })
+            .to_string();
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             std::thread::spawn(move || {
                 h.block_on(async move {
@@ -19148,7 +19304,7 @@ async fn sse_pause_inflight_reserve_cannot_swallow_next_real_pause_notification(
                             "POST",
                             "/m/api/v1/codex/queue/resume",
                             Some(COOKIE),
-                            Some(serde_json::json!({ "sessionId": THREAD }).to_string()),
+                            Some(body),
                         ))
                         .await
                         .unwrap();
@@ -29162,36 +29318,50 @@ async fn stop_reconnect_and_late_worker_preserve_other_consumers() {
     .expect("disconnect must invalidate observation after release generation");
     let a = adapter.clone();
     let k = key.clone();
-    let follow = tokio::spawn(async move {
+    let mut follow = tokio::spawn(async move {
         a.acquire_following(&k, FollowPurpose::TokenizerEstimate)
             .await
     });
     handshake(&mut peer2, "owner-1").await;
-    loop {
-        let request = tokio::time::timeout(Duration::from_secs(3), peer2.recv())
-            .await
-            .expect("reconnect discovery");
-        match request["method"].as_str() {
-            Some("thread-owner-discovery") => {
-                peer2
-                    .send(&discovery_response(
-                        request["requestId"].as_str().unwrap(),
-                        "owner-1",
-                    ))
-                    .await
+    let idle_snapshot = |revision: u64| {
+        snapshot_frame(
+            &key.thread_id,
+            "owner-1",
+            revision,
+            "idle",
+            serde_json::json!({
+                "t1": { "id": "t1", "type": "turn", "status": "completed", "items": ["u1"] },
+                "u1": { "id": "u1", "type": "user_message", "text": "seed", "ts": 1 }
+            }),
+            serde_json::json!(["t1"]),
+        )
+    };
+    let mut revision = 7;
+    // 自动恢复 Remote following 与显式 Estimate acquire 可并发各走一次 discovery/
+    // following。等待 acquire 时持续驱动 fake Desktop，并对每个新 follow 发递增快照。
+    let first_result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut follow => break result.unwrap(),
+                request = peer2.recv() => match request["method"].as_str() {
+                    Some("thread-owner-discovery") => {
+                        peer2.send(&discovery_response(
+                            request["requestId"].as_str().unwrap(),
+                            "owner-1",
+                        )).await;
+                    }
+                    Some("thread-stream-following-changed") => {
+                        assert_eq!(request["params"]["following"], true);
+                        peer2.send(&idle_snapshot(revision)).await;
+                        revision += 1;
+                    }
+                    method => panic!("unexpected reconnect request {method:?}"),
+                }
             }
-            Some("thread-stream-following-changed") => {
-                assert_eq!(request["params"]["following"], true);
-                break;
-            }
-            method => panic!("unexpected reconnect request {method:?}"),
         }
-    }
-    peer2.send(&serde_json::json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"owner-1","params":{"conversationId":key.thread_id,"hostId":"local","change":{"type":"snapshot","revision":7,"conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),serde_json::json!([{"entries":["t1"]}]))}}}})).await;
-    let first_result = tokio::time::timeout(Duration::from_secs(3), follow)
-        .await
-        .expect("reconnected following")
-        .unwrap();
+    })
+    .await
+    .expect("reconnected following");
     let lease2 = match first_result {
         Ok(lease) => lease,
         Err(multi_agents_manager_lib::services::codex_desktop_ipc::types::ProtocolError::StaleContext(_)) => {
@@ -29208,7 +29378,8 @@ async fn stop_reconnect_and_late_worker_preserve_other_consumers() {
                                 assert_eq!(request["params"]["following"],true);
                                 // 补发新代际快照（revision 递增）：follow_thread 必须收到
                                 // snapshot 才能完成 follow，否则 acquire_following 等待至超时。
-                                peer2.send(&serde_json::json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"owner-1","params":{"conversationId":key.thread_id,"hostId":"local","change":{"type":"snapshot","revision":8,"conversationState":{"turns":[],"requests":[],"threadRuntimeStatus":{"type":"idle"},"turnHistory":codex_fixture::canonical_turn_history(serde_json::json!({"t1":{"id":"t1","type":"turn","status":"completed","items":["u1"]},"u1":{"id":"u1","type":"user_message","text":"seed","ts":1}}),serde_json::json!([{"entries":["t1"]}]))}}}})).await;
+                                peer2.send(&idle_snapshot(revision)).await;
+                                revision += 1;
                             }
                             method => panic!("unexpected retry request {method:?}"),
                         }
@@ -32673,4 +32844,182 @@ async fn b05_batch_leader_single_frame_members_read_accepted() {
     }
     // 合批后无其他帧（单帧合同）。
     assert!(!peer_has_traffic(&mut peer).await, "合批后无其他帧");
+}
+
+// ============================================================
+// Follow-up §12.1：真实镜像 + 真实 start_turn 出站计数
+// ============================================================
+
+fn followup_seed_settled_prior(f: &Fixture, action_id: &str, turn_id: &str) {
+    let store = f.hub_store();
+    let ctx = ActionContext {
+        action_id: action_id.into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: f.thread_key(),
+    };
+    store
+        .register(&ctx, ActionKind::Send, None, None, "prior", Some("旧消息"))
+        .unwrap();
+    assert!(store.reserve(action_id, ControlRoute::DesktopIpc).unwrap());
+    store
+        .finish_with_turn_barrier(
+            &ActionReceipt {
+                action_id: action_id.into(),
+                delivery: Delivery::Accepted,
+                route: ControlRoute::DesktopIpc,
+                turn_id: Some(turn_id.into()),
+                envelope_id: Some(format!("{action_id}-env")),
+                reason_code: None,
+            },
+            Some(turn_id),
+        )
+        .unwrap();
+    // 已核销前序：保留 turnId 结果账，但不再持屏障（生产完成核销后的合法形态）。
+    f.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE codex_actions SET compat_outstanding=0 WHERE action_id=?1",
+            [action_id],
+        )
+        .unwrap();
+    let next = ActionContext {
+        action_id: format!("{action_id}-next"),
+        ..ctx
+    };
+    store
+        .register(
+            &next,
+            ActionKind::Send,
+            None,
+            None,
+            "next",
+            Some("下一消息"),
+        )
+        .unwrap();
+}
+
+async fn followup_ensure_two_turns(f: &Fixture, peer: &mut ScriptedPeer, latest_status: &str) {
+    let task = {
+        let adapter = f.state.codex_control.adapter.clone();
+        let key = f.thread_key();
+        tokio::spawn(async move { adapter.ensure_thread(&key).await })
+    };
+    handshake(peer, "owner-1").await;
+    let discovery = peer.recv().await;
+    peer.send(&discovery_response(
+        discovery["requestId"].as_str().unwrap(),
+        "owner-1",
+    ))
+    .await;
+    let following = peer.recv().await;
+    assert_eq!(following["method"], "thread-stream-following-changed");
+    peer.send(&snapshot_frame(
+        THREAD,
+        "owner-1",
+        7,
+        "idle",
+        serde_json::json!({
+            "older-turn": {"id":"older-turn","type":"turn","status":"completed","items":["older-user"]},
+            "older-user": {"id":"older-user","type":"user_message","text":"旧消息"},
+            "actual-turn": {"id":"actual-turn","type":"turn","status":latest_status,"items":["actual-user"]},
+            "actual-user": {"id":"actual-user","type":"user_message","text":"实际前序"}
+        }),
+        serde_json::json!(["older-turn", "actual-turn"]),
+    )).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("ensure in time")
+        .expect("join")
+        .expect("projection");
+}
+
+#[tokio::test]
+async fn followup_real_mirror_newer_unknown_blocks_start_turn_and_keeps_queue() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    followup_seed_settled_prior(&f, "followup-real-prior", "older-turn");
+    let mut peer = f.peer.take().unwrap();
+    followup_ensure_two_turns(&f, &mut peer, "futureUnknown").await;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.state.codex_control.router.flush_thread(&f.thread_key()),
+    )
+    .await
+    .expect("flush bounded");
+    assert!(
+        outcome.is_none(),
+        "实际最新未知不得拿 older-turn 的成功放行"
+    );
+    let start_turns = count_start_turn_frames(&mut peer).await;
+    assert_eq!(start_turns, 0, "真实 start_turn=0");
+    let store = f.hub_store();
+    let queue_head = store
+        .next_queued(&f.thread_key())
+        .unwrap()
+        .unwrap()
+        .ctx
+        .action_id;
+    assert_eq!(queue_head, "followup-real-prior-next");
+    let action_state = store
+        .get_for_device("followup-real-prior-next", "dev-1")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(action_state, ActionState::Queued);
+    eprintln!("FOLLOWUP_LEDGER negative start_turn={start_turns} queue_head={queue_head} state={action_state:?}");
+    f.state.codex_control.stop();
+}
+
+#[tokio::test]
+async fn followup_real_mirror_latest_completed_relays_exactly_one_start_turn() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    followup_seed_settled_prior(&f, "followup-real-success", "actual-turn");
+    let mut peer = f.peer.take().unwrap();
+    followup_ensure_two_turns(&f, &mut peer, "completed").await;
+
+    let task = {
+        let router = f.state.codex_control.router.clone();
+        let key = f.thread_key();
+        tokio::spawn(async move { router.flush_thread(&key).await })
+    };
+    let frame = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+        .await
+        .expect("成功前序只派队首一项");
+    assert_eq!(frame["method"], "thread-follower-start-turn");
+    confirm_client_message_identity_for(
+        &mut peer,
+        THREAD,
+        &frame,
+        "next-turn",
+        "下一消息",
+        8,
+        "owner-1",
+    )
+    .await;
+    peer.send(&serde_json::json!({
+        "type":"response","requestId":frame["requestId"],
+        "resultType":"success","method":"thread-follower-start-turn",
+        "handledByClientId":"owner-1",
+        "result":{"turn":{"id":"next-turn","status":"inProgress"}}
+    }))
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("flush in time")
+        .expect("join");
+    assert!(outcome.is_some());
+    let additional_start_turns = count_start_turn_frames(&mut peer).await;
+    assert_eq!(additional_start_turns, 0, "成功前序只产生一个 start_turn");
+    let action_state = f
+        .hub_store()
+        .get_for_device("followup-real-success-next", "dev-1")
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(action_state, ActionState::Accepted);
+    eprintln!("FOLLOWUP_LEDGER positive start_turn=1 additional_start_turn={additional_start_turns} action=followup-real-success-next state={action_state:?}");
+    f.state.codex_control.stop();
 }

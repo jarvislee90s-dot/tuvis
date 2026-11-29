@@ -81,6 +81,9 @@ interface ZcodeControlPanelBaseProps {
   /** T06 修复：发送/队列被阻断、发送失败或结果未知时上报 true，供工作区在乙隐藏
    *  时强调「进入对话」入口。未提供时行为不变。 */
   onAttentionChange?: (attention: boolean) => void;
+  /** R06：App 工作区的草稿版本与原 key 条件清稿入口（需成对提供）。 */
+  draftVersion?: number;
+  onClearSubmittedDraft?: (submittedVersion: number) => void;
 }
 
 /** T05：受控草稿只能是「值 + 写回」成对出现（union 拒绝半套 props）；
@@ -187,6 +190,8 @@ export default function ZcodeControlPanel({
   draftText,
   onDraftTextChange,
   onAttentionChange,
+  draftVersion,
+  onClearSubmittedDraft,
 }: ZcodeControlPanelProps) {
   const {
     connection,
@@ -209,6 +214,11 @@ export default function ZcodeControlPanel({
       : null;
   const draft = controlledDraft?.draftText ?? localDraft;
   const setDraft = controlledDraft?.onDraftTextChange ?? setLocalDraft;
+  const versionedDraft =
+    draftVersion !== undefined && onClearSubmittedDraft !== undefined
+      ? { version: draftVersion, clear: onClearSubmittedDraft }
+      : null;
+  const hasVersionedDraft = versionedDraft !== null;
   /**
    * `inputRouting.mode="choice"` + 非空队列：发送前必须让用户显式选择旧队列处置
    * （保留/清空/取消）。默认焦点在「保留」，清空是破坏性操作绝不默认。
@@ -301,6 +311,7 @@ export default function ZcodeControlPanel({
     requestId: string;
     text: string;
     paths: string[];
+    draftVersion?: number;
   } | null>(null);
   /** 队列动作的可见结果（撤回完成/结果不确定/失败原因）。 */
   const [queueNotice, setQueueNotice] = useState<QueueNotice | null>(null);
@@ -338,7 +349,7 @@ export default function ZcodeControlPanel({
     if (!draftCleared) return;
     const submitted = submittedDraftRef.current;
     // 竞态守卫：草稿被续写 → 那是新输入，草稿保留。
-    const unchanged = submitted !== null && draftRef.current === submitted;
+    const unchanged = !hasVersionedDraft && submitted !== null && draftRef.current === submitted;
     if (unchanged) {
       updateDraft("");
     }
@@ -350,7 +361,7 @@ export default function ZcodeControlPanel({
       submittedAttachmentIdsRef.current = null;
       setAttachments((prev) => prev.filter((a) => !sentIds.includes(a.id)));
     }
-  }, [draftCleared, updateDraft]);
+  }, [draftCleared, updateDraft, hasVersionedDraft]);
 
   /** choice 选择器打开时默认焦点在「保留旧队列」（破坏性选项绝不默认聚焦）。 */
   useEffect(() => {
@@ -753,6 +764,7 @@ export default function ZcodeControlPanel({
     }
     // 记下本次提交原文与随行附件：accepted 清「同一份」，失败/未知全保留。
     submittedDraftRef.current = draft;
+    const submittedVersion = versionedDraft?.version;
     submittedAttachmentIdsRef.current = current
       .filter((a) => a.status === "ready")
       .map((a) => a.id);
@@ -765,44 +777,52 @@ export default function ZcodeControlPanel({
       text: markup ? (text ? `${draft}\n${markup}` : markup) : draft, // 多行原样上行
       ...(heldQueue ? { heldQueue } : {}),
     };
-    void runAction(action).catch((error: unknown) => {
-      if (
-        heldQueue === undefined ||
-        !(error instanceof ZcodeControlApiError) ||
-        error.code !== "invalid_action"
-      ) {
-        return;
-      }
-      // `invalid_action` 可能是 heldQueue CAS 失配。重拉后仅当同代、已知队列的 ID
-      // 集合/顺序真的变化时才重新询问；不重试发送，也不复用旧期望值。
-      void (async () => {
-        try {
-          const fresh = await refresh();
-          if (
-            !aliveRef.current ||
-            fresh === null ||
-            fresh.sessionId !== sessionId ||
-            fresh.generation !== action.generation ||
-            !fresh.ready ||
-            fresh.queue?.known !== true
-          ) {
-            return;
-          }
-          const currentIds = fresh.queue.items.map((item) => item.inputId);
-          const expectedIds = heldQueue.expectedQueueItemIds;
-          const unchanged =
-            currentIds.length === expectedIds.length &&
-            currentIds.every((id, index) => id === expectedIds[index]);
-          if (unchanged) return;
-          setHeldQueueChanged(true);
-          if (fresh.inputRouting?.mode === "choice" && currentIds.length > 0) {
-            setHeldQueuePrompt(true);
-          }
-        } catch {
-          // GET 失败时保留 hook 的真实错误原因；绝不按旧队列自动重发。
+    void runAction(action)
+      .then((next) => {
+        // 直接调用提交时捕获的 App 工作区回调：组件卸载不影响原 key 的版本门，
+        // A→B→A 同文本、重复/旧回执都由 store 的 draftVersion 拒绝。
+        if (next.state === "accepted" && submittedVersion !== undefined) {
+          versionedDraft?.clear(submittedVersion);
         }
-      })();
-    });
+      })
+      .catch((error: unknown) => {
+        if (
+          heldQueue === undefined ||
+          !(error instanceof ZcodeControlApiError) ||
+          error.code !== "invalid_action"
+        ) {
+          return;
+        }
+        // `invalid_action` 可能是 heldQueue CAS 失配。重拉后仅当同代、已知队列的 ID
+        // 集合/顺序真的变化时才重新询问；不重试发送，也不复用旧期望值。
+        void (async () => {
+          try {
+            const fresh = await refresh();
+            if (
+              !aliveRef.current ||
+              fresh === null ||
+              fresh.sessionId !== sessionId ||
+              fresh.generation !== action.generation ||
+              !fresh.ready ||
+              fresh.queue?.known !== true
+            ) {
+              return;
+            }
+            const currentIds = fresh.queue.items.map((item) => item.inputId);
+            const expectedIds = heldQueue.expectedQueueItemIds;
+            const unchanged =
+              currentIds.length === expectedIds.length &&
+              currentIds.every((id, index) => id === expectedIds[index]);
+            if (unchanged) return;
+            setHeldQueueChanged(true);
+            if (fresh.inputRouting?.mode === "choice" && currentIds.length > 0) {
+              setHeldQueuePrompt(true);
+            }
+          } catch {
+            // GET 失败时保留 hook 的真实错误原因；绝不按旧队列自动重发。
+          }
+        })();
+      });
   };
 
   /**
@@ -818,14 +838,19 @@ export default function ZcodeControlPanel({
     const submittedIds = ready.map((a) => a.id);
     const submittedPaths = ready.map((a) => a.path as string);
     const previous = lastEnqueueRef.current;
-    const requestId =
+    const reusePrevious =
       previous !== null &&
       previous.text === submittedText &&
       previous.paths.length === submittedPaths.length &&
-      previous.paths.every((path, index) => path === submittedPaths[index])
-        ? previous.requestId
-        : newActionId();
-    lastEnqueueRef.current = { requestId, text: submittedText, paths: submittedPaths };
+      previous.paths.every((path, index) => path === submittedPaths[index]);
+    const requestId = reusePrevious ? previous.requestId : newActionId();
+    const submittedVersion = reusePrevious ? previous.draftVersion : versionedDraft?.version;
+    lastEnqueueRef.current = {
+      requestId,
+      text: submittedText,
+      paths: submittedPaths,
+      draftVersion: submittedVersion,
+    };
     const editedFrom = editedFromRef.current;
     inFlightRef.current = true;
     setLocalQueueBusy(true);
@@ -845,12 +870,13 @@ export default function ZcodeControlPanel({
       ...(editedFrom === null ? {} : { editedFrom }),
     })
       .then(async () => {
+        if (submittedVersion !== undefined) versionedDraft?.clear(submittedVersion);
+        editedFromRef.current = null;
         if (!aliveRef.current) return;
         await refreshLocalQueue();
         if (!aliveRef.current) return;
-        if (draftRef.current === submittedText) {
+        if (!hasVersionedDraft && draftRef.current === submittedText) {
           updateDraft("");
-          editedFromRef.current = null;
         }
         setAttachments((prev) => prev.filter((a) => !submittedIds.includes(a.id)));
         lastEnqueueRef.current = null;
@@ -1842,9 +1868,14 @@ export default function ZcodeControlPanel({
       }
     }
 
-    // 回读证实：有受理/生效就走既有权威 GET 刷新；失败保留已知值。
+    // 回读证实：等待有序 GET 真正落地；未落地不把 confirmed 当后续提交基线。
     if (outcomes.some((outcome) => outcome.state !== "failed")) {
-      void refresh();
+      const fresh = await refresh();
+      if (fresh === null) {
+        return outcomes.map((outcome) =>
+          outcome.state === "confirmed" ? { ...outcome, state: "accepted" as const } : outcome
+        );
+      }
     }
     return outcomes;
   };
@@ -2636,9 +2667,7 @@ export default function ZcodeControlPanel({
           options={zcodeOptionProjection}
           busy={submitting}
           onApply={applyZcodeOptions}
-          onRecheck={async () => {
-            await refresh();
-          }}
+          onRecheck={async () => (await refresh()) !== null}
           optionsForDraft={(draft) =>
             projectZcodeOptions(selection, { ...zcodeOptionContext, draft })
           }

@@ -49,6 +49,14 @@ import {
 import { newActionId } from "./codexIpcApi";
 import { mergeLocalQueue } from "./zcode-local-queue-state";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import {
+  ZCODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  beginSessionOptionRead,
+  finishSessionOptionOperation,
+  shouldAcceptSessionOptionRead,
+  type SessionOptionOperation,
+} from "./session-option-operations";
 
 export interface UseZcodeControlResult {
   /** 服务端连接视图；null = 尚未确认（也是唯一「未知」表达，不猜 paired）。 */
@@ -545,9 +553,14 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
     async (
       sid: string,
       run: number,
-      origin: SessionOrigin = "get"
+      origin: SessionOrigin = "get",
+      owner?: SessionOptionOperation
     ): Promise<SessionView | null> => {
-      const isCurrent = () => sessionRef.current === sid && readRunRef.current === run;
+      const ticket = beginSessionOptionRead(sid, ZCODE_OPERATION_CHANNEL, owner);
+      const isCurrent = () =>
+        sessionRef.current === sid &&
+        readRunRef.current === run &&
+        shouldAcceptSessionOptionRead(ticket);
       // 本次真正落地（`applySessionView` 返回 true）的视图：队列事务的新鲜证据。
       // 该赋值发生在 `Promise.all` 之前注册的 then 里，微任务按注册顺序执行，故
       // 下面 await 结束时它已就绪。
@@ -647,11 +660,11 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
 
   /** 重读连接 + 会话；`recovery=true` 仅由失效/恢复守卫使用（事后权威现读）。 */
   const readSessions = useCallback(
-    async (recovery: boolean): Promise<SessionView | null> => {
+    async (recovery: boolean, owner?: SessionOptionOperation): Promise<SessionView | null> => {
       const sid = sessionRef.current;
       if (sid === null) return null; // 已卸载：静默
       const run = ++readRunRef.current;
-      const view = await applyRead(sid, run, recovery ? "recovery" : "get");
+      const view = await applyRead(sid, run, recovery ? "recovery" : "get", owner);
       if (readRunRef.current === run) setLoading(false);
       return view;
     },
@@ -875,11 +888,13 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
   ]);
 
   const submit = useCallback(async (action: ControlAction): Promise<ActionReceipt> => {
-    // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。
-    const actionId = newActionId();
     // F05 修复轮 1：配对代际在提交开始时冻结；换主机后不写、不落回执。
     const pairingEpochAtStart = currentPairingEpoch();
     const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
+    const operation = beginSessionOptionOperation(action.sessionId, ZCODE_OPERATION_CHANNEL);
+    if (operation === null) throw new Error("zcode_action_busy");
+    // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。
+    const actionId = newActionId();
     if (action.kind === "send") setDraftCleared(false);
     inflightSubmitsRef.current += 1;
     setSubmitting(true);
@@ -901,6 +916,7 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
       if (!stalePairing()) setReason(errorReason(error));
       throw error;
     } finally {
+      finishSessionOptionOperation(operation);
       inflightSubmitsRef.current -= 1;
       if (inflightSubmitsRef.current === 0 && !stalePairing()) setSubmitting(false);
     }

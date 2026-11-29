@@ -201,7 +201,29 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "ALTER TABLE zcode_send_queue ADD COLUMN result_type TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_ZCODE_QUEUE_RESULT_TYPE_FAIL: {}", e))?;
+        .map_err(|e| {
+            format!("MIGRATE_ZCODE_QUEUE_RESULT_TYPE_FAIL: 旧库补列 zcode_send_queue.result_type 失败: {e}")
+        })?;
+    }
+    // §12.2：宿主本地回合也可成为 FIFO 的实际前序。两列仅存最小关联事实；
+    // 旧行 NULL = 无前序记录，绝不据 `_queueTerminal` 回填成功。幂等补列后由
+    // recover/claim 读取既有 receipt；缺 result_type 的旧终态在领取前保守暂停。
+    for column in [
+        "previous_turn_active",
+        "previous_turn_terminal",
+        "previous_turn_reviewed",
+    ] {
+        if !column_exists(conn, "zcode_queue_state", column) {
+            conn.execute(
+                &format!("ALTER TABLE zcode_queue_state ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .map_err(|e| {
+                format!(
+                    "MIGRATE_ZCODE_QUEUE_PREDECESSOR_FAIL: 旧库补列 zcode_queue_state.{column} 失败: {e}"
+                )
+            })?;
+        }
     }
 
     // tps_point.cadence_ms（独立复核 R11）：老库的点表无此列 → 补加可空列（旧行 NULL = 无节奏信息，
@@ -330,7 +352,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
              committed           INTEGER NOT NULL DEFAULT 0,
              target_pid          INTEGER NOT NULL DEFAULT 0,
              pending_turn_epoch   INTEGER,
-             updated_at          INTEGER NOT NULL
+             updated_at          INTEGER NOT NULL,
+             previous_turn_id    TEXT,
+             target_turn_id      TEXT,
+             pending_turn_id     TEXT,
+             source_channel      TEXT NOT NULL DEFAULT '',
+             dispatch_action_id  TEXT NOT NULL DEFAULT ''
          );",
     )
     .map_err(|e| format!("MIGRATE_INJECT_RELAY_BARRIERS_FAIL: 建接力屏障表失败: {e}"))?;
@@ -366,6 +393,27 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             (
                 "target_pid",
                 "ALTER TABLE inject_relay_barriers ADD COLUMN target_pid INTEGER NOT NULL DEFAULT 0",
+            ),
+            // Follow-up R02：旧行 NULL/空串 = 无真实 turn 归属，读取侧一律保持阻塞。
+            (
+                "previous_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN previous_turn_id TEXT",
+            ),
+            (
+                "target_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN target_turn_id TEXT",
+            ),
+            (
+                "pending_turn_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN pending_turn_id TEXT",
+            ),
+            (
+                "source_channel",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN source_channel TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "dispatch_action_id",
+                "ALTER TABLE inject_relay_barriers ADD COLUMN dispatch_action_id TEXT NOT NULL DEFAULT ''",
             ),
         ] {
             if !column_exists(conn, "inject_relay_barriers", column) {
@@ -2611,5 +2659,49 @@ mod b1_hint_migration_tests {
             )
             .unwrap();
         assert_eq!(pid2, 0);
+    }
+
+    #[test]
+    fn r02_followup_relay_identity_migration_is_idempotent_and_keeps_legacy_unverified() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        for column in [
+            "previous_turn_id",
+            "target_turn_id",
+            "pending_turn_id",
+            "source_channel",
+            "dispatch_action_id",
+        ] {
+            conn.execute(
+                &format!("ALTER TABLE inject_relay_barriers DROP COLUMN {column}"),
+                [],
+            )
+            .unwrap();
+        }
+        crate::database::dao::inject_relay_barrier::upsert_barrier_conn(
+            &conn,
+            "s-legacy-relay",
+            7,
+            crate::database::dao::inject_relay_barrier::PHASE_AWAITING_TERMINAL,
+            10,
+            "claude",
+            "boot-A",
+            1,
+            4242,
+            1000,
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let barrier =
+            crate::database::dao::inject_relay_barrier::get_barrier_conn(&conn, "s-legacy-relay")
+                .expect("迁移不得删除历史屏障");
+        assert_eq!(barrier.previous_turn_id, None);
+        assert_eq!(barrier.target_turn_id, None);
+        assert_eq!(barrier.pending_turn_id, None);
+        assert_eq!(barrier.source_channel, "");
+        assert_eq!(barrier.dispatch_action_id, "");
+        assert_eq!(barrier.target_pid, 4242, "既有辅助事实原样保留");
     }
 }

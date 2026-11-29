@@ -229,7 +229,13 @@ pub fn init(conn: &Connection) {
             -- 丢了，屏障会停在 awaiting_turn_start → 后继永久卡死。提交时用它决定
             -- 初始 phase 并立即清空（见 `commit_barrier_conn`）。
             pending_turn_epoch   INTEGER,
-            updated_at          INTEGER NOT NULL
+            updated_at          INTEGER NOT NULL,
+            -- R02 follow-up：真实 turn / dispatch / channel 才是归属键；PID/epoch 仅辅助。
+            previous_turn_id    TEXT,
+            target_turn_id      TEXT,
+            pending_turn_id     TEXT,
+            source_channel      TEXT NOT NULL DEFAULT '',
+            dispatch_action_id  TEXT NOT NULL DEFAULT ''
         );
         -- ===== Codex Desktop IPC：持久动作账本 =====
         -- 每个远程控制动作（普通消息/两类审批/阻塞问答）一行，FIFO 按 seq（AUTOINCREMENT，
@@ -364,7 +370,12 @@ pub fn init(conn: &Connection) {
             session_id TEXT PRIMARY KEY,
             version INTEGER NOT NULL DEFAULT 0,
             auto_drain INTEGER NOT NULL DEFAULT 1,
-            pause_reason TEXT
+            pause_reason TEXT,
+            -- ZCode 专用接力的实际宿主前序：仅 input/execution/revision/generation
+            -- 关联事实，不含正文。NULL = 未观测到前序；缺事实不得猜成成功。
+            previous_turn_active TEXT,
+            previous_turn_terminal TEXT,
+            previous_turn_reviewed TEXT
         );
         CREATE TABLE IF NOT EXISTS zcode_queue_operations (
             request_id TEXT PRIMARY KEY,

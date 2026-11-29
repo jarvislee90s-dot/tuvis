@@ -102,6 +102,8 @@ export interface InteractiveCardProps {
   titleSuffix?: ReactNode;
   /** 是否显示脉冲圆点（常驻信息卡不需要） */
   pulsing?: boolean;
+  /** 是否播放整卡淡入；等待处置卡可关闭，避免首帧稀释标题与操作。 */
+  animateEntry?: boolean;
   /** 主体区（题干 / 计划全文 / 选项说明……） */
   children?: ReactNode;
   /** 动作区（编号按钮网格 / 操作按钮） */
@@ -120,6 +122,7 @@ export default function InteractiveCard({
   title,
   titleSuffix,
   pulsing = true,
+  animateEntry = true,
   children,
   actions,
   footer,
@@ -136,7 +139,7 @@ export default function InteractiveCard({
           .filter(([, value]) => value !== undefined)
           .map(([key, value]) => [`data-${key}`, value])
       )}
-      className={`card-slide-enter shrink-0 px-3 py-2 ${t.box}`}
+      className={`${animateEntry ? "card-slide-enter" : ""} shrink-0 px-3 py-2 ${t.box}`}
     >
       {/* 状态色条头部：脉冲圆点 + 类型徽标（+ 可选附加）。计划卡标题为空时
           整个头部不渲染，避免只留一个无名圆点。 */}

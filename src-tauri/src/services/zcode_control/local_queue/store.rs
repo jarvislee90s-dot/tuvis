@@ -46,6 +46,51 @@ fn check_operation_identity(
     }
     Ok(())
 }
+/// 升级前只有统一 `_queueTerminal`、没有结果事实的已受理行。
+/// `_queueResultReviewed` 只由显式 resume 写入，避免用户知情恢复后下次重启再次被
+/// 当成“尚未处理的旧行”；它不把结果改写成 success。
+const LEGACY_UNKNOWN_TERMINAL_Q: &str = "(q.state='accepted' AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=1 AND q.result_type IS NULL AND coalesce(json_extract(q.receipt,'$._queueResultType'),'')='' AND coalesce(json_extract(q.receipt,'$._queueResultReviewed'),0)=0)";
+
+type PreviousTurnState = (
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn pause_legacy_unknown_terminal_conn(conn: &rusqlite::Connection, now: i64) -> ZResult<()> {
+    let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+    let sessions: Vec<String> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT DISTINCT q.session_id FROM zcode_send_queue q WHERE {LEGACY_UNKNOWN_TERMINAL_Q}"
+            ))
+            .map_err(|_| err())?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(|_| err())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|_| err())?
+    };
+    for session in sessions {
+        let changed = conn.execute(
+            "INSERT INTO zcode_queue_state(session_id,version,auto_drain,pause_reason) VALUES (?1,1,0,'previous_turn_unknown') ON CONFLICT(session_id) DO UPDATE SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE auto_drain<>0 OR coalesce(pause_reason,'')<>'previous_turn_unknown'",
+            [&session],
+        ).map_err(|_| err())?;
+        if changed != 0 {
+            super::super::audit::record_start_conn(
+                conn,
+                now,
+                "",
+                "Tuvis",
+                &session,
+                "queue_terminal_blocked",
+                "previous_turn_unknown",
+            )
+            .map_err(|_| err())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn stop_requires_current_claim_even_without_priority_item() {
@@ -134,7 +179,9 @@ fn has_review_barrier_conn(
         // 只有显式标记过的人工核对项（重启恢复 / 执行目标不可证）才需要先核对。
         " OR (q.state='accepted' AND coalesce(json_extract(q.receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(q.receipt,'$._queueUnconfirmed'),0)=0 AND (coalesce(json_extract(q.receipt,'$._queueRestartUnconfirmed'),0)=1 OR coalesce(json_extract(q.receipt,'$._queueTargetUnconfirmed'),0)=1))"
     } else {
-        ""
+        // begin_priority 的硬入口：旧统一 terminal 不得借一次插队绕过人工核对。
+        // resume 走上面的完整口径，允许显式恢复后由 resume 写入 reviewed 标记。
+        " OR (q.state='accepted' AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=1 AND q.result_type IS NULL AND coalesce(json_extract(q.receipt,'$._queueResultType'),'')='' AND coalesce(json_extract(q.receipt,'$._queueResultReviewed'),0)=0)"
     };
     let sql = format!(
         "SELECT (SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND (q.state='unknown' AND NOT EXISTS (SELECT 1 FROM zcode_queue_operations r WHERE r.kind='unknown_review' AND r.item_id=q.item_id){accepted})) + (SELECT count(*) FROM zcode_queue_operations o JOIN zcode_send_queue q ON q.priority_request=o.request_id WHERE o.kind='priority' AND o.operation_state='unknown' AND o.stop_claimed=1 AND q.state='queued' AND q.session_id=?1) + (SELECT count(*) FROM zcode_queue_operations WHERE kind='stop' AND item_id=?1 AND operation_state='unknown' AND stop_reviewed=0)"
@@ -147,6 +194,9 @@ fn has_review_barrier_conn(
 
 fn mark_restart_unconfirmed_conn(conn: &rusqlite::Connection, now: i64) -> ZResult<()> {
     let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+    // 先处理旧统一 terminal：它已离开 accepted 在途查询，若不在恢复时另设
+    // 持久暂停，下一次 claim_next 就会把“结果未知”误当成“成功已结束”。
+    pause_legacy_unknown_terminal_conn(conn, now)?;
     let filter = "state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueRestartUnconfirmed'),0)=0";
     let sessions: Vec<String> = {
         let mut stmt = conn
@@ -173,6 +223,83 @@ fn mark_restart_unconfirmed_conn(conn: &rusqlite::Connection, now: i64) -> ZResu
     conn.execute(&format!("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueRestartUnconfirmed',1) WHERE {filter}"),[]).map_err(|_| err())?;
     Ok(())
 }
+fn previous_turn_non_success(observation: &ExecutionObservation) -> bool {
+    observation.result_type.as_deref().filter(|r| !r.is_empty()) != Some("success")
+}
+
+/// 非成功终态是否尚未被显式 resume 核对。暂停文案不是权威：普通 pause、
+/// external stop、priority 都可覆盖它，但不得清除这条持久事实。
+fn has_unresolved_previous_turn_conn(conn: &rusqlite::Connection, session: &str) -> ZResult<bool> {
+    use rusqlite::OptionalExtension;
+    let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT previous_turn_terminal,previous_turn_reviewed FROM zcode_queue_state WHERE session_id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| err())?;
+    let host_unresolved = if let Some((terminal, reviewed)) = row {
+        let terminal = terminal
+            .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+            .transpose()?;
+        let reviewed = reviewed
+            .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+            .transpose()?;
+        terminal.as_ref().is_some_and(|terminal| {
+            previous_turn_non_success(terminal) && reviewed.as_ref() != Some(terminal)
+        })
+    } else {
+        false
+    };
+    // accepted 行是另一套持久事实，不能因 previous_turn 跳过它就绕过 R04。
+    // resume 清 result_type；有 _queueResultType 的旧结果由此不再重复阻塞。
+    // 缺结果且未 reviewed 的 terminal 永远按未知处理。
+    let accepted: i64 = conn.query_row(
+        "SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND q.state='accepted' AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=1 AND ((coalesce(q.result_type,'')<>'' AND coalesce(q.result_type,'')<>'success') OR (q.result_type IS NULL AND coalesce(json_extract(q.receipt,'$._queueResultType'),'')='' AND coalesce(json_extract(q.receipt,'$._queueResultReviewed'),0)=0))",
+        [session],
+        |row| row.get(0),
+    ).map_err(|_| err())?;
+    Ok(host_unresolved || accepted != 0)
+}
+
+/// resume 只核对其对应的持久终态；若已有另一个 input 的活动前序，必须保留，
+/// 让它的后续 idle/terminal 仍经过同一状态机，而不是被一并清除。
+fn review_previous_turn_conn(conn: &rusqlite::Connection, session: &str) -> ZResult<()> {
+    use rusqlite::OptionalExtension;
+    let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT previous_turn_active,previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| err())?;
+    let Some((active_raw, terminal_raw)) = row else {
+        return Ok(());
+    };
+    let Some(terminal_json) = terminal_raw else {
+        return Ok(());
+    };
+    let terminal: ExecutionObservation = serde_json::from_str(&terminal_json).map_err(|_| err())?;
+    let active = active_raw
+        .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+        .transpose()?;
+    let clear_active = active.as_ref().is_some_and(|active| {
+        active.generation == terminal.generation
+            && active.input_id == terminal.input_id
+            && active.revision <= terminal.revision
+    });
+    conn.execute(
+        "UPDATE zcode_queue_state SET previous_turn_reviewed=?2,previous_turn_active=CASE WHEN ?3 THEN NULL ELSE previous_turn_active END WHERE session_id=?1",
+        rusqlite::params![session, terminal_json, clear_active],
+    )
+    .map_err(|_| err())?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct SqlLocalQueueStore {
     store: DeviceStore,
@@ -506,7 +633,12 @@ impl SqlLocalQueueStore {
     pub(crate) fn blocks_legacy_send(&self, key: &TargetKey) -> ZResult<bool> {
         let err =
             || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
-        self.store.with(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM zcode_queue_state WHERE session_id=?1 AND auto_drain=0) OR EXISTS(SELECT 1 FROM zcode_send_queue WHERE session_id=?1 AND (state IN ('queued','dispatching','unknown') OR (state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'startNow')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0)))", [&key.session_id], |r| r.get(0))).map_err(|_| err())
+        self.store.with(|c| {
+            let blocked: i64 = c.query_row("SELECT EXISTS(SELECT 1 FROM zcode_queue_state WHERE session_id=?1 AND auto_drain=0) OR EXISTS(SELECT 1 FROM zcode_send_queue WHERE session_id=?1 AND (state IN ('queued','dispatching','unknown') OR (state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'startNow')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0)))", [&key.session_id], |r| r.get(0)).map_err(|_|err())?;
+            let legacy: i64 = c.query_row(&format!("SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND {LEGACY_UNKNOWN_TERMINAL_Q}"),[&key.session_id],|row|row.get(0)).map_err(|_|err())?;
+            let previous = has_unresolved_previous_turn_conn(c, &key.session_id)?;
+            Ok(blocked != 0 || legacy != 0 || previous)
+        })
     }
     pub(crate) fn head_device(&self, key: &TargetKey) -> ZResult<Option<String>> {
         use rusqlite::OptionalExtension;
@@ -709,8 +841,10 @@ impl SqlLocalQueueStore {
             }
             let changed = tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND version=?2", rusqlite::params![key.session_id,version]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
-            // R03 第 7 修轮：显式 resume 是对 cancelled/failed 历史结果的知情
-            // 恢复；清结果闸标记，使后续自动派发不被同一旧终态再次冻结。
+            review_previous_turn_conn(&tx, &key.session_id)?;
+            // 显式 resume 是对历史结果的知情恢复。旧未知行只写“已人工处理”
+            // 标记，不补造 result_type；后续重启不再重复挂同一旧账的暂停。
+            tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueResultReviewed',1) WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=1 AND result_type IS NULL AND coalesce(json_extract(receipt,'$._queueResultType'),'')=''", [&key.session_id]).map_err(|_| err())?;
             tx.execute("UPDATE zcode_send_queue SET result_type=NULL WHERE session_id=?1 AND state='accepted'", [&key.session_id]).map_err(|_| err())?;
             tx.execute("INSERT INTO zcode_queue_operations(request_id,kind,payload_hash,device_id,item_id,expected_version,result_version,expires_at) VALUES (?1,'resume',?2,?3,?4,?5,?6,9223372036854775807)", rusqlite::params![request_id,hash,actor.device_id,key.session_id,version,version+1]).map_err(|_| err())?;
             super::super::audit::record_start_conn(&tx, chrono::Utc::now().timestamp_millis(), &actor.device_id, &actor.device_name, &key.session_id, "queue_resume", "resume").map_err(|_| err())?;
@@ -960,6 +1094,11 @@ impl SqlLocalQueueStore {
                 // 硬未核对 barrier（unknown / 优先级停止 / 手动停止）：新插队在创建操作前
                 // 明确拒绝，保证零 stop / 零 send；已存在操作的重放仍走上分支原样回放。
                 if has_review_barrier_conn(&tx, &session, false)? {
+                    return Err(super::super::types::ZcodeError::of(super::super::types::codes::QUEUE_REVIEW_REQUIRED));
+                }
+                // 非成功事实独立核对；pause_reason 被普通暂停/priority 覆盖
+                // 不构成 reviewed，更不能成为 R04 的绕行许可。
+                if has_unresolved_previous_turn_conn(&tx, &session)? {
                     return Err(super::super::types::ZcodeError::of(super::super::types::codes::QUEUE_REVIEW_REQUIRED));
                 }
                 let busy: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue q LEFT JOIN zcode_queue_operations o ON o.request_id=q.priority_request WHERE q.session_id=?1 AND (q.state='dispatching' OR (o.kind='priority' AND o.operation_state IN ('in_flight','unknown') AND NOT (q.state='unknown' AND EXISTS (SELECT 1 FROM zcode_queue_operations r WHERE r.kind='unknown_review' AND r.item_id=q.item_id))))", [&session], |r| r.get(0)).map_err(|_| err())?;
@@ -1237,6 +1376,307 @@ impl SqlLocalQueueStore {
             Ok(original == *target && target.session_id == key.session_id)
         })
     }
+    /// 已确认的 R04 定向停止只消费其明确执行目标；不把停止伪造成自然 success，
+    /// 也不清除其他 input 的活动前序或任何非成功终态。
+    pub(crate) fn clear_previous_turn_priority_stop(
+        &self,
+        key: &TargetKey,
+        execution_id: &str,
+    ) -> ZResult<()> {
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        self.store.with(|conn| {
+            conn.execute(
+                "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1 AND coalesce(json_extract(previous_turn_active,'$.executionId'),'')=?2",
+                rusqlite::params![key.session_id, execution_id],
+            )
+            .map_err(|_| err())?;
+            Ok(())
+        })
+    }
+
+    /// 持久化自动接力所依据的宿主前序。与普通 accepted 行屏障互补：
+    /// 宿主本地输入不是本队列写出的，也必须能阻塞后续 FIFO。
+    pub(crate) fn observe_previous_turn(
+        &self,
+        key: &TargetKey,
+        observation: &ExecutionObservation,
+    ) -> ZResult<bool> {
+        use rusqlite::OptionalExtension;
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        let encoded = serde_json::to_string(observation).map_err(|_| err())?;
+        self.store.with(|c| {
+            let tx = c.unchecked_transaction().map_err(|_| err())?;
+            let state: Option<PreviousTurnState> = tx
+                .query_row(
+                    "SELECT auto_drain,pause_reason,previous_turn_active,previous_turn_terminal,previous_turn_reviewed FROM zcode_queue_state WHERE session_id=?1",
+                    [&key.session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+                .map_err(|_| err())?;
+            let Some((auto_drain, pause_reason, active_raw, terminal_raw, reviewed_raw)) = state else {
+                // 尚无本地待发时不创建全局观察账；入队后到来的新鲜活动/终态
+                // 才会成为该队首的前序。
+                return Ok(false);
+            };
+            let decode = |raw: Option<String>| {
+                raw.map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+                    .transpose()
+            };
+            let active = decode(active_raw)?;
+            let previous_terminal = decode(terminal_raw)?;
+            let reviewed = decode(reviewed_raw)?;
+
+            // 本地 accepted 项已有自己的精确屏障和 result_type 账本，不能再用
+            // 宿主前序状态机给它制造第二份未知/成功结论。
+            let local_accepted: i64 = tx.query_row(
+                "SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND q.state='accepted' AND coalesce(json_extract(q.receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(q.receipt,'$.sendAdmission.inputId'),'')=?2 AND (coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=0 OR q.result_type IS NOT NULL OR coalesce(json_extract(q.receipt,'$._queueResultType'),'')<>'' OR coalesce(json_extract(q.receipt,'$._queueResultReviewed'),0)=1)",
+                rusqlite::params![key.session_id, observation.input_id],
+                |row| row.get(0),
+            ).map_err(|_| err())?;
+            if local_accepted != 0 {
+                if active.as_ref().is_some_and(|active| {
+                    active.generation == observation.generation
+                        && active.input_id == observation.input_id
+                }) {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
+                        [&key.session_id],
+                    ).map_err(|_| err())?;
+                }
+                tx.commit().map_err(|_| err())?;
+                return Ok(false);
+            }
+
+            if !observation.terminal {
+                // 终态之后迟到的 running 不得复活旧前序。
+                if previous_terminal.as_ref().is_some_and(|terminal| {
+                    terminal.generation == observation.generation
+                        && terminal.input_id == observation.input_id
+                        && terminal.revision >= observation.revision
+                }) {
+                    return Ok(false);
+                }
+                let replace = active.as_ref().is_none_or(|current| {
+                    observation.generation > current.generation
+                        || (observation.generation == current.generation
+                            && observation.revision > current.revision)
+                });
+                if replace {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET previous_turn_active=?2 WHERE session_id=?1",
+                        rusqlite::params![key.session_id, encoded],
+                    )
+                    .map_err(|_| err())?;
+                }
+                if auto_drain != 0 {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_running' WHERE session_id=?1",
+                        [&key.session_id],
+                    )
+                    .map_err(|_| err())?;
+                }
+                tx.commit().map_err(|_| err())?;
+                return Ok(replace || auto_drain != 0);
+            }
+
+            // 未核对的非成功证据不能被新回合 success 或其他终态覆盖。
+            if previous_terminal.as_ref().is_some_and(|previous| {
+                previous_turn_non_success(previous) && reviewed.as_ref() != Some(previous)
+            }) {
+                return Ok(false);
+            }
+            if previous_terminal.as_ref().is_some_and(|previous| {
+                previous.generation > observation.generation
+                    || (previous.generation == observation.generation
+                        && previous.revision > observation.revision)
+            }) {
+                return Ok(false);
+            }
+            // 只有完全相同的重复事实去重；同键 success -> failed/unknown 必须
+            // 继续走下面的保守收口，不能因首次 success 已存在而忽略。
+            if previous_terminal.as_ref() == Some(observation) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE zcode_queue_state SET previous_turn_terminal=?2,version=version+1 WHERE session_id=?1",
+                rusqlite::params![key.session_id, encoded],
+            )
+            .map_err(|_| err())?;
+            let active_match = active.as_ref().is_some_and(|current| {
+                current.generation == observation.generation
+                    && current.input_id == observation.input_id
+                    && current.revision <= observation.revision
+            });
+            let result = observation.result_type.as_deref().filter(|result| !result.is_empty());
+            if result == Some("success") {
+                // 只有同一 input+generation 的活动前序能释放自动暂停；单独的
+                // 旧 success 不能抵消另一个活动回合或人工暂停。
+                if active_match {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
+                        [&key.session_id],
+                    )
+                    .map_err(|_| err())?;
+                    if pause_reason.as_deref() == Some("previous_turn_running") {
+                        tx.execute(
+                            "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND pause_reason='previous_turn_running'",
+                            [&key.session_id],
+                        )
+                        .map_err(|_| err())?;
+                    }
+                }
+            } else {
+                let reason = match result {
+                    Some("cancelled") => "previous_turn_cancelled",
+                    Some("failed") => "previous_turn_failed",
+                    _ => "previous_turn_unknown",
+                };
+                if active_match {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
+                        [&key.session_id],
+                    )
+                    .map_err(|_| err())?;
+                }
+                let automatic = auto_drain != 0
+                    || pause_reason
+                        .as_deref()
+                        .is_some_and(|pause| pause.starts_with("previous_turn_"));
+                let reviewed_match = reviewed.as_ref() == Some(observation);
+                if !reviewed_match
+                    && automatic
+                    && (auto_drain != 0 || pause_reason.as_deref() != Some(reason))
+                {
+                    tx.execute(
+                        "UPDATE zcode_queue_state SET auto_drain=0,pause_reason=?2 WHERE session_id=?1",
+                        rusqlite::params![key.session_id, reason],
+                    )
+                    .map_err(|_| err())?;
+                    super::super::audit::record_start_conn(
+                        &tx,
+                        chrono::Utc::now().timestamp_millis(),
+                        "",
+                        "Tuvis",
+                        &key.session_id,
+                        "queue_terminal_blocked",
+                        reason,
+                    )
+                    .map_err(|_| err())?;
+                }
+            }
+            tx.commit().map_err(|_| err())?;
+            Ok(true)
+        })
+    }
+
+    /// 新鲜空闲视图没有给出前序终态时，统一按未知收口；不能把“活动工作
+    /// 消失”当成成功。未知也写成独立终态事实，供重启和 R04 最终认领核对。
+    pub(crate) fn settle_previous_turn_missing(
+        &self,
+        key: &TargetKey,
+        generation: u64,
+        revision: u64,
+        idle: bool,
+    ) -> ZResult<bool> {
+        use rusqlite::OptionalExtension;
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        self.store.with(|c| {
+            let tx = c.unchecked_transaction().map_err(|_| err())?;
+            let state: Option<PreviousTurnState> = tx
+                .query_row(
+                    "SELECT auto_drain,pause_reason,previous_turn_active,previous_turn_terminal,previous_turn_reviewed FROM zcode_queue_state WHERE session_id=?1",
+                    [&key.session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+                .map_err(|_| err())?;
+            let Some((_auto_drain, _pause_reason, active_raw, terminal_raw, reviewed_raw)) = state else {
+                return Ok(false);
+            };
+            // 只有明确 idle 才能结算“消失无终态”；运行中的 priority 不得
+            // 被误判。人工暂停不阻止事实落账，queueVersion 也必须前进。
+            if !idle {
+                return Ok(false);
+            }
+            let Some(active) = active_raw
+                .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+                .transpose()?
+            else {
+                return Ok(false);
+            };
+            let local_accepted: i64 = tx.query_row(
+                "SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND q.state='accepted' AND coalesce(json_extract(q.receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(q.receipt,'$.sendAdmission.inputId'),'')=?2 AND (coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=0 OR q.result_type IS NOT NULL OR coalesce(json_extract(q.receipt,'$._queueResultType'),'')<>'' OR coalesce(json_extract(q.receipt,'$._queueResultReviewed'),0)=1)",
+                rusqlite::params![key.session_id, active.input_id],
+                |row| row.get(0),
+            ).map_err(|_| err())?;
+            if local_accepted != 0 {
+                tx.execute(
+                    "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
+                    [&key.session_id],
+                ).map_err(|_| err())?;
+                tx.commit().map_err(|_| err())?;
+                return Ok(false);
+            }
+            let terminal = terminal_raw
+                .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+                .transpose()?;
+            let reviewed = reviewed_raw
+                .map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+                .transpose()?;
+            let covered = terminal.as_ref().is_some_and(|terminal| {
+                terminal.generation == active.generation
+                    && terminal.input_id == active.input_id
+                    && terminal.revision >= active.revision
+            });
+            if covered || (active.generation == generation && active.revision > revision) {
+                return Ok(false);
+            }
+            // 已有其他未核对非成功事实时保留它，不用新的 unknown 覆盖证据。
+            if terminal.as_ref().is_some_and(|terminal| {
+                previous_turn_non_success(terminal) && reviewed.as_ref() != Some(terminal)
+            }) {
+                return Ok(false);
+            }
+            let unknown = ExecutionObservation {
+                input_id: active.input_id,
+                execution_id: active.execution_id,
+                terminal: true,
+                revision: revision.max(active.revision),
+                generation,
+                result_type: None,
+            };
+            let encoded = serde_json::to_string(&unknown).map_err(|_| err())?;
+            tx.execute(
+                "UPDATE zcode_queue_state SET previous_turn_terminal=?2,previous_turn_active=NULL,version=version+1 WHERE session_id=?1",
+                rusqlite::params![key.session_id, encoded],
+            )
+            .map_err(|_| err())?;
+            let changed = tx.execute(
+                "UPDATE zcode_queue_state SET auto_drain=0,pause_reason='previous_turn_unknown' WHERE session_id=?1 AND (auto_drain<>0 OR pause_reason='previous_turn_running')",
+                [&key.session_id],
+            )
+            .map_err(|_| err())?;
+            if changed != 0 {
+                super::super::audit::record_start_conn(
+                    &tx,
+                    chrono::Utc::now().timestamp_millis(),
+                    "",
+                    "Tuvis",
+                    &key.session_id,
+                    "queue_terminal_blocked",
+                    "previous_turn_unknown",
+                )
+                .map_err(|_| err())?;
+            }
+            tx.commit().map_err(|_| err())?;
+            Ok(changed != 0)
+        })
+    }
+
     pub(crate) fn observe_execution(
         &self,
         key: &TargetKey,
@@ -1356,6 +1796,11 @@ impl SqlLocalQueueStore {
             let visible: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue WHERE item_id=?1 AND device_id=?2",rusqlite::params![cmd.item_id,actor.device_id],|r| r.get(0)).map_err(|_| err())?;
             if visible == 0 { return Err(hidden()); }
             let (session,device_name,text,path,identity,action_id): (String,String,String,String,Option<String>,String) = tx.query_row("SELECT q.session_id,q.device_name,q.prepared,q.workspace_path,q.workspace_identity,o.send_action_id FROM zcode_send_queue q JOIN zcode_queue_operations o ON o.request_id=q.priority_request WHERE q.item_id=?1 AND q.device_id=?2 AND q.item_version=?3 AND q.state='queued' AND q.priority_request=?4 AND o.kind='priority' AND o.device_id=?2 AND o.device_name=?5 AND o.operation_state='in_flight'", rusqlite::params![cmd.item_id,actor.device_id,version,operation_id,actor.device_name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) { invalid() } else { err() })?;
+            // 最终认领前再查持久事实，覆盖 begin_priority 后才到达的失败/未知，
+            // 以及 pause_reason 已被本次 priority 改写的情形。
+            if has_unresolved_previous_turn_conn(&tx, &session)? {
+                return Err(super::super::types::ZcodeError::of(super::super::types::codes::QUEUE_REVIEW_REQUIRED));
+            }
             let blocked: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue q WHERE q.session_id=?1 AND (q.state='dispatching' OR (q.state='unknown' AND NOT EXISTS (SELECT 1 FROM zcode_queue_operations r WHERE r.kind='unknown_review' AND r.item_id=q.item_id)) OR (q.state='accepted' AND coalesce(json_extract(q.receipt,'$.sendAdmission.delivery'),'startNow')='startNow' AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(q.receipt,'$._queueUnconfirmed'),0)=0))",[&session],|r|r.get(0)).map_err(|_|err())?;
             if blocked != 0 { return Err(invalid()); }
             if session != target.session_id || !workspace_matches(&path, &target.workspace_path) || (identity.is_some() && identity != target.workspace_identity) { return Err(invalid()); }
@@ -1388,8 +1833,13 @@ impl SqlLocalQueueStore {
         }
         self.store.with(|c| {
             let tx = c.unchecked_transaction().map_err(|_| err())?;
+            // 即使启动恢复尚未跑到，也必须在实际领取前补上旧未知终态的持久闸。
+            pause_legacy_unknown_terminal_conn(&tx, now)?;
             let paused: Option<i64> = tx.query_row("SELECT auto_drain FROM zcode_queue_state WHERE session_id=?1", [&key.session_id], |r| r.get(0)).optional().map_err(|_| err())?;
             if paused == Some(0) { return Ok(None); }
+            if has_unresolved_previous_turn_conn(&tx, &key.session_id)? {
+                return Ok(None);
+            }
             let in_flight: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue WHERE session_id=?1 AND (state='dispatching' OR (state='unknown' AND NOT EXISTS (SELECT 1 FROM zcode_queue_operations r WHERE r.kind='unknown_review' AND r.item_id=zcode_send_queue.item_id)) OR (state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'startNow')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0))", [&key.session_id], |r| r.get(0)).map_err(|_| err())?;
             if in_flight != 0 { return Ok(None); }
             let priority: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue q JOIN zcode_queue_operations o ON o.request_id=q.priority_request WHERE q.session_id=?1 AND o.kind='priority' AND o.operation_state IN ('in_flight','unknown') AND NOT (q.state='unknown' AND EXISTS (SELECT 1 FROM zcode_queue_operations r WHERE r.kind='unknown_review' AND r.item_id=q.item_id))", [&key.session_id], |r| r.get(0)).map_err(|_| err())?;

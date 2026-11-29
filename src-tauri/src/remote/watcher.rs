@@ -146,7 +146,13 @@ async fn watch_loop(tx: broadcast::Sender<TransitionEvent>) {
         let Some(snap) = crate::adapter::scan_bus::snapshot() else {
             continue;
         };
-        for e in diff_transitions(&prev, &snap.data.sessions, now_ms(), snap.epoch) {
+        for e in diff_transitions_with_relay(
+            &prev,
+            &snap.data.sessions,
+            now_ms(),
+            snap.epoch,
+            &snap.relay_observations,
+        ) {
             // 订阅者可能在两轮之间断开（send 返回 Err）：正常，忽略
             let _ = tx.send(e);
         }
@@ -175,6 +181,17 @@ pub fn diff_transitions(
     now: i64,
     scan_epoch: u64,
 ) -> Vec<TransitionEvent> {
+    diff_transitions_with_relay(prev, curr, now, scan_epoch, &[])
+}
+
+/// 与扫描快照同时提供的回合观察一起产生事件；观察只做唤醒线索，不直接放队列。
+pub fn diff_transitions_with_relay(
+    prev: &[Session],
+    curr: &[Session],
+    now: i64,
+    scan_epoch: u64,
+    relay_observations: &[crate::adapter::scan_bus::RelayObservation],
+) -> Vec<TransitionEvent> {
     let prev_map: HashMap<(&'static str, &str), &Session> = prev
         .iter()
         .map(|s| ((s.agent_type.tool_id(), s.id.as_str()), s))
@@ -183,6 +200,15 @@ pub fn diff_transitions(
         .filter_map(|c| {
             let p = prev_map.get(&(c.agent_type.tool_id(), c.id.as_str()))?;
             if p.status != c.status {
+                // 观察与卡片同属一份快照；矛盾时只发降级快照，不制造归属事件。
+                if relay_observations.iter().any(|observation| {
+                    observation.session_id == c.id
+                        && observation.agent_type == c.agent_type.tool_id()
+                        && (observation.status != c.status
+                            || observation.termination != c.turn_termination)
+                }) {
+                    return None;
+                }
                 Some(TransitionEvent {
                     session_id: c.id.clone(),
                     agent_type: c.agent_type.tool_id().to_string(),
@@ -441,6 +467,37 @@ mod tests {
         let curr = session("s", SessionStatus::Processing, "p");
         let events = diff_transitions(&[prev], &[curr], 8, 5);
         assert_eq!(events[0].scan_epoch, 5, "scan_epoch 由调用方显式传入");
+    }
+
+    #[test]
+    fn r02_watcher_relay_observation_must_match_snapshot() {
+        let prev = session("relay-source", SessionStatus::Processing, "p");
+        let curr = session("relay-source", SessionStatus::Idle, "p");
+        let matching = crate::adapter::scan_bus::RelayObservation {
+            session_id: curr.id.clone(),
+            agent_type: "claude".into(),
+            channel: "fixture-cli".into(),
+            turn_id: "turn-B".into(),
+            origin_action_id: Some("dispatch-B".into()),
+            status: curr.status.clone(),
+            termination: curr.turn_termination,
+            input_writable: Some(true),
+        };
+        let events = diff_transitions_with_relay(
+            std::slice::from_ref(&prev),
+            std::slice::from_ref(&curr),
+            1,
+            2,
+            std::slice::from_ref(&matching),
+        );
+        assert_eq!(events.len(), 1, "同源一致的观察可作为唤醒线索");
+
+        let mut conflicting = matching;
+        conflicting.termination = crate::session::TurnTermination::Completed;
+        assert!(
+            diff_transitions_with_relay(&[prev], &[curr], 1, 2, &[conflicting]).is_empty(),
+            "观察与卡片终态矛盾时不得制造归属事件"
+        );
     }
 
     /// 全局通道单例：event_sender 每次返回同一通道——RemoteState.watcher_tx（订阅端）与

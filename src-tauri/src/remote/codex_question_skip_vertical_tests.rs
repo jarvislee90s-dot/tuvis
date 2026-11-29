@@ -3040,11 +3040,12 @@ async fn br2c_claimed_with_reason_unknown_survives_pause_clear() {
         .hub
         .router
         .store()
-        .clear_queue_pause(&key())
+        .clear_queue_pause(&key(), None)
         .expect("clear_queue_pause");
-    assert!(
-        !cleared,
-        "前提：无暂停行时 clear 返回 false（清屏动作本身不动 running）"
+    assert_eq!(
+        cleared,
+        crate::services::codex_control::QueuePauseClear::NotPaused,
+        "前提：无暂停行时 clear 返回 NotPaused（清屏动作本身不动 running）"
     );
     assert!(
         !guard_is_clear(&f.live, &f.hub.router, &source.frozen, DEVICE).await,

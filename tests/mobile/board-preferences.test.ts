@@ -10,6 +10,7 @@ import {
   loadBoardPreferences,
   moveProjectGroupRelativeTo,
   moveProjectGroupTo,
+  saveBoardPreferenceOperation,
   saveBoardPreferences,
   togglePinnedSession,
   type BoardPreferences,
@@ -134,6 +135,10 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
     setItem: (key, value) => {
       values.set(key, value);
     },
+    get length() {
+      return values.size;
+    },
+    key: (index) => [...values.keys()][index] ?? null,
     read: (key) => values.get(key) ?? null,
     snapshot: () => Object.fromEntries(values),
   };
@@ -703,5 +708,169 @@ describe("存储隔离：存储不可用与不同配对主机", () => {
     expect(loaded.preferences.hostFingerprint).toBe(HOST);
     expect(loaded.preferences.view).toEqual(DEFAULT_BOARD_VIEW);
     expect(storage.snapshot()).toEqual({});
+  });
+});
+
+describe("R09 跨标签页操作式合并与真实互斥", () => {
+  function exclusiveLocks() {
+    let tail = Promise.resolve();
+    let active = 0;
+    let maxActive = 0;
+    return {
+      maxActive: () => maxActive,
+      request<T>(
+        _name: string,
+        _options: { mode: "exclusive" },
+        callback: () => T | Promise<T>
+      ): Promise<T> {
+        const run = tail.then(async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          try {
+            return await callback();
+          } finally {
+            active -= 1;
+          }
+        });
+        tail = run.then(
+          () => undefined,
+          () => undefined
+        );
+        return run;
+      },
+    };
+  }
+
+  it("同主机两页近同时 pin 与 compact，最终两项都保留；交换顺序也成立", async () => {
+    for (const reverse of [false, true]) {
+      const storage = memoryStorage();
+      saveBoardPreferences(HOST, createDefaultBoardPreferences(HOST), storage);
+      const locks = exclusiveLocks();
+      const pin = () =>
+        saveBoardPreferenceOperation(
+          HOST,
+          { kind: "pin", key: "codex:b", pinned: true, at: 100 },
+          storage,
+          locks
+        );
+      const density = () =>
+        saveBoardPreferenceOperation(
+          HOST,
+          { kind: "view", field: "density", value: "compact" },
+          storage,
+          locks
+        );
+      await Promise.all(reverse ? [density(), pin()] : [pin(), density()]);
+      const final = loadBoardPreferences(HOST, storage).preferences;
+      expect(final.pinned).toEqual({ "codex:b": 100 });
+      expect(final.view.density).toBe("compact");
+      expect(locks.maxActive()).toBe(1);
+    }
+  });
+
+  it("无 Web Locks 时追加日志可从另一 realm 的陈旧基线覆盖后恢复全部独立操作", async () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, createDefaultBoardPreferences(HOST), storage);
+    await Promise.all([
+      saveBoardPreferenceOperation(
+        HOST,
+        { kind: "pin", key: "codex:b", pinned: true, at: 100 },
+        storage,
+        null
+      ),
+      saveBoardPreferenceOperation(
+        HOST,
+        { kind: "view", field: "density", value: "compact" },
+        storage,
+        null
+      ),
+    ]);
+    const operationKeys = Object.keys(storage.snapshot()).filter((key) =>
+      key.includes(":operation:")
+    );
+    expect(operationKeys.length).toBe(2);
+    // 模拟无法共享本进程队列的另一 realm 写入旧基线；读取必须重放日志而非接受覆盖。
+    storage.setItem(HOST_SLOT, JSON.stringify(createDefaultBoardPreferences(HOST)));
+    const recovered = loadBoardPreferences(HOST, storage).preferences;
+    expect(recovered.pinned).toEqual({ "codex:b": 100 });
+    expect(recovered.view.density).toBe("compact");
+  });
+
+  it("移组只合并本操作，筛选隐藏组与另一页排序字段不丢；不同主机互不影响", async () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/hidden", "/c"] }), storage);
+    saveBoardPreferences(
+      OTHER_HOST,
+      prefsWith({ ...createDefaultBoardPreferences(OTHER_HOST), pinned: { "claude:a": 9 } }),
+      storage
+    );
+    const locks = exclusiveLocks();
+    await Promise.all([
+      saveBoardPreferenceOperation(
+        HOST,
+        {
+          kind: "moveProject",
+          movedPath: "/c",
+          targetPath: "/a",
+          before: true,
+          visibleProjectPaths: ["/a", "/c"],
+        },
+        storage,
+        locks
+      ),
+      saveBoardPreferenceOperation(
+        HOST,
+        { kind: "view", field: "sort", value: "status" },
+        storage,
+        locks
+      ),
+      saveBoardPreferenceOperation(
+        OTHER_HOST,
+        { kind: "view", field: "density", value: "compact" },
+        storage,
+        locks
+      ),
+    ]);
+    const host = loadBoardPreferences(HOST, storage).preferences;
+    expect(host.projectOrder).toEqual(["/c", "/a", "/hidden"]);
+    expect(host.view.sort).toBe("status");
+    expect(loadBoardPreferences(OTHER_HOST, storage).preferences).toMatchObject({
+      view: { density: "compact" },
+      pinned: { "claude:a": 9 },
+    });
+  });
+
+  it("连续非幂等移组在快照与日志往返中恰好应用一次", async () => {
+    for (const useLocks of [true, false]) {
+      const storage = memoryStorage();
+      saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+      const locks = useLocks ? exclusiveLocks() : null;
+      const visibleProjectPaths = ["/a", "/b", "/c"];
+      const move = (movedPath: string, targetPath: string) =>
+        saveBoardPreferenceOperation(
+          HOST,
+          { kind: "moveProject", movedPath, targetPath, before: false, visibleProjectPaths },
+          storage,
+          locks
+        );
+
+      // [a,b,c] → [b,a,c] → [a,c,b]；若在快照上重放全部日志会错成 [c,b,a]。
+      expect(await move("/a", "/b")).not.toBeNull();
+      expect(await move("/b", "/c")).not.toBeNull();
+      const expected = ["/a", "/c", "/b"];
+      expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual(expected);
+      expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual(expected);
+
+      const snapshot = JSON.parse(storage.read(HOST_SLOT) as string) as {
+        projectOrder: string[];
+        appliedOperationIds?: string[];
+      };
+      expect(snapshot.projectOrder).toEqual(expected);
+      expect(snapshot.appliedOperationIds).toHaveLength(2);
+
+      // 模拟另一 realm 用陈旧全量基线覆盖；两条日志仍须各恢复一次。
+      saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+      expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual(expected);
+    }
   });
 });

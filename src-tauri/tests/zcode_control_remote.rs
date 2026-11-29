@@ -133,10 +133,18 @@ fn state_with_hidden(
             sessions: sessions.clone(),
             waiting_count: 0,
         }),
-        fresh_session_source: Box::new(move || SessionsResponse {
-            total_count: fresh_sessions.len(),
-            sessions: fresh_sessions.clone(),
-            waiting_count: 0,
+        fresh_session_snapshot: Box::new(move || {
+            multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                data: SessionsResponse {
+                    total_count: fresh_sessions.len(),
+                    sessions: fresh_sessions.clone(),
+                    waiting_count: 0,
+                },
+                epoch: 1,
+                degraded: false,
+                scanned_at: std::time::Instant::now(),
+                relay_observations: Vec::new(),
+            }
         }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden.clone()),

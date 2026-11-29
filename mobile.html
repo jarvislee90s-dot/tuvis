@@ -25,20 +25,9 @@
         // 隐私模式 matchMedia 抛错：保守回退 dark（与 theme.ts 默认一致）
         document.documentElement.classList.add("dark");
       }
-      // 2026-10-05 UI 改版：外观配置镜像（key "mam-ui-config" 与 theme.ts 严格一致）——
-      // 首帧前把皮肤/字体/圆角写到 data 属性（mobile.css 按属性切 Token 表）。
-      // 三级回退：这里读镜像 → main.tsx 权威应用 → 服务器值覆写；本步失败仅回落默认
-      try {
-        const u = JSON.parse(localStorage.getItem("mam-ui-config") || "null");
-        if (u && typeof u.daySkin === "string" && typeof u.nightSkin === "string") {
-          const dark = document.documentElement.classList.contains("dark");
-          document.documentElement.dataset.skin = dark ? u.nightSkin : u.daySkin;
-          document.documentElement.dataset.fontTheme = String(u.font || "std");
-          document.documentElement.dataset.radius = String(u.radius ?? 12);
-        }
-      } catch {
-        // 坏 JSON / 隐私模式：不动属性 = 默认纸感对/标准/12px
-      }
+      // 首帧前尚无可信主机身份，不能读取同地址上一主机的全局 mam-ui-config。
+      // 先使用 mobile.css 默认皮肤；main/App 在 hostId 确认后恢复该主机自己的镜像，
+      // 再以有序 /ui-config 回读覆写。宁可短暂使用默认值，也不把 A 的皮肤闪到 B。
     </script>
   </head>
   <body class="bg-[var(--pg)]">

@@ -1,3 +1,4 @@
+import "./stream-globals";
 import "@testing-library/jest-dom";
 import { vi } from "vitest";
 import { server } from "./msw/server";

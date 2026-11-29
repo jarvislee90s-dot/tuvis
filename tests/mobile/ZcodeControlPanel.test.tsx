@@ -46,7 +46,7 @@
 // 网络层替身：GET connection / GET session / POST actions 全部为合成 DTO；不读真实
 // 账号、DB 或链接。断言「零旧 session-send / 零无头通道」= 旧发送链从未被触碰。
 
-import { createElement, useState } from "react";
+import { createElement, useState, useSyncExternalStore } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -77,6 +77,7 @@ import {
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
 import { ZCODE_TAKEOVER_PATH } from "@/mobile/api";
+import { createWorkspaceStore, workspaceKey, type WorkspaceStore } from "@/mobile/workspace-state";
 
 const SID = "session_0000000000000000000000000000000a";
 const GEN = 3;
@@ -212,6 +213,29 @@ function deferred<T>() {
     resolve = res;
   });
   return { promise, resolve };
+}
+
+const R06_SCOPE = "r06-workspace";
+const r06Key = (sessionId: string) =>
+  workspaceKey(R06_SCOPE, { agentType: "zcode", id: sessionId });
+
+function R06WorkspacePanel({ store, sessionId }: { store: WorkspaceStore; sessionId: string }) {
+  const key = r06Key(sessionId);
+  const snapshot = useSyncExternalStore(
+    (listener) => store.subscribe(key, listener),
+    () => store.get(key),
+    () => store.get(key)
+  );
+  return (
+    <ZcodeControlPanel
+      key={sessionId}
+      sessionId={sessionId}
+      draftText={snapshot.draft}
+      draftVersion={snapshot.draftVersion}
+      onDraftTextChange={(value) => store.setDraft(key, value)}
+      onClearSubmittedDraft={(version) => store.clearDraftIfVersion(key, version)}
+    />
+  );
 }
 
 function receipt(actionId: string, state: ActionState, reasonCode: string | null = null) {
@@ -531,6 +555,61 @@ describe("ZCode 控制面板：回执文案不越级", () => {
 
     // 迟到的 accepted 不得清掉 B（草稿与已提交文本不同 → 保留）
     expect(draft).toHaveValue("回执到达前续写的 B");
+  });
+
+  it("R06：send 提交后 A→B→A 文本相同但版本已变，迟到 accepted 不得清新版本", async () => {
+    const gate = deferred<Response>();
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") return gate.promise;
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const store = createWorkspaceStore();
+    const key = r06Key(SID);
+    store.setDraft(key, "A");
+    render(<R06WorkspacePanel store={store} sessionId={SID} />);
+    const draft = (await screen.findByTestId("zcode-draft")) as HTMLTextAreaElement;
+    const send = screen.getByTestId("zcode-send") as HTMLButtonElement;
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    fireEvent.change(draft, { target: { value: "B" } });
+    fireEvent.change(draft, { target: { value: "A" } });
+    expect(store.get(key).draftVersion).toBe(3);
+    await act(async () => {
+      gate.resolve(json(receipt(postedActions()[0].actionId, "accepted")));
+      await Promise.resolve();
+    });
+    expect(store.get(key).draft).toBe("A");
+    expect(store.get(key).draftVersion).toBe(3);
+  });
+
+  it("R06：send 原版本未改时，卸载后 accepted 仍清原工作区一次", async () => {
+    const gate = deferred<Response>();
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") return gate.promise;
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const store = createWorkspaceStore();
+    const key = r06Key(SID);
+    store.setDraft(key, "A");
+    const view = render(<R06WorkspacePanel store={store} sessionId={SID} />);
+    const send = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    await waitFor(() => expect(postedActions()).toHaveLength(1));
+    const submittedVersion = store.get(key).draftVersion;
+    view.unmount();
+    await act(async () => {
+      gate.resolve(json(receipt(postedActions()[0].actionId, "accepted")));
+      await Promise.resolve();
+    });
+    expect(store.get(key).draft).toBe("");
+    expect(store.get(key).draftVersion).toBe(submittedVersion + 1);
+    expect(store.clearDraftIfVersion(key, submittedVersion)).toBe(false);
   });
 
   it("previous_receipt_is_cleared_on_new_submit", async () => {
@@ -952,7 +1031,8 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
   /** 安装「GET 连接 + GET 会话 + POST 动作」确定性替身。 */
   function installRunning(
     view: SessionView,
-    onPost?: (body: { actionId: string; action: ControlAction }) => unknown
+    onPost?: (body: { actionId: string; action: ControlAction }) => unknown,
+    onEnqueue?: () => Response | Promise<Response>
   ) {
     installFetch((url, init) => {
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
@@ -973,7 +1053,10 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
         });
       }
       if (url === `${ZCODE_LOCAL_QUEUE_PATH}/enqueue`) {
-        return json({ itemId: "synthetic-item", itemVersion: 1, queueVersion: 2, position: 1 });
+        return (
+          onEnqueue?.() ??
+          json({ itemId: "synthetic-item", itemVersion: 1, queueVersion: 2, position: 1 })
+        );
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
@@ -1047,6 +1130,54 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     });
     // 运行中普通发送只入 Tuvis 待发，不直接打官方 actions，也不先打断。
     expect(postedActions()).toHaveLength(0);
+  });
+
+  it("R06：enqueue 提交后 A→B→A，迟到成功不得按相同文本清新版本", async () => {
+    const gate = deferred<Response>();
+    installRunning(runningSession(), undefined, () => gate.promise);
+    const store = createWorkspaceStore();
+    const key = r06Key(SID);
+    store.setDraft(key, "A");
+    render(<R06WorkspacePanel store={store} sessionId={SID} />);
+    const draft = (await screen.findByTestId("zcode-draft")) as HTMLTextAreaElement;
+    const primary = screen.getByTestId("zcode-send") as HTMLButtonElement;
+    await waitFor(() => expect(primary).toBeEnabled());
+    fireEvent.click(primary);
+    await waitFor(() => expect(localEnqueues()).toHaveLength(1));
+    fireEvent.change(draft, { target: { value: "B" } });
+    fireEvent.change(draft, { target: { value: "A" } });
+    expect(store.get(key).draftVersion).toBe(3);
+    await act(async () => {
+      gate.resolve(
+        json({ itemId: "synthetic-item", itemVersion: 1, queueVersion: 2, position: 1 })
+      );
+      await Promise.resolve();
+    });
+    expect(store.get(key).draft).toBe("A");
+    expect(store.get(key).draftVersion).toBe(3);
+  });
+
+  it("R06：enqueue 原版本未改时，卸载重挂前到达的成功也清原工作区", async () => {
+    const gate = deferred<Response>();
+    installRunning(runningSession(), undefined, () => gate.promise);
+    const store = createWorkspaceStore();
+    const key = r06Key(SID);
+    store.setDraft(key, "A");
+    const view = render(<R06WorkspacePanel store={store} sessionId={SID} />);
+    const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
+    await waitFor(() => expect(primary).toBeEnabled());
+    fireEvent.click(primary);
+    await waitFor(() => expect(localEnqueues()).toHaveLength(1));
+    const submittedVersion = store.get(key).draftVersion;
+    view.unmount();
+    await act(async () => {
+      gate.resolve(
+        json({ itemId: "synthetic-item", itemVersion: 1, queueVersion: 2, position: 1 })
+      );
+      await Promise.resolve();
+    });
+    expect(store.get(key).draft).toBe("");
+    expect(store.get(key).draftVersion).toBe(submittedVersion + 1);
   });
 
   it("T11 共享主位：每状态只一个主按钮，图标/标签/可访问名称随动作位同步", async () => {

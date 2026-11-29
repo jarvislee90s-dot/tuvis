@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { SETTINGS_CARD_TITLE, SETTINGS_SECTION_TITLE } from "@/components/settings/typography";
@@ -77,29 +77,43 @@ export default function RemoteAppearanceSection() {
   const [savedConfig, setSavedConfig] = useState<UiConfig>({ ...DEFAULTS });
   const [justSaved, setJustSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const configTouchedRef = useRef(false);
 
   useEffect(() => {
     invoke<string | null>("get_setting", { key: "remote_ui_config" })
       .then((raw) => {
+        // 初始读取是旧快照；用户已编辑或已提交后不得用它覆盖草稿/已确认值。
+        if (configTouchedRef.current) return;
         const cfg = normalize(raw);
         setConfig(cfg);
         setSavedConfig(cfg);
       })
-      .catch(() => setLoadFailed(true));
+      .catch(() => {
+        if (!configTouchedRef.current) setLoadFailed(true);
+      });
   }, []);
 
   const dirty = JSON.stringify(config) !== JSON.stringify(savedConfig);
   const patch = (p: Partial<UiConfig>) => {
+    configTouchedRef.current = true;
     setConfig((c) => ({ ...c, ...p }));
     setJustSaved(false);
+    setSaveError(null);
   };
 
   const save = useCallback(async () => {
+    configTouchedRef.current = true;
     setSaving(true);
+    setSaveError(null);
     try {
       await invoke("set_setting", { key: "remote_ui_config", value: JSON.stringify(config) });
       setSavedConfig({ ...config });
       setJustSaved(true);
+    } catch (error) {
+      // 保存失败不推进 savedConfig：未保存草稿保留，错误就近可见，允许显式重试。
+      setJustSaved(false);
+      setSaveError(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
@@ -452,7 +466,16 @@ export default function RemoteAppearanceSection() {
         </div>
 
         {/* 保存条：改动不自动生效（用户裁决），显式「保存并下发」 */}
-        <div className="flex min-h-9 items-center gap-2.5 border-t pt-3">
+        <div className="flex min-h-9 flex-wrap items-center gap-2.5 border-t pt-3">
+          {saveError !== null && (
+            <span
+              role="alert"
+              data-testid="remote-appearance-save-error"
+              className="w-full text-xs text-red-700 dark:text-red-400"
+            >
+              {t("settings.remoteAppearance.saveFailed", { message: saveError })}
+            </span>
+          )}
           {!dirty && !justSaved && (
             <span className="text-muted-foreground text-xs">
               {t("settings.remoteAppearance.clean")}

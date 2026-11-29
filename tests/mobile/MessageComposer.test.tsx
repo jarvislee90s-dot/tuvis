@@ -600,7 +600,7 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jumpCalls()).toHaveLength(0);
   });
 
-  it("sent_persist_failed 行：显示「可能已发送」文案，普通立即发送禁用，仅编辑/撤回可用", async () => {
+  it("sent_persist_failed 行：可能已发送，普通三钮禁用，仅提供只读核对", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [
@@ -613,14 +613,15 @@ describe("MessageComposer：发送与回执（W4）", () => {
     const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
     expect(jump.disabled).toBe(true);
     expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
-    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
     fireEvent.click(jump);
     await flushAsync();
     expect(jumpCalls()).toHaveLength(0);
   });
 
-  it("unknown 行（R01 recovery）：显示「结果未知，待人工核对」状态与原因，普通立即发送禁用，编辑/撤回可用", async () => {
+  it("unknown 行（R01 recovery）：显示「结果未知，待人工核对」状态与原因，普通三钮禁用，仅提供只读核对", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [
@@ -636,14 +637,22 @@ describe("MessageComposer：发送与回执（W4）", () => {
     const jump = screen.getByTestId("queue-jump") as HTMLButtonElement;
     expect(jump.disabled).toBe(true);
     expect(jump.getAttribute("data-sent-persist-failed")).toBe("true");
-    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
     fireEvent.click(jump);
     await flushAsync();
     expect(jumpCalls()).toHaveLength(0);
+    const listBefore = queueListCalls();
+    fireEvent.click(screen.getByTestId("queue-recheck-7"));
+    await waitFor(() => expect(queueListCalls()).toBeGreaterThan(listBefore));
+    expect(jumpCalls()).toHaveLength(0);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/retract"))
+    ).toHaveLength(0);
   });
 
-  it("reserved 行（R01 占位）：显示「派发中」状态与原因，立即发送禁用，编辑/撤回可用", async () => {
+  it("reserved 行（R01 占位）：显示「派发中」状态与原因，普通三钮禁用，仅提供只读核对", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.queue = [
@@ -659,8 +668,9 @@ describe("MessageComposer：发送与回执（W4）", () => {
     expect(jump.getAttribute("data-reserved")).toBe("true");
     // forwarded 否：dispatch_reserved 不是「可能已发送」，不得误标
     expect(jump.getAttribute("data-sent-persist-failed")).toBeNull();
-    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("queue-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("queue-retract") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("queue-recheck-7")).toBeTruthy();
     fireEvent.click(jump);
     await flushAsync();
     expect(jumpCalls()).toHaveLength(0);
@@ -1386,6 +1396,141 @@ describe("排队回执：修改按钮（撤回保持丢弃语义）", () => {
     expect(screen.getByTestId("queue-jump").textContent).toContain("立即发送");
     expect(screen.getByTestId("queue-edit").textContent).toContain("修改");
     expect(screen.getByTestId("queue-retract").textContent).toContain("撤回");
+  });
+
+  it("UI-B：已有草稿取回先确认；取消零撤回，确认只处理所选项", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, content: "队列原稿 A" }),
+      queueItem({ id: 8, position: 2, content: "队列原稿 B" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "尚未发送的新草稿" } });
+    const retractCalls = () =>
+      fetchMock.mock.calls.filter((c: unknown[]) =>
+        String(c[0]).includes("/session-queue/retract")
+      );
+
+    fireEvent.click(screen.getByTestId("queue-row-7").querySelector('[data-testid="queue-edit"]')!);
+    expect(await screen.findByTestId("queue-recall-confirm")).toBeTruthy();
+    expect(retractCalls()).toHaveLength(0);
+    expect((input as HTMLTextAreaElement).value).toBe("尚未发送的新草稿");
+    fireEvent.click(screen.getByTestId("queue-recall-confirm-cancel"));
+    expect(retractCalls()).toHaveLength(0);
+    expect(screen.getByTestId("queue-row-7")).toBeTruthy();
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("queue-row-7").querySelector('[data-testid="queue-edit"]')!);
+    fireEvent.click(await screen.findByTestId("queue-recall-confirm-yes"));
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull());
+    expect(screen.getByTestId("queue-row-8")).toBeTruthy();
+    expect(retractCalls()).toHaveLength(1);
+    expect(JSON.parse(String((retractCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-1",
+      itemId: 7,
+    });
+    expect((input as HTMLTextAreaElement).value).toBe("队列原稿 A");
+  });
+
+  it("UI-B：确认期间条目升级为 unknown，确认自动失效且零写请求", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, content: "队列原稿" })];
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "保护中的草稿" } });
+    fireEvent.click(screen.getByTestId("queue-edit"));
+    expect(await screen.findByTestId("queue-recall-confirm")).toBeTruthy();
+    routes.queue[0].state = "unknown";
+    routes.queue[0].reason = "sent_persist_failed";
+    await waitFor(() => expect(screen.queryByTestId("queue-recall-confirm")).toBeNull(), {
+      timeout: 8000,
+    });
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-queue/retract"))
+    ).toHaveLength(0);
+    expect((input as HTMLTextAreaElement).value).toBe("保护中的草稿");
+  });
+
+  it("UI-B：jump 确认期间条目升级为 reserved，执行前复核仍为零出站", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1 })];
+    render(<MessageComposer session={{ id: "sess-1", status: "processing" }} />);
+    fireEvent.click(await screen.findByTestId("queue-jump"));
+    expect(await screen.findByTestId("queue-jump-confirm")).toBeTruthy();
+    routes.queue[0].state = "reserved";
+    routes.queue[0].reason = "dispatch_reserved";
+    await waitFor(() => expect(screen.queryByTestId("queue-jump-confirm")).toBeNull(), {
+      timeout: 8000,
+    });
+    expect(jumpCalls()).toHaveLength(0);
+  });
+
+  it("UI-B：权威消失后核对失败不得把保护态行复活成 pending", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [
+      queueItem({ id: 7, position: 1, state: "unknown", reason: "sent_persist_failed" }),
+    ];
+    render(<MessageComposer session={{ id: "sess-1", status: "idle" }} />);
+    await screen.findByTestId("queue-recheck-7");
+    const original = fetchMock.getMockImplementation()!;
+    let rejectRecheck!: (reason: unknown) => void;
+    let blockNextQueue = true;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/session-queue") && blockNextQueue) {
+        blockNextQueue = false;
+        return new Promise<Response>((_resolve, reject) => {
+          rejectRecheck = reject;
+        });
+      }
+      return original(input, init);
+    });
+    fireEvent.click(screen.getByTestId("queue-recheck-7"));
+    routes.queue = [];
+    await waitFor(() => expect(screen.queryByTestId("queue-row-7")).toBeNull(), {
+      timeout: 8000,
+    });
+    rejectRecheck(new TypeError("recheck failed"));
+    await flushAsync();
+    expect(screen.queryByTestId("queue-row-7")).toBeNull();
+    expect(screen.queryByTestId("queue-jump")).toBeNull();
+    expect(screen.queryByTestId("queue-edit")).toBeNull();
+    expect(screen.queryByTestId("queue-retract")).toBeNull();
+    expect(queueActionResultCalls()).toBe(0);
+  });
+
+  it("UI-B：取回在途锁定正文和附件入口，迟到成功不会覆盖在途新现场", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.queue = [queueItem({ id: 7, position: 1, content: "队列原稿" })];
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "确认前草稿" } });
+    fireEvent.click(screen.getByTestId("queue-edit"));
+    await screen.findByTestId("queue-recall-confirm");
+
+    const original = fetchMock.getMockImplementation()!;
+    let releaseRetract!: (response: Response) => void;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/session-queue/retract")) {
+        return new Promise<Response>((resolve) => {
+          releaseRetract = resolve;
+        });
+      }
+      return original(input, init);
+    });
+    fireEvent.click(screen.getByTestId("queue-recall-confirm-yes"));
+    await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(true));
+    expect((screen.getByTestId("attach-add") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("attach-file-input") as HTMLInputElement).disabled).toBe(true);
+
+    releaseRetract(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await waitFor(() => expect((input as HTMLTextAreaElement).value).toBe("队列原稿"));
+    expect((input as HTMLTextAreaElement).disabled).toBe(false);
   });
 
   it("修改：确认出队（{ok:true}）→ 正文放回输入框（可继续编辑），行收敛", async () => {
@@ -2935,6 +3080,41 @@ async function attachReadyFile(name = "a.png") {
   });
   await screen.findByTestId("attachment-chips");
 }
+
+describe("R07 MessageComposer 附件提交批次", () => {
+  it("A 提交后 B 仍上传；B 删除后同名重加的新 ID 不被旧成功清理", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.sendHang = true;
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    await attachReadyFile("a.png");
+    fireEvent.change(input, { target: { value: "A 正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+
+    routes.attachHang = true;
+    await attachReadyFile("b.png");
+    expect(screen.getByText(/上传中：b.png/)).toBeTruthy();
+    releaseSend!(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+    await flushAsync();
+    expect(screen.queryByText("a.png")).toBeNull();
+    expect(screen.getByText(/上传中：b.png/)).toBeTruthy();
+
+    releaseAttach!(new Response(JSON.stringify({ path: "E:/b.png", size: 1 }), { status: 200 }));
+    routes.attachHang = false;
+    await flushAsync();
+    fireEvent.change(input, { target: { value: "B 正文" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    await flushAsync();
+    fireEvent.click(screen.getByRole("button", { name: "移除附件 b.png" }));
+    await attachReadyFile("b.png");
+    releaseSend!(new Response(JSON.stringify({ status: "delivered" }), { status: 200 }));
+    await flushAsync();
+    expect(screen.getByText("b.png")).toBeTruthy();
+    expect(sendCalls()).toHaveLength(2);
+  });
+});
 
 describe("MessageComposer：T05 主按钮按状态切换（停止/发送）", () => {
   // ---- 表驱动反例（spec §5 状态表）----

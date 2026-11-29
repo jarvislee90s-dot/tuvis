@@ -39,6 +39,7 @@ import {
 } from "./questionSkipOperations";
 import { shouldApplyProjection, type ProjectionApplyContext } from "./codex-projection-order";
 import { questionSkipFactFrameOf } from "./codexQuestionSkipApi";
+import { codexTurnActivitySource, type TurnActivitySource } from "./message-fold";
 import {
   CODEX_HISTORY_PAGE_LIMIT,
   appendCodexHistoryPage,
@@ -87,6 +88,15 @@ export interface CodexHistoryLoadResult {
   page: CodexHistoryPage | null;
 }
 
+export interface CodexTurnActivityInput {
+  /** 与 loadedMessages 完全同源：当前尾窗覆盖同 id 缓存页/保留项。 */
+  messages: ProjectedMessage[];
+  /** 只取当前投影的 pending，不从历史缓存复活已消失操作卡。 */
+  pending: ThreadProjection["pending"];
+  /** 明确来源资格；partial/loading/unsupported/stale 均由纯 fold 降级。 */
+  source: TurnActivitySource;
+}
+
 export interface UseCodexThreadResult {
   /** 当前实时投影（`messages` 是**实时尾窗**，语义与既有消费方不变）。 */
   state: ThreadProjection | null;
@@ -104,6 +114,8 @@ export interface UseCodexThreadResult {
    * 否则会出现「正文看得见、定位找不到」（复核 F2）。
    */
   retained: readonly ProjectedMessage[];
+  /** UI-A 生产接入口：SessionDetail 可直接把三项传给 TurnActivityGroup。 */
+  turnActivity: CodexTurnActivityInput;
   /**
    * 沿游标链读取一页更早消息（只读；并发调用共享同一在途请求）。
    * 传入 `beforeId` 时忽略本地游标链、从该游标重新锚定——定位遇到「本地连续前沿
@@ -614,5 +626,31 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
     [state, historyPages, retained]
   );
 
-  return { state, loadedMessages, historyPages, retained, loadEarlier, refresh, transport };
+  const turnActivity = useMemo<CodexTurnActivityInput>(
+    () => ({
+      messages: loadedMessages,
+      pending: state?.pending ?? [],
+      source: state
+        ? codexTurnActivitySource(state)
+        : {
+            kind: "codexDesktop",
+            contentState: "loading",
+            stale: true,
+            freshMessageIds: new Set<string>(),
+            freshTurnIds: new Set<string>(),
+          },
+    }),
+    [loadedMessages, state]
+  );
+
+  return {
+    state,
+    loadedMessages,
+    historyPages,
+    retained,
+    turnActivity,
+    loadEarlier,
+    refresh,
+    transport,
+  };
 }

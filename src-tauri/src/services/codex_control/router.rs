@@ -116,6 +116,7 @@ pub const MANUAL_RESUME_REVOKED_REASON: &str = "manual_resume_revoked";
 pub const MANUAL_RESUME_DURING_DISPATCH_REASON: &str = "manual_resume_during_dispatch";
 pub(crate) const RELAY_BLOCKED_TURN_FAILED_REASON: &str = "relay_blocked_turn_failed";
 pub(crate) const RELAY_BLOCKED_TURN_INTERRUPTED_REASON: &str = "relay_blocked_turn_interrupted";
+pub(crate) const RELAY_BLOCKED_TURN_UNKNOWN_REASON: &str = "relay_blocked_turn_unknown";
 
 // ============================================================
 // 派发缝与输出类型
@@ -310,6 +311,17 @@ pub trait DesktopDispatch: Send + Sync {
         _turn_id: &str,
     ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
         crate::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
+    }
+
+    /// §12.1：期望前序必须仍是 canonical 序列里的**实际最新 Turn**。
+    /// 生产实现若看到更新的未知/活动 Turn、镜像缺失/锁/错误，都返回 Unknown；
+    /// 缺省保持既有假体语义，只按指定 Turn 读取，不影响显式发送/接管。
+    fn latest_turn_outcome(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: &str,
+    ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
+        self.turn_outcome(key, expected_turn_id)
     }
 }
 
@@ -1174,7 +1186,7 @@ impl CodexControlRouter {
     ) -> Option<&'static str> {
         use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
         let turn_id = turn_id?;
-        match self.dispatch.turn_outcome(key, &turn_id) {
+        match self.dispatch.latest_turn_outcome(key, &turn_id) {
             TurnOutcome::Failed => {
                 self.pause_after_noncompleted_turn(key, &turn_id);
                 Some(RELAY_BLOCKED_TURN_FAILED_REASON)
@@ -1183,13 +1195,14 @@ impl CodexControlRouter {
                 self.pause_after_noncompleted_turn(key, &turn_id);
                 Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON)
             }
-            TurnOutcome::Unknown => Some("relay_blocked_turn_unknown"),
+            TurnOutcome::Unknown => Some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
             TurnOutcome::Completed => None,
         }
     }
 
     /// 写给 AdapterDispatch 的自动派发复核闭包。Turn 身份在 reserve/mark 之前
-    /// 冻结；闭包只读 outcome，不重写暂停（pause 已由 settle/flush 入口落行）。
+    /// 冻结；真正写出前同时复核实际最新 Turn 与最新暂停。暂停读取本身也放在
+    /// outcome 之后再做一次，闭合「领取后、outcome 读取期间发生暂停」的窗口。
     fn auto_relay_outcome_recheck(
         &self,
         key: &ThreadKey,
@@ -1198,14 +1211,26 @@ impl CodexControlRouter {
         let key = key.clone();
         let turn_id = self.last_terminal_turn_id(&key);
         let dispatch = self.dispatch.clone();
-        std::sync::Arc::new(move || match turn_id.as_deref() {
-            None => None,
-            Some(turn_id) => match dispatch.turn_outcome(&key, turn_id) {
-                TurnOutcome::Failed => Some(RELAY_BLOCKED_TURN_FAILED_REASON),
-                TurnOutcome::Interrupted => Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
-                TurnOutcome::Unknown => Some("relay_blocked_turn_unknown"),
-                TurnOutcome::Completed => None,
-            },
+        let store = self.store.clone();
+        std::sync::Arc::new(move || {
+            let paused = || store.queue_pause(&key).map(|p| p.is_some()).unwrap_or(true);
+            if paused() {
+                return Some(QUEUE_PAUSED_REASON);
+            }
+            let outcome_reason = match turn_id.as_deref() {
+                None => None,
+                Some(turn_id) => match dispatch.latest_turn_outcome(&key, turn_id) {
+                    TurnOutcome::Failed => Some(RELAY_BLOCKED_TURN_FAILED_REASON),
+                    TurnOutcome::Interrupted => Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
+                    TurnOutcome::Unknown => Some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
+                    TurnOutcome::Completed => None,
+                },
+            };
+            if paused() {
+                Some(QUEUE_PAUSED_REASON)
+            } else {
+                outcome_reason
+            }
         })
     }
 
@@ -3480,6 +3505,11 @@ impl CodexControlRouter {
         if self.priority_intent_yields(&head.ctx.key) {
             return HeadOutcome::Busy(BUSY_BEFORE_WRITE_REASON);
         }
+        // §12.1：新鲜门 await 之后、真正 queued→reserved 之前再核一次暂停；
+        // 不能让 fresh 等待期间发生的暂停越过领取点。
+        if automatic && self.queue_paused_or_fallback(&head.ctx.key) {
+            return HeadOutcome::Busy(QUEUE_PAUSED_REASON);
+        }
         // D23：只领取这一条（CAS queued→reserved）——不再 reserve 整批。后继
         // queued 行必须等本条开启的 Turn 终态后才可能被下一次接力领取。
         match self
@@ -4011,8 +4041,15 @@ impl CodexControlRouter {
             };
             // Task1：自结算携带登记身份——收尾簿记（bind/forget）只作用于本次派发
             // 的占位，不同步清掉并发重新登记的新占位。
-            let settle =
-                settle_dispatch_outcome(&book, &store, &owner, &head2, &composed2, &mut receipt);
+            let settle = settle_dispatch_outcome(
+                &book,
+                &store,
+                &owner,
+                &head2,
+                &composed2,
+                &mut receipt,
+                automatic_for_gate,
+            );
             (receipt, settle)
         });
         // Task7 Major6：实际 reserve→book→spawn 交接已过、前台等待 task 之前——
@@ -4089,6 +4126,7 @@ fn settle_dispatch_outcome(
     head: &QueuedAction,
     wire: &str,
     receipt: &mut ActionReceipt,
+    automatic: bool,
 ) -> SettleOutcome {
     // S4 撤销臂（含 Gate C #4 读失败臂）：写出边界拦截——**零首次写出**（帧未写），
     // 动作定格 Unknown（结果不确定事实保持；不记 NotSent），不置屏障（人工继续
@@ -4114,7 +4152,7 @@ fn settle_dispatch_outcome(
             }
         }
     } else {
-        settle_dispatch_outcome_inner(book, store, owner, head, wire, receipt)
+        settle_dispatch_outcome_inner(book, store, owner, head, wire, receipt, automatic)
     }
 }
 
@@ -4125,11 +4163,14 @@ fn settle_dispatch_outcome_inner(
     head: &QueuedAction,
     wire: &str,
     receipt: &mut ActionReceipt,
+    automatic: bool,
 ) -> SettleOutcome {
     match receipt.delivery {
-        // 写前忙（ensure 后的最新状态 active/unknown）：**不消耗正文、不换
-        // actionId**——按原排队语义放回队首（restore wire 文本、清 reserved）。
-        Delivery::NotSent if receipt.reason_code.as_deref() == Some(BUSY_BEFORE_WRITE_REASON) => {
+        // 写前忙或自动接力的任何确证零写拒发：**不消耗正文、不换 actionId、
+        // 不结算 Rejected**——按原排队语义放回队首（restore wire、清 reserved）。
+        Delivery::NotSent
+            if automatic || receipt.reason_code.as_deref() == Some(BUSY_BEFORE_WRITE_REASON) =>
+        {
             book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
             // 旧行（NULL）在 dispatch_head 已按升级前语义组装为签名 wire——
             // 回队时把标志钉成具体值，避免下次再组装（双签名）。

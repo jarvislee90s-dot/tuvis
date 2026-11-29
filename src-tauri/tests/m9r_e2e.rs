@@ -1042,13 +1042,19 @@ async fn e2e_http_full_chain() {
             )
         },
         // 动作路径同源（Task 4）：镜像 session_source，保证端点测试数据一致
-        fresh_session_source: {
+        fresh_session_snapshot: {
             let sessions = sessions.clone();
             Box::new(
-                move || multi_agents_manager_lib::session::SessionsResponse {
-                    sessions: sessions.clone(),
-                    total_count: total,
-                    waiting_count: 0,
+                move || multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                    data: multi_agents_manager_lib::session::SessionsResponse {
+                        sessions: sessions.clone(),
+                        total_count: total,
+                        waiting_count: 0,
+                    },
+                    epoch: 1,
+                    degraded: false,
+                    scanned_at: std::time::Instant::now(),
+                    relay_observations: Vec::new(),
                 },
             )
         },

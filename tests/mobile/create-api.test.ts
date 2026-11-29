@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, createSession, fetchCreateProjects, fetchCreateStatus } from "@/mobile/api";
+import {
+  ApiError,
+  createSession,
+  fetchCreateProjects,
+  fetchCreateStatus,
+  sessionOpen,
+} from "@/mobile/api";
 
 // setup.ts 的 msw server 会包一层全局 fetch；stub 覆盖其上，结束后还原防止泄漏到其他用例
 afterEach(() => {
@@ -74,7 +80,94 @@ describe("fetchCreateProjects（C10 新建会话目标目录候选）", () => {
   });
 });
 
+describe("R08 原请求持久身份", () => {
+  it("创建受理保留 requestId，查询按 requestId 而非可复用数字 taskId", async () => {
+    const f = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-create/status")) {
+        expect(url).toBe("/m/api/v1/session-create/status?requestId=req-original");
+        return new Response(
+          JSON.stringify({
+            requestId: "req-original",
+            taskId: 1,
+            phase: "done",
+            detail: null,
+            sessionId: "sess-original",
+            spawnedPid: 42,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ taskId: 1, requestId: "req-original", hasActiveSession: false }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", f);
+    const accepted = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+      requestId: "req-original",
+    });
+    expect(accepted).toMatchObject({ requestId: "req-original", taskId: 1 });
+    await fetchCreateStatus("req-original");
+  });
+
+  it("R08：原任务查询同时绑定 expectedHostId 与工具，不能只凭 requestId 认领", async () => {
+    const f = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            requestId: "req-original",
+            taskId: 1,
+            tool: "claude",
+            projectPath: "/tmp/p",
+            phase: "done",
+            detail: null,
+            sessionId: "sess-original",
+            spawnedPid: 42,
+          }),
+          { status: 200 }
+        )
+    );
+    vi.stubGlobal("fetch", f);
+    await fetchCreateStatus("req-original", "host-a-stable", "claude", "/tmp/p");
+    const url = new URL(String(f.mock.calls[0][0]), "http://localhost");
+    expect(url.searchParams.get("requestId")).toBe("req-original");
+    expect(url.searchParams.get("expectedHostId")).toBe("host-a-stable");
+    expect(url.searchParams.get("tool")).toBe("claude");
+    expect(url.searchParams.get("projectPath")).toBe("/tmp/p");
+  });
+});
+
+describe("R05 原会话恢复目标", () => {
+  it("恢复写请求同时携带核对 hostId 与原工具身份", async () => {
+    const f = vi.fn(async () => new Response('{"status":"opening"}', { status: 200 }));
+    vi.stubGlobal("fetch", f);
+    await sessionOpen("dead-1", "host-a-stable", "codex");
+    expect(bodyOf(f)).toEqual({
+      sessionId: "dead-1",
+      expectedHostId: "host-a-stable",
+      agentType: "codex",
+    });
+  });
+});
+
 describe("createSession（C10 新建会话投递）", () => {
+  it("R05：核对时的 hostId 随创建写请求上行，不能用 origin/凭据代替", async () => {
+    const f = vi.fn(
+      async () => new Response('{"taskId":7,"hasActiveSession":false}', { status: 200 })
+    );
+    vi.stubGlobal("fetch", f);
+    await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    });
+    expect(bodyOf(f)).toMatchObject({ expectedHostId: "host-a-stable" });
+  });
+
   it("成功 200 透传 taskId/hasActiveSession，请求体 camelCase 逐键", async () => {
     const f = vi.fn(
       async () => new Response('{"taskId":7,"hasActiveSession":true}', { status: 200 })
@@ -236,6 +329,19 @@ describe("createSession（C10 新建会话投递）", () => {
     );
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBeNull();
+  });
+
+  it("R05：核对后创建必须携带确认时的 expectedHostId", async () => {
+    const f = vi.fn(
+      async () => new Response('{"taskId":7,"hasActiveSession":false}', { status: 200 })
+    );
+    vi.stubGlobal("fetch", f);
+    await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable-id",
+    });
+    expect(bodyOf(f)).toMatchObject({ expectedHostId: "host-a-stable-id" });
   });
 });
 

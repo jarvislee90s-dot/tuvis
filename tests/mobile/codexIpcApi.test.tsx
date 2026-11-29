@@ -920,6 +920,138 @@ describe("codexIpcApi：T03 支持状态/能力身份/活动回合 增量字段"
   });
 });
 
+describe("codexIpcApi：UI-A commandExecution 与 pending 归属", () => {
+  it("commandExecution 结构化字段同源归一；脏结构丢弃而不拼成功", async () => {
+    installFetch();
+    routes.thread = projection({
+      messages: [
+        {
+          id: "exec-1",
+          role: "system",
+          kind: "commandExecution",
+          text: "$ pnpm test\n[completed]",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "failed",
+          commandExecution: {
+            command: "pnpm test",
+            cwd: "/workspace",
+            output: "assertion failed",
+            status: "failed",
+            exitCode: 1,
+            redacted: true,
+            truncated: false,
+          },
+        },
+        {
+          id: "exec-dirty",
+          role: "system",
+          kind: "commandExecution",
+          text: "dirty",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "inProgress",
+          commandExecution: {
+            command: "pwd",
+            status: "completed",
+            exitCode: "0",
+          },
+        },
+        {
+          id: "exec-null-status",
+          role: "system",
+          kind: "commandExecution",
+          text: "$ pwd",
+          ts: null,
+          turnId: "turn-1",
+          turnStatus: "inProgress",
+          commandExecution: {
+            command: "pwd",
+            cwd: "/workspace",
+            output: null,
+            status: null,
+            exitCode: null,
+            redacted: false,
+            truncated: false,
+          },
+        },
+      ],
+    } as unknown as ThreadProjection);
+    const p = await fetchCodexThread("s1");
+    expect(p?.messages[0].commandExecution).toEqual({
+      command: "pnpm test",
+      cwd: "/workspace",
+      output: "assertion failed",
+      status: "failed",
+      exitCode: 1,
+      redacted: true,
+      truncated: false,
+    });
+    expect(p?.messages[0].turnStatus).toBe("failed");
+    expect(p?.messages[1].commandExecution).toBeUndefined();
+    expect(p?.messages[2].commandExecution).toEqual({
+      command: "pwd",
+      cwd: "/workspace",
+      output: null,
+      status: null,
+      exitCode: null,
+      redacted: false,
+      truncated: false,
+    });
+  });
+
+  it("PendingView 的 turnId/itemId 仅接受非空字符串；旧载荷与脏值不猜归属", async () => {
+    installFetch();
+    routes.thread = projection({
+      pending: [
+        {
+          requestKey: "n:7",
+          contextToken: "tok-7",
+          kind: "command_approval",
+          actionable: true,
+          disabledReasonCode: null,
+          allowedDecisions: ["accept"],
+          command: "pwd",
+          cwd: "/workspace",
+          reason: null,
+          fileSummary: null,
+          permissionSummary: null,
+          questions: [],
+          turnId: "turn-1",
+          itemId: "exec-1",
+          turnStatus: "inProgress",
+        },
+        {
+          requestKey: "n:8",
+          contextToken: "tok-8",
+          kind: "unsupported",
+          actionable: false,
+          disabledReasonCode: "not_actionable",
+          allowedDecisions: [],
+          command: null,
+          cwd: null,
+          reason: null,
+          fileSummary: null,
+          permissionSummary: null,
+          questions: [],
+          turnId: 7,
+          itemId: "",
+          turnStatus: "completed",
+        },
+      ],
+    } as unknown as ThreadProjection);
+    const p = await fetchCodexThread("s1");
+    expect(p?.pending[0]).toMatchObject({
+      turnId: "turn-1",
+      itemId: "exec-1",
+      turnStatus: "inProgress",
+    });
+    expect(p?.pending[1].turnId).toBeUndefined();
+    expect(p?.pending[1].itemId).toBeUndefined();
+    expect(p?.pending[1].turnStatus).toBeUndefined();
+  });
+});
+
 describe("codexIpcApi：projectionVersion 增量版本束（T02）", () => {
   it("projection_version_parsed_when_present：版本束逐字段透出（camelCase，与 Rust DTO 逐字段对齐）", async () => {
     installFetch();

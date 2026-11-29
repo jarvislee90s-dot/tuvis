@@ -196,8 +196,12 @@ describe("PendingRequestCard：command / permissions 两按钮", () => {
     const onReceipt = vi.fn();
     render(<PendingRequestCard sessionId="s1" request={commandPending()} onReceipt={onReceipt} />);
     expect(screen.getByText("rm -rf build/")).toBeInTheDocument();
+    // 等待处置信息从首帧起保持实色，不参与整卡透明淡入。
+    expect(screen.getByTestId("codex-pending-card")).not.toHaveClass("card-slide-enter");
     expect(screen.getByTestId("codex-pending-approve").textContent).toBe("批准");
     expect(screen.getByTestId("codex-pending-reject").textContent).toBe("拒绝");
+    expect(screen.getByTestId("codex-pending-approve")).toBeEnabled();
+    expect(screen.getByTestId("codex-pending-reject")).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-pending-approve"));
     const body = (await waitFor(() => respondBodies()))[0];
     // requestKey 永远是 string：大整数 2^53+ 无损（计划 Review Focus 3）

@@ -691,26 +691,16 @@ pub(crate) fn stop_pause_rows_conn(
 pub(crate) fn queue_pause_conn(
     conn: &Connection,
     thread_id: &str,
-) -> rusqlite::Result<Option<(i64, String)>> {
+) -> rusqlite::Result<Option<(i64, String, Option<String>)>> {
     let mut stmt = conn.prepare(
-        "SELECT paused_at, pause_reason FROM codex_queue_pause \
+        "SELECT paused_at, pause_reason, pause_token FROM codex_queue_pause \
  WHERE thread_id = ?1 ORDER BY paused_at ASC, rowid ASC LIMIT 1",
     )?;
-    let mut rows = stmt.query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut rows = stmt.query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     match rows.next() {
         Some(row) => row.map(Some),
         None => Ok(None),
     }
-}
-
-/// 用户显式「继续发送」：删该 Thread **全部**暂停行（解除唯一出口，无视归属
-/// ——用户裁决优先）。返回是否确有暂停被解除。
-pub(crate) fn clear_queue_pause_conn(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM codex_queue_pause WHERE thread_id = ?1",
-        params![thread_id],
-    )?;
-    Ok(n > 0)
 }
 
 /// 终审 R3 + 复审 R-T2：撤回本次打断建立的暂停——**只清本次 token 拥有的行**
@@ -3896,14 +3886,14 @@ mod tests {
         );
         assert_eq!(
             queue_pause_conn(&c, THREAD).unwrap(),
-            Some((1000, "interrupt_accepted".into())),
+            Some((1000, "interrupt_accepted".into(), Some("tok-1".into()))),
             "重复打断不覆盖首次暂停"
         );
         // thread 隔离：另一 thread 未暂停
         assert_eq!(queue_pause_conn(&c, "other-thread").unwrap(), None);
-        // 解除：唯一出口；重复解除 false
-        assert!(clear_queue_pause_conn(&c, THREAD).unwrap());
-        assert!(!clear_queue_pause_conn(&c, THREAD).unwrap());
+        // 定向解除：唯一出口；重复解除 false
+        assert!(clear_queue_pause_owned_conn(&c, THREAD, "tok-1").unwrap());
+        assert!(!clear_queue_pause_owned_conn(&c, THREAD, "tok-1").unwrap());
         assert_eq!(queue_pause_conn(&c, THREAD).unwrap(), None);
 
         // 授权：绑定 (action, thread) 恰好消费一次
@@ -4094,7 +4084,7 @@ mod tests {
     /// 终审 R3 + 复审 R-T2：暂停行**按 token 多行共存**——每次打断落自己的行；
     /// 撤回只清**本次 token 拥有**的行（他人 token 行 / 老库 NULL 行不动）；
     /// 「暂停中 = EXISTS 任意行」（读取取最早行，首次时间/原因保留）；
-    /// resume（clear_queue_pause_conn）清全部、无视归属。
+    /// 显式 resume 在服务层绑定用户核对的 token，不使用无身份删除。
     #[test]
     fn queue_pause_token_ownership_on_withdraw() {
         let c = mem();
@@ -4113,7 +4103,7 @@ mod tests {
         // 读取 = EXISTS 任意行，取**最早行**（首次时间与原因保留）
         assert_eq!(
             queue_pause_conn(&c, THREAD).unwrap(),
-            Some((1000, "interrupt_pending".into())),
+            Some((1000, "interrupt_pending".into(), Some("tok-A".into()))),
             "多行共存读最早行"
         );
         // B 零投递撤回（token B）→ 只清 B 自己的行，A 的暂停存活
@@ -4137,18 +4127,15 @@ mod tests {
         );
         assert_eq!(
             queue_pause_conn(&c, THREAD).unwrap(),
-            Some((2000, "legacy".into())),
+            Some((2000, "legacy".into(), None)),
             "NULL 行与 token 行共存，读最早（legacy 2000 < tok-C 2100）"
         );
         assert!(!clear_queue_pause_owned_conn(&c, THREAD, "tok-x").unwrap());
         assert!(clear_queue_pause_owned_conn(&c, THREAD, "tok-C").unwrap());
         assert!(
             queue_pause_conn(&c, THREAD).unwrap().is_some(),
-            "NULL 行保留（仅 resume/显式清除可删）"
+            "NULL 行保留（无身份的 resume 同样不得误删）"
         );
-        // resume 清全部、无视归属
-        assert!(clear_queue_pause_conn(&c, THREAD).unwrap());
-        assert!(queue_pause_conn(&c, THREAD).unwrap().is_none());
     }
 
     /// P3（2026-10-30）：stop_pause_rows 只列**停止类**暂停行（含各自绑定的

@@ -593,12 +593,20 @@ describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () 
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+    // App 把唯一选中身份交给常驻 Board；视觉选中不依赖点击时的瞬时 DOM 状态。
+    expect(screen.getByTestId("session-claude-sess-a")).toHaveAttribute("data-selected", "true");
+    expect(screen.getByTestId("session-open-claude-sess-a")).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
 
     const boardRoot = screen.getByTestId("board-root");
     triggerObservedWidthFor(boardRoot, 330);
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("true");
     expect(screen.getByTestId("create-open").getAttribute("aria-label")).toBe("新建会话");
+    expect(screen.getByTestId("create-open").textContent).toContain("新建");
     expect(screen.getByTestId("history-open").getAttribute("aria-label")).toBe("历史会话");
+    expect(screen.getByTestId("history-open").textContent).toContain("历史");
     // 视口与三栏布局不受甲栏紧凑页头影响
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
 

@@ -28,6 +28,15 @@ import SessionOptionsSlot, {
   type SessionOptionWriteOutcome,
 } from "@/mobile/SessionOptions";
 import { ApiError, type SessionModeView } from "@/mobile/api";
+import ModeBar from "@/mobile/ModeBar";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  beginSessionOptionRead,
+  finishSessionOptionOperation,
+  resetSessionOptionOperationsForTests,
+  shouldAcceptSessionOptionRead,
+} from "@/mobile/session-option-operations";
 import type { SelectionView } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -1439,6 +1448,158 @@ function installComposerFetch(routes: ComposerRoutes) {
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
+
+describe("R10 会话选项共享写门与有序回读", () => {
+  it("W2 active 时 revision0 的迟到 GET 不得覆盖 W1 已确认值", () => {
+    resetSessionOptionOperationsForTests();
+    const channel = TERMINAL_MODE_OPERATION_CHANNEL;
+    const oldRead = beginSessionOptionRead(SID, channel); // revision0 的旧 GET
+
+    const w1 = beginSessionOptionOperation(SID, channel);
+    expect(w1).not.toBeNull();
+    if (w1 === null) throw new Error("W1 必须取得 owner");
+    const ownerRead = beginSessionOptionRead(SID, channel, w1);
+    const currentEntryRead = beginSessionOptionRead(SID, channel);
+    // owner 自己的写后读、以及写在途时按当前 revision 发起的新入口读都可落地。
+    expect(shouldAcceptSessionOptionRead(ownerRead)).toBe(true);
+    expect(shouldAcceptSessionOptionRead(currentEntryRead)).toBe(true);
+    // 工具带首读若在本代写开始后才返回，仍可完成首次接管；写结束后则不能再倒填。
+    expect(shouldAcceptSessionOptionRead(oldRead)).toBe(true);
+    finishSessionOptionOperation(w1);
+    expect(shouldAcceptSessionOptionRead(oldRead)).toBe(false);
+    expect(shouldAcceptSessionOptionRead(ownerRead)).toBe(true);
+
+    const w2 = beginSessionOptionOperation(SID, channel);
+    expect(w2).not.toBeNull();
+    if (w2 === null) throw new Error("W2 必须取得 owner");
+    expect(beginSessionOptionOperation(SID, channel)).toBeNull();
+    // W2 active 不能再让旧 revision 绕过检查：G/W1 写后读都属于过期票。
+    expect(shouldAcceptSessionOptionRead(oldRead)).toBe(false);
+    expect(shouldAcceptSessionOptionRead(ownerRead)).toBe(false);
+    // 当前 W2 revision 的新入口读不受该修复影响。
+    expect(shouldAcceptSessionOptionRead(beginSessionOptionRead(SID, channel))).toBe(true);
+    finishSessionOptionOperation(w2);
+  });
+
+  it("旧 ModeBar 写未返回时，新 SessionOptions 的第二写请求必须为零", async () => {
+    const gate = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) return gate.promise;
+      if (url.includes("/session-mode")) return json(codexView());
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <>
+        <ModeBar session={{ id: SID }} />
+        <TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />
+      </>
+    );
+    const oldWrite = await screen.findByTestId("mode-switch-permission-acceptEdits");
+    await screen.findByTestId("session-options-summary");
+    fireEvent.click(oldWrite);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-mode/switch")).length
+      ).toBe(1)
+    );
+    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await act(async () => {});
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-mode/switch")).length
+    ).toBe(1);
+    await act(async () => {
+      gate.resolve(json({ status: "key_sent", verified: true }));
+    });
+  });
+
+  it("老 GET 晚于新写确认返回，不得把权限新值覆盖成旧值", async () => {
+    const oldGet = deferred<Response>();
+    let getCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        return json({ status: "key_sent", verified: true });
+      }
+      if (url.includes("/session-mode")) {
+        getCount += 1;
+        if (getCount === 3) return oldGet.promise;
+        return json(codexView({ permissionCurrent: "acceptEdits" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <>
+        <ModeBar session={{ id: SID }} />
+        <TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />
+      </>
+    );
+    await screen.findByTestId("mode-switch-permission-acceptEdits");
+    await screen.findByTestId("session-options-summary");
+    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(getCount).toBe(3));
+    fireEvent.click(screen.getByTestId("mode-switch-permission-acceptEdits"));
+    await waitFor(() =>
+      expect(screen.getByTestId("mode-switch-permission-acceptEdits")).toHaveAttribute(
+        "data-current",
+        "true"
+      )
+    );
+    await act(async () => {
+      oldGet.resolve(json(codexView({ permissionCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(
+        (within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement).value
+      ).toBe("acceptEdits")
+    );
+  });
+
+  it("相同文案的两次成功使用不同 operationId，分别可触发一次写后读", async () => {
+    const receipts: Array<{ kind: string; text: string; operationId?: number }> = [];
+    let permission: "default" | "acceptEdits" = "default";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        return json({ status: "key_sent", verified: true, hint: "same-success" });
+      }
+      if (url.includes("/session-mode")) {
+        return json(codexView({ permissionCurrent: permission }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ModeBar
+        session={{ id: SID }}
+        onReceiptChange={(receipt) => {
+          if (receipt !== null) receipts.push(receipt);
+        }}
+      />
+    );
+    const first = await screen.findByTestId("mode-switch-permission-acceptEdits");
+    permission = "acceptEdits";
+    fireEvent.click(first);
+    await waitFor(() => expect(receipts).toHaveLength(1));
+    const second = screen.getByTestId("mode-switch-permission-default");
+    permission = "default";
+    fireEvent.click(second);
+    await waitFor(() => expect(receipts).toHaveLength(2));
+    expect(receipts[0].text).toBe("same-success");
+    expect(receipts[1].text).toBe("same-success");
+    expect(receipts[0].operationId).toEqual(expect.any(Number));
+    expect(receipts[1].operationId).toEqual(expect.any(Number));
+    expect(receipts[1].operationId).not.toBe(receipts[0].operationId);
+  });
+});
 
 describe("SessionOptions：320px 输入区", () => {
   beforeEach(() => {

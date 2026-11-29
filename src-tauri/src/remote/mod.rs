@@ -34,6 +34,8 @@ pub const KEY_PORT: &str = "remote.port";
 pub const KEY_PUBLIC_ACK: &str = "remote.public_ack";
 /// 本机展示名（P8b）：设置里可覆盖 sysinfo 探测值；空串视为未设置
 pub const KEY_HOST_NAME: &str = "remote.host_name";
+/// 持久安装级主机身份（与显示名、origin、配对凭据、进程 bootId 均不同）。
+const KEY_HOST_ID: &str = "remote.host_id";
 /// 默认端口（避开 3080=dsh / 1420=vite / 18789=zcode）
 pub const DEFAULT_PORT: u16 = 9420;
 /// **M5 A5 起废弃**：通道选择被三通道独立开关取代（KEY_CHAN_LAN/QUICK/NAMED）；
@@ -1765,6 +1767,7 @@ pub fn remote_status() -> serde_json::Value {
         || crate::database::dao::settings::get_setting(KEY_HOST_NAME),
         crate::database::dao::agent_tool::enabled_tool_ids,
         installed_create_tools,
+        stable_host_id(),
         boot_id(),
     );
     // 原 status 键并入同一返回值（消费方：设置页 RemoteSection + 移动端 /host 直调）
@@ -2024,16 +2027,34 @@ fn boot_id() -> &'static str {
     &BOOT_ID
 }
 
+/// 安装级主机身份：读取与首次写入由 settings DAO 在同一 DB 锁内完成。
+/// 持久化失败时不下发随机 ID，避免重启后身份漂移；依赖该 ID 的写门会 fail-closed。
+static HOST_ID: Lazy<Result<String, String>> = Lazy::new(|| {
+    crate::database::dao::settings::get_or_create_persistent_id(KEY_HOST_ID, random_hex_16)
+});
+
+fn stable_host_id() -> Option<&'static str> {
+    match &*HOST_ID {
+        Ok(id) => Some(id.as_str()),
+        Err(error) => {
+            log::error!("主机稳定身份不可用：{error}");
+            None
+        }
+    }
+}
+
 fn host_payload(
     saved_name: impl FnOnce() -> Option<String>,
     enabled_tools: impl FnOnce() -> Vec<String>,
     installed_tools: impl FnOnce() -> Vec<String>,
+    host_id: Option<&str>,
     boot_id: &str,
 ) -> serde_json::Value {
     let name = display_host_name(saved_name(), sysinfo::System::host_name);
     serde_json::json!({
         // P8a+P8b：品牌版本号 + 本机名称（双机双子域辨识）
         "host": {
+            "hostId": host_id,
             "name": name,
             "platform": platform_id(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -2056,6 +2077,7 @@ fn host_info() -> serde_json::Value {
         || crate::database::dao::settings::get_setting(KEY_HOST_NAME),
         crate::database::dao::agent_tool::enabled_tool_ids,
         installed_create_tools,
+        stable_host_id(),
         boot_id(),
     )
 }
@@ -5360,9 +5382,11 @@ mod host_tests {
             || Some("JARVIS-Win".to_string()),
             || vec!["claude".to_string(), "codex".to_string()],
             || vec!["claude".to_string()],
+            Some("host-test-stable"),
             "boot-test-1",
         );
         let host = st.get("host").expect("remote_status 应含 host 字段");
+        assert_eq!(host.get("hostId").unwrap(), "host-test-stable");
         assert!(host.get("name").is_some());
         assert!(host.get("version").is_some());
         assert!(

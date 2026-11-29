@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Board from "@/mobile/Board";
-import { applyInitialTheme } from "@/mobile/theme";
+import { applyInitialTheme, applyUiConfig, resetUiConfigForTests } from "@/mobile/theme";
 import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
 import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { MockEventSource } from "./eventSourceMock";
@@ -146,8 +146,12 @@ beforeEach(() => {
     }
   }
 });
-afterEach(() => {
+afterEach(async () => {
+  // R09 的操作日志/快照写入经 Promise 写链提交；先让本用例动作全部落盘，
+  // 再由下一用例的 beforeEach 清理，禁止上一用例迟到写入污染空槽前置。
+  await advance(0);
   cleanup();
+  resetUiConfigForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -2066,21 +2070,25 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(localStorage.getItem(PREFS_KEY)).toBeNull();
 
     fireEvent.click(screen.getByTestId("board-sort-project"));
+    await advance(0);
     let stored = storedPreferences();
     expect(stored?.version).toBe(1);
     expect(stored?.hostFingerprint).toBe("JARVIS-Mac|macos");
     expect(stored?.view).toEqual({ sort: "project", density: "full" });
 
     fireEvent.click(screen.getByTestId("board-density-compact"));
+    await advance(0);
     stored = storedPreferences();
     expect(stored?.view).toEqual({ sort: "project", density: "compact" });
 
     fireEvent.click(screen.getByTestId("pin-claude-a"));
+    await advance(0);
     stored = storedPreferences();
     expect(stored?.pinned).toEqual({ "claude:a": expect.any(Number) });
 
     // alpha 组下移一位（可见邻居 = other/alpha）：只改整组顺序，组内/会话数据不动
     fireEvent.click(screen.getByTestId("project-move-down-/work/alpha"));
+    await advance(0);
     stored = storedPreferences();
     expect(stored?.projectOrder).toEqual(["/work/beta", "/other/alpha", "/work/alpha"]);
   });
@@ -2095,6 +2103,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(up.getAttribute("aria-label")).toContain("alpha");
     fireEvent.click(up);
     expect(groupOrder()).toEqual(["/work/alpha", "/work/beta", "/other/alpha"]);
+    await advance(0);
     expect((storedPreferences()?.projectOrder as string[] | undefined)?.slice(0, 2)).toEqual([
       "/work/alpha",
       "/work/beta",
@@ -2144,6 +2153,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("指针拖拽整组：拖动把手到目标组，pointerup 恰好提交一次", async () => {
     await renderT04();
     fireEvent.click(screen.getByTestId("board-sort-project"));
+    await advance(0);
 
     const target = screen.getByTestId("project-group-/other/alpha");
     const originalElementFromPoint = document.elementFromPoint;
@@ -2171,9 +2181,8 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       });
       expect(target).toHaveAttribute("data-drop-target", "true");
       fireEvent.pointerUp(window);
-      prefWrites = setItemSpy.mock.calls.filter(([key]) =>
-        String(key).startsWith("tuvis.mobile.board-prefs.v1")
-      );
+      await advance(0);
+      prefWrites = setItemSpy.mock.calls.filter(([key]) => String(key) === PREFS_KEY);
     } finally {
       setItemSpy.mockRestore();
       if (originalElementFromPoint) document.elementFromPoint = originalElementFromPoint;
@@ -2186,13 +2195,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       "/other/alpha",
       "/work/alpha",
     ]);
-    // 松手只提交一次（拖拽过程本身不写偏好）
+    // 松手只提交一次（拖拽过程本身不写偏好）；追加日志是同一操作的恢复记录，主槽仅合并一次。
     expect(prefWrites).toHaveLength(1);
   });
 
   it("取消路径不写组序：pointercancel / lostpointercapture / blur / 鼠标丢按键", async () => {
     await renderT04();
     fireEvent.click(screen.getByTestId("board-sort-project"));
+    await advance(0);
     const saved = localStorage.getItem(PREFS_KEY);
 
     const target = screen.getByTestId("project-group-/other/alpha");
@@ -2279,6 +2289,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     // 当前主机写自己的槽位；另一主机槽位一字不动
     fireEvent.click(screen.getByTestId("board-sort-project"));
     fireEvent.click(screen.getByTestId("pin-codex-b"));
+    await advance(0);
     expect(localStorage.getItem(OTHER_PREFS_KEY)).toBe(foreign);
     const own = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
       hostFingerprint: string;
@@ -2743,7 +2754,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
   });
 
-  it("F08：磁盘已存但当前快照未出现的组路径不丢槽位；后续可见顺序正确，/host 只补写一次", async () => {
+  it("F08：磁盘已存但当前快照未出现的组路径不丢槽位；后续可见顺序正确，/host 早动作各补写一次", async () => {
     // 磁盘组序 [X,H,Y,Z]；H 组当前无会话（不在可见快照），Y 组稍后被工具筛选隐藏。
     const stored = JSON.stringify({
       version: 1,
@@ -2804,19 +2815,17 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(groupOrder()).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
     expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
 
-    // /host 到达：早动作补写恰好一次；磁盘里 H 的槽位仍保留（Z 前移后为 [Z,X,H,Y]）
+    // /host 到达：排序与移组两个早动作各补写一次；磁盘里 H 的槽位仍保留（Z 前移后为 [Z,X,H,Y]）
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
     let hostWrites: unknown[][];
     try {
       hostResponse.resolve(okHost(["claude", "codex"]));
       await advance(0);
-      hostWrites = setItemSpy.mock.calls.filter(([key]) =>
-        String(key).startsWith("tuvis.mobile.board-prefs.v1")
-      );
+      hostWrites = setItemSpy.mock.calls.filter(([key]) => String(key) === PREFS_KEY);
     } finally {
       setItemSpy.mockRestore();
     }
-    expect(hostWrites).toHaveLength(1);
+    expect(hostWrites).toHaveLength(2);
     const afterLoad = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
       projectOrder: string[];
     };
@@ -2834,6 +2843,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     // 隐藏 Y 期间移动可见组：H/Y 仍保留原槽位（不因不在可见集被抹掉）
     fireEvent.click(screen.getByTestId("project-move-down-/proj/z"));
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
+    await advance(0);
     expect(
       (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
         .projectOrder
@@ -2904,7 +2914,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
 });
 
 // T06 修复：窄甲栏（ab/abc 或手机单栏）的紧凑页头——按看板自身栏宽触发，
-// 不按视口宽度；标题单行、新建/历史图标化、计数隐藏、声音/主题/语言仍可达。
+// 不按视口宽度；桌面窄栏保留入口短名称，窄视口图标化，声音/主题/语言仍可达。
 describe("Board 窄栏紧凑页头", () => {
   it("栏宽 < 480 收为图标页头并保留 aria-label；变宽后恢复文字", async () => {
     Object.defineProperty(window, "innerWidth", {
@@ -2924,9 +2934,11 @@ describe("Board 窄栏紧凑页头", () => {
     const create = screen.getByTestId("create-open");
     expect(create.getAttribute("aria-label")).toBe("新建会话");
     expect(create.getAttribute("title")).toBe("新建会话");
+    expect(create.querySelector("span")).toHaveClass("hidden", "min-[480px]:inline");
     const history = screen.getByTestId("history-open");
     expect(history.getAttribute("aria-label")).toBe("历史会话");
     expect(history.getAttribute("title")).toBe("历史会话");
+    expect(history.querySelector("span")).toHaveClass("hidden", "min-[480px]:inline");
     // 计数隐藏，但三个图标操作仍在
     expect(screen.queryByText("1 个会话")).toBeNull();
     expect(screen.getByTestId("sound-toggle")).toBeTruthy();
@@ -2945,5 +2957,112 @@ describe("Board 窄栏紧凑页头", () => {
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
     expect(screen.getByTestId("create-open").textContent).toContain("新建");
     expect(screen.getByText("1 个会话")).toBeTruthy();
+  });
+});
+
+describe("Board accent-only 外观更新", () => {
+  it("只更新 UiConfig.accent 就刷新既有卡片，不重挂 Board", async () => {
+    resetUiConfigForTests();
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "accent-session",
+          agentType: "claude",
+          lastActivityAt: "2026-11-20T10:00:00Z",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") return okHost(["claude"]);
+        return new Response(JSON.stringify(okSessions(1)), { status: 200 });
+      })
+    );
+    const view = render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
+    await advance(0);
+    const card = screen.getByTestId("session-claude-accent-session");
+    expect(card.className).toContain("pl-4");
+    const board = screen.getByTestId("board-root");
+    act(() => {
+      applyUiConfig({
+        daySkin: "lpaper",
+        nightSkin: "npaper",
+        font: "std",
+        radius: 12,
+        accent: "top",
+      });
+    });
+    expect(screen.getByTestId("board-root")).toBe(board);
+    expect(view.getByTestId("session-claude-accent-session").className).not.toContain("pl-4");
+    expect(card.querySelector(".absolute.inset-x-0.top-0")).not.toBeNull();
+  });
+});
+
+describe("Board 当前会话选中态", () => {
+  it("完整卡片与紧凑行使用统一浅强调底，未选中卡保留 host 品牌淡底", async () => {
+    installSse(
+      sessionsWith([
+        chipSession({
+          id: "selected",
+          agentType: "claude",
+          lastActivityAt: "2026-11-20T10:00:00Z",
+        }),
+        chipSession({
+          id: "other",
+          agentType: "codex",
+          lastActivityAt: "2026-11-20T09:00:00Z",
+        }),
+      ])
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? okHost(["claude", "codex"])
+          : new Response(JSON.stringify(okSessions(2)), { status: 200 })
+      )
+    );
+    render(
+      <Board
+        onPaired={vi.fn()}
+        onUnpaired={vi.fn()}
+        onOpenHistory={vi.fn()}
+        selectedSessionKey="claude:selected"
+      />
+    );
+    await advance(0);
+    act(() => {
+      applyUiConfig({
+        daySkin: "lpaper",
+        nightSkin: "npaper",
+        font: "std",
+        radius: 12,
+        accent: "tint",
+      });
+    });
+
+    const selected = screen.getByTestId("session-claude-selected");
+    const other = screen.getByTestId("session-codex-other");
+    expect(selected).toHaveAttribute("data-selected", "true");
+    expect(other).toHaveAttribute("data-selected", "false");
+    expect(selected.style.background).toBe("var(--selected)");
+    expect(selected.style.borderColor).toBe("var(--accent-edge)");
+    expect(other.style.background).toContain("color-mix");
+    expect(other.style.background).not.toBe("var(--selected)");
+    expect(screen.getByTestId("session-open-claude-selected")).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+    expect(screen.getByTestId("session-open-codex-other")).not.toHaveAttribute("aria-current");
+
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    expect(selected.style.background).toBe("var(--selected)");
+    expect(selected.style.boxShadow).toContain("var(--accent-edge)");
+    expect(other.style.background).not.toBe("var(--selected)");
+    expect(screen.getByTestId("session-open-claude-selected")).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
   });
 });

@@ -372,8 +372,16 @@ describe("CodexSendFlow：30 秒截止与待确认（S5）", () => {
     ];
     fireEvent.click(screen.getByTestId("codex-recovery-check"));
     await flushAsync();
-    expect(screen.getByTestId("codex-recovery-result")).toBeTruthy();
-    expect(screen.getByTestId("codex-recovery-result").textContent).toContain("已确认送达");
+    expect(screen.getByTestId("send-receipt-delivered")).toBeTruthy();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByTestId("codex-recovery-result")).toBeNull();
+    expect(
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input) === "/m/api/v1/session-send" &&
+          (init as RequestInit | undefined)?.method === "POST"
+      )
+    ).toHaveLength(1);
   });
 
   it("accepted_unbound：核对 accepted_unbound → 只给「解除运行限制」，不给重发；解除走 force-continue 且不重发原消息", async () => {
@@ -767,6 +775,7 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
       blockedReasonCode: null,
       queuePaused: true,
       queuePauseReason: "interrupt_uncertain",
+      queuePauseToken: "pause-p1",
     };
     render(<CodexQueuePanel sessionId="sess-1" />);
     await waitFor(() => expect(screen.getByTestId("codex-queue-panel")).toBeTruthy());
@@ -776,6 +785,30 @@ describe("CodexSendFlow：队列暂停展示收敛（C04）", () => {
     fireEvent.click(screen.getByTestId("codex-queue-resume"));
     await flushAsync();
     expect(queueResumeBodies).toHaveLength(1);
+    expect(JSON.parse(queueResumeBodies[0])).toEqual({
+      sessionId: "sess-1",
+      pauseToken: "pause-p1",
+    });
+  });
+
+  it("queue_panel_pause_without_identity_never_sends_unscoped_resume", async () => {
+    installFetch();
+    routes.queueView = {
+      actions: [
+        { actionId: "act-q1", state: "queued", position: 1, receipt: null, stage: "queued" },
+      ],
+      blockedReasonCode: null,
+      queuePaused: true,
+      queuePauseReason: "interrupt_uncertain",
+    };
+    render(<CodexQueuePanel sessionId="sess-1" />);
+    await waitFor(() => expect(screen.getByTestId("codex-queue-panel")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("codex-queue-toggle"));
+    const resume = screen.getByTestId("codex-queue-resume") as HTMLButtonElement;
+    expect(resume.disabled).toBe(true);
+    fireEvent.click(resume);
+    await flushAsync();
+    expect(queueResumeBodies).toHaveLength(0);
   });
 });
 
@@ -1340,6 +1373,69 @@ describe("CodexSendFlow：人工继续后继的真实发送结果（W2）", () =
     expect(screen.queryByTestId("codex-recovery-resend")).toBeNull();
     expect(screen.getByTestId("codex-recovery-check")).toBeTruthy();
   });
+
+  it("r07_already_resumed_delivery_settles_original_owner", async () => {
+    await armManualResume("原提交正文 A");
+    routes.resume = { status: "already_resumed", predecessor: {}, successorActionId: "act-succ-p" };
+    fireEvent.click(screen.getByTestId("codex-recovery-resend-confirm"));
+    await flushAsync();
+    routes.verifyQueue = [
+      {
+        actionId: "act-succ-p",
+        stage: "settled",
+        outcome: "delivered",
+        turnId: "turn-delivered",
+        runLimitReleased: false,
+        reasonCode: null,
+        verifiedAt: 2,
+      },
+    ];
+    fireEvent.click(screen.getByTestId("codex-recovery-check"));
+    await flushAsync();
+    expect(screen.getByTestId("send-receipt-delivered")).toBeTruthy();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input) === "/m/api/v1/session-send" &&
+          (init as RequestInit | undefined)?.method === "POST"
+      )
+    ).toHaveLength(1);
+  });
+
+  it("r07_resumed_empty_send_object_delivery_settles_original_owner", async () => {
+    await armManualResume("空对象后继的原提交正文 A");
+    routes.resume = {
+      status: "resumed",
+      predecessor: {},
+      successorActionId: "act-succ-p",
+      send: {},
+    };
+    fireEvent.click(screen.getByTestId("codex-recovery-resend-confirm"));
+    await flushAsync();
+    routes.verifyQueue = [
+      {
+        actionId: "act-succ-p",
+        stage: "settled",
+        outcome: "delivered",
+        turnId: "turn-delivered",
+        runLimitReleased: false,
+        reasonCode: null,
+        verifiedAt: 2,
+      },
+    ];
+    fireEvent.click(screen.getByTestId("codex-recovery-check"));
+    await flushAsync();
+    expect(screen.getByTestId("send-receipt-delivered")).toBeTruthy();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input) === "/m/api/v1/session-send" &&
+          (init as RequestInit | undefined)?.method === "POST"
+      )
+    ).toHaveLength(1);
+  });
 });
 
 // ============================================================
@@ -1580,7 +1676,10 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
 
   /** 场景基线①：A 提交后 session-send **挂起**（响应未落地），返回输入框元素。
    *  真实时钟即可：不依赖 30 秒截止（unknown 由迟到响应臂/后续编排落地）。 */
-  async function armSendPending(text: string): Promise<HTMLTextAreaElement> {
+  async function armSendPending(
+    text: string,
+    beforeSend?: () => Promise<void>
+  ): Promise<HTMLTextAreaElement> {
     installFetch();
     routes.sendHang = true;
     render(<MessageComposer session={{ id: "sess-1" }} />);
@@ -1590,6 +1689,7 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       fireEvent.change(input, { target: { value: text } });
     });
     await flushAsync();
+    await beforeSend?.();
     fireEvent.click(screen.getByTestId("composer-send"));
     await flushAsync();
     expect(hangingSends).toHaveLength(1);
@@ -1709,16 +1809,22 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
     expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第2位");
   });
 
-  it("q2_attachment_add_during_wait_not_cleared：初始等待期增补附件（正文不动）→ A 落 unknown → 人工继续 Queued——正文与附件都不被清", async () => {
+  it("r07_attachment_batch_recall：人工继续只清提交的 A，保留等待期新增的 B", async () => {
     // uploadAttachment 走 XHR（fetch 规范无上传进度事件）——最小假体：上行立即成功
     installInstantAttachXhr();
-    await armSendPending("A 的原文");
+    await armSendPending("A 的原文", async () => {
+      fireEvent.change(screen.getByTestId("attach-file-input"), {
+        target: { files: [new File([new Uint8Array([1])], "a.bin")] },
+      });
+      await flushAsync();
+      expect(screen.getByText("a.bin")).toBeTruthy();
+    });
     // 等待期只增补附件（addFiles → 版本前移；正文保持提交原样）
     fireEvent.change(screen.getByTestId("attach-file-input"), {
       target: { files: [new File([new Uint8Array([1])], "wait-add.bin")] },
     });
     await flushAsync();
-    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+    expect(screen.getAllByTestId(/^attach-chip-/)).toHaveLength(2);
     // A 以 unknown_delivery 落地 → 待确认面板
     await act(async () => {
       releaseSend!(
@@ -1741,9 +1847,10 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       send: { queued: true, position: 1 },
     };
     await resumeViaPanel();
-    // 正文（实际提交的那份）与等待期增补的附件都不被代清
+    // 独立 composer 的本地草稿版本包含附件变化：原正文保留，提交的附件 A 清理，B 保留
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("A 的原文");
-    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+    expect(screen.queryByText("a.bin")).toBeNull();
+    expect(screen.getByText("wait-add.bin")).toBeTruthy();
     expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第1位");
   });
 
@@ -1767,7 +1874,10 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
   // （本组用例）则把正文清稿交给共享 store 版本门、附件继续走本地规则——两者
   // 有意不同，见下面 f04r1_shared_attachment_only_change...
   /** 共享草稿 harness 下的「输入 + 发送」快捷路径 */
-  async function sharedSend(text: string): Promise<HTMLTextAreaElement> {
+  async function sharedSend(
+    text: string,
+    beforeSend?: () => Promise<void>
+  ): Promise<HTMLTextAreaElement> {
     render(<SharedDraftComposer />);
     await flushAsync();
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
@@ -1775,6 +1885,7 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       fireEvent.change(input, { target: { value: text } });
     });
     await flushAsync();
+    await beforeSend?.();
     fireEvent.click(screen.getByTestId("composer-send"));
     await flushAsync();
     return input;
@@ -1851,11 +1962,17 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
     expect(screen.getByTestId("codex-recovery-result").textContent).toContain("已重新发送");
   });
 
-  it("f04r1_shared_attachment_only_change_clears_text_keeps_attachment：等待期只增附件——正文按共享版本门清空、附件按本地规则保留", async () => {
+  it("r07_shared_attachment_batch：共享草稿人工继续只清提交的 A，保留新增 B", async () => {
     installFetch();
     installInstantAttachXhr();
     routes.sendHang = true;
-    const input = await sharedSend("A 的原文");
+    const input = await sharedSend("A 的原文", async () => {
+      fireEvent.change(screen.getByTestId("attach-file-input"), {
+        target: { files: [new File([new Uint8Array([1])], "a.bin")] },
+      });
+      await flushAsync();
+      expect(screen.getByText("a.bin")).toBeTruthy();
+    });
     expect(hangingSends).toHaveLength(1);
 
     // 等待期只增补附件（正文不动；共享 store 的 draftVersion 不因附件前移）
@@ -1863,7 +1980,7 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       target: { files: [new File([new Uint8Array([1])], "wait-add.bin")] },
     });
     await flushAsync();
-    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+    expect(screen.getAllByTestId(/^attach-chip-/)).toHaveLength(2);
 
     await act(async () => {
       releaseSend!(
@@ -1889,14 +2006,16 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
     await resumeViaPanel();
     // 正文：共享 draftVersion 仍是提交版本 → 清空（附件不在共享版本面）
     expect(input.value).toBe("");
-    // 附件：本地版本已前移（只增附件也是草稿变更）→ 不代清
-    expect(screen.getByTestId(/^attach-chip-/)).toBeTruthy();
+    // 提交的 A 清理，等待期新增的 B 保留
+    expect(screen.queryByText("a.bin")).toBeNull();
+    expect(screen.getByText("wait-add.bin")).toBeTruthy();
     expect(screen.getByTestId("send-receipt-codex-queued").textContent).toContain("第1位");
   });
 
-  it("f04r1_late_accepted_after_deadline_clears_unedited_draft_without_overwriting_panel：30s 到期后晚到 accepted——只条件清稿，不覆盖待确认面板", async () => {
+  it("r07_late_accepted_attachment_batch：迟到成功只清提交的 A，保留新增 B", async () => {
     vi.useFakeTimers();
     installFetch();
+    installInstantAttachXhr();
     routes.sendHang = true;
     render(<SharedDraftComposer />);
     await flushAsync();
@@ -1905,6 +2024,11 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       fireEvent.change(input, { target: { value: "排查一下构建" } });
     });
     await flushAsync();
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [new File([new Uint8Array([1])], "a.bin")] },
+    });
+    await flushAsync();
+    expect(screen.getByText("a.bin")).toBeTruthy();
     fireEvent.click(screen.getByTestId("composer-send"));
     await flushAsync();
 
@@ -1912,6 +2036,12 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
       await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("attach-file-input"), {
+      target: { files: [new File([new Uint8Array([2])], "b.bin")] },
+    });
+    await flushAsync();
+    expect(screen.getByText("b.bin")).toBeTruthy();
 
     // 迟到回执是**真实成功**（accepted）：版本相等 → 清空草稿（其他一切不动）
     await act(async () => {
@@ -1924,6 +2054,8 @@ describe("CodexSendFlow：Q2 round 7 提交时点冻结草稿版本（等待期�
     });
     await flushAsync();
     expect(input.value).toBe("");
+    expect(screen.queryByText("a.bin")).toBeNull();
+    expect(screen.getByText("b.bin")).toBeTruthy();
     // 待确认面板仍是唯一呈现；不被 accepted chip 覆盖
     expect(screen.getByTestId("codex-recovery-panel")).toBeTruthy();
     expect(screen.queryByTestId("send-receipt-codex-accepted")).toBeNull();
@@ -2082,7 +2214,7 @@ describe("B6 X0 后到送达证据", () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
     expect(read.mock.calls).toEqual([[actionStatusPath(actionId)], [actionStatusPath(actionId)]]);
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
 
     await act(async () => {
@@ -2093,7 +2225,7 @@ describe("B6 X0 后到送达证据", () => {
     await flushAsync();
     expect(postCount()).toBe(2);
     expect(sendBodies).toHaveLength(1);
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
   });
 
@@ -2140,7 +2272,7 @@ describe("B6 X0 后到送达证据", () => {
       );
     });
     await flushAsync();
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
     expect(pendingSignal.aborted).toBe(true);
 
@@ -2148,7 +2280,7 @@ describe("B6 X0 后到送达证据", () => {
       releaseRead(json(actionView(actionId, null)));
       await vi.advanceTimersByTimeAsync(2_000);
     });
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
     expect(read.mock.calls).toEqual([[statusPath], [statusPath]]);
     expect(sendBodies).toHaveLength(1);
@@ -2192,14 +2324,14 @@ describe("B6 X0 后到送达证据", () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
     expect(read.mock.calls).toEqual([[actionStatusPath(actionId)], [actionStatusPath(actionId)]]);
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
 
     await act(async () => {
       releaseVerify(json({ actionId, outcome: "unresolved", stage: "settled" }));
     });
     await flushAsync();
-    expect(screen.getByTestId("codex-recovery-result")).toHaveTextContent(/^已确认送达/);
+    expect(screen.getByTestId("send-receipt-delivered")).toHaveTextContent("已送达终端");
     expect(screen.queryByTestId("codex-recovery-title")).toBeNull();
     expect(postCount()).toBe(1);
   });
@@ -2358,6 +2490,11 @@ describe("B6 X0 后到送达证据", () => {
     const actionId = await sendToRecovery("第一条消息");
     expect(JSON.parse(sendBodies[0])).toMatchObject({ sessionId: "sess-1", actionId });
     expect(postCount()).toBe(1);
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("composer-input"), {
+        target: { value: "已核对期间的新稿" },
+      });
+    });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
@@ -2365,9 +2502,60 @@ describe("B6 X0 后到送达证据", () => {
     await flushAsync();
     expect(postCount()).toBe(1);
     expect(verifyUrls).toEqual([]);
-    expect(screen.queryByText(/^已确认送达/)).not.toBeNull();
+    expect(screen.getByTestId("send-receipt-delivered")).toBeTruthy();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
+      "已核对期间的新稿"
+    );
     expect(screen.queryByText("发送结果待确认", { exact: true })).toBeNull();
     expect(read.mock.calls).toEqual([[actionStatusPath(actionId)], [actionStatusPath(actionId)]]);
+  });
+
+  it("r07_resumed_empty_send_object_auto_delivery_settles_original_owner", async () => {
+    vi.useFakeTimers();
+    let deliverAfterResume = false;
+    const read = vi.fn((url: string) => {
+      const id = new URL(url, "http://localhost").searchParams.get("action_id")!;
+      return json(actionView(id, deliverAfterResume ? "turn-delivered" : null));
+    });
+    installActionStatus(read);
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    await flushAsync();
+    const originalActionId = await sendToRecovery("空对象后继的原提交正文 A");
+    routes.verifyQueue = [
+      {
+        actionId: originalActionId,
+        stage: "dispatching",
+        outcome: "unresolved",
+        turnId: null,
+        runLimitReleased: false,
+        reasonCode: null,
+        verifiedAt: 1,
+      },
+    ];
+    fireEvent.click(screen.getByTestId("codex-recovery-check"));
+    await flushAsync();
+    routes.resume = {
+      status: "resumed",
+      predecessor: {},
+      successorActionId: "act-successor",
+      send: {},
+    };
+    fireEvent.click(screen.getByTestId("codex-recovery-resend"));
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("codex-recovery-resend-confirm"));
+    deliverAfterResume = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    await flushAsync();
+    expect(postCount()).toBe(2); // 原发送一次 + 人工恢复一次；不得再发原消息
+    expect(resumeBodies).toHaveLength(1);
+    expect(screen.getByTestId("send-receipt-delivered")).toBeTruthy();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(read.mock.calls).toEqual([
+      [actionStatusPath(originalActionId)],
+      [actionStatusPath("act-successor")],
+    ]);
   });
 
   it("T1-E b6_x0_late_action_state_for_a_cannot_confirm_b", async () => {

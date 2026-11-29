@@ -92,6 +92,19 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("R05：恢复原会话携带确认时的 expectedHostId", async () => {
+    render(<ArchiveDetail session={card} hostId="host-a-stable-id" onBack={() => {}} />);
+    fireEvent.click(screen.getByTestId("session-open"));
+    expect(await screen.findByTestId("resume-status")).toBeTruthy();
+    const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/session-open"));
+    expect(call).toBeTruthy();
+    expect(JSON.parse(String((call?.[1] as RequestInit).body))).toMatchObject({
+      sessionId: "dead-1",
+      expectedHostId: "host-a-stable-id",
+      agentType: "codex",
+    });
+  });
+
   it("T3 未信任预检：opening + trustPromptExpected → 状态条提醒去主机终端应答", async () => {
     installFetch({ sessionOpen: { status: "opening", trustPromptExpected: true } });
     render(<ArchiveDetail session={card} onBack={() => {}} />);

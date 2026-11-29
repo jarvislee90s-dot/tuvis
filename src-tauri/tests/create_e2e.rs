@@ -762,6 +762,9 @@ fn e2e_create_single_claude_smoke() {
 
 /// C9 设备花名（ASCII；配对 cookie 直指内存库设备行——与 C8 的 C8E2E 同规不同值）。
 const C9_DEVICE_NAME: &str = "C9E2E";
+/// R08 原请求身份：hostId 与 host_source 稳定值一致；requestId 贯穿创建与状态查询。
+const C9_HOST_ID: &str = "c9-e2e-host-stable";
+const C9_REQUEST_ID: &str = "c9-e2e-create-request";
 /// C9 第二条消息正文（计划权威示例 `第二条消息 [mobile C9E2E]` 的**正文半边**——
 /// 签名由服务端 compose 单点追加，发送端一律裸正文，与移动端等效）。
 const C9_SECOND_MESSAGE: &str = "第二条消息";
@@ -923,10 +926,10 @@ async fn e2e_create_http_full_chain() {
                 .clone()
         }),
         // 动作路径同源（Task 4）：镜像 session_source（同一真实聚合口）
-        fresh_session_source: Box::new(|| {
-            multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking()
-                .data
-                .clone()
+        fresh_session_snapshot: Box::new(|| {
+            multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot::from_snapshot(
+                &multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking(),
+            )
         }),
         pairing_counter: Box::new(c9_running_projects),
         ui_config_source: Box::new(|| None),
@@ -943,7 +946,12 @@ async fn e2e_create_http_full_chain() {
                 .map(|pg| stamp_hit_in_page(&pg, stamp))
                 .unwrap_or(false)
         }),
-        host_source: Box::new(|| serde_json::json!({ "enabledTools": ["claude"] })),
+        host_source: Box::new(|| {
+            serde_json::json!({
+                "host": { "hostId": C9_HOST_ID, "name": "c9-e2e-host" },
+                "enabledTools": ["claude"]
+            })
+        }),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -1020,7 +1028,12 @@ async fn e2e_create_http_full_chain() {
     // b. POST /session-create（工具=claude，全新 temp 目录，缺省首句 = 默认探针 hi）
     let resp = client
         .post(format!("http://127.0.0.1:{port}/m/api/v1/session-create"))
-        .json(&serde_json::json!({ "tool": "claude", "projectPath": dir_str }))
+        .json(&serde_json::json!({
+            "tool": "claude",
+            "projectPath": dir_str,
+            "expectedHostId": C9_HOST_ID,
+            "requestId": C9_REQUEST_ID,
+        }))
         .send()
         .await
         .expect("session-create 请求失败");
@@ -1036,10 +1049,25 @@ async fn e2e_create_http_full_chain() {
         .and_then(|v| v.as_u64())
         .expect("回执缺 taskId");
     assert_eq!(
+        payload.get("requestId").and_then(|v| v.as_str()),
+        Some(C9_REQUEST_ID),
+        "受理回执必须保留原 requestId：{payload}"
+    );
+    assert_eq!(
         payload.get("hasActiveSession").and_then(|v| v.as_bool()),
         Some(false),
         "全新 temp 目录不应有同项目活跃会话信号：{payload}"
     );
+    let mut status_url = reqwest::Url::parse(&format!(
+        "http://127.0.0.1:{port}/m/api/v1/session-create/status"
+    ))
+    .expect("session-create/status URL 构建失败");
+    status_url
+        .query_pairs_mut()
+        .append_pair("requestId", C9_REQUEST_ID)
+        .append_pair("expectedHostId", C9_HOST_ID)
+        .append_pair("tool", "claude")
+        .append_pair("projectPath", &dir_str);
 
     // c. 轮询任务态至 done{sessionId}（2s 步距、至多 60s；相变 + spawnedPid 打台账）
     let mut spawned_pid: Option<u32> = None;
@@ -1048,9 +1076,7 @@ async fn e2e_create_http_full_chain() {
         let deadline = Instant::now() + C9_STATUS_TIMEOUT;
         loop {
             let resp = client
-                .get(format!(
-                    "http://127.0.0.1:{port}/m/api/v1/session-create/status?taskId={task_id}"
-                ))
+                .get(status_url.clone())
                 .send()
                 .await
                 .expect("session-create/status 请求失败");

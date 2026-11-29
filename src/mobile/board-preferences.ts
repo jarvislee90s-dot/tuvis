@@ -2,11 +2,11 @@
 //
 // 职责边界：
 // - 只存当前浏览器的个人偏好（排序/密度/置顶时刻/项目手动组序），绝不改宿主数据；
-// - 每台主机（`${host.name}|${host.platform}`）一条独立槽位记录：同一端点换主机/改名
-//   时各写各的槽位，互不读取、互不覆盖，旧槽位原样保留（不自动迁移）。bootId 每次
-//   进程启动都会变，不作为身份；
-// - 已知边界：同名同平台的两台主机共用同一指纹（当前可证明的最强身份），改名后旧偏好
-//   留在旧槽位、不会自动带到新槽位；
+// - 每台主机一条独立槽位记录：优先 `${host.hostId}`，旧后端才回退
+//   `${host.name}|${host.platform}`。同一端点换主机/改名时各写各的槽位，互不读取、
+//   互不覆盖，旧槽位原样保留（不自动迁移）。bootId 每次进程启动都会变，不作为身份；
+// - 旧后端的已知边界：同名同平台的两台主机会共用回退指纹；新后端以持久 hostId
+//   区分，改名不换槽位；
 // - 损坏 JSON / 存储不可用一律回退内存默认值，交互在本次会话内继续工作，不抛错；
 // - 写入只由用户动作（置顶切换、组序移动、排序/密度切换）触发，渲染本身不写盘。
 import { sessionIdentityKey } from "./board-logic";
@@ -48,6 +48,251 @@ export interface BoardPreferences {
 export interface BoardPreferencesStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  /** localStorage 的枚举能力：无 Web Locks 时是追加日志恢复的必要条件。 */
+  readonly length?: number;
+  key?(index: number): string | null;
+}
+
+/** 跨页写锁的最小接口（与 navigator.locks 同构，测试可注入确定性锁）。 */
+export interface BoardPreferenceLockManager {
+  request<T>(
+    name: string,
+    options: { mode: "exclusive" },
+    callback: () => T | Promise<T>
+  ): Promise<T>;
+}
+
+/** 只允许本次真实用户动作进入持久层，禁止拿整份陈旧 Board 快照覆盖其它页面。 */
+export type BoardPreferenceOperation =
+  | { kind: "view"; field: "sort"; value: BoardSort }
+  | { kind: "view"; field: "density"; value: BoardDensity }
+  | { kind: "pin"; key: string; pinned: boolean; at: number }
+  | {
+      kind: "moveProject";
+      movedPath: string;
+      targetPath: string;
+      before: boolean;
+      visibleProjectPaths: readonly string[];
+    };
+
+/** 同进程写链：Web Locks 负责跨标签页，本链同时固定本页多个动作的顺序。 */
+const preferenceWriteTails = new Map<string, Promise<void>>();
+
+function enqueuePreferenceWrite<T>(fingerprint: string, write: () => Promise<T>): Promise<T> {
+  const previous = preferenceWriteTails.get(fingerprint) ?? Promise.resolve();
+  const result = previous.then(write, write);
+  preferenceWriteTails.set(
+    fingerprint,
+    result.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return result;
+}
+
+function browserPreferenceLocks(): BoardPreferenceLockManager | null {
+  if (typeof navigator === "undefined" || !("locks" in navigator)) return null;
+  return navigator.locks as unknown as BoardPreferenceLockManager;
+}
+
+function applyBoardPreferenceOperation(
+  current: BoardPreferences,
+  operation: BoardPreferenceOperation
+): BoardPreferences {
+  switch (operation.kind) {
+    case "view":
+      return {
+        ...current,
+        view: { ...current.view, [operation.field]: operation.value },
+      };
+    case "pin": {
+      const pinned = { ...current.pinned };
+      if (operation.pinned) pinned[operation.key] = operation.at;
+      else delete pinned[operation.key];
+      return { ...current, pinned };
+    }
+    case "moveProject":
+      return {
+        ...current,
+        projectOrder: moveProjectGroupRelativeTo(
+          current.projectOrder,
+          operation.visibleProjectPaths,
+          operation.movedPath,
+          operation.targetPath,
+          operation.before
+        ),
+      };
+  }
+}
+
+interface BoardPreferenceOperationRecord {
+  id: string;
+  operation: BoardPreferenceOperation;
+}
+
+let operationSequence = 0;
+
+function nextBoardPreferenceOperationId(): string {
+  operationSequence += 1;
+  return `${Date.now().toString(36)}-${operationSequence.toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+}
+
+function operationLogPrefix(fingerprint: string): string {
+  return `${boardPreferencesStorageKey(fingerprint)}:operation:`;
+}
+
+function supportsOperationLog(storage: BoardPreferencesStorage): boolean {
+  try {
+    return typeof storage.length === "number" && typeof storage.key === "function";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeOperation(value: unknown): BoardPreferenceOperation | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.kind === "view") {
+    if (candidate.field === "sort" && isSort(candidate.value))
+      return { kind: "view", field: "sort", value: candidate.value };
+    if (candidate.field === "density" && isDensity(candidate.value))
+      return { kind: "view", field: "density", value: candidate.value };
+    return null;
+  }
+  if (candidate.kind === "pin") {
+    return typeof candidate.key === "string" &&
+      candidate.key !== "" &&
+      typeof candidate.pinned === "boolean" &&
+      typeof candidate.at === "number" &&
+      Number.isFinite(candidate.at)
+      ? {
+          kind: "pin",
+          key: candidate.key,
+          pinned: candidate.pinned,
+          at: candidate.at,
+        }
+      : null;
+  }
+  if (candidate.kind === "moveProject") {
+    return typeof candidate.movedPath === "string" &&
+      typeof candidate.targetPath === "string" &&
+      typeof candidate.before === "boolean" &&
+      Array.isArray(candidate.visibleProjectPaths) &&
+      candidate.visibleProjectPaths.every((path) => typeof path === "string")
+      ? {
+          kind: "moveProject",
+          movedPath: candidate.movedPath,
+          targetPath: candidate.targetPath,
+          before: candidate.before,
+          visibleProjectPaths: candidate.visibleProjectPaths,
+        }
+      : null;
+  }
+  return null;
+}
+
+function appendOperationLog(
+  fingerprint: string,
+  storage: BoardPreferencesStorage,
+  record: BoardPreferenceOperationRecord
+): boolean {
+  if (!supportsOperationLog(storage)) return false;
+  try {
+    storage.setItem(
+      `${operationLogPrefix(fingerprint)}${encodeURIComponent(record.id)}`,
+      JSON.stringify(record)
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readOperationLog(
+  fingerprint: string,
+  storage: BoardPreferencesStorage
+): BoardPreferenceOperationRecord[] {
+  if (!supportsOperationLog(storage)) return [];
+  const prefix = operationLogPrefix(fingerprint);
+  const records: BoardPreferenceOperationRecord[] = [];
+  try {
+    const length = storage.length ?? 0;
+    for (let index = 0; index < length; index += 1) {
+      const key = storage.key?.(index);
+      if (!key?.startsWith(prefix)) continue;
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { id?: unknown; operation?: unknown };
+        const operation = sanitizeOperation(parsed.operation);
+        const fallbackId = decodeURIComponent(key.slice(prefix.length));
+        const id = typeof parsed.id === "string" && parsed.id !== "" ? parsed.id : fallbackId;
+        if (operation) records.push({ id, operation });
+      } catch {
+        // 单条坏日志不影响其它独立操作。
+      }
+    }
+  } catch {
+    return [];
+  }
+  return records.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * 操作式 read-merge-write：锁内重新读取当前主机记录，只应用本操作后持久化。
+ * Web Locks 在同 origin 的标签页间提供真实互斥；storage 事件不承担也不冒充写锁。
+ */
+export async function saveBoardPreferenceOperation(
+  hostFingerprint: string | null | undefined,
+  operation: BoardPreferenceOperation,
+  storage?: BoardPreferencesStorage,
+  locks?: BoardPreferenceLockManager | null
+): Promise<BoardPreferences | null> {
+  const fingerprint = typeof hostFingerprint === "string" ? hostFingerprint.trim() : "";
+  if (fingerprint === "") return null;
+  const store = storage ?? defaultStorage();
+  if (!store) return null;
+  const lockManager = locks === undefined ? browserPreferenceLocks() : locks;
+  const canAppendLog = supportsOperationLog(store);
+  // 无跨页锁且无法恢复独立日志时，不允许退化成跨页陈旧全量覆盖。
+  if (!lockManager && !canAppendLog) return null;
+  return enqueuePreferenceWrite(fingerprint, async () => {
+    const write = () => {
+      if (canAppendLog) {
+        const recorded = appendOperationLog(fingerprint, store, {
+          id: nextBoardPreferenceOperationId(),
+          operation,
+        });
+        if (!recorded) return null;
+      }
+      const loaded = loadBoardPreferencesInternal(fingerprint, store);
+      if (!loaded.canPersist) return null;
+      // 日志分支的 loaded 已恰好应用本次操作；快照只登记本次实际合并进去的
+      // 操作 ID。另一标签页在其后追加的日志不在该名单中，下轮仍会重放。
+      const next = canAppendLog
+        ? loaded.preferences
+        : applyBoardPreferenceOperation(loaded.preferences, operation);
+      return writeBoardPreferences(
+        fingerprint,
+        next,
+        store,
+        canAppendLog ? loaded.appliedOperationIds : undefined
+      )
+        ? next
+        : null;
+    };
+    if (lockManager) {
+      return lockManager.request(
+        `${boardPreferencesStorageKey(fingerprint)}:write`,
+        { mode: "exclusive" },
+        write
+      );
+    }
+    return write();
+  });
 }
 
 export interface BoardPreferencesLoad {
@@ -56,9 +301,15 @@ export interface BoardPreferencesLoad {
   canPersist: boolean;
 }
 
-/** 配对主机指纹：name + platform；不含 bootId（每次应用重启都会变）。 */
-export function boardHostFingerprint(host: { name: string; platform: string }): string {
-  return `${host.name.trim()}|${host.platform.trim()}`;
+/** 配对主机指纹：优先持久 hostId；旧后端才回退 name + platform。
+ *  bootId 每次进程启动都会变，绝不参与偏好隔离身份。 */
+export function boardHostFingerprint(host: {
+  hostId?: string;
+  name: string;
+  platform: string;
+}): string {
+  const hostId = typeof host.hostId === "string" ? host.hostId.trim() : "";
+  return hostId || `${host.name.trim()}|${host.platform.trim()}`;
 }
 
 /** F05：主机身份必须 name/platform 均为非空字符串才可确认（异常/旧版载荷不猜） */
@@ -153,6 +404,21 @@ function parseStoredPreferences(raw: string): BoardPreferences | null {
   };
 }
 
+/** 快照已经合并的操作身份。旧快照没有该字段，按零条处理并保持兼容。 */
+function parseStoredAppliedOperationIds(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as { appliedOperationIds?: unknown };
+    if (!Array.isArray(parsed.appliedOperationIds)) return [];
+    return [
+      ...new Set(
+        parsed.appliedOperationIds.filter((id): id is string => typeof id === "string" && id !== "")
+      ),
+    ];
+  } catch {
+    return [];
+  }
+}
+
 function defaultStorage(): BoardPreferencesStorage | null {
   try {
     return typeof localStorage === "undefined" ? null : localStorage;
@@ -173,27 +439,56 @@ export function loadBoardPreferences(
   hostFingerprint: string | null | undefined,
   storage?: BoardPreferencesStorage
 ): BoardPreferencesLoad {
+  const { preferences, canPersist } = loadBoardPreferencesInternal(hostFingerprint, storage);
+  return { preferences, canPersist };
+}
+
+interface BoardPreferencesInternalLoad extends BoardPreferencesLoad {
+  /** 本次返回的 preferences 已包含的全部日志身份。 */
+  appliedOperationIds: string[];
+}
+
+function loadBoardPreferencesInternal(
+  hostFingerprint: string | null | undefined,
+  storage?: BoardPreferencesStorage
+): BoardPreferencesInternalLoad {
   const fingerprint = typeof hostFingerprint === "string" ? hostFingerprint.trim() : "";
   if (fingerprint === "") {
-    return { preferences: createDefaultBoardPreferences(""), canPersist: false };
+    return {
+      preferences: createDefaultBoardPreferences(""),
+      canPersist: false,
+      appliedOperationIds: [],
+    };
   }
   const defaults = createDefaultBoardPreferences(fingerprint);
   const store = storage ?? defaultStorage();
-  if (!store) return { preferences: defaults, canPersist: false };
+  if (!store) return { preferences: defaults, canPersist: false, appliedOperationIds: [] };
 
   let raw: string | null;
   try {
     raw = store.getItem(boardPreferencesStorageKey(fingerprint));
   } catch {
-    return { preferences: defaults, canPersist: false };
+    return { preferences: defaults, canPersist: false, appliedOperationIds: [] };
   }
-  if (raw === null || raw === "") return { preferences: defaults, canPersist: true };
 
-  const parsed = parseStoredPreferences(raw);
-  if (parsed === null || parsed.hostFingerprint !== fingerprint) {
-    return { preferences: defaults, canPersist: true };
-  }
-  return { preferences: parsed, canPersist: true };
+  const parsed = raw === null || raw === "" ? null : parseStoredPreferences(raw);
+  const ownsSnapshot = parsed !== null && parsed.hostFingerprint === fingerprint;
+  const base = ownsSnapshot ? parsed : defaults;
+  const alreadyApplied =
+    raw !== null && raw !== "" && ownsSnapshot ? parseStoredAppliedOperationIds(raw) : [];
+  const applied = new Set(alreadyApplied);
+  const pendingRecords = readOperationLog(fingerprint, store).filter(
+    (record) => !applied.has(record.id)
+  );
+  const preferences = pendingRecords.reduce(
+    (current, record) => applyBoardPreferenceOperation(current, record.operation),
+    base
+  );
+  return {
+    preferences,
+    canPersist: true,
+    appliedOperationIds: [...alreadyApplied, ...pendingRecords.map((record) => record.id)],
+  };
 }
 
 /**
@@ -205,6 +500,15 @@ export function saveBoardPreferences(
   hostFingerprint: string | null | undefined,
   preferences: BoardPreferences,
   storage?: BoardPreferencesStorage
+): boolean {
+  return writeBoardPreferences(hostFingerprint, preferences, storage);
+}
+
+function writeBoardPreferences(
+  hostFingerprint: string | null | undefined,
+  preferences: BoardPreferences,
+  storage?: BoardPreferencesStorage,
+  appliedOperationIds?: readonly string[]
 ): boolean {
   const fingerprint = typeof hostFingerprint === "string" ? hostFingerprint.trim() : "";
   if (fingerprint === "" || preferences.hostFingerprint !== fingerprint) return false;
@@ -229,13 +533,16 @@ export function saveBoardPreferences(
     return false;
   }
 
-  const payload: BoardPreferences = {
+  const payload: BoardPreferences & { appliedOperationIds?: string[] } = {
     version: BOARD_PREFERENCES_VERSION,
     hostFingerprint: fingerprint,
     view,
     pinned,
     projectOrder,
   };
+  if (appliedOperationIds !== undefined) {
+    payload.appliedOperationIds = [...new Set(appliedOperationIds)];
+  }
   try {
     store.setItem(key, JSON.stringify(payload));
     return true;

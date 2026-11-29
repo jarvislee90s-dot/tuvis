@@ -580,7 +580,7 @@ async fn new_id_reaches_remote_reading() {
             sessions,
         }
     });
-    let fresh_session_source = Box::new(move || {
+    let fresh_session_snapshot = Box::new(move || {
         let sessions: Vec<Session> = build_sessions(
             &fresh_roots,
             &fresh_host,
@@ -590,10 +590,16 @@ async fn new_id_reaches_remote_reading() {
             .iter()
             .filter(|s| matches!(s.status, SessionStatus::Waiting))
             .count();
-        SessionsResponse {
-            total_count: sessions.len(),
-            waiting_count,
-            sessions,
+        multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+            data: SessionsResponse {
+                total_count: sessions.len(),
+                waiting_count,
+                sessions,
+            },
+            epoch: 1,
+            degraded: false,
+            scanned_at: std::time::Instant::now(),
+            relay_observations: Vec::new(),
         }
     });
     let msg_home = home.clone();
@@ -613,7 +619,7 @@ async fn new_id_reaches_remote_reading() {
         subagent_message_source: std::collections::HashMap::new(),
         capability_table: multi_agents_manager_lib::inject::capability::new_table(),
         session_source,
-        fresh_session_source,
+        fresh_session_snapshot,
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(move || hidden_src.lock().unwrap().clone()),
         board_hidden_hide: Arc::new(|_| 0usize),

@@ -742,11 +742,21 @@ pub async fn official_control(
 /// 字体 + 12px 圆角 + 左彩檐）——外观是增强能力，任何失败都不阻塞看板、不给 4xx。
 /// no-store 同 host 口径：桌面保存后刷新 PWA 必须立刻拿到新值
 pub async fn ui_config(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
-    let cfg = (st.ui_config_source)()
+    let mut cfg = (st.ui_config_source)()
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(ui_config_defaults);
+    if let Some(fields) = cfg.as_object_mut() {
+        // 配置响应自身携带可信主机身份：同址换宿主时，浏览器不能把 B 的皮肤写进 A 的镜像。
+        // 旧客户端忽略此附加字段；身份不可用则明确为 null，前端 fail-closed 不落主机槽。
+        fields.insert(
+            "hostId".to_owned(),
+            super::stable_host_id().map_or(serde_json::Value::Null, |id| {
+                serde_json::Value::String(id.to_owned())
+            }),
+        );
+    }
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(cfg)).into_response()
 }
 
@@ -8156,6 +8166,31 @@ where
 // 零真开窗。T3 信任归一：spawn 前 cwd 经 home_source 缝做 ~/.claude.json 只读
 // 归一（命中已信任条款复用其精确 casing；测试注入 tempdir/None 零接触真实主目录）。
 
+/// 已核对目标主机门：生产 host_info 恒有稳定 hostId；旧测试/旧宿主无 ID 时保留兼容。
+/// 一旦实际宿主提供 ID，缺失或不匹配的确认目标都在任何副作用前 fail-closed。
+fn confirmed_host_guard(st: &Arc<RemoteState>, expected: &str) -> Option<Response> {
+    let payload = (st.host_source)();
+    let actual = payload
+        .get("host")
+        .and_then(|host| host.get("hostId"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    // 双方都必须有已核对身份：旧客户端缺失、宿主持久化失败或换绑全部 fail-closed。
+    if !expected.trim().is_empty() && actual.as_deref() == Some(expected.trim()) {
+        return None;
+    }
+    Some(json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "host_changed",
+            "reasonCode": "host_changed",
+            "expectedHostId": expected.trim(),
+        }),
+    ))
+}
+
 /// POST /m/api/v1/session-open 请求体（camelCase；缺参不触发 axum 提取器 422，
 /// 由 handler 统一按契约给 400 bad_request）
 #[derive(Deserialize)]
@@ -8163,6 +8198,10 @@ where
 pub struct SessionOpenReq {
     #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub expected_host_id: String,
+    #[serde(default)]
+    pub agent_type: String,
 }
 
 /// POST /m/api/v1/session-open（R5 一键 resume）：查找会话 → inject::resume 核心
@@ -8182,10 +8221,18 @@ pub async fn session_open(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    let expected_tool = req.agent_type.trim().to_lowercase();
+    if expected_tool.is_empty() {
+        return bad_request();
+    }
     // ③ 查找 + 核心（spawn_blocking：扫描是同步阻塞调用；核心内 wt 探测进程级缓存）。
     // sid 移动副本进闭包，原值保留给审计（session-send 同一写法）
     let probe_st = st.clone();
     let probe_sid = sid.clone();
+    let probe_tool = expected_tool.clone();
     let outcome = match tokio::task::spawn_blocking(
         move || -> Result<(String, Result<(), String>, bool), String> {
             // 复合键口径（Task 5 教训）：快照里按 id 找第一个匹配——契约如此
@@ -8195,18 +8242,20 @@ pub async fn session_open(
                 .fresh_session_source()
                 .sessions
                 .into_iter()
-                .find(|s| s.id == probe_sid)
-            {
+                .find(|s| {
+                    s.id == probe_sid
+                        && (probe_tool.is_empty() || s.agent_type.tool_id() == probe_tool)
+                }) {
                 Some(s) => s,
                 // 归档回退（spec §6.2）：死会话经登记表复活。id 仍取自本机数据
                 // （登记行），不回显远端输入——resume.rs 安全口径不变；构造的
                 // Session 仅 resume 链消费的三字段有效（id/agent_type/project_path），
                 // 其余字段为中性缺省（不上面板）
                 None => {
-                    let Some(row) = (probe_st.archive_source)()
-                        .into_iter()
-                        .find(|r| r.session_id == probe_sid)
-                    else {
+                    let Some(row) = (probe_st.archive_source)().into_iter().find(|r| {
+                        r.session_id == probe_sid
+                            && (probe_tool.is_empty() || r.agent_type == probe_tool)
+                    }) else {
                         return Err("no_session".to_string());
                     };
                     let Some(agent_type) =
@@ -10637,6 +10686,10 @@ fn mode_verify_receipt(
 // 404 引导重试。审计三类行：create（任务终态）/ dialog（弹窗处置留痕）/ send（首句）。
 // ============================================================
 
+/// 同一原请求的查账 → 单飞占位 → 持久化必须原子完成；全局创建本就单飞，
+/// 此临界区也防止响应丢失后的并发重放各自启动管线。
+static CREATE_REQUEST_RESERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// POST /m/api/v1/session-create 请求体（camelCase；缺参不触发提取器 422）
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10649,6 +10702,58 @@ pub struct SessionCreateReq {
     /// 必要条件）
     #[serde(default)]
     pub first_message: Option<String>,
+    #[serde(default)]
+    pub expected_host_id: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// R08 持久原请求账本：数字 taskId 仅是进程内游标，requestId + 原请求指纹才是身份。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CreateRequestRecord {
+    request_id: String,
+    task_id: u64,
+    host_id: String,
+    tool: String,
+    project_path: String,
+    first_message: String,
+    has_active_session: bool,
+    phase: String,
+    detail: Option<String>,
+    session_id: Option<String>,
+    spawned_pid: Option<u32>,
+    #[serde(default)]
+    uncertain: bool,
+}
+
+fn create_request_key(request_id: &str) -> String {
+    format!("remote.create_request.{request_id}")
+}
+
+fn load_create_request(st: &Arc<RemoteState>, request_id: &str) -> Option<CreateRequestRecord> {
+    st.store.with(|conn| {
+        let raw = crate::database::dao::settings::get_setting_conn(
+            conn,
+            &create_request_key(request_id),
+        )?;
+        serde_json::from_str(&raw).ok()
+    })
+}
+
+fn persist_create_request(
+    st: &Arc<RemoteState>,
+    record: &CreateRequestRecord,
+) -> Result<(), String> {
+    let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    st.store
+        .with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                &create_request_key(&record.request_id),
+                &raw,
+            )
+        })
+        .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 持久新建请求失败: {e}"))
 }
 
 /// 默认探针首句（spec §2：空回车不物化）
@@ -10740,6 +10845,45 @@ pub async fn session_create(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    let _reserve_guard = CREATE_REQUEST_RESERVE_LOCK.lock().await;
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
+    if req.request_id.trim().is_empty() {
+        return bad_request_reason("request_identity_required");
+    }
+    let text = req
+        .first_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(CREATE_DEFAULT_FIRST_MESSAGE)
+        .to_string();
+    let request_id = req.request_id.trim().to_string();
+    // 已受理原请求先回账：不得因响应丢失或宿主重启再 mkdir / spawn / 注入首句。
+    if !request_id.is_empty() {
+        if let Some(existing) = load_create_request(&st, &request_id) {
+            let same_request = existing.host_id == req.expected_host_id.trim()
+                && existing.tool == req.tool.trim().to_lowercase()
+                && existing.project_path == req.project_path.trim()
+                && existing.first_message == text;
+            if !same_request {
+                return json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "error": "request_conflict", "requestId": request_id }),
+                );
+            }
+            return json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "taskId": existing.task_id,
+                    "requestId": existing.request_id,
+                    "projectPath": existing.project_path,
+                    "hasActiveSession": existing.has_active_session,
+                }),
+            );
+        }
+    }
     // ② 工具门（三道：白名单 ∧ enabledTools ∧ 安装探测）
     let tool = req.tool.trim().to_lowercase();
     let hub = st.create_hub.clone();
@@ -10803,24 +10947,62 @@ pub async fn session_create(
         false
     });
     // ⑤ 全局单飞（占位与检查同锁原子）：在飞 → 409
-    let Some(task_id) = hub.reserve() else {
+    let Some(task_id) = hub.reserve_for(
+        if request_id.is_empty() {
+            None
+        } else {
+            Some(request_id.clone())
+        },
+        Some(tool.clone()),
+        Some(req.project_path.trim().to_string()),
+    ) else {
         return json_no_store(
             StatusCode::CONFLICT,
             serde_json::json!({ "error": "conflict" }),
         );
     };
-    // ⑥ 组装首句（既有 compose 单点复用——签名/斜杠裸注入分流与常规投递同词表，
-    // 勿手写第二份 `[mobile …]` 构造）并启动 detached 管线
-    let text = req
-        .first_message
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| CREATE_DEFAULT_FIRST_MESSAGE.to_string());
+    // ⑥ 组装首句前先把原请求持久化；落账失败不得起窗或发送首句。
+    let request_record = if request_id.is_empty() {
+        None
+    } else {
+        let record = CreateRequestRecord {
+            request_id: request_id.clone(),
+            task_id,
+            host_id: req.expected_host_id.trim().to_string(),
+            tool: tool.clone(),
+            project_path: req.project_path.trim().to_string(),
+            first_message: text.clone(),
+            has_active_session: has_active,
+            phase: "opening_terminal".to_string(),
+            detail: None,
+            session_id: None,
+            spawned_pid: None,
+            uncertain: false,
+        };
+        if let Err(error) = persist_create_request(&st, &record) {
+            hub.update(task_id, |task| {
+                task.phase = "failed".to_string();
+                task.detail = Some(error.clone());
+            });
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "create_persist_failed", "reason": error }),
+            );
+        }
+        Some(record)
+    };
+    let accepted_request_id = request_record
+        .as_ref()
+        .map(|record| record.request_id.clone());
+    let accepted_project_path = request_record
+        .as_ref()
+        .map(|record| record.project_path.clone());
     let signature_on = st
         .store
         .with(crate::inject::normalize::message_signature_enabled_conn);
     let composed =
         crate::inject::normalize::compose_injection_flagged(&device_name, &text, signature_on);
+    let watch_request = request_record.clone();
     let run = CreateRun {
         task_id,
         tool,
@@ -10828,6 +11010,7 @@ pub async fn session_create(
         composed,
         device_id,
         device_name,
+        request: request_record,
     };
     // 管线 detached 跑 + panic 兜底（C6 评审 M4）：spawn_blocking panic 会留下
     // 非终态任务 → 单飞额度被永久占用（后续 create 恒 409）。监视 JoinHandle，
@@ -10837,18 +11020,41 @@ pub async fn session_create(
     let watch_st = st.clone();
     tokio::spawn(async move {
         if handle.await.is_err() {
+            const DETAIL: &str = "创建管线异常中止，结果待核对——请返回看板手动核对";
+            let mut interrupted = false;
             watch_st.create_hub.update(task_id, |t| {
                 if t.phase != "done" && t.phase != "failed" {
                     t.phase = "failed".to_string();
-                    t.detail = Some("创建管线异常中止——单飞额度已释放，请重试".to_string());
+                    t.detail = Some(DETAIL.to_string());
+                    t.uncertain = true;
+                    interrupted = true;
                 }
             });
+            if interrupted {
+                if let Some(record) = watch_request {
+                    let mut settled = record;
+                    settled.phase = "failed".to_string();
+                    settled.detail = Some(DETAIL.to_string());
+                    settled.uncertain = true;
+                    if let Err(error) = persist_create_request(&watch_st, &settled) {
+                        log::error!(
+                            "新建请求异常中止落账失败（{}）：{error}",
+                            settled.request_id
+                        );
+                    }
+                }
+            }
         }
     });
     // ⑦ 立即回执（任务在飞；黄字信号随行）
     json_no_store(
         StatusCode::OK,
-        serde_json::json!({ "taskId": task_id, "hasActiveSession": has_active }),
+        serde_json::json!({
+            "taskId": task_id,
+            "requestId": accepted_request_id,
+            "projectPath": accepted_project_path,
+            "hasActiveSession": has_active,
+        }),
     )
 }
 
@@ -10863,6 +11069,7 @@ struct CreateRun {
     composed: String,
     device_id: String,
     device_name: String,
+    request: Option<CreateRequestRecord>,
 }
 
 /// create 审计行的 content 摘要（目标目录+tool；**不写首句原文**——首句走 send 行）
@@ -10882,6 +11089,7 @@ fn fail_create_task(
     detail: String,
     window_kept: bool,
     evidence: Option<&str>,
+    uncertain: bool,
 ) {
     let detail = if window_kept {
         format!("{detail}（终端窗口保留供查看现场）")
@@ -10894,8 +11102,18 @@ fn fail_create_task(
     };
     st.create_hub.update(run.task_id, |t| {
         t.phase = "failed".to_string();
-        t.detail = Some(detail);
+        t.detail = Some(detail.clone());
+        t.uncertain = uncertain;
     });
+    if let Some(record) = &run.request {
+        let mut settled = record.clone();
+        settled.phase = "failed".to_string();
+        settled.detail = Some(detail.clone());
+        settled.uncertain = uncertain;
+        if let Err(error) = persist_create_request(st, &settled) {
+            log::error!("新建请求失败态落账失败（{}）：{error}", record.request_id);
+        }
+    }
     let result = match evidence {
         Some(p) => format!("failed:{code} evidence={p}"),
         None => format!("failed:{code}"),
@@ -10970,13 +11188,14 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             format!("终端启动失败：{e}"),
             false,
             None,
+            false,
         );
         return;
     }
     let pid = match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir)) {
         Ok(p) => p,
         Err(e) => {
-            fail_create_task(&st, &run, "tui_not_found", e, true, None);
+            fail_create_task(&st, &run, "tui_not_found", e, true, None, false);
             return;
         }
     };
@@ -11086,7 +11305,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             } else {
                 None
             };
-            fail_create_task(&st, &run, &code, message, true, evidence.as_deref());
+            fail_create_task(&st, &run, &code, message, true, evidence.as_deref(), false);
             return;
         }
         // 内核只产出 WaitingMaterialize / Failed 两态（create.rs 模块文档）；防御臂
@@ -11110,6 +11329,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 "状态机返回了非预期的终态".to_string(),
                 true,
                 evidence.as_deref(),
+                true,
             );
             return;
         }
@@ -11126,6 +11346,15 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                     t.phase = "done".to_string();
                     t.session_id = Some(sid.clone());
                 });
+                if let Some(record) = &run.request {
+                    let mut settled = record.clone();
+                    settled.phase = "done".to_string();
+                    settled.session_id = Some(sid.clone());
+                    settled.spawned_pid = Some(pid);
+                    if let Err(error) = persist_create_request(&st, &settled) {
+                        log::error!("新建请求完成态落账失败（{}）：{error}", record.request_id);
+                    }
+                }
                 // codex hooks 信任提示（Done 附带）：T5 信号健康度同源 KV 一行判定
                 //（hooks_registered_{tool}；经 DeviceStore 连接读——测试内存库同语义，
                 // 零真实 ~/.tuvis 接触），不新建机制
@@ -11173,6 +11402,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         ),
         true,
         None,
+        true,
     );
 }
 
@@ -11182,26 +11412,87 @@ pub async fn session_create_status(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(id) = params.get("taskId").and_then(|s| s.parse::<u64>().ok()) else {
+    if let Some(request_id) = params
+        .get("requestId")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let expected_host_id = params
+            .get("expectedHostId")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+            return response;
+        }
+        let requested_tool = params.get("tool").map(|value| value.trim()).unwrap_or("");
+        let Some(mut record) = load_create_request(&st, request_id) else {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_task", "requestId": request_id }),
+            );
+        };
+        let requested_path = params
+            .get("projectPath")
+            .map(|value| value.trim())
+            .unwrap_or("");
+        // requestId 不是单独的上板身份：主机、工具、目录都必须与原提交一致。
+        if record.host_id != expected_host_id.trim()
+            || record.tool != requested_tool
+            || record.project_path != requested_path
+        {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_task", "requestId": request_id }),
+            );
+        }
+        let before = record.clone();
+        let volatile_owner = st.create_hub.snapshot(record.task_id).filter(|task| {
+            task.request_id.as_deref() == Some(record.request_id.as_str())
+                && task.tool.as_deref() == Some(record.tool.as_str())
+                && task.project_path.as_deref() == Some(record.project_path.as_str())
+        });
+        if let Some(task) = volatile_owner {
+            // 只有 requestId + tool 同时匹配的数字任务才可提供实时相位。
+            record.phase = task.phase;
+            record.detail = task.detail;
+            record.session_id = task.session_id;
+            record.spawned_pid = task.spawned_pid;
+            record.uncertain = task.uncertain;
+        } else if record.phase != "done" && record.phase != "failed" {
+            // 重启后原管线已不存在；同号新任务不是原请求。既不能永久显示启动中，
+            // 也不能冒领新会话，原请求只能转为结果待核对并等待人工确认。
+            record.phase = "failed".to_string();
+            record.detail = Some(
+                "主机重启后原创建结果待核对；未重新启动或发送首句，请返回看板手动核对".to_string(),
+            );
+            record.session_id = None;
+            record.uncertain = true;
+        }
+        if record != before {
+            if let Err(error) = persist_create_request(&st, &record) {
+                log::error!("新建请求状态落账失败（{}）：{error}", record.request_id);
+            }
+        }
         return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "no_task" }),
+            StatusCode::OK,
+            serde_json::json!({
+                "requestId": record.request_id,
+                "taskId": record.task_id,
+                "tool": record.tool,
+                "projectPath": record.project_path,
+                "phase": record.phase,
+                "detail": record.detail,
+                "sessionId": record.session_id,
+                "spawnedPid": record.spawned_pid,
+                "uncertain": record.uncertain,
+            }),
         );
-    };
-    let Some(t) = st.create_hub.snapshot(id) else {
-        return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "no_task" }),
-        );
-    };
+    }
+    // 数字 taskId 可在宿主重启后复用，不能单独作为查询或上板身份。
+    // 新客户端必须使用上面的 requestId + host + tool + projectPath 全绑定查询。
     json_no_store(
-        StatusCode::OK,
-        serde_json::json!({
-            "phase": t.phase,
-            "detail": t.detail,
-            "sessionId": t.session_id,
-            "spawnedPid": t.spawned_pid,
-        }),
+        StatusCode::NOT_FOUND,
+        serde_json::json!({ "error": "no_task", "reasonCode": "request_identity_required" }),
     )
 }
 

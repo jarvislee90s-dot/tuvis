@@ -16,6 +16,9 @@ import {
   type CreateProjectView,
 } from "./api";
 import { formatRelativeTime, toolLabel } from "./board-logic";
+import { normalizeProjectPath } from "./board-view";
+import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import { newActionId } from "./codexIpcApi";
 import type { AgentType, Session } from "@/types/session";
 
 /** 新建会话 v1 工具面（计划 §C11）：固定四选；其余工具不在本入口提供 */
@@ -236,9 +239,13 @@ interface CreateSessionSheetProps {
   /** 当前已配对主机名（Board host 载荷透传，不二次拉取）：核对页目标主机展示。
    *  null/缺席 = 未知 → 显示中性「已配对主机」，不编造名称 */
   hostName?: string | null;
+  /** 核对时绑定的持久主机身份；请求不得以当前 origin/凭据代替。 */
+  hostId?: string | null;
   /** 既有导航复用（App.setSelected）：done + 看板见新卡时以真实 Session 调用，
    *  不新造路由。缺省（Board 测试等旧用法）时只关闭不跳转 */
   onOpenSession?: (session: Session) => void;
+  /** 创建动作开始后通知 Board 只隐藏不卸载；显式回表单才结束持有。 */
+  onActivityChange?: (active: boolean) => void;
   onClose: () => void;
 }
 
@@ -247,11 +254,15 @@ export default function CreateSessionSheet({
   installedTools,
   boardSessions,
   hostName,
+  hostId,
   onOpenSession,
+  onActivityChange,
   onClose,
 }: CreateSessionSheetProps) {
   // ---- 步骤（填写 / 核对）：进度态由 taskId !== null 判定，不占 step ----
   const [step, setStep] = useState<CreateStep>("form");
+  /** 进入核对页时冻结的目标 hostId；后续同名 origin 换绑不得改写到新主机。 */
+  const [reviewHostId, setReviewHostId] = useState<string | null>(null);
   // ---- 表单态（重试/取消/返回编辑时全部保留——重填成本高的项不清） ----
   const [tool, setTool] = useState<AgentType | null>(null);
   // null = 候选拉取中；[] + projectsFailed = 拉取失败/403（静默降级手填，不阻塞表单）
@@ -272,6 +283,8 @@ export default function CreateSessionSheet({
 
   // ---- 进度态（taskId 非 null 即进度视图；终态/停止跟踪/失效回表单 = 置 null） ----
   const [taskId, setTaskId] = useState<number | null>(null);
+  const [requestId, setRequestId] = useState<string | null>(null);
+  const [resolvedRequestId, setResolvedRequestId] = useState<string | null>(null);
   const [receiptYellow, setReceiptYellow] = useState(false); // 回执 hasActiveSession 黄字
   const [phase, setPhase] = useState<string | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
@@ -294,6 +307,63 @@ export default function CreateSessionSheet({
   const navigatedRef = useRef(false);
   // 创建请求同步闩（状态更新是异步的，双击/Enter 在同一拍内必须先靠 ref 挡住）
   const createInFlightRef = useRef(false);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // UI-C：模态焦点圈定、Escape 与关闭回焦。onClose 可能随父渲染换引用，
+  // 通过 ref 调用避免每次父更新都重装监听器或把焦点抢回初始控件。
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusableElements = () =>
+      Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((element) => element.getAttribute("aria-hidden") !== "true");
+    const initial =
+      dialog.querySelector<HTMLElement>('[data-testid="create-close"]') ??
+      focusableElements()[0] ??
+      dialog;
+    initial.focus({ preventScroll: true });
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = focusableElements();
+      if (items.length === 0) {
+        event.preventDefault();
+        dialog.focus({ preventScroll: true });
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const outside = active === null || !dialog.contains(active);
+      if (event.shiftKey && (active === first || outside)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && (active === last || outside)) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    };
+  }, []);
 
   const effectivePath = manualMode ? manualPath.trim() : selectedPath;
   // 表单黄字数据源：仅候选路径有 activeTools；手填路径无数据 → 不显示（计划权威）
@@ -374,8 +444,9 @@ export default function CreateSessionSheet({
     }
     setFormError(null);
     setNotice(null);
+    setReviewHostId(hostId ?? null);
     setStep("review");
-  }, [submitting, tool, toolBlocked, effectivePath, firstMessage]);
+  }, [submitting, tool, toolBlocked, effectivePath, firstMessage, hostId]);
 
   /** 核对 → 创建：**唯一** POST /session-create 出口。ref + state 双闩保证
    *  连点/Enter 只发一次；400/409 明确拒绝回表单保留草稿并显示可读原因；
@@ -399,6 +470,12 @@ export default function CreateSessionSheet({
       return;
     }
     createInFlightRef.current = true;
+    const pairingEpochAtStart = currentPairingEpoch();
+    const originalRequestId = newActionId();
+    setRequestId(originalRequestId);
+    setResolvedRequestId(null);
+    startedAtRef.current = Date.now();
+    onActivityChange?.(true);
     setSubmitting(true);
     setFormError(null);
     setNotice(null);
@@ -409,12 +486,19 @@ export default function CreateSessionSheet({
         // 首句留空 → 省键（JSON.stringify 跳过 undefined），后端缺省探针 hi；
         // 核对页显式展示同一缺省值，保证「所见 = 实际发送」
         ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}),
+        ...(reviewHostId === null ? {} : { expectedHostId: reviewHostId }),
+        requestId: originalRequestId,
       });
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if ("kind" in r) {
         // 400/409 是类型化返回值（业务流，非异常）——分診文案后回表单可改可重试
+        setRequestId(null);
+        onActivityChange?.(false);
         setStep("form");
         if (r.kind === "conflict") {
           setFormError(i18n.t("mobile.create.conflictTaskActive"));
+        } else if (r.kind === "host_changed") {
+          setFormError(i18n.t("mobile.workspace.hostIdentityPending"));
         } else {
           // 后端 reason（定位详情，如黑名单命中段+所属表）优先于本地码表——
           // 修复批 I1：定位信息直达用户，缺省再按码表/兜底（评审建议形态）
@@ -440,11 +524,15 @@ export default function CreateSessionSheet({
       setDeviceInvalid(false);
       navigatedRef.current = false;
       startedAtRef.current = Date.now();
+      setResolvedRequestId(r.requestId ?? originalRequestId);
       setTaskId(r.taskId);
     } catch (e) {
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if (e instanceof ApiError && e.status === 403) {
         // 评审修复④：设备失效在本面板可辨（cookie 判废）——如实指向重新配对
         setStep("form");
+        setRequestId(null);
+        onActivityChange?.(false);
         setFormError(i18n.t("mobile.create.deviceInvalid"));
       } else {
         // F07：非 400/409 的异常（网络异常 / 5xx / 响应丢失）一律「受理未知」——
@@ -457,39 +545,71 @@ export default function CreateSessionSheet({
       createInFlightRef.current = false;
       setSubmitting(false);
     }
-  }, [submitting, tool, toolBlocked, effectivePath, firstMessage, acceptanceUnknown]);
+  }, [
+    submitting,
+    tool,
+    toolBlocked,
+    effectivePath,
+    firstMessage,
+    acceptanceUnknown,
+    reviewHostId,
+    onActivityChange,
+  ]);
 
-  // 进度轮询（2s，挂入即拍）：终态（done/failed）与失效（no_task）即停；
-  // 单拍网络异常不终止——任务在主机侧继续跑，兔维斯 重启会以 404 no_task 判定，
-  // 不因一次抖动放弃跟踪（fetchSessionMessages「本层无状态」同纪律）
+  // 原 requestId 是唯一的跨 Sheet/宿主重启核对锚；数字 taskId 只作显示兼容。
+  // 受理回执丢失也继续按原 requestId 核对，绝不重建或重发首句。
   useEffect(() => {
-    if (taskId === null) return;
+    // POST 尚未结算时不能抢先查询：服务端可能还没落原请求账本，抢先 404
+    // 既不是明确拒绝，也不能终止后续核对。
+    if (requestId === null || submitting) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const pairingEpochAtStart = currentPairingEpoch();
     const poll = async () => {
       let scheduleNext = true;
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       try {
-        const r = await fetchCreateStatus(taskId);
-        if (!alive) return;
+        const r = await fetchCreateStatus(
+          requestId,
+          reviewHostId ?? undefined,
+          tool ?? undefined,
+          reviewPath
+        );
+        if (!alive || !isPairingEpochCurrent(pairingEpochAtStart)) return;
         if ("kind" in r) {
+          // 原请求可能尚在受理途中。404 只代表这一拍未查到，不是允许重建的
+          // 明确失败；保留原上下文并继续按 host + requestId + tool 核对。
+          setNoTask(true);
+          setAcceptanceUnknown(true);
+        } else if (
+          (r.requestId !== undefined && r.requestId !== requestId) ||
+          (r.tool !== undefined && tool !== null && r.tool !== tool) ||
+          (r.projectPath !== undefined &&
+            normalizeProjectPath(r.projectPath) !== normalizeProjectPath(reviewPath))
+        ) {
+          // 同号新任务/异工具/异目录响应不得冒充原任务；只允许手动回看板核对。
           scheduleNext = false;
           setNoTask(true);
+          setAcceptanceUnknown(true);
         } else {
+          setAcceptanceUnknown(r.uncertain === true);
+          setNoTask(false);
+          setResolvedRequestId(r.requestId ?? requestId);
+          if (r.taskId !== undefined) setTaskId(r.taskId);
+          else setTaskId((current) => current ?? 0);
           setPhase(r.phase);
           setDetail(r.detail);
           setSessionId(r.sessionId);
           if (r.phase === "done" || r.phase === "failed") scheduleNext = false;
         }
       } catch (e) {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (e instanceof ApiError && e.status === 403) {
-          // 评审修复④：设备失效——停拍并置失效态（继续轮询只会 403 空转）
           scheduleNext = false;
           setDeviceInvalid(true);
         }
         /* 其余单拍失败：下一拍再试（不终止轮询） */
       }
-      // 停滞判定（评审 P1-8）：仍在拍且已过 120s 无终态 → 亮提示（不停拍——
-      // 后端管线 90s 预算 + 裕量；主机进程死亡收不到 failed 的场景靠此说破）
       if (
         alive &&
         scheduleNext &&
@@ -505,19 +625,40 @@ export default function CreateSessionSheet({
       alive = false;
       if (timer) clearTimeout(timer);
     };
-  }, [taskId]);
+  }, [requestId, submitting, reviewHostId, tool, reviewPath]);
 
   // done + sessionId → 看板快照见**同一身份**（agentType + id）才跳：以快照里的真实
   // Session 对象复用既有导航（onOpenSession = App.setSelected），不新造路由、不伪造
   // 字段、不拿同名旧项顶替。快照未到时等 Board 的 SSE/轮询推进，至多 WAIT_BOARD_MS
   useEffect(() => {
-    if (phase !== "done" || sessionId === null || navigatedRef.current) return;
-    const hit = boardSessions.find((s) => s.agentType === tool && s.id === sessionId);
+    if (
+      phase !== "done" ||
+      sessionId === null ||
+      resolvedRequestId !== requestId ||
+      navigatedRef.current
+    )
+      return;
+    const hit = boardSessions.find(
+      (s) =>
+        s.agentType === tool &&
+        s.id === sessionId &&
+        normalizeProjectPath(s.projectPath) === normalizeProjectPath(reviewPath)
+    );
     if (!hit) return;
     navigatedRef.current = true;
     onOpenSession?.(hit);
     onClose();
-  }, [phase, sessionId, boardSessions, tool, onOpenSession, onClose]);
+  }, [
+    phase,
+    sessionId,
+    boardSessions,
+    tool,
+    reviewPath,
+    onOpenSession,
+    onClose,
+    resolvedRequestId,
+    requestId,
+  ]);
 
   // done 后的上板等待时限：超时置如实提示（不阻断——上板晚到仍走上方 effect 跳转）
   useEffect(() => {
@@ -529,23 +670,29 @@ export default function CreateSessionSheet({
 
   /** 终态/失效/停止跟踪 → 回表单（已填项保留）；msg 为中性提示（停止跟踪用）。
    *  停止跟踪只关本地视图，主机侧创建继续（无取消 API，也不宣称已取消） */
-  const backToForm = useCallback((msg?: string) => {
-    setStep("form");
-    setTaskId(null);
-    setPhase(null);
-    setDetail(null);
-    setSessionId(null);
-    setNoTask(false);
-    setWaitHint(false);
-    setStalledHint(false);
-    setDeviceInvalid(false);
-    setAcceptanceUnknown(false);
-    setReceiptYellow(false);
-    if (msg !== undefined) {
-      setFormError(null);
-      setNotice(msg);
-    }
-  }, []);
+  const backToForm = useCallback(
+    (msg?: string) => {
+      setStep("form");
+      setTaskId(null);
+      setRequestId(null);
+      setResolvedRequestId(null);
+      onActivityChange?.(false);
+      setPhase(null);
+      setDetail(null);
+      setSessionId(null);
+      setNoTask(false);
+      setWaitHint(false);
+      setStalledHint(false);
+      setDeviceInvalid(false);
+      setAcceptanceUnknown(false);
+      setReceiptYellow(false);
+      if (msg !== undefined) {
+        setFormError(null);
+        setNotice(msg);
+      }
+    },
+    [onActivityChange]
+  );
 
   // ---- 页脚操作区（滚动区外：桌面聚焦面板/窄屏都不被内容遮挡） ----
   const secondaryBtnCls =
@@ -681,6 +828,8 @@ export default function CreateSessionSheet({
       className="fixed inset-0 z-[70] flex items-stretch justify-center bg-black/35 [font-family:var(--font-ui)] text-[var(--tx)] sm:items-center sm:p-4"
     >
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="create-sheet-title"

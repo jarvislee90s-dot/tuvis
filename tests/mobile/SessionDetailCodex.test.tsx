@@ -782,7 +782,7 @@ describe("H12 收纳保留状态", () => {
     const dock = await screen.findByTestId("codex-dock-cards");
     // T04：自由填写默认收起——先点「其他答案」展开再写稿
     fireEvent.click(within(dock).getByTestId("codex-async-free-toggle"));
-    const area = (await within(dock).findByRole("textbox")) as HTMLTextAreaElement;
+    const area = (await within(dock).findByTestId("codex-async-free")) as HTMLTextAreaElement;
     fireEvent.change(area, { target: { value: "草稿保留" } });
     // 第二组到来：只展开一张卡，其余组收进唯一入口；第一组仍挂载，草稿不丢。
     emit(

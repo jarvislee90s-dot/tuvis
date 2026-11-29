@@ -57,10 +57,18 @@ fn state(conn: &SharedConn) -> Arc<RemoteState> {
             total_count: 0,
             waiting_count: 0,
         }),
-        fresh_session_source: Box::new(|| SessionsResponse {
-            sessions: Vec::new(),
-            total_count: 0,
-            waiting_count: 0,
+        fresh_session_snapshot: Box::new(|| {
+            multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                data: SessionsResponse {
+                    sessions: Vec::new(),
+                    total_count: 0,
+                    waiting_count: 0,
+                },
+                epoch: 1,
+                degraded: false,
+                scanned_at: std::time::Instant::now(),
+                relay_observations: Vec::new(),
+            }
         }),
         pairing_counter: Box::new(Vec::new),
         board_hidden_ids: Box::new(Vec::new),

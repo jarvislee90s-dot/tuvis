@@ -849,6 +849,7 @@ export default function PendingRequestCard({
       testId="codex-pending-card"
       mode={request.kind}
       pulsing={operable && !locked && !verifying && !outcomeUnknown && !writeLocked}
+      animateEntry={false}
       title={i18n.t(titleKey)}
       titleSuffix={
         <span data-testid="codex-pending-request-key" className="text-xs text-[var(--mut)]">

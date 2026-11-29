@@ -16,7 +16,61 @@ use super::cadence::{Cadence, Mode, Signals};
 use super::wakeup_coverage::{
     is_tool_uncovered, runtime_hook_coverage_snapshot, RuntimeHookCoverage,
 };
-use crate::session::{SessionStatus, SessionsResponse};
+use crate::session::{SessionStatus, SessionsResponse, TurnTermination};
+
+/// 同一来源快照里的回合归属事实。`turn_id` 与 `origin_action_id` 都来自宿主，
+/// 不是 PID、扫描纪元或本地显示状态；缺席即不可证明，自动接力必须保守阻断。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelayObservation {
+    pub session_id: String,
+    pub agent_type: String,
+    pub channel: String,
+    pub turn_id: String,
+    pub origin_action_id: Option<String>,
+    pub status: SessionStatus,
+    pub termination: TurnTermination,
+    /// 只有宿主的普通输入能力被明确确认时才为 `Some(true)`。
+    pub input_writable: Option<bool>,
+}
+
+#[cfg(test)]
+static TEST_RELAY_OBSERVATIONS: Lazy<
+    Mutex<std::collections::HashMap<(String, String), RelayObservation>>,
+> = Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn set_relay_observation_for_test(observation: RelayObservation) {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            (
+                observation.session_id.clone(),
+                observation.agent_type.clone(),
+            ),
+            observation,
+        );
+}
+
+#[cfg(test)]
+pub(crate) fn clear_relay_observation_for_test(session_id: &str, agent_type: &str) {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session_id.to_owned(), agent_type.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn relay_observation_for_test(
+    session_id: &str,
+    agent_type: &str,
+) -> Option<RelayObservation> {
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(session_id.to_owned(), agent_type.to_owned()))
+        .cloned()
+}
 
 /// 一次扫描的不可变产物；消费方只读，不做原地修改
 #[derive(Debug, Clone)]
@@ -33,6 +87,8 @@ pub struct Snapshot {
     /// 降级产物（空快照 / 补扫超时）：不得当作「新鲜扫描」使用，诊断口可查
     pub degraded: bool,
     pub data: SessionsResponse,
+    /// 与 `data` 同一次扫描产生的回合归属事实；无可靠来源时为空。
+    pub relay_observations: Vec<RelayObservation>,
 }
 
 /// IPC 快照读取载荷；所有字段来自同一份已发布 Arc<Snapshot>。
@@ -63,6 +119,27 @@ pub struct FreshSnapshot {
     pub degraded: bool,
     /// 扫描完成时刻（诊断/龄判定用）
     pub scanned_at: Instant,
+    /// 与同一份 `data` 同时采样的真实 turn 归属；不得从事后另一帧补齐。
+    pub relay_observations: Vec<RelayObservation>,
+}
+
+#[cfg(test)]
+fn attach_test_relay_observations(
+    mut data: SessionsResponse,
+) -> (SessionsResponse, Vec<RelayObservation>) {
+    let mut observations = Vec::new();
+    for session in &mut data.sessions {
+        let Some(observation) =
+            relay_observation_for_test(&session.id, session.agent_type.tool_id())
+        else {
+            continue;
+        };
+        // 合成宿主与 Session 的颜色/终态仍必须同源，避免测试拿两份矛盾事实假绿。
+        session.status = observation.status.clone();
+        session.turn_termination = observation.termination;
+        observations.push(observation);
+    }
+    (data, observations)
 }
 
 impl FreshSnapshot {
@@ -73,6 +150,7 @@ impl FreshSnapshot {
             epoch: snap.epoch,
             degraded: snap.degraded,
             scanned_at: snap.scanned_at,
+            relay_observations: snap.relay_observations.clone(),
         }
     }
 
@@ -82,11 +160,13 @@ impl FreshSnapshot {
     /// 测试覆盖缝，故 0 不参与任何断言。生产代码不使用本构造。
     #[cfg(test)]
     pub(crate) fn from_sessions(data: SessionsResponse) -> Self {
+        let (data, relay_observations) = attach_test_relay_observations(data);
         Self {
             data,
             epoch: 0,
             degraded: false,
             scanned_at: Instant::now(),
+            relay_observations,
         }
     }
 }
@@ -97,12 +177,7 @@ impl FreshSnapshot {
 #[cfg(test)]
 impl From<SessionsResponse> for FreshSnapshot {
     fn from(data: SessionsResponse) -> Self {
-        Self {
-            data,
-            epoch: 0,
-            degraded: false,
-            scanned_at: Instant::now(),
-        }
+        Self::from_sessions(data)
     }
 }
 
@@ -1351,6 +1426,7 @@ fn empty_snapshot() -> Arc<Snapshot> {
             total_count: 0,
             waiting_count: 0,
         },
+        relay_observations: Vec::new(),
     })
 }
 
@@ -1365,6 +1441,7 @@ fn degraded_snapshot() -> Arc<Snapshot> {
             scanned_at: s.scanned_at,
             degraded: true,
             data: s.data.clone(),
+            relay_observations: s.relay_observations.clone(),
         }),
         None => empty_snapshot(),
     }
@@ -1419,6 +1496,10 @@ fn hang_alert_age(
 /// **绝不会领先** `snapshot().version`（否则「读版本→读快照→标记已见」的
 /// 消费方会漏掉一次跃迁）。
 fn publish(data: SessionsResponse, started_ms: u64, epoch: u64) -> Arc<Snapshot> {
+    #[cfg(test)]
+    let (data, relay_observations) = attach_test_relay_observations(data);
+    #[cfg(not(test))]
+    let relay_observations = Vec::new();
     let scan_mode = mode();
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let version = guard.as_ref().map(|s| s.version + 1).unwrap_or(1);
@@ -1429,6 +1510,7 @@ fn publish(data: SessionsResponse, started_ms: u64, epoch: u64) -> Arc<Snapshot>
         scanned_at: Instant::now(),
         degraded: false,
         data,
+        relay_observations,
     });
     *guard = Some(snap.clone());
     VERSION.store(version, Ordering::SeqCst);
@@ -2089,6 +2171,10 @@ pub fn reset_for_test() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     LAST_TIMEOUT_MS.store(0, Ordering::SeqCst);
+    TEST_RELAY_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     // 「在跑工具」是扫描 Phase 1 的进程事实，跨用例会互相污染（本机可能真在跑 dsh）
     super::record_running_tools(std::iter::empty());
     // R11：一并清测试通道，防止某用例中途 panic 留下死通道影响后续用例
@@ -3441,6 +3527,7 @@ mod tests {
             scanned_at: published.scanned_at,
             degraded: false,
             data: published.data.clone(),
+            relay_observations: Vec::new(),
         };
         let degraded = Snapshot {
             version: published.version + 1,
@@ -3449,6 +3536,7 @@ mod tests {
             scanned_at: published.scanned_at,
             degraded: true,
             data: published.data.clone(),
+            relay_observations: Vec::new(),
         };
 
         assert!(mutation_snapshot_is_applied(&published, gate_epoch - 1));
@@ -4487,6 +4575,7 @@ mod tests {
                 total_count: 2,
                 waiting_count: 1,
             },
+            relay_observations: Vec::new(),
         };
         assert_eq!(
             TrayState::from_snapshot(&snap),

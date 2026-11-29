@@ -845,8 +845,15 @@ describe("F09 修复轮 4：切档回执上报", () => {
     );
 
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
-    await flushAsync();
-    expect(busy).toEqual([true, false]);
-    expect(receipts.at(-1)).toEqual({ kind: "error", text: "终端有待决对话框" });
+    // Response.json() 与外部 store 通知的完成拍不固定；等待真实 owner 释放及回执，
+    // 不用固定微任务次数把迟到的 finally 误判为共享写门未释放。
+    await vi.waitFor(() => {
+      expect(busy).toEqual([true, false]);
+      expect(receipts.at(-1)).toEqual({
+        kind: "error",
+        text: "终端有待决对话框",
+        operationId: expect.any(Number),
+      });
+    });
   });
 });

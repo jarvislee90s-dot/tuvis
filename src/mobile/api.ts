@@ -65,6 +65,8 @@ export async function fetchSessions<T>(): Promise<T | null> {
 // enabledTools 为 P8d 受管工具 id 列表（Task 3 chips 过滤的数据源）；
 // bootId 为 兔维斯 进程生命周期标识（书签等「随进程消失」的客户端态的恢复守卫）
 export interface HostInfo {
+  /** 持久安装级主机身份；旧后端缺失时仅可展示，不能替代写操作目标核对。 */
+  hostId?: string;
   name: string;
   platform: "macos" | "windows" | "linux";
   version: string;
@@ -185,22 +187,25 @@ import type { UiConfig } from "./theme";
 /** 拉取远程端外观配置。403（设备失效）→ null（与 fetchHost 同口径）；
  *  其余非 2xx / 网络异常 → 抛 ApiError，调用方静默保留现有属性（外观是增强
  *  能力，任何失败都不阻塞看板——spec §6.2 回退口径） */
-export async function fetchUiConfig(): Promise<UiConfig | null> {
+export async function fetchUiConfig(
+  signal?: AbortSignal
+): Promise<(UiConfig & { hostId?: string }) | null> {
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/ui-config");
+    r = await fetch("/m/api/v1/ui-config", { signal });
   } catch (e) {
     throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ui-config 网络异常: ${String(e)}`);
   }
   if (r.status === 403) return null;
   if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
-  const j = (await r.json()) as Partial<UiConfig>;
+  const j = (await r.json()) as Partial<UiConfig> & { hostId?: unknown };
   return {
     daySkin: String(j.daySkin ?? "lpaper"),
     nightSkin: String(j.nightSkin ?? "npaper"),
     font: String(j.font ?? "std"),
     radius: typeof j.radius === "number" ? j.radius : 12,
     accent: String(j.accent ?? "edge"),
+    ...(typeof j.hostId === "string" && j.hostId.trim() !== "" ? { hostId: j.hostId } : {}),
   };
 }
 
@@ -1642,13 +1647,21 @@ export type SessionOpenResult =
  *  404 {error:"no_session"|"no_cwd"|"no_resume_command"} → 非 2xx 抛 ApiError
  *  （错误码解析进 data.error，调用方分診禁用/失败文案——后端命令表未收录的工具
  *  前端按钮本就禁用，404 是挂载后会话漂移的兜底） */
-export async function sessionOpen(sessionId: string): Promise<SessionOpenResult> {
+export async function sessionOpen(
+  sessionId: string,
+  expectedHostId?: string,
+  agentType?: string
+): Promise<SessionOpenResult> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-open", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({
+        sessionId,
+        ...(expectedHostId ? { expectedHostId } : {}),
+        ...(agentType ? { agentType } : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1791,6 +1804,9 @@ export async function fetchCreateProjects(days = 7): Promise<CreateProjectsPaylo
  *  信号（同工具同目录已有活跃会话——**不拦截**，C11 据此展示提示） */
 export interface CreateSessionAccepted {
   taskId: number;
+  /** 原请求持久身份；旧后端缺失时只能走兼容轮询，不得据此跨重启认领。 */
+  requestId?: string;
+  projectPath?: string;
   hasActiveSession: boolean;
 }
 
@@ -1803,7 +1819,9 @@ export interface CreateSessionAccepted {
  *  - conflict（409）：全局单飞占用（已有非终态创建任务——终态 done/failed
  *    不占额度）。 */
 export type CreateSessionError =
-  { kind: "bad_request"; reasonCode?: string; reason?: string } | { kind: "conflict" };
+  | { kind: "bad_request"; reasonCode?: string; reason?: string }
+  | { kind: "conflict" }
+  | { kind: "host_changed" };
 
 /** 发起远程新建会话任务（异步管线：起窗 → 处置弹窗 → 注入首句 → 等物化；管线
  *  detached 推进，不依赖手机持续在线）。200 → 任务已占单飞并立即回执，进度轮询
@@ -1815,6 +1833,8 @@ export async function createSession(body: {
   tool: string;
   projectPath: string;
   firstMessage?: string;
+  expectedHostId?: string;
+  requestId?: string;
 }): Promise<CreateSessionAccepted | CreateSessionError> {
   let r: Response;
   try {
@@ -1847,7 +1867,15 @@ export async function createSession(body: {
       reason: typeof rawReason === "string" ? rawReason : undefined,
     };
   }
-  if (r.status === 409) return { kind: "conflict" };
+  if (r.status === 409) {
+    let data: Record<string, unknown> | null = null;
+    try {
+      data = (await r.json()) as Record<string, unknown>;
+    } catch {
+      /* 旧 409 无响应体仍按全局单飞处理 */
+    }
+    return { kind: data?.error === "host_changed" ? "host_changed" : "conflict" };
+  }
   if (!r.ok) {
     let data: Record<string, unknown> | null = null;
     try {
@@ -1878,7 +1906,16 @@ export async function createSession(body: {
     throw new ApiError(r.status, "session-create 回执缺少合法 taskId", record);
   }
   // hasActiveSession 缺失/非布尔按 false 处理（黄字是提示，不作启动依据）
-  return { taskId, hasActiveSession: record?.hasActiveSession === true };
+  return {
+    taskId,
+    ...(typeof record?.requestId === "string" && record.requestId.trim()
+      ? { requestId: record.requestId }
+      : {}),
+    ...(typeof record?.projectPath === "string" && record.projectPath.trim()
+      ? { projectPath: record.projectPath }
+      : {}),
+    hasActiveSession: record?.hasActiveSession === true,
+  };
 }
 
 /** 新建任务快照（GET /session-create/status 载荷，与 Rust `CreateTaskShared`
@@ -1889,6 +1926,12 @@ export async function createSession(body: {
  *  缺省 null）；sessionId 仅成功终态有值；spawnedPid = 起窗后锚定的 TUI pid
  *  （锚定前 null）。 */
 export interface CreateStatusPayload {
+  requestId?: string;
+  taskId?: number;
+  tool?: string;
+  projectPath?: string;
+  /** true = 可能已创建/写首句但结果未确认，只能手动核对，禁止普通重试。 */
+  uncertain?: boolean;
   phase: string;
   detail: string | null;
   sessionId: string | null;
@@ -1903,11 +1946,21 @@ export type CreateStatusError = { kind: "no_task" };
  *  fetchSessionMessages 同纪律）。404 → {kind:"no_task"}（类型化结果，不抛）；
  *  其余非 2xx / 网络异常 → 抛 ApiError。 */
 export async function fetchCreateStatus(
-  taskId: number
+  request: number | string,
+  expectedHostId?: string,
+  tool?: string,
+  projectPath?: string
 ): Promise<CreateStatusPayload | CreateStatusError> {
   let r: Response;
+  const params = new URLSearchParams();
+  if (typeof request === "number") params.set("taskId", String(request));
+  else params.set("requestId", request);
+  if (expectedHostId) params.set("expectedHostId", expectedHostId);
+  if (tool) params.set("tool", tool);
+  if (projectPath) params.set("projectPath", projectPath);
+  const query = params.toString();
   try {
-    r = await fetch(`/m/api/v1/session-create/status?taskId=${taskId}`);
+    r = await fetch(`/m/api/v1/session-create/status?${query}`);
   } catch (e) {
     throw new ApiError(
       null,

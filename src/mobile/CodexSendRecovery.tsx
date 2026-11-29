@@ -53,6 +53,8 @@ export interface CodexSendRecoveryProps {
     text: string;
     send: CodexSuccessorSend | null;
   }) => void;
+  /** 自动或手动核对已证明送达：交由原动作 owner 条件清稿并收敛 Unknown。 */
+  onDeliveryConfirmed?: (actionId: string) => void;
 }
 
 /** 面板内结论（核对四值 + 人工继续三态；渲染单点）。verify 携带 anchor = 该结论
@@ -87,6 +89,7 @@ export default function CodexSendRecoveryPanel({
   onRetryNewAction,
   onReportIssue,
   onSuccessorResolved,
+  onDeliveryConfirmed,
 }: CodexSendRecoveryProps) {
   const [verifying, setVerifying] = useState(false);
   const [result, setResult] = useState<RecoveryResult | null>(null);
@@ -113,37 +116,41 @@ export default function CodexSendRecoveryPanel({
     setCheckAnchor(next);
   }, []);
 
-  const confirmFromAction = useCallback((view: CodexActionView, anchor: string) => {
-    const receipt = view.receipt;
-    if (
-      anchor !== checkAnchorRef.current ||
-      view.actionId !== anchor ||
-      view.state !== "accepted" ||
-      receipt?.actionId !== anchor ||
-      receipt.delivery !== "accepted" ||
-      typeof receipt.turnId !== "string" ||
-      !receipt.turnId.trim()
-    ) {
-      return false;
-    }
-    if (!deliveredRef.current) {
-      deliveredRef.current = true;
-      setResult({
-        kind: "verify",
-        anchor,
-        view: {
-          actionId: anchor,
-          stage: view.stage ?? "settled",
-          outcome: "delivered",
-          turnId: receipt.turnId,
-          runLimitReleased: false,
-          reasonCode: receipt.reasonCode ?? null,
-          verifiedAt: Date.now(),
-        },
-      });
-    }
-    return true;
-  }, []);
+  const confirmFromAction = useCallback(
+    (view: CodexActionView, anchor: string) => {
+      const receipt = view.receipt;
+      if (
+        anchor !== checkAnchorRef.current ||
+        view.actionId !== anchor ||
+        view.state !== "accepted" ||
+        receipt?.actionId !== anchor ||
+        receipt.delivery !== "accepted" ||
+        typeof receipt.turnId !== "string" ||
+        !receipt.turnId.trim()
+      ) {
+        return false;
+      }
+      if (!deliveredRef.current) {
+        deliveredRef.current = true;
+        setResult({
+          kind: "verify",
+          anchor,
+          view: {
+            actionId: anchor,
+            stage: view.stage ?? "settled",
+            outcome: "delivered",
+            turnId: receipt.turnId,
+            runLimitReleased: false,
+            reasonCode: receipt.reasonCode ?? null,
+            verifiedAt: Date.now(),
+          },
+        });
+        onDeliveryConfirmed?.(anchor);
+      }
+      return true;
+    },
+    [onDeliveryConfirmed]
+  );
 
   // ---- 只读核对（S4）：≤10s 服务端有界；「没找到」≠「没发送」----
   const runVerify = useCallback(async () => {
@@ -161,6 +168,7 @@ export default function CodexSendRecoveryPanel({
       if (anchorAtStart !== checkAnchorRef.current) return;
       deliveredRef.current = v.outcome === "delivered";
       setResult({ kind: "verify", view: v, anchor: anchorAtStart });
+      if (v.outcome === "delivered") onDeliveryConfirmed?.(anchorAtStart);
     } catch {
       // T1：失败路径同锚守卫——换锚后旧核对的网络失败不得清空新锚状态。
       if (anchorAtStart !== checkAnchorRef.current) return;
@@ -172,7 +180,7 @@ export default function CodexSendRecoveryPanel({
     } finally {
       setVerifying(false);
     }
-  }, [verifying]);
+  }, [verifying, onDeliveryConfirmed]);
 
   // ---- 仅解除运行限制（accepted 无 turnId 出口；S4 新鲜可输入前置在服务端）----
   // W2：靶向 = 产生该结论的核对锚（核对后继 accepted_unbound 时沿后继解除）
