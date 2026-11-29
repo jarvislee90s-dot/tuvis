@@ -313,6 +313,12 @@ pub trait DesktopDispatch: Send + Sync {
         crate::services::codex_desktop_ipc::mirror::TurnOutcome::Unknown
     }
 
+    /// 外层 None 是无法确认，Some(None) 才是确认无前序。无宿主镜像的测试替身
+    /// 可保留空线程语义，生产适配器从真实镜像核对。
+    fn relay_predecessor(&self, _key: &ThreadKey) -> Option<Option<String>> {
+        Some(None)
+    }
+
     /// §12.1：期望前序必须仍是 canonical 序列里的**实际最新 Turn**。
     /// 生产实现若看到更新的未知/活动 Turn、镜像缺失/锁/错误，都返回 Unknown；
     /// 缺省保持既有假体语义，只按指定 Turn 读取，不影响显式发送/接管。
@@ -638,6 +644,7 @@ struct TakeoverReservation {
 struct ReservationIntent<'a> {
     reservation: Option<&'a TakeoverReservation>,
     intent: Option<&'a PriorityIntentGuard>,
+    auto_relay_recheck: Option<Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
 }
 
 /// Task1 交错验证停点回调类型（仅 debug/test 构建存在）——参数依次为停点上下文：
@@ -1164,7 +1171,17 @@ impl CodexControlRouter {
         if self.queue_paused_or_fallback(key) {
             return None; // 暂停冻结已在上游生效；显式恢复后不借历史结果再次拒发
         }
-        self.auto_relay_block_reason_at(key, self.last_terminal_turn_id(key))
+        match self.relay_predecessor(key) {
+            Some(turn_id) => self.auto_relay_block_reason_at(key, turn_id),
+            None => Some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
+        }
+    }
+
+    fn relay_predecessor(&self, key: &ThreadKey) -> Option<Option<String>> {
+        match self.last_terminal_turn_id(key) {
+            Some(turn_id) => Some(Some(turn_id)),
+            None => self.dispatch.relay_predecessor(key),
+        }
     }
 
     fn last_terminal_turn_id(&self, key: &ThreadKey) -> Option<String> {
@@ -1187,6 +1204,24 @@ impl CodexControlRouter {
         use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
         let turn_id = turn_id?;
         match self.dispatch.latest_turn_outcome(key, &turn_id) {
+            TurnOutcome::Failed
+                if self.store.relay_outcome_was_resumed(
+                    key,
+                    &turn_id,
+                    RELAY_BLOCKED_TURN_FAILED_REASON,
+                ) =>
+            {
+                None
+            }
+            TurnOutcome::Interrupted
+                if self.store.relay_outcome_was_resumed(
+                    key,
+                    &turn_id,
+                    RELAY_BLOCKED_TURN_INTERRUPTED_REASON,
+                ) =>
+            {
+                None
+            }
             TurnOutcome::Failed => {
                 self.pause_after_noncompleted_turn(key, &turn_id);
                 Some(RELAY_BLOCKED_TURN_FAILED_REASON)
@@ -1209,7 +1244,7 @@ impl CodexControlRouter {
     ) -> std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> {
         use crate::services::codex_desktop_ipc::mirror::TurnOutcome;
         let key = key.clone();
-        let turn_id = self.last_terminal_turn_id(&key);
+        let predecessor = self.relay_predecessor(&key);
         let dispatch = self.dispatch.clone();
         let store = self.store.clone();
         std::sync::Arc::new(move || {
@@ -1217,11 +1252,23 @@ impl CodexControlRouter {
             if paused() {
                 return Some(QUEUE_PAUSED_REASON);
             }
-            let outcome_reason = match turn_id.as_deref() {
-                None => None,
-                Some(turn_id) => match dispatch.latest_turn_outcome(&key, turn_id) {
-                    TurnOutcome::Failed => Some(RELAY_BLOCKED_TURN_FAILED_REASON),
-                    TurnOutcome::Interrupted => Some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
+            let outcome_reason = match predecessor.as_ref() {
+                None => Some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
+                Some(None) => (dispatch.relay_predecessor(&key) != Some(None))
+                    .then_some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
+                Some(Some(turn_id)) => match dispatch.latest_turn_outcome(&key, turn_id) {
+                    TurnOutcome::Failed => (!store.relay_outcome_was_resumed(
+                        &key,
+                        turn_id,
+                        RELAY_BLOCKED_TURN_FAILED_REASON,
+                    ))
+                    .then_some(RELAY_BLOCKED_TURN_FAILED_REASON),
+                    TurnOutcome::Interrupted => (!store.relay_outcome_was_resumed(
+                        &key,
+                        turn_id,
+                        RELAY_BLOCKED_TURN_INTERRUPTED_REASON,
+                    ))
+                    .then_some(RELAY_BLOCKED_TURN_INTERRUPTED_REASON),
                     TurnOutcome::Unknown => Some(RELAY_BLOCKED_TURN_UNKNOWN_REASON),
                     TurnOutcome::Completed => None,
                 },
@@ -3472,6 +3519,8 @@ impl CodexControlRouter {
         front: Deadline,
         lease: &mut Option<WriterLease>,
     ) -> HeadOutcome {
+        // 在等待新鲜快照之前冻结前序，后续只核对这同一个回合。
+        let auto_relay_recheck = automatic.then(|| self.auto_relay_outcome_recheck(&head.ctx.key));
         // S2 写出前门（设计 §4.2「真正写出前都须核验……无待处理原生请求」）：以
         // ensure 后的新鲜状态分类（不是旧快照）。Busy / NativePending / StateUnknown
         // 一律冻结（reserve 尚未发生，账本零残留）——pending 不被 idle 假象穿透，
@@ -3507,8 +3556,8 @@ impl CodexControlRouter {
         }
         // §12.1：新鲜门 await 之后、真正 queued→reserved 之前再核一次暂停；
         // 不能让 fresh 等待期间发生的暂停越过领取点。
-        if automatic && self.queue_paused_or_fallback(&head.ctx.key) {
-            return HeadOutcome::Busy(QUEUE_PAUSED_REASON);
+        if let Some(reason) = auto_relay_recheck.as_ref().and_then(|check| check()) {
+            return HeadOutcome::Busy(reason);
         }
         // D23：只领取这一条（CAS queued→reserved）——不再 reserve 整批。后继
         // queued 行必须等本条开启的 Turn 终态后才可能被下一次接力领取。
@@ -3540,6 +3589,7 @@ impl CodexControlRouter {
             ReservationIntent {
                 reservation: None,
                 intent: None,
+                auto_relay_recheck,
             },
         )
         .await
@@ -3764,6 +3814,7 @@ impl CodexControlRouter {
             ReservationIntent {
                 reservation: Some(&reservation),
                 intent,
+                auto_relay_recheck: None,
             },
         )
         .await
@@ -3899,7 +3950,7 @@ impl CodexControlRouter {
         // R03 第 7 修轮：只有 flush 自动接力需要 Completed 结果门；普通显式
         // send/bypass 与 selected takeover 不受此门限制。闭包随真实派发任务
         // 进入 AdapterDispatch 的写边界，避免 ensure/排队后旧结果变化穿透。
-        let auto_relay_recheck = automatic.then(|| self.auto_relay_outcome_recheck(&head.ctx.key));
+        let auto_relay_recheck = ctx.auto_relay_recheck;
         // 非生产假体不实现租约伴随面；automatic 标记仍透传，使其写前门可观测。
         let dispatch_for_gate = std::sync::Arc::clone(&dispatch);
         let automatic_for_gate = automatic;

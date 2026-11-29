@@ -6180,8 +6180,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d23_jump_r04_missing_input_routing_with_non_empty_official_queue_never_stops_or_sends(
-    ) {
+    async fn d23_jump_r04_missing_input_routing_with_non_empty_official_queue_never_stops_or_sends()
+    {
         // R04：官方队列非空但 `inputRouting` 缺失 = 处置要求未知（不是「无需处置」）。
         // 无法证明 choice/keep/clear 语义时必须在任何 stop/send 前拒绝；官方队列
         // 不是空队列，不得据此先停当前回合再发所选项。

@@ -1660,6 +1660,36 @@ impl ActionStore {
         })
     }
 
+    fn relay_resume_setting_key(key: &ThreadKey) -> String {
+        format!(
+            "remote.codex.relay_resume.{}:{}:{}",
+            key.host_id.len(),
+            key.host_id,
+            key.thread_id
+        )
+    }
+
+    pub(crate) fn relay_outcome_was_resumed(
+        &self,
+        key: &ThreadKey,
+        turn_id: &str,
+        reason: &str,
+    ) -> bool {
+        self.with(|c| {
+            let value = crate::database::dao::settings::try_get_setting_conn(
+                c,
+                &Self::relay_resume_setting_key(key),
+            )
+            .map_err(db_err)?;
+            Ok(value
+                .and_then(|value| serde_json::from_str::<(String, String)>(&value).ok())
+                .is_some_and(|(saved_turn, saved_reason)| {
+                    saved_turn == turn_id && saved_reason == reason
+                }))
+        })
+        .unwrap_or(false)
+    }
+
     /// 用户显式「继续发送」：只解除用户核对的那条暂停（唯一出口）。
     /// `pause_token=None` 仅允许无暂停时的幂等重放；仍有暂停时 fail-closed，
     /// 旧客户端不得借缺省身份清除“当前任意暂停”。目标已消失且另有暂停时返回
@@ -1680,16 +1710,16 @@ impl ActionStore {
             let pause = match pause_token {
                 Some(token) => tx
                     .query_row(
-                        "SELECT pause_turn_id FROM codex_queue_pause \
+                        "SELECT pause_turn_id, pause_reason FROM codex_queue_pause \
                          WHERE thread_id=?1 AND pause_token=?2",
                         rusqlite::params![&key.thread_id, token],
-                        |row| row.get::<_, Option<String>>(0),
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
                     )
                     .optional()
                     .map_err(db_err)?,
                 None => None,
             };
-            let Some(pause_turn_id) = pause else {
+            let Some((pause_turn_id, pause_reason)) = pause else {
                 let has_pause: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM codex_queue_pause WHERE thread_id=?1)",
@@ -1715,6 +1745,20 @@ impl ActionStore {
             // 核销到这条暂停 Turn 对应动作为止的旧结果：更旧成功不能在该事实
             // 恢复后重新成为接力依据；更大 seq 的动作与更新暂停绝不受影响。
             if let Some(turn_id) = pause_turn_id {
+                if cleared
+                    && matches!(
+                        pause_reason.as_str(),
+                        super::router::RELAY_BLOCKED_TURN_FAILED_REASON
+                            | super::router::RELAY_BLOCKED_TURN_INTERRUPTED_REASON
+                    )
+                {
+                    crate::database::dao::settings::try_set_setting_conn(
+                        &tx,
+                        &Self::relay_resume_setting_key(key),
+                        &serde_json::json!([turn_id, pause_reason]).to_string(),
+                    )
+                    .map_err(db_err)?;
+                }
                 tx.execute(
                     "UPDATE codex_actions SET compat_turn_id=NULL \
                      WHERE thread_id=?1 AND kind='send' AND route='desktop_ipc' \

@@ -2342,6 +2342,9 @@ impl DesktopDispatch for AdapterDispatch {
     ) -> crate::services::codex_desktop_ipc::mirror::TurnOutcome {
         self.adapter.turn_outcome(key, turn_id)
     }
+    fn relay_predecessor(&self, key: &ThreadKey) -> Option<Option<String>> {
+        self.adapter.relay_predecessor(key)
+    }
     fn latest_turn_outcome(
         &self,
         key: &ThreadKey,
@@ -2862,8 +2865,18 @@ impl crate::services::codex_control::router::LeasedDispatch for AdapterDispatch 
         deadline: crate::services::codex_desktop_ipc::budget::Deadline,
         context: crate::services::codex_control::router::LeasedSendContext,
     ) -> crate::services::codex_control::BoxDispatchFut {
+        let keepalive = Self::lease_keepalive_hook(context.lease);
+        let relay = context.auto_relay_recheck.clone();
+        let final_gate: crate::services::codex_desktop_ipc::types::InteractionRecheck =
+            std::sync::Arc::new(move || {
+                relay
+                    .as_ref()
+                    .and_then(|check| check())
+                    .map(str::to_owned)
+                    .or_else(|| keepalive())
+            });
         let write_context = Self::compose_frame_write_context(
-            Self::lease_keepalive_hook(context.lease),
+            final_gate,
             Some(context.priority_recheck),
             Some(context.admission),
         );

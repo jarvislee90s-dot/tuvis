@@ -33023,3 +33023,173 @@ async fn followup_real_mirror_latest_completed_relays_exactly_one_start_turn() {
     eprintln!("FOLLOWUP_LEDGER positive start_turn=1 additional_start_turn={additional_start_turns} action=followup-real-success-next state={action_state:?}");
     f.state.codex_control.stop();
 }
+
+// ============================================================
+// 宿主本地首轮失败、无 Tuvis 前序
+//
+// 现状：router::auto_relay_block_reason 的 last_terminal_turn_id 只从 Tuvis
+// 自身账本（turn_limit / stop_pause / compat_turn_id）取前序；宿主直接发起的
+// 首轮在镜像里已 failed，但 Tuvis 没有任何前序行 → 结果门直接 None，flush
+// 会走进 start_turn 写帧（静态路径 src-tauri/src/remote/codex_ipc.rs:2300）。
+//
+// 期望：线性线程的实际最新回合（含宿主本地回合）失败/中断/未知时，后继自动
+// 接力必须保留队首、零 start_turn。显式 send/retry/takeover 不受此门限制。
+// 本用例只用本地假 Desktop（ScriptedPeer + 共享内存库），不触真实宿主/账本。
+// ============================================================
+#[tokio::test]
+async fn host_local_failed_first_turn_without_tuvis_prior_blocks_relay_zero_write() {
+    let mut f = fixture_ipc(vec![codex_app_session(THREAD)]);
+    let key = f.thread_key();
+
+    // 1) Tuvis 侧先持有一条待发（无任何前序动作）：宿主本地首轮与本条无关。
+    let ctx = ActionContext {
+        action_id: "host-first-next".into(),
+        device_id: "dev-1".into(),
+        device_name: "iPhone".into(),
+        kind: ActionKind::Send,
+        key: key.clone(),
+    };
+    let outcome = f
+        .state
+        .codex_control
+        .router
+        .send(ctx, "下一消息".into(), true, false)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            multi_agents_manager_lib::services::codex_control::RouterOutcome::Queued { .. }
+        ),
+        "前置：显式只入队应返回 Queued，实际 {outcome:?}"
+    );
+    let prior_bound: i64 = f
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM codex_actions WHERE thread_id=?1 AND compat_turn_id IS NOT NULL",
+            [THREAD],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prior_bound, 0, "前置：Tuvis 账本没有任何回合前序");
+
+    // 2) 宿主镜像：唯一最新回合由宿主本地发起且 failed（runtime 已回 idle）。
+    let mut peer = f.peer.take().unwrap();
+    let ensure = {
+        let adapter = f.state.codex_control.adapter.clone();
+        let key = key.clone();
+        tokio::spawn(async move { adapter.ensure_thread(&key).await })
+    };
+    handshake(&mut peer, "owner-1").await;
+    let discovery = peer.recv().await;
+    assert_eq!(discovery["method"], "thread-owner-discovery");
+    peer.send(&discovery_response(
+        discovery["requestId"].as_str().unwrap(),
+        "owner-1",
+    ))
+    .await;
+    let following = peer.recv().await;
+    assert_eq!(following["method"], "thread-stream-following-changed");
+    peer.send(&snapshot_frame(
+        THREAD,
+        "owner-1",
+        7,
+        "idle",
+        serde_json::json!({
+            "host-failed-turn": {
+                "id": "host-failed-turn", "type": "turn", "status": "failed",
+                "items": ["host-first-user"]
+            },
+            "host-first-user": {
+                "id": "host-first-user", "type": "user_message",
+                "text": "宿主本地发起的第一条", "ts": 1
+            }
+        }),
+        serde_json::json!(["host-failed-turn"]),
+    ))
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), ensure)
+        .await
+        .expect("ensure in time")
+        .expect("join")
+        .expect("projection");
+
+    // 3) 自动接力：实际最新（宿主本地）回合 failed → 必须停在队首、零写出。
+    let router = f.state.codex_control.router.clone();
+    let key_for_flush = key.clone();
+    let flush = tokio::spawn(async move { router.flush_thread(&key_for_flush).await });
+
+    // 竞速：正确实现立即返回 None；错误实现会写出 start_turn（随后 flush 挂在
+    // 等回执）。两个分支都在有界时间内收敛，不用固定 sleep。
+    enum Race {
+        WroteStartTurn,
+        Flushed(Option<multi_agents_manager_lib::services::codex_control::RouterOutcome>),
+        Hung,
+    }
+    let mut flush = flush;
+    let race = tokio::select! {
+        frame = peer.recv() => {
+            assert_eq!(frame["method"], "thread-follower-start-turn", "非 start-turn 帧: {frame}");
+            Race::WroteStartTurn
+        }
+        joined = &mut flush => Race::Flushed(joined.expect("flush join")),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => Race::Hung,
+    };
+    assert!(
+        !matches!(race, Race::WroteStartTurn),
+        "宿主本地首轮 failed 且无 Tuvis 前序：自动接力必须零 start_turn 写出"
+    );
+    match race {
+        Race::Flushed(outcome) => assert!(
+            outcome.is_none(),
+            "结果门冻结时 flush 必须返回 None（队首保留），实际 {outcome:?}"
+        ),
+        Race::Hung => {
+            flush.abort();
+            panic!("结果门冻结且零写出时 flush 应有界返回 None");
+        }
+        Race::WroteStartTurn => unreachable!("上一断言已失败"),
+    }
+    let head = f
+        .hub_store()
+        .next_queued(&key)
+        .unwrap()
+        .expect("队首必须保留")
+        .ctx
+        .action_id;
+    assert_eq!(head, "host-first-next", "队首与 FIFO 顺序不变");
+    assert_eq!(b6_x0_count_start_turn_frames(&mut peer).await, 0);
+
+    assert_eq!(
+        f.hub_store()
+            .get_for_device("host-first-next", "dev-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Queued,
+        "待发项保持 Queued（不因零写恢复被拒/撤回）"
+    );
+
+    // 用户核对了这条暂停后明确继续，同一条失败事实不能重新挂起。
+    let pause = f
+        .hub_store()
+        .queue_pause(&key)
+        .unwrap()
+        .expect("前序失败暂停");
+    assert!(matches!(
+        f.hub_store()
+            .clear_queue_pause(&key, pause.pause_token.as_deref())
+            .unwrap(),
+        multi_agents_manager_lib::services::codex_control::queue::QueuePauseClear::Cleared
+    ));
+    let router = f.state.codex_control.router.clone();
+    let key_for_flush = key.clone();
+    let resumed = tokio::spawn(async move { router.flush_thread(&key_for_flush).await });
+    let frame = tokio::time::timeout(Duration::from_secs(3), peer.recv())
+        .await
+        .expect("显式恢复应允许同一前序继续派送");
+    assert_eq!(frame["method"], "thread-follower-start-turn");
+    resumed.abort();
+    f.state.codex_control.stop();
+}

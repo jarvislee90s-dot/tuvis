@@ -6909,6 +6909,18 @@ impl DesktopIpcAdapter {
         }
     }
 
+    /// 接力前序：最新宿主回合不一定由 Tuvis 发起。只有完整且空的镜像能证明无前序。
+    /// 外层 None 表示镜像不可确认，Some(None) 表示确实没有回合。
+    pub(crate) fn relay_predecessor(&self, key: &ThreadKey) -> Option<Option<String>> {
+        let mirrors = self.inner.mirrors.try_lock().ok()?;
+        let mirror = mirrors.get(key)?;
+        if mirror.is_stale() {
+            return None;
+        }
+        let view = super::history_view::HistoryView::new(mirror.observation_state()?);
+        view.relay_tail().map(|tail| tail.map(str::to_owned))
+    }
+
     /// §12.1：期望前序仍须是当前 canonical 序列的最新实体，才采用它自己的结果。
     /// 任何更新实体（含未知状态）、空镜像、stale、锁冲突或读取错误都保守 Unknown。
     pub fn latest_turn_outcome(
@@ -6924,12 +6936,8 @@ impl DesktopIpcAdapter {
                         return None;
                     }
                     let state = mirror.observation_state()?;
-                    let latest = super::history_view::HistoryView::new(state)
-                        .turns()
-                        .into_iter()
-                        .next_back()?;
-                    (latest.turn_id == expected_turn_id)
-                        .then(|| mirror.turn_outcome(expected_turn_id))
+                    let latest = super::history_view::HistoryView::new(state).relay_tail()??;
+                    (latest == expected_turn_id).then(|| mirror.turn_outcome(expected_turn_id))
                 })
                 .unwrap_or(super::mirror::TurnOutcome::Unknown),
             Err(_) => super::mirror::TurnOutcome::Unknown,
