@@ -18425,6 +18425,19 @@ mod tests {
                 .contains("结果待核对"),
             "重启后原任务只能如实变成结果待核对：{body}"
         );
+        state.store.with(|conn| {
+            let raw = crate::database::dao::settings::try_get_setting_conn(
+                conn,
+                "remote.create_request.req-r08-restart",
+            )
+            .unwrap()
+            .unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                stored["phase"], "waiting_materialize",
+                "GET must not overwrite durable pipeline progress"
+            );
+        });
         let numeric = router(state)
             .oneshot(req(
                 "GET",

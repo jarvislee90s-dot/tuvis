@@ -11445,7 +11445,6 @@ pub async fn session_create_status(
                 serde_json::json!({ "error": "no_task", "requestId": request_id }),
             );
         }
-        let before = record.clone();
         let volatile_owner = st.create_hub.snapshot(record.task_id).filter(|task| {
             task.request_id.as_deref() == Some(record.request_id.as_str())
                 && task.tool.as_deref() == Some(record.tool.as_str())
@@ -11468,11 +11467,7 @@ pub async fn session_create_status(
             record.session_id = None;
             record.uncertain = true;
         }
-        if record != before {
-            if let Err(error) = persist_create_request(&st, &record) {
-                log::error!("新建请求状态落账失败（{}）：{error}", record.request_id);
-            }
-        }
+        // 查询只投影实时状态，进度和终态由创建管线落账。迟到的 GET 不回写旧快照。
         return json_no_store(
             StatusCode::OK,
             serde_json::json!({
