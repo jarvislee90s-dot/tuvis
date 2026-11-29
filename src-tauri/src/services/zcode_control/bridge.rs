@@ -262,6 +262,14 @@ enum Command {
 struct RpcGuard {
     session_id: String,
     generation: u64,
+    /// **C01 / R04（review Blocker 1）**：插队写帧随行携带的官方队列身份。
+    ///
+    /// `None` = 非插队调用（手动停止 / 普通发送 / 读命令），行为不变。
+    /// `Some` = 插队 stop/send：actor 在**真正写帧前**用当前投影复核
+    /// 「known + 无丢条 + 有序 ID + 处置资格」。命令层的 `confirm_view` 与 actor
+    /// 真正写帧之间仍有窗口——期间到达的连续增量会把队列改残损，而 stop 载荷
+    /// 只绑定 executionId，宿主无法替我们挡住这次队列漂移。
+    queue_expectation: Option<Box<super::local_queue::types::PriorityQueueExpectation>>,
 }
 
 /// 每桥出站计数（actor 独占；`seq`/`messageSeq` 从 1 起）。
@@ -269,6 +277,22 @@ struct RpcGuard {
 struct SeqCounters {
     seq: u64,
     message_seq: u64,
+}
+
+/// **C01 / R04（review Blocker 1）**：actor 写帧前的就绪 + 队列身份判据。
+///
+/// 抽成纯函数是为了让「命令层复核通过之后、真正写帧之前到达的漂移」这一分支
+/// 可以被直接测试——它正是本轮要关的窗口，而端到端覆盖需要活 socket。
+/// 生产路径（`SendRpc` 臂）与测试调用同一份实现，不存在第二套判据。
+fn guard_permits_write(inner: &Inner, guard: &RpcGuard) -> bool {
+    inner.generation == guard.generation
+        && inner.sessions.get(&guard.session_id).is_some_and(|entry| {
+            entry.projection.is_ready()
+                && guard
+                    .queue_expectation
+                    .as_ref()
+                    .is_none_or(|expected| expected.matches(&entry.projection.view()))
+        })
 }
 
 /// 跨桥共享的可变状态（所有字段都在同一把状态锁下线性化）。
@@ -1678,6 +1702,68 @@ impl BridgeManager {
         let guard = RpcGuard {
             session_id: target.session_id.clone(),
             generation: target.bridge_generation(),
+            queue_expectation: None,
+        };
+        let message = self
+            .shared
+            .rpc_call(&bridge_id, channel, method, args, timeout, Some(guard))
+            .await?;
+        Ok(message.body)
+    }
+
+    /// **C01 / R04**：插队写帧——与 [`Self::call_with_timeout`] 同一条路径，
+    /// 额外把官方队列身份塞进 actor 就绪闸，在真正写帧前复核。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_timeout_and_queue_expectation(
+        &self,
+        target: &BoundTarget,
+        channel: &str,
+        method: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+        queue_item_ids: Vec<String>,
+        requires_choice: bool,
+    ) -> ZResult<Value> {
+        // 用纯数据重建判据：`known` 必为 true（调用方只在已知队列上传期望），
+        // `held` 用一个「与 ids 完全一致」的占位选择表达「要求处置」。
+        let expectation = super::local_queue::types::PriorityQueueExpectation {
+            known: true,
+            item_ids: queue_item_ids.clone(),
+            held: if requires_choice {
+                Some(super::types::HeldQueueChoice {
+                    disposition: super::types::HeldQueueDisposition::KeepQueueAndSend,
+                    expected_queue_item_ids: queue_item_ids,
+                })
+            } else {
+                None
+            },
+        };
+        let (bridge_id, needs_resync) = {
+            let inner = lock(&self.shared.state);
+            if inner.generation != target.bridge_generation() {
+                return Err(stale());
+            }
+            let Some(entry) = inner.sessions.get(&target.session_id) else {
+                return Err(ZcodeError::of(codes::NO_SESSION));
+            };
+            (entry.bridge_id.clone(), entry.needs_resync)
+        };
+        if needs_resync {
+            self.shared.resync(target, &self.resync).await?;
+        }
+        {
+            let inner = lock(&self.shared.state);
+            let ready = inner.sessions.get(&target.session_id).is_some_and(|entry| {
+                entry.projection.is_ready() && expectation.matches(&entry.projection.view())
+            });
+            if !ready {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
+        }
+        let guard = RpcGuard {
+            session_id: target.session_id.clone(),
+            generation: target.bridge_generation(),
+            queue_expectation: Some(Box::new(expectation)),
         };
         let message = self
             .shared
@@ -4024,12 +4110,7 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                 let ready = match &guard {
                     Some(guard) => {
                         let inner = lock(&shared.state);
-                        inner.generation == guard.generation
-                            && inner
-                                .sessions
-                                .get(&guard.session_id)
-                                .map(|entry| entry.projection.is_ready())
-                                .unwrap_or(false)
+                        guard_permits_write(&inner, guard)
                     }
                     None => true,
                 };
@@ -4215,6 +4296,140 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// **C01 / R04（review Blocker 1）**：真正的写帧点必须能挡住「命令层复核
+    /// 通过之后才到达」的队列漂移。
+    ///
+    /// 端到端覆盖这条窗口需要活 socket，因此这里直接驱动生产路径使用的同一份
+    /// `guard_permits_write`：先证明完整投影放行，再把同一会话的投影改成残损，
+    /// 断言守卫转为拒绝（`send_rpc_frame` 之前的那道判定）。
+    #[test]
+    fn c01_write_guard_blocks_drift_arriving_after_command_layer_review() {
+        let target = BoundTarget {
+            session_id: "sess_c01_guard".to_owned(),
+            workspace_path: "/synthetic/c01".to_owned(),
+            workspace_identity: None,
+            workspace_key: "/synthetic/c01".to_owned(),
+            generation: 7,
+            bridge_generation: None,
+        };
+        let mut entry =
+            SessionEntry::new(target.clone(), "bridge-x".to_owned(), 64 * 1024, 64 * 1024);
+        entry.projection.activate("sub-c01");
+        // 完整投影：队列一条、自动排水开启。
+        let complete = json!({
+            "topic": format!("{CONVERSATION_TOPIC_PREFIX}{}", target.session_id),
+            "subscriptionId": "sub-c01",
+            "toSeq": 1,
+            "payload": {
+                "kind": "snapshot",
+                "snapshot": {
+                    "protocolVersion": 1,
+                    "sessionId": target.session_id,
+                    "logEpoch": "c01-epoch",
+                    "seq": 1,
+                    "revision": 4,
+                    "control": {"activeWorks": []},
+                    "pendingInteractions": [],
+                    // `matches` 需要可判定的处置模式；startNow = 不要求 heldQueue。
+                    "inputRouting": {"mode": "startNow"},
+                    "queue": {"items": [{
+                        "queueItemId": "queue_a",
+                        "text": "queued a",
+                        "kind": "sendText",
+                        "order": {"queuePosition": 0},
+                        "dispatch": {"state": "queued"}
+                    }], "autoDrain": true}
+                }
+            }
+        });
+        entry
+            .projection
+            .apply(7, complete)
+            .expect("完整快照必须被应用");
+
+        let expectation = super::super::local_queue::types::PriorityQueueExpectation {
+            known: true,
+            item_ids: vec!["queue_a".to_owned()],
+            held: None,
+        };
+        let guard = RpcGuard {
+            session_id: target.session_id.clone(),
+            generation: target.bridge_generation(),
+            queue_expectation: Some(Box::new(expectation)),
+        };
+
+        // 守卫按公开代际比较；这里让两者一致，确保唯一变量是队列完整性。
+        let mut inner = Inner {
+            generation: target.generation,
+            bridges: HashMap::new(),
+            sessions: HashMap::new(),
+            workspaces: None,
+            app_waiters: HashMap::new(),
+            next_app_request: 0,
+            next_bridge_id: 0,
+            enum_notify: Arc::new(Notify::new()),
+            hello_known: true,
+            schema_known: true,
+            protocol_version: Some(1),
+            interface: crate::services::zcode_control::bridge::ZcodeInterfaceEvidence::default(),
+            schema_shape: SchemaShape::default(),
+        };
+        inner.sessions.insert(target.session_id.clone(), entry);
+        let probe = inner.sessions.get(&target.session_id).expect("entry");
+        assert!(
+            probe.projection.is_ready(),
+            "快照必须让投影进入 ready（否则后续断言无意义）"
+        );
+        assert!(
+            guard_permits_write(&inner, &guard),
+            "完整投影 + 相同 ID 时守卫必须放行（否则本用例是空断言）；view={:?}",
+            probe.projection.view().queue
+        );
+
+        // 命令层复核之后、写帧之前到达的连续增量：队列里多出一条无法解析的条目。
+        let drift = inner
+            .sessions
+            .get_mut(&target.session_id)
+            .expect("entry")
+            .projection
+            .apply(
+                7,
+                json!({
+                    "topic": format!("{CONVERSATION_TOPIC_PREFIX}{}", target.session_id),
+                    "subscriptionId": "sub-c01",
+                    "fromSeq": 1,
+                    "toSeq": 2,
+                    "payload": {
+                        "kind": "deltas",
+                        "deltas": [{
+                            "op": "state.updated",
+                            "patch": {
+                                "revision": 5,
+                                "queue": {"items": [
+                                    {
+                                        "queueItemId": "queue_a",
+                                        "text": "queued a",
+                                        "kind": "sendText",
+                                        "order": {"queuePosition": 0},
+                                        "dispatch": {"state": "queued"}
+                                    },
+                                    {"text": "no identity", "kind": "sendText"}
+                                ], "autoDrain": true}
+                            }
+                        }]
+                    }
+                }),
+            );
+        assert!(
+            drift.is_ok(),
+            "残损增量应被投影接受（展示面可降级），实际 {drift:?}"
+        );
+        assert!(
+            !guard_permits_write(&inner, &guard),
+            "写帧前发现丢条必须零写：这正是命令层复核与真正写帧之间的窗口"
+        );
     }
 
     fn write_value(out: &mut Vec<u8>, value: &Value) {

@@ -1107,6 +1107,7 @@ impl CommandSender {
                 queue_delivery,
                 false,
                 held_queue.as_ref(),
+                None,
             )
             .await;
         self.record(&receipt);
@@ -1159,16 +1160,21 @@ impl CommandSender {
         {
             return Err(ZcodeError::of(codes::NOT_READY).into());
         }
-        let held = resolve_held_queue(held_queue, Some(&fresh), target)?;
-        // F06 轮 2：插队发送在 reserve/发送信封前用**命令层新鲜视图**再核一次
-        // 官方队列身份（known + 有序 ID）与处置资格。期待值来自服务层同一份
+        // F06 轮 2 / C01（review Major 2）：插队发送在 reserve/发送信封前用
+        // **命令层新鲜视图**再核一次官方队列身份与处置资格。期待值来自服务层同一份
         // 动作前视图；失配按既有 BeforeWrite 收口（零 send 帧、零预留）。
-        // 手动/自动排水发送不携带期待值，契约不变。
+        //
+        // 复核顺序**先于** `resolve_held_queue`：那条公共校验在残损/未知队列时返回
+        // `NOT_READY`，而服务层只把「停止已确认后、插队 BeforeWrite(INVALID_ACTION)」
+        // 收口为需要人工核对的 `Unknown`。若让公共校验抢先退出，同样的
+        // 「停止已完成、最终写前发现漂移」会被结算成 `Failed`，掩盖了「停止已经发生」
+        // 这个不可回退的事实。手动/自动排水发送不携带期待值，契约不变。
         if let Some(expected) = expected_queue {
             if !expected.matches(&fresh) {
                 return Err(ZcodeError::of(codes::INVALID_ACTION).into());
             }
         }
+        let held = resolve_held_queue(held_queue, Some(&fresh), target)?;
         let summary = audit_summary(action.kind(), &params);
         match self
             .actions
@@ -1185,6 +1191,7 @@ impl CommandSender {
                 false,
                 true,
                 held.as_ref(),
+                expected_queue,
             )
             .await;
         self.actions
@@ -1454,17 +1461,37 @@ impl CommandSender {
             "sessionId": target.session_id, "type": STOP_TYPE,
             "payload": { "expectedForegroundExecutionId": execution_id }, "issuedAt": now_ms(),
         });
-        let ack = self
-            .bridge
-            .call(
-                target,
-                AGENT_CHANNEL,
-                AGENT_SEND_COMMAND_METHOD,
-                vec![envelope],
-                self.ack_timeout,
-            )
-            .await
-            .map_err(PreparedDispatchError::MayHaveWritten)?;
+        // C01（review Blocker 1）：插队停止把队列身份一路带到真正写帧前。
+        // `confirm_view` 复核与 actor 写帧之间仍有窗口；`call_with_queue_expectation`
+        // 会让 actor 在 `send_rpc_frame` 之前用当前投影再核一次，漂移即零写。
+        // 手动停止（无期待值）保持原 `call` 路径不变。
+        let ack = match expected_queue {
+            Some(expected) => {
+                self.bridge
+                    .call_with_queue_expectation(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        &expected.item_ids,
+                        expected.required_choice(),
+                    )
+                    .await
+            }
+            None => {
+                self.bridge
+                    .call(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                    )
+                    .await
+            }
+        }
+        .map_err(PreparedDispatchError::MayHaveWritten)?;
         let (state, reason_code) = classify_ack(&ack);
         let mut receipt = self.make_receipt(ctx, target, state, reason_code);
         if receipt.state == ActionState::Accepted {
@@ -2615,6 +2642,7 @@ impl CommandSender {
     /// 超时由端口拥有：`ack_timeout` 原样传入，桥按它给 RPC 待答条目设期限并在超窗时
     /// 自行清账；这里**不**外套 `tokio::time::timeout`（取消 future 会绕过桥的
     /// `unregister_rpc`，留下永不回收的 pending waiter）。
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_send(
         &self,
         ctx: &ActionContext,
@@ -2623,6 +2651,7 @@ impl CommandSender {
         queue_delivery: bool,
         start_now: bool,
         held_queue: Option<&HeldQueueChoice>,
+        expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
     ) -> ActionReceipt {
         let mut payload = serde_json::json!({ "text": text });
         if queue_delivery {
@@ -2646,17 +2675,34 @@ impl CommandSender {
             "issuedAt": now_ms(),
         });
         // 完整 ACK 校验通过后才持久化宿主的实际投递结论。
-        let (state, reason_code, delivery) = match self
-            .bridge
-            .call(
-                target,
-                AGENT_CHANNEL,
-                AGENT_SEND_COMMAND_METHOD,
-                vec![envelope],
-                self.ack_timeout,
-            )
-            .await
-        {
+        // C01（review Blocker 1）：插队发送同样把队列身份带到 actor 写帧前。
+        let ack_result = match expected_queue {
+            Some(expected) => {
+                self.bridge
+                    .call_with_queue_expectation(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        &expected.item_ids,
+                        expected.required_choice(),
+                    )
+                    .await
+            }
+            None => {
+                self.bridge
+                    .call(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                    )
+                    .await
+            }
+        };
+        let (state, reason_code, delivery) = match ack_result {
             Err(error) => {
                 let (state, reason_code) = classify_port_error(&error);
                 (state, reason_code, None)
@@ -2726,6 +2772,53 @@ impl CommandPort for BridgeManager {
                 method,
                 vec![Value::Object(params)],
                 timeout,
+            )
+            .await
+        })
+    }
+
+    /// **C01 / R04**：插队写帧把官方队列身份带进桥的 actor 就绪闸。
+    /// 参数封装与 [`Self::call`] 逐字一致，唯一差别是随行队列身份。
+    #[allow(clippy::too_many_arguments)]
+    fn call_with_queue_expectation<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        queue_item_ids: &'a [String],
+        requires_choice: bool,
+    ) -> BoxFuture<'a, ZResult<Value>> {
+        Box::pin(async move {
+            let mut args = args.into_iter();
+            let envelope = args
+                .next()
+                .ok_or_else(|| ZcodeError::of(codes::INVALID_ACTION))?;
+            if args.next().is_some() {
+                return Err(ZcodeError::of(codes::INVALID_ACTION));
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_and_queue_expectation(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
+                queue_item_ids.to_vec(),
+                requires_choice,
             )
             .await
         })
@@ -8945,8 +9038,8 @@ mod tests {
 
         use crate::services::zcode_control::local_queue::types::PriorityQueueExpectation;
         use crate::services::zcode_control::types::{
-            CapabilityPolicy, InputRoutingView, QueueActionAvailability, QueueItemView, QueueView,
-            SessionView,
+            CapabilityPolicy, ControlView, InputRoutingView, QueueActionAvailability,
+            QueueItemView, QueueView, SessionView,
         };
 
         /// 只读队列投影的 fake 端口（记录读次数，验证「闸关闭时零读取」）。
@@ -8965,6 +9058,37 @@ mod tests {
 
             fn calls(&self) -> usize {
                 self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        /// 固定视图的读端口（无计数器）：本组用例只关心写前复核的判据。
+        struct StaticQueuePort {
+            view: SessionView,
+        }
+
+        impl StaticQueuePort {
+            fn new(view: SessionView) -> Arc<Self> {
+                Arc::new(Self { view })
+            }
+        }
+
+        impl StopPort for StaticQueuePort {
+            fn session<'a>(
+                &'a self,
+                _target: &'a BoundTarget,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, ZResult<SessionView>> {
+                Box::pin(async move { Ok(self.view.clone()) })
+            }
+
+            fn wait_stop_cleared<'a>(
+                &'a self,
+                _target: &'a BoundTarget,
+                _execution_id: &'a str,
+                _baseline_revision: u64,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, bool> {
+                Box::pin(async { false })
             }
         }
 
@@ -9867,49 +9991,121 @@ mod tests {
             assert_eq!(row_count(&store), 1);
         }
 
-        /// **C01 / R04-A3**：停止写帧前的复核视图若变残损 → 零 stop 帧。
+        /// **C01 / R04-A3**：写帧前的复核视图若变残损 → `matches` 必须为 false。
         ///
-        /// `PriorityQueueExpectation::matches` 现在要求复核视图 `projection_consistent`；
-        /// 初检完整、写帧前掉一条时，停止动作必须在写前被拒。
+        /// 这条只测判据本身：条目数**相同**、ID **相同**、处置资格**相同**，
+        /// 唯一差别是 `unparsed_items`。若只看 ID 序列（旧实现），这里会通过。
         #[tokio::test]
-        async fn c01_known_queue_becoming_incomplete_before_write_blocks_stop() {
-            let store = DeviceStore::memory();
-            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
-            let port = FakeQueuePort::new(view_with(
+        async fn c01_expected_ids_match_still_fails_on_unparsed_items() {
+            // 完整：ID 序列与期望一致 → 匹配。
+            let complete = view_with(
                 vec![item("queue_a", 0, "queued")],
-                1,
+                0,
                 true,
-                Some("choice"),
-            ));
-            let sender = open_sender(&fake, &store, &port);
-
-            // 期望值按「完整」捕获（`unparsed=0`），复核视图却是残损的。
+                Some("startNow"),
+            );
             let expectation = PriorityQueueExpectation {
                 known: true,
-                item_ids: vec!["queue_a".to_owned(), "queue_b".to_owned()],
+                item_ids: vec!["queue_a".to_owned()],
                 held: None,
             };
             assert!(
-                !expectation.matches(&port.view),
-                "残损投影不得通过写帧前的队列身份复核"
+                expectation.matches(&complete),
+                "完整投影 + 相同 ID + 相同处置必须通过"
             );
 
-            // 端到端落点：带期望的停止写帧本身也必须零帧。
-            let ended = sender
-                .execute_stop_staged(
-                    &ctx("q-stop-incomplete"),
+            // 同一份 ID 序列，但官方还有一条没解析出来 → 不得通过。
+            let incomplete = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            assert!(
+                !expectation.matches(&incomplete),
+                "同样的 ID 序列但存在未解析条目时不得通过复核"
+            );
+
+            // ID 重复（条数没丢）同样不得通过。
+            let duplicated = view_with(
+                vec![item("queue_a", 0, "queued"), item("queue_a", 1, "queued")],
+                0,
+                true,
+                Some("startNow"),
+            );
+            let two = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned(), "queue_a".to_owned()],
+                held: None,
+            };
+            assert!(
+                !two.matches(&duplicated),
+                "重复 ID 无法唯一标定两项，不得通过复核"
+            );
+        }
+
+        /// **C01 / R04-A2**：普通发送在队列投影残损时零帧（且先于公共校验）。
+        ///
+        /// 这条覆盖两个回归：
+        /// 1. 修复前普通发送根本不看投影完整性；
+        /// 2. 修复初版把期望复核放在 `resolve_held_queue` 之后，导致
+        ///    「停止已完成、最终写前发现漂移」被结算成 `Failed` 而非 `Unknown`。
+        ///    这里直接断言错误是 `INVALID_ACTION`（能被服务层收口为 Unknown），
+        ///    不是 `NOT_READY`。
+        #[tokio::test]
+        async fn c01_incomplete_projection_blocks_prepared_send_before_public_validation() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            let sender =
+                sender(&fake, &store).with_capabilities(CapabilityPolicy::verified_fixture());
+
+            let expectation = PriorityQueueExpectation {
+                known: true,
+                item_ids: vec!["queue_a".to_owned()],
+                held: None,
+            };
+            // 新鲜视图残损：`fresh_session_view` 由 `with_stop` 端口提供，
+            // 这里沿用 `FakeSessions` 的既有注入面（`view_with` 同形）。
+            // `execute_prepared_send` 要求 control 在场且 active_works 为空
+            // （「可输入」前置）；把控制面显式置为空数组，确保唯一失败原因是
+            // 队列投影残损（而不是更早的 not_ready 前置）。
+            let mut residual_view = view_with(
+                vec![item("queue_a", 0, "queued")],
+                1,
+                true,
+                Some("startNow"),
+            );
+            residual_view.control = Some(ControlView {
+                active_works: Vec::new(),
+            });
+            let sender = sender.with_stop(StaticQueuePort::new(residual_view));
+
+            let err = sender
+                .execute_prepared_send(
+                    &ctx("q-prepared-incomplete"),
                     &target(),
-                    &ControlAction::Stop {
-                        session_id: SESSION.to_owned(),
-                        generation: GEN,
-                        expected_foreground_execution_id: "exec-a".to_owned(),
-                    },
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
                     Some(&expectation),
                 )
-                .await;
-            assert!(ended.is_err(), "残损投影下停止写帧必须被拒");
-            assert_eq!(fake.wire(), 0, "拒绝必须发生在任何 stop 帧之前");
-            assert_eq!(row_count(&store), 0);
+                .await
+                .err()
+                .expect("残损投影不得进入发送写帧");
+            let crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(error) =
+                err
+            else {
+                panic!("必须收口为可区分的零写阶段（BeforeWrite）");
+            };
+            assert_eq!(
+                error.code,
+                codes::INVALID_ACTION,
+                "插队期望失配必须先于公共校验，才不会被服务层结算成 Failed"
+            );
+            assert_eq!(fake.wire(), 0, "零发送帧");
+            assert_eq!(row_count(&store), 0, "零预留行");
         }
     }
 }

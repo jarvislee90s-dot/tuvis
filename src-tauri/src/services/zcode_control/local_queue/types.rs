@@ -145,6 +145,12 @@ impl PriorityQueueExpectation {
         }
     }
 
+    /// 本期待值是否要求「处置决定」（捕获时带了 held choice）。
+    /// 供把期望值降维成纯数据（跨 crate 注入面）时使用。
+    pub(crate) fn required_choice(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub(crate) fn capture(
         view: &super::super::types::SessionView,
         held: Option<super::super::types::HeldQueueChoice>,

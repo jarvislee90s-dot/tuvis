@@ -643,6 +643,29 @@ pub trait CommandPort: Send + Sync {
         args: Vec<Value>,
         timeout: Duration,
     ) -> BoxFuture<'a, ZResult<Value>>;
+
+    /// **C01 / R04**：插队写帧专用入口——把官方队列身份一路带到真正写帧前。
+    ///
+    /// 参数用**纯数据**（有序 `inputId` 列表 + 是否要求处置），不暴露内部类型：
+    /// 该 trait 是生产注入面，不能让 `pub(crate)` 结构泄漏到公开签名。
+    ///
+    /// 默认实现忽略队列身份、退化为 [`Self::call`]：假体/旧实现保持原语义
+    /// （它们没有真实出站窗口，不需要额外的写前复核）。生产实现
+    /// （`BridgeManager`）必须把它塞进 actor 就绪闸，在 `send_rpc_frame` 之前
+    /// 用**当前投影**复核；漂移即零写。
+    #[allow(clippy::too_many_arguments)]
+    fn call_with_queue_expectation<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        _queue_item_ids: &'a [String],
+        _requires_choice: bool,
+    ) -> BoxFuture<'a, ZResult<Value>> {
+        self.call(target, channel, method, args, timeout)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,17 +1420,16 @@ impl QueueView {
 
     /// **R04（C01）：投影是否自相矛盾到不可作任何写入依据**。
     ///
-    /// 与 [`Self::decision_grade`] 的区别只在一处：**`known=false` 不算矛盾**。
+    /// 与 [`Self::decision_grade`] 的区别只在一处：**`known=false` 本身不算矛盾**。
     /// 旧宿主/旧载荷从不宣告 `queue`，此时「队列里有什么」不可知，但也没有
     /// 任何残损的 `inputId` 序列会被当成身份——这类宿主既有的空闲直发语义
     /// 必须保留（`command::tests::*` 里大量 `input_routing: None` 的正例）。
     ///
-    /// 真正必须拒绝的是：**宿主宣告了队列，却给出了不可用的条目序列**
-    /// （丢条 / ID 重复 / 空 ID）。
+    /// 真正必须拒绝的是：**宿主宣告了队列，却给出了不可用的条目序列**。
+    /// 两种情况都会让 `unparsed_items > 0`：
+    /// - 数组内丢条（缺 `queueItemId` / 缺 `text` / 非对象元素）；
+    /// - 容器形状坏（`queue` 不是对象 / 缺 `items` / 缺 `autoDrain`）。
     pub fn projection_consistent(&self) -> bool {
-        if !self.known {
-            return true;
-        }
         self.unparsed_items == 0 && self.has_unique_item_ids()
     }
 

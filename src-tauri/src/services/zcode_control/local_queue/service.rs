@@ -6499,7 +6499,12 @@ mod tests {
             foreground_execution_id: Some("A".into()),
         }]);
         // 展示面看到一条，但官方还有一条解析不出来（丢条投影）。
-        *host.queue.lock().unwrap() = (choice_routing(), official_queue_items(&["q1"]));
+        //
+        // 关键：这里用 `start_now` 路由且**不要求** held_queue —— 旧守卫
+        // （`validated_held_queue` 只查 known、`requires_choice` 只看 choice+非空）
+        // 在这种形态下会全部通过，唯一会拒绝的就是本轮新增的「投影完整」事实。
+        // 用 `choice` 且不带处置会让旧代码也报 INVALID_ACTION，测试就会假绿。
+        *host.queue.lock().unwrap() = (start_now_routing(), official_queue_items(&["q1"]));
         host.unparsed.store(1, Ordering::SeqCst);
         let actor = QueueActor {
             device_id: "d".into(),

@@ -389,6 +389,19 @@ impl Projection {
 /// - `availability` 位于状态根，不在这里解析（调用方用 [`parse_queue_availability`]
 ///   补齐）；本函数产出的 `availability` 恒为默认（未知/全关）。
 fn parse_queue(value: &Value) -> QueueView {
+    // C01（review Major 3）：`value` 存在但不可用 ≠ 宿主从未宣告队列。
+    //
+    // - 宿主**没有** `queue` 键（`apply_snapshot` 走 `unwrap_or_default`）→ 真正的
+    //   「未宣告」：旧宿主语义，普通发送按其既有契约继续（37 个既有正例）。
+    // - 宿主**给了** `queue` 键，但形状坏（非对象 / 缺 `items` / 缺 `autoDrain`）
+    //   → 这是「宣告了却给出不可用载荷」，与丢条同级：必须按不可核对处理。
+    //   旧实现在这里也返回 `default()`，于是 `known=false` 与「从未宣告」混为一体。
+    if !value.is_object() {
+        return QueueView {
+            unparsed_items: 1,
+            ..QueueView::default()
+        };
+    }
     let Some(object) = value.as_object() else {
         return QueueView::default();
     };
@@ -396,7 +409,11 @@ fn parse_queue(value: &Value) -> QueueView {
         object.get("items").and_then(Value::as_array),
         object.get("autoDrain").and_then(Value::as_bool),
     ) else {
-        return QueueView::default();
+        // 形状坏：同样计 1 条不可解析（`unparsed_items > 0` 让写侧拒绝）。
+        return QueueView {
+            unparsed_items: 1,
+            ..QueueView::default()
+        };
     };
     // 官方暂停是容器级状态：`autoDrain=false` 时即使 `items` 已空也保留暂停事实
     // （R0 §3：`{…queue, autoDrain:!1, pauseReason:"stopped"|"error"}`）。
