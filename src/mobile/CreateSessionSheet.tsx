@@ -30,6 +30,7 @@ const CREATE_RECENT_CHIPS_MAX = 8;
 
 /** 进度轮询节奏（计划权威：2s） */
 const CREATE_POLL_MS = 2000;
+const CREATE_ACCEPTANCE_TIMEOUT_MS = 15_000;
 
 /** 停滞提示阈值（评审 P1-8，2026-10-03）：后端管线总预算 90s，前端取 120s
  * （预算 + 轮询/网络裕量）仍未到终态 → 如实提示「可能异常」；**只提示不停拍**——
@@ -479,16 +480,29 @@ export default function CreateSessionSheet({
     setSubmitting(true);
     setFormError(null);
     setNotice(null);
+    const controller = new AbortController();
+    let acceptanceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const r = await createSession({
-        tool,
-        projectPath: effectivePath,
-        // 首句留空 → 省键（JSON.stringify 跳过 undefined），后端缺省探针 hi；
-        // 核对页显式展示同一缺省值，保证「所见 = 实际发送」
-        ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}),
-        ...(reviewHostId === null ? {} : { expectedHostId: reviewHostId }),
-        requestId: originalRequestId,
-      });
+      const r = await Promise.race([
+        createSession(
+          {
+            tool,
+            projectPath: effectivePath,
+            // 首句留空时省略该键，核对页展示与宿主相同的缺省值 hi。
+            ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}),
+            ...(reviewHostId === null ? {} : { expectedHostId: reviewHostId }),
+            requestId: originalRequestId,
+          },
+          controller.signal
+        ),
+        new Promise<never>((_, reject) => {
+          acceptanceTimer = setTimeout(() => {
+            // 取消浏览器等待不代表取消宿主任务，后续只核对原请求。
+            controller.abort();
+            reject(new Error("session-create acceptance timed out"));
+          }, CREATE_ACCEPTANCE_TIMEOUT_MS);
+        }),
+      ]);
       if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if ("kind" in r) {
         // 400/409 是类型化返回值（业务流，非异常）——分診文案后回表单可改可重试
@@ -542,6 +556,7 @@ export default function CreateSessionSheet({
         setAcceptanceUnknown(true);
       }
     } finally {
+      clearTimeout(acceptanceTimer);
       createInFlightRef.current = false;
       setSubmitting(false);
     }
@@ -646,6 +661,7 @@ export default function CreateSessionSheet({
     );
     if (!hit) return;
     navigatedRef.current = true;
+    onActivityChange?.(false);
     onOpenSession?.(hit);
     onClose();
   }, [
@@ -654,6 +670,7 @@ export default function CreateSessionSheet({
     boardSessions,
     tool,
     reviewPath,
+    onActivityChange,
     onOpenSession,
     onClose,
     resolvedRequestId,

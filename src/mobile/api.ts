@@ -1829,13 +1829,16 @@ export type CreateSessionError =
  *  其余非 2xx（403 设备失效 / 5xx）、网络异常，以及 2xx 但回执非法（非 JSON /
  *  缺合法 taskId / 携带业务失败 kind）→ 抛 ApiError（既有 POST 惯例，错误体 JSON
  *  解析进 data；调用侧须把非 400/409/403 的异常归入「受理未知」）。 */
-export async function createSession(body: {
-  tool: string;
-  projectPath: string;
-  firstMessage?: string;
-  expectedHostId?: string;
-  requestId?: string;
-}): Promise<CreateSessionAccepted | CreateSessionError> {
+export async function createSession(
+  body: {
+    tool: string;
+    projectPath: string;
+    firstMessage?: string;
+    expectedHostId?: string;
+    requestId?: string;
+  },
+  signal?: AbortSignal
+): Promise<CreateSessionAccepted | CreateSessionError> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-create", {
@@ -1843,6 +1846,7 @@ export async function createSession(body: {
       headers: { "content-type": "application/json" },
       // firstMessage 缺省时 JSON.stringify 自动省略该键（后端缺省探针 hi）
       body: JSON.stringify(body),
+      ...(signal === undefined ? {} : { signal }),
     });
   } catch (e) {
     throw new ApiError(
