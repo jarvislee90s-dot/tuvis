@@ -65,6 +65,7 @@ pub(crate) trait QueueHostPort: Send + Sync {
         body: &'a PreparedSend,
         held: Option<&'a HeldQueueChoice>,
         _expected_queue: &'a super::types::PriorityQueueExpectation,
+        _stop_confirmed: bool,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
         self.send_prepared(ctx, target, body, held)
     }
@@ -162,10 +163,18 @@ impl QueueHostPort for super::super::hub::ZcodeHub {
         body: &'a PreparedSend,
         held: Option<&'a HeldQueueChoice>,
         expected_queue: &'a super::types::PriorityQueueExpectation,
+        stop_confirmed: bool,
     ) -> BoxFuture<'a, PreparedResult<ActionReceipt>> {
         Box::pin(async move {
-            self.queue_send_prepared_priority(ctx, target, body, held, expected_queue)
-                .await
+            self.queue_send_prepared_priority(
+                ctx,
+                target,
+                body,
+                held,
+                expected_queue,
+                stop_confirmed,
+            )
+            .await
         })
     }
     fn stop<'a>(

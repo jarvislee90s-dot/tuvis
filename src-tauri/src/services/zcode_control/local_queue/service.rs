@@ -872,6 +872,8 @@ impl ZcodeQueueService {
                     &claim.prepared,
                     held_queue.as_ref(),
                     &expected_queue,
+                    // 本次事务是否真的停过（空闲直发为 false）。
+                    stop_requested,
                 )
                 .await
             {
@@ -5711,6 +5713,7 @@ mod tests {
             body: &'a PreparedSend,
             held: Option<&'a HeldQueueChoice>,
             expected_queue: &'a PriorityQueueExpectation,
+            _stop_confirmed: bool,
         ) -> BoxFuture<'a, super::super::super::command::PreparedResult<ActionReceipt>> {
             Box::pin(async move {
                 self.send_expectations

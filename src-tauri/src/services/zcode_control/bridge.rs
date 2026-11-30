@@ -1725,6 +1725,14 @@ impl BridgeManager {
         requires_choice: bool,
     ) -> super::types::QueueGuardedCall {
         use super::types::QueueGuardedCall;
+        // 信封 id 先取出来（`args` 之后会被消费）：ACK 超时时据此查
+        // `refused_envelopes`，判定是「确证零写」还是「可能已写出」。
+        let envelope_id = args
+            .first()
+            .and_then(|params| params.get("envelope"))
+            .and_then(|envelope| envelope.get("commandId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         // 用纯数据重建判据：`known` 必为 true（调用方只在已知队列上传期望），
         // `held` 用一个「与 ids 完全一致」的占位选择表达「要求处置」。
         let expectation = super::local_queue::types::PriorityQueueExpectation {
@@ -1776,7 +1784,18 @@ impl BridgeManager {
         match result {
             Ok(message) if admitted => QueueGuardedCall::Submitted(Ok(message.body)),
             Err(error) if !admitted => QueueGuardedCall::NotSubmitted(error),
-            // 已进入 actor 队列：任何失败（含 ACK 超时）都不能当作零写。
+            // **第 7 轮复审 Blocker 2**：已进入 actor 队列的失败通常是 ACK 超时，
+            // 但「写前被复核拒绝」也走这条路（同步入队拿不到回执）。用信封 id
+            // 查登记表：命中 = **确证零写**，必须按 NotSubmitted 结算，
+            // 否则会让「已停止、消息没发」被记成 Unknown 而不是回到待发。
+            Err(error)
+                if envelope_id
+                    .as_deref()
+                    .is_some_and(|id| self.shared.relay.was_refused_before_write(id)) =>
+            {
+                QueueGuardedCall::NotSubmitted(error)
+            }
+            // 其余已提交失败（真 ACK 超时 / 上游错误）仍按「可能已写出」。
             other => QueueGuardedCall::Submitted(other.map(|message| message.body)),
         }
     }

@@ -2369,6 +2369,9 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
         expected_queue: &super::local_queue::types::PriorityQueueExpectation,
+        // **第 7 轮复审 ④**：由调用方按本次事务**实际是否停过**传入，
+        // 不再从这个入口无条件推断 —— 空闲直发也走这条路径。
+        stop_confirmed: bool,
     ) -> super::command::PreparedResult<ActionReceipt> {
         self.queue_send_prepared_with_expectation(
             ctx,
@@ -2376,8 +2379,7 @@ impl ZcodeHub {
             body,
             held,
             Some(expected_queue),
-            // 插队发送：停止已经写出并确认（见 `send_prepared_priority`）。
-            true,
+            stop_confirmed,
         )
         .await
     }

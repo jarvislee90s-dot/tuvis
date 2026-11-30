@@ -1209,7 +1209,27 @@ impl CommandSender {
                 expected_queue,
                 stop_already_confirmed,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                // **第 7 轮复审 Major ③**：动作行已在上面 `reserve_with_kind` 建立。
+                // 若直接 `?` 退出，这行会停在 `reserved` → 同 actionId 重放会读到
+                // Unknown，而我们其实**确知 0 帧**。这里先把「确证未写」记进去。
+                if let PreparedDispatchError::BeforeWrite(cause) = &error {
+                    let receipt = ActionReceipt {
+                        action_id: ctx.action_id.clone(),
+                        session_id: target.session_id.clone(),
+                        generation: target.generation,
+                        state: ActionState::SendFailed,
+                        reason_code: Some(cause.code.clone()),
+                        send_admission: None,
+                    };
+                    if let Err(record_error) = self.actions.record_result(&receipt) {
+                        log::error!(
+                            "zcode_actions: 写前拒绝的结算落账失败（action 行可能停在 reserved）: {record_error:?}"
+                        );
+                    }
+                }
+            })?;
         self.actions
             .record_result(&receipt)
             .map_err(PreparedDispatchError::MayHaveWritten)?;
@@ -10152,6 +10172,62 @@ mod tests {
                 "已提交的帧即便 ACK 超时也必须报告「已提交」，否则会被当成零写并重发"
             );
             assert!(result.is_err());
+        }
+
+        /// **C01（第 7 轮复审 ④）**：`stop_already_confirmed=false`（空闲直发）时，
+        /// 零写的原因必须保持 `NotSubmitted` 给的原始码，不得被替换成
+        /// `INVALID_ACTION`（那是停止已确认分支的口径）。
+        #[tokio::test]
+        async fn c01_idle_direct_zero_write_keeps_original_reason() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(serde_json::json!({"status": "accepted"})));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sender = sender(&fake, &store)
+                .with_capabilities(CapabilityPolicy::verified_fixture())
+                .with_stop(StaticQueuePort::new({
+                    let mut view = view_with(Vec::new(), 0, true, Some("startNow"));
+                    view.control = Some(ControlView {
+                        active_works: Vec::new(),
+                    });
+                    view
+                }));
+            let result = sender
+                .execute_prepared_send(
+                    &ctx("c01-idle-reason"),
+                    &target(),
+                    &crate::services::zcode_control::command::PreparedSend::from_stored(
+                        "payload".to_owned(),
+                    )
+                    .unwrap(),
+                    None,
+                    // 带期望值以进入 guarded 路径；`stop_already_confirmed=false`
+                    // 表达「空闲直发」这个事实（第 7 轮复审 ④ 的核心）。
+                    Some(&PriorityQueueExpectation {
+                        known: true,
+                        item_ids: Vec::new(),
+                        held: None,
+                    }),
+                    false,
+                )
+                .await;
+            match result {
+                Ok(receipt) => assert_eq!(
+                    receipt.reason_code.as_deref(),
+                    Some(codes::NOT_READY),
+                    "空闲直发必须保留原始原因 not_ready，不得改成 invalid_action"
+                ),
+                Err(
+                    crate::services::zcode_control::command::PreparedDispatchError::BeforeWrite(
+                        error,
+                    ),
+                ) => assert_eq!(
+                    error.code,
+                    codes::NOT_READY,
+                    "空闲直发必须保留原始原因，不得改成 invalid_action"
+                ),
+                Err(_) => panic!("确证零写不得报「可能已写出」"),
+            }
+            assert_eq!(fake.wire(), 0, "零帧");
         }
 
         /// **C01（第 6 轮复审 Blocker 2）**：`NotSubmitted` 必须以

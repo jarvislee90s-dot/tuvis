@@ -235,6 +235,14 @@ pub trait RelaySink: Send + Sync {
         None
     }
 
+    /// **C01 / R04**：某信封是否在写出前被复核拒绝（= 确证零写）。
+    ///
+    /// 桥在 ACK 超时后查它：命中即按「确证未提交」结算。默认 `false`
+    /// （假体没有真实写窗口，无需区分）。
+    fn was_refused_before_write(&self, _envelope_id: &str) -> bool {
+        false
+    }
+
     /// **C01 / R04**：是否仍有「已交给事件泵、但 Hub 尚未应用」的入站帧。
     ///
     /// 写帧复核必须要求为 `false`：投影此时还不包含那些增量，读它得出的

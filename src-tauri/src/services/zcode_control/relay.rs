@@ -203,6 +203,8 @@ enum Command {
         /// 由 Hub 异步应用，若判定放在更早的位置，排队期间仍可能被漂移穿透。
         /// 返回 `Some(reason)` = 拒绝写出（确证零帧）。
         pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        /// 信封 id：写前拒绝时登记到 `refused_envelopes`，供桥判定「确证零写」。
+        envelope_id: Option<String>,
         reply: oneshot::Sender<ZResult<()>>,
     },
 }
@@ -266,6 +268,13 @@ struct Shared {
     /// 连接任务把入站帧 `try_send` 进事件泵后即可处理下一条 `SendData`；此时帧
     /// 还在队列里、桥投影尚未包含该增量。写帧复核要求此计数为 0（保守拒发）。
     pending_inbound: Arc<std::sync::atomic::AtomicUsize>,
+    /// **C01 / R04（第 7 轮复审 Blocker 2）**：写出前被复核拒绝的帧的**信封 id**。
+    ///
+    /// 为什么需要它：同步入队 API（`try_send_data_sync*`）在 bridge 状态锁内被调用，
+    /// 不能 await 回执，所以「写前拒绝」只能表现为「入队成功但 ACK 超时」。
+    /// 调用方（桥）在 ACK 超时时查这个集合：命中即说明**确证零写**，而不是
+    /// 「可能已写出」。集合只保留最近若干条，避免无界增长。
+    refused_envelopes: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     /// **C01 / R04**：被「写出前复核」拒绝、因而**未真正写出**的出站帧数。
     ///
     /// 这类帧在编码时已消耗 `seq`/`messageSeq`，而对端强制 `seq == previous + 1`；
@@ -422,6 +431,9 @@ impl RelayClient {
                 lag: RelayLag::default(),
                 pending_inbound: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 skipped_outbound: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                refused_envelopes: Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
                 ws_origin,
                 timing,
                 state: Mutex::new(InnerState {
@@ -670,6 +682,7 @@ impl RelayClient {
                 generation,
                 payload,
                 pre_write_recheck: None,
+                envelope_id: None,
                 reply,
             }),
         )
@@ -743,6 +756,15 @@ impl RelaySink for RelayClient {
         self.try_send_data_sync_with_recheck(payload, None, None)
     }
 
+    /// C01：某信封是否在写出前被复核拒绝（= 确证零写）。
+    fn was_refused_before_write(&self, envelope_id: &str) -> bool {
+        self.shared
+            .refused_envelopes
+            .lock()
+            .map(|pending| pending.iter().any(|id| id == envelope_id))
+            .unwrap_or(false)
+    }
+
     /// C01：入站「已交给事件泵、尚未应用」计数（写帧复核要求为 0）。
     ///
     /// 必须**覆盖** trait：bridge 经 `Arc<dyn RelaySink>` 调用，继承默认值会拿到
@@ -778,11 +800,19 @@ impl RelaySink for RelayClient {
             }
         };
         let (reply, _reply_rx) = oneshot::channel();
+        // 信封 id 取自帧本身（官方 `envelope.commandId`）：写前拒绝时登记，
+        // 桥在 ACK 超时后据此判定「确证零写」。
+        let envelope_id = payload
+            .get("envelope")
+            .and_then(|envelope| envelope.get("commandId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         live.commands
             .try_send(Command::SendData {
                 generation,
                 payload,
                 pre_write_recheck,
+                envelope_id,
                 reply,
             })
             .map_err(|_| ZcodeError::offline())
@@ -947,6 +977,7 @@ impl ConnectionTask {
         payload: Value,
         matched: bool,
         pre_write_recheck: Option<&std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        envelope_id: Option<&str>,
     ) -> ZResult<()> {
         if generation != self.generation || !self.shared.is_current(generation) {
             return Err(ZcodeError::of(codes::STALE_GENERATION));
@@ -959,6 +990,16 @@ impl ConnectionTask {
             if recheck().is_some() {
                 // 该帧已消耗序号但不会写出：记账，供桥在下次编码时回退。
                 self.shared.skipped_outbound.fetch_add(1, Ordering::SeqCst);
+                // 登记信封 id：桥在 ACK 超时时据此判定「确证零写」（第 7 轮复审 Blocker 2）。
+                if let Some(id) = envelope_id {
+                    if let Ok(mut pending) = self.shared.refused_envelopes.lock() {
+                        pending.push_back(id.to_owned());
+                        // 有界：只保留最近 64 条，避免长连接下无界增长。
+                        while pending.len() > 64 {
+                            pending.pop_front();
+                        }
+                    }
+                }
                 return Err(ZcodeError::of(codes::NOT_READY));
             }
         }
@@ -1131,6 +1172,7 @@ async fn run_connection(mut task: ConnectionTask) {
                         generation,
                         payload,
                         pre_write_recheck,
+                        envelope_id,
                         reply,
                     }) => {
                         let result = task
@@ -1139,6 +1181,7 @@ async fn run_connection(mut task: ConnectionTask) {
                                 payload,
                                 session.matched,
                                 pre_write_recheck.as_ref(),
+                                envelope_id.as_deref(),
                             )
                             .await;
                         let _ = reply.send(result);
@@ -3636,7 +3679,7 @@ mod tests {
         };
         let _commands = commands;
 
-        task.send_data_frame(generation, json!({"seq": 1}), true, None)
+        task.send_data_frame(generation, json!({"seq": 1}), true, None, None)
             .await
             .expect("当前代际应写出");
         wait_until(|| fake_relay.data_payloads().len() == 1, "当前代际 data").await;
@@ -3644,7 +3687,7 @@ mod tests {
         client.disconnect().await; // 推进代际（无 live，只换代）
         assert!(client.view().generation > generation);
         let err = task
-            .send_data_frame(generation, json!({"seq": 2}), true, None)
+            .send_data_frame(generation, json!({"seq": 2}), true, None, None)
             .await
             .expect_err("旧代际必须丢帧");
         assert_eq!(err.code, codes::STALE_GENERATION);
@@ -3705,7 +3748,7 @@ mod tests {
 
         // ① 无复核：照写（证明本用例不是空断言）。
         let (mut task, _c1, _s1) = make_task("c01-raw-a").await;
-        task.send_data_frame(generation, json!({"seq": 1}), true, None)
+        task.send_data_frame(generation, json!({"seq": 1}), true, None, None)
             .await
             .expect("无复核时应写出");
         wait_until(|| fake_relay.data_payloads().len() == 1, "基线 data").await;
@@ -3715,7 +3758,7 @@ mod tests {
             Arc::new(|| Some("queue_identity_changed"));
         let (mut task, _c2, _s2) = make_task("c01-raw-b").await;
         let err = task
-            .send_data_frame(generation, json!({"seq": 2}), true, Some(&drifted))
+            .send_data_frame(generation, json!({"seq": 2}), true, Some(&drifted), None)
             .await
             .expect_err("写出前复核失败必须零帧");
         assert_eq!(err.code, codes::NOT_READY);
@@ -3729,7 +3772,7 @@ mod tests {
         // ③ 复核通过：照写。
         let ok: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(|| None);
         let (mut task, _c3, _s3) = make_task("c01-raw-c").await;
-        task.send_data_frame(generation, json!({"seq": 3}), true, Some(&ok))
+        task.send_data_frame(generation, json!({"seq": 3}), true, Some(&ok), None)
             .await
             .expect("复核通过应写出");
         wait_until(|| fake_relay.data_payloads().len() == 2, "复核通过 data").await;
@@ -3788,7 +3831,7 @@ mod tests {
         let drifted: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
             Arc::new(|| Some("queue_identity_changed"));
         let err = task
-            .send_data_frame(generation, json!({"seq": 1}), true, Some(&drifted))
+            .send_data_frame(generation, json!({"seq": 1}), true, Some(&drifted), None)
             .await
             .expect_err("复核失败必须零帧");
         assert_eq!(err.code, codes::NOT_READY);
@@ -3800,7 +3843,7 @@ mod tests {
 
         // 复核通过时不再增账。
         let ok: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(|| None);
-        task.send_data_frame(generation, json!({"seq": 2}), true, Some(&ok))
+        task.send_data_frame(generation, json!({"seq": 2}), true, Some(&ok), None)
             .await
             .expect("复核通过应写出");
         assert_eq!(debt.load(Ordering::SeqCst), 1, "成功写出不增账");
