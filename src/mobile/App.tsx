@@ -521,17 +521,33 @@ export default function App() {
    *  已确认的 A→B 则必须推进 pairing epoch 并作废旧上下文，阻止旧写回执落入 B。
    *  paired=false 期间忽略迟到响应（旧 Board 卸载竞态）。 */
   const handleHostIdentity = useCallback(
-    (fingerprint: string) => {
+    (fingerprint: string | null) => {
       if (pairedRef.current === false) return;
-      if (hostIdentityRef.current === fingerprint) return;
+      // C04 / R05：空指纹 = 身份未确认。归一成 `null`，绝不产生 `""` 或
+      // `${origin}|` 这种脏 scope（那会被当成一台名叫空串的主机）。
+      const next = typeof fingerprint === "string" ? fingerprint.trim() : "";
+      if (next === "") {
+        // 已确认的身份退化为未确认：必须作废它（推进代际、重置工作区、
+        // 退回 pending scope），否则 A 的会话/偏好仍被当成可写。
+        if (hostIdentityRef.current !== null) {
+          advancePairingEpoch();
+          resetWorkspaceForNewHost();
+          hostIdentityRef.current = null;
+          setHostIdentity(null);
+          setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
+          applyRemoteTheme();
+        }
+        return;
+      }
+      if (hostIdentityRef.current === next) return;
       if (hostIdentityRef.current !== null) {
         // 首次身份确认不打断在途操作；已确认的 A→B 必须同时作废旧回执。
         advancePairingEpoch();
         resetWorkspaceForNewHost();
       }
-      hostIdentityRef.current = fingerprint;
-      setHostIdentity(fingerprint);
-      const hostScope = remotePreferencesHostScope(workspaceOrigin, fingerprint);
+      hostIdentityRef.current = next;
+      setHostIdentity(next);
+      const hostScope = remotePreferencesHostScope(workspaceOrigin, next);
       setRemotePreferencesScope(hostScope);
       // 只应用主题（.dark + data-skin），绝不写偏好：迁移/读取由 scope 决定
       applyRemoteTheme();

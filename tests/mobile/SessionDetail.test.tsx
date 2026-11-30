@@ -208,7 +208,13 @@ function installFetch() {
       // 书签恢复（M3+）依赖 bootId：默认给固定值（用例间由 beforeEach 清 store）
       return new Response(
         JSON.stringify({
-          host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+          host: {
+            hostId: "board-test-host",
+            name: "n",
+            platform: "windows",
+            version: "0",
+            bootId: "boot-test",
+          },
           enabledTools: [],
           installedTools: ["claude", "codex", "kimi", "opencode"],
         }),
@@ -1303,7 +1309,13 @@ describe("书签跨加载窗口跳转（M5 P3-c）", () => {
       if (url.includes("/host")) {
         return new Response(
           JSON.stringify({
-            host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+            host: {
+              hostId: "board-test-host",
+              name: "n",
+              platform: "windows",
+              version: "0",
+              bootId: "boot-test",
+            },
             enabledTools: [],
             installedTools: ["claude", "codex", "kimi", "opencode"],
           }),
@@ -2054,7 +2066,13 @@ describe("SessionDetail：活状态流（T1）", () => {
         if (url.includes("/m/api/v1/host")) {
           return new Response(
             JSON.stringify({
-              host: { name: "n", platform: "windows", version: "0", bootId: "boot-test" },
+              host: {
+                hostId: "board-test-host",
+                name: "n",
+                platform: "windows",
+                version: "0",
+                bootId: "boot-test",
+              },
               enabledTools: ["claude"],
               installedTools: ["claude", "codex", "kimi", "opencode"],
             }),

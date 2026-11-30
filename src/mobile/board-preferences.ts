@@ -301,15 +301,30 @@ export interface BoardPreferencesLoad {
   canPersist: boolean;
 }
 
-/** 配对主机指纹：优先持久 hostId；旧后端才回退 name + platform。
- *  bootId 每次进程启动都会变，绝不参与偏好隔离身份。 */
+/** 配对主机指纹：**只认持久 hostId**；缺失返回空串 = 身份未确认。
+ *
+ * **C04 / R05 裁决（架构师方案 A）**：删除旧的 `name|platform` 回退。
+ * 为什么必须删：
+ * - `name|platform` 在两台同名同平台的机器上完全相同 → 会把 A 的偏好槽位
+ *   当成 B 的，直接违反 C04「B Session 不写 A 槽位」；
+ * - 后端在 DB 持久化失败时**故意**下发 `hostId: null` 以强制写门 fail-closed
+ *   （`remote/mod.rs` 契约），前端回退反而把这个安全信号吃掉了。
+ *
+ * 空串的语义由调用方保证：
+ * - 写偏好：`loadBoardPreferences("")` → `canPersist: false`；`saveBoardPreferences`
+ *   与 `saveBoardPreferenceOperation` 对空指纹直接返回失败（零写入）；
+ * - 换主机判定：`"" === ""` **永不**判为同机（见 `Board` 的复核逻辑）。
+ *
+ * 只读展示不走本函数（直接读 `host.name` / `host.version`），因此身份未确认
+ * 也不影响看板正常显示。
+ *
+ * `bootId` 每次进程启动都会变，绝不参与身份。 */
 export function boardHostFingerprint(host: {
-  hostId?: string;
+  hostId?: string | null;
   name: string;
   platform: string;
 }): string {
-  const hostId = typeof host.hostId === "string" ? host.hostId.trim() : "";
-  return hostId || `${host.name.trim()}|${host.platform.trim()}`;
+  return typeof host.hostId === "string" ? host.hostId.trim() : "";
 }
 
 /** F05：主机身份必须 name/platform 均为非空字符串才可确认（异常/旧版载荷不猜） */

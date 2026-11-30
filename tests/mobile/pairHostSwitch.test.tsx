@@ -33,8 +33,8 @@ afterAll(() => {
 });
 
 const SESSION_ID = "sess-shared";
-const HOST_A = "host-a|macos";
-const HOST_B = "host-b|macos";
+const HOST_A = "host-host-a";
+const HOST_B = "host-host-b";
 
 function sessionFixture(overrides: Partial<Session> = {}): Session {
   return {
@@ -77,7 +77,8 @@ function installSse(getSnapshot: () => SessionsResponse) {
 function hostResponse(name: string): Response {
   return new Response(
     JSON.stringify({
-      host: { name, platform: "macos", version: "0.4.1" },
+      // C04：主机身份由 hostId 决定（与 name 同名同平台也要能区分）
+      host: { hostId: `host-${name}`, name, platform: "macos", version: "0.4.1" },
       enabledTools: ["claude"],
       installedTools: ["claude"],
     }),

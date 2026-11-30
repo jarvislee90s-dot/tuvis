@@ -31,6 +31,7 @@ import {
   fetchHost,
   fetchSessions,
   hideSession,
+  rememberConfirmedHostId,
   type HostPayload,
 } from "./api";
 import { currentAccent, currentUiConfigRevision, subscribeUiConfig, toggleTheme } from "./theme";
@@ -226,7 +227,9 @@ interface BoardProps {
   onUnpaired: (epoch: number) => void;
   /** F05：/host 载荷到达后上报主机指纹（`name|platform`）。App 用它把工作区与
    *  远程偏好切到「origin + 已核实主机身份」的 scope；未上报前不得恢复旧状态 */
-  onHostIdentity?: (fingerprint: string) => void;
+  /** C04 / R05：`null` = 身份**未确认**（宿主缺 `hostId`）。
+   *  App 必须据此作废任何已确认的旧身份，而不是把它当成一台「新主机」。 */
+  onHostIdentity?: (fingerprint: string | null) => void;
   /** 卡片点击回调（M3 Task 8）：进入会话详情；缺省时卡片不可点（既有测试/用法不受影响） */
   onOpenSession?: (session: Session) => void;
   /** 当前会话稳定身份（agentType:id）；只驱动选中呈现，不改变打开行为。 */
@@ -899,9 +902,23 @@ export default function Board({
           setInstalledTools(payload.installedTools ? new Set(payload.installedTools) : null);
           setHost(payload.host);
           setHostFailed(false);
+          // C04 / R05：把已确认的稳定 hostId 记到 api 层单点缓存——此后
+          // session-send / queue-jump 等确认类请求会自动带上 `expectedHostId`，
+          // 同 origin 换主机后旧页面的在途确认会被后端 fail-closed。
+          rememberConfirmedHostId(payload.host?.hostId);
           // T04 偏好装载：只读当前主机自己的槽位（每指纹一条记录）。装载时合并
           // /host 到达前用户的早动作——host 晚到不得吞掉刚切的排序/密度/置顶。
           const fingerprint = boardHostFingerprint(payload.host);
+          // **C04 / R05**：指纹为空 = 身份未确认（宿主缺 `hostId`，通常是 DB 持久化
+          // 失败）。此时：只读展示照常（host 已 set），但**不写偏好、不认强身份**。
+          // 这是后端故意下发的 fail-closed 信号，前端不得用 name|platform 补位。
+          if (fingerprint === "") {
+            rememberConfirmedHostId(null);
+            onHostIdentityRef.current?.(null);
+            persistFingerprintRef.current = null;
+            setHostFailed(true);
+            return;
+          }
           // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
           // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
           onHostIdentityRef.current?.(fingerprint);
@@ -997,10 +1014,24 @@ export default function Board({
         const payload = await fetchHost();
         if (!alive || !isPairingEpochCurrent(epochAtStart)) return;
         if (payload === null || !isValidHostIdentity(payload.host)) return;
-        if (boardHostFingerprint(payload.host) === boardHostFingerprint(host)) return;
+        const prevId = boardHostFingerprint(host);
+        const nextId = boardHostFingerprint(payload.host);
+        // **C04 / R05 相等性铁律**：只有「双方都已确认且相同」才算同一台主机。
+        // `"" === ""` 永不判同机——两个未确认身份不能互相背书。
+        if (prevId !== "" && nextId === prevId) return;
+        // 同主机已确认 → 身份退化（宿主 DB 故障）：作废旧身份，不进换机重置链
+        // （`onHostIdentity(null)` 自己会清）。
+        if (prevId !== "" && nextId === "") {
+          onHostIdentityRef.current?.(null);
+          rememberConfirmedHostId(null);
+          persistFingerprintRef.current = null;
+          setHost(null);
+          setHostRetryNonce((nonce) => nonce + 1);
+          return;
+        }
         // 已经拿到可信 B 载荷：立即推进 App 代际，不能等第二次 GET。
         stopEventsRef.current?.();
-        onHostIdentityRef.current?.(boardHostFingerprint(payload.host));
+        onHostIdentityRef.current?.(nextId === "" ? null : nextId);
         dataRef.current = null;
         dataRevisionRef.current += 1;
         setData(null);

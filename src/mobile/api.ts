@@ -498,6 +498,36 @@ export function connectEvents(
 
 // ==== M7 Task 7：注入发送（W4 移动端发送 UI）====
 
+// ============================================================
+// C04 / R05：当前已确认的目标主机身份
+// ============================================================
+
+/** 最后一次由 `/host` 确认的稳定 hostId。
+ *
+ * 为什么放在模块级而不是穿透组件树：确认类写请求（session-send / queue-jump）
+ * 分散在多个组件里，而 hostId 只有一个来源（`/host` 响应）。这里做单点缓存，
+ * 由 `rememberConfirmedHostId` 在每次成功读取 `/host` 后写入；写请求自动带上。
+ *
+ * 语义边界：**它不是授权**——只是让后端能判断「这条确认属于哪台主机」。
+ * 为空时请求不带 `expectedHostId`，行为与改动前一致（后端按旧客户端处理）。
+ */
+let confirmedHostId = "";
+
+/** 记录当前已确认的 hostId（由 `/host` 读取方调用）。 */
+export function rememberConfirmedHostId(hostId: string | null | undefined): void {
+  confirmedHostId = typeof hostId === "string" ? hostId.trim() : "";
+}
+
+/** 读取当前已确认的 hostId（空串 = 尚未确认）。 */
+export function currentConfirmedHostId(): string {
+  return confirmedHostId;
+}
+
+/** 测试隔离：清空缓存，避免用例间串味。 */
+export function resetConfirmedHostIdForTests(): void {
+  confirmedHostId = "";
+}
+
 /** 输入区可用性矩阵（GET /session-send-info 载荷，与 Rust `session_send_info`
  *  的 JSON 逐字段对应，勿漂移）：injectable=false 时 reasonCode/reason 携带不可
  *  注入原因（如 WorkBuddy 黑盒），**channels/visibility 不返回**（后端
@@ -695,7 +725,10 @@ export async function sessionSend(
   text: string,
   queueOnly?: boolean,
   actionId?: string,
-  bypassPausedQueue?: boolean
+  bypassPausedQueue?: boolean,
+  // **C04 / R05**：发起时的目标主机。同 origin 换主机后，旧页面的在途发送
+  // 必须被后端 fail-closed（409 host_changed），不得在新主机上执行。
+  expectedHostId?: string
 ): Promise<SendResult> {
   let r: Response;
   try {
@@ -708,6 +741,9 @@ export async function sessionSend(
         ...(queueOnly ? { queueOnly: true } : {}),
         ...(actionId !== undefined ? { actionId } : {}),
         ...(bypassPausedQueue ? { bypassPausedQueue: true } : {}),
+        ...((expectedHostId ?? currentConfirmedHostId())
+          ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
+          : {}),
       }),
     });
   } catch (e) {

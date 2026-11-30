@@ -109,7 +109,12 @@ function installAppFetch(calls: string[] = []) {
       if (url.pathname.endsWith("/m/api/v1/host")) {
         return new Response(
           JSON.stringify({
-            host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+            host: {
+              hostId: "board-test-host",
+              name: "JARVIS-Mac",
+              platform: "macos",
+              version: "0.4.1",
+            },
             enabledTools: ["claude"],
             installedTools: ["claude", "codex", "kimi", "opencode"],
           }),

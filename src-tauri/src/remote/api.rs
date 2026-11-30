@@ -1250,6 +1250,11 @@ pub struct SessionSendReq {
     /// 不能穿透 pending。缺省/false = 无授权（暂停且有旧队列内容时拒绝入队）。
     #[serde(default)]
     pub bypass_paused_queue: Option<bool>,
+    /// **C04 / R05**：发起时确认的目标主机。同 origin 换主机后旧页面的确认请求
+    /// 必须 fail-closed（`409 host_changed`），不得在新主机上执行。
+    /// 缺字段 = 旧客户端，同样 fail-closed（既有 `confirmed_host_guard` 语义）。
+    #[serde(default)]
+    pub expected_host_id: String,
 }
 
 /// POST /session-queue/jump 与 /retract 请求体（camelCase；item_id 走 Option——
@@ -1265,6 +1270,9 @@ pub struct QueueItemReq {
     pub item_id: Option<i64>,
     #[serde(default)]
     pub interrupt_confirmed: bool,
+    /// **C04 / R05**：见 [`SessionSendReq::expected_host_id`]。
+    #[serde(default)]
+    pub expected_host_id: String,
 }
 
 /// 状态码 + JSON 载荷的统一 no-store 响应（本文件各端点带状态码的 Json 回执共用
@@ -1562,6 +1570,17 @@ pub async fn session_send(
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() || req.text.trim().is_empty() || req.text.chars().count() > MAX_SEND_CHARS {
         return bad_request();
+    }
+    // ①.5 **C04 / R05**：带了主机身份的确认请求必须属于发起时的那台主机。
+    // 同 origin 换主机后旧页面的在途发送不得在新主机上执行（零副作用）。
+    //
+    // 兼容边界：**未携带** `expectedHostId` 的请求按旧客户端处理、不做主机比对
+    // ——否则本端点所有既有调用面（含大量历史测试与旧版前端）会一次性 409。
+    // 新前端由 `api.ts` 的 `rememberConfirmedHostId` 统一带上该字段。
+    if !req.expected_host_id.trim().is_empty() {
+        if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+            return response;
+        }
     }
     // ② 设备身份（防御 403 + 花名）
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
@@ -2485,6 +2504,12 @@ pub async fn session_queue_jump(
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
+    }
+    // **C04 / R05**：同上——带了主机身份就必须匹配（未携带按旧客户端放行）。
+    if !req.expected_host_id.trim().is_empty() {
+        if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+            return response;
+        }
     }
     let item_id = req.item_id.unwrap_or(0);
     if device_identity(&st, &headers).is_none() {

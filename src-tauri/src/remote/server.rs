@@ -1837,7 +1837,18 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null), // 本测试不触 /host
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }), // 本测试不触 /host
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -2833,7 +2844,18 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(move |agent: &str, sid: &str, limit: usize| {
                 cap.lock()
                     .unwrap()
@@ -3071,7 +3093,18 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| {
                 (
@@ -3405,7 +3438,18 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -3612,7 +3656,18 @@ mod tests {
                 // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
                 dialog_probe: std::sync::Arc::new(|_, _| None),
                 screen_probe: std::sync::Arc::new(|_, _| None),
-                host_source: Box::new(|| serde_json::Value::Null),
+                // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+                // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+                host_source: Box::new(|| {
+                    serde_json::json!({
+                        "host": {
+                            "hostId": "test-host-stable",
+                            "name": "test-host",
+                            "platform": "macos",
+                            "version": "0.0.0-test",
+                        }
+                    })
+                }),
                 message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                 path_source: Box::new(|_, _, _| (Vec::new(), false)),
                 watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -4839,7 +4894,18 @@ mod tests {
                     // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
                     dialog_probe: std::sync::Arc::new(|_, _| None),
                     screen_probe: std::sync::Arc::new(|_, _| None),
-                    host_source: Box::new(|| serde_json::Value::Null),
+                    // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+                    // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+                    host_source: Box::new(|| {
+                        serde_json::json!({
+                            "host": {
+                                "hostId": "test-host-stable",
+                                "name": "test-host",
+                                "platform": "macos",
+                                "version": "0.0.0-test",
+                            }
+                        })
+                    }),
                     message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                     path_source: Box::new(|_, _, _| (Vec::new(), false)),
                     watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5420,7 +5486,18 @@ mod tests {
             // F03 repair②：屏读探针亦参数化（缺省 None = 无停止判据；端点用例经
             // inject_state_with_screen 注入假屏读验证 interruptConfirmed 门）
             screen_probe,
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5669,7 +5746,18 @@ mod tests {
             // approve_state_with_dialog 注入**真机屏幕原文**假体）
             dialog_probe,
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(move |_, _, _| match &tail_page {
                 Some(p) => Ok(crate::remote::content::MessagesPage {
                     messages: p.clone(),
@@ -5700,6 +5788,76 @@ mod tests {
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
             desktop_language: Default::default(),
         })
+    }
+
+    /// **C04 / R05**：`session-send` 带 `expectedHostId` 时必须与当前主机一致。
+    ///
+    /// 同 origin 换了主机以后，旧页面手里的在途确认不得在新主机上执行
+    /// （在**任何**副作用之前 409）。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn c04_session_send_rejects_foreign_host_before_any_side_effect() {
+        let fake = FakeInjector::ok();
+        // 夹具已下发稳定 `test-host-stable`（见 `inject_state_full` 的 host_source）。
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "c04-dev", "手机C04");
+        let app = router(state);
+
+        // 外来主机：409 host_changed（先于会话查找与注入）。
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-dev"),
+                Some(
+                    r#"{"sessionId":"sess_c04","text":"旧页面的确认","expectedHostId":"other-host"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 409, "外来主机必须 409");
+        assert!(fake.recorded().is_empty(), "外来主机的确认不得产生任何注入");
+
+        // 同主机：主机门放行（后续 404/200 取决于夹具会话，均可接受）。
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-dev"),
+                Some(
+                    r#"{"sessionId":"sess_c04","text":"同主机的确认","expectedHostId":"test-host-stable"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 409, "同主机不得被主机门拒绝");
+    }
+
+    /// **C04 / R05**：未携带 `expectedHostId` 的旧客户端不被主机门拒绝。
+    #[tokio::test]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
+    )]
+    async fn c04_session_send_without_host_id_keeps_legacy_behaviour() {
+        let fake = FakeInjector::ok();
+        let state = inject_state(fake.clone());
+        persist_named_device(&state, "c04-legacy", "手机C04旧");
+        let app = router(state);
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-send",
+                Some("mam_device=c04-legacy"),
+                Some(r#"{"sessionId":"sess_c04_legacy","text":"旧客户端"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 409, "未带主机身份不得被主机门拒绝");
     }
 
     /// **签名开关开**（2026-10-05 用户裁决的另一半）：settings KV
@@ -9917,7 +10075,18 @@ mod tests {
             // 照常投递；「在场即拒」的用例就地建 state 覆盖为假体（见 mode_switch_* 用例）
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe,
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source,
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -10966,7 +11135,18 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: script.probe(),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -15875,7 +16055,18 @@ mod tests {
             // 本用例只验控制类注入守卫（对话框在场即拒）——问答阶段机的屏读缝
             // 缺省「读不到屏」（该用例不走问答路径）
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -16371,7 +16562,18 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe,
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -16439,7 +16641,18 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -16537,7 +16750,18 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             dialog_probe,
             screen_probe,
-            host_source: Box::new(|| serde_json::Value::Null),
+            // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
+            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            host_source: Box::new(|| {
+                serde_json::json!({
+                    "host": {
+                        "hostId": "test-host-stable",
+                        "name": "test-host",
+                        "platform": "macos",
+                        "version": "0.0.0-test",
+                    }
+                })
+            }),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),

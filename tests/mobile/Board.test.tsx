@@ -72,7 +72,7 @@ function chipSession(
 function okHost(enabledTools: string[]): Response {
   return new Response(
     JSON.stringify({
-      host: { name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
+      host: { hostId: "board-test-host", name: "JARVIS-Mac", platform: "macos", version: "0.4.1" },
       enabledTools,
       installedTools: ["claude", "codex", "kimi", "opencode"],
     }),
@@ -684,7 +684,12 @@ describe("Board 页头品牌行", () => {
       if (url === "/m/api/v1/host") {
         return new Response(
           JSON.stringify({
-            host: { name: "JARVIS-Win", platform: "windows", version: "0.4.1" },
+            host: {
+              hostId: "board-test-host",
+              name: "JARVIS-Win",
+              platform: "windows",
+              version: "0.4.1",
+            },
             enabledTools: ["claude"],
             installedTools: ["claude", "codex", "kimi", "opencode"],
           }),
@@ -1941,8 +1946,8 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
 // 偏好真实写入 localStorage（key = tuvis.mobile.board-prefs.v1），因此每条用例前
 // 由上方的全局 beforeEach 清空；主机指纹由 okHost 的 JARVIS-Mac|macos 决定。
 describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => {
-  // okHost 固定返回 JARVIS-Mac|macos；当前主机槽位
-  const PREFS_KEY = boardPreferencesStorageKey("JARVIS-Mac|macos");
+  // okHost 固定返回 hostId=board-test-host；当前主机槽位
+  const PREFS_KEY = boardPreferencesStorageKey("board-test-host");
   const OTHER_PREFS_KEY = boardPreferencesStorageKey("OTHER-Mac|macos");
 
   const A = chipSession({
@@ -2073,7 +2078,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await advance(0);
     let stored = storedPreferences();
     expect(stored?.version).toBe(1);
-    expect(stored?.hostFingerprint).toBe("JARVIS-Mac|macos");
+    expect(stored?.hostFingerprint).toBe("board-test-host");
     expect(stored?.view).toEqual({ sort: "project", density: "full" });
 
     fireEvent.click(screen.getByTestId("board-density-compact"));
@@ -2296,7 +2301,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       view: { sort: string };
       pinned: Record<string, number>;
     };
-    expect(own.hostFingerprint).toBe("JARVIS-Mac|macos");
+    expect(own.hostFingerprint).toBe("board-test-host");
     expect(own.view.sort).toBe("project");
     expect(own.pinned).toHaveProperty("codex:b");
   });
@@ -2306,7 +2311,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       PREFS_KEY,
       JSON.stringify({
         version: 1,
-        hostFingerprint: "JARVIS-Mac|macos",
+        hostFingerprint: "board-test-host",
         view: { sort: "status", density: "compact" },
         pinned: { "codex:b": 42 },
         projectOrder: ["/other/alpha"],
@@ -2327,7 +2332,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("/host 晚到不吞早动作：早改字段覆盖磁盘值，未改字段继续吃磁盘记录", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "status", density: "compact" },
       pinned: { "codex:b": 42 },
       projectOrder: ["/other/alpha"],
@@ -2374,7 +2379,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：/host 晚到以磁盘记录为底重放早动作——不覆盖已存置顶，隐藏项目组保留原槽位", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: { "claude:p1": 1000, "codex:p2": 2000 },
       projectOrder: ["/proj/x", "/proj/p2", "/proj/z"],
@@ -2473,7 +2478,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：早动作只改排序/密度时，置顶与组序仍来自磁盘记录", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: { "codex:b": 42 },
       projectOrder: ["/other/alpha"],
@@ -2519,7 +2524,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：无早动作时 /host 装载照常应用磁盘记录，不额外写盘", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "status", density: "compact" },
       pinned: { "codex:b": 42 },
       projectOrder: ["/other/alpha"],
@@ -2549,7 +2554,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：早动作置顶再取消同一会话，重放按目标态最终取消（不因磁盘已置顶而复活）", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: { "claude:a": 1000 },
       projectOrder: [],
@@ -2592,7 +2597,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：磁盘已置顶 A、早视图显示未置顶，点一次应为置顶；早动作 at 决定置顶区顺序", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: { "claude:a": 1000 },
       projectOrder: [],
@@ -2638,7 +2643,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("F08：移组重放按动作时方位，不按合并后下标推断——磁盘已是 [Z,X] 时保持 [Z,X]", async () => {
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: {},
       projectOrder: ["/proj/z", "/proj/x"],
@@ -2694,7 +2699,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     // 首次使用、磁盘无组序：早动作必须把整个可见组顺序纳入重放，不能只剩 moved/target
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: {},
       projectOrder: [],
@@ -2758,7 +2763,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     // 磁盘组序 [X,H,Y,Z]；H 组当前无会话（不在可见快照），Y 组稍后被工具筛选隐藏。
     const stored = JSON.stringify({
       version: 1,
-      hostFingerprint: "JARVIS-Mac|macos",
+      hostFingerprint: "board-test-host",
       view: { sort: "time", density: "full" },
       pinned: {},
       projectOrder: ["/proj/x", "/proj/h", "/proj/y", "/proj/z"],

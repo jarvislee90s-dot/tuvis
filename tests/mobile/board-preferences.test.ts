@@ -144,7 +144,7 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
   };
 }
 
-const HOST = "JARVIS-Mac|macos";
+const HOST = "host-jarvis-mac-a1b2";
 const OTHER_HOST = "OTHER-Mac|macos";
 const HOST_SLOT = boardPreferencesStorageKey(HOST);
 const OTHER_SLOT = boardPreferencesStorageKey(OTHER_HOST);
@@ -167,16 +167,42 @@ describe("board-preferences 版本化载荷与存储", () => {
   });
 
   it("槽位键按主机指纹隔离且可逆（encodeURIComponent 保护 | 等字符）", () => {
-    expect(HOST_SLOT).toBe("tuvis.mobile.board-prefs.v1:JARVIS-Mac%7Cmacos");
+    expect(HOST_SLOT).toBe(`tuvis.mobile.board-prefs.v1:${encodeURIComponent(HOST)}`);
     expect(OTHER_SLOT).not.toBe(HOST_SLOT);
     expect(decodeURIComponent(HOST_SLOT.split(":").slice(1).join(":"))).toBe(HOST);
   });
 
-  it("主机指纹 = name|platform（bootId 不参与，重启不换隔离域）", () => {
-    expect(boardHostFingerprint({ name: "JARVIS-Mac", platform: "macos" })).toBe(
-      "JARVIS-Mac|macos"
+  // **C04 / R05（架构师方案 A）**：指纹**只认** hostId，不再回退 name|platform。
+  // 旧契约（同名同平台可当同一台主机）会直接违反「B Session 不写 A 槽位」。
+  it("主机指纹 = 稳定 hostId；缺失即未确认（绝不回退 name|platform）", () => {
+    expect(boardHostFingerprint({ hostId: "host-a", name: "JARVIS-Mac", platform: "macos" })).toBe(
+      "host-a"
     );
-    expect(boardHostFingerprint({ name: "WIN-BOX", platform: "windows" })).toBe("WIN-BOX|windows");
+    // 同名同平台、不同 hostId → 不同主机
+    expect(boardHostFingerprint({ hostId: "host-b", name: "JARVIS-Mac", platform: "macos" })).toBe(
+      "host-b"
+    );
+    // 同 hostId、改名/换 bootId → 仍是同一台
+    expect(boardHostFingerprint({ hostId: "host-a", name: "RENAMED", platform: "linux" })).toBe(
+      "host-a"
+    );
+    // 缺失/空/空白 → 未确认
+    expect(boardHostFingerprint({ name: "JARVIS-Mac", platform: "macos" })).toBe("");
+    expect(boardHostFingerprint({ hostId: null, name: "JARVIS-Mac", platform: "macos" })).toBe("");
+    expect(boardHostFingerprint({ hostId: "   ", name: "JARVIS-Mac", platform: "macos" })).toBe("");
+  });
+
+  it("C04：空指纹不得写偏好槽位（零落盘）", () => {
+    const storage = memoryStorage();
+    expect(
+      saveBoardPreferences(
+        "",
+        { ...createDefaultBoardPreferences(""), hostFingerprint: "" },
+        storage
+      )
+    ).toBe(false);
+    expect(boardPreferencesStorageKey("")).not.toContain("undefined");
+    expect(storage.length).toBe(0);
   });
 
   it("F05 修复轮 1：host.name/platform 必须非空才确认身份", () => {
