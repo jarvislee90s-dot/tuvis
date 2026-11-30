@@ -1600,9 +1600,25 @@ export function TerminalSessionOptions({
     setBusy(true);
     const outcomes: SessionOptionWriteOutcome[] = [];
     try {
+      // **C08 / R10**：发第一个写之前先**权威重读**一次，用重读结果做组合基线。
+      //
+      // 旧实现直接用内存里的 `view`（最近一次 GET/投影）拼请求：面板打开期间若
+      // 宿主侧已被别的入口改动（ModeBar / 另一标签页 / 终端手改），本次写会以
+      // **旧基线 + 新目标**拼出一个组合，并且循环里每个 change 各自 POST 一次，
+      // 中途失败后后续 change 仍沿同一旧 `view` 继续。
+      //
+      // 重读失败不阻断本次写入（沿用原视图），但成功时以新视图为准：这样
+      // 「只改强度」不会把旧的模型/提供方一起写回去。
+      let baseline: SessionModeView | null = view;
+      try {
+        const fresh = await fetchSessionMode(requestSession);
+        if (isPairingEpochCurrent(pairingEpochAtStart)) baseline = fresh;
+      } catch {
+        /* 重读失败：沿用原视图（与旧行为一致，不因重读失败而拒绝用户操作） */
+      }
       for (const change of changes) {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
-        const group = (view?.groups ?? []).find(
+        const group = (baseline?.groups ?? []).find(
           (candidate: ModeGroupView) => candidate.id === change.key
         );
         if (group === undefined) {

@@ -1705,3 +1705,41 @@ describe("SessionOptions：320px 输入区", () => {
     expect(mutating).toEqual([]);
   });
 });
+
+// ==== C08 / R10：组合写入必须用写前端权威重读的基线 =====
+describe("C08：会话选项写前重读", () => {
+  it("面板打开后宿主被别处改动：只改强度时不得把旧模型一起写回去", async () => {
+    let modeGets = 0;
+    const switchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json({ status: "key_sent", verified: true, hint: "已切换" });
+      }
+      if (url.includes("/session-mode")) {
+        modeGets += 1;
+        // 首次读到 plan；之后宿主已被别处改成 default（用户没在这个面板里改模式）。
+        return json(codexView({ modeCurrent: modeGets === 1 ? "plan" : "default" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    expect(await screen.findByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+
+    // 只改权限（不碰模式）。
+    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const select = within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "readOnly" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    await waitFor(() => expect(switchBodies.length).toBeGreaterThan(0));
+    // 关键：写出去的请求里不得出现「旧模式 plan」——那会把宿主的 default 覆盖回去。
+    for (const body of switchBodies) {
+      expect(JSON.stringify(body)).not.toContain('"mode"');
+    }
+  });
+});

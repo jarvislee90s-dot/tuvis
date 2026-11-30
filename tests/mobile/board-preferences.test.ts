@@ -135,6 +135,9 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
     setItem: (key, value) => {
       values.set(key, value);
     },
+    removeItem: (key) => {
+      values.delete(key);
+    },
     get length() {
       return values.size;
     },
@@ -145,7 +148,7 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
 }
 
 const HOST = "host-jarvis-mac-a1b2";
-const OTHER_HOST = "OTHER-Mac|macos";
+const OTHER_HOST = "host-other-box";
 const HOST_SLOT = boardPreferencesStorageKey(HOST);
 const OTHER_SLOT = boardPreferencesStorageKey(OTHER_HOST);
 
