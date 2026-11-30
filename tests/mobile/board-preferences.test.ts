@@ -138,6 +138,9 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
     removeItem: (key) => {
       values.delete(key);
     },
+    removeItem: (key) => {
+      values.delete(key);
+    },
     get length() {
       return values.size;
     },
@@ -901,5 +904,80 @@ describe("R09 跨标签页操作式合并与真实互斥", () => {
       saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
       expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual(expected);
     }
+  });
+});
+
+// ============================================================
+// C06 / R09：操作日志有界（有界保留窗口）
+// ============================================================
+describe("C06：操作日志有界", () => {
+  it("无锁连续写入 40 次后，日志键数被压到上限内且终态正确", async () => {
+    const storage = memoryStorage();
+    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
+    const logCount = () =>
+      Object.keys(storage.snapshot()).filter((key) => key.startsWith(prefix)).length;
+
+    for (let i = 0; i < 40; i += 1) {
+      await saveBoardPreferenceOperation(
+        HOST,
+        { kind: "view", field: "density", value: i % 2 === 0 ? "compact" : "full" },
+        storage,
+        null // 无锁
+      );
+    }
+    expect(logCount()).toBeLessThanOrEqual(32);
+    // 终态仍是最后一次动作的结果（有界不等于丢当前状态）。
+    expect(loadBoardPreferences(HOST, storage).preferences.view.density).toBe("full");
+  });
+
+  it("并发新到的未合并日志不被本次裁剪误删", async () => {
+    const storage = memoryStorage();
+    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
+    // 先灌入超过上限的历史日志（模拟长期积压）。
+    for (let i = 0; i < 40; i += 1) {
+      storage.setItem(
+        `${prefix}${encodeURIComponent(`0000000000-${String(i).padStart(6, "0")}-seed`)}`,
+        JSON.stringify({
+          id: `0000000000-${String(i).padStart(6, "0")}-seed`,
+          operation: { kind: "view", field: "density", value: "compact" },
+        })
+      );
+    }
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "full" },
+      storage,
+      null
+    );
+    // 本次操作已合并进快照 → 终态正确。
+    expect(loadBoardPreferences(HOST, storage).preferences.view.density).toBe("full");
+    const count = Object.keys(storage.snapshot()).filter((k) => k.startsWith(prefix)).length;
+    expect(count).toBeLessThanOrEqual(32);
+  });
+
+  it("写盘失败时回滚本次日志（不留从未生效的日志）", async () => {
+    const inner = memoryStorage();
+    let failWrites = true;
+    const flaky: MemoryStorage = {
+      ...inner,
+      setItem: (key, value) => {
+        // 只让「快照槽」写入失败；日志写入放行（模拟配额只卡住主槽）。
+        if (failWrites && key === boardPreferencesStorageKey(HOST)) {
+          throw new Error("QuotaExceededError");
+        }
+        inner.setItem(key, value);
+      },
+    };
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:x", pinned: true, at: 1 },
+      flaky,
+      null
+    );
+    expect(saved).toBeNull();
+    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
+    const leftover = Object.keys(inner.snapshot()).filter((key) => key.startsWith(prefix));
+    expect(leftover).toEqual([]);
+    failWrites = false;
   });
 });

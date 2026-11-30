@@ -2692,7 +2692,8 @@
       "collapseProjectAria": "收起项目 {{project}}",
       "expandProjectAria": "展开项目 {{project}}",
       "confirmCloseCli": "关闭桌面终端？该会话将进入历史归档",
-      "confirmArchiveApp": "归档该会话？等同在桌面端叉掉：将从手机看板隐藏且不再自动回归，可从历史页移回"
+      "confirmArchiveApp": "归档该会话？等同在桌面端叉掉：将从手机看板隐藏且不再自动回归，可从历史页移回",
+      "prefsSaveError": "看板偏好未能保存，仅本次生效，刷新后可能丢失"
     },
     "bookmark": {
       "add": "书签",

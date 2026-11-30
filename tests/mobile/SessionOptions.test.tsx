@@ -1732,7 +1732,9 @@ describe("C08：会话选项写前重读", () => {
     // 只改权限（不碰模式）。
     fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
     const sheet = await screen.findByTestId("session-options-sheet");
-    const select = within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement;
+    const select = within(sheet).getByTestId(
+      "session-option-select-permission"
+    ) as HTMLSelectElement;
     fireEvent.change(select, { target: { value: "readOnly" } });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
 

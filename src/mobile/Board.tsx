@@ -263,6 +263,10 @@ export default function Board({
 }: BoardProps) {
   const [data, setData] = useState<SessionsResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
+  /** **C06 / R09**：偏好**尚未保存**（存储不可用 / 配额满 / 外机槽位）。
+   *  粘性：后续某次成功**不**清除它——早前那次失败的操作已不在磁盘上，
+   *  清除提示等于「显示已保存而刷新丢失」。只在本机身份重置/重挂载时清。 */
+  const [prefsSaveError, setPrefsSaveError] = useState(false);
   // SSE 已降级（连续 2 次失败）：单向闩——置位后由轮询 effect 接管数据拉取；
   // 不做「轮询期间试回 SSE」（YAGNI，M3 不要求；服务端恢复后刷新页面即重连）
   const [degraded, setDegraded] = useState(false);
@@ -461,9 +465,12 @@ export default function Board({
       const fingerprint = persistFingerprintRef.current;
       if (fingerprint !== null && operations !== undefined) {
         for (const operation of operations) {
-          void saveBoardPreferenceOperation(fingerprint, operation).catch(() => {
-            // 存储/锁不可用时保留本页内存态；不得退化成陈旧全量覆盖。
-          });
+          // 存储/锁不可用时保留本页内存态；但**必须**让失败可见。
+          void saveBoardPreferenceOperation(fingerprint, operation)
+            .then((saved) => {
+              if (saved === null) setPrefsSaveError(true);
+            })
+            .catch(() => setPrefsSaveError(true));
         }
       }
     },
@@ -978,7 +985,11 @@ export default function Board({
             // 早动作同样逐操作合并；即使另一标签页刚写过，也不得全量覆盖。
             if (hadEarlyActions && loaded.canPersist) {
               for (const operation of earlyWrites) {
-                void saveBoardPreferenceOperation(fingerprint, operation).catch(() => {});
+                void saveBoardPreferenceOperation(fingerprint, operation)
+                  .then((saved) => {
+                    if (saved === null) setPrefsSaveError(true);
+                  })
+                  .catch(() => setPrefsSaveError(true));
               }
             }
           }
@@ -1914,6 +1925,16 @@ export default function Board({
       {loadError && (
         <p className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
           {i18n.t("mobile.board.loadError")}
+        </p>
+      )}
+      {/* C06：偏好未保存的内联常驻提示（不用 toast——自动消失后用户会以为已保存） */}
+      {prefsSaveError && (
+        <p
+          role="status"
+          data-testid="board-prefs-save-failed"
+          className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.board.prefsSaveError")}
         </p>
       )}
 

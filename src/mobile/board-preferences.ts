@@ -48,6 +48,9 @@ export interface BoardPreferences {
 export interface BoardPreferencesStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  /** **C06 / R09**：删除单条记录（压缩超限的已合并日志用）。
+   *  可选：精简 test stub 不实现时，压缩静默跳过（不抛不崩）。 */
+  removeItem?(key: string): void;
   /** localStorage 的枚举能力：无 Web Locks 时是追加日志恢复的必要条件。 */
   readonly length?: number;
   key?(index: number): string | null;
@@ -131,13 +134,25 @@ interface BoardPreferenceOperationRecord {
   operation: BoardPreferenceOperation;
 }
 
+/** **C06 / R09**：已合并操作日志的保留上限（有界窗口）。
+ *
+ * 为什么不是「落盘就清空」：在局域网明文 HTTP 下浏览器**没有 Web Locks**
+ * （`navigator.locks` 仅 Secure Context 可用），此时操作日志是跨标签页
+ * 「陈旧快照覆盖后仍能复活操作」的唯一恢复机制。清空会直接破坏那条不变量
+ * （既有两条测试守着它）。保留最近 N 条即可让日志有界且不丢近期恢复能力。
+ *
+ * N 的取值：真实跨标签写窗口只有毫秒级 1–2 次操作，32 是宽裕上界。 */
+const MAX_APPLIED_OPERATION_LOG = 32;
+
 let operationSequence = 0;
 
 function nextBoardPreferenceOperationId(): string {
   operationSequence += 1;
-  return `${Date.now().toString(36)}-${operationSequence.toString(36)}-${Math.random()
+  // 定长补零：否则同一毫秒内第 36 条（"10"）在字典序里会排在第 2 条（"2"）之前，
+  // 压缩按 id 排序时就会误删最新日志。
+  return `${Date.now().toString(36).padStart(10, "0")}-${operationSequence
     .toString(36)
-    .slice(2, 10)}`;
+    .padStart(6, "0")}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function operationLogPrefix(fingerprint: string): string {
@@ -238,7 +253,8 @@ function readOperationLog(
   } catch {
     return [];
   }
-  return records.sort((a, b) => a.id.localeCompare(b.id));
+  // ASCII 码位比较（不用 localeCompare：受区域设置影响，可能给非字典序）。
+  return records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /**
@@ -261,9 +277,11 @@ export async function saveBoardPreferenceOperation(
   if (!lockManager && !canAppendLog) return null;
   return enqueuePreferenceWrite(fingerprint, async () => {
     const write = () => {
+      // 本次操作的日志 id（回滚与裁剪都要按它定位）。
+      const operationId = nextBoardPreferenceOperationId();
       if (canAppendLog) {
         const recorded = appendOperationLog(fingerprint, store, {
-          id: nextBoardPreferenceOperationId(),
+          id: operationId,
           operation,
         });
         if (!recorded) return null;
@@ -275,14 +293,44 @@ export async function saveBoardPreferenceOperation(
       const next = canAppendLog
         ? loaded.preferences
         : applyBoardPreferenceOperation(loaded.preferences, operation);
-      return writeBoardPreferences(
+      const wrote = writeBoardPreferences(
         fingerprint,
         next,
         store,
         canAppendLog ? loaded.appliedOperationIds : undefined
-      )
-        ? next
-        : null;
+      );
+      if (!wrote) {
+        // **C06 / R09**：写盘失败必须**回滚**本次刚追加的日志，否则会留下
+        // 一条「从未生效」的日志，下轮重放时把用户没做的操作补上去。
+        if (canAppendLog && typeof store.removeItem === "function") {
+          try {
+            store.removeItem(
+              `${operationLogPrefix(fingerprint)}${encodeURIComponent(operationId)}`
+            );
+          } catch {
+            /* 回滚失败：日志仍在，下轮仍会尝试；不在此处静默吞掉写盘失败 */
+          }
+        }
+        return null;
+      }
+      // **C06 / R09 有界窗口**：落盘成功后才裁剪——只裁**本次已合并**的记录里
+      // 最旧的那些超出上限的部分（绝不重扫，避免删掉并发新到、未进本次名单的日志）。
+      if (canAppendLog && typeof store.removeItem === "function") {
+        const excess = loaded.appliedOperationIds.length + 1 - MAX_APPLIED_OPERATION_LOG;
+        if (excess > 0) {
+          const trimmable = [...loaded.appliedOperationIds, operationId].sort((a, b) =>
+            a < b ? -1 : a > b ? 1 : 0
+          );
+          for (const id of trimmable.slice(0, excess)) {
+            try {
+              store.removeItem(`${operationLogPrefix(fingerprint)}${encodeURIComponent(id)}`);
+            } catch {
+              break;
+            }
+          }
+        }
+      }
+      return next;
     };
     if (lockManager) {
       return lockManager.request(
