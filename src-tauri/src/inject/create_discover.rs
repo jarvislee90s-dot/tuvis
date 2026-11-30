@@ -69,6 +69,28 @@ pub fn discover_new_session(
     }
 }
 
+/// **C05 / R08**：起窗前既有会话 id 快照（用于物化归属的基线排除）。
+///
+/// 为什么不另写一套扫描：四个 `discover_*` 已经实现了「按工具定位 + 目录归一匹配」
+/// 的全部规则。基线只需要同一套规则的**全集**，因此传一个极早的 `since`
+/// （`UNIX_EPOCH`）复用它们——不引入第二份路径约定，也就不会两边漂移。
+///
+/// 返回 `Err(reason)` 的唯一情形是「数据根存在但读不出来」：
+/// - 根/目录/库尚不存在（新装工具）→ `Ok(empty)`，那是正常状态不是错误；
+/// - 根存在却读失败（权限/损坏）→ `Err`，调用方必须 fail-closed，不得进入 `done` 判定。
+pub fn snapshot_existing_session_ids(
+    tool: &str,
+    store_root: &Path,
+    dir: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    // 数据根不存在 = 该工具尚未产生任何会话。
+    if !store_root.exists() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let all = discover_new_session(tool, store_root, SystemTime::UNIX_EPOCH, dir);
+    Ok(all.into_iter().collect())
+}
+
 /// mtime 读取（不存在/读不到 → None）
 fn mtime_of(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()

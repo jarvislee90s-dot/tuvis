@@ -11198,6 +11198,26 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
     // 注入；since 晚于落盘会整轮 miss。confirm 戳是最终判据，since 取宽不假阳）
     let since = std::time::SystemTime::now();
+    // **C05 / R08**：起窗前把「该目录下已存在的会话」拍成基线。
+    //
+    // 只靠「目录 + mtime>since + 首句尾戳」无法排除同目录的旧会话 A：A 若仍在运行、
+    // 继续写日志，它的 mtime 会晚于 since，首句又恰好同文（默认首句就是 "hi"），
+    // 就会被误认成本次物化结果 → 写错 `done(A)`。
+    //
+    // 失败语义：读不出来 = 无基线证据 → 记 `None`，后面**不进入 done 判定**，
+    // 按待核对收口（计划要求「证据不齐保持待核对」）。
+    let baseline: Option<std::collections::HashSet<String>> =
+        match (hub.baseline_sessions)(&run.tool, &run.dir) {
+            Ok(ids) => Some(ids),
+            Err(reason) => {
+                log::warn!(
+                    "create: 起窗前会话基线不可得（{} @ {}）：{reason}",
+                    run.tool,
+                    run.dir
+                );
+                None
+            }
+        };
     // ---- 1. opening_terminal ----
     hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
     let spec = crate::inject::resume::build_create_spawn_spec(
@@ -11365,8 +11385,29 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     for _ in 0..crate::inject::create::MATERIALIZE_MAX_ROUNDS {
         (hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
         let candidates = (hub.discoverer)(&run.tool, since, &run.dir);
-        for sid in candidates {
-            if (st.confirm_probe)(&run.tool, &sid, &stamp) {
+        // C05：先排除基线内（起窗前就已存在）的会话，再要求尾戳命中。
+        let baseline = baseline.as_ref();
+        let matched: Vec<String> = candidates
+            .into_iter()
+            .filter(|sid| baseline.is_none_or(|seen| !seen.contains(sid)))
+            .filter(|sid| (st.confirm_probe)(&run.tool, sid, &stamp))
+            .collect();
+        if matched.len() > 1 {
+            // 同一轮出现多个都命中尾戳的新候选 = 归属不唯一，绝不盲选第一个。
+            fail_create_task(
+                &st,
+                &run,
+                "materialize_ambiguous",
+                "同目录出现多个匹配的新会话，结果待核对——请返回看板手动核对".to_string(),
+                true,
+                None,
+                true,
+            );
+            return;
+        }
+        // 至多一个（>1 已在上面按歧义收口），因此这里不是循环而是单选。
+        if let Some(sid) = matched.into_iter().next() {
+            {
                 hub.update(task_id, |t| {
                     t.phase = "done".to_string();
                     t.session_id = Some(sid.clone());

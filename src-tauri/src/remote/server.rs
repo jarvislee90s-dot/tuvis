@@ -402,6 +402,17 @@ pub type ScreenProbeFn = dyn Fn(&str, u32) -> Option<Vec<String>> + Send + Sync;
 /// `create_store_root` 推导）；测试注入 tempdir/脚本化假体。
 pub type CreateDiscoverFn = dyn Fn(&str, std::time::SystemTime, &str) -> Vec<String> + Send + Sync;
 
+/// **C05 / R08**：起窗前「该 (tool, dir) 下已存在的会话 id」快照缝。
+///
+/// 用途：物化归属排除「本次创建开始之前就已经存在」的旧会话。旧实现只靠
+/// 「目录 + mtime>since + 首句尾戳」，同目录的旧会话 A 只要在请求开始后有
+/// mtime 更新（例如它仍在运行、继续写日志），就会被误认成本次物化结果。
+///
+/// `Err(reason)` = 已存在但读不出来（fail-closed：调用方不得进入 `done` 判定）；
+/// `Ok(empty)` = 该目录/库尚不存在（新装工具的正常情形，不是错误）。
+pub type CreateBaselineFn =
+    dyn Fn(&str, &str) -> Result<std::collections::HashSet<String>, String> + Send + Sync;
+
 /// TUI pid 锚定缝类型（C6）：参数 = (tool, 目标目录)。生产 =
 /// `create::find_tui_pid`（30s 轮询，真实 sysinfo 扫描）；测试注入即时
 /// Ok(pid)/Err 假体——真实轮询含 1.2s 步距睡眠，不缝则全链端点测试必烧 30s。
@@ -444,6 +455,8 @@ pub struct CreateTaskHub {
     pub next_id: std::sync::atomic::AtomicU64,
     /// 物化发现缝（生产 = discover_new_session + 真实家目录；测试 = tempdir/脚本假体）
     pub discoverer: Box<CreateDiscoverFn>,
+    /// **C05 / R08**：起窗前既有会话快照（生产 = 真实数据根扫描；测试缺省空集）
+    pub baseline_sessions: Box<CreateBaselineFn>,
     /// TUI pid 锚定缝（生产 = find_tui_pid 30s；测试 = 即时假体）
     pub pid_finder: Box<CreatePidFindFn>,
     /// 工具安装探测缝（C6 工具门第三道）：生产 = `create::tool_installed`（PATH
@@ -476,6 +489,16 @@ impl CreateTaskHub {
                 };
                 crate::inject::create_discover::discover_new_session(tool, &root, since, dir)
             }),
+            baseline_sessions: Box::new(|tool, dir| {
+                let Some(home) = dirs::home_dir() else {
+                    return Err("无法定位用户目录".to_string());
+                };
+                let Some(root) = crate::inject::create_discover::create_store_root(tool, &home)
+                else {
+                    return Ok(std::collections::HashSet::new());
+                };
+                crate::inject::create_discover::snapshot_existing_session_ids(tool, &root, dir)
+            }),
             pid_finder: Box::new(|tool, dir| {
                 crate::inject::create::find_tui_pid(tool, dir, std::time::Duration::from_secs(30))
             }),
@@ -504,6 +527,8 @@ impl CreateTaskHub {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(0),
             discoverer,
+            // 测试缺省：空基线（既有用例的发现缝自带完整候选集）。
+            baseline_sessions: Box::new(|_, _| Ok(std::collections::HashSet::new())),
             pid_finder: Box::new(|_, _| Ok(4242)),
             tool_probe: Box::new(|_| true),
             pacer: Box::new(|_| {}),
@@ -19045,6 +19070,143 @@ mod tests {
         assert_eq!(r.status(), 400, "白名单外工具不入 create 域");
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["reasonCode"], "tool_unavailable", "{v}");
+    }
+
+    /// **C05 / R08**：同目录旧会话 A 即使 mtime 新鲜、首句同文，也不得被写成 `done(A)`。
+    ///
+    /// 基线（起窗前已存在的会话集合）必须把它排除，最终落「待核对」而不是 `done`。
+    #[tokio::test]
+    async fn c05_baseline_session_with_same_stamp_is_not_done() {
+        // 物化阶段需要真实存在的目标目录（管线会 cd 过去并起窗）。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-baseline");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 发现缝每轮都返回旧会话 A（同目录、首句同文、mtime 新鲜）。
+            vec!["sid-old-a".to_string()]
+        }));
+        // 起窗前的基线里已经有 A。
+        hub.baseline_sessions = Box::new(|_, _| {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert("sid-old-a".to_string());
+            Ok(seen)
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec![
+                    "Quick safety check: Is this a project you created or one you trust?".into(),
+                    "❯ No, exit".into(),
+                ],
+                vec!["Quick safety check".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+            ],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-base", "手机C05");
+        let app = router(state);
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-base"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-base",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_ne!(
+            t.session_id.as_deref(),
+            Some("sid-old-a"),
+            "基线内的旧会话绝不能被认成本次物化结果"
+        );
+        assert_eq!(t.phase, "failed", "无其他候选 → 待核对收口");
+        assert!(
+            t.uncertain,
+            "必须标记 uncertain（不是 done）；实际 detail={:?}",
+            t.detail
+        );
+    }
+
+    /// **C05 / R08**：同一轮出现多个命中尾戳的新候选时不得盲选，必须落待核对。
+    #[tokio::test]
+    async fn c05_ambiguous_candidates_are_not_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-ambiguous");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sid-new-1".to_string(), "sid-new-2".to_string()]
+        }));
+        // 空基线：两个都是「新的」，因此唯一性门必须生效。
+        hub.baseline_sessions = Box::new(|_, _| Ok(std::collections::HashSet::new()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            vec![
+                vec![
+                    "Quick safety check: Is this a project you created or one you trust?".into(),
+                    "❯ No, exit".into(),
+                ],
+                vec!["Quick safety check".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+                vec!["manual mode on · ? for shortcuts".into()],
+            ],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-amb", "手机C05歧义");
+        let app = router(state);
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-amb"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-amb",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "多候选歧义必须落待核对");
+        assert!(t.session_id.is_none(), "歧义时绝不得写 session_id");
+        assert!(t.uncertain, "必须标记 uncertain");
+        assert!(
+            t.detail.as_deref().is_some_and(|d| d.contains("待核对")),
+            "必须如实提示待核对：{:?}",
+            t.detail
+        );
     }
 
     /// ③ 全局单飞：合法 → 200 {taskId}；任务在飞（非终态，物化轮询被停）第二个
