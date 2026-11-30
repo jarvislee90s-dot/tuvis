@@ -491,7 +491,7 @@ impl CreateTaskHub {
             }),
             baseline_sessions: Box::new(|tool, dir| {
                 let Some(home) = dirs::home_dir() else {
-                    return Err("无法定位用户目录".to_string());
+                    return Err("home_dir_unavailable".to_string());
                 };
                 let Some(root) = crate::inject::create_discover::create_store_root(tool, &home)
                 else {
