@@ -81,7 +81,7 @@ zeroize = "1"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 # 0.33+ 移除了 RefreshKind::new()/ProcessRefreshKind::new()（改用 nothing()），
 # 0.32 没有 nothing()，故代码迁移必须与本次 bump 同批（见 PR 说明）。
-sysinfo = "0.39"
+sysinfo = "0.40"
 dirs = "7.0"
 log = "0.4"
 env_logger = "0.11"
@@ -90,7 +90,7 @@ once_cell = "1.19"
 # macOS Unix-domain peer identity (LOCAL_PEERPID / getpeereid / proc_pidpath) for
 # the OpenCode service-plugin bridge; already present transitively, declared direct.
 libc = "0.2"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 dashmap = "6"
 tokio = { version = "1", features = ["full"] }
 fs2 = "0.4"
@@ -107,7 +107,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # 0.10 本就存在于依赖树，升直依不新增传递项）
 sha2 = "0.11"
 tiktoken-rs = "=0.12.1"
-zip = "8"
+zip = "9"
 # dsh 会话日志为多帧拼接的 zstd 容器（M0 F1），解码用
 zstd = "0.14"
 tauri-plugin-dialog = "2"
@@ -138,17 +138,17 @@ wait-timeout = "0.2"
 # `SourceTz::Named` 的生产消费点清零 ⇒ 依赖与变体一并删除（回到「新增依赖仅 base64」）。
 # 契约 §3 的 export_save_bytes 以 base64 字符串收 PNG（GC 13 允许的第二项新依赖）：
 # 上游 rust-lang 维护、零传递依赖；宽松解码（data URL 前缀 / 折行）由本仓包一层
-base64 = "0.22"
+base64 = "0.23"
 # DSH 本机授权握手（T06）：Ed25519 签名/验签（挑战消息固定字段数组；插件侧用
 # Node 内置 crypto 同曲线对签）。MSRV 1.89 兼容（2.x 系 MSRV 远低于 1.89）；
 # 只用默认特性——SPKI DER 包皮用固定 12 字节 Ed25519 前缀手工封/拆（严格长度
 # 校验），不引 pkcs8/der 依赖链；种子生成走既有 rand = "0.10"。
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
 
 # ZCode 官方 relay terminal 连接（生产计划 T1.2）：只用客户端 connect_async；
 # TLS 固定 rustls + webpki 根（**禁止**关闭证书校验）。服务端 accept 能力只出现在
 # dev-dependency（本机 fake WS），生产依赖不引入 server feature。
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots", "stream"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots", "stream"] }
 
 # ZCode 官方桥接 WS 双路兜底（2026-11-04 Windows 实机取证：系统代理开着但隧道不通时
 # 直连官方可达）：relay 直连失败后读系统代理做 CONNECT 隧道兜底。hyper-util 的
@@ -184,8 +184,8 @@ windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSys
 
 # windows::core::implement 宏展开引用 ::windows_core 绝对路径（事件 handler 实现
 # 必需）；与 windows 0.62.2 同链路，仅使 crate 名可直接寻址，不改版本。
-windows-core = "0.62"
-winreg = "0.55"
+windows-core = "0.100"
+winreg = "0.56"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
@@ -211,4 +211,4 @@ http-body-util = "0.1"
 # codex_desktop_ipc 集成测试：start_paused 虚拟时间（RPC 超时用例不真等 15s）
 tokio = { version = "1", features = ["test-util"] }
 # ZCode T1.2 fake WS 服务端：仅测试侧 accept 握手（生产依赖只有 connect）
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "stream"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "stream"] }
