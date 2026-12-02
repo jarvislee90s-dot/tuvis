@@ -325,6 +325,7 @@ struct AdapterInner {
     ensure_lock: tokio::sync::Mutex<()>,
     owners: Mutex<OwnerRegistry>,
     mirrors: Mutex<HashMap<ThreadKey, ThreadMirror>>,
+    auto_relay_mirror_changes: tokio::sync::watch::Sender<u64>,
     /// Source/live 门禁共享事实（本批装配：hub 用同一份 `Arc<QuestionSkipLive>`
     /// 注入 adapter 与 ActionStore；未装配 = 所有权威事实 Unknown → 全部保守拒绝，
     /// 已知且健康的真实镜像必须存在正向路径，见 freeze 出口）。
@@ -839,7 +840,164 @@ impl Drop for FollowLease {
     }
 }
 
+/// C03：自动接力写边界的**单次镜像快照**。
+///
+/// 与 [`DesktopIpcAdapter::send_gate_snapshot`] 的差别：
+/// - stale 镜像按「不可确认」处理（旧快照不得放行自动接力）；
+/// - 在同一把 mirrors 锁内同时判定「期望前序是否仍是 relay tail」、未决审批/答题
+///   与可输入状态，避免两次读之间被新回合或新审批穿透。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayTailEvidence {
+    Unprovable,
+    Empty,
+    Terminal {
+        turn_id: String,
+        outcome: super::mirror::TurnOutcome,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoRelayGateSnapshot {
+    pub tail_evidence: RelayTailEvidence,
+    pub known: bool,
+    pub busy: bool,
+    pub pending: bool,
+    /// 当前 mirror 的 relay tail（None = 无可证回合）。
+    ///
+    /// `Some(None)`（入队时确认无在跑回合）的写前不变量 = 这里必须仍为 None；
+    /// check() 之后出现的新回合（即使已完成）不得被当作放行证据。
+    pub latest_tail: Option<String>,
+    /// 期望前序是否仍是当前 relay tail（expected 缺席时恒 false）。
+    pub predecessor_is_tail: bool,
+    /// 与 tail 和可输入状态来自同一份镜像的前序结果；不可证时为 Unknown。
+    pub predecessor_outcome: super::mirror::TurnOutcome,
+    /// 等待账本期间的镜像身份与版本；只用于判定快照是否仍有效。
+    pub mirror_lease: Option<super::types::OwnerLease>,
+    pub mirror_revision: Option<u64>,
+    pub mirror_build_generation: Option<u64>,
+}
+
+impl AutoRelayGateSnapshot {
+    fn unknown() -> Self {
+        Self {
+            tail_evidence: RelayTailEvidence::Unprovable,
+            known: false,
+            busy: true,
+            pending: true,
+            latest_tail: None,
+            predecessor_is_tail: false,
+            predecessor_outcome: super::mirror::TurnOutcome::Unknown,
+            mirror_lease: None,
+            mirror_revision: None,
+            mirror_build_generation: None,
+        }
+    }
+}
+
+pub(crate) struct AutoRelayFirstPoll {
+    inner: std::sync::Weak<AdapterInner>,
+    target: super::types::OwnerLease,
+    write_generation: u64,
+    plan: crate::services::codex_control::router::AutoRelayWritePlan,
+}
+
+impl AutoRelayFirstPoll {
+    pub(crate) fn subscribe_changes(
+        &self,
+    ) -> Option<(
+        tokio::sync::watch::Receiver<u64>,
+        tokio::sync::watch::Receiver<u64>,
+        tokio::sync::watch::Receiver<u64>,
+    )> {
+        let inner = self.inner.upgrade()?;
+        Some((
+            self.plan.store.subscribe_auto_relay_changes(),
+            inner.auto_relay_mirror_changes.subscribe(),
+            inner.remote_write_generation.subscribe(),
+        ))
+    }
+
+    pub(crate) fn poll(
+        &self,
+        validity: Option<&tokio::sync::watch::Receiver<bool>>,
+        deadline: Option<tokio::time::Instant>,
+        poll_io: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<Result<std::io::Result<usize>, String>> {
+        use std::task::Poll;
+        let Some(inner) = self.inner.upgrade() else {
+            return Poll::Ready(Err("owner_invalid".into()));
+        };
+        let adapter = DesktopIpcAdapter {
+            inner: inner.clone(),
+        };
+        let expected = self.plan.predecessor.as_ref().and_then(|id| id.as_deref());
+        let caps = adapter.current_caps();
+        let candidate = match inner.mirrors.try_lock() {
+            Ok(mirrors) => mirrors
+                .get(&self.plan.key)
+                .map(|mirror| {
+                    DesktopIpcAdapter::auto_relay_snapshot_from_mirror(mirror, caps, expected)
+                })
+                .unwrap_or_else(AutoRelayGateSnapshot::unknown),
+            Err(_) => AutoRelayGateSnapshot::unknown(),
+        };
+        let resume_check = self.plan.resumed_check(&candidate);
+        let result = self.plan.store.with_auto_relay_store_state(
+            &self.plan.key,
+            resume_check,
+            |(paused, resumed)| {
+                if let Some(reason) = self.plan.reject_reason(&candidate, paused, resumed) {
+                    return Poll::Ready(Err(reason.into()));
+                }
+                let Ok(mirrors) = inner.mirrors.try_lock() else {
+                    return Poll::Ready(Err("busy_before_write".into()));
+                };
+                let Ok(owners) = inner.owners.try_lock() else {
+                    return Poll::Ready(Err("owner_invalid".into()));
+                };
+                let Some(mirror) = mirrors.get(&self.plan.key) else {
+                    return Poll::Ready(Err("busy_before_write".into()));
+                };
+                let current =
+                    DesktopIpcAdapter::auto_relay_snapshot_from_mirror(mirror, caps, expected);
+                if current != candidate
+                    || current.mirror_lease.as_ref() != Some(&self.target)
+                    || !owners.is_current(&self.target)
+                {
+                    return Poll::Ready(Err("owner_invalid".into()));
+                }
+                if let Some(reason) = self.plan.reject_reason(&current, paused, resumed) {
+                    return Poll::Ready(Err(reason.into()));
+                }
+                if validity.is_some_and(|v| !*v.borrow() || v.has_changed().is_err()) {
+                    return Poll::Ready(Err("owner_invalid".into()));
+                }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return Poll::Ready(Err("front_budget_exhausted".into()));
+                }
+                inner
+                    .remote_write_generation
+                    .with_first_write(self.write_generation, || {
+                        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            Poll::Ready(Err("front_budget_exhausted".into()))
+                        } else {
+                            poll_io().map(Ok)
+                        }
+                    })
+                    .unwrap_or_else(|| Poll::Ready(Err("remote_stopped".into())))
+            },
+        );
+        result.unwrap_or_else(|_| Poll::Ready(Err("state_unknown".into())))
+    }
+}
+
 impl DesktopIpcAdapter {
+    fn notify_auto_relay_mirror_change(&self) {
+        self.inner
+            .auto_relay_mirror_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
     pub async fn acquire_following(
         &self,
         key: &ThreadKey,
@@ -1068,6 +1226,7 @@ impl DesktopIpcAdapter {
                 ensure_lock: tokio::sync::Mutex::new(()),
                 owners: Mutex::new(OwnerRegistry::default()),
                 mirrors: Mutex::new(HashMap::new()),
+                auto_relay_mirror_changes: tokio::sync::watch::channel(0).0,
                 question_skip_live: std::sync::OnceLock::new(),
                 question_display: std::sync::OnceLock::new(),
                 mirror_ledger: Arc::new(std::sync::Mutex::new(
@@ -6146,6 +6305,7 @@ impl DesktopIpcAdapter {
         // A4/T10：迟到清理按**世系限定**——只 stale 不再属于当前注册表绑定的
         // lease 的镜像；fresh current lease 的镜像（新 lease 先取 fresh revision
         // 的场景）不得被迟到清理踩掉。
+        let mut stale_any = false;
         {
             let mut mirrors = self.inner.mirrors.lock().await;
             let owners = self.inner.owners.lock().await;
@@ -6153,8 +6313,12 @@ impl DesktopIpcAdapter {
                 let still_current = mirror.lease().is_some_and(|lease| owners.is_current(lease));
                 if !still_current {
                     mirror.mark_stale();
+                    stale_any = true;
                 }
             }
+        }
+        if stale_any {
+            self.notify_auto_relay_mirror_change();
         }
         // Source/live（合同 §6 行 2）：连接世系变化（owners.reset 已原子撤销全部
         // proof）——换代后不保留可用 source，槽位同步打回 Unknown。
@@ -6374,6 +6538,7 @@ impl DesktopIpcAdapter {
             let f = self.inner.followings.lock().await;
             if !f.is_following(key) {
                 let removed = self.inner.mirrors.lock().await.remove(key);
+                self.notify_auto_relay_mirror_change();
                 drop(removed);
                 return Err(ProtocolError::StaleContext(
                     "unfollowed during discovery".into(),
@@ -6410,6 +6575,7 @@ impl DesktopIpcAdapter {
             };
             self.spawn_authority_revocations(pending);
             let removed = self.inner.mirrors.lock().await.remove(key);
+            self.notify_auto_relay_mirror_change();
             drop(removed);
             return Err(ProtocolError::StaleContext(
                 "unfollowed before declare".into(),
@@ -6449,6 +6615,7 @@ impl DesktopIpcAdapter {
             };
             self.spawn_authority_revocations(pending);
             let removed = self.inner.mirrors.lock().await.remove(key);
+            self.notify_auto_relay_mirror_change();
             drop(removed);
             return Err(ProtocolError::StaleContext(
                 "unfollowed around declare".into(),
@@ -6691,6 +6858,78 @@ impl DesktopIpcAdapter {
                 None => (false, false, false),
             },
             Err(_) => (false, true, true),
+        }
+    }
+
+    /// C03：自动接力写边界的单次镜像快照（含 stale 判定与前序 tail 对位）。
+    pub fn auto_relay_gate_snapshot(
+        &self,
+        key: &ThreadKey,
+        expected_turn_id: Option<&str>,
+    ) -> AutoRelayGateSnapshot {
+        let caps = self.current_caps();
+        match self.inner.mirrors.try_lock() {
+            Ok(mirrors) => mirrors
+                .get(key)
+                .map(|m| Self::auto_relay_snapshot_from_mirror(m, caps, expected_turn_id))
+                .unwrap_or_else(AutoRelayGateSnapshot::unknown),
+            Err(_) => AutoRelayGateSnapshot::unknown(),
+        }
+    }
+
+    fn auto_relay_snapshot_from_mirror(
+        m: &ThreadMirror,
+        caps: CapabilitySet,
+        expected_turn_id: Option<&str>,
+    ) -> AutoRelayGateSnapshot {
+        if m.is_stale() {
+            return AutoRelayGateSnapshot::unknown();
+        }
+        let p = m.project(caps);
+        let Some(state) = m.observation_state() else {
+            return AutoRelayGateSnapshot::unknown();
+        };
+        let Some(latest) = super::history_view::HistoryView::new(state).relay_tail() else {
+            return AutoRelayGateSnapshot::unknown();
+        };
+        let host_idle = state
+            .get("threadRuntimeStatus")
+            .and_then(|status| status.get("type"))
+            .and_then(Value::as_str)
+            == Some("idle");
+        let predecessor_is_tail = match expected_turn_id {
+            Some(expected) => latest == Some(expected),
+            None => false,
+        };
+        let tail_evidence = match latest {
+            None => RelayTailEvidence::Empty,
+            Some(turn_id) => match m.turn_outcome(turn_id) {
+                super::mirror::TurnOutcome::Unknown => RelayTailEvidence::Unprovable,
+                outcome => RelayTailEvidence::Terminal {
+                    turn_id: turn_id.to_owned(),
+                    outcome,
+                },
+            },
+        };
+        AutoRelayGateSnapshot {
+            tail_evidence,
+            known: true,
+            busy: !host_idle || matches!(p.runtime_status.as_str(), "active" | "unknown"),
+            // 展示投影会过滤无法识别的请求；写门只能接受原始列表明确为空。
+            pending: !state
+                .get("requests")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+                || !p.pending.is_empty(),
+            latest_tail: latest.map(str::to_owned),
+            predecessor_is_tail,
+            predecessor_outcome: expected_turn_id
+                .filter(|_| predecessor_is_tail)
+                .map(|id| m.turn_outcome(id))
+                .unwrap_or(super::mirror::TurnOutcome::Unknown),
+            mirror_lease: m.lease().cloned(),
+            mirror_revision: m.revision(),
+            mirror_build_generation: Some(m.build_generation()),
         }
     }
 
@@ -7071,6 +7310,7 @@ impl DesktopIpcAdapter {
         // 前先失效受影响 source（换代/移除后不保留可用 source）。
         self.invalidate_question_skip_source(key, LiveRefusal::Unknown);
         let removed = self.inner.mirrors.lock().await.remove(key);
+        self.notify_auto_relay_mirror_change();
         drop(removed); // Drop 释放字节账本占用
     }
 
@@ -7595,6 +7835,8 @@ impl DesktopIpcAdapter {
             Some(super::types::FrameWriteContext {
                 interaction_hook: Some(recheck),
                 admission: None,
+                auto_relay_write_plan: None,
+                relay_write_boundary: None,
             }),
             None,
             None,
@@ -8405,6 +8647,22 @@ impl DesktopIpcAdapter {
         });
         // Task7：调度准入伴随随帧进 writer（无伴随帧走旧 public request 逐字不变）。
         let frame_admission = write_context.as_ref().and_then(|c| c.admission.clone());
+        let auto_relay_first_poll = match write_context
+            .as_ref()
+            .and_then(|c| c.auto_relay_write_plan.clone())
+        {
+            Some(plan) if plan.key == target.key => Some(AutoRelayFirstPoll {
+                inner: Arc::downgrade(&self.inner),
+                target: target.clone(),
+                write_generation,
+                plan,
+            }),
+            Some(_) => return not_sent(&envelope_id, "owner_invalid"),
+            None => None,
+        };
+        let relay_write_boundary = write_context
+            .as_ref()
+            .and_then(|context| context.relay_write_boundary.clone());
         let request = RpcRequest {
             method: method.to_string(),
             params,
@@ -8422,8 +8680,17 @@ impl DesktopIpcAdapter {
             async_write_recheck,
             wire_text,
         };
-        if let Some(admission) = frame_admission {
-            conn.request_with_admission(request, admission).await
+        if frame_admission.is_some()
+            || auto_relay_first_poll.is_some()
+            || relay_write_boundary.is_some()
+        {
+            conn.request_with_admission(
+                request,
+                frame_admission,
+                auto_relay_first_poll,
+                relay_write_boundary,
+            )
+            .await
         } else {
             conn.request(request).await
         }
@@ -9252,6 +9519,7 @@ async fn handle_state_changed(
                     let _ = live.finish_source_change(update, Err(LiveRefusal::Busy));
                 }
                 drop(mirrors);
+                adapter.notify_auto_relay_mirror_change();
                 adapter.invalidate_body_observation();
                 drop(producer.take());
                 publish_projection(adapter, &key).await;
@@ -9340,7 +9608,8 @@ async fn handle_state_changed(
         if budget_refused {
             trackers.clear();
         }
-        match mirror.apply(&lease, change) {
+        let apply_result = mirror.apply(&lease, change);
+        match apply_result {
             Ok(eff) => {
                 if eff.changed {
                     if let (Some(id), Some(revision), Some(state)) = (
@@ -9462,6 +9731,9 @@ async fn handle_state_changed(
         if let Some((projection, _)) = fresh.as_mut() {
             adapter.overlay_question_display_locked(&key, Some(mirror), projection);
         }
+    }
+    if fresh.is_some() || need_recover {
+        adapter.notify_auto_relay_mirror_change();
     }
     if need_recover {
         if estimate_followed {
@@ -9917,6 +10189,9 @@ async fn handle_client_status_changed(adapter: &DesktopIpcAdapter, frame: &Value
             }
         }
     }
+    if !projections.is_empty() {
+        adapter.notify_auto_relay_mirror_change();
+    }
     {
         let mut inflight = adapter.inner.inflight.lock().await;
         inflight.retain(|(tid, _), _| !affected.iter().any(|k| &k.thread_id == tid));
@@ -10006,6 +10281,9 @@ async fn mark_all_mirrors_stale(adapter: &DesktopIpcAdapter, invalidate: bool) {
                 projections.push((key.clone(), p));
             }
         }
+    }
+    if !projections.is_empty() {
+        adapter.notify_auto_relay_mirror_change();
     }
     for (key, p) in projections {
         // 复审 round 4（V1）一致性：队列暂停事实盖章（镜像锁已释放）——断线/reset

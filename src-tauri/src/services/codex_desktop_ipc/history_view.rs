@@ -192,7 +192,7 @@ impl<'a> HistoryView<'a> {
                 }
             }
         }
-        (last.is_some() || self.turn_list_complete()).then_some(last)
+        (last.is_some() || (entities.is_empty() && self.turn_list_complete())).then_some(last)
     }
 
     /// canonical 顺序遍历被引用的 turn 实体。引用失效 / 实体缺失 / 非对象 /
@@ -367,6 +367,16 @@ mod tests {
 
     fn state_with(value: Value) -> Value {
         value
+    }
+
+    #[test]
+    fn c03_empty_reference_chain_with_entities_is_unprovable() {
+        let state = json!({"turnHistory":{"history":{
+            "isComplete": true,
+            "entitiesByKey": {"orphan": {"turnId": "turn-a", "status": "completed"}},
+            "islands": []
+        }}});
+        assert_eq!(HistoryView::new(&state).relay_tail(), None);
     }
 
     #[test]

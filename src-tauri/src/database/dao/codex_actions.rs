@@ -291,20 +291,24 @@ pub(crate) fn insert_action_conn_signed(
     get_row(conn, action_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
-/// 某会话 FIFO 队首（seq 升序第一条 queued；**按 seq 不按时间戳**）。
+/// 某会话 FIFO 可派队首（**按 seq 不按时间戳**）；较早的 reserved 行阻止越队。
 /// R6.1（2026-10-17 审计）：普通消息 FIFO **只收 `kind='send'`**——审批/回答在
 /// register→reserve 之间（或审计 INSERT 失败回滚后）残留 queued 的交互行不得被
 /// 调度器当普通消息取走（交互有自己的失败/提交生命周期）。
 pub(crate) fn next_queued_conn(
     conn: &Connection,
     thread_id: &str,
+    block_reserved: bool,
 ) -> rusqlite::Result<Option<ActionRow>> {
     let sql = format!(
-        "SELECT {COLS} FROM codex_actions WHERE thread_id = ?1 AND state = 'queued' \
- AND kind = 'send' \
+        "SELECT {COLS} FROM codex_actions WHERE thread_id = ?1 \
+ AND (state = 'queued' OR (?2 AND state = 'reserved')) AND kind = 'send' \
  ORDER BY seq ASC LIMIT 1"
     );
-    conn.query_row(&sql, [thread_id], row_action).optional()
+    Ok(conn
+        .query_row(&sql, params![thread_id, block_reserved], row_action)
+        .optional()?
+        .filter(|row| row.state == ActionState::Queued))
 }
 
 /// 某会话全部 queued **普通消息**（seq 升序；position 计算与 list_queued 共用本函数；
@@ -613,6 +617,10 @@ pub(crate) fn requeue_after_busy_conn(
     if n == 0 {
         return Ok(false);
     }
+    tx.execute(
+        "UPDATE codex_write_revoke SET claimed_at = NULL WHERE action_id = ?1",
+        [action_id],
+    )?;
     let Some(row) = get_row(&tx, action_id)? else {
         return Ok(false);
     };
@@ -3840,7 +3848,10 @@ mod tests {
         let ids: Vec<&str> = queued.iter().map(|r| r.action_id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"], "同毫秒按 seq 升序");
         assert_eq!(
-            next_queued_conn(&c, THREAD).unwrap().unwrap().action_id,
+            next_queued_conn(&c, THREAD, false)
+                .unwrap()
+                .unwrap()
+                .action_id,
             "a"
         );
     }
@@ -4561,7 +4572,7 @@ mod tests {
         )
         .unwrap();
         insert(&c, "s-1", Some("甲"), 1001);
-        let head = next_queued_conn(&c, THREAD).unwrap().unwrap();
+        let head = next_queued_conn(&c, THREAD, false).unwrap().unwrap();
         assert_eq!(head.action_id, "s-1", "队首跳过交互行");
         let ids: Vec<String> = queued_for_thread_conn(&c, THREAD)
             .unwrap()

@@ -221,6 +221,16 @@ struct BeforeCompletionGate {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
+#[cfg(debug_assertions)]
+pub struct SchedulerGateForTests(tokio::sync::watch::Sender<bool>);
+
+#[cfg(debug_assertions)]
+impl SchedulerGateForTests {
+    pub fn release(self) {
+        self.0.send_replace(true);
+    }
+}
+
 pub struct CodexControlHub {
     /// 动作账本 + 安全路由（Task 7；`store()` 供动作/队列端点读取）
     pub router: Arc<CodexControlRouter>,
@@ -238,6 +248,8 @@ pub struct CodexControlHub {
     /// 调度循环句柄（stop 时 abort；循环只是「接力调度器」——已派发任务在自己的
     /// detached 任务里跑至落账或 unknown，不随本句柄消失）
     sched: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(debug_assertions)]
+    scheduler_gate_for_tests: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     /// R7.2：周期对账间隔（默认 30s；测试可收窄——首个 tick 立即触发，兼作 R7.1
     /// 启动恢复：枚举 queued/屏障在册的 thread → ensure 重新 following → 事件驱动
     /// 调度，不打开详情、不手工 flush 也能恢复发送）
@@ -938,6 +950,8 @@ impl CodexControlHub {
             capable,
             running: AtomicBool::new(false),
             sched: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            scheduler_gate_for_tests: Mutex::new(None),
             reconcile_period_ms: AtomicU64::new(RECONCILE_PERIOD_MS),
             decision_confirm_ms: AtomicU64::new(0),
             front_budget_ms: AtomicU64::new(
@@ -1299,6 +1313,26 @@ impl CodexControlHub {
         )
     }
 
+    #[cfg(debug_assertions)]
+    pub fn pause_scheduler_for_tests(&self) -> SchedulerGateForTests {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self
+            .scheduler_gate_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        SchedulerGateForTests(tx)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn make_settle_for_tests(
+        self: &Arc<Self>,
+        key: ThreadKey,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let hub = self.clone();
+        let generation = self.adapter.remote_generation();
+        async move { settle_thread(&hub, &key, Some(generation)).await }
+    }
+
     /// 生产生命周期：装配调度循环（首个 tick 即启动恢复 R7.1：枚举 queued/屏障在册
     /// 的 thread → ensure 重新 following → settle 接力；此后每周期对账 R7.2；idle
     /// 投影 / 落账事件同样驱动）。幂等；disabled hub 短路（不订阅/不恢复/不调度——
@@ -1331,6 +1365,7 @@ impl CodexControlHub {
         // 旧事实已清空）。读失败该范围保守 Unknown；绝不把「没读到」当「确证没有」。
         // C4：热重启统一入口——解除停机态（stop 后 ensure 拒连），装配前恢复可连
         self.adapter.resume();
+        let source_generation = self.adapter.remote_generation();
         let hub = self.clone();
         // 刻意保留裸 tokio::spawn、与 stop 的 tauri::async_runtime::spawn **不对称**：
         // start 只从服务器任务（runtime 内，server.rs）调，裸 spawn 本就安全；而调度
@@ -1338,9 +1373,23 @@ impl CodexControlHub {
         // 时序的既有假设——换 tauri 全局 runtime 后循环变跨 runtime 真并发，71 个
         // 集成用例中 2 个确定性红（2026-10-23 合入轮实证）。若未来 start 出现
         // runtime 外的调用方，须连测试假设一起重审，不能只换 spawn 宏
+        #[cfg(debug_assertions)]
+        let scheduler_gate = self
+            .scheduler_gate_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let handle = tokio::spawn(async move {
+            #[cfg(debug_assertions)]
+            if let Some(mut gate) = scheduler_gate {
+                while !*gate.borrow_and_update() {
+                    if gate.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
             load_initial_question_skip_facts(&hub, &st).await;
-            scheduler_loop(hub, st).await
+            scheduler_loop(hub, st, source_generation).await
         });
         *self.sched.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
@@ -1486,7 +1535,7 @@ async fn converge_one_late_result(
 /// 结果无人认领（reserved → unknown；S3 前该阈值只需盖过 RPC 15s，故为 60s）。
 const STUCK_DISPATCH_MS: i64 = 150_000;
 
-async fn scheduler_loop(hub: Arc<CodexControlHub>, _st: Arc<RemoteState>) {
+async fn scheduler_loop(hub: Arc<CodexControlHub>, _st: Arc<RemoteState>, source_generation: u64) {
     let mut proj_rx = hub.adapter.subscribe();
     let mut evt_rx = hub.events.subscribe();
     let mut tick = tokio::time::interval(hub.reconcile_period());
@@ -1497,14 +1546,14 @@ async fn scheduler_loop(hub: Arc<CodexControlHub>, _st: Arc<RemoteState>) {
                 // 只对非 stale 投影接力（stale = 连接断了，派发只会白试）
                 Ok(p) if !p.stale => {
                     let key = local_key(&p.thread_id);
-                    settle_thread(&hub, &key).await;
+                    settle_thread(&hub, &key, Some(source_generation)).await;
                 }
                 Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
             evt = evt_rx.recv() => match evt {
-                Ok(HubEvent::ThreadSettled(key)) => settle_thread(&hub, &key).await,
+                Ok(HubEvent::ThreadSettled(key)) => settle_thread(&hub, &key, Some(source_generation)).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
@@ -1538,7 +1587,7 @@ async fn scheduler_loop(hub: Arc<CodexControlHub>, _st: Arc<RemoteState>) {
                     }
                 }
                 for key in keys {
-                    settle_thread(&hub, &key).await;
+                    settle_thread(&hub, &key, Some(source_generation)).await;
                 }
             },
         }
@@ -1998,10 +2047,14 @@ async fn auto_release_stop_pauses(
 /// 依赖这份新鲜投影。
 #[doc(hidden)]
 pub async fn settle_thread_for_tests(hub: &Arc<CodexControlHub>, key: &ThreadKey) {
-    settle_thread(hub, key).await;
+    settle_thread(hub, key, Some(hub.adapter.remote_generation())).await;
 }
 
-async fn settle_thread(hub: &Arc<CodexControlHub>, key: &ThreadKey) {
+async fn settle_thread(
+    hub: &Arc<CodexControlHub>,
+    key: &ThreadKey,
+    source_generation: Option<u64>,
+) {
     let mut projection = hub.adapter.projection(key).await;
     if (projection.stale || projection.revision.is_none())
         && hub
@@ -2031,7 +2084,11 @@ async fn settle_thread(hub: &Arc<CodexControlHub>, key: &ThreadKey) {
     // ③ 接力下一条（try-lock 让路：在飞派发占锁时本函数直接 no-op）。
     // S2：UseFallback 消费臂随兜底臂删除——派发结果（含 NotSent 终态）都在
     // router 内落账，调用方无需再做任何「交接」消费。
-    if let Some(outcome) = hub.router.flush_thread(key).await {
+    if let Some(outcome) = hub
+        .router
+        .flush_thread_with_generation(key, source_generation)
+        .await
+    {
         log::debug!("codex_ipc: flush 完成（{outcome:?}）");
     }
     // 复审 R-T4：settle 路径的暂停态重发布（事件驱动、零轮询）——线程处于暂停
@@ -2476,6 +2533,11 @@ impl AdapterDispatch {
         let auto_relay_gate = write_context.auto_relay;
         let write_context = write_context.frame;
         let adapter = self.adapter.clone();
+        let source_generation = write_context
+            .as_ref()
+            .and_then(|context| context.auto_relay_write_plan.as_ref())
+            .and_then(|plan| plan.source_generation)
+            .unwrap_or_else(|| adapter.remote_generation());
         let key = key.clone();
         let composed = composed_text.to_string();
         let cmid = client_message_id.to_string();
@@ -2527,9 +2589,7 @@ impl AdapterDispatch {
             // #172/T8：兼容发送走**同一 start_turn 路径**（wire 形态不变），只是把
             // 「写能力未取证」这一道能力门在用户显式开启后放开。
             // S3：RPC 等待上界 = 收尾预算剩余（连接层取 min(缺省 RPC 超时, 截止)）。
-            let rpc_deadline = deadline
-                .remaining()
-                .map(|r| tokio::time::Instant::now() + r);
+            let rpc_deadline = deadline.instant();
             // 终审 F10：把**此刻**（写出前）的 Turn 集合快照随槽位冻结——迟到回执
             // 的 stale 判定比对这份快照（消费时的当前镜像已可能含本动作新 Turn，
             // 误比对会把有效回执判成旧 Turn 回显）。
@@ -2543,7 +2603,7 @@ impl AdapterDispatch {
                     rpc_deadline,
                     existing_turns.clone(),
                     None,
-                    None,
+                    Some(source_generation),
                     write_context,
                 )
                 .await;
@@ -2656,8 +2716,10 @@ impl AdapterDispatch {
                 None => keepalive,
             };
         crate::services::codex_desktop_ipc::types::FrameWriteContext {
+            relay_write_boundary: None,
             interaction_hook: Some(hook),
             admission,
+            auto_relay_write_plan: None,
         }
     }
 }
@@ -2866,20 +2928,41 @@ impl crate::services::codex_control::router::LeasedDispatch for AdapterDispatch 
         context: crate::services::codex_control::router::LeasedSendContext,
     ) -> crate::services::codex_control::BoxDispatchFut {
         let keepalive = Self::lease_keepalive_hook(context.lease);
-        let relay = context.auto_relay_recheck.clone();
+        let relay = context.auto_relay_snapshot_recheck.clone();
+        let auto_relay_write_plan = context.auto_relay_write_plan.clone();
+        let relay_write_boundary = context.relay_write_boundary.clone();
+        let relay_predecessor = context.relay_predecessor.clone();
+        let adapter = self.adapter.clone();
+        let relay_key = key.clone();
         let final_gate: crate::services::codex_desktop_ipc::types::InteractionRecheck =
             std::sync::Arc::new(move || {
-                relay
-                    .as_ref()
-                    .and_then(|check| check())
-                    .map(str::to_owned)
-                    .or_else(|| keepalive())
+                if let Some(check) = &relay {
+                    // 同一份新鲜镜像提供前序、结果、可输入和未决交互；
+                    // 释放镜像锁后再核对账本暂停与显式恢复事实。
+                    let expected = relay_predecessor.as_ref().and_then(|id| id.as_deref());
+                    let snapshot = adapter.auto_relay_gate_snapshot(&relay_key, expected);
+                    if let Some(reason) = check(&snapshot) {
+                        return Some(reason.to_owned());
+                    }
+                    // 等账本时镜像可能已换代或应用新帧；只对原快照做有效性复核，
+                    // 不拼接两份镜像的字段。无法重读或任何身份/事实变化均保守拒发。
+                    let current = adapter.auto_relay_gate_snapshot(&relay_key, expected);
+                    if !current.known || current != snapshot {
+                        return Some(
+                            crate::services::codex_control::router::BUSY_BEFORE_WRITE_REASON
+                                .to_owned(),
+                        );
+                    }
+                }
+                keepalive()
             });
-        let write_context = Self::compose_frame_write_context(
+        let mut write_context = Self::compose_frame_write_context(
             final_gate,
             Some(context.priority_recheck),
             Some(context.admission),
         );
+        write_context.auto_relay_write_plan = auto_relay_write_plan;
+        write_context.relay_write_boundary = relay_write_boundary;
         self.send_text_with_hook(
             key,
             action_id,

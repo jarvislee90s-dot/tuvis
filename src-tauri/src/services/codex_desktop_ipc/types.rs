@@ -147,6 +147,121 @@ impl AttemptAdmission {
     }
 }
 
+/// 自动接力单次派发的首写边界：writer 的首次 poll 证据与 RPC waiter 生命周期
+/// 解耦。RPC 软超时 / 调用方 future 被丢弃只结束 ACK 等待；首写是否发生仍由
+/// writer 在这张边界上裁决，router 据此决定「零写回队」还是保守 Unknown。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayWriteState {
+    Undecided,
+    /// 确证零字节写出（禁止再取首写资格）。
+    NotSent(String),
+    /// 已有字节写出（或不可证零写）：此后只能按可能已送达处理。
+    PossiblyWritten,
+}
+
+pub(crate) struct RelayWriteBoundary {
+    state: std::sync::Mutex<RelayWriteState>,
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelaySealOutcome {
+    NotSent,
+    PossiblyWritten,
+    Undecided,
+}
+
+impl RelayWriteBoundary {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(RelayWriteState::Undecided),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn set(&self, state: RelayWriteState) {
+        let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 第一次裁决生效：已写出绝不能被后来的零写证据降级。
+        if matches!(*current, RelayWriteState::Undecided) {
+            *current = state;
+            drop(current);
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// writer 在**任何真实字节写出前**的放弃点（资格拒绝/截止/断链/取消）。
+    pub(crate) fn seal_not_sent(&self, reason: &str) {
+        self.set(RelayWriteState::NotSent(reason.to_owned()));
+    }
+
+    /// writer 已取得首写或无法再证明零写。
+    pub(crate) fn mark_possibly_written(&self) {
+        self.set(RelayWriteState::PossiblyWritten);
+    }
+
+    /// router 收尾到期：请求 writer 在下一次 poll 前放弃首写。
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 等待取消信号（粘性：已取消立即就绪，不再挂起）。
+    pub(crate) async fn cancelled_notified(&self) {
+        loop {
+            let wait = self.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            wait.await;
+        }
+    }
+
+    pub(crate) fn outcome(&self) -> RelaySealOutcome {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            RelayWriteState::Undecided => RelaySealOutcome::Undecided,
+            RelayWriteState::NotSent(_) => RelaySealOutcome::NotSent,
+            RelayWriteState::PossiblyWritten => RelaySealOutcome::PossiblyWritten,
+        }
+    }
+
+    pub(crate) fn not_sent_reason(&self) -> Option<String> {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            RelayWriteState::NotSent(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// 等待首写裁决，调用方必须提供有限截止时间。
+    pub(crate) async fn wait_sealed(&self, deadline: tokio::time::Instant) -> RelaySealOutcome {
+        loop {
+            let outcome = self.outcome();
+            if outcome != RelaySealOutcome::Undecided {
+                return outcome;
+            }
+            let wait = self.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            // 注册后再复核，避免裁决发生在检查与挂起之间。
+            if self.outcome() != RelaySealOutcome::Undecided {
+                return self.outcome();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.outcome();
+            }
+            let _ = tokio::time::timeout_at(deadline, wait).await;
+        }
+    }
+}
+
 /// Task7：私有 Frame 写出伴随（crate 内可见、可 Clone）——租约 keepalive 钩子
 /// 与调度准入标记成组传递（adapter 私有 start-turn/dispatch → connection crate
 /// 内 `request_with_admission`）。不进 public 协议面：`RpcRequest` 字段与 public
@@ -157,6 +272,11 @@ pub(crate) struct FrameWriteContext {
     pub(crate) interaction_hook: Option<InteractionRecheck>,
     /// 本帧的调度准入标记；`None` = 无优先调度伴随（普通读 RPC/假体路径）。
     pub(crate) admission: Option<std::sync::Arc<AttemptAdmission>>,
+    /// 自动接力专用首写事务；其他路径不设置。
+    pub(crate) auto_relay_write_plan:
+        Option<crate::services::codex_control::router::AutoRelayWritePlan>,
+    /// 自动接力本次派发的独立首写证据（RPC waiter 生命周期之外）。
+    pub(crate) relay_write_boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
 }
 
 /// 投递结果。`NotSent` = 保守判定**零投递**（写尝试开始前即失败）；`UnknownDelivery`

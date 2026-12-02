@@ -191,6 +191,15 @@ pub struct ActionStore {
     /// 通用 epoch 协议不登记在途写，读可越过挂起的写）。stop 事件低频，全局
     /// 单锁足够；锁序恒为 gate → store(with) → live 内部锁，无反向获取。
     stop_facts_gate_lock: std::sync::Mutex<()>,
+    auto_relay_changes: tokio::sync::watch::Sender<u64>,
+}
+
+struct AutoRelayChangeOnDrop<'a>(&'a tokio::sync::watch::Sender<u64>);
+impl Drop for AutoRelayChangeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
 }
 
 /// 人工解除保守屏障的结果（2026-10-19 无出口屏障修复；HTTP 映射在 remote::codex_ipc：
@@ -300,6 +309,7 @@ impl ActionStore {
             store,
             question_skip_live: std::sync::OnceLock::new(),
             stop_facts_gate_lock: std::sync::Mutex::new(()),
+            auto_relay_changes: tokio::sync::watch::channel(0).0,
         };
         match s.recover_reserved() {
             Ok(0) => {}
@@ -486,8 +496,25 @@ impl ActionStore {
 
     /// FIFO 队首（seq 升序），供重启后调度取得全部发送输入。
     pub fn next_queued(&self, key: &ThreadKey) -> Result<Option<QueuedAction>, StoreError> {
+        self.queued_head(key, false)
+    }
+
+    pub(crate) fn next_auto_relay_head(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<Option<QueuedAction>, StoreError> {
+        self.queued_head(key, true)
+    }
+
+    fn queued_head(
+        &self,
+        key: &ThreadKey,
+        block_reserved: bool,
+    ) -> Result<Option<QueuedAction>, StoreError> {
         self.with(|c| {
-            let Some(row) = dao::next_queued_conn(c, &key.thread_id).map_err(db_err)? else {
+            let Some(row) =
+                dao::next_queued_conn(c, &key.thread_id, block_reserved).map_err(db_err)?
+            else {
                 return Ok(None);
             };
             Ok(Some(queued_action_of(row)?))
@@ -1595,6 +1622,7 @@ impl ActionStore {
         // StopAttempt 行；persistent = 仍在册停止类屏障）再提交——不再以
         // `running: None` 冒充，杜绝初装载健康值被写点整条洗成未知。DB 失败
         // 保守 Unknown。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
@@ -1644,6 +1672,7 @@ impl ActionStore {
         // B-R2：清除后同一连接读回两项完整事实——token 不匹配/行不在/仍有其他
         // 屏障时 persistent 按真实余量提交，不把「清除本次」误判为整线程已无
         // 停止操作。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
@@ -1669,6 +1698,42 @@ impl ActionStore {
                     pause_token,
                 }))
         })
+    }
+
+    pub(crate) fn subscribe_auto_relay_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.auto_relay_changes.subscribe()
+    }
+
+    /// 同一连接内读取暂停与指定前序的恢复事实；读取失败交由调用方保守阻塞。
+    pub(crate) fn auto_relay_store_state(
+        &self,
+        key: &ThreadKey,
+        resumed_check: Option<(&str, &str)>,
+    ) -> Result<(bool, bool), StoreError> {
+        self.with(|c| {
+            let paused = dao::queue_pause_conn(c, &key.thread_id)
+                .map_err(db_err)?
+                .is_some();
+            let resumed = match (paused, resumed_check) {
+                (false, Some((turn, reason))) => {
+                    Self::relay_outcome_was_resumed_conn(c, key, turn, reason)?
+                }
+                _ => false,
+            };
+            Ok((paused, resumed))
+        })
+    }
+
+    /// 暂停事实与一次非阻塞首写共享顺序；数据库连接在执行回调前释放。
+    pub(crate) fn with_auto_relay_store_state<R>(
+        &self,
+        key: &ThreadKey,
+        resumed_check: Option<(&str, &str)>,
+        f: impl FnOnce((bool, bool)) -> R,
+    ) -> Result<R, StoreError> {
+        let _gate = self.stop_facts_gate();
+        let state = self.auto_relay_store_state(key, resumed_check)?;
+        Ok(f(state))
     }
 
     fn relay_resume_setting_key(key: &ThreadKey) -> String {
@@ -1719,6 +1784,7 @@ impl ActionStore {
         pause_token: Option<&str>,
     ) -> Result<QueuePauseClear, StoreError> {
         // B-R2：与 clear_queue_pause_owned 同口径——清除后读回两项完整事实。
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(key);
         let result = self.with(|c| {
@@ -1887,6 +1953,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
@@ -1910,6 +1977,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
@@ -1932,6 +2000,7 @@ impl ActionStore {
         let Some(key) = self.action_thread(action_id)? else {
             return Ok(false);
         };
+        let _wake = AutoRelayChangeOnDrop(&self.auto_relay_changes);
         let _gate = self.stop_facts_gate();
         let ticket = self.begin_stop_ticket(&key);
         let result = self.with(|c| {
