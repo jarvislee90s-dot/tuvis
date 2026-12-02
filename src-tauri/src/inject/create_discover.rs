@@ -75,9 +75,12 @@ pub fn discover_new_session(
 /// 的全部规则。基线只需要同一套规则的**全集**，因此传一个极早的 `since`
 /// （`UNIX_EPOCH`）复用它们——不引入第二份路径约定，也就不会两边漂移。
 ///
-/// 返回 `Err(reason)` 的唯一情形是「数据根存在但读不出来」：
+/// 返回 `Err(reason)` 的情形是「数据根存在但读不出来」：
 /// - 根/目录/库尚不存在（新装工具）→ `Ok(empty)`，那是正常状态不是错误；
 /// - 根存在却读失败（权限/损坏）→ `Err`，调用方必须 fail-closed，不得进入 `done` 判定。
+///
+/// 已知限制：工具专用子目录在根可读、子目录不可读时，各 `discover_*` 解析器仍会
+/// 静默返回空表（需要后续给解析器加完整性信号）；本地契约用注入 Err 覆盖该分支。
 pub fn snapshot_existing_session_ids(
     tool: &str,
     store_root: &Path,
@@ -87,6 +90,8 @@ pub fn snapshot_existing_session_ids(
     if !store_root.exists() {
         return Ok(std::collections::HashSet::new());
     }
+    // 根存在却读不出来 = 基线不完整（权限/损坏），不能当作「没有旧会话」。
+    std::fs::read_dir(store_root).map_err(|error| format!("baseline_root_unreadable: {error}"))?;
     let all = discover_new_session(tool, store_root, SystemTime::UNIX_EPOCH, dir);
     Ok(all.into_iter().collect())
 }
@@ -633,6 +638,31 @@ mod tests {
         }
         // 白名单外 → None
         assert_eq!(create_store_root("workbuddy", home), None);
+    }
+
+    /// **C05 基线完整性**：store root 存在但不是目录（普通文件充当）时，
+    /// `read_dir` 必然失败 → 必须回 Err（调用方 fail-closed），不得伪装成空基线。
+    #[test]
+    fn snapshot_baseline_root_unreadable_is_err() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".claude");
+        std::fs::write(&root, b"not a directory").unwrap();
+        let err = snapshot_existing_session_ids("claude", &root, "/tmp/proj")
+            .expect_err("普通文件充当 store root 必须回 Err");
+        assert!(
+            err.contains("baseline_root_unreadable"),
+            "错误必须带可判读前缀：{err}"
+        );
+    }
+
+    /// 数据根不存在 = 工具尚未产生任何会话：这是正常空基线，不是读取失败。
+    #[test]
+    fn snapshot_absent_store_root_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("missing-root");
+        let ids = snapshot_existing_session_ids("claude", &root, "/tmp/proj")
+            .expect("不存在的数据根是正常空基线");
+        assert!(ids.is_empty(), "空基线：{ids:?}");
     }
 
     #[test]

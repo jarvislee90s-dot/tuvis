@@ -362,6 +362,7 @@ pub fn init(conn: &Connection) {
             dispatch_target TEXT,
             receipt TEXT,
             result_type TEXT,
+            predecessor_evidence TEXT,
             draft TEXT,
             state TEXT NOT NULL DEFAULT 'queued',
             item_version INTEGER NOT NULL DEFAULT 1

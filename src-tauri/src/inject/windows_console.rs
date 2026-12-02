@@ -393,6 +393,22 @@ fn paced_write(
     backpressure: bool,
     deadline: Instant,
 ) -> Result<PacedOutcome, String> {
+    paced_write_tracked(
+        handle,
+        records,
+        backpressure,
+        deadline,
+        &std::cell::Cell::new(false),
+    )
+}
+
+fn paced_write_tracked(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    attempted: &std::cell::Cell<bool>,
+) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
     let mut sent = 0usize; // 已实写事件数（部分写续写的游标）
     let mut watch = OccWatch::new();
@@ -404,6 +420,7 @@ fn paced_write(
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        attempted.set(true);
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
                 sent = end;
@@ -501,6 +518,14 @@ fn read_via<T>(pid: u32, read: impl FnOnce(HANDLE) -> Result<T, String>) -> Resu
 /// 可见性 `pub` 仅服务 `super::e2e_support` 测试支撑面（E0365 缘由见
 /// [`InjectStats`] 注）；crate 内生产调用一律经 `Injector` 缝（engine.rs）。
 pub fn inject_text_spec(pid: u32, text: &str, spec: &FamilySpec) -> Result<InjectStats, String> {
+    inject_text_spec_with_evidence(pid, text, spec).map_err(|failure| failure.message)
+}
+
+pub(crate) fn inject_text_spec_with_evidence(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+) -> Result<InjectStats, super::engine::InjectFailure> {
     // P1-2：进程级串行（附加态全局唯一）；毒锁就地恢复（前次 panic 不放大为死锁）
     let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
     // 域内路径：锁内 resolve_target（探测附加+祖先回退全在锁内，杜绝并发附加竞态）
@@ -511,19 +536,29 @@ pub fn inject_text_spec(pid: u32, text: &str, spec: &FamilySpec) -> Result<Injec
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
     let enter = enter_records(&layout);
-    inject_via(pid, move |handle| {
+    let started_write = std::cell::Cell::new(false);
+    inject_via(pid, |handle| {
         // N1：正文路径防重警示在调用点拼接（正文已部分写入输入行 → 任何正文错误
         // 皆带防重提示；判冻回执源头为裸 FREEZE_ERR，杜绝双重拼接）
-        paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        paced_write_tracked(handle, &body, bp, deadline, &started_write)
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
         // 提交回车：正文写完固定延迟后单批发（回车不进 chunk 计划，§8.1）
         sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
-        paced_write(handle, &enter, false, deadline).map_err(|e| {
+        paced_write_tracked(handle, &enter, false, deadline, &started_write).map_err(|e| {
             // 半成功防重（对齐 macOS tmux「文本已入 pane」先例）：正文已进输入行、
             // 回车未提交，盲目重试会重复正文——追加人工确认提示（PARTIAL_WARN
             // 与正文调用点共用拼接，I1；判冻回执源头裸 FREEZE_ERR，N1）
             format!("{e}{PARTIAL_WARN}")
         })?;
         Ok(())
+    })
+    .map_err(|message| super::engine::InjectFailure {
+        message,
+        fact: if started_write.get() {
+            super::engine::InjectWriteFact::MayHaveWritten
+        } else {
+            super::engine::InjectWriteFact::NotWritten
+        },
     })?;
     Ok(InjectStats {
         written: chars, // Ok = 全量送达；written 记正文字符数（不含提交回车）

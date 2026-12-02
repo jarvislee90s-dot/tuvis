@@ -122,13 +122,24 @@ pub fn ensure_git_exclude(cwd: &Path, line: &str) {
                 return;
             }
         }
-        let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(line);
-        content.push('\n');
-        if let Err(e) = std::fs::write(&exclude, content) {
+        use fs2::FileExt;
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(&exclude)?;
+            file.try_lock_exclusive()?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            if !content.lines().any(|existing| existing.trim() == line) {
+                file.write_all(format!("\n{line}\n").as_bytes())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
             log::warn!("附件本地排除写入失败（不影响附件本身）: {e}");
         }
     }
@@ -137,12 +148,8 @@ pub fn ensure_git_exclude(cwd: &Path, line: &str) {
 /// 同名落盘去重（2026-09-20 用户裁决，对齐微信语义）：**保留原始文件名**——
 /// 文件池按名搜索、agent 识名都依赖原始名，任何哈希/纳秒前缀都会破坏索引；
 /// 同名已存在 → 追加 `(1)`、`(2)` 序号（a.txt → "a (1).txt"），不覆盖旧文件。
-/// 括号在消毒白名单内，标记路径 `path="X"` 引用安全。纯函数。
-fn unique_target(dir: &Path, base: &str) -> PathBuf {
-    let first = dir.join(base);
-    if !first.exists() {
-        return first;
-    }
+/// 括号在消毒白名单内，标记路径 `path="X"` 引用安全。
+fn create_unique_target(dir: &Path, base: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let stem = Path::new(base)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -151,13 +158,24 @@ fn unique_target(dir: &Path, base: &str) -> PathBuf {
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
-    let mut n: u32 = 1;
+    let mut n: u32 = 0;
     loop {
-        let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
-            return candidate;
+        let candidate = if n == 0 {
+            dir.join(base)
+        } else {
+            dir.join(format!("{stem} ({n}){ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                n = n.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
         }
-        n += 1;
     }
 }
 
@@ -173,8 +191,9 @@ pub fn write_attachment(
     let dir = attachment_dir(cwd, session_id);
     std::fs::create_dir_all(&dir)?;
     ensure_git_exclude(cwd, GIT_EXCLUDE_LINE);
-    let path = unique_target(&dir, &sanitize_file_name(raw_name));
-    std::fs::write(&path, bytes)?;
+    use std::io::Write;
+    let (path, mut file) = create_unique_target(&dir, &sanitize_file_name(raw_name))?;
+    file.write_all(bytes)?;
     Ok(path)
 }
 

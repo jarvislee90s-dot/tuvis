@@ -205,6 +205,13 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             format!("MIGRATE_ZCODE_QUEUE_RESULT_TYPE_FAIL: 旧库补列 zcode_send_queue.result_type 失败: {e}")
         })?;
     }
+    if !column_exists(conn, "zcode_send_queue", "predecessor_evidence") {
+        conn.execute(
+            "ALTER TABLE zcode_send_queue ADD COLUMN predecessor_evidence TEXT",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_FAIL: {e}"))?;
+    }
     // §12.2：宿主本地回合也可成为 FIFO 的实际前序。两列仅存最小关联事实；
     // 旧行 NULL = 无前序记录，绝不据 `_queueTerminal` 回填成功。幂等补列后由
     // recover/claim 读取既有 receipt；缺 result_type 的旧终态在领取前保守暂停。

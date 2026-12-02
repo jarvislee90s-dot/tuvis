@@ -448,6 +448,9 @@ pub struct CreateTaskShared {
 /// `next_id`（AtomicU64，计划授权的计数器形态）、`discoverer`（裁决缝）与计划语义
 /// 一一对应，pid_finder / tool_probe / pacer 为计划测试契约（零真实 FS / 零真实
 /// 睡眠 / 确定性工具门）所要求的配套缝，见各字段文档。任务簿仅内存态。
+/// C05：启动实例 → 宿主会话的已证实归属缝类型（生产恒 None；测试可注入）。
+type CreateLaunchAttributionFn = dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync;
+
 pub struct CreateTaskHub {
     /// 任务账本：task_id → 共享态（锁自愈取锁——毒锁不连坐）
     pub tasks: std::sync::Mutex<std::collections::HashMap<u64, CreateTaskShared>>,
@@ -457,6 +460,11 @@ pub struct CreateTaskHub {
     pub discoverer: Box<CreateDiscoverFn>,
     /// **C05 / R08**：起窗前既有会话快照（生产 = 真实数据根扫描；测试缺省空集）
     pub baseline_sessions: Box<CreateBaselineFn>,
+    /// **C05**：启动实例 → 宿主会话的**已证实归属**缝。
+    ///
+    /// 生产在真实启动令牌机制落地前恒 `None`（目录/首句/唯一候选只作线索，
+    /// 不作绑定）；测试注入 `request_id → sid` 假体以覆盖「已证实正例」。
+    pub launch_attribution: Box<CreateLaunchAttributionFn>,
     /// TUI pid 锚定缝（生产 = find_tui_pid 30s；测试 = 即时假体）
     pub pid_finder: Box<CreatePidFindFn>,
     /// 工具安装探测缝（C6 工具门第三道）：生产 = `create::tool_installed`（PATH
@@ -499,6 +507,8 @@ impl CreateTaskHub {
                 };
                 crate::inject::create_discover::snapshot_existing_session_ids(tool, &root, dir)
             }),
+            // 真实启动令牌机制未落地前不得凭启发式认定归属。
+            launch_attribution: Box::new(|_, _, _| None),
             pid_finder: Box::new(|tool, dir| {
                 crate::inject::create::find_tui_pid(tool, dir, std::time::Duration::from_secs(30))
             }),
@@ -529,6 +539,8 @@ impl CreateTaskHub {
             discoverer,
             // 测试缺省：空基线（既有用例的发现缝自带完整候选集）。
             baseline_sessions: Box::new(|_, _| Ok(std::collections::HashSet::new())),
+            // 测试缺省：无已验证归属（需要「已证实正例」的用例自行覆盖）。
+            launch_attribution: Box::new(|_, _, _| None),
             pid_finder: Box::new(|_, _| Ok(4242)),
             tool_probe: Box::new(|_| true),
             pacer: Box::new(|_| {}),
@@ -832,6 +844,15 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
             "/zcode/local-queue/operations",
             get(super::zcode::local_queue_operation),
         )
+        // C07：原 ID 只读核对（GET，纯读，无派发/无桥/无续期）。
+        .route(
+            "/zcode/local-queue/operations/guarded",
+            get(super::zcode::guarded_original_enqueue),
+        )
+        .route(
+            "/zcode/actions/verify/guarded",
+            get(super::zcode::guarded_original_action),
+        )
         .route(
             "/zcode/local-queue/recovery",
             get(super::zcode::local_queue_recovery),
@@ -867,8 +888,13 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         .route("/events", get(api::events))
         // /session-messages（M3 Task 7）：单会话内容读取（C2 后端，八工具统一出口）
         .route("/session-messages", get(api::session_messages))
+        .route(
+            "/session-messages/guarded",
+            get(api::guarded_session_messages),
+        )
         // /session-files（M3 Task 8）：会话涉及的文件路径表（链接化数据源）
         .route("/session-files", get(api::session_files))
+        .route("/session-files/guarded", get(api::guarded_session_files))
         // /session-subagents（2026-10-08 子 agent chip，spec §5.2）：会话运行中子
         // agent 视图（四工具 source 注入缝；PIN 门禁内层 gate 结构性覆盖——新端点
         // 不需要各自鉴权代码；空态唯一权威）
@@ -884,10 +910,17 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         // M7 Task 6：注入三端点（PIN 门禁内层 gate 结构性覆盖——新端点不需要各自
         // 鉴权代码；session-send 直发/入队 + send-info 可用性 + queue 视图/插队/撤回）
         .route("/session-send", post(api::session_send))
+        .route("/session-send/guarded", post(api::session_send))
         .route("/session-send-info", get(api::session_send_info))
         .route("/session-queue", get(api::session_queue))
+        .route("/session-queue/guarded", get(api::guarded_session_queue))
         .route("/session-queue/jump", post(api::session_queue_jump))
         .route("/session-queue/retract", post(api::session_queue_retract))
+        .route("/session-queue/jump/guarded", post(api::session_queue_jump))
+        .route(
+            "/session-queue/retract/guarded",
+            post(api::session_queue_retract),
+        )
         // Codex Desktop IPC 远程控制：原生投影 / SSE / 动作查询 / 队列查看撤回 /
         // 原生审批与阻塞问答应答。**全部走既有 gated nest**——PIN 门禁内层 gate
         // 结构性覆盖，新端点不需要各自鉴权代码；所有响应 no-store。
@@ -1011,10 +1044,12 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         // M6R–M9R Task 11：一键 resume 端点（R5，PIN 门禁内层 gate 结构性覆盖，
         // 新端点不需要各自鉴权代码；spawn 缝注入使测试零真开窗）
         .route("/session-open", post(api::session_open))
+        .route("/session-open/guarded", post(api::session_open))
         // C6 远程新建会话（spec §3/§5）：起窗 + 弹窗处置 + 首句注入 + 物化确认的
         // 异步任务三端点（PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码；
         // 任务簿内存态 + 全局单飞 + 审计三类行 create|dialog|send）
         .route("/session-create", post(api::session_create))
+        .route("/session-create/guarded", post(api::session_create))
         .route("/session-create/status", get(api::session_create_status))
         .route("/create-projects", get(api::create_projects))
         // 历史会话区（spec 2026-09-20-mobile-archive-history §6.1）：懒加载列表 + 手动管理
@@ -1027,6 +1062,13 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         .route("/session-close", post(api::session_close))
         .route("/session-hide", post(api::session_hide))
         .route("/session-unhide", post(api::session_unhide))
+        .route("/session-close/guarded", post(api::session_close))
+        .route("/session-hide/guarded", post(api::session_hide))
+        .route("/session-unhide/guarded", post(api::session_unhide))
+        .route(
+            "/sessions-archived/guarded",
+            axum::routing::delete(api::sessions_archived_delete),
+        )
         // M5 A3：访问密码端点——密码制唯一换 cookie 入口（gate 放行名单同步收口为
         // /pair/pin 精确相等；旧 /pair 直通与 /pair/* 审批路由已删除，未知路径落
         // 内层 fallback 403）
@@ -1111,6 +1153,16 @@ mod tests {
 
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
     use futures::StreamExt as _;
+
+    // C04 / R05：`/session-hide` 的 expectedHostId 主机门隔离用例（独立文件，
+    // 与既有 hide/unhide 用例解耦；只读父模块的测试夹具，零生产路径改动）。
+    #[path = "session_hide_host_guard_tests.rs"]
+    mod session_hide_host_guard_tests;
+
+    // C04 / R05：历史归档单删/清空的 expectedHostId 主机门隔离用例（独立文件；
+    // 只锁「拒绝先于 archive_delete 副作用」与正确主机正例，不改生产路径）。
+    #[path = "session_archive_delete_host_guard_tests.rs"]
+    mod session_archive_delete_host_guard_tests;
 
     fn test_state() -> Arc<RemoteState> {
         Arc::new(RemoteState {
@@ -1333,15 +1385,62 @@ mod tests {
 
     // ==== 追加测试（简报单个之外；理由：锁定简报未覆盖但已裁决的契约） ====
 
-    /// 构造请求的收敛助手（cookie / body 可选）
+    /// 夹具主机的稳定 hostId（`inject_state_full` / `open_state` / `create_state` 的
+    /// `host_source` 默认值）。C04 起确认类写端点缺字段一律 fail-closed，故受保护
+    /// 端点的测试请求默认补齐该字段；测试显式提供（含 `""`/错误 id）绝不覆盖。
+    const TEST_HOST_ID: &str = "test-host-stable";
+
+    /// 受保护写端点：C04 起 `confirmed_host_guard` 在**任何副作用之前**核对
+    /// `expectedHostId`（缺字段 / 空串 / 不匹配一律 409 host_changed）。
+    fn is_confirm_guarded_write(uri: &str) -> bool {
+        let path = uri.split('?').next().unwrap_or(uri);
+        path.ends_with("/session-send")
+            || path.ends_with("/session-queue/jump")
+            || path.ends_with("/session-queue/retract")
+            || path.ends_with("/session-open")
+            || path.ends_with("/session-open/guarded")
+            || path.ends_with("/session-create")
+            || path.ends_with("/session-hide")
+            || path.ends_with("/session-hide/guarded")
+            || path.ends_with("/session-close")
+            || path.ends_with("/session-close/guarded")
+            || path.ends_with("/session-unhide")
+            || path.ends_with("/session-unhide/guarded")
+    }
+
+    /// 构造请求的收敛助手（cookie / body 可选）。
+    ///
+    /// 受保护写端点会按夹具主机补齐 `expectedHostId`；`entry().or_insert_with()`
+    /// 只补缺字段——测试显式写入的值（尤其 `""`、错误 id）原样保留。
     fn req(
         method: &str,
         uri: &str,
         cookie: Option<&str>,
         body: Option<&str>,
     ) -> axum::http::Request<Body> {
+        req_impl(method, uri, cookie, body, true)
+    }
+
+    /// 裸请求构造（**不**补齐 `expectedHostId`）：C04 fail-closed 负例专用——
+    /// 必须让请求体真的缺字段，不能用 `req()` 的夹具注入掩盖。
+    fn req_raw(
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> axum::http::Request<Body> {
+        req_impl(method, uri, cookie, body, false)
+    }
+
+    fn req_impl(
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+        inject_confirm_host: bool,
+    ) -> axum::http::Request<Body> {
         let bound_body = body.map(|raw| {
-            if !uri.ends_with("/session-open") && !uri.ends_with("/session-create") {
+            if !inject_confirm_host || !is_confirm_guarded_write(uri) {
                 return raw.to_string();
             }
             let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -1352,7 +1451,7 @@ mod tests {
             };
             object
                 .entry("expectedHostId".to_string())
-                .or_insert_with(|| serde_json::json!("test-host-stable"));
+                .or_insert_with(|| serde_json::json!(TEST_HOST_ID));
             if uri.ends_with("/session-create") {
                 static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -1361,7 +1460,7 @@ mod tests {
                     serde_json::json!(format!("test-create-request-{request_id}"))
                 });
             }
-            if uri.ends_with("/session-open") {
+            if uri.ends_with("/session-open") || uri.ends_with("/session-open/guarded") {
                 let session_id = object
                     .get("sessionId")
                     .and_then(|value| value.as_str())
@@ -1863,7 +1962,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -2870,7 +2970,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -3119,7 +3220,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -3175,7 +3277,7 @@ mod tests {
 
         // (1) gate：无 cookie 访问 file / session-files → 403（nest 内层 gate 结构性覆盖）
         for uri in [
-            "/m/api/v1/file?session_id=sess_file&path=hello.txt",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=hello.txt",
             "/m/api/v1/session-files?agent_type=claude&session_id=sess_file",
         ] {
             let r = app
@@ -3189,8 +3291,8 @@ mod tests {
         // (2) 缺参 / 空白参数 → 400
         for uri in [
             "/m/api/v1/file?path=hello.txt",
-            "/m/api/v1/file?session_id=sess_file",
-            "/m/api/v1/file?session_id=%20&path=hello.txt",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file",
+            "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=%20&path=hello.txt",
         ] {
             let r = app
                 .clone()
@@ -3205,7 +3307,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_miss&path=hello.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_miss&path=hello.txt",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3218,7 +3320,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=hello.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=hello.txt",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3248,7 +3350,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_file&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path={}",
                     uri_encode(&tmp.path().join("with space.png").to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -3277,7 +3379,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=icon.svg",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=icon.svg",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3299,7 +3401,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=/no-such-mam-fixture/nope.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=/no-such-mam-fixture/nope.txt",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3315,7 +3417,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "GET",
-                "/m/api/v1/file?session_id=sess_file&path=big.txt",
+                "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_file&path=big.txt",
                 Some("mam_device=fe"),
                 None,
             ))
@@ -3464,7 +3566,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -3512,7 +3615,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&secret.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -3545,7 +3648,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&ok_file.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -3567,7 +3670,7 @@ mod tests {
             .oneshot(req(
                 "GET",
                 &format!(
-                    "/m/api/v1/file?session_id=sess_home&path={}",
+                    "/m/api/v1/file?expected_host_id=test-host-stable&agent_type=claude&session_id=sess_home&path={}",
                     uri_encode(&outside_secret.to_string_lossy())
                 ),
                 Some("mam_device=fe"),
@@ -3682,7 +3785,8 @@ mod tests {
                 dialog_probe: std::sync::Arc::new(|_, _| None),
                 screen_probe: std::sync::Arc::new(|_, _| None),
                 // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-                // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+                // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+                // `req()` 自动补齐夹具 hostId）。
                 host_source: Box::new(|| {
                     serde_json::json!({
                         "host": {
@@ -4920,7 +5024,8 @@ mod tests {
                     dialog_probe: std::sync::Arc::new(|_, _| None),
                     screen_probe: std::sync::Arc::new(|_, _| None),
                     // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-                    // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+                    // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+                    // `req()` 自动补齐夹具 hostId）。
                     host_source: Box::new(|| {
                         serde_json::json!({
                             "host": {
@@ -5512,7 +5617,8 @@ mod tests {
             // inject_state_with_screen 注入假屏读验证 interruptConfirmed 门）
             screen_probe,
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -5772,7 +5878,8 @@ mod tests {
             dialog_probe,
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -5862,19 +5969,27 @@ mod tests {
         assert_ne!(r.status(), 409, "同主机不得被主机门拒绝");
     }
 
-    /// **C04 / R05**：未携带 `expectedHostId` 的旧客户端不被主机门拒绝。
+    /// **C04 / R05（旧语义作废）**：`session-send` 缺 `expectedHostId` 同样
+    /// fail-closed——409 host_changed 且零副作用（不入队、不审计、不注入）。
+    /// 用 `req_raw` 裸构造请求，确保请求体真的缺字段（`req()` 会补夹具 hostId）。
     #[tokio::test]
-    #[cfg_attr(
-        not(any(windows, target_os = "macos")),
-        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
-    )]
-    async fn c04_session_send_without_host_id_keeps_legacy_behaviour() {
+    async fn c04_session_send_without_host_id_fails_closed_without_side_effects() {
         let fake = FakeInjector::ok();
         let state = inject_state(fake.clone());
+        // 夹具主机身份已知（host_source 有稳定 id）——409 只因请求缺字段，
+        // 不是「宿主没有身份」的退化路径。
+        assert_eq!(
+            (state.host_source)()["host"]["hostId"],
+            TEST_HOST_ID,
+            "夹具主机身份必须已知"
+        );
         persist_named_device(&state, "c04-legacy", "手机C04旧");
-        let app = router(state);
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
         let r = app
-            .oneshot(req(
+            .oneshot(req_raw(
                 "POST",
                 "/m/api/v1/session-send",
                 Some("mam_device=c04-legacy"),
@@ -5882,7 +5997,274 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_ne!(r.status(), 409, "未带主机身份不得被主机门拒绝");
+        assert_eq!(r.status(), 409, "缺 expectedHostId 必须 fail-closed");
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
+        assert_eq!(v["error"], "host_changed", "{body}");
+        assert_eq!(v["reasonCode"], "host_changed", "{body}");
+        // 零副作用：无注入/按键、队列无行、审计无新增
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "缺主机身份的确认不得产生任何注入/按键"
+        );
+        let queued = state.store.with(|c| {
+            crate::database::dao::inject_queue::visible_for_session_conn(c, "sess_c04_legacy")
+        });
+        assert!(queued.is_empty(), "缺主机身份不得入队：{queued:?}");
+        let audits_after = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        assert_eq!(audits_after, audits_before, "缺主机身份不得写审计");
+    }
+
+    /// C04 队列写端点负例的 409 回执断言（状态码 + error/reasonCode 双字段）。
+    fn assert_host_changed_receipt(status: u16, body: &str, expected_host_id: &str) {
+        assert_eq!(status, 409, "必须 fail-closed：{body}");
+        let v: serde_json::Value = serde_json::from_str(body).expect("合法 JSON");
+        assert_eq!(v["error"], "host_changed", "{body}");
+        assert_eq!(v["reasonCode"], "host_changed", "{body}");
+        assert_eq!(v["expectedHostId"], expected_host_id, "{body}");
+    }
+
+    /// C04 队列负例夹具：直接入队两条（jump/retract 各一，唯一会话 id），
+    /// 返回 (state, jump 行 id, retract 行 id)。DAO 直入零审计。
+    fn c04_queue_gate_state(fake: std::sync::Arc<FakeInjector>) -> (Arc<RemoteState>, i64, i64) {
+        let state = inject_state(fake);
+        persist_named_device(&state, "c04-queue", "手机C04队列");
+        let (jump_id, retract_id) = state.store.with(|c| {
+            (
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_c04_gate_jump",
+                    "claude",
+                    "c04-queue",
+                    "手机C04队列",
+                    "待插队",
+                    1000,
+                ),
+                crate::database::dao::inject_queue::enqueue_conn(
+                    c,
+                    "sess_c04_gate_retract",
+                    "claude",
+                    "c04-queue",
+                    "手机C04队列",
+                    "待撤回",
+                    1001,
+                ),
+            )
+        });
+        (state, jump_id, retract_id)
+    }
+
+    /// C04 队列负例的零副作用断言：目标行原样在队（字段逐一相等）、审计零新增、
+    /// 注入器零调用。会话源另行由调用方用计数缝断言未被扫到。
+    fn assert_c04_queue_untouched(
+        state: &Arc<RemoteState>,
+        fake: &FakeInjector,
+        session_id: &str,
+        before: &crate::database::dao::inject_queue::QueueRow,
+        audits_before: &[crate::database::dao::write_audit::AuditRow],
+    ) {
+        let after = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, before.id));
+        assert_eq!(
+            after.as_ref(),
+            Some(before),
+            "409 后队列行必须原样在队（字段未变）"
+        );
+        let visible = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, session_id));
+        assert_eq!(visible, vec![before.clone()], "行必须仍可见于队列");
+        let audits_after = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        assert_eq!(audits_after, audits_before, "409 不得写审计");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_key_specs().is_empty(),
+            "409 不得产生任何注入/按键"
+        );
+    }
+
+    /// **C04 负例①**：`session-queue/jump` 与 `/retract` 缺 `expectedHostId`
+    /// → 409 host_changed 且零副作用（行原样在队、审计不增、注入不触达、会话源
+    /// 零扫描）。
+    #[tokio::test]
+    async fn c04_queue_mutations_without_host_id_fail_closed_without_side_effects() {
+        let fake = FakeInjector::ok();
+        let (mut state, jump_id, retract_id) = c04_queue_gate_state(fake.clone());
+        // 会话源计数缝：主机门必须在会话扫描/投递写路径之前短路
+        let scans = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scans_seam = scans.clone();
+        Arc::get_mut(&mut state).expect("独占 state").session_source = Box::new(move || {
+            scans_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            }
+        });
+        let jump_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, jump_id))
+            .expect("jump 行在队");
+        let retract_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, retract_id))
+            .expect("retract 行在队");
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
+
+        // ① jump 缺 hostId
+        let r = app
+            .clone()
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({ "sessionId": "sess_c04_gate_jump", "itemId": jump_id })
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_jump",
+            &jump_before,
+            &audits_before,
+        );
+
+        // ② retract 缺 hostId
+        let r = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({ "sessionId": "sess_c04_gate_retract", "itemId": retract_id })
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_retract",
+            &retract_before,
+            &audits_before,
+        );
+
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "主机门必须在会话源扫描/投递写路径之前短路"
+        );
+    }
+
+    /// **C04 负例②**：`session-queue/jump` 与 `/retract` 带**错误** `expectedHostId`
+    /// → 同样 409 且零副作用（显式值不被 `req()` 覆盖；本测用裸构造把它们原样送达）。
+    #[tokio::test]
+    async fn c04_queue_mutations_with_foreign_host_id_fail_closed_without_side_effects() {
+        let fake = FakeInjector::ok();
+        let (mut state, jump_id, retract_id) = c04_queue_gate_state(fake.clone());
+        let scans = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scans_seam = scans.clone();
+        Arc::get_mut(&mut state).expect("独占 state").session_source = Box::new(move || {
+            scans_seam.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::SessionsResponse {
+                sessions: Vec::new(),
+                total_count: 0,
+                waiting_count: 0,
+            }
+        });
+        let jump_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, jump_id))
+            .expect("jump 行在队");
+        let retract_before = state
+            .store
+            .with(|c| crate::database::dao::inject_queue::get_conn(c, retract_id))
+            .expect("retract 行在队");
+        let audits_before = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 100));
+        let app = router(state.clone());
+
+        // ① jump 带外来主机 id
+        let r = app
+            .clone()
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/jump",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_c04_gate_jump",
+                        "itemId": jump_id,
+                        "expectedHostId": "other-host"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "other-host");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_jump",
+            &jump_before,
+            &audits_before,
+        );
+
+        // ② retract 带外来主机 id
+        let r = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-queue/retract",
+                Some("mam_device=c04-queue"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_c04_gate_retract",
+                        "itemId": retract_id,
+                        "expectedHostId": "other-host"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = body_string(r).await;
+        assert_host_changed_receipt(status, &body, "other-host");
+        assert_c04_queue_untouched(
+            &state,
+            &fake,
+            "sess_c04_gate_retract",
+            &retract_before,
+            &audits_before,
+        );
+
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "主机门必须在会话源扫描/投递写路径之前短路"
+        );
     }
 
     /// **签名开关开**（2026-10-05 用户裁决的另一半）：settings KV
@@ -10101,7 +10483,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe,
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -11161,7 +11544,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: script.probe(),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -14307,27 +14691,38 @@ mod tests {
         }
     }
 
-    /// macOS 端点路径固定接生产效果回查探针（open_session_terminal_with →
-    /// open_macos_with → macos_effect_probe：轮询进程表 3s 找 resume 特征子串，
-    /// resume_effect_in_snapshot 按 cmd 拼接串 contains 命中）。spawner 假体 Ok
-    /// 后若探针未命中，双通道按「死窗」级联 failed——既有
-    /// session_open_endpoint_opens_and_audits 预存失败即此根因（task-3-report）。
-    /// 故出手时顺手种一个 argv 携 resume 特征的暗桩进程（`sh -c "sleep 5 # 特征"`，
-    /// 首轮/次轮采样即命中；5s > 3s 回查窗自灭，非终端窗口——「零真开窗」约束
-    /// 不破，~/.tuvis 零污染）。非 macOS 平台无回查探针，运行时 no-op。
-    /// 共享作用域（原 nested 于 session_open_archive_fallback_tests，常红修复
-    /// 时上提）：opens_and_audits 与归档回退两类 session-open 测试同用。
-    fn spawn_effect_decoy(resume_cmd: &str) {
-        if !cfg!(target_os = "macos") {
-            return;
+    /// macOS 效果回查读取进程命令行。用 shell 内建 read 持有特征，直到守卫
+    /// 离开作用域；不能用 `sleep 5`，shell 可能 exec sleep 而丢失特征，且固定
+    /// 寿命在并行负载下可能先于探针结束。非 macOS 不启动进程。
+    struct EffectDecoy(Option<std::process::Child>);
+
+    impl Drop for EffectDecoy {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
-        let _ = std::process::Command::new("/bin/sh")
+    }
+
+    fn spawn_effect_decoy(resume_cmd: &str) -> EffectDecoy {
+        if !cfg!(target_os = "macos") {
+            return EffectDecoy(None);
+        }
+        let child = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!("sleep 5 # {resume_cmd}"))
-            .stdin(std::process::Stdio::null())
+            .arg(format!("read -r _ # {resume_cmd}"))
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+            .expect("启动效果回查暗桩失败");
+        EffectDecoy(Some(child))
+    }
+
+    /// 每次调用生成独立标识，避免并行测试或不同测试进程的效果回查串命中。
+    fn unique_open_session_id() -> String {
+        format!("tuvis-test-{:032x}", rand::random::<u128>())
     }
 
     /// Task 11 专用 state：会话夹具独占 id（守卫 id 立规的防串键纪律同源）——
@@ -14345,8 +14740,16 @@ mod tests {
         spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
         home: Option<std::path::PathBuf>,
     ) -> Arc<RemoteState> {
+        open_state_with_session_id(spawner, home, "sess_m")
+    }
+
+    fn open_state_with_session_id(
+        spawner: std::sync::Arc<crate::inject::resume::SpawnFn>,
+        home: Option<std::path::PathBuf>,
+        session_id: &str,
+    ) -> Arc<RemoteState> {
         let mut sess_m = inj_sess(
-            "sess_m",
+            session_id,
             crate::session::AgentType::Claude,
             30,
             crate::session::SessionStatus::Waiting,
@@ -14447,7 +14850,7 @@ mod tests {
         let response = router(state)
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=dev-r05-open"),
                 Some(
                     &serde_json::json!({
@@ -14478,7 +14881,7 @@ mod tests {
         let response = router(missing_host)
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=dev-r05-missing-host"),
                 Some(r#"{"sessionId":"sess_m","expectedHostId":"","agentType":""}"#),
             ))
@@ -14491,7 +14894,7 @@ mod tests {
         let response = router(valid_host)
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=dev-r05-missing-tool"),
                 Some(
                     r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":""}"#,
@@ -14511,8 +14914,16 @@ mod tests {
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
     async fn session_open_endpoint_opens_and_audits() {
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state(spawner_rec.seam());
+        let state = open_state_with_session_id(spawner_rec.seam(), None, &session_id);
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // 无 cookie → 403（nest 内层 gate 结构性覆盖新端点）
@@ -14520,25 +14931,23 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 None,
-                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 403, "session-open 必须过 PIN 门禁");
-        // 有 cookie → 200 opening + no-store。出手前种 argv 携特征的暗桩进程：
-        // 生产效果回查探针（macos_effect_probe）要在进程表里找到 resume 特征才判
-        // opening——无窗测试环境不种桩必级联 failed（本测试原常红根因之一，见
-        // spawn_effect_decoy 注）。非 macOS 平台 no-op。
-        spawn_effect_decoy("claude --resume sess_m");
+        // 有 cookie → 200 opening + no-store。暗桩在请求完成前保持存活，供
+        // macOS 效果回查从进程表找到 resume 特征；非 macOS 平台 no-op。
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
@@ -14561,7 +14970,7 @@ mod tests {
         match &recorded[0] {
             crate::inject::resume::SpawnSpec::Windows { args, cwd, .. } => {
                 assert!(
-                    args.iter().any(|a| a == "claude --resume sess_m"),
+                    args.iter().any(|a| a == &resume_cmd),
                     "spawn 计划必须携带 claude 的 resume 命令：{:?}",
                     recorded[0]
                 );
@@ -14574,7 +14983,7 @@ mod tests {
                 // 原此处 panic!（「Windows 运行时不得派发 AppleScript 变体」）在 macOS
                 // 运行时必炸——本测试常红第二层根因，同批清除。
                 assert!(
-                    script.contains("/tmp/proj-m") && script.contains("claude --resume sess_m"),
+                    script.contains("/tmp/proj-m") && script.contains(&resume_cmd),
                     "spawn 计划必须携带项目目录与 claude resume 命令：{script}"
                 );
             }
@@ -14585,9 +14994,73 @@ mod tests {
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert_eq!(audits[0].action, "open");
         assert_eq!(audits[0].result, "ok");
-        assert_eq!(audits[0].session_id, "sess_m");
+        assert_eq!(audits[0].session_id, session_id);
         assert_eq!(audits[0].device_name, "测试设备");
         assert_eq!(audits[0].agent_type, "claude");
+    }
+
+    /// 另一会话的暗桩不能让当前会话的真实效果回查误报成功。
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn session_open_endpoint_does_not_match_another_sessions_decoy() {
+        let session_id = unique_open_session_id();
+        let other_session_id = unique_open_session_id();
+        let _other_decoy = spawn_effect_decoy(&format!("claude --resume {other_session_id}"));
+        // 通过相同端点走生产效果探针，先证明暗桩对自身 ID 可见。
+        let control_spawner = RecordingSpawner::new();
+        let control_state =
+            open_state_with_session_id(control_spawner.seam(), None, &other_session_id);
+        persist_named_device(&control_state, "mm", "测试设备");
+        let control_request = serde_json::json!({
+            "sessionId": other_session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let control = router(control_state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=mm"),
+                Some(&control_request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(control.status(), 200);
+        let control_body = body_string(control).await;
+        assert!(
+            control_body.contains("\"status\":\"opening\""),
+            "{control_body}"
+        );
+        assert_eq!(control_spawner.recorded().len(), 1);
+
+        let spawner_rec = RecordingSpawner::new();
+        let state = open_state_with_session_id(spawner_rec.seam(), None, &session_id);
+        persist_named_device(&state, "mm", "测试设备");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-open/guarded",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+        let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["status"], "failed", "{body}");
+        assert_eq!(spawner_rec.recorded().len(), 2);
+        let error = result["error"].as_str().expect("失败回执必须携带错误原因");
+        assert!(error.contains("RESUME_ALL_CHANNELS_FAIL"), "{error}");
+        assert!(error.contains("Terminal.app 出手后回查未命中"), "{error}");
+        assert!(error.contains("iTerm2 出手后回查未命中"), "{error}");
     }
 
     /// 无 cwd：404 no_cwd + spawner 不出手 + 不写审计（校验失败不落账口径）
@@ -14601,7 +15074,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":"sess_n","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
@@ -14633,17 +15106,29 @@ mod tests {
         )
         .unwrap();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state_with_home(spawner_rec.seam(), Some(home.path().to_path_buf()));
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let state = open_state_with_session_id(
+            spawner_rec.seam(),
+            Some(home.path().to_path_buf()),
+            &session_id,
+        );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // macOS 生产效果回查探针需要 argv 暗桩（opens_and_audits 同口径）；非 macOS no-op
-        spawn_effect_decoy("claude --resume sess_m");
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
@@ -14689,21 +15174,37 @@ mod tests {
         )
         .unwrap();
         let spawner_rec = RecordingSpawner::new();
-        let state = open_state_with_home(spawner_rec.seam(), Some(home.path().to_path_buf()));
+        let session_id = unique_open_session_id();
+        let resume_cmd = format!("claude --resume {session_id}");
+        let request = serde_json::json!({
+            "sessionId": session_id,
+            "expectedHostId": "test-host-stable",
+            "agentType": "claude"
+        })
+        .to_string();
+        let state = open_state_with_session_id(
+            spawner_rec.seam(),
+            Some(home.path().to_path_buf()),
+            &session_id,
+        );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
-        spawn_effect_decoy("claude --resume sess_m");
+        let _decoy = spawn_effect_decoy(&resume_cmd);
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
+                Some(&request),
             ))
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
+        assert!(
+            body.contains("\"status\":\"opening\""),
+            "照常 opening：{body}"
+        );
         assert!(
             !body.contains("trustPromptExpected"),
             "复用真条款（已信任）不得误报预检提醒：{body}"
@@ -14735,7 +15236,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":"sess_o","expectedHostId":"test-host-stable","agentType":"workbuddy"}"#),
             ))
@@ -14760,7 +15261,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":"sess_zzz","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
@@ -14772,7 +15273,7 @@ mod tests {
         let r = app
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":""}"#),
             ))
@@ -14799,7 +15300,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
@@ -14857,7 +15358,7 @@ mod tests {
             .clone()
             .oneshot(req(
                 "POST",
-                "/m/api/v1/session-open",
+                "/m/api/v1/session-open/guarded",
                 Some("mam_device=mm"),
                 Some(r#"{"sessionId":"sess_m","expectedHostId":"test-host-stable","agentType":"claude"}"#),
             ))
@@ -14946,6 +15447,9 @@ mod tests {
             assert_eq!(arr[0]["sessionId"], "fresh");
             let projects = v["projects"].as_array().unwrap();
             assert_eq!(projects, &[serde_json::Value::from("a")]); // 窗口内项目聚合
+
+            // C04：列表也必须带可信主机身份，前端消费前与已配对 hostId 对齐。
+            assert_eq!(v["hostId"], TEST_HOST_ID);
         }
 
         #[tokio::test]
@@ -15025,10 +15529,13 @@ mod tests {
         #[tokio::test]
         async fn delete_requires_param() {
             let app = archive_state(vec![]);
+            // C04：主机门先于目标参数校验；本用例只锁「无 session_id/all」→ 400，
+            // 故携带夹具真实 hostId 让请求到达目标参数分支。缺失/错误主机负例见
+            // session_archive_delete_host_guard_tests（独立文件）。
             let r = app
                 .oneshot(req(
                     "DELETE",
-                    "/m/api/v1/sessions-archived",
+                    &format!("/m/api/v1/sessions-archived/guarded?expectedHostId={TEST_HOST_ID}"),
                     Some("mam_device=arch"),
                     None,
                 ))
@@ -15043,6 +15550,8 @@ mod tests {
         /// （`?all=1&session_id=s9`）→ 仍收到 `None`（all 优先语义，防「target 映射
         /// 写反」一行回归）。响应形态 `{"ok":true,"deleted":<假体返回值>}` 一并断言。
         /// 换缝沿用本模块 Arc::get_mut 先例；过闸沿用 persist_device + cookie 先例。
+        /// C04：三个请求都携带夹具真实 hostId——主机门负例由独立文件覆盖，本用例
+        /// 只锁参数映射，不重复混入主机语义。
         #[tokio::test]
         async fn delete_param_mapping_and_all_precedence() {
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
@@ -15063,7 +15572,9 @@ mod tests {
                 .clone()
                 .oneshot(req(
                     "DELETE",
-                    "/m/api/v1/sessions-archived?session_id=s9",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?session_id=s9&expectedHostId={TEST_HOST_ID}"
+                    ),
                     Some("mam_device=arch"),
                     None,
                 ))
@@ -15082,7 +15593,9 @@ mod tests {
                 .clone()
                 .oneshot(req(
                     "DELETE",
-                    "/m/api/v1/sessions-archived?all=1",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?all=1&expectedHostId={TEST_HOST_ID}"
+                    ),
                     Some("mam_device=arch"),
                     None,
                 ))
@@ -15100,7 +15613,9 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "DELETE",
-                    "/m/api/v1/sessions-archived?all=1&session_id=s9",
+                    &format!(
+                        "/m/api/v1/sessions-archived/guarded?all=1&session_id=s9&expectedHostId={TEST_HOST_ID}"
+                    ),
                     Some("mam_device=arch"),
                     None,
                 ))
@@ -15324,7 +15839,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"cli-1"}"#),
                 ))
@@ -15353,7 +15868,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"app-1"}"#),
                 ))
@@ -15378,7 +15893,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-close",
+                    "/m/api/v1/session-close/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
@@ -15419,7 +15934,7 @@ mod tests {
                         .clone()
                         .oneshot(req(
                             "POST",
-                            "/m/api/v1/session-hide",
+                            "/m/api/v1/session-hide/guarded",
                             Some("mam_device=bh"),
                             Some(&body),
                         ))
@@ -15455,7 +15970,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-hide",
+                    "/m/api/v1/session-hide/guarded",
                     Some("mam_device=bh"),
                     Some(r#"{"sessionId":"cli-g"}"#),
                 ))
@@ -15482,7 +15997,7 @@ mod tests {
                 let r = app
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
                         Some(r#"{"sessionId":"any-1"}"#),
                     ))
@@ -15537,7 +16052,7 @@ mod tests {
                 let response = app
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-hide",
+                        "/m/api/v1/session-hide/guarded",
                         Some("mam_device=bh"),
                         Some(r#"{"sessionId":"app-action"}"#),
                     ))
@@ -15570,7 +16085,7 @@ mod tests {
                 let response = router(state)
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
                         Some(r#"{"sessionId":"app-action"}"#),
                     ))
@@ -15597,7 +16112,7 @@ mod tests {
                 let response = router(state)
                     .oneshot(req(
                         "POST",
-                        "/m/api/v1/session-unhide",
+                        "/m/api/v1/session-unhide/guarded",
                         Some("mam_device=bh"),
                         Some(r#"{"sessionId":"already-visible"}"#),
                     ))
@@ -15633,7 +16148,7 @@ mod tests {
 
         /// 归档回退主路径：活快照未命中 + 登记表命中 → 构造 Session 走既有 resume
         /// 链——spawner 收到的载荷必须携带归档行 cwd（/tmp/proj-dead）与 resume 命令
-        /// （codex resume dead-9，命令表 codex 条目产物），回执 200 opening，出手恰
+        /// （codex resume 加独立会话 ID，命令表 codex 条目产物），回执 200 opening，出手恰
         /// 一次（id 取自登记行而非远端输入的口径由实现侧保证：载荷命令里的是登记行
         /// session_id，若实现误回显远端输入，本测试输入与登记行同 id 无法区分——
         /// 双未命中 404 用例 + 实现注释守此口径）。
@@ -15648,8 +16163,16 @@ mod tests {
             ignore = "归档回退 resume 走注入/开窗链（platform 门）：仅 Windows/macOS"
         )]
         async fn dead_session_opens_from_archive() {
+            let session_id = unique_open_session_id();
+            let resume_cmd = format!("codex resume {session_id}");
+            let request = serde_json::json!({
+                "sessionId": session_id,
+                "expectedHostId": "test-host-stable",
+                "agentType": "codex"
+            })
+            .to_string();
             let row = SessionArchiveRow {
-                session_id: "dead-9".into(),
+                session_id: session_id.clone(),
                 agent_type: "codex".into(),
                 project_path: "/tmp/proj-dead".into(),
                 project_name: "proj-dead".into(),
@@ -15661,6 +16184,7 @@ mod tests {
             };
             let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let f2 = fired.clone();
+            let expected_cmd = resume_cmd.clone();
             let spawner: std::sync::Arc<crate::inject::resume::SpawnFn> =
                 std::sync::Arc::new(move |spec: &crate::inject::resume::SpawnSpec| {
                     f2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -15671,8 +16195,7 @@ mod tests {
                         else {
                             return Err("Windows 应收 Windows spec".into());
                         };
-                        if cwd == "/tmp/proj-dead"
-                            && args.iter().any(|a| a.contains("codex resume dead-9"))
+                        if cwd == "/tmp/proj-dead" && args.iter().any(|a| a.contains(&expected_cmd))
                         {
                             Ok(())
                         } else {
@@ -15684,23 +16207,20 @@ mod tests {
                         else {
                             return Err("macOS 应收 MacosApplescript spec".into());
                         };
-                        if !(script.contains("/tmp/proj-dead")
-                            && script.contains("codex resume dead-9"))
-                        {
+                        if !(script.contains("/tmp/proj-dead") && script.contains(&expected_cmd)) {
                             return Err(format!("payload 不含归档 cwd/resume 命令: {script}"));
                         }
-                        // 效果回查要真命中：种 argv 携特征的暗桩（见外层 spawn_effect_decoy 注）
-                        super::spawn_effect_decoy("codex resume dead-9");
                         Ok(())
                     }
                 });
+            let _decoy = super::spawn_effect_decoy(&resume_cmd);
             let app = fallback_state(vec![row], spawner);
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-open",
+                    "/m/api/v1/session-open/guarded",
                     Some("mam_device=arch"),
-                    Some(r#"{"sessionId":"dead-9","expectedHostId":"test-host-stable","agentType":"codex"}"#),
+                    Some(&request),
                 ))
                 .await
                 .unwrap();
@@ -15723,7 +16243,7 @@ mod tests {
             let r = app
                 .oneshot(req(
                     "POST",
-                    "/m/api/v1/session-open",
+                    "/m/api/v1/session-open/guarded",
                     Some("mam_device=arch"),
                     Some(r#"{"sessionId":"ghost","expectedHostId":"test-host-stable","agentType":"codex"}"#),
                 ))
@@ -16081,7 +16601,8 @@ mod tests {
             // 缺省「读不到屏」（该用例不走问答路径）
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -16588,7 +17109,8 @@ mod tests {
             dialog_probe,
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -16667,7 +17189,8 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(|_, _| None),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -16776,7 +17299,8 @@ mod tests {
             dialog_probe,
             screen_probe,
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
-            // 与请求携带的 `expectedHostId` 比对（缺省不带时不比对）。
+            // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
+            // `req()` 自动补齐夹具 hostId）。
             host_source: Box::new(|| {
                 serde_json::json!({
                     "host": {
@@ -18181,6 +18705,53 @@ mod tests {
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 100))
     }
 
+    /// 轮询审计行至谓词满足：管线先发布内存相位、后落审计/落账，终态可见与
+    /// 审计行入库之间有极短窗口——直接读会竞态假红。
+    fn wait_audit_rows_until(
+        state: &Arc<RemoteState>,
+        pred: impl Fn(&[crate::database::dao::write_audit::AuditRow]) -> bool,
+    ) -> Vec<crate::database::dao::write_audit::AuditRow> {
+        for _ in 0..600 {
+            let rows = audit_rows_of(state);
+            if pred(&rows) {
+                return rows;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("审计行未在 3s 内满足断言条件");
+    }
+
+    /// 读取持久化的创建请求记录（C05 断言 done/failed/uncertain 落账用）。
+    fn persisted_create_request(
+        state: &Arc<RemoteState>,
+        request_id: &str,
+    ) -> Option<serde_json::Value> {
+        state
+            .store
+            .with(|conn| {
+                crate::database::dao::settings::try_get_setting_conn(
+                    conn,
+                    &format!("remote.create_request.{request_id}"),
+                )
+                .ok()
+                .flatten()
+            })
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    /// C05 通用屏序：claude 信任框处置（down,enter）→ idle 双读确认 → 注入首句。
+    fn create_claude_ready_screens() -> Vec<Vec<String>> {
+        vec![
+            vec![
+                "Quick safety check: Is this a project you created or one you trust?".into(),
+                "❯ No, exit".into(),
+            ],
+            vec!["Quick safety check".into()],
+            vec!["manual mode on · ? for shortcuts".into()],
+            vec!["manual mode on · ? for shortcuts".into()],
+        ]
+    }
+
     /// R05：A 的核对确认到达实际 B 时，必须在 mkdir / spawn / 首句之前拒绝。
     #[tokio::test]
     async fn r05_create_rejects_confirmed_host_mismatch_before_side_effects() {
@@ -18225,9 +18796,13 @@ mod tests {
     async fn r08_create_request_id_survives_restart_without_duplicate_side_effects() {
         let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let spawn_count = spawned.clone();
-        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
-            vec!["sess-r08-original".to_string()]
-        })));
+        let hub = std::sync::Arc::new({
+            // C05：完成态必须由已证实归属触发；本用例断言重启后持久账仍认原 sid。
+            let mut hub =
+                CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sess-r08-original".to_string()]));
+            hub.launch_attribution = Box::new(|_, _, _| Some("sess-r08-original".to_string()));
+            hub
+        });
         let host = serde_json::json!({
             "host": { "hostId": "host-r08-stable", "name": "host", "platform": "linux" },
             "enabledTools": ["claude"]
@@ -19177,7 +19752,7 @@ mod tests {
             vec![],
         );
         persist_named_device(&state, "dev-c05-amb", "手机C05歧义");
-        let app = router(state);
+        let app = router(state.clone());
         let r = app
             .oneshot(req(
                 "POST",
@@ -19203,9 +19778,877 @@ mod tests {
         assert!(t.session_id.is_none(), "歧义时绝不得写 session_id");
         assert!(t.uncertain, "必须标记 uncertain");
         assert!(
-            t.detail.as_deref().is_some_and(|d| d.contains("待核对")),
-            "必须如实提示待核对：{:?}",
             t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("2 个疑似会话") && d.contains("无法证明")),
+            "必须如实提示疑似数量与「无法证明归属」：{:?}",
+            t.detail
+        );
+        // 新失败码 materialize_unverified 落审计（create ok 不得出现）。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(
+            create.result, "failed:materialize_unverified",
+            "多候选无归属必须收口 materialize_unverified：{rows:?}"
+        );
+        assert_eq!(create.session_id, "", "未验证候选不得写 session_id");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（计划 §C05 反例 1）**：`baseline_sessions` 返回 Err = 无基线证据，
+    /// 必须 fail-closed——不起窗、不注入首句、不写 done；请求落 failed+uncertain，
+    /// 审计落 `failed:baseline_unavailable` 且无 create ok 行。
+    #[tokio::test]
+    async fn c05_baseline_unavailable_fails_closed_before_spawn_and_inject() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-baseline-unavailable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let fake = FakeInjector::ok();
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hub =
+            CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-must-not-be-used".to_string()]));
+        // 基线读取失败：无法区分「空基线」与「读取不完整」，必须保守收口。
+        hub.baseline_sessions = Box::new(|_, _| Err("baseline_probe_failed".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let mut state = create_state(
+            hub.clone(),
+            fake.clone(),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        let spawn_count = spawns.clone();
+        std::sync::Arc::get_mut(&mut state)
+            .expect("独占 state")
+            .resume_spawner = std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+            spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        persist_named_device(&state, "dev-c05-base-err", "手机C05基线");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-base-err"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-base-err",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离：失败在管线内收口");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "基线不可得不得继续管线");
+        assert!(t.uncertain, "结果必须待核对");
+        assert!(t.session_id.is_none(), "不得写 session_id");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("无法读取起窗前已有会话")),
+            "detail 必须反映基线不可读：{:?}",
+            t.detail
+        );
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "基线不可得不得起窗"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "注入器正文零调用：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "注入器按键零调用：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "注入器族键零调用：{:?}",
+            fake.recorded_key_specs()
+        );
+        // 审计：唯一一条 create 行即失败码；create ok 行不得出现。
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let creates: Vec<_> = rows.iter().filter(|r| r.action == "create").collect();
+        assert_eq!(creates.len(), 1, "恰好一条 create 审计行：{rows:?}");
+        assert_eq!(creates[0].result, "failed:baseline_unavailable", "{rows:?}");
+        assert_eq!(creates[0].session_id, "", "失败行不得写 session_id");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // 持久记录：受理时的 opening_terminal 必须被失败终态覆盖。
+        let record = persisted_create_request(&state, "req-c05-base-err")
+            .expect("受理时已落账，失败必须更新同一记录");
+        assert_eq!(record["phase"], "failed", "{record}");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert!(record["session_id"].is_null(), "{record}");
+        assert_eq!(record["project_path"], dir_json, "{record}");
+    }
+
+    /// **C05（计划 §C05 反例 2）**：同目录旧会话 A 即便在「非基线候选 + 首句尾戳
+    /// 命中」里，只要没有已证实归属，就只能 materialize_unverified——不写 done、
+    /// sessionId 为空（前端无导航）。
+    #[tokio::test]
+    async fn c05_unverified_candidate_is_not_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-unverified");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-old-a".to_string()]));
+        // 空基线（旧会话未被基线捕获）：A 是「命中尾戳的新候选」，仍只是疑似。
+        hub.baseline_sessions = Box::new(|_, _| Ok(std::collections::HashSet::new()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-unverified", "手机C05疑似");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-unverified"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-unverified",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "无已证实归属不得 done");
+        assert!(t.uncertain, "疑似候选必须待核对");
+        assert!(t.session_id.is_none(), "未验证候选不得写 session_id");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("sid-old-a") && d.contains("无法证明")),
+            "detail 必须点出疑似 sid 与无法证明：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "failed:materialize_unverified", "{rows:?}");
+        assert_eq!(create.session_id, "");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（计划 §C05 反例 4 正例）**：`launch_attribution` 返回的 sid 命中
+    /// 候选集合时，才允许 done：内存终态、持久记录、审计行三处一致。
+    #[tokio::test]
+    async fn c05_launch_attribution_verified_candidate_is_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-verified");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let attributed =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+        let seen = attributed.clone();
+        let mut hub =
+            CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-verified".to_string()]));
+        hub.launch_attribution = Box::new(move |request_id, tool, target_dir| {
+            seen.lock().unwrap().push((
+                request_id.to_string(),
+                tool.to_string(),
+                target_dir.to_string(),
+            ));
+            Some("sid-verified".to_string())
+        });
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-verified", "手机C05正例");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-verified"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-verified",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        // C05：受理回执同时回传原提交串与宿主实际目录（本平台无 canonical 差异）。
+        assert_eq!(v["projectPath"], dir_json, "{v}");
+        assert_eq!(
+            v["hostPath"], dir_json,
+            "受理响应 hostPath 必须是实际目录：{v}"
+        );
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "done", "已证实归属才可 done");
+        assert_eq!(t.session_id.as_deref(), Some("sid-verified"));
+        assert!(!t.uncertain, "已证实完成不是待核对");
+        let calls = attributed.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(
+                |(request_id, tool, target)| request_id == "req-c05-verified"
+                    && tool == "claude"
+                    && target == &dir_json
+            ),
+            "归属缝必须收到 requestId/tool/目录：{calls:?}"
+        );
+        let record =
+            persisted_create_request(&state, "req-c05-verified").expect("完成态必须落持久记录");
+        assert_eq!(record["phase"], "done", "{record}");
+        assert_eq!(record["session_id"], "sid-verified", "{record}");
+        assert_eq!(record["spawned_pid"], 4242, "{record}");
+        assert_eq!(record["uncertain"], false, "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "ok", "{rows:?}");
+        assert_eq!(create.session_id, "sid-verified", "{rows:?}");
+    }
+
+    /// **C05（计划 §C05 反例 5）**：归属缝返回的 sid 不在命中候选集合里（例如
+    /// 被基线排除的旧 sid）时不得 done，按 unverified 收口。
+    #[tokio::test]
+    async fn c05_attribution_outside_matched_candidates_is_unverified() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-attribution-miss");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            vec!["sid-old".to_string(), "sid-new".to_string()]
+        }));
+        hub.baseline_sessions = Box::new(|_, _| {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert("sid-old".to_string());
+            Ok(seen)
+        });
+        // 归属返回旧 sid（已被基线排除、不在 matched）→ 完成判定必须落空。
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-old".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-attr-miss", "手机C05归属不命中");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-attr-miss"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-attr-miss",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "归属不在命中候选不得 done");
+        assert!(t.uncertain);
+        assert!(t.session_id.is_none());
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("sid-new") && d.contains("无法证明")),
+            "detail 应点出真正命中的疑似 sid（sid-new）：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "failed:materialize_unverified", "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05（完成态落账）**：done 必须先落账成功再发布。持久化故障时任务收口
+    /// `create_persist_failed` + uncertain，内存不得 done、不得写 sessionId；
+    /// 原请求持久记录绝不出现 done。
+    #[tokio::test]
+    async fn c05_done_persist_failure_never_publishes_done() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-done-persist-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        // 发现缝首轮阻塞：待测试装好写入故障触发器后再放行到完成路径。
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count = calls.clone();
+        let mut hub = CreateTaskHub::stub_with(Box::new(move |_t, _s, _d| {
+            if call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            vec!["sid-persist-fail".to_string()]
+        }));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-persist-fail".to_string()));
+        let hub = std::sync::Arc::new(hub);
+        let state = create_state(
+            hub.clone(),
+            FakeInjector::ok(),
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-persist", "手机C05落账");
+        let app = router(state.clone());
+        let r = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-persist"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-persist-done",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理时首次落账成功");
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("管线未进入物化轮询");
+        // 只阻断 create_request 键的后续写入（受理初态已落库）：完成态落账必失败。
+        state.store.with(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER block_create_request_done
+                 BEFORE INSERT ON settings
+                 WHEN NEW.key LIKE 'remote.create_request.%'
+                 BEGIN SELECT RAISE(ABORT, 'create request persist blocked'); END;",
+            )
+            .unwrap();
+        });
+        // **顺序铁律探针**：先由测试线程占住 DeviceStore 连接锁，再放行发现缝。
+        // 管线此时只能停在「完成态落账」这一步——若实现先发布 done 再落账，
+        // 这里会看到 done；正确实现必须仍是 waiting_materialize（落账未成功）。
+        let (lock_held_tx, lock_held_rx) = std::sync::mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let holder_store = state.store.clone();
+        let holder = std::thread::spawn(move || {
+            holder_store.with(|_| {
+                let _ = lock_held_tx.send(());
+                let _ = unlock_rx.recv_timeout(std::time::Duration::from_secs(10));
+            });
+        });
+        lock_held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("测试线程未能占住存储锁");
+        let _ = release_tx.send(());
+        // 管线在锁外的前置步骤（filter/confirm/attribution）均为同步瞬时调用。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mid = hub.snapshot(1).expect("任务必须在账本中");
+        assert_ne!(
+            mid.phase, "done",
+            "落账未成功前不得先发布 done：{}",
+            mid.phase
+        );
+        assert!(
+            mid.session_id.is_none(),
+            "落账未成功前不得写 sessionId：{:?}",
+            mid.session_id
+        );
+        let _ = unlock_tx.send(());
+        holder.join().unwrap();
+        let t = wait_terminal(&hub, 1);
+        assert_eq!(t.phase, "failed", "落账失败不得发布 done");
+        assert!(t.uncertain, "落账失败只能待核对");
+        assert!(t.session_id.is_none(), "不得写 sessionId / 不得跳转");
+        assert!(
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("落账失败") && d.contains("待核对")),
+            "detail 必须反映落账失败待核对：{:?}",
+            t.detail
+        );
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        let create = rows
+            .iter()
+            .find(|r| r.action == "create")
+            .expect("必须落 create 审计行");
+        assert_eq!(create.result, "failed:create_persist_failed", "{rows:?}");
+        assert_eq!(create.session_id, "");
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+        // 原请求持久记录：done 落账被阻断 → 绝不出现 done/session_id。
+        let record = persisted_create_request(&state, "req-c05-persist-done")
+            .expect("受理初态必须仍在持久账中");
+        assert_ne!(record["phase"], "done", "{record}");
+        assert!(record["session_id"].is_null(), "{record}");
+        // status 投影内存终态：failed + uncertain + 无 sessionId。
+        let status = app
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-persist-done&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(&dir_json)
+                ),
+                Some("mam_device=dev-c05-persist"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 200);
+        let status: serde_json::Value = serde_json::from_str(&body_string(status).await).unwrap();
+        assert_eq!(status["phase"], "failed", "{status}");
+        assert_eq!(status["uncertain"], true, "{status}");
+        assert!(status["sessionId"].is_null(), "{status}");
+    }
+
+    /// 注入器：按键全部成功、**只有文本注入失败**——用于把管线推到
+    /// `injecting_first` 再失败（`FakeInjector::failing` 会连按键一起失败，
+    /// 走不到该阶段）。
+    struct TextRejectInjector;
+
+    impl crate::inject::engine::Injector for TextRejectInjector {
+        fn name(&self) -> &'static str {
+            "text-reject"
+        }
+        fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
+            Err("注入通道拒绝（文本）".to_string())
+        }
+        fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct ZeroWriteInjector;
+
+    impl crate::inject::engine::Injector for ZeroWriteInjector {
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("before first write".into())
+        }
+        fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn locate_and_inject_spec_with_evidence(
+            &self,
+            _: u32,
+            _: &str,
+            _: &crate::inject::families::FamilySpec,
+        ) -> Result<(), crate::inject::engine::InjectFailure> {
+            Err(crate::inject::engine::InjectFailure {
+                message: "before first write".into(),
+                fact: crate::inject::engine::InjectWriteFact::NotWritten,
+            })
+        }
+    }
+
+    /// **C05 注入阶段失败 = 待核对（不是确定未启动）**：`inject_failed` 发生在首句
+    /// 注入动作期间——正文可能已进 composer，之后终端/用户仍可能让会话落盘。
+    /// 这类失败必须 uncertain（前端只给「返回看板查看」，不给普通重试），且不得
+    /// 写 done/sessionId。
+    #[tokio::test]
+    async fn c05_may_have_written_failure_is_uncertain_not_retryable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-inject-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        // 注入文本通道拒绝：内核在 idle 门走到 send_text → inject_failed。
+        let no_text: std::sync::Arc<dyn crate::inject::engine::Injector> =
+            std::sync::Arc::new(TextRejectInjector);
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 即使目录里出现了同首句候选，无已证实归属也不得 done。
+            vec!["sid-should-not-bind".to_string()]
+        })));
+        let state = create_state(
+            hub.clone(),
+            no_text,
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-inject-fail", "手机C05注入失败");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-inject-fail"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-inject-fail",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "注入失败不得 done");
+        assert!(
+            t.uncertain,
+            "注入阶段失败可能已写入正文，必须是待核对：{:?}",
+            t.detail
+        );
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        let record =
+            persisted_create_request(&state, "req-c05-inject-fail").expect("原请求持久记录保留");
+        assert_eq!(record["uncertain"], true, "{record}");
+        assert_ne!(record["phase"], "done", "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn c05_zero_write_failure_is_retryable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("c05-inject-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_json = dir.display().to_string();
+        let no_text: std::sync::Arc<dyn crate::inject::engine::Injector> =
+            std::sync::Arc::new(ZeroWriteInjector);
+        let hub = std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
+            // 即使目录里出现了同首句候选，无已证实归属也不得 done。
+            vec!["sid-should-not-bind".to_string()]
+        })));
+        let state = create_state(
+            hub.clone(),
+            no_text,
+            create_claude_ready_screens(),
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-inject-fail", "手机C05注入失败");
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-inject-fail"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": dir_json,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-inject-fail",
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "受理与管线失败分离");
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let id = v["taskId"].as_u64().expect("taskId");
+        let t = wait_terminal(&hub, id);
+        assert_eq!(t.phase, "failed", "注入失败不得 done");
+        assert!(!t.uncertain, "确证零写入必须允许重试：{:?}", t.detail);
+        assert!(t.session_id.is_none(), "不得写 session_id / 不得跳转");
+        let record =
+            persisted_create_request(&state, "req-c05-inject-fail").expect("原请求持久记录保留");
+        assert_eq!(record["uncertain"], false, "{record}");
+        assert_ne!(record["phase"], "done", "{record}");
+        let rows = wait_audit_rows_until(&state, |rows| rows.iter().any(|r| r.action == "create"));
+        assert!(
+            rows.iter()
+                .all(|r| !(r.action == "create" && r.result == "ok")),
+            "不得出现 create ok 行：{rows:?}"
+        );
+    }
+
+    /// **C05 双路径契约**：`projectPath` 永远是原提交串，`hostPath` 是宿主实际
+    /// 目录；status 同时回传两者，身份核对仍只认 `projectPath`；旧记录缺
+    /// `host_path` 时反序列化为 None（响应 hostPath=null）。
+    #[tokio::test]
+    async fn c05_create_status_reports_submitted_and_host_paths() {
+        let state = create_state(
+            std::sync::Arc::new(CreateTaskHub::stub()),
+            std::sync::Arc::new(crate::inject::engine::RealInjector),
+            vec![],
+            create_host_default(),
+            vec![],
+            vec![],
+        );
+        persist_named_device(&state, "dev-c05-dual", "手机C05双路径");
+        let submitted = "/tmp/c05-submitted-path";
+        let host_path = "/tmp/c05-host-path";
+        let legacy_submitted = "/tmp/c05-legacy-submitted";
+        state.store.with(|conn| {
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-dual",
+                &serde_json::json!({
+                    "request_id": "req-c05-dual",
+                    "task_id": 7,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": submitted,
+                    "host_path": host_path,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "failed",
+                    "detail": "历史失败",
+                    "session_id": null,
+                    "spawned_pid": null,
+                    "uncertain": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // 旧版本记录：无 host_path 字段（serde default → None）。
+            crate::database::dao::settings::try_set_setting_conn(
+                conn,
+                "remote.create_request.req-c05-legacy",
+                &serde_json::json!({
+                    "request_id": "req-c05-legacy",
+                    "task_id": 8,
+                    "host_id": "test-host-stable",
+                    "tool": "claude",
+                    "project_path": legacy_submitted,
+                    "first_message": "hi",
+                    "has_active_session": false,
+                    "phase": "failed",
+                    "detail": "历史失败",
+                    "session_id": null,
+                    "spawned_pid": null,
+                    "uncertain": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        let app = router(state);
+        // status：两条路径同时回传（身份核对用 projectPath 原提交串）。
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-dual&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(submitted)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        assert_eq!(v["projectPath"], submitted, "{v}");
+        assert_eq!(v["hostPath"], host_path, "{v}");
+        // 用 hostPath 冒充 projectPath 就不算原请求 → 404。
+        let host_as_identity = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-dual&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(host_path)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            host_as_identity.status(),
+            404,
+            "身份核对必须仍用 projectPath，hostPath 不能冒充"
+        );
+        // 旧记录缺 host_path → 反序列化 None，响应 hostPath=null。
+        let legacy = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!(
+                    "/m/api/v1/session-create/status?requestId=req-c05-legacy&expectedHostId=test-host-stable&tool=claude&projectPath={}",
+                    query_encode_for_test(legacy_submitted)
+                ),
+                Some("mam_device=dev-c05-dual"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), 200);
+        let legacy: serde_json::Value = serde_json::from_str(&body_string(legacy).await).unwrap();
+        assert_eq!(legacy["projectPath"], legacy_submitted, "{legacy}");
+        assert!(
+            legacy["hostPath"].is_null(),
+            "旧记录缺 host_path 必须反序列化为 None：{legacy}"
+        );
+        // 同请求重放（受理回账臂）同时回传原提交串与宿主实际路径。
+        let replay = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-dual"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 200);
+        let replay: serde_json::Value = serde_json::from_str(&body_string(replay).await).unwrap();
+        assert_eq!(replay["projectPath"], submitted, "{replay}");
+        assert_eq!(replay["hostPath"], host_path, "{replay}");
+        // 旧记录重放：回账响应 hostPath=null（缺 host_path → None）。
+        let legacy_replay = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": legacy_submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": "req-c05-legacy"
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy_replay.status(), 200);
+        let legacy_replay: serde_json::Value =
+            serde_json::from_str(&body_string(legacy_replay).await).unwrap();
+        assert_eq!(legacy_replay["projectPath"], legacy_submitted);
+        assert!(
+            legacy_replay["hostPath"].is_null(),
+            "旧记录受理回账 hostPath 必须为 null：{legacy_replay}"
+        );
+        // requestId 为空：当前生产在受理前即拒绝（无可观测的 hostPath 字段）。
+        // 断言确定性 400，而不是伪造一个不存在的受理响应。`req_raw` 不补
+        // requestId（req 的夹具注入会补一个生成 id，掩盖空身份分支）。
+        let no_request_id = app
+            .oneshot(req_raw(
+                "POST",
+                "/m/api/v1/session-create",
+                Some("mam_device=dev-c05-dual"),
+                Some(
+                    &serde_json::json!({
+                        "tool": "claude",
+                        "projectPath": submitted,
+                        "expectedHostId": "test-host-stable",
+                        "requestId": ""
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_request_id.status(), 400);
+        let no_request_id: serde_json::Value =
+            serde_json::from_str(&body_string(no_request_id).await).unwrap();
+        assert_eq!(
+            no_request_id["reasonCode"], "request_identity_required",
+            "{no_request_id}"
         );
     }
 
@@ -19328,10 +20771,12 @@ mod tests {
     /// 完整；done 后可再建（与 ③ 的终态不占单飞合并断言）。
     #[tokio::test]
     async fn create_status_endpoint_unknown_404_and_done_snapshot() {
+        // C05：目录 + 首句尾戳只是线索；完成态必须由已证实归属触发——本用例
+        // 关心 status 端点快照，注入「已证实 sid = 唯一命中候选」的正例归属。
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-c6-ok".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-c6-ok".to_string()));
         let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
-                vec!["sid-c6-ok".to_string()]
-            }))),
+            std::sync::Arc::new(hub),
             FakeInjector::ok(),
             // 屏序：信任框（处置 down,enter）→ idle 双读确认 → 注入首句 → waiting_materialize
             vec![
@@ -19437,10 +20882,11 @@ mod tests {
     #[tokio::test]
     async fn create_audit_rows_success_and_failure() {
         // ---- 成功链 ----
+        // C05：成功链必须有已证实归属（启发式唯一候选不再自动 done）。
+        let mut hub = CreateTaskHub::stub_with(Box::new(|_, _, _| vec!["sid-audit-1".to_string()]));
+        hub.launch_attribution = Box::new(|_, _, _| Some("sid-audit-1".to_string()));
         let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub_with(Box::new(|_, _, _| {
-                vec!["sid-audit-1".to_string()]
-            }))),
+            std::sync::Arc::new(hub),
             FakeInjector::ok(),
             vec![
                 vec![

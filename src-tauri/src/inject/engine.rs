@@ -419,6 +419,20 @@ fn key_action_line(key: &str) -> String {
     }
 }
 
+/// 注入失败时对正文写入的证据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InjectWriteFact {
+    NotWritten,
+    MayHaveWritten,
+}
+
+/// 注入失败及执行层的写入事实。
+#[derive(Debug)]
+pub struct InjectFailure {
+    pub message: String,
+    pub fact: InjectWriteFact,
+}
+
 /// 注入器缝（M7）：定位会话进程所在终端并注入文本/按键。
 /// 生产装配 [`RealInjector`]；测试可替换实现。
 pub trait Injector: Send + Sync {
@@ -454,6 +468,20 @@ pub trait Injector: Send + Sync {
     ) -> Result<(), String> {
         let _ = spec;
         self.locate_and_inject(pid, text)
+    }
+
+    /// 无写入证据时保守视作可能已写入。
+    fn locate_and_inject_spec_with_evidence(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), InjectFailure> {
+        self.locate_and_inject_spec(pid, text, spec)
+            .map_err(|message| InjectFailure {
+                message,
+                fact: InjectWriteFact::MayHaveWritten,
+            })
     }
 
     /// **草稿注入**（批次戊 E1② codex 插队键序第一步：打字入 composer 成草稿，
@@ -504,8 +532,24 @@ pub struct RealInjector;
 #[cfg(target_os = "macos")]
 impl Injector for RealInjector {
     fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
-        let tty = crate::window::get_tty_for_pid(pid)
-            .map_err(|e| format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{}", e))?;
+        self.locate_and_inject_spec_with_evidence(
+            pid,
+            text,
+            &crate::inject::families::FALLBACK_SPEC,
+        )
+        .map_err(|failure| failure.message)
+    }
+
+    fn locate_and_inject_spec_with_evidence(
+        &self,
+        pid: u32,
+        text: &str,
+        _spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), InjectFailure> {
+        let tty = crate::window::get_tty_for_pid(pid).map_err(|e| InjectFailure {
+            message: format!("INJECT_TTY_LOCATE_FAIL: 定位终端失败：{}", e),
+            fact: InjectWriteFact::NotWritten,
+        })?;
         // tty 形如 /dev/ttys005（ps 也可能返回裸后缀）；iTerm2/Terminal 脚本
         // 收后缀、内部补 /dev/ 全路径相等匹配（P2-3）
         let suffix = tty.rsplit('/').next().unwrap_or(&tty);
@@ -519,10 +563,13 @@ impl Injector for RealInjector {
                 Ok(()) => {
                     return match run_tmux(&tmux_enter_args(&target)) {
                         Ok(()) => Ok(()),
-                        Err(e) => Err(format!(
+                        Err(e) => Err(InjectFailure {
+                            message: format!(
                             "INJECT_TMUX_ENTER_FAIL: tmux 回车失败（文本已入 pane，勿重试）：{}",
                             e
-                        )),
+                        ),
+                            fact: InjectWriteFact::MayHaveWritten,
+                        }),
                     };
                 }
                 Err(e) => errs.push(format!("INJECT_TMUX_TEXT_FAIL: tmux 文本注入失败：{}", e)),
@@ -543,10 +590,13 @@ impl Injector for RealInjector {
             Ok(()) => Ok(()),
             Err(e) => {
                 errs.push(format!("Terminal.app 注入失败：{}", e));
-                Err(format!(
-                    "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
-                    errs.join("；")
-                ))
+                Err(InjectFailure {
+                    message: format!(
+                        "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
+                        errs.join("；")
+                    ),
+                    fact: InjectWriteFact::MayHaveWritten,
+                })
             }
         }
     }
@@ -639,6 +689,14 @@ impl Injector for RealInjector {
         // stats 本层不消费（Task 5 确认子集才读）；族规格送达执行层即达成本方法使命
         crate::inject::windows_console::inject_text_spec(pid, text, spec).map(|_| ())
     }
+    fn locate_and_inject_spec_with_evidence(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<(), InjectFailure> {
+        crate::inject::windows_console::inject_text_spec_with_evidence(pid, text, spec).map(|_| ())
+    }
     fn locate_and_inject_draft_spec(
         &self,
         pid: u32,
@@ -670,6 +728,17 @@ impl Injector for RealInjector {
 impl Injector for RealInjector {
     fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
         Err("INJECT_PLATFORM_UNSUPPORTED: 平台不支持".into())
+    }
+    fn locate_and_inject_spec_with_evidence(
+        &self,
+        _: u32,
+        _: &str,
+        _: &crate::inject::families::FamilySpec,
+    ) -> Result<(), InjectFailure> {
+        Err(InjectFailure {
+            message: "INJECT_PLATFORM_UNSUPPORTED: 平台不支持".into(),
+            fact: InjectWriteFact::NotWritten,
+        })
     }
     fn locate_and_send_key_inner(&self, _pid: u32, _key: &str) -> Result<(), String> {
         Err("INJECT_PLATFORM_UNSUPPORTED: 平台不支持".into())

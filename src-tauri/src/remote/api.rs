@@ -63,7 +63,10 @@ pub async fn sessions(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
         // C7：配对不确定打标（spec §5）——进程缝与快照同段取得（生产同为 sysinfo
         // 同步重活）；打标在 Value 层做，Session 结构体与其构造点零改动
         let ambiguous = pairing_ambiguous_set(&st);
-        tag_pairing_ambiguous(resp, &ambiguous)
+        let mut value = tag_pairing_ambiguous(resp, &ambiguous);
+        // C04：会话列表与 SSE 快照同带可信 hostId（消费前与 /host 确认对齐）。
+        attach_host_id(&st, &mut value);
+        value
     })
     .await
     .unwrap_or_else(|e| {
@@ -92,12 +95,14 @@ fn empty_sessions_value() -> serde_json::Value {
 }
 
 /// SSE 首帧构造**单点**（handler 与测试共用，故虽名 `_for_test` 并非测试专用）：
-/// 快照 → Value 并附加 `version`（扫描总线发布版本）。**客户端据此做快照对账/纠偏**——
+/// 快照 → Value 并附加 `version`（扫描总线发布版本）与 `hostId`（C04：可信主机
+/// 身份，供客户端在消费前与 `/host` 确认对齐）。**客户端据此做快照对账/纠偏**——
 /// 重连后拿 version 与本地已知版本比对，识别「首帧是否比本地记忆更新」。
 /// 序列化理论不可达失败（C 风格字段无 map 键/浮点 NaN）→ 空快照 Value 兜底。
 pub(crate) fn snapshot_frame_for_test(
     resp: crate::session::SessionsResponse,
     version: u64,
+    host_id: Option<&str>,
 ) -> serde_json::Value {
     let mut v = serde_json::to_value(resp).unwrap_or_else(|e| {
         log::warn!("SSE 快照序列化失败，降级为空快照: {e}");
@@ -105,8 +110,31 @@ pub(crate) fn snapshot_frame_for_test(
     });
     if let Some(obj) = v.as_object_mut() {
         obj.insert("version".into(), serde_json::json!(version));
+        obj.insert(
+            "hostId".into(),
+            host_id.map_or(serde_json::Value::Null, |id| serde_json::json!(id)),
+        );
     }
     v
+}
+
+/// C04：从 `/host` 同一注入缝的载荷中提取稳定 hostId（缺失/空 → Null）。
+/// 必须在阻塞线程池内调用（生产 host_source 会读设置库）。
+pub(crate) fn host_id_from_payload(payload: &serde_json::Value) -> serde_json::Value {
+    payload
+        .get("host")
+        .and_then(|host| host.get("hostId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or(serde_json::Value::Null, |id| serde_json::json!(id))
+}
+
+/// C04：把可信 hostId 附到会话载荷（REST 与 SSE 同口径）。
+pub(crate) fn attach_host_id(st: &Arc<RemoteState>, value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("hostId".into(), host_id_from_payload(&(st.host_source)()));
+    }
 }
 
 /// C7 配对键归一（与桌面跳转门 require_evidence 同判据）：工具小写；项目先走
@@ -209,35 +237,44 @@ pub async fn events(
     // 不再有「吊销要等补扫上限（≤3s）结束才生效」的窗口
     type SseStream =
         std::pin::Pin<Box<dyn futures::Stream<Item = Result<sse::Event, Infallible>> + Send>>;
-    let (snapshot_json, handshake_closed) = tokio::select! {
+    let (snapshot_json, host_id, handshake_closed) = tokio::select! {
         res = tokio::task::spawn_blocking(move || {
             let snap = crate::adapter::scan_bus::ensure_fresh(
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(3),
             );
             let value = apply_board_hidden(&st_snap, snap.data.clone());
-            let frame = snapshot_frame_for_test(value, snap.version);
-            serde_json::to_string(&frame).unwrap_or_else(|e| {
+            // C04：快照与 /host 取同一注入缝的稳定身份；缺失 → Null（客户端按未知处理）。
+            let host_value = host_id_from_payload(&(st_snap.host_source)());
+            let host_id = host_value.as_str().map(str::to_owned);
+            let frame = snapshot_frame_for_test(value, snap.version, host_id.as_deref());
+            let json = serde_json::to_string(&frame).unwrap_or_else(|e| {
                 log::warn!("SSE 快照序列化失败，降级为空快照: {e}");
                 EMPTY_SESSIONS_JSON.to_string()
-            })
-        }) => (
-            res.unwrap_or_else(|e| {
+            });
+            (json, host_id)
+        }) => match res {
+            Ok((json, host_id)) => (json, host_id, false),
+            Err(e) => {
                 // JoinError（任务 panic/取消）降级为空快照：移动端拿到 0 会话而非断流
                 log::error!("SSE 快照等待异常: {e}");
-                // 降级帧同样带 version(=0)，客户端对账口径一致
-                snapshot_frame_for_test(
-                    crate::session::SessionsResponse {
-                        sessions: Vec::new(),
-                        total_count: 0,
-                        waiting_count: 0,
-                    },
-                    0,
+                // 降级帧同样带 version(=0)，客户端对账口径一致；身份未知 → 不驱动消费。
+                (
+                    snapshot_frame_for_test(
+                        crate::session::SessionsResponse {
+                            sessions: Vec::new(),
+                            total_count: 0,
+                            waiting_count: 0,
+                        },
+                        0,
+                        None,
+                    )
+                    .to_string(),
+                    None,
+                    false,
                 )
-                .to_string()
-            }),
-            false,
-        ),
+            }
+        },
         _ = &mut close_rx => {
             // R9：吊销/停服在快照等待中被中断——close_rx 已完成，**不得**再交给
             // take_until 轮询（oneshot poll-after-complete 会 panic）；直接返回空流
@@ -250,8 +287,10 @@ pub async fn events(
                         waiting_count: 0,
                     },
                     0,
+                    None,
                 )
                 .to_string(),
+                None,
                 true,
             )
         }
@@ -259,17 +298,32 @@ pub async fn events(
     let initial = futures::stream::once(async move {
         Ok(sse::Event::default().event("snapshot").data(snapshot_json))
     });
-    let transitions = BroadcastStream::new(rx).filter_map(|msg| async move {
-        // Lagged（消费者落后超通道容量）与 Closed 均非致命：broadcast 丢最旧事件是通道
-        // 语义（宁可缺边沿也不阻塞 watcher 生产端），重连时的全量快照负责校正——丢弃该条继续流
-        let e = msg.ok()?;
-        match serde_json::to_string(&e) {
-            Ok(data) => Some(Ok(sse::Event::default().event("transition").data(data))),
-            Err(err) => {
-                // 不产出空 data 帧：前端 JSON.parse("") 会抛错且该帧无信息量
-                log::warn!("跃迁事件序列化失败，丢弃该帧: {err}");
-                None
+    // C04：跃迁帧同带可信 hostId；身份未知的帧由客户端按「未对齐」丢弃/暂存。
+    let transitions = BroadcastStream::new(rx).filter_map(move |msg| {
+        let host_id = host_id.clone();
+        async move {
+            // Lagged（消费者落后超通道容量）与 Closed 均非致命：broadcast 丢最旧事件是通道
+            // 语义（宁可缺边沿也不阻塞 watcher 生产端），重连时的全量快照负责校正——丢弃该条继续流
+            let e = msg.ok()?;
+            let mut value = match serde_json::to_value(&e) {
+                Ok(value) => value,
+                Err(err) => {
+                    // 不产出空 data 帧：前端 JSON.parse("") 会抛错且该帧无信息量
+                    log::warn!("跃迁事件序列化失败，丢弃该帧: {err}");
+                    return None;
+                }
+            };
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "hostId".into(),
+                    host_id
+                        .as_deref()
+                        .map_or(serde_json::Value::Null, |id| serde_json::json!(id)),
+                );
             }
+            Some(Ok(sse::Event::default()
+                .event("transition")
+                .data(value.to_string())))
         }
     });
     // 正常握手：take_until 在吊销/停止信号到达或 Sender drop 时终止流；
@@ -822,10 +876,30 @@ pub async fn channel_info(
 ///   是增强能力，失败不阻塞详情页，也无从区分「无文件」与「读不到」（不给探测面）；
 /// - 提取要读一遍会话消息流（文件/SQLite IO），`spawn_blocking` 包裹
 ///   （sessions handler 同一先例），不堵 tokio worker。
+pub async fn guarded_session_files(
+    State(st): State<Arc<RemoteState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, StatusCode> {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
+        return Err(StatusCode::CONFLICT);
+    }
+    session_files(State(st), Query(params)).await
+}
+
 pub async fn session_files(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if let Some(expected) = params.get("expected_host_id") {
+        if expected.is_empty() || host_id.as_str() != Some(expected.as_str()) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     let Some(agent) = params
         .get("agent_type")
         .map(|s| s.trim().to_string())
@@ -858,7 +932,7 @@ pub async fn session_files(
             .fresh_session_source()
             .sessions
             .into_iter()
-            .find(|s| s.id == sid)
+            .find(|s| s.id == sid && s.agent_type.tool_id() == agent)
             .map(|s| s.project_path);
         for entry in &mut files {
             entry.file_key = Some(crate::file_identity::file_identity_key(
@@ -877,7 +951,7 @@ pub async fn session_files(
     Ok((
         // 门禁下的私有数据（会话涉及的文件路径），禁止中间层缓存（sessions 同规）
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "files": files, "truncated": truncated })),
+        Json(serde_json::json!({ "files": files, "truncated": truncated, "hostId": host_id })),
     )
         .into_response())
 }
@@ -1055,12 +1129,38 @@ pub async fn read_file(
     else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    // C13（复审 major）：文件读取必须绑定点击时冻结的**主机身份 + 完整会话身份**，
+    // 缺字段不授予旧客户端兼容例外；主机不符在文件 I/O 之前拒绝。
+    let Some(expected_host_id) = params
+        .get("expected_host_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(agent_type) = params
+        .get("agent_type")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let current_host = host_id_from_payload(&(st.host_source)());
+    if current_host.as_str() != Some(expected_host_id.as_str()) {
+        log::warn!("file: 主机身份不符（expected={expected_host_id} current={current_host:?}）");
+        return Err(StatusCode::FORBIDDEN);
+    }
     let st = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         // 数据同源铁律 3：cwd 直调注入的会话源（生产 = scan_bus::current_or_scan，
         // 与看板同一份快照），不另立查找函数
         let resp = (st.session_source)();
-        let Some(session) = resp.sessions.into_iter().find(|s| s.id == sid) else {
+        // C13：会话身份必须同时匹配 id 与工具类型（同 id 跨工具碰撞不得串读）。
+        let Some(session) = resp
+            .sessions
+            .into_iter()
+            .find(|s| s.id == sid && s.agent_type.tool_id() == agent_type)
+        else {
             return FileReadOutcome::NoSession;
         };
         // 敏感黑名单基准：经注入缝取真实 home（M5 P2-a 追记——直接传 None 曾使
@@ -1147,6 +1247,25 @@ pub(crate) fn read_session_messages_core(
 /// - `before` 游标不做（Task 7 裁决）：M3 不做向上翻页，更早内容由前端以更大 limit 重拉；
 /// - 文件/SQLite IO 是重活，`spawn_blocking` 包读取（sessions handler 同一先例），
 ///   不堵 tokio worker。
+pub async fn guarded_session_messages(
+    State(st): State<Arc<RemoteState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, StatusCode> {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty()
+        || expected
+            != host_id_from_payload(&(st.host_source)())
+                .as_str()
+                .unwrap_or("")
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    session_messages(State(st), Query(params)).await
+}
+
 pub async fn session_messages(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -1165,6 +1284,12 @@ pub async fn session_messages(
     else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if let Some(expected) = params.get("expected_host_id") {
+        if expected.is_empty() || host_id.as_str() != Some(expected.as_str()) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     let limit = params
         .get("limit")
         .and_then(|s| s.parse().ok())
@@ -1193,6 +1318,7 @@ pub async fn session_messages(
             Json(serde_json::json!({
                 "messages": pg.messages,
                 "truncated": pg.truncated,
+                "hostId": host_id,
             })),
         )
             .into_response()),
@@ -1571,16 +1697,12 @@ pub async fn session_send(
     if sid.is_empty() || req.text.trim().is_empty() || req.text.chars().count() > MAX_SEND_CHARS {
         return bad_request();
     }
-    // ①.5 **C04 / R05**：带了主机身份的确认请求必须属于发起时的那台主机。
+    // ①.5 **C04 / R05**：确认类写请求必须属于发起时的那台主机。
     // 同 origin 换主机后旧页面的在途发送不得在新主机上执行（零副作用）。
-    //
-    // 兼容边界：**未携带** `expectedHostId` 的请求按旧客户端处理、不做主机比对
-    // ——否则本端点所有既有调用面（含大量历史测试与旧版前端）会一次性 409。
-    // 新前端由 `api.ts` 的 `rememberConfirmedHostId` 统一带上该字段。
-    if !req.expected_host_id.trim().is_empty() {
-        if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
-            return response;
-        }
+    // **缺字段/空串同样 fail-closed**（`confirmed_host_guard` 返回 409）：
+    // 旧客户端兼容例外不再默认授予；受影响面在交接中列明。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
     }
     // ② 设备身份（防御 403 + 花名）
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
@@ -2406,6 +2528,31 @@ pub async fn session_send_info(
 /// 四个状态都带 `reason` 供前端映射文案；`reserved` 由后端合成原因码
 /// `dispatch_reserved`（DB 只存时间戳，没有 reason 列——不加列表示"原因"是因为
 /// 语义唯一，不猜）。
+pub async fn guarded_session_queue(
+    State(st): State<Arc<RemoteState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let expected = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if expected.is_empty() || host_id_from_payload(&(st.host_source)()).as_str() != Some(expected) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let sid = params.get("session_id").map(String::as_str).unwrap_or("");
+    let agent = params.get("agent_type").map(String::as_str).unwrap_or("");
+    if sid.is_empty()
+        || agent.is_empty()
+        || !(st.session_source)()
+            .sessions
+            .iter()
+            .any(|s| s.id == sid && s.agent_type.tool_id() == agent)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    session_queue(State(st), Query(params)).await
+}
+
 pub async fn session_queue(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -2472,7 +2619,10 @@ pub async fn session_queue(
             v
         })
         .collect();
-    json_no_store(StatusCode::OK, serde_json::json!({ "items": views }))
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "items": views, "hostId": host_id_from_payload(&(st.host_source)()) }),
+    )
 }
 
 /// POST /m/api/v1/session-queue/jump（裁决 12 插队）：按 itemId 点名该会话**仍在
@@ -2505,11 +2655,9 @@ pub async fn session_queue_jump(
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
     }
-    // **C04 / R05**：同上——带了主机身份就必须匹配（未携带按旧客户端放行）。
-    if !req.expected_host_id.trim().is_empty() {
-        if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
-            return response;
-        }
+    // **C04 / R05**：同上——缺字段/空串同样 fail-closed（不默认授予旧客户端例外）。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
     }
     let item_id = req.item_id.unwrap_or(0);
     if device_identity(&st, &headers).is_none() {
@@ -2708,6 +2856,11 @@ pub async fn session_queue_retract(
     let sid = req.session_id.trim().to_string();
     if sid.is_empty() || req.item_id.is_none_or(|id| id <= 0) {
         return bad_request();
+    }
+    // **C04 / R05**：撤回同样是会被旧页面带过换机点的写动作；缺字段/不匹配
+    // 一律 fail-closed（零副作用），不让 A 的旧行号删掉 B 的队列项。
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
     }
     let item_id = req.item_id.unwrap_or(0);
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
@@ -4821,10 +4974,11 @@ pub async fn sessions_archived(
     })
     .await;
     match resp {
-        Ok((archived, projects)) => json_no_store(
-            StatusCode::OK,
-            serde_json::json!({ "archived": archived, "projects": projects }),
-        ),
+        Ok((archived, projects)) => {
+            let mut payload = serde_json::json!({ "archived": archived, "projects": projects });
+            attach_host_id(&st, &mut payload);
+            json_no_store(StatusCode::OK, payload)
+        }
         Err(e) => {
             log::error!("sessions-archived 任务异常: {e}");
             json_no_store(
@@ -4841,6 +4995,13 @@ pub async fn sessions_archived_delete(
     State(st): State<Arc<RemoteState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let expected_host_id = params
+        .get("expectedHostId")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+        return response;
+    }
     let all = params.get("all").is_some_and(|v| v == "1");
     let sid = params
         .get("session_id")
@@ -4865,6 +5026,8 @@ pub async fn sessions_archived_delete(
 pub struct SessionActionReq {
     #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub expected_host_id: String,
 }
 
 /// POST /session-close {sessionId}：CLI 会话硬杀（桌面 kill_session 同内核）。
@@ -4884,17 +5047,27 @@ pub async fn session_close(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
     let st2 = st.clone();
     let sid2 = sid.clone(); // 移动副本进闭包，原值保留给审计（session-open 同一写法）
                             // Err 携带 (工具串, 原因)：工具串供审计（活快照命中才有，no_session 为空串）
     let outcome: Result<(String, ()), (String, String)> = tokio::task::spawn_blocking(move || {
-        // 动作路径（远程杀进程前定位 pid）：取新鲜快照，绝不按旧 pid 杀进程
-        let Some(s) = st2
-            .fresh_session_source()
+        let snapshot = (st2.fresh_session_snapshot)();
+        if snapshot.degraded {
+            return Err((String::new(), "not_ready".into()));
+        }
+        let mut matches = snapshot
+            .data
             .sessions
             .into_iter()
-            .find(|s| s.id == sid2)
-        else {
+            .filter(|session| session.id == sid2);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err((String::new(), "target_ambiguous".into()));
+        }
+        let Some(s) = first else {
             return Err((String::new(), "no_session".to_string()));
         };
         let tool = s.agent_type.tool_id().to_string();
@@ -4946,6 +5119,9 @@ pub async fn session_close(
                     serde_json::json!({ "error": "form_not_supported" }),
                 )
             }
+            "target_ambiguous" | "not_ready" => {
+                json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": reason }))
+            }
             other => {
                 audit(&tool, "failed");
                 log::error!("session-close 杀进程失败: {other}");
@@ -4975,15 +5151,25 @@ pub async fn session_hide(
     let Some(_) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
     let st2 = st.clone();
     let outcome: Result<(), (String, String)> = tokio::task::spawn_blocking(move || {
-        // 动作路径（软归档前确认 APP 会话在场）：取新鲜快照
-        let Some(s) = st2
-            .fresh_session_source()
+        let snapshot = (st2.fresh_session_snapshot)();
+        if snapshot.degraded {
+            return Err((String::new(), "not_ready".into()));
+        }
+        let mut matches = snapshot
+            .data
             .sessions
             .into_iter()
-            .find(|s| s.id == sid)
-        else {
+            .filter(|session| session.id == sid);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err((String::new(), "target_ambiguous".into()));
+        }
+        let Some(s) = first else {
             return Err((String::new(), "no_session".to_string()));
         };
         if !matches!(s.form, crate::session::ProcessForm::App) {
@@ -5009,6 +5195,7 @@ pub async fn session_hide(
             let status = match reason.as_str() {
                 "no_session" => StatusCode::NOT_FOUND,
                 "form_not_supported" => StatusCode::BAD_REQUEST,
+                "target_ambiguous" | "not_ready" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             json_no_store(status, serde_json::json!({ "error": reason }))
@@ -5030,17 +5217,36 @@ pub async fn session_unhide(
     let Some(_) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
+        return response;
+    }
     let st2 = st.clone();
     let removed = tokio::task::spawn_blocking(move || {
+        let snapshot = (st2.fresh_session_snapshot)();
+        if snapshot.degraded
+            || snapshot
+                .data
+                .sessions
+                .iter()
+                .filter(|session| session.id == sid)
+                .count()
+                > 1
+        {
+            return None;
+        }
         let removed = (st2.board_hidden_unhide)(&sid);
         if removed > 0 {
             // 只在实际解除隐藏时重算；幂等 removed=0 不制造扫描。
             crate::adapter::scan_bus::request_scan(crate::adapter::scan_bus::ScanReason::Action);
         }
-        removed
+        Some(removed)
     })
     .await
-    .unwrap_or(0);
+    .ok()
+    .flatten();
+    let Some(removed) = removed else {
+        return StatusCode::CONFLICT.into_response();
+    };
     json_no_store(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "removed": removed }),
@@ -8193,7 +8399,7 @@ where
 
 /// 已核对目标主机门：生产 host_info 恒有稳定 hostId；旧测试/旧宿主无 ID 时保留兼容。
 /// 一旦实际宿主提供 ID，缺失或不匹配的确认目标都在任何副作用前 fail-closed。
-fn confirmed_host_guard(st: &Arc<RemoteState>, expected: &str) -> Option<Response> {
+pub(crate) fn confirmed_host_guard(st: &Arc<RemoteState>, expected: &str) -> Option<Response> {
     let payload = (st.host_source)();
     let actual = payload
         .get("host")
@@ -10740,7 +10946,12 @@ struct CreateRequestRecord {
     task_id: u64,
     host_id: String,
     tool: String,
+    /// 原提交目录（原样；请求身份核对用）。
     project_path: String,
+    /// **C05**：宿主规范化后的实际目录（mkdir/canonicalize 后用于起窗的同一串）。
+    /// 旧记录缺省 None——不得用原提交串冒充宿主实际路径。
+    #[serde(default)]
+    host_path: Option<String>,
     first_message: String,
     has_active_session: bool,
     phase: String,
@@ -10904,6 +11115,7 @@ pub async fn session_create(
                     "taskId": existing.task_id,
                     "requestId": existing.request_id,
                     "projectPath": existing.project_path,
+                    "hostPath": existing.host_path,
                     "hasActiveSession": existing.has_active_session,
                 }),
             );
@@ -10996,6 +11208,8 @@ pub async fn session_create(
             host_id: req.expected_host_id.trim().to_string(),
             tool: tool.clone(),
             project_path: req.project_path.trim().to_string(),
+            // 起窗使用过的实际目录（Windows 为 canonical 串；其它平台等于原串）。
+            host_path: Some(dir.clone()),
             first_message: text.clone(),
             has_active_session: has_active,
             phase: "opening_terminal".to_string(),
@@ -11022,6 +11236,10 @@ pub async fn session_create(
     let accepted_project_path = request_record
         .as_ref()
         .map(|record| record.project_path.clone());
+    // C05：受理回执同时回传宿主规范化实际目录（旧请求/旧客户端无该字段 → null）。
+    let accepted_host_path = request_record
+        .as_ref()
+        .and_then(|record| record.host_path.clone());
     let signature_on = st
         .store
         .with(crate::inject::normalize::message_signature_enabled_conn);
@@ -11078,6 +11296,7 @@ pub async fn session_create(
             "taskId": task_id,
             "requestId": accepted_request_id,
             "projectPath": accepted_project_path,
+            "hostPath": accepted_host_path,
             "hasActiveSession": has_active,
         }),
     )
@@ -11206,18 +11425,31 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     //
     // 失败语义：读不出来 = 无基线证据 → 记 `None`，后面**不进入 done 判定**，
     // 按待核对收口（计划要求「证据不齐保持待核对」）。
-    let baseline: Option<std::collections::HashSet<String>> =
-        match (hub.baseline_sessions)(&run.tool, &run.dir) {
-            Ok(ids) => Some(ids),
-            Err(reason) => {
-                log::warn!(
-                    "create: 起窗前会话基线不可得（{} @ {}）：{reason}",
-                    run.tool,
-                    run.dir
+    let baseline: std::collections::HashSet<String> = match (hub.baseline_sessions)(
+        &run.tool, &run.dir,
+    ) {
+        Ok(ids) => ids,
+        Err(reason) => {
+            log::warn!(
+                "create: 起窗前会话基线不可得（{} @ {}）：{reason}",
+                run.tool,
+                run.dir
+            );
+            // C05：基线不可得 = 无法区分「完整空基线」与「读取失败/不完整」。
+            // 此时不得起窗、更不得写 done（否则同目录旧会话可能被误认成本次
+            // 物化结果）；原请求保留为待核对。
+            fail_create_task(
+                    &st,
+                    &run,
+                    "baseline_unavailable",
+                    "CREATE_BASELINE_UNAVAILABLE: 无法读取起窗前已有会话，结果待核对——请重试或返回看板手动核对".to_string(),
+                    false,
+                    None,
+                    true,
                 );
-                None
-            }
-        };
+            return;
+        }
+    };
     // ---- 1. opening_terminal ----
     hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
     let spec = crate::inject::resume::build_create_spawn_spec(
@@ -11277,10 +11509,20 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
     };
     let st_text = st.clone();
     let hub_text = hub.clone();
+    let write_fact = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::inject::engine::InjectWriteFact::NotWritten,
+    ));
+    let write_evidence = write_fact.clone();
     let send_text = move |_p: u32, text: &str| -> Result<(), String> {
         // injecting_first 是真实可观察相变——在闭包内置 phase
         hub_text.update(task_id, |t| t.phase = "injecting_first".to_string());
-        st_text.injector.locate_and_inject_spec(pid, text, &fam)
+        st_text
+            .injector
+            .locate_and_inject_spec_with_evidence(pid, text, &fam)
+            .map_err(|failure| {
+                *write_evidence.lock().unwrap_or_else(|e| e.into_inner()) = failure.fact;
+                failure.message
+            })
     };
     let deps = crate::inject::create::CreateDeps {
         screen: &screen,
@@ -11332,7 +11574,11 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 "ok",
             );
         }
-        crate::inject::create::CreateStatus::Failed { code, message, .. } => {
+        crate::inject::create::CreateStatus::Failed {
+            phase: _,
+            code,
+            message,
+        } => {
             // §4.4 证据落档（用户裁决补实现）：未识别屏失败留末屏快照（其他失败码
             // 无屏读现场或已有结构化原因码，不落档）
             let evidence = if code == "unrecognized_screen" {
@@ -11350,7 +11596,20 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             } else {
                 None
             };
-            fail_create_task(&st, &run, &code, message, true, evidence.as_deref(), false);
+            // 是否允许重试只取决于执行层是否可能写入正文。
+            let uncertain = matches!(
+                *write_fact.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::inject::engine::InjectWriteFact::MayHaveWritten
+            );
+            fail_create_task(
+                &st,
+                &run,
+                &code,
+                message,
+                true,
+                evidence.as_deref(),
+                uncertain,
+            );
             return;
         }
         // 内核只产出 WaitingMaterialize / Failed 两态（create.rs 模块文档）；防御臂
@@ -11386,32 +11645,26 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         (hub.pacer)(crate::inject::create::SCREEN_POLL_STEP_MS);
         let candidates = (hub.discoverer)(&run.tool, since, &run.dir);
         // C05：先排除基线内（起窗前就已存在）的会话，再要求尾戳命中。
-        let baseline = baseline.as_ref();
         let matched: Vec<String> = candidates
             .into_iter()
-            .filter(|sid| baseline.is_none_or(|seen| !seen.contains(sid)))
+            .filter(|sid| !baseline.contains(sid))
             .filter(|sid| (st.confirm_probe)(&run.tool, sid, &stamp))
             .collect();
-        if matched.len() > 1 {
-            // 同一轮出现多个都命中尾戳的新候选 = 归属不唯一，绝不盲选第一个。
-            fail_create_task(
-                &st,
-                &run,
-                "materialize_ambiguous",
-                "同目录出现多个匹配的新会话，结果待核对——请返回看板手动核对".to_string(),
-                true,
-                None,
-                true,
-            );
-            return;
-        }
-        // 至多一个（>1 已在上面按歧义收口），因此这里不是循环而是单选。
-        if let Some(sid) = matched.into_iter().next() {
+        // **C05 归属铁律**：目录 + 首句尾戳 + 唯一性只是线索，不是「本次启动
+        // 实例 → 宿主会话」的证明。只有 launch_attribution 给出已证实 sid（且仍
+        // 是命中的新候选）才允许 `done`；否则最多提示疑似候选，绝不写完成的账。
+        let request_id = run
+            .request
+            .as_ref()
+            .map(|record| record.request_id.as_str())
+            .unwrap_or("");
+        let verified = (hub.launch_attribution)(request_id, &run.tool, &run.dir)
+            .filter(|sid| matched.iter().any(|candidate| candidate == sid));
+        // 已证实归属才进入完成路径。
+        if let Some(sid) = verified {
             {
-                hub.update(task_id, |t| {
-                    t.phase = "done".to_string();
-                    t.session_id = Some(sid.clone());
-                });
+                // C05：**先持久化成功，再发布 done**。落账失败不得先跳转/自称完成——
+                // 内存态转待核对，原请求保留（重启后由状态查询收口为待核对）。
                 if let Some(record) = &run.request {
                     let mut settled = record.clone();
                     settled.phase = "done".to_string();
@@ -11419,8 +11672,22 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                     settled.spawned_pid = Some(pid);
                     if let Err(error) = persist_create_request(&st, &settled) {
                         log::error!("新建请求完成态落账失败（{}）：{error}", record.request_id);
+                        fail_create_task(
+                            &st,
+                            &run,
+                            "create_persist_failed",
+                            "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                            true,
+                            None,
+                            true,
+                        );
+                        return;
                     }
                 }
+                hub.update(task_id, |t| {
+                    t.phase = "done".to_string();
+                    t.session_id = Some(sid.clone());
+                });
                 // codex hooks 信任提示（Done 附带）：T5 信号健康度同源 KV 一行判定
                 //（hooks_registered_{tool}；经 DeviceStore 连接读——测试内存库同语义，
                 // 零真实 ~/.tuvis 接触），不新建机制
@@ -11452,6 +11719,31 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 );
                 return;
             }
+        }
+        // 有疑似候选但无法证明归属：绝不写 done、绝不自动跳转；原请求保留待核对。
+        if !matched.is_empty() {
+            // 候选 sid 同时进日志与用户文案：用户需要按 sid 在看板里手动核对
+            // （歧义/未命中归属都不得静默）。
+            log::warn!(
+                "create: 物化候选无法证明归属（{} 个）：{:?}",
+                matched.len(),
+                matched
+            );
+            fail_create_task(
+                &st,
+                &run,
+                "materialize_unverified",
+                format!(
+                    "CREATE_MATERIALIZE_UNVERIFIED:{}: 发现 {} 个疑似会话，但无法证明由本次启动创建——请返回看板手动核对（疑似：{}）",
+                    matched.len(),
+                    matched.len(),
+                    matched.join("，")
+                ),
+                true,
+                None,
+                true,
+            );
+            return;
         }
     }
     // ---- 4. 物化超时 ----
@@ -11541,6 +11833,7 @@ pub async fn session_create_status(
                 "taskId": record.task_id,
                 "tool": record.tool,
                 "projectPath": record.project_path,
+                "hostPath": record.host_path,
                 "phase": record.phase,
                 "detail": record.detail,
                 "sessionId": record.session_id,
@@ -11765,6 +12058,7 @@ mod tests {
     use crate::remote::content::SessionMessage;
 
     /// Task 6 回归锁：SSE 首帧快照帧必须携带 `version`（客户端据此做快照对账/纠偏）。
+    /// C04：同帧必须携带可信 `hostId`（消费前与 /host 确认对齐）；缺失如实为 null。
     /// 帧构造单点 = [`snapshot_frame_for_test`]（handler 与测试共用），本用例钉住字段在场。
     #[tokio::test]
     async fn sse_snapshot_frame_carries_version() {
@@ -11775,8 +12069,27 @@ mod tests {
                 waiting_count: 0,
             },
             42,
+            Some("host-test"),
         );
         assert_eq!(v.get("version").and_then(|x| x.as_u64()), Some(42));
+        assert_eq!(
+            v.get("hostId").and_then(|x| x.as_str()),
+            Some("host-test"),
+            "SSE 快照必须带 /host 同源的 hostId"
+        );
+        let none = super::snapshot_frame_for_test(
+            crate::session::SessionsResponse {
+                sessions: vec![],
+                total_count: 0,
+                waiting_count: 0,
+            },
+            0,
+            None,
+        );
+        assert!(
+            none.get("hostId").is_some_and(serde_json::Value::is_null),
+            "身份未知必须显式为 null，不能省略字段"
+        );
     }
 
     /// M4 回归锁：审计摘要文案**单点** [`mode_audit_content`]——成功臂与止血门拒绝臂
