@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>兔维斯 · 远程 Web 手机紧凑版</title>
+<style>
+:root{color-scheme:light;--base:#e8eef7;--well:#eef3fa;--chrome:#f7faff;--paper:#fff;--text:#18243a;--muted:#52647c;--border:#cdd8e9;--accent:#4055bf;--select:#e6ebff;--success:#25684f;--danger:#a02743;--ask:#e9f5fa;--askline:#b0d7e9;--asktext:#185977;--measure:360px;font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+[data-theme=dark]{color-scheme:dark;--base:#171c2b;--well:#1c2334;--chrome:#20283b;--paper:#282f44;--text:#edf2ff;--muted:#b0bed7;--border:#485575;--accent:#b4c1ff;--select:#343e68;--success:#94d7b8;--danger:#ff9eb2;--ask:#23394b;--askline:#486c87;--asktext:#a7d8f0}
+*{box-sizing:border-box}body{margin:0;background:var(--base);color:var(--text)}button,select,textarea,input{font:inherit;color:inherit}button,select{cursor:pointer}button:disabled{cursor:default;opacity:.55}button:focus-visible,textarea:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button{border:1px solid var(--border);background:var(--paper);border-radius:10px}button[aria-pressed=true],summary[aria-pressed=true]{background:var(--select);color:var(--accent);border-color:var(--accent)}svg.icon{width:19px;height:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}a{color:var(--accent)}h1,h2,h3,p{margin:0}p{overflow-wrap:anywhere}.page{max-width:1600px;margin:auto;padding:clamp(8px,3vw,42px)}.hero{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:end;border-bottom:1px solid var(--border);padding:2px 4px 20px}.brandline{display:flex;align-items:center;gap:9px;color:var(--muted);font-weight:650}.brandline img,.wordmark img{width:28px;height:28px;border-radius:8px}.hero h1{font-size:clamp(1.65rem,4vw,3.2rem);letter-spacing:-.045em;margin:8px 0 5px;line-height:1.12}.hero p{color:var(--muted)}.review-controls{display:flex;align-items:end;gap:8px;flex-wrap:wrap}.review-controls label{display:grid;gap:3px;color:var(--muted);font-size:.79rem}.review-controls select,.review-controls button{min-height:44px;border:1px solid var(--border);border-radius:10px;background:var(--chrome);padding:0 10px}.deck{display:grid;gap:24px 16px;grid-template-columns:repeat(2,minmax(0,var(--measure)));justify-content:center;align-items:start;padding-block:20px}.sample{width:100%;max-width:var(--measure);min-width:0;margin-inline:auto}.caption{margin:0 2px 8px}.caption h2{font-size:1rem}.caption p{font-size:.78rem;color:var(--muted);margin-top:1px}.phone{min-width:0;height:580px;display:flex;flex-direction:column;position:relative;border:1px solid var(--border);border-radius:17px;overflow:hidden;background:var(--well);container-type:inline-size}.phone.qphone{height:auto;min-height:375px}.topbar{min-height:56px;display:flex;align-items:center;gap:4px;padding:5px 7px;border-bottom:1px solid var(--border);background:var(--chrome)}.wordmark{display:flex;align-items:center;gap:7px;margin:0 auto 0 5px;font-size:1.25rem;font-weight:770;white-space:nowrap}.title{margin-right:auto;min-width:0;flex:1}.title strong,.title small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.title small{font-size:.73rem;color:var(--muted)}.title small::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--success);margin:0 5px 2px 0}.icon-btn{display:inline-grid;place-items:center;width:44px;height:44px;flex:0 0 44px;border-color:transparent;background:transparent}.icon-btn:hover{border-color:var(--border);background:var(--paper)}.menu{position:relative;flex:none}.menu>summary{list-style:none;cursor:pointer;border:1px solid transparent;border-radius:10px}.menu>summary::-webkit-details-marker{display:none}.menu[open]>summary{color:var(--accent);background:var(--select);border-color:var(--border)}.pop{position:absolute;right:0;top:49px;z-index:3;width:154px;max-width:calc(100cqw - 16px);padding:4px;border:1px solid var(--border);border-radius:11px;background:var(--paper);box-shadow:0 12px 20px #17274722}.pop button{display:block;width:100%;text-align:left;min-height:42px;border:0;background:transparent;padding:6px 9px}.pop button:hover{background:var(--select)}.board-shortcut{display:none}@container (min-width:450px){.board-shortcut{display:inline-grid}}.filterline{display:flex;align-items:center;gap:5px;min-height:44px;padding:0 9px;background:var(--well);white-space:nowrap}.filterline+.filterline{border-bottom:1px solid var(--border);padding-bottom:3px}.chips{min-width:0;display:flex;gap:5px;align-items:center}.chip{min-height:36px;padding:0 7px;font-size:.76rem;border-color:transparent}.density{margin-left:auto}.board-content,.conversation{flex:1;min-height:0;overflow:auto;padding:9px;scrollbar-width:thin}.session-card{display:grid;grid-template-columns:minmax(0,1fr) 44px 44px;column-gap:2px;align-items:center;min-height:82px;margin-bottom:7px;border:1px solid var(--border);border-left:3px solid var(--tool);border-radius:11px;background:var(--paper);padding:5px 4px 5px 9px}.session-open{min-width:0;border:0;text-align:left;background:transparent;padding:0;line-height:1.32}.session-open strong,.session-open small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.session-open small{font-size:.73rem;color:var(--muted)}.session-open strong{margin:1px 0}.session-open .tag{color:var(--success);font-weight:650}.session-open .tag.wait{color:var(--asktext)}.compact .preview-line{display:none}.compact .session-card{min-height:60px}.conversation{display:flex;flex-direction:column;gap:8px}.bubble,.process{max-width:100%;margin:0;border:1px solid var(--border);border-radius:12px;background:var(--paper);padding:10px 12px}.bubble.me{align-self:end;background:var(--select)}.bubble p{margin-top:4px;color:var(--muted);font-size:.87rem}.process summary{cursor:pointer;color:var(--muted);font-size:.85rem}.process p{margin-top:5px;color:var(--muted);font-size:.82rem}.composer{background:var(--chrome);border-top:1px solid var(--border);padding:8px}.composer textarea{width:100%;resize:vertical;min-height:48px;max-height:110px;display:block;border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--paper)}.actions{display:flex;align-items:center;gap:6px;margin-top:7px}.actions>*{min-height:44px;height:44px}.actions .icon-btn{background:var(--paper);border-color:var(--border)}.actions [hidden], [hidden]{display:none!important}.summary-btn{flex:1;display:flex;align-items:center;gap:5px;text-align:left;min-width:0;padding:0 7px;border-color:var(--accent)}.summary-btn span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;font-size:.78rem}.summary-btn .icon{width:15px;height:15px;color:var(--accent)}.primary{min-height:44px;padding:0 12px;background:var(--accent);border-color:var(--accent);color:var(--paper);font-weight:675;white-space:nowrap}.primary.stop{background:var(--paper);color:var(--danger);border-color:var(--danger)}.note{color:var(--muted);font-size:.76rem}.attachments{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}.attachment-chip{padding:4px 7px;font-size:.77rem}.status:empty{display:none}.actions .primary{margin-left:auto}.status{min-height:1.3em;margin-top:3px;font-size:.75rem;color:var(--muted)}.qinner{padding:12px;display:grid;gap:10px}.question{padding:11px;border:1px solid var(--askline);border-radius:12px;background:var(--ask)}.qhead{display:flex;align-items:center;gap:7px;color:var(--asktext);font-weight:750}.qhead .icon{width:17px;height:17px}.question fieldset,dialog fieldset{border:0;padding:0;margin:5px 0 0;min-inline-size:0}.question legend,dialog legend{padding:0 0 6px;font-weight:710}.choices{display:grid;gap:6px}.choice{display:flex;align-items:center;gap:8px;min-height:44px;border:1px solid var(--border);border-radius:9px;background:var(--paper);padding:5px 8px;cursor:pointer}.choice:has(input:checked){color:var(--accent);border-color:var(--accent);background:var(--select)}.choice input{width:16px;height:16px;flex:none;accent-color:var(--accent)}.choice span{font-size:.88rem}.qfoot{display:flex;gap:7px;align-items:center;justify-content:flex-end;margin-top:8px}.qfoot .status{margin-right:auto}.qlaunch{width:100%;text-align:left;min-height:44px;padding:0 10px;color:var(--asktext);border-color:var(--askline);background:var(--ask);font-weight:675}.footer{border-top:1px solid var(--border);padding:14px 4px 2px;color:var(--muted);font-size:.83rem}.footer a{margin-left:8px}
+dialog{width:min(100% - 12px,420px);max-height:min(70dvh,510px);padding:0;overflow:hidden;border:1px solid var(--border);border-radius:17px;background:var(--chrome);color:var(--text);margin:auto auto max(6px,env(safe-area-inset-bottom));box-shadow:0 15px 50px #14244333}dialog[open]{display:flex;flex-direction:column}dialog[data-kind="long"]{max-height:min(60dvh,510px)}dialog::backdrop{background:#14244364}.dialog-head,.dialog-foot{padding:6px 12px;display:flex;align-items:center;gap:8px}.dialog-head{border-bottom:1px solid var(--border);justify-content:space-between}.dialog-head h2{font-size:1.14rem}.dialog-body{overflow:auto;padding:11px 13px;display:grid;gap:10px}.dialog-foot{border-top:1px solid var(--border);justify-content:flex-end}.dialog-foot button:not(.primary){min-height:44px;padding:0 12px}.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.setting-row select{background:var(--paper);border:1px solid var(--border);border-radius:8px;padding:4px;min-height:40px;max-width:60%}.attach-setting{border:1px solid var(--border);border-radius:12px;padding:10px;background:var(--paper)}.attach-setting label{display:flex;align-items:center;justify-content:space-between;min-height:38px;font-weight:700}.attach-setting input{width:20px;height:20px;accent-color:var(--accent)}code{font-size:.9em}dialog textarea{display:block;width:100%;min-height:55px;background:var(--paper);border:1px solid var(--border);border-radius:8px;padding:6px}@media(max-width:700px){.hero{grid-template-columns:1fr}.page{padding-inline:8px}.deck{gap:16px;grid-template-columns:minmax(0,var(--measure))}.phone{height:550px}}@media(max-height:450px){dialog,dialog[data-kind="long"]{max-height:calc(100dvh - 12px)}}
+/* 可操作表面与阅读表面分开，不用 hover 才提示可输入。 */
+:root{--control:#fff;--control-line:#7789a4;--link:#174fba;--tool-line:#8697b0}
+[data-theme=dark]{--control:#323e59;--control-line:#8496b6;--link:#a9c6ff;--tool-line:#7890b1}
+.composer textarea,dialog textarea,.setting-row select,.actions .icon-btn,.summary-btn,.choice{background:var(--control);border-color:var(--control-line)}
+.composer textarea:focus,dialog textarea:focus{outline:2px solid var(--accent);outline-offset:2px}
+.topbar .icon-btn,.filterline .chip{background:var(--control);border-color:var(--border)}
+.topbar .icon-btn[aria-pressed=true],.topbar .menu[open]>.icon-btn,.filterline .chip[aria-pressed=true],.choice:has(input:checked){background:var(--select);border-color:var(--accent)}
+.bubble a{color:var(--link);text-decoration:underline;text-underline-offset:.17em}
+.tool-row{background:none;border:0;border-bottom:1px solid var(--border);border-radius:0;padding:0 2px}
+.tool-row>summary{display:flex;align-items:center;gap:7px;min-height:35px;list-style:none;font-size:.81rem}
+.tool-row>summary::-webkit-details-marker{display:none}
+.tool-row>summary::before{content:'›';flex:none;color:var(--accent);font-size:1.2rem;line-height:1}
+.tool-row[open]>summary::before{transform:rotate(90deg)}
+.tool-name{flex:none;color:var(--text);font-weight:630}.tool-summary{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tool-json{white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-width:100%;margin:0 0 5px;padding:8px;background:var(--chrome);border:1px solid var(--border);border-radius:8px;font-size:.75rem}
+.tool-copy{min-height:36px;padding:0 7px;margin-bottom:6px;color:var(--link);font-size:.74rem}
+.file-preview{padding:12px;border-left:3px solid var(--accent);background:var(--paper);border-radius:8px;display:grid;gap:7px}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-history" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10h14V9M9 13h6"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M10 3h4l.5 2.7 2.3 1.2 2.3-.8 2 3.5-1.8 2v1.8l1.8 2-2 3.5-2.3-.8-2.3 1.2L14 22h-4l-.5-2.7-2.3-1.2-2.3.8-2-3.5 1.8-2v-1.8l-1.8-2 2-3.5 2.3.8 2.3-1.2z"/><circle cx="12" cy="12.5" r="3"/></symbol>
+<symbol id="i-layout" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/></symbol>
+<symbol id="i-stack" viewBox="0 0 24 24"><path d="M5 5h14M5 12h14M5 19h14"/></symbol>
+<symbol id="i-fold" viewBox="0 0 24 24"><path d="m7 4 5 4 5-4m-10 16 5-4 5 4M4 12h16"/></symbol>
+<symbol id="i-unfold" viewBox="0 0 24 24"><path d="m7 8 5-4 5 4M7 16l5 4 5-4M4 12h16"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="m12 5-7 7 7 7M5 12h14"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+<symbol id="i-tune" viewBox="0 0 24 24"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="m14 4 6 6-4 1-3 4-1 4-7-7 4-1 4-3 1-4zM8 16l-4 4"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11a7 7 0 0 1-7 7H6l-3 3v-9a8 8 0 0 1 8-8h2a7 7 0 0 1 7 7Z"/></symbol>
+</defs></svg>
+<main class="page">
+<header class="hero">
+<div><div class="brandline"><img class="logo" alt="">兔维斯远程 Web</div><h1>把屏幕还给会话</h1><p>看板、对话和同题卡片的可点击设计样稿。所有操作都是本地示意。</p></div>
+<div class="review-controls" aria-label="样稿切换">
+<label>样稿宽度<select id="measure"><option value="320">320 CSS px</option><option value="360" selected>360 CSS px</option><option value="390">390 CSS px</option><option value="480">480 CSS px</option></select></label>
+<label>会话状态<select id="run-state"><option value="idle">空闲</option><option value="running">运行中</option></select></label>
+<button type="button" data-action="theme" aria-pressed="false">深色</button>
+</div>
+</header>
+<div class="deck">
+<section class="sample" aria-labelledby="board-label">
+<div class="caption"><h2 id="board-label">看板</h2><p>没有独立标题区，低频设置随宽度收纳。</p></div>
+<div class="phone" id="board">
+<header class="topbar">
+<div class="wordmark"><img class="logo" alt="">Tuvis</div>
+<button class="icon-btn" data-action="new" aria-label="新建会话" title="新建会话"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+<button class="icon-btn" data-action="history" aria-label="历史会话" title="历史会话"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg></button>
+<button class="icon-btn board-shortcut" data-action="global-options" aria-label="提示音" title="提示音">音</button>
+<button class="icon-btn board-shortcut" data-action="theme" aria-label="切换皮肤" title="切换皮肤">肤</button>
+<button class="icon-btn board-shortcut" data-action="global-options" aria-label="文字大小" title="文字大小">字</button>
+<button class="icon-btn" data-action="global-options" aria-label="远程设置" title="远程设置"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
+</header>
+<div class="filterline" aria-label="工具筛选"><div class="chips"><button class="chip" data-filter="all" aria-pressed="true">全部</button><button class="chip" data-filter="DSH" aria-pressed="false">DSH</button><button class="chip" data-filter="OpenCode" aria-pressed="false">OpenCode</button><button class="chip" data-filter="ZCode" aria-pressed="false">ZCode</button></div></div>
+<div class="filterline"><div class="chips" aria-label="排列方式"><button class="chip" data-order="time" aria-pressed="true">时间</button><button class="chip" data-order="project" aria-pressed="false">项目</button><button class="chip" data-order="state" aria-pressed="false">状态</button></div><div class="chips density" aria-label="显示密度"><button class="chip" data-density="full" aria-pressed="true">完整</button><button class="chip" data-density="compact" aria-pressed="false">紧凑</button></div></div>
+<div class="board-content" id="cards"></div>
+</div>
+</section>
+<section class="sample" id="conversation-sample" aria-labelledby="chat-label">
+<div class="caption"><h2 id="chat-label">对话</h2><p>分栏和过程折叠直接点，低频项放在 ⋯。</p></div>
+<div class="phone" id="chat">
+<header class="topbar">
+<button class="icon-btn" data-action="board" aria-label="返回看板" title="返回看板"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></button>
+<div class="title"><strong id="chat-title">TV-safari · hi</strong><small id="chat-state">ZCode · 空闲</small></div>
+<details class="menu"><summary class="icon-btn" id="layout-trigger" aria-label="分栏，当前仅对话" title="分栏，当前仅对话"><svg class="icon" aria-hidden="true"><use href="#i-layout"/></svg></summary><div class="pop" aria-label="分栏组合"><button data-layout="仅看板">仅看板</button><button data-layout="仅对话" aria-pressed="true">仅对话</button><button data-layout="仅详情">仅详情</button><button data-layout="看板与对话">看板与对话</button><button data-layout="对话与详情">对话与详情</button><button data-layout="三栏">三栏</button></div></details>
+<button class="icon-btn" id="fold" data-action="fold" aria-label="展开全部过程" title="展开全部过程"><svg class="icon" aria-hidden="true"><use href="#i-unfold"/></svg></button>
+<details class="menu"><summary class="icon-btn" aria-label="更多对话操作" title="更多对话操作"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></summary><div class="pop"><button data-action="zoom">文字大小 · 100%</button><button data-action="bookmark">添加书签</button><button data-action="refresh">刷新对话</button></div></details>
+</header>
+<div class="conversation" id="messages">
+<div class="bubble me">先检查一下手机端的主要流程。</div>
+<details class="process tool-row"><summary><span class="tool-name">技能</span><span class="tool-summary">frontend-design</span></summary><pre class="tool-json"><code></code></pre><button class="tool-copy" type="button" data-action="copy-tool">复制原文</button></details>
+<details class="process tool-row"><summary><span class="tool-name">子 Agent · Architect</span><span class="tool-summary">复核设计与修复的边界</span></summary><pre class="tool-json"><code></code></pre><button class="tool-copy" type="button" data-action="copy-tool">复制原文</button></details>
+<div class="bubble"><strong>先看两个常用动作</strong><p>分栏和过程展开都能从顶栏直接操作。</p><p>相关文档：<a href="#example-file">远程 Web 修复与新设计</a></p></div>
+</div>
+<div class="composer">
+<textarea id="draft" rows="1" aria-label="输入消息" placeholder="输入消息…"></textarea>
+<div class="attachments" id="attachments" aria-label="已选附件" hidden></div>
+<div class="actions">
+<button class="icon-btn" id="add-attach" type="button" data-action="attach" aria-label="添加附件" title="添加附件"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+<button class="summary-btn" type="button" data-action="options" aria-haspopup="dialog" id="options-trigger"><svg class="icon" aria-hidden="true"><use href="#i-tune"/></svg><span id="effective">变更前确认 · hy4-flash · 高</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+<button class="primary" id="primary" data-action="primary" type="button" disabled>发送</button>
+</div>
+<p class="status" id="chat-feedback" role="status"></p>
+</div>
+</div>
+</section>
+<section class="sample" aria-labelledby="opencode-label"><div class="caption"><h2 id="opencode-label">OpenCode 同题对照</h2><p>和 ZCode 使用同一份问答结构、样式和题目。</p></div><div class="phone qphone" data-question="OpenCode"></div></section>
+<section class="sample" aria-labelledby="zcode-label"><div class="caption"><h2 id="zcode-label">ZCode 同题对照</h2><p>产品能力不同只切换变体，不另画一张卡。</p></div><div class="phone qphone" data-question="ZCode"></div></section>
+</div>
+<footer class="footer">布局菜单只演示入口与选中态。样稿不上传文件、不向真实会话发送消息，也不代表任一工具的真实字段或问答能力。<a href="2026-11-29-remote-web-mobile-follow-up-design.md">对应 Markdown</a></footer>
+</main>
+<template id="question-template"><div class="qinner"><div class="question"><div class="qhead"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>等待回答</div><form class="quick-question"><fieldset><legend>你希望下一步做什么？</legend><div class="choices"><label class="choice"><input type="radio" name="answer" value="核心流程"><span>复核核心流程</span></label><label class="choice"><input type="radio" name="answer" value="配置与依赖"><span>查看工具与配置</span></label><label class="choice"><input type="radio" name="answer" value="待办事项"><span>整理待办事项</span></label></div></fieldset><div class="qfoot"><p class="status" role="status"></p><button class="primary" type="submit" disabled>提交答案</button></div></form></div><button class="qlaunch" data-action="long-question">等待回答 · 查看多题样式</button></div></template>
+<dialog id="sheet" aria-labelledby="sheet-title"><form method="dialog" class="dialog-head"><h2 id="sheet-title"></h2><button class="icon-btn" value="cancel" aria-label="关闭面板"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></form><div class="dialog-body" id="sheet-body"></div><div class="dialog-foot" id="sheet-foot"></div></dialog>
+<script>
+'use strict';
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const logo = 'data:image/png;base64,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';
+for (const image of $$('.logo')) image.src = logo;
+const configs = {
+  ZCode: { summary: '变更前确认 · hy4-flash · 高', fields: [['协作模式','变更前确认'],['提供方','示例提供方'],['模型','hy4-flash','hy4-base'],['思考强度','高','中']] },
+  OpenCode: { summary: '默认模式 · 示例模型', fields: [['会话模式','默认模式','计划模式'],['模型','示例模型']] },
+  DSH: { summary: '此来源无可显示选项', fields: [] },
+};
+const sessions = [
+  ['DSH','test','格式验收（v4）','保留原始字段和结果。','刚刚','空闲 · 未读','#5266ca'],
+  ['OpenCode','test','Greeting','Hi! How can I help you today?','刚刚','空闲','#617086'],
+  ['ZCode','TV-safari','hi','先看看远程端的主要操作。','4 小时前','等待操作','#435269'],
+  ['ZCode','Ark-test','远程 Web 续作与验收','正在核对当前集成结果。','昨天','空闲','#435269'],
+  ['DSH','usage','采集状态检查','继续查看最近的活动。','昨天','空闲','#5266ca'],
+];
+const state = { attachment: true, staged: false, running: false, dark: false, tool: 'ZCode', filter: 'all', order: 'time', density: 'full', pinned: new Set(), long: new Map() };
+const sheet = $('#sheet');
+const draft = $('#draft');
+const feedback = $('#chat-feedback');
+function notify(text) { feedback.textContent = text; }
+function drawCards() {
+  const entries = sessions.map((row, i) => ({ row, i })).filter(({row}) => state.filter === 'all' || row[0] === state.filter);
+  entries.sort((a,b) => Number(state.pinned.has(b.i)) - Number(state.pinned.has(a.i)) || (state.order === 'project' ? a.row[1].localeCompare(b.row[1]) : state.order === 'state' ? Number(b.row[5] === '等待操作') - Number(a.row[5] === '等待操作') : 0) || a.i - b.i);
+  $('#board').classList.toggle('compact', state.density === 'compact');
+  $('#cards').innerHTML = entries.map(({row:[tool, project, title, text, age, status, color],i}) => `<article class="session-card" style="--tool:${color}"><button class="session-open" data-session="${i}"><small>${tool} / ${project} · ${age}</small><strong>${title}</strong><small class="preview-line">${text}</small><small class="tag ${status === '等待操作' ? 'wait' : ''}">${status}</small></button><button class="icon-btn" data-pin="${i}" aria-label="${state.pinned.has(i) ? '取消置顶' : '置顶'} ${title}" aria-pressed="${state.pinned.has(i)}">${icon('pin')}</button><button class="icon-btn" data-action="item-more" aria-label="${title}的会话操作">${icon('more')}</button></article>`).join('');
+}
+function syncComposer() {
+  const hasContent = draft.value.trim() !== '' || state.staged;
+  const stop = state.running && !hasContent;
+  const primary = $('#primary');
+  primary.textContent = stop ? '停止' : '发送';
+  primary.setAttribute('aria-label', stop ? '停止当前回合' : state.running ? '发送并入队' : '发送');
+  primary.classList.toggle('stop', stop);
+  primary.disabled = !stop && !hasContent;
+  $('#add-attach').hidden = !state.attachment || state.tool === 'DSH';
+  $('#attachments').hidden = !state.staged;
+  $('#attachments').innerHTML = state.staged ? '<button type="button" class="attachment-chip" data-action="remove-attach" aria-label="移除示例附件">示例附件.txt ×</button>' : '';
+  $('#options-trigger').hidden = configs[state.tool].fields.length === 0;
+  $('#effective').textContent = configs[state.tool].summary;
+  $('#options-trigger').setAttribute('aria-label', '会话设置，当前' + configs[state.tool].summary);
+  $('#chat-state').textContent = `${state.tool} · ${state.running ? '运行中' : '空闲'}`;
+}
+function setTheme(dark) {
+  state.dark = dark;
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const button = $('.review-controls [data-action="theme"]');
+  button.setAttribute('aria-pressed', dark);
+  button.textContent = dark ? '浅色' : '深色';
+}
+function openSheet(title, body, foot = '<button data-action="close-sheet">关闭</button>') {
+  sheet.dataset.kind = title.startsWith('等待回答') ? 'long' : 'standard';
+  $('#sheet-title').textContent = title;
+  $('#sheet-body').innerHTML = body;
+  $('#sheet-foot').innerHTML = foot;
+  if (!sheet.open) sheet.showModal();
+  $('.dialog-head button').focus();
+}
+function field(label, current, extra) {
+  return extra ? `<label class="setting-row">${label}<select><option>${current}</option><option>${extra}</option></select></label>` : `<div class="setting-row"><strong>${label}</strong><span class="note">${current}</span></div>`;
+}
+function renderGlobalOptions() {
+  openSheet('远程设置', `<label class="setting-row">提示音<select><option>开启</option><option>关闭</option></select></label><label class="setting-row">皮肤<select id="theme-setting"><option value="light" ${!state.dark ? 'selected' : ''}>浅色</option><option value="dark" ${state.dark ? 'selected' : ''}>深色</option></select></label><label class="setting-row">文字大小<select><option>100%</option><option>115%</option></select></label><div class="attach-setting"><label>上传附件<input type="checkbox" id="attachment-pref" role="switch" aria-describedby="attachment-copy" ${state.attachment ? 'checked' : ''}></label><p class="note" id="attachment-copy">附件将保存到用户项目目录 <code>.tuvis-attachments/&lt;会话&gt;/</code>（已在本地 Git 排除，不会提交）。项目收尾时可整目录清理。</p></div>`);
+}
+function syncFold() {
+  const allOpen = $$('.process').every(entry => entry.open);
+  const fold = $('#fold');
+  const label = allOpen ? '折叠全部过程' : '展开全部过程';
+  fold.setAttribute('aria-label', label);
+  fold.setAttribute('aria-pressed', allOpen);
+  fold.title = label;
+  fold.innerHTML = icon(allOpen ? 'fold' : 'unfold');
+}
+function showLong(tool) {
+  const group = state.long.get(tool) ?? { multi: new Set(), note: '' };
+  state.long.set(tool, group);
+  openSheet('等待回答 · 整组示例', `<p class="note">${tool} 样稿 · 题目区域可滚动，关闭不提交。</p><fieldset><legend>1. 这次要检查哪些部分？</legend><div class="choices">${['看板首屏','设置单入口','问答与滚动'].map((label, i) => `<label class="choice"><input type="checkbox" data-group-index="${i}" ${group.multi.has(i) ? 'checked' : ''}><span>${label}</span></label>`).join('')}</div></fieldset><fieldset><legend>2. 还有要补充的吗？</legend><textarea id="long-note" aria-label="补充说明" placeholder="输入补充说明"></textarea></fieldset>`, '<button data-action="close-sheet">返回对话</button><button class="primary" data-action="submit-long">提交答案</button>');
+  $('#long-note').value = group.note;
+  $('#sheet-body').oninput = event => {
+    const input = event.target;
+    if (input.id === 'long-note') group.note = input.value;
+    if (input.dataset.groupIndex !== undefined) {
+      const i = Number(input.dataset.groupIndex);
+      if (input.checked) group.multi.add(i); else group.multi.delete(i);
+    }
+  };
+}
+for (const target of $$('[data-question]')) {
+  target.append($('#question-template').content.cloneNode(true));
+  const form = $('.quick-question', target);
+  form.addEventListener('change', () => { $('button', form).disabled = false; $('.status', form).textContent = ''; });
+  form.addEventListener('submit', event => { event.preventDefault(); $('.status', form).textContent = '样稿已提交'; $('button', form).disabled = true; });
+}
+$('#measure').onchange = event => document.documentElement.style.setProperty('--measure', `${event.target.value}px`);
+$('#run-state').onchange = event => { state.running = event.target.value === 'running'; notify(''); syncComposer(); };
+draft.addEventListener('input', syncComposer);
+for (const process of $$('.process')) process.addEventListener('toggle', syncFold);
+sheet.addEventListener('close', () => { $('#sheet-body').oninput = null; });
+document.addEventListener('change', event => {
+  if (event.target.id === 'attachment-pref') { state.attachment = event.target.checked; syncComposer(); }
+  if (event.target.id === 'theme-setting') setTheme(event.target.value === 'dark');
+});
+const rawTools = ['{"skill":"frontend-design"}', '{"subagent_type":"architect","description":"复核设计与修复的边界","prompt":"对照已有规范，把用户能在同一视口看到的交互与需要独立验证的运行行为分开。"}'];
+for (const [index, row] of $$('.tool-row').entries()) {
+  const raw = rawTools[index];
+  $('code', row).textContent = JSON.stringify(JSON.parse(raw), null, 2);
+  $('[data-action="copy-tool"]', row).addEventListener('click', async event => {
+    const button = event.currentTarget;
+    try { await navigator.clipboard.writeText(raw); button.textContent = '已复制原文'; }
+    catch { button.textContent = '无法访问剪贴板'; }
+  });
+}
+$('.bubble a[href="#example-file"]').addEventListener('click', event => {
+  event.preventDefault();
+  const source = event.currentTarget;
+  openSheet('文件预览', '<article class="file-preview"><p class="note">当前会话 / docs / 示例文件</p><h3>远程 Web 修复与新设计</h3><p>这里是远程文件预览的示意，而不是把手机浏览器导航到宿主机的本地路径。</p></article>', '<button data-action="close-sheet">返回对话</button>');
+  sheet.addEventListener('close', () => source.focus(), { once: true });
+});
+document.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  for (const name of ['filter','order','density']) if (button.dataset[name] !== undefined) {
+    state[name] = button.dataset[name];
+    for (const peer of $$(`[data-${name}]`)) peer.setAttribute('aria-pressed', peer === button);
+    drawCards();
+    return;
+  }
+  if (button.dataset.pin !== undefined) {
+    const i = Number(button.dataset.pin);
+    if (state.pinned.has(i)) state.pinned.delete(i); else state.pinned.add(i);
+    drawCards();
+    $(`[data-pin="${i}"]`).focus();
+    return;
+  }
+  if (button.dataset.session !== undefined) {
+    const item = sessions[Number(button.dataset.session)];
+    state.tool = item[0]; state.staged = false; draft.value = '';
+    $('#chat-title').textContent = `${item[1]} · ${item[2]}`;
+    $('#conversation-sample').scrollIntoView({block:'nearest'});
+    draft.focus({preventScroll:true}); notify(''); syncComposer();
+    return;
+  }
+  if (button.dataset.layout) {
+    const label = `分栏，当前${button.dataset.layout}`;
+    $('#layout-trigger').setAttribute('aria-label', label); $('#layout-trigger').title = label;
+    for (const peer of $$('[data-layout]')) peer.setAttribute('aria-pressed', peer === button);
+    button.closest('details').open = false; $('#layout-trigger').focus();
+    notify(`布局示意：${button.dataset.layout}`); return;
+  }
+  const action = button.dataset.action;
+  if (!action) return;
+  if (action === 'theme') setTheme(!state.dark);
+  if (action === 'global-options') renderGlobalOptions();
+  if (action === 'options') {
+    const cfg = configs[state.tool];
+    openSheet('会话设置', `<p class="note">${state.tool} · 当前会话。仅示例字段，不代表来源能力。</p>${cfg.fields.map(row => field(...row)).join('')}<p class="note">摘要只会显示宿主已确认的实际值。</p>`, '<button data-action="close-sheet">取消</button><button class="primary" data-action="apply-options">申请应用</button>');
+  }
+  if (action === 'apply-options') { sheet.close(); notify('样稿：申请已记录，生效摘要保持原值'); }
+  if (action === 'close-sheet') sheet.close();
+  if (action === 'board') { $('#board').scrollIntoView({block:'nearest'}); $('[data-action="global-options"][title="远程设置"]').focus({preventScroll:true}); }
+  if (action === 'fold') { const open = $$('.process').some(entry => !entry.open); for (const entry of $$('.process')) entry.open = open; syncFold(); }
+  if (action === 'attach') { state.staged = true; notify('已加入示例附件，没有读取或上传文件'); syncComposer(); }
+  if (action === 'remove-attach') { state.staged = false; notify(''); syncComposer(); if (!$('#add-attach').hidden) $('#add-attach').focus(); else draft.focus(); }
+  if (action === 'primary') {
+    if (state.running && !draft.value.trim() && !state.staged) { state.running = false; $('#run-state').value = 'idle'; notify('样稿：只停止当前回合'); }
+    else { notify(state.running ? '样稿：已入队，当前回合未打断' : '样稿：已发送'); draft.value = ''; state.staged = false; }
+    syncComposer();
+  }
+  if (action === 'long-question') { state.longOwner = button.closest('[data-question]'); showLong(state.longOwner.dataset.question); }
+  if (action === 'submit-long') {
+    sheet.close();
+    const owner = state.longOwner;
+    if (owner) {
+      const launch = $('.qlaunch', owner);
+      launch.textContent = '查看多题样式 · 样稿已提交';
+      launch.focus();
+    }
+  }
+  if (action === 'new' || action === 'history' || action === 'item-more') openSheet(button.getAttribute('aria-label'), '<p class="note">此处只展示入口，不执行宿主操作。</p>');
+  if (['zoom','bookmark','refresh'].includes(action)) { button.closest('details').open = false; $('summary',button.closest('details')).focus(); notify(`样稿：${button.textContent}`); }
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || sheet.open) return;
+  const menu = event.target.closest('details.menu[open]');
+  if (menu) { menu.open = false; $('summary', menu).focus(); }
+});
+drawCards(); syncComposer(); syncFold();
+</script>
+</body>
+</html>
