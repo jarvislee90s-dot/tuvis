@@ -767,6 +767,7 @@ pub trait HubBackend: Send + Sync {
         _target: &'a BoundTarget,
         _action: &'a ControlAction,
         _expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
+        _deadline: Option<tokio::time::Instant>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async {
             Err(super::command::PreparedDispatchError::MayHaveWritten(
@@ -776,6 +777,8 @@ pub trait HubBackend: Send + Sync {
     }
 
     #[allow(private_interfaces)]
+    // 保留既有公开后端 trait 的调用形态。
+    #[allow(clippy::too_many_arguments)]
     fn execute_prepared<'a>(
         &'a self,
         _ctx: &'a ActionContext,
@@ -784,6 +787,7 @@ pub trait HubBackend: Send + Sync {
         _held: Option<&'a super::types::HeldQueueChoice>,
         _expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
         _stop_already_confirmed: bool,
+        _deadline: Option<tokio::time::Instant>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async { Err(ZcodeError::of(codes::NOT_READY).into()) })
     }
@@ -1156,9 +1160,17 @@ impl HubBackend for PartsBackend {
 
     fn connect<'a>(&'a self, route: DeviceRoute) -> BoxFuture<'a, ZResult<ConnectionView>> {
         Box::pin(async move {
+            let previous = super::types::RelaySink::connection_generation(self.relay.as_ref());
             let view = self.relay.connect(route).await?;
+            let lag = self.relay.lag_watcher();
+            let epoch = lag.pending_epoch();
             // 新连接：旧桥/投影一律作废，绑定只在当前投影代际内有效。
             self.bridge.invalidate(self.advance_projection()).await;
+            if previous != Some(view.generation) {
+                if let Some(epoch) = epoch {
+                    lag.mark_invalidated(epoch);
+                }
+            }
             Ok(view)
         })
     }
@@ -1166,7 +1178,12 @@ impl HubBackend for PartsBackend {
     fn disconnect<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.relay.disconnect().await;
+            let lag = self.relay.lag_watcher();
+            let epoch = lag.pending_epoch();
             self.bridge.invalidate(self.advance_projection()).await;
+            if let Some(epoch) = epoch {
+                lag.mark_invalidated(epoch);
+            }
         })
     }
 
@@ -1180,7 +1197,12 @@ impl HubBackend for PartsBackend {
             // 负责——`config_changed` 在 `disconnect_lock` 内复核 `CloseGuard` 仍是当前
             // 窗口后才调用本方法，陈旧 owner 绝不触达这里。
             self.relay.disconnect().await;
+            let lag = self.relay.lag_watcher();
+            let epoch = lag.pending_epoch();
             self.bridge.invalidate(self.advance_projection()).await;
+            if let Some(epoch) = epoch {
+                lag.mark_invalidated(epoch);
+            }
         })
     }
 
@@ -1245,10 +1267,11 @@ impl HubBackend for PartsBackend {
         target: &'a BoundTarget,
         action: &'a ControlAction,
         expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
+        deadline: Option<tokio::time::Instant>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async move {
             self.sender
-                .execute_stop_staged(ctx, target, action, expected_queue)
+                .execute_stop_staged_with_deadline(ctx, target, action, expected_queue, deadline)
                 .await
         })
     }
@@ -1262,16 +1285,17 @@ impl HubBackend for PartsBackend {
         held: Option<&'a super::types::HeldQueueChoice>,
         expected_queue: Option<&'a super::local_queue::types::PriorityQueueExpectation>,
         stop_already_confirmed: bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> BoxFuture<'a, super::command::PreparedResult<ActionReceipt>> {
         Box::pin(async move {
             self.sender
-                .execute_prepared_send(
+                .execute_prepared_send_with_deadline(
                     ctx,
                     target,
                     body,
                     held,
                     expected_queue,
-                    stop_already_confirmed,
+                    (stop_already_confirmed, deadline),
                 )
                 .await
         })
@@ -1596,17 +1620,26 @@ async fn apply_relay_lag(
     inner: &Mutex<Inner>,
     events: &broadcast::Sender<ControlEvent>,
     bridge: &dyn BridgePump,
+    lag: &RelayLag,
+    epoch: u64,
 ) {
-    // 先作废桥投影：旧缓存不得在失效窗口内被继续读取。
+    {
+        let mut state = lock_inner(inner);
+        state.projection_invalidation_epoch = state.projection_invalidation_epoch.saturating_add(1);
+        state.projection_invalidating = true;
+    }
+    // 先作废桥投影；作废期间若再次丢帧，较新的代数仍保持闭合。
     bridge.invalidate().await;
     let stale = {
         let mut state = lock_inner(inner);
-        if state.state != ConnectionState::Paired {
-            return;
+        state.projection_invalidating = false;
+        if state.state == ConnectionState::Paired {
+            state.downgrade_tracked_sessions()
+        } else {
+            Vec::new()
         }
-        // 只降级仍 ready 的跟踪会话：全部已降级 = 无变化 → 零事件（重复 lag 不重发）。
-        state.downgrade_tracked_sessions()
     };
+    lag.mark_invalidated(epoch);
     for view in &stale {
         emit_session_event(inner, events, view);
     }
@@ -1697,6 +1730,9 @@ fn publish_data_view(
 struct Inner {
     /// 控制代际：配置保存/删除与显式断开推进；动作/目标必须匹配它。
     generation: u64,
+    /// 投影整体失效栅栏，阻止失效前的异步读取重新发布旧视图。
+    projection_invalidation_epoch: u64,
+    projection_invalidating: bool,
     /// 本机是否保存了格式合法的官方链接（读自 settings）。
     configured: bool,
     /// 本进程是否持有账号 JWT（只在内存；重启即失效）。
@@ -2170,6 +2206,18 @@ impl ZcodeHub {
     ) -> ZResult<Option<ActionReceipt>> {
         super::action::ActionStore::new(self.store.clone()).receipt_for_device(action_id, device_id)
     }
+    /// **C07 只读核对**：按完整原身份查直发账本（零写、零派发）。
+    pub(crate) fn original_action_receipt(
+        &self,
+        action_id: &str,
+        device_id: &str,
+        session_id: &str,
+        generation: u64,
+        kind: &str,
+    ) -> ZResult<Option<ActionReceipt>> {
+        super::action::ActionStore::new(self.store.clone())
+            .original_receipt_for(action_id, device_id, session_id, generation, kind)
+    }
     fn notify_queue_connection_ready(&self) {
         if let Some(queue) = self.queue_service() {
             queue.request_connection_ready();
@@ -2250,7 +2298,7 @@ impl ZcodeHub {
         target: &BoundTarget,
         execution_id: &str,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_stop_with_expectation(ctx, target, execution_id, None)
+        self.queue_stop_with_expectation(ctx, target, execution_id, None, None)
             .await
     }
     /// 插队停止：手动停止契约不变，额外把动作前已核验的官方队列身份带进
@@ -2261,9 +2309,16 @@ impl ZcodeHub {
         target: &BoundTarget,
         execution_id: &str,
         expected_queue: &super::local_queue::types::PriorityQueueExpectation,
+        deadline: tokio::time::Instant,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_stop_with_expectation(ctx, target, execution_id, Some(expected_queue))
-            .await
+        self.queue_stop_with_expectation(
+            ctx,
+            target,
+            execution_id,
+            Some(expected_queue),
+            Some(deadline),
+        )
+        .await
     }
     async fn queue_stop_with_expectation(
         &self,
@@ -2271,6 +2326,7 @@ impl ZcodeHub {
         target: &BoundTarget,
         execution_id: &str,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
+        deadline: Option<tokio::time::Instant>,
     ) -> super::command::PreparedResult<ActionReceipt> {
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
@@ -2287,6 +2343,13 @@ impl ZcodeHub {
             session_id: target.session_id.clone(),
         };
         let current = public_target(self.backend.refresh_session_target(&key).await?, generation);
+        // C01d：插队事务的预算是 worker 的硬约束，`prioritize()` 的 `timeout_at`
+        // 只让调用方返回、不会停掉这个 detached worker。阻塞性刷新可能吃掉整段
+        // 预算（或调用方已超时返回），因此**刷新返回后、任何写帧之前**必须复核
+        // 预算：超时按确证零写收口，绝不把 stop 信封写出去。
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(ZcodeError::of(codes::NOT_READY).into());
+        }
         self.queue_runtime_check(ctx)?;
         if self.control_generation()? != generation {
             return Err(ZcodeError::of(codes::STALE_GENERATION).into());
@@ -2312,7 +2375,7 @@ impl ZcodeHub {
             .await;
         let staged = self
             .backend
-            .execute_stop_staged(ctx, &current, &action, expected_queue)
+            .execute_stop_staged(ctx, &current, &action, expected_queue, deadline)
             .await;
         match &staged {
             Ok(receipt) => {
@@ -2357,7 +2420,7 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_send_prepared_with_expectation(ctx, target, body, held, None, false)
+        self.queue_send_prepared_with_expectation(ctx, target, body, held, None, (false, None))
             .await
     }
     /// 插队发送：手动/自动排水契约不变，额外把动作前已核验的官方队列身份带进
@@ -2371,15 +2434,16 @@ impl ZcodeHub {
         expected_queue: &super::local_queue::types::PriorityQueueExpectation,
         // **第 7 轮复审 ④**：由调用方按本次事务**实际是否停过**传入，
         // 不再从这个入口无条件推断 —— 空闲直发也走这条路径。
-        stop_confirmed: bool,
+        send_state: (bool, tokio::time::Instant),
     ) -> super::command::PreparedResult<ActionReceipt> {
+        let (stop_confirmed, deadline) = send_state;
         self.queue_send_prepared_with_expectation(
             ctx,
             target,
             body,
             held,
             Some(expected_queue),
-            stop_confirmed,
+            (stop_confirmed, Some(deadline)),
         )
         .await
     }
@@ -2390,8 +2454,9 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
-        stop_already_confirmed: bool,
+        send_state: (bool, Option<tokio::time::Instant>),
     ) -> super::command::PreparedResult<ActionReceipt> {
+        let (stop_already_confirmed, deadline) = send_state;
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
         if generation != target.generation {
@@ -2408,6 +2473,11 @@ impl ZcodeHub {
             session_id: target.session_id.clone(),
         };
         let current = public_target(self.backend.refresh_session_target(&key).await?, generation);
+        // C01d：与 `queue_stop_with_expectation` 同规——阻塞性刷新返回后、任何
+        // 写帧之前复核插队预算，超时按确证零写收口（绝不写出 send 信封）。
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(ZcodeError::of(codes::NOT_READY).into());
+        }
         self.queue_runtime_check(ctx)?;
         if self.control_generation()? != generation {
             return Err(ZcodeError::of(codes::STALE_GENERATION).into());
@@ -2432,6 +2502,7 @@ impl ZcodeHub {
                 held,
                 expected_queue,
                 stop_already_confirmed,
+                deadline,
             )
             .await
     }
@@ -2442,6 +2513,18 @@ impl ZcodeHub {
             return Err(ZcodeError::of(codes::STALE_GENERATION));
         }
         Ok(target)
+    }
+
+    pub(crate) fn queue_enqueue_snapshot(&self, key: &TargetKey) -> Option<SessionView> {
+        let inner = self.lock();
+        if inner.state != ConnectionState::Paired {
+            return None;
+        }
+        inner
+            .tracked_sessions
+            .get(&key.session_id)
+            .filter(|view| view.generation == inner.generation)
+            .cloned()
     }
 
     pub(crate) async fn queue_read(
@@ -2703,6 +2786,8 @@ impl ZcodeHub {
             events: broadcast::channel(EVENT_CAPACITY).0,
             inner: Arc::new(Mutex::new(Inner {
                 generation: 0,
+                projection_invalidation_epoch: 0,
+                projection_invalidating: false,
                 configured: false,
                 authorized: false,
                 closing: None,
@@ -2789,9 +2874,9 @@ impl ZcodeHub {
         tokio::spawn(async move {
             loop {
                 if let Some(lag) = &lag {
-                    if lag.take() {
+                    if let Some(epoch) = lag.pending_epoch() {
                         let Some(inner) = inner.upgrade() else { break };
-                        apply_relay_lag(&inner, &out, bridge.as_ref()).await;
+                        apply_relay_lag(&inner, &out, bridge.as_ref(), lag, epoch).await;
                     }
                 }
                 let event = match &lag {
@@ -3956,6 +4041,13 @@ impl ZcodeHub {
     /// 不外泄）；读取成功即广播一条本会话的 [`ControlEventKind::Session`]。
     pub async fn session(&self, key: &TargetKey) -> ZResult<SessionView> {
         let generation = self.control_generation()?;
+        let projection_epoch = {
+            let inner = self.lock();
+            if inner.projection_invalidating {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
+            inner.projection_invalidation_epoch
+        };
         let target = self.backend.bind_session(key).await?;
         if self.lock().generation != generation {
             return Err(ZcodeError::of(codes::STALE_GENERATION));
@@ -3983,6 +4075,11 @@ impl ZcodeHub {
             // 登记为可降级视图（否则旧桥会话会在重连后复活）。
             if inner.generation != generation {
                 return Err(ZcodeError::of(codes::STALE_GENERATION));
+            }
+            if inner.projection_invalidating
+                || inner.projection_invalidation_epoch != projection_epoch
+            {
+                return Err(ZcodeError::of(codes::NOT_READY));
             }
             // 同代掉线（relay offline，代际不变）同样不得登记：在途 GET 的结果不能
             // 把 ready=true 写回一个已离开 paired 的 Hub（按当前连接态报错）。
@@ -5802,6 +5899,7 @@ mod tests {
                     workspace_key: path,
                     generation,
                     bridge_generation: None,
+                    binding_lease: None,
                 })
             })
         }
@@ -5854,6 +5952,7 @@ mod tests {
             _held: Option<&'a super::super::types::HeldQueueChoice>,
             _expected_queue: Option<&'a super::super::local_queue::types::PriorityQueueExpectation>,
             _stop_already_confirmed: bool,
+            _deadline: Option<tokio::time::Instant>,
         ) -> BoxFuture<'a, super::super::command::PreparedResult<ActionReceipt>> {
             self.prepared_texts
                 .lock()
@@ -5877,6 +5976,7 @@ mod tests {
             target: &'a BoundTarget,
             action: &'a ControlAction,
             _expected_queue: Option<&'a super::super::local_queue::types::PriorityQueueExpectation>,
+            _deadline: Option<tokio::time::Instant>,
         ) -> BoxFuture<'a, super::super::command::PreparedResult<ActionReceipt>> {
             Box::pin(async move {
                 self.execute(ctx, target, action)
@@ -9239,6 +9339,124 @@ mod tests {
         wait_until(|| pump.invalidations.load(Ordering::SeqCst) > before).await;
     }
 
+    /// 可逐次放行投影作废的测试泵，用真实 Hub 事件循环验证丢帧屏障。
+    struct GatedInvalidationPump {
+        entered: AtomicUsize,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl Default for GatedInvalidationPump {
+        fn default() -> Self {
+            Self {
+                entered: AtomicUsize::new(0),
+                release: tokio::sync::Semaphore::new(0),
+            }
+        }
+    }
+
+    impl BridgePump for GatedInvalidationPump {
+        fn on_data<'a>(&'a self, _payload: Value) -> BoxFuture<'a, DataOutcome> {
+            Box::pin(async {
+                DataOutcome {
+                    result: Ok(()),
+                    changed: Vec::new(),
+                    catalog_refresh: Vec::new(),
+                }
+            })
+        }
+
+        fn invalidate<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                self.release
+                    .acquire()
+                    .await
+                    .expect("作废闸门未关闭")
+                    .forget();
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn c01_lag_second_set_during_invalidation_requires_second_confirmation() {
+        let fake = Arc::new(FakeBackend::default());
+        let (events, receiver) = mpsc::channel(1);
+        let pump = Arc::new(GatedInvalidationPump::default());
+        let lag = RelayLag::new();
+        let _hub = ZcodeHub::with_pump_and_lag(
+            stored(URL),
+            fake,
+            send_policy(),
+            receiver,
+            pump.clone(),
+            lag.clone(),
+        );
+        lag.set();
+        let first = lag.pending_epoch().expect("第一次溢出关闸");
+        wait_until(|| pump.entered.load(Ordering::SeqCst) == 1).await;
+        lag.set();
+        let second = lag.pending_epoch().expect("第二次溢出仍关闸");
+        assert!(second > first);
+        assert_eq!(
+            lag.pending_epoch(),
+            Some(second),
+            "第一次作废等待期间不得开闸"
+        );
+        pump.release.add_permits(1);
+        wait_until(|| pump.entered.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(
+            lag.pending_epoch(),
+            Some(second),
+            "第一次确认不得覆盖新溢出"
+        );
+        pump.release.add_permits(1);
+        wait_until(|| lag.pending_epoch().is_none()).await;
+        assert!(lag.pending_epoch().is_none(), "第二次确认后屏障打开");
+        drop(events);
+    }
+
+    #[tokio::test]
+    async fn c01_lag_with_full_state_channel_recovers_after_generation_change() {
+        let fake = Arc::new(FakeBackend::default());
+        let (events, receiver) = mpsc::channel(1);
+        let pump = Arc::new(GatedInvalidationPump::default());
+        let lag = RelayLag::new();
+        let hub = Arc::new(ZcodeHub::with_pump_and_lag(
+            stored(URL),
+            fake,
+            send_policy(),
+            receiver,
+            pump.clone(),
+            lag.clone(),
+        ));
+        hub.authorize(OAuthProvider::Bigmodel, noop_open())
+            .await
+            .unwrap();
+        hub.connect().await.unwrap();
+        let key = TargetKey {
+            session_id: "sess-lag-generation".into(),
+        };
+        assert!(hub.session(&key).await.unwrap().ready);
+        let old_generation = hub.connection().generation;
+        lag.set();
+        wait_until(|| pump.entered.load(Ordering::SeqCst) == 1).await;
+        events
+            .try_send(RelayEvent::State(hub.connection()))
+            .expect("作废等待期间 State 填满通道");
+        assert_eq!(events.capacity(), 0);
+        hub.disconnect().await;
+        assert!(hub.connection().generation > old_generation);
+        assert!(lag.pending_epoch().is_some(), "换代不能提前打开丢帧屏障");
+        pump.release.add_permits(1);
+        wait_until(|| lag.pending_epoch().is_none()).await;
+        wait_until(|| events.capacity() == 1).await;
+        hub.connect().await.expect("换代后重新连接");
+        let recovered = hub.session(&key).await.expect("换代后重新读取会话");
+        assert!(recovered.ready);
+        assert!(recovered.generation > old_generation);
+        assert!(lag.pending_epoch().is_none(), "恢复后屏障保持打开");
+    }
+
     /// relay `Data` 逐帧进桥；单帧错误只丢该帧，泵继续。
     #[tokio::test]
     async fn relay_data_is_pumped_into_bridge() {
@@ -9930,6 +10148,43 @@ mod tests {
         while let Ok(event) = subscriber.try_recv() {
             assert_ne!(event.kind, ControlEventKind::Session, "不得重复广播");
         }
+    }
+
+    /// 丢帧作废之后，之前已取走旧投影的 GET 不能迟到发布 ready。
+    #[tokio::test]
+    async fn c01_lag_rejects_inflight_get_from_before_invalidation() {
+        let fake = Arc::new(FakeBackend::default());
+        let (hub, _events, pump, lag) = pumped_with_lag(stored(URL), fake.clone(), send_policy());
+        hub.authorize(OAuthProvider::Bigmodel, noop_open())
+            .await
+            .unwrap();
+        hub.connect().await.unwrap();
+        let key = TargetKey {
+            session_id: "sess-lag-old-get".into(),
+        };
+        assert!(hub.session(&key).await.unwrap().ready);
+        let before = fake.session_calls.load(Ordering::SeqCst);
+        let gate = Arc::new(Notify::new());
+        fake.session_gate.lock().unwrap().replace(gate.clone());
+        let task = {
+            let hub = hub.clone();
+            let key = key.clone();
+            tokio::spawn(async move { hub.session(&key).await })
+        };
+        wait_until(|| fake.session_calls.load(Ordering::SeqCst) > before).await;
+        lag.set();
+        wait_until(|| {
+            pump.invalidations.load(Ordering::SeqCst) > 0 && lag.pending_epoch().is_none()
+        })
+        .await;
+        assert!(!hub.lock().tracked_sessions[&key.session_id].ready);
+        gate.notify_one();
+        let result = task.await.expect("GET 任务不得 panic");
+        assert!(
+            result.is_err(),
+            "作废前开始的 GET 不得发布旧 ready：{result:?}"
+        );
+        assert!(!hub.lock().tracked_sessions[&key.session_id].ready);
     }
 
     /// 同代掉线（不换代）时在途 GET 绝不能把 ready=true 登记回 Hub：末段锁内要求

@@ -33,6 +33,14 @@
 //!   期间控制面零写。
 //! - 本模块**不构造任何会话写命令**（T3 起才在 `command.rs` 引入）。
 
+#[cfg(test)]
+#[path = "bridge_deadline_tests.rs"]
+mod bridge_deadline_tests;
+
+#[cfg(test)]
+#[path = "bridge_task_row_schema_tests.rs"]
+mod bridge_task_row_schema_tests;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -97,6 +105,8 @@ pub const INITIALIZE_BYTES: [u8; 6] = [0x04, 0x01, 0x06, 0xc8, 0x01, 0x00];
 /// 与 codec 的物理分片 `MAX_STAGED_FRAMES` 同名不同义（那是 physical wire 层），
 /// 这里限定的是已解包的 conversation logical frame。
 pub const MAX_STAGED_CONVERSATION_FRAMES: usize = 1024;
+/// 仍可能迟到的退役 controller 订阅；耗尽时拒绝重订阅而不遗忘旧身份。
+const MAX_RETIRED_CONTROLLER_SUBSCRIPTIONS: usize = 256;
 /// controller 任务索引行数上限（合同 `maxRows=1024`，超出拒收并计数）。
 pub const MAX_TASK_ROWS: usize = 1024;
 /// 单代际最多枚举的 workspace 数（每个 workspace 一条枚举桥）。
@@ -156,6 +166,15 @@ impl BridgeLimits {
 
 /// clientHello 的 Tuvis 客户端身份（web 终端；不伪装 desktop-continuous）。
 const CLIENT_KIND: &str = "web";
+
+/// C01：**调用方**等待 writer 事实的硬上界。
+///
+/// 它保护调用方不会永远拿不到结果：超时一律按「写出未知」结算（绝不冒充零写/
+/// 已写）。注意边界：bridge actor 自身仍会按命令顺序等待 `writer.await`（以及
+/// sequenced 分支的 relay 回执）；若连接 actor 存活但卡在非 socket 写路径
+/// （事件泵背压/锁等待），actor 侧仍可能被拖住。该残留已记录为 known risk——
+/// 要彻底消除需让 actor 的超时与连接重建/收口联动，不能在超时后继续沿用旧计数。
+const WRITER_FACT_TIMEOUT: Duration = Duration::from_secs(30);
 /// clientHello 的 appVersion（Tuvis 版本标识，不含机器/账号信息）。
 const APP_VERSION: &str = "tuvis";
 fn unsupported() -> ZcodeError {
@@ -228,7 +247,7 @@ enum Command {
         args: Vec<Value>,
         /// 写前在 actor 内复核的会话就绪闸（`call` 专用；T3 写命令的前置）。
         guard: Option<RpcGuard>,
-        reply: oneshot::Sender<ZResult<()>>,
+        reply: oneshot::Sender<(super::types::WriteFact, ZResult<()>)>,
     },
     /// 发送一条事件订阅（EventListen）。
     SendListen {
@@ -242,11 +261,15 @@ enum Command {
     /// 发送一条已构造好的 data payload（app payload / rpc-frame-ack）。
     SendFrame {
         payload: Value,
+        /// C01：建立逻辑桥的帧（workspace-bridge-open）必须绑定捕获时的物理
+        /// 连接代际，不能在新连接上打开一个本地仍记旧代际的桥。
+        expected_generation: Option<u64>,
         reply: Option<oneshot::Sender<ZResult<()>>>,
     },
     /// 尽力发送一条读面生命周期 RPC（退订）；无 waiter、失败静默。
     SendRpcNowait {
         bridge_id: String,
+        relay_generation: Option<u64>,
         identity: RpcIdentity,
         id: u32,
         channel: String,
@@ -255,6 +278,8 @@ enum Command {
     },
     /// 清空 seq/messageSeq 计数（代际变化后旧桥作废）。
     Reset,
+    /// 定向清理单个已退役 bridge 的序号状态（bridge id 全局唯一，绝不误伤新桥）。
+    Retire { bridge_id: String },
 }
 
 /// `call` 的就绪闸：actor 在真正写帧前复核（gap 与 check 之间零写窗口）。
@@ -262,6 +287,8 @@ enum Command {
 struct RpcGuard {
     session_id: String,
     generation: u64,
+    target: BoundTarget,
+    bridge_id: String,
     /// **C01 / R04（review Blocker 1）**：插队写帧随行携带的官方队列身份。
     ///
     /// `None` = 非插队调用（手动停止 / 普通发送 / 读命令），行为不变。
@@ -270,6 +297,9 @@ struct RpcGuard {
     /// 真正写帧之间仍有窗口——期间到达的连续增量会把队列改残损，而 stop 载荷
     /// 只绑定 executionId，宿主无法替我们挡住这次队列漂移。
     queue_expectation: Option<Box<super::local_queue::types::PriorityQueueExpectation>>,
+    /// **C01**：操作级最终写前资格（stop 目标回合 / send 空闲输入面）。命令层
+    /// 复核与真正写帧之间，回合/交互可能漂移而队列不变——必须由 writer 再核。
+    eligibility: super::types::WriteEligibility,
 }
 
 /// 每桥出站计数（actor 独占；`seq`/`messageSeq` 从 1 起）。
@@ -285,19 +315,84 @@ struct SeqCounters {
 /// 可以被直接测试——它正是本轮要关的窗口，而端到端覆盖需要活 socket。
 /// 生产路径（`SendRpc` 臂）与测试调用同一份实现，不存在第二套判据。
 fn guard_permits_write(inner: &Inner, guard: &RpcGuard) -> bool {
-    inner.generation == guard.generation
-        && inner.sessions.get(&guard.session_id).is_some_and(|entry| {
-            entry.projection.is_ready()
-                && guard
-                    .queue_expectation
-                    .as_ref()
-                    .is_none_or(|expected| expected.matches(&entry.projection.view()))
-        })
+    if guard
+        .eligibility
+        .deadline
+        .is_some_and(|end| tokio::time::Instant::now() >= end)
+    {
+        return false;
+    }
+    if inner.generation != guard.generation {
+        return false;
+    }
+    let Some(entry) = inner.sessions.get(&guard.session_id) else {
+        return false;
+    };
+    if !entry.committed
+        || entry.needs_resync
+        || entry.bridge_id != guard.bridge_id
+        || !entry.target.same_binding(&guard.target)
+        || !entry.projection.is_ready()
+        || !entry.fragments.assemblies.is_empty()
+        || inner
+            .bridges
+            .get(&entry.bridge_id)
+            .is_none_or(|bridge| bridge.assembler.active_assemblies() != 0)
+    {
+        return false;
+    }
+    let view = entry.projection.view();
+    // 投影必须仍属于本次写入的同一桥代际；旧代投影即使 ready 也不能放行。
+    if view.generation != guard.generation {
+        return false;
+    }
+    if !inner.index_confirms_target(&entry.target) {
+        return false;
+    }
+    if let Some(expected) = guard.queue_expectation.as_ref() {
+        if !expected.matches(&view) {
+            return false;
+        }
+    }
+    // stop：目标前台回合必须仍是**唯一** primaryTurn（与命令层初检同一排他谓词）。
+    // 初检后新增第二个活动工作即使原目标仍在，也不得按旧绑定发出 stop——
+    // 「唯一目标」是写入资格的一部分，不是初检的一次性快照。
+    if let Some(execution_id) = guard
+        .eligibility
+        .expected_foreground_execution_id
+        .as_deref()
+    {
+        let still_target = view.control.as_ref().is_some_and(|control| {
+            control.active_works.len() == 1
+                && control.active_works[0].kind == super::command::STOP_TARGET_KIND
+                && control.active_works[0].foreground_execution_id.as_deref() == Some(execution_id)
+        });
+        if !still_target {
+            return false;
+        }
+    }
+    // send：必须仍确认空闲（无未决交互；control 已宣告且无活动工作）。
+    if guard.eligibility.requires_idle_input {
+        if !entry.projection.host_pending_is_empty() {
+            return false;
+        }
+        if view
+            .control
+            .as_ref()
+            .is_none_or(|control| !control.active_works.is_empty())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// 跨桥共享的可变状态（所有字段都在同一把状态锁下线性化）。
 struct Inner {
     generation: u64,
+    /// 列表域代次（独立于 WorkspaceCache 是否存在）：workspace-list-updated
+    /// 递增。列表请求出发时捕获，提交/安装/ACK 时必须复核同一代次。
+    listing_epoch: u64,
     bridges: HashMap<String, Bridge>,
     sessions: HashMap<String, SessionEntry>,
     workspaces: Option<WorkspaceCache>,
@@ -322,6 +417,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             generation: 0,
+            listing_epoch: 0,
             bridges: HashMap::new(),
             sessions: HashMap::new(),
             workspaces: None,
@@ -644,6 +740,9 @@ impl ZcodeInterfaceEvidence {
 /// 实际返回全局列表，合并结果也只是重复行按 `workspacePath\0taskId` 折叠。
 struct WorkspaceCache {
     generation: u64,
+    /// 列表域代次：workspace-list-updated 递增。旧列表请求/旧订阅 ACK 不得
+    /// 回填新代次缓存（与连接代际分开：同一物理连接内列表可变）。
+    listing_epoch: u64,
     entries: Vec<WorkspaceEntry>,
     active_key: Option<String>,
     /// workspaceKey → 枚举桥/订阅状态。
@@ -651,6 +750,18 @@ struct WorkspaceCache {
     rows: BTreeMap<(String, String), TaskRow>,
     /// 因 1024 行上限被拒的 controller 行数（证据计数）。
     rows_rejected: u64,
+    /// 缺口/拒收桥在失效前见过的行：只有被其余健康视图覆盖、或同一 `logEpoch`
+    /// 的完整新快照证明其已不存在时才解除隔离（保守拒绝绑定）。
+    quarantined_rows: BTreeMap<(String, String), QuarantinedRow>,
+    /// 被接受帧的全局序号（跨桥单调）：较新的帧对同一 workspace 的权威性更高。
+    next_view_serial: u64,
+}
+
+/// 隔离中的任务行 + 观察到它时的 controller 日志代次。
+struct QuarantinedRow {
+    row: TaskRow,
+    /// `None` = 失效时没有可证的日志代次（不得凭新快照断言删除）。
+    epoch: Option<String>,
 }
 
 /// 单个 workspace 的枚举桥状态。
@@ -658,21 +769,279 @@ struct EnumBridge {
     bridge_id: String,
     workspace_path: String,
     controller_subscription: Option<String>,
+    controller_epoch: Option<String>,
+    controller_cursor: Option<u64>,
+    /// 等待订阅 ACK 时暂存原始帧；只在 ACK 确认相同 subscriptionId 后应用。
+    controller_subscribing: bool,
+    /// 不可识别或越界的索引帧会使当前订阅失效，直到新订阅重建。
+    controller_invalid: bool,
+    controller_attempt: u64,
+    retired_controller_subscriptions: std::collections::BTreeSet<String>,
+    retired_controller_bytes: usize,
+    retired_controller_budget: usize,
+    retired_controller_exhausted: bool,
+    staged_controller: Vec<Value>,
+    staged_controller_bytes: usize,
+    staged_controller_budget: usize,
+    controller_staging_overflow: bool,
     subscribed: bool,
     snapshot_seen: bool,
+    /// 本订阅的完整窗口索引；不得与其他订阅的快照混写。
+    view_rows: std::collections::BTreeSet<TaskRow>,
+    /// 本桥代际内曾报告过的工作区路径，失效清空视图时保留。
+    seen_workspace_paths: std::collections::BTreeSet<String>,
+    /// 路径证据超限时不再声称与任何工作区不相交。
+    seen_workspace_paths_overflow: bool,
+    /// 该视图最近一次被接受的帧序号（快照或 deltas 都推进）：较新的帧对同一
+    /// workspace 的权威性高于较旧视图。
+    view_serial: u64,
     /// 连续错过收帧窗（或订阅失败）的次数（快照到达后清零）。
     snapshot_misses: u32,
     /// 下一次允许重订阅的最早时刻（指数退避；防 tight loop）。
     next_subscribe_at: Option<Instant>,
 }
 
+impl EnumBridge {
+    fn retire_controller_subscription(&mut self, id: &str) {
+        if self.retired_controller_subscriptions.contains(id) {
+            return;
+        }
+        if self.retired_controller_subscriptions.len() >= MAX_RETIRED_CONTROLLER_SUBSCRIPTIONS
+            || self.retired_controller_bytes.saturating_add(id.len())
+                > self.retired_controller_budget
+        {
+            self.retired_controller_exhausted = true;
+            self.controller_attempt = self.controller_attempt.wrapping_add(1).max(1);
+            self.controller_subscribing = false;
+            self.subscribed = false;
+            self.snapshot_seen = false;
+            self.staged_controller.clear();
+            self.staged_controller_bytes = 0;
+            return;
+        }
+        self.retired_controller_bytes += id.len();
+        self.retired_controller_subscriptions.insert(id.to_owned());
+    }
+}
+
+/// 同一完整视图内 (workspacePath, taskId) 不得指向两个不同的目标身份：
+/// 否则任何写入都无法证明唯一（整帧拒收，绝不部分应用）。
+/// 同一完整视图内的行是否自洽。
+///
+/// 只有 `workspaceIdentity` 冲突是帧级错误（同一 workspace 路径不可能有两个身份）。
+/// 同一 `taskId` 带不同 `sourceServerId`／`remoteSessionId` 是**合法的多来源歧义**：
+/// 它必须保留到绑定阶段由 `confirmed_row` 判 `TARGET_AMBIGUOUS`，不能整帧丢弃。
+/// 规范化一份完整视图的行集：
+///
+/// - 同一 `(workspacePath, taskId)` 只能保留一行（`BTreeSet` 会把「显式身份」与
+///   「省略身份」当成两行，导致下游误判歧义）；
+/// - 省略身份是通配写法，可覆盖同键的显式行，反之亦可；
+/// - 两个**不同**的显式身份指向同一键 = 帧级冲突，返回 `None`（整帧拒收）。
+fn normalize_view_rows(
+    rows: std::collections::BTreeSet<TaskRow>,
+) -> Option<std::collections::BTreeSet<TaskRow>> {
+    use std::collections::btree_map::Entry;
+    // 键必须包含来源字段：同一 taskId 的**不同来源**是合法歧义（交由
+    // `confirmed_row` 判 `TARGET_AMBIGUOUS`），不能在这里被折叠掉。
+    type AddressKey = (String, String, Option<String>, Option<String>);
+    let mut chosen: std::collections::BTreeMap<AddressKey, TaskRow> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let key = (
+            row.workspace_path.clone(),
+            row.task_id.clone(),
+            row.source_server_id.clone(),
+            row.remote_session_id.clone(),
+        );
+        match chosen.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            Entry::Occupied(mut slot) => {
+                let existing = slot.get();
+                let (existing_id, incoming_id) = (
+                    existing.workspace_identity.as_deref(),
+                    row.workspace_identity.as_deref(),
+                );
+                let compatible = match (existing_id, incoming_id) {
+                    (None, _) | (_, None) => true,
+                    (Some(left), Some(right)) => left == right,
+                };
+                if !compatible {
+                    return None;
+                }
+                // 显式身份比通配写法更具体：显式覆盖通配（决定该行归属哪个
+                // workspace identity）；通配不覆盖已有显式。
+                if incoming_id.is_some() {
+                    slot.insert(row);
+                }
+            }
+        }
+    }
+    Some(chosen.into_values().collect())
+}
+
 impl WorkspaceCache {
+    fn has_exhausted_controller(&self) -> bool {
+        self.enum_bridges
+            .values()
+            .any(|bridge| bridge.retired_controller_exhausted)
+    }
+
+    /// 能代表其范围做确认的视图：已收到**完整快照**、未被拒收、未耗尽。
+    fn confirming_views(&self) -> Vec<&EnumBridge> {
+        self.candidate_workspaces()
+            .into_iter()
+            .filter_map(|(key, _, _)| self.enum_bridges.get(&key))
+            .filter(|bridge| {
+                bridge.snapshot_seen
+                    && !bridge.retired_controller_exhausted
+                    && !bridge.controller_invalid
+            })
+            .collect()
+    }
+
+    /// 当前可证的窗口行：全部「确认视图」的行并集。
+    ///
+    /// 并集是唯一性判定的正确方向——任一视图报告的目标都必须参与判重，不能被
+    /// 另一视图的旧快照遮蔽。删除由各视图自己的 deltas/新快照推进：协议上窗口级
+    /// 索引的同一变更会投递到每个订阅，因此并集不会残留已删除行。
+    fn all_rows(&self) -> Vec<TaskRow> {
+        let mut rows: std::collections::BTreeSet<TaskRow> = std::collections::BTreeSet::new();
+        for view in self.confirming_views() {
+            rows.extend(view.view_rows.iter().cloned());
+        }
+        rows.into_iter().collect()
+    }
+
+    fn confirmed_row(&self, session_id: &str) -> ZResult<TaskRow> {
+        if !self.rows_ready() {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        let rows = self.all_rows();
+        let mut matches = rows.into_iter().filter(|row| row.task_id == session_id);
+        let row = matches.next().ok_or_else(|| {
+            ZcodeError::of(
+                if self.has_exhausted_controller()
+                    || self
+                        .quarantined_rows
+                        .values()
+                        .any(|q| q.row.task_id == session_id)
+                {
+                    codes::NOT_READY
+                } else {
+                    codes::NO_SESSION
+                },
+            )
+        })?;
+        if matches.next().is_some()
+            || self.quarantined_rows.values().any(|q| {
+                q.row.task_id == session_id
+                    && (q.row.workspace_path != row.workspace_path
+                        || q.row.source_server_id != row.source_server_id
+                        || q.row.remote_session_id != row.remote_session_id)
+            })
+        {
+            return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+        }
+        let own_bridge_ready = self.candidate_workspaces().iter().any(|(key, path, _)| {
+            *path == row.workspace_path
+                && self.enum_bridges.get(key).is_some_and(|bridge| {
+                    bridge.snapshot_seen
+                        && !bridge.controller_invalid
+                        && !bridge.retired_controller_exhausted
+                })
+        });
+        if !own_bridge_ready {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        if self.candidate_workspaces().iter().any(|(key, _, _)| {
+            self.enum_bridges.get(key).is_some_and(|bridge| {
+                bridge.retired_controller_exhausted
+                    && (bridge.seen_workspace_paths_overflow
+                        || bridge.seen_workspace_paths.contains(&row.workspace_path)
+                        || self.confirming_views().iter().any(|view| {
+                            view.view_rows
+                                .iter()
+                                .any(|item| item.workspace_path == bridge.workspace_path)
+                        }))
+            })
+        }) {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        if row.source_server_id.is_some() || row.remote_session_id.is_some() {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.workspace_path == row.workspace_path)
+            .ok_or_else(|| ZcodeError::of(codes::NO_SESSION))?;
+        if row
+            .workspace_identity
+            .as_ref()
+            .is_some_and(|identity| entry.workspace_identity.as_ref() != Some(identity))
+        {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        Ok(row)
+    }
+
     fn rows_ready(&self) -> bool {
-        !self.enum_bridges.is_empty()
-            && self
-                .enum_bridges
-                .values()
-                .all(|bridge| bridge.snapshot_seen)
+        let candidates = self.candidate_workspaces();
+        if candidates.is_empty() {
+            return false;
+        }
+        let distinct_workspaces: std::collections::BTreeSet<_> = self
+            .entries
+            .iter()
+            .map(|entry| &entry.workspace_key)
+            .collect();
+        let mut identity_by_path = std::collections::BTreeMap::new();
+        let mut path_by_key = std::collections::BTreeMap::new();
+        let mut ambiguous_path = false;
+        let mut ambiguous_key = false;
+        for entry in &self.entries {
+            if let Some(previous) = path_by_key.insert(&entry.workspace_key, &entry.workspace_path)
+            {
+                if previous != &entry.workspace_path {
+                    ambiguous_key = true;
+                }
+            }
+            if let Some(previous) =
+                identity_by_path.insert(&entry.workspace_path, &entry.workspace_identity)
+            {
+                if previous != &entry.workspace_identity {
+                    ambiguous_path = true;
+                }
+            }
+        }
+        let confirming = self.confirming_views();
+        if confirming.is_empty() {
+            return false;
+        }
+        // 缺桥/缺快照/被拒收/缺口失效的候选 = 覆盖未知：**本桥**必须重新给出完整
+        // 快照，其它桥的旧视图不能替代（可能早于故障、无法证明不含洞）。
+        // 耗尽范围不能证明为空；目标自身的覆盖和隔离行由 confirmed_row 核验。
+        let unknown_uncovered =
+            candidates
+                .iter()
+                .any(|(key, _, _)| match self.enum_bridges.get(key) {
+                    Some(bridge)
+                        if bridge.snapshot_seen
+                            && !bridge.retired_controller_exhausted
+                            && !bridge.controller_invalid =>
+                    {
+                        false
+                    }
+                    Some(bridge) if bridge.retired_controller_exhausted => false,
+                    _ => true,
+                });
+        !unknown_uncovered
+            && distinct_workspaces.len() <= MAX_ENUM_WORKSPACES
+            && !ambiguous_path
+            && !ambiguous_key
+            && self.all_rows().len() <= MAX_TASK_ROWS
     }
 
     /// 枚举顺序：active workspace 优先，其余按 listing 顺序；上限
@@ -717,7 +1086,7 @@ impl WorkspaceCache {
 }
 
 /// 一条 workspace listing 条目（只读解析产物）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct WorkspaceEntry {
     workspace_path: String,
     workspace_identity: Option<String>,
@@ -725,22 +1094,33 @@ struct WorkspaceEntry {
 }
 
 /// 一条任务索引行（`address{workspacePath,taskId,workspaceIdentity?}`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TaskRow {
     workspace_path: String,
     task_id: String,
     workspace_identity: Option<String>,
+    source_server_id: Option<String>,
+    remote_session_id: Option<String>,
 }
 
 /// 一个逻辑桥（= 一次 workspace-bridge-open）。
 struct Bridge {
+    relay_generation: Option<u64>,
     identity: RpcIdentity,
     assembler: FrameAssembler,
     started: Instant,
     initialized: watch::Sender<bool>,
     /// 与 `pending` 共用一个单调 request id 分配器（事件订阅也占号）。
     next_request_id: u32,
-    pending: HashMap<u32, oneshot::Sender<ChannelMessage>>,
+    pending: HashMap<u32, (oneshot::Sender<ChannelMessage>, Option<SubscriptionKind>)>,
+    /// 调用方已放弃（超时/取消）但可能已写出的会话订阅请求：迟到 ACK 到达时
+    /// 按其 subscriptionId 定向退订，避免宿主留下无主订阅。有界（FIFO 淘汰）。
+    abandoned_subscriptions: AbandonedSubscriptions,
+    /// 已交付给调用方、但其最终是否接受尚未确定的会话订阅 ACK。
+    /// 调用方超时/取消时按此立即退订（与 `pending` 同一状态锁内裁决唯一归属）。
+    delivered_subscription_acks: DeliveredSubscriptionAcks,
+    /// 已验证但尚未完成会话绑定的 hello，仅在提交时并入全局能力证据。
+    pending_hello: Option<(u32, Value)>,
     listener: Option<Listener>,
     /// 最近一次入站物理 `seq`（`None` = 尚未绑定，首帧任意）。
     last_seq: Option<u64>,
@@ -751,17 +1131,92 @@ struct Bridge {
     last_message_seq: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SubscriptionKind {
+    Conversation,
+    Controller,
+}
+
+/// 已交付给调用方、但其最终是否接受尚未确定的会话订阅 ACK（有界）。
+#[derive(Default)]
+struct DeliveredSubscriptionAcks {
+    subscriptions: HashMap<u32, (String, SubscriptionKind)>,
+    order: std::collections::VecDeque<u32>,
+}
+
+const MAX_DELIVERED_SUBSCRIPTION_ACKS: usize = 32;
+
+impl DeliveredSubscriptionAcks {
+    fn insert(&mut self, id: u32, subscription: String, kind: SubscriptionKind) {
+        if self
+            .subscriptions
+            .insert(id, (subscription, kind))
+            .is_none()
+        {
+            self.order.push_back(id);
+            while self.order.len() > MAX_DELIVERED_SUBSCRIPTION_ACKS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.subscriptions.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, id: u32) -> Option<(String, SubscriptionKind)> {
+        let subscription = self.subscriptions.remove(&id)?;
+        if let Some(position) = self.order.iter().position(|value| *value == id) {
+            self.order.remove(position);
+        }
+        Some(subscription)
+    }
+}
+
+/// 已放弃订阅请求的墓碑（有界）。
+#[derive(Default)]
+struct AbandonedSubscriptions {
+    ids: HashMap<u32, SubscriptionKind>,
+    order: std::collections::VecDeque<u32>,
+}
+
+/// 同时保留的墓碑上限：真实场景只有极少数在途订阅会超时，32 已远超需要。
+const MAX_ABANDONED_SUBSCRIPTION_ACKS: usize = 32;
+
+impl AbandonedSubscriptions {
+    fn insert(&mut self, id: u32, kind: SubscriptionKind) {
+        if self.ids.insert(id, kind).is_none() {
+            self.order.push_back(id);
+            while self.order.len() > MAX_ABANDONED_SUBSCRIPTION_ACKS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.ids.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, id: u32) -> Option<SubscriptionKind> {
+        let kind = self.ids.remove(&id)?;
+        if let Some(position) = self.order.iter().position(|value| *value == id) {
+            self.order.remove(position);
+        }
+        Some(kind)
+    }
+}
+
 impl Bridge {
-    fn new(bridge_id: &str) -> Self {
+    fn new(bridge_id: &str, relay_generation: Option<u64>) -> Self {
         let (initialized, _) = watch::channel(false);
         let identity = RpcIdentity::new(bridge_id);
         Self {
+            relay_generation,
             assembler: FrameAssembler::new(identity.clone()),
             identity,
             started: Instant::now(),
             initialized,
             next_request_id: 0,
             pending: HashMap::new(),
+            abandoned_subscriptions: AbandonedSubscriptions::default(),
+            delivered_subscription_acks: DeliveredSubscriptionAcks::default(),
+            pending_hello: None,
             listener: None,
             last_seq: None,
             last_message_seq: 0,
@@ -787,6 +1242,8 @@ enum ListenerKind {
 struct SessionEntry {
     target: BoundTarget,
     bridge_id: String,
+    /// 创建期间仅供协议接收暂存；绑定提交前不对读写入口发布。
+    committed: bool,
     projection: Projection,
     /// 会话日志头指纹（T5 首次确认的 send 观察面）：快照 `logEpoch:seq` 的 id 形状
     /// 组合，只标识「日志头在哪」，**绝不**承载任何正文。快照整体替换、patch 前进
@@ -811,6 +1268,8 @@ struct SessionEntry {
     staged_budget: usize,
     fragments: ConversationFragments,
     needs_resync: bool,
+    /// 物理缺口使在途会话订阅及其暂存快照失效。
+    resync_epoch: u64,
     /// 连续重同步次数（成功后清零；超过 [`MAX_RESYNCS`] 停在 ready=false）。
     resync_attempts: u32,
     last_resync_at: Option<Instant>,
@@ -828,6 +1287,7 @@ impl SessionEntry {
         Self {
             target,
             bridge_id,
+            committed: true,
             projection,
             log_fingerprint: None,
             catalog: None,
@@ -838,6 +1298,7 @@ impl SessionEntry {
             staged_budget,
             fragments: ConversationFragments::default(),
             needs_resync: false,
+            resync_epoch: 0,
             resync_attempts: 0,
             last_resync_at: None,
             stats: SessionStats::default(),
@@ -1074,7 +1535,7 @@ pub struct BridgeManager {
     /// 宿主 APP build 探针（默认读本机安装；测试注入固定值）。
     host_build: HostBuildProbe,
     /// 串行化绑定流程（bootstrap/枚举只做一次；并发 bind 不重复开桥）。
-    setup: AsyncMutex<()>,
+    setup: Arc<AsyncMutex<()>>,
     /// 串行化只读重订阅（缺口后的 snapshot 刷新）。
     resync: AsyncMutex<()>,
 }
@@ -1098,7 +1559,7 @@ pub struct DataOutcome {
 
 /// 管理器与 actor 共享的部分（状态锁 + sender 通道）。
 struct Shared {
-    state: Mutex<Inner>,
+    state: Arc<Mutex<Inner>>,
     relay: Arc<dyn RelaySink>,
     timing: BridgeTiming,
     limits: BridgeLimits,
@@ -1128,17 +1589,22 @@ impl BridgeManager {
     ) -> Self {
         let (commands, receiver) = mpsc::channel(limits.command_queue.max(1));
         let shared = Arc::new(Shared {
-            state: Mutex::new(Inner::default()),
+            state: Arc::new(Mutex::new(Inner::default())),
             relay,
             timing,
             limits,
             commands,
         });
         tokio::spawn(run_actor(shared.clone(), receiver));
+        // TTL 监视器：分片重组过期是**时间驱动**的事实，而 `accept()` 只在有新入站
+        // 帧时才被调用。静默丢失末片时永远没有下一帧，过期就永远检测不到——必须
+        // 有独立的定时任务把「已过期的组装」标成需要重新同步，下一次读才会重新订阅。
+        let setup = Arc::new(AsyncMutex::new(()));
+        spawn_assembly_ttl_watch(shared.clone(), setup.clone());
         Self {
             shared,
             host_build: super::host::default_probe(),
-            setup: AsyncMutex::new(()),
+            setup,
             resync: AsyncMutex::new(()),
         }
     }
@@ -1200,12 +1666,16 @@ impl BridgeManager {
             let before: HashMap<String, SessionView> = inner
                 .sessions
                 .iter()
+                .filter(|(_, entry)| entry.committed)
                 .map(|(session_id, entry)| (session_id.clone(), entry.view_with_catalog()))
                 .collect();
             let (result, acks, releases) = inner.handle_data(&payload);
             // 成败都做 diff：错误帧的降级/恢复视图同样是「本帧真实发生的状态变化」。
             let mut changed = Vec::new();
             for (session_id, entry) in inner.sessions.iter() {
+                if !entry.committed {
+                    continue;
+                }
                 let after = entry.view_with_catalog();
                 if before.get(session_id) != Some(&after) {
                     changed.push(after);
@@ -1249,6 +1719,7 @@ impl BridgeManager {
         for ack in acks {
             let _ = self.shared.commands.try_send(Command::SendFrame {
                 payload: ack,
+                expected_generation: None,
                 reply: None,
             });
         }
@@ -1264,7 +1735,7 @@ impl BridgeManager {
 
     /// 连接代际变化：丢弃旧代际的全部桥/投影/临时绑定。
     pub async fn invalidate(&self, generation: u64) {
-        let releases = {
+        {
             let mut inner = lock(&self.shared.state);
             if generation < inner.generation {
                 return;
@@ -1318,6 +1789,8 @@ impl BridgeManager {
                 }
             }
             inner.generation = generation;
+            // 唤醒旧代索引收帧窗，使其及时发现换代而非占用旧绑定闸到超时。
+            inner.enum_notify.notify_waiters();
             inner.bridges.clear();
             inner.sessions.clear();
             inner.workspaces = None;
@@ -1329,12 +1802,17 @@ impl BridgeManager {
             inner.protocol_version = None;
             inner.interface.invalidate();
             inner.schema_shape.invalidate();
-            releases
-        };
-        for release in releases {
-            let _ = self.shared.commands.try_send(release);
+            // C01 顺序铁律：**先**入队旧桥退订（它们仍要沿用旧计数），**最后** Reset。
+            // 反过来会让 Reset 把退订帧的序号清零重排（同一 bridge id 上出现
+            // seq=1 重复，E 用例已实证）。Reset 仍在持锁期间入队：新代际的桥要先
+            // 拿这把锁才能创建/写帧，因此 Reset 必然排在它们之前，不会清掉新桥
+            // 计数；try_send 失败时旧计数最多残留（bridge id 唯一，绝不误用），
+            // 由下一次换代或定向 Retire 清理。
+            for release in releases.drain(..) {
+                let _ = self.shared.commands.try_send(release);
+            }
+            let _ = self.shared.commands.try_send(Command::Reset);
         }
-        let _ = self.shared.commands.try_send(Command::Reset);
     }
 
     /// 精确绑定一个会话（bootstrap → 枚举 → 精确 taskId → 会话桥 → 会话订阅）。
@@ -1343,26 +1821,31 @@ impl BridgeManager {
         inner
             .sessions
             .get(&key.session_id)
-            .filter(|entry| entry.target.bridge_generation() == inner.generation)
+            .filter(|entry| entry.committed && entry.target.bridge_generation() == inner.generation)
             .map(|entry| entry.target.clone())
             .ok_or_else(|| ZcodeError::of(codes::NOT_READY))
     }
 
     pub(crate) async fn bind_current(&self, key: &TargetKey) -> ZResult<BoundTarget> {
+        let _setup = self.setup.lock().await;
         let target = self.cached_target(key)?;
         let generation = target.bridge_generation();
         let listing = self
             .shared
-            .app_request(WORKSPACE_LIST_REQUEST, None, generation)
+            .app_request(WORKSPACE_LIST_REQUEST, None, generation, None)
             .await?;
         let entries = listing
             .get("result")
             .and_then(|v| v.get("workspaces"))
             .and_then(Value::as_array)
             .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
-        let mut matches = entries
+        let fresh_entries: Vec<WorkspaceEntry> = entries
             .iter()
-            .filter_map(parse_workspace_entry)
+            .map(parse_workspace_entry)
+            .collect::<Option<_>>()
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        let mut matches = fresh_entries
+            .iter()
             .filter(|entry| entry.workspace_path == target.workspace_path);
         let entry = matches
             .next()
@@ -1387,16 +1870,21 @@ impl BridgeManager {
             .as_ref()
             .filter(|cache| cache.generation == generation && cache.rows_ready())
             .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
-        let mut rows = cache
-            .rows
-            .values()
-            .filter(|row| row.task_id == key.session_id);
-        let row = rows
-            .next()
-            .ok_or_else(|| ZcodeError::of(codes::NO_SESSION))?;
-        if rows.next().is_some() {
-            return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+        let fresh_set = fresh_entries
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let cached_set = cache
+            .entries
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        if fresh_set.len() != fresh_entries.len()
+            || cached_set.len() != cache.entries.len()
+            || fresh_set != cached_set
+            || !inner.index_fragments_complete(cache)
+        {
+            return Err(ZcodeError::of(codes::NOT_READY));
         }
+        let row = cache.confirmed_row(&key.session_id)?;
         if row
             .workspace_identity
             .as_ref()
@@ -1405,7 +1893,10 @@ impl BridgeManager {
         {
             return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
         }
-        let identity = row.workspace_identity.clone().or(entry.workspace_identity);
+        let identity = row
+            .workspace_identity
+            .clone()
+            .or(entry.workspace_identity.clone());
         let workspace_key = identity
             .as_deref()
             .map(str::trim)
@@ -1428,14 +1919,87 @@ impl BridgeManager {
         }
         let _setup = self.setup.lock().await;
         let generation = lock(&self.shared.state).generation;
-        if let Some(target) = {
+        let cached = {
             let inner = lock(&self.shared.state);
+            // N1：只有全部候选耗尽才拒绝缓存绑定；个别候选耗尽交给
+            // rows_ready/confirmed_row 的保守规则裁决。
+            if inner.workspaces.as_ref().is_some_and(|cache| {
+                let candidates = cache.candidate_workspaces();
+                !candidates.is_empty()
+                    && candidates.iter().all(|(key, _, _)| {
+                        cache
+                            .enum_bridges
+                            .get(key)
+                            .is_some_and(|bridge| bridge.retired_controller_exhausted)
+                    })
+            }) {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
             inner
                 .sessions
                 .get(session_id)
-                .filter(|entry| entry.target.bridge_generation() == generation)
+                .filter(|entry| entry.committed && entry.target.bridge_generation() == generation)
                 .map(|entry| entry.target.clone())
-        } {
+        };
+        if let Some(target) = cached {
+            let needs_refresh = {
+                let inner = lock(&self.shared.state);
+                !inner
+                    .workspaces
+                    .as_ref()
+                    .is_some_and(|cache| cache.generation == generation && cache.rows_ready())
+            };
+            if needs_refresh {
+                // **C01**：workspace-list-updated 会清空列表条目（entries/rows），
+                // 此时仅刷新任务索引不够——候选列表为空，controller 永远不会重订阅。
+                // 必须先按官方 listing 重新发现 workspace，再枚举任务。
+                let listing_empty = {
+                    let inner = lock(&self.shared.state);
+                    inner
+                        .workspaces
+                        .as_ref()
+                        .is_none_or(|cache| cache.entries.is_empty())
+                };
+                if listing_empty {
+                    self.shared.load_workspaces(generation).await?;
+                }
+                self.shared.load_tasks(generation).await?;
+            }
+            let inner = lock(&self.shared.state);
+            if inner.generation != generation
+                || !inner
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|entry| entry.committed && entry.target.same_binding(&target))
+            {
+                return Err(stale());
+            }
+            let cache = inner
+                .workspaces
+                .as_ref()
+                .filter(|cache| cache.generation == generation && cache.rows_ready())
+                .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+            if !inner.index_fragments_complete(cache) {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
+            let row = cache.confirmed_row(session_id)?;
+            let listing_identity = cache
+                .entries
+                .iter()
+                .find(|entry| entry.workspace_path == row.workspace_path)
+                .and_then(|entry| entry.workspace_identity.clone());
+            let identity = row.workspace_identity.clone().or(listing_identity);
+            let workspace_key = identity
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&row.workspace_path);
+            if row.workspace_path != target.workspace_path
+                || identity != target.workspace_identity
+                || workspace_key != target.workspace_key
+            {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
             return Ok(target);
         }
         if lock(&self.shared.state).sessions.len() >= self.shared.limits.sessions {
@@ -1445,11 +2009,14 @@ impl BridgeManager {
 
         let workspaces = self.shared.load_workspaces(generation).await?;
         let rows = self.shared.load_tasks(generation).await?;
-        let mut matches = rows.iter().filter(|row| row.task_id == session_id);
-        let row = match (matches.next(), matches.next()) {
-            (None, _) => return Err(ZcodeError::of(codes::NO_SESSION)),
-            (Some(row), None) => row.clone(),
-            (Some(_), Some(_)) => return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS)),
+        let row = {
+            let inner = lock(&self.shared.state);
+            let cache = inner
+                .workspaces
+                .as_ref()
+                .filter(|cache| cache.generation == generation)
+                .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+            cache.confirmed_row(session_id)?
         };
         let entry_identity = workspaces
             .iter()
@@ -1469,12 +2036,24 @@ impl BridgeManager {
             workspace_key,
             generation,
             bridge_generation: None,
+            binding_lease: None,
         };
-        if lock(&self.shared.state).generation != generation {
-            return Err(stale());
+        {
+            let inner = lock(&self.shared.state);
+            if inner.generation != generation {
+                return Err(stale());
+            }
+            let current = inner.workspaces.as_ref().filter(|cache| {
+                cache.generation == generation
+                    && cache.rows_ready()
+                    && cache.all_rows() == rows
+                    && inner.index_confirms_target(&target)
+            });
+            if current.is_none() {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
         }
-        self.shared.open_session(&target).await?;
-        Ok(target)
+        self.shared.open_session(&target, Some(&rows)).await
     }
 
     /// 读取绑定会话的投影（必要时先按只读方式重取快照）。
@@ -1502,8 +2081,11 @@ impl BridgeManager {
             let Some(entry) = inner.sessions.get(&target.session_id) else {
                 return Err(ZcodeError::of(codes::NO_SESSION));
             };
-            if entry.target.bridge_generation() != target.bridge_generation() {
+            if !entry.target.same_binding(target) {
                 return Err(stale());
+            }
+            if !entry.committed {
+                return Err(ZcodeError::of(codes::NOT_READY));
             }
             entry.needs_resync
         };
@@ -1517,6 +2099,12 @@ impl BridgeManager {
             .sessions
             .get(&target.session_id)
             .ok_or_else(|| ZcodeError::of(codes::NO_SESSION))?;
+        if inner.generation != target.bridge_generation() || !entry.target.same_binding(target) {
+            return Err(stale());
+        }
+        if !entry.committed {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
         Ok(entry.view_with_catalog())
     }
 
@@ -1535,7 +2123,7 @@ impl BridgeManager {
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return false;
             };
-            if !entry.projection.is_ready() {
+            if !entry.committed || !entry.projection.is_ready() {
                 return false;
             }
             let view = entry.projection.view();
@@ -1643,6 +2231,7 @@ impl BridgeManager {
         inner
             .sessions
             .get(session_id)
+            .filter(|entry| entry.committed)
             .map(|entry| entry.view_with_catalog())
     }
 
@@ -1681,6 +2270,9 @@ impl BridgeManager {
             let Some(entry) = inner.sessions.get(&target.session_id) else {
                 return Err(ZcodeError::of(codes::NO_SESSION));
             };
+            if !entry.committed || !entry.target.same_binding(target) {
+                return Err(stale());
+            }
             (entry.bridge_id.clone(), entry.needs_resync)
         };
         if needs_resync {
@@ -1702,7 +2294,10 @@ impl BridgeManager {
         let guard = RpcGuard {
             session_id: target.session_id.clone(),
             generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: bridge_id.clone(),
             queue_expectation: None,
+            eligibility: Default::default(),
         };
         let message = self
             .shared
@@ -1723,16 +2318,9 @@ impl BridgeManager {
         timeout: Duration,
         queue_item_ids: Vec<String>,
         requires_choice: bool,
+        eligibility: super::types::WriteEligibility,
     ) -> super::types::QueueGuardedCall {
         use super::types::QueueGuardedCall;
-        // 信封 id 先取出来（`args` 之后会被消费）：ACK 超时时据此查
-        // `refused_envelopes`，判定是「确证零写」还是「可能已写出」。
-        let envelope_id = args
-            .first()
-            .and_then(|params| params.get("envelope"))
-            .and_then(|envelope| envelope.get("commandId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         // 用纯数据重建判据：`known` 必为 true（调用方只在已知队列上传期望），
         // `held` 用一个「与 ids 完全一致」的占位选择表达「要求处置」。
         let expectation = super::local_queue::types::PriorityQueueExpectation {
@@ -1755,6 +2343,9 @@ impl BridgeManager {
             let Some(entry) = inner.sessions.get(&target.session_id) else {
                 return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NO_SESSION));
             };
+            if !entry.committed || !entry.target.same_binding(target) {
+                return QueueGuardedCall::NotSubmitted(stale());
+            }
             (entry.bridge_id.clone(), entry.needs_resync)
         };
         if needs_resync {
@@ -1775,28 +2366,28 @@ impl BridgeManager {
         let guard = RpcGuard {
             session_id: target.session_id.clone(),
             generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: bridge_id.clone(),
             queue_expectation: Some(Box::new(expectation)),
+            eligibility,
         };
-        let (admitted, result) = self
+        let (fact, result) = self
             .shared
             .rpc_call_tracked(&bridge_id, channel, method, args, timeout, Some(guard))
             .await;
-        match result {
-            Ok(message) if admitted => QueueGuardedCall::Submitted(Ok(message.body)),
-            Err(error) if !admitted => QueueGuardedCall::NotSubmitted(error),
-            // **第 7 轮复审 Blocker 2**：已进入 actor 队列的失败通常是 ACK 超时，
-            // 但「写前被复核拒绝」也走这条路（同步入队拿不到回执）。用信封 id
-            // 查登记表：命中 = **确证零写**，必须按 NotSubmitted 结算，
-            // 否则会让「已停止、消息没发」被记成 Unknown 而不是回到待发。
-            Err(error)
-                if envelope_id
-                    .as_deref()
-                    .is_some_and(|id| self.shared.relay.was_refused_before_write(id)) =>
-            {
-                QueueGuardedCall::NotSubmitted(error)
+        // 三态写出事实直接分流：不再用信封登记表或错误码猜「是否已写」。
+        match fact {
+            super::types::WriteFact::NotWritten => QueueGuardedCall::NotSubmitted(
+                result
+                    .err()
+                    .unwrap_or_else(|| ZcodeError::of(codes::NOT_READY)),
+            ),
+            super::types::WriteFact::Written => {
+                QueueGuardedCall::Written(result.map(|message| message.body))
             }
-            // 其余已提交失败（真 ACK 超时 / 上游错误）仍按「可能已写出」。
-            other => QueueGuardedCall::Submitted(other.map(|message| message.body)),
+            super::types::WriteFact::Unknown => {
+                QueueGuardedCall::Unknown(result.err().unwrap_or_else(ZcodeError::unknown))
+            }
         }
     }
 
@@ -1889,7 +2480,7 @@ impl BridgeManager {
             return None;
         }
         let entry = inner.sessions.get(&target.session_id)?;
-        if !entry.target.same_binding(target) {
+        if !entry.committed || !entry.target.same_binding(target) {
             return None;
         }
         let book = entry.projection.pending_book();
@@ -1908,7 +2499,10 @@ impl BridgeManager {
         session_id: &str,
     ) -> Option<ConfirmationObservation> {
         let inner = lock(&self.shared.state);
-        let entry = inner.sessions.get(session_id)?;
+        let entry = inner
+            .sessions
+            .get(session_id)
+            .filter(|entry| entry.committed)?;
         let view = entry.projection.view();
         Some(ConfirmationObservation {
             revision: view.revision,
@@ -1930,7 +2524,8 @@ impl BridgeManager {
     pub(crate) fn log_fingerprint(&self, session_id: &str) -> Option<String> {
         lock(&self.shared.state)
             .sessions
-            .get(session_id)?
+            .get(session_id)
+            .filter(|entry| entry.committed)?
             .log_fingerprint
             .clone()
     }
@@ -1940,7 +2535,10 @@ impl BridgeManager {
     /// `None`（无证据，绝不把别的会话集合顶替）。
     pub(crate) fn host_pending_ids(&self, session_id: &str) -> Option<Vec<String>> {
         let inner = lock(&self.shared.state);
-        let entry = inner.sessions.get(session_id)?;
+        let entry = inner
+            .sessions
+            .get(session_id)
+            .filter(|entry| entry.committed)?;
         Some(entry.projection.pending_book().host_pending_ids())
     }
 
@@ -1952,7 +2550,8 @@ impl BridgeManager {
         Some(
             inner
                 .sessions
-                .get(session_id)?
+                .get(session_id)
+                .filter(|entry| entry.committed)?
                 .target
                 .workspace_path
                 .clone(),
@@ -2422,7 +3021,7 @@ impl BridgeManager {
         inner
             .sessions
             .get(&target.session_id)
-            .is_some_and(|entry| entry.target.same_binding(target))
+            .is_some_and(|entry| entry.committed && entry.target.same_binding(target))
     }
 
     /// 状态锁内读**精确目标**的（投影 revision，目标 execution 是否仍在 control 观测里）。
@@ -2435,7 +3034,7 @@ impl BridgeManager {
             return None;
         }
         let entry = inner.sessions.get(&target.session_id)?;
-        if !entry.target.same_binding(target) {
+        if !entry.committed || !entry.target.same_binding(target) {
             return None;
         }
         let view = entry.projection.view();
@@ -2481,6 +3080,7 @@ impl Shared {
         request_type: &str,
         extra: Option<Map<String, Value>>,
         generation: u64,
+        relay_generation: Option<u64>,
     ) -> ZResult<Value> {
         let (request_id, receiver) = {
             let mut inner = lock(&self.state);
@@ -2498,6 +3098,7 @@ impl Shared {
             .commands
             .send(Command::SendFrame {
                 payload: Value::Object(payload),
+                expected_generation: relay_generation,
                 reply: Some(reply_sender),
             })
             .await
@@ -2532,20 +3133,24 @@ impl Shared {
     }
 
     /// 双 listing（bootstrap + workspace-list）去重后的 workspace 条目。
+    ///
+    /// **C01**：请求出发时捕获列表代次；通知（workspace-list-updated）在途中到达
+    /// → 本次结果已过期，拒绝提交（调用方重新发现），绝不把通知前的旧列表装回。
     async fn load_workspaces(&self, generation: u64) -> ZResult<Vec<WorkspaceEntry>> {
-        {
+        let requested_epoch = {
             let inner = lock(&self.state);
             if let Some(cache) = &inner.workspaces {
                 if cache.generation == generation && !cache.entries.is_empty() {
                     return Ok(cache.entries.clone());
                 }
             }
-        }
+            inner.listing_epoch
+        };
         let bootstrap = self
-            .app_request(BOOTSTRAP_REQUEST, None, generation)
+            .app_request(BOOTSTRAP_REQUEST, None, generation, None)
             .await?;
         let listing = self
-            .app_request(WORKSPACE_LIST_REQUEST, None, generation)
+            .app_request(WORKSPACE_LIST_REQUEST, None, generation, None)
             .await?;
         let mut entries: Vec<WorkspaceEntry> = Vec::new();
         let mut active_key: Option<String> = None;
@@ -2587,14 +3192,38 @@ impl Shared {
             if inner.generation != generation {
                 return Err(stale());
             }
-            inner.workspaces = Some(WorkspaceCache {
-                generation,
-                entries: entries.clone(),
-                active_key,
-                enum_bridges: BTreeMap::new(),
-                rows: BTreeMap::new(),
-                rows_rejected: 0,
-            });
+            // 通知在请求途中到达：旧列表不得回填。
+            if inner.listing_epoch != requested_epoch {
+                return Err(stale());
+            }
+            let listing_epoch = inner.listing_epoch;
+            match inner.workspaces.as_mut() {
+                // 已有缓存时刷新条目但保留枚举桥/订阅状态：重新发现不得丢掉已建立的
+                // controller 订阅事实（否则 load_tasks 会误以为从未订阅）。
+                Some(cache) if cache.generation == generation => {
+                    cache.quarantined_rows.retain(|_, quarantined| {
+                        entries
+                            .iter()
+                            .any(|entry| entry.workspace_path == quarantined.row.workspace_path)
+                    });
+                    cache.entries = entries.clone();
+                    cache.active_key = active_key;
+                    cache.listing_epoch = listing_epoch;
+                }
+                _ => {
+                    inner.workspaces = Some(WorkspaceCache {
+                        generation,
+                        listing_epoch,
+                        entries: entries.clone(),
+                        active_key,
+                        enum_bridges: BTreeMap::new(),
+                        rows: BTreeMap::new(),
+                        rows_rejected: 0,
+                        quarantined_rows: BTreeMap::new(),
+                        next_view_serial: 0,
+                    });
+                }
+            }
         }
         Ok(entries)
     }
@@ -2608,7 +3237,7 @@ impl Shared {
     /// 并记一次 miss，下一次 `load_tasks` 在指数退避后重新 `subscribeControllerV4`；
     /// miss 超过 [`MAX_CONTROLLER_MISSES`] 即停用该桥索引（有界重试）。
     async fn load_tasks(&self, generation: u64) -> ZResult<Vec<TaskRow>> {
-        let candidates = {
+        let (candidates, listing_epoch) = {
             let inner = lock(&self.state);
             let Some(cache) = &inner.workspaces else {
                 return Err(ZcodeError::of(codes::NOT_READY));
@@ -2616,18 +3245,47 @@ impl Shared {
             if cache.generation != generation {
                 return Err(stale());
             }
-            if cache.rows_ready() {
-                return Ok(cache.rows.values().cloned().collect());
+            // N1：耗尽只在「曾报告过的 workspace」上保守拒绝；全部候选都耗尽
+            // 时才整体不可用。单 workspace 故障不拖死健康候选。
+            if cache.candidate_workspaces().iter().all(|(key, _, _)| {
+                cache
+                    .enum_bridges
+                    .get(key)
+                    .is_some_and(|bridge| bridge.retired_controller_exhausted)
+            }) {
+                return Err(ZcodeError::of(codes::NOT_READY));
             }
-            cache.candidate_workspaces()
+            if cache.rows_ready() {
+                // 物理分片仍在组装（含静默丢失末片、等待 TTL）时索引不算可用：
+                // 不能把「可能缺行」的视图当成完整索引放行。已就绪的桥也要
+                // 借这次读触发重订阅，否则 TTL 到期后没有任何路径会再订阅。
+                let fragments_pending = !inner.index_fragments_complete(cache);
+                if !fragments_pending {
+                    return Ok(cache.all_rows());
+                }
+            }
+            (cache.candidate_workspaces(), inner.listing_epoch)
         };
 
         for (workspace_key, workspace_path, _identity) in &candidates {
+            // 耗尽桥不再订阅，但不能阻止后续健康桥恢复。
+            if lock(&self.state)
+                .workspaces
+                .as_ref()
+                .and_then(|cache| cache.enum_bridges.get(workspace_key))
+                .is_some_and(|bridge| bridge.retired_controller_exhausted)
+            {
+                continue;
+            }
             let existing = {
                 let inner = lock(&self.state);
                 let Some(cache) = &inner.workspaces else {
                     return Err(ZcodeError::of(codes::NOT_READY));
                 };
+                // 通知到达后旧候选集不得再开桥/提交订阅。
+                if inner.listing_epoch != listing_epoch {
+                    return Err(stale());
+                }
                 cache
                     .enum_bridges
                     .get(workspace_key)
@@ -2636,15 +3294,26 @@ impl Shared {
                         (
                             bridge.bridge_id.clone(),
                             bridge.subscribed,
+                            bridge.controller_subscribing,
                             bridge.snapshot_misses,
                             bridge.next_subscribe_at,
                         )
                     })
             };
             let bridge_id = match existing {
-                Some((bridge_id, subscribed, misses, next_subscribe_at)) => {
-                    if subscribed {
-                        // 已有订阅在等首个快照（当前收帧窗内）→ 不重复订阅。
+                Some((bridge_id, subscribed, subscribing, misses, next_subscribe_at)) => {
+                    // 分片未完成：即使表面就绪也必须重新订阅，取同覆盖范围的新快照。
+                    let fragments_pending = {
+                        let inner = lock(&self.state);
+                        !inner.index_fragments_complete(
+                            inner.workspaces.as_ref().expect("cache checked above"),
+                        )
+                    };
+                    if fragments_pending && subscribed && !subscribing {
+                        // 落到下面的重订阅窗口（旧订阅在发请求前摘掉）。
+                    } else if subscribed || subscribing {
+                        // 已有订阅在等首个快照（当前收帧窗内）或订阅请求在途：
+                        // 不重复订阅（同桥只允许一个在途 attempt）。
                         continue;
                     }
                     if misses >= MAX_CONTROLLER_MISSES {
@@ -2662,6 +3331,9 @@ impl Shared {
                         .open_bridge(generation, workspace_key, None, false)
                         .await?;
                     let mut inner = lock(&self.state);
+                    if inner.listing_epoch != listing_epoch {
+                        return Err(stale());
+                    }
                     let Some(cache) = inner.workspaces.as_mut() else {
                         return Err(ZcodeError::of(codes::NOT_READY));
                     };
@@ -2674,8 +3346,25 @@ impl Shared {
                             bridge_id: bridge_id.clone(),
                             workspace_path: workspace_path.clone(),
                             controller_subscription: None,
+                            controller_epoch: None,
+                            controller_cursor: None,
+                            controller_subscribing: false,
+                            controller_invalid: false,
+                            controller_attempt: 0,
+                            retired_controller_subscriptions: std::collections::BTreeSet::new(),
+                            retired_controller_bytes: 0,
+                            retired_controller_budget: self.limits.staged_bytes,
+                            retired_controller_exhausted: false,
+                            staged_controller: Vec::new(),
+                            staged_controller_bytes: 0,
+                            staged_controller_budget: self.limits.staged_bytes,
+                            controller_staging_overflow: false,
                             subscribed: false,
                             snapshot_seen: false,
+                            view_rows: Default::default(),
+                            seen_workspace_paths: Default::default(),
+                            seen_workspace_paths_overflow: false,
+                            view_serial: 0,
                             snapshot_misses: 0,
                             next_subscribe_at: None,
                         },
@@ -2687,13 +3376,53 @@ impl Shared {
             // 而 ACK 与首个快照可能落在同一事件泵批次（on_data 顺序处理），
             // 保留旧 id 会把新快照误判为「旧订阅迟到帧」而零应用。
             // 旧订阅尽力退订（读面生命周期帧；失败不影响重订阅）。
-            let (previous_subscription, release) = {
+            let (attempt, release) = {
                 let mut inner = lock(&self.state);
-                let previous = inner
+                if inner.generation != generation {
+                    return Err(stale());
+                }
+                let Some(bridge) = inner
                     .workspaces
                     .as_mut()
+                    .filter(|cache| cache.generation == generation)
                     .and_then(|cache| cache.enum_bridges.get_mut(workspace_key))
-                    .and_then(|bridge| bridge.controller_subscription.take());
+                    .filter(|bridge| bridge.bridge_id == bridge_id)
+                else {
+                    return Err(stale());
+                };
+                if bridge.retired_controller_exhausted {
+                    bridge.subscribed = false;
+                    bridge.snapshot_seen = false;
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                }
+                let previous = bridge.controller_subscription.take();
+                if let Some(id) = previous.as_deref() {
+                    bridge.retire_controller_subscription(id);
+                }
+                if bridge.retired_controller_exhausted {
+                    if let Some(release) = previous.as_deref().and_then(|id| {
+                        inner.release_command(
+                            &bridge_id,
+                            WINDOW_CONTROLLER_CHANNEL,
+                            CONTROLLER_UNSUBSCRIBE_METHOD,
+                            id,
+                        )
+                    }) {
+                        let _ = self.commands.try_send(release);
+                    }
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                }
+                bridge.controller_attempt = bridge.controller_attempt.wrapping_add(1).max(1);
+                let attempt = bridge.controller_attempt;
+                bridge.controller_subscribing = true;
+                bridge.controller_epoch = None;
+                bridge.controller_cursor = None;
+                bridge.controller_invalid = false;
+                bridge.subscribed = false;
+                bridge.staged_controller.clear();
+                bridge.staged_controller_bytes = 0;
+                bridge.controller_staging_overflow = false;
+                bridge.snapshot_seen = false;
                 let release = previous.as_deref().and_then(|subscription| {
                     inner.release_command(
                         &bridge_id,
@@ -2702,28 +3431,148 @@ impl Shared {
                         subscription,
                     )
                 });
-                (previous, release)
+                (attempt, release)
             };
             if let Some(command) = release {
                 let _ = self.commands.try_send(command);
             }
+            // 取消/超时守卫：调用方被 abort 时把在途位复位，下一次读可立即
+            // 重订阅（否则该桥会永久停在 subscribing=true，索引再不可恢复）。
+            let inflight = InflightControllerAttempt {
+                state: self.state.clone(),
+                generation,
+                workspace_key: workspace_key.clone(),
+                bridge_id: bridge_id.clone(),
+                attempt,
+            };
             match self.subscribe_controller(&bridge_id).await {
-                Ok(subscription) => {
+                Ok((subscription, epoch)) => {
                     let mut inner = lock(&self.state);
-                    if let Some(cache) = inner.workspaces.as_mut() {
-                        if let Some(bridge) = cache.enum_bridges.get_mut(workspace_key) {
-                            bridge.controller_subscription = Some(subscription);
-                            bridge.subscribed = true;
+                    let belongs_to_attempt = inner.generation == generation
+                        && inner.workspaces.as_ref().is_some_and(|cache| {
+                            cache.generation == generation
+                                && cache.enum_bridges.get(workspace_key).is_some_and(|bridge| {
+                                    bridge.bridge_id == bridge_id
+                                        && bridge.controller_subscribing
+                                        && !bridge.retired_controller_exhausted
+                                        && bridge.controller_attempt == attempt
+                                })
+                        });
+                    if !belongs_to_attempt {
+                        let mut exhausted_workspace = None;
+                        let mut active_to_release = None;
+                        if let Some(bridge) = inner
+                            .workspaces
+                            .as_mut()
+                            .filter(|cache| cache.generation == generation)
+                            .and_then(|cache| cache.enum_bridges.get_mut(workspace_key))
+                            .filter(|bridge| bridge.bridge_id == bridge_id)
+                        {
+                            bridge.retire_controller_subscription(&subscription);
+                            if bridge.retired_controller_exhausted {
+                                exhausted_workspace = Some(bridge.workspace_path.clone());
+                                active_to_release = bridge.controller_subscription.take();
+                            }
                         }
+                        if let Some(path) = exhausted_workspace {
+                            if let Some(cache) = inner.workspaces.as_mut() {
+                                cache.rows.retain(|(workspace, _), _| workspace != &path);
+                            }
+                            inner.enum_notify.notify_waiters();
+                        }
+                        if let Some(active) = active_to_release.filter(|id| id != &subscription) {
+                            if let Some(release) = inner.release_command(
+                                &bridge_id,
+                                WINDOW_CONTROLLER_CHANNEL,
+                                CONTROLLER_UNSUBSCRIBE_METHOD,
+                                &active,
+                            ) {
+                                let _ = self.commands.try_send(release);
+                            }
+                        }
+                        let release = inner.release_command(
+                            &bridge_id,
+                            WINDOW_CONTROLLER_CHANNEL,
+                            CONTROLLER_UNSUBSCRIBE_METHOD,
+                            &subscription,
+                        );
+                        if let Some(release) = release {
+                            let _ = self.commands.try_send(release);
+                        }
+                        return Err(stale());
+                    }
+                    let (staged, overflow) = if let Some(bridge) = inner
+                        .workspaces
+                        .as_mut()
+                        .and_then(|cache| cache.enum_bridges.get_mut(workspace_key))
+                    {
+                        bridge.controller_subscribing = false;
+                        bridge.staged_controller_bytes = 0;
+                        let staged = std::mem::take(&mut bridge.staged_controller);
+                        let overflow = bridge.controller_staging_overflow
+                            || bridge
+                                .retired_controller_subscriptions
+                                .contains(&subscription);
+                        if overflow {
+                            bridge.controller_subscription = None;
+                            bridge.retire_controller_subscription(&subscription);
+                            bridge.snapshot_misses = bridge.snapshot_misses.saturating_add(1);
+                            bridge.next_subscribe_at = Some(
+                                Instant::now()
+                                    + controller_backoff(
+                                        self.timing.controller_backoff,
+                                        bridge.snapshot_misses,
+                                    ),
+                            );
+                        } else {
+                            bridge.controller_subscription = Some(subscription.clone());
+                            bridge.controller_epoch = Some(epoch.clone());
+                            bridge.controller_cursor = None;
+                        }
+                        bridge.subscribed = !overflow;
+                        (staged, overflow)
+                    } else {
+                        (Vec::new(), true)
+                    };
+                    if overflow {
+                        if let Some(release) = inner.release_command(
+                            &bridge_id,
+                            WINDOW_CONTROLLER_CHANNEL,
+                            CONTROLLER_UNSUBSCRIBE_METHOD,
+                            &subscription,
+                        ) {
+                            let _ = self.commands.try_send(release);
+                        }
+                        return Err(ZcodeError::of(codes::NOT_READY));
+                    }
+                    for frame in staged {
+                        inner.handle_controller_frame(&bridge_id, &frame);
                     }
                 }
                 Err(error) => {
                     // 订阅失败同样计入有界退避：网络错误不得变成每次 bind 都重试。
                     let mut inner = lock(&self.state);
-                    if let Some(cache) = inner.workspaces.as_mut() {
-                        if let Some(bridge) = cache.enum_bridges.get_mut(workspace_key) {
-                            // 旧订阅可能仍在服务端存活：恢复旧 id 以继续过滤其迟到帧。
-                            bridge.controller_subscription = previous_subscription;
+                    if inner.generation != generation {
+                        return Err(error);
+                    }
+                    if let Some(cache) = inner
+                        .workspaces
+                        .as_mut()
+                        .filter(|cache| cache.generation == generation)
+                    {
+                        if let Some(bridge) =
+                            cache.enum_bridges.get_mut(workspace_key).filter(|bridge| {
+                                bridge.bridge_id == bridge_id
+                                    && bridge.controller_attempt == attempt
+                                    && bridge.controller_subscribing
+                            })
+                        {
+                            // 已尝试退订的旧 ID 不再恢复为有效订阅。
+                            bridge.controller_subscription = None;
+                            bridge.controller_subscribing = false;
+                            bridge.staged_controller.clear();
+                            bridge.staged_controller_bytes = 0;
+                            bridge.controller_staging_overflow = false;
                             bridge.subscribed = false;
                             bridge.snapshot_misses = bridge.snapshot_misses.saturating_add(1);
                             bridge.next_subscribe_at = Some(
@@ -2738,38 +3587,53 @@ impl Shared {
                     return Err(error);
                 }
             }
+            // 成功/失败都在上面各自收敛了状态，不让 Drop 再改。
+            std::mem::forget(inflight);
         }
 
         // 有界收帧窗：等全部枚举桥的首个 controller 快照（或窗口到期）。
         let deadline = Instant::now() + self.timing.task_window;
         loop {
-            if lock(&self.state)
-                .workspaces
-                .as_ref()
-                .map(WorkspaceCache::rows_ready)
-                .unwrap_or(false)
-            {
-                break;
-            }
+            let notify = {
+                let inner = lock(&self.state);
+                if inner.generation != generation {
+                    return Err(stale());
+                }
+                let Some(cache) = inner.workspaces.as_ref() else {
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                };
+                if cache.rows_ready() {
+                    break;
+                }
+                inner.enum_notify.clone()
+            };
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let notify = lock(&self.state).enum_notify.clone();
-            // 先登记通知再复查条件：快照落在两步之间时不会丢唤醒（M-4）。
+            // 注册 waiter 后复查代际和条件，避免换代或快照落在检查间而丢唤醒。
             let notified = notify.notified();
-            if lock(&self.state)
-                .workspaces
-                .as_ref()
-                .map(WorkspaceCache::rows_ready)
-                .unwrap_or(false)
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
-                break;
+                let inner = lock(&self.state);
+                if inner.generation != generation {
+                    return Err(stale());
+                }
+                let Some(cache) = inner.workspaces.as_ref() else {
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                };
+                if cache.rows_ready() {
+                    break;
+                }
             }
             let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
         }
         {
             let mut inner = lock(&self.state);
+            if inner.generation != generation {
+                return Err(stale());
+            }
             let Some(cache) = inner.workspaces.as_mut() else {
                 return Err(ZcodeError::of(codes::NOT_READY));
             };
@@ -2779,6 +3643,20 @@ impl Shared {
             if !cache.rows_ready() {
                 let now = Instant::now();
                 for bridge in cache.enum_bridges.values_mut() {
+                    if bridge.controller_subscribing && !bridge.snapshot_seen {
+                        // 订阅请求在窗内未完成：撤销在途位，下一次读按退避重试。
+                        bridge.controller_subscribing = false;
+                        bridge.staged_controller.clear();
+                        bridge.staged_controller_bytes = 0;
+                        bridge.snapshot_misses = bridge.snapshot_misses.saturating_add(1);
+                        bridge.next_subscribe_at = Some(
+                            now + controller_backoff(
+                                self.timing.controller_backoff,
+                                bridge.snapshot_misses,
+                            ),
+                        );
+                        continue;
+                    }
                     if bridge.subscribed && !bridge.snapshot_seen {
                         // 窗口内没等到快照：撤销订阅位并进入退避，下一次读可重订阅。
                         bridge.subscribed = false;
@@ -2795,15 +3673,31 @@ impl Shared {
             }
         }
         let inner = lock(&self.state);
-        Ok(inner
-            .workspaces
-            .as_ref()
-            .map(|cache| cache.rows.values().cloned().collect())
-            .unwrap_or_default())
+        let Some(cache) = inner.workspaces.as_ref() else {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        };
+        if inner.generation != generation || cache.generation != generation {
+            return Err(stale());
+        }
+        // N1：个别候选耗尽不拖死健康候选；只有全部耗尽才整体拒绝。
+        let all_exhausted = {
+            let candidates = cache.candidate_workspaces();
+            !candidates.is_empty()
+                && candidates.iter().all(|(key, _, _)| {
+                    cache
+                        .enum_bridges
+                        .get(key)
+                        .is_some_and(|bridge| bridge.retired_controller_exhausted)
+                })
+        };
+        if all_exhausted || !cache.rows_ready() {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        Ok(cache.all_rows())
     }
 
     /// EventListen(onDynamicControllerFrame) → subscribeControllerV4 → ACK。
-    async fn subscribe_controller(&self, bridge_id: &str) -> ZResult<String> {
+    async fn subscribe_controller(&self, bridge_id: &str) -> ZResult<(String, String)> {
         let listener_id = self.register_listener(bridge_id, ListenerKind::Controller)?;
         self.send_listen(
             bridge_id,
@@ -2835,14 +3729,25 @@ impl Shared {
                 None,
             )
             .await?;
-        message
+        let ack = message
             .body
             .get("ack")
-            .and_then(|ack| ack.get("subscriptionId"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        if ack.get("mode").and_then(Value::as_str) != Some("snapshot") {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        let subscription = ack
+            .get("subscriptionId")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        let epoch = ack
+            .get("logEpoch")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        Ok((subscription.to_owned(), epoch.to_owned()))
     }
 
     /// 打开一个逻辑桥（ready 精确回显 → Initialize 门 → 会话桥补 hello/clientHello）。
@@ -2853,6 +3758,7 @@ impl Shared {
         task_id: Option<&str>,
         session: bool,
     ) -> ZResult<String> {
+        let relay_generation = self.relay.connection_generation();
         let bridge_id = {
             let mut inner = lock(&self.state);
             if inner.generation != generation {
@@ -2862,15 +3768,25 @@ impl Shared {
                 // 逻辑桥总数有界：超限直接拒绝，绝不无界增长。
                 return Err(ZcodeError::of(codes::PAYLOAD_TOO_LARGE));
             }
-            inner.next_bridge_id = inner.next_bridge_id.wrapping_add(1);
+            inner.next_bridge_id = inner
+                .next_bridge_id
+                .checked_add(1)
+                .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
             let bridge_id = format!("tuvis-bridge-{:08x}", inner.next_bridge_id);
             inner
                 .bridges
-                .insert(bridge_id.clone(), Bridge::new(&bridge_id));
+                .insert(bridge_id.clone(), Bridge::new(&bridge_id, relay_generation));
             bridge_id
         };
         match self
-            .open_bridge_inner(generation, &bridge_id, workspace_key, task_id, session)
+            .open_bridge_inner(
+                generation,
+                relay_generation,
+                &bridge_id,
+                workspace_key,
+                task_id,
+                session,
+            )
             .await
         {
             Ok(()) => Ok(bridge_id),
@@ -2884,6 +3800,7 @@ impl Shared {
     async fn open_bridge_inner(
         &self,
         generation: u64,
+        relay_generation: Option<u64>,
         bridge_id: &str,
         workspace_key: &str,
         task_id: Option<&str>,
@@ -2896,7 +3813,12 @@ impl Shared {
             extra.insert("taskId".to_owned(), Value::from(task_id));
         }
         let response = self
-            .app_request(WORKSPACE_BRIDGE_OPEN, Some(extra), generation)
+            .app_request(
+                WORKSPACE_BRIDGE_OPEN,
+                Some(extra),
+                generation,
+                relay_generation,
+            )
             .await?;
         let object = response.as_object().ok_or_else(unsupported)?;
         match object.get("zcode_type").and_then(Value::as_str) {
@@ -2912,6 +3834,11 @@ impl Shared {
             .or_else(|| object.get("bridgeSessionId").and_then(Value::as_str));
         if echoed != Some(bridge_id) {
             return Err(unsupported());
+        }
+        // C01：ready 必须在 open 捕获的同一物理代际上被接受；换代后的 ready
+        // 不能把本地桥记成可用（后续 RPC 也只能靠 STALE_GENERATION 兜底）。
+        if self.relay.connection_generation() != relay_generation {
+            return Err(stale());
         }
         // 请求未声明 bridgeGeneration/recoveryId → ready 回显同样必须缺席
         // （APP 接收侧对身份做严格相等，多写字段的桥不可信）。
@@ -2976,19 +3903,15 @@ impl Shared {
             {
                 return Err(unsupported());
             }
-            // 只有 kind/协议/connectionId 全部校验通过才记证据；迟到的旧桥握手
-            // （换代/已丢弃）不得为当前代际背书。
+            // hello 已通过形状校验，但绑定尚未提交；先保存在本桥，避免失败握手
+            // 把能力证据发布给其他会话。
             {
                 let mut inner = lock(&self.state);
-                if inner.bridges.contains_key(bridge_id) {
-                    inner.hello_known = true;
-                    inner.protocol_version =
-                        Some(u32::try_from(protocol_version).map_err(|_| unsupported())?);
-                    // T3：hello 校验通过即采集方法存在性（显式方法表或 v4 协议面）。
-                    inner.interface.observe_hello(&hello.body);
-                    // P1-3：hello 顶层键集进 schema 形状指纹。
-                    inner.schema_shape.observe_hello(&hello.body);
-                }
+                let bridge = inner.bridges.get_mut(bridge_id).ok_or_else(stale)?;
+                bridge.pending_hello = Some((
+                    u32::try_from(protocol_version).map_err(|_| unsupported())?,
+                    hello.body.clone(),
+                ));
             }
             let client_hello = Value::Object(
                 [
@@ -3018,7 +3941,11 @@ impl Shared {
     }
 
     /// 建立会话桥 + 会话 topic 订阅，并完成 ACK 后本地激活。
-    async fn open_session(&self, target: &BoundTarget) -> ZResult<()> {
+    async fn open_session(
+        &self,
+        target: &BoundTarget,
+        expected_rows: Option<&[TaskRow]>,
+    ) -> ZResult<BoundTarget> {
         let bridge_id = self
             .open_bridge(
                 target.bridge_generation(),
@@ -3027,18 +3954,19 @@ impl Shared {
                 true,
             )
             .await?;
+        let mut bound_target = target.clone();
+        bound_target.binding_lease = Some(super::command::new_command_id());
         let inserted = {
             let mut inner = lock(&self.state);
             if inner.generation == target.bridge_generation() {
-                inner.sessions.insert(
-                    target.session_id.clone(),
-                    SessionEntry::new(
-                        target.clone(),
-                        bridge_id.clone(),
-                        self.limits.projection_bytes,
-                        self.limits.staged_bytes,
-                    ),
+                let mut entry = SessionEntry::new(
+                    bound_target.clone(),
+                    bridge_id.clone(),
+                    self.limits.projection_bytes,
+                    self.limits.staged_bytes,
                 );
+                entry.committed = false;
+                inner.sessions.insert(target.session_id.clone(), entry);
                 true
             } else {
                 false
@@ -3056,7 +3984,58 @@ impl Shared {
             }
         };
         let mut inner = lock(&self.state);
-        // 先落到 &mut Inner 再拆字段借用（MutexGuard 的 DerefMut 不能拆字段）。
+        // C01：首次绑定的归属只认桥身份——订阅期间发生物理缺口会前推
+        // resync_epoch（使投影不新鲜），但首次绑定本身仍然成立；缺口由下一次读
+        // 触发重订阅恢复，不能把首次 bind 变成 stale_generation 硬失败。
+        let belongs_to_attempt = inner.generation == target.bridge_generation()
+            && inner
+                .sessions
+                .get(&target.session_id)
+                .is_some_and(|entry| entry.bridge_id == bridge_id);
+        if !belongs_to_attempt {
+            let release = inner.release_command(
+                &bridge_id,
+                AGENT_CHANNEL,
+                AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                &subscription,
+            );
+            if let Some(release) = release {
+                let _ = self.commands.try_send(release);
+            }
+            return Err(stale());
+        }
+        let index_valid = expected_rows.is_none_or(|rows| {
+            inner.workspaces.as_ref().is_some_and(|cache| {
+                cache.generation == target.bridge_generation()
+                    && cache.rows_ready()
+                    && cache.all_rows() == rows
+                    && inner.index_confirms_target(target)
+            })
+        });
+        if !index_valid {
+            if let Some(release) = inner.release_command(
+                &bridge_id,
+                AGENT_CHANNEL,
+                AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                &subscription,
+            ) {
+                let _ = self.commands.try_send(release);
+            }
+            drop(inner);
+            self.drop_bridge(&bridge_id);
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        // 同一状态锁内完成索引复核、握手证据合并、暂存放行和绑定发布。
+        if let Some((protocol_version, hello)) = inner
+            .bridges
+            .get_mut(&bridge_id)
+            .and_then(|bridge| bridge.pending_hello.take())
+        {
+            inner.hello_known = true;
+            inner.protocol_version = Some(protocol_version);
+            inner.interface.observe_hello(&hello);
+            inner.schema_shape.observe_hello(&hello);
+        }
         let state = &mut *inner;
         let applied = match state.sessions.get_mut(&target.session_id) {
             Some(entry) => {
@@ -3064,14 +4043,16 @@ impl Shared {
                     interface: &mut state.interface,
                     schema: &mut state.schema_shape,
                 };
-                activate_and_flush(entry, &subscription, &mut observers)
+                let applied = activate_and_flush(entry, &subscription, &mut observers);
+                entry.committed = true;
+                applied
             }
             None => false,
         };
         if applied {
             inner.schema_known = true;
         }
-        Ok(())
+        Ok(bound_target)
     }
 
     /// EventListen(onDynamicConversationFrame, workspace) → subscribeConversationV4 → ACK。
@@ -3184,6 +4165,9 @@ impl Shared {
             let Some(entry) = inner.sessions.get(&target.session_id) else {
                 return Err(ZcodeError::of(codes::NO_SESSION));
             };
+            if !entry.committed || !entry.target.same_binding(target) {
+                return Err(stale());
+            }
             (
                 entry.bridge_id.clone(),
                 entry.needs_resync,
@@ -3193,11 +4177,20 @@ impl Shared {
         if !needs_resync {
             return Ok(());
         }
-        let _backoff = {
+        let resync_epoch = {
             let mut inner = lock(&self.state);
+            if inner.generation != target.bridge_generation() {
+                return Err(stale());
+            }
             let Some(entry) = inner.sessions.get_mut(&target.session_id) else {
                 return Err(ZcodeError::of(codes::NO_SESSION));
             };
+            if entry.bridge_id != bridge_id
+                || !entry.committed
+                || !entry.target.same_binding(target)
+            {
+                return Err(stale());
+            }
             if entry.resync_attempts >= MAX_RESYNCS {
                 // 连续重同步耗尽：停在 ready=false，不再发订阅（防抖动放大）。
                 return Err(ZcodeError::of(codes::NOT_READY));
@@ -3221,12 +4214,21 @@ impl Shared {
             entry.resync_attempts = entry.resync_attempts.saturating_add(1);
             entry.last_resync_at = Some(Instant::now());
             entry.stats.resyncs = entry.stats.resyncs.saturating_add(1);
-            backoff
+            entry.resync_epoch
         };
         // 尽力退订旧订阅（读面生命周期帧；失败不影响重订阅）。
         if let Some(subscription) = old_subscription {
             let release = {
                 let mut inner = lock(&self.state);
+                if inner.generation != target.bridge_generation()
+                    || !inner.sessions.get(&target.session_id).is_some_and(|entry| {
+                        entry.committed
+                            && entry.bridge_id == bridge_id
+                            && entry.target.same_binding(target)
+                    })
+                {
+                    return Err(stale());
+                }
                 inner.release_command(
                     &bridge_id,
                     AGENT_CHANNEL,
@@ -3244,6 +4246,39 @@ impl Shared {
         {
             Ok(subscription) => {
                 let mut inner = lock(&self.state);
+                let belongs_to_attempt = inner.generation == target.bridge_generation()
+                    && inner.sessions.get(&target.session_id).is_some_and(|entry| {
+                        entry.committed
+                            && entry.bridge_id == bridge_id
+                            && entry.target.same_binding(target)
+                    });
+                if !belongs_to_attempt {
+                    let release = inner.release_command(
+                        &bridge_id,
+                        AGENT_CHANNEL,
+                        AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                        &subscription,
+                    );
+                    if let Some(release) = release {
+                        let _ = self.commands.try_send(release);
+                    }
+                    return Err(stale());
+                }
+                if inner
+                    .sessions
+                    .get(&target.session_id)
+                    .is_some_and(|entry| entry.resync_epoch != resync_epoch)
+                {
+                    if let Some(release) = inner.release_command(
+                        &bridge_id,
+                        AGENT_CHANNEL,
+                        AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                        &subscription,
+                    ) {
+                        let _ = self.commands.try_send(release);
+                    }
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                }
                 let mut still_unready = false;
                 // 先落到 &mut Inner 再拆字段借用（MutexGuard 的 DerefMut 不能拆字段）。
                 let state = &mut *inner;
@@ -3278,8 +4313,12 @@ impl Shared {
             }
             Err(error) => {
                 let mut inner = lock(&self.state);
-                if let Some(entry) = inner.sessions.get_mut(&target.session_id) {
-                    entry.needs_resync = true;
+                if inner.generation == target.bridge_generation() {
+                    if let Some(entry) = inner.sessions.get_mut(&target.session_id) {
+                        if entry.bridge_id == bridge_id && entry.target.same_binding(target) {
+                            entry.needs_resync = true;
+                        }
+                    }
                 }
                 Err(error)
             }
@@ -3295,13 +4334,22 @@ impl Shared {
         Ok(id)
     }
 
-    fn register_rpc(&self, bridge_id: &str) -> ZResult<(u32, oneshot::Receiver<ChannelMessage>)> {
+    fn register_rpc(
+        &self,
+        bridge_id: &str,
+        method: &str,
+    ) -> ZResult<(u32, oneshot::Receiver<ChannelMessage>)> {
         let mut inner = lock(&self.state);
         let bridge = inner.bridges.get_mut(bridge_id).ok_or_else(stale)?;
         bridge.next_request_id = bridge.next_request_id.wrapping_add(1).max(1);
         let id = bridge.next_request_id;
         let (sender, receiver) = oneshot::channel();
-        bridge.pending.insert(id, sender);
+        let kind = match method {
+            AGENT_SUBSCRIBE_CONVERSATION_METHOD => Some(SubscriptionKind::Conversation),
+            CONTROLLER_SUBSCRIBE_METHOD => Some(SubscriptionKind::Controller),
+            _ => None,
+        };
+        bridge.pending.insert(id, (sender, kind));
         Ok((id, receiver))
     }
 
@@ -3310,6 +4358,23 @@ impl Shared {
         if let Some(bridge) = inner.bridges.get_mut(bridge_id) {
             bridge.pending.remove(&id);
         }
+    }
+
+    /// 调用失败后的唯一收尾：未决 ACK 留墓碑；已交付但未接受的订阅立即回收。
+    fn abandon_rpc_after_failure(&self, bridge_id: &str, id: u32, method: &str) -> Option<Command> {
+        let mut inner = lock(&self.state);
+        let subscription = inner.bridges.get_mut(bridge_id).and_then(|bridge| {
+            if let Some((_, kind)) = bridge.pending.remove(&id) {
+                if let Some(kind) = kind {
+                    bridge.abandoned_subscriptions.insert(id, kind);
+                }
+                None
+            } else {
+                bridge.delivered_subscription_acks.take(id)
+            }
+        })?;
+        let _ = method;
+        inner.release_abandoned_subscription(bridge_id, &subscription.0, subscription.1)
     }
 
     async fn rpc_call(
@@ -3344,13 +4409,15 @@ impl Shared {
         args: Vec<Value>,
         timeout: Duration,
         guard: Option<RpcGuard>,
-    ) -> (bool, ZResult<ChannelMessage>) {
-        let (id, receiver) = match self.register_rpc(bridge_id) {
+    ) -> (super::types::WriteFact, ZResult<ChannelMessage>) {
+        let (id, receiver) = match self.register_rpc(bridge_id, method) {
             Ok(pair) => pair,
-            Err(error) => return (false, Err(error)),
+            Err(error) => return (super::types::WriteFact::NotWritten, Err(error)),
         };
         let (reply_sender, reply_receiver) = oneshot::channel();
         let fail_fast = guard.is_some();
+        let deadline_instant = tokio::time::Instant::now() + timeout;
+        let deadline = Some(deadline_instant);
         let queued = if fail_fast {
             // 用户面调用：队列满必须立即以真实 offline 暴露（不伪造 not_ready）。
             self.commands
@@ -3366,8 +4433,9 @@ impl Shared {
                 .is_ok()
         } else {
             // 握手/订阅等内部步骤：等容量（整体受各自超时约束）。
-            self.commands
-                .send(Command::SendRpc {
+            tokio::time::timeout_at(
+                deadline_instant,
+                self.commands.send(Command::SendRpc {
                     bridge_id: bridge_id.to_owned(),
                     id,
                     channel: channel.to_owned(),
@@ -3375,26 +4443,53 @@ impl Shared {
                     args,
                     guard,
                     reply: reply_sender,
-                })
-                .await
-                .is_ok()
+                }),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok())
         };
         if !queued {
             self.unregister_rpc(bridge_id, id);
             // 未进入 actor 队列 = 确证零写。
-            return (false, Err(ZcodeError::offline()));
+            return (
+                super::types::WriteFact::NotWritten,
+                Err(ZcodeError::offline()),
+            );
         }
-        let wait = async move {
-            match reply_receiver.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(ZcodeError::offline()),
-            }
-            receiver.await.map_err(|_| ZcodeError::offline())
+        // C01：先等 actor 的**真实 writer 事实**（调用方侧有 30s 硬上界；actor
+        // 自身仍按命令 FIFO 等 writer，见 WRITER_FACT_TIMEOUT 的 known risk），
+        // 再只把剩余预算用于等 ACK。这样「已写但 ACK 超时」与「写出未知」不会
+        // 再被压成同一种结果。
+        let writer_budget = deadline
+            .map(|end| end.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(WRITER_FACT_TIMEOUT)
+            .min(WRITER_FACT_TIMEOUT);
+        let (fact, writer_result) = match tokio::time::timeout(writer_budget, reply_receiver).await
+        {
+            Ok(Ok(pair)) => pair,
+            // 回执通道被丢弃：无法确认是否写出。
+            Ok(Err(_)) => (super::types::WriteFact::Unknown, Err(ZcodeError::offline())),
+            // 硬上界到期：命令可能仍在 actor 队列/写路径里，必须按未知结算。
+            Err(_) => (
+                super::types::WriteFact::Unknown,
+                Err(ZcodeError::of(codes::NOT_READY)),
+            ),
         };
-        // 从这里开始帧已在 actor 队列：任何失败都是「已提交但结果不明」。
-        let result = match tokio::time::timeout(timeout, wait).await {
+        if let Err(error) = writer_result {
+            if let Some(release) = self.abandon_rpc_after_failure(bridge_id, id, method) {
+                let _ = self.commands.try_send(release);
+            }
+            return (fact, Err(error));
+        }
+        let ack_budget = deadline
+            .map(|end| end.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(timeout);
+        let result = match tokio::time::timeout(ack_budget, receiver).await {
             Ok(Ok(message)) => {
+                // 已交付且调用方成功取走：清除「归属未定」登记（无需退订）。
+                if let Some(bridge) = lock(&self.state).bridges.get_mut(bridge_id) {
+                    bridge.delivered_subscription_acks.take(id);
+                }
                 if message.message_type == RESPONSE_TYPE_PROMISE_ERROR {
                     // 上游原文（可能含路径/正文）绝不下发，只映射冻结码。
                     // 三轮评审 P2-3：官方抛的是普通 Error，序列化后错误标识在
@@ -3418,16 +4513,20 @@ impl Shared {
                     Ok(message)
                 }
             }
-            Ok(Err(error)) => {
-                self.unregister_rpc(bridge_id, id);
-                Err(error)
+            Ok(Err(_)) => {
+                if let Some(release) = self.abandon_rpc_after_failure(bridge_id, id, method) {
+                    let _ = self.commands.try_send(release);
+                }
+                Err(ZcodeError::offline())
             }
             Err(_) => {
-                self.unregister_rpc(bridge_id, id);
+                if let Some(release) = self.abandon_rpc_after_failure(bridge_id, id, method) {
+                    let _ = self.commands.try_send(release);
+                }
                 Err(ZcodeError::of(codes::NOT_READY))
             }
         };
-        (true, result)
+        (fact, result)
     }
 
     async fn send_listen(
@@ -3440,22 +4539,25 @@ impl Shared {
         timeout: Duration,
     ) -> ZResult<()> {
         let (reply_sender, reply_receiver) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::SendListen {
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            deadline,
+            self.commands.send(Command::SendListen {
                 bridge_id: bridge_id.to_owned(),
                 id,
                 channel: channel.to_owned(),
                 event: event.to_owned(),
                 arg,
                 reply: reply_sender,
-            })
-            .await
-            .is_err()
+            }),
+        )
+        .await
         {
-            return Err(ZcodeError::offline());
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(ZcodeError::offline()),
+            Err(_) => return Err(ZcodeError::of(codes::NOT_READY)),
         }
-        match tokio::time::timeout(timeout, reply_receiver).await {
+        match tokio::time::timeout_at(deadline, reply_receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ZcodeError::offline()),
             Err(_) => Err(ZcodeError::of(codes::NOT_READY)),
@@ -3474,10 +4576,100 @@ impl Shared {
                 .retain(|_, bridge| bridge.bridge_id != bridge_id);
         }
         inner.enum_notify.notify_waiters();
+        drop(inner);
+        // 定向退役：bridge id 全局唯一，即使该命令晚于新桥帧到达也只清旧桥计数。
+        let _ = self.commands.try_send(Command::Retire {
+            bridge_id: bridge_id.to_owned(),
+        });
     }
 }
 
 impl Inner {
+    /// 已废弃会话订阅的定向回收：绝不退订当前仍被会话投影使用的订阅。
+    fn release_abandoned_subscription(
+        &mut self,
+        bridge_id: &str,
+        subscription: &str,
+        kind: SubscriptionKind,
+    ) -> Option<Command> {
+        let (active, channel, method) = match kind {
+            SubscriptionKind::Conversation => (
+                self.sessions.values().any(|entry| {
+                    entry.bridge_id == bridge_id
+                        && entry.projection.subscription_id() == Some(subscription)
+                }),
+                AGENT_CHANNEL,
+                AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+            ),
+            SubscriptionKind::Controller => (
+                self.workspaces.as_ref().is_some_and(|cache| {
+                    cache.enum_bridges.values().any(|bridge| {
+                        bridge.bridge_id == bridge_id
+                            && bridge.controller_subscription.as_deref() == Some(subscription)
+                    })
+                }),
+                WINDOW_CONTROLLER_CHANNEL,
+                CONTROLLER_UNSUBSCRIBE_METHOD,
+            ),
+        };
+        if active {
+            return None;
+        }
+        self.release_command(bridge_id, channel, method, subscription)
+    }
+
+    fn index_fragments_complete(&self, cache: &WorkspaceCache) -> bool {
+        cache.candidate_workspaces().iter().all(|(key, _, _)| {
+            cache
+                .enum_bridges
+                .get(key)
+                .and_then(|index| self.bridges.get(&index.bridge_id))
+                .is_some_and(|bridge| bridge.assembler.active_assemblies() == 0)
+        })
+    }
+
+    /// 写前只接受当前完整索引中唯一且仍指向原绑定的任务。
+    fn index_confirms_target(&self, target: &BoundTarget) -> bool {
+        let Some(cache) = self
+            .workspaces
+            .as_ref()
+            .filter(|cache| cache.generation == target.bridge_generation() && cache.rows_ready())
+        else {
+            return false;
+        };
+        // 任何候选枚举桥尚有物理分片未组装时，索引可能正在被替换，不能据旧行放行。
+        if !self.index_fragments_complete(cache) {
+            return false;
+        }
+        let Ok(row) = cache.confirmed_row(&target.session_id) else {
+            return false;
+        };
+        let listing_identity = cache
+            .entries
+            .iter()
+            .find(|entry| entry.workspace_path == row.workspace_path)
+            .and_then(|entry| entry.workspace_identity.clone());
+        if row
+            .workspace_identity
+            .as_ref()
+            .zip(listing_identity.as_ref())
+            .is_some_and(|(row_id, listing_id)| row_id != listing_id)
+        {
+            return false;
+        }
+        let identity = row
+            .workspace_identity
+            .as_ref()
+            .or(listing_identity.as_ref());
+        let key = identity
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&row.workspace_path);
+        row.workspace_path == target.workspace_path
+            && identity == target.workspace_identity.as_ref()
+            && key == target.workspace_key
+    }
+
     /// 为一条读面生命周期 RPC（退订）分配 request id 并构造命令。
     ///
     /// 尽力而为：桥已不存在时返回 `None`（不重试、不报错）。
@@ -3492,7 +4684,8 @@ impl Inner {
         bridge.next_request_id = bridge.next_request_id.wrapping_add(1).max(1);
         Some(Command::SendRpcNowait {
             bridge_id: bridge_id.to_owned(),
-            identity: RpcIdentity::new(bridge_id),
+            relay_generation: bridge.relay_generation,
+            identity: bridge.identity.clone(),
             id: bridge.next_request_id,
             channel: channel.to_owned(),
             method: method.to_owned(),
@@ -3513,6 +4706,12 @@ impl Inner {
                 let result = self.handle_frame(object, &mut acks, &mut releases);
                 (result, acks, releases)
             }
+            // 官方 workspace 列表变更通知：列表域整体失效。旧列表/旧订阅 ACK
+            // 不得把旧绑定带回可写状态；下一次读按新列表重新发现与订阅。
+            Some("workspace-list-updated") => {
+                self.invalidate_workspace_listing(object, &mut releases);
+                (Ok(()), acks, releases)
+            }
             _ => {
                 if let Some(request_id) = object.get("requestId").and_then(Value::as_str) {
                     if let Some(waiter) = self.app_waiters.remove(request_id) {
@@ -3522,6 +4721,138 @@ impl Inner {
                 (Ok(()), acks, releases)
             }
         }
+    }
+
+    /// 官方 `workspace-list-updated`：列表域整体失效（锁内原子）。
+    ///
+    /// 为什么必须失效而不是只刷新缓存：旧 workspace 列表对应的会话桥、controller
+    /// 订阅与绑定 lease 都属于旧列表事实。通知之后它们不再可信（工作区可能被移除/
+    /// 换身份），必须先撤销写资格，再由下一次读重新发现、重新订阅、重新取证。
+    /// 递增 `listing_epoch` 用于拒绝通知前发出、通知后才返回的旧列表响应回填。
+    fn invalidate_workspace_listing(
+        &mut self,
+        object: &Map<String, Value>,
+        releases: &mut Vec<Command>,
+    ) {
+        let _ = object;
+        // 列表代次放在 Inner：即使 WorkspaceCache 尚未建立（首次发现途中），
+        // 通知也必须让在途列表请求失效。
+        self.listing_epoch = self.listing_epoch.wrapping_add(1).max(1);
+        if let Some(cache) = self.workspaces.as_mut() {
+            cache.listing_epoch = self.listing_epoch;
+        }
+        // 撤销全部会话绑定：旧 bridge/lease 不再有写资格；待新列表确认后重建。
+        let session_releases: Vec<(String, String)> = self
+            .sessions
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .projection
+                    .subscription_id()
+                    .map(|subscription| (entry.bridge_id.clone(), subscription.to_owned()))
+            })
+            .collect();
+        for (bridge_id, subscription) in session_releases {
+            if let Some(command) = self.release_command(
+                &bridge_id,
+                AGENT_CHANNEL,
+                AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                &subscription,
+            ) {
+                releases.push(command);
+            }
+        }
+        for entry in self.sessions.values_mut() {
+            // 保留 committed：会话仍存在，只是列表事实失效——必须让 Hub/前端收到
+            // ready=false 的降级视图（写资格由 needs_resync + 索引复核拦下）。
+            entry.projection.deactivate();
+            entry.resync_epoch = entry.resync_epoch.wrapping_add(1);
+            entry.staged.clear();
+            entry.staged_bytes = 0;
+            entry.fragments.clear();
+            mark_session_unready(entry);
+        }
+        // 撤销 controller 订阅与视图，保留桥对象本身（退订后可由下一次 load_tasks
+        // 复用同一枚举桥重新订阅）。
+        let controller_releases: Vec<(String, String)> = self
+            .workspaces
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .enum_bridges
+                    .values()
+                    .filter_map(|bridge| {
+                        bridge
+                            .controller_subscription
+                            .clone()
+                            .map(|subscription| (bridge.bridge_id.clone(), subscription))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (bridge_id, subscription) in controller_releases {
+            if let Some(command) = self.release_command(
+                &bridge_id,
+                WINDOW_CONTROLLER_CHANNEL,
+                CONTROLLER_UNSUBSCRIBE_METHOD,
+                &subscription,
+            ) {
+                releases.push(command);
+            }
+        }
+        if let Some(cache) = self.workspaces.as_mut() {
+            for bridge in cache.enum_bridges.values_mut() {
+                bridge.controller_subscription = None;
+                bridge.controller_epoch = None;
+                bridge.controller_cursor = None;
+                bridge.subscribed = false;
+                bridge.snapshot_seen = false;
+                bridge.controller_invalid = false;
+                bridge.view_rows.clear();
+                bridge.controller_attempt = bridge.controller_attempt.wrapping_add(1).max(1);
+                bridge.controller_subscribing = false;
+                bridge.staged_controller.clear();
+                bridge.staged_controller_bytes = 0;
+                bridge.controller_staging_overflow = false;
+                bridge.snapshot_misses = 0;
+                bridge.next_subscribe_at = None;
+                bridge.retired_controller_subscriptions.clear();
+                bridge.retired_controller_bytes = 0;
+                bridge.retired_controller_exhausted = false;
+            }
+            // 列表条目本身也失效：新工作区/身份只能由下一次列表读取确认。
+            cache.entries.clear();
+            cache.active_key = None;
+            cache.rows.clear();
+        }
+        // 失效后**退役**所有会话桥与枚举桥对象：保留它们只会让旧 ACK/旧帧继续
+        // 占用桥与会话配额，且旧订阅已退订、旧会话不会再有合法快照。下一次读
+        // 按新列表重新开桥取新订阅（不依赖旧桥残留状态）。
+        let retired_bridge_ids: Vec<String> = self
+            .bridges
+            .keys()
+            .filter(|bridge_id| {
+                self.sessions
+                    .values()
+                    .any(|entry| &entry.bridge_id == *bridge_id)
+                    || self.workspaces.as_ref().is_some_and(|cache| {
+                        cache
+                            .enum_bridges
+                            .values()
+                            .any(|b| &b.bridge_id == *bridge_id)
+                    })
+            })
+            .cloned()
+            .collect();
+        for bridge_id in retired_bridge_ids {
+            self.bridges.remove(&bridge_id);
+        }
+        self.sessions.clear();
+        if let Some(cache) = self.workspaces.as_mut() {
+            // 枚举桥已退役：清空映射，下次发现按新列表重建。
+            cache.enum_bridges.clear();
+        }
+        self.enum_notify.notify_waiters();
     }
 
     fn handle_frame(
@@ -3573,7 +4904,7 @@ impl Inner {
             // 物理分片会被整条丢弃。物理 `seq` 的重复/缺口由上面的 `seq` 检查
             // 拦截；同一 `messageSeq` 换新 `seq` 的重传帧由 `FrameAssembler`
             // 的分片指纹去重。
-            if message_seq < bridge.last_message_seq {
+            if message_seq < bridge.last_message_seq && !gap {
                 return Ok(());
             }
         }
@@ -3598,7 +4929,7 @@ impl Inner {
             Ok(delivered) => delivered,
             Err(error) => {
                 // 坏帧/超限/TTL：整桥置不新鲜，要求重同步（不吞错）。
-                self.mark_bridge_unready(&bridge_id, releases);
+                self.mark_bridge_unready_with(&bridge_id, releases, false);
                 return Err(error);
             }
         };
@@ -3611,7 +4942,7 @@ impl Inner {
         let mut events: Vec<(ListenerKind, Value)> = Vec::new();
         for bytes in delivered {
             let Ok(message) = decode_channel(&bytes) else {
-                self.mark_bridge_unready(&bridge_id, releases);
+                self.mark_bridge_unready_with(&bridge_id, releases, false);
                 return Err(unsupported());
             };
             match message.message_type {
@@ -3622,10 +4953,67 @@ impl Inner {
                 }
                 RESPONSE_TYPE_PROMISE_SUCCESS | RESPONSE_TYPE_PROMISE_ERROR => {
                     if let Some(id) = message.id {
+                        let subscription = message
+                            .body
+                            .get("ack")
+                            .and_then(|ack| ack.get("subscriptionId"))
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned);
+                        let mut waiter = None;
+                        let mut abandoned = None;
                         if let Some(bridge) = self.bridges.get_mut(&bridge_id) {
-                            if let Some(waiter) = bridge.pending.remove(&id) {
-                                let _ = waiter.send(message);
+                            if let Some(pending) = bridge.pending.remove(&id) {
+                                waiter = Some(pending);
+                            } else {
+                                abandoned = bridge.abandoned_subscriptions.take(id);
                             }
+                        }
+                        match waiter {
+                            Some((waiter, kind)) => {
+                                // 先登记「已交付、归属未定」，调用方成功取走后再清除；
+                                // 其间调用方超时/取消即按此立即退订。
+                                if let (Some(subscription), Some(kind)) =
+                                    (subscription.as_deref(), kind)
+                                {
+                                    if let Some(bridge) = self.bridges.get_mut(&bridge_id) {
+                                        bridge.delivered_subscription_acks.insert(
+                                            id,
+                                            subscription.to_owned(),
+                                            kind,
+                                        );
+                                    }
+                                }
+                                if waiter.send(message).is_err() {
+                                    // 调用方已取消（receiver 随 future 丢弃）：宿主已创建的
+                                    // 订阅必须定向回收，不能留下无主订阅。
+                                    let delivered =
+                                        self.bridges.get_mut(&bridge_id).and_then(|bridge| {
+                                            bridge.delivered_subscription_acks.take(id)
+                                        });
+                                    if let Some((delivered, kind)) = delivered {
+                                        if let Some(command) = self.release_abandoned_subscription(
+                                            &bridge_id, &delivered, kind,
+                                        ) {
+                                            releases.push(command);
+                                        }
+                                    }
+                                }
+                            }
+                            None if abandoned.is_some() => {
+                                if let (Some(subscription), Some(kind)) =
+                                    (subscription.as_deref(), abandoned)
+                                {
+                                    if let Some(command) = self.release_abandoned_subscription(
+                                        &bridge_id,
+                                        subscription,
+                                        kind,
+                                    ) {
+                                        releases.push(command);
+                                    }
+                                }
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -3671,102 +5059,394 @@ impl Inner {
         if object.get("topic").and_then(Value::as_str) != Some(CONTROLLER_TASKS_INDEX_TOPIC) {
             return;
         }
-        let Some(payload) = object.get("payload").and_then(Value::as_object) else {
-            return;
-        };
         // 帧必须来自本枚举桥且 topic/subscription 对齐（同桥验证）。
-        let Some((workspace_path, subscription)) = self.workspaces.as_ref().and_then(|cache| {
+        let Some(subscription) = self.workspaces.as_ref().and_then(|cache| {
             cache
                 .enum_bridges
                 .values()
-                .find(|bridge| bridge.bridge_id == bridge_id)
-                .map(|bridge| {
-                    (
-                        bridge.workspace_path.clone(),
-                        bridge.controller_subscription.clone(),
-                    )
+                .find(|bridge| {
+                    bridge.bridge_id == bridge_id && !bridge.retired_controller_exhausted
                 })
+                .map(|bridge| bridge.controller_subscription.clone())
         }) else {
             return;
         };
+        let Some(frame_subscription) = object
+            .get("subscriptionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            if let Some(cache) = self.workspaces.as_mut() {
+                if let Some(bridge) = cache
+                    .enum_bridges
+                    .values_mut()
+                    .find(|bridge| bridge.bridge_id == bridge_id)
+                {
+                    let invalidated_rows: Vec<TaskRow> = bridge.view_rows.iter().cloned().collect();
+                    let observed_epoch = bridge.controller_epoch.clone();
+                    bridge.controller_invalid = true;
+                    bridge.staged_controller.clear();
+                    bridge.staged_controller_bytes = 0;
+                    // 保留 logEpoch：拒收的是这一帧，不是订阅；同一订阅随后的
+                    // 完整快照（fromSeq=0、同 epoch）必须能重新建立视图。
+                    bridge.controller_cursor = None;
+                    bridge.snapshot_seen = false;
+                    bridge.view_rows.clear();
+                    // 拒收桥的行进入隔离集：只有其它桥的完整视图覆盖、或同一
+                    // logEpoch 的完整新快照证明其已不存在时才解除。
+                    for row in invalidated_rows {
+                        cache
+                            .quarantined_rows
+                            .entry((row.workspace_path.clone(), row.task_id.clone()))
+                            .or_insert(QuarantinedRow {
+                                row,
+                                epoch: observed_epoch.clone(),
+                            });
+                    }
+                }
+            }
+            self.enum_notify.notify_waiters();
+            return;
+        };
         if let Some(subscription) = &subscription {
-            if object.get("subscriptionId").and_then(Value::as_str) != Some(subscription.as_str()) {
+            if frame_subscription != subscription {
                 // 旧订阅（缺口重订阅后迟到）：零应用。
                 return;
             }
-        }
-        let mut changed = false;
-        {
-            let Some(cache) = self.workspaces.as_mut() else {
+        } else {
+            let Some(bridge) = self.workspaces.as_mut().and_then(|cache| {
+                cache
+                    .enum_bridges
+                    .values_mut()
+                    .find(|bridge| bridge.bridge_id == bridge_id)
+            }) else {
                 return;
             };
-            match payload.get("kind").and_then(Value::as_str) {
-                Some("snapshot") => {
-                    let Some(tasks) = payload
+            if !bridge.controller_subscribing
+                || bridge.controller_staging_overflow
+                || bridge
+                    .retired_controller_subscriptions
+                    .contains(frame_subscription)
+            {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec(body) else {
+                bridge.controller_staging_overflow = true;
+                bridge.staged_controller.clear();
+                bridge.staged_controller_bytes = 0;
+                return;
+            };
+            if bridge.staged_controller.len() >= MAX_STAGED_CONVERSATION_FRAMES
+                || bridge.staged_controller_bytes.saturating_add(bytes.len())
+                    > bridge.staged_controller_budget
+            {
+                bridge.controller_staging_overflow = true;
+                bridge.staged_controller.clear();
+                bridge.staged_controller_bytes = 0;
+                return;
+            }
+            bridge.staged_controller_bytes += bytes.len();
+            bridge.staged_controller.push(body.clone());
+            return;
+        }
+        let Some(cache) = self.workspaces.as_mut() else {
+            return;
+        };
+        let Some(bridge) = cache
+            .enum_bridges
+            .values()
+            .find(|bridge| bridge.bridge_id == bridge_id)
+        else {
+            return;
+        };
+        // 窗口级索引可能包含多个工作区。整帧先解析到临时视图，任何坏行或超限
+        // 均不部分应用；完整地址包含来源和远端会话，删除也必须精确匹配。
+        let payload = object.get("payload").and_then(Value::as_object);
+        let mut next = bridge.view_rows.clone();
+        let is_snapshot =
+            payload.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("snapshot");
+        // 被拒收后视图已清空：同订阅的**完整快照**是唯一合法恢复点（以同覆盖
+        // 范围替换旧视图）；deltas 在 invalid 状态下不得应用。
+        if bridge.controller_invalid && !is_snapshot {
+            return;
+        }
+        let epoch = object
+            .get("logEpoch")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let from = object
+            .get("fromSeq")
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= 9_007_199_254_740_991);
+        let to = object
+            .get("toSeq")
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= 9_007_199_254_740_991);
+        let cursor_valid = match (epoch, from, to) {
+            (Some(epoch), Some(from), Some(to))
+                if to >= from && bridge.controller_epoch.as_deref() == Some(epoch) =>
+            {
+                if is_snapshot {
+                    from == 0
+                        && bridge.controller_cursor.is_none_or(|cursor| to >= cursor)
+                        && payload
+                            .and_then(|p| p.get("snapshot"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|snapshot| {
+                                snapshot.get("protocolVersion").and_then(Value::as_u64) == Some(1)
+                                    && snapshot.get("logEpoch").and_then(Value::as_str)
+                                        == Some(epoch)
+                            })
+                } else {
+                    bridge.snapshot_seen && bridge.controller_cursor == Some(from)
+                }
+            }
+            _ => false,
+        };
+        let valid = cursor_valid
+            && payload.is_some_and(
+                |payload| match payload.get("kind").and_then(Value::as_str) {
+                    Some("snapshot") => payload
                         .get("snapshot")
-                        .and_then(|snapshot| snapshot.get("tasks"))
+                        .and_then(|v| v.get("tasks"))
                         .and_then(Value::as_array)
-                    else {
-                        return;
-                    };
-                    // 只替换本 workspace 的行（其它枚举桥的行保持不变）。
-                    cache.rows.retain(|(path, _), _| path != &workspace_path);
-                    for task in tasks {
-                        if let Some(row) = parse_task_row(task) {
-                            insert_task_row(cache, row);
-                        }
-                    }
-                    if let Some(bridge) = cache
-                        .enum_bridges
-                        .values_mut()
-                        .find(|bridge| bridge.bridge_id == bridge_id)
-                    {
-                        bridge.snapshot_seen = true;
-                        // 快照到达即证明订阅有效（也覆盖「窗错过后的迟到快照」自愈）。
-                        bridge.subscribed = true;
-                        bridge.snapshot_misses = 0;
-                        bridge.next_subscribe_at = None;
-                    }
-                    changed = true;
-                }
-                Some("deltas") => {
-                    let Some(deltas) = payload.get("deltas").and_then(Value::as_array) else {
-                        return;
-                    };
-                    for delta in deltas {
-                        let Some(record) = delta.as_object() else {
-                            continue;
-                        };
-                        match record.get("op").and_then(Value::as_str) {
-                            Some("task.upserted") => {
-                                if let Some(row) = record.get("task").and_then(parse_task_row) {
-                                    insert_task_row(cache, row);
-                                    changed = true;
+                        .is_some_and(|tasks| {
+                            if tasks.len() > MAX_TASK_ROWS {
+                                return false;
+                            }
+                            let parsed: Option<std::collections::BTreeSet<_>> =
+                                tasks.iter().map(parse_task_row).collect();
+                            if let Some(rows) = parsed {
+                                // 同一 (workspacePath, taskId) 的显式身份互相冲突：
+                                // 目标唯一性不可证 → 整帧拒收（不部分应用）。
+                                match normalize_view_rows(rows) {
+                                    Some(rows) => {
+                                        next = rows
+                                            .into_iter()
+                                            .map(|mut row| {
+                                                if row.workspace_identity.is_none() {
+                                                    row.workspace_identity = bridge
+                                                        .view_rows
+                                                        .iter()
+                                                        .find(|known| {
+                                                            known.workspace_path
+                                                                == row.workspace_path
+                                                                && known.task_id == row.task_id
+                                                                && known.source_server_id
+                                                                    == row.source_server_id
+                                                                && known.remote_session_id
+                                                                    == row.remote_session_id
+                                                        })
+                                                        .and_then(|known| {
+                                                            known.workspace_identity.clone()
+                                                        });
+                                                }
+                                                row
+                                            })
+                                            .collect();
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }),
+                    Some("deltas") if bridge.snapshot_seen => payload
+                        .get("deltas")
+                        .and_then(Value::as_array)
+                        .is_some_and(|deltas| {
+                            // 先在副本上完整应用，全部成功才提交给 `next`：
+                            // 任何一步失败都不得部分写入（保持整帧拒收语义）。
+                            let mut staged = next.clone();
+                            for delta in deltas {
+                                let row = match delta.get("op").and_then(Value::as_str) {
+                                    Some("task.upserted") => delta
+                                        .get("task")
+                                        .and_then(parse_task_row)
+                                        .map(|row| (true, row)),
+                                    Some("task.removed") => delta
+                                        .get("address")
+                                        .and_then(parse_task_address)
+                                        .map(|row| (false, row)),
+                                    _ => None,
+                                };
+                                let Some((upsert, mut row)) = row else {
+                                    return false;
+                                };
+                                if upsert {
+                                    // C01：同一完整地址换身份 = 目标唯一性不可证 → 整帧
+                                    // 拒收（不部分应用）。必须先判冲突再替换：下面的
+                                    // `retain` 会把旧行删掉，事后再 normalize 已无从发现
+                                    // 「显式旧身份 vs 显式新身份」这对矛盾，冲突会被静默
+                                    // 吞成一次普通替换。
+                                    let identity_conflict = staged.iter().any(|known| {
+                                        known.workspace_path == row.workspace_path
+                                            && known.task_id == row.task_id
+                                            && known.source_server_id == row.source_server_id
+                                            && known.remote_session_id == row.remote_session_id
+                                            && matches!(
+                                                (
+                                                    known.workspace_identity.as_deref(),
+                                                    row.workspace_identity.as_deref()
+                                                ),
+                                                (Some(left), Some(right)) if left != right
+                                            )
+                                    });
+                                    if identity_conflict {
+                                        return false;
+                                    }
+                                    if row.workspace_identity.is_none() {
+                                        row.workspace_identity = staged
+                                            .iter()
+                                            .find(|known| {
+                                                known.workspace_path == row.workspace_path
+                                                    && known.task_id == row.task_id
+                                                    && known.source_server_id
+                                                        == row.source_server_id
+                                                    && known.remote_session_id
+                                                        == row.remote_session_id
+                                            })
+                                            .and_then(|known| known.workspace_identity.clone());
+                                    }
+                                    // upsert 按**完整地址**替换（含来源字段）：先移除同一
+                                    // 地址的旧行，否则「通配旧行 + 显式新行」会并存。
+                                    // 不同来源的同 taskId 不是同一地址，必须各自保留。
+                                    staged.retain(|known| {
+                                        known.workspace_path != row.workspace_path
+                                            || known.task_id != row.task_id
+                                            || known.source_server_id != row.source_server_id
+                                            || known.remote_session_id != row.remote_session_id
+                                    });
+                                    staged.insert(row);
+                                } else if row.workspace_identity.is_none() {
+                                    // 地址未声明身份：删除该地址（含来源字段）的全部行，
+                                    // 不能因身份字段不同而留下过期行；不同来源不受影响。
+                                    staged.retain(|known| {
+                                        known.workspace_path != row.workspace_path
+                                            || known.task_id != row.task_id
+                                            || known.source_server_id != row.source_server_id
+                                            || known.remote_session_id != row.remote_session_id
+                                    });
+                                } else {
+                                    staged.remove(&row);
+                                }
+                                if staged.len() > MAX_TASK_ROWS {
+                                    return false;
                                 }
                             }
-                            Some("task.removed") => {
-                                let address = record.get("address").and_then(Value::as_object);
-                                let path = address
-                                    .and_then(|address| address.get("workspacePath"))
-                                    .and_then(Value::as_str);
-                                let task_id = address
-                                    .and_then(|address| address.get("taskId"))
-                                    .and_then(Value::as_str);
-                                if let (Some(path), Some(task_id)) = (path, task_id) {
-                                    cache.rows.remove(&(path.to_owned(), task_id.to_owned()));
-                                    changed = true;
+                            match normalize_view_rows(staged) {
+                                Some(rows) => {
+                                    next = rows;
+                                    true
                                 }
+                                None => false,
                             }
-                            _ => {}
-                        }
+                        }),
+                    _ => false,
+                },
+            );
+        if !valid {
+            cache.rows_rejected = cache.rows_rejected.saturating_add(1);
+            if let Some(bridge) = cache
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.bridge_id == bridge_id)
+            {
+                let invalidated_rows: Vec<TaskRow> = bridge.view_rows.iter().cloned().collect();
+                let observed_epoch = bridge.controller_epoch.clone();
+                bridge.controller_invalid = true;
+                bridge.snapshot_seen = false;
+                bridge.view_rows.clear();
+                bridge.controller_cursor = None;
+                if cursor_valid {
+                    // 载荷级拒收（坏行/超限/身份冲突）：帧坏了，流本身仍连续。
+                    // 订阅保留，同一订阅的下一份完整快照即可恢复。
+                    bridge.next_subscribe_at = None;
+                } else {
+                    // 游标级失效（缺序/回退/epoch 不符/snapshot 非零起点）：本次
+                    // 订阅的流不再可信，必须真实重新订阅后以新快照恢复。
+                    bridge.subscribed = false;
+                    if let Some(id) = bridge.controller_subscription.take() {
+                        bridge.retire_controller_subscription(&id);
+                    }
+                    bridge.controller_attempt = bridge.controller_attempt.wrapping_add(1).max(1);
+                    bridge.controller_subscribing = false;
+                    bridge.staged_controller.clear();
+                    bridge.staged_controller_bytes = 0;
+                    bridge.controller_staging_overflow = false;
+                    bridge.snapshot_misses = 0;
+                    bridge.next_subscribe_at = None;
+                }
+                for row in invalidated_rows {
+                    cache
+                        .quarantined_rows
+                        .entry((row.workspace_path.clone(), row.task_id.clone()))
+                        .or_insert(QuarantinedRow {
+                            row,
+                            epoch: observed_epoch.clone(),
+                        });
+                }
+            }
+            // 拒收后诊断投影必须同步：rows 只作投影，但被拒收的行不能继续出现。
+            cache.rows.clear();
+            for row in cache.all_rows() {
+                cache
+                    .rows
+                    .entry((row.workspace_path.clone(), row.task_id.clone()))
+                    .or_insert(row);
+            }
+            self.enum_notify.notify_waiters();
+            return;
+        }
+        if let Some(bridge) = cache
+            .enum_bridges
+            .values_mut()
+            .find(|bridge| bridge.bridge_id == bridge_id)
+        {
+            for row in &next {
+                if !bridge.seen_workspace_paths.contains(&row.workspace_path) {
+                    if bridge.seen_workspace_paths.len() >= MAX_TASK_ROWS {
+                        bridge.seen_workspace_paths_overflow = true;
+                    } else {
+                        bridge
+                            .seen_workspace_paths
+                            .insert(row.workspace_path.clone());
                     }
                 }
-                _ => {}
+            }
+            bridge.view_rows = next;
+            bridge.controller_cursor = to;
+            bridge.controller_invalid = false;
+            cache.next_view_serial = cache.next_view_serial.saturating_add(1);
+            bridge.view_serial = cache.next_view_serial;
+            if is_snapshot {
+                bridge.snapshot_seen = true;
+                bridge.subscribed = true;
+                bridge.snapshot_misses = 0;
+                bridge.next_subscribe_at = None;
+                cache.next_view_serial = cache.next_view_serial.saturating_add(1);
+                bridge.view_serial = cache.next_view_serial;
+                // 范围由枚举桥绑定的工作区确定，不能从快照中的行推导；空快照
+                // 也能证明该范围的删除。日志代次未知或不一致时保留隔离。
+                let covered_path = bridge.workspace_path.clone();
+                let epoch = bridge.controller_epoch.clone();
+                cache.quarantined_rows.retain(|_, quarantined| {
+                    !(quarantined.row.workspace_path == covered_path
+                        && epoch.is_some()
+                        && quarantined.epoch == epoch)
+                });
             }
         }
-        if changed {
-            self.enum_notify.notify_waiters();
+        // 旧统计与诊断视图保留为投影；授权一律使用完整地址并集与逐视图确认。
+        cache.rows.clear();
+        for row in cache.all_rows() {
+            cache
+                .rows
+                .entry((row.workspace_path.clone(), row.task_id.clone()))
+                .or_insert(row);
         }
+        self.enum_notify.notify_waiters();
     }
 
     /// conversation 事件帧：session/topic/subscription 三层过滤 + 应用级分片重组 +
@@ -3858,14 +5538,47 @@ impl Inner {
     /// 订阅），下一次 `load_tasks` 重新订阅取新快照，绝不把带洞的任务行当新鲜（spec I1）；
     /// 其它 workspace 的枚举桥与行保持新鲜（N1：单桥传输故障不得让其它工作区不可绑定）。
     fn mark_bridge_unready(&mut self, bridge_id: &str, releases: &mut Vec<Command>) {
+        self.mark_bridge_unready_with(bridge_id, releases, true)
+    }
+
+    /// `seal_subscription = true` 仅用于物理缺序（旧订阅视图不可再信）；
+    /// 坏帧（CRC/解码失败）物理流仍连续，只降级 ready，不摘订阅。
+    fn mark_bridge_unready_with(
+        &mut self,
+        bridge_id: &str,
+        releases: &mut Vec<Command>,
+        seal_subscription: bool,
+    ) {
         if let Some(bridge) = self.bridges.get_mut(bridge_id) {
             bridge.assembler.reset();
             bridge.last_seq = None;
             bridge.last_message_seq = 0;
         }
+        let mut retired_conversations: Vec<(String, String)> = Vec::new();
         for entry in self.sessions.values_mut() {
             if entry.bridge_id == bridge_id {
+                if let Some(subscription) = entry.projection.subscription_id().map(str::to_owned) {
+                    retired_conversations.push((entry.bridge_id.clone(), subscription));
+                }
+                // 物理缺口作废已激活投影（旧快照不得复活）；坏帧只降级。
+                if seal_subscription {
+                    entry.projection.deactivate();
+                }
+                entry.resync_epoch = entry.resync_epoch.wrapping_add(1);
+                entry.staged.clear();
+                entry.staged_bytes = 0;
+                entry.fragments.clear();
                 mark_session_unready(entry);
+            }
+        }
+        for (bridge_id, subscription) in retired_conversations {
+            if let Some(command) = self.release_command(
+                &bridge_id,
+                AGENT_CHANNEL,
+                AGENT_UNSUBSCRIBE_CONVERSATION_METHOD,
+                &subscription,
+            ) {
+                releases.push(command);
             }
         }
         let controller_subscription = self
@@ -3881,6 +5594,28 @@ impl Inner {
             .flatten();
         let mut cleared_workspace: Option<String> = None;
         if let Some(cache) = self.workspaces.as_mut() {
+            // 缺口前的行进入隔离集：只有其它桥的确认视图覆盖、或随后同范围
+            // 完整新快照证明其已不存在时才解除（不凭「曾有行」放行）。
+            let broken: Vec<(TaskRow, Option<String>)> = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.bridge_id == bridge_id)
+                .map(|bridge| {
+                    let epoch = bridge.controller_epoch.clone();
+                    bridge
+                        .view_rows
+                        .iter()
+                        .cloned()
+                        .map(|row| (row, epoch.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (row, epoch) in broken {
+                cache
+                    .quarantined_rows
+                    .entry((row.workspace_path.clone(), row.task_id.clone()))
+                    .or_insert(QuarantinedRow { row, epoch });
+            }
             if let Some(bridge) = cache
                 .enum_bridges
                 .values_mut()
@@ -3888,17 +5623,31 @@ impl Inner {
             {
                 cleared_workspace = Some(bridge.workspace_path.clone());
                 bridge.snapshot_seen = false;
+                bridge.controller_epoch = None;
+                bridge.controller_cursor = None;
+                bridge.view_rows.clear();
                 bridge.subscribed = false;
-                bridge.controller_subscription = None;
+                if let Some(id) = bridge.controller_subscription.take() {
+                    bridge.retire_controller_subscription(&id);
+                }
+                bridge.controller_attempt = bridge.controller_attempt.wrapping_add(1).max(1);
+                bridge.controller_subscribing = false;
+                bridge.staged_controller.clear();
+                bridge.staged_controller_bytes = 0;
+                bridge.controller_staging_overflow = false;
                 // 缺口是确定性失败：重试预算重置（下一次读立即重订阅）。
                 bridge.snapshot_misses = 0;
                 bridge.next_subscribe_at = None;
             }
-            if let Some(workspace_path) = &cleared_workspace {
-                // 行按 workspace 分区存储：只清本 workspace（N1）。
-                cache
-                    .rows
-                    .retain(|(row_workspace, _), _| row_workspace != workspace_path);
+            if cleared_workspace.is_some() {
+                // 旧视图中的同一行不能证明同范围新快照已恢复，隔离留待新快照或列表清理。
+                cache.rows.clear();
+                for row in cache.all_rows() {
+                    cache
+                        .rows
+                        .entry((row.workspace_path.clone(), row.task_id.clone()))
+                        .or_insert(row);
+                }
             }
         }
         if cleared_workspace.is_some() {
@@ -3917,20 +5666,124 @@ impl Inner {
     }
 }
 
+/// 后台 TTL 监视：把到期的未完成重组标记为「索引不可证」，促使下一次读重新订阅。
+///
+/// 只做状态标记（不 await 网络），因此不会与事件泵抢锁；`next_expiry_ms()`
+/// 无组装时挂起到下一次轮询，空转成本可忽略。
+async fn recover_controller_index(shared: &Shared, setup: &AsyncMutex<()>, generation: u64) {
+    let _setup = setup.lock().await;
+    let _ = shared.load_tasks(generation).await;
+}
+
+fn spawn_assembly_ttl_watch(shared: Arc<Shared>, setup: Arc<AsyncMutex<()>>) {
+    tokio::spawn(async move {
+        loop {
+            let sleep_for = {
+                let inner = lock(&shared.state);
+                let earliest = inner
+                    .bridges
+                    .values()
+                    .filter_map(|bridge| {
+                        // 组装时间戳来自该桥自己的 `started` 单调时钟。
+                        let elapsed =
+                            u64::try_from(bridge.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        bridge
+                            .assembler
+                            .next_expiry_ms()
+                            .map(|at| at.saturating_sub(elapsed))
+                    })
+                    .min();
+                match earliest {
+                    Some(remaining) => {
+                        Duration::from_millis(remaining).max(Duration::from_millis(5))
+                    }
+                    None => Duration::from_millis(250),
+                }
+            };
+            tokio::time::sleep(sleep_for).await;
+            // 锁内只做状态变更与投递；`MutexGuard` 不是 `Send`，必须把守卫收在
+            // 这个块里，让它在 `load_tasks(...).await` 之前随块结束被释放。
+            let resubscribe_generation: Option<u64> = {
+                let mut inner = lock(&shared.state);
+                let mut expired: Vec<String> = Vec::new();
+                for (bridge_id, bridge) in inner.bridges.iter_mut() {
+                    let now =
+                        u64::try_from(bridge.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    // 到期即整条消息不可恢复：与 `accept` 的 TTL 语义一致。
+                    if bridge.assembler.expire_due(now) {
+                        expired.push(bridge_id.clone());
+                    }
+                }
+                let mut resubscribe_generation: Option<u64> = None;
+                for bridge_id in expired {
+                    // 到期即整条消息不可恢复：与 `accept` 的 TTL 语义一致——旧订阅的
+                    // 后续帧仍可能带着同一 messageSeq 的残余分片，必须重新订阅取新快照。
+                    let mut releases = Vec::new();
+                    inner.mark_bridge_unready_with(&bridge_id, &mut releases, true);
+                    for release in releases {
+                        let _ = shared.commands.try_send(release);
+                    }
+                    resubscribe_generation = Some(inner.generation);
+                }
+                resubscribe_generation
+            };
+            if let Some(generation) = resubscribe_generation {
+                // 与 bind 使用同一串行入口，等待期间可能已有其他调用完成恢复。
+                recover_controller_index(&shared, &setup, generation).await;
+            }
+        }
+    });
+}
+
+/// 在途 controller 订阅 attempt 的取消守卫。
+///
+/// 只有「调用方 future 被丢弃」这一种路径需要它：正常成功/失败都在
+/// `load_tasks` 内显式收敛状态并 `forget`，不会走 Drop。
+struct InflightControllerAttempt {
+    state: Arc<Mutex<Inner>>,
+    generation: u64,
+    workspace_key: String,
+    bridge_id: String,
+    attempt: u64,
+}
+
+impl Drop for InflightControllerAttempt {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.state);
+        if inner.generation != self.generation {
+            return;
+        }
+        let Some(cache) = inner
+            .workspaces
+            .as_mut()
+            .filter(|cache| cache.generation == self.generation)
+        else {
+            return;
+        };
+        let Some(bridge) = cache
+            .enum_bridges
+            .get_mut(&self.workspace_key)
+            .filter(|bridge| bridge.bridge_id == self.bridge_id)
+        else {
+            return;
+        };
+        // 调用方取消 = 本次 attempt 的结果未知：宿主可能已安装订阅，因此旧
+        // subscriptionId 无从得知（只能靠迟到 ACK 的定向回收）。这里只复位在途位，
+        // **不进退避**：取消是零等待的本地事件，紧随其后的重试必须立即可以发起。
+        if bridge.controller_subscribing && bridge.controller_attempt == self.attempt {
+            bridge.controller_subscribing = false;
+            bridge.staged_controller.clear();
+            bridge.staged_controller_bytes = 0;
+            bridge.controller_staging_overflow = false;
+            bridge.controller_invalid = false;
+            bridge.next_subscribe_at = None;
+        }
+    }
+}
+
 /// controller 重订阅退避：`base * 2^(misses-1)`（与会话重同步同构）。
 fn controller_backoff(base: Duration, misses: u32) -> Duration {
     base.saturating_mul(1u32 << misses.saturating_sub(1).min(8))
-}
-
-/// 任务索引行入库：按 `workspacePath\0taskId` 去重，总行数受合同上限约束
-/// （`maxRows=1024`；超出拒收并计数，绝不无界增长）。
-fn insert_task_row(cache: &mut WorkspaceCache, row: TaskRow) {
-    let key = (row.workspace_path.clone(), row.task_id.clone());
-    if !cache.rows.contains_key(&key) && cache.rows.len() >= MAX_TASK_ROWS {
-        cache.rows_rejected = cache.rows_rejected.saturating_add(1);
-        return;
-    }
-    cache.rows.insert(key, row);
 }
 
 /// ACK 前暂存 / 已激活直通（应用级分片重组成功后也走这里）。
@@ -4007,26 +5860,26 @@ fn activate_and_flush(
 
 /// 应用一帧；缺口/未知 schema 时标记重同步（stale/异会话只丢弃）。
 fn apply_frame(entry: &mut SessionEntry, frame: Value, observers: &mut Observers<'_>) -> bool {
-    // T3：形状观察在投影应用前做——帧已过 topic/subscriptionId 闸，属本代际
-    // 订阅上的真实下行流量；观察是幂等 OR 的存在性记录（宿主宣告过的形状不因
-    // 本帧应用成败回退），且避免为观察克隆整帧。
-    observers.interface.observe_conversation_frame(&frame);
-    // P1-3：首个 snapshot 的键名骨架进 schema 形状指纹（只看键名，值不可见）。
-    if let Some(snapshot) = frame
-        .get("payload")
-        .filter(|payload| payload.get("kind").and_then(Value::as_str) == Some("snapshot"))
-        .and_then(|payload| payload.get("snapshot"))
-    {
-        observers.schema.observe_snapshot(snapshot);
-    }
-    // T5：日志头指纹同步推进（send 确认的「新用户消息可见」观察面；id 形状，
-    // 不存正文）。快照应用成败不回退指纹——指纹跟随帧内容，不跟随投影状态。
-    entry.log_fingerprint = advance_log_fingerprint(entry.log_fingerprint.as_deref(), &frame);
+    let before = entry.projection.applied_frames();
     match entry
         .projection
-        .apply(entry.target.bridge_generation(), frame)
+        .apply(entry.target.bridge_generation(), frame.clone())
     {
-        Ok(()) => true,
+        Ok(()) if entry.projection.applied_frames() > before => {
+            // 只有投影实际接纳并推进的帧才能成为能力和确认的证据。
+            observers.interface.observe_conversation_frame(&frame);
+            if let Some(snapshot) = frame
+                .get("payload")
+                .filter(|payload| payload.get("kind").and_then(Value::as_str) == Some("snapshot"))
+                .and_then(|payload| payload.get("snapshot"))
+            {
+                observers.schema.observe_snapshot(snapshot);
+            }
+            entry.log_fingerprint =
+                advance_log_fingerprint(entry.log_fingerprint.as_deref(), &frame);
+            true
+        }
+        Ok(()) => false,
         Err(error) => {
             if error.is(codes::NOT_READY) || error.is(codes::UNSUPPORTED_PROTOCOL) {
                 mark_session_unready(entry);
@@ -4130,23 +5983,127 @@ fn parse_workspace_entry(value: &Value) -> Option<WorkspaceEntry> {
 
 fn parse_task_row(value: &Value) -> Option<TaskRow> {
     let object = value.as_object()?;
-    let address = object.get("address")?.as_object()?;
+    let row = parse_task_address(object.get("address")?)?;
+    // 官方固定 SHA 的 row 是 strict：外层 membership/sourceAvailability/
+    // liveStatus 必须存在且形状正确；未知 membership 键拒绝。
+    let membership = object.get("membership")?.as_object()?;
+    for key in ["pinned", "archived", "active"] {
+        membership.get(key)?.as_bool()?;
+    }
+    if membership
+        .keys()
+        .any(|key| !["pinned", "archived", "active"].contains(&key.as_str()))
+    {
+        return None;
+    }
+    object.get("sourceAvailability")?.as_str()?;
+    object.get("liveStatus")?.as_str()?;
+    let meta = object.get("meta")?.as_object()?;
+    let nonempty = |key: &str| {
+        meta.get(key)?
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+    };
+    if nonempty("taskId")? != row.task_id || nonempty("workspacePath")? != row.workspace_path {
+        return None;
+    }
+    nonempty("traceId")?;
+    meta.get("title")?.as_str()?;
+    let identity = match meta.get("workspaceIdentity") {
+        None => None,
+        Some(value) => Some(value.as_str().filter(|value| !value.trim().is_empty())?),
+    };
+    if identity != row.workspace_identity.as_deref() {
+        return None;
+    }
+    for key in ["createdAt", "updatedAt"] {
+        meta.get(key)?
+            .as_u64()
+            .filter(|value| *value <= 9_007_199_254_740_991)?;
+    }
+    if ![
+        "default",
+        "yolo",
+        "guarded",
+        "plan",
+        "edit",
+        "acceptEdits",
+        "auto",
+        "dontAsk",
+        "bypassPermissions",
+        "autoEdit",
+        "build",
+    ]
+    .contains(&meta.get("mode")?.as_str()?)
+    {
+        return None;
+    }
+    Some(row)
+}
+
+fn parse_task_address(value: &Value) -> Option<TaskRow> {
+    let address = value.as_object()?;
+    if address.keys().any(|key| {
+        ![
+            "workspacePath",
+            "taskId",
+            "workspaceIdentity",
+            "sourceServerId",
+            "remoteSessionId",
+        ]
+        .contains(&key.as_str())
+    }) {
+        return None;
+    }
     let workspace_path = address
         .get("workspacePath")?
         .as_str()
-        .filter(|value| !value.is_empty())?;
+        .filter(|value| !value.trim().is_empty())?;
     let task_id = address
         .get("taskId")?
         .as_str()
-        .filter(|value| !value.is_empty())?;
+        .filter(|value| !value.trim().is_empty())?;
+    let optional_nonempty = |key: &str| -> Option<Option<String>> {
+        match address.get(key) {
+            None => Some(None),
+            Some(value) => Some(Some(
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())?
+                    .to_owned(),
+            )),
+        }
+    };
+    let workspace_identity = optional_nonempty("workspaceIdentity")?;
+    let source_server_id = optional_nonempty("sourceServerId")?;
+    let remote_session_id = optional_nonempty("remoteSessionId")?;
+    if remote_session_id.is_some() && workspace_identity.is_none() {
+        return None;
+    }
     Some(TaskRow {
         workspace_path: workspace_path.to_owned(),
         task_id: task_id.to_owned(),
-        workspace_identity: address
-            .get("workspaceIdentity")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        workspace_identity,
+        source_server_id,
+        remote_session_id,
     })
+}
+
+/// **C01**：writer 的 `ZResult<()>` → 三态写出事实（不能把「可能已写」当已写）。
+fn write_fact_for(result: &ZResult<()>) -> super::types::WriteFact {
+    match result {
+        Ok(()) => super::types::WriteFact::Written,
+        // 编码期/容量/就绪类失败发生在 socket 之前，可确证零写。
+        Err(error)
+            if !super::relay::may_have_written(result)
+                || error.is(codes::UNSUPPORTED_PROTOCOL)
+                || error.is(codes::PAYLOAD_TOO_LARGE)
+                || error.is(codes::INVALID_ACTION) =>
+        {
+            super::types::WriteFact::NotWritten
+        }
+        Err(_) => super::types::WriteFact::Unknown,
+    }
 }
 
 /// 出站 actor：全部 seq/messageSeq 分配与 socket 写入的唯一串行点。
@@ -4163,15 +6120,17 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                 guard,
                 reply,
             } => {
+                // 调用方已超时且命令尚未执行：不让过期订阅迟到写出。
+                if reply.is_closed() {
+                    continue;
+                }
                 // 就绪闸在 actor 内、真正写帧前复核：`call` 的预检之后若发生
                 // 并发缺口，这里必须以 `not_ready` 收口且零写（quality I-4）。
                 //
-                // **C01 / R04（第 2 轮 review Blocker）**：带队列期待值时，复核与
-                // 「帧已入 relay 队列」必须在**同一个 `Shared.state` 临界区**内完成。
-                // 入站增量由 `handle_data` 在同一把锁内应用，因此锁内入队之后到达的
-                // 漂移必然晚于本次提交，不可能改变已写帧。无期待值的路径维持原序。
-                let result = match &guard {
-                    Some(guard) if guard.queue_expectation.is_some() => {
+                // 所有依赖会话投影的 RPC 都在实际 writer 前复核，恢复用无守卫帧除外。
+                // 写出事实：确证未写 / 已写 / 未知（不得用 bool 把后两者混为一谈）。
+                let (fact, result) = match &guard {
+                    Some(guard) => {
                         // 复核 + 编码 + relay 入队 + 序号前移全在同一临界区（无 await）。
                         let submitted = {
                             let mut inner = lock(&shared.state);
@@ -4179,43 +6138,28 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                                 Err(ZcodeError::of(codes::NOT_READY))
                             } else {
                                 submit_rpc_frame_locked(
-                                    &shared,
-                                    &mut inner,
-                                    &mut counters,
-                                    &bridge_id,
-                                    id,
-                                    &channel,
-                                    &method,
-                                    args,
-                                    &guard.session_id,
-                                    guard
-                                        .queue_expectation
-                                        .as_ref()
-                                        .expect("guarded arm requires an expectation"),
+                                    &shared, &mut inner, &counters, &bridge_id, id, &channel,
+                                    &method, args, guard,
                                 )
                             }
                         };
-                        submitted
-                    }
-                    Some(guard) => {
-                        let ready = guard_permits_write(&lock(&shared.state), guard);
-                        if ready {
-                            send_rpc_frame(
-                                &shared,
-                                &mut counters,
-                                &bridge_id,
-                                id,
-                                &channel,
-                                &method,
-                                args,
-                            )
-                            .await
-                        } else {
-                            Err(ZcodeError::of(codes::NOT_READY))
+                        match submitted {
+                            Err(error) => (super::types::WriteFact::NotWritten, Err(error)),
+                            Ok((next, writer)) => {
+                                // 同一 actor 串行等待真实 writer，普通帧也不能越过这个结果。
+                                let result =
+                                    writer.await.unwrap_or_else(|_| Err(ZcodeError::offline()));
+                                let fact = write_fact_for(&result);
+                                if fact != super::types::WriteFact::NotWritten {
+                                    // 写出未知也占号，不得复用可能已写的序号。
+                                    counters.insert(bridge_id.clone(), next);
+                                }
+                                (fact, result)
+                            }
                         }
                     }
                     None => {
-                        send_rpc_frame(
+                        let result = send_rpc_frame(
                             &shared,
                             &mut counters,
                             &bridge_id,
@@ -4224,13 +6168,15 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                             &method,
                             args,
                         )
-                        .await
+                        .await;
+                        (write_fact_for(&result), result)
                     }
                 };
-                let _ = reply.send(result);
+                let _ = reply.send((fact, result));
             }
             Command::SendRpcNowait {
                 bridge_id,
+                relay_generation,
                 identity,
                 id,
                 channel,
@@ -4244,6 +6190,7 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                     &mut counters,
                     &bridge_id,
                     &identity,
+                    relay_generation,
                     id,
                     &channel,
                     &method,
@@ -4271,13 +6218,28 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                 .await;
                 let _ = reply.send(result);
             }
-            Command::SendFrame { payload, reply } => {
-                let result = shared.relay.send_data(payload).await;
+            Command::SendFrame {
+                payload,
+                expected_generation,
+                reply,
+            } => {
+                let result = match expected_generation {
+                    Some(generation) => {
+                        shared
+                            .relay
+                            .send_data_with_expected_generation(payload, generation)
+                            .await
+                    }
+                    None => shared.relay.send_data(payload).await,
+                };
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
             }
             Command::Reset => counters.clear(),
+            Command::Retire { bridge_id } => {
+                counters.remove(&bridge_id);
+            }
         }
     }
 }
@@ -4292,41 +6254,28 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
 fn submit_rpc_frame_locked(
     shared: &Arc<Shared>,
     inner: &mut Inner,
-    counters: &mut HashMap<String, SeqCounters>,
+    counters: &HashMap<String, SeqCounters>,
     bridge_id: &str,
     id: u32,
     channel: &str,
     method: &str,
     args: Vec<Value>,
-    session_id: &str,
-    expected: &super::local_queue::types::PriorityQueueExpectation,
-) -> Result<(), ZcodeError> {
-    let identity = inner
+    guard: &RpcGuard,
+) -> ZResult<(SeqCounters, oneshot::Receiver<ZResult<()>>)> {
+    let (identity, relay_generation) = inner
         .bridges
         .get(bridge_id)
-        .map(|bridge| bridge.identity.clone())
+        .map(|bridge| (bridge.identity.clone(), bridge.relay_generation))
         .ok_or_else(stale)?;
     let bytes = encode_call(id, channel, method, args)?;
     let next = counters.get(bridge_id).copied().unwrap_or_default();
-    // **序号欠账**（第 6 轮复审 Major）：被写出前复核拒绝的帧从未发出，但计数器
-    // 在入队时已经前移。对端强制 `seq == previous + 1`，所以下一帧必须**复用**
-    // 被跳过的那个值，而不是继续前进。
-    //
-    // 记 `last_committed = next.seq`（已提交的最大序号），`debt` = 其中末尾
-    // 从未真正发出的帧数。下一个要发出去的序号 = `last_committed - debt + 1`。
-    // 用 `min` 夹住下界，避免历史欠账把序号压到 0 或倒退。
-    let debt = shared.relay.skipped_outbound().map_or(0, |counter| {
-        counter.swap(0, std::sync::atomic::Ordering::SeqCst)
-    }) as u64;
-    let debt = debt.min(next.seq.saturating_sub(1));
-    let seq = next.seq.saturating_sub(debt).saturating_add(1);
-    let message_seq = next.message_seq.saturating_sub(debt).saturating_add(1);
+    let seq = next.seq.saturating_add(1);
+    let message_seq = next.message_seq.saturating_add(1);
     let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
     // **写出前复核**：连接任务在 `send_json` 紧邻之前调用它。入站增量由事件泵
     // 异步应用，只核入队时机会留下「排队期间被漂移穿透」的窗口。
     let recheck_shared = shared.clone();
-    let recheck_session = session_id.to_owned();
-    let recheck_expected = expected.clone();
+    let recheck_guard = guard.clone();
     let recheck_relay = shared.relay.clone();
     let recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
         std::sync::Arc::new(move || {
@@ -4336,20 +6285,18 @@ fn submit_rpc_frame_locked(
             if recheck_relay.has_unapplied_inbound() {
                 return Some("inbound_not_applied");
             }
-            let guard = lock(&recheck_shared.state);
-            let ok = guard.sessions.get(&recheck_session).is_some_and(|entry| {
-                entry.projection.is_ready() && recheck_expected.matches(&entry.projection.view())
-            });
-            (!ok).then_some("queue_identity_changed")
+            let inner = lock(&recheck_shared.state);
+            // **C01**：同一资格判据（代际 + 队列身份 + stop 回合 / send 空闲）
+            // 在真正写 socket 前再核一次；命令层通过之后的回合/交互漂移不得穿透。
+            if !guard_permits_write(&inner, &recheck_guard) {
+                return Some("write_eligibility_changed");
+            }
+            None
         });
-    shared
+    let writer = shared
         .relay
-        .try_send_data_sync_with_recheck(frame, Some(recheck), None)?;
-    // 提交「实际发出去的序号」：即使这一次用欠账把序号压回去了，下一帧也从这里继续。
-    let counter = counters.entry(bridge_id.to_owned()).or_default();
-    counter.seq = seq;
-    counter.message_seq = message_seq;
-    Ok(())
+        .enqueue_guarded_data(relay_generation, frame, recheck)?;
+    Ok((SeqCounters { seq, message_seq }, writer))
 }
 
 async fn send_rpc_frame(
@@ -4361,16 +6308,24 @@ async fn send_rpc_frame(
     method: &str,
     args: Vec<Value>,
 ) -> ZResult<()> {
-    let identity = {
+    let (identity, relay_generation) = {
         let inner = lock(&shared.state);
         inner
             .bridges
             .get(bridge_id)
-            .map(|bridge| bridge.identity.clone())
+            .map(|bridge| (bridge.identity.clone(), bridge.relay_generation))
     }
     .ok_or_else(stale)?;
     emit_rpc_frame(
-        shared, counters, bridge_id, &identity, id, channel, method, args,
+        shared,
+        counters,
+        bridge_id,
+        &identity,
+        relay_generation,
+        id,
+        channel,
+        method,
+        args,
     )
     .await
 }
@@ -4382,17 +6337,22 @@ async fn emit_rpc_frame(
     counters: &mut HashMap<String, SeqCounters>,
     bridge_id: &str,
     identity: &RpcIdentity,
+    relay_generation: Option<u64>,
     id: u32,
     channel: &str,
     method: &str,
     args: Vec<Value>,
 ) -> ZResult<()> {
     let bytes = encode_call(id, channel, method, args)?;
-    let counter = counters.entry(bridge_id.to_owned()).or_default();
-    counter.seq = counter.seq.saturating_add(1);
-    counter.message_seq = counter.message_seq.saturating_add(1);
-    let frame = encode_frame(identity, counter.seq, counter.message_seq, &bytes)?;
-    shared.relay.send_data(frame).await
+    emit_sequenced_frame(
+        shared,
+        counters,
+        bridge_id,
+        identity,
+        relay_generation,
+        &bytes,
+    )
+    .await
 }
 
 async fn send_listen_frame(
@@ -4404,24 +6364,55 @@ async fn send_listen_frame(
     event: &str,
     arg: Value,
 ) -> ZResult<()> {
-    let identity = {
+    let (identity, relay_generation) = {
         let inner = lock(&shared.state);
         inner
             .bridges
             .get(bridge_id)
-            .map(|bridge| bridge.identity.clone())
+            .map(|bridge| (bridge.identity.clone(), bridge.relay_generation))
     }
     .ok_or_else(stale)?;
     let bytes = encode_listen(id, channel, event, arg)?;
-    let counter = counters.entry(bridge_id.to_owned()).or_default();
-    counter.seq = counter.seq.saturating_add(1);
-    counter.message_seq = counter.message_seq.saturating_add(1);
-    let frame = encode_frame(&identity, counter.seq, counter.message_seq, &bytes)?;
-    shared.relay.send_data(frame).await
+    emit_sequenced_frame(
+        shared,
+        counters,
+        bridge_id,
+        &identity,
+        relay_generation,
+        &bytes,
+    )
+    .await
+}
+
+async fn emit_sequenced_frame(
+    shared: &Shared,
+    counters: &mut HashMap<String, SeqCounters>,
+    bridge_id: &str,
+    identity: &RpcIdentity,
+    relay_generation: Option<u64>,
+    bytes: &[u8],
+) -> ZResult<()> {
+    let current = counters.get(bridge_id).copied().unwrap_or_default();
+    let next = SeqCounters {
+        seq: current.seq.saturating_add(1),
+        message_seq: current.message_seq.saturating_add(1),
+    };
+    let frame = encode_frame(identity, next.seq, next.message_seq, bytes)?;
+    let (may_have_written, result) = shared
+        .relay
+        .send_sequenced_data(frame, relay_generation)
+        .await;
+    if may_have_written {
+        counters.insert(bridge_id.to_owned(), next);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    include!("bridge_resync_binding_tests.rs");
+    include!("bridge_c01_gap_ack_tests.rs");
+
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex as StdMutex;
@@ -4482,6 +6473,7 @@ mod tests {
             workspace_key: "/synthetic/c01".to_owned(),
             generation: 7,
             bridge_generation: None,
+            binding_lease: Some("bridge-x".to_owned()),
         };
         let mut entry =
             SessionEntry::new(target.clone(), "bridge-x".to_owned(), 64 * 1024, 64 * 1024);
@@ -4526,15 +6518,76 @@ mod tests {
         let guard = RpcGuard {
             session_id: target.session_id.clone(),
             generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: entry.bridge_id.clone(),
             queue_expectation: Some(Box::new(expectation)),
+            eligibility: Default::default(),
         };
 
         // 守卫按公开代际比较；这里让两者一致，确保唯一变量是队列完整性。
         let mut inner = Inner {
             generation: target.generation,
+            listing_epoch: 1,
             bridges: HashMap::new(),
             sessions: HashMap::new(),
-            workspaces: None,
+            workspaces: Some(WorkspaceCache {
+                generation: target.bridge_generation(),
+                listing_epoch: 1,
+                entries: vec![WorkspaceEntry {
+                    workspace_path: target.workspace_path.clone(),
+                    workspace_identity: target.workspace_identity.clone(),
+                    workspace_key: target.workspace_key.clone(),
+                }],
+                active_key: Some(target.workspace_key.clone()),
+                enum_bridges: BTreeMap::from([(
+                    target.workspace_key.clone(),
+                    EnumBridge {
+                        bridge_id: "enum-c01".to_owned(),
+                        workspace_path: target.workspace_path.clone(),
+                        controller_subscription: Some("controller-c01".to_owned()),
+                        controller_epoch: Some("c01-fixture-epoch".to_owned()),
+                        controller_cursor: Some(0),
+                        controller_subscribing: false,
+                        controller_invalid: false,
+                        controller_attempt: 1,
+                        retired_controller_subscriptions: Default::default(),
+                        retired_controller_bytes: 0,
+                        retired_controller_budget: 64 * 1024,
+                        retired_controller_exhausted: false,
+                        staged_controller: Vec::new(),
+                        staged_controller_bytes: 0,
+                        staged_controller_budget: 64 * 1024,
+                        controller_staging_overflow: false,
+                        subscribed: true,
+                        snapshot_seen: true,
+                        seen_workspace_paths: Default::default(),
+                        seen_workspace_paths_overflow: false,
+                        view_rows: std::collections::BTreeSet::from([TaskRow {
+                            workspace_path: target.workspace_path.clone(),
+                            task_id: target.session_id.clone(),
+                            workspace_identity: target.workspace_identity.clone(),
+                            source_server_id: None,
+                            remote_session_id: None,
+                        }]),
+                        view_serial: 1,
+                        snapshot_misses: 0,
+                        next_subscribe_at: None,
+                    },
+                )]),
+                rows: BTreeMap::from([(
+                    (target.workspace_path.clone(), target.session_id.clone()),
+                    TaskRow {
+                        workspace_path: target.workspace_path.clone(),
+                        task_id: target.session_id.clone(),
+                        workspace_identity: target.workspace_identity.clone(),
+                        source_server_id: None,
+                        remote_session_id: None,
+                    },
+                )]),
+                rows_rejected: 0,
+                quarantined_rows: BTreeMap::new(),
+                next_view_serial: 0,
+            }),
             app_waiters: HashMap::new(),
             next_app_request: 0,
             next_bridge_id: 0,
@@ -4545,6 +6598,12 @@ mod tests {
             interface: crate::services::zcode_control::bridge::ZcodeInterfaceEvidence::default(),
             schema_shape: SchemaShape::default(),
         };
+        inner
+            .bridges
+            .insert(entry.bridge_id.clone(), Bridge::new(&entry.bridge_id, None));
+        inner
+            .bridges
+            .insert("enum-c01".to_owned(), Bridge::new("enum-c01", None));
         inner.sessions.insert(target.session_id.clone(), entry);
         let probe = inner.sessions.get(&target.session_id).expect("entry");
         assert!(
@@ -4598,6 +6657,335 @@ mod tests {
         assert!(
             !guard_permits_write(&inner, &guard),
             "写帧前发现丢条必须零写：这正是命令层复核与真正写帧之间的窗口"
+        );
+    }
+
+    /// **C01 / R04（review Blocker 1）**：最终写帧复核必须沿用命令层初检的
+    /// 「唯一 primaryTurn」排他谓词——初检后新增第二个活动工作、即使原目标仍在，
+    /// 也不得凭旧绑定发出 stop。
+    #[test]
+    fn c01_write_guard_requires_unique_primary_turn_after_drift() {
+        let target = BoundTarget {
+            session_id: "sess_c01_unique".to_owned(),
+            workspace_path: "/synthetic/c01-unique".to_owned(),
+            workspace_identity: None,
+            workspace_key: "/synthetic/c01-unique".to_owned(),
+            generation: 7,
+            bridge_generation: None,
+            binding_lease: Some("bridge-y".to_owned()),
+        };
+        let mut entry =
+            SessionEntry::new(target.clone(), "bridge-y".to_owned(), 64 * 1024, 64 * 1024);
+        entry.projection.activate("sub-c01-unique");
+        let snapshot = |seq: u64, works: Value| {
+            json!({
+                "topic": format!("{CONVERSATION_TOPIC_PREFIX}{}", target.session_id),
+                "subscriptionId": "sub-c01-unique",
+                "toSeq": seq,
+                "payload": {
+                    "kind": "snapshot",
+                    "snapshot": {
+                        "protocolVersion": 1,
+                        "sessionId": target.session_id,
+                        "logEpoch": "c01-unique-epoch",
+                        "seq": seq,
+                        "revision": seq,
+                        "control": {"activeWorks": works},
+                        "pendingInteractions": [],
+                        "inputRouting": {"mode": "startNow"},
+                        "queue": {"items": [], "autoDrain": false}
+                    }
+                }
+            })
+        };
+        entry
+            .projection
+            .apply(
+                7,
+                snapshot(
+                    1,
+                    json!([{"kind": "primaryTurn", "foregroundExecutionId": "E-1"}]),
+                ),
+            )
+            .expect("唯一目标快照必须被应用");
+
+        let guard = RpcGuard {
+            session_id: target.session_id.clone(),
+            generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: entry.bridge_id.clone(),
+            queue_expectation: None,
+            eligibility: crate::services::zcode_control::types::WriteEligibility {
+                expected_foreground_execution_id: Some("E-1".to_owned()),
+                requires_idle_input: false,
+                deadline: None,
+            },
+        };
+        let mut inner = Inner {
+            generation: target.generation,
+            listing_epoch: 1,
+            bridges: HashMap::new(),
+            sessions: HashMap::new(),
+            // C01 守卫要求写前索引确认（生产语义）：夹具给一份完整单视图索引，
+            // 让本测试只验证 pending 判定，而不是在无索引时先被拒。
+            workspaces: Some(WorkspaceCache {
+                generation: target.bridge_generation(),
+                listing_epoch: 1,
+                entries: vec![WorkspaceEntry {
+                    workspace_path: target.workspace_path.clone(),
+                    workspace_identity: None,
+                    workspace_key: target.workspace_key.clone(),
+                }],
+                active_key: Some(target.workspace_key.clone()),
+                enum_bridges: BTreeMap::from([(
+                    target.workspace_key.clone(),
+                    EnumBridge {
+                        bridge_id: "enum-c01".to_owned(),
+                        workspace_path: target.workspace_path.clone(),
+                        controller_subscription: Some("controller-c01".to_owned()),
+                        controller_epoch: Some("c01-fixture-epoch".to_owned()),
+                        controller_cursor: Some(0),
+                        controller_subscribing: false,
+                        controller_invalid: false,
+                        controller_attempt: 1,
+                        retired_controller_subscriptions: Default::default(),
+                        retired_controller_bytes: 0,
+                        retired_controller_budget: 64 * 1024,
+                        retired_controller_exhausted: false,
+                        staged_controller: Vec::new(),
+                        staged_controller_bytes: 0,
+                        staged_controller_budget: 64 * 1024,
+                        controller_staging_overflow: false,
+                        subscribed: true,
+                        snapshot_seen: true,
+                        seen_workspace_paths: Default::default(),
+                        seen_workspace_paths_overflow: false,
+                        view_rows: std::collections::BTreeSet::from([TaskRow {
+                            workspace_path: target.workspace_path.clone(),
+                            task_id: target.session_id.clone(),
+                            workspace_identity: target.workspace_identity.clone(),
+                            source_server_id: None,
+                            remote_session_id: None,
+                        }]),
+                        view_serial: 1,
+                        snapshot_misses: 0,
+                        next_subscribe_at: None,
+                    },
+                )]),
+                rows: BTreeMap::from([(
+                    (target.workspace_path.clone(), target.session_id.clone()),
+                    TaskRow {
+                        workspace_path: target.workspace_path.clone(),
+                        task_id: target.session_id.clone(),
+                        workspace_identity: None,
+                        source_server_id: None,
+                        remote_session_id: None,
+                    },
+                )]),
+                rows_rejected: 0,
+                quarantined_rows: BTreeMap::new(),
+                next_view_serial: 0,
+            }),
+            app_waiters: HashMap::new(),
+            next_app_request: 0,
+            next_bridge_id: 0,
+            enum_notify: Arc::new(Notify::new()),
+            hello_known: true,
+            schema_known: true,
+            protocol_version: Some(1),
+            interface: crate::services::zcode_control::bridge::ZcodeInterfaceEvidence::default(),
+            schema_shape: SchemaShape::default(),
+        };
+        inner
+            .bridges
+            .insert(entry.bridge_id.clone(), Bridge::new(&entry.bridge_id, None));
+        inner
+            .bridges
+            .insert("enum-c01".to_owned(), Bridge::new("enum-c01", None));
+        inner.sessions.insert(target.session_id.clone(), entry);
+        assert!(
+            guard_permits_write(&inner, &guard),
+            "初检通过的唯一 primaryTurn 应放行写帧"
+        );
+
+        // 初检后、写帧前新增第二个活动工作（原目标仍在场）。
+        inner
+            .sessions
+            .get_mut(&target.session_id)
+            .expect("entry")
+            .projection
+            .apply(
+                7,
+                snapshot(
+                    2,
+                    json!([
+                        {"kind": "primaryTurn", "foregroundExecutionId": "E-1"},
+                        {"kind": "primaryTurn", "foregroundExecutionId": "E-2"}
+                    ]),
+                ),
+            )
+            .expect("第二活动工作快照必须被应用");
+        assert!(
+            !guard_permits_write(&inner, &guard),
+            "目标不再唯一时必须零帧：不得只凭 any() 认定原回合仍在"
+        );
+    }
+
+    fn c01_idle_guard_with_pending(cards: Vec<Value>) -> (Inner, RpcGuard) {
+        let target = BoundTarget {
+            session_id: "sess-c01-raw-pending".into(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            workspace_key: "/synthetic".into(),
+            generation: 7,
+            bridge_generation: None,
+            binding_lease: Some("bridge-raw".into()),
+        };
+        let mut entry =
+            SessionEntry::new(target.clone(), "bridge-raw".into(), 64 * 1024, 64 * 1024);
+        entry.projection.activate("sub-raw");
+        entry.projection.apply(7, json!({
+            "topic": format!("{CONVERSATION_TOPIC_PREFIX}{}", target.session_id),
+            "subscriptionId": "sub-raw", "toSeq": 1,
+            "payload": {"kind": "snapshot", "snapshot": {
+                "protocolVersion": 1, "sessionId": target.session_id, "logEpoch": "raw-epoch",
+                "seq": 1, "revision": 1, "control": {"activeWorks": []},
+                "pendingInteractions": cards, "inputRouting": {"mode": "startNow"},
+                "queue": {"items": [], "autoDrain": true}
+            }}
+        })).expect("快照必须被应用");
+        let guard = RpcGuard {
+            session_id: target.session_id.clone(),
+            generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: entry.bridge_id.clone(),
+            queue_expectation: None,
+            eligibility: super::super::types::WriteEligibility {
+                expected_foreground_execution_id: None,
+                requires_idle_input: true,
+                deadline: None,
+            },
+        };
+        let mut inner = Inner {
+            generation: target.generation,
+            listing_epoch: 1,
+            bridges: HashMap::new(),
+            sessions: HashMap::new(),
+            // C01 守卫要求写前索引确认（生产语义）：夹具给一份完整单视图索引，
+            // 让本测试只验证 pending 判定，而不是在无索引时先被拒。
+            workspaces: Some(WorkspaceCache {
+                generation: target.bridge_generation(),
+                listing_epoch: 1,
+                entries: vec![WorkspaceEntry {
+                    workspace_path: target.workspace_path.clone(),
+                    workspace_identity: None,
+                    workspace_key: target.workspace_key.clone(),
+                }],
+                active_key: Some(target.workspace_key.clone()),
+                enum_bridges: BTreeMap::from([(
+                    target.workspace_key.clone(),
+                    EnumBridge {
+                        bridge_id: "enum-c01".to_owned(),
+                        workspace_path: target.workspace_path.clone(),
+                        controller_subscription: Some("controller-c01".to_owned()),
+                        controller_epoch: Some("c01-fixture-epoch".to_owned()),
+                        controller_cursor: Some(0),
+                        controller_subscribing: false,
+                        controller_invalid: false,
+                        controller_attempt: 1,
+                        retired_controller_subscriptions: Default::default(),
+                        retired_controller_bytes: 0,
+                        retired_controller_budget: 64 * 1024,
+                        retired_controller_exhausted: false,
+                        staged_controller: Vec::new(),
+                        staged_controller_bytes: 0,
+                        staged_controller_budget: 64 * 1024,
+                        controller_staging_overflow: false,
+                        subscribed: true,
+                        snapshot_seen: true,
+                        seen_workspace_paths: Default::default(),
+                        seen_workspace_paths_overflow: false,
+                        view_rows: std::collections::BTreeSet::from([TaskRow {
+                            workspace_path: target.workspace_path.clone(),
+                            task_id: target.session_id.clone(),
+                            workspace_identity: target.workspace_identity.clone(),
+                            source_server_id: None,
+                            remote_session_id: None,
+                        }]),
+                        view_serial: 1,
+                        snapshot_misses: 0,
+                        next_subscribe_at: None,
+                    },
+                )]),
+                rows: BTreeMap::from([(
+                    (target.workspace_path.clone(), target.session_id.clone()),
+                    TaskRow {
+                        workspace_path: target.workspace_path.clone(),
+                        task_id: target.session_id.clone(),
+                        workspace_identity: None,
+                        source_server_id: None,
+                        remote_session_id: None,
+                    },
+                )]),
+                rows_rejected: 0,
+                quarantined_rows: BTreeMap::new(),
+                next_view_serial: 0,
+            }),
+            app_waiters: HashMap::new(),
+            next_app_request: 0,
+            next_bridge_id: 0,
+            enum_notify: Arc::new(Notify::new()),
+            hello_known: true,
+            schema_known: true,
+            protocol_version: Some(1),
+            interface: ZcodeInterfaceEvidence::default(),
+            schema_shape: SchemaShape::default(),
+        };
+        inner
+            .bridges
+            .insert(entry.bridge_id.clone(), Bridge::new(&entry.bridge_id, None));
+        inner
+            .bridges
+            .insert("enum-c01".to_owned(), Bridge::new("enum-c01", None));
+        inner.sessions.insert(target.session_id, entry);
+        (inner, guard)
+    }
+
+    #[test]
+    fn c01_idle_write_guard_blocks_locally_consumed_but_host_pending() {
+        let (empty_inner, empty_guard) = c01_idle_guard_with_pending(vec![]);
+        assert!(
+            guard_permits_write(&empty_inner, &empty_guard),
+            "空闲基线必须允许写入"
+        );
+        let (mut inner, guard) =
+            c01_idle_guard_with_pending(vec![ask_user_question_card("raw-card")]);
+        let entry = inner.sessions.get_mut(&guard.session_id).unwrap();
+        assert_eq!(entry.projection.view().pending.len(), 1);
+        entry
+            .projection
+            .pending_book_mut()
+            .mark_resolved_local("raw-card");
+        assert!(entry.projection.view().pending.is_empty());
+        assert!(entry.projection.pending_book().host_has_pending("raw-card"));
+        assert!(
+            !guard_permits_write(&inner, &guard),
+            "宿主仍有卡时即使本地消费也不得发送"
+        );
+    }
+
+    #[test]
+    fn c01_idle_write_guard_blocks_unparseable_host_pending() {
+        let (inner, guard) = c01_idle_guard_with_pending(vec![
+            json!({"interactionId":"raw-unknown", "kind":"futureKind", "payload":{"kind":"futureKind"}}),
+        ]);
+        let entry = inner.sessions.get(&guard.session_id).unwrap();
+        assert!(entry.projection.is_ready());
+        assert!(entry.projection.view().pending.is_empty());
+        assert!(entry.projection.pending_book().invalid_pending_skipped() > 0);
+        assert!(
+            !guard_permits_write(&inner, &guard),
+            "宿主存在无法解析的卡时不得当作空闲"
         );
     }
 
@@ -4723,7 +7111,10 @@ mod tests {
         ready_extra_generation: bool,
         hello_protocol: u64,
         refuse_open: bool,
+        refuse_workspace_key: Option<String>,
         controller_snapshot: bool,
+        /// 测试相互独立的工作区覆盖范围。
+        controller_workspace_scoped: bool,
         /// 从第 N 次 controller 订阅起才下发快照（收帧窗错过用例）。
         controller_snapshot_from_attempt: u32,
         /// 同一枚举桥第 2 次 controller 订阅时返回的（全量）任务行。
@@ -4764,7 +7155,9 @@ mod tests {
                 ready_extra_generation: false,
                 hello_protocol: V4_WIRE_PROTOCOL_VERSION,
                 refuse_open: false,
+                refuse_workspace_key: None,
                 controller_snapshot: true,
+                controller_workspace_scoped: false,
                 controller_snapshot_from_attempt: 1,
                 controller_resubscribe_tasks: None,
                 conversation_snapshot: None,
@@ -4797,6 +7190,7 @@ mod tests {
         controller_rows_by_bridge: HashMap<String, Vec<String>>,
         /// bridge → workspacePath（fake 的 workspace 作用域过滤依据）。
         bridge_workspace: HashMap<String, String>,
+        bridge_workspace_key: HashMap<String, String>,
         /// 每桥物理 seq/messageSeq 单调校验（fake 自己验证出站帧）。
         last_wire: HashMap<String, (u64, u64)>,
         order_faults: u64,
@@ -4875,6 +7269,22 @@ mod tests {
                 .get(bridge)
                 .cloned()
                 .unwrap_or_default()
+        }
+
+        fn enum_bridge_for_workspace_key(&self, key: &str) -> String {
+            let ids = self.enum_bridge_ids();
+            let inner = self.inner.lock().expect("peer lock");
+            let matches: Vec<_> = ids
+                .into_iter()
+                .filter(|id| {
+                    inner
+                        .bridge_workspace_key
+                        .get(id)
+                        .is_some_and(|value| value == key)
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "workspace 必须对应唯一枚举桥");
+            matches.into_iter().next().unwrap()
         }
 
         fn enum_bridge_ids(&self) -> Vec<String> {
@@ -4994,7 +7404,11 @@ mod tests {
 
         fn respond_open(&self, inner: &mut PeerInner, payload: &Value, out: &mut Vec<Value>) {
             let request_id = payload.get("requestId").cloned().unwrap_or(Value::Null);
-            if self.config.refuse_open {
+            if self.config.refuse_open
+                || self.config.refuse_workspace_key.as_deref()
+                    == payload.get("workspaceKey").and_then(Value::as_str)
+                    && self.config.refuse_workspace_key.is_some()
+            {
                 out.push(json!({
                     "zcode_type": WORKSPACE_BRIDGE_ERROR,
                     "requestId": request_id,
@@ -5013,6 +7427,9 @@ mod tests {
                 .get("workspaceKey")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            inner
+                .bridge_workspace_key
+                .insert(requested.to_owned(), workspace_key.to_owned());
             if let Some(path) = self
                 .config
                 .workspaces
@@ -5181,22 +7598,23 @@ mod tests {
                                 } else {
                                     &self.config.tasks
                                 };
-                                // workspace 作用域过滤：只下发该桥所属 workspace 的行。
-                                let workspace_path = inner
-                                    .bridge_workspace
-                                    .get(&bridge)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let rows: Vec<Value> = source
-                                    .iter()
-                                    .filter(|row| {
-                                        row.get("address")
-                                            .and_then(|address| address.get("workspacePath"))
-                                            .and_then(Value::as_str)
-                                            == Some(workspace_path.as_str())
-                                    })
-                                    .cloned()
-                                    .collect();
+                                // C01 官方模型：WindowController 是**窗口级全局视图**——
+                                // 每个订阅都收到同一份全窗口任务集，不能按 workspace
+                                // 过滤（按 workspace 分发只是历史假体假设）。
+                                let rows: Vec<Value> = if self.config.controller_workspace_scoped {
+                                    let workspace = inner.bridge_workspace.get(&bridge);
+                                    source
+                                        .iter()
+                                        .filter(|row| {
+                                            row.pointer("/address/workspacePath")
+                                                .and_then(Value::as_str)
+                                                == workspace.map(String::as_str)
+                                        })
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    source.clone()
+                                };
                                 inner.controller_rows_by_bridge.insert(
                                     bridge.clone(),
                                     rows.iter()
@@ -5382,6 +7800,31 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn enqueue_guarded_data(
+            &self,
+            _generation: Option<u64>,
+            payload: Value,
+            recheck: Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
+        ) -> ZResult<tokio::sync::oneshot::Receiver<ZResult<()>>> {
+            let manager = self
+                .manager
+                .lock()
+                .unwrap()
+                .upgrade()
+                .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+            let relay = manager.shared.relay.clone();
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = if recheck().is_some() {
+                    Err(ZcodeError::of(codes::NOT_READY))
+                } else {
+                    relay.send_data(payload).await
+                };
+                let _ = reply.send(result);
+            });
+            Ok(receiver)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -5402,9 +7845,18 @@ mod tests {
     }
 
     fn task_row(path: &str, task_id: &str, title: &str) -> Value {
+        // C01：对齐官方固定 SHA 的严格行 schema（address/meta 必填字段与
+        // membership/sourceAvailability/liveStatus 外层）。
         json!({
             "address": {"workspacePath": path, "taskId": task_id},
-            "meta": {"title": title, "taskId": task_id, "workspacePath": path}
+            "meta": {
+                "title": title, "taskId": task_id, "workspacePath": path,
+                "traceId": format!("trace-{task_id}"),
+                "createdAt": 1_u64, "updatedAt": 1_u64, "mode": "default"
+            },
+            "membership": {"pinned": false, "archived": false, "active": true},
+            "sourceAvailability": "online",
+            "liveStatus": "idle"
         })
     }
 
@@ -5641,6 +8093,154 @@ mod tests {
         assert!(manager.bind_current(&key(SESSION_A)).await.is_err());
         assert_eq!(app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len(), opens);
     }
+    async fn c01_cached_binding_index_drift(case: &str) {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_A, SESSION_A, "A")],
+            silent_methods_from_call: vec![(CONTROLLER_SUBSCRIBE_METHOD.to_owned(), 3)],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("完整唯一索引应能绑定 A");
+        let (bridge, sub) = {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert!(cache.rows_ready());
+            assert_eq!(
+                cache
+                    .rows
+                    .values()
+                    .filter(|row| row.task_id == SESSION_A)
+                    .count(),
+                1
+            );
+            let path = if case == "duplicate" { WS_B } else { WS_A };
+            let controller = cache
+                .enum_bridges
+                .values()
+                .find(|item| item.workspace_path == path)
+                .unwrap();
+            (
+                controller.bridge_id.clone(),
+                controller.controller_subscription.clone().unwrap(),
+            )
+        };
+        if case == "missing" {
+            assert!(manager
+                .on_data(json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge}))
+                .await
+                .is_err());
+        } else {
+            let delta = if case == "removed" {
+                json!({"op":"task.removed","address":{"workspacePath":WS_A,"taskId":SESSION_A}})
+            } else {
+                json!({"op":"task.upserted","task":task_row(WS_B, SESSION_A, "duplicate")})
+            };
+            // delta 游标必须从该桥当前水位连续推进。
+            let cursor = {
+                let inner = lock(&manager.shared.state);
+                inner
+                    .workspaces
+                    .as_ref()
+                    .and_then(|cache| {
+                        cache
+                            .enum_bridges
+                            .values()
+                            .find(|item| item.bridge_id == bridge)
+                    })
+                    .and_then(|item| item.controller_cursor)
+                    .unwrap_or(1)
+            };
+            let _frame = json!({"topic":CONTROLLER_TASKS_INDEX_TOPIC,"subscriptionId":sub,"logEpoch":"synthetic-epoch","fromSeq":cursor,"toSeq":cursor + 1,"payload":{"kind":"deltas","deltas":[delta]}});
+            // C01 窗口级全局视图：行从窗口索引消失必须对所有订阅可见——
+            // 逐步向每条已订阅桥投递同一条合法 delta（各自游标连续）。
+            let peers: Vec<(String, String, u64)> = {
+                let inner = lock(&manager.shared.state);
+                inner
+                    .workspaces
+                    .as_ref()
+                    .unwrap()
+                    .enum_bridges
+                    .values()
+                    .filter_map(|item| {
+                        Some((
+                            item.bridge_id.clone(),
+                            item.controller_subscription.clone()?,
+                            item.controller_cursor?,
+                        ))
+                    })
+                    .collect()
+            };
+            for (bridge_id, subscription, cursor) in peers {
+                let frame = json!({"topic":CONTROLLER_TASKS_INDEX_TOPIC,"subscriptionId":subscription,"logEpoch":"synthetic-epoch","fromSeq":cursor,"toSeq":cursor + 1,"payload":{"kind":"deltas","deltas":[delta.clone()]}});
+                lock(&manager.shared.state).handle_controller_frame(&bridge_id, &frame);
+            }
+        }
+        assert!(
+            manager.cached_target(&key(SESSION_A)).is_ok(),
+            "必须保留旧缓存以测试普通 bind"
+        );
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            // C01：真值是各桥 view_rows 的并集（cache.rows 仅诊断投影）。
+            let count = cache
+                .all_rows()
+                .into_iter()
+                .filter(|row| row.task_id == SESSION_A)
+                .count();
+            match case {
+                "missing" => assert!(!cache.rows_ready()),
+                "removed" => {
+                    assert!(cache.rows_ready());
+                    assert_eq!(count, 0);
+                }
+                "duplicate" => {
+                    assert!(cache.rows_ready());
+                    assert_eq!(count, 2);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let result = manager.bind(&key(SESSION_A)).await;
+        let error = result.expect_err("当前索引漂移后普通 bind 不得返回旧缓存");
+        if case == "duplicate" {
+            assert!(error.is(codes::TARGET_AMBIGUOUS));
+        } else {
+            // 目标已从窗口索引消失：NOT_READY（索引待刷新）与 NO_SESSION
+            // （该会话确实不在索引）都是保守拒绝，不得回退旧缓存绑定。
+            assert!(
+                error.is(codes::NOT_READY) || error.is(codes::NO_SESSION),
+                "索引漂移后必须拒绝旧缓存: {error:?}"
+            );
+        }
+        assert!(
+            command_frames(&peer, AGENT_SEND_COMMAND_METHOD).is_empty(),
+            "不得发送 stop 或 send 命令"
+        );
+    }
+
+    #[tokio::test]
+    async fn c01_cached_bind_rejects_missing_controller_snapshot() {
+        c01_cached_binding_index_drift("missing").await;
+    }
+
+    #[tokio::test]
+    async fn c01_cached_bind_rejects_removed_target() {
+        c01_cached_binding_index_drift("removed").await;
+    }
+
+    #[tokio::test]
+    async fn c01_cached_bind_rejects_duplicate_across_workspaces() {
+        c01_cached_binding_index_drift("duplicate").await;
+    }
+
     #[tokio::test]
     async fn queue_binding_rejects_session_rebind_during_fresh_listing() {
         let (manager, peer) = manager_with(basic_config()).await;
@@ -5684,14 +8284,22 @@ mod tests {
                 entry.controller_subscription.clone().unwrap(),
             )
         };
-        let update = |delta: Value| json!({"topic":CONTROLLER_TASKS_INDEX_TOPIC,"subscriptionId":sub,"payload":{"kind":"deltas","deltas":[delta]}});
+        let cursor = std::cell::Cell::new(1_u64);
+        let update = |deltas: Vec<Value>| {
+            let from = cursor.get();
+            cursor.set(from + 1);
+            json!({"topic":CONTROLLER_TASKS_INDEX_TOPIC,"subscriptionId":sub,
+            "logEpoch":"synthetic-epoch","fromSeq":from,"toSeq":from + 1,"sentAt":0,
+            "payload":{"kind":"deltas","deltas":deltas}})
+        };
         {
             let mut inner = lock(&manager.shared.state);
             let mut changed = task_row(WS_A, SESSION_A, "changed");
             changed["address"]["workspaceIdentity"] = json!("new-identity");
+            changed["meta"]["workspaceIdentity"] = json!("new-identity");
             inner.handle_controller_frame(
                 &bridge,
-                &update(json!({"op":"task.upserted","task":changed})),
+                &update(vec![json!({"op":"task.removed","address":{"workspacePath":WS_A,"taskId":SESSION_A}}), json!({"op":"task.upserted","task":changed})]),
             );
         }
         assert!(
@@ -5702,7 +8310,7 @@ mod tests {
             let mut inner = lock(&manager.shared.state);
             inner.handle_controller_frame(
                 &bridge,
-                &update(json!({"op":"task.upserted","task":task_row(WS_A,SESSION_A,"restored")})),
+                &update(vec![json!({"op":"task.removed","address":{"workspacePath":WS_A,"taskId":SESSION_A,"workspaceIdentity":"new-identity"}}), json!({"op":"task.upserted","task":task_row(WS_A,SESSION_A,"restored")})]),
             );
         }
         assert_eq!(
@@ -5710,8 +8318,30 @@ mod tests {
             original
         );
         {
-            let mut inner = lock(&manager.shared.state);
-            inner.handle_controller_frame(&bridge,&update(json!({"op":"task.removed","address":{"workspacePath":WS_A,"taskId":SESSION_A}})));
+            // 窗口级全局视图：同一变更会投递到每条订阅；夹具逐桥注入同一 delta。
+            let subscriptions: Vec<(String, String, u64)> = {
+                let inner = lock(&manager.shared.state);
+                inner
+                    .workspaces
+                    .as_ref()
+                    .unwrap()
+                    .enum_bridges
+                    .values()
+                    .filter_map(|item| {
+                        Some((
+                            item.bridge_id.clone(),
+                            item.controller_subscription.clone()?,
+                            item.controller_cursor.unwrap_or(1),
+                        ))
+                    })
+                    .collect()
+            };
+            for (bridge_id, subscription, cursor) in subscriptions {
+                let frame = json!({"topic":CONTROLLER_TASKS_INDEX_TOPIC,"subscriptionId":subscription,
+                    "logEpoch":"synthetic-epoch","fromSeq":cursor,"toSeq":cursor + 1,"sentAt":0,
+                    "payload":{"kind":"deltas","deltas":[json!({"op":"task.removed","address":{"workspacePath":WS_A,"taskId":SESSION_A}})]}});
+                lock(&manager.shared.state).handle_controller_frame(&bridge_id, &frame);
+            }
         }
         assert!(
             manager.bind_current(&key(SESSION_A)).await.is_err(),
@@ -5944,6 +8574,113 @@ mod tests {
         assert!(!evidence.hello_known);
         assert_eq!(evidence.protocol_version, None);
         assert!(!evidence.schema_known);
+    }
+
+    async fn assert_failed_hello_attempt_does_not_publish(method: &str) {
+        let mut config = single_workspace_config();
+        config.tasks.push(task_row(WS_A, SESSION_B, "second"));
+        config.silent_methods.push(method.to_owned());
+        let (manager, peer) = manager_with(config).await;
+        let worker = manager.clone();
+        let first = tokio::spawn(async move { worker.bind(&key(SESSION_A)).await });
+        wait_until(|| !peer.request_ids(method).is_empty(), "等待失败握手步骤").await;
+        let first_result = first.await.unwrap();
+        let evidence_after_failure = manager.host_evidence();
+        let hello_keys_after_failure = lock(&manager.shared.state).schema_shape.hello_keys.clone();
+
+        let worker = manager.clone();
+        let second = tokio::spawn(async move { worker.bind(&key(SESSION_B)).await });
+        wait_until(
+            || peer.request_ids(method).len() == 2,
+            "等待另一会话握手步骤",
+        )
+        .await;
+        let bridge = peer.session_bridge_id(SESSION_B);
+        let request = peer.last_request_id(method).unwrap();
+        let response = if method == AGENT_CLIENT_HELLO_METHOD {
+            Value::Null
+        } else {
+            json!({"ack": {"subscriptionId": "second-session-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}})
+        };
+        peer.inject_response(&bridge, request, &response).await;
+        let second_result = tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(first_result.is_err(), "未应答的握手步骤必须失败");
+        assert!(second_result.is_ok(), "另一会话应能正常提交");
+        assert!(
+            !evidence_after_failure.hello_known,
+            "失败会话不得发布 hello"
+        );
+        assert_eq!(evidence_after_failure.protocol_version, None);
+        assert_eq!(
+            evidence_after_failure.interface,
+            ZcodeInterfaceEvidence::default()
+        );
+        assert!(
+            hello_keys_after_failure.is_none(),
+            "失败会话不得占据 hello 键集"
+        );
+        assert!(evidence_after_failure.schema_fingerprint.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_client_hello_does_not_publish_session_evidence() {
+        assert_failed_hello_attempt_does_not_publish(AGENT_CLIENT_HELLO_METHOD).await;
+    }
+
+    #[tokio::test]
+    async fn failed_conversation_subscribe_does_not_publish_session_evidence() {
+        assert_failed_hello_attempt_does_not_publish(AGENT_SUBSCRIBE_CONVERSATION_METHOD).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_matching_snapshot_does_not_claim_schema_fingerprint() {
+        let mut invalid = conversation_snapshot(SESSION_A, 2, Vec::new());
+        invalid["sessionId"] = json!(SESSION_B);
+        invalid["invalidOnlyKey"] = json!(true);
+        let config = PeerConfig {
+            conversation_snapshot: Some(invalid),
+            ..single_workspace_config()
+        };
+        let (manager, _peer) = manager_with(config).await;
+        manager.bind(&key(SESSION_A)).await.expect("订阅 ACK 成功");
+        let after_invalid = manager.host_evidence();
+        let (after_valid, expected) = {
+            let mut inner = lock(&manager.shared.state);
+            let subscription = inner
+                .sessions
+                .get(SESSION_A)
+                .unwrap()
+                .projection
+                .subscription_id()
+                .unwrap()
+                .to_owned();
+            let valid = conversation_snapshot(SESSION_A, 3, Vec::new());
+            let mut expected = SchemaShape {
+                hello_keys: inner.schema_shape.hello_keys.clone(),
+                ..Default::default()
+            };
+            expected.observe_snapshot(&valid);
+            inner.handle_conversation_frame(
+                SESSION_A,
+                test_wire(
+                    &format!("{CONVERSATION_TOPIC_PREFIX}{SESSION_A}"),
+                    &subscription,
+                    json!({"kind": "snapshot", "snapshot": valid}),
+                ),
+            );
+            (inner.schema_shape.fingerprint(), expected.fingerprint())
+        };
+        assert!(!after_invalid.schema_known, "无效快照不得被应用");
+        assert!(
+            after_invalid.schema_fingerprint.is_none(),
+            "无效快照不得占据指纹"
+        );
+        assert!(expected.is_some());
+        assert_eq!(after_valid, expected, "后续有效快照应建立自身指纹");
     }
 
     /// 坏快照（CRC 故障）不算 schema 已识别：hello 已过但 schema_known 仍为 false。
@@ -6773,6 +9510,95 @@ mod tests {
         assert_eq!(stats.resyncs, 0);
     }
 
+    /// 首片已应用但逻辑帧尚未重组时，不得使用上一份 ready 投影写帧。
+    #[tokio::test]
+    async fn c01_incomplete_physical_fragment_blocks_write_until_reassembled() {
+        let (manager, peer) = manager_with(basic_config()).await;
+        let target = manager.bind(&key(SESSION_A)).await.unwrap();
+        assert!(manager.session(&target).await.unwrap().ready);
+        let bridge = peer.session_bridge_id(SESSION_A);
+        let listen = peer.listen_id(&bridge);
+        let topic = format!("{CONVERSATION_TOPIC_PREFIX}{SESSION_A}");
+        // 激活订阅 ID 以本地投影为准（bind 可能经历重订阅，计数不一定是 1）。
+        let sub_owned = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .sessions
+                .get(SESSION_A)
+                .and_then(|entry| entry.projection.subscription_id().map(str::to_owned))
+                .expect("active conversation subscription")
+        };
+        let _sub: &str = sub_owned.as_str();
+        let wire = test_wire(
+            &topic,
+            "conv-sub-synthetic-1",
+            json!({
+                "kind": "snapshot", "snapshot": conversation_snapshot(SESSION_A, 42, Vec::new())
+            }),
+        );
+        let channel = channel_message(json!([RESPONSE_TYPE_EVENT_FIRE, listen]), &wire);
+        let split = channel.len() / 2;
+        let (seq_base, message_seq) = {
+            let inner = lock(&manager.shared.state);
+            let state = inner.bridges.get(&bridge).unwrap();
+            (state.last_seq.unwrap_or(0), state.last_message_seq + 1)
+        };
+        let template = encode_frame(
+            &RpcIdentity::new(&bridge),
+            seq_base + 1,
+            message_seq,
+            &channel,
+        )
+        .unwrap();
+        let fragments: Vec<_> = [&channel[..split], &channel[split..]]
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                let mut payload = template.clone();
+                payload["seq"] = json!(seq_base + 1 + index as u64);
+                payload["fragmentIndex"] = json!(index);
+                payload["fragmentCount"] = json!(2);
+                payload["messageBytes"] = json!(channel.len());
+                payload["checksum"]["value"] = json!(crc32_hex(&channel));
+                payload["dataBase64"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(chunk));
+                payload
+            })
+            .collect();
+        manager
+            .on_data(fragments[0].clone())
+            .await
+            .expect("首片可接收");
+        let writes = || {
+            channel_frames(&peer)
+                .iter()
+                .filter(|frame| frame.method.as_deref() == Some("c01FragmentWrite"))
+                .count()
+        };
+        let before = writes();
+        let result = manager
+            .call(&target, AGENT_CHANNEL, "c01FragmentWrite", vec![])
+            .await;
+        assert!(result.is_err(), "半帧期间不得写：{result:?}");
+        assert_eq!(writes(), before, "半帧期间必须零帧");
+        manager
+            .on_data(fragments[1].clone())
+            .await
+            .expect("末片可重组");
+        assert!(manager.peek_view(SESSION_A).unwrap().ready);
+        // 手工注入分片绕过假宿主发帧器，推进其水位以免后续 ACK 被误判为旧帧。
+        {
+            let mut inner = peer.inner.lock().unwrap();
+            inner.seq.insert(bridge.clone(), seq_base + 2);
+            inner.message_seq.insert(bridge.clone(), message_seq);
+        }
+        manager
+            .call(&target, AGENT_CHANNEL, "c01FragmentWrite", vec![])
+            .await
+            .expect("重组后写恢复");
+        assert_eq!(writes(), before + 1);
+    }
+
     /// 物理层回归（复审 #1）：同一条逻辑消息的所有物理分片共享 `messageSeq`，
     /// 只有物理 `seq` 逐片递增。旧实现把「`messageSeq` 不大于水位」整帧丢弃，
     /// 且首片到达就推进水位 → 第二片起被误判为重复，整条消息永远无法重组。
@@ -7028,6 +9854,96 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
+    async fn c01_complete_empty_snapshot_releases_same_epoch_quarantine() {
+        let config = PeerConfig {
+            workspaces: vec![workspace_entry(WS_A, Some("ws-a-identity"), "A")],
+            tasks: vec![task_row(WS_A, SESSION_A, "hi")],
+            controller_resubscribe_tasks: Some(vec![]),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager.bind(&key(SESSION_A)).await.unwrap();
+        let bridge = peer.enum_bridge_ids()[0].clone();
+        assert!(manager
+            .on_data(json!({"zcode_type":"rpc-frame", "bridgeSessionId":bridge}))
+            .await
+            .is_err());
+        assert!(!lock(&manager.shared.state)
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .quarantined_rows
+            .is_empty());
+        let rows = manager.shared.load_tasks(1).await.unwrap();
+        assert!(rows.is_empty());
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        assert!(
+            cache.quarantined_rows.is_empty(),
+            "同范围同 epoch 的完整空快照必须解除隔离"
+        );
+        assert!(cache
+            .confirmed_row(SESSION_A)
+            .unwrap_err()
+            .is(codes::NO_SESSION));
+    }
+
+    #[tokio::test]
+    async fn c01_omitted_upsert_preserves_identity_for_explicit_remove() {
+        let mut explicit = task_row(WS_A, SESSION_A, "hi");
+        explicit["address"]["workspaceIdentity"] = json!("ws-a-identity");
+        explicit["meta"]["workspaceIdentity"] = json!("ws-a-identity");
+        let config = PeerConfig {
+            workspaces: vec![workspace_entry(WS_A, Some("ws-a-identity"), "A")],
+            tasks: vec![explicit],
+            ..PeerConfig::default()
+        };
+        let (manager, _) = manager_with(config).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        manager.shared.load_tasks(1).await.unwrap();
+        let mut inner = lock(&manager.shared.state);
+        let bridge = inner
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .enum_bridges
+            .values()
+            .next()
+            .unwrap();
+        let bridge_id = bridge.bridge_id.clone();
+        let sub = bridge.controller_subscription.clone().unwrap();
+        inner.handle_controller_frame(&bridge_id, &json!({
+            "topic":CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId":sub, "logEpoch":"synthetic-epoch", "fromSeq":1, "toSeq":2,
+            "payload":{"kind":"deltas", "deltas":[{"op":"task.upserted", "task":task_row(WS_A,SESSION_A,"hi")}]}
+        }));
+        let view = inner
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .enum_bridges
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            view.view_rows
+                .iter()
+                .next()
+                .unwrap()
+                .workspace_identity
+                .as_deref(),
+            Some("ws-a-identity")
+        );
+        inner.handle_controller_frame(&bridge_id, &json!({
+            "topic":CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId":sub, "logEpoch":"synthetic-epoch", "fromSeq":2, "toSeq":3,
+            "payload":{"kind":"deltas", "deltas":[{"op":"task.removed", "address":{"workspacePath":WS_A,"taskId":SESSION_A,"workspaceIdentity":"ws-a-identity"}}]}
+        }));
+        assert!(
+            inner.workspaces.as_ref().unwrap().all_rows().is_empty(),
+            "显式身份删除必须移除原行"
+        );
+    }
+
+    #[tokio::test]
     async fn controller_gap_reindexes_before_binding() {
         let config = PeerConfig {
             workspaces: vec![workspace_entry(WS_A, Some("ws-a-identity"), "A")],
@@ -7096,27 +10012,24 @@ mod tests {
 
         let enum_bridges = peer.enum_bridge_ids();
         assert_eq!(enum_bridges.len(), 2);
-        let bridge_a = enum_bridges
-            .iter()
-            .find(|bridge| peer.controller_rows(bridge).contains(&SESSION_A.to_owned()))
-            .expect("workspace A enum bridge")
-            .clone();
-        let bridge_b = enum_bridges
-            .iter()
-            .find(|bridge| *bridge != &bridge_a)
-            .expect("workspace B enum bridge")
-            .clone();
+        let bridge_a = peer.enum_bridge_for_workspace_key("ws-a-identity");
+        let bridge_b = peer.enum_bridge_for_workspace_key("ws-b-identity");
+        assert_ne!(bridge_a, bridge_b, "两个工作区必须使用不同枚举桥");
         assert!(peer
             .controller_rows(&bridge_b)
             .contains(&SESSION_B.to_owned()));
 
-        // A 的枚举桥物理缺口：只清 A 的行，B 的行保持新鲜。
+        // A 的枚举桥物理缺口：窗口级索引（官方模型）只能整体失效——所有订阅
+        // 都携带全窗口行，单桥缺口后任何行都不再可证新鲜。
         let gap = json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge_a});
         assert!(manager.on_data(gap).await.is_err());
+        // 窗口级全局索引：O1 桥缺口的行由 O2 健康桥的完整窗口视图覆盖仍可证
+        // （计划 N1：单桥故障不得让其它工作区不可绑定）；缺口桥自己的行不再
+        // 以「缺口桥视图」身份参与。
         assert_eq!(
             manager.task_rows(),
-            2,
-            "缺口只允许失效本 workspace 的行（N1）"
+            3,
+            "健康桥的完整窗口视图继续提供行（N1）"
         );
 
         // B 的 exact taskId（尚未绑定）在无换代的情况下仍可绑定。
@@ -7174,7 +10087,8 @@ mod tests {
             .bind(&key(SESSION_A))
             .await
             .expect_err("首窗无快照不得绑定成功");
-        assert!(first.is(codes::NO_SESSION));
+        // 无快照 = 索引不可证；拒绝码可为 no_session 或 not_ready（均保守拒绑）。
+        assert!(first.is(codes::NO_SESSION) || first.is(codes::NOT_READY));
         assert_eq!(controller_subscribes(), 1);
 
         // 退避窗内不得立刻重订阅（防 tight loop），但也不得永久闩死。
@@ -7182,7 +10096,7 @@ mod tests {
             .bind(&key("sess_0f9a1c0d-0000-4000-8000-00000000dead"))
             .await
             .expect_err("退避窗内没有新行");
-        assert!(blocked.is(codes::NO_SESSION));
+        assert!(blocked.is(codes::NO_SESSION) || blocked.is(codes::NOT_READY));
         assert_eq!(controller_subscribes(), 1, "退避窗内不得重订阅");
 
         tokio::time::sleep(BridgeTiming::test().controller_backoff + Duration::from_millis(30))
@@ -7194,6 +10108,551 @@ mod tests {
         assert_eq!(target.workspace_path, WS_A);
         assert_eq!(target.generation, 1, "恢复不得依赖换代");
         assert_eq!(controller_subscribes(), 2);
+    }
+
+    async fn controller_scope_fixture() -> (Arc<BridgeManager>, Arc<Peer>, String, String) {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![
+                task_row(WS_A, SESSION_A, "A"),
+                task_row(WS_B, SESSION_A, "B"),
+            ],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        manager.shared.load_tasks(1).await.unwrap();
+        let (bridge, subscription) = {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert!(cache.rows_ready());
+            assert_eq!(
+                cache
+                    .rows
+                    .values()
+                    .filter(|row| row.task_id == SESSION_A)
+                    .count(),
+                2
+            );
+            let bridge = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap();
+            (
+                bridge.bridge_id.clone(),
+                bridge.controller_subscription.clone().unwrap(),
+            )
+        };
+        (manager, peer, bridge, subscription)
+    }
+
+    async fn controller_scope_assert_foreign_frame(payload: Value) {
+        let (manager, peer, bridge, subscription) = controller_scope_fixture().await;
+        let b_before = {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            let row = cache
+                .rows
+                .get(&(WS_B.to_owned(), SESSION_A.to_owned()))
+                .unwrap();
+            (
+                row.workspace_path.clone(),
+                row.task_id.clone(),
+                row.workspace_identity.clone(),
+            )
+        };
+        lock(&manager.shared.state).handle_controller_frame(&bridge, &json!({
+            "topic": CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId": subscription, "logEpoch": "synthetic-epoch", "fromSeq": if payload["kind"] == "snapshot" { 0 } else { 1 }, "toSeq": if payload["kind"] == "snapshot" { 1 } else { 2 }, "payload": payload
+        }));
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            let b_after = cache
+                .rows
+                .get(&(WS_B.to_owned(), SESSION_A.to_owned()))
+                .map(|row| {
+                    (
+                        row.workspace_path.clone(),
+                        row.task_id.clone(),
+                        row.workspace_identity.clone(),
+                    )
+                });
+            assert_eq!(
+                b_after,
+                Some(b_before),
+                "A bridge must not change B's existing row"
+            );
+            // C01 窗口级全局视图：A 桥收到全窗口行时 B 行合法存在；真正要守的
+            // 是「B 的同 ID 会话不得让 A 被当成全局唯一」（下方 duplicate 断言）。
+            assert!(
+                cache
+                    .rows
+                    .contains_key(&(WS_B.to_owned(), SESSION_B.to_owned()))
+                    || !payload_has_foreign_row(&payload),
+                "窗口级视图应接受合法 B 行: {payload}"
+            );
+        }
+        let opens_before = app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len();
+        let result = manager.bind(&key(SESSION_A)).await;
+        assert!(
+            result.as_ref().err().is_some_and(
+                |error| error.is(codes::TARGET_AMBIGUOUS) || error.is(codes::NOT_READY)
+            ),
+            "duplicate session must never bind: {result:?}"
+        );
+        assert_eq!(
+            app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len(),
+            opens_before
+        );
+    }
+
+    fn payload_has_foreign_row(payload: &Value) -> bool {
+        let rows = match payload.get("kind").and_then(Value::as_str) {
+            Some("snapshot") => payload
+                .get("snapshot")
+                .and_then(|snapshot| snapshot.get("tasks"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Some("deltas") => payload
+                .get("deltas")
+                .and_then(Value::as_array)
+                .map(|deltas| {
+                    deltas
+                        .iter()
+                        .filter_map(|delta| delta.get("task").cloned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        rows.iter().any(|row| {
+            row.get("address")
+                .and_then(|address| address.get("workspacePath"))
+                .and_then(Value::as_str)
+                == Some(WS_B)
+        })
+    }
+
+    #[tokio::test]
+    async fn controller_scope_snapshot_cannot_insert_foreign_workspace_row() {
+        controller_scope_assert_foreign_frame(json!({"kind":"snapshot", "snapshot":{"protocolVersion":1,"logEpoch":"synthetic-epoch","tasks":[
+            task_row(WS_A, SESSION_A, "A"), task_row(WS_B, SESSION_B, "foreign")
+        ]}}))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn controller_scope_upsert_cannot_insert_foreign_workspace_row() {
+        controller_scope_assert_foreign_frame(json!({"kind":"deltas", "deltas":[
+            {"op":"task.upserted", "task":task_row(WS_B, SESSION_B, "foreign")}
+        ]}))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn controller_scope_remove_cannot_hide_foreign_duplicate() {
+        controller_scope_assert_foreign_frame(json!({"kind":"deltas", "deltas":[
+            {"op":"task.removed", "address":{"workspacePath":WS_B, "taskId":SESSION_A}}
+        ]}))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn controller_scope_mixed_deltas_cannot_mutate_foreign_workspace() {
+        controller_scope_assert_foreign_frame(json!({"kind":"deltas", "deltas":[
+            {"op":"task.upserted", "task":task_row(WS_A, SESSION_A, "valid")},
+            {"op":"task.removed", "address":{"workspacePath":WS_B, "taskId":SESSION_A}},
+            {"op":"task.upserted", "task":task_row(WS_B, SESSION_B, "foreign")}
+        ]}))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn controller_scope_own_snapshot_and_deltas_update_own_rows() {
+        let (manager, _, bridge, subscription) = controller_scope_fixture().await;
+        let apply = |payload: Value| {
+            lock(&manager.shared.state).handle_controller_frame(&bridge, &json!({
+            "topic": CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId": subscription, "logEpoch": "synthetic-epoch", "fromSeq": if payload["kind"] == "snapshot" { 0 } else { 1 }, "toSeq": if payload["kind"] == "snapshot" { 1 } else { 2 }, "payload": payload
+        }))
+        };
+        // C01 官方模型：controller 是**窗口级全局视图**——本订阅的快照整体替换
+        // 本桥视图（可包含任意 workspace 的行），但只影响本桥。
+        apply(
+            json!({"kind":"snapshot", "snapshot":{"protocolVersion":1,"logEpoch":"synthetic-epoch","tasks":[task_row(WS_A, SESSION_B, "new")]}}),
+        );
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            let own = cache
+                .enum_bridges
+                .values()
+                .find(|item| item.bridge_id == bridge)
+                .unwrap();
+            assert!(own
+                .view_rows
+                .iter()
+                .any(|row| row.workspace_path == WS_A && row.task_id == SESSION_B));
+            assert!(!own
+                .view_rows
+                .iter()
+                .any(|row| row.workspace_path == WS_A && row.task_id == SESSION_A));
+            // 其他桥的视图不受本桥快照影响。
+            let others = cache
+                .enum_bridges
+                .values()
+                .filter(|item| item.bridge_id != bridge);
+            for other in others {
+                assert!(!other.view_rows.iter().any(|row| row.task_id == SESSION_B));
+            }
+        }
+        apply(json!({"kind":"deltas", "deltas":[
+            {"op":"task.removed", "address":{"workspacePath":WS_A, "taskId":SESSION_B}},
+            {"op":"task.upserted", "task":task_row(WS_A, SESSION_A, "restored")}
+        ]}));
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        let own = cache
+            .enum_bridges
+            .values()
+            .find(|item| item.bridge_id == bridge)
+            .unwrap();
+        assert!(!own.view_rows.iter().any(|row| row.task_id == SESSION_B));
+        assert!(own
+            .view_rows
+            .iter()
+            .any(|row| row.workspace_path == WS_A && row.task_id == SESSION_A));
+    }
+
+    #[tokio::test]
+    async fn incomplete_workspace_enumeration_does_not_bind_a_unique_visible_task() {
+        let paths: Vec<String> = (0..=MAX_ENUM_WORKSPACES)
+            .map(|i| format!("/synthetic/workspace-{i}"))
+            .collect();
+        let workspaces = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| workspace_entry(path, None, &format!("workspace-{i}")))
+            .collect();
+        let config = PeerConfig {
+            workspaces,
+            tasks: vec![
+                task_row(&paths[0], SESSION_A, "visible"),
+                task_row(&paths[MAX_ENUM_WORKSPACES], SESSION_A, "omitted"),
+            ],
+            conversation_snapshot: Some(conversation_snapshot(SESSION_A, 2, Vec::new())),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let result = manager.bind(&key(SESSION_A)).await;
+        assert_eq!(peer.enum_bridge_ids().len(), MAX_ENUM_WORKSPACES);
+        let session_opens = peer
+            .sent()
+            .iter()
+            .filter(|frame| {
+                frame.get("zcode_type").and_then(Value::as_str) == Some(WORKSPACE_BRIDGE_OPEN)
+                    && frame.get("taskId").is_some()
+            })
+            .count();
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.is(codes::NOT_READY) || err.is(codes::TARGET_AMBIGUOUS))
+                && session_opens == 0,
+            "截断枚举不得视为全局唯一：result={result:?}, session_opens={session_opens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_task_rows_do_not_make_a_retained_task_unique() {
+        let mut tasks = vec![task_row(WS_A, SESSION_A, "visible")];
+        for index in 0..MAX_TASK_ROWS {
+            tasks.push(task_row(
+                WS_A,
+                &format!("sess_0f9a1c0d-0000-4000-8000-{:012}", index + 10_000),
+                "filler",
+            ));
+        }
+        let config = PeerConfig {
+            workspaces: vec![workspace_entry(WS_A, Some("ws-a-identity"), "A")],
+            tasks,
+            conversation_snapshot: Some(conversation_snapshot(SESSION_A, 2, Vec::new())),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let result = manager.bind(&key(SESSION_A)).await;
+        assert_eq!(manager.task_rows(), 0);
+        assert!(manager.task_rows_rejected() > 0);
+        let session_opens = peer
+            .sent()
+            .iter()
+            .filter(|frame| {
+                frame.get("zcode_type").and_then(Value::as_str) == Some(WORKSPACE_BRIDGE_OPEN)
+                    && frame.get("taskId").is_some()
+            })
+            .count();
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.is(codes::NOT_READY) || err.is(codes::TARGET_AMBIGUOUS))
+                && session_opens == 0,
+            "丢弃任务行后不得视为全局唯一：result={result:?}, session_opens={session_opens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_path_distinct_workspace_identities_do_not_bind_in_either_order() {
+        let mut failures = Vec::new();
+        for identities in [["identity-a", "identity-b"], ["identity-b", "identity-a"]] {
+            let tasks = identities
+                .iter()
+                .map(|identity| {
+                    let mut row = task_row(WS_A, SESSION_A, "same task");
+                    row["address"]["workspaceIdentity"] = json!(identity);
+                    row
+                })
+                .collect();
+            let config = PeerConfig {
+                workspaces: identities
+                    .iter()
+                    .map(|identity| workspace_entry(WS_A, Some(identity), identity))
+                    .collect(),
+                tasks,
+                conversation_snapshot: Some(conversation_snapshot(SESSION_A, 2, Vec::new())),
+                ..PeerConfig::default()
+            };
+            let (manager, peer) = manager_with(config).await;
+            let result = manager.bind(&key(SESSION_A)).await;
+            let session_opens = peer
+                .sent()
+                .iter()
+                .filter(|frame| {
+                    frame.get("zcode_type").and_then(Value::as_str) == Some(WORKSPACE_BRIDGE_OPEN)
+                        && frame.get("taskId").is_some()
+                })
+                .count();
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.is(codes::NOT_READY) || err.is(codes::TARGET_AMBIGUOUS))
+                || session_opens != 0
+            {
+                failures.push(format!(
+                    "identities={identities:?}, result={result:?}, session_opens={session_opens}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "不同 identity 不得被覆盖为唯一目标：{failures:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_multi_workspace_indexes_recover_only_after_all_clean_snapshots() {
+        let mut failures = Vec::new();
+        for overflow in [true, false] {
+            let config = PeerConfig {
+                workspaces: vec![
+                    workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                    workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+                ],
+                tasks: vec![
+                    task_row(WS_A, SESSION_A, "A"),
+                    task_row(WS_B, SESSION_B, "B"),
+                ],
+                ..PeerConfig::default()
+            };
+            let (manager, peer) = manager_with(config).await;
+            manager.shared.load_workspaces(1).await.unwrap();
+            manager.shared.load_tasks(1).await.unwrap();
+            let bridges = {
+                let inner = lock(&manager.shared.state);
+                let cache = inner.workspaces.as_ref().unwrap();
+                [WS_A, WS_B].map(|path| {
+                    let bridge = cache
+                        .enum_bridges
+                        .values()
+                        .find(|item| item.workspace_path == path)
+                        .unwrap();
+                    (
+                        bridge.bridge_id.clone(),
+                        bridge.controller_subscription.clone().unwrap(),
+                    )
+                })
+            };
+            let snapshot = |index: usize, tasks: Vec<Value>| {
+                let mut inner = lock(&manager.shared.state);
+                inner.handle_controller_frame(&bridges[index].0, &json!({
+                    "topic": CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId": bridges[index].1,
+                    "logEpoch": "synthetic-epoch", "fromSeq": 0, "toSeq": 1,
+                    "payload": {"kind": "snapshot", "snapshot": {"protocolVersion": 1, "logEpoch": "synthetic-epoch", "tasks": tasks}}
+                }));
+            };
+            if overflow {
+                let tasks = (0..=MAX_TASK_ROWS)
+                    .map(|i| {
+                        task_row(
+                            WS_A,
+                            &format!("sess_0f9a1c0d-0000-4000-8000-{i:012}"),
+                            "filler",
+                        )
+                    })
+                    .collect();
+                snapshot(0, tasks);
+                // 窗口级索引：一次拒收意味着窗口日志可能已丢内容，两个候选桥都必须
+                // 重新给出干净快照；这里让 B 也先被拒收，才能验证「只恢复一部分」
+                // 不得绑定（否则 B 从未失效，A 单独恢复已足以覆盖窗口）。
+                let mut conflicting_b = task_row(WS_B, SESSION_B, "conflict");
+                conflicting_b["address"]["workspaceIdentity"] = json!("other-identity");
+                snapshot(1, vec![task_row(WS_B, SESSION_B, "B"), conflicting_b]);
+            } else {
+                let mut conflicting = task_row(WS_A, SESSION_A, "conflict");
+                conflicting["address"]["workspaceIdentity"] = json!("other-identity");
+                snapshot(0, vec![task_row(WS_A, SESSION_A, "A"), conflicting]);
+                let mut conflicting_b = task_row(WS_B, SESSION_B, "conflict");
+                conflicting_b["address"]["workspaceIdentity"] = json!("other-identity");
+                snapshot(1, vec![task_row(WS_B, SESSION_B, "B"), conflicting_b]);
+            }
+            assert!(manager.task_rows_rejected() > 0, "必须先实际拒收行");
+            let session_opens = || {
+                peer.sent()
+                    .iter()
+                    .filter(|frame| {
+                        frame.get("zcode_type").and_then(Value::as_str)
+                            == Some(WORKSPACE_BRIDGE_OPEN)
+                            && frame.get("taskId").is_some()
+                    })
+                    .count()
+            };
+            let opens_before = session_opens();
+            let first = manager.bind(&key(SESSION_A)).await;
+            assert!(
+                first
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.is(codes::NOT_READY)),
+                "拒收后必须 NOT_READY: {first:?}"
+            );
+            snapshot(0, vec![task_row(WS_A, SESSION_A, "clean A")]);
+            let partial = manager.bind(&key(SESSION_A)).await;
+            assert!(
+                partial
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.is(codes::NOT_READY)),
+                "仅一桥恢复不得绑定: {partial:?}"
+            );
+            assert_eq!(session_opens(), opens_before, "拒收期间不得打开会话桥");
+            snapshot(1, vec![task_row(WS_B, SESSION_B, "clean B")]);
+            let rows = {
+                let inner = lock(&manager.shared.state);
+                let mut rows = inner
+                    .workspaces
+                    .as_ref()
+                    .unwrap()
+                    .rows
+                    .values()
+                    .map(|row| (row.workspace_path.clone(), row.task_id.clone()))
+                    .collect::<Vec<_>>();
+                rows.sort();
+                rows
+            };
+            let mut expected = vec![
+                (WS_A.to_owned(), SESSION_A.to_owned()),
+                (WS_B.to_owned(), SESSION_B.to_owned()),
+            ];
+            expected.sort();
+            if rows != expected {
+                failures.push(format!("overflow={overflow}: rows={rows:?}"));
+            }
+            let result = manager.bind(&key(SESSION_A)).await;
+            if !result
+                .as_ref()
+                .is_ok_and(|target| target.workspace_path == WS_A)
+            {
+                failures.push(format!(
+                    "overflow={overflow}: clean snapshots did not recover: {result:?}"
+                ));
+            }
+            let wrong_opens = peer
+                .sent()
+                .iter()
+                .filter(|frame| {
+                    frame.get("zcode_type").and_then(Value::as_str) == Some(WORKSPACE_BRIDGE_OPEN)
+                        && frame.get("taskId").and_then(Value::as_str) == Some(SESSION_A)
+                        && frame.get("workspaceKey").and_then(Value::as_str)
+                            != Some("ws-a-identity")
+                })
+                .count();
+            assert_eq!(wrong_opens, 0, "不得向错误 workspace 打开会话桥");
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    async fn assert_workspace_key_collision_is_not_unique(workspaces: Vec<Value>) {
+        let config = PeerConfig {
+            workspaces,
+            tasks: vec![
+                task_row(WS_A, SESSION_A, "visible"),
+                task_row(WS_B, SESSION_A, "hidden"),
+            ],
+            conversation_snapshot: Some(conversation_snapshot(SESSION_A, 2, Vec::new())),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let result = manager.bind(&key(SESSION_A)).await;
+        let enum_bridges = peer.enum_bridge_ids();
+        assert!(
+            !enum_bridges.is_empty(),
+            "必须通过 controller 快照测试实际任务索引"
+        );
+        assert!(
+            enum_bridges
+                .iter()
+                .any(|bridge| peer.controller_rows(bridge).contains(&SESSION_A.to_owned())),
+            "已枚举桥必须收到目标任务行"
+        );
+        let session_opens = peer
+            .sent()
+            .iter()
+            .filter(|frame| {
+                frame.get("zcode_type").and_then(Value::as_str) == Some(WORKSPACE_BRIDGE_OPEN)
+                    && frame.get("taskId").is_some()
+            })
+            .count();
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.is(codes::NOT_READY) || err.is(codes::TARGET_AMBIGUOUS))
+                && session_opens == 0,
+            "workspace key 碰撞不得视为全局唯一：result={result:?}, session_opens={session_opens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_identity_for_distinct_paths_does_not_hide_duplicate_session() {
+        assert_workspace_key_collision_is_not_unique(vec![
+            workspace_entry(WS_A, Some("shared-identity"), "A"),
+            workspace_entry(WS_B, Some("shared-identity"), "B"),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn identity_equal_to_another_path_does_not_hide_duplicate_session() {
+        assert_workspace_key_collision_is_not_unique(vec![
+            workspace_entry(WS_A, Some(WS_B), "A"),
+            workspace_entry(WS_B, None, "B"),
+        ])
+        .await;
     }
 
     #[tokio::test]
@@ -7220,9 +10679,10 @@ mod tests {
                 .await
                 .expect_err("beyond 1024 rows")
                 .code,
-            codes::NO_SESSION
+            codes::NOT_READY
         );
-        assert_eq!(manager.task_rows(), MAX_TASK_ROWS);
+        // C01 契约：超限快照整帧拒收 → 不保留任何行（含未溢出的前 1024 条）。
+        assert_eq!(manager.task_rows(), 0);
         assert!(manager.task_rows_rejected() >= 1);
     }
 
@@ -7250,29 +10710,17 @@ mod tests {
         assert_eq!(a.workspace_path, WS_A);
         assert_eq!(b.workspace_path, WS_B);
 
-        // 每个枚举桥只看到自己 workspace 的行（fake 不再抹平作用域）。
+        // C01 官方模型：WindowController 是窗口级全局视图 —— 每个订阅都收到
+        // 同一份全窗口任务集；绑定仍必须把 A/B 各自解析到自己的 workspace。
         let enum_bridges = peer.enum_bridge_ids();
         assert_eq!(enum_bridges.len(), 2);
-        let mut seen: Vec<(String, String)> = Vec::new();
         for bridge in enum_bridges {
-            let path = if peer
-                .controller_rows(&bridge)
-                .contains(&SESSION_A.to_owned())
-            {
-                WS_A
-            } else {
-                WS_B
-            };
             let rows = peer.controller_rows(&bridge);
             assert!(
-                rows.iter().all(|row| {
-                    (path == WS_A && row == SESSION_A) || (path == WS_B && row == SESSION_B)
-                }),
-                "bridge rows must stay in one workspace: {rows:?}"
+                rows.contains(&SESSION_A.to_owned()) && rows.contains(&SESSION_B.to_owned()),
+                "window-level index must contain both workspaces: {rows:?}"
             );
-            seen.push((path.to_owned(), bridge));
         }
-        assert_eq!(seen.len(), 2);
     }
 
     // -----------------------------------------------------------------------
@@ -7508,6 +10956,2200 @@ mod tests {
             json!([{"subscriptionId": "ctrl-sub-synthetic-2"}])
         );
         assert!(manager.peek_view(SESSION_A).is_none(), "投影随代际释放");
+    }
+
+    // 单线程下投递 ACK 后立即换桥，确保旧任务尚未安装订阅。
+    async fn c01_open_session_replace_before_install(
+        ack: Value,
+    ) -> (Arc<BridgeManager>, Arc<Peer>, String) {
+        let config = PeerConfig {
+            silent_methods: vec![AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned()],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let target = BoundTarget {
+            session_id: SESSION_A.to_owned(),
+            workspace_path: WS_A.to_owned(),
+            workspace_identity: Some("ws-a-identity".to_owned()),
+            workspace_key: "ws-a-identity".to_owned(),
+            generation: 1,
+            bridge_generation: None,
+            binding_lease: None,
+        };
+        let task_manager = manager.clone();
+        let task_target = target.clone();
+        let task =
+            tokio::spawn(async move { task_manager.shared.open_session(&task_target, None).await });
+        wait_until(
+            || {
+                !peer
+                    .request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+                    .is_empty()
+            },
+            "首次会话订阅请求",
+        )
+        .await;
+        let old_bridge = peer.session_bridge_id(SESSION_A);
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        peer.inject_response(&old_bridge, request, &ack).await;
+        {
+            let mut inner = lock(&manager.shared.state);
+            assert_eq!(inner.sessions.get(SESSION_A).unwrap().bridge_id, old_bridge);
+            let new_bridge = "c01-open-replacement".to_owned();
+            inner
+                .bridges
+                .insert(new_bridge.clone(), Bridge::new(&new_bridge, None));
+            let mut replacement = SessionEntry::new(target, new_bridge, 65536, 65536);
+            replacement
+                .projection
+                .activate("open-replacement-subscription");
+            inner.sessions.insert(SESSION_A.to_owned(), replacement);
+        }
+        assert!(task.await.expect("首次建桥任务").is_err(), "旧建桥必须失败");
+        (manager, peer, old_bridge)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_open_session_ack_for_old_bridge_does_not_install_on_replacement() {
+        let (manager, peer, old_bridge) = c01_open_session_replace_before_install(
+            json!({"ack": {"subscriptionId": "open-late-old-subscription", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        {
+            let inner = lock(&manager.shared.state);
+            let entry = inner.sessions.get(SESSION_A).expect("新桥会话保留");
+            assert_eq!(entry.bridge_id, "c01-open-replacement");
+            assert_eq!(
+                entry.projection.subscription_id(),
+                Some("open-replacement-subscription")
+            );
+            assert!(!entry.needs_resync);
+            assert!(inner.bridges.contains_key("c01-open-replacement"));
+        }
+        wait_until(
+            || {
+                peer.sent().iter().any(|payload| {
+                    payload.get("bridgeSessionId").and_then(Value::as_str)
+                        == Some(old_bridge.as_str())
+                        && payload.get("zcode_type").and_then(Value::as_str) == Some("rpc-frame")
+                        && payload
+                            .get("dataBase64")
+                            .and_then(Value::as_str)
+                            .and_then(|data| {
+                                base64::engine::general_purpose::STANDARD.decode(data).ok()
+                            })
+                            .map(|bytes| {
+                                let frame = decode_message(&bytes);
+                                frame.method.as_deref()
+                                    == Some(AGENT_UNSUBSCRIBE_CONVERSATION_METHOD)
+                                    && frame.body
+                                        == json!([{"subscriptionId": "open-late-old-subscription"}])
+                            })
+                            .unwrap_or(false)
+                })
+            },
+            "首次建桥迟到订阅按旧桥退订",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_open_session_failure_for_old_bridge_does_not_change_replacement() {
+        let (manager, _peer, old_bridge) =
+            c01_open_session_replace_before_install(json!({"ack": {}})).await;
+        let inner = lock(&manager.shared.state);
+        let entry = inner.sessions.get(SESSION_A).expect("新桥会话保留");
+        assert_eq!(entry.bridge_id, "c01-open-replacement");
+        assert_eq!(
+            entry.projection.subscription_id(),
+            Some("open-replacement-subscription")
+        );
+        assert!(!entry.needs_resync);
+        assert!(inner.bridges.contains_key("c01-open-replacement"));
+        assert!(!inner.bridges.contains_key(&old_bridge), "失败后清理旧桥");
+    }
+
+    // 单线程运行时保证注入 ACK 后、被唤醒的订阅任务再次执行前可替换同键条目。
+    async fn c01_resync_replace_before_install(
+        ack: Value,
+    ) -> (Arc<BridgeManager>, Arc<Peer>, String) {
+        let config = PeerConfig {
+            silent_methods_from_call: vec![(AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned(), 2)],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let target = manager.bind(&key(SESSION_A)).await.expect("bind");
+        let old_bridge = peer.session_bridge_id(SESSION_A);
+        lock(&manager.shared.state)
+            .sessions
+            .get_mut(SESSION_A)
+            .unwrap()
+            .needs_resync = true;
+        let task_manager = manager.clone();
+        let task_target = target.clone();
+        let task = tokio::spawn(async move {
+            task_manager
+                .shared
+                .resync(&task_target, &task_manager.resync)
+                .await
+        });
+        wait_until(
+            || peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len() == 2,
+            "重订阅请求",
+        )
+        .await;
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        peer.inject_response(&old_bridge, request, &ack).await;
+        {
+            let mut inner = lock(&manager.shared.state);
+            let new_bridge = "c01-replacement-bridge".to_owned();
+            inner
+                .bridges
+                .insert(new_bridge.clone(), Bridge::new(&new_bridge, None));
+            let mut replacement = SessionEntry::new(target, new_bridge, 65536, 65536);
+            replacement.projection.activate("replacement-subscription");
+            replacement.needs_resync = false;
+            inner.sessions.insert(SESSION_A.to_owned(), replacement);
+        }
+        let _ = task.await.expect("重订阅任务");
+        (manager, peer, old_bridge)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_resync_ack_for_old_bridge_does_not_install_on_replacement() {
+        let (manager, peer, old_bridge) = c01_resync_replace_before_install(
+            json!({"ack": {"subscriptionId": "late-old-subscription", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let installed = lock(&manager.shared.state)
+            .sessions
+            .get(SESSION_A)
+            .unwrap()
+            .projection
+            .subscription_id()
+            .map(str::to_owned);
+        assert_eq!(
+            installed.as_deref(),
+            Some("replacement-subscription"),
+            "旧桥 ACK 不得覆盖新桥投影"
+        );
+        wait_until(
+            || {
+                peer.sent().iter().any(|payload| {
+                    payload.get("bridgeSessionId").and_then(Value::as_str)
+                        == Some(old_bridge.as_str())
+                        && payload.get("zcode_type").and_then(Value::as_str) == Some("rpc-frame")
+                        && payload
+                            .get("dataBase64")
+                            .and_then(Value::as_str)
+                            .and_then(|data| {
+                                base64::engine::general_purpose::STANDARD.decode(data).ok()
+                            })
+                            .map(|bytes| {
+                                let frame = decode_message(&bytes);
+                                frame.method.as_deref()
+                                    == Some(AGENT_UNSUBSCRIBE_CONVERSATION_METHOD)
+                                    && frame.body
+                                        == json!([{"subscriptionId": "late-old-subscription"}])
+                            })
+                            .unwrap_or(false)
+                })
+            },
+            "旧桥迟到订阅退订",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_resync_failure_for_old_bridge_does_not_change_replacement() {
+        let (manager, _peer, _) = c01_resync_replace_before_install(json!({"ack": {}})).await;
+        let inner = lock(&manager.shared.state);
+        let entry = inner.sessions.get(SESSION_A).unwrap();
+        assert_eq!(entry.bridge_id, "c01-replacement-bridge");
+        assert_eq!(
+            entry.projection.subscription_id(),
+            Some("replacement-subscription")
+        );
+        assert!(!entry.needs_resync, "旧桥失败不得让新桥进入重订阅状态");
+    }
+
+    async fn c01_controller_replace_before_install(
+        ack: Value,
+    ) -> (Arc<BridgeManager>, Arc<Peer>, String, String) {
+        let config = PeerConfig {
+            silent_methods: vec![CONTROLLER_SUBSCRIBE_METHOD.to_owned()],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let entries = manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let workspace_key = entries[0].workspace_key.clone();
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+        wait_until(
+            || !peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).is_empty(),
+            "controller 订阅请求",
+        )
+        .await;
+        let old_bridge = peer.enum_bridge_ids()[0].clone();
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        peer.inject_response(&old_bridge, request, &ack).await;
+        {
+            let mut inner = lock(&manager.shared.state);
+            let new_bridge = "c01-replacement-controller".to_owned();
+            inner
+                .bridges
+                .insert(new_bridge.clone(), Bridge::new(&new_bridge, None));
+            let view_rows: std::collections::BTreeSet<TaskRow> = inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .rows
+                .values()
+                .cloned()
+                .collect();
+            inner.workspaces.as_mut().unwrap().enum_bridges.insert(
+                workspace_key.clone(),
+                EnumBridge {
+                    bridge_id: new_bridge,
+                    workspace_path: WS_A.to_owned(),
+                    controller_subscription: Some("replacement-controller-subscription".to_owned()),
+                    controller_epoch: Some("c01-replacement-fixture-epoch".to_owned()),
+                    controller_cursor: Some(0),
+                    seen_workspace_paths: view_rows
+                        .iter()
+                        .map(|row: &TaskRow| row.workspace_path.clone())
+                        .collect(),
+                    seen_workspace_paths_overflow: false,
+                    view_rows,
+                    controller_subscribing: false,
+                    controller_invalid: false,
+                    controller_attempt: 0,
+                    retired_controller_subscriptions: std::collections::BTreeSet::new(),
+                    retired_controller_bytes: 0,
+                    retired_controller_budget: 64 * 1024,
+                    retired_controller_exhausted: false,
+                    staged_controller: Vec::new(),
+                    staged_controller_bytes: 0,
+                    staged_controller_budget: 64 * 1024,
+                    controller_staging_overflow: false,
+                    subscribed: true,
+                    snapshot_seen: true,
+                    view_serial: 1,
+                    snapshot_misses: 0,
+                    next_subscribe_at: None,
+                },
+            );
+        }
+        let _ = task.await.expect("controller 任务");
+        (manager, peer, old_bridge, workspace_key)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_controller_ack_for_old_bridge_does_not_install_on_replacement() {
+        let (manager, peer, old_bridge, workspace_key) = c01_controller_replace_before_install(
+            json!({"ack": {"subscriptionId": "late-old-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        {
+            let inner = lock(&manager.shared.state);
+            let bridge = &inner.workspaces.as_ref().unwrap().enum_bridges[&workspace_key];
+            assert_eq!(
+                bridge.controller_subscription.as_deref(),
+                Some("replacement-controller-subscription"),
+                "旧桥 ACK 不得覆盖新桥订阅"
+            );
+            assert!(bridge.subscribed && bridge.snapshot_seen);
+        }
+        wait_until(
+            || {
+                peer.sent().iter().any(|payload| {
+                    payload.get("bridgeSessionId").and_then(Value::as_str)
+                        == Some(old_bridge.as_str())
+                        && payload.get("zcode_type").and_then(Value::as_str) == Some("rpc-frame")
+                        && payload
+                            .get("dataBase64")
+                            .and_then(Value::as_str)
+                            .and_then(|data| {
+                                base64::engine::general_purpose::STANDARD.decode(data).ok()
+                            })
+                            .map(|bytes| {
+                                let frame = decode_message(&bytes);
+                                frame.method.as_deref() == Some(CONTROLLER_UNSUBSCRIBE_METHOD)
+                                    && frame.body
+                                        == json!([{"subscriptionId": "late-old-controller"}])
+                            })
+                            .unwrap_or(false)
+                })
+            },
+            "旧 controller 桥迟到订阅退订",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_controller_failure_for_old_bridge_does_not_change_replacement() {
+        let (manager, _peer, _, workspace_key) =
+            c01_controller_replace_before_install(json!({"ack": {}})).await;
+        let inner = lock(&manager.shared.state);
+        let bridge = &inner.workspaces.as_ref().unwrap().enum_bridges[&workspace_key];
+        assert_eq!(bridge.bridge_id, "c01-replacement-controller");
+        assert_eq!(
+            bridge.controller_subscription.as_deref(),
+            Some("replacement-controller-subscription")
+        );
+        assert!(bridge.subscribed && bridge.snapshot_seen);
+        assert_eq!(bridge.snapshot_misses, 0);
+        assert!(bridge.next_subscribe_at.is_none());
+    }
+
+    async fn c01_manager_waiting_for_controller() -> (Arc<BridgeManager>, Arc<Peer>) {
+        let peer = Peer::new(PeerConfig {
+            controller_snapshot: false,
+            ..single_workspace_config()
+        });
+        let mut timing = BridgeTiming::test();
+        timing.task_window = Duration::from_secs(10);
+        let manager = Arc::new(BridgeManager::with_timing(peer.clone(), timing));
+        peer.attach(&manager);
+        manager.invalidate(1).await;
+        (manager, peer)
+    }
+
+    async fn c01_wait_for_installed_controller(manager: &BridgeManager) {
+        wait_until(
+            || {
+                lock(&manager.shared.state)
+                    .workspaces
+                    .as_ref()
+                    .is_some_and(|cache| {
+                        cache
+                            .enum_bridges
+                            .values()
+                            .any(|bridge| bridge.subscribed && !bridge.snapshot_seen)
+                    })
+            },
+            "controller ACK 已安装、快照尚未到达",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c01_invalidate_interrupts_load_tasks_waiting_for_controller_snapshot() {
+        let (manager, _peer) = c01_manager_waiting_for_controller().await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let old_manager = manager.clone();
+        let old = tokio::spawn(async move { old_manager.shared.load_tasks(1).await });
+        c01_wait_for_installed_controller(&manager).await;
+        manager.invalidate(2).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), old)
+            .await
+            .expect("失效后旧 load_tasks 必须及时退出，不能等待旧收帧窗")
+            .expect("旧 load_tasks 任务");
+        assert!(result
+            .expect_err("旧代必须失败")
+            .is(codes::STALE_GENERATION));
+    }
+
+    #[tokio::test]
+    async fn c01_same_generation_invalidate_interrupts_controller_snapshot_wait() {
+        let (manager, _peer) = c01_manager_waiting_for_controller().await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let old_manager = manager.clone();
+        let old = tokio::spawn(async move { old_manager.shared.load_tasks(1).await });
+        c01_wait_for_installed_controller(&manager).await;
+        manager.invalidate(1).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), old)
+            .await
+            .expect("同代清空缓存后不得等待旧收帧窗")
+            .expect("load_tasks 任务");
+        assert!(result.expect_err("缓存已清空").is(codes::NOT_READY));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_controller_deadline_and_invalidate_returns_stale_generation() {
+        let peer = Peer::new(PeerConfig {
+            controller_snapshot: false,
+            ..single_workspace_config()
+        });
+        let mut timing = BridgeTiming::test();
+        timing.task_window = Duration::from_millis(100);
+        let manager = Arc::new(BridgeManager::with_timing(peer.clone(), timing));
+        peer.attach(&manager);
+        manager.invalidate(1).await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let old_manager = manager.clone();
+        let old = tokio::spawn(async move { old_manager.shared.load_tasks(1).await });
+        c01_wait_for_installed_controller(&manager).await;
+        // 禁止旧任务运行，直至系统时钟越过截止点且换代完成；随后同时处理超时和失效。
+        std::thread::sleep(Duration::from_millis(120));
+        manager.invalidate(2).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), old)
+            .await
+            .expect("截止与换代后任务必须退出")
+            .expect("load_tasks 任务");
+        assert!(result
+            .expect_err("旧代必须失败")
+            .is(codes::STALE_GENERATION));
+    }
+
+    #[tokio::test]
+    async fn c01_invalidate_unblocks_new_bind_during_old_controller_snapshot_wait() {
+        let (manager, peer) = c01_manager_waiting_for_controller().await;
+        let old_manager = manager.clone();
+        let old = tokio::spawn(async move { old_manager.bind(&key(SESSION_A)).await });
+        c01_wait_for_installed_controller(&manager).await;
+        manager.invalidate(2).await;
+        let new_manager = manager.clone();
+        let new = tokio::spawn(async move { new_manager.bind(&key(SESSION_A)).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            wait_until(
+                || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() >= 2,
+                "新代 controller 订阅",
+            )
+            .await;
+        })
+        .await
+        .expect("新代 bind 不得被旧收帧窗阻塞");
+        c01_wait_for_installed_controller(&manager).await;
+        let (bridge, subscription) = {
+            let inner = lock(&manager.shared.state);
+            let bridge = inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .next()
+                .unwrap();
+            (
+                bridge.bridge_id.clone(),
+                bridge.controller_subscription.clone().unwrap(),
+            )
+        };
+        inject_controller_snapshot(&peer, &bridge, &subscription, SESSION_A).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), old)
+            .await
+            .expect("旧 bind 必须及时退出")
+            .expect("旧 bind 任务");
+        assert!(result
+            .expect_err("旧代必须失败")
+            .is(codes::STALE_GENERATION));
+        let target = tokio::time::timeout(Duration::from_secs(1), new)
+            .await
+            .expect("新代 bind 必须完成")
+            .expect("新 bind 任务")
+            .expect("新代绑定成功");
+        assert_eq!(target.bridge_generation(), 2);
+    }
+
+    async fn controller_resubscribe_before_ack() -> (
+        Arc<BridgeManager>,
+        Arc<Peer>,
+        String,
+        String,
+        u32,
+        tokio::task::JoinHandle<ZResult<Vec<TaskRow>>>,
+    ) {
+        let config = PeerConfig {
+            controller_snapshot: false,
+            silent_methods_from_call: vec![(CONTROLLER_SUBSCRIBE_METHOD.to_owned(), 2)],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let error = manager
+            .shared
+            .load_tasks(1)
+            .await
+            .expect_err("首次订阅无快照时索引未就绪");
+        assert!(
+            error.is(codes::NOT_READY),
+            "无快照必须返回 not_ready: {error:?}"
+        );
+        let bridge = peer.enum_bridge_ids()[0].clone();
+        let old_subscription = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .next()
+                .unwrap()
+                .controller_subscription
+                .clone()
+                .expect("first ACK")
+        };
+        tokio::time::sleep(BridgeTiming::test().controller_backoff + Duration::from_millis(30))
+            .await;
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 2,
+            "重订阅请求",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        (manager, peer, bridge, old_subscription, request, task)
+    }
+
+    async fn inject_controller_snapshot(
+        peer: &Peer,
+        bridge: &str,
+        subscription: &str,
+        task_id: &str,
+    ) {
+        let listen = peer.inner.lock().unwrap().listen[bridge];
+        let event = json!({
+            "topic": CONTROLLER_TASKS_INDEX_TOPIC,
+            "subscriptionId": subscription,
+            "logEpoch": "synthetic-epoch",
+            "fromSeq": 0,
+            "toSeq": 1,
+            "sentAt": 0,
+            "payload": {"kind": "snapshot", "snapshot": {
+                "protocolVersion": 1,
+                "logEpoch": "synthetic-epoch",
+                "tasks": [task_row(WS_A, task_id, "snapshot")]
+            }}
+        });
+        peer.inject_frame(
+            bridge,
+            channel_message(json!([RESPONSE_TYPE_EVENT_FIRE, listen]), &event),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_snapshot_before_ack_is_staged_until_matching_ack() {
+        let (manager, peer, bridge, _, request, task) = controller_resubscribe_before_ack().await;
+        inject_controller_snapshot(&peer, &bridge, "new-controller", SESSION_A).await;
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert!(!cache.rows_ready(), "ACK 前快照不得标记 ready");
+            assert!(cache.rows.is_empty(), "ACK 前快照不得应用");
+        }
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "new-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let rows = task.await.expect("重订阅任务").expect("重订阅成功");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SESSION_A],
+            "匹配 ACK 的暂存快照必须应用"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn old_controller_snapshot_before_ack_cannot_make_new_subscription_ready() {
+        let (manager, peer, bridge, old_subscription, request, task) =
+            controller_resubscribe_before_ack().await;
+        inject_controller_snapshot(&peer, &bridge, &old_subscription, SESSION_B).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "new-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let error = task
+            .await
+            .expect("重订阅任务")
+            .expect_err("旧快照不能使新订阅就绪");
+        assert!(
+            error.is(codes::NOT_READY),
+            "无新快照必须返回 not_ready: {error:?}"
+        );
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        assert!(cache.rows.is_empty(), "旧订阅快照不得应用于新订阅");
+        assert!(!cache.rows_ready(), "旧订阅快照不得标记新订阅 ready");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_pre_ack_gap_discards_staged_snapshot_and_late_ack() {
+        let (manager, peer, bridge, _, request, task) = controller_resubscribe_before_ack().await;
+        inject_controller_snapshot(&peer, &bridge, "gap-controller", SESSION_A).await;
+        *peer.inner.lock().unwrap().seq.get_mut(&bridge).unwrap() += 1;
+        inject_controller_snapshot(&peer, &bridge, "gap-controller", SESSION_B).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "gap-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let _ = task.await.expect("重订阅任务结束");
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        assert!(!cache.rows_ready(), "物理缺口后的旧 ACK 不得令旧快照 ready");
+        assert!(cache.rows.is_empty(), "物理缺口后的旧快照不得重放");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_pre_ack_overflow_releases_subscription_and_backs_off() {
+        let (manager, peer, bridge, _, request, task) = controller_resubscribe_before_ack().await;
+        {
+            let mut inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .next()
+                .unwrap()
+                .staged_controller_budget = 1;
+        }
+        inject_controller_snapshot(&peer, &bridge, "overflow-controller", SESSION_A).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "overflow-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        assert!(
+            task.await.expect("重订阅任务结束").is_err(),
+            "暂存溢出必须拒绝订阅"
+        );
+        inject_controller_snapshot(&peer, &bridge, "overflow-controller", SESSION_B).await;
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            let controller = cache.enum_bridges.values().next().unwrap();
+            assert!(
+                controller.controller_subscription.is_none(),
+                "溢出 ACK 不得安装活跃 ID"
+            );
+            assert!(!cache.rows_ready(), "后续帧不得令溢出订阅 ready");
+            assert!(
+                controller
+                    .next_subscribe_at
+                    .is_some_and(|at| at > Instant::now()),
+                "溢出后应进入退避"
+            );
+        }
+        wait_until(
+            || {
+                channel_frames(&peer).iter().any(|frame| {
+                    frame.method.as_deref() == Some(CONTROLLER_UNSUBSCRIBE_METHOD)
+                        && frame.body == json!([{"subscriptionId": "overflow-controller"}])
+                })
+            },
+            "溢出订阅退订",
+        )
+        .await;
+        let count = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len();
+        let _ = manager.shared.load_tasks(1).await;
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            count,
+            "退避期间不得重试"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_pre_ack_retired_frames_do_not_consume_staging_budget() {
+        let (manager, peer, bridge, old_subscription, request, task) =
+            controller_resubscribe_before_ack().await;
+        for _ in 0..MAX_STAGED_CONVERSATION_FRAMES {
+            inject_controller_snapshot(&peer, &bridge, &old_subscription, SESSION_B).await;
+        }
+        inject_controller_snapshot(&peer, &bridge, "fresh-controller", SESSION_A).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "fresh-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let rows = task
+            .await
+            .expect("重订阅任务结束")
+            .expect("旧帧不得导致溢出");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SESSION_A]
+        );
+        assert!(lock(&manager.shared.state)
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .rows_ready());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_older_retired_frames_cannot_overflow_next_subscription() {
+        let (manager, peer, bridge, old, request, task) = controller_resubscribe_before_ack().await;
+        {
+            let mut inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .next()
+                .unwrap()
+                .staged_controller_budget = 1;
+        }
+        inject_controller_snapshot(&peer, &bridge, "controller-b", SESSION_B).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "controller-b", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        assert!(task.await.unwrap().is_err());
+        {
+            let mut inner = lock(&manager.shared.state);
+            let controller = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .next()
+                .unwrap();
+            controller.staged_controller_budget = 64 * 1024;
+            controller.next_subscribe_at = None;
+        }
+        let task_manager = manager.clone();
+        let next = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 3,
+            "第三次订阅请求",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        for _ in 0..MAX_STAGED_CONVERSATION_FRAMES {
+            inject_controller_snapshot(&peer, &bridge, &old, SESSION_B).await;
+        }
+        inject_controller_snapshot(&peer, &bridge, "controller-c", SESSION_A).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "controller-c", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let rows = next
+            .await
+            .unwrap()
+            .expect("A 的迟到帧不得挤占 C 的暂存预算");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SESSION_A]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_retiring_active_controller_at_capacity_emits_no_subscribe() {
+        let (manager, peer) = manager_with(basic_config()).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        manager.shared.load_tasks(1).await.unwrap();
+        {
+            let mut inner = lock(&manager.shared.state);
+            let bridge = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .next()
+                .unwrap();
+            bridge.retired_controller_budget = bridge.retired_controller_bytes;
+            bridge.snapshot_seen = false;
+            bridge.subscribed = false;
+        }
+        let before = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len();
+        let _ = manager.shared.load_tasks(1).await;
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            before,
+            "退役触发耗尽后不得发送新订阅"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_retired_id_capacity_exhaustion_rejects_further_subscriptions() {
+        let (manager, peer, bridge, old, request, task) = controller_resubscribe_before_ack().await;
+        let mut pending = Some((request, task));
+        let mut rejected = false;
+        // 对单条物理桥持续制造可达的退役 ID；实现须有有限上限并在耗尽时拒绝。
+        for index in 0..=MAX_RETIRED_CONTROLLER_SUBSCRIPTIONS {
+            let (request, task) = pending.take().unwrap();
+            {
+                let mut inner = lock(&manager.shared.state);
+                inner
+                    .workspaces
+                    .as_mut()
+                    .unwrap()
+                    .enum_bridges
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .staged_controller_budget = 1;
+            }
+            let subscription = format!("capacity-controller-{index}");
+            inject_controller_snapshot(&peer, &bridge, &subscription, SESSION_B).await;
+            peer.inject_response(
+                &bridge,
+                request,
+                &json!({"ack": {"subscriptionId": subscription, "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+            )
+            .await;
+            assert!(task.await.unwrap().is_err());
+            {
+                let mut inner = lock(&manager.shared.state);
+                let controller = inner
+                    .workspaces
+                    .as_mut()
+                    .unwrap()
+                    .enum_bridges
+                    .values_mut()
+                    .next()
+                    .unwrap();
+                controller.next_subscribe_at = None;
+                controller.snapshot_misses = 0;
+            }
+            let before = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len();
+            let task_manager = manager.clone();
+            let next = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+            wait_until(
+                || {
+                    peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() > before
+                        || lock(&manager.shared.state)
+                            .workspaces
+                            .as_ref()
+                            .unwrap()
+                            .enum_bridges
+                            .values()
+                            .next()
+                            .unwrap()
+                            .retired_controller_exhausted
+                },
+                "订阅发送或退役 ID 容量耗尽",
+            )
+            .await;
+            if lock(&manager.shared.state)
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .next()
+                .unwrap()
+                .retired_controller_exhausted
+            {
+                let outcome = tokio::time::timeout(
+                    BridgeTiming::test().task_window + Duration::from_secs(1),
+                    next,
+                )
+                .await
+                .expect("收帧窗须有界")
+                .unwrap();
+                let error = outcome.expect_err("耗尽不得返回成功空索引");
+                assert!(
+                    error.is(codes::NOT_READY),
+                    "耗尽必须返回 NOT_READY: {error:?}"
+                );
+                assert_eq!(
+                    peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+                    before,
+                    "耗尽后不得发送订阅请求"
+                );
+                rejected = true;
+                break;
+            }
+            assert!(
+                peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() > before,
+                "订阅既未拒绝也未发送"
+            );
+            pending = Some((
+                peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap(),
+                next,
+            ));
+        }
+        assert!(
+            rejected,
+            "退役 ID 达到有界容量后必须保守拒绝，不能遗忘仍可达的旧 ID {old}"
+        );
+        inject_controller_snapshot(&peer, &bridge, &old, SESSION_B).await;
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert!(!cache.rows_ready(), "耗尽后最早旧帧不得使当前索引 ready");
+            assert!(cache.rows.is_empty(), "耗尽后最早旧帧不得写入索引");
+        }
+        let before = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len();
+        let outcome = tokio::time::timeout(
+            BridgeTiming::test().task_window + Duration::from_secs(1),
+            manager.shared.load_tasks(1),
+        )
+        .await
+        .expect("收帧窗须有界");
+        // 执行单 C01c：全部候选桥耗尽且无权威覆盖时返回 NOT_READY——不伪装成
+        // 「成功空列表」（空列表会被上层当成「窗口里没有任务」而放行其它判定）。
+        let error = outcome.expect_err("耗尽不得返回成功空索引");
+        assert!(
+            error.is(codes::NOT_READY),
+            "耗尽必须返回 NOT_READY: {error:?}"
+        );
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            before,
+            "耗尽后不得发送新订阅请求"
+        );
+        inject_controller_snapshot(&peer, &bridge, &old, SESSION_B).await;
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        assert!(!cache.rows_ready(), "下一次订阅被拒后旧帧不得使索引 ready");
+        assert!(cache.rows.is_empty(), "下一次订阅被拒后旧帧不得写入索引");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_invalidated_controller_ack_id_cannot_consume_next_staging_budget() {
+        let (manager, peer, bridge, _, request, task) = controller_resubscribe_before_ack().await;
+        let gap = json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge});
+        assert!(manager.on_data(gap).await.is_err());
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "invalidated-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        assert!(task.await.unwrap().is_err(), "失效尝试的 ACK 不得安装");
+        let task_manager = manager.clone();
+        let next = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 3,
+            "失效 ACK 后重订阅",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        for _ in 0..MAX_STAGED_CONVERSATION_FRAMES {
+            inject_controller_snapshot(&peer, &bridge, "invalidated-controller", SESSION_B).await;
+        }
+        inject_controller_snapshot(&peer, &bridge, "valid-controller", SESSION_A).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "valid-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let rows = next
+            .await
+            .unwrap()
+            .expect("作废 ACK 的旧帧不得挤占有效快照预算");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SESSION_A]
+        );
+        assert!(lock(&manager.shared.state)
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .rows_ready());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_invalidated_ack_exhaustion_revokes_newer_controller() {
+        let (manager, peer, bridge, _, old_request, old_task) =
+            controller_resubscribe_before_ack().await;
+        assert!(manager
+            .on_data(json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge}))
+            .await
+            .is_err());
+
+        let task_manager = manager.clone();
+        let next = tokio::spawn(async move { task_manager.shared.load_tasks(1).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 3,
+            "较新 controller 订阅在途",
+        )
+        .await;
+        let new_request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        peer.inject_response(
+            &bridge,
+            new_request,
+            &json!({"ack": {"subscriptionId": "newer-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        inject_controller_snapshot(&peer, &bridge, "newer-controller", SESSION_A).await;
+        let rows = next.await.unwrap().expect("较新订阅成功");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SESSION_A]
+        );
+        {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            assert!(cache.rows_ready(), "较新订阅必须先就绪");
+            let controller = cache.enum_bridges.values_mut().next().unwrap();
+            assert_eq!(
+                controller.controller_subscription.as_deref(),
+                Some("newer-controller")
+            );
+            controller.retired_controller_budget = controller.retired_controller_bytes;
+        }
+
+        peer.inject_response(
+            &bridge,
+            old_request,
+            &json!({"ack": {"subscriptionId": "invalidated-controller", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        assert!(old_task.await.unwrap().is_err(), "作废 ACK 不得安装");
+        assert!(
+            lock(&manager.shared.state)
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .next()
+                .unwrap()
+                .retired_controller_exhausted
+        );
+        inject_controller_snapshot(&peer, &bridge, "newer-controller", SESSION_B).await;
+        let released = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                if channel_frames(&peer).iter().any(|frame| {
+                    frame.method.as_deref() == Some(CONTROLLER_UNSUBSCRIBE_METHOD)
+                        && frame.body == json!([{"subscriptionId": "newer-controller"}])
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        let controller = cache.enum_bridges.values().next().unwrap();
+        assert_eq!(
+            (
+                cache.rows.is_empty(),
+                cache.rows_ready(),
+                controller.snapshot_seen,
+                controller.controller_subscription.is_none(),
+                released
+            ),
+            (true, false, false, true, true),
+            "耗尽后必须清除旧行和 ready、拒绝后续帧，并尽力退订活跃 ID"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_exhausted_workspace_partial_foreign_view_cannot_confirm_other_target() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_A, SESSION_A, "target")],
+            ..PeerConfig::default()
+        };
+        let (manager, _peer) = manager_with(config).await;
+        manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("initial binding");
+        {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            let a = cache
+                .enum_bridges
+                .values_mut()
+                .find(|b| b.workspace_path == WS_A)
+                .unwrap();
+            a.retired_controller_exhausted = true;
+            let b = cache
+                .enum_bridges
+                .values_mut()
+                .find(|b| b.workspace_path == WS_B)
+                .unwrap();
+            let mut other = b
+                .view_rows
+                .iter()
+                .find(|row| row.workspace_path == WS_A)
+                .unwrap()
+                .clone();
+            b.view_rows.retain(|row| row.workspace_path != WS_A);
+            other.task_id = "other-task".to_owned();
+            b.view_rows.insert(other);
+        }
+        let error = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect_err("partial foreign view cannot prove coverage");
+        assert!(
+            error.is(codes::NOT_READY),
+            "expected NOT_READY, got {error:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_exhausted_workspace_does_not_block_healthy_workspace_index() {
+        let config = PeerConfig {
+            controller_workspace_scoped: true,
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![
+                task_row(WS_A, SESSION_A, "A"),
+                task_row(WS_B, SESSION_B, "B"),
+            ],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let initial = manager.shared.load_tasks(1).await.expect("初始索引");
+        assert_eq!(initial.len(), 2);
+        let bridge_a = peer.enum_bridge_for_workspace_key("ws-a-identity");
+        let bridge_b = peer.enum_bridge_for_workspace_key("ws-b-identity");
+        assert_ne!(bridge_a, bridge_b, "两工作区必须使用不同的真实桥");
+        for bridge in [&bridge_a, &bridge_b] {
+            assert!(manager
+                .on_data(json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge}))
+                .await
+                .is_err());
+        }
+        {
+            let mut inner = lock(&manager.shared.state);
+            let a = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .find(|item| item.bridge_id == bridge_a)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("capacity-overflow-id");
+            assert!(a.retired_controller_exhausted);
+        }
+        let requests_before = peer
+            .inner
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(id, method, _)| id == &bridge_a && method == CONTROLLER_SUBSCRIBE_METHOD)
+            .count();
+        let rows = manager
+            .shared
+            .load_tasks(1)
+            .await
+            .expect("健康 workspace 仍可枚举");
+        // 窗口级全局视图：健康桥 B 仍携带全窗口行，所以 B 自己的行必须在场；
+        // N1 的真实要求是「健康 workspace 仍可绑定」，不是「只剩 B 的行」。
+        assert!(
+            rows.iter().any(|row| row.task_id == SESSION_B),
+            "健康 workspace 的行必须仍可枚举: {rows:?}"
+        );
+        let bind_b = manager.bind(&key(SESSION_B)).await;
+        assert!(bind_b.is_ok(), "健康 workspace 必须仍可绑定");
+        let requests_after = peer
+            .inner
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(id, method, _)| id == &bridge_a && method == CONTROLLER_SUBSCRIBE_METHOD)
+            .count();
+        assert_eq!(
+            requests_after, requests_before,
+            "耗尽 workspace 不得发新订阅"
+        );
+        // 健康 bridge 的恢复方式可以是缺口后的定向重订阅，也可以是其订阅已自动
+        // 续上首个快照（subscribed=true）。N1 的可观察要求是「健康 workspace 仍
+        // 可用」，上面的 bind 成功已证明；这里只断言它至少完成过一次订阅。
+        assert!(
+            peer.inner
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|(id, method, _)| id == &bridge_b && method == CONTROLLER_SUBSCRIBE_METHOD)
+                .count()
+                >= 1,
+            "健康 workspace 必须至少完成一次订阅"
+        );
+    }
+
+    fn r13_dump_views(manager: &BridgeManager, case: &str) {
+        let inner = lock(&manager.shared.state);
+        let cache = inner.workspaces.as_ref().unwrap();
+        for bridge in cache.enum_bridges.values() {
+            eprintln!(
+                "R13 {case} workspace={} bridge={} snapshot={} invalid={} exhausted={} rows={:?}",
+                bridge.workspace_path,
+                bridge.bridge_id,
+                bridge.snapshot_seen,
+                bridge.controller_invalid,
+                bridge.retired_controller_exhausted,
+                bridge.view_rows
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn c01_old_controller_attempt_drop_preserves_new_inflight_attempt() {
+        let (manager, _) = manager_with(basic_config()).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        manager.shared.load_tasks(1).await.unwrap();
+        let (workspace_key, bridge_id) = {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            let (key, bridge) = cache.enum_bridges.iter_mut().next().unwrap();
+            bridge.controller_attempt = 2;
+            bridge.controller_subscribing = true;
+            (key.clone(), bridge.bridge_id.clone())
+        };
+        drop(InflightControllerAttempt {
+            state: manager.shared.state.clone(),
+            generation: 1,
+            workspace_key: workspace_key.clone(),
+            bridge_id,
+            attempt: 1,
+        });
+        let inner = lock(&manager.shared.state);
+        assert!(
+            inner.workspaces.as_ref().unwrap().enum_bridges[&workspace_key].controller_subscribing,
+            "旧 attempt 取消不能清除新 attempt 的在途状态"
+        );
+    }
+
+    async fn c01_assert_partial_index_duplicate_session_not_bound(current: bool) {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: if current {
+                vec![task_row(WS_B, SESSION_A, "B")]
+            } else {
+                vec![
+                    task_row(WS_A, SESSION_A, "A"),
+                    task_row(WS_B, SESSION_A, "B"),
+                    task_row(WS_B, SESSION_B, "healthy"),
+                ]
+            },
+            controller_resubscribe_tasks: Some(vec![
+                task_row(WS_A, SESSION_A, "A"),
+                task_row(WS_B, SESSION_A, "B"),
+            ]),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .bind(&key(if current { SESSION_A } else { SESSION_B }))
+            .await
+            .expect("完整索引下建立健康绑定");
+        if current {
+            assert!(
+                manager.cached_target(&key(SESSION_A)).is_ok(),
+                "被测会话必须已有缓存绑定"
+            );
+        }
+        let bridge_a = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap()
+                .bridge_id
+                .clone()
+        };
+        r13_dump_views(&manager, "before-gap");
+        assert!(manager
+            .on_data(json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge_a}))
+            .await
+            .is_err());
+        {
+            let mut inner = lock(&manager.shared.state);
+            let a = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.bridge_id == bridge_a)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("capacity-overflow-id");
+            assert!(a.retired_controller_exhausted);
+        }
+        let opens_before = app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len();
+        let subscriptions_before = peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len();
+        let listings_before = app_payloads(&peer, WORKSPACE_LIST_REQUEST).len();
+        let result = if current {
+            manager.bind_current(&key(SESSION_A)).await
+        } else {
+            manager.bind(&key(SESSION_A)).await
+        };
+        if current {
+            assert!(
+                app_payloads(&peer, WORKSPACE_LIST_REQUEST).len() > listings_before,
+                "缓存命中后必须进入刷新路径"
+            );
+        }
+        assert_eq!(
+            app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len(),
+            opens_before,
+            "不得向错误 workspace 打开会话桥"
+        );
+        assert_eq!(
+            peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len(),
+            subscriptions_before,
+            "不得订阅错误会话"
+        );
+        let error = result.expect_err("未知 workspace 可能含同 ID，不能绑定");
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::TARGET_AMBIGUOUS),
+            "同 ID 跨 workspace 必须保守拒绝: {error:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_duplicate_session_with_exhausted_workspace_is_not_ready() {
+        c01_assert_partial_index_duplicate_session_not_bound(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_current_duplicate_session_with_exhausted_workspace_is_not_ready() {
+        c01_assert_partial_index_duplicate_session_not_bound(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_cached_session_with_exhausted_other_workspace_is_not_ready() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_B, SESSION_A, "B")],
+            controller_resubscribe_tasks: Some(vec![
+                task_row(WS_A, SESSION_A, "A"),
+                task_row(WS_B, SESSION_A, "B"),
+            ]),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("完整索引下建立被测会话绑定");
+        assert!(
+            manager.cached_target(&key(SESSION_A)).is_ok(),
+            "被测会话必须已有缓存绑定"
+        );
+        let bridge_a = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap()
+                .bridge_id
+                .clone()
+        };
+        r13_dump_views(&manager, "before-gap");
+        assert!(manager
+            .on_data(json!({"zcode_type": "rpc-frame", "bridgeSessionId": bridge_a}))
+            .await
+            .is_err());
+        {
+            let mut inner = lock(&manager.shared.state);
+            let a = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.bridge_id == bridge_a)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("capacity-overflow-id");
+            assert!(a.retired_controller_exhausted);
+        }
+        assert!(
+            manager.cached_target(&key(SESSION_A)).is_ok(),
+            "耗尽另一 workspace 后缓存仍存在"
+        );
+        let opens_before = app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len();
+        let subscriptions_before = peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len();
+        let result = manager.bind(&key(SESSION_A)).await;
+        assert_eq!(
+            app_payloads(&peer, WORKSPACE_BRIDGE_OPEN).len(),
+            opens_before,
+            "不得向错误 workspace 打开会话桥"
+        );
+        assert_eq!(
+            peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len(),
+            subscriptions_before,
+            "不得订阅错误会话"
+        );
+        assert!(result
+            .expect_err("另一 workspace 索引未知时不得返回缓存绑定")
+            .is(codes::NOT_READY));
+    }
+
+    async fn c01_partial_index_after_open_failure() -> (Arc<BridgeManager>, Arc<Peer>) {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![
+                task_row(WS_A, SESSION_A, "A"),
+                task_row(WS_B, SESSION_A, "B"),
+            ],
+            refuse_workspace_key: Some("ws-b-identity".to_owned()),
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        assert!(
+            manager.shared.load_tasks(1).await.is_err(),
+            "B 开桥必须失败"
+        );
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert_eq!(cache.candidate_workspaces().len(), 2);
+            let a = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .expect("A 枚举桥");
+            assert!(a.snapshot_seen, "A 的索引快照必须已经成功");
+            assert!(
+                cache.rows.values().any(|row| row.task_id == SESSION_A),
+                "A 必须包含目标行"
+            );
+            assert!(
+                !cache
+                    .enum_bridges
+                    .values()
+                    .any(|bridge| bridge.workspace_path == WS_B),
+                "B 不得有枚举桥"
+            );
+        }
+        (manager, peer)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_load_tasks_does_not_accept_index_after_workspace_open_failure() {
+        let (manager, _) = c01_partial_index_after_open_failure().await;
+        let result = manager.shared.load_tasks(1).await;
+        assert!(result.is_err(), "B 缺桥时后续加载不得把 A 的索引视为完整");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_does_not_use_index_after_workspace_open_failure() {
+        let (manager, peer) = c01_partial_index_after_open_failure().await;
+        let result = manager.bind(&key(SESSION_A)).await;
+        let session_opens = app_payloads(&peer, WORKSPACE_BRIDGE_OPEN)
+            .into_iter()
+            .filter(|payload| payload.get("taskId").is_some())
+            .count();
+        let subscriptions = peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len();
+        let sessions = lock(&manager.shared.state).sessions.len();
+        assert_eq!(
+            (result.is_err(), session_opens, subscriptions, sessions),
+            (true, 0, 0, 0),
+            "B 缺桥时不得绑定 A 或创建会话桥和订阅"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_does_not_treat_missing_workspace_snapshot_as_unique() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_B, SESSION_A, "B")],
+            controller_snapshot: false,
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move { task_manager.bind(&key(SESSION_A)).await });
+        wait_until(
+            || {
+                let inner = lock(&manager.shared.state);
+                inner.workspaces.as_ref().is_some_and(|cache| {
+                    cache.enum_bridges.len() == 2
+                        && cache
+                            .enum_bridges
+                            .values()
+                            .all(|bridge| bridge.controller_subscription.is_some())
+                })
+            },
+            "两工作区订阅 ACK",
+        )
+        .await;
+        let (bridge_b, subscription_b) = {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            let a = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap();
+            assert!(!a.snapshot_seen, "A 尚未收到快照");
+            let b = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_B)
+                .unwrap();
+            (
+                b.bridge_id.clone(),
+                b.controller_subscription.clone().unwrap(),
+            )
+        };
+        let listen = peer.inner.lock().unwrap().listen[&bridge_b];
+        let event = json!({"topic": CONTROLLER_TASKS_INDEX_TOPIC, "subscriptionId": subscription_b,
+            "logEpoch": "synthetic-epoch", "fromSeq": 0, "toSeq": 1, "sentAt": 0,
+            "payload": {"kind": "snapshot", "snapshot": {"protocolVersion": 1,
+                "logEpoch": "synthetic-epoch", "tasks": [task_row(WS_B, SESSION_A, "B")]}}});
+        peer.inject_frame(
+            &bridge_b,
+            channel_message(json!([RESPONSE_TYPE_EVENT_FIRE, listen]), &event),
+        )
+        .await;
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("bind 必须有界")
+            .unwrap();
+        assert!(result.is_err(), "A 未收到快照时 B 的目标行不能证明唯一");
+        assert!(
+            !lock(&manager.shared.state).sessions.contains_key(SESSION_A),
+            "不得提交会话"
+        );
+        assert!(
+            peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+                .is_empty(),
+            "不得订阅会话"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_target_is_not_visible_before_conversation_ack() {
+        let config = PeerConfig {
+            silent_methods: vec![AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned()],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let bind_manager = manager.clone();
+        let binding = tokio::spawn(async move { bind_manager.bind(&key(SESSION_A)).await });
+        wait_until(
+            || {
+                !peer
+                    .request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+                    .is_empty()
+            },
+            "会话订阅 ACK 前",
+        )
+        .await;
+        let bridge = peer.session_bridge_id(SESSION_A);
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        let read_manager = manager.clone();
+        let reading = tokio::spawn(async move { read_manager.cached_target(&key(SESSION_A)) });
+        let before_ack = tokio::time::timeout(Duration::from_secs(3), reading)
+            .await
+            .expect("并发读取必须有界")
+            .unwrap();
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "visibility-test-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let bound = tokio::time::timeout(Duration::from_secs(3), binding)
+            .await
+            .expect("绑定必须有界")
+            .unwrap();
+        assert!(bound.is_ok(), "有效 ACK 后绑定应成功");
+        assert!(before_ack.is_err(), "订阅 ACK 前不得暴露未提交目标");
+    }
+
+    async fn provisional_read_setup() -> (
+        Arc<BridgeManager>,
+        Arc<Peer>,
+        BoundTarget,
+        String,
+        u32,
+        tokio::task::JoinHandle<ZResult<BoundTarget>>,
+    ) {
+        let config = PeerConfig {
+            silent_methods: vec![AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned()],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let worker = manager.clone();
+        let binding = tokio::spawn(async move { worker.bind(&key(SESSION_A)).await });
+        wait_until(
+            || {
+                !peer
+                    .request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+                    .is_empty()
+            },
+            "等待会话订阅",
+        )
+        .await;
+        let bridge = peer.session_bridge_id(SESSION_A);
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        let target = lock(&manager.shared.state)
+            .sessions
+            .get(SESSION_A)
+            .expect("在途会话")
+            .target
+            .clone();
+        (manager, peer, target, bridge, request, binding)
+    }
+
+    macro_rules! provisional_sync_read_test {
+        ($name:ident, $read:expr) => {
+            #[tokio::test(flavor = "current_thread")]
+            async fn $name() {
+                let (manager, peer, _, bridge, request, binding) = provisional_read_setup().await;
+                let read = $read;
+                let before = read(&manager);
+                peer.inject_response(&bridge, request, &json!({"ack": {"subscriptionId": "visibility-read-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}})).await;
+                tokio::time::timeout(Duration::from_secs(3), binding).await.expect("绑定超时").unwrap().expect("绑定成功");
+                let after = read(&manager);
+                assert!(before.is_none(), "ACK 前不得暴露在途会话");
+                assert!(after.is_some(), "合法绑定后应可读取");
+            }
+        };
+    }
+
+    provisional_sync_read_test!(
+        provisional_bound_workspace_path_is_hidden,
+        |m: &BridgeManager| m.bound_workspace_path(SESSION_A)
+    );
+    provisional_sync_read_test!(provisional_session_view_is_hidden, |m: &BridgeManager| m
+        .session_view(SESSION_A));
+    provisional_sync_read_test!(
+        provisional_host_pending_ids_are_hidden,
+        |m: &BridgeManager| m.host_pending_ids(SESSION_A)
+    );
+
+    macro_rules! provisional_observation_test {
+        ($name:ident, $observe:expr) => {
+            #[tokio::test(flavor = "current_thread")]
+            async fn $name() {
+                let (manager, peer, target, bridge, request, binding) = provisional_read_setup().await;
+                // 构造投影已就绪但尚未提交的边界态，确保 stop 观察不是因缺少 control 而返回 None。
+                {
+                    let mut inner = lock(&manager.shared.state);
+                    let entry = inner.sessions.get_mut(SESSION_A).unwrap();
+                    entry.projection.activate("observation-sub");
+                    let mut snapshot = conversation_snapshot(SESSION_A, 2, vec![permission_card("observation-pending")]);
+                    snapshot["control"] = json!({"activeWorks": [{"kind": "primaryTurn", "foregroundExecutionId": "observation-execution"}]});
+                    entry.projection.apply(target.bridge_generation(), json!({
+                        "topic": format!("{CONVERSATION_TOPIC_PREFIX}{SESSION_A}"),
+                        "subscriptionId": "observation-sub", "toSeq": 1,
+                        "payload": {"kind": "snapshot", "snapshot": snapshot}
+                    })).expect("投影快照");
+                    assert!(entry.projection.view().ready, "观察前投影必须就绪");
+                }
+                let observe = $observe;
+                let before = observe(&manager, &target);
+                peer.inject_response(&bridge, request, &json!({"ack": {"subscriptionId": "observation-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}})).await;
+                let bound = tokio::time::timeout(Duration::from_secs(3), binding).await.expect("绑定超时").unwrap().expect("绑定成功");
+                let after = observe(&manager, &bound);
+                assert!(!before, "ACK 前不得暴露在途观察");
+                assert!(after, "提交后应可观察");
+            }
+        };
+    }
+
+    provisional_observation_test!(
+        provisional_observation_host_pending_is_hidden,
+        |m: &BridgeManager, t: &BoundTarget| m
+            .host_pending_observation(t, "observation-pending")
+            .is_some_and(|(_, present)| present)
+    );
+    provisional_observation_test!(
+        provisional_observation_confirmation_is_hidden,
+        |m: &BridgeManager, _: &BoundTarget| m.confirmation_observation(SESSION_A).is_some()
+    );
+    provisional_observation_test!(
+        provisional_observation_exact_binding_is_hidden,
+        |m: &BridgeManager, t: &BoundTarget| m.exact_session_bound(t)
+    );
+    provisional_observation_test!(
+        provisional_observation_stop_is_hidden,
+        |m: &BridgeManager, t: &BoundTarget| m
+            .stop_observation(t, "observation-execution")
+            .is_some_and(|(_, present)| present)
+    );
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provisional_session_target_is_hidden() {
+        let (manager, peer, target, bridge, request, binding) = provisional_read_setup().await;
+        let before = manager.session(&target).await;
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "visibility-session-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let bound = tokio::time::timeout(Duration::from_secs(3), binding)
+            .await
+            .expect("绑定超时")
+            .unwrap()
+            .expect("绑定成功");
+        let after = manager.session(&bound).await;
+        assert!(before
+            .expect_err("ACK 前不得读取在途投影")
+            .is(codes::NOT_READY));
+        assert!(after.is_ok(), "合法绑定后应可读取投影");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provisional_new_generation_is_hidden_from_inflight_old_session_read() {
+        let config = PeerConfig {
+            silent_methods_from_call: vec![(AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned(), 2)],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let old_target = manager.bind(&key(SESSION_A)).await.expect("旧代绑定");
+        lock(&manager.shared.state)
+            .sessions
+            .get_mut(SESSION_A)
+            .unwrap()
+            .needs_resync = true;
+        let gate = manager.resync.lock().await;
+        let worker = manager.clone();
+        let reading = tokio::spawn(async move { worker.session(&old_target).await });
+        tokio::task::yield_now().await;
+        assert!(!reading.is_finished(), "旧读取应等待重同步锁");
+        manager.invalidate(2).await;
+        let worker = manager.clone();
+        let binding = tokio::spawn(async move { worker.bind(&key(SESSION_A)).await });
+        wait_until(
+            || peer.request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD).len() == 2,
+            "等待新代订阅",
+        )
+        .await;
+        let bridge = peer.session_bridge_id(SESSION_A);
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        drop(gate);
+        let old_read = tokio::time::timeout(Duration::from_secs(3), reading)
+            .await
+            .expect("旧读取超时")
+            .unwrap();
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "new-generation-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let new_target = tokio::time::timeout(Duration::from_secs(3), binding)
+            .await
+            .expect("新绑定超时")
+            .unwrap()
+            .expect("新绑定成功");
+        assert!(old_read
+            .expect_err("旧读取不得返回新代在途投影")
+            .is(codes::STALE_GENERATION));
+        assert!(
+            manager.session(&new_target).await.is_ok(),
+            "新代合法绑定后应可读取"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_rechecks_index_exhaustion_before_conversation_ack_commit() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_B, SESSION_A, "B")],
+            silent_methods: vec![AGENT_SUBSCRIBE_CONVERSATION_METHOD.to_owned()],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        let rows = manager.shared.load_tasks(1).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            lock(&manager.shared.state)
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .rows_ready(),
+            "绑定前索引完整"
+        );
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move { task_manager.bind(&key(SESSION_A)).await });
+        wait_until(
+            || {
+                !peer
+                    .request_ids(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+                    .is_empty()
+            },
+            "会话订阅 ACK 前",
+        )
+        .await;
+        let bridge = peer.session_bridge_id(SESSION_A);
+        let request = peer
+            .last_request_id(AGENT_SUBSCRIBE_CONVERSATION_METHOD)
+            .unwrap();
+        r13_dump_views(&manager, "before-ack-exhaustion");
+        {
+            let mut inner = lock(&manager.shared.state);
+            let a = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .find(|item| item.workspace_path == WS_A)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("capacity-overflow-id");
+            assert!(a.retired_controller_exhausted, "ACK 前 A 已耗尽");
+        }
+        peer.inject_response(
+            &bridge,
+            request,
+            &json!({"ack": {"subscriptionId": "c01-exhaustion-sub", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("bind 必须有界")
+            .unwrap();
+        assert!(result.is_err(), "索引在 ACK 前失效时不得提交旧目标");
+        let evidence = manager.host_evidence();
+        assert!(!evidence.hello_known, "索引失效的会话不得发布 hello");
+        assert_eq!(evidence.protocol_version, None);
+        assert_eq!(evidence.interface, ZcodeInterfaceEvidence::default());
+        assert!(evidence.schema_fingerprint.is_none());
+        {
+            let inner = lock(&manager.shared.state);
+            assert!(
+                inner.schema_shape.hello_keys.is_none(),
+                "索引失效的会话不得占据 hello 键集"
+            );
+            assert!(!inner.sessions.contains_key(SESSION_A), "失败须清理会话");
+            assert!(!inner.bridges.contains_key(&bridge), "失败须清理已建桥");
+        }
+        wait_until(
+            || {
+                channel_frames(&peer).iter().any(|frame| {
+                    frame.method.as_deref() == Some(AGENT_UNSUBSCRIBE_CONVERSATION_METHOD)
+                        && frame.body == json!([{"subscriptionId": "c01-exhaustion-sub"}])
+                })
+            },
+            "清理会话订阅",
+        )
+        .await;
+    }
+
+    async fn c01_manager_resubscribe_setup() -> (Arc<BridgeManager>, Arc<Peer>, String) {
+        let mut config = single_workspace_config();
+        config.tasks.push(task_row(WS_A, SESSION_B, "second"));
+        config.silent_methods_from_call = vec![(CONTROLLER_SUBSCRIBE_METHOD.to_owned(), 2)];
+        let (manager, peer) = manager_with(config).await;
+        manager.bind(&key(SESSION_A)).await.expect("初始绑定");
+        let bridge_id = peer.enum_bridge_ids()[0].clone();
+        {
+            let mut inner = lock(&manager.shared.state);
+            let bridge = inner
+                .workspaces
+                .as_mut()
+                .unwrap()
+                .enum_bridges
+                .values_mut()
+                .next()
+                .unwrap();
+            // 与生产重订阅窗口同形：清订阅面，但不改动 attempt/subscribing 以外的
+            // 协议身份；下一次 load_tasks 会分配新 attempt 并在 ACK 时校验它。
+            bridge.subscribed = false;
+            bridge.snapshot_seen = false;
+            bridge.next_subscribe_at = None;
+            bridge.controller_invalid = false;
+            bridge.staged_controller.clear();
+            bridge.staged_controller_bytes = 0;
+            bridge.controller_staging_overflow = false;
+            bridge.controller_subscribing = false;
+            // 测试注入的 ACK 是新订阅，不得命中上一轮留下的退役集。
+            bridge.retired_controller_subscriptions.clear();
+            bridge.retired_controller_bytes = 0;
+        }
+        (manager, peer, bridge_id)
+    }
+
+    async fn c01_assert_manager_subscribe_serialized(mixed: bool) {
+        let (manager, peer, bridge_id) = c01_manager_resubscribe_setup().await;
+        let subscribes_before = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len();
+        let first_manager = manager.clone();
+        let first = tokio::spawn(async move {
+            if mixed {
+                first_manager.bind(&key(SESSION_B)).await
+            } else {
+                first_manager.bind_current(&key(SESSION_A)).await
+            }
+        });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == subscribes_before + 1,
+            "首个重订阅在途",
+        )
+        .await;
+        // 在途期间不得有第二个同桥 attempt 发出（manager 串行化 + 在途位）。
+        let second_manager = manager.clone();
+        let second =
+            tokio::spawn(async move { second_manager.bind_current(&key(SESSION_A)).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            subscribes_before + 1,
+            "同桥不得同时发出多个 controller 订阅"
+        );
+        // 先给在途的第一请求 ACK：它必须被安装为当前订阅。
+        let request = peer
+            .last_request_id(CONTROLLER_SUBSCRIBE_METHOD)
+            .expect("在途请求");
+        peer.inject_response(
+            &bridge_id,
+            request,
+            &json!({"ack": {"subscriptionId": "c01-manager-new", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        inject_controller_snapshot(&peer, &bridge_id, "c01-manager-new", SESSION_A).await;
+        let _ = first.await.expect("首个入口结束");
+        let _ = second.await.expect("第二个入口结束");
+        // 下一入口必须复用已安装的订阅，不新增 attempt、不覆盖。
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            subscribes_before + 1,
+            "ACK 后的下一入口必须复用现有订阅"
+        );
+        let inner = lock(&manager.shared.state);
+        let bridge = inner
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .enum_bridges
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            bridge.controller_subscription.as_deref(),
+            Some("c01-manager-new"),
+            "订阅不得被并发入口覆盖"
+        );
+        assert!(bridge.snapshot_seen, "ACK 后的完整快照必须使视图就绪");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_current_concurrent_controller_subscribe_is_serialized() {
+        c01_assert_manager_subscribe_serialized(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_bind_and_bind_current_controller_subscribe_is_serialized() {
+        c01_assert_manager_subscribe_serialized(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_failed_bind_current_can_retry_controller_subscription() {
+        let (manager, peer, bridge_id) = c01_manager_resubscribe_setup().await;
+        let worker = manager.clone();
+        let first = tokio::spawn(async move { worker.bind_current(&key(SESSION_A)).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 2,
+            "待失败的订阅",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        peer.inject_response(&bridge_id, request, &json!({"ack": {}}))
+            .await;
+        assert!(first.await.expect("首次任务").is_err());
+        tokio::time::sleep(BridgeTiming::test().controller_backoff + Duration::from_millis(30))
+            .await;
+        let worker = manager.clone();
+        let retry = tokio::spawn(async move { worker.bind_current(&key(SESSION_A)).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 3,
+            "失败后重新订阅",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        peer.inject_response(
+            &bridge_id,
+            request,
+            &json!({"ack": {"subscriptionId": "c01-failure-retry", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        inject_controller_snapshot(&peer, &bridge_id, "c01-failure-retry", SESSION_A).await;
+        retry.await.expect("重试任务").expect("失败后可恢复绑定");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn c01_cancelled_bind_current_can_retry_controller_subscription() {
+        let (manager, peer, bridge_id) = c01_manager_resubscribe_setup().await;
+        let worker = manager.clone();
+        let first = tokio::spawn(async move { worker.bind_current(&key(SESSION_A)).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 2,
+            "待取消的订阅",
+        )
+        .await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let worker = manager.clone();
+        let retry = tokio::spawn(async move { worker.bind_current(&key(SESSION_A)).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 3,
+            "取消后重新订阅",
+        )
+        .await;
+        let request = peer.last_request_id(CONTROLLER_SUBSCRIBE_METHOD).unwrap();
+        peer.inject_response(
+            &bridge_id,
+            request,
+            &json!({"ack": {"subscriptionId": "c01-retry", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        inject_controller_snapshot(&peer, &bridge_id, "c01-retry", SESSION_A).await;
+        retry.await.expect("重试任务").expect("取消后可恢复绑定");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_controller_subscriptions_on_same_bridge_do_not_leak() {
+        let config = PeerConfig {
+            silent_methods: vec![CONTROLLER_SUBSCRIBE_METHOD.to_owned()],
+            ..single_workspace_config()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let entries = manager
+            .shared
+            .load_workspaces(1)
+            .await
+            .expect("workspace listing");
+        let workspace_key = entries[0].workspace_key.clone();
+        let first_manager = manager.clone();
+        let first = tokio::spawn(async move { first_manager.shared.load_tasks(1).await });
+        wait_until(
+            || peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len() == 1,
+            "第一个 controller 订阅",
+        )
+        .await;
+        let bridge_id = peer.enum_bridge_ids()[0].clone();
+        // 第一请求在途时，第二个入口必须等待/复用，不得再发一个 attempt。
+        let second_manager = manager.clone();
+        let second = tokio::spawn(async move { second_manager.shared.load_tasks(1).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            1,
+            "在途 attempt 期间不得并发订阅同一物理桥"
+        );
+        assert_eq!(peer.enum_bridge_ids(), vec![bridge_id.clone()]);
+        let requests = peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD);
+        peer.inject_response(
+            &bridge_id,
+            requests[0],
+            &json!({"ack": {"subscriptionId": "concurrent-first", "mode": "snapshot", "logEpoch": "synthetic-epoch"}}),
+        )
+        .await;
+        inject_controller_snapshot(&peer, &bridge_id, "concurrent-first", SESSION_A).await;
+        let _ = first.await.expect("第一个任务结束");
+        let _ = second.await.expect("第二个任务结束");
+        assert_eq!(
+            peer.request_ids(CONTROLLER_SUBSCRIBE_METHOD).len(),
+            1,
+            "ACK 之后不得再发替代 attempt"
+        );
+        let retained = lock(&manager.shared.state)
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .enum_bridges[&workspace_key]
+            .controller_subscription
+            .clone();
+        assert_eq!(
+            retained.as_deref(),
+            Some("concurrent-first"),
+            "唯一安装的订阅必须被保留"
+        );
+        // 唯一安装的订阅不得被自己退订（无泄漏路径）。
+        assert!(
+            !channel_frames(&peer).iter().any(|frame| {
+                frame.method.as_deref() == Some(CONTROLLER_UNSUBSCRIBE_METHOD)
+                    && frame.body == json!([{"subscriptionId": "concurrent-first"}])
+            }),
+            "保留的 controller 订阅不得被退订"
+        );
     }
 
     #[tokio::test]

@@ -35,6 +35,9 @@
 //! 网络请求，不写入任何真实账号凭据。进程内官方宿主的偏差申报见
 //! `tests/common/zcode.rs` 模块文档。
 
+#[cfg(feature = "zcode-bridge-evidence")]
+#[path = "support/c07_zcode_guarded_read.rs"]
+mod c07_zcode_guarded_read;
 mod common;
 
 use common::zcode::{all_policy, send_policy, stop_policy, FakeOfficial};
@@ -652,7 +655,9 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         unread_mark_read: Arc::new(|_, _| ()),
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
-        host_source: Box::new(|| serde_json::json!({ "host": { "name": "test-host" } })),
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "name": "test-host", "hostId": "test-host-id" } }),
+        ),
         message_source,
         path_source,
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -706,16 +711,33 @@ fn action_req_as(cookie: &str, body: &serde_json::Value) -> axum::http::Request<
         .unwrap()
 }
 
-async fn body_json(resp: axum::http::Response<axum::body::Body>) -> serde_json::Value {
+async fn body_json(
+    resp: axum::http::Response<axum::body::Body>,
+    expected_status: axum::http::StatusCode,
+) -> serde_json::Value {
     use http_body_util::BodyExt as _;
+    assert_eq!(
+        resp.status(),
+        expected_status,
+        "unexpected HTTP status before JSON parsing"
+    );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).expect("JSON body")
 }
 
 async fn get_json(app: axum::Router, uri: &str) -> (axum::http::StatusCode, serde_json::Value) {
+    get_json_expected(app, uri, axum::http::StatusCode::OK).await
+}
+
+async fn get_json_expected(
+    app: axum::Router,
+    uri: &str,
+    expected_status: axum::http::StatusCode,
+) -> (axum::http::StatusCode, serde_json::Value) {
     let resp = app.oneshot(get_req(uri)).await.unwrap();
     let status = resp.status();
-    (status, body_json(resp).await)
+    assert_eq!(status, expected_status, "GET {uri}");
+    (status, body_json(resp, expected_status).await)
 }
 
 /// 读链一次完整断言（消息 + 文件预览 + 附件表），供两个控制失败态各跑一遍。
@@ -738,7 +760,7 @@ async fn assert_read_chain_intact(app: axum::Router) {
 
     let (status, body) = get_json(
         app.clone(),
-        &format!("/m/api/v1/file?session_id={SESSION}&path=preview.txt"),
+        &format!("/m/api/v1/file?session_id={SESSION}&path=preview.txt&expected_host_id=test-host-id&agent_type=zcode"),
     )
     .await;
     assert_eq!(
@@ -782,7 +804,7 @@ async fn assert_control_failure(
     });
     let resp = app.oneshot(action_req(&body)).await.unwrap();
     assert_eq!(resp.status(), expected_status, "控制面必须如实失败");
-    let json = body_json(resp).await;
+    let json = body_json(resp, expected_status).await;
     assert_eq!(json["error"], expected_code);
     assert_eq!(official.send_text_frames(), 0, "控制失败必须上游零帧");
 }
@@ -1488,7 +1510,7 @@ async fn post_action_as(
 ) -> (axum::http::StatusCode, serde_json::Value) {
     let resp = app.oneshot(action_req_as(cookie, &body)).await.unwrap();
     let status = resp.status();
-    (status, body_json(resp).await)
+    (status, body_json(resp, status).await)
 }
 
 #[tokio::test]

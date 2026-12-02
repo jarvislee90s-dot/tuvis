@@ -260,6 +260,38 @@ pub(crate) struct PriorityRecovery {
     pub execution_id: String,
 }
 
+/// **C02：生产入队时对宿主当前权威投影的前序分类。**
+///
+/// 入队必须与队列项、版本、前序证据在同一条 SQLite 事务里提交；分类只使用
+/// 已证实的会话/宿主身份与代际，以及宿主投影里现成的执行/回合 ID
+/// （`sourceCommandId` / `foregroundExecutionId` / 终态 `inputId`），
+/// **不得**用空闲色、PID 或“看起来没事”推断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PredecessorEvidence {
+    /// 可证的实际前序回合（仍在运行或已有可对位终态）。
+    Actual(ExecutionObservation),
+    /// 可证没有前序（就绪、当前代际、显式空闲且无遗留终态）；目前仅测试构造。
+    #[cfg_attr(not(test), allow(dead_code))]
+    None,
+    /// 入队时没有权威视图，在领取时以新鲜视图裁决。
+    Deferred,
+    /// 归属不可信：必须持久阻塞，等待人工核对或后续强证据。
+    Unknown { reason: String },
+}
+
+impl PredecessorEvidence {
+    /// 写入 `zcode_send_queue.predecessor_evidence` 的稳定标记。
+    /// 旧账缺列（NULL）= 未知，绝不按成功解释。
+    pub(crate) fn marker(&self) -> String {
+        match self {
+            Self::Actual(observation) => format!("actual:{}", observation.input_id),
+            Self::None => "none".to_owned(),
+            Self::Deferred => "deferred".to_owned(),
+            Self::Unknown { reason } => format!("unknown:{reason}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExecutionObservation {

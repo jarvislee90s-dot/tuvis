@@ -2,6 +2,52 @@ use super::super::types::{TargetKey, ZResult};
 use super::types::*;
 use crate::remote::pairing::DeviceStore;
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredDispatchTarget {
+    Current(
+        (
+            super::super::types::BoundTarget,
+            Option<u64>,
+            Option<String>,
+        ),
+    ),
+    Compatible((serde_json::Value, Option<u64>)),
+}
+
+fn encode_dispatch_target(
+    target: &super::super::types::BoundTarget,
+) -> Result<String, serde_json::Error> {
+    let mut value = serde_json::to_value(target)?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(lease) = &target.binding_lease {
+            object.insert(
+                "_tuvisBindingLease".to_owned(),
+                serde_json::Value::String(lease.clone()),
+            );
+        }
+    }
+    serde_json::to_string(&(value, target.bridge_generation))
+}
+
+fn decode_dispatch_target(
+    json: &str,
+) -> Result<super::super::types::BoundTarget, serde_json::Error> {
+    let (mut target, generation, lease) = match serde_json::from_str(json)? {
+        StoredDispatchTarget::Current((target, generation, lease)) => (target, generation, lease),
+        StoredDispatchTarget::Compatible((value, generation)) => {
+            let lease = match value.get("_tuvisBindingLease") {
+                Some(value) => serde_json::from_value::<Option<String>>(value.clone())?,
+                None => None,
+            };
+            (serde_json::from_value(value)?, generation, lease)
+        }
+    };
+    target.bridge_generation = generation;
+    target.binding_lease = lease;
+    Ok(target)
+}
+
 /// 存储路径与当前绑定路径的等价比较：macOS `/tmp` → `/private/tmp` 等符号链接
 /// 不能因为字符串不同就把同一条目判成别的目标。两端都可 canonicalize 时比真实路径；
 /// 不可 canonicalize（测试合成路径/已删除目录）时只接受逐字相等。
@@ -342,6 +388,42 @@ impl SqlLocalQueueStore {
             Ok(Some(EnqueueReceipt { item_id, item_version: 1, queue_version: version as u64, position: position as u32 }))
         })
     }
+    /// **C07 只读原 ID 核对**：按 requestId + 设备 + 会话精确查询原入队登记。
+    ///
+    /// 纯读（零写、零派发、零桥）：`zcode_send_queue` 行本身就是 enqueue 已完成
+    /// 的登记证据；返回入队时冻结的 item/版本/位置（`item_version` 固定 1），
+    /// 不读当前派发态或派发 receipt（那不是入队回执）。
+    pub(crate) fn original_enqueue_receipt(
+        &self,
+        request_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> ZResult<Option<EnqueueReceipt>> {
+        use rusqlite::OptionalExtension;
+        self.store.with(|conn| {
+            let row: Option<(String, String, String, i64, i64)> = conn
+                .query_row(
+                    "SELECT item_id,device_id,session_id,receipt_queue_version,receipt_position FROM zcode_send_queue WHERE request_id=?1",
+                    [request_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|_| super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED))?;
+            let Some((item_id, owner, owner_session, version, position)) = row else {
+                return Ok(None);
+            };
+            if owner != device_id || owner_session != session_id {
+                return Ok(None);
+            }
+            Ok(Some(EnqueueReceipt {
+                item_id,
+                item_version: 1,
+                queue_version: version as u64,
+                position: position as u32,
+            }))
+        })
+    }
+
     pub(crate) fn new(store: DeviceStore) -> Self {
         Self {
             store,
@@ -357,7 +439,17 @@ impl SqlLocalQueueStore {
     pub(crate) fn expiry_changed(&self) -> &tokio::sync::Notify {
         &self.expiry_changed
     }
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, cmd: &EnqueueCommand, now: i64) -> ZResult<EnqueueReceipt> {
+        self.enqueue_with_predecessor(cmd, now, &PredecessorEvidence::None)
+    }
+
+    pub(crate) fn enqueue_with_predecessor(
+        &self,
+        cmd: &EnqueueCommand,
+        now: i64,
+        predecessor: &PredecessorEvidence,
+    ) -> ZResult<EnqueueReceipt> {
         let input_hash = Self::input_hash(
             &cmd.actor,
             &cmd.session_id,
@@ -399,6 +491,20 @@ impl SqlLocalQueueStore {
             let position: i64 = tx.query_row("SELECT count(*)+1 FROM zcode_send_queue WHERE session_id=?1 AND state='queued'", [&cmd.session_id], |r| r.get(0)).map_err(|_| err())?;
             let item_id = super::super::command::new_command_id();
             tx.execute("INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,draft,device_name,workspace_path,workspace_identity,prepared,receipt_queue_version,receipt_position,created_at,request_input_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", rusqlite::params![cmd.request_id,item_id,hash,cmd.actor.device_id,cmd.session_id,serde_json::to_string(&cmd.draft).map_err(|_| err())?,cmd.actor.device_name,cmd.workspace_path,cmd.workspace_identity,cmd.prepared.wire_text(),queue_version,position,now,input_hash]).map_err(|_| err())?;
+            tx.execute("UPDATE zcode_send_queue SET predecessor_evidence=?2 WHERE item_id=?1", rusqlite::params![item_id, predecessor.marker()]).map_err(|_| err())?;
+            match predecessor {
+                PredecessorEvidence::Actual(observation) if !observation.terminal => {
+                    let local_accepted: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.inputId'),'')=?2 AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0", rusqlite::params![cmd.session_id, observation.input_id], |row| row.get(0)).map_err(|_| err())?;
+                    if local_accepted == 0 {
+                        let encoded = serde_json::to_string(observation).map_err(|_| err())?;
+                        tx.execute("UPDATE zcode_queue_state SET previous_turn_active=COALESCE(previous_turn_active,?2),auto_drain=0,pause_reason=CASE WHEN auto_drain<>0 THEN 'previous_turn_running' ELSE pause_reason END WHERE session_id=?1", rusqlite::params![cmd.session_id, encoded]).map_err(|_| err())?;
+                    }
+                }
+                PredecessorEvidence::Unknown { .. } | PredecessorEvidence::Actual(_) => {
+                    tx.execute("UPDATE zcode_queue_state SET auto_drain=0,pause_reason=CASE WHEN auto_drain<>0 THEN 'previous_turn_unknown' ELSE pause_reason END WHERE session_id=?1", [&cmd.session_id]).map_err(|_| err())?;
+                }
+                PredecessorEvidence::None | PredecessorEvidence::Deferred => {}
+            }
             super::super::audit::record_start_conn(&tx, now, &cmd.actor.device_id, &cmd.actor.device_name, &cmd.session_id, "queue", "enqueue").map_err(|_| err())?;
             tx.commit().map_err(|_| err())?;
             Ok(EnqueueReceipt { item_id, item_version: 1, queue_version: queue_version as u64, position: position as u32 })
@@ -414,6 +520,7 @@ impl SqlLocalQueueStore {
         self.store.with(|c| {
             let tx = c.unchecked_transaction().map_err(|_| err())?;
             mark_restart_unconfirmed_conn(&tx, now)?;
+            tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE auto_drain<>0 AND session_id IN (SELECT session_id FROM zcode_send_queue WHERE state='queued' AND predecessor_evidence IS NULL)", []).map_err(|_| err())?;
             type RecoveryRow = (String, String, String, String, String, String, String, Option<String>);
             let rows: Vec<RecoveryRow> = {
                 let mut stmt = tx.prepare("SELECT q.item_id,q.device_id,q.device_name,q.prepared,q.dispatch_action_id,q.dispatch_target,q.session_id,o.stop_action_id FROM zcode_send_queue q LEFT JOIN zcode_queue_operations o ON o.request_id=q.priority_request AND o.stop_claimed=1 WHERE q.state IN ('dispatching','unknown') AND q.dispatch_action_id IS NOT NULL ORDER BY q.seq").map_err(|_| err())?;
@@ -422,8 +529,7 @@ impl SqlLocalQueueStore {
             };
             let mut result = Vec::new();
             for (item_id,device_id,device_name,text,action_id,target,session_id,stop_action_id) in rows {
-                let (mut target, bridge_generation): (super::super::types::BoundTarget, Option<u64>) = serde_json::from_str(&target).map_err(|_| err())?;
-                target.bridge_generation = bridge_generation;
+                let target = decode_dispatch_target(&target).map_err(|_| err())?;
                 let prepared = super::super::command::PreparedSend::from_stored(text)?;
                 let changed = tx.execute("UPDATE zcode_send_queue SET state='unknown',item_version=item_version+1 WHERE item_id=?1 AND state='dispatching'", [&item_id]).map_err(|_| err())?;
                 tx.execute("UPDATE zcode_queue_operations SET operation_state='unknown' WHERE kind='priority' AND send_action_id=?1 AND operation_state='in_flight'", [&action_id]).map_err(|_| err())?;
@@ -842,6 +948,7 @@ impl SqlLocalQueueStore {
             let changed = tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND version=?2", rusqlite::params![key.session_id,version]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
             review_previous_turn_conn(&tx, &key.session_id)?;
+            tx.execute("UPDATE zcode_send_queue SET predecessor_evidence='reviewed_unknown' WHERE session_id=?1 AND state='queued' AND predecessor_evidence IS NULL", [&key.session_id]).map_err(|_| err())?;
             // 显式 resume 是对历史结果的知情恢复。旧未知行只写“已人工处理”
             // 标记，不补造 result_type；后续重启不再重复挂同一旧账的暂停。
             tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueResultReviewed',1) WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=1 AND result_type IS NULL AND coalesce(json_extract(receipt,'$._queueResultType'),'')=''", [&key.session_id]).map_err(|_| err())?;
@@ -1332,7 +1439,7 @@ impl SqlLocalQueueStore {
             || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
         self.store.with(|c| {
             let tx=c.unchecked_transaction().map_err(|_|err())?;
-            let changed=tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueTargetUnconfirmed',1) WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueTargetUnconfirmed'),0)=0",[&key.session_id]).map_err(|_|err())?;
+            let changed=tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueTargetUnconfirmed',1) WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueRestartUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueTargetUnconfirmed'),0)=0",[&key.session_id]).map_err(|_|err())?;
             if changed != 0 { tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='target_changed' WHERE session_id=?1",[&key.session_id]).map_err(|_|err())?; super::super::audit::record_start_conn(&tx,now,"","Tuvis",&key.session_id,"queue_target_changed","unconfirmed").map_err(|_|err())?; }
             tx.commit().map_err(|_|err())
         })
@@ -1348,10 +1455,10 @@ impl SqlLocalQueueStore {
             || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
         self.store.with(|c| {
             let tx=c.unchecked_transaction().map_err(|_|err())?;
-            let row:Option<(String,String)>=tx.query_row("SELECT item_id,dispatch_target FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueTargetUnconfirmed'),0)=0 ORDER BY seq LIMIT 1",[&key.session_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|err())?;
+            let row:Option<(String,String)>=tx.query_row("SELECT item_id,dispatch_target FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueRestartUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueTargetUnconfirmed'),0)=0 ORDER BY seq LIMIT 1",[&key.session_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|err())?;
             if let Some((item,json))=row {
-                let (mut original,bridge):(super::super::types::BoundTarget,Option<u64>)=serde_json::from_str(&json).map_err(|_|err())?; original.bridge_generation=bridge;
-                if original != *target {
+                let original = decode_dispatch_target(&json).map_err(|_|err())?;
+                if original.binding_lease.is_none() || original != *target {
                     tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueTargetUnconfirmed',1) WHERE item_id=?1",[item]).map_err(|_|err())?;
                     tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='target_changed' WHERE session_id=?1",[&key.session_id]).map_err(|_|err())?;
                     super::super::audit::record_start_conn(&tx,now,"","Tuvis",&key.session_id,"queue_target_changed","unconfirmed").map_err(|_|err())?;
@@ -1371,9 +1478,8 @@ impl SqlLocalQueueStore {
         self.store.with(|c| {
             let json: Option<String> = c.query_row("SELECT dispatch_target FROM zcode_send_queue WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$.sendAdmission.delivery'),'startNow')='startNow' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=0 AND coalesce(json_extract(receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueRestartUnconfirmed'),0)=0 AND coalesce(json_extract(receipt,'$._queueTargetUnconfirmed'),0)=0 ORDER BY seq LIMIT 1", [&key.session_id], |r| r.get(0)).optional().map_err(|_| err())?;
             let Some(json) = json else { return Ok(false); };
-            let (mut original, bridge): (super::super::types::BoundTarget, Option<u64>) = serde_json::from_str(&json).map_err(|_| err())?;
-            original.bridge_generation = bridge;
-            Ok(original == *target && target.session_id == key.session_id)
+            let original = decode_dispatch_target(&json).map_err(|_| err())?;
+            Ok(original.binding_lease.is_some() && original == *target && target.session_id == key.session_id)
         })
     }
     /// 已确认的 R04 定向停止只消费其明确执行目标；不把停止伪造成自然 success，
@@ -1391,6 +1497,21 @@ impl SqlLocalQueueStore {
                 rusqlite::params![key.session_id, execution_id],
             )
             .map_err(|_| err())?;
+            Ok(())
+        })
+    }
+
+    /// 无输入身份的运行工作在同一会话新鲜空闲时结束；保留其他暂停和已知前序。
+    pub(crate) fn release_unattributed_idle(&self, key: &TargetKey) -> ZResult<()> {
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        self.store.with(|conn| {
+            let tx = conn.unchecked_transaction().map_err(|_| err())?;
+            let changed = tx.execute("UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL,version=version+1 WHERE session_id=?1 AND pause_reason='previous_turn_unknown' AND previous_turn_active IS NULL AND previous_turn_terminal IS NULL AND EXISTS (SELECT 1 FROM zcode_send_queue WHERE session_id=?1 AND state='queued' AND predecessor_evidence='unknown:unattributed_active') AND NOT EXISTS (SELECT 1 FROM zcode_send_queue WHERE session_id=?1 AND state='queued' AND predecessor_evidence IS NULL)", [&key.session_id]).map_err(|_| err())?;
+            if changed != 0 {
+                tx.execute("UPDATE zcode_send_queue SET predecessor_evidence='idle_observed' WHERE session_id=?1 AND state='queued' AND predecessor_evidence='unknown:unattributed_active'", [&key.session_id]).map_err(|_| err())?;
+            }
+            tx.commit().map_err(|_| err())?;
             Ok(())
         })
     }
@@ -1482,9 +1603,21 @@ impl SqlLocalQueueStore {
                 return Ok(replace || auto_drain != 0);
             }
 
-            // 未核对的非成功证据不能被新回合 success 或其他终态覆盖。
+            // 未核对的**具体**非成功证据不能被新回合 success 或其他终态覆盖。
+            // 「缺失终态」合成的 unknown（result_type=None）只是证据不足；同一
+            // input+generation 后来到达的具体终态是更强证据，允许替换。
             if previous_terminal.as_ref().is_some_and(|previous| {
-                previous_turn_non_success(previous) && reviewed.as_ref() != Some(previous)
+                previous.result_type.is_some()
+                    && previous_turn_non_success(previous)
+                    && reviewed.as_ref() != Some(previous)
+            }) {
+                return Ok(false);
+            }
+            // 合成 unknown 只能被同一 input+generation 的具体终态替换。
+            if previous_terminal.as_ref().is_some_and(|previous| {
+                previous.result_type.is_none()
+                    && (previous.input_id != observation.input_id
+                        || previous.generation != observation.generation)
             }) {
                 return Ok(false);
             }
@@ -1512,17 +1645,35 @@ impl SqlLocalQueueStore {
             });
             let result = observation.result_type.as_deref().filter(|result| !result.is_empty());
             if result == Some("success") {
+                // 同一 A 的「缺失终态」合成 unknown 被迟到 success 精确替换时，
+                // 也要释放它造成的 previous_turn_unknown 暂停。
+                let synthetic_match = previous_terminal.as_ref().is_some_and(|previous| {
+                    previous.result_type.is_none()
+                        && previous.input_id == observation.input_id
+                        && previous.generation == observation.generation
+                        && previous.revision <= observation.revision
+                });
+                // C02：释放前必须确认当前活动前序仍是同一回合（或已为空）。
+                // 否则 A 的迟到 success 会抹掉之后开始的宿主本地新回合 B2 的
+                // previous_turn_active 并释放暂停，让后继越过未证明的前序。
+                let active_compatible = active.as_ref().is_none_or(|current| {
+                    current.generation == observation.generation
+                        && current.input_id == observation.input_id
+                });
                 // 只有同一 input+generation 的活动前序能释放自动暂停；单独的
                 // 旧 success 不能抵消另一个活动回合或人工暂停。
-                if active_match {
+                if (active_match || synthetic_match) && active_compatible {
                     tx.execute(
                         "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
                         [&key.session_id],
                     )
                     .map_err(|_| err())?;
-                    if pause_reason.as_deref() == Some("previous_turn_running") {
+                    if pause_reason.as_deref() == Some("previous_turn_running")
+                        || (synthetic_match
+                            && pause_reason.as_deref() == Some("previous_turn_unknown"))
+                    {
                         tx.execute(
-                            "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND pause_reason='previous_turn_running'",
+                            "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND pause_reason IN ('previous_turn_running','previous_turn_unknown')",
                             [&key.session_id],
                         )
                         .map_err(|_| err())?;
@@ -1807,7 +1958,7 @@ impl SqlLocalQueueStore {
             if identity.is_none() && target.workspace_identity.is_some() {
                 tx.execute("UPDATE zcode_send_queue SET workspace_identity=?1 WHERE item_id=?2 AND workspace_identity IS NULL", rusqlite::params![target.workspace_identity,cmd.item_id]).map_err(|_| err())?;
             }
-            let target_json = serde_json::to_string(&(target, target.bridge_generation)).map_err(|_| err())?;
+            let target_json = encode_dispatch_target(target).map_err(|_| err())?;
             let changed = tx.execute("UPDATE zcode_send_queue SET state='dispatching',item_version=item_version+1,dispatch_action_id=?1,dispatch_target=?2 WHERE item_id=?3 AND state='queued' AND priority_request=?4", rusqlite::params![action_id,target_json,cmd.item_id,operation_id]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
             tx.execute("UPDATE zcode_queue_state SET version=version+1 WHERE session_id=?1", [&session]).map_err(|_| err())?;
@@ -1835,6 +1986,12 @@ impl SqlLocalQueueStore {
             let tx = c.unchecked_transaction().map_err(|_| err())?;
             // 即使启动恢复尚未跑到，也必须在实际领取前补上旧未知终态的持久闸。
             pause_legacy_unknown_terminal_conn(&tx, now)?;
+            let legacy: i64 = tx.query_row("SELECT count(*) FROM zcode_send_queue WHERE session_id=?1 AND state='queued' AND predecessor_evidence IS NULL", [&key.session_id], |r| r.get(0)).map_err(|_| err())?;
+            if legacy != 0 {
+                tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE session_id=?1 AND auto_drain<>0", [&key.session_id]).map_err(|_| err())?;
+                tx.commit().map_err(|_| err())?;
+                return Ok(None);
+            }
             let paused: Option<i64> = tx.query_row("SELECT auto_drain FROM zcode_queue_state WHERE session_id=?1", [&key.session_id], |r| r.get(0)).optional().map_err(|_| err())?;
             if paused == Some(0) { return Ok(None); }
             if has_unresolved_previous_turn_conn(&tx, &key.session_id)? {
@@ -1853,8 +2010,8 @@ impl SqlLocalQueueStore {
                 tx.execute("UPDATE zcode_send_queue SET workspace_identity=?1 WHERE item_id=?2 AND workspace_identity IS NULL", rusqlite::params![target.workspace_identity,item_id]).map_err(|_| err())?;
             }
             let action_id = super::super::command::new_command_id();
-            let target_json = serde_json::to_string(&(target, target.bridge_generation)).map_err(|_| err())?;
-            let changed = tx.execute("UPDATE zcode_send_queue SET state='dispatching',item_version=item_version+1,dispatch_action_id=?1,dispatch_target=?2 WHERE item_id=?3 AND state='queued'", rusqlite::params![action_id,target_json,item_id]).map_err(|_| err())?;
+            let target_json = encode_dispatch_target(target).map_err(|_| err())?;
+            let changed = tx.execute("UPDATE zcode_send_queue SET state='dispatching',item_version=item_version+1,dispatch_action_id=?1,dispatch_target=?2,predecessor_evidence=CASE WHEN predecessor_evidence='deferred' THEN 'none' ELSE predecessor_evidence END WHERE item_id=?3 AND state='queued'", rusqlite::params![action_id,target_json,item_id]).map_err(|_| err())?;
             if changed != 1 { return Err(super::super::types::ZcodeError::of(super::super::types::codes::INVALID_ACTION)); }
             tx.execute("UPDATE zcode_queue_state SET version=version+1 WHERE session_id=?1", [&key.session_id]).map_err(|_| err())?;
             super::super::audit::record_start_conn(&tx, now, &device_id, &device_name, &key.session_id, "queue_dispatch", "dispatch").map_err(|_| err())?;
@@ -2003,6 +2160,10 @@ impl SqlLocalQueueStore {
         })
     }
 }
+#[cfg(test)]
+#[path = "store_dispatch_target_tests.rs"]
+mod dispatch_target_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,6 +2320,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let claim = store.claim_next(&key, &target, 2).unwrap();
         let edit = store.edit(
@@ -2207,6 +2369,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let claim = store.claim_next(&key, &target, 2).unwrap().unwrap();
         let recovered = store.recover(3).unwrap();
@@ -2699,6 +2862,7 @@ mod tests {
             workspace_key: "identity".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         assert!(store
             .claim_item(&actor, &item, &target, "wrong", 4)
@@ -2859,6 +3023,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let claim = store.claim_next(&key, &target, 2).unwrap().unwrap();
         let receipt = super::super::super::types::ActionReceipt {
@@ -2929,6 +3094,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             let claim = store.claim_next(&key, &target, 2).unwrap().unwrap();
             let receipt = ActionReceipt {
@@ -3015,6 +3181,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let cmd = ItemCommand {
             request_id: "priority".into(),
@@ -3162,6 +3329,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         store.claim_next(&key, &target, 4).unwrap().unwrap();
         assert_eq!(store.view(&actor, &key).unwrap().version, 4);
@@ -3239,6 +3407,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             a_barrier.wait();
             a_store.claim_next(&key, &target, 2).unwrap().is_some()
@@ -3427,6 +3596,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         assert!(store.claim_next(&key, &target, 2).unwrap().is_some());
         assert!(store.claim_next(&key, &target, 3).unwrap().is_none());
@@ -3689,6 +3859,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: Some(99),
+            binding_lease: None,
         };
         let original = store.claim_next(&key, &target, 2).unwrap().unwrap();
         drop(store);
@@ -3790,6 +3961,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         assert!(store.claim_next(&key, &target, 2).is_err());
         let view = store.view(&actor, &key).unwrap();
@@ -3834,6 +4006,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let item = ItemCommand {
             request_id: "priority".into(),
@@ -3913,6 +4086,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let item = ItemCommand {
             request_id: "priority".into(),
@@ -3974,6 +4148,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let item = ItemCommand {
             request_id: "priority".into(),
@@ -4162,6 +4337,7 @@ mod tests {
             workspace_key: "identity".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         assert!(store.claim_next(&key, &target, 2).unwrap().is_some());
         let pinned: Option<String> = store.store.with(|c| {
@@ -4275,6 +4451,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let item = ItemCommand {
             request_id: "priority".into(),
@@ -4317,6 +4494,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 0,
             bridge_generation: None,
+            binding_lease: None,
         };
         let action_id = {
             let store = SqlLocalQueueStore::new(open());
@@ -4428,6 +4606,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         for id in ["B", "C"] {
             store
@@ -4519,6 +4698,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         for request in ["B", "C"] {
             store
@@ -4584,6 +4764,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         for request in ["B", "C"] {
             store
@@ -4702,6 +4883,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         store.claim_next(&key, &target, 2).unwrap().unwrap();
         let recovery = store.recover(3).unwrap();
@@ -4809,6 +4991,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let claim = store.claim_next(&key, &target, 2).unwrap().unwrap();
         let receipt = ActionReceipt {
@@ -4946,6 +5129,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             gate.wait();
             matches!(a.claim_next(&key, &target, 2), Ok(Some(_)))
@@ -5007,6 +5191,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let _ = store.resume(&actor, &key, "resume", version);
         assert!(store.claim_next(&key, &target, 3).unwrap().is_none());
@@ -5130,6 +5315,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             assert_eq!(
                 store
@@ -5254,6 +5440,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let claim = store.claim_next(&key, &target, 4).unwrap().unwrap();
         let before = store.view(&actor, &key).unwrap().version;
@@ -5573,6 +5760,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             if dispatched {
                 store
@@ -5836,6 +6024,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let op = ItemCommand {
             request_id: "priority".into(),
@@ -6207,6 +6396,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let make = |id: &str| EnqueueCommand {
             request_id: id.into(),
@@ -6284,6 +6474,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let enqueue = EnqueueCommand {
             request_id: "A".into(),
@@ -6360,6 +6551,7 @@ mod tests {
             workspace_key: "/synthetic".into(),
             generation: 1,
             bridge_generation: None,
+            binding_lease: None,
         };
         let make = |id: &str| EnqueueCommand {
             request_id: id.into(),
@@ -6470,6 +6662,7 @@ mod tests {
                 workspace_key: "/synthetic".into(),
                 generation: 1,
                 bridge_generation: None,
+                binding_lease: None,
             };
             assert!(store.claim_next(&key, &target, 5).unwrap().is_none());
             store

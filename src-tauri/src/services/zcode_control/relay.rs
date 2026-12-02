@@ -161,7 +161,8 @@ pub enum RelayEvent {
 /// 降级为 `ready=false`，下一次 GET 重新 bind/现读，绝不把旧缓存继续当权威。
 #[derive(Clone, Default)]
 pub struct RelayLag {
-    lagged: Arc<AtomicBool>,
+    dirty: Arc<std::sync::atomic::AtomicU64>,
+    cleared: Arc<std::sync::atomic::AtomicU64>,
     notify: Arc<Notify>,
 }
 
@@ -173,21 +174,44 @@ impl RelayLag {
 
     /// 置位溢出标记并唤醒等待方（只唤醒当前已注册的等待者）。
     pub fn set(&self) {
-        self.lagged.store(true, Ordering::SeqCst);
+        self.dirty.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_waiters();
         // 再留一枚 permit：若等待者在 `notify_waiters` 之后才注册，下一次
         // `changed()` 会立即返回，避免丢唤醒。
         self.notify.notify_one();
     }
 
-    /// 取走溢出标记（`true` = 上一次取走之后发生过 Data 溢出）。
-    pub fn take(&self) -> bool {
-        self.lagged.swap(false, Ordering::SeqCst)
+    /// 读取尚未由投影作废覆盖的溢出代数，不在读取时开闸。
+    pub fn pending_epoch(&self) -> Option<u64> {
+        let cleared = self.cleared.load(Ordering::SeqCst);
+        let dirty = self.dirty.load(Ordering::SeqCst);
+        (dirty > cleared).then_some(dirty)
     }
 
-    /// 等待下一次溢出信号（与 [`Self::take`] 配合：先 take 再 changed，防漏）。
+    /// 仅在相应代数之后的投影作废完成时确认。
+    pub fn mark_invalidated(&self, epoch: u64) {
+        let bounded = epoch.min(self.dirty.load(Ordering::SeqCst));
+        self.cleared.fetch_max(bounded, Ordering::SeqCst);
+    }
+
+    /// 等待尚未处理的溢出，先注册再检查以免丢唤醒。
     pub async fn changed(&self) {
-        self.notify.notified().await;
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.pending_epoch().is_none() {
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn take(&self) -> bool {
+        if let Some(epoch) = self.pending_epoch() {
+            self.mark_invalidated(epoch);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -373,6 +397,32 @@ struct SessionState {
     pair_deadline: Option<Instant>,
     heartbeat_due: Option<Instant>,
     ack_deadline: Option<Instant>,
+}
+
+impl ConnectionTask {
+    /// 同步兜底：尽力结算已入队但尚未执行的命令。
+    /// 未入队的许可与已取出的命令仍可能只能按未知处理。
+    fn drain_unstarted_commands(&mut self) {
+        self.commands.close();
+        while let Ok(Command::SendData { reply, .. }) = self.commands.try_recv() {
+            let _ = reply.send(Err(ZcodeError::of(codes::NOT_READY)));
+        }
+    }
+
+    async fn settle_unstarted_commands(&mut self) {
+        self.commands.close();
+        // close 后已有的发送许可仍可入队；等许可释放后才确认队列完全排空。
+        while let Some(Command::SendData { reply, .. }) = self.commands.recv().await {
+            let _ = reply.send(Err(ZcodeError::of(codes::NOT_READY)));
+        }
+    }
+}
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        // 异常退出时尽力结算已入队命令；无法证明的写出状态保留为未知。
+        self.drain_unstarted_commands();
+    }
 }
 
 /// 测试观测：actor 退出（所有 return 路径，含 panic 展开）时计数。
@@ -659,8 +709,20 @@ impl RelayClient {
 
     /// 发送一条 `data` 帧；仅 `matched` 后允许，未配对返回错误且不写帧。
     pub async fn send_data(&self, payload: Value) -> ZResult<()> {
+        self.send_data_with_write_fact(payload, false, None).await.1
+    }
+
+    async fn send_data_with_write_fact(
+        &self,
+        payload: Value,
+        sequenced: bool,
+        expected_generation: Option<u64>,
+    ) -> (bool, ZResult<()>) {
         let (live, generation) = {
             let inner = self.shared.lock();
+            if expected_generation.is_some_and(|expected| expected != inner.generation) {
+                return (false, Err(ZcodeError::of(codes::STALE_GENERATION)));
+            }
             match &inner.live {
                 Some(live)
                     if inner.view.state == ConnectionState::Paired
@@ -668,7 +730,7 @@ impl RelayClient {
                 {
                     (live.clone(), inner.generation)
                 }
-                _ => return Err(ZcodeError::of(codes::NOT_READY)),
+                _ => return (false, Err(ZcodeError::of(codes::NOT_READY))),
             }
         };
         let (reply, reply_rx) = oneshot::channel();
@@ -676,7 +738,7 @@ impl RelayClient {
         // socket 写上；调用方必须拿到真实的 `offline` 终态，而不是无限挂起或
         // 伪装 `not_ready`（T1.2：任何写失败都是离线终态，零自动重发）。
         let deadline = tokio::time::Instant::now() + self.shared.timing.send_timeout;
-        if tokio::time::timeout_at(
+        let submitted = tokio::time::timeout_at(
             deadline,
             live.commands.send(Command::SendData {
                 generation,
@@ -686,15 +748,22 @@ impl RelayClient {
                 reply,
             }),
         )
-        .await
-        .is_err()
-        {
-            return Err(ZcodeError::offline());
+        .await;
+        if !matches!(submitted, Ok(Ok(()))) {
+            return (false, Err(ZcodeError::offline()));
         }
-        match tokio::time::timeout_at(deadline, reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ZcodeError::offline()),
-            Err(_) => Err(ZcodeError::offline()),
+        // 调用方可先超时，但桥 actor 必须等已入队的序号结算，不能丢掉迟到的零写结论。
+        let result = if sequenced {
+            reply_rx.await.ok()
+        } else {
+            tokio::time::timeout_at(deadline, reply_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        match result {
+            Some(result) => (may_have_written(&result), result),
+            None => (true, Err(ZcodeError::offline())),
         }
     }
 
@@ -746,14 +815,41 @@ impl RelayClient {
 }
 
 /// 桥接域的窄端口实现：只暴露 `send_data`（未配对 → 冻结码 `not_ready`，零写帧）。
+// 这两种 writer 结果发生在调用 socket sink 之前。
+pub(super) fn may_have_written(result: &ZResult<()>) -> bool {
+    !result
+        .as_ref()
+        .is_err_and(|error| error.is(codes::NOT_READY) || error.is(codes::STALE_GENERATION))
+}
+
 impl RelaySink for RelayClient {
     fn send_data(&self, payload: Value) -> futures::future::BoxFuture<'_, ZResult<()>> {
         Box::pin(async move { RelayClient::send_data(self, payload).await })
     }
 
-    /// C01：同步入队（不 await），供持锁调用方在复核通过的同一临界区内提交。
-    fn try_send_data_sync(&self, payload: Value) -> ZResult<()> {
-        self.try_send_data_sync_with_recheck(payload, None, None)
+    /// C01：建立逻辑桥的 data 帧必须落在捕获时的同一物理连接代际上。
+    fn send_data_with_expected_generation(
+        &self,
+        payload: Value,
+        expected_generation: u64,
+    ) -> futures::future::BoxFuture<'_, ZResult<()>> {
+        Box::pin(async move {
+            self.send_data_with_write_fact(payload, false, Some(expected_generation))
+                .await
+                .1
+        })
+    }
+
+    fn connection_generation(&self) -> Option<u64> {
+        Some(self.shared.lock().generation)
+    }
+
+    fn send_sequenced_data(
+        &self,
+        payload: Value,
+        expected_generation: Option<u64>,
+    ) -> futures::future::BoxFuture<'_, (bool, ZResult<()>)> {
+        Box::pin(self.send_data_with_write_fact(payload, true, expected_generation))
     }
 
     /// C01：某信封是否在写出前被复核拒绝（= 确证零写）。
@@ -771,6 +867,7 @@ impl RelaySink for RelayClient {
     /// `false`，闸门等于没接（第 6 轮复审抓到的正是这一点）。
     fn has_unapplied_inbound(&self) -> bool {
         self.shared.pending_inbound.load(Ordering::SeqCst) != 0
+            || self.shared.lag.pending_epoch().is_some()
     }
 
     /// C01：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
@@ -780,15 +877,17 @@ impl RelaySink for RelayClient {
         Some(&self.shared.skipped_outbound)
     }
 
-    /// C01：同步入队 + 写出前复核（插队写帧专用）。
-    fn try_send_data_sync_with_recheck(
+    fn enqueue_guarded_data(
         &self,
+        expected_generation: Option<u64>,
         payload: Value,
-        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
-        _seq_rollback: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    ) -> ZResult<()> {
+        pre_write_recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
+    ) -> ZResult<oneshot::Receiver<ZResult<()>>> {
         let (live, generation) = {
             let inner = self.shared.lock();
+            if expected_generation.is_some_and(|expected| expected != inner.generation) {
+                return Err(ZcodeError::of(codes::STALE_GENERATION));
+            }
             match &inner.live {
                 Some(live)
                     if inner.view.state == ConnectionState::Paired
@@ -799,23 +898,17 @@ impl RelaySink for RelayClient {
                 _ => return Err(ZcodeError::of(codes::NOT_READY)),
             }
         };
-        let (reply, _reply_rx) = oneshot::channel();
-        // 信封 id 取自帧本身（官方 `envelope.commandId`）：写前拒绝时登记，
-        // 桥在 ACK 超时后据此判定「确证零写」。
-        let envelope_id = payload
-            .get("envelope")
-            .and_then(|envelope| envelope.get("commandId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let (reply, receiver) = oneshot::channel();
         live.commands
             .try_send(Command::SendData {
                 generation,
                 payload,
-                pre_write_recheck,
-                envelope_id,
+                pre_write_recheck: Some(pre_write_recheck),
+                envelope_id: None,
                 reply,
             })
-            .map_err(|_| ZcodeError::offline())
+            .map_err(|_| ZcodeError::offline())?;
+        Ok(receiver)
     }
 }
 
@@ -949,12 +1042,9 @@ impl Shared {
         self.pending_inbound.fetch_add(1, Ordering::SeqCst);
         match self.events.try_send(RelayEvent::Data(payload)) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.pending_inbound.fetch_sub(1, Ordering::SeqCst);
+            Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                // 先闭合丢帧屏障，再释放待应用计数，避免中间出现假空窗。
                 self.lag.set();
-            }
-            // 消费端已消失：无人可通知，忽略。
-            Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.pending_inbound.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -987,7 +1077,10 @@ impl ConnectionTask {
         }
         // C01：写出前的最后一道队列复核（紧邻 send_json，之后不再有 await 点）。
         if let Some(recheck) = pre_write_recheck {
-            if recheck().is_some() {
+            if recheck().is_some()
+                || self.shared.pending_inbound.load(Ordering::SeqCst) != 0
+                || self.shared.lag.pending_epoch().is_some()
+            {
                 // 该帧已消耗序号但不会写出：记账，供桥在下次编码时回退。
                 self.shared.skipped_outbound.fetch_add(1, Ordering::SeqCst);
                 // 登记信封 id：桥在 ACK 超时时据此判定「确证零写」（第 7 轮复审 Blocker 2）。
@@ -1008,6 +1101,11 @@ impl ConnectionTask {
             "payload": payload,
             "client_ts": now_secs(),
         });
+        // C01：复核闭包可能持锁/等待；返回后再确认代际未被换代——
+        // 换代后不得在旧 socket 上开始新写（旧连接已与当前 live 隔离）。
+        if generation != self.generation || !self.shared.is_current(generation) {
+            return Err(ZcodeError::of(codes::STALE_GENERATION));
+        }
         match tokio::time::timeout(
             self.shared.timing.send_timeout,
             send_json(&mut self.sink, &frame),
@@ -1018,12 +1116,7 @@ impl ConnectionTask {
             Ok(Err(())) | Err(_) => {
                 // 写失败/写超时（半开 WS）：离线终态，actor 退出，绝不继续排队。
                 self.terminal = true;
-                self.fail(
-                    ConnectionState::Offline,
-                    codes::OFFLINE,
-                    ZcodeError::offline(),
-                )
-                .await;
+                self.paired.store(false, Ordering::SeqCst);
                 Err(ZcodeError::offline())
             }
         }
@@ -1032,6 +1125,8 @@ impl ConnectionTask {
     /// 终态收口：置非配对、上报冻结状态、唤醒 connect、清活连接、关 socket。
     async fn fail(&mut self, state: ConnectionState, reason: &'static str, error: ZcodeError) {
         self.paired.store(false, Ordering::SeqCst);
+        // 终态通知可能受事件队列背压；先结算尚未进入 socket 的写入。
+        self.settle_unstarted_commands().await;
         self.shared
             .transition_state(self.generation, state, Some(reason))
             .await;
@@ -1162,6 +1257,7 @@ async fn run_connection(mut task: ConnectionTask) {
         tokio::select! {
             _ = &mut task.shutdown => {
                 // 显式断开/换代：状态已由 disconnect/begin_attempt 处理，这里只负责收尸。
+                task.settle_unstarted_commands().await;
                 close_ws_sink(&mut task.sink).await;
                 task.shared.clear_live(generation);
                 return;
@@ -1186,7 +1282,12 @@ async fn run_connection(mut task: ConnectionTask) {
                             .await;
                         let _ = reply.send(result);
                         if task.terminal {
-                            // 写失败已收口为离线终态：actor 不再消费任何命令。
+                            // 先交付本次结果，再由终态入口结算未启动写。
+                            task.fail(
+                                ConnectionState::Offline,
+                                codes::OFFLINE,
+                                ZcodeError::offline(),
+                            ).await;
                             return;
                         }
                     }
@@ -1201,6 +1302,8 @@ async fn run_connection(mut task: ConnectionTask) {
                 match incoming {
                     Some(Ok(message)) => {
                         if !handle_incoming(&mut task, message, &mut session).await {
+                            // C01：协议错/被踢/超大帧等终态：未开始写的命令确证零写。
+                            task.drain_unstarted_commands();
                             return;
                         }
                     }
@@ -2008,6 +2111,8 @@ mod tests {
         data_after_match: Option<Value>,
         /// 配对后立即连发的 `data` 帧数（容量 1 的队列会被撞满，验证 Data 溢出）。
         data_burst_after_match: Option<usize>,
+        /// 等待事件消费者排空握手状态，再放行入站数据。
+        data_burst_gate: Option<Arc<Semaphore>>,
         /// 配对后立即下发一条超过入站上限的帧（字节数，不含 JSON 信封）。
         oversized_after_match: Option<usize>,
         ack_gate: Option<Arc<Semaphore>>,
@@ -2026,6 +2131,7 @@ mod tests {
                 data_before_ack: None,
                 data_after_match: None,
                 data_burst_after_match: None,
+                data_burst_gate: None,
                 oversized_after_match: None,
                 ack_gate: None,
                 stall_after_match: false,
@@ -2287,6 +2393,9 @@ mod tests {
                 send_server_json(&mut socket, &json!({"type": "data", "payload": payload})).await;
             }
             if let Some(count) = script.data_burst_after_match {
+                if let Some(gate) = &script.data_burst_gate {
+                    let _ = gate.acquire().await;
+                }
                 // 连发多帧：消费端停摆时容量 1 的队列必然溢出（Data 不得阻塞 actor）。
                 for seq in 0..count {
                     send_server_json(
@@ -3518,6 +3627,200 @@ mod tests {
         );
     }
 
+    /// 真实入站 Close 遇到满事件队列时，未启动的写仍须先结算为确证零写。
+    #[tokio::test]
+    async fn c01_inbound_close_backpressure_settles_unstarted_write_before_state_drains() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            close_after_match: true,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, mut receiver) = mpsc::channel(1);
+        let client = relay_client(auth, events.clone(), &fake_relay.origin);
+        let generation = client.view().generation;
+        client.shared.lock().view.state = ConnectionState::Paired;
+        events
+            .try_send(RelayEvent::State(client.view()))
+            .expect("填满事件通道");
+        let socket = raw_auth_socket(&fake_relay.origin, "c01-close-backpressure").await;
+        let (sink, source) = socket.split();
+        let (commands, commands_rx) = mpsc::channel(1);
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let paired = Arc::new(AtomicBool::new(true));
+        let (_closed_tx, closed) = tokio::sync::watch::channel(false);
+        client.shared.lock().live = Some(Arc::new(LiveConnection {
+            paired: paired.clone(),
+            commands,
+            shutdown: Mutex::new(Some(shutdown)),
+            closed,
+        }));
+        let mut result = client
+            .enqueue_guarded_data(
+                Some(generation),
+                json!({"probe": "must-not-write"}),
+                Arc::new(|| None),
+            )
+            .expect("生产写入口应接受排队命令");
+        let mut task = ConnectionTask {
+            shared: client.shared.clone(),
+            sink,
+            source,
+            device: route_for("c01-close-backpressure", None, "Raw"),
+            generation,
+            paired,
+            commands: commands_rx,
+            shutdown: shutdown_rx,
+            handshake: None,
+            closed: None,
+            terminal: false,
+        };
+        let driver = tokio::spawn(async move {
+            let message = loop {
+                let message = task
+                    .source
+                    .next()
+                    .await
+                    .expect("收到真实 Close")
+                    .expect("Close 可读");
+                if matches!(message, Message::Close(_)) {
+                    break message;
+                }
+            };
+            let mut session = SessionState {
+                authenticated: true,
+                matched: true,
+                auth_deadline: None,
+                pair_deadline: None,
+                heartbeat_due: None,
+                ack_deadline: None,
+            };
+            if !handle_incoming(&mut task, message, &mut session).await {
+                task.drain_unstarted_commands();
+            }
+        });
+        wait_until(
+            || client.view().state == ConnectionState::Offline,
+            "入站 Close 已进入终态",
+        )
+        .await;
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut result).await;
+        // 即使断言失败也先腾出队列，避免残留被背压的 actor。
+        let _ = receiver.recv().await.expect("排空原状态");
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("终态应完成")
+            .expect("driver 不得 panic");
+        let terminal = recv_state(&mut receiver).await;
+        assert_eq!(terminal.state, ConnectionState::Offline);
+        assert!(fake_relay.data_payloads().is_empty(), "未启动写必须零帧");
+        let error = early
+            .expect("终态事件背压期间，未启动写必须已结算")
+            .expect("不得丢弃写回执")
+            .expect_err("未启动写必须拒绝");
+        assert_eq!(error.code, codes::NOT_READY);
+    }
+
+    /// 关闭接收端后，先前取得的 permit 仍可提交；终态不能遗漏这条未写命令。
+    #[tokio::test]
+    async fn c01_inbound_close_settles_command_submitted_through_outstanding_permit() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            close_after_match: true,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, mut receiver) = mpsc::channel(1);
+        let client = relay_client(auth, events.clone(), &fake_relay.origin);
+        let generation = client.view().generation;
+        client.shared.lock().view.state = ConnectionState::Paired;
+        events
+            .try_send(RelayEvent::State(client.view()))
+            .expect("填满事件通道");
+        let socket = raw_auth_socket(&fake_relay.origin, "c01-close-permit").await;
+        let (sink, source) = socket.split();
+        let (commands, commands_rx) = mpsc::channel(1);
+        let permit = commands
+            .clone()
+            .reserve_owned()
+            .await
+            .expect("先取得 permit");
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let mut task = ConnectionTask {
+            shared: client.shared.clone(),
+            sink,
+            source,
+            device: route_for("c01-close-permit", None, "Raw"),
+            generation,
+            paired: Arc::new(AtomicBool::new(true)),
+            commands: commands_rx,
+            shutdown: shutdown_rx,
+            handshake: None,
+            closed: None,
+            terminal: false,
+        };
+        let driver = tokio::spawn(async move {
+            let message = loop {
+                let message = task
+                    .source
+                    .next()
+                    .await
+                    .expect("真实 Close")
+                    .expect("帧可读");
+                if matches!(message, Message::Close(_)) {
+                    break message;
+                }
+            };
+            let mut session = SessionState {
+                authenticated: true,
+                matched: true,
+                auth_deadline: None,
+                pair_deadline: None,
+                heartbeat_due: None,
+                ack_deadline: None,
+            };
+            if !handle_incoming(&mut task, message, &mut session).await {
+                task.drain_unstarted_commands();
+            }
+        });
+        let closed = tokio::time::timeout(Duration::from_millis(500), async {
+            while !commands.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let (reply, mut result) = oneshot::channel();
+        permit.send(Command::SendData {
+            generation,
+            payload: json!({"probe":"late-permit"}),
+            pre_write_recheck: None,
+            envelope_id: None,
+            reply,
+        });
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut result).await;
+        let _ = receiver.recv().await.expect("排空原状态");
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver 完成")
+            .expect("driver 不 panic");
+        let terminal = recv_state(&mut receiver).await;
+        assert_eq!(terminal.state, ConnectionState::Offline);
+        assert!(
+            fake_relay.data_payloads().is_empty(),
+            "permit 命令不得上 wire"
+        );
+        closed.expect("通知终态前必须关闭写队列");
+        let error = early
+            .expect("终态通知前必须结算 permit 写")
+            .expect("回执不得丢失")
+            .expect_err("未启动写须拒绝");
+        assert_eq!(error.code, codes::NOT_READY);
+    }
+
     /// Data 溢出必须显式置位 lag 且不阻塞连接 actor（消费端停摆时连发两帧）。
     #[tokio::test]
     async fn data_overflow_sets_lag_without_blocking_actor() {
@@ -3574,6 +3877,50 @@ mod tests {
         )
         .await;
         assert_eq!(client.view().state, ConnectionState::Paired);
+    }
+
+    /// 溢出后的投影尚未作废时，即使队列已排空，写前守卫仍须视为有未应用入站。
+    #[tokio::test]
+    async fn c01_data_overflow_keeps_write_guard_closed_until_projection_invalidated() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let burst_gate = Arc::new(Semaphore::new(0));
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            data_burst_after_match: Some(2),
+            data_burst_gate: Some(burst_gate.clone()),
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, mut receiver) = mpsc::channel(1);
+        let client = Arc::new(relay_client(auth, events, &fake_relay.origin));
+        let lag = client.lag_watcher();
+        let connect = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(route(Some(SYNTHETIC_MID))).await }
+        });
+        assert_eq!(
+            recv_state(&mut receiver).await.state,
+            ConnectionState::Connecting
+        );
+        assert_eq!(
+            recv_state(&mut receiver).await.state,
+            ConnectionState::Paired
+        );
+        connect.await.expect("connect 任务").expect("配对成功");
+        burst_gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), lag.changed())
+            .await
+            .expect("必须发生溢出");
+        assert!(matches!(receiver.recv().await, Some(RelayEvent::Data(_))));
+        client
+            .pending_inbound_counter()
+            .fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(client.pending_inbound_counter().load(Ordering::SeqCst), 0);
+        assert!(
+            client.has_unapplied_inbound(),
+            "丢失帧已不在计数中，但旧投影尚未作废，不得允许写前守卫放行"
+        );
     }
 
     /// 事件接收端消失时，`send_state` 的 Closed 分支不得把 connect/disconnect 挂死。
@@ -4026,6 +4373,157 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), client.disconnect())
             .await
             .expect("失败后 disconnect 应立即返回");
+    }
+
+    /// **C01 / R04**：socket 写失败时，writer 回执必须先结算 `offline`（或 `unknown`），
+    /// 之后终态 State 才允许被满事件通道排空；旧 socket 的后续写不得再成功。
+    ///
+    /// 半开 WS 上连发两条 data：第一条撞写超时 → actor 进入终态；第二条虽然已在
+    /// `send_data` 入口看到 `paired`，也必须随第一条失败结算，且不得再写新帧。
+    /// 事件通道容量 1（由 Connecting 占满）：写失败产生的 Offline 终态必须背压等待，
+    /// 消费端 drain 后仍拿到 Offline。
+    #[tokio::test]
+    async fn c01_write_failure_receipt_settles_before_terminal_state_drains() {
+        use tokio::sync::oneshot;
+
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            heartbeat: HeartbeatReply::Matched,
+            stall_after_match: true,
+            ..RelayScript::default()
+        })
+        .await;
+        // 容量 1：握手 Connecting 占满，写失败的 Offline 必须背压等待 drain。
+        let (events, mut receiver) = mpsc::channel(1);
+        let timing = RelayTiming {
+            send_timeout: Duration::from_millis(120),
+            ..fast_timing(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+        };
+        let client = Arc::new(relay_client_with_timing(
+            auth,
+            events,
+            &fake_relay.origin,
+            timing,
+        ));
+
+        let connect = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(route(Some(SYNTHETIC_MID))).await }
+        });
+        assert_eq!(
+            recv_state(&mut receiver).await.state,
+            ConnectionState::Connecting,
+            "握手 Connecting 占满容量 1 的事件通道"
+        );
+        let view = tokio::time::timeout(Duration::from_secs(2), connect)
+            .await
+            .expect("握手不得被满事件通道拖死")
+            .expect("connect 任务不得 panic")
+            .expect("matched 应建立连接");
+        assert_eq!(view.state, ConnectionState::Paired);
+
+        let blob = json!({"blob": "y".repeat(4 * 1024 * 1024)});
+        let (first_tx, first_rx) = oneshot::channel();
+        let first_writer = tokio::spawn({
+            let client = client.clone();
+            let payload = blob.clone();
+            async move {
+                let result = client.send_sequenced_data(payload, None).await;
+                let _ = first_tx.send(result);
+            }
+        });
+
+        // 第一条回执先结算（写失败 → offline/unknown），此时终态 State 尚未被消费。
+        let (may_have_written, failure) = tokio::time::timeout(Duration::from_secs(2), first_rx)
+            .await
+            .expect("writer 回执必须在终态 State drain 前结算")
+            .expect("writer 任务不得 panic");
+        let failure = failure.expect_err("写失败必须回 Err");
+        assert!(
+            failure.is(codes::OFFLINE) || failure.is(codes::UNKNOWN),
+            "写失败必须回 offline/unknown，实际：{failure:?}"
+        );
+
+        // 第二条写：入口仍短暂看到 paired，但同一 actor 串行等待第一条结果后才处理它，
+        // 必须沿用失败收口，不得用旧连接再写出新帧。
+        let (second_tx, second_rx) = oneshot::channel();
+        let second_writer = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let result = client
+                    .send_sequenced_data(json!({"after": "failure"}), None)
+                    .await;
+                let _ = second_tx.send(result);
+            }
+        });
+        let (_, second) = tokio::time::timeout(Duration::from_secs(2), second_rx)
+            .await
+            .expect("后续写回执必须及时结算")
+            .expect("writer 任务不得 panic");
+        let second = second.expect_err("失败连接上的后续写不得成功");
+        assert!(
+            second.is(codes::OFFLINE) || second.is(codes::UNKNOWN) || second.is(codes::NOT_READY),
+            "后续写必须失败，实际：{second:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), first_writer)
+            .await
+            .expect("writer 任务不得挂死")
+            .expect("writer 任务不得 panic");
+        tokio::time::timeout(Duration::from_secs(2), second_writer)
+            .await
+            .expect("writer 任务不得挂死")
+            .expect("writer 任务不得 panic");
+        let _ = may_have_written;
+
+        // 回执已结算：状态视图已切到 Offline，但终态通知若被满队列静默丢弃，
+        // 有界 drain 就看不到同代际 Offline（在下面 timeout 处失败）。
+        // 先确认视图确实已经离线，避免把「尚未收口」误判为「通知丢失」。
+        wait_until(
+            || client.view().state == ConnectionState::Offline,
+            "写失败后视图转 offline",
+        )
+        .await;
+
+        // 有界 drain：按序消费陈旧事件，直到拿到与连接同代际的 Offline 终态。
+        // 若写失败时 try_send 丢了终态，这里会在超时处失败（而不是误读旧 Paired）。
+        let generation = view.generation;
+        let mut terminal = None;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("终态 Offline 必须仍在事件通道里")
+                .expect("事件通道不得提前关闭");
+            match event {
+                RelayEvent::State(state)
+                    if state.state == ConnectionState::Offline
+                        && state.generation == generation =>
+                {
+                    terminal = Some(state);
+                    break;
+                }
+                RelayEvent::State(_) => {}
+                RelayEvent::Data(_) => panic!("drain 中不得混入 Data 事件"),
+            }
+        }
+        let terminal = terminal.expect("drain 后必须拿到同代际的 Offline 终态");
+        assert_eq!(
+            terminal.reason_code.as_deref(),
+            Some(codes::OFFLINE),
+            "写失败终态原因必须是 offline"
+        );
+        // 旧连接已关闭，不得再产生新 data 帧（半开 socket 永不读取）。
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let data = fake_relay.data_payloads();
+        assert!(
+            data.iter().all(|payload| payload.get("after").is_none()),
+            "失败连接上的后续写不得写出任何帧"
+        );
     }
 
     /// 半开 WS：对端停止读取 → `send_data` 必须在上限内以离线终态返回，

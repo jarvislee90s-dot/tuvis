@@ -80,6 +80,10 @@ pub mod codes {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     /// stop 目标在执行途中变化。
     pub const STOP_TARGET_CHANGED: &str = "stop_target_changed";
+    /// C01：帧已确证写出，但没有收到可信 ACK（已写待确认；绝不自动重投）。
+    pub const WRITTEN_UNCONFIRMED: &str = "written_unconfirmed";
+    /// C01：已交给 writer 但无法确认是否写出（写出未知；绝不自动重投）。
+    pub const WRITE_UNKNOWN: &str = "write_unknown";
 }
 
 /// 本域统一错误：`{code:String}`，只允许 [`codes`] 中的冻结码。
@@ -199,33 +203,37 @@ pub trait RelaySink: Send + Sync {
     /// 发送一条 `data` 帧（未配对等失败以冻结码返回，不携带底层原因）。
     fn send_data(&self, payload: Value) -> BoxFuture<'_, ZResult<()>>;
 
-    /// **C01 / R04**：把「已复核通过 → 帧已入写队列」压成同步原子提交。
-    ///
-    /// 调用方**已持有桥状态锁**时用它替代 [`Self::send_data`]：入站增量在同一把
-    /// 锁内应用，因此入队之后到达的漂移必然晚于本次提交，不可能改变已写帧。
-    ///
-    /// 返回 `Ok(())` = 帧**已入队**（写出结论由回执路径负责）；
-    /// `Err(_)` = 未入队（未配对 / 队列满 / 离线），**确证零写**。
-    ///
-    /// 默认实现让同步入口不可用（`not_ready`）——假体/旧实现保持原语义；
-    /// 生产实现（`RelayClient`）覆盖它。
-    fn try_send_data_sync(&self, _payload: Value) -> ZResult<()> {
-        Err(ZcodeError::of(codes::NOT_READY))
-    }
-
-    /// **C01 / R04**：同步入队 + **写出前**最后一道复核（插队写帧专用）。
-    ///
-    /// 默认实现忽略复核并退化为 [`Self::try_send_data_sync`]（假体没有真实写窗口）。
-    /// 生产实现必须在 `send_json` 紧邻之前执行复核：入站帧由事件泵异步应用，
-    /// 只核入队时机会留下「排队期间被漂移穿透」的窗口。
-    fn try_send_data_sync_with_recheck(
+    /// C01：普通 `data` 帧的物理连接代际约束（workspace-bridge-open 等建立
+    /// 逻辑桥的帧）。默认忽略代际（假体无物理连接）；生产 relay 必须覆盖。
+    fn send_data_with_expected_generation(
         &self,
         payload: Value,
-        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
-        _seq_rollback: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    ) -> ZResult<()> {
-        let _ = pre_write_recheck;
-        self.try_send_data_sync(payload)
+        _expected_generation: u64,
+    ) -> BoxFuture<'_, ZResult<()>> {
+        self.send_data(payload)
+    }
+
+    fn connection_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// 带序号的帧需要区分确证零写和可能已写。未知结果不能回收序号。
+    fn send_sequenced_data(
+        &self,
+        payload: Value,
+        _expected_generation: Option<u64>,
+    ) -> BoxFuture<'_, (bool, ZResult<()>)> {
+        Box::pin(async move { (true, self.send_data(payload).await) })
+    }
+
+    /// 同步入队，返回本次 writer 的独立写出回执。外层错误表示未入队。
+    fn enqueue_guarded_data(
+        &self,
+        _expected_generation: Option<u64>,
+        _payload: Value,
+        _pre_write_recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
+    ) -> ZResult<tokio::sync::oneshot::Receiver<ZResult<()>>> {
+        Err(ZcodeError::of(codes::NOT_READY))
     }
 
     /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
@@ -284,6 +292,9 @@ pub struct BoundTarget {
     /// 公开面时把原值收在这里；桥内 call/pending/stop/selection 一律按它核对。
     #[serde(skip)]
     pub bridge_generation: Option<u64>,
+    /// 本次会话桥的不可复用内部身份；不向手机端暴露。
+    #[serde(skip)]
+    pub binding_lease: Option<String>,
 }
 
 impl BoundTarget {
@@ -300,6 +311,7 @@ impl BoundTarget {
             && self.workspace_identity == other.workspace_identity
             && self.workspace_key == other.workspace_key
             && self.bridge_generation() == other.bridge_generation()
+            && self.binding_lease == other.binding_lease
     }
 }
 
@@ -667,6 +679,25 @@ impl ControlAction {
 // 端口：写命令发送面（T3 裁决的最小抽象）
 // ---------------------------------------------------------------------------
 
+/// **C01**：最终写帧前必须复核的**操作资格**（纯数据，随 guarded 调用一路送到 writer）。
+///
+/// 队列身份只证明「官方队列没有漂移」；stop/send 还各自依赖宿主回合与输入面事实：
+/// - `stop`：本次要打断的前台回合必须仍是投影里的同一 `primaryTurn`；
+/// - `send`：必须已确认空闲（`ready`、无未决交互、control 已宣告且无活动工作）。
+///
+/// 命令层在 reserve 前已核过一次，但那是「检查通过、写帧之前」的窗口：入站增量
+/// 可在这段时间改变回合/交互而不改队列。因此同一判据必须由 actor 与 relay writer
+/// 在真正写 socket 前再核一次。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteEligibility {
+    /// stop：目标前台 execution id（必须仍是同一 primaryTurn）。
+    pub expected_foreground_execution_id: Option<String>,
+    /// send：要求已确认空闲（无 pending、control 已宣告且无 activeWork）。
+    pub requires_idle_input: bool,
+    /// 插队事务的绝对截止时间；手动及自动排水不设预算。
+    pub deadline: Option<tokio::time::Instant>,
+}
+
 /// 写命令发送面的最小能力：在已绑定的会话桥上发一次 RPC 并等待应答。
 ///
 /// 生产实现 = [`BridgeManager`](super::bridge::BridgeManager)（`command.rs` 的
@@ -718,30 +749,55 @@ pub trait CommandPort: Send + Sync {
         timeout: Duration,
         _queue_item_ids: &'a [String],
         _requires_choice: bool,
+        _eligibility: WriteEligibility,
     ) -> BoxFuture<'a, QueueGuardedCall> {
         let _ = (target, channel, method, args, timeout);
         Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
     }
 }
 
-/// **C01 / R04**：插队写帧的两类结果——必须能区分，不能靠错误码猜。
+/// **C01**：一次写尝试的写出事实。必须区分三类，不能用错误码猜：
+/// - `NotWritten`：确证未进入 socket（未入队 / 写前复核拒绝 / 未配对）；
+/// - `Written`：socket 写已完成（其后 ACK 可能成功、超时或被上游拒绝）；
+/// - `Unknown`：已交给 writer 但无法确认是否写出（写超时/半开连接）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFact {
+    NotWritten,
+    Written,
+    Unknown,
+}
+
+/// **C01 / R04**：插队写帧的结果——必须能区分「确证未写」「已写待确认」
+/// 「写出未知」，不能靠错误码猜。
 #[derive(Debug)]
 pub enum QueueGuardedCall {
-    /// 帧**确证未进入**写队列（队列身份复核失败 / relay 队列满 / 未配对）。
+    /// 确证零写（队列身份/回合/输入面复核失败 / relay 队列满 / 未配对）。
     /// 调用方可安全保留待发、按零写出结算。
     NotSubmitted(ZcodeError),
-    /// 帧**已提交**到写队列（此后不再受队列复核保护）。
-    /// `Ok(body)` = 收到官方应答；`Err(error)` = 提交后应答未知（含 ACK 超时）,
-    /// 必须按「可能已写出」结算，绝不重发。
-    Submitted(ZResult<Value>),
+    /// 帧已确证写进 socket。`Ok(body)` = 收到官方应答；`Err(error)` = 已写但
+    /// 没有可信应答（ACK 超时/上游失败）。必须保留「已写待确认」，绝不重发。
+    Written(ZResult<Value>),
+    /// 已进入 writer 但无法确认是否写出。保守按「可能已写」结算，绝不重发。
+    Unknown(ZcodeError),
 }
 
 impl QueueGuardedCall {
-    /// 归一成 `(是否已提交, 结果)`，供调用方按既有 `MayHaveWritten` 语义分流。
+    /// 归一成 `(是否可能已写, 结果)`，供只需要二分类的兼容调用方使用。
+    /// 新代码应直接 match 三个变体，保留「已写待确认」与「写出未知」的差别。
     pub fn into_parts(self) -> (bool, ZResult<Value>) {
         match self {
             Self::NotSubmitted(error) => (false, Err(error)),
-            Self::Submitted(result) => (true, result),
+            Self::Written(result) => (true, result),
+            Self::Unknown(error) => (true, Err(error)),
+        }
+    }
+
+    /// 本次调用的写出事实（调用方用于账本/反馈分流）。
+    pub fn write_fact(&self) -> WriteFact {
+        match self {
+            Self::NotSubmitted(_) => WriteFact::NotWritten,
+            Self::Written(_) => WriteFact::Written,
+            Self::Unknown(_) => WriteFact::Unknown,
         }
     }
 }
