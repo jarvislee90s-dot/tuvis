@@ -10,6 +10,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
+import { resetConfirmedHostIdForTests } from "@/mobile/api";
+import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
 import {
   REMOTE_PREFERENCES_PENDING_SCOPE,
   remotePreferencesHostMapKey,
@@ -59,8 +61,9 @@ function sessionFixture(overrides: Partial<Session> = {}): Session {
   };
 }
 
-function okSessions(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+/** C04：快照/REST 携带与 `/host` 同源的稳定 hostId（`undefined` = 旧载荷兼容面）。 */
+function okSessions(sessions: Session[], hostId?: string | null): SessionsResponse {
+  return { sessions, totalCount: sessions.length, waitingCount: 0, hostId };
 }
 
 /** 脚本化 EventSource：每次新建连接（含重新配对后的重挂载）都送达当前快照 */
@@ -115,6 +118,8 @@ interface FetchHarnessOptions {
   getArchived?: () => Response | Promise<Response>;
   /** 会话列表当前服务端快照（归档后刷新应与服务端一致） */
   getSessions?: () => Session[];
+  /** REST `/sessions` 响应携带的当前主机 hostId（随换主机变化；默认 A）。 */
+  getSessionsHostId?: () => string;
   /** 可挂起的归档写请求（hideSession） */
   getHide?: () => Response | Promise<Response>;
 }
@@ -138,7 +143,12 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
         return options.getSessionsStatus() === "forbidden"
           ? new Response(JSON.stringify({ error: "unpaired" }), { status: 403 })
           : new Response(
-              JSON.stringify(okSessions(options.getSessions?.() ?? [sessionFixture()])),
+              JSON.stringify(
+                okSessions(
+                  options.getSessions?.() ?? [sessionFixture()],
+                  options.getSessionsHostId?.() ?? HOST_A
+                )
+              ),
               { status: 200 }
             );
       }
@@ -147,7 +157,10 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
         if (options.getArchived !== undefined) return options.getArchived();
         return new Response(JSON.stringify({ archived: [], projects: [] }), { status: 200 });
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (
+        url.pathname.endsWith("/session-messages") ||
+        url.pathname.endsWith("/session-messages/guarded")
+      ) {
         counters.messageReads += 1;
         counters.detailReads += 1;
         return new Response(
@@ -163,11 +176,15 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
               },
             ],
             truncated: false,
+            hostId: options.getSessionsHostId?.() ?? HOST_A,
           }),
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (
+        url.pathname.endsWith("/session-files") ||
+        url.pathname.endsWith("/session-files/guarded")
+      ) {
         counters.fileReads += 1;
         counters.detailReads += 1;
         return new Response(
@@ -182,6 +199,7 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
               },
             ],
             truncated: false,
+            hostId: options.getSessionsHostId?.() ?? HOST_A,
           }),
           { status: 200 }
         );
@@ -230,13 +248,18 @@ function installFetch(options: FetchHarnessOptions, counters: FetchCounters) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-send")) {
+      if (url.pathname.endsWith("/session-send/guarded")) {
         counters.sendWrites += 1;
         if (options.getSend !== undefined) return options.getSend();
         return new Response(JSON.stringify({ status: "delivered" }), { status: 200 });
       }
-      if (url.pathname.endsWith("/session-close") || url.pathname.endsWith("/session-hide")) {
-        if (url.pathname.endsWith("/session-hide") && options.getHide !== undefined) {
+      // C04：close/hide 已切受保护子路径；旧路径仅作旧宿主模拟，匹配两种形态。
+      const isClose =
+        url.pathname.endsWith("/session-close") || url.pathname.endsWith("/session-close/guarded");
+      const isHide =
+        url.pathname.endsWith("/session-hide") || url.pathname.endsWith("/session-hide/guarded");
+      if (isClose || isHide) {
+        if (isHide && options.getHide !== undefined) {
           return options.getHide();
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -270,6 +293,7 @@ beforeEach(() => {
   localStorage.clear();
   resetFirstSeenHostCacheForTests();
   resetPairingEpochForTests();
+  resetConfirmedHostIdForTests();
   setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
   document.documentElement.classList.remove("dark");
   installMatchMedia();
@@ -311,6 +335,318 @@ async function repair(hostName: string) {
   expect(await screen.findByText(hostName)).toBeTruthy();
 }
 
+describe("C04：已确认主机的非空快照隔离", () => {
+  const foreignIds = [
+    ["缺失", undefined],
+    ["null", null],
+    ["空字符串", ""],
+    ["不匹配", HOST_B],
+  ] as const;
+
+  it.each(foreignIds)("SSE 的 hostId %s 时不覆盖 A 的会话", async (_label, hostId) => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    const a = sessionFixture({ projectName: "A 快照" });
+    const b = sessionFixture({ projectName: "B 快照" });
+    installSse(() => okSessions([a], HOST_A));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => hostResponse("host-a"),
+        getSessions: () => [a],
+      },
+      counters
+    );
+    render(<App />);
+    await screen.findByText("host-a");
+    await screen.findByText("A 快照");
+
+    await act(async () => {
+      MockEventSource.latest().emit("snapshot", okSessions([b], hostId));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("B 快照")).toBeNull();
+    expect(screen.getByText("A 快照")).toBeTruthy();
+  });
+
+  it.each(foreignIds)("REST 的 hostId %s 时不覆盖 A 的会话", async (_label, hostId) => {
+    vi.useFakeTimers();
+    const a = sessionFixture({ projectName: "A 快照" });
+    const b = sessionFixture({ projectName: "B 快照" });
+    let rest = okSessions([a], HOST_A);
+    let reads = 0;
+    installSse(() => okSessions([a], HOST_A));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/m/api/v1/host")) return hostResponse("host-a");
+        if (path.endsWith("/m/api/v1/sessions")) {
+          reads += 1;
+          return new Response(JSON.stringify(rest), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("host-a")).toBeTruthy();
+    expect(screen.getByText("A 快照")).toBeTruthy();
+    rest = okSessions([b], hostId);
+    const before = reads;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads).toBeGreaterThan(before);
+    expect(screen.queryByText("B 快照")).toBeNull();
+    expect(screen.getByText("A 快照")).toBeTruthy();
+  });
+});
+
+describe("设置打开期间主机状态变化的焦点归位", () => {
+  it("换机强制关闭设置并回到看板时，焦点落在齿轮按钮", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    let currentHost = "host-a";
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
+      },
+      counters
+    );
+    render(<App />);
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    await openCardAndWaitForDetail();
+    fireEvent.click(screen.getByTestId("conversation-more"));
+    fireEvent.click(screen.getByTestId("settings-open"));
+    expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("remote-settings-back"))
+    );
+
+    currentHost = "host-b";
+    await act(async () => {
+      MockEventSource.latest().emit("snapshot", okSessions([sessionFixture()], HOST_B));
+    });
+    await screen.findByText("host-b");
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    expect(screen.queryByTestId("session-detail")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("board-settings-menu"));
+  });
+
+  it("403 强制关闭设置并退出配对时，焦点落在配对标题而非 PIN 输入框", async () => {
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    let forbidden = false;
+    let resolveHide: ((response: Response) => void) | undefined;
+    const pendingHide = new Promise<Response>((resolve) => {
+      resolveHide = resolve;
+    });
+    installSse(() => okSessions([sessionFixture()], HOST_A));
+    installFetch(
+      {
+        getSessionsStatus: () => (forbidden ? "forbidden" : "ok"),
+        getHost: () => hostResponse("host-a"),
+        getHide: () => pendingHide,
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+    await screen.findByText("proj-shared");
+    await screen.findByText("host-a");
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    fireEvent.click(screen.getByTestId("board-settings-open"));
+    expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("remote-settings-back"))
+    );
+
+    forbidden = true;
+    await act(async () => {
+      resolveHide?.(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    });
+    expect(await screen.findByTestId("pin-input")).toBeTruthy();
+    expect(screen.queryByTestId("remote-settings-page")).toBeNull();
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect(document.activeElement).toBe(heading);
+    expect(document.activeElement).not.toBe(screen.getByTestId("pin-input"));
+  });
+});
+
+describe("C04：主机复核交错", () => {
+  function counters(): FetchCounters {
+    return {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+  }
+
+  it("B 快照先到且身份复核挂起：A 的归档写入口冻结", async () => {
+    const counts = counters();
+    let hostCalls = 0;
+    let resolveHost!: (response: Response) => void;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    let hideWrites = 0;
+    installSse(() => okSessions([sessionFixture()], HOST_A));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => (++hostCalls === 1 ? hostResponse("host-a") : pendingHost),
+        getHide: () => {
+          hideWrites += 1;
+          return new Response('{"ok":true}', { status: 200 });
+        },
+      },
+      counts
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+    await screen.findByText("host-a");
+    await screen.findByText("proj-shared");
+
+    act(() =>
+      MockEventSource.latest().emit(
+        "snapshot",
+        okSessions([sessionFixture({ projectName: "B 会话" })], HOST_B)
+      )
+    );
+    await waitFor(() => expect(hostCalls).toBeGreaterThanOrEqual(2));
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(hideWrites).toBe(0);
+    expect(screen.queryByText("B 会话")).toBeNull();
+    resolveHost(hostResponse("host-b"));
+  });
+
+  it("B 身份确认后消费先前暂存的 B 快照，无需第二帧或 REST", async () => {
+    const counts = counters();
+    let hostCalls = 0;
+    let resolveHost!: (response: Response) => void;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    let connections = 0;
+    class InitialOnlyEventSource extends MockEventSource {
+      constructor(url: string) {
+        super(url);
+        connections += 1;
+        if (connections === 1)
+          setTimeout(() => this.emit("snapshot", okSessions([sessionFixture()], HOST_A)), 0);
+      }
+    }
+    vi.stubGlobal("EventSource", InitialOnlyEventSource);
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () =>
+          ++hostCalls === 1
+            ? hostResponse("host-a")
+            : hostCalls === 2
+              ? pendingHost
+              : hostResponse("host-b"),
+      },
+      counts
+    );
+    render(<App />);
+    await screen.findByText("host-a");
+    await screen.findByText("proj-shared");
+    const readsBefore = counts.sessionsReads;
+    act(() =>
+      MockEventSource.latest().emit(
+        "snapshot",
+        okSessions([sessionFixture({ projectName: "B 暂存会话" })], HOST_B)
+      )
+    );
+    await waitFor(() => expect(hostCalls).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByText("B 暂存会话")).toBeNull();
+    await act(async () => {
+      resolveHost(hostResponse("host-b"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("host-b")).toBeTruthy();
+    expect(counts.sessionsReads).toBe(readsBefore);
+    expect(await screen.findByText("B 暂存会话")).toBeTruthy();
+  });
+
+  it("首帧先于 /host：身份确认后同源跃迁更新已暂存的会话", async () => {
+    const counts = counters();
+    let resolveHost!: (response: Response) => void;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    installSse(() => okSessions([sessionFixture()], HOST_A));
+    installFetch({ getSessionsStatus: () => "ok", getHost: () => pendingHost }, counts);
+    render(<App />);
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("proj-shared")).toBeNull();
+    await act(async () => {
+      resolveHost(hostResponse("host-a"));
+      await Promise.resolve();
+    });
+    await screen.findByText("host-a");
+    await screen.findByText("proj-shared");
+    act(() =>
+      MockEventSource.latest().emit("transition", {
+        hostId: HOST_A,
+        sessionId: SESSION_ID,
+        agentType: "claude",
+        from: "processing",
+        to: "waiting",
+        projectName: "proj-shared",
+        lastMessage: "需要操作",
+        ts: 42,
+      })
+    );
+    const cardElement = screen.getByText("proj-shared").closest("li")!;
+    expect(cardElement.textContent).toContain("等待操作");
+  });
+});
+
 describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
   it("A→B：B 停在看板、不发详情请求、不恢复草稿/预览/偏好", async () => {
     const counters: FetchCounters = {
@@ -326,11 +662,13 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     let currentHost = "host-a";
 
-    installSse(() => okSessions([sessionFixture()]));
+    // C04：SSE 快照与 REST 列表都带当前主机的 hostId；403 重配后必须跟上 host-b。
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
       },
       counters
     );
@@ -410,12 +748,15 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const pendingHost = new Promise<Response>((resolve) => {
       resolveHost = resolve;
     });
+    // C04：身份未到达期间底层已是 B：快照/REST 都带 host-host-b（B 数据被暂存）。
+    const sessionsHostId = () => (currentHost === "deferred" ? HOST_B : HOST_A);
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], sessionsHostId()));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => (currentHost === "deferred" ? pendingHost : hostResponse("host-a")),
+        getSessionsHostId: sessionsHostId,
       },
       counters
     );
@@ -434,14 +775,15 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const pin = screen.getByTestId("pin-input");
     fireEvent.change(pin, { target: { value: "1234" } });
     fireEvent.submit(pin.closest("form") as HTMLFormElement);
-    expect(await screen.findByText("proj-shared")).toBeTruthy();
-    expect(screen.queryByText("host-b")).toBeNull(); // host 载荷尚未到达
 
-    // 身份未确认：点卡片不得打开会话（保守回看板）
-    fireEvent.click(card());
+    // 重配后 Board 重挂载：底层已是 B，快照带 host-host-b 先到，但 /host 身份未到
+    // → 身份门暂存最近一份，不消费成当前主机视图（看板上没有可打开的 B 卡片）。
     await act(async () => {
-      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
     });
+    expect(screen.getByTestId("board-root")).toBeTruthy();
+    expect(screen.queryByText("host-b")).toBeNull(); // host 载荷尚未到达
+    expect(screen.queryByText("proj-shared")).toBeNull();
     expect(screen.queryByTestId("session-detail")).toBeNull();
     expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
@@ -464,15 +806,78 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       .sort();
     expect(storageAfter).toEqual(storageBefore);
 
-    // 身份到达后仍不自动恢复，但允许用户打开 B 的会话
+    // 身份到达：消费暂存的 B 快照上板，但不自动恢复旧选择（不发详情读）；
+    // 用户随后可正常打开 B 的会话。
     await act(async () => {
       resolveHost?.(hostResponse("host-b"));
       await Promise.resolve();
     });
     expect(await screen.findByText("host-b")).toBeTruthy();
+    expect(await screen.findByText("proj-shared")).toBeTruthy();
     expect(screen.queryByTestId("session-detail")).toBeNull();
     expect(counters.detailReads).toBe(detailReadsAfterUnpair);
 
+    await openCardAndWaitForDetail();
+  });
+
+  it("缺失 hostId 的快照在身份确认前后均不展示，可信快照可打开", async () => {
+    // 缺失 hostId 的首帧不能展示；身份未确认时历史入口也不得读取。
+    const counters: FetchCounters = {
+      messageReads: 0,
+      fileReads: 0,
+      sendWrites: 0,
+      answerWrites: 0,
+      probeReads: 0,
+      archiveReads: 0,
+      detailReads: 0,
+      sessionsReads: 0,
+    };
+    let resolveHost: ((response: Response) => void) | null = null;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+
+    installSse(() => okSessions([sessionFixture()]));
+    installFetch(
+      {
+        getSessionsStatus: () => "ok",
+        getHost: () => pendingHost,
+      },
+      counters
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+
+    // 缺失身份的快照不得上板，也不能驱动详情读取。
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(screen.queryByText("proj-shared")).toBeNull();
+    expect(screen.queryByText("host-a")).toBeNull();
+    const detailReadsBefore = counters.detailReads;
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("session-detail")).toBeNull();
+    expect(counters.detailReads).toBe(detailReadsBefore);
+
+    // 历史入口同门：未确认时不发归档读请求，也不进历史页。
+    fireEvent.click(screen.getByTestId("history-open"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(counters.archiveReads).toBe(0);
+    expect(screen.queryByTestId("archive-workspace")).toBeNull();
+
+    // 收尾：/host 晚到确认后正例可打开会话（身份门放行）。
+    await act(async () => {
+      resolveHost?.(hostResponse("host-a"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("host-a")).toBeTruthy();
+    expect(screen.queryByText("proj-shared")).toBeNull();
+    act(() => MockEventSource.latest().emit("snapshot", okSessions([sessionFixture()], HOST_A)));
+    await screen.findByText("proj-shared");
     await openCardAndWaitForDetail();
   });
 
@@ -490,11 +895,12 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const sessionsStatus: { value: "ok" | "forbidden" } = { value: "ok" };
     const currentHost = "host-a";
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
       },
       counters
     );
@@ -546,11 +952,12 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       resolveProbe = resolve;
     });
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
         getApproveOptions: () =>
           probePending
             ? pendingProbe
@@ -636,11 +1043,12 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       resolveQuestion = resolve;
     });
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
         getQuestion: () =>
           questionPending
             ? pendingQuestion
@@ -711,11 +1119,12 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       resolveSend = resolve;
     });
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
         getSend: () =>
           sendPending
             ? pendingSend
@@ -782,11 +1191,12 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       resolveArchived = resolve;
     });
 
-    installSse(() => okSessions([sessionFixture()]));
+    installSse(() => okSessions([sessionFixture()], `host-${currentHost}`));
     installFetch(
       {
         getSessionsStatus: () => sessionsStatus.value,
         getHost: () => hostResponse(currentHost),
+        getSessionsHostId: () => `host-${currentHost}`,
         getArchived: () =>
           archivedPending
             ? pendingArchived
@@ -822,7 +1232,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(await screen.findByText("host-b")).toBeTruthy();
   });
 
-  it("首次 /host 晚到确认同一主机：不打断归档，成功后卡片与服务端一致、SSE 恢复", async () => {
+  it("首次 /host 确认后归档成功：卡片与服务端一致、SSE 恢复", async () => {
     resetFirstSeenHostCacheForTests();
     resetPairingEpochForTests();
     const counters: FetchCounters = {
@@ -845,12 +1255,14 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
     let serverSessions = [sessionFixture()];
 
-    installSse(() => okSessions(serverSessions));
+    // 带可信身份的首帧暂存，直到 /host 确认后才能上板并发起归档。
+    installSse(() => okSessions(serverSessions, HOST_A));
     installFetch(
       {
         getSessionsStatus: () => "ok",
         getHost: () => pendingHost,
         getSessions: () => serverSessions,
+        getSessionsHostId: () => HOST_A,
         getHide: () => pendingHide,
       },
       counters
@@ -858,17 +1270,16 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<App />);
 
-    await screen.findByText("proj-shared");
-    expect(MockEventSource.instances).toHaveLength(1);
-    // 主机身份未到也可发起归档（不依赖身份门）
-    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
-    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
-
-    // /host 晚到确认同一主机：不得递增 pairing epoch 打断归档
     await act(async () => {
       resolveHost?.(hostResponse("host-a"));
       await Promise.resolve();
     });
+    await screen.findByText("proj-shared");
+    expect(MockEventSource.instances).toHaveLength(1);
+    // 确认身份后发起归档。
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
+
     expect(await screen.findByText("host-a")).toBeTruthy();
 
     // 归档成功：服务端已无该卡 → 刷新后卡片保持移除，SSE 重新建立
@@ -884,7 +1295,7 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(screen.queryByTestId(`session-claude-${SESSION_ID}`)).toBeNull();
   });
 
-  it("首次 /host 晚到确认同一主机：归档失败回执能回滚卡片并恢复 SSE", async () => {
+  it("首次 /host 确认后归档失败：回执能回滚卡片并恢复 SSE", async () => {
     resetFirstSeenHostCacheForTests();
     resetPairingEpochForTests();
     const counters: FetchCounters = {
@@ -907,12 +1318,14 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     });
     const serverSessions = [sessionFixture()];
 
-    installSse(() => okSessions(serverSessions));
+    // 带可信身份的首帧暂存，直到 /host 确认后才能上板并发起归档。
+    installSse(() => okSessions(serverSessions, HOST_A));
     installFetch(
       {
         getSessionsStatus: () => "ok",
         getHost: () => pendingHost,
         getSessions: () => serverSessions,
+        getSessionsHostId: () => HOST_A,
         getHide: () => pendingHide,
       },
       counters
@@ -920,14 +1333,14 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<App />);
 
-    await screen.findByText("proj-shared");
-    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
-    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
-
     await act(async () => {
       resolveHost?.(hostResponse("host-a"));
       await Promise.resolve();
     });
+    await screen.findByText("proj-shared");
+    fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
+    await waitFor(() => expect(screen.queryByTestId(`card-close-${SESSION_ID}`)).toBeNull());
+
     expect(await screen.findByText("host-a")).toBeTruthy();
 
     const sessionsReadsBefore = counters.sessionsReads;
@@ -938,5 +1351,153 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     await waitFor(() => expect(screen.getByTestId(`card-close-${SESSION_ID}`)).toBeTruthy());
     await waitFor(() => expect(counters.sessionsReads).toBeGreaterThan(sessionsReadsBefore));
     await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("普通同地址换主机：B 的非空会话快照先于 /host 到达时不得渲染成 A 或写 A 偏好", async () => {
+    // C04 / R05 普通（非 403）同地址换主机：凭据不变、底层换机。
+    // B 的 SSE 快照与 REST 列表先于 /host 身份到达；必须等身份对齐后才消费。
+    vi.useFakeTimers();
+    const origin = window.location.origin;
+    // B 的快照与 A 会话不同（id/项目名/标题都不同），才能判断被当成谁。
+    const sessionA = sessionFixture({ id: "sess-A", projectName: "proj-A", title: "A 专属会话" });
+    const sessionB = sessionFixture({ id: "sess-B", projectName: "proj-B", title: "B 专属会话" });
+    let hostCalls = 0;
+    let resolveHost: ((response: Response) => void) | null = null;
+    const pendingHost = new Promise<Response>((resolve) => {
+      resolveHost = resolve;
+    });
+    let resolveSessions: ((response: Response) => void) | null = null;
+    const pendingSessions = new Promise<Response>((resolve) => {
+      resolveSessions = resolve;
+    });
+    // A 阶段 SSE/REST 都给 A（host-host-a）；换机后 SSE 立即给 B（host-host-b），
+    // REST 挂起（A 的迟到对账响应仍带 host-host-a）。
+    let sseSnapshot = [sessionA];
+    let sseHostId = HOST_A;
+    let restResponse: Response | Promise<Response> = new Response(
+      JSON.stringify(okSessions([sessionA], HOST_A)),
+      { status: 200 }
+    );
+
+    class ScriptedEventSource extends MockEventSource {
+      constructor(url: string) {
+        super(url);
+        setTimeout(() => this.emit("snapshot", okSessions(sseSnapshot, sseHostId)), 0);
+      }
+    }
+    vi.stubGlobal("EventSource", ScriptedEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname.endsWith("/m/api/v1/host")) {
+          hostCalls += 1;
+          // 第 1 次给 A；第 2 次（身份门触发的复核）挂起，模拟 B 的 host 身份晚到；
+          // 复核确认 B 后 Board 重新装载身份，第 3 次起给 B。
+          if (hostCalls === 1) return hostResponse("host-a");
+          if (hostCalls === 2) return pendingHost;
+          return hostResponse("host-b");
+        }
+        if (url.pathname.endsWith("/m/api/v1/sessions")) return restResponse;
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      })
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    try {
+      render(<App />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+
+      // A 已确认、已上板：A 的置顶与主题偏好都落在 A 的槽位。
+      expect(screen.getByText("proj-A")).toBeTruthy();
+      expect(screen.getByText("host-a")).toBeTruthy();
+      fireEvent.click(screen.getByTestId(`pin-claude-${sessionA.id}`));
+      expect(screen.getByTestId("pinned-section")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("theme-toggle"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+      const aPrefsKey = boardPreferencesStorageKey(HOST_A);
+      const aPrefsBefore = localStorage.getItem(aPrefsKey);
+      expect(aPrefsBefore).not.toBeNull();
+      expect(JSON.parse(aPrefsBefore!).pinned["claude:sess-A"]).toBeTypeOf("number");
+      expect(
+        JSON.parse(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_A}`)) ?? "null")
+          ?.theme
+      ).toBe("light");
+
+      // 底层已换机：B 的 SSE 快照（host-host-b）先抵达，A 的 REST 对账挂起，
+      // /host 身份尚未到达。
+      sseSnapshot = [sessionB];
+      sseHostId = HOST_B;
+      restResponse = pendingSessions;
+      await act(async () => {
+        MockEventSource.latest().emit("snapshot", okSessions(sseSnapshot, sseHostId));
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+
+      // 身份未确认：B 的会话不得被消费/渲染成 A（只认同一份已确认身份）。
+      expect(screen.queryByText("proj-B")).toBeNull();
+      expect(screen.getByText("proj-A")).toBeTruthy();
+      // A 的偏好槽位零写入：置顶记录、远程偏好 key 与 host-map 都保持原样。
+      expect(localStorage.getItem(aPrefsKey)).toBe(aPrefsBefore);
+      expect(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_B}`))).toBeNull();
+      expect(localStorage.getItem(remotePreferencesHostMapKey(origin))).toBe(HOST_A);
+
+      // 30s 对账 tick 取到挂起的 REST（B 阶段列表先挂起，迟到响应是 A 的数据）。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(screen.queryByText("proj-B")).toBeNull();
+
+      // A 的 REST 对账此时迟到返回 A 的会话（host-host-a）：与已确认 A 同源可消费，
+      // 但绝不能把 B 的暂存快照当作当前视图。
+      await act(async () => {
+        resolveSessions?.(
+          new Response(JSON.stringify(okSessions([sessionA], HOST_A)), { status: 200 })
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+      expect(screen.queryByText("proj-B")).toBeNull();
+      expect(screen.getByText("proj-A")).toBeTruthy();
+
+      // /host 复核挂起返回 B：身份对齐后消费暂存的 B 快照（REST 仍在途/迟到也不影响），
+      // 且始终自带已确认 hostId。
+      await act(async () => {
+        resolveHost?.(hostResponse("host-b"));
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        await Promise.resolve();
+      });
+      // 本用例全程 fake timers：RTL waitFor 无法自行推进假时钟，用同步查询断言已渲染状态。
+      expect(screen.getByText("host-b")).toBeTruthy();
+      expect(screen.queryByText("proj-A")).toBeNull();
+      // B 不继承 A 的置顶/主题：B 槽位依旧为空，host-map 仍属 A。
+      expect(screen.queryByTestId("pinned-section")).toBeNull();
+      expect(localStorage.getItem(boardPreferencesStorageKey(HOST_B))).toBeNull();
+      expect(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_B}`))).toBeNull();
+      expect(localStorage.getItem(remotePreferencesHostMapKey(origin))).toBe(HOST_A);
+
+      // 正常重新确认后 B 的卡片可点开（身份门放行正例），A 的偏好槽位全程零新增写入。
+      fireEvent.click(
+        screen.getByText("proj-B").closest("li")!.querySelector("button") as HTMLButtonElement
+      );
+      expect(screen.getByTestId("session-detail")).toBeTruthy();
+      expect(localStorage.getItem(aPrefsKey)).toBe(aPrefsBefore);
+    } finally {
+      resolveSessions?.(
+        new Response(JSON.stringify(okSessions([sessionB], HOST_B)), { status: 200 })
+      );
+      resolveHost?.(hostResponse("host-b"));
+      vi.useRealTimers();
+    }
   });
 });

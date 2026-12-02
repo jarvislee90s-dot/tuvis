@@ -14,6 +14,8 @@ import {
 import { formatRelativeTime, statusLabel } from "./board-logic";
 import { chipLabel } from "./archive-logic";
 import { collapsedLabel, isProcessKind } from "./message-fold";
+import { formatToolArgs } from "./message-render";
+import { CopyButton } from "./CopyableTextBlock";
 import { JUMP_SHOW_THRESHOLD_PX } from "./SessionDetail";
 import { resumeUnavailableReason, resumeUnsupportedReason } from "./resume-gate";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -87,6 +89,7 @@ export default function ArchiveDetail({
   // 禁用入口，避免继续给假路径
   const [hostBlockedReason, setHostBlockedReason] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const removeOwnerRef = useRef<{ hostId: string; epoch: number } | null>(null);
   // 移除失败行内反馈（终审 Finding 3：Promise 拒绝无 .catch → 按钮无反应 +
   // unhandled rejection）；不复用 contentError/resume 状态（语义不同），下次点击清除
   const [removeError, setRemoveError] = useState(false);
@@ -128,11 +131,19 @@ export default function ArchiveDetail({
   // 经 board-logic.statusLabel 渲染期现取 i18n，中英随语言切换）
   const lastStatusLabel = statusLabel(session.lastStatus);
 
+  useLayoutEffect(() => {
+    setMessages(null);
+    setContentError(false);
+    setTruncated(false);
+  }, [hostId, session.sessionId, session.agentType]);
+
   useEffect(() => {
     let alive = true;
-    fetchSessionMessages(session.agentType, session.sessionId, limit)
+    const epoch = currentPairingEpoch();
+    if (!hostId || !hostId.trim()) return;
+    fetchSessionMessages(session.agentType, session.sessionId, limit, hostId)
       .then((p) => {
-        if (!alive) return;
+        if (!alive || !isPairingEpochCurrent(epoch)) return;
         setMessages(p.messages);
         setTruncated(p.truncated);
       })
@@ -142,7 +153,7 @@ export default function ArchiveDetail({
     return () => {
       alive = false;
     };
-  }, [session.agentType, session.sessionId, limit]);
+  }, [session.agentType, session.sessionId, limit, hostId]);
 
   // 加载更早消息（活会话同款）：limit 翻倍整页重拉，锚定原顶部消息不甩屏
   const hasLoadMore =
@@ -420,6 +431,11 @@ export default function ArchiveDetail({
             {messages?.map((m) => {
               const toggleable = isToggleable(m);
               const collapsed = isCollapsed(m);
+              // C14：归档展开与实时详情同源——独立 toolArgs 结构化呈现 + 复制原文。
+              const toolArgsView =
+                !collapsed && m.kind === "tool-call" && m.toolArgs
+                  ? formatToolArgs(m.toolArgs)
+                  : null;
               return (
                 <li
                   key={m.seq}
@@ -440,7 +456,32 @@ export default function ArchiveDetail({
                         <span className="truncate">{collapsedLabel(m)}</span>
                       </button>
                       {!collapsed && (
-                        <div className="mt-1 break-words whitespace-pre-wrap">{m.content}</div>
+                        <div className="mt-1">
+                          {m.content !== "" && (
+                            <div className="break-words whitespace-pre-wrap">{m.content}</div>
+                          )}
+                          {toolArgsView !== null && (
+                            <div
+                              data-testid={`archive-tool-args-${m.seq}`}
+                              data-format={toolArgsView.format}
+                              className="mt-1 rounded-lg bg-[var(--cbg)] p-2 text-xs"
+                            >
+                              <div className="mb-1 flex items-center justify-between gap-2">
+                                <span className="text-[10px] tracking-wide text-[var(--mut)] uppercase">
+                                  {i18n.t("mobile.msgRender.toolArgsLabel")}
+                                </span>
+                                <CopyButton
+                                  text={toolArgsView.original}
+                                  label={i18n.t("mobile.msgRender.copyToolArgs")}
+                                  showOriginalOnFailure
+                                />
+                              </div>
+                              <pre className="font-mono break-words whitespace-pre-wrap">
+                                {toolArgsView.display}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </>
                   ) : (
@@ -498,7 +539,7 @@ export default function ArchiveDetail({
               onClick={() => {
                 setUnhideError(false);
                 const epochAtStart = currentPairingEpoch();
-                unhideSession(session.sessionId)
+                unhideSession(session.sessionId, hostId ?? "")
                   .then(() => {
                     if (!isPairingEpochCurrent(epochAtStart)) return;
                     onArchiveChanged?.(epochAtStart);
@@ -595,8 +636,11 @@ export default function ArchiveDetail({
                 className="flex-1 rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-600"
                 onClick={() => {
                   setRemoveError(false);
-                  const epochAtStart = currentPairingEpoch();
-                  deleteArchivedSession(session.sessionId)
+                  const owner = removeOwnerRef.current;
+                  if (!owner || !isPairingEpochCurrent(owner.epoch) || owner.hostId !== hostId)
+                    return;
+                  const epochAtStart = owner.epoch;
+                  deleteArchivedSession(session.sessionId, owner.hostId)
                     .then(() => {
                       if (!isPairingEpochCurrent(epochAtStart)) return;
                       onArchiveChanged?.(epochAtStart);
@@ -622,7 +666,10 @@ export default function ArchiveDetail({
               type="button"
               data-testid="archive-remove"
               className="w-full rounded-lg border border-red-300 px-3 py-2 text-sm text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/40"
-              onClick={() => setConfirmRemove(true)}
+              onClick={() => {
+                removeOwnerRef.current = { hostId: hostId ?? "", epoch: currentPairingEpoch() };
+                setConfirmRemove(true);
+              }}
             >
               {i18n.t("mobile.archive.remove")}
             </button>

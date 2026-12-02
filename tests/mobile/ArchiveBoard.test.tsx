@@ -23,7 +23,10 @@ afterAll(() => {
   unpinZh();
 });
 
+const BOARD_HOST_ID = "archive-board-host";
+
 const payload: ArchivedPayload = {
+  hostId: BOARD_HOST_ID,
   archived: [
     {
       sessionId: "a1",
@@ -72,6 +75,7 @@ describe("ArchiveBoard：历史页", () => {
         onBack={() => {}}
         onOpenCard={() => {}}
         onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
         refreshKey={1}
         refreshEpoch={staleEpoch}
       />
@@ -90,7 +94,14 @@ describe("ArchiveBoard：历史页", () => {
         });
       })
     );
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     // selector 收窄到卡片 span：项目下拉 <option> 同文本，findByText 多匹配会抛错
     expect(await screen.findByText("proj-1", { selector: "span" })).toBeTruthy();
     expect(calls[0]).toContain("days=1");
@@ -108,7 +119,14 @@ describe("ArchiveBoard：历史页", () => {
         });
       })
     );
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     await screen.findByText("proj-1", { selector: "span" });
     fireEvent.click(screen.getByTestId("archive-days-7"));
     await waitFor(() => expect(calls.some((c) => c.includes("days=7"))).toBe(true));
@@ -116,7 +134,14 @@ describe("ArchiveBoard：历史页", () => {
 
   it("失败态显示重试按钮；点击重发", async () => {
     installFetch(false);
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     expect(await screen.findByTestId("archive-retry")).toBeTruthy();
   });
 
@@ -125,7 +150,14 @@ describe("ArchiveBoard：历史页", () => {
       "fetch",
       vi.fn(() => new Promise(() => {}))
     ); // 永不 resolve
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     expect(screen.getByText("加载中…")).toBeTruthy();
   });
 
@@ -135,12 +167,22 @@ describe("ArchiveBoard：历史页", () => {
       vi.fn(async (i: RequestInfo | URL) => {
         const url = String(i);
         const empty = url.includes("days=7");
-        return new Response(JSON.stringify(empty ? { archived: [], projects: [] } : payload), {
-          headers: { "content-type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify(empty ? { hostId: BOARD_HOST_ID, archived: [], projects: [] } : payload),
+          {
+            headers: { "content-type": "application/json" },
+          }
+        );
       })
     );
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     expect(await screen.findByText("proj-1", { selector: "span" })).toBeTruthy();
     // 真实路径构造「有筛选 + 空」组合：选定项目后切小窗，新窗口不含该项目
     fireEvent.change(screen.getByLabelText("按项目筛选"), { target: { value: "proj-1" } });
@@ -160,6 +202,7 @@ describe("ArchiveBoard 软归档徽标（体验批二）", () => {
 
   it("hiddenAlive 条目带「未结束」徽标，时间后缀为「活跃」", async () => {
     const alivePayload: ArchivedPayload = {
+      hostId: BOARD_HOST_ID,
       archived: [{ ...payload.archived[0], hiddenAlive: true }],
       projects: ["proj-1"],
     };
@@ -172,7 +215,14 @@ describe("ArchiveBoard 软归档徽标（体验批二）", () => {
           })
       )
     );
-    render(<ArchiveBoard onBack={() => {}} onOpenCard={() => {}} onUnpaired={() => {}} />);
+    render(
+      <ArchiveBoard
+        onBack={() => {}}
+        onOpenCard={() => {}}
+        onUnpaired={() => {}}
+        hostId={BOARD_HOST_ID}
+      />
+    );
     expect((await screen.findByTestId("alive-badge")).textContent).toBe("未结束");
     expect(screen.getByText(/活跃$/)).toBeTruthy();
   });

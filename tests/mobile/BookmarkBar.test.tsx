@@ -168,42 +168,7 @@ describe("BookmarkBar 功能聚集重排与过程折叠（2026-09-20）", () => 
     expect(manage.compareDocumentPosition(chips!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("processToggle：有可折叠过程时渲染开关；allCollapsed 决定图标语义与动作", () => {
-    const onToggle = vi.fn();
-    const { rerender } = render(
-      <BookmarkBar
-        bookmarks={[]}
-        atLimit={false}
-        onAdd={vi.fn()}
-        onJump={vi.fn()}
-        onRemove={vi.fn()}
-        onClear={vi.fn()}
-        processToggle={{ allCollapsed: true, onToggle }}
-      />
-    );
-    const toggle = screen.getByTestId("process-collapse-toggle");
-    expect(toggle.getAttribute("aria-label")).toBe("展开全部过程");
-    fireEvent.click(toggle);
-    expect(onToggle).toHaveBeenCalledTimes(1);
-
-    // 全部已展开 → 动作翻转为全部折叠
-    rerender(
-      <BookmarkBar
-        bookmarks={[]}
-        atLimit={false}
-        onAdd={vi.fn()}
-        onJump={vi.fn()}
-        onRemove={vi.fn()}
-        onClear={vi.fn()}
-        processToggle={{ allCollapsed: false, onToggle }}
-      />
-    );
-    expect(screen.getByTestId("process-collapse-toggle").getAttribute("aria-label")).toBe(
-      "折叠全部过程"
-    );
-  });
-
-  it("缺省（无 processToggle）：开关不渲染，既有布局不受影响", () => {
+  it("C11：过程开关不再挂在书签条（唯一入口在工作区顶栏，防第二份过程栏）", () => {
     renderBar([]);
     expect(screen.queryByTestId("process-collapse-toggle")).toBeNull();
   });

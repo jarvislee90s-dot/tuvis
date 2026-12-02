@@ -146,7 +146,9 @@ const MAX_APPLIED_OPERATION_LOG = 32;
 
 let operationSequence = 0;
 
-function nextBoardPreferenceOperationId(): string {
+/** 生成一条操作日志 ID。导出仅供测试构造「先取号、后落盘」的独立写者交错
+ *  （C06 反例二）；生产代码只在 saveBoardPreferenceOperation 内调用一次。 */
+export function nextBoardPreferenceOperationId(): string {
   operationSequence += 1;
   // 定长补零：否则同一毫秒内第 36 条（"10"）在字典序里会排在第 2 条（"2"）之前，
   // 压缩按 id 排序时就会误删最新日志。
@@ -159,12 +161,167 @@ function operationLogPrefix(fingerprint: string): string {
   return `${boardPreferencesStorageKey(fingerprint)}:operation:`;
 }
 
+/** **C06**：里程碑代次键前缀。每次带日志的合并写一条新代次记录，旧写者无法
+ *  覆盖已存在的更高代次；加载取最大有效代次。删除只清远旧代次，保持有界。 */
+function boardPreferencesMilestonePrefix(fingerprint: string): string {
+  return `${boardPreferencesStorageKey(fingerprint)}:milestone:`;
+}
+
+/** 保留的代次数量（里程碑只承载合并结果，32 份足够覆盖并发窗口）。 */
+const MAX_MILESTONE_EPOCHS = 32;
+
+interface BoardMilestone {
+  epoch: number;
+  preferences: BoardPreferences;
+  appliedOperationIds: string[];
+  /** 已折入本检查点的最大操作 ID（水位）。仅作诊断/兼容记录：**不作为丢弃依据**
+   *  ——「小于水位但从未被任何检查点观察到」的日志是认领后迟到的追加，必须应用。 */
+  foldedThroughId: string | null;
+  /** **C06 反例二**：本次提交真正观察到并折叠的日志 ID 存证（有界）。加载时只按
+   *  存证跳过残留日志；无存证的旧 ID 必须重放，否则「先取号、后落盘」的操作会被
+   *  水位吞掉（0 次）。`null` = 旧格式检查点（只写了水位）。 */
+  foldedLogIds: string[] | null;
+}
+
+/** 每份检查点保留的折叠存证上限（覆盖有界日志窗口 + 一次积压合并）。 */
+
+function readMilestones(
+  fingerprint: string,
+  storage: BoardPreferencesStorage
+): BoardMilestone[] | null {
+  // 无枚举能力 = 没有里程碑（旧存储/精简 stub）；枚举读取异常则明确失败（null），
+  // 不能当成「没有里程碑」而让调用方把日志读成空集。
+  if (!operationLogEnumerable(storage)) {
+    return supportsOperationLog(storage) ? [] : null;
+  }
+  const prefix = boardPreferencesMilestonePrefix(fingerprint);
+  const milestones: BoardMilestone[] = [];
+  try {
+    const length = storage.length ?? 0;
+    for (let index = 0; index < length; index += 1) {
+      const key = storage.key?.(index);
+      if (!key?.startsWith(prefix)) continue;
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = parseStoredPreferences(raw);
+        const epoch = Number.parseInt(key.slice(prefix.length), 10);
+        if (
+          parsed !== null &&
+          parsed.hostFingerprint === fingerprint &&
+          Number.isSafeInteger(epoch)
+        ) {
+          let foldedThroughId: string | null = null;
+          try {
+            const payload = JSON.parse(raw) as { foldedThroughId?: unknown };
+            if (typeof payload.foldedThroughId === "string" && payload.foldedThroughId !== "") {
+              foldedThroughId = payload.foldedThroughId;
+            }
+          } catch {
+            foldedThroughId = null;
+          }
+          milestones.push({
+            epoch,
+            preferences: parsed,
+            appliedOperationIds: parseStoredAppliedOperationIds(raw),
+            foldedThroughId,
+            foldedLogIds: parseStoredFoldedLogIds(raw),
+          });
+        }
+      } catch {
+        // 单个坏里程碑不影响其它代次。
+      }
+    }
+  } catch {
+    return null;
+  }
+  return milestones.sort((a, b) => b.epoch - a.epoch);
+}
+
+/** 里程碑代次：毫秒时间戳 ×1000 + 进程内序号。时间单调使「旧读者」不可能把自己
+ *  的写入排在更高代次之上；同毫秒内多个独立 realm 仍可能撞号，因此发布后用
+ *  「更小代次绝不覆盖更大代次」的写前检查兜底。 */
+let milestoneSequence = 0;
+
+function nextMilestoneEpoch(existingMax: number): number {
+  milestoneSequence = (milestoneSequence + 1) % 1000;
+  const now = Date.now() * 1000 + milestoneSequence;
+  return Math.max(now, existingMax + 1);
+}
+
+type MilestonePublishResult =
+  | { kind: "published"; epoch: number }
+  /** 基线落后（另一页先发布了更高代次）：重载重放后再试。 */
+  | { kind: "conflict" }
+  /** 真实写入失败（配额/存储错误）：重试无意义，保留日志即可。 */
+  | { kind: "write_failed" }
+  /** 无法读取现有里程碑：保守放弃发布（日志仍是提交点）。 */
+  | { kind: "unreadable" };
+
+/**
+ * 发布一次带日志的合并结果：写入一个**尚未存在**的新代次键。
+ *
+ * **C06 一致快照纪律**：检查点只能由「已成功读到全部日志并完整折叠」的结果
+ * 发布。`baseEpoch` 是加载时的最新代次；若这期间已有更新里程碑出现，返回
+ * conflict（调用方重新加载重放，绝不把旧内容冠以更高代次）。
+ *
+ * `foldedThroughId` 是诊断水位；`foldedLogIds` 是**本次提交实际观察并折叠的日志
+ * 存证**——加载时只按存证跳过残留日志。二者都导出供 C06 交错测试使用（测试以
+ * 独立「写者」身份发布更晚检查点，验证慢写者/迟到追加不会被吞或覆盖）。
+ */
+export function publishBoardMilestone(
+  fingerprint: string,
+  preferences: BoardPreferences,
+  storage: BoardPreferencesStorage,
+  appliedOperationIds: readonly string[],
+  baseEpoch: number,
+  foldedThroughId: string | null,
+  foldedLogIds: readonly string[] = appliedOperationIds
+): MilestonePublishResult {
+  const existing = readMilestones(fingerprint, storage);
+  if (existing === null) return { kind: "unreadable" };
+  const latest = existing[0] ?? null;
+  if ((latest?.epoch ?? 0) > baseEpoch) return { kind: "conflict" };
+  const epoch = nextMilestoneEpoch(latest?.epoch ?? 0);
+  const wrote = writeBoardPreferencesToKey(
+    `${boardPreferencesMilestonePrefix(fingerprint)}${String(epoch).padStart(16, "0")}`,
+    fingerprint,
+    preferences,
+    storage,
+    appliedOperationIds,
+    foldedThroughId,
+    foldedLogIds
+  );
+  if (!wrote) return { kind: "write_failed" };
+  if (typeof storage.removeItem === "function") {
+    const stale = existing
+      .filter((milestone) => milestone.epoch <= epoch - MAX_MILESTONE_EPOCHS)
+      .slice(-8);
+    for (const milestone of stale) {
+      try {
+        storage.removeItem(
+          `${boardPreferencesMilestonePrefix(fingerprint)}${String(milestone.epoch).padStart(16, "0")}`
+        );
+      } catch {
+        break;
+      }
+    }
+  }
+  return { kind: "published", epoch };
+}
+
 function supportsOperationLog(storage: BoardPreferencesStorage): boolean {
   try {
     return typeof storage.length === "number" && typeof storage.key === "function";
   } catch {
+    // 枚举能力本身读取失败：按「暂不可枚举」处理，但绝不能等同于「日志为空」。
     return false;
   }
+}
+
+/** 明确的「不可枚举」判定；读取失败与不支持都返回 false（调用方据此拒绝当空日志）。 */
+function operationLogEnumerable(storage: BoardPreferencesStorage): boolean {
+  return supportsOperationLog(storage);
 }
 
 function sanitizeOperation(value: unknown): BoardPreferenceOperation | null {
@@ -209,6 +366,62 @@ function sanitizeOperation(value: unknown): BoardPreferenceOperation | null {
   return null;
 }
 
+/**
+ * **C06**：旧/新操作 ID 的**真实时间序**比较。
+ *
+ * 新 ID = 10 位 base36 毫秒时间戳 + 6 位序号 + 随机串；旧 ID 可能是无补零的
+ * base36 序号（"2"/"10"）或旧时间戳。直接按 ASCII 排序会把新 ID（补零后以
+ * 数字开头）排在旧 ID 之前，裁剪时误删最新、重放时旧动作覆盖新动作。
+ * - 新格式：解析首段 base36 → 毫秒；
+ * - 旧纯 base36：数值 > 1e12 视为旧毫秒时间戳，否则视为无时间旧序号（排最前）；
+ * - 无法识别：退回字典序，保持确定性。
+ */
+function operationIdTimestamp(id: string): number | null {
+  const modern = /^([0-9a-z]{10})-[0-9a-z]{6}-/.exec(id);
+  if (modern) {
+    const parsed = Number.parseInt(modern[1], 36);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  // 历史生成器：8 位 base36 毫秒 + 未补零序号 + 随机串（`m...-2-rand`）。
+  const legacy = /^([0-9a-z]{8})-[0-9a-z]+-/.exec(id);
+  if (legacy) {
+    const parsed = Number.parseInt(legacy[1], 36);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  // 纯十进制毫秒时间戳（迁移/测试数据）；小数值视为旧序号。
+  if (/^\d+$/.test(id)) {
+    const parsed = Number.parseInt(id, 10);
+    return Number.isFinite(parsed) && parsed > 1_000_000_000_000 ? parsed : 0;
+  }
+  if (/^[0-9a-z]+$/.test(id)) {
+    const parsed = Number.parseInt(id, 36);
+    if (Number.isFinite(parsed)) return parsed > 1_000_000_000_000 ? parsed : 0;
+  }
+  return null;
+}
+
+/** 同一毫秒内的旧序号：`m<ts>-<seq>-<rand>` / `<ts>-<seq>-<rand>` 的序号按数值比较。 */
+function operationIdSequence(id: string): number | null {
+  const match = /^[0-9a-z]{8}-([0-9a-z]+)-/.exec(id) ?? /^[0-9a-z]{10}-([0-9a-z]+)-/.exec(id);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1], 36);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function compareOperationIds(a: string, b: string): number {
+  const ta = operationIdTimestamp(a);
+  const tb = operationIdTimestamp(b);
+  if (ta !== null && tb !== null && ta !== tb) return ta - tb;
+  if (ta !== null && tb === null) return 1;
+  if (ta === null && tb !== null) return -1;
+  // 同时间（含无时间旧序号）：先按数值序号，再按纯数字/字典序。
+  const sa = operationIdSequence(a);
+  const sb = operationIdSequence(b);
+  if (sa !== null && sb !== null && sa !== sb) return sa - sb;
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) return Number(a) - Number(b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function appendOperationLog(
   fingerprint: string,
   storage: BoardPreferencesStorage,
@@ -226,11 +439,18 @@ function appendOperationLog(
   }
 }
 
+/**
+ * 读取本次主机的操作日志。
+ *
+ * **C06**：`null` 明确表示「枚举/读取失败」，与「日志为空」区分开——失败时调用方
+ * 不得把未读到的日志当成已应用，也不得据此裁剪日志。
+ */
 function readOperationLog(
   fingerprint: string,
   storage: BoardPreferencesStorage
-): BoardPreferenceOperationRecord[] {
-  if (!supportsOperationLog(storage)) return [];
+): BoardPreferenceOperationRecord[] | null {
+  // 无枚举能力 = 无日志；枚举/读取异常 = null（调用方不得当成空日志）。
+  if (!supportsOperationLog(storage)) return null;
   const prefix = operationLogPrefix(fingerprint);
   const records: BoardPreferenceOperationRecord[] = [];
   try {
@@ -251,10 +471,10 @@ function readOperationLog(
       }
     }
   } catch {
-    return [];
+    return null;
   }
-  // ASCII 码位比较（不用 localeCompare：受区域设置影响，可能给非字典序）。
-  return records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // C06：旧/新 ID 混排必须按真实时间序重放（ASCII 会把旧 ID 排到新 ID 之后）。
+  return records.sort((a, b) => compareOperationIds(a.id, b.id));
 }
 
 /**
@@ -286,51 +506,104 @@ export async function saveBoardPreferenceOperation(
         });
         if (!recorded) return null;
       }
-      const loaded = loadBoardPreferencesInternal(fingerprint, store);
-      if (!loaded.canPersist) return null;
-      // 日志分支的 loaded 已恰好应用本次操作；快照只登记本次实际合并进去的
-      // 操作 ID。另一标签页在其后追加的日志不在该名单中，下轮仍会重放。
-      const next = canAppendLog
-        ? loaded.preferences
-        : applyBoardPreferenceOperation(loaded.preferences, operation);
-      const wrote = writeBoardPreferences(
-        fingerprint,
-        next,
-        store,
-        canAppendLog ? loaded.appliedOperationIds : undefined
-      );
-      if (!wrote) {
-        // **C06 / R09**：写盘失败必须**回滚**本次刚追加的日志，否则会留下
-        // 一条「从未生效」的日志，下轮重放时把用户没做的操作补上去。
-        if (canAppendLog && typeof store.removeItem === "function") {
-          try {
-            store.removeItem(
-              `${operationLogPrefix(fingerprint)}${encodeURIComponent(operationId)}`
-            );
-          } catch {
-            /* 回滚失败：日志仍在，下轮仍会尝试；不在此处静默吞掉写盘失败 */
-          }
+      // **C06 冲突重载**：发布里程碑前若发现已有更新代次（另一页先合并），
+      // 说明本地基线落后——重新加载并重放日志后再发布，绝不把旧内容冠以
+      // 更高代次。最多重试 3 次，仍冲突则保留日志（下次加载重放）并返回
+      // 合并结果，不谎报回滚。
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const loaded = loadBoardPreferencesInternal(fingerprint, store);
+        // 日志读失败时 loaded.canPersist=false：本次追加的日志已落盘，但无法证明
+        // 已合并进快照，不能把本次 operationId 记成已应用。
+        if (!loaded.canPersist) return canAppendLog ? loaded.preferences : null;
+        // 日志分支的 loaded 已恰好应用本次操作；快照只登记本次实际合并进去的
+        // 操作 ID。另一标签页在其后追加的日志不在该名单中，下轮仍会重放。
+        const next = canAppendLog
+          ? loaded.preferences
+          : applyBoardPreferenceOperation(loaded.preferences, operation);
+        // **C06 有界**：应用 ID 与日志同窗。只把最近 N 条 ID 写进里程碑；更老的
+        // 操作已烘进 preferences 字段，其日志在里程碑**验证成功**后才能删除。
+        const allApplied = [
+          ...new Set(
+            canAppendLog ? loaded.appliedOperationIds : [...loaded.appliedOperationIds, operationId]
+          ),
+        ].sort(compareOperationIds);
+        const keep = allApplied.slice(Math.max(0, allApplied.length - MAX_APPLIED_OPERATION_LOG));
+        const keepSet = new Set(keep);
+        const dropped = allApplied.filter((id) => !keepSet.has(id));
+        // **C06 提交顺序**：先发布新代次里程碑（不可被旧写者覆盖），再写主槽
+        //（派生缓存），最后才允许裁剪日志。任一步失败都不会丢失已提交操作：
+        // 里程碑在 → 以它为准；里程碑失败但主槽成功 → 加载比较后取较新主槽。
+        // 仅「基线冲突」值得重载重试；配额/读失败立即按日志为提交点收尾，
+        // 不放大写入失败。
+        // 折叠水位 = 本次成功读到并折叠的最大操作 ID：即使下面删日志失败，
+        // 残留的旧日志也不会在下次加载时被重复应用。
+        const foldedThroughId = allApplied.reduce<string | null>(
+          (newest, id) => (newest === null || compareOperationIds(id, newest) > 0 ? id : newest),
+          null
+        );
+        // **C06 反例二**：折叠存证 = 上份检查点存证 ∪ 本次读取时实际存在的日志 ID
+        // ∪ 本次操作 ID。写后到达的「认领已久」日志不在存证里，下轮加载必须重放
+        // （恰好一次）；已在存证里的残留日志（删除失败）不会重复应用。
+        const foldedLogIds = [...new Set([...loaded.foldedLogIds, ...loaded.observedLogIds])].sort(
+          compareOperationIds
+        );
+        const published = canAppendLog
+          ? publishBoardMilestone(
+              fingerprint,
+              next,
+              store,
+              keep,
+              loaded.baseEpoch,
+              foldedThroughId,
+              foldedLogIds
+            )
+          : null;
+        if (published?.kind === "conflict") {
+          continue;
         }
-        return null;
-      }
-      // **C06 / R09 有界窗口**：落盘成功后才裁剪——只裁**本次已合并**的记录里
-      // 最旧的那些超出上限的部分（绝不重扫，避免删掉并发新到、未进本次名单的日志）。
-      if (canAppendLog && typeof store.removeItem === "function") {
-        const excess = loaded.appliedOperationIds.length + 1 - MAX_APPLIED_OPERATION_LOG;
-        if (excess > 0) {
-          const trimmable = [...loaded.appliedOperationIds, operationId].sort((a, b) =>
-            a < b ? -1 : a > b ? 1 : 0
-          );
-          for (const id of trimmable.slice(0, excess)) {
-            try {
-              store.removeItem(`${operationLogPrefix(fingerprint)}${encodeURIComponent(id)}`);
-            } catch {
-              break;
+        const milestoneEpoch = published?.kind === "published" ? published.epoch : null;
+        const wrote = writeBoardPreferences(
+          fingerprint,
+          next,
+          store,
+          canAppendLog ? keep : undefined
+        );
+        if (!wrote && milestoneEpoch === null) {
+          // **C06 / R09**：日志追加成功 = 操作已持久提交（日志是恢复源，快照只是
+          // 派生缓存）。不能删除日志冒充「回滚」，也不能谎报未保存；下次加载会
+          // 从日志重放本次操作。只有日志追加本身失败才返回 null。
+          if (canAppendLog) return next;
+          return null;
+        }
+        if (
+          canAppendLog &&
+          typeof store.removeItem === "function" &&
+          milestoneEpoch !== null &&
+          dropped.length > 0
+        ) {
+          // 裁剪前复核：确认最新里程碑仍可读且登记着全部保留 ID。里程碑已被
+          // 外部清除/写坏时不删日志（它们是唯一恢复源）。
+          const verify = readMilestones(fingerprint, store)?.[0] ?? null;
+          const stillRegistered =
+            verify !== null &&
+            verify.epoch >= milestoneEpoch &&
+            keep.every((id) => verify.appliedOperationIds.includes(id));
+          if (stillRegistered) {
+            for (const id of dropped) {
+              try {
+                store.removeItem(`${operationLogPrefix(fingerprint)}${encodeURIComponent(id)}`);
+              } catch {
+                break;
+              }
             }
           }
         }
+        return next;
       }
-      return next;
+      // 连续冲突仍发布了旧基线：日志已持久提交，返回合并结果（下次加载重放），
+      // 不谎称成功写入了里程碑。
+      const fallback = loadBoardPreferencesInternal(fingerprint, store);
+      return canAppendLog ? fallback.preferences : null;
     };
     if (lockManager) {
       return lockManager.request(
@@ -482,6 +755,23 @@ function parseStoredAppliedOperationIds(raw: string): string[] {
   }
 }
 
+/** **C06**：检查点里「本次提交实际观察并折叠」的日志 ID 存证。
+ *  `null` = 旧格式检查点（字段缺席，升级前只写了水位）：调用方退回水位判定；
+ *  数组 = 新格式（可为空数组 = 本次没有任何日志被折叠，残留旧日志必须重放）。 */
+function parseStoredFoldedLogIds(raw: string): string[] | null {
+  try {
+    const parsed = JSON.parse(raw) as { foldedLogIds?: unknown };
+    if (!Array.isArray(parsed.foldedLogIds)) return null;
+    return [
+      ...new Set(
+        parsed.foldedLogIds.filter((id): id is string => typeof id === "string" && id !== "")
+      ),
+    ];
+  } catch {
+    return null;
+  }
+}
+
 function defaultStorage(): BoardPreferencesStorage | null {
   try {
     return typeof localStorage === "undefined" ? null : localStorage;
@@ -509,6 +799,12 @@ export function loadBoardPreferences(
 interface BoardPreferencesInternalLoad extends BoardPreferencesLoad {
   /** 本次返回的 preferences 已包含的全部日志身份。 */
   appliedOperationIds: string[];
+  /** 本次基线对应的最新里程碑代次（0 = 尚无里程碑，来自主槽/默认值）。 */
+  baseEpoch: number;
+  /** 最新检查点继承来的折叠存证（新格式才有；旧格式为空）。 */
+  foldedLogIds: string[];
+  /** 本次加载实际读到的日志 ID（无论是否已折叠）——供下次发布累积存证。 */
+  observedLogIds: string[];
 }
 
 function loadBoardPreferencesInternal(
@@ -521,28 +817,129 @@ function loadBoardPreferencesInternal(
       preferences: createDefaultBoardPreferences(""),
       canPersist: false,
       appliedOperationIds: [],
+      baseEpoch: 0,
+      foldedLogIds: [],
+      observedLogIds: [],
     };
   }
   const defaults = createDefaultBoardPreferences(fingerprint);
   const store = storage ?? defaultStorage();
-  if (!store) return { preferences: defaults, canPersist: false, appliedOperationIds: [] };
+  if (!store) {
+    return {
+      preferences: defaults,
+      canPersist: false,
+      appliedOperationIds: [],
+      baseEpoch: 0,
+      foldedLogIds: [],
+      observedLogIds: [],
+    };
+  }
 
   let raw: string | null;
   try {
     raw = store.getItem(boardPreferencesStorageKey(fingerprint));
   } catch {
-    return { preferences: defaults, canPersist: false, appliedOperationIds: [] };
+    return {
+      preferences: defaults,
+      canPersist: false,
+      appliedOperationIds: [],
+      baseEpoch: 0,
+      foldedLogIds: [],
+      observedLogIds: [],
+    };
   }
 
-  const parsed = raw === null || raw === "" ? null : parseStoredPreferences(raw);
-  const ownsSnapshot = parsed !== null && parsed.hostFingerprint === fingerprint;
-  const base = ownsSnapshot ? parsed : defaults;
-  const alreadyApplied =
-    raw !== null && raw !== "" && ownsSnapshot ? parseStoredAppliedOperationIds(raw) : [];
-  const applied = new Set(alreadyApplied);
-  const pendingRecords = readOperationLog(fingerprint, store).filter(
-    (record) => !applied.has(record.id)
+  // **C06**：优先采用最新代次的里程碑。旧写者只能写回它读到的旧代次（不可能
+  // 覆盖更高代次键），因此主槽被陈旧快照覆盖也不会丢已提交操作。里程碑写入
+  // 失败但主槽已更新时，主槽仍参与比较（取较新的一方）。
+  const milestones = readMilestones(fingerprint, store);
+  if (milestones === null) {
+    return {
+      preferences: defaults,
+      canPersist: false,
+      appliedOperationIds: [],
+      baseEpoch: 0,
+      foldedLogIds: [],
+      observedLogIds: [],
+    };
+  }
+  const latest = milestones[0] ?? null;
+  const slot = raw === null || raw === "" ? null : parseStoredPreferences(raw);
+  const slotOwns = slot !== null && slot.hostFingerprint === fingerprint;
+  const slotApplied = slotOwns ? parseStoredAppliedOperationIds(raw as string) : [];
+  // 主槽没有代次：只有它登记了比最新里程碑**更新**的操作时才优先（例如里程碑
+  // 写失败但主槽写成功）。陈旧主槽通常包含更老的 ID，不能用「有 ID 不在里程碑
+  // 保留窗」判断——那会把已裁剪的旧 ID 误当成新操作。
+  const newestMilestoneId = latest?.appliedOperationIds.reduce<string | null>(
+    (newest, id) => (newest === null || compareOperationIds(id, newest) > 0 ? id : newest),
+    null
   );
+  const newestSlotId = slotApplied.reduce<string | null>(
+    (newest, id) => (newest === null || compareOperationIds(id, newest) > 0 ? id : newest),
+    null
+  );
+  const slotHasNewer =
+    newestSlotId !== null &&
+    (newestMilestoneId === null || compareOperationIds(newestSlotId, newestMilestoneId) > 0);
+  const useSlot = slotOwns && (latest === null || slotHasNewer);
+  const base = useSlot ? slot! : (latest?.preferences ?? defaults);
+  const alreadyApplied = useSlot ? slotApplied : (latest?.appliedOperationIds ?? []);
+  const applied = new Set(alreadyApplied);
+  // **C06 水位**：最新检查点折叠过的操作 ID 及**折叠存证**。只有确实被某份
+  // 检查点观察并折叠的残留日志才跳过；「小于水位但从无存证」的日志是认领后
+  // 迟到的追加，必须应用（否则操作被吞成 0 次）。旧格式检查点没有存证 → 退回
+  // 水位判定（升级前只写了水位，重放旧日志才会重复应用）。
+  const milestoneIds = new Set(latest?.appliedOperationIds ?? []);
+  const foldedThroughId = latest?.foldedThroughId ?? null;
+  const foldedEvidence =
+    latest?.foldedLogIds === null || latest?.foldedLogIds === undefined
+      ? null
+      : new Set(latest.foldedLogIds);
+  const slotFoldRaw = slotOwns ? raw : null;
+  let slotFoldedThroughId: string | null = null;
+  if (slotFoldRaw !== null) {
+    try {
+      const parsedSlot = JSON.parse(slotFoldRaw) as { foldedThroughId?: unknown };
+      if (typeof parsedSlot.foldedThroughId === "string" && parsedSlot.foldedThroughId !== "") {
+        slotFoldedThroughId = parsedSlot.foldedThroughId;
+      }
+    } catch {
+      slotFoldedThroughId = null;
+    }
+  }
+  const logRecords = readOperationLog(fingerprint, store);
+  if (logRecords === null) {
+    // 日志读失败：只返回已持久快照的视图，但**不**把它当成可继续写盘的安全
+    // 基线（调用方若据此保存会把未读到的操作当作已应用/已丢失）。
+    return {
+      preferences: base,
+      canPersist: false,
+      appliedOperationIds: alreadyApplied,
+      baseEpoch: latest?.epoch ?? 0,
+      foldedLogIds: latest?.foldedLogIds ?? [],
+      observedLogIds: [],
+    };
+  }
+  const pendingRecords = logRecords.filter((record) => {
+    if (applied.has(record.id)) return false;
+    if (useSlot) {
+      // 主槽是派生缓存；它没有水位时只按登记 ID 去重（旧格式兼容）。
+      return (
+        slotFoldedThroughId === null || compareOperationIds(record.id, slotFoldedThroughId) > 0
+      );
+    }
+    if (foldedEvidence !== null) {
+      // 新格式：只按「被检查点观察并折叠过」的存证跳过。水位只是诊断值——
+      // 小于水位但无存证 = 认领后迟到，必须应用（恰好一次）。
+      if (foldedEvidence.has(record.id)) return false;
+      return !milestoneIds.has(record.id);
+    }
+    if (foldedThroughId !== null && compareOperationIds(record.id, foldedThroughId) <= 0) {
+      // 旧格式检查点：无存证可用，退回水位判定（已被折叠的残留日志不重放）。
+      return false;
+    }
+    return !milestoneIds.has(record.id);
+  });
   const preferences = pendingRecords.reduce(
     (current, record) => applyBoardPreferenceOperation(current, record.operation),
     base
@@ -551,6 +948,9 @@ function loadBoardPreferencesInternal(
     preferences,
     canPersist: true,
     appliedOperationIds: [...alreadyApplied, ...pendingRecords.map((record) => record.id)],
+    baseEpoch: latest?.epoch ?? 0,
+    foldedLogIds: latest?.foldedLogIds ?? [],
+    observedLogIds: logRecords.map((record) => record.id),
   };
 }
 
@@ -608,6 +1008,49 @@ function writeBoardPreferences(
   }
   try {
     store.setItem(key, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 把已校验的合并结果写入指定键（主槽或独立检查点）。 */
+function writeBoardPreferencesToKey(
+  key: string,
+  fingerprint: string,
+  preferences: BoardPreferences,
+  storage: BoardPreferencesStorage,
+  appliedOperationIds?: readonly string[],
+  foldedThroughId?: string | null,
+  foldedLogIds?: readonly string[]
+): boolean {
+  const view = sanitizeView(preferences.view);
+  const pinned = sanitizePinned(preferences.pinned);
+  const projectOrder = sanitizeProjectOrder(preferences.projectOrder);
+  if (!view || !pinned || !projectOrder || preferences.hostFingerprint !== fingerprint) {
+    return false;
+  }
+  const payload: BoardPreferences & { appliedOperationIds?: string[] } = {
+    version: BOARD_PREFERENCES_VERSION,
+    hostFingerprint: fingerprint,
+    view,
+    pinned,
+    projectOrder,
+  };
+  if (appliedOperationIds !== undefined) {
+    payload.appliedOperationIds = [...new Set(appliedOperationIds)];
+  }
+  if (foldedThroughId !== undefined) {
+    (payload as BoardPreferences & { foldedThroughId?: string | null }).foldedThroughId =
+      foldedThroughId;
+  }
+  if (foldedLogIds !== undefined) {
+    (payload as BoardPreferences & { foldedLogIds?: string[] }).foldedLogIds = [
+      ...new Set(foldedLogIds),
+    ];
+  }
+  try {
+    storage.setItem(key, JSON.stringify(payload));
     return true;
   } catch {
     return false;

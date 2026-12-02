@@ -9,7 +9,8 @@
 // - 越界 / 超限 / 不存在对外一律 403（后端探测面最小化）→「无法预览该文件」错误态；
 // - 手机现实（Task 8 裁决）：split = 上对话下文件（纵向分屏，由 SessionDetail 排版），
 //   fullscreen = 全屏浮层；默认 fullscreen，切换控件在 SessionDetail（mode 是受控 prop）。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { currentPairingEpoch, subscribePairingEpoch } from "./pairing-epoch";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/common";
@@ -17,7 +18,7 @@ import { ArrowLeft, Crosshair, X } from "lucide-react";
 import i18n from "@/i18n";
 import PreviewModeSwitcher, { type PreviewMode } from "./PreviewModeSwitcher";
 import { fileKindOf } from "./FilePanel";
-import { ApiError, fetchFile, type FilePayload } from "./api";
+import { ApiError, currentConfirmedHostId, fetchFile, type FilePayload } from "./api";
 import { etaRemainingText, formatBytes, transferRateBps, type TransferSample } from "./board-logic";
 import type { Session } from "@/types/session";
 
@@ -26,6 +27,8 @@ interface FilePreviewProps {
   session: Session;
   /** 待预览的文件路径（绝对或相对项目目录，端点侧 read_file_safe 解析） */
   filePath: string;
+  /** 链接片段独立于授权文件路径。 */
+  fragment?: string;
   /** 呈现形态：split=上对话下文件 / split-h=左对话右文件 / fullscreen=全屏浮层
    *  （只影响容器布局语义，布局本身由 SessionDetail 承担） */
   mode: PreviewMode;
@@ -109,6 +112,7 @@ function highlightText(content: string, filePath: string): string {
 export default function FilePreview({
   session,
   filePath,
+  fragment,
   mode,
   onModeChange,
   onBack,
@@ -119,6 +123,11 @@ export default function FilePreview({
 }: FilePreviewProps) {
   const [state, setState] = useState<LoadState>({ phase: "loading" }); // 手动重试信号（403 时文件可能已被 agent 补写回限内 / 网络恢复后再试）
   const [retryTick, setRetryTick] = useState(0);
+  const pairingEpoch = useSyncExternalStore(
+    subscribePairingEpoch,
+    currentPairingEpoch,
+    currentPairingEpoch
+  );
   // 下行进度（Task 10 §C5）：最新一次进度回调的快照（null = 尚无进度事件——
   // 文本分支 / 流式读不可用时保持旧「加载中…」文案，不显示假数字）
   const [progress, setProgress] = useState<{
@@ -179,6 +188,8 @@ export default function FilePreview({
     setState({ phase: "loading" });
     setProgress(null); // 换文件/重试先清上一份进度（UI 不得串场）
     firstSampleRef.current = null;
+    // C13：打开预览时冻结主机身份；请求携带 hostId + 工具类型，后端在 I/O 前校验。
+    const expectedHostId = currentConfirmedHostId();
     fetchFile(
       session.id,
       filePath,
@@ -189,7 +200,8 @@ export default function FilePreview({
         firstSampleRef.current = first;
         setProgress({ loaded, total, rateBps: transferRateBps(first, { loaded, atMs }) });
       },
-      ctrl.signal
+      ctrl.signal,
+      { expectedHostId, agentType: session.agentType }
     )
       .then((p) => {
         if (!alive) {
@@ -213,7 +225,7 @@ export default function FilePreview({
       ctrl.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [session.id, filePath, retryTick, refreshKey]);
+  }, [session.id, session.agentType, filePath, retryTick, refreshKey, pairingEpoch]);
 
   // 路径末段作标题（分隔符双态：win 反斜杠 / unix 斜杠）
   const baseName = filePath.split(/[\\/]/).pop() || filePath;
@@ -420,6 +432,18 @@ export default function FilePreview({
         data-font-scale={fontScale}
         className="min-h-0 flex-1 overflow-auto p-3"
       >
+        {fragment && (
+          <p
+            data-testid="preview-fragment-notice"
+            role="status"
+            className="mb-2 text-sm text-[var(--mut)]"
+          >
+            {i18n.t("mobile.preview.fragmentUnsupported", {
+              fragment,
+              defaultValue: "Anchor #{{fragment}} cannot be located in this preview.",
+            })}
+          </p>
+        )}
         {/* 加载态（Task 10 §C5）：有进度事件 → 已传字节 + 百分比（有 total 才显示，
             隧道不透传 content-length 时 total=null——只显示已传字节，不编假百分比）
             + 预估剩余（速率可估才显示）+ 细进度条（同条件）。纯文件加载进度条，
@@ -447,6 +471,14 @@ export default function FilePreview({
                 />
               </div>
             )}
+          </div>
+        )}
+        {state.phase === "error" && state.status === 409 && (
+          <div data-testid="preview-identity-recovery" role="status" className="mb-2 text-sm">
+            <p>{i18n.t("mobile.preview.identityRecovery")}</p>
+            <button type="button" className="underline" onClick={() => window.location.reload()}>
+              {i18n.t("mobile.preview.refreshPage")}
+            </button>
           </div>
         )}
         {state.phase === "error" && (

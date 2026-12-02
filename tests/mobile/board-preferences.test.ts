@@ -10,6 +10,8 @@ import {
   loadBoardPreferences,
   moveProjectGroupRelativeTo,
   moveProjectGroupTo,
+  nextBoardPreferenceOperationId,
+  publishBoardMilestone,
   saveBoardPreferenceOperation,
   saveBoardPreferences,
   togglePinnedSession,
@@ -138,9 +140,6 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
     removeItem: (key) => {
       values.delete(key);
     },
-    removeItem: (key) => {
-      values.delete(key);
-    },
     get length() {
       return values.size;
     },
@@ -148,6 +147,58 @@ function memoryStorage(initial: Record<string, string> = {}): MemoryStorage {
     read: (key) => values.get(key) ?? null,
     snapshot: () => Object.fromEntries(values),
   };
+}
+
+/** 只让指定键写入抛错；其余读写与枚举原样委托（模拟配额只卡住一部分键）。 */
+function guardedStorage(
+  inner: MemoryStorage,
+  shouldFail: (key: string) => boolean
+): BoardPreferencesStorage {
+  return {
+    getItem: (key) => inner.getItem(key),
+    setItem: (key, value) => {
+      if (shouldFail(key)) throw new Error("QuotaExceededError");
+      inner.setItem(key, value);
+    },
+    removeItem: (key) => inner.removeItem?.(key),
+    get length() {
+      return inner.length;
+    },
+    key: (index) => inner.key?.(index) ?? null,
+  };
+}
+
+function operationLogPrefix(fingerprint: string): string {
+  return `${boardPreferencesStorageKey(fingerprint)}:operation:`;
+}
+
+function operationLogKeys(storage: MemoryStorage, fingerprint: string): string[] {
+  const prefix = operationLogPrefix(fingerprint);
+  return Object.keys(storage.snapshot()).filter((key) => key.startsWith(prefix));
+}
+
+function operationLogIds(storage: MemoryStorage, fingerprint: string): string[] {
+  const prefix = operationLogPrefix(fingerprint);
+  return operationLogKeys(storage, fingerprint).map((key) =>
+    decodeURIComponent(key.slice(prefix.length))
+  );
+}
+
+interface StoredSnapshot extends BoardPreferences {
+  appliedOperationIds?: string[];
+}
+
+function storedSnapshot(storage: MemoryStorage, fingerprint = HOST): StoredSnapshot | null {
+  const raw = storage.read(boardPreferencesStorageKey(fingerprint));
+  return raw === null ? null : (JSON.parse(raw) as StoredSnapshot);
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 const HOST = "host-jarvis-mac-a1b2";
@@ -910,12 +961,165 @@ describe("R09 跨标签页操作式合并与真实互斥", () => {
 // ============================================================
 // C06 / R09：操作日志有界（有界保留窗口）
 // ============================================================
-describe("C06：操作日志有界", () => {
-  it("无锁连续写入 40 次后，日志键数被压到上限内且终态正确", async () => {
+describe("C06 并发提交反例", () => {
+  it("无锁慢写者覆盖新检查点后，超过窗口的已提交置顶仍可恢复", async () => {
     const storage = memoryStorage();
-    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
-    const logCount = () =>
-      Object.keys(storage.snapshot()).filter((key) => key.startsWith(prefix)).length;
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+    const oldSnapshotA = storage.read(HOST_SLOT) as string;
+    const oldSnapshotB = storage.read(HOST_SLOT) as string;
+    expect(oldSnapshotA).toBe(oldSnapshotB);
+
+    expect(
+      await saveBoardPreferenceOperation(
+        HOST,
+        { kind: "pin", key: "codex:committed", pinned: true, at: 123 },
+        storage,
+        null
+      )
+    ).not.toBeNull();
+    for (let i = 0; i < 40; i += 1) {
+      expect(
+        await saveBoardPreferenceOperation(
+          HOST,
+          { kind: "pin", key: `claude:${i}`, pinned: true, at: i + 1 },
+          storage,
+          null
+        )
+      ).not.toBeNull();
+    }
+    expect(
+      await saveBoardPreferenceOperation(
+        HOST,
+        { kind: "view", field: "density", value: "compact" },
+        storage,
+        null
+      )
+    ).not.toBeNull();
+    // 两个在合并前读取基线的跨 realm 写者依次迟到。
+    storage.setItem(HOST_SLOT, oldSnapshotA);
+    storage.setItem(HOST_SLOT, oldSnapshotB);
+    for (let page = 0; page < 2; page += 1) {
+      const refreshed = loadBoardPreferences(HOST, storage).preferences;
+      expect(refreshed.pinned["codex:committed"]).toBe(123);
+      expect(Object.keys(refreshed.pinned)).toHaveLength(41);
+      expect(refreshed.view.density).toBe("compact");
+    }
+    expect(operationLogKeys(storage, HOST).length).toBeLessThanOrEqual(32);
+    expect((storedSnapshot(storage)?.appliedOperationIds ?? []).length).toBeLessThanOrEqual(32);
+  });
+
+  it("旧格式同毫秒序号与新格式混排时按动作顺序重放且刷新不重复移组", async () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+    const visibleProjectPaths = ["/a", "/b", "/c"];
+    const records = [
+      {
+        id: "m0000000-2-old",
+        operation: {
+          kind: "moveProject",
+          movedPath: "/a",
+          targetPath: "/b",
+          before: false,
+          visibleProjectPaths,
+        },
+      },
+      {
+        id: "m0000000-10-old",
+        operation: {
+          kind: "moveProject",
+          movedPath: "/b",
+          targetPath: "/c",
+          before: false,
+          visibleProjectPaths,
+        },
+      },
+      {
+        id: "00m0000001-000001-new",
+        operation: { kind: "view", field: "density", value: "compact" },
+      },
+    ];
+    for (const record of records) {
+      storage.setItem(
+        `${operationLogPrefix(HOST)}${encodeURIComponent(record.id)}`,
+        JSON.stringify(record)
+      );
+    }
+    for (let page = 0; page < 2; page += 1) {
+      const loaded = loadBoardPreferences(HOST, storage).preferences;
+      expect(loaded.projectOrder).toEqual(["/a", "/c", "/b"]);
+      expect(loaded.view.density).toBe("compact");
+    }
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:x", pinned: true, at: 1 },
+      storage,
+      null
+    );
+    expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual([
+      "/a",
+      "/c",
+      "/b",
+    ]);
+  });
+
+  it("追加成功后日志读取暂时失败，恢复后已提交移组不丢且不重复", async () => {
+    const inner = memoryStorage();
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), inner);
+    let failLogRead = true;
+    const flaky: BoardPreferencesStorage = {
+      getItem: (key) => {
+        if (failLogRead && key.startsWith(operationLogPrefix(HOST))) throw new Error("read denied");
+        return inner.getItem(key);
+      },
+      setItem: (key, value) => inner.setItem(key, value),
+      removeItem: (key) => inner.removeItem?.(key),
+      get length() {
+        return inner.length;
+      },
+      key: (index) => inner.key?.(index) ?? null,
+    };
+    await saveBoardPreferenceOperation(
+      HOST,
+      {
+        kind: "moveProject",
+        movedPath: "/a",
+        targetPath: "/b",
+        before: false,
+        visibleProjectPaths: ["/a", "/b", "/c"],
+      },
+      flaky,
+      null
+    );
+    expect(operationLogIds(inner, HOST)).toHaveLength(1);
+    failLogRead = false;
+    for (let page = 0; page < 2; page += 1) {
+      expect(loadBoardPreferences(HOST, inner).preferences.projectOrder).toEqual([
+        "/b",
+        "/a",
+        "/c",
+      ]);
+    }
+    await saveBoardPreferenceOperation(
+      HOST,
+      {
+        kind: "moveProject",
+        movedPath: "/b",
+        targetPath: "/c",
+        before: false,
+        visibleProjectPaths: ["/a", "/b", "/c"],
+      },
+      inner,
+      null
+    );
+    expect(loadBoardPreferences(HOST, inner).preferences.projectOrder).toEqual(["/a", "/c", "/b"]);
+    expect(loadBoardPreferences(HOST, inner).preferences.projectOrder).toEqual(["/a", "/c", "/b"]);
+  });
+});
+
+describe("C06：操作日志有界", () => {
+  it("无锁连续写入 40 次后，日志与快照已应用 ID 同时被压到上限内且终态正确", async () => {
+    const storage = memoryStorage();
+    const logCount = () => operationLogKeys(storage, HOST).length;
 
     for (let i = 0; i < 40; i += 1) {
       await saveBoardPreferenceOperation(
@@ -925,18 +1129,27 @@ describe("C06：操作日志有界", () => {
         null // 无锁
       );
     }
+    // 有界窗口：日志与快照登记的应用 ID 都不得超过上限。
     expect(logCount()).toBeLessThanOrEqual(32);
+    const snapshot = storedSnapshot(storage);
+    expect(snapshot).not.toBeNull();
+    const applied = snapshot?.appliedOperationIds ?? [];
+    expect(applied.length).toBeLessThanOrEqual(32);
+    expect(new Set(applied).size).toBe(applied.length);
+    // 裁剪后日志与已应用 ID 一一对应：不留未合并日志，也不留无日志可恢复的孤儿 ID。
+    expect(new Set(operationLogIds(storage, HOST))).toEqual(new Set(applied));
     // 终态仍是最后一次动作的结果（有界不等于丢当前状态）。
     expect(loadBoardPreferences(HOST, storage).preferences.view.density).toBe("full");
   });
 
   it("并发新到的未合并日志不被本次裁剪误删", async () => {
     const storage = memoryStorage();
-    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
     // 先灌入超过上限的历史日志（模拟长期积压）。
     for (let i = 0; i < 40; i += 1) {
       storage.setItem(
-        `${prefix}${encodeURIComponent(`0000000000-${String(i).padStart(6, "0")}-seed`)}`,
+        `${operationLogPrefix(HOST)}${encodeURIComponent(
+          `0000000000-${String(i).padStart(6, "0")}-seed`
+        )}`,
         JSON.stringify({
           id: `0000000000-${String(i).padStart(6, "0")}-seed`,
           operation: { kind: "view", field: "density", value: "compact" },
@@ -951,33 +1164,784 @@ describe("C06：操作日志有界", () => {
     );
     // 本次操作已合并进快照 → 终态正确。
     expect(loadBoardPreferences(HOST, storage).preferences.view.density).toBe("full");
-    const count = Object.keys(storage.snapshot()).filter((k) => k.startsWith(prefix)).length;
-    expect(count).toBeLessThanOrEqual(32);
+    expect(operationLogKeys(storage, HOST).length).toBeLessThanOrEqual(32);
   });
 
-  it("写盘失败时回滚本次日志（不留从未生效的日志）", async () => {
+  it("写盘失败但日志已落盘：操作不丢失、不谎报回滚", async () => {
     const inner = memoryStorage();
-    let failWrites = true;
-    const flaky: MemoryStorage = {
-      ...inner,
-      setItem: (key, value) => {
-        // 只让「快照槽」写入失败；日志写入放行（模拟配额只卡住主槽）。
-        if (failWrites && key === boardPreferencesStorageKey(HOST)) {
-          throw new Error("QuotaExceededError");
-        }
-        inner.setItem(key, value);
-      },
-    };
+    let failSnapshot = true;
+    // 只让「快照槽」写入失败；日志写入放行（模拟配额只卡住主槽）。
+    const flaky = guardedStorage(inner, (key) => failSnapshot && key === HOST_SLOT);
+
     const saved = await saveBoardPreferenceOperation(
       HOST,
       { kind: "pin", key: "codex:x", pinned: true, at: 1 },
       flaky,
       null
     );
+    // 日志是持久提交点：返回合并结果，不能返回 null（谎报未保存）。
+    expect(saved).not.toBeNull();
+    expect(saved?.pinned).toEqual({ "codex:x": 1 });
+    // 快照确实没写进去，但本次日志仍在（不能当成回滚删掉）。
+    expect(inner.read(HOST_SLOT)).toBeNull();
+    expect(operationLogIds(inner, HOST)).toHaveLength(1);
+    // 下次加载从日志重放：刷新/重开不丢本次操作。
+    expect(loadBoardPreferences(HOST, flaky).preferences.pinned).toEqual({ "codex:x": 1 });
+
+    // 解除写失败后再保存一次：快照正常落盘，且只包含两次真实动作。
+    failSnapshot = false;
+    const second = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      flaky,
+      null
+    );
+    expect(second).not.toBeNull();
+    expect(second?.pinned).toEqual({ "codex:x": 1 });
+    expect(second?.view.density).toBe("compact");
+    const snapshot = storedSnapshot(inner);
+    expect(snapshot?.pinned).toEqual({ "codex:x": 1 });
+    expect(snapshot?.view.density).toBe("compact");
+    // 快照登记的就是两次用户动作；不存在「从未生效」的操作日志。
+    const applied = snapshot?.appliedOperationIds ?? [];
+    expect(applied).toHaveLength(2);
+    expect(new Set(applied).size).toBe(2);
+    expect(new Set(operationLogIds(inner, HOST))).toEqual(new Set(applied));
+    expect(loadBoardPreferences(HOST, flaky).preferences).toMatchObject({
+      pinned: { "codex:x": 1 },
+      view: { sort: "time", density: "compact" },
+    });
+  });
+
+  it("两份旧快照：A 置顶 + B 改密度从各自旧基线追加日志，陈旧快照覆盖后两项都恢复且各应用一次", async () => {
+    const storage = memoryStorage();
+    // 两页动作前读到同一份旧快照（空基线）。
+    const oldBaseline = loadBoardPreferences(HOST, storage).preferences;
+    // A 页：置顶（追加日志 + 写快照）。
+    const pinnedSave = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:x", pinned: true, at: 111 },
+      storage,
+      null
+    );
+    expect(pinnedSave?.pinned).toEqual({ "codex:x": 111 });
+    // B 页：仍以旧基线为底，只追加自己的密度操作。
+    const densitySave = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      storage,
+      null
+    );
+    expect(densitySave?.pinned).toEqual({ "codex:x": 111 });
+    expect(densitySave?.view.density).toBe("compact");
+    expect(operationLogIds(storage, HOST)).toHaveLength(2);
+
+    // 第三个慢写者用一份陈旧全量快照覆盖主槽（无 appliedOperationIds）。
+    expect(saveBoardPreferences(HOST, oldBaseline, storage)).toBe(true);
+    const recovered = loadBoardPreferences(HOST, storage).preferences;
+    expect(recovered.pinned).toEqual({ "codex:x": 111 });
+    expect(recovered.view.density).toBe("compact");
+
+    // 再保存一次触发下一份快照：两页操作各自只登记一次（不重复、不遗漏）。
+    const third = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "claude:y", pinned: true, at: 222 },
+      storage,
+      null
+    );
+    expect(third?.pinned).toEqual({ "codex:x": 111, "claude:y": 222 });
+    const applied = storedSnapshot(storage)?.appliedOperationIds ?? [];
+    expect(applied).toHaveLength(3);
+    expect(new Set(applied).size).toBe(3);
+    expect(new Set(operationLogIds(storage, HOST))).toEqual(new Set(applied));
+    expect(loadBoardPreferences(HOST, storage).preferences.pinned).toEqual({
+      "codex:x": 111,
+      "claude:y": 222,
+    });
+  });
+
+  it("旧/新格式 ID 混排（旧 ID 更多）：有界裁剪不得把最新日志当最旧裁掉", async () => {
+    const storage = memoryStorage();
+    // 升级前的旧日志没有补零，字典序排在新的定长补零 ID 之后；40 条旧 ID
+    // 足以把「最近 32 条」窗口全部占满，使最新的新格式日志被挤出保留集。
+    const legacyIds = Array.from({ length: 40 }, (_, index) => String(index + 2));
+    const paddedIds = Array.from(
+      { length: 20 },
+      (_, index) => `${String(index + 1).padStart(10, "0")}-000001-seed`
+    );
+    const seededIds = [...paddedIds, ...legacyIds];
+    for (const id of seededIds) {
+      storage.setItem(
+        `${operationLogPrefix(HOST)}${encodeURIComponent(id)}`,
+        JSON.stringify({
+          id,
+          operation: { kind: "view", field: "density", value: "compact" },
+        })
+      );
+    }
+    const baseline = {
+      ...createDefaultBoardPreferences(HOST),
+      view: { sort: "time" as const, density: "compact" as const },
+    };
+    storage.setItem(HOST_SLOT, JSON.stringify({ ...baseline, appliedOperationIds: seededIds }));
+
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "full" },
+      storage,
+      null
+    );
+    expect(saved?.view.density).toBe("full");
+    // 有界：日志与快照登记的应用 ID 都不超过上限。
+    expect(operationLogKeys(storage, HOST).length).toBeLessThanOrEqual(32);
+    const applied = storedSnapshot(storage)?.appliedOperationIds ?? [];
+    expect(applied.length).toBeLessThanOrEqual(32);
+    // 最新操作的日志与登记 ID 必须保留（不能因旧 ID 排序把它当最旧裁掉）。
+    const seededSet = new Set(seededIds);
+    const latestLogIds = operationLogIds(storage, HOST).filter((id) => !seededSet.has(id));
+    expect(latestLogIds).toHaveLength(1);
+    expect(applied).toContain(latestLogIds[0]);
+  });
+
+  it("旧/新格式 ID 混排：陈旧快照覆盖后的重放顺序不得让旧动作压过最新动作", async () => {
+    const storage = memoryStorage();
+    // 升级前留下的无补零 ID（"2" 与 "10" 按字典序 10 < 2）与新格式定长补零 ID 混排。
+    const legacyIds = [
+      "2",
+      "10",
+      "3",
+      "11",
+      "4",
+      "12",
+      "5",
+      "13",
+      "6",
+      "14",
+      "7",
+      "15",
+      "8",
+      "16",
+      "9",
+      "17",
+      "18",
+      "19",
+      "20",
+      "21",
+    ];
+    const paddedIds = Array.from(
+      { length: 20 },
+      (_, index) => `${String(index + 1).padStart(10, "0")}-000001-seed`
+    );
+    const seededIds = [...legacyIds, ...paddedIds];
+    // 已合并的 40 条历史操作都改密度为 compact；日志仍在，快照登记全部 ID。
+    for (const id of seededIds) {
+      storage.setItem(
+        `${operationLogPrefix(HOST)}${encodeURIComponent(id)}`,
+        JSON.stringify({
+          id,
+          operation: { kind: "view", field: "density", value: "compact" },
+        })
+      );
+    }
+    const baseline = {
+      ...createDefaultBoardPreferences(HOST),
+      view: { sort: "time" as const, density: "compact" as const },
+    };
+    storage.setItem(HOST_SLOT, JSON.stringify({ ...baseline, appliedOperationIds: seededIds }));
+
+    // 最新的一次用户动作（ID 为新格式定长补零）。
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "full" },
+      storage,
+      null
+    );
+    expect(saved?.view.density).toBe("full");
+    // 有界：日志与快照登记的应用 ID 都不超过上限。
+    expect(operationLogKeys(storage, HOST).length).toBeLessThanOrEqual(32);
+    const applied = storedSnapshot(storage)?.appliedOperationIds ?? [];
+    expect(applied.length).toBeLessThanOrEqual(32);
+    const seededSet = new Set(seededIds);
+    const latestLogIds = operationLogIds(storage, HOST).filter((id) => !seededSet.has(id));
+    expect(latestLogIds).toHaveLength(1);
+    expect(applied).toContain(latestLogIds[0]);
+
+    // 另一 realm 用陈旧全量快照覆盖后，重放不得让旧动作压过最新动作。
+    expect(saveBoardPreferences(HOST, baseline, storage)).toBe(true);
+    expect(loadBoardPreferences(HOST, storage).preferences.view.density).toBe("full");
+  });
+
+  it("另一页先合并：tab B 用更早基线保存自己的操作，不得静默覆盖 tab A 的结果", async () => {
+    const storage = memoryStorage();
+    // tab B 停留在自己的旧快照基线上。
+    const tabBBaseline = loadBoardPreferences(HOST, storage).preferences;
+    // tab A 先追加并写快照。
+    const a = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:a", pinned: true, at: 10 },
+      storage,
+      null
+    );
+    expect(a?.pinned).toEqual({ "codex:a": 10 });
+    // tab B 仍用旧基线整份写回（慢写者/旧写路径），随后再追加自己的操作。
+    expect(saveBoardPreferences(HOST, tabBBaseline, storage)).toBe(true);
+    const b = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      storage,
+      null
+    );
+    expect(b?.pinned).toEqual({ "codex:a": 10 });
+    expect(b?.view.density).toBe("compact");
+    // A、B 两项最终都保留，且快照（非仅日志）已含 A。
+    const final = loadBoardPreferences(HOST, storage).preferences;
+    expect(final.pinned).toEqual({ "codex:a": 10 });
+    expect(final.view.density).toBe("compact");
+    const snapshot = storedSnapshot(storage);
+    expect(snapshot?.pinned).toEqual({ "codex:a": 10 });
+    expect(snapshot?.view.density).toBe("compact");
+  });
+
+  it("快照与日志都写失败：返回 null（真实失败，不假装已保存）", async () => {
+    const inner = memoryStorage();
+    const broken = guardedStorage(inner, () => true);
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:x", pinned: true, at: 1 },
+      broken,
+      null
+    );
     expect(saved).toBeNull();
-    const prefix = `${boardPreferencesStorageKey(HOST)}:operation:`;
-    const leftover = Object.keys(inner.snapshot()).filter((key) => key.startsWith(prefix));
-    expect(leftover).toEqual([]);
-    failWrites = false;
+    expect(inner.snapshot()).toEqual({});
+    // 没有任何日志可重放，加载仍是默认值。
+    expect(loadBoardPreferences(HOST, inner).preferences.pinned).toEqual({});
+  });
+
+  it("换机迟到失败：hostA 的失败结果不得写 hostB 槽", async () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(
+      OTHER_HOST,
+      { ...createDefaultBoardPreferences(OTHER_HOST), pinned: { "codex:keep": 7 } },
+      storage
+    );
+    const otherBefore = storage.read(OTHER_SLOT);
+    // hostA 的日志与快照写入全部失败（配额只卡住 A 的键）。
+    const failingA = guardedStorage(storage, (key) => key.startsWith(HOST_SLOT));
+    // 把 A 的写挂起，模拟结果迟到：先让 B 完成自己的保存，再释放 A。
+    const gate = deferred();
+    const delayedLocks = {
+      request<T>(
+        _name: string,
+        _options: { mode: "exclusive" },
+        callback: () => T | Promise<T>
+      ): Promise<T> {
+        return gate.promise.then(callback);
+      },
+    };
+    const lateA = saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      failingA,
+      delayedLocks
+    );
+    // B（当前主机）先正常保存。
+    const bSaved = await saveBoardPreferenceOperation(
+      OTHER_HOST,
+      { kind: "pin", key: "claude:new", pinned: true, at: 55 },
+      storage,
+      null
+    );
+    expect(bSaved?.pinned).toEqual({ "codex:keep": 7, "claude:new": 55 });
+    const otherAfterB = storage.read(OTHER_SLOT);
+    expect(otherAfterB).not.toBe(otherBefore);
+    const otherLogsAfterB = operationLogKeys(storage, OTHER_HOST);
+    // 释放 A：日志追加失败 → 真实失败，且不得触碰 B 槽。
+    gate.resolve();
+    await expect(lateA).resolves.toBeNull();
+    expect(storage.read(OTHER_SLOT)).toBe(otherAfterB);
+    expect(operationLogKeys(storage, OTHER_HOST)).toEqual(otherLogsAfterB);
+    expect(loadBoardPreferences(OTHER_HOST, storage).preferences.pinned).toEqual({
+      "codex:keep": 7,
+      "claude:new": 55,
+    });
+    // A 槽零写入：没有快照，也没有残留日志。
+    expect(storage.read(HOST_SLOT)).toBeNull();
+    expect(operationLogKeys(storage, HOST)).toEqual([]);
+  });
+});
+
+describe("C06 里程碑迟到与写入失败反例", () => {
+  it("旧读取者在另一页完成裁剪后发布里程碑仍保留置顶和进度", async () => {
+    const storage = memoryStorage();
+    expect(saveBoardPreferences(HOST, createDefaultBoardPreferences(HOST), storage)).toBe(true);
+    const oldBaseline = storage.read(HOST_SLOT) as string;
+    expect(
+      await saveBoardPreferenceOperation(
+        HOST,
+        { kind: "pin", key: "codex:committed", pinned: true, at: 123 },
+        storage,
+        null
+      )
+    ).not.toBeNull();
+    const firstId = operationLogIds(storage, HOST)[0];
+    for (let i = 0; i < 40; i += 1) {
+      expect(
+        await saveBoardPreferenceOperation(
+          HOST,
+          { kind: "pin", key: `claude:${i}`, pinned: true, at: i + 1 },
+          storage,
+          null
+        )
+      ).not.toBeNull();
+    }
+    expect(operationLogIds(storage, HOST)).not.toContain(firstId);
+    const milestonePrefix = `${HOST_SLOT}:milestone:`;
+    const epochsBefore = Object.keys(storage.snapshot())
+      .filter((key) => key.startsWith(milestonePrefix))
+      .map((key) => Number(key.slice(milestonePrefix.length)));
+    const maxBefore = Math.max(...epochsBefore);
+    expect(maxBefore).toBeGreaterThan(0);
+    expect(
+      JSON.parse(storage.read(`${milestonePrefix}${String(maxBefore).padStart(16, "0")}`) as string)
+        .pinned["codex:committed"]
+    ).toBe(123);
+
+    storage.setItem(HOST_SLOT, oldBaseline);
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      storage,
+      null
+    );
+    expect(saved?.pinned["codex:committed"]).toBe(123);
+    const epochsAfter = Object.keys(storage.snapshot())
+      .filter((key) => key.startsWith(milestonePrefix))
+      .map((key) => Number(key.slice(milestonePrefix.length)));
+    expect(Math.max(...epochsAfter)).toBeGreaterThan(maxBefore);
+    const refreshed = loadBoardPreferences(HOST, storage).preferences;
+    expect(refreshed.pinned["codex:committed"]).toBe(123);
+    expect(Object.keys(refreshed.pinned)).toHaveLength(41);
+    expect(refreshed.view.density).toBe("compact");
+  });
+
+  it("主槽已写但里程碑首次写失败时操作持久且恢复后不重复重放", async () => {
+    const inner = memoryStorage();
+    expect(saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), inner)).toBe(
+      true
+    );
+    let failMilestone = true;
+    let failures = 0;
+    const storage = guardedStorage(inner, (key) => {
+      if (failMilestone && key.startsWith(`${HOST_SLOT}:milestone:`)) {
+        failures += 1;
+        return true;
+      }
+      return false;
+    });
+    const first = await saveBoardPreferenceOperation(
+      HOST,
+      {
+        kind: "moveProject",
+        movedPath: "/a",
+        targetPath: "/b",
+        before: false,
+        visibleProjectPaths: ["/a", "/b", "/c"],
+      },
+      storage,
+      null
+    );
+    expect(failures).toBe(1);
+    expect(first).not.toBeNull();
+    expect(storedSnapshot(inner)?.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(storedSnapshot(inner)?.appliedOperationIds).toHaveLength(1);
+    expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual([
+      "/b",
+      "/a",
+      "/c",
+    ]);
+    failMilestone = false;
+    const second = await saveBoardPreferenceOperation(
+      HOST,
+      {
+        kind: "moveProject",
+        movedPath: "/b",
+        targetPath: "/c",
+        before: false,
+        visibleProjectPaths: ["/a", "/b", "/c"],
+      },
+      storage,
+      null
+    );
+    expect(second?.projectOrder).toEqual(["/a", "/c", "/b"]);
+    expect(storedSnapshot(inner)?.appliedOperationIds).toHaveLength(2);
+    expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual([
+      "/a",
+      "/c",
+      "/b",
+    ]);
+    expect(loadBoardPreferences(HOST, storage).preferences.projectOrder).toEqual([
+      "/a",
+      "/c",
+      "/b",
+    ]);
+  });
+});
+
+// ============================================================
+// C06 独立写者 × 受控停点：无锁并发反例（不以 44/44 冒充交错证据）
+// ============================================================
+describe("R14 发布中交错", () => {
+  it("删除早期置顶日志失败，超过 128 条存证后取消置顶不会复活", async () => {
+    const inner = memoryStorage();
+    let firstLog = "";
+    const storage: BoardPreferencesStorage = {
+      getItem: (key) => inner.getItem(key),
+      setItem: (key, value) => {
+        if (!firstLog && key.startsWith(operationLogPrefix(HOST))) firstLog = key;
+        inner.setItem(key, value);
+      },
+      removeItem: (key) => {
+        if (key === firstLog) throw new Error("delete denied");
+        inner.removeItem?.(key);
+      },
+      get length() {
+        return inner.length;
+      },
+      key: (index) => inner.key?.(index) ?? null,
+    };
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "x", pinned: true, at: 1 },
+      storage,
+      null
+    );
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "x", pinned: false, at: 2 },
+      storage,
+      null
+    );
+    for (let i = 0; i < 135; i++) {
+      await saveBoardPreferenceOperation(
+        HOST,
+        { kind: "view", field: "density", value: i % 2 ? "full" : "compact" },
+        storage,
+        null
+      );
+    }
+    expect(inner.read(firstLog)).not.toBeNull();
+    expect(loadBoardPreferences(HOST, inner).preferences.pinned).not.toHaveProperty("x");
+  });
+
+  it("枚举期间删除键导致位移时，不得把未读取的追加登记为已折叠", async () => {
+    const inner = memoryStorage({ unrelated: "x" });
+    let appended = false;
+    let shifted = false;
+    let enumerationStarts = 0;
+    let ownId = "";
+    const storage: BoardPreferencesStorage = {
+      getItem: (key) => inner.getItem(key),
+      setItem: (key, value) => {
+        if (key.startsWith(operationLogPrefix(HOST))) {
+          appended = true;
+          ownId = JSON.parse(value).id as string;
+        }
+        inner.setItem(key, value);
+      },
+      removeItem: (key) => inner.removeItem?.(key),
+      get length() {
+        return inner.length;
+      },
+      key: (index) => {
+        const result = inner.key?.(index) ?? null;
+        if (appended && index === 0) enumerationStarts += 1;
+        if (!shifted && enumerationStarts === 2 && index === 0) {
+          shifted = true;
+          inner.removeItem?.("unrelated");
+        }
+        return result;
+      },
+    };
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "x", pinned: true, at: 1 },
+      storage,
+      null
+    );
+    expect(shifted).toBe(true);
+    const milestones = Object.entries(inner.snapshot()).filter(([key]) =>
+      key.startsWith(`${HOST_SLOT}:milestone:`)
+    );
+    for (const [, raw] of milestones) {
+      const checkpoint = JSON.parse(raw) as {
+        pinned: Record<string, number>;
+        foldedLogIds?: string[];
+        appliedOperationIds?: string[];
+      };
+      if (checkpoint.pinned.x !== 1) {
+        expect(checkpoint.foldedLogIds ?? []).not.toContain(ownId);
+        expect(checkpoint.appliedOperationIds ?? []).not.toContain(ownId);
+      }
+    }
+    expect(loadBoardPreferences(HOST, inner).preferences.pinned.x).toBe(1);
+  });
+  it("A 通过复核后暂停，B 发布并删除日志，A 恢复后 B 的操作仍可见", () => {
+    const inner = memoryStorage();
+    const base = prefsWith({ projectOrder: ["/a", "/b", "/c"] });
+    saveBoardPreferences(HOST, base, inner);
+    const initial = publishBoardMilestone(HOST, base, inner, [], 0, null, []);
+    expect(initial.kind).toBe("published");
+    if (initial.kind !== "published") throw new Error("missing baseline");
+    const id = nextBoardPreferenceOperationId();
+    let paused = false;
+    const storage: BoardPreferencesStorage = {
+      getItem: (key) => {
+        const value = inner.getItem(key);
+        if (!paused && key.startsWith(`${HOST_SLOT}:milestone:`)) {
+          paused = true;
+          inner.setItem(
+            `${operationLogPrefix(HOST)}${id}`,
+            JSON.stringify({
+              id,
+              operation: {
+                kind: "moveProject",
+                movedPath: "/a",
+                targetPath: "/b",
+                before: false,
+                visibleProjectPaths: ["/a", "/b", "/c"],
+              },
+            })
+          );
+          const merged = loadBoardPreferences(HOST, inner).preferences;
+          expect(
+            publishBoardMilestone(HOST, merged, inner, [id], initial.epoch, id, [id]).kind
+          ).toBe("published");
+          inner.removeItem?.(`${operationLogPrefix(HOST)}${id}`);
+        }
+        return value;
+      },
+      get length() {
+        return inner.length;
+      },
+      key: (index) => inner.key?.(index) ?? null,
+      removeItem: (key) => inner.removeItem?.(key),
+      setItem: (key, value) => inner.setItem(key, value),
+    };
+    publishBoardMilestone(HOST, base, storage, [], initial.epoch, null, []);
+    expect(loadBoardPreferences(HOST, inner).preferences.projectOrder).toEqual(["/b", "/a", "/c"]);
+  });
+});
+
+describe("C06 独立写者受控停点交错", () => {
+  /** 慢写者 A 的停点：读取并复核基线后暂停；B 完整提交 + 裁剪；A 再继续写。 */
+  function milestoneEpochs(storage: MemoryStorage): number[] {
+    const prefix = `${HOST_SLOT}:milestone:`;
+    return Object.keys(storage.snapshot())
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => Number(key.slice(prefix.length)));
+  }
+
+  function latestMilestone(storage: MemoryStorage): {
+    epoch: number;
+    preferences: BoardPreferences;
+    appliedOperationIds: string[];
+    foldedLogIds?: string[] | null;
+    foldedThroughId?: string | null;
+  } {
+    const epochs = milestoneEpochs(storage);
+    const epoch = Math.max(...epochs);
+    // 代次在键里，载荷里还有代次之外的偏好字段。
+    const parsed = JSON.parse(
+      storage.read(`${HOST_SLOT}:milestone:${String(epoch).padStart(16, "0")}`) as string
+    ) as BoardPreferences & {
+      appliedOperationIds?: string[];
+      foldedLogIds?: string[] | null;
+      foldedThroughId?: string | null;
+    };
+    return {
+      epoch,
+      preferences: {
+        version: parsed.version,
+        hostFingerprint: parsed.hostFingerprint,
+        view: parsed.view,
+        pinned: parsed.pinned,
+        projectOrder: parsed.projectOrder,
+      },
+      appliedOperationIds: parsed.appliedOperationIds ?? [],
+      foldedLogIds: parsed.foldedLogIds,
+      foldedThroughId: parsed.foldedThroughId,
+    };
+  }
+
+  it("反例一：慢写者 A 复核后暂停，B 提交并压缩，A 的迟到写必须被冲突拒绝且不得成为现态", () => {
+    const storage = memoryStorage();
+    // 共同基线：主槽 + 里程碑。
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+    expect(
+      publishBoardMilestone(
+        HOST,
+        prefsWith({ projectOrder: ["/a", "/b", "/c"] }),
+        storage,
+        [],
+        0,
+        null,
+        []
+      )
+    ).toMatchObject({ kind: "published" });
+
+    // A：读取并复核基线（这就是它的 baseEpoch / 待合并快照）。
+    const aLoad = loadBoardPreferences(HOST, storage);
+    const aBaseEpoch = latestMilestone(storage).epoch;
+    expect(aLoad.canPersist).toBe(true);
+
+    // —— 停点：B 作为独立写者完整提交并压缩 ——
+    const bOpId = nextBoardPreferenceOperationId();
+    storage.setItem(
+      `${operationLogPrefix(HOST)}${encodeURIComponent(bOpId)}`,
+      JSON.stringify({
+        id: bOpId,
+        operation: { kind: "pin", key: "codex:b", pinned: true, at: 500 },
+      })
+    );
+    const bMerged = loadBoardPreferences(HOST, storage).preferences;
+    expect(bMerged.pinned).toEqual({ "codex:b": 500 });
+    const bPublished = publishBoardMilestone(HOST, bMerged, storage, [bOpId], aBaseEpoch, bOpId, [
+      bOpId,
+    ]);
+    expect(bPublished).toMatchObject({ kind: "published" });
+    // B 压缩：B 已把该日志烘进检查点并删掉日志。
+    storage.removeItem?.(`${operationLogPrefix(HOST)}${encodeURIComponent(bOpId)}`);
+    expect(operationLogIds(storage, HOST)).toEqual([]);
+    const bEpoch = (bPublished as { epoch: number }).epoch;
+
+    // A 恢复：用自己陈旧的 baseEpoch 发布里程碑 → 必须冲突，绝不能被冠以更高代次。
+    const aStale = publishBoardMilestone(
+      HOST,
+      aLoad.preferences,
+      storage,
+      [],
+      aBaseEpoch,
+      null,
+      []
+    );
+    expect(aStale).toEqual({ kind: "conflict" });
+
+    // A 若仍走整份陈旧快照写主槽（旧写路径），现态仍必须由 B 的检查点决定。
+    expect(saveBoardPreferences(HOST, aLoad.preferences, storage)).toBe(true);
+    const live = loadBoardPreferences(HOST, storage).preferences;
+    expect(live.pinned).toEqual({ "codex:b": 500 });
+    // 最新检查点仍是 B 的那一份，且内容含 B 的操作。
+    const latest = latestMilestone(storage);
+    expect(latest.epoch).toBeGreaterThanOrEqual(bEpoch);
+    expect(latest.preferences.pinned).toEqual({ "codex:b": 500 });
+  });
+
+  it("反例二：A 先取号，B 提交并推进水位越过 A 的 ID，A 迟到落盘仍恰好应用一次", async () => {
+    const storage = memoryStorage();
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), storage);
+
+    // A：先认领操作 ID（尚未落盘）——这是「先取号、后写日志」的迟到写者。
+    const aOpId = nextBoardPreferenceOperationId();
+    const aOperation = {
+      kind: "moveProject" as const,
+      movedPath: "/a",
+      targetPath: "/b",
+      before: false,
+      visibleProjectPaths: ["/a", "/b", "/c"],
+    };
+
+    // B：独立写者提交自己的操作并发布检查点——B 的 ID 晚于 A（时间序更大），
+    // 因此水位 foldedThroughId 会越过 A 的 ID，而 A 的日志尚不存在。
+    const bSaved = await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "pin", key: "codex:b", pinned: true, at: 900 },
+      storage,
+      null
+    );
+    expect(bSaved).not.toBeNull();
+    const bMilestone = latestMilestone(storage);
+    expect(bMilestone.foldedThroughId).not.toBeNull();
+    // 水位确实越过了 A 认领但尚未落盘的 ID。
+    expect(
+      (bMilestone.foldedThroughId as string) > aOpId ||
+        (bMilestone.foldedThroughId as string) === aOpId
+    ).toBe(true);
+    // 且 B 并不知道 A 这条日志（存证里没有它）。
+    expect(bMilestone.foldedLogIds ?? []).not.toContain(aOpId);
+
+    // A 迟到落盘：日志此刻才出现。它必须被应用（不是 0 次）且只应用一次。
+    storage.setItem(
+      `${operationLogPrefix(HOST)}${encodeURIComponent(aOpId)}`,
+      JSON.stringify({ id: aOpId, operation: aOperation })
+    );
+    const afterLateAppend = loadBoardPreferences(HOST, storage).preferences;
+    expect(afterLateAppend.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(afterLateAppend.pinned).toEqual({ "codex:b": 900 });
+
+    // 刷新复读（两次独立加载）= 仍恰好一次，不重复应用非幂等移组。
+    const firstRefresh = loadBoardPreferences(HOST, storage).preferences;
+    const secondRefresh = loadBoardPreferences(HOST, storage).preferences;
+    expect(firstRefresh.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(secondRefresh.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(secondRefresh).toEqual(firstRefresh);
+
+    // 再提交一次（C 页）后，A 的迟到操作应已折叠进新检查点：仍是一次的结果。
+    await saveBoardPreferenceOperation(
+      HOST,
+      { kind: "view", field: "density", value: "compact" },
+      storage,
+      null
+    );
+    const converged = loadBoardPreferences(HOST, storage).preferences;
+    expect(converged.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(converged.pinned).toEqual({ "codex:b": 900 });
+    expect(converged.view.density).toBe("compact");
+  });
+
+  it("反例三：日志追加成功后快照读失败不得谎报未保存；恢复后两页刷新收敛到同一态", async () => {
+    const inner = memoryStorage();
+    saveBoardPreferences(HOST, prefsWith({ projectOrder: ["/a", "/b", "/c"] }), inner);
+    // 追加放行；之后读主槽/里程碑全部失败（模拟写入成功、快照读短暂不可用）。
+    let failSnapshotRead = true;
+    const flaky: BoardPreferencesStorage = {
+      getItem: (key) => {
+        if (failSnapshotRead && !key.startsWith(`${operationLogPrefix(HOST)}`)) {
+          throw new Error("snapshot read denied");
+        }
+        return inner.getItem(key);
+      },
+      setItem: (key, value) => inner.setItem(key, value),
+      removeItem: (key) => inner.removeItem?.(key),
+      get length() {
+        return inner.length;
+      },
+      key: (index) => inner.key?.(index) ?? null,
+    };
+
+    const saved = await saveBoardPreferenceOperation(
+      HOST,
+      {
+        kind: "moveProject",
+        movedPath: "/a",
+        targetPath: "/b",
+        before: false,
+        visibleProjectPaths: ["/a", "/b", "/c"],
+      },
+      flaky,
+      null
+    );
+    // 追加已成功 = 已提交：返回值必须非 null（不能谎报未保存 / 假回滚）。
+    expect(saved).not.toBeNull();
+    // 日志仍在（不因快照读失败被当成回滚删掉）。
+    expect(operationLogIds(inner, HOST)).toHaveLength(1);
+
+    // 恢复读能力后「刷新」：两页各自独立加载，收敛到同一结果且恰好应用一次。
+    failSnapshotRead = false;
+    const pageA = loadBoardPreferences(HOST, inner).preferences;
+    const pageB = loadBoardPreferences(HOST, inner).preferences;
+    expect(pageA.projectOrder).toEqual(["/b", "/a", "/c"]);
+    expect(pageB).toEqual(pageA);
+    // 再刷新一次也不重复应用（非幂等移组只生效一次）。
+    expect(loadBoardPreferences(HOST, inner).preferences.projectOrder).toEqual(["/b", "/a", "/c"]);
   });
 });

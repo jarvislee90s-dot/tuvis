@@ -68,11 +68,13 @@ export function CopyButton({
   label,
   context,
   className,
+  showOriginalOnFailure = false,
 }: {
   text: string;
   label: string;
   context?: string;
   className?: string;
+  showOriginalOnFailure?: boolean;
 }) {
   const [state, setState] = useState<CopyState>("idle");
   const timerRef = useRef<number | null>(null);
@@ -142,9 +144,14 @@ export function CopyButton({
         </span>
       )}
       {state === "failed" && (
-        <span role="alert" data-testid="copy-failed" className="status-danger text-[11px]">
-          {i18n.t("mobile.msgRender.copyFailed")}
-        </span>
+        <>
+          <span role="alert" data-testid="copy-failed" className="status-danger text-[11px]">
+            {i18n.t("mobile.msgRender.copyFailed")}
+          </span>
+          {showOriginalOnFailure && (
+            <span className="block w-full break-all whitespace-pre-wrap select-text">{text}</span>
+          )}
+        </>
       )}
     </span>
   );

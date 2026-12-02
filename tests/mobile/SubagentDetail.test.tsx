@@ -142,7 +142,8 @@ describe("SubagentDetail（实时预览对话框）", () => {
     expect(screen.getByTestId("subagent-msg-2").textContent).toContain("调用 Bash");
     expect(screen.getByTestId("subagent-msg-2").textContent).not.toContain('"command"');
     fireEvent.click(screen.getByTestId("subagent-msg-2-toggle"));
-    expect(screen.getByTestId("subagent-msg-2").textContent).toContain('"command":"ls"');
+    // C14：合法 JSON 两空格缩进（原文只用于「复制原文」）
+    expect(screen.getByTestId("subagent-msg-2").textContent).toContain('"command": "ls"');
     expect(screen.getByTestId("subagent-msg-3").textContent).toContain("已完成");
   });
 

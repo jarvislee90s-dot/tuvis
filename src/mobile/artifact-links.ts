@@ -21,7 +21,7 @@
 //   的 `lastSeq` 取 0 这一中性占位，不参与排序，也不使用负数）。
 import type { ArtifactSource, ProjectedArtifact, ProjectedMessage } from "./codexIpcApi";
 import type { SessionFileEntry } from "./api";
-import { linkifyMarkdownSegments, linkifySegments, sortedPaths } from "./message-render";
+import { linkifySegments, markdownFileReferences, sortedPaths } from "./message-render";
 import {
   artifactOpenPath,
   buildArtifactMessageContexts,
@@ -139,22 +139,26 @@ interface ArtifactNode {
 /** 收集页内引用：canonical 旧→新；同消息内正文节点在前、附件节点在后。 */
 function collectReferences(
   messages: readonly ProjectedMessage[],
-  entries: readonly SessionFileEntry[]
+  entries: readonly SessionFileEntry[],
+  projectPath?: string
 ): ArtifactFileReference[] {
   const knownPaths = sortedPaths(new Set(entries.map((e) => e.path)));
   const out: ArtifactFileReference[] = [];
   messages.forEach((message, messageIndex) => {
     let nodeIndex = 0;
     const text = message.text ?? "";
-    if (text !== "") {
-      const bodySegments =
+    const hasStructuredCommand =
+      message.kind === "commandExecution" && message.commandExecution !== undefined;
+    if (text !== "" && !hasStructuredCommand) {
+      const bodyPaths =
         message.role === "user" || message.role === "assistant"
-          ? linkifyMarkdownSegments(text, knownPaths)
-          : linkifySegments(text, knownPaths);
-      for (const segment of bodySegments) {
-        if (segment.type !== "file") continue;
-        // 正文只认既有链接器可识别的已知路径（经条目映射身份）；不抽取新路径
-        const matched = entries.find((e) => e.path === segment.value);
+          ? markdownFileReferences(text, new Set(knownPaths), projectPath)
+          : linkifySegments(text, knownPaths)
+              .filter((segment) => segment.type === "file")
+              .map((segment) => segment.value);
+      for (const path of bodyPaths) {
+        // 只定位已知文件身份，不按同名文件猜测。
+        const matched = entries.find((entry) => entry.path === path);
         if (matched === undefined) continue;
         out.push({
           messageId: message.id,
@@ -162,7 +166,7 @@ function collectReferences(
           nodeIndex,
           via: "body",
           artifactId: null,
-          path: segment.value,
+          path,
           fileKey: matched.fileKey ?? null,
         });
         nodeIndex += 1;
@@ -202,9 +206,10 @@ function referenceMatches(reference: ArtifactFileReference, target: ArtifactJump
 export function findLastFileReference(
   page: readonly ProjectedMessage[],
   target: ArtifactJumpTarget,
-  entries: readonly SessionFileEntry[]
+  entries: readonly SessionFileEntry[],
+  projectPath?: string
 ): FileReferenceHit | null {
-  const references = collectReferences(page, entries);
+  const references = collectReferences(page, entries, projectPath);
   for (let i = references.length - 1; i >= 0; i -= 1) {
     const reference = references[i];
     if (!referenceMatches(reference, target)) continue;
@@ -276,9 +281,10 @@ function artifactNodes(messages: readonly ProjectedMessage[]): Map<string, Artif
  */
 export function buildArtifactFileView(
   entries: readonly SessionFileEntry[],
-  messages: readonly ProjectedMessage[]
+  messages: readonly ProjectedMessage[],
+  projectPath?: string
 ): ArtifactFileEntry[] {
-  const references = collectReferences(messages, entries);
+  const references = collectReferences(messages, entries, projectPath);
   const nodes = artifactNodes(messages);
   // 摘要规则与卡片同源：同回合、附件之前最近一条非空用户消息；不借上一回合。
   const contexts = buildArtifactMessageContexts(messages);

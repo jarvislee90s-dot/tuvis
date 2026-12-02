@@ -17,7 +17,10 @@ afterAll(() => {
   unpinZh();
 });
 
+const WORKSPACE_HOST_ID = "host-a-confirmed";
+
 const payload: ArchivedPayload = {
+  hostId: WORKSPACE_HOST_ID,
   archived: [
     {
       sessionId: "dead-1",
@@ -72,6 +75,8 @@ interface FetchOptions {
   openReply?: OpenReply;
   openThrows?: boolean;
   hostId?: string;
+  /** `/sessions-archived` 列表响应的 hostId；缺省与 renderWorkspace 已确认身份一致。 */
+  listHostId?: string;
 }
 
 let calls: FetchCall[] = [];
@@ -102,16 +107,24 @@ function installFetch(options: FetchOptions = {}) {
           installedTools: ["claude", "codex", "kimi", "opencode"],
         });
       }
-      if (url.includes("/sessions-archived")) return jsonResponse(payload);
+      if (url.includes("/sessions-archived")) {
+        return jsonResponse({ ...payload, hostId: options.listHostId ?? WORKSPACE_HOST_ID });
+      }
       if (url.includes("/session-unhide")) return jsonResponse({ ok: true, removed: 1 });
-      if (url.includes("/session-open")) {
+      if (url.includes("/session-open/guarded")) {
         if (options.openThrows) throw new TypeError("network down");
         return jsonResponse(options.openReply ?? { status: "opening" });
       }
       if (url.includes("/session-messages")) {
+        // guarded 读取必须回带与请求一致的主机身份：回显 expected_host_id
+        // （模拟主机按自身身份作答）；缺失时下游匹配会拒绝展示。
+        const expectedHostId = new URL(url, "http://localhost").searchParams.get(
+          "expected_host_id"
+        );
         return jsonResponse({
           messages: [{ seq: 1, role: "user", content: "旧消息", kind: "text", ts: 1 }],
           truncated: false,
+          ...(expectedHostId ? { hostId: expectedHostId } : {}),
         });
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -120,14 +133,22 @@ function installFetch(options: FetchOptions = {}) {
 }
 
 function resumeCalls(): FetchCall[] {
-  return calls.filter((call) => call.url.includes("/session-open"));
+  return calls.filter((call) => call.url.includes("/session-open/guarded"));
 }
 
 function archivedCalls(): FetchCall[] {
   return calls.filter((call) => call.url.includes("/sessions-archived"));
 }
 
-function renderWorkspace(tier: WidthTier = 1, hostId: string | null = null) {
+function messageCalls(): FetchCall[] {
+  return calls.filter((call) => call.url.includes("/session-messages"));
+}
+
+function unhideCalls(): FetchCall[] {
+  return calls.filter((call) => call.url.includes("/session-unhide"));
+}
+
+function renderWorkspace(tier: WidthTier = 1, hostId: string | null = WORKSPACE_HOST_ID) {
   const onExit = vi.fn();
   const onUnpaired = vi.fn();
   const view = render(
@@ -151,6 +172,11 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     const { onExit } = renderWorkspace(1);
     await openCard("dead-1");
     expect(await screen.findByText("旧消息")).toBeTruthy();
+
+    // 正文经 guarded 端点读取，且绑定 App 传入的已确认 hostId
+    const messageCall = messageCalls()[0];
+    expect(messageCall.url).toContain("/m/api/v1/session-messages/guarded?");
+    expect(messageCall.url).toContain(`expected_host_id=${WORKSPACE_HOST_ID}`);
 
     expect(resumeCalls()).toHaveLength(0);
     expect(calls.some((call) => call.url.includes("/session-create"))).toBe(false);
@@ -176,10 +202,14 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     fireEvent.click(screen.getByTestId("session-open"));
     await waitFor(() => expect(resumeCalls()).toHaveLength(1));
     const request = resumeCalls()[0];
-    expect(request.url).toContain("/m/api/v1/session-open");
+    expect(request.url).toContain("/m/api/v1/session-open/guarded");
     const body = JSON.parse(String(request.init?.body)) as Record<string, unknown>;
-    // 原会话身份原样透传；没有首句、消息正文或新建会话字段
-    expect(body).toEqual({ sessionId: "dead-1", agentType: "codex" });
+    // 原会话身份与已确认主机原样透传；没有首句、消息正文或新建会话字段
+    expect(body).toEqual({
+      sessionId: "dead-1",
+      agentType: "codex",
+      expectedHostId: WORKSPACE_HOST_ID,
+    });
     expect(body).not.toHaveProperty("firstMessage");
     expect(body).not.toHaveProperty("message");
     expect(calls.some((call) => call.url.includes("/session-create"))).toBe(false);
@@ -195,16 +225,22 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
 
   it("R05：历史恢复只使用 App 已核对的 hostId，独立晚到 /host 不得换绑目标", async () => {
     installFetch({ hostId: "host-b-late-unconfirmed" });
-    renderWorkspace(1, "host-a-confirmed");
+    renderWorkspace(1, WORKSPACE_HOST_ID);
     await openCard("dead-1");
     expect(await screen.findByText("旧消息")).toBeTruthy();
+    // 正文读取同样绑定 App 已核对的 A，而不是晚到的 /host B
+    const messageRequest = messageCalls()[0];
+    expect(
+      new URL(messageRequest.url, "http://localhost").searchParams.get("expected_host_id")
+    ).toBe(WORKSPACE_HOST_ID);
+    expect(messageRequest.url).not.toContain("host-b-late-unconfirmed");
     fireEvent.click(screen.getByTestId("session-open"));
     await waitFor(() => expect(resumeCalls()).toHaveLength(1));
     const body = JSON.parse(String(resumeCalls()[0].init?.body)) as Record<string, unknown>;
     expect(body).toMatchObject({
       sessionId: "dead-1",
       agentType: "codex",
-      expectedHostId: "host-a-confirmed",
+      expectedHostId: WORKSPACE_HOST_ID,
     });
     expect(body.expectedHostId).not.toBe("host-b-late-unconfirmed");
   });
@@ -270,22 +306,73 @@ describe("ArchiveWorkspace：历史浏览、恢复原会话与移回看板", () 
     expect(resumeCalls()).toHaveLength(0);
   });
 
-  it("隐藏但仍活跃：只提供「移回看板」，恢复请求仍为 0", async () => {
-    const { onExit } = renderWorkspace(1);
+  it("缺已确认 hostId：清除已展示正文，且不再发起消息读取", async () => {
+    const { rerender, onExit, onUnpaired } = renderWorkspace(1, WORKSPACE_HOST_ID);
+    await openCard("dead-1");
+    expect(await screen.findByText("旧消息")).toBeTruthy();
+    const messageFetchesBeforeLoss = messageCalls().length;
+    const listFetchesBeforeLoss = archivedCalls().length;
+
+    // 模拟 App 丢失主机确认：详情保留挂载，但正文读取因缺身份整体跳过。
+    rerender(<ArchiveWorkspace tier={1} hostId={null} onExit={onExit} onUnpaired={onUnpaired} />);
+    // 列表会因 hostId 变空转入加载失败；等它落定，避免留下未结算的异步更新。
+    await waitFor(() => expect(archivedCalls().length).toBeGreaterThan(listFetchesBeforeLoss));
+    await screen.findByTestId("archive-retry");
+
+    expect(screen.queryByText("旧消息")).toBeNull();
+    expect(screen.getByTestId("message-area").textContent).toContain("加载中");
+    expect(messageCalls().length).toBe(messageFetchesBeforeLoss);
+    expect((screen.getByTestId("archive-detail-pane") as HTMLElement).hidden).toBe(false);
+  });
+
+  it("隐藏但仍活跃：带已确认 hostId 移回看板，请求体绑定同一身份，成功后刷新并返回列表", async () => {
+    const { onExit } = renderWorkspace(1, WORKSPACE_HOST_ID);
     await openCard("alive-1");
     expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
 
     expect(screen.queryByTestId("session-open")).toBeNull();
     expect(screen.getByTestId("unhide-hint").textContent).toContain("不会重新启动");
+    const listFetchesBeforeUnhide = archivedCalls().length;
     fireEvent.click(screen.getByTestId("unhide-session"));
-    await waitFor(() =>
-      expect(calls.filter((call) => call.url.includes("/session-unhide"))).toHaveLength(1)
-    );
+    await waitFor(() => expect(unhideCalls()).toHaveLength(1));
+    const request = unhideCalls()[0];
+    expect(request.url).toContain("/m/api/v1/session-unhide");
+    expect(request.init?.method).toBe("POST");
+    // 请求体与 App 已核对的 hostId 完全一致（与 session-open/hide 同契约）
+    expect(JSON.parse(String(request.init?.body))).toEqual({
+      sessionId: "alive-1",
+      expectedHostId: WORKSPACE_HOST_ID,
+    });
     expect(resumeCalls()).toHaveLength(0);
+    // 成功后：归档列表重拉（刷新），窄屏回到列表页
+    await waitFor(() => expect(archivedCalls().length).toBeGreaterThan(listFetchesBeforeUnhide));
     await waitFor(() =>
       expect((screen.getByTestId("archive-list-pane") as HTMLElement).hidden).toBe(false)
     );
     expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it("隐藏但仍活跃缺 hostId：零 POST、不刷新不返回，保留详情并显示失败提示", async () => {
+    const { rerender, onExit, onUnpaired } = renderWorkspace(1, WORKSPACE_HOST_ID);
+    await openCard("alive-1");
+    expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
+
+    // 列表仍由已确认的 A 身份加载；详情打开后模拟 App 丢失主机确认。
+    // 列表会因 hostId 变空转入加载失败，但详情保留——此时点击移回必须零 POST。
+    const listFetchesBeforeLoss = archivedCalls().length;
+    rerender(<ArchiveWorkspace tier={1} hostId={null} onExit={onExit} onUnpaired={onUnpaired} />);
+    await waitFor(() => expect(archivedCalls().length).toBeGreaterThan(listFetchesBeforeLoss));
+    const listFetchesBeforeUnhide = archivedCalls().length;
+
+    fireEvent.click(screen.getByTestId("unhide-session"));
+    expect(await screen.findByText("操作失败，请重试")).toBeTruthy();
+    // 未确认 hostId 时客户端在发请求前即拒绝：开往 unhide 的请求为 0，全程无 POST
+    expect(unhideCalls()).toHaveLength(0);
+    expect(calls.some((call) => call.init?.method === "POST")).toBe(false);
+    expect(archivedCalls().length).toBe(listFetchesBeforeUnhide);
+    expect((screen.getByTestId("archive-detail-pane") as HTMLElement).hidden).toBe(false);
+    expect(onExit).not.toHaveBeenCalled();
+    expect(onUnpaired).not.toHaveBeenCalled();
   });
 });
 

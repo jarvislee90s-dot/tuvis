@@ -36,6 +36,7 @@ export default function ArchiveBoard({
   embedded = false,
   refreshKey = 0,
   refreshEpoch,
+  hostId = null,
 }: {
   onBack: () => void;
   onOpenCard: (s: ArchivedSession) => void;
@@ -48,6 +49,7 @@ export default function ArchiveBoard({
   refreshKey?: number;
   /** F05 修复轮 2：触发本次 refresh 的归档操作开始 epoch；过期则不发起 load */
   refreshEpoch?: number;
+  hostId?: string | null;
 }) {
   const [days, setDays] = useState<Days>(1);
   const [data, setData] = useState<ArchivedPayload | null>(null);
@@ -77,12 +79,17 @@ export default function ArchiveBoard({
           onUnpaired(epochAtRequest);
           return;
         }
+        if (!hostId || typeof p.hostId !== "string" || p.hostId !== hostId) {
+          setData(null);
+          setError(true);
+          return;
+        }
         setData(p);
       } catch {
         if (isPairingEpochCurrent(epochAtRequest)) setError(true);
       }
     },
-    [onUnpaired]
+    [onUnpaired, hostId]
   );
 
   useEffect(() => {
@@ -127,11 +134,12 @@ export default function ArchiveBoard({
             data-testid="archive-clear"
             className="underline"
             onClick={() => {
-              if (!window.confirm(i18n.t("mobile.archive.clearConfirm"))) return;
-              setManageError(false);
-              // 清空 = 归档操作；后续重拉必须沿用开始时的 epoch
               const epochAtStart = currentPairingEpoch();
-              deleteArchivedSession()
+              const expectedHostId = hostId ?? "";
+              if (!window.confirm(i18n.t("mobile.archive.clearConfirm"))) return;
+              if (!isPairingEpochCurrent(epochAtStart)) return;
+              setManageError(false);
+              deleteArchivedSession(undefined, expectedHostId)
                 .then(() => {
                   if (!isPairingEpochCurrent(epochAtStart)) return;
                   void load(days, epochAtStart);
@@ -337,6 +345,7 @@ export function ArchiveWorkspace({
           embedded
           refreshKey={refreshKey}
           refreshEpoch={refreshEpoch}
+          hostId={hostId}
         />
       </div>
       <div

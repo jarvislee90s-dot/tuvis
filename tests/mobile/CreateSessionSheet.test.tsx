@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Board from "@/mobile/Board";
 import App from "@/mobile/App";
-import CreateSessionSheet from "@/mobile/CreateSessionSheet";
+import ActualCreateSessionSheet from "@/mobile/CreateSessionSheet";
+import type { ComponentProps } from "react";
 import { MockEventSource } from "./eventSourceMock";
 import type { CreateProjectView } from "@/mobile/api";
 import type { Session } from "@/types/session";
@@ -11,6 +12,10 @@ import type { Session } from "@/types/session";
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
 // 语言一并钉到 zh（language-toggle 同款）
 import { pinZhNavigator } from "./pinZhNavigator";
+
+function CreateSessionSheet(props: ComponentProps<typeof ActualCreateSessionSheet>) {
+  return <ActualCreateSessionSheet hostId="host-test" {...props} />;
+}
 
 let unpinZh: () => void;
 
@@ -157,7 +162,9 @@ async function advance(ms: number) {
 
 /** 取 POST /session-create 的请求体（camelCase 形态断言用；多次提交时取第 n 次，缺省最后一次） */
 function createBody(n = -1): Record<string, unknown> {
-  const posts = fetchMock.mock.calls.filter(([u]) => String(u) === "/m/api/v1/session-create");
+  const posts = fetchMock.mock.calls.filter(
+    ([u]) => String(u) === "/m/api/v1/session-create/guarded"
+  );
   const call = posts.at(n);
   expect(call).toBeTruthy();
   const init = call[1] as RequestInit;
@@ -173,7 +180,7 @@ function statusCalls(): number {
 function createCalls(): number {
   return fetchMock.mock.calls.filter(([u, init]) => {
     const method = (init as RequestInit | undefined)?.method ?? "GET";
-    return String(u) === "/m/api/v1/session-create" && method === "POST";
+    return String(u) === "/m/api/v1/session-create/guarded" && method === "POST";
   }).length;
 }
 
@@ -365,6 +372,7 @@ describe("CreateSessionSheet 表单", () => {
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
       firstMessage: "帮我跑一遍测试",
+      expectedHostId: "host-test",
       requestId: expect.any(String),
     });
 
@@ -377,6 +385,7 @@ describe("CreateSessionSheet 表单", () => {
     expect(createBody()).toEqual({
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
+      expectedHostId: "host-test",
       requestId: expect.any(String),
     });
   });
@@ -582,6 +591,7 @@ describe("CreateSessionSheet 核对页", () => {
     expect(createBody()).toEqual({
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
+      expectedHostId: "host-test",
       requestId: expect.any(String),
     });
   });
@@ -654,6 +664,7 @@ describe("CreateSessionSheet 核对页", () => {
       tool: "claude",
       projectPath: "E:\\proj\\beta",
       firstMessage: "第二句",
+      expectedHostId: "host-test",
       requestId: expect.any(String),
     });
     expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
@@ -957,7 +968,7 @@ describe("CreateSessionSheet 提交错误分診", () => {
       "首句超长（上限 10000 字符），请精简后重试"
     );
     expect(
-      fetchMock.mock.calls.filter(([u]) => String(u) === "/m/api/v1/session-create").length
+      fetchMock.mock.calls.filter(([u]) => String(u) === "/m/api/v1/session-create/guarded").length
     ).toBe(0);
   });
 });
@@ -1726,11 +1737,12 @@ describe("CreateSessionSheet 终态与跳转", () => {
     // 只允许同源绝对路径：必须带 /m/api/v1/ 前缀，且不得出现协议相对 // 或外部 host
     expect(urls.every((u) => u.startsWith("/m/api/v1/"))).toBe(true);
     expect(urls.every((u) => !u.includes("//"))).toBe(true);
-    expect(urls.some((u) => u.includes("/m/api/v1/session-create"))).toBe(true);
+    expect(urls.some((u) => u.includes("/m/api/v1/session-create/guarded"))).toBe(true);
     expect(createBody()).toEqual({
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
       firstMessage: "核对一致",
+      expectedHostId: "host-test",
       requestId: expect.any(String),
     });
   });
@@ -1790,7 +1802,13 @@ describe("Board 新建会话入口", () => {
       constructor(url: string) {
         super(url);
         setTimeout(
-          () => this.emit("snapshot", { sessions: [], totalCount: 0, waitingCount: 0 }),
+          () =>
+            this.emit("snapshot", {
+              hostId: "host-r08",
+              sessions: [],
+              totalCount: 0,
+              waitingCount: 0,
+            }),
           0
         );
       }
@@ -1833,9 +1851,12 @@ describe("Board 新建会话入口", () => {
       if (url.includes("/create-projects")) {
         return new Response(JSON.stringify({ projects: [] }), { status: 200 });
       }
-      return new Response(JSON.stringify({ sessions: [], totalCount: 0, waitingCount: 0 }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({ hostId: "host-r08", sessions: [], totalCount: 0, waitingCount: 0 }),
+        {
+          status: 200,
+        }
+      );
     });
     vi.stubGlobal("fetch", f);
 
@@ -1887,7 +1908,13 @@ describe("Board 新建会话入口", () => {
       constructor(url: string) {
         super(url);
         setTimeout(
-          () => this.emit("snapshot", { sessions: [], totalCount: 0, waitingCount: 0 }),
+          () =>
+            this.emit("snapshot", {
+              hostId: "host-r08",
+              sessions: [],
+              totalCount: 0,
+              waitingCount: 0,
+            }),
           0
         );
       }
@@ -1958,9 +1985,12 @@ describe("Board 新建会话入口", () => {
       if (url.includes("/create-projects")) {
         return new Response(JSON.stringify({ projects: [] }), { status: 200 });
       }
-      return new Response(JSON.stringify({ sessions: [], totalCount: 0, waitingCount: 0 }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({ hostId: "host-r08", sessions: [], totalCount: 0, waitingCount: 0 }),
+        {
+          status: 200,
+        }
+      );
     });
     vi.stubGlobal("fetch", f);
 
@@ -1994,6 +2024,7 @@ describe("Board 新建会话入口", () => {
     // 终态 done：看板快照出现匹配身份 → 自动跳转并关闭
     act(() => {
       MockEventSource.latest().emit("snapshot", {
+        hostId: "host-r08",
         sessions: [boardSession({ id: "s9", agentType: "claude", projectPath: "E:\\proj\\r08" })],
         totalCount: 1,
         waitingCount: 0,
@@ -2031,7 +2062,13 @@ describe("Board 新建会话入口", () => {
       constructor(url: string) {
         super(url);
         setTimeout(
-          () => this.emit("snapshot", { sessions: [], totalCount: 0, waitingCount: 0 }),
+          () =>
+            this.emit("snapshot", {
+              hostId: "host-r08",
+              sessions: [],
+              totalCount: 0,
+              waitingCount: 0,
+            }),
           0
         );
       }
@@ -2043,6 +2080,7 @@ describe("Board 新建会话入口", () => {
         return new Response(
           JSON.stringify({
             host: {
+              hostId: "host-r08",
               name: "JARVIS-Win",
               platform: "windows",
               version: "0.5.0",
@@ -2057,9 +2095,12 @@ describe("Board 新建会话入口", () => {
       if (url.includes("/create-projects")) {
         return new Response(JSON.stringify({ projects: [] }), { status: 200 });
       }
-      return new Response(JSON.stringify({ sessions: [], totalCount: 0, waitingCount: 0 }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({ hostId: "host-r08", sessions: [], totalCount: 0, waitingCount: 0 }),
+        {
+          status: 200,
+        }
+      );
     });
     vi.stubGlobal("fetch", f);
 
@@ -2070,23 +2111,23 @@ describe("Board 新建会话入口", () => {
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
 
     try {
-      // 用真实 App 外壳（含 T06 工作区顶栏），而非裸 Board：层级回归必须覆盖顶栏
+      // 用真实 App 外壳；360 宽未选会话 → C11 单一顶栏由看板持有（工作区顶栏
+      // 不渲染）。层级回归改对看板根节点断言：面板仍必须在最上层且 DOM 在页面内容之后。
       render(<App />);
       await advance(0);
       await advance(0);
-      expect(screen.getByTestId("workspace-bar")).toBeInTheDocument();
+      expect(screen.queryByTestId("workspace-bar")).toBeNull();
+      expect(screen.getByTestId("board-root")).toBeInTheDocument();
       fireEvent.click(screen.getByTestId("create-open"));
       await advance(0);
 
       const sheet = screen.getByTestId("create-sheet");
-      const bar = screen.getByTestId("workspace-bar");
-      // 层级回归锁：T06 顶栏 z-[60]，T09 面板必须 z-[70]；未改回 z-50
+      const board = screen.getByTestId("board-root");
+      // 层级回归锁：T09 面板保持 z-[70]（高于既有顶栏 z-60；看板页头不设更高层）
       const zOf = (el: HTMLElement) => Number(/z-\[(\d+)\]/.exec(el.className)?.[1]);
-      expect(zOf(bar)).toBe(60);
       expect(zOf(sheet)).toBe(70);
-      expect(zOf(sheet)).toBeGreaterThan(zOf(bar));
-      // 顶栏先于面板挂载（面板在 Board 内，DOM 顺序在顶栏之后）
-      expect(bar.compareDocumentPosition(sheet) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // 面板挂载在页面内容之后（DOM 顺序兜底）
+      expect(board.compareDocumentPosition(sheet) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
       // 表单态：标题与关闭钮可见可点
       expect(screen.getByRole("heading", { name: "新建会话" })).toBeVisible();
@@ -2108,5 +2149,464 @@ describe("Board 新建会话入口", () => {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
       Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
     }
+  });
+});
+
+// ==== C05 RED：关闭期间迟到的 done 不得自动导航，关闭后键盘不被面板截获 ====
+describe("C05 关闭期间迟到的 done", () => {
+  it("关闭跟踪后迟到的 done + 同身份上板：不自动导航、不重发首句，Tab/Escape 不再被截获", async () => {
+    class ScriptedEventSource extends MockEventSource {
+      constructor(url: string) {
+        super(url);
+        setTimeout(
+          () =>
+            this.emit("snapshot", {
+              hostId: "host-c05",
+              sessions: [],
+              totalCount: 0,
+              waitingCount: 0,
+            }),
+          0
+        );
+      }
+    }
+    vi.stubGlobal("EventSource", ScriptedEventSource);
+
+    let originalRequestId = "";
+    let statusPhase = "dialog_handling";
+    const f = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-create/status")) {
+        return new Response(
+          JSON.stringify({
+            requestId: originalRequestId,
+            taskId: 1,
+            tool: "claude",
+            projectPath: "E:\\proj\\c05",
+            phase: statusPhase,
+            detail: null,
+            sessionId: statusPhase === "done" ? "s-late" : null,
+            spawnedPid: statusPhase === "done" ? 42 : null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/session-create") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { requestId?: string };
+        originalRequestId = body.requestId ?? "";
+        return new Response(
+          JSON.stringify({ taskId: 1, requestId: originalRequestId, hasActiveSession: false }),
+          { status: 200 }
+        );
+      }
+      if (url === "/m/api/v1/host") {
+        return new Response(
+          JSON.stringify({
+            host: {
+              hostId: "host-c05",
+              name: "JARVIS-Win",
+              platform: "windows",
+              version: "0.5.0",
+            },
+            enabledTools: ["claude"],
+            installedTools: ["claude", "codex", "kimi", "opencode"],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/create-projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      if (url.includes("/session-send")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ hostId: "host-c05", sessions: [], totalCount: 0, waitingCount: 0 }),
+        {
+          status: 200,
+        }
+      );
+    });
+    vi.stubGlobal("fetch", f);
+
+    const onOpenSession = vi.fn();
+    render(
+      <Board
+        onPaired={vi.fn()}
+        onUnpaired={vi.fn()}
+        onOpenHistory={() => {}}
+        onOpenSession={onOpenSession}
+      />
+    );
+    await advance(0); // SSE 首帧 + /host 落地
+    fireEvent.click(screen.getByTestId("create-open"));
+    await advance(0);
+
+    // 提交原始创建请求并停在跟踪态
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\c05" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(originalRequestId).not.toBe("");
+    expect(screen.getByTestId("create-phase")).toHaveTextContent("处置弹窗");
+    const postsBeforeClose = f.mock.calls.filter(
+      ([url, opts]) => String(url).includes("/session-create") && opts?.method === "POST"
+    ).length;
+    expect(postsBeforeClose).toBe(1);
+
+    // 关闭面板（Sheet 隐藏但后台仍跟踪原请求）：用原生 dispatchEvent 观测
+    // keydown 是否被面板的捕获阶段 listener 调用 preventDefault。
+    fireEvent.click(screen.getByTestId("create-close"));
+    await advance(0);
+    // R08：跟踪中的关闭只隐藏 Sheet（保留后台轮询），不是卸载
+    const hiddenSheet = screen.getByTestId("create-sheet");
+    expect(hiddenSheet.closest("[hidden]")).not.toBeNull();
+    const dispatchKey = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      });
+      // 返回 false 表示有 listener 调用了 preventDefault（即键盘被截获）
+      return document.dispatchEvent(event);
+    };
+
+    // 迟到的 done 与同身份上板快照同时出现：关闭后不得自动导航
+    statusPhase = "done";
+    await advance(2000);
+    act(() => {
+      MockEventSource.latest().emit("snapshot", {
+        hostId: "host-c05",
+        sessions: [
+          boardSession({ id: "s-late", agentType: "claude", projectPath: "E:\\proj\\c05" }),
+        ],
+        totalCount: 1,
+        waitingCount: 0,
+      });
+    });
+    await advance(0);
+
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-sheet").closest("[hidden]")).not.toBeNull();
+    // 关闭只是隐藏面板：原请求仍被跟踪，不得重发首句/另起创建
+    expect(
+      f.mock.calls.filter(
+        ([url, opts]) => String(url).includes("/session-create") && opts?.method === "POST"
+      )
+    ).toHaveLength(postsBeforeClose);
+    expect(f.mock.calls.some(([url]) => String(url).includes("/session-send"))).toBe(false);
+
+    // 面板关闭后 Tab/Escape 不再被模态 listener 吞掉（dispatchEvent 返回 true）
+    expect(dispatchKey("Tab")).toBe(true);
+    expect(dispatchKey("Tab", { shiftKey: true })).toBe(true);
+    expect(dispatchKey("Escape")).toBe(true);
+  });
+});
+
+// ==== C05：归属不猜的四条保守不变量（前端侧）====
+describe("C05 归属不猜", () => {
+  /** 直接挂载 Sheet 并把 status 端点做成可变脚本（不改测试主骨架的 routes） */
+  function mountSheetWithStatus(status: Record<string, unknown>) {
+    const body: Record<string, unknown> = { ...status };
+    const f = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-create/status")) {
+        return new Response(JSON.stringify(body), { status: 200 });
+      }
+      if (url === "/m/api/v1/session-create/guarded" && init?.method === "POST") {
+        const req = JSON.parse(String(init.body)) as { requestId?: string };
+        return new Response(
+          JSON.stringify({ taskId: 1, requestId: req.requestId, hasActiveSession: false }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/create-projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", f);
+    return { f, body };
+  }
+
+  /** 提交路径前导：选工具 → 手填目录 → 检查并继续 → 启动会话 */
+  async function submitForC05(onOpenSession: (s: Session) => void, boardSessions: Session[] = []) {
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={boardSessions}
+        hostId="host-c05"
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    return view;
+  }
+
+  it("无归属（done 无 sessionId，只有同目录同首句会话上板）：不导航、不重投", async () => {
+    const { f } = mountSheetWithStatus({
+      requestId: undefined,
+      taskId: 1,
+      tool: "claude",
+      projectPath: "E:\\proj\\alpha",
+      phase: "done",
+      detail: "无法证明由本次启动创建——请返回看板手动核对",
+      sessionId: null,
+      spawnedPid: 42,
+      uncertain: true,
+    });
+    const onOpenSession = vi.fn();
+    // 起板就带着「同目录同首句」的既有会话：它不是本次启动的证据
+    const view = await submitForC05(onOpenSession, [
+      boardSession({ id: "looks-same", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+    ]);
+    await advance(3000);
+
+    expect(onOpenSession).not.toHaveBeenCalled();
+    // 待核对语义：主入口是返回看板手动核对，没有普通重试/再次创建入口
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
+    // 不重投：只有最初那一次 POST，也没有任何首句发送
+    expect(
+      f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
+    ).toHaveLength(1);
+    expect(f.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
+
+    // 重开（重新挂载）仍是同一保守行为：不导航
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({ id: "looks-same", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+        ]}
+        hostId="host-c05"
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("不同新会话碰到同首句（同目录、不同 sid）不劫持：只有回执 sid 才可上板", async () => {
+    const { f } = mountSheetWithStatus({
+      taskId: 1,
+      tool: "claude",
+      projectPath: "E:\\proj\\alpha",
+      phase: "done",
+      detail: null,
+      sessionId: "sid-ours",
+      spawnedPid: 42,
+      uncertain: false,
+    });
+    const onOpenSession = vi.fn();
+    const view = await submitForC05(onOpenSession, [
+      // 同目录同首句的另一条新会话（不是我们的 sid）
+      boardSession({ id: "sid-theirs", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+    ]);
+    await advance(3000);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+
+    // 可信绑定的 sid 上板后才导航一次（正例；不因「同目录同首句」提前劫持）
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({ id: "sid-theirs", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+          boardSession({ id: "sid-ours", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+        ]}
+        hostId="host-c05"
+        hostName="JARVIS-Win"
+        onOpenSession={onOpenSession}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).toHaveBeenCalledTimes(1);
+    expect(onOpenSession.mock.calls[0][0]).toMatchObject({ id: "sid-ours", agentType: "claude" });
+    expect(
+      f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
+    ).toHaveLength(1);
+  });
+
+  it("落账失败（failed+uncertain，后端明确「结果待核对」）：不跳转、不重发首句、不提供重试", async () => {
+    const { f } = mountSheetWithStatus({
+      taskId: 1,
+      tool: "claude",
+      projectPath: "E:\\proj\\alpha",
+      phase: "failed",
+      detail:
+        "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对（终端窗口保留供查看现场）",
+      sessionId: null,
+      spawnedPid: 42,
+      uncertain: true,
+    });
+    const onOpenSession = vi.fn();
+    await submitForC05(onOpenSession, [
+      boardSession({ id: "maybe-session", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+    ]);
+    await advance(3000);
+
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-detail").textContent).toContain("落账失败");
+    expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
+    // 只核对原请求：无新 POST、无首句发送
+    expect(
+      f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
+    ).toHaveLength(1);
+    expect(f.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
+    // 轮询必须已停（终态），不会空转
+    const callsAtSettle = f.mock.calls.length;
+    await advance(6000);
+    expect(f.mock.calls.length).toBe(callsAtSettle);
+  });
+
+  it("done 但状态回执 uncertain=true（结果待核对）：即使 sid 上板也不自动导航", async () => {
+    const { f } = mountSheetWithStatus({
+      taskId: 1,
+      tool: "claude",
+      projectPath: "E:\\proj\\alpha",
+      phase: "done",
+      detail: null,
+      sessionId: "sid-maybe",
+      spawnedPid: 42,
+      uncertain: true,
+    });
+    const onOpenSession = vi.fn();
+    await submitForC05(onOpenSession, [
+      boardSession({ id: "sid-maybe", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+    ]);
+    await advance(3000);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+    // 文案层也不得承诺「等待自动打开」：如实说明需手动核对
+    expect(screen.getByTestId("create-uncertain-done-hint").textContent).toContain("仍需核对");
+    expect(
+      f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
+    ).toHaveLength(1);
+  });
+});
+
+// ==== C05：关闭 Sheet 后移到他处，晚到 done 不带走用户 ====
+describe("C05 关闭后移到他处", () => {
+  it("跟踪中关闭 Sheet（Board 只隐藏不卸载）：迟到的 done + 上板不抢导航；重开按原请求查看", async () => {
+    let statusPhase = "dialog_handling";
+    let requestId = "";
+    const f = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/session-create/status")) {
+        return new Response(
+          JSON.stringify({
+            requestId,
+            taskId: 1,
+            tool: "claude",
+            projectPath: "E:\\proj\\alpha",
+            phase: statusPhase,
+            detail: null,
+            sessionId: statusPhase === "done" ? "sid-late" : null,
+            spawnedPid: statusPhase === "done" ? 42 : null,
+            uncertain: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/m/api/v1/session-create/guarded" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { requestId?: string };
+        requestId = body.requestId ?? "";
+        return new Response(JSON.stringify({ taskId: 1, requestId, hasActiveSession: false }), {
+          status: 200,
+        });
+      }
+      if (url.includes("/create-projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", f);
+
+    const onOpenSession = vi.fn();
+    const onClose = vi.fn();
+    // 模拟 Board 行为：close = visible=false（隐藏挂载），重开 = visible=true
+    function Harness({ visible }: { visible: boolean }) {
+      return (
+        <div hidden={!visible}>
+          <CreateSessionSheet
+            visible={visible}
+            enabledTools={new Set(["claude"])}
+            installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+            boardSessions={[
+              boardSession({ id: "sid-late", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+            ]}
+            hostId="host-c05"
+            hostName="JARVIS-Win"
+            onOpenSession={onOpenSession}
+            onClose={onClose}
+          />
+        </div>
+      );
+    }
+    const view = render(<Harness visible />);
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(0);
+    expect(requestId).not.toBe("");
+    expect(screen.getByTestId("create-phase").textContent).toBe("处置弹窗");
+
+    // 用户关闭 Sheet（Board 隐藏但不卸载），随后（本来会）去别处
+    view.rerender(<Harness visible={false} />);
+    await advance(0);
+    const postsBefore = f.mock.calls.filter(
+      ([u, i]) => String(u).includes("/session-create") && i?.method === "POST"
+    ).length;
+
+    // 晚到的 done：只结算原请求，不拿走用户
+    statusPhase = "done";
+    await advance(3000);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 重开：按原请求查看，展示为手动「请到看板查看」，不自动跳
+    view.rerender(<Harness visible />);
+    await advance(0);
+    expect(screen.getByTestId("create-phase").textContent).toBe("完成");
+    expect(screen.getByTestId("create-dismissed-hint")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-waiting-auto-open")).not.toBeInTheDocument();
+    expect(onOpenSession).not.toHaveBeenCalled();
+    await advance(3000);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    // 全程只发过最初那一次创建，没有任何首句重发
+    expect(
+      f.mock.calls.filter(([u, i]) => String(u).includes("/session-create") && i?.method === "POST")
+    ).toHaveLength(postsBefore);
+    expect(f.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
   });
 });

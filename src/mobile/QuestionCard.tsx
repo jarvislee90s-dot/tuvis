@@ -303,9 +303,15 @@ interface QuestionCardProps {
    * 默认 1（主题原值）。
    */
   fontScale?: number;
+  /** C12：当前是否存在可作答的题（供外层「等待回答」入口/限高 Sheet 判断）。 */
+  onAvailabilityChange?: (available: boolean) => void;
 }
 
-export default function QuestionCard({ session, fontScale = 1 }: QuestionCardProps) {
+export default function QuestionCard({
+  session,
+  fontScale = 1,
+  onAvailabilityChange,
+}: QuestionCardProps) {
   // 可用性：ready=false（加载中 / 拉取失败）→ 不渲染
   const [info, setInfo] = useState<QuestionInfoView | null>(null);
   const [ready, setReady] = useState(false);
@@ -355,6 +361,10 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
   }, [freeText]);
   /** 上次 GET 屏读的题号（0 起；null = 尚无屏读）——换题检测用 */
   const lastScreenIdxRef = useRef<number | null>(null);
+  /** **按题留存未发送草稿**（C09）：codex 的屏读只有题号没有输入通道——换题时
+   *  既不能把旧题草稿显示给新题，也不能把旧题草稿丢掉。切走时存入、切回时恢复；
+   *  只有确证提交成功（成功回执分支）或该题内容换代（指纹变化）才清。 */
+  const codexDraftsRef = useRef<Record<number, string>>({});
   // E4-E6 多题交互：当前作答到第几题（0 起；answer 成功且非末题时 +1）
   const [mqIndex, setMqIndex] = useState(0);
   // codex 面板快照的未答数（2026-10-09 设计 §3.1）——0/null 不显示
@@ -382,20 +392,27 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
       const qi = Math.min(v.screen.questionIdx, v.questions.length - 1);
       setMqIndex(qi);
       setUnansweredHint(v.screen.unanswered ?? null);
-      // **换题即清输入**（2026-10-10 21:23 教训）：屏读题号与上次不同 = 终端已翻题
-      // ——输入框里旧题残留文字会与新题 note 状态矛盾（用户实测撞形），清掉
-      let clearedInput = false;
+      // **换题不擦答案**（C09）：屏读题号与上次不同 = 终端已翻题。旧实现直接清空
+      // 输入框，会把用户**尚未提交**的自由作答一起吞掉（切去核对选项再回来草稿
+      // 没了）。这里按题留存草稿：切走时保存旧题，切回时恢复新题已有草稿。
+      // 只有确证该题已提交（handleAnswer 成功分支删除对应草稿）或该题内容换代
+      // （指纹变化清空整表）才真正丢弃——不在「无快照」或「异题」时擦答案。
       if (lastScreenIdxRef.current !== null && lastScreenIdxRef.current !== v.screen.questionIdx) {
-        setFreeText("");
-        freeTextRef.current = "";
-        clearedInput = true;
+        const prevIdx = lastScreenIdxRef.current;
+        const prevDraft = freeTextRef.current;
+        if (prevDraft === "") delete codexDraftsRef.current[prevIdx];
+        else codexDraftsRef.current[prevIdx] = prevDraft;
+        const restored = codexDraftsRef.current[v.screen.questionIdx] ?? "";
+        setFreeText(restored);
+        freeTextRef.current = restored;
       }
       lastScreenIdxRef.current = v.screen.questionIdx;
       // **终端 note 文字同步进输入框**（2026-10-10 用户指令：「对话框里应该同步
-      // 把字给同步出来」）——note 有字 ∧ 输入框还没打字（含刚换题清空）→ 回填
-      // （用户可见、可改后覆盖写入）；用户已打字不覆盖（本地优先，避免顶掉输入）
+      // 把字给同步出来」）——note 有字 ∧ 输入框还没打字（含刚切到无草稿的题）→
+      // 回填（用户可见、可改后覆盖写入）；用户已打字/本机草稿非空不覆盖（本地优先，
+      // 避免顶掉输入）
       const nt = v.screen.noteText;
-      if (nt != null && nt !== "" && (clearedInput || freeTextRef.current.trim() === "")) {
+      if (nt != null && nt !== "" && freeTextRef.current.trim() === "") {
         setFreeText(nt);
       }
       return;
@@ -468,8 +485,11 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
         ) {
           setSent(false);
           setChecked(new Set());
-          // 新问题的输入框清空（旧答案不该跟着新题走）
+          // 新问题的输入框清空（旧答案不该跟着新题走）；按题草稿表同批作废
+          // （题集换代后旧题号不再有意义——C09）
           setFreeText("");
+          codexDraftsRef.current = {};
+          lastScreenIdxRef.current = null;
           setMqSelected({});
           setMqFreeText({});
           setVerified(null);
@@ -645,20 +665,40 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                     ? 0
                     : mqIndex + 1;
               setMqIndex(dest);
+              // **按题留存未发送草稿**（C09，与 codex 题号分支同一纪律）：切题时把
+              // 离开题目的输入存表、恢复目标题自己的草稿——既不把旧题文字显示给新题
+              // （污染），也不把用户尚未提交的内容丢掉（旧实现无条件清空即此缺陷）。
+              const leaving =
+                info === null ? mqIndex : Math.min(mqIndex, info.questions.length - 1);
+              const draftLeaving = freeTextRef.current;
+              if (draftLeaving === "") delete codexDraftsRef.current[leaving];
+              else codexDraftsRef.current[leaving] = draftLeaving;
+              const restoredDraft = codexDraftsRef.current[dest] ?? "";
+              setFreeText(restoredDraft);
+              freeTextRef.current = restoredDraft;
               // 评审 I2：快照**归属校验**——heading 必须唯一对位到 dest，且勾选数
               // 与载荷选项数一致；校验不过 → 跳过应用（本地状态不被部分/异屏读损坏）
-              // **输入格快照驱动**（2026-10-07）：快照归属命中（含单选页 heading-only
-              // 形态）→ free_text 覆盖输入格；缺失 → 清空（不沿用上一题的本地残留）
-              setFreeText(res.screen?.freeText ?? "");
-              setMqFreeText((prev) => {
-                const n = { ...prev };
-                if (res.screen?.freeText) {
-                  n[dest] = res.screen.freeText;
-                } else {
-                  delete n[dest];
-                }
-                return n;
-              });
+              // **快照可信才动输入格**（C09）：无快照、或快照归属不到目标题时不擦
+              // 用户已键入的内容；只有「同题、明确给出空值」才清。屏读三态：
+              //   - freeText 有值 → 覆盖（终端真值）；
+              //   - freeText 明确为 null（字段在场）→ 该题终端无内容，清空；
+              //   - freeText 缺失（undefined）→ 读不到/异题，不清。
+              const destHeadingTrusted =
+                res.screen?.heading !== undefined &&
+                info !== null &&
+                findQuestionByHeading(info.questions, res.screen.heading) === dest;
+              if (destHeadingTrusted && res.screen && res.screen.freeText !== undefined) {
+                setFreeText(res.screen.freeText ?? "");
+                setMqFreeText((prev) => {
+                  const n = { ...prev };
+                  if (res.screen?.freeText) {
+                    n[dest] = res.screen.freeText;
+                  } else {
+                    delete n[dest];
+                  }
+                  return n;
+                });
+              }
               const snapCheckedLen = (res.screen?.checked ?? []).length;
               const headingOnly = res.screen?.heading != null && snapCheckedLen === 0;
               // **unanswered 随回执更新**（评审 F6）：快照带未答计数（codex 面板
@@ -772,6 +812,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              // 确证提交成功 → 该题草稿作废（C09：只有确证才清）
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -784,6 +826,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -802,6 +845,7 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
                 delete n[questionIndex];
                 return n;
               });
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -809,6 +853,8 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               setMqIndex(questionIndex + 1);
             } else if (res.text !== null && res.text !== undefined) {
               setMqFreeText((prev) => ({ ...prev, [questionIndex]: res.text as string }));
+              // 已写入终端 note（再次编辑走覆盖写入）→ 本机草稿使命结束
+              delete codexDraftsRef.current[questionIndex];
               setFreeText("");
               setEditingFreeText(false);
               setFtUnverified(false);
@@ -836,6 +882,10 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
             const wasClear = action === "freeText" && overwrite === true && (text ?? "") === "";
             if (wasClear) {
               setFreeText("");
+              // 确证清空成功 → 当前题草稿作废（C09）；非 codex 时表恒空，无副作用
+              if (lastScreenIdxRef.current !== null) {
+                delete codexDraftsRef.current[lastScreenIdxRef.current];
+              }
               repullAndSync(epoch);
             } else {
               // select（单题）/ submit / 覆盖写入：终态
@@ -843,7 +893,12 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
               // 阶段机动作带回 verified（三态）；单键动作无该字段 → 保持 null
               setVerified(typeof res.verified === "boolean" ? res.verified : null);
               // 自由作答成功后清空输入框（已投递；留着会让用户以为没发出去）
-              if (action === "freeText") setFreeText("");
+              if (action === "freeText") {
+                setFreeText("");
+                if (lastScreenIdxRef.current !== null) {
+                  delete codexDraftsRef.current[lastScreenIdxRef.current];
+                }
+              }
               // **动作后重拉 GET**（2026-10-10 用户指令：「页面上有过操作的按键
               // 之后都做一次读屏」）——freeText 提交后 notes 行/摘要态变化，重拉
               // 把终端 noteText 顶到卡面（abort 路径既有同款重拉，评审 I6）
@@ -914,6 +969,13 @@ export default function QuestionCard({ session, fontScale = 1 }: QuestionCardPro
   );
 
   // 加载中 / 拉取失败 / info 未落地 / 不可用：不渲染（卡自隐）
+  // C12：向工作区报告「当前是否有可作答题」——外层据此显示「等待回答」入口与
+  // 限高 Sheet 开关；无快照/无题时不显示入口（不凭外观伪造待办）。
+  const questionAvailable = ready && info !== null && info.available && info.questions.length > 0;
+  useEffect(() => {
+    onAvailabilityChange?.(questionAvailable);
+  }, [onAvailabilityChange, questionAvailable]);
+
   if (!ready || info === null || !info.available) return null;
   const questions = info.questions;
   if (questions.length === 0) return null;

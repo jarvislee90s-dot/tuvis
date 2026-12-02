@@ -42,6 +42,9 @@ export interface QuestionNavigationProps {
   readOnly?: boolean;
   /** 覆盖「是否显示上一题」；默认 current > 0 */
   showPrev?: boolean;
+  /** 单题（或 0 题兜底）也渲染导航——仅当来源确实需要「确认答案」这一步时传。
+   *  单题不显示题号进度、也不显示上一题（短单题内联，不出现无意义页码）。 */
+  showForSingle?: boolean;
   prevLabel?: string;
   nextLabel?: string;
   nextSuffix?: string;
@@ -70,6 +73,7 @@ export default function QuestionNavigation({
   nextDisabled = false,
   readOnly = false,
   showPrev,
+  showForSingle = false,
   prevLabel,
   nextLabel,
   nextSuffix,
@@ -79,7 +83,7 @@ export default function QuestionNavigation({
   testId = "question-navigation",
   className = "",
 }: QuestionNavigationProps) {
-  if (total <= 1) return null;
+  if (total <= 1 && !showForSingle) return null;
   const showPrevButton = showPrev ?? current > 0;
 
   // 已答历史：题号只作静态指示（可读、可定位），没有任何可发动作。

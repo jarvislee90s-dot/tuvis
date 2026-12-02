@@ -9,7 +9,7 @@
 //   对应项之后并成为分段边界。缺 id、partial/stale、未知 item/无归属卡均逐工具降级。
 // - `useCodexThread().turnActivity` 是生产接入口；本组件不再只供 Gallery。真实宿主
 //   不存在时只证明投影/组件契约，不宣称真机验收。
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
@@ -25,6 +25,13 @@ import {
   type TurnActivitySegmentRow,
   type TurnActivityStatus,
 } from "./message-fold";
+
+export interface TurnActivityRevealTarget {
+  /** 按消息 seq 定位（书签/锚点跳转）。 */
+  seq?: number;
+  /** 按投影消息 id 定位（文件面板「定位最近引用」）。 */
+  messageId?: string;
+}
 
 export interface TurnActivityGroupProps<
   M extends TurnActivityMessage,
@@ -43,6 +50,12 @@ export interface TurnActivityGroupProps<
   renderPending?: (pending: P) => ReactNode;
   /** 调用方显式提供的可靠时长；缺失/非法 → 摘要省略时长（绝不用当前时间补）。 */
   durationByTurn?: TurnActivityDurationSource;
+  /** 定位目标（C09）：目标在折叠段内时先揭示所属段与条目，调用方再滚动。 */
+  reveal?: TurnActivityRevealTarget | null;
+  /** C11：工作区顶栏「过程」快捷键信号（自增触发；全开 → 全收，否则全开）。 */
+  batchToggleSignal?: number;
+  /** C11：向调用方报告批量开关状态（是否有执行段 / 是否全部收起）。 */
+  onBatchStateChange?: (state: { available: boolean; allCollapsed: boolean }) => void;
   className?: string;
   testId?: string;
 }
@@ -80,6 +93,9 @@ export default function TurnActivityGroup<
   renderBody,
   renderPending,
   durationByTurn,
+  reveal = null,
+  batchToggleSignal,
+  onBatchStateChange,
   className = "",
   testId = "turn-activity",
 }: TurnActivityGroupProps<M, P>) {
@@ -96,6 +112,98 @@ export default function TurnActivityGroup<
     () => projection.rows.filter((row): row is TurnActivitySegmentRow<M> => row.type === "segment"),
     [projection]
   );
+
+  /** 定位目标所属的折叠段/条目（C09）：只有收进外层段的执行消息会因段收起而不在
+   *  DOM 里；这里按 seq 或消息 id 找出稳定键，供下面的揭示 effect 使用。
+   *  用两个字符串键而非 memo 对象作 effect 依赖（React Compiler 无法保留对象 memo；
+   *  计算本身只是对段行的线性扫描）。
+   *  C09 补充：逐工具折叠（未成段的执行消息，perToolFold）同样会隐藏正文——
+   *  目标落在这种行里时揭示其内层条目（entry key = 该消息行键）。 */
+  let revealSegmentKey: string | null = null;
+  let revealEntryKey: string | null = null;
+  let revealPerToolEntryKey: string | null = null;
+  if (reveal !== null) {
+    const bySeq = reveal.seq !== undefined;
+    const byId = bySeq ? false : typeof reveal.messageId === "string";
+    if (bySeq || byId) {
+      const matches = (message: M) =>
+        bySeq ? message.seq === reveal.seq : message.id === reveal.messageId;
+      for (const row of segmentRows) {
+        for (let entryIndex = 0; entryIndex < row.messages.length; entryIndex += 1) {
+          const message = row.messages[entryIndex];
+          if (!matches(message)) continue;
+          revealSegmentKey = row.key;
+          revealEntryKey =
+            source?.kind === "codexDesktop" && message.id
+              ? turnActivityItemEntryKey(row.sessionId, row.turnId, message.id)
+              : turnActivityEntryKey(row.key, entryIndex);
+          break;
+        }
+        if (revealSegmentKey !== null) break;
+      }
+      if (revealSegmentKey === null) {
+        for (const row of projection.rows) {
+          if (row.type !== "message" || !row.perToolFold) continue;
+          if (!matches(row.message)) continue;
+          revealPerToolEntryKey = row.key;
+          break;
+        }
+      }
+    }
+  }
+
+  // 定位前先揭示：打开所属段与内层条目（只增不减——用户已展开的保持展开）。
+  useEffect(() => {
+    if (revealPerToolEntryKey !== null) {
+      setOpenState((prev) => {
+        const base = prev.sessionId === sessionId ? prev : emptyOpenState(sessionId);
+        if (base.entries.get(revealPerToolEntryKey as string) === true) return base;
+        return {
+          ...base,
+          entries: new Map(base.entries).set(revealPerToolEntryKey as string, true),
+        };
+      });
+      return;
+    }
+    if (revealSegmentKey === null || revealEntryKey === null) return;
+    setOpenState((prev) => {
+      const base = prev.sessionId === sessionId ? prev : emptyOpenState(sessionId);
+      const segments = base.segments.has(revealSegmentKey as string)
+        ? base.segments
+        : new Set(base.segments).add(revealSegmentKey as string);
+      const entries =
+        base.entries.get(revealEntryKey as string) === true
+          ? base.entries
+          : new Map(base.entries).set(revealEntryKey as string, true);
+      if (segments === base.segments && entries === base.entries) return base;
+      return { ...base, segments, entries };
+    });
+  }, [revealSegmentKey, revealEntryKey, revealPerToolEntryKey, sessionId]);
+
+  // C11：工作区顶栏「过程」快捷键的组内实现——信号自增触发一次批量开合。
+  const lastBatchToggleRef = useRef(batchToggleSignal);
+  useEffect(() => {
+    if (batchToggleSignal === undefined) return;
+    if (lastBatchToggleRef.current === batchToggleSignal) return;
+    lastBatchToggleRef.current = batchToggleSignal;
+    if (segmentRows.length === 0) return;
+    setOpenState((prev) => {
+      const base = prev.sessionId === sessionId ? prev : emptyOpenState(sessionId);
+      const allOpen = segmentRows.every((row) => base.segments.has(row.key));
+      const segments = new Set(base.segments);
+      if (allOpen) segments.clear();
+      else for (const row of segmentRows) segments.add(row.key);
+      return { ...base, segments };
+    });
+  }, [batchToggleSignal, segmentRows, sessionId]);
+
+  // 向顶栏报告可用性/当前是否全部收起（无执行段 → 不可用）。
+  useEffect(() => {
+    if (onBatchStateChange === undefined) return;
+    const available = segmentRows.length > 0;
+    const allCollapsed = available && !segmentRows.some((row) => current.segments.has(row.key));
+    onBatchStateChange({ available, allCollapsed });
+  }, [onBatchStateChange, segmentRows, current.segments]);
 
   const allSegmentsOpen =
     segmentRows.length > 0 && segmentRows.every((row) => current.segments.has(row.key));
@@ -185,6 +293,7 @@ export default function TurnActivityGroup<
         data-testid={containerTestId}
         data-kind={message.kind}
         data-seq={message.seq}
+        data-message-id={message.id}
       >
         <button
           type="button"
@@ -266,6 +375,7 @@ export default function TurnActivityGroup<
                 data-testid={`turn-activity-message-${messageDomId(row.message)}`}
                 data-kind={row.message.kind}
                 data-seq={row.message.seq}
+                data-message-id={row.message.id}
               >
                 {renderBody(row.message)}
               </div>

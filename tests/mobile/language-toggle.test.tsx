@@ -43,7 +43,7 @@ function setBrowserLanguage(tags: string[]) {
 }
 
 function okSessions(totalCount = 0): SessionsResponse {
-  return { sessions: [], totalCount, waitingCount: 0 };
+  return { hostId: "language-host", sessions: [], totalCount, waitingCount: 0 };
 }
 
 /** 安装脚本化 EventSource：连接建立即送达首帧快照（Board.test 同款）。 */
@@ -93,7 +93,13 @@ function stubLedgerFixture(desktopLanguage: unknown, opts?: { writeStatus?: numb
         hostFetches += 1;
         return new Response(
           JSON.stringify({
-            host: { name: "M", platform: "macos", version: "0.0.0", bootId: "b" },
+            host: {
+              hostId: "language-host",
+              name: "M",
+              platform: "macos",
+              version: "0.0.0",
+              bootId: "b",
+            },
             enabledTools: [],
             installedTools: [],
             desktopLanguage,
@@ -172,14 +178,13 @@ describe("Board 语言切换按钮（M3 / M4）", () => {
     const deps = await setup();
     vi.stubGlobal("fetch", stubLedgerFixture("zh").stub);
     deps.lang.initMobileLanguage();
-    const { container } = renderBoard(deps);
+    renderBoard(deps);
     await advance(0);
 
-    // 位置：主题按钮的紧邻兄弟（U4「换肤图标旁边」）；主题按钮按 testid 定位
-    // （M5 文案双语化后其可达名走 mobile.board.themeToLight 键，不作为定位依据）
+    // 位置：与主题/音量等快捷钮同一操作按钮组（同一行；C11 起「文字大小」快捷钮
+    // 也在组内，故不再要求「主题的紧邻兄弟」）。
     const themeBtn = screen.getByTestId("theme-toggle"); // 默认 dark（matchMedia 缺失 → dark）
     const langBtn = screen.getByTestId("language-toggle");
-    expect(themeBtn.nextElementSibling).toBe(langBtn);
     expect(langBtn.parentElement).toBe(themeBtn.parentElement);
 
     // 同构：与主题/声音按钮同一壳类（图标按钮族）
@@ -194,9 +199,10 @@ describe("Board 语言切换按钮（M3 / M4）", () => {
     expect(langBtn.getAttribute("aria-label")).toBe("切换界面语言为英文");
     expect(langBtn.getAttribute("title")).toBe("切换界面语言为英文");
 
-    // 免刷新的原地切换：记录页头标题节点，切换后仍存活（导航/重载会换掉整棵树）
-    const heading = container.querySelector("h1");
-    expect(heading).not.toBeNull();
+    // 免刷新的原地切换：记录看板根节点，切换后仍存活（导航/重载会换掉整棵树）。
+    // C11 起看板不再有「会话看板」标题 h1，以 board-root 作为整树存活锚点。
+    const heading = screen.getByTestId("board-root");
+    expect(heading).toBeTruthy();
 
     await clickLanguageToggle(); // zh → en
     expect(deps.i18n.language).toBe("en");
@@ -233,7 +239,13 @@ describe("Board 语言切换按钮（M3 / M4）", () => {
           () =>
             new Response(
               JSON.stringify({
-                host: { name: "M", platform: "macos", version: "0.0.0", bootId: "b" },
+                host: {
+                  hostId: "language-host",
+                  name: "M",
+                  platform: "macos",
+                  version: "0.0.0",
+                  bootId: "b",
+                },
                 enabledTools: [],
                 installedTools: [],
                 desktopLanguage: "zh",

@@ -56,7 +56,7 @@ export const SKIN_SWATCHES: Record<string, SkinSwatch> = {
     cbg: "#FFFFFF",
     cb: "#DFE7E5",
     tx: "#1D2422",
-    mut: "#87928F",
+    mut: "#63706D",
     sh: "0 1px 2px rgba(30,60,55,.05),0 3px 10px rgba(30,60,55,.04)",
     bub: "#E2EBE8",
     btnp: "#14201D",

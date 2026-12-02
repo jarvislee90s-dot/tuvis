@@ -253,7 +253,7 @@ const SESSION_A = sessionFixture("sess-a", "proj-a");
 const SESSION_WAITING = sessionFixture("sess-wait", "proj-wait", { status: "waiting" });
 
 function sessionsPayload(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "board-test-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 /** 脚本化 EventSource：连接后送达一次快照（App 探测成功 → 看板可点） */
@@ -291,9 +291,10 @@ function installFetch(options: { injectable?: boolean } = {}) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (url.pathname.endsWith("/session-messages/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             messages: [
               {
                 seq: 0,
@@ -317,9 +318,10 @@ function installFetch(options: { injectable?: boolean } = {}) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (url.pathname.endsWith("/session-files/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             files: [
               {
                 path: "/tmp/proj/file.txt",
@@ -448,7 +450,14 @@ function openSession(projectName: string) {
   fireEvent.click(card as HTMLLIElement);
 }
 
+/** C11：layout==="a" 时工作区顶栏不渲染，改走看板齿轮 → 切换布局；其余走顶栏 layout-control。 */
 function chooseLayout(layout: WorkspaceLayout) {
+  if (screen.queryByTestId("layout-control") === null) {
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    fireEvent.click(screen.getByTestId(`board-layout-option-${layout}`));
+    return;
+  }
   fireEvent.click(screen.getByTestId("layout-control"));
   fireEvent.click(screen.getByTestId(`layout-option-${layout}`));
 }
@@ -480,8 +489,9 @@ describe("App 工作区外壳：六种组合从统一控件可达", () => {
     render(<App />);
 
     expect(await screen.findByText("proj-a")).toBeTruthy();
-    // 首页顶栏品牌只出现一次（不再重复「远程工作区」）
-    expect(screen.getAllByText("远程工作区")).toHaveLength(1);
+    // C11：首页只有看板自己的一行顶栏（Tuvis 品牌），不再有「远程工作区」标题
+    expect(screen.queryByText("远程工作区")).toBeNull();
+    expect(screen.getAllByText("Tuvis")).toHaveLength(1);
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     // 三栏档选中会话 → 默认甲乙丙
@@ -741,12 +751,21 @@ describe("App 工作区外壳：不可用组合显示可见原因", () => {
     render(<App />);
 
     expect(await screen.findByText("proj-a")).toBeTruthy();
-    // 未选会话：除甲以外全部禁用，原因优先「需先选会话」
-    fireEvent.click(screen.getByTestId("layout-control"));
-    expect((screen.getByTestId("layout-option-b") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("layout-reason-b").textContent).toBe("需先选会话");
-    expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByTestId("layout-control"));
+    // 未选会话（仅看板，无工作区顶栏）：走看板齿轮 → 切换布局；除甲以外全部禁用，原因优先「需先选会话」
+    expect(screen.queryByTestId("layout-control")).toBeNull();
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    const optionB = screen.getByTestId("board-layout-option-b") as HTMLButtonElement;
+    expect(optionB.disabled).toBe(true);
+    expect(optionB.textContent).toContain("需先选会话");
+    expect((screen.getByTestId("board-layout-option-abc") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    // 点遮罩关闭看板布局菜单
+    fireEvent.click(
+      screen.getByTestId("board-layout-menu").querySelector("[aria-hidden='true']") as Element
+    );
+    expect(screen.queryByTestId("board-layout-menu")).toBeNull();
 
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();

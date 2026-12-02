@@ -61,6 +61,32 @@ function renderPreview(
 }
 
 describe("FilePreview：文本 / markdown / 图片三态", () => {
+  it("旧页面缺身份遭拒时提示刷新页面恢复", async () => {
+    installFileFetch(
+      () => new Response(JSON.stringify({ error: "host_changed" }), { status: 409 })
+    );
+    renderPreview();
+    expect(await screen.findByTestId("preview-identity-recovery")).toBeTruthy();
+  });
+  it("无法解析文档锚点时明确说明并仅请求文件路径", async () => {
+    installFileFetch(
+      () =>
+        new Response(JSON.stringify({ content: "# Title", mime: "text/markdown" }), { status: 200 })
+    );
+    render(
+      <FilePreview
+        session={makeSession()}
+        filePath="/tmp/proj/README.md"
+        fragment="missing"
+        mode="fullscreen"
+      />
+    );
+    expect(await screen.findByTestId("preview-fragment-notice")).toHaveTextContent("missing");
+    const request = vi.mocked(fetch).mock.calls[0][0].toString();
+    expect(new URL(request, "http://localhost").searchParams.get("path")).toBe(
+      "/tmp/proj/README.md"
+    );
+  });
   it("文本文件：<pre><code> 渲染内容（带 hljs 容器）", async () => {
     installFileFetch(
       () =>
@@ -312,6 +338,29 @@ describe("FilePreview HTML 缩放与源码换行（M5 P2-b）", () => {
 // ==== 任务 6：显式打开计数刷新 + 读取取消 ====
 
 describe("FilePreview 当前内容刷新（任务 6）", () => {
+  it("相同会话 ID 切换工具时中止旧预览并重新读取", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init?.signal as AbortSignal);
+        return new Promise<Response>(() => {});
+      })
+    );
+    const session = makeSession();
+    const { rerender } = render(
+      <FilePreview session={session} filePath="/tmp/proj/a.txt" mode="fullscreen" />
+    );
+    rerender(
+      <FilePreview
+        session={{ ...session, agentType: "codex" }}
+        filePath="/tmp/proj/a.txt"
+        mode="fullscreen"
+      />
+    );
+    await waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[0].aborted).toBe(true);
+  });
   it("布局（mode）切换不重新读取；显式打开计数 refreshKey 递增才重读并显示新内容", async () => {
     let calls = 0;
     vi.stubGlobal(

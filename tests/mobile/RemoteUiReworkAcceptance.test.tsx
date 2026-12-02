@@ -85,7 +85,7 @@ function sessionFixture(overrides: Partial<Session> = {}): Session {
 }
 
 function okSessions(sessions: Session[]): SessionsResponse {
-  return { sessions, totalCount: sessions.length, waitingCount: 0 };
+  return { hostId: "board-test-host", sessions, totalCount: sessions.length, waitingCount: 0 };
 }
 
 /** 脚本化 EventSource：连接后送达一次看板快照（App 探测成功 → 工作区上屏）。 */
@@ -121,9 +121,10 @@ function installAppFetch(calls: string[] = []) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (url.pathname.endsWith("/session-messages/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             messages: [
               {
                 seq: 0,
@@ -139,9 +140,10 @@ function installAppFetch(calls: string[] = []) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (url.pathname.endsWith("/session-files/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             files: [
               {
                 path: "/tmp/proj-t17/a.txt",
@@ -213,9 +215,17 @@ function currentLayout(): string | null {
   return screen.getByTestId("workspace-grid").getAttribute("data-layout");
 }
 
+/** C11：layout==="a"（仅看板）时 App 顶栏不渲染，布局只能从看板齿轮菜单进；
+ *  含乙/丙时走工作区顶栏的 layout-control。 */
 function chooseLayout(layout: string): void {
-  fireEvent.click(screen.getByTestId("layout-control"));
-  fireEvent.click(screen.getByTestId(`layout-option-${layout}`));
+  if (screen.queryByTestId("layout-control") !== null) {
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId(`layout-option-${layout}`));
+    return;
+  }
+  fireEvent.click(screen.getByTestId("board-settings-menu"));
+  fireEvent.click(screen.getByTestId("board-layout-entry"));
+  fireEvent.click(screen.getByTestId(`board-layout-option-${layout}`));
 }
 
 // ============================================================
@@ -250,9 +260,13 @@ describe("T17 组合：出发为甲、档位默认、六组合往返、设置返
     chooseLayout("a");
     expect(currentLayout()).toBe("a");
     expect(screen.getByTestId("workspace-pane-session").hasAttribute("hidden")).toBe(true);
+    // C11：仅看板时没有工作区顶栏，也没有 layout-control；workspace-bar 只在含乙/丙时成立
+    expect(screen.queryByTestId("layout-control")).toBeNull();
+    expect(screen.queryByTestId("workspace-bar")).toBeNull();
 
     chooseLayout("b");
     expect(currentLayout()).toBe("b");
+    expect(screen.getByTestId("workspace-bar")).toBeTruthy();
     expect(screen.getByTestId("pane-conversation").hasAttribute("hidden")).toBe(false);
     expect(screen.getByTestId("pane-detail").hasAttribute("hidden")).toBe(true);
 
@@ -279,6 +293,8 @@ describe("T17 组合：出发为甲、档位默认、六组合往返、设置返
     const messagesBeforeSettings = calls.filter((url) => url.includes("/session-messages")).length;
 
     // 打开远程设置：外壳 inert 但仍挂载，工作区不卸载
+    // C11：远程设置入口在对话顶栏「⋯」菜单里
+    fireEvent.click(screen.getByTestId("conversation-more"));
     fireEvent.click(screen.getByTestId("settings-open"));
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(true);
@@ -404,9 +420,10 @@ describe("T17 历史会话：只读查看无恢复请求", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), "http://localhost");
         calls.push(url.pathname);
-        if (url.pathname.endsWith("/session-messages")) {
+        if (url.pathname.endsWith("/session-messages/guarded")) {
           return new Response(
             JSON.stringify({
+              hostId: "board-test-host",
               messages: [{ seq: 1, role: "user", content: "历史只读消息", kind: "text", ts: 1 }],
               truncated: false,
             }),
@@ -417,11 +434,11 @@ describe("T17 历史会话：只读查看无恢复请求", () => {
       })
     );
 
-    render(<ArchiveDetail session={archived} onBack={() => {}} />);
+    render(<ArchiveDetail session={archived} hostId="board-test-host" onBack={() => {}} />);
     expect(await screen.findByText("历史只读消息")).toBeTruthy();
     expect(screen.getByTestId("session-open")).toBeTruthy();
     // 只读查看：绝不自动发起恢复
-    expect(calls.filter((path) => path.includes("/session-open"))).toHaveLength(0);
+    expect(calls.filter((path) => path.includes("/session-open/guarded"))).toHaveLength(0);
     expect(screen.queryByTestId("resume-status")).toBeNull();
   });
 });
@@ -495,6 +512,7 @@ describe("T17 新建会话：精确上板身份才跳转", () => {
         installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
         boardSessions={[]}
         hostName="JARVIS-Mac"
+        hostId="board-test-host"
         onOpenSession={onOpenSession}
         onClose={onClose}
       />
@@ -524,6 +542,7 @@ describe("T17 新建会话：精确上板身份才跳转", () => {
           boardSession({ id: "sess-old", agentType: "claude", projectName: "proj-验收" }),
         ]}
         hostName="JARVIS-Mac"
+        hostId="board-test-host"
         onOpenSession={onOpenSession}
         onClose={onClose}
       />
@@ -541,6 +560,7 @@ describe("T17 新建会话：精确上板身份才跳转", () => {
           boardSession({ id: "sess-new-t17", agentType: "claude", projectName: "proj-验收" }),
         ]}
         hostName="JARVIS-Mac"
+        hostId="board-test-host"
         onOpenSession={onOpenSession}
         onClose={onClose}
       />

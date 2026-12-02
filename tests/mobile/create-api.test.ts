@@ -155,6 +155,19 @@ describe("R05 原会话恢复目标", () => {
 });
 
 describe("createSession（C10 新建会话投递）", () => {
+  it("未知主机时拒绝创建且不发送请求", async () => {
+    const f = vi.fn();
+    vi.stubGlobal("fetch", f);
+    for (const expectedHostId of [undefined, "", "   "]) {
+      expect(
+        await createSession({ tool: "claude", projectPath: "/tmp/p", expectedHostId })
+      ).toEqual({
+        kind: "host_changed",
+      });
+    }
+    expect(f).not.toHaveBeenCalled();
+  });
+
   it("R05：核对时的 hostId 随创建写请求上行，不能用 origin/凭据代替", async () => {
     const f = vi.fn(
       async () => new Response('{"taskId":7,"hasActiveSession":false}', { status: 200 })
@@ -177,10 +190,11 @@ describe("createSession（C10 新建会话投递）", () => {
       tool: "claude",
       projectPath: "E:\\proj\\alpha",
       firstMessage: "hi",
+      expectedHostId: "host-a-stable",
     });
     expect(r).toEqual({ taskId: 7, hasActiveSession: true });
     expect(f).toHaveBeenCalledWith(
-      "/m/api/v1/session-create",
+      "/m/api/v1/session-create/guarded",
       expect.objectContaining({
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -188,6 +202,7 @@ describe("createSession（C10 新建会话投递）", () => {
           tool: "claude",
           projectPath: "E:\\proj\\alpha",
           firstMessage: "hi",
+          expectedHostId: "host-a-stable",
         }),
       })
     );
@@ -198,9 +213,9 @@ describe("createSession（C10 新建会话投递）", () => {
       async () => new Response('{"taskId":1,"hasActiveSession":false}', { status: 200 })
     );
     vi.stubGlobal("fetch", f);
-    await createSession({ tool: "codex", projectPath: "/tmp/p" });
+    await createSession({ tool: "codex", projectPath: "/tmp/p", expectedHostId: "host-a-stable" });
     const body = bodyOf(f);
-    expect(body).toEqual({ tool: "codex", projectPath: "/tmp/p" });
+    expect(body).toEqual({ tool: "codex", projectPath: "/tmp/p", expectedHostId: "host-a-stable" });
     expect("firstMessage" in body).toBe(false);
   });
 
@@ -209,9 +224,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response("not-json", { status: 200 }))
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(200);
   });
@@ -221,9 +238,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response("{}", { status: 200 }))
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(200);
     expect((err as ApiError).data).toEqual({});
@@ -234,9 +253,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response('{"taskId":7,"kind":"bad_request"}', { status: 200 }))
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(200);
     expect((err as ApiError).data).toEqual({ taskId: 7, kind: "bad_request" });
@@ -248,9 +269,11 @@ describe("createSession（C10 新建会话投递）", () => {
         "fetch",
         vi.fn(async () => new Response(body, { status: 200 }))
       );
-      const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-        (e: unknown) => e
-      );
+      const err = await createSession({
+        tool: "claude",
+        projectPath: "/tmp/p",
+        expectedHostId: "host-a-stable",
+      }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ApiError);
       expect((err as ApiError).status).toBe(200);
     }
@@ -266,7 +289,13 @@ describe("createSession（C10 新建会话投递）", () => {
           })
       )
     );
-    expect(await createSession({ tool: "claude", projectPath: "/tmp/p" })).toEqual({
+    expect(
+      await createSession({
+        tool: "claude",
+        projectPath: "/tmp/p",
+        expectedHostId: "host-a-stable",
+      })
+    ).toEqual({
       kind: "bad_request",
       reasonCode: "tool_unavailable",
     });
@@ -277,7 +306,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"bad_request"}', { status: 400 }))
     );
-    const r = await createSession({ tool: "claude", projectPath: "/tmp/p" });
+    const r = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    });
     expect(r).toEqual({ kind: "bad_request" });
     expect((r as { reasonCode?: string }).reasonCode).toBeUndefined();
   });
@@ -287,7 +320,13 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"conflict"}', { status: 409 }))
     );
-    expect(await createSession({ tool: "claude", projectPath: "/tmp/p" })).toEqual({
+    expect(
+      await createSession({
+        tool: "claude",
+        projectPath: "/tmp/p",
+        expectedHostId: "host-a-stable",
+      })
+    ).toEqual({
       kind: "conflict",
     });
   });
@@ -297,9 +336,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"forbidden"}', { status: 403 }))
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(403);
     expect((err as ApiError).data).toEqual({ error: "forbidden" });
@@ -310,9 +351,11 @@ describe("createSession（C10 新建会话投递）", () => {
       "fetch",
       vi.fn(async () => new Response('{"error":"internal"}', { status: 500 }))
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(500);
   });
@@ -324,9 +367,11 @@ describe("createSession（C10 新建会话投递）", () => {
         throw new TypeError("network down");
       })
     );
-    const err = await createSession({ tool: "claude", projectPath: "/tmp/p" }).catch(
-      (e: unknown) => e
-    );
+    const err = await createSession({
+      tool: "claude",
+      projectPath: "/tmp/p",
+      expectedHostId: "host-a-stable",
+    }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBeNull();
   });
@@ -388,6 +433,52 @@ describe("fetchCreateStatus（C10 新建任务进度轮询）", () => {
     );
     const s = await fetchCreateStatus(1);
     expect(s).toEqual({ phase: "done", detail: null, sessionId: "sess-9", spawnedPid: 4242 });
+  });
+
+  // C05：状态查询必须原样透传「双路径 + 待核对」三字段——前端据此决定是否
+  // 允许自动导航；缺失/篡改会让待核对被当成完成。
+  it("C05：200 透传 requestId/tool/projectPath/hostPath/uncertain（双路径分开，待核对可见）", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              requestId: "req-c05",
+              taskId: 3,
+              tool: "claude",
+              projectPath: "E:/Proj/Alpha",
+              hostPath: "E:\\Proj\\Alpha",
+              phase: "failed",
+              detail: "结果待核对",
+              sessionId: null,
+              spawnedPid: 4242,
+              uncertain: true,
+            }),
+            { status: 200 }
+          )
+      )
+    );
+    const s = await fetchCreateStatus("req-c05", "host-a", "claude", "E:/Proj/Alpha");
+    expect(s).toMatchObject({
+      requestId: "req-c05",
+      tool: "claude",
+      // 原提交串与宿主实际目录保持分开，不得互相顶替
+      projectPath: "E:/Proj/Alpha",
+      hostPath: "E:\\Proj\\Alpha",
+      phase: "failed",
+      uncertain: true,
+      sessionId: null,
+    });
+    const url = String(
+      (vi.mocked(fetch) as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][0]
+    );
+    const q = new URL(url, "http://localhost").searchParams;
+    expect(q.get("requestId")).toBe("req-c05");
+    expect(q.get("expectedHostId")).toBe("host-a");
+    expect(q.get("tool")).toBe("claude");
+    // 身份核对只认原提交串（不是 hostPath）
+    expect(q.get("projectPath")).toBe("E:/Proj/Alpha");
   });
 
   it("404 → {kind:'no_task'}（任务失效/主机重启，引导重试）", async () => {

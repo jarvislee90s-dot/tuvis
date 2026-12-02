@@ -17,7 +17,7 @@
 //   也不把失败图留在内存里。
 // - 不跨会话复用、不写入任何日志、不代理/内联 base64：读取走既有 `/file` 端点。
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { ApiError, fetchFile } from "./api";
+import { ApiError, currentConfirmedHostId, fetchFile } from "./api";
 
 /** 单张图片的资源状态（同会话同路径共享）。 */
 export interface ArtifactImageEntry {
@@ -85,7 +85,9 @@ interface Store {
   dispose(): void;
 }
 
-function createStore(sessionId: string): Store {
+function createStore(sessionId: string, agentType: string): Store {
+  // C13：图片读取与文件预览同规则——绑定会话创建时的已确认主机 + 工具类型。
+  const expectedHostId = currentConfirmedHostId();
   const resources = new Map<string, Resource>();
   const observation = new Map<Element, { path: string; token: number | null }>();
   const queue: Resource[] = [];
@@ -156,7 +158,10 @@ function createStore(sessionId: string): Store {
     res.controller = ctrl;
     res.entry = { status: "loading", url: null, reason: null };
     emit();
-    fetchFile(sessionId, res.path, undefined, ctrl.signal)
+    fetchFile(sessionId, res.path, undefined, ctrl.signal, {
+      expectedHostId,
+      agentType,
+    })
       .then((payload) => {
         const alive =
           !disposed && !res.finished && resources.get(res.path) === res && res.consumers.size > 0;
@@ -285,8 +290,11 @@ function createStore(sessionId: string): Store {
  * 一次请求 / 一个 object URL」与全局两个在途请求上限。换会话时旧 store 销毁：
  * 中止在途、回收 URL、迟到结果不得回填。
  */
-export default function useArtifactImages(sessionId: string): ArtifactImagesController {
-  const store = useMemo(() => createStore(sessionId), [sessionId]);
+export default function useArtifactImages(
+  sessionId: string,
+  agentType: string
+): ArtifactImagesController {
+  const store = useMemo(() => createStore(sessionId, agentType), [sessionId, agentType]);
   useEffect(() => () => store.dispose(), [store]);
   // 资源状态变化驱动渲染（store 的版本号是稳定快照）
   useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);

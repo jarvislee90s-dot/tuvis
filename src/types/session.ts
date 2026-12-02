@@ -42,6 +42,11 @@ export interface SessionsResponse {
   sessions: Session[];
   totalCount: number;
   waitingCount: number;
+  /** C04：快照/REST 的可信主机身份（`/host` 同源稳定 hostId）。
+   *  - 缺席（旧载荷）：仅作展示兼容，绝不驱动写操作；
+   *  - null：身份明确不可得 → 消费侧 fail-closed（不接纳为当前主机数据）；
+   *  - 字符串：必须与已确认 hostId 相等才可消费。 */
+  hostId?: string | null;
 }
 
 /** 状态跃迁事件（SSE `transition` 帧的 data 载荷，M3 Task 6）— 与 Rust
@@ -67,4 +72,6 @@ export interface TransitionEvent {
   /** 产生该跃迁的扫描启动纪元（`scan_bus::Snapshot.epoch`，F01 服务端注入队列
    *  闸门的新旧判据；前端可忽略/用于诊断排序，0 = 无纪元信息） */
   scanEpoch: number;
+  /** C04：跃迁帧的可信主机身份，语义同 [`SessionsResponse.hostId`]。 */
+  hostId?: string | null;
 }

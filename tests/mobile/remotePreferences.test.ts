@@ -26,6 +26,7 @@ const LEGACY_RECORD = {
   theme: "light",
   fontScale: 1.25,
   sound: false,
+  attachmentEntry: true,
 } as const;
 
 /** 系统偏好 shim：非浅色 → 默认主题 dark（与 theme.ts 默认口径一致） */
@@ -69,6 +70,20 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     );
   });
 
+  it("v1 旧记录缺 attachmentEntry：按默认开启解析（additive 字段不改版本号）", () => {
+    // 旧版本写下的记录没有该字段；若整体判损坏，用户主题/字号会被无端重置。
+    localStorage.setItem(
+      remotePreferencesKey(ORIGIN),
+      JSON.stringify({ version: 1, theme: "light", fontScale: 0.75, sound: false })
+    );
+    const scope = remotePreferencesHostScope(ORIGIN, HOST_A);
+    setRemotePreferencesScope(scope);
+    const prefs = currentRemotePreferences();
+    expect(prefs.theme).toBe("light");
+    expect(prefs.fontScale).toBe(0.75);
+    expect(prefs.attachmentEntry).toBe(true);
+  });
+
   it("host-map 已指向 A：同一 origin 换绑 B 时不继承 A 的槽位或旧镜像", () => {
     localStorage.setItem(remotePreferencesKey(ORIGIN), JSON.stringify(LEGACY_RECORD));
 
@@ -87,6 +102,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
     expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
     expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
@@ -119,6 +135,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
     expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
   });
@@ -135,6 +152,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
   });
 
@@ -146,6 +164,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
     expect(localStorage.length).toBe(0);
 
@@ -156,6 +175,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
     expect(localStorage.getItem(remotePreferencesKey(scopeA))).toBeNull();
   });
@@ -171,12 +191,14 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "light",
       fontScale: 1,
       sound: false,
+      attachmentEntry: true,
     });
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual({
       version: 1,
       theme: "light",
       fontScale: 1,
       sound: false,
+      attachmentEntry: true,
     });
 
     const scopeB = remotePreferencesHostScope(ORIGIN, HOST_B);
@@ -186,6 +208,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
     expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
   });
@@ -209,6 +232,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
         theme: "dark",
         fontScale: 1,
         sound: true,
+        attachmentEntry: true,
       });
 
       setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
@@ -243,6 +267,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
   });
 });

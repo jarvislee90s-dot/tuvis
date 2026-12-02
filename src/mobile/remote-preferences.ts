@@ -6,7 +6,8 @@
 // remote_ui_config 不因手机操作改变。
 //
 // 记录形状有意保持最小且可版本化：
-//   { version: 1, theme: "light"|"dark", fontScale: 0.5|0.75|1|1.25, sound: boolean }
+//   { version: 1, theme: "light"|"dark", fontScale: 0.5|0.75|1|1.25, sound: boolean,
+//     attachmentEntry: boolean }
 //
 // 兼容策略（F05 修复轮 1）：
 // - 主机专属 scope 只读本主机记录（缺失/损坏 → 默认值，绝不回退旧镜像）；
@@ -29,6 +30,9 @@ export interface RemotePreferences {
   theme: RemoteTheme;
   fontScale: RemoteFontScale;
   sound: boolean;
+  /** C11：是否允许新增附件（默认开启）。只决定新附件入口；关闭不清理已有批次，
+   *  也不取消在途上传。按配对主机隔离，与宿主能力/安全策略是两个事实。 */
+  attachmentEntry: boolean;
 }
 
 const VERSION = 1 as const;
@@ -171,6 +175,7 @@ function migrateLegacyIntoHost(origin: string, hostScope: string): void {
       theme: legacy.theme ?? defaults.theme,
       fontScale: 1,
       sound: legacy.sound ?? true,
+      attachmentEntry: true,
     };
     localStorage.setItem(hostKey, JSON.stringify(migrated));
     // 迁移完成即把旧 key 归属到本主机：后续其它 origin/主机不得再读取该镜像
@@ -209,6 +214,7 @@ function defaultPreferences(): RemotePreferences {
     theme: prefersLight() ? "light" : "dark",
     fontScale: 1,
     sound: true,
+    attachmentEntry: true,
   };
 }
 
@@ -243,6 +249,9 @@ function parseRecord(raw: string): RemotePreferences | null {
       theme: value.theme,
       fontScale: value.fontScale,
       sound: value.sound,
+      // v1 旧记录没有该字段：缺失/非布尔按默认开启（新开关 additive，不改版本号，
+      // 避免旧记录整体作废导致用户主题/字号丢失）。
+      attachmentEntry: typeof value.attachmentEntry === "boolean" ? value.attachmentEntry : true,
     };
   } catch {
     return null; // 坏 JSON 按「记录不存在」处理（随后尝试旧 key 迁移）
@@ -289,6 +298,7 @@ function loadPreferences(): RemotePreferences {
     theme: legacy.theme ?? (prefersLight() ? "light" : "dark"),
     fontScale: 1,
     sound: legacy.sound ?? true,
+    attachmentEntry: true,
   };
 }
 
@@ -297,7 +307,8 @@ function samePreferences(a: RemotePreferences, b: RemotePreferences): boolean {
     a.version === b.version &&
     a.theme === b.theme &&
     a.fontScale === b.fontScale &&
-    a.sound === b.sound
+    a.sound === b.sound &&
+    a.attachmentEntry === b.attachmentEntry
   );
 }
 
@@ -349,6 +360,8 @@ export function updateRemotePreferences(
     theme: isRemoteTheme(patch.theme) ? patch.theme : current.theme,
     fontScale: isRemoteFontScale(patch.fontScale) ? patch.fontScale : current.fontScale,
     sound: typeof patch.sound === "boolean" ? patch.sound : current.sound,
+    attachmentEntry:
+      typeof patch.attachmentEntry === "boolean" ? patch.attachmentEntry : current.attachmentEntry,
   };
   if (samePreferences(current, next)) return current;
 

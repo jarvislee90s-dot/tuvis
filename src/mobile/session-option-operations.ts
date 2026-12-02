@@ -26,6 +26,8 @@ interface OperationState {
 }
 
 const states = new Map<string, OperationState>();
+const pendingRechecks = new Map<string, { revision: number; fields: string[] }>();
+let nextRecheckRevision = 0;
 const listeners = new Set<() => void>();
 let nextOperationId = 0;
 let storeRevision = 0;
@@ -46,6 +48,46 @@ export function subscribeSessionOptionOperations(listener: () => void): () => vo
 
 export function sessionOptionOperationStoreRevision(): number {
   return storeRevision;
+}
+
+/** 待核对状态与会话、通道及配对代际共同归属，跨组件挂载保留。 */
+export function sessionOptionNeedsRecheck(sessionId: string, channel: string): boolean {
+  return pendingRechecks.has(operationKey(sessionId, channel));
+}
+
+export function sessionOptionRecheckRevision(
+  sessionId: string,
+  channel: string
+): number | undefined {
+  return pendingRechecks.get(operationKey(sessionId, channel))?.revision;
+}
+
+export function sessionOptionRecheckFields(sessionId: string, channel: string): readonly string[] {
+  return pendingRechecks.get(operationKey(sessionId, channel))?.fields ?? [];
+}
+
+export function setSessionOptionNeedsRecheck(
+  sessionId: string,
+  channel: string,
+  epoch: number,
+  required: boolean,
+  expectedRevision?: number,
+  fields: readonly string[] = []
+): void {
+  if (epoch !== currentPairingEpoch()) return;
+  const key = operationKey(sessionId, channel);
+  if (required) {
+    const previous = pendingRechecks.get(key);
+    pendingRechecks.set(key, {
+      revision: ++nextRecheckRevision,
+      fields: [...new Set([...(previous?.fields ?? []), ...fields])],
+    });
+  } else {
+    if (expectedRevision === undefined || pendingRechecks.get(key)?.revision !== expectedRevision)
+      return;
+    pendingRechecks.delete(key);
+  }
+  notify();
 }
 
 export function isSessionOptionOperationBusy(sessionId: string, channel: string): boolean {
@@ -124,6 +166,8 @@ export function shouldAcceptSessionOptionRead(ticket: SessionOptionReadTicket): 
 /** 测试隔离：生产不调用。 */
 export function resetSessionOptionOperationsForTests(): void {
   states.clear();
+  pendingRechecks.clear();
+  nextRecheckRevision = 0;
   nextOperationId = 0;
   notify();
 }

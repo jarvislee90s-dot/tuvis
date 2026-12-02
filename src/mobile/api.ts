@@ -243,16 +243,22 @@ export interface SessionMessagesPage {
 export async function fetchSessionMessages(
   agentType: string,
   sessionId: string,
-  limit: number
+  limit: number,
+  expectedHostId?: string
 ): Promise<SessionMessagesPage> {
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
     limit: String(limit),
   });
+  if (expectedHostId) q.set("expected_host_id", expectedHostId);
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-messages?${q}`);
+    // 无 expectedHostId 时保持单参 fetch（既有调用契约与测试逐参断言）；
+    // guarded 路径才带 redirect:"error"（重定向到别的源必须失败，不能跟随）。
+    r = expectedHostId
+      ? await fetch(`/m/api/v1/session-messages/guarded?${q}`, { redirect: "error" })
+      : await fetch(`/m/api/v1/session-messages?${q}`);
   } catch (e) {
     throw new ApiError(
       null,
@@ -260,7 +266,12 @@ export async function fetchSessionMessages(
     );
   }
   if (!r.ok) throw new ApiError(r.status, `session-messages ${r.status}`);
-  const j = (await r.json()) as { messages?: SessionMessage[]; truncated?: boolean };
+  const j = (await r.json()) as {
+    messages?: SessionMessage[];
+    truncated?: boolean;
+    hostId?: string;
+  };
+  if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
   return {
     messages: Array.isArray(j.messages) ? j.messages : [],
     truncated: j.truncated === true,
@@ -298,23 +309,34 @@ export interface SessionFileEntry {
 export async function fetchSessionFiles(
   agentType: string,
   sessionId: string,
-  limit: number
+  limit: number,
+  expectedHostId?: string
 ): Promise<{ files: SessionFileEntry[]; truncated: boolean; degraded: boolean }> {
   const q = new URLSearchParams({
     agent_type: agentType,
     session_id: sessionId,
     limit: String(limit),
   });
+  if (expectedHostId) q.set("expected_host_id", expectedHostId);
   try {
-    const r = await fetch(`/m/api/v1/session-files?${q}`);
+    const r = expectedHostId
+      ? await fetch(`/m/api/v1/session-files/guarded?${q}`, { redirect: "error" })
+      : await fetch(`/m/api/v1/session-files?${q}`);
+    if (expectedHostId && r.status === 409) throw new ApiError(409, "host_changed");
     if (!r.ok) return { files: [], truncated: false, degraded: true };
-    const j = (await r.json()) as { files?: SessionFileEntry[]; truncated?: boolean };
+    const j = (await r.json()) as {
+      files?: SessionFileEntry[];
+      truncated?: boolean;
+      hostId?: string;
+    };
+    if (expectedHostId && j.hostId !== expectedHostId) throw new ApiError(409, "host_changed");
     return {
       files: Array.isArray(j.files) ? j.files : [],
       truncated: j.truncated === true,
       degraded: false,
     };
-  } catch {
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) throw e;
     return { files: [], truncated: false, degraded: true };
   }
 }
@@ -338,10 +360,16 @@ export async function fetchFile(
   sessionId: string,
   filePath: string,
   onProgress?: (loaded: number, total: number | null) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  identity?: { expectedHostId: string; agentType: string }
 ): Promise<FilePayload> {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const q = new URLSearchParams({ session_id: sessionId, path: filePath });
+  // C13：点击时冻结的主机 + 完整会话身份随请求下发；后端在文件 I/O 前校验。
+  if (identity !== undefined) {
+    q.set("expected_host_id", identity.expectedHostId);
+    q.set("agent_type", identity.agentType);
+  }
   let r: Response;
   try {
     // 无 signal 时保持旧调用形态（单参 fetch；既有契约测试逐参断言）
@@ -509,7 +537,9 @@ export function connectEvents(
  * 由 `rememberConfirmedHostId` 在每次成功读取 `/host` 后写入；写请求自动带上。
  *
  * 语义边界：**它不是授权**——只是让后端能判断「这条确认属于哪台主机」。
- * 为空时请求不带 `expectedHostId`，行为与改动前一致（后端按旧客户端处理）。
+ * 生产写入口在动作建立时**冻结**并显式传值；调用方漏传时才回退本缓存。
+ * 为空时请求不带 `expectedHostId`，后端对缺失/空值一律 409 fail-closed
+ * （旧客户端兼容例外已在 C04 取消）。
  */
 let confirmedHostId = "";
 
@@ -732,7 +762,8 @@ export async function sessionSend(
 ): Promise<SendResult> {
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-send", {
+    r = await fetch("/m/api/v1/session-send/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -871,11 +902,20 @@ export interface QueueItemView {
 }
 
 /** 拉取该会话待发队列（FIFO，W4 排队指示/轮询刷新的数据源）。非 2xx → 抛 ApiError */
-export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
+export async function fetchQueue(
+  sessionId: string,
+  identity?: { expectedHostId: string; agentType: string }
+): Promise<QueueItemView[]> {
   const q = new URLSearchParams({ session_id: sessionId });
+  if (identity) {
+    q.set("expected_host_id", identity.expectedHostId);
+    q.set("agent_type", identity.agentType);
+  }
   let r: Response;
   try {
-    r = await fetch(`/m/api/v1/session-queue?${q}`);
+    r = identity
+      ? await fetch(`/m/api/v1/session-queue/guarded?${q}`, { redirect: "error" })
+      : await fetch(`/m/api/v1/session-queue?${q}`);
   } catch (e) {
     throw new ApiError(
       null,
@@ -883,7 +923,8 @@ export async function fetchQueue(sessionId: string): Promise<QueueItemView[]> {
     );
   }
   if (!r.ok) throw new ApiError(r.status, `session-queue ${r.status}`);
-  const j = (await r.json()) as { items?: QueueItemView[] };
+  const j = (await r.json()) as { items?: QueueItemView[]; hostId?: string };
+  if (identity && j.hostId !== identity.expectedHostId) throw new ApiError(409, "host_changed");
   return Array.isArray(j.items) ? j.items : [];
 }
 
@@ -911,14 +952,24 @@ export type QueueJumpResult =
 export async function queueJump(
   sessionId: string,
   itemId: number,
-  interruptConfirmed = false
+  interruptConfirmed = false,
+  // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
+  expectedHostId?: string
 ): Promise<QueueJumpResult> {
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-queue/jump", {
+    r = await fetch("/m/api/v1/session-queue/jump/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, itemId, interruptConfirmed }),
+      body: JSON.stringify({
+        sessionId,
+        itemId,
+        interruptConfirmed,
+        ...((expectedHostId ?? currentConfirmedHostId())
+          ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
+          : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -936,14 +987,23 @@ export async function queueJump(
  *  → 404 not_found → 抛 ApiError（调用方按「已不在队列」收敛，不作失败提示） */
 export async function queueRetract(
   sessionId: string,
-  itemId: number
+  itemId: number,
+  // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
+  expectedHostId?: string
 ): Promise<{ ok: true } | { status: "failed"; error: string }> {
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-queue/retract", {
+    r = await fetch("/m/api/v1/session-queue/retract/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, itemId }),
+      body: JSON.stringify({
+        sessionId,
+        itemId,
+        ...((expectedHostId ?? currentConfirmedHostId())
+          ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
+          : {}),
+      }),
     });
   } catch (e) {
     throw new ApiError(
@@ -1690,7 +1750,8 @@ export async function sessionOpen(
 ): Promise<SessionOpenResult> {
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-open", {
+    r = await fetch("/m/api/v1/session-open/guarded", {
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1733,6 +1794,7 @@ export interface ArchivedSession {
 }
 
 export interface ArchivedPayload {
+  hostId?: string | null;
   archived: ArchivedSession[];
   projects: string[];
 }
@@ -1748,9 +1810,21 @@ export async function fetchArchivedSessions(days: 1 | 3 | 7): Promise<ArchivedPa
 }
 
 /** 归档手动管理（spec 裁决 8）：带 id = 单条移除；缺省 = 清空全部 */
-export async function deleteArchivedSession(sessionId?: string): Promise<number> {
-  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "?all=1";
-  const r = await fetch(`/m/api/v1/sessions-archived${qs}`, { method: "DELETE" });
+export async function deleteArchivedSession(
+  sessionId: string | undefined,
+  expectedHostId: string
+): Promise<number> {
+  if (typeof expectedHostId !== "string" || !expectedHostId.trim())
+    throw new ApiError(409, "host_changed");
+  if (sessionId !== undefined && !sessionId.trim()) throw new ApiError(400, "invalid_action");
+  const params = new URLSearchParams(
+    sessionId !== undefined ? { session_id: sessionId } : { all: "1" }
+  );
+  params.set("expectedHostId", expectedHostId);
+  const r = await fetch(`/m/api/v1/sessions-archived/guarded?${params}`, {
+    method: "DELETE",
+    redirect: "error",
+  });
   if (!r.ok) throw new ApiError(r.status, `sessions-archived DELETE ${r.status}`);
   const data = (await r.json()) as { deleted: number };
   return data.deleted;
@@ -1759,17 +1833,20 @@ export async function deleteArchivedSession(sessionId?: string): Promise<number>
 // ==== 看板关闭/软归档（2026-09-20 体验批二）====
 
 /** {sessionId} 请求体（close/hide/unhide 三端点共用） */
-function sessionActionBody(sessionId: string): string {
-  return JSON.stringify({ sessionId });
+function sessionActionBody(sessionId: string, expectedHostId: string): string {
+  if (typeof expectedHostId !== "string" || !expectedHostId.trim())
+    throw new ApiError(409, "host_changed");
+  return JSON.stringify({ sessionId, expectedHostId });
 }
 
 /** 远程硬杀 CLI 会话终端（桌面 kill_session 同内核）：进程死 → 3s 内下板 → 进历史归档。
  *  App 形态端点拒绝（400 form_not_supported）——软归档走 hideSession */
-export async function closeSession(sessionId: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-close", {
+export async function closeSession(sessionId: string, expectedHostId: string): Promise<void> {
+  const r = await fetch("/m/api/v1/session-close/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: sessionActionBody(sessionId),
+    body: sessionActionBody(sessionId, expectedHostId),
   });
   if (!r.ok) throw new ApiError(r.status, `session-close ${r.status}`);
 }
@@ -1777,21 +1854,23 @@ export async function closeSession(sessionId: string): Promise<void> {
 /** APP 形态软归档（看板隐藏，不杀进程、可逆）：任意状态可归档（叉不挑颜色），
  *  等同桌面端叉掉——不自动回归，恢复唯一路径 = 历史页「移回看板」（unhideSession）；
  *  CLI 会话端点拒绝（400 form_not_supported）——硬杀走 closeSession */
-export async function hideSession(sessionId: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-hide", {
+export async function hideSession(sessionId: string, expectedHostId: string): Promise<void> {
+  const r = await fetch("/m/api/v1/session-hide/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: sessionActionBody(sessionId),
+    body: sessionActionBody(sessionId, expectedHostId),
   });
   if (!r.ok) throw new ApiError(r.status, `session-hide ${r.status}`);
 }
 
 /** 解除软归档（移回看板）。幂等：不在隐藏集也 ok（removed=0） */
-export async function unhideSession(sessionId: string): Promise<void> {
-  const r = await fetch("/m/api/v1/session-unhide", {
+export async function unhideSession(sessionId: string, expectedHostId: string): Promise<void> {
+  const r = await fetch("/m/api/v1/session-unhide/guarded", {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: sessionActionBody(sessionId),
+    body: sessionActionBody(sessionId, expectedHostId),
   });
   if (!r.ok) throw new ApiError(r.status, `session-unhide ${r.status}`);
 }
@@ -1875,9 +1954,10 @@ export async function createSession(
   },
   signal?: AbortSignal
 ): Promise<CreateSessionAccepted | CreateSessionError> {
+  if (!body.expectedHostId?.trim()) return { kind: "host_changed" };
   let r: Response;
   try {
-    r = await fetch("/m/api/v1/session-create", {
+    r = await fetch("/m/api/v1/session-create/guarded", {
       method: "POST",
       headers: { "content-type": "application/json" },
       // firstMessage 缺省时 JSON.stringify 自动省略该键（后端缺省探针 hi）
@@ -1970,6 +2050,8 @@ export interface CreateStatusPayload {
   taskId?: number;
   tool?: string;
   projectPath?: string;
+  /** C05：宿主规范化后的实际目录（原 `projectPath` 仅原提交串）。旧后端缺省。 */
+  hostPath?: string | null;
   /** true = 可能已创建/写首句但结果未确认，只能手动核对，禁止普通重试。 */
   uncertain?: boolean;
   phase: string;

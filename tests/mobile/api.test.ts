@@ -214,10 +214,10 @@ describe("mobile api", () => {
     });
   });
 
-  it("fetchArchivedSessions 携带 days 且解析载荷", async () => {
+  it("fetchArchivedSessions 携带 days 且解析带 hostId 的载荷", async () => {
     const f = vi.fn(
       async () =>
-        new Response(JSON.stringify({ archived: [], projects: ["p1"] }), {
+        new Response(JSON.stringify({ hostId: "host-list", archived: [], projects: ["p1"] }), {
           status: 200,
           headers: { "content-type": "application/json" },
         })
@@ -225,6 +225,7 @@ describe("mobile api", () => {
     vi.stubGlobal("fetch", f);
     const p = await fetchArchivedSessions(7);
     expect(f).toHaveBeenCalledWith("/m/api/v1/sessions-archived?days=7");
+    expect(p?.hostId).toBe("host-list");
     expect(p?.projects).toEqual(["p1"]);
   });
 
@@ -236,17 +237,18 @@ describe("mobile api", () => {
     expect(await fetchArchivedSessions(1)).toBeNull();
   });
 
-  it("deleteArchivedSession 带 id 走单条、缺省走 all=1，返回删除计数", async () => {
+  it("deleteArchivedSession 带 id 走单条、缺省走 all=1，均走受保护路由并携带 hostId", async () => {
     const f = vi.fn(async () => new Response('{"ok":true,"deleted":2}', { status: 200 }));
     vi.stubGlobal("fetch", f);
-    expect(await deleteArchivedSession("sess-1")).toBe(2);
+    const hostId = "host-api";
+    expect(await deleteArchivedSession("sess-1", hostId)).toBe(2);
     expect(f).toHaveBeenLastCalledWith(
-      "/m/api/v1/sessions-archived?session_id=sess-1",
+      `/m/api/v1/sessions-archived/guarded?session_id=sess-1&expectedHostId=${hostId}`,
       expect.objectContaining({ method: "DELETE" })
     );
-    await deleteArchivedSession();
+    await deleteArchivedSession(undefined, hostId);
     expect(f).toHaveBeenLastCalledWith(
-      "/m/api/v1/sessions-archived?all=1",
+      `/m/api/v1/sessions-archived/guarded?all=1&expectedHostId=${hostId}`,
       expect.objectContaining({ method: "DELETE" })
     );
   });

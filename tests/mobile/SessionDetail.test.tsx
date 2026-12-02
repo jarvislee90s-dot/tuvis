@@ -8,6 +8,7 @@ import type { SessionFileEntry, SessionMessage, SessionModeView, SubagentView } 
 import { BOOKMARK_COLORS, clearBookmarks, messageAnchor } from "@/mobile/bookmarks";
 import { MockEventSource } from "./eventSourceMock";
 import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
+import { advancePairingEpoch } from "@/mobile/pairing-epoch";
 import type { Session } from "@/types/session";
 import planPendingCases from "../fixtures/plan_pending_cases.json";
 
@@ -221,7 +222,7 @@ function installFetch() {
         { status: 200 }
       );
     }
-    if (url.includes("/session-open")) {
+    if (url.includes("/session-open/guarded")) {
       return new Response(JSON.stringify(routes.sessionOpen ?? { status: "opening" }), {
         status: routes.sessionOpenStatus ?? 200,
       });
@@ -382,11 +383,14 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
     fireEvent.click(screen.getByTestId("msg-1-toggle"));
     expect(screen.getByText("内部思考内容")).toBeTruthy();
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
-    expect(screen.getByText('{"command":"ls"}')).toBeTruthy();
+    // C14：合法 JSON 两空格缩进；原串只用于「复制原文」（不再直接上屏）
+    const args2 = screen.getByTestId("tool-args-2");
+    expect(args2.getAttribute("data-format")).toBe("json");
+    expect(args2.querySelector("pre")?.textContent).toBe('{\n  "command": "ls"\n}');
     expect(screen.getByTestId("msg-2-toggle").getAttribute("aria-expanded")).toBe("true");
     // 再点回收起
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
-    expect(screen.queryByText('{"command":"ls"}')).toBeNull();
+    expect(screen.queryByTestId("tool-args-2")).toBeNull();
   });
 
   it("idle 会话（总结模式）：过程消息与更早 assistant 自动折叠，只显最后 assistant 总结", async () => {
@@ -1678,7 +1682,10 @@ describe("SessionDetail：计划正文渲染（2026-09-20）", () => {
     render(<SessionDetail session={makeSession({ status: "processing" })} onBack={() => {}} />);
     await screen.findByText("调用 Bash");
     expandToolCall(6);
-    expect(screen.getByTestId("tool-args-6").textContent).toBe('{"command":"ls"}');
+    // C14：合法 JSON → 两空格缩进展示；复制按钮仍持原串（pre 不含标签文字）
+    const args6 = screen.getByTestId("tool-args-6");
+    expect(args6.getAttribute("data-format")).toBe("json");
+    expect(args6.querySelector("pre")?.textContent).toBe('{\n  "command": "ls"\n}');
     expect(screen.queryByText("计划")).toBeNull();
   });
 
@@ -1692,11 +1699,20 @@ describe("SessionDetail：计划正文渲染（2026-09-20）", () => {
     render(<SessionDetail session={makeSession({ status: "processing" })} onBack={() => {}} />);
     await screen.findByText("调用 T7");
     expandToolCall(7);
-    expect(screen.getByTestId("tool-args-7").textContent).toBe('{"plan":');
+    // C14：非法 JSON 按原文降级（不抛错、不猜字段）
+    expect(screen.getByTestId("tool-args-7").getAttribute("data-format")).toBe("text");
+    expect(screen.getByTestId("tool-args-7").querySelector("pre")?.textContent).toBe('{"plan":');
     expandToolCall(8);
-    expect(screen.getByTestId("tool-args-8").textContent).toBe('{"plan":123}');
+    // 合法 JSON（plan 非字符串）→ 仍是结构化参数，按两空格缩进
+    expect(screen.getByTestId("tool-args-8").getAttribute("data-format")).toBe("json");
+    expect(screen.getByTestId("tool-args-8").querySelector("pre")?.textContent).toBe(
+      '{\n  "plan": 123\n}'
+    );
     expandToolCall(9);
-    expect(screen.getByTestId("tool-args-9").textContent).toBe('{"plan":""}');
+    expect(screen.getByTestId("tool-args-9").getAttribute("data-format")).toBe("json");
+    expect(screen.getByTestId("tool-args-9").querySelector("pre")?.textContent).toBe(
+      '{\n  "plan": ""\n}'
+    );
   });
 });
 
@@ -2036,6 +2052,7 @@ describe("SessionDetail：活状态流（T1）", () => {
                 msg({ seq: 1, kind: "thinking", content: "内部思考内容" }),
                 msg({ seq: 2, kind: "assistant", content: "回复正文" }),
               ],
+              hostId: "board-test-host",
               truncated: false,
             }),
             { status: 200 }
@@ -2080,9 +2097,17 @@ describe("SessionDetail：活状态流（T1）", () => {
           );
         }
         if (url.includes("/m/api/v1/sessions")) {
-          return new Response(JSON.stringify({ sessions: [], totalCount: 0, waitingCount: 0 }), {
-            status: 200,
-          });
+          return new Response(
+            JSON.stringify({
+              hostId: "board-test-host",
+              sessions: [],
+              totalCount: 0,
+              waitingCount: 0,
+            }),
+            {
+              status: 200,
+            }
+          );
         }
         if (url.includes("/session-subagents")) {
           // 观察台 T5：与 installFetch 同口径读 routes.subagents（缺省 []）
@@ -2106,6 +2131,7 @@ describe("SessionDetail：活状态流（T1）", () => {
 
   function transition(from: Session["status"], to: Session["status"]) {
     return {
+      hostId: "board-test-host",
       sessionId: "sess-1",
       agentType: "claude",
       from,
@@ -2125,7 +2151,12 @@ describe("SessionDetail：活状态流（T1）", () => {
     // SSE 建连后手动投首帧快照（idle 会话上卡）→ 探测成功，看板出卡
     const es = await waitFor(() => MockEventSource.latest());
     act(() => {
-      es.emit("snapshot", { sessions: [idle], totalCount: 1, waitingCount: 0 });
+      es.emit("snapshot", {
+        hostId: "board-test-host",
+        sessions: [idle],
+        totalCount: 1,
+        waitingCount: 0,
+      });
     });
     // 卡片点击 → 进入详情：idle 是总结模式（横幅在），非 waiting（无红卡）
     fireEvent.click(screen.getByText("proj").closest("li") as HTMLLIElement);
@@ -2196,6 +2227,42 @@ describe("SessionDetail：问答卡挂载（批次乙 T8 / 丁T1 放宽）", () 
     expect(screen.queryByTestId("approve-card")).toBeNull();
     expect(screen.queryByText("允许")).toBeNull();
     expect(screen.queryByText("拒绝")).toBeNull();
+  });
+
+  it("C12b: keeps one pending label and pins actions outside the scrolling question body", async () => {
+    installFetch();
+    routes.questionInfo = questionInfo;
+    render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
+    const card = await screen.findByTestId("question-card");
+    expect(screen.getAllByText("等待回答", { exact: true })).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("question-sheet-toggle"));
+    const dock = screen.getByRole("dialog", { name: "待处理问答" });
+    expect(dock).toHaveClass("max-h-[60dvh]", "overflow-hidden");
+    const body = card.querySelector("[data-question-sheet-body]");
+    const actions = card.querySelector("[data-question-sheet-actions]");
+    expect(body).toContainElement(screen.getByTestId("question-option-0"));
+    expect(actions).toBe(body?.nextElementSibling);
+    expect(actions).toContainElement(screen.getByTestId("question-cancel"));
+    expect(screen.getAllByTestId("question-card")).toEqual([card]);
+    expect(screen.getAllByText("等待回答", { exact: true })).toHaveLength(1);
+  });
+
+  it("C12b: exposes close in the fixed dock and moves focus into it, then back to the opener", async () => {
+    installFetch();
+    routes.questionInfo = questionInfo;
+    render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
+    const card = await screen.findByTestId("question-card");
+    const opener = screen.getByRole("button", { name: "展开题目" });
+    opener.focus();
+    fireEvent.click(opener);
+    const close = screen.getByRole("button", { name: "收起题目" });
+    expect(screen.getByRole("dialog")).toContainElement(close);
+    expect(close).toBeVisible();
+    expect(close).toHaveFocus();
+    fireEvent.click(close);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(screen.getAllByTestId("question-card")).toEqual([card]);
   });
 
   // 丁T1 放宽的核心断言：**运行态（processing/thinking）也挂载**——codex/opencode
@@ -3028,7 +3095,9 @@ describe("SessionDetail：F10 文件／子代理页签统一选中样式", () =>
     expect(css.match(/^\.ui-tab\[aria-pressed="true"\] \{/gm) ?? []).toHaveLength(1);
 
     // 焦点环与 .ui-button 同组共用：键盘切页签后焦点可见
-    const focus = css.match(/^\.ui-button:focus-visible,\n\.ui-tab:focus-visible \{([\s\S]*?)\}/m);
+    const focus = css.match(
+      /^\.ui-button:focus-visible\s*,\s*\.ui-tab:focus-visible\s*(?:,[^{}]*)?\{([^{}]*)\}/m
+    );
     expect(focus).toBeTruthy();
     expect(focus![1]).toContain("outline: 2px solid var(--focus-ring)");
     expect(focus![1]).toContain("outline-offset: 2px");
@@ -3740,6 +3809,106 @@ describe("F09 会话选项单入口", () => {
     expect(await screen.findByTestId("session-options-notice")).toHaveTextContent(
       "已提交，等待回读核对"
     );
+  });
+
+  it("同会话换配对后旧 ModeBar 回执与忙态立即隐藏且迟到回调不能恢复", async () => {
+    installFetch();
+    routes.sessionMode = codexToggleView();
+    const oldPost = deferred<Response>();
+    const baseFetch = fetchMock;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          if (posts === 1)
+            return new Response(
+              JSON.stringify({ status: "key_sent", verified: true, hint: "旧配对回执" }),
+              { status: 200 }
+            );
+          return oldPost.promise;
+        }
+        return baseFetch(input);
+      })
+    );
+    render(
+      <SessionDetail
+        session={makeSession({ id: "sess-epoch", agentType: "kimi" })}
+        onBack={() => {}}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    expect(await screen.findByTestId("mode-receipt-note")).toHaveTextContent("旧配对回执");
+    fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(2));
+    expect(await screen.findByTestId("mode-switch-busy")).toBeVisible();
+    act(() => {
+      advancePairingEpoch();
+    });
+    expect.soft(screen.queryByTestId("mode-receipt-note")).toBeNull();
+    expect.soft(screen.queryByTestId("mode-switch-busy")).toBeNull();
+    await act(async () => {
+      oldPost.reject(new TypeError("旧配对迟到错误"));
+    });
+    expect.soft(screen.queryByTestId("mode-receipt-note")).toBeNull();
+    expect.soft(screen.queryByTestId("mode-switch-busy")).toBeNull();
+  });
+
+  it("A 旧条卸载并切到 B 后，A 迟到错误与完成回调不覆盖 B 的回执和忙态", async () => {
+    installFetch();
+    routes.sessionMode = codexToggleView();
+    const stripRead = deferred<SessionModeView>();
+    routes.sessionModeResponses = [codexToggleView(), stripRead.promise];
+    const oldPost = deferred<Response>();
+    const newPost = deferred<Response>();
+    const baseFetch = fetchMock;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          if (posts === 1) return oldPost.promise;
+          if (posts === 2)
+            return new Response(
+              JSON.stringify({ status: "key_sent", verified: true, hint: "B 的成功回执" }),
+              { status: 200 }
+            );
+          return newPost.promise;
+        }
+        return baseFetch(input);
+      })
+    );
+    const mounted = render(
+      <SessionDetail session={makeSession({ id: "sess-A", agentType: "kimi" })} onBack={() => {}} />
+    );
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await act(async () => {
+      stripRead.resolve(kimiDirectView());
+    });
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    expect(await screen.findByTestId("session-options-summary")).toBeVisible();
+    mounted.rerender(
+      <SessionDetail session={makeSession({ id: "sess-B", agentType: "kimi" })} onBack={() => {}} />
+    );
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(2));
+    expect(await screen.findByTestId("mode-receipt-note")).toHaveTextContent("B 的成功回执");
+    fireEvent.click(screen.getByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(3));
+    expect(await screen.findByTestId("mode-switch-busy")).toBeVisible();
+    await act(async () => {
+      oldPost.reject(new TypeError("A 的迟到网络错误"));
+    });
+    expect.soft(screen.queryByTestId("mode-receipt-note")).toHaveTextContent("B 的成功回执");
+    expect.soft(screen.queryByTestId("mode-switch-busy")).toBeVisible();
+    await act(async () => {
+      newPost.resolve(
+        new Response(JSON.stringify({ status: "key_sent", verified: true }), { status: 200 })
+      );
+    });
   });
 
   it.each([

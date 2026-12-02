@@ -2,8 +2,17 @@
 // 子 agent 详情共用同一套视觉与交互（spec §三.5「不另造一套」）。纯搬家零语义
 // 变化——renderBody 的 per-kind 分支（markdown/plan 卡/工具参数升格）注释随代码
 // 一并迁来，原样保留。
-import { Children, isValidElement, useCallback, useMemo, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import {
+  Children,
+  createContext,
+  isValidElement,
+  useCallback,
+  useContext,
+  useId,
+  useMemo,
+  type ReactNode,
+} from "react";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import rehypeHighlight from "rehype-highlight";
@@ -56,6 +65,34 @@ export function linkifySegments(text: string, files: string[]): LinkSegment[] {
 /** ReactMarkdown 所用的 CommonMark parser；代码位置与可渲染文本同源。 */
 const markdownParser = unified().use(remarkParse).use(remarkGfm);
 
+/** CommonMark 会把 UNC 首个反斜杠当成转义；仅从该链接的源文本恢复明确的 UNC 写法。 */
+function sourceUncHref(node: MarkdownNode, source: string): string | null {
+  const position = node.position as
+    { start?: { offset?: number }; end?: { offset?: number } } | undefined;
+  const start = position?.start?.offset;
+  const end = position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number") return null;
+  const raw = source.slice(start, end);
+  const lastChild = node.children?.[node.children.length - 1];
+  const childPosition = lastChild?.position as { end?: { offset?: number } } | undefined;
+  const childEnd = childPosition?.end?.offset;
+  const targetSource =
+    node.type === "definition"
+      ? raw
+      : typeof childEnd === "number"
+        ? source.slice(childEnd, end)
+        : raw;
+  const explicitUnc =
+    node.type === "definition"
+      ? /^\[[^\]\r\n]+\]:\s*<\\\\[^>\r\n]*>/.test(targetSource)
+      : /^(?:\]\(|\[\]\()\s*<\\\\[^>\r\n]*>/.test(targetSource);
+  if (!explicitUnc || typeof node.url !== "string" || !node.url.startsWith("\\")) {
+    return null;
+  }
+  // 其余字符和实体由 CommonMark 解析；源文本只证明被转义掉的 UNC 前缀。
+  return node.url.startsWith("\\\\") ? node.url : `\\${node.url}`;
+}
+
 /** Markdown 正文中可链接的路径段；code / inlineCode / 既有链接节点不参与。 */
 export function linkifyMarkdownSegments(text: string, files: string[]): LinkSegment[] {
   const tree = markdownParser.parse(text) as unknown as MarkdownNode;
@@ -80,8 +117,67 @@ export function linkifyMarkdownSegments(text: string, files: string[]): LinkSegm
 
 /** remark 插件：只把可见 Markdown 文本节点中的已知路径改成文件链接。 */
 export function remarkFileLinks(files: string[]) {
-  return () => (tree: MarkdownNode) => {
+  return () => (tree: MarkdownNode, file: { value: unknown }) => {
+    const source = typeof file.value === "string" ? file.value : "";
+    const definitions = new Map<string, string | null>();
+    const collect = (node: MarkdownNode) => {
+      if (node.type === "definition" && typeof node.identifier === "string") {
+        const id = node.identifier.toLowerCase();
+        if (!definitions.has(id)) definitions.set(id, sourceUncHref(node, source));
+      }
+      node.children?.forEach(collect);
+    };
+    collect(tree);
     const transform = (node: MarkdownNode): MarkdownNode[] => {
+      if (node.type === "link" || node.type === "linkReference") {
+        const raw =
+          node.type === "link"
+            ? sourceUncHref(node, source)
+            : typeof node.identifier === "string"
+              ? (definitions.get(node.identifier.toLowerCase()) ?? null)
+              : null;
+        const path = raw === null ? null : resolveDocHref(raw, undefined, new Set(files));
+        if (path !== null) {
+          node.type = "link";
+          node.url = `#file:${encodeURIComponent(path)}`;
+          node.data = {
+            hProperties: {
+              "data-tuvis-file-path": path,
+              "data-tuvis-fragment": raw?.split("#")[1],
+            },
+          };
+        }
+        const references: MarkdownNode[] = [];
+        const stripFootnotes = (child: MarkdownNode): MarkdownNode | null => {
+          if (child.type === "footnoteReference") {
+            references.push(child);
+            return null;
+          }
+          if (child.children === undefined) return child;
+          const children = child.children
+            .map(stripFootnotes)
+            .filter((item): item is MarkdownNode => item !== null);
+          return children.length === 0 ? null : { ...child, children };
+        };
+        if (node.children !== undefined) {
+          const children = node.children
+            .map(stripFootnotes)
+            .filter((item): item is MarkdownNode => item !== null);
+          if (references.length > 0) {
+            if (children.length === 0) {
+              const data = (node.data ?? {}) as { hProperties?: Record<string, unknown> };
+              node.data = {
+                ...data,
+                hProperties: {
+                  ...data.hProperties,
+                  "aria-label": node.url ?? node.identifier ?? "link",
+                },
+              };
+            }
+            return [{ ...node, children }, ...references];
+          }
+        }
+      }
       if (
         node.type === "code" ||
         node.type === "inlineCode" ||
@@ -96,6 +192,7 @@ export function remarkFileLinks(files: string[]) {
                 type: "link",
                 url: `#file:${encodeURIComponent(segment.value)}`,
                 title: null,
+                data: { hProperties: { "data-tuvis-file-path": segment.value } },
                 children: [{ type: "text", value: segment.value }],
               }
             : { type: "text", value: segment.value }
@@ -133,10 +230,376 @@ export function extractPlanBody(toolArgs: string): string | null {
   }
 }
 
+/** 工具参数详情格式化上限（C14）：超过即按原文降级，不做潜在爆内存的美化。 */
+export const TOOL_ARGS_PRETTY_MAX_CHARS = 20_000;
+
+export interface ToolArgsView {
+  /** json = 已按两空格缩进；text = 原文降级（非法/非对象/超长/截断）。 */
+  format: "json" | "text";
+  /** 授权可显示的原串——「复制原文」逐字复制它，不复制格式化结果。 */
+  original: string;
+  /** 实际展示文本（json 为缩进版；text 为原串）。 */
+  display: string;
+}
+
+/** 已有 `toolArgs` 的呈现投影：合法且尺寸合适的 JSON 两空格缩进；
+ *  普通文本、非法/超长 JSON 原样降级（不猜、不吞内容）。 */
+export function formatToolArgs(toolArgs: string): ToolArgsView {
+  if (toolArgs.length > TOOL_ARGS_PRETTY_MAX_CHARS) {
+    return { format: "text", original: toolArgs, display: toolArgs };
+  }
+  const fallback: ToolArgsView = { format: "text", original: toolArgs, display: toolArgs };
+  try {
+    const parsed = JSON.parse(toolArgs) as unknown;
+    if (parsed === null || typeof parsed !== "object") return fallback;
+  } catch {
+    return fallback;
+  }
+  // 只调整字符串外的空白，保留数字字面量、重复键与转义；限制输出增长。
+  let display = "";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let previousSignificant = "";
+  const append = (part: string) => {
+    display += part;
+    return display.length <= TOOL_ARGS_PRETTY_MAX_CHARS;
+  };
+  for (let index = 0; index < toolArgs.length; index += 1) {
+    const char = toolArgs[index];
+    if (inString) {
+      if (!append(char)) return fallback;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') {
+        inString = false;
+        previousSignificant = char;
+      }
+      continue;
+    }
+    if (/\s/.test(char)) continue;
+    if (char === '"') {
+      inString = true;
+      if (!append(char)) return fallback;
+    } else if (char === "{" || char === "[") {
+      depth += 1;
+      if (depth > 100 || !append(char)) return fallback;
+      const next = toolArgs.slice(index + 1).match(/^\s*(.)/)?.[1];
+      if (next !== "}" && next !== "]" && !append(`\n${"  ".repeat(depth)}`)) return fallback;
+    } else if (char === "}" || char === "]") {
+      depth -= 1;
+      if (
+        previousSignificant !== "{" &&
+        previousSignificant !== "[" &&
+        !append(`\n${"  ".repeat(depth)}`)
+      )
+        return fallback;
+      if (!append(char)) return fallback;
+    } else if (char === ",") {
+      if (!append(`,\n${"  ".repeat(depth)}`)) return fallback;
+    } else if (char === ":") {
+      if (!append(": ")) return fallback;
+    } else if (!append(char)) return fallback;
+    previousSignificant = char;
+  }
+  return { format: "json", original: toolArgs, display };
+}
+
+/** 折叠 `.`/`..` 段（仅用于相对文档链接的候选路径）。 */
+function normalizeRelativePath(path: string): string {
+  const prefix = path.startsWith("//") ? "//" : path.startsWith("/") ? "/" : "";
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      const rootParts = prefix === "//" ? 2 : 0;
+      if (parts.length > rootParts && parts[parts.length - 1] !== "..") parts.pop();
+      else if (prefix === "") parts.push("..");
+      continue;
+    }
+    parts.push(part);
+  }
+  return `${prefix}${parts.join("/")}`;
+}
+
+/**
+ * **C13**：正文文档链接的本地目标解析（渲染期纯计算，零读取）。
+ *
+ * - 返回 `null` = 外链或页内锚点（保持既有 `<a>` 行为；锚点绝不传给文件预览）；
+ * - 绝对路径：命中已知文件返回其规范串；未命中仍返回该绝对路径，交给授权预览
+ *   如实报错，绝不把宿主路径交给移动浏览器导航；
+ * - 相对路径：以会话工作区为基准拼接并折叠 `.`/`..`；命中已知文件返回规范串，
+ *   未命中也返回候选串（由 `/file` 端点按 D22 授权与存在性如实拒绝，**不猜**
+ *   同名文件）。
+ */
+/** 在已知文件集中找同一目标；返回**原始**文件串（保留宿主原生分隔符）。
+ *  C13：只做分隔符归一后的**精确匹配**，不再无条件大小写不敏感回落——大小写
+ *  敏感宿主上会打开另一份文件；大小写不敏感宿主的链接大小写漂移宁可如实未命中，
+ *  由用户重新选择，也不猜目标。 */
+function findKnownFile(files: ReadonlySet<string>, candidate: string): string | null {
+  if (files.has(candidate)) return candidate;
+  // 只有盘符或 UNC 明确表明 Windows 路径时才归一分隔符。
+  if (!/^(?:[a-zA-Z]:[\\/]|\\\\|\/\/)/.test(candidate)) return null;
+  const normalized = candidate.replace(/\\/g, "/");
+  const matches = [...files].filter((file) => file.replace(/\\/g, "/") === normalized);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function resolveDocHref(
+  href: string | undefined,
+  projectPath: string | undefined,
+  files: ReadonlySet<string>
+): string | null {
+  if (!href || href.startsWith("#") || href.startsWith("?")) return null;
+  // 协议相对 `//host/path` 是外链，不是本地绝对路径。
+  if (href.startsWith("//")) return null;
+  // 有 scheme 但不是 Windows 盘符 → 外链（http/mailto/tel/...）。
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) && !/^[a-zA-Z]:(?:[\\/]|%5c|%2f)/i.test(href))
+    return null;
+  // C13：先按 URL 语义切 fragment/query，再解码路径——文件名里的 %23/%3F
+  // 不得被当成片段分隔符截断。
+  const rawPath = href.split("#")[0]?.split("?")[0] ?? "";
+  if (rawPath.trim() === "") return null;
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    /* 保留原文 */
+  }
+  const isUnc = decoded.startsWith("\\\\");
+  // 解码后才出现的双斜杠仍是协议相对 URL，不转成本地路径。
+  if (!isUnc && decoded.startsWith("//")) return null;
+  const isWindows = isUnc || /^[A-Za-z]:[\\/]/.test(decoded);
+  if (isWindows) {
+    return findKnownFile(files, decoded) ?? decoded.replace(/\\/g, "/");
+  }
+  if (decoded.startsWith("/")) return findKnownFile(files, decoded) ?? decoded;
+  if (!projectPath) return decoded;
+  const windowsBase = /^(?:[A-Za-z]:[\\/]|\\\\|\/\/)/.test(projectPath);
+  const base = (windowsBase ? projectPath.replace(/\\/g, "/") : projectPath).replace(/\/+$/, "");
+  const relative = windowsBase ? decoded.replace(/\\/g, "/") : decoded;
+  const joined = normalizeRelativePath(`${base}/${relative}`);
+  return findKnownFile(files, joined) ?? joined;
+}
+
+/** C13：Markdown 链接 URL 转换——保留 Windows 盘符路径（`C:/…` / `C:\…`），
+ *  否则 ReactMarkdown 默认规则会把 `C:` 当未知协议清空，后续路径解析永远不执行；
+ *  其余仍走默认安全过滤（外链协议白名单、javascript: 等一律拒绝）。 */
+export function markdownUrlTransform(url: string): string {
+  if (/^[a-zA-Z]:(?:[\\/]|%5c|%2f)/i.test(url)) return url;
+  return defaultUrlTransform(url);
+}
+
+/** 与正文渲染使用相同的 Markdown 解析器和目标规则收集可定位文件。 */
+export function markdownFileReferences(
+  text: string,
+  files: ReadonlySet<string>,
+  projectPath?: string
+): string[] {
+  const tree = markdownParser.parse(text) as unknown as MarkdownNode;
+  const paths = sortedPaths(new Set(files));
+  const definitions = new Map<string, string>();
+  const footnotes = new Map<string, MarkdownNode>();
+  const collectDefinitions = (node: MarkdownNode) => {
+    if (
+      node.type === "definition" &&
+      typeof node.identifier === "string" &&
+      typeof node.url === "string"
+    ) {
+      const identifier = node.identifier.toLowerCase();
+      if (!definitions.has(identifier))
+        definitions.set(identifier, sourceUncHref(node, text) ?? node.url);
+    }
+    if (node.type === "footnoteDefinition" && typeof node.identifier === "string") {
+      const identifier = node.identifier.toLowerCase();
+      if (!footnotes.has(identifier)) footnotes.set(identifier, node);
+    }
+    node.children?.forEach(collectDefinitions);
+  };
+  collectDefinitions(tree);
+  const result: string[] = [];
+  const usedFootnotes: string[] = [];
+  const collectFootnoteReferences = (node: MarkdownNode) => {
+    if (node.type === "footnoteReference" && typeof node.identifier === "string") {
+      const identifier = node.identifier.toLowerCase();
+      if (!usedFootnotes.includes(identifier)) usedFootnotes.push(identifier);
+      return;
+    }
+    node.children?.forEach(collectFootnoteReferences);
+  };
+  const visit = (node: MarkdownNode) => {
+    if (node.type === "footnoteReference" && typeof node.identifier === "string") {
+      const identifier = node.identifier.toLowerCase();
+      if (!usedFootnotes.includes(identifier)) usedFootnotes.push(identifier);
+      return;
+    }
+    if (
+      node.type === "code" ||
+      node.type === "inlineCode" ||
+      node.type === "definition" ||
+      node.type === "footnoteDefinition"
+    )
+      return;
+    if (node.type === "link" || node.type === "linkReference") {
+      const href =
+        node.type === "link"
+          ? (sourceUncHref(node, text) ?? node.url)
+          : typeof node.identifier === "string"
+            ? definitions.get(node.identifier.toLowerCase())
+            : undefined;
+      const resolved = resolveDocHref(href, projectPath, files);
+      if (resolved !== null && files.has(resolved)) result.push(resolved);
+      // 标签内的普通文字不会再次链接化，但脚注引用仍会渲染到文末。
+      node.children?.forEach(collectFootnoteReferences);
+      return;
+    }
+    if (node.type === "text" && typeof node.value === "string") {
+      for (const segment of linkifySegments(node.value, paths)) {
+        if (segment.type === "file") result.push(segment.value);
+      }
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(tree);
+  // GFM 将被引用的脚注按首次引用顺序放在正文末尾，未引用定义不渲染。
+  for (const identifier of usedFootnotes) footnotes.get(identifier)?.children?.forEach(visit);
+  return result;
+}
+
 /** ReactMarkdown 的 code 元素属性：rehype-highlight 会附加 hljs / language-* 类。 */
 interface CodeElementProps {
   className?: unknown;
   children?: ReactNode;
+}
+
+// 脚注引用的重复序号由转换器追加；将源标识映射到不含连字符的编号，
+// 避免 `note` 的第二次引用与 `note-2` 的第一次引用生成相同 ID。
+function remarkIsolateFootnoteIdentifiers() {
+  return (tree: MarkdownNode) => {
+    const identifiers = new Map<string, string>();
+    const visit = (node: MarkdownNode) => {
+      if (
+        (node.type === "footnoteReference" || node.type === "footnoteDefinition") &&
+        typeof node.identifier === "string"
+      ) {
+        const original = node.identifier;
+        if (!identifiers.has(original)) identifiers.set(original, `tuvis${identifiers.size + 1}`);
+        node.identifier = identifiers.get(original);
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
+interface MarkdownLinkContext {
+  openFile: (path: string, fragment?: string) => void;
+  files: Set<string>;
+  projectPath?: string;
+}
+
+const MarkdownLinks = createContext<MarkdownLinkContext | null>(null);
+
+const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ...props }) => {
+  const context = useContext(MarkdownLinks);
+  if (!context)
+    return (
+      <a {...props} href={href}>
+        {children}
+      </a>
+    );
+  const internalPath =
+    node?.properties?.dataTuvisFilePath ?? node?.properties?.["data-tuvis-file-path"];
+  if (typeof internalPath === "string") {
+    return (
+      <button
+        type="button"
+        data-testid="file-link"
+        aria-label={props["aria-label"] ? internalPath : undefined}
+        data-file-path={internalPath}
+        className="inline text-left break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
+        onClick={() => {
+          const fragment =
+            node?.properties?.dataTuvisFragment ?? node?.properties?.["data-tuvis-fragment"];
+          if (typeof fragment === "string" && fragment) context.openFile(internalPath, fragment);
+          else context.openFile(internalPath);
+        }}
+      >
+        {Children.count(children) === 0 ? internalPath : children}
+      </button>
+    );
+  }
+  const docPath = resolveDocHref(href, context.projectPath, context.files);
+  if (docPath !== null) {
+    return (
+      <button
+        type="button"
+        data-testid="doc-link"
+        aria-label={props["aria-label"] ? docPath : undefined}
+        data-file-path={docPath}
+        className="inline cursor-pointer break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
+        onClick={() => {
+          const fragment = href?.split("#").slice(1).join("#");
+          if (fragment) context.openFile(docPath, fragment);
+          else context.openFile(docPath);
+        }}
+      >
+        {Children.count(children) === 0 ? docPath : children}
+      </button>
+    );
+  }
+  const footnote =
+    node?.properties?.dataFootnoteRef !== undefined ||
+    node?.properties?.dataFootnoteBackref !== undefined ||
+    node?.properties?.["data-footnote-ref"] !== undefined ||
+    node?.properties?.["data-footnote-backref"] !== undefined;
+  return (
+    <a {...props} href={href} {...(footnote ? {} : { target: "_blank", rel: "noreferrer" })}>
+      {Children.count(children) === 0 ? href : children}
+    </a>
+  );
+};
+
+function MessageMarkdown({
+  text,
+  sorted,
+  components,
+}: {
+  text: string;
+  sorted: string[];
+  components: Components;
+}) {
+  const instanceId = useId().replace(/:/g, "_");
+  const labelId = `footnote-label-${instanceId}`;
+  const isolateFootnoteLabel = useMemo(
+    () => () => (tree: MarkdownNode) => {
+      const visit = (node: MarkdownNode) => {
+        const properties = node.properties as Record<string, unknown> | undefined;
+        if (properties?.id === "footnote-label") properties.id = labelId;
+        if (properties?.ariaDescribedBy === "footnote-label") properties.ariaDescribedBy = labelId;
+        if (Array.isArray(properties?.ariaDescribedBy)) {
+          properties.ariaDescribedBy = properties.ariaDescribedBy.map((id: unknown) =>
+            id === "footnote-label" ? labelId : id
+          );
+        }
+        node.children?.forEach(visit);
+      };
+      visit(tree);
+    },
+    [labelId]
+  );
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm, remarkFileLinks(sorted), remarkIsolateFootnoteIdentifiers]}
+      remarkRehypeOptions={{ clobberPrefix: `user-content-${instanceId}-` }}
+      rehypePlugins={[rehypeHighlight, isolateFootnoteLabel]}
+      components={components}
+      urlTransform={markdownUrlTransform}
+    >
+      {text}
+    </ReactMarkdown>
+  );
 }
 
 /** 消息渲染器集合（SessionDetail 与 SubagentDetail 共用）。
@@ -144,9 +607,12 @@ interface CodeElementProps {
 export function useMessageRenderers({
   openFile,
   files,
+  projectPath,
 }: {
-  openFile: (path: string) => void;
+  openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
+  /** C13：相对文档链接的基准目录（会话工作区）；缺省时相对链接不猜基准。 */
+  projectPath?: string;
 }) {
   const sorted = sortedPaths(files);
   // ↓ 以下 renderMarkdown / renderLinkifiedText / renderBody 三段 useCallback =
@@ -160,27 +626,7 @@ export function useMessageRenderers({
   // 父层任何异步状态更新都会让点击落在已脱离文档的旧按钮上（F09 引出实测）。
   const markdownComponents = useMemo<Components>(
     () => ({
-      a: ({ href, children }) => {
-        if (href?.startsWith("#file:")) {
-          const p = decodeURIComponent(href.slice("#file:".length));
-          return (
-            <button
-              type="button"
-              data-testid="file-link"
-              data-file-path={p}
-              className="inline text-left break-all text-[var(--tx)] underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40"
-              onClick={() => openFile(p)}
-            >
-              {children}
-            </button>
-          );
-        }
-        return (
-          <a href={href} target="_blank" rel="noreferrer">
-            {children}
-          </a>
-        );
-      },
+      a: MarkdownAnchor,
       // fence → 共用可复制块：info string 精确为小写 prompt 的是提示词
       // （纯文本，不参与高亮）；其余（含无语言标记的缩进代码）一律代码块。
       // 代码块把 rehype-highlight 的子节点作为 content 显示，复制文本仍从
@@ -223,19 +669,15 @@ export function useMessageRenderers({
         );
       },
     }),
-    [openFile]
+    []
   );
   const renderMarkdown = useCallback(
     (text: string) => (
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkFileLinks(sorted)]}
-        rehypePlugins={[rehypeHighlight]}
-        components={markdownComponents}
-      >
-        {text}
-      </ReactMarkdown>
+      <MarkdownLinks.Provider value={{ openFile, files, projectPath }}>
+        <MessageMarkdown text={text} sorted={sorted} components={markdownComponents} />
+      </MarkdownLinks.Provider>
     ),
-    [markdownComponents, sorted]
+    [markdownComponents, sorted, openFile, files, projectPath]
   );
 
   // 纯文本链接化渲染（thinking / tool-result：正文常含路径，值得可点）
@@ -250,7 +692,7 @@ export function useMessageRenderers({
             type="button"
             data-testid="file-link"
             data-file-path={seg.value}
-            className="break-all text-[var(--tx)] underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40"
+            className="break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
             onClick={() => openFile(seg.value)}
           >
             {seg.value}
@@ -348,8 +790,10 @@ export function useMessageRenderers({
         }
         case "tool-call": {
           // 计划类工具（ExitPlanMode / zcode 同形）：plan 字段是整篇 markdown，
-          // 抽出来走 markdown 渲染；其余工具维持参数 JSON 原样（用户裁决不做通用美化）
+          // 抽出来走 markdown 渲染；其余工具按 C14 投影：合法 JSON 两空格缩进，
+          // 非法/超长/普通文本原样降级，复制仍取原串。
           const planBody = m.toolArgs ? extractPlanBody(m.toolArgs) : null;
+          const argsView = m.toolArgs ? formatToolArgs(m.toolArgs) : null;
           return (
             <div className="space-y-1">
               <p className="text-xs font-medium text-[var(--tx)]">
@@ -357,13 +801,27 @@ export function useMessageRenderers({
                   ? i18n.t("mobile.msgRender.toolCall", { name: m.toolName })
                   : i18n.t("mobile.msgRender.toolCallGeneric")}
               </p>
-              {m.toolArgs && planBody === null && (
-                <pre
+              {argsView !== null && planBody === null && (
+                <div
                   data-testid={`tool-args-${m.seq}`}
-                  className="overflow-x-auto rounded-lg bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
+                  data-format={argsView.format}
+                  className="rounded-lg bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
                 >
-                  {m.toolArgs}
-                </pre>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                      {i18n.t("mobile.msgRender.toolArgsLabel")}
+                    </p>
+                    <CopyButton
+                      text={argsView.original}
+                      label={i18n.t("mobile.msgRender.copyToolArgs")}
+                      showOriginalOnFailure
+                    />
+                  </div>
+                  {/* 长值局部换行（不撑宽会话）；JSON 由 formatToolArgs 两空格缩进。 */}
+                  <pre className="max-h-[40dvh] overflow-y-auto font-mono break-words whitespace-pre-wrap">
+                    {argsView.display}
+                  </pre>
+                </div>
               )}
               {planBody !== null && (
                 <div

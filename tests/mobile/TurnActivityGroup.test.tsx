@@ -1022,3 +1022,202 @@ describe("TurnActivitySamples：开发样板", () => {
     expect(screen.queryAllByTestId(/^turn-activity-segment-toggle-/)).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 7. C09 定位揭示：reveal 目标在折叠段内时先打开所属段与条目
+// ---------------------------------------------------------------------------
+
+describe("TurnActivityGroup：reveal 定位揭示（C09，SYNTHETIC）", () => {
+  // SYNTHETIC FIXTURE：一个回合，执行段含两个条目（thinking / tool-call）。
+  const revealMessages: FixtureMessage[] = [
+    msg({
+      seq: 0,
+      kind: "user",
+      role: "user",
+      content: "需求",
+      turnId: "turn-1",
+      turnStatus: "inProgress",
+    }),
+    msg({
+      seq: 1,
+      kind: "thinking",
+      id: "m-think",
+      content: "思考内容",
+      turnId: "turn-1",
+      turnStatus: "inProgress",
+    }),
+    msg({
+      seq: 2,
+      kind: "tool-call",
+      id: "m-tool",
+      toolName: "Bash",
+      content: "工具内容",
+      turnId: "turn-1",
+      turnStatus: "inProgress",
+    }),
+    msg({ seq: 3, kind: "assistant", content: "最终", turnId: "turn-1", turnStatus: "inProgress" }),
+  ];
+
+  function withReveal(reveal: { seq?: number; messageId?: string } | null) {
+    return (
+      <TurnActivityGroup
+        sessionId="sess-1"
+        source={{ kind: "synthetic", contentState: "ready", stale: false }}
+        messages={revealMessages}
+        reveal={reveal}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+  }
+
+  const byMessageId = (id: string) =>
+    document.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+
+  it("初始：执行段收起，目标消息不在 DOM", () => {
+    render(withReveal(null));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+    expect(byMessageId("m-tool")).toBeNull();
+    expect(screen.queryByTestId("body-2")).toBeNull();
+  });
+
+  it("reveal={seq} 打开所属段与目标条目，目标容器带正确 data-message-id", () => {
+    const view = render(withReveal(null));
+    view.rerender(withReveal({ seq: 2 }));
+
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
+    const container = byMessageId("m-tool");
+    expect(container).not.toBeNull();
+    expect(container!.getAttribute("data-seq")).toBe("2");
+    // 目标条目（索引 1）被打开；非目标条目只露出收起的头
+    expect(
+      screen.getByTestId("turn-activity-entry-toggle-turn-1-1-1").getAttribute("aria-expanded")
+    ).toBe("true");
+    expect(screen.getByTestId("body-2")).toBeTruthy();
+    expect(
+      screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0").getAttribute("aria-expanded")
+    ).toBe("false");
+    expect(screen.queryByTestId("body-1")).toBeNull();
+  });
+
+  it("reveal={messageId} 同样揭示所属段与条目", () => {
+    const view = render(withReveal(null));
+    view.rerender(withReveal({ messageId: "m-think" }));
+
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
+    expect(byMessageId("m-think")).not.toBeNull();
+    expect(
+      screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0").getAttribute("aria-expanded")
+    ).toBe("true");
+    expect(screen.getByTestId("body-1")).toBeTruthy();
+  });
+
+  it("揭示只增不减：已手动展开的内层条目保持展开", () => {
+    const view = render(withReveal(null));
+    fireEvent.click(segmentToggle("turn-1", 1));
+    fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0"));
+    expect(screen.getByTestId("body-1")).toBeTruthy();
+
+    view.rerender(withReveal({ seq: 2 }));
+    expect(screen.getByTestId("body-1")).toBeTruthy();
+    expect(screen.getByTestId("body-2")).toBeTruthy();
+  });
+
+  it("reveal 目标不存在（未知 seq / id）不展开任何段", () => {
+    const view = render(withReveal(null));
+    view.rerender(withReveal({ seq: 999 }));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+    view.rerender(withReveal({ messageId: "nope" }));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("reveal 清为 null 不重新展开、也不关闭；用户手动收起后保持收起", () => {
+    const view = render(withReveal({ seq: 2 }));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
+
+    // reveal 结束（null）：段保持展开，不被关闭
+    view.rerender(withReveal(null));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
+
+    // 用户手动收起 → reveal=null 的后续刷新不得重新展开
+    fireEvent.click(segmentToggle("turn-1", 1));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+    view.rerender(withReveal(null));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+    expect(byMessageId("m-tool")).toBeNull();
+  });
+
+  // C09：逐工具折叠（未成段、perToolFold 的折叠执行消息）同样要能揭示正文——
+  // 外层段揭示只覆盖成段消息；这里用**不传 source** 的降级投影（必走逐工具）
+  it("逐工具折叠目标（perToolFold）：reveal 打开该行内层条目，正文出现", () => {
+    const perToolMessages: FixtureMessage[] = [
+      msg({ seq: 0, kind: "user", role: "user", content: "需求", turnId: "turn-1" }),
+      // 显式 collapsed=true 的 thinking：逐工具行默认收起，正文不在 DOM
+      msg({
+        seq: 1,
+        kind: "thinking",
+        id: "pt-think",
+        content: "逐工具正文",
+        collapsed: true,
+        turnId: "turn-1",
+      }),
+    ];
+    const view = render(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        messages={perToolMessages}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+    expect(screen.queryByTestId("body-1")).toBeNull();
+    expect(screen.queryByTestId("turn-activity-segment-toggle-turn-1-1")).toBeNull();
+
+    view.rerender(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        messages={perToolMessages}
+        reveal={{ seq: 1 }}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+    expect(
+      screen.getByTestId("turn-activity-message-toggle-pt-think").getAttribute("aria-expanded")
+    ).toBe("true");
+    expect(screen.getByTestId("body-1")).toBeTruthy();
+    expect(document.querySelector('[data-message-id="pt-think"]')).not.toBeNull();
+  });
+
+  it("逐工具折叠目标按 messageId 同样揭示", () => {
+    const perToolMessages: FixtureMessage[] = [
+      msg({ seq: 0, kind: "user", role: "user", content: "需求", turnId: "turn-1" }),
+      msg({
+        seq: 1,
+        kind: "tool-call",
+        id: "pt-tool",
+        toolName: "Bash",
+        content: "工具正文",
+        collapsed: true,
+        turnId: "turn-1",
+      }),
+    ];
+    const view = render(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        messages={perToolMessages}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+    expect(screen.queryByTestId("body-1")).toBeNull();
+    view.rerender(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        messages={perToolMessages}
+        reveal={{ messageId: "pt-tool" }}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+    expect(
+      screen.getByTestId("turn-activity-message-toggle-pt-tool").getAttribute("aria-expanded")
+    ).toBe("true");
+    expect(screen.getByTestId("body-1")).toBeTruthy();
+  });
+});

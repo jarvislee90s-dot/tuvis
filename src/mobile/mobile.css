@@ -57,10 +57,15 @@
   --accent-label: color-mix(in srgb, var(--accent) 78%, var(--tx));
   --control-fill: color-mix(in srgb, var(--accent) 6%, var(--cbg));
   --control-hover: color-mix(in srgb, var(--accent) 12%, var(--cbg));
-  --control-edge: color-mix(in srgb, var(--accent) 24%, var(--stroke));
+  /* C10：可交互边界必须与相邻底面 ≥3:1（审计实测旧 24% 混合仅 1.57–2.53:1）。
+   * 78% 强调色混合在六皮肤上均 ≥3.3:1（浅色对页底）且保留清晰焦点态。 */
+  --control-edge: color-mix(in srgb, var(--accent) 78%, var(--stroke));
   --selected: color-mix(in srgb, var(--accent) 14%, var(--cbg));
-  --accent-edge: color-mix(in srgb, var(--accent) 52%, var(--stroke));
+  --accent-edge: color-mix(in srgb, var(--accent) 78%, var(--stroke));
   --focus-ring: var(--accent);
+  /* C10：可输入区域的独立实色表面（设计 §6）——浅色用白，避免只靠白底细微
+   * 色差承担边界；深色由 .dark 覆写成明显亮于对话底板的实色。 */
+  --input-surface: #ffffff;
 
   /* 状态语义：完成 / 警告 / 待操作 / 失败。与交互强调分开命名，终止与失败
    * 共用 danger，等待操作使用独立的 waiting 值，均不得引用 --accent。 */
@@ -69,7 +74,7 @@
   --status-waiting: #a13d37;
   --status-danger: #a13d37;
   --danger-fill: color-mix(in srgb, var(--status-danger) 12%, var(--cbg));
-  --danger-edge: color-mix(in srgb, var(--status-danger) 56%, var(--stroke));
+  --danger-edge: color-mix(in srgb, var(--status-danger) 72%, var(--stroke));
 
   /* 操作层磨砂：顶栏 / 输入区 / 浮层使用；消息正文不得消费这组变量 */
   --glass: color-mix(in srgb, var(--cbg) 64%, transparent);
@@ -107,17 +112,19 @@
   --accent-label: color-mix(in srgb, var(--accent) 78%, var(--tx));
   --control-fill: color-mix(in srgb, var(--accent) 10%, var(--cbg));
   --control-hover: color-mix(in srgb, var(--accent) 18%, var(--cbg));
-  --control-edge: color-mix(in srgb, var(--accent) 34%, var(--stroke));
+  --control-edge: color-mix(in srgb, var(--accent) 78%, var(--stroke));
   --selected: color-mix(in srgb, var(--accent) 16%, var(--cbg));
-  --accent-edge: color-mix(in srgb, var(--accent) 56%, var(--stroke));
+  --accent-edge: color-mix(in srgb, var(--accent) 78%, var(--stroke));
   --focus-ring: var(--accent);
+  /* 深色输入面：比对话底板亮一档的实色（六皮肤经基色混合自动跟随）。 */
+  --input-surface: color-mix(in srgb, var(--cbg) 86%, #ffffff);
 
   --status-good: #a4d9bc;
   --status-warn: #f2c07d;
   --status-waiting: #f7a9a2;
   --status-danger: #f7a9a2;
   --danger-fill: color-mix(in srgb, var(--status-danger) 14%, var(--cbg));
-  --danger-edge: color-mix(in srgb, var(--status-danger) 58%, var(--stroke));
+  --danger-edge: color-mix(in srgb, var(--status-danger) 72%, var(--stroke));
 
   --glass: color-mix(in srgb, var(--cbg) 66%, transparent);
   --glass-strong: color-mix(in srgb, var(--cbg) 88%, transparent);
@@ -141,7 +148,7 @@ html[data-skin="lmist"] {
   --cbg: #ffffff;
   --cb: #dfe7e5;
   --tx: #1d2422;
-  --mut: #87928f;
+  --mut: #63706d;
   --sh: 0 1px 2px rgba(30, 60, 55, 0.05), 0 3px 10px rgba(30, 60, 55, 0.04);
   --bub: #e2ebe8;
 }
@@ -214,6 +221,70 @@ html[data-radius="22"] {
 }
 .surface-tint {
   background: var(--surface-tint);
+}
+
+/* C10（设计 §6）：可输入区域的语义单点——独立实色表面 + 未聚焦也有可辨边界，
+ * 覆盖生产 Composer / 问答自由输入 / ZCode 输入面。组件自带的工具类仍负责
+ * 圆角、字号与内边距；这里只把「输入面」这一角色换成共享 token。 */
+[data-testid="composer-input"],
+[data-testid="zcode-draft"],
+[data-testid="question-freetext-input"],
+[data-testid="question-multi-freetext-input"] {
+  border-color: var(--control-edge);
+  background: var(--input-surface);
+}
+[data-testid="composer-input"]:focus-visible,
+[data-testid="zcode-draft"]:focus-visible,
+[data-testid="question-freetext-input"]:focus-visible,
+[data-testid="question-multi-freetext-input"]:focus-visible {
+  /* 组件自带的 focus:ring 是中性深色；输入聚焦按设计 §6 统一用强调色焦点环。
+   * outline 不占布局，避免边框占位变化引起跳动。 */
+  box-shadow: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* C10：输入占位文字在深色输入面上保持普通文字对比度（不改全局 --mut）。
+ * 浅色向 tx 轻混即可；深色输入面比底板亮，需要更强的 tx 混合。 */
+[data-testid="composer-input"]::placeholder,
+[data-testid="zcode-draft"]::placeholder,
+[data-testid="question-freetext-input"]::placeholder,
+[data-testid="question-multi-freetext-input"]::placeholder {
+  color: color-mix(in srgb, var(--tx) 14%, var(--mut));
+}
+.dark [data-testid="composer-input"]::placeholder,
+.dark [data-testid="zcode-draft"]::placeholder,
+.dark [data-testid="question-freetext-input"]::placeholder,
+.dark [data-testid="question-multi-freetext-input"]::placeholder {
+  color: color-mix(in srgb, var(--tx) 40%, var(--mut));
+}
+
+/* 只修正选项说明与序号的对比，不改变正文或工具行的字重。 */
+.question-choice-secondary {
+  color: color-mix(in srgb, var(--tx) 14%, var(--mut));
+}
+[data-checked="true"] .question-choice-secondary {
+  color: color-mix(in srgb, var(--tx) 32%, var(--mut));
+}
+.dark .question-choice-secondary {
+  color: color-mix(in srgb, var(--tx) 48%, var(--mut));
+}
+
+[data-testid^="question-option-"]:focus-visible,
+[data-testid^="gallery-choice-"]:focus-visible {
+  outline-color: var(--focus-ring);
+}
+
+/* C10：窄屏问答自由作答的输入与「作为回答发送」允许换行——不换行时主按钮会
+ * 把输入格压到约 128px，已填内容只剩几个字可见。320/360 换行、390 起同行。 */
+[data-testid="question-freetext"] > .flex {
+  flex-wrap: wrap;
+}
+[data-testid="question-freetext"] > .flex > div[data-font-scale] {
+  flex: 1 1 11rem;
+}
+[data-testid="question-freetext"] > .flex > button {
+  margin-left: auto;
 }
 
 /* 消息正文：连续阅读面保持平面，磨砂只留给操作层 */
@@ -337,7 +408,8 @@ html[data-radius="22"] {
 
 /* 键盘焦点：强调色描边外留 2px 间隙，与选中实边区分 */
 .ui-button:focus-visible,
-.ui-tab:focus-visible {
+.ui-tab:focus-visible,
+.session-options-summary:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
@@ -917,7 +989,7 @@ html[data-radius="22"] {
   min-width: 0;
   max-width: 100%;
   padding: 2px 6px;
-  border-inline-start: 1px solid var(--line);
+  border-inline-start: 1px solid var(--stroke);
   color: var(--mut);
   font-size: 11px;
   white-space: nowrap;
@@ -925,7 +997,7 @@ html[data-radius="22"] {
   text-overflow: ellipsis;
 }
 .session-options-unavailable {
-  color: var(--warn, #b45309);
+  color: var(--status-warn);
 }
 .session-options-unavailable-label {
   flex: none;
@@ -934,7 +1006,7 @@ html[data-radius="22"] {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--warn, #b45309);
+  color: var(--status-warn);
   font-size: 10px;
 }
 .session-options-summary {
@@ -961,8 +1033,8 @@ html[data-radius="22"] {
   flex: none;
   padding: 1px 5px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--warn, #b45309) 14%, transparent);
-  color: var(--warn, #b45309);
+  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  color: var(--status-warn);
   font-size: 10px;
 }
 .session-options-icon-button {
@@ -978,8 +1050,37 @@ html[data-radius="22"] {
 .session-options-icon-button:hover {
   background: var(--control-hover);
 }
+.board-full-card {
+  container: board-full-card / inline-size;
+}
+@container board-full-card (max-width: 280px) {
+  /* 工具名仍在首行，窄卡让重复的品牌图标和间距给项目名让位。 */
+  .board-full-card-tool-icon {
+    display: none;
+  }
+  .board-full-card-meta {
+    gap: 4px;
+  }
+  @media (pointer: coarse) {
+    /* 44px 点击区留在首行；标题和预览从点击区下方开始。 */
+    .board-full-card-meta {
+      min-height: 32px;
+    }
+    .board-full-card-actions {
+      top: 4px;
+    }
+    .board-full-card-detail {
+      padding-inline-end: 0;
+    }
+  }
+}
+
 .composer-toolbar {
   container-type: inline-size;
+}
+.ui-button.composer-attachment-button {
+  min-width: 32px;
+  padding: 0;
 }
 @container (max-width: 520px) {
   .session-options-wide {
@@ -1026,7 +1127,7 @@ html[data-radius="22"] {
   justify-content: space-between;
   gap: 8px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--stroke);
   background: var(--control-fill);
 }
 .session-options-head h2 {
@@ -1037,7 +1138,7 @@ html[data-radius="22"] {
   flex: none;
   margin: 0;
   padding: 6px 14px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--stroke);
   color: var(--mut);
   font-size: 11px;
   overflow-wrap: anywhere;
@@ -1085,7 +1186,7 @@ html[data-radius="22"] {
   align-items: center;
   gap: 5px;
   margin: 0;
-  color: var(--warn, #b45309);
+  color: var(--status-warn);
   font-size: 11px;
   line-height: 1.5;
 }
@@ -1095,15 +1196,15 @@ html[data-radius="22"] {
   align-items: center;
   gap: 8px;
   padding-top: 8px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--stroke);
 }
 .session-options-widen {
   display: grid;
   gap: 8px;
   padding: 10px;
-  border: 1px solid color-mix(in srgb, var(--warn, #b45309) 45%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--stroke));
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warn, #b45309) 7%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 7%, transparent);
 }
 .session-options-widen-actions {
   display: flex;
@@ -1116,7 +1217,7 @@ html[data-radius="22"] {
   justify-content: flex-end;
   gap: 8px;
   padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--stroke);
   background: var(--control-fill);
 }
 .session-options-primary,
@@ -1191,4 +1292,31 @@ html[data-radius="22"] {
     padding-block: 10px;
     padding-inline: 10px;
   }
+}
+
+/* 展开时只让当前问答占用限高层。闭合布局与卡片挂载点保持不变。 */
+.question-sheet-content,
+.question-sheet-content [data-question-sheet-branch]:not([hidden]),
+.question-sheet-content [data-question-sheet-card] {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.question-sheet-content > :not([data-question-sheet-branch], [data-question-sheet-card]),
+.question-sheet-content
+  [data-question-sheet-branch]
+  > :not([data-question-sheet-branch], [data-question-sheet-card]) {
+  display: none;
+}
+
+.question-sheet-content [data-question-sheet-body] {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.question-sheet-content [data-question-sheet-actions] {
+  flex: none;
 }

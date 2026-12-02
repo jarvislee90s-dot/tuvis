@@ -8,8 +8,75 @@ export function isProcessKind(kind: string): boolean {
   return kind === "thinking" || kind === "tool-call" || kind === "tool-result";
 }
 
-/** 折叠行摘要标签（只读 kind/toolName，不读取正文猜类别）。 */
-export function collapsedLabel(m: { kind: string; toolName?: string | null }): string {
+/** 摘要只允许白名单短字段：描述最多取前 60 字符；绝不带整段命令/原始参数。 */
+const SUMMARY_FIELD_MAX = 60;
+/** 只有尺寸合适的合法 JSON 才参与摘要解析（与详情格式化同一上限纪律）。 */
+const SUMMARY_ARGS_MAX = 20_000;
+
+function parseSummaryArgs(toolArgs: string | null | undefined): unknown {
+  if (typeof toolArgs !== "string" || toolArgs.length === 0 || toolArgs.length > SUMMARY_ARGS_MAX) {
+    return null;
+  }
+  try {
+    return JSON.parse(toolArgs);
+  } catch {
+    return null; // 非法 JSON 不猜字段
+  }
+}
+
+function summaryField(args: unknown, keys: readonly string[]): string | null {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return null;
+  for (const key of keys) {
+    const value = (args as Record<string, unknown>)[key];
+    if (typeof value === "string") {
+      const text = value.replace(/\s+/g, " ").trim();
+      if (text !== "") return text.slice(0, SUMMARY_FIELD_MAX);
+    }
+  }
+  return null;
+}
+
+/** 单行工具摘要（C14）：`Skill` → 技能名；`Agent` → 子 Agent + 描述；未知工具只在
+ *  有白名单描述字段时附一句，否则返回 null 由调用方回落动作名。 */
+export function toolSummaryLabel(m: {
+  kind: string;
+  toolName?: string | null;
+  toolArgs?: string | null;
+}): string | null {
+  if (m.kind !== "tool-call" && m.kind !== "commandExecution") return null;
+  const name = typeof m.toolName === "string" ? m.toolName.trim() : "";
+  const lower = name.toLowerCase();
+  const args = parseSummaryArgs(m.toolArgs);
+  if (lower === "skill" || lower === "skills") {
+    const skill = summaryField(args, ["skill", "skill_name", "name"]);
+    if (skill !== null) return i18n.t("mobile.fold.skillSummary", { name: skill });
+    return null;
+  }
+  if (lower === "agent" || lower === "task" || lower === "subagent") {
+    const agent = summaryField(args, ["subagent_type", "agent_type", "agent", "name"]);
+    const description = summaryField(args, ["description", "summary"]);
+    if (agent !== null && description !== null) {
+      return i18n.t("mobile.fold.agentSummaryWithDescription", { agent, description });
+    }
+    if (agent !== null) return i18n.t("mobile.fold.agentSummary", { agent });
+    if (description !== null) return i18n.t("mobile.fold.agentSummaryPlain", { description });
+    return null;
+  }
+  const description = summaryField(args, ["description"]);
+  if (name !== "" && description !== null) {
+    return i18n.t("mobile.fold.toolCallWithDescription", { tool: name, description });
+  }
+  return null;
+}
+
+/** 折叠行摘要标签（只读 kind/toolName/白名单摘要字段，不读取正文猜类别）。 */
+export function collapsedLabel(m: {
+  kind: string;
+  toolName?: string | null;
+  toolArgs?: string | null;
+}): string {
+  const summary = toolSummaryLabel(m);
+  if (summary !== null) return summary;
   switch (m.kind) {
     case "thinking":
       return i18n.t("mobile.fold.thinking");
@@ -41,6 +108,8 @@ export interface TurnActivityMessage {
   kind: string;
   ts: number | null;
   toolName?: string | null;
+  /** 通用来源的原始参数串（只用于白名单单行摘要；缺失不猜）。 */
+  toolArgs?: string | null;
   turnId?: string | null;
   turnStatus?: string | null;
   collapsed?: boolean;

@@ -1,6 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import Board from "@/mobile/Board";
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { applyInitialTheme, applyUiConfig, resetUiConfigForTests } from "@/mobile/theme";
 import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
 import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
@@ -33,12 +36,14 @@ const BANNER_TTL_MS = 4000;
 const RECONCILE_MS = 30_000;
 
 function okSessions(totalCount = 0): SessionsResponse {
-  return { sessions: [], totalCount, waitingCount: 0 };
+  // C04：载荷必须带可信 hostId；缺失字段不再走显示兼容放行（fail-closed）。
+  return { hostId: "board-test-host", sessions: [], totalCount, waitingCount: 0 };
 }
 
 // 带会话卡的成功载荷（M3 Task 3 chips 测试用）
 function sessionsWith(sessions: Session[]): SessionsResponse {
   return {
+    hostId: "board-test-host",
     sessions,
     totalCount: sessions.length,
     waitingCount: sessions.filter((s) => s.status === "waiting").length,
@@ -115,6 +120,7 @@ function transitionEvent(overrides: Partial<TransitionEvent> = {}): TransitionEv
     projectName: "proj",
     lastMessage: "needs approval",
     flapFromSubagentActivity: false,
+    hostId: "board-test-host",
     ts: 42,
     ...overrides,
   };
@@ -132,7 +138,18 @@ async function failSse(times: number) {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) =>
+      url === "/m/api/v1/host"
+        ? okHost(["claude", "codex"])
+        : new Response(JSON.stringify(okSessions()), { status: 200 })
+    )
+  );
   MockEventSource.reset();
+  // C04：夹具载荷统一带 test-host；确认缓存同值，快照/跃迁才可按可信身份消费。
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId("board-test-host");
   // T04 起排序/密度/置顶/组序会写入浏览器偏好（每主机一个槽位）；用例间清掉所有
   // 槽位，避免上一条用例的用户动作（如切紧凑）污染下一条的默认呈现断言。
   // T07：主题/字号/提示音同属按主机隔离的本地偏好记录，一并清理。
@@ -177,7 +194,9 @@ describe("Board 数据通道契约", () => {
     installSse(okSessions(1));
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response("", { status: 403 }))
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude"]) : new Response("", { status: 403 })
+      )
     );
     const onPaired = vi.fn();
     const onUnpaired = vi.fn();
@@ -222,7 +241,11 @@ describe("Board 数据通道契约", () => {
     installSse(okSessions(1));
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(okSessions(1)), { status: 200 }))
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host"
+          ? okHost(["claude"])
+          : new Response(JSON.stringify(okSessions(1)), { status: 200 })
+      )
     );
     const onPaired = vi.fn();
     const onUnpaired = vi.fn();
@@ -236,7 +259,9 @@ describe("Board 数据通道契约", () => {
 
   it("连续 2 次失败降级：3s 轮询接管数据（fetch 收到会话），403 才回配对页", async () => {
     installSse(okSessions(1));
-    const fetchMock = vi.fn(async () => new Response("", { status: 403 }));
+    const fetchMock = vi.fn(async (url: string) =>
+      url === "/m/api/v1/host" ? okHost(["claude"]) : new Response("", { status: 403 })
+    );
     vi.stubGlobal("fetch", fetchMock);
     const onUnpaired = vi.fn();
     render(<Board onPaired={vi.fn()} onUnpaired={onUnpaired} />);
@@ -288,6 +313,74 @@ describe("Board 数据通道契约", () => {
 
 // M3 Task 6：跃迁实时提醒（横幅 + 提示音 + 振动）与看板卡实时刷新
 describe("Board 跃迁提醒（SSE transition）", () => {
+  it.each([
+    ["缺失", undefined],
+    ["null", null],
+    ["空字符串", ""],
+    ["不匹配", "other-host"],
+  ])("C04：hostId %s 的跃迁不改会话或触发跨主机副作用", async (_label, hostId) => {
+    const session = chipSession({
+      id: "s1",
+      agentType: "claude",
+      status: "processing",
+      projectName: "mam",
+      lastActivityAt: "2026-09-15T10:00:00Z",
+    });
+    installSse(sessionsWith([session]));
+    const fetchMock = vi.fn(async (url: string) =>
+      url === "/m/api/v1/host"
+        ? okHost(["claude"])
+        : new Response(JSON.stringify(sessionsWith([session])), { status: 200 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const vibrate = vi.fn();
+    Object.defineProperty(navigator, "vibrate", { value: vibrate, configurable: true });
+    const sound = await import("@/mobile/sound");
+    const chime = vi.spyOn(sound, "playCompletionChime").mockImplementation(() => {});
+    const onSessionsChanged = vi.fn();
+    const onUnpaired = vi.fn();
+    try {
+      render(
+        <Board onPaired={vi.fn()} onUnpaired={onUnpaired} onSessionsChanged={onSessionsChanged} />
+      );
+      await advance(0);
+      const badge = () => screen.getByText("mam").closest("li")!.querySelector("span.mt-2")!;
+      expect(badge().className).toContain("bg-[#FBF3D9]");
+      const callsBefore = onSessionsChanged.mock.calls.length;
+      const sessionReadsBefore = fetchMock.mock.calls.filter(
+        ([url]) => url === "/m/api/v1/sessions"
+      ).length;
+      const prefsBefore = localStorage.getItem(boardPreferencesStorageKey("board-test-host"));
+
+      // 已有同 ID 会话不得被改变；未知会话也不得触发补拉。
+      emitFrame("transition", { ...transitionEvent({ to: "idle" }), hostId });
+      emitFrame("transition", { ...transitionEvent({ sessionId: "foreign", to: "idle" }), hostId });
+      await advance(0);
+      expect(badge().className).toContain("bg-[#FBF3D9]");
+      expect(onSessionsChanged).toHaveBeenCalledTimes(callsBefore);
+      expect(fetchMock.mock.calls.filter(([url]) => url === "/m/api/v1/sessions")).toHaveLength(
+        sessionReadsBefore
+      );
+      expect(localStorage.getItem(boardPreferencesStorageKey("board-test-host"))).toBe(prefsBefore);
+      expect(screen.queryByTestId("transition-banners")).not.toBeInTheDocument();
+      expect(vibrate).not.toHaveBeenCalled();
+      expect(chime).not.toHaveBeenCalled();
+      expect(onUnpaired).not.toHaveBeenCalled();
+
+      // 合法同源跃迁仍生效，证明状态与提醒断言能够观察到变化。
+      emitFrame("transition", transitionEvent({ to: "idle" }));
+      await advance(0);
+      expect(badge().className).toContain("bg-[#E3F2E7]");
+      expect(onSessionsChanged.mock.calls.length).toBeGreaterThan(callsBefore);
+      expect(screen.getByTestId("transition-banners")).toBeInTheDocument();
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      expect(chime).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).vibrate;
+      chime.mockRestore();
+    }
+  });
+
   it("transition → 横幅出现（工具 · 项目 · 变化方向 · 消息预览），并自动消失", async () => {
     installSse(
       sessionsWith([
@@ -715,12 +808,13 @@ describe("Board 页头品牌行", () => {
     expect(screen.getByText("Tuvis")).toBeInTheDocument();
     expect(screen.getByText("v0.4.1")).toBeInTheDocument();
     expect(screen.getByText("JARVIS-Win")).toBeInTheDocument();
-    // 看板标题行保留（品牌行在其上一行）
-    expect(container.textContent).toContain("会话看板");
+    // C11：看板只有单一顶栏，不再有「会话看板」标题行
+    expect(container.textContent).not.toContain("会话看板");
+    expect(container.querySelectorAll("header")).toHaveLength(1);
     expect(onUnpaired).not.toHaveBeenCalled();
   });
 
-  it("host 拉取失败（网络异常）：静默降级为隐藏品牌行，不影响会话数据通道", async () => {
+  it("host 拉取失败（网络异常）：隐藏品牌行且不消费快照", async () => {
     installSse(okSessions(0));
     vi.stubGlobal(
       "fetch",
@@ -732,8 +826,9 @@ describe("Board 页头品牌行", () => {
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
     await advance(0);
     expect(screen.queryByText("兔维斯")).not.toBeInTheDocument();
-    // 会话数据照常到达（SSE 快照）
-    expect(screen.getByText("0 个会话")).toBeInTheDocument();
+    // 未确认身份时不能消费即使带 hostId 的快照。
+    expect(screen.queryByText("0 个会话")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
   });
 
   it("F05 修复轮 1：/host 失败有限重试，耗尽后可显式重试恢复身份", async () => {
@@ -1277,7 +1372,9 @@ describe("Board 卡片关闭/归档开关", () => {
     installSse((connection) => (connection === 1 ? sessionsWith([s]) : afterReconnect));
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response("{}", { status: 404 }))
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude", "codex"]) : new Response("{}", { status: 404 })
+      )
     );
     render(<Board onPaired={() => {}} onUnpaired={() => {}} />);
     return advance(0);
@@ -1388,6 +1485,7 @@ describe("Board 卡片关闭/归档开关", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        if (url === "/m/api/v1/host") return Promise.resolve(okHost(["claude", "codex"]));
         if (String(url).includes("/session-hide")) return hideRequest.promise;
         if (String(url).includes("/m/api/v1/sessions")) {
           sessionsCalls += 1;
@@ -1427,6 +1525,7 @@ describe("Board 卡片关闭/归档开关", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        if (url === "/m/api/v1/host") return Promise.resolve(okHost(["claude", "codex"]));
         if (String(url).includes("/session-hide")) return hideRequest.promise;
         if (String(url).includes("/m/api/v1/sessions")) {
           sessionsCalls += 1;
@@ -1489,6 +1588,7 @@ describe("Board 卡片关闭/归档开关", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        if (url === "/m/api/v1/host") return Promise.resolve(okHost(["claude", "codex"]));
         if (String(url).includes("/session-hide")) return hideRequest.promise;
         return Promise.resolve(new Response("{}", { status: 404 }));
       })
@@ -1534,6 +1634,7 @@ describe("Board 卡片关闭/归档开关", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/m/api/v1/host") return Promise.resolve(okHost(["claude", "codex"]));
         if (String(url).includes("/session-hide")) {
           const id = JSON.parse(String(init?.body)).sessionId as string;
           return requests.get(id)!.promise;
@@ -1604,6 +1705,7 @@ describe("Board 卡片关闭/归档开关", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") return okHost(["claude", "codex"]);
         if (String(url).includes("/m/api/v1/sessions")) {
           sessionsCalls += 1;
           return new Response(JSON.stringify(sessionsWith([])), { status: 200 });
@@ -2098,6 +2200,126 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(stored?.projectOrder).toEqual(["/work/beta", "/other/alpha", "/work/alpha"]);
   });
 
+  it("C06：当前主机偏好保存真实失败时显示常驻横幅", async () => {
+    await renderT04();
+    expect(screen.queryByTestId("board-prefs-save-failed")).not.toBeInTheDocument();
+    const originalSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      // 当前主机的快照与日志都写不进（配额耗尽/存储被禁）：保存是真实失败。
+      if (String(key).startsWith(PREFS_KEY)) {
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      }
+      originalSetItem.call(this, key, value);
+    });
+    try {
+      fireEvent.click(screen.getByTestId("pin-codex-b"));
+      await advance(0);
+      expect(screen.getByTestId("board-prefs-save-failed")).toBeInTheDocument();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("C06：hostA 的迟到保存失败不出现在 hostB 的横幅", async () => {
+    const SESSION = chipSession({
+      id: "s1",
+      agentType: "claude",
+      status: "waiting",
+      lastActivityAt: "2026-11-20T10:00:00Z",
+      projectName: "alpha",
+      projectPath: "/work/alpha",
+      title: "Waiting A",
+    });
+    const hostPayload = (hostId: string, name: string, platform: string) => ({
+      host: { hostId, name, platform, version: "0.4.1" },
+      enabledTools: ["claude"],
+      installedTools: ["claude"],
+    });
+    let hostCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/m/api/v1/host") {
+          hostCalls += 1;
+          // 首次确认 A；换机复核与重新装载都返回 B。
+          return new Response(
+            JSON.stringify(
+              hostCalls === 1
+                ? hostPayload("host-a", "HOST-A", "macos")
+                : hostPayload("host-b", "HOST-B", "linux")
+            ),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ...sessionsWith([SESSION]),
+            hostId: hostCalls === 1 ? "host-a" : "host-b",
+          }),
+          { status: 200 }
+        );
+      })
+    );
+    installSse((connection) => ({
+      ...sessionsWith([SESSION]),
+      hostId: connection === 1 ? "host-a" : "host-b",
+    }));
+    render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    await advance(0);
+    await advance(0);
+    expect(screen.getByText("HOST-A")).toBeInTheDocument();
+
+    // 挂起 A 的偏好保存，让失败结果在换机之后才回来。
+    const gate = deferred<null>();
+    const delayedLocks = {
+      request<T>(
+        _name: string,
+        _options: { mode: "exclusive" },
+        callback: () => T | Promise<T>
+      ): Promise<T> {
+        return gate.promise.then(callback);
+      },
+    };
+    Object.defineProperty(navigator, "locks", { configurable: true, value: delayedLocks });
+    const originalSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      // A 的日志与快照都写不进；B 不受影响。
+      if (String(key).startsWith(boardPreferencesStorageKey("host-a"))) {
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      }
+      originalSetItem.call(this, key, value);
+    });
+    try {
+      fireEvent.click(screen.getByTestId("pin-claude-s1"));
+      await advance(0);
+      // A 的保存仍在挂起：还没有失败结果，也没有横幅。
+      expect(screen.queryByTestId("board-prefs-save-failed")).not.toBeInTheDocument();
+
+      // 带 B 身份的快照到达 → Board 复核 /host 并完成换机。
+      emitFrame("snapshot", { ...sessionsWith([SESSION]), hostId: "host-b" });
+      await advance(0);
+      await advance(0);
+      await advance(0);
+      expect(screen.getByText("HOST-B")).toBeInTheDocument();
+
+      // A 的失败现在才返回：提示必须归属 A 的配对代际，不能显示在 B。
+      gate.resolve(null);
+      await advance(0);
+      expect(screen.queryByTestId("board-prefs-save-failed")).not.toBeInTheDocument();
+    } finally {
+      setItemSpy.mockRestore();
+      delete (navigator as Partial<Navigator> & { locks?: unknown }).locks;
+    }
+  });
+
   it("键盘移动命令可达且生效：上移/下移、边界禁用、未归类无移序入口", async () => {
     await renderT04();
     fireEvent.click(screen.getByTestId("board-sort-project"));
@@ -2353,7 +2575,8 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await advance(0); // SSE 快照到达；/host 仍挂起
 
     fireEvent.click(screen.getByTestId("board-sort-project"));
-    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
     // host 未到：不落盘，磁盘记录保持原样
     expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
 
@@ -2361,6 +2584,8 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await advance(0);
 
     // 早动作（排序）保留；未改的密度/置顶/组序来自磁盘记录；随后补写合并结果
+    expect(JSON.parse(localStorage.getItem(PREFS_KEY) as string).view.sort).toBe("project");
+    expect(screen.getAllByTestId("session-codex-b")).toHaveLength(1);
     expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
     expect(
@@ -2376,7 +2601,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/other/alpha"]);
   });
 
-  it("F08：/host 晚到以磁盘记录为底重放早动作——不覆盖已存置顶，隐藏项目组保留原槽位", async () => {
+  it("C04：host 确认后操作不覆盖已存置顶，隐藏项目组保留原槽位", async () => {
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "board-test-host",
@@ -2438,21 +2663,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0); // SSE 快照到达；/host 仍挂起
 
-    // 早动作 1：切项目排序（此刻内存默认无置顶，全部组按活跃时间排列）
-    fireEvent.click(screen.getByTestId("board-sort-project"));
-    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/p3", "/proj/p2"]);
-
-    // 早动作 2：置顶 P3（其唯一会话离组，项目组从主体消失）
-    fireEvent.click(screen.getByTestId("pin-claude-p3"));
-    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/p2"]);
-
-    // 早动作 3：把 Z 组移到 X 组之前
-    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
-    expect(groupOrder()).toEqual(["/proj/z", "/proj/x", "/proj/p2"]);
-    // host 未到：不落盘，磁盘记录保持原样
+    expect(screen.queryByTestId("session-claude-p3")).not.toBeInTheDocument();
     expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
-
     hostResponse.resolve(okHost(["claude", "codex"]));
+    await advance(0);
+    expect(screen.getAllByTestId("session-claude-p3")).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    fireEvent.click(screen.getByTestId("pin-claude-p3"));
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
     await advance(0);
 
     // 置顶重放：磁盘 P1/P2 仍在，早动作 P3 追加
@@ -2500,11 +2718,18 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
 
     fireEvent.click(screen.getByTestId("board-sort-project"));
     fireEvent.click(screen.getByTestId("board-density-compact"));
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
 
     hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
     await advance(0);
 
-    // 早改的单值字段生效
+    // 早改的单值字段生效并写入已确认主机的偏好槽位。
+    expect(JSON.parse(localStorage.getItem(PREFS_KEY) as string).view).toEqual({
+      sort: "project",
+      density: "compact",
+    });
+    expect(screen.getAllByTestId("session-codex-b")).toHaveLength(1);
     expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
     // 未改字段（置顶/组序）来自磁盘记录
@@ -2551,7 +2776,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     ).toBeInTheDocument();
   });
 
-  it("F08：早动作置顶再取消同一会话，重放按目标态最终取消（不因磁盘已置顶而复活）", async () => {
+  it("C04：确认主机后可取消已存置顶，暂存会话不重复", async () => {
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "board-test-host",
@@ -2574,15 +2799,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 磁盘置顶尚未装载（早视图显示未置顶）：点两次 = 置顶→取消，目标态最终为取消
+    expect(screen.queryByTestId("pin-claude-a")).not.toBeInTheDocument();
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
+    hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
+    await advance(0);
     const pinA = () => screen.getByTestId("pin-claude-a");
-    expect(pinA()).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(pinA());
+    expect(screen.getAllByTestId("session-claude-a")).toHaveLength(1);
     expect(pinA()).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(pinA());
-    expect(pinA()).toHaveAttribute("aria-pressed", "false");
-
-    hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
     await advance(0);
 
     // 重放目标态 true→false：最终取消（旧「按磁盘取反」会先删后加 → 复活磁盘置顶）
@@ -2594,7 +2818,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.pinned).toEqual({});
   });
 
-  it("F08：磁盘已置顶 A、早视图显示未置顶，点一次应为置顶；早动作 at 决定置顶区顺序", async () => {
+  it("C04：确认主机后保留已存置顶并按时间加入新置顶", async () => {
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "board-test-host",
@@ -2617,15 +2841,13 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 早视图未装载磁盘置顶：A 显示未置顶；点一次 = 目标态「置顶」（不是按磁盘取反取消）
-    expect(screen.getByTestId("pin-claude-a")).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(screen.getByTestId("pin-claude-a"));
-    expect(screen.getByTestId("pin-claude-a")).toHaveAttribute("aria-pressed", "true");
-    // 不同时刻再置顶 B：重放后置顶区应按早动作 at 降序（B 在 A 前）
-    await advance(1000);
-    fireEvent.click(screen.getByTestId("pin-codex-b"));
-
+    expect(screen.queryByTestId("pin-claude-a")).not.toBeInTheDocument();
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
     hostResponse.resolve(okHost(["claude", "codex", "opencode", "kimi"]));
+    await advance(0);
+    expect(screen.getAllByTestId("session-claude-a")).toHaveLength(1);
+    expect(screen.getByTestId("pin-claude-a")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("pin-codex-b"));
     await advance(0);
 
     const pinned = screen.getByTestId("pinned-section");
@@ -2640,7 +2862,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.pinned["codex:b"]).toBeGreaterThan(persisted.pinned["claude:a"]);
   });
 
-  it("F08：移组重放按动作时方位，不按合并后下标推断——磁盘已是 [Z,X] 时保持 [Z,X]", async () => {
+  it("C04：确认后应用已存组序 [Z,X] 且暂存会话不重复", async () => {
     const stored = JSON.stringify({
       version: 1,
       hostFingerprint: "board-test-host",
@@ -2678,13 +2900,12 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 早视图按活跃时间排列 [X,Z]；把 Z 上移到 X 前（动作方位 = target 之前）
-    fireEvent.click(screen.getByTestId("board-sort-project"));
-    expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
-    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
-    expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
-
+    expect(groupOrder()).toEqual([]);
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
     hostResponse.resolve(okHost(["claude"]));
+    await advance(0);
+    expect(screen.getAllByTestId("session-claude-z")).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
     await advance(0);
 
     // 磁盘组序已是 [Z,X]：方位已满足 → 保持原序，不得按合并后下标反向成 [X,Z]
@@ -2695,7 +2916,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/proj/z", "/proj/x"]);
   });
 
-  it("F08：磁盘 projectOrder 为空时早移组按可见顺序补全——[A,B,C] 上移 C 得 [A,C,B]", async () => {
+  it("C04：确认后空组序按可见顺序补全并移动 C", async () => {
     // 首次使用、磁盘无组序：早动作必须把整个可见组顺序纳入重放，不能只剩 moved/target
     const stored = JSON.stringify({
       version: 1,
@@ -2741,14 +2962,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 早视图 [A,B,C]；把 C 上移到 B 前
+    expect(groupOrder()).toEqual([]);
+    expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
+    hostResponse.resolve(okHost(["claude"]));
+    await advance(0);
+    expect(screen.getAllByTestId("session-claude-c")).toHaveLength(1);
     fireEvent.click(screen.getByTestId("board-sort-project"));
     expect(groupOrder()).toEqual(["/proj/a", "/proj/b", "/proj/c"]);
     fireEvent.click(screen.getByTestId("project-move-up-/proj/c"));
-    expect(groupOrder()).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
-    expect(localStorage.getItem(PREFS_KEY)).toBe(stored); // host 未到不落盘
-
-    hostResponse.resolve(okHost(["claude"]));
     await advance(0);
 
     // 重放：磁盘为空 → 先按可见顺序补全 [A,B,C]，再上移 C → [A,C,B]（A 不得丢失）
@@ -2759,7 +2980,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(persisted.projectOrder).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
   });
 
-  it("F08：磁盘已存但当前快照未出现的组路径不丢槽位；后续可见顺序正确，/host 早动作各补写一次", async () => {
+  it("C04：确认后移动组保留暂时不可见的路径槽位", async () => {
     // 磁盘组序 [X,H,Y,Z]；H 组当前无会话（不在可见快照），Y 组稍后被工具筛选隐藏。
     const stored = JSON.stringify({
       version: 1,
@@ -2813,24 +3034,16 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 早动作：项目排序下把 Z 上移到 X 前（host 未到，不落盘；H 不在可见快照）
-    fireEvent.click(screen.getByTestId("board-sort-project"));
-    expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/y"]);
-    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
-    expect(groupOrder()).toEqual(["/proj/z", "/proj/x", "/proj/y"]);
+    expect(groupOrder()).toEqual([]);
+    expect(screen.queryByTestId("session-claude-z")).not.toBeInTheDocument();
     expect(localStorage.getItem(PREFS_KEY)).toBe(stored);
-
-    // /host 到达：排序与移组两个早动作各补写一次；磁盘里 H 的槽位仍保留（Z 前移后为 [Z,X,H,Y]）
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
-    let hostWrites: unknown[][];
-    try {
-      hostResponse.resolve(okHost(["claude", "codex"]));
-      await advance(0);
-      hostWrites = setItemSpy.mock.calls.filter(([key]) => String(key) === PREFS_KEY);
-    } finally {
-      setItemSpy.mockRestore();
-    }
-    expect(hostWrites).toHaveLength(2);
+    hostResponse.resolve(okHost(["claude", "codex"]));
+    await advance(0);
+    expect(screen.getAllByTestId("session-claude-z")).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
+    fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
+    await advance(0);
     const afterLoad = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
       projectOrder: string[];
     };
@@ -2864,7 +3077,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z", "/proj/h", "/proj/y"]);
   });
 
-  it("host 载荷缺 host 字段：不抛错、不装载/写偏好，交互仍在内存生效", async () => {
+  it("host 载荷缺 host 字段：不消费快照，不装载或写入偏好", async () => {
     installSse(sessionsWith(VIEW_SESSIONS));
     vi.stubGlobal(
       "fetch",
@@ -2879,11 +3092,9 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
 
-    // 看板正常渲染（异常载荷没有被当成网络错误吞掉渲染链路）
-    expect(screen.getByTestId("session-codex-b")).toBeInTheDocument();
-    // 主机未知：早动作只在内存生效，不落盘
-    fireEvent.click(screen.getByTestId("board-sort-project"));
-    expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("session-codex-b")).not.toBeInTheDocument();
+    expect(screen.queryByText("4 个会话")).not.toBeInTheDocument();
+    expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
     expect(localStorage.getItem(PREFS_KEY)).toBeNull();
   });
 
@@ -2930,7 +3141,9 @@ describe("Board 窄栏紧凑页头", () => {
     installSse(okSessions(1));
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response("", { status: 403 }))
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude"]) : new Response("", { status: 403 })
+      )
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
     await advance(0);
@@ -2944,10 +3157,14 @@ describe("Board 窄栏紧凑页头", () => {
     expect(history.getAttribute("aria-label")).toBe("历史会话");
     expect(history.getAttribute("title")).toBe("历史会话");
     expect(history.querySelector("span")).toHaveClass("hidden", "min-[480px]:inline");
-    // 计数隐藏，但三个图标操作仍在
+    // 计数隐藏；C11：音量/皮肤/文字三钮收进齿轮菜单（不再渲染），新建/历史/语言/齿轮仍在
     expect(screen.queryByText("1 个会话")).toBeNull();
-    expect(screen.getByTestId("sound-toggle")).toBeTruthy();
-    expect(screen.getByTestId("theme-toggle")).toBeTruthy();
+    expect(screen.queryByTestId("sound-toggle")).toBeNull();
+    expect(screen.queryByTestId("theme-toggle")).toBeNull();
+    expect(screen.queryByTestId("font-scale-quick")).toBeNull();
+    expect(screen.getByTestId("board-settings-menu")).toBeTruthy();
+    expect(screen.getByTestId("create-open")).toBeTruthy();
+    expect(screen.getByTestId("history-open")).toBeTruthy();
     expect(screen.getByTestId("language-toggle")).toBeTruthy();
 
     // 变宽（视口 1024）：恢复文字标签与计数
@@ -2962,6 +3179,149 @@ describe("Board 窄栏紧凑页头", () => {
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
     expect(screen.getByTestId("create-open").textContent).toContain("新建");
     expect(screen.getByText("1 个会话")).toBeTruthy();
+    // 宽容器：三钮回到顶栏
+    expect(screen.getByTestId("sound-toggle")).toBeTruthy();
+    expect(screen.getByTestId("theme-toggle")).toBeTruthy();
+    expect(screen.getByTestId("font-scale-quick")).toBeTruthy();
+  });
+});
+
+// ==== C11：看板单一顶栏在 320/360/390 窄容器下的收纳与可达性 ====
+describe("C11 Board 窄屏单一顶栏", () => {
+  class ControlledResizeObserver {
+    static instances: ControlledResizeObserver[] = [];
+    private readonly callback: ResizeObserverCallback;
+    readonly targets: Element[] = [];
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+      ControlledResizeObserver.instances.push(this);
+    }
+    observe(target: Element) {
+      this.targets.push(target);
+    }
+    unobserve() {}
+    disconnect() {}
+    trigger(width: number) {
+      this.callback(
+        [{ contentRect: { width } } as ResizeObserverEntry],
+        this as unknown as ResizeObserver
+      );
+    }
+  }
+  /** 只给观察 board-root 的 observer 送宽度：模拟「视口很宽、甲栏很窄」 */
+  function setBoardWidth(width: number) {
+    const root = screen.getByTestId("board-root");
+    const observer = ControlledResizeObserver.instances.find((o) => o.targets.includes(root));
+    expect(observer).toBeDefined();
+    act(() => observer?.trigger(width));
+  }
+
+  async function renderBoard(extra: Partial<Parameters<typeof Board>[0]> = {}) {
+    ControlledResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 1024,
+    });
+    installSse(okSessions(1));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/m/api/v1/host" ? okHost(["claude"]) : new Response("", { status: 403 })
+      )
+    );
+    const view = render(
+      <Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} {...extra} />
+    );
+    await advance(0);
+    return view;
+  }
+
+  for (const width of [320, 360, 390]) {
+    it(`${width}px：顶栏只有一组按钮、无标题行；音量/皮肤/文字不在场，齿轮在场`, async () => {
+      const { container } = await renderBoard();
+      setBoardWidth(width);
+      const root = screen.getByTestId("board-root");
+      expect(root.getAttribute("data-compact-header")).toBe("true");
+      // 单一顶栏：board-root 内只有一个 header，且没有标题行（中文文案与 i18n 键都不出现）
+      expect(root.querySelectorAll("header")).toHaveLength(1);
+      expect(container.textContent).not.toContain("会话看板");
+      expect(container.textContent).not.toContain("mobile.board.title");
+      // 顶栏按钮恰好是：新建 / 历史 / 语言 / 齿轮
+      const buttons = Array.from(root.querySelectorAll("header button")).map((b) =>
+        b.getAttribute("data-testid")
+      );
+      expect(buttons).toEqual([
+        "create-open",
+        "history-open",
+        "language-toggle",
+        "board-settings-menu",
+      ]);
+      expect(screen.queryByTestId("sound-toggle")).toBeNull();
+      expect(screen.queryByTestId("theme-toggle")).toBeNull();
+      expect(screen.queryByTestId("font-scale-quick")).toBeNull();
+      // 语言钮窄屏只留图标（ZH/EN 文字隐藏），仍有可访问名
+      expect(screen.getByTestId("language-toggle").getAttribute("aria-label")).toBeTruthy();
+    });
+  }
+
+  it("宽容器（≥480）：同一顶栏内含 sound/theme/font 三钮 + 齿轮，仍只有一个 header", async () => {
+    await renderBoard();
+    setBoardWidth(600);
+    const root = screen.getByTestId("board-root");
+    expect(root.getAttribute("data-compact-header")).toBe("false");
+    expect(root.querySelectorAll("header")).toHaveLength(1);
+    for (const id of ["sound-toggle", "theme-toggle", "font-scale-quick", "board-settings-menu"]) {
+      expect(within(root.querySelector("header") as HTMLElement).getByTestId(id)).toBeTruthy();
+    }
+  });
+
+  it("齿轮菜单两项回调可达：切换布局 → onOpenLayout；远程设置 → onOpenSettings；点后菜单收起", async () => {
+    const onOpenLayout = vi.fn();
+    const onOpenSettings = vi.fn();
+    await renderBoard({ onOpenLayout, onOpenSettings });
+    setBoardWidth(320);
+    expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    expect(screen.getByTestId("board-settings-menu").getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    expect(onOpenLayout).toHaveBeenCalledTimes(1);
+    expect(onOpenSettings).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    fireEvent.click(screen.getByTestId("board-settings-open"));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onOpenLayout).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
+  });
+
+  it("齿轮菜单按回调在场渲染：未传 onOpenLayout 时不出现「切换布局」项", async () => {
+    await renderBoard({ onOpenSettings: vi.fn() });
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    expect(screen.queryByTestId("board-layout-entry")).toBeNull();
+    expect(screen.getByTestId("board-settings-open")).toBeTruthy();
+  });
+
+  it("工具筛选行与排序/密度行按钮同为 32px 最小高度（两排同高）", async () => {
+    // 工具筛选 chips 用 Tailwind min-h-8；排序/密度走 .ui-tab（样式表 min-height:32px）。
+    // jsdom 不加载样式表，所以对 .ui-tab 直接读源 CSS，避免「类名在场但无高度」的假绿。
+    const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
+    const tabRule = /\.ui-tab\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(tabRule).toMatch(/min-height:\s*32px/);
+
+    await renderBoard();
+    setBoardWidth(320);
+    const chips = within(screen.getByTestId("tool-chips")).getAllByRole("button");
+    expect(chips.length).toBeGreaterThan(0);
+    for (const chip of chips) expect(chip).toHaveClass("min-h-8");
+
+    const controls = screen.getByTestId("board-view-controls");
+    const tabs = within(controls).getAllByRole("button");
+    expect(tabs.length).toBe(5); // 3 种排序 + 2 种密度
+    for (const tab of tabs) expect(tab).toHaveClass("ui-tab");
   });
 });
 

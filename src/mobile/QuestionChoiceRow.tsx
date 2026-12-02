@@ -22,6 +22,8 @@ export interface QuestionChoiceRowProps {
   marker?: QuestionChoiceMarker;
   disabled?: boolean;
   testId?: string;
+  /** 来源选项原值（协议卡提交需要原始 value；只作 DOM 数据锚，不参与渲染）。 */
+  dataValue?: string;
   onClick: () => void;
 }
 
@@ -34,6 +36,7 @@ export default function QuestionChoiceRow({
   marker = "number",
   disabled = false,
   testId,
+  dataValue,
   onClick,
 }: QuestionChoiceRowProps) {
   // 多选契约优先于 marker：没有 multiSelect 契约的调用方不得显示复选语义
@@ -47,16 +50,17 @@ export default function QuestionChoiceRow({
     <button
       type="button"
       data-testid={testId}
+      data-value={dataValue}
       data-checked={checked ? "true" : undefined}
       data-marker={markerKind}
       aria-pressed={checked}
       aria-description={inputTypeLabel}
       disabled={disabled}
       onClick={onClick}
-      className={`flex min-h-11 w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--btnp)] disabled:opacity-40 ${
+      className={`flex min-h-11 w-full items-start gap-2 rounded-lg border px-2.5 py-1.5 text-left text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--btnp)] disabled:opacity-40 ${
         checked
-          ? "bg-[var(--btnp)]/15 text-[var(--tx)] ring-1 ring-[var(--btnp)]"
-          : "bg-[var(--btnp)]/5 text-[var(--tx)] hover:bg-[var(--btnp)]/10 dark:hover:bg-[var(--bub)]"
+          ? "border-[var(--btnp)] bg-[var(--btnp)]/15 text-[var(--tx)] ring-1 ring-[var(--btnp)]"
+          : "border-[var(--control-edge)] bg-[var(--btnp)]/5 text-[var(--tx)] hover:bg-[var(--btnp)]/10 dark:hover:bg-[var(--bub)]"
       }`}
     >
       {markerKind === "radio" ? (
@@ -97,7 +101,7 @@ export default function QuestionChoiceRow({
           字形构成三个左指示——分别服务选择语义、终端行号对照与既有字形契约；
           合并会破坏既有测试/终端对照，本轮不重构。 */}
       {markerKind !== "number" && (
-        <span aria-hidden="true" className="mt-0.5 font-mono text-[10px] text-[var(--mut)]">
+        <span aria-hidden="true" className="question-choice-secondary mt-0.5 font-mono text-[10px]">
           {index + 1}
         </span>
       )}
@@ -109,7 +113,7 @@ export default function QuestionChoiceRow({
       <span className="min-w-0">
         <span className="block font-medium">{label}</span>
         {description && (
-          <span className="mt-0.5 block text-xs text-[var(--mut)]">{description}</span>
+          <span className="question-choice-secondary mt-0.5 block text-xs">{description}</span>
         )}
       </span>
     </button>

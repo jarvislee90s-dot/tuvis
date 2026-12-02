@@ -30,7 +30,7 @@ beforeEach(() => {
 });
 
 function okSessions(totalCount: number): SessionsResponse {
-  return { sessions: [], totalCount, waitingCount: 0 };
+  return { hostId: "host-a", sessions: [], totalCount, waitingCount: 0 };
 }
 
 /** 脚本化 EventSource：首次连接自动送达快照（模拟服务端首帧） */
@@ -49,7 +49,21 @@ describe("App 配对状态机：探测成功 → 配对页卸载（已配对设�
     installSse(okSessions(2));
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(okSessions(2)), { status: 200 }))
+      vi.fn(
+        async (input: RequestInfo | URL) =>
+          new Response(
+            JSON.stringify(
+              String(input).endsWith("/host")
+                ? {
+                    host: { hostId: "host-a", name: "A", platform: "macos", version: "1" },
+                    enabledTools: [],
+                    installedTools: [],
+                  }
+                : okSessions(2)
+            ),
+            { status: 200 }
+          )
+      )
     );
     render(<App />);
 

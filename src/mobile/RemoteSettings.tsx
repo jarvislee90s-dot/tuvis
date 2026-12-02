@@ -251,6 +251,29 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
               )}
             </button>
           </Row>
+          {/* C11：附件开关默认开启；原 Composer 的「?」知情说明整体搬到这里常显，
+              只决定新附件入口，不删除已有附件/不改写原稿。 */}
+          <Row
+            title={i18n.t("mobile.remoteSettings.attachments")}
+            detail={i18n.t("mobile.composer.attachHint")}
+          >
+            <button
+              type="button"
+              data-testid="attachment-pref-toggle"
+              aria-pressed={preferences.attachmentEntry}
+              onClick={() =>
+                updateRemotePreferences({ attachmentEntry: !preferences.attachmentEntry })
+              }
+              className="ui-button"
+            >
+              {preferences.attachmentEntry && <Check size={13} aria-hidden="true" />}
+              {i18n.t(
+                preferences.attachmentEntry
+                  ? "mobile.remoteSettings.attachmentsOn"
+                  : "mobile.remoteSettings.attachmentsOff"
+              )}
+            </button>
+          </Row>
         </Card>
 
         {/* ② 桌面下发：只读摘要（名称/色样/字体/圆角/点缀 + 来源） */}

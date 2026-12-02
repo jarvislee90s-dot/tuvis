@@ -12,7 +12,7 @@
 // 纯展示组件（数据与 store 操作全在 SessionDetail），故无内部书签状态；
 // 唯一内部状态是「调色板是否展开」「是否管理态」。
 import { useState } from "react";
-import { FoldVertical, Plus, Settings2, UnfoldVertical, X } from "lucide-react";
+import { Plus, Settings2, X } from "lucide-react";
 import i18n from "@/i18n";
 import { BOOKMARK_COLORS, type Bookmark } from "./bookmarks";
 
@@ -28,10 +28,6 @@ interface BookmarkBarProps {
   onRemove: (color: string) => void;
   /** 清空该会话全部书签 */
   onClear: () => void;
-  /** 过程折叠开关（2026-09-20）：缺省不渲染。allCollapsed=true 表示当前全部
-   *  处于折叠态（此时按钮动作=全部展开）；由 SessionDetail 依据
-   *  collapsedCount/toggleableMessages 计算——运行态与总结态都可用 */
-  processToggle?: { allCollapsed: boolean; onToggle: () => void };
 }
 
 export default function BookmarkBar({
@@ -41,7 +37,6 @@ export default function BookmarkBar({
   onJump,
   onRemove,
   onClear,
-  processToggle,
 }: BookmarkBarProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [managing, setManaging] = useState(false);
@@ -125,38 +120,6 @@ export default function BookmarkBar({
             </button>
           ))}
         </span>
-
-        {/* 过程折叠开关（2026-09-20）：行最右；一键收起/展开思考与工具调用。
-            带文字按钮（2026-09-20 用户反馈：纯图标功能不明显）——文字跟随状态：
-            展开态显示「过程折叠」（点击收起），全折叠态显示「过程展开」（点击展开） */}
-        {processToggle && (
-          <button
-            type="button"
-            data-testid="process-collapse-toggle"
-            aria-label={i18n.t(
-              processToggle.allCollapsed
-                ? "mobile.bookmark.processExpandAria"
-                : "mobile.bookmark.processCollapseAria"
-            )}
-            aria-pressed={!processToggle.allCollapsed}
-            title={
-              processToggle.allCollapsed
-                ? i18n.t("mobile.bookmark.processExpandTitle")
-                : i18n.t("mobile.bookmark.processCollapseTitle")
-            }
-            onClick={processToggle.onToggle}
-            className={`flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-xs ${
-              processToggle.allCollapsed
-                ? "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-                : "bg-[var(--cb)] text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--cb)]"
-            }`}
-          >
-            {processToggle.allCollapsed ? <UnfoldVertical size={13} /> : <FoldVertical size={13} />}
-            {processToggle.allCollapsed
-              ? i18n.t("mobile.bookmark.processExpand")
-              : i18n.t("mobile.bookmark.processCollapse")}
-          </button>
-        )}
       </div>
 
       {/* 调色板（点 + 展开）：10 色，已占用置灰 */}

@@ -16,6 +16,12 @@
 // 同步读到同一个数，且不依赖父层重渲染时序。
 
 let pairingEpoch = 0;
+const listeners = new Set<() => void>();
+
+export function subscribePairingEpoch(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 /** 当前配对代际（只增不减；测试可 reset） */
 export function currentPairingEpoch(): number {
@@ -25,6 +31,7 @@ export function currentPairingEpoch(): number {
 /** 进入新配对代际：返回递增后的值（App 的配对生命周期单点调用） */
 export function advancePairingEpoch(): number {
   pairingEpoch += 1;
+  for (const listener of [...listeners]) listener();
   return pairingEpoch;
 }
 

@@ -18,7 +18,9 @@ import {
   Pin,
   Plus,
   Power,
+  Settings,
   Sun,
+  Type,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -30,6 +32,7 @@ import {
   connectEvents,
   fetchHost,
   fetchSessions,
+  currentConfirmedHostId,
   hideSession,
   rememberConfirmedHostId,
   type HostPayload,
@@ -37,7 +40,12 @@ import {
 import { currentAccent, currentUiConfigRevision, subscribeUiConfig, toggleTheme } from "./theme";
 import { applyConnectLanguage, fetchConnectPayload, switchMobileLanguage } from "./language";
 import { playCompletionChime, toggleSoundEnabled } from "./sound";
-import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
+import {
+  REMOTE_FONT_SCALES,
+  currentRemotePreferences,
+  subscribeRemotePreferences,
+  updateRemotePreferences,
+} from "./remote-preferences";
 import i18n from "@/i18n";
 import type { UiLanguage } from "@/i18n/language-prefs";
 import {
@@ -243,6 +251,11 @@ interface BoardProps {
   /** R08：原创建请求是否仍在跟踪。App 持有该生命周期，Sheet 关闭只隐藏。 */
   createRequestActive?: boolean;
   onCreateRequestActiveChange?: (active: boolean) => void;
+  /** C11：看板齿轮菜单 → 打开远程设置（App 持页面层）。 */
+  onOpenSettings?: (returnFocus?: HTMLElement | null) => void;
+  settingsTriggerRef?: React.RefObject<HTMLButtonElement | null>;
+  /** C11：看板齿轮菜单 → 打开既有工作区布局控件（仅看板时仍可切回其他组合）。 */
+  onOpenLayout?: () => void;
 }
 
 // 移动看板：主通道为 SSE（快照首帧 + 跃迁增量），断流 2 次降级为 3s 轮询。
@@ -260,6 +273,9 @@ export default function Board({
   onHostIdentity,
   createRequestActive,
   onCreateRequestActiveChange,
+  onOpenSettings,
+  settingsTriggerRef,
+  onOpenLayout,
 }: BoardProps) {
   const [data, setData] = useState<SessionsResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -290,6 +306,9 @@ export default function Board({
   // 甲乙/甲乙丙里甲栏可能只有 300~350px；jsdom / 无布局环境回退 innerWidth。
   const boardRootRef = useRef<HTMLDivElement>(null);
   const [compactHeader, setCompactHeader] = useState(false);
+  /** C11：看板齿轮菜单（布局直达 + 远程设置）。 */
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const settingsMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const applyBoardWidth = useCallback((width: number) => {
     if (!Number.isFinite(width) || width <= 0) return;
     setCompactHeader(width < BOARD_COMPACT_HEADER_WIDTH_PX);
@@ -422,6 +441,12 @@ export default function Board({
   // 归档操作前启动的 REST 请求必须失效；每次接受新数据也推进 revision，拒绝较早快照压过 SSE。
   const responseGenerationRef = useRef(0);
   const dataRevisionRef = useRef(0);
+  /** C04：身份未对齐的最近一份快照/REST 载荷；/host 确认同主后消费，否则丢弃。 */
+  const pendingHostDataRef = useRef<SessionsResponse | null>(null);
+  const hostConflictRef = useRef(false);
+  const hostConflictRevisionRef = useRef(0);
+  /** C04：看到未对齐载荷时立即触发 /host 复核（不必等 30s 轮询）。 */
+  const hostRecheckRef = useRef<(() => void) | null>(null);
   // 归档时关闭旧 EventSource；闭包捕获旧代次的晚到回调直接丢弃。
   const eventGenerationRef = useRef(0);
   const eventStopRef = useRef<(() => void) | null>(null);
@@ -434,11 +459,14 @@ export default function Board({
   // 否则旧定时器会提前清掉新横幅
   const bannerTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
+  const pairingInvalidatedRef = useRef(false);
+  const syncInitialEventEpochRef = useRef<() => void>(() => {});
   /** 首个成功快照/首拍：探测信号只发一次（SSE 快照与降级轮询两路共用，防语义分叉） */
   const notifyPairedOnce = useCallback(() => {
     if (aliveRef.current) return;
     aliveRef.current = true;
     onPaired(); // 首拍成功（首拍 = 探测）：通知 App 配对仍有效，只发一次
+    syncInitialEventEpochRef.current();
   }, [onPaired]);
 
   /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
@@ -454,6 +482,9 @@ export default function Board({
       earlyOps?: readonly EarlyPreferenceOp[],
       operations?: readonly BoardPreferenceOperation[]
     ) => {
+      // 已确认主机发生冲突时，冻结期间的动作不可在复核后补写。
+      // 首次确认前仍保留早期动作，供初始主机加载时重放。
+      if (hostLoadedRef.current && hostConflictRef.current) return;
       const next = updater(preferencesRef.current);
       if (next === preferencesRef.current) return;
       preferencesRef.current = next;
@@ -466,11 +497,16 @@ export default function Board({
       if (fingerprint !== null && operations !== undefined) {
         for (const operation of operations) {
           // 存储/锁不可用时保留本页内存态；但**必须**让失败可见。
+          // C06：失败提示绑定保存发起时的 host 指纹——A 的迟到失败不得画到 B。
           void saveBoardPreferenceOperation(fingerprint, operation)
             .then((saved) => {
-              if (saved === null) setPrefsSaveError(true);
+              if (persistFingerprintRef.current === fingerprint && saved === null) {
+                setPrefsSaveError(true);
+              }
             })
-            .catch(() => setPrefsSaveError(true));
+            .catch(() => {
+              if (persistFingerprintRef.current === fingerprint) setPrefsSaveError(true);
+            });
         }
       }
     },
@@ -487,6 +523,36 @@ export default function Board({
     return visible;
   }, []);
 
+  /**
+   * C04 / R05：快照/REST 载荷的可信主机身份门（消费前与 `/host` 确认对齐）。
+   * - 载荷带非空 hostId：必须与已确认 hostId 相等才消费；不等或尚未确认 → 暂存
+   *   最近一份并立即触发 `/host` 复核，绝不先把未对齐数据画成当前主机视图。
+   * - 缺失、空值或空字符串：身份不可确认，不暂存也不消费。
+   */
+  const acceptHostPayload = useCallback((payload: SessionsResponse): boolean => {
+    const hostId = payload.hostId;
+    // C04：进入冲突/待复核时冻结持久写入——旧确认主机的 persistFingerprint 不能
+    // 继续把用户在重确认窗口里的偏好动作写进旧槽位。动作本身仍进 early 缓冲，
+    // 待 /host 同机确认后重放；换机则丢弃（绝不把 A 的卡片动作转给 B）。
+    const freezePersistence = () => {
+      hostConflictRef.current = true;
+      persistFingerprintRef.current = null;
+    };
+    if (typeof hostId !== "string" || hostId.trim() === "") {
+      freezePersistence();
+      hostConflictRevisionRef.current += 1;
+      hostRecheckRef.current?.();
+      return false;
+    }
+    const confirmed = currentConfirmedHostId();
+    if (hostLoadedRef.current && confirmed !== "" && hostId === confirmed) return true;
+    freezePersistence();
+    hostConflictRevisionRef.current += 1;
+    pendingHostDataRef.current = payload;
+    hostRecheckRef.current?.();
+    return false;
+  }, []);
+
   const reconcileConfirmedArchives = useCallback((snapshot: SessionsResponse) => {
     settleConfirmedArchives(snapshot, pendingArchivesRef.current);
   }, []);
@@ -494,11 +560,13 @@ export default function Board({
   /** SSE 首帧快照（也是断线重连后的基线校正）：全量替换看板数据 */
   const handleSnapshot = useCallback(
     (s: SessionsResponse) => {
+      // C04：身份未对齐的快照先暂存，等 /host 确认后再决定消费或丢弃。
+      if (!acceptHostPayload(s)) return;
       notifyPairedOnce();
       reconcileConfirmedArchives(s);
       commitData(s, true);
     },
-    [commitData, notifyPairedOnce, reconcileConfirmedArchives]
+    [acceptHostPayload, commitData, notifyPairedOnce, reconcileConfirmedArchives]
   );
 
   /** 跃迁横幅入列（提醒三件套之一：横幅）。
@@ -548,6 +616,18 @@ export default function Board({
 
   const handleTransition = useCallback(
     (ev: TransitionEvent) => {
+      // C04：跃迁同样必须来自已确认主机；未对齐的边沿丢弃并立即触发 /host 复核。
+      if (
+        typeof ev.hostId !== "string" ||
+        ev.hostId.trim() === "" ||
+        ev.hostId !== currentConfirmedHostId()
+      ) {
+        hostConflictRef.current = true;
+        hostConflictRevisionRef.current += 1;
+        hostRecheckRef.current?.();
+        return;
+      }
+      if (hostConflictRef.current) return;
       const eventKey = boardSessionKey({ id: ev.sessionId, agentType: ev.agentType });
       if (pendingArchivesRef.current.has(eventKey)) {
         setNow(Date.now());
@@ -575,6 +655,8 @@ export default function Board({
               requestGeneration === responseGenerationRef.current &&
               dataRevision === dataRevisionRef.current
             ) {
+              // C04：未知会话补拉的全量快照同样过身份门（与首帧/tick 一致）。
+              if (!acceptHostPayload(s)) return;
               reconcileConfirmedArchives(s);
               commitData(s);
             }
@@ -609,7 +691,7 @@ export default function Board({
       // 振动（能力检测）：桌面浏览器与 iOS Safari 均无此 API，缺失即跳过
       navigator.vibrate?.(200);
     },
-    [commitData, maybeChime, pushBanner, reconcileConfirmedArchives]
+    [acceptHostPayload, commitData, maybeChime, pushBanner, reconcileConfirmedArchives]
   );
 
   /** 卡片关闭/归档开关（体验批二，状态点左侧）：CLI=关闭终端（硬杀，进历史归档）；
@@ -634,9 +716,12 @@ export default function Board({
             return;
           }
           if (snapshot === null) {
+            pairingInvalidatedRef.current = true;
             onUnpaired(epochAtRequest);
             return;
           }
+          // C04：未知会话补拉的全量快照同样过身份门。
+          if (!acceptHostPayload(snapshot)) return;
           notifyPairedOnce();
           reconcileConfirmedArchives(snapshot);
           commitData(snapshot, true);
@@ -660,16 +745,23 @@ export default function Board({
 
   const handleCardClose = useCallback(
     (s: Session) => {
+      const expectedHostId = currentConfirmedHostId();
+      const epochAtStart = currentPairingEpoch();
+      if (!hostLoadedRef.current || !expectedHostId || hostConflictRef.current) return;
       const isCli = s.form === "cli";
       const msg = isCli
         ? i18n.t("mobile.board.confirmCloseCli")
         : i18n.t("mobile.board.confirmArchiveApp");
       if (!window.confirm(msg)) return;
-      // F05 修复轮 2：归档动作开始即冻结 epoch；后续 hideSession 回执与刷新
-      // 都沿用同一个值，换主机后不再发后续请求
-      const epochAtStart = currentPairingEpoch();
+      if (
+        hostConflictRef.current ||
+        !isPairingEpochCurrent(epochAtStart) ||
+        currentConfirmedHostId() !== expectedHostId
+      )
+        return;
+      // 确认前冻结的配对代际用于后续请求和回执。
       if (isCli) {
-        void closeSession(s.id)
+        void closeSession(s.id, expectedHostId)
           .then(() => {
             if (!isPairingEpochCurrent(epochAtStart)) return;
             const current = dataRef.current;
@@ -706,7 +798,7 @@ export default function Board({
 
       void (async () => {
         try {
-          await hideSession(s.id);
+          await hideSession(s.id, expectedHostId);
           if (!isPairingEpochCurrent(epochAtStart)) return;
           const pending = pendingArchivesRef.current.get(key);
           if (pending?.owner === token) pending.confirmed = true;
@@ -743,9 +835,12 @@ export default function Board({
         return;
       }
       if (s === null) {
+        pairingInvalidatedRef.current = true;
         onUnpaired(epochAtRequest); // 设备失效 → 回配对页（**唯一判废通道**：SSE 断流不触发）
         return;
       }
+      // C04：REST 列表与 SSE 同门——身份未对齐先暂存，不覆盖当前主机视图。
+      if (!acceptHostPayload(s)) return;
       notifyPairedOnce();
       reconcileConfirmedArchives(s);
       commitData(s, true);
@@ -773,6 +868,9 @@ export default function Board({
       if (eventStopRef.current) return;
       const generation = ++eventGenerationRef.current;
       let epochAtConnection = currentPairingEpoch();
+      syncInitialEventEpochRef.current = () => {
+        if (generation === eventGenerationRef.current) epochAtConnection = currentPairingEpoch();
+      };
       eventStopRef.current = connectEvents(
         (snapshot) => {
           if (
@@ -888,6 +986,8 @@ export default function Board({
       }, HOST_RETRY_DELAY_MS);
     };
     const attempt = (remaining: number) => {
+      const epochAtRequest = currentPairingEpoch();
+      const conflictRevision = hostConflictRevisionRef.current;
       setHostFailed(false);
       // F05 修复轮 2：每次请求都有应用层超时/取消；挂起超时同样消耗一次重试
       const controller = new AbortController();
@@ -896,10 +996,20 @@ export default function Board({
       void fetchConnectPayload<HostPayload>(controller.signal)
         .then(({ generation, payload }) => {
           clearRequest();
-          if (!alive) return;
+          if (!alive || pairingInvalidatedRef.current || !isPairingEpochCurrent(epochAtRequest))
+            return;
           // 403（payload=null）或 host 字段缺失/空串：本次不确认身份，进入重试
           if (payload === null || !isValidHostIdentity(payload.host)) {
             scheduleRetry(remaining);
+            return;
+          }
+          if (
+            conflictRevision !== hostConflictRevisionRef.current &&
+            (hostLoadedRef.current ||
+              (pendingHostDataRef.current !== null &&
+                pendingHostDataRef.current.hostId !== payload.host.hostId))
+          ) {
+            attempt(remaining);
             return;
           }
           applyConnectLanguage(payload, generation);
@@ -923,12 +1033,30 @@ export default function Board({
             rememberConfirmedHostId(null);
             onHostIdentityRef.current?.(null);
             persistFingerprintRef.current = null;
+            // C04：/host 已 200（设备已配对）但宿主身份缺失——必须让看板外壳
+            // 出现以显示 hostFailed 重试横幅；否则 App 停在 probing 转圈、PIN
+            // 表单也不可见，成为无出口死胡同。强身份仍未确认，写面继续由
+            // onHostIdentity(null) 与后端 hostId 门冻结。
+            notifyPairedOnce();
             setHostFailed(true);
             return;
           }
           // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
           // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
           onHostIdentityRef.current?.(fingerprint);
+          hostConflictRef.current = false;
+          // C06：新主机确认即清旧主机的保存失败提示（失败按 host 归属）。
+          setPrefsSaveError(false);
+          // C04：身份确认后消费等待中的快照（hostId 必须与本次确认一致；否则丢弃）。
+          const pendingHostData = pendingHostDataRef.current;
+          pendingHostDataRef.current = null;
+          if (pendingHostData !== null && pendingHostData.hostId === payload.host?.hostId) {
+            reconcileConfirmedArchives(pendingHostData);
+            commitData(pendingHostData, true);
+            // C04：暂存快照被消费也必须推进 paired——否则首帧先于 /host 时
+            // App 会停在 probing，直到 30s 对账 tick 才翻转。
+            notifyPairedOnce();
+          }
           // A→B 复核时旧 SSE 已被关闭；在已核对的新 host 上重新建立事件通道。
           startEventsRef.current?.();
           const loaded = loadBoardPreferences(fingerprint);
@@ -985,11 +1113,16 @@ export default function Board({
             // 早动作同样逐操作合并；即使另一标签页刚写过，也不得全量覆盖。
             if (hadEarlyActions && loaded.canPersist) {
               for (const operation of earlyWrites) {
+                // C06：早动作失败同样按保存发起时的 host 指纹归属。
                 void saveBoardPreferenceOperation(fingerprint, operation)
                   .then((saved) => {
-                    if (saved === null) setPrefsSaveError(true);
+                    if (persistFingerprintRef.current === fingerprint && saved === null) {
+                      setPrefsSaveError(true);
+                    }
                   })
-                  .catch(() => setPrefsSaveError(true));
+                  .catch(() => {
+                    if (persistFingerprintRef.current === fingerprint) setPrefsSaveError(true);
+                  });
               }
             }
           }
@@ -1008,7 +1141,7 @@ export default function Board({
       requestController?.abort();
       requestController = null;
     };
-  }, [hostRetryNonce]);
+  }, [hostRetryNonce, commitData, notifyPairedOnce, reconcileConfirmedArchives]);
 
   // R05：配对 cookie 在同一 origin 换宿主后仍可能有效。低频复核稳定 hostId；
   // 发现 A→B 时先关闭旧核对面板，再走既有 host 装载链，让 App 推进配对代际、
@@ -1017,25 +1150,56 @@ export default function Board({
     if (host === null) return;
     let alive = true;
     let inFlight = false;
+    let recheckPending = false;
     const revalidate = async () => {
-      if (inFlight) return;
+      if (inFlight) {
+        recheckPending = true;
+        return;
+      }
       inFlight = true;
       const epochAtStart = currentPairingEpoch();
+      const conflictRevision = hostConflictRevisionRef.current;
       try {
         const payload = await fetchHost();
-        if (!alive || !isPairingEpochCurrent(epochAtStart)) return;
+        if (
+          !alive ||
+          !isPairingEpochCurrent(epochAtStart) ||
+          conflictRevision !== hostConflictRevisionRef.current
+        )
+          return;
         if (payload === null || !isValidHostIdentity(payload.host)) return;
         const prevId = boardHostFingerprint(host);
         const nextId = boardHostFingerprint(payload.host);
         // **C04 / R05 相等性铁律**：只有「双方都已确认且相同」才算同一台主机。
         // `"" === ""` 永不判同机——两个未确认身份不能互相背书。
-        if (prevId !== "" && nextId === prevId) return;
+        if (prevId !== "" && nextId === prevId) {
+          pendingHostDataRef.current = null;
+          hostConflictRef.current = false;
+          return;
+        }
+        // 双方都未确认（旧后端无 hostId / 宿主 DB 故障）：不是换机；保持现有数据
+        // 与 SSE，不得每 30s 清板停流（旧后端兼容面）。
+        if (prevId === "" && nextId === "") return;
         // 同主机已确认 → 身份退化（宿主 DB 故障）：作废旧身份，不进换机重置链
         // （`onHostIdentity(null)` 自己会清）。
         if (prevId !== "" && nextId === "") {
+          stopEventsRef.current?.();
           onHostIdentityRef.current?.(null);
           rememberConfirmedHostId(null);
           persistFingerprintRef.current = null;
+          pendingHostDataRef.current = null;
+          pendingArchivesRef.current.clear();
+          activeArchiveTokensRef.current.clear();
+          dataRef.current = null;
+          dataRevisionRef.current += 1;
+          setData(null);
+          setPrefsSaveError(false);
+          // C06：身份退化按「重新装载偏好」处理；否则 /host 恢复成功后
+          // hostLoadedRef 仍为 true，persistFingerprint 永不再赋值，偏好从此
+          // 不再落盘（且不会显示失败）。
+          hostLoadedRef.current = false;
+          earlyPreferenceFieldsRef.current.clear();
+          earlyOpsRef.current = [];
           setHost(null);
           setHostRetryNonce((nonce) => nonce + 1);
           return;
@@ -1043,6 +1207,16 @@ export default function Board({
         // 已经拿到可信 B 载荷：立即推进 App 代际，不能等第二次 GET。
         stopEventsRef.current?.();
         onHostIdentityRef.current?.(nextId === "" ? null : nextId);
+        // C06：换机清空旧主机的偏好保存失败提示。
+        setPrefsSaveError(false);
+        // 只保留属于刚确认主机的暂存快照，旧主机事实不可带入。
+        if (pendingHostDataRef.current?.hostId !== payload.host?.hostId) {
+          pendingHostDataRef.current = null;
+        }
+        // C04：归档隐藏与在途归档 token 同属旧主机事实；不清会让 B 的同 id
+        // 卡片被隐藏，且 A 的在途 token 会阻止为 B 建立 SSE。
+        pendingArchivesRef.current.clear();
+        activeArchiveTokensRef.current.clear();
         dataRef.current = null;
         dataRevisionRef.current += 1;
         setData(null);
@@ -1058,11 +1232,18 @@ export default function Board({
         // 既有的看板数据通道继续工作；下一轮再核对，不把网络抖动误判成换绑。
       } finally {
         inFlight = false;
+        if (alive && recheckPending) {
+          recheckPending = false;
+          void revalidate();
+        }
       }
     };
+    // C04：未对齐快照/REST 到达时立即复核身份，而不是等 30s 轮询。
+    hostRecheckRef.current = () => void revalidate();
     const timer = setInterval(() => void revalidate(), RECONCILE_MS);
     return () => {
       alive = false;
+      hostRecheckRef.current = null;
       clearInterval(timer);
     };
   }, [host, setCreateActive]);
@@ -1227,9 +1408,11 @@ export default function Board({
   const accent = currentAccent();
   // chips 选中/未选中的两态类（全部钮与工具钮共用同一套口径）
   const chipCls = (on: boolean) =>
-    on
-      ? "shrink-0 rounded-full bg-[var(--btnp)] px-3 py-1 text-xs font-medium text-[var(--btnpt)]"
-      : "shrink-0 rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 py-1 text-xs text-[var(--mut)]";
+    `inline-flex min-h-8 shrink-0 items-center rounded-full px-3 text-xs ${
+      on
+        ? "bg-[var(--btnp)] font-medium text-[var(--btnpt)]"
+        : "border border-[var(--cb)] bg-[var(--cbg)] text-[var(--mut)]"
+    }`;
   // 过滤后无卡但总量不为 0 时，提示归因于过滤条件而非"真的没会话"
   const filteredOut = data !== null && data.totalCount > 0 && filteredSessions.length === 0;
 
@@ -1378,7 +1561,7 @@ export default function Board({
         data-session-key={boardSessionKey(s)}
         data-selected={selected ? "true" : "false"}
         onClick={onOpenSession ? () => onOpenSession(s) : undefined}
-        className={`relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
+        className={`board-full-card relative overflow-hidden rounded-[var(--rr)] border bg-[var(--cbg)] p-3 ${
           accent === "edge" ? "pl-4" : ""
         } ${onOpenSession ? "cursor-pointer" : ""}`}
         style={{
@@ -1425,11 +1608,14 @@ export default function Board({
           aria-current={selected ? "page" : undefined}
           className={`block w-full text-left ${onOpenSession ? "cursor-pointer" : ""}`}
         >
-          {/* 右上角置顶+关闭两个动作：常规 2×32px，触屏 2×44px+2px gap=90px。
-              首行/标题/预览三行在 coarse 指针下都留 92px 右内边距，避免文字钻到按钮下 */}
-          <span className="flex items-center gap-2 pr-[4.5rem] [@media(pointer:coarse)]:pr-[5.75rem]">
+          {/* 首行给右上角置顶/关闭按钮留位，触屏保留 44px 命中区。 */}
+          <span className="board-full-card-meta flex items-center gap-2 pr-[4.5rem] [@media(pointer:coarse)]:pr-[5.75rem]">
             {/* 桌面组件但零 Tauri 依赖，移动 bundle 可直接 import（控制者裁决） */}
-            <ToolIcon toolId={s.agentType} size={18} className="shrink-0" />
+            <ToolIcon
+              toolId={s.agentType}
+              size={18}
+              className="board-full-card-tool-icon shrink-0"
+            />
             <span className="shrink-0 text-sm font-semibold">
               {i18n.t(TOOL_LABEL_KEYS[s.agentType])}
             </span>
@@ -1440,19 +1626,19 @@ export default function Board({
           </span>
           {/* 副行（P8c 定稿）：标题+最新消息预览（现有数据重新排布，无新 API） */}
           <span
-            className="mt-1 block truncate text-sm font-semibold [@media(pointer:coarse)]:pr-[5.75rem]"
+            className="board-full-card-detail mt-1 block truncate text-sm font-semibold [@media(pointer:coarse)]:pr-[5.75rem]"
             title={title}
           >
             {title}
           </span>
           {s.lastMessage && (
-            <span className="mt-0.5 block truncate text-xs text-[var(--mut)] [@media(pointer:coarse)]:pr-[5.75rem]">
+            <span className="board-full-card-detail mt-0.5 block truncate text-xs text-[var(--mut)] [@media(pointer:coarse)]:pr-[5.75rem]">
               {s.lastMessage}
             </span>
           )}
           {renderStatusBadge(s)}
         </button>
-        <span className="absolute top-2 right-2 flex items-center gap-0.5">
+        <span className="board-full-card-actions absolute top-2 right-2 flex items-center gap-0.5">
           {renderPinAction(s)}
           {renderCloseAction(s)}
         </span>
@@ -1768,124 +1954,109 @@ export default function Board({
       data-compact-header={compactHeader ? "true" : "false"}
       className="surface-board min-h-screen px-4 py-4 [font-family:var(--font-ui)] text-[var(--tx)]"
     >
-      {/* 品牌行（P8a+P8b 常驻改）：logo + Tuvis 常驻（不随 host 拉取成败进退）；
-          版本号与本机名仍依赖 host，未拉到时静默隐藏。
-          logo 双份随主题切换（亮色用浅底版、暗色用深底版，dark: 变体与全站约定一致） */}
-      <header className="flex items-center gap-2 pt-4 pb-2">
-        <img src={logoLight} alt="" className="h-7 w-7 rounded-lg dark:hidden" />
-        <img src={logoDark} alt="" className="hidden h-7 w-7 rounded-lg dark:block" />
-        <span className="text-lg font-bold">Tuvis</span>
+      {/* C11：手机首页唯一一排顶栏——兔维斯标识 + Tuvis + 新建/历史/音量/皮肤/
+          文字大小 + 齿轮。不再有独立品牌区或「会话看板」标题；音量/皮肤/文字在
+          容器过窄（compactHeader）时收进齿轮（远程设置页）。 */}
+      <header className="flex items-center gap-1.5 pt-3 pb-2">
+        <img src={logoLight} alt="" className="h-7 w-7 shrink-0 rounded-lg dark:hidden" />
+        <img src={logoDark} alt="" className="hidden h-7 w-7 shrink-0 rounded-lg dark:block" />
+        <span className="shrink-0 text-lg font-bold">Tuvis</span>
         {!compactHeader && host && (
           <>
-            <span className="font-mono text-xs text-[var(--mut)]">v{host.version}</span>
-            <span className="ml-auto text-sm">{host.name}</span>
+            <span className="hidden shrink-0 font-mono text-xs text-[var(--mut)] min-[560px]:inline">
+              v{host.version}
+            </span>
+            <span className="hidden min-w-0 truncate text-sm text-[var(--mut)] min-[560px]:inline">
+              {host.name}
+            </span>
           </>
         )}
-      </header>
-      {/* 标题行右端常驻 P8f 主题切换 + 提示音开关（不随 host 拉取成败进退）：
-          图标 + 可达名描述「点下去切到什么」，aria-label 供测试与无障碍精确定位。
-          栏宽 < 480 时收为紧凑页头：标题单行、隐藏计数；新建/历史在桌面窄栏
-          保留短名称，窄视口才只留图标。声音/主题/语言三个图标保持可达。 */}
-      <header
-        className={
-          compactHeader
-            ? "mb-2 flex items-center justify-between gap-2"
-            : "mb-3 flex items-baseline justify-between"
-        }
-      >
-        <h1
-          className={
-            compactHeader
-              ? "min-w-0 truncate text-base font-semibold whitespace-nowrap text-[var(--tx)]"
-              : "text-lg font-semibold text-[var(--tx)]"
-          }
+        {!compactHeader && (
+          <span className="hidden shrink-0 text-xs text-[var(--mut)] sm:inline">
+            {data
+              ? i18n.t("mobile.board.sessionCount", { count: data.totalCount })
+              : i18n.t("mobile.board.loading")}
+          </span>
+        )}
+        <span
+          className={`ml-auto flex shrink-0 items-center ${compactHeader ? "gap-1" : "gap-1.5"}`}
         >
-          {i18n.t("mobile.board.title")}
-        </h1>
-        <span className={`flex shrink-0 items-center ${compactHeader ? "gap-1" : "gap-2"}`}>
-          {compactHeader ? (
-            <>
-              <button
-                type="button"
-                data-testid="create-open"
-                onClick={() => setCreateOpen(true)}
-                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-                aria-label={i18n.t("mobile.board.createAria")}
-                title={i18n.t("mobile.board.createAria")}
-              >
-                <Plus size={15} aria-hidden="true" className="min-[480px]:hidden" />
-                <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.create")}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="history-open"
-                onClick={onOpenHistory}
-                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-                aria-label={i18n.t("mobile.board.historyAria")}
-                title={i18n.t("mobile.board.historyAria")}
-              >
-                <Archive size={15} aria-hidden="true" className="min-[480px]:hidden" />
-                <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.history")}</span>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                data-testid="create-open"
-                onClick={() => setCreateOpen(true)}
-                className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-                aria-label={i18n.t("mobile.board.createAria")}
-              >
-                {i18n.t("mobile.board.create")}
-              </button>
-              <button
-                type="button"
-                data-testid="history-open"
-                onClick={onOpenHistory}
-                className="rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-2.5 py-1 text-xs text-[var(--mut)]"
-                aria-label={i18n.t("mobile.board.historyAria")}
-              >
-                {i18n.t("mobile.board.history")}
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            data-testid="create-open"
+            onClick={() => setCreateOpen(true)}
+            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            aria-label={i18n.t("mobile.board.createAria")}
+            title={i18n.t("mobile.board.createAria")}
+          >
+            <Plus size={15} aria-hidden="true" className="min-[480px]:hidden" />
+            <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.create")}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="history-open"
+            onClick={onOpenHistory}
+            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            aria-label={i18n.t("mobile.board.historyAria")}
+            title={i18n.t("mobile.board.historyAria")}
+          >
+            <Archive size={15} aria-hidden="true" className="min-[480px]:hidden" />
+            <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.history")}</span>
+          </button>
           {!compactHeader && (
-            <span className="hidden text-xs text-[var(--mut)] sm:inline">
-              {data
-                ? i18n.t("mobile.board.sessionCount", { count: data.totalCount })
-                : i18n.t("mobile.board.loading")}
-            </span>
+            <>
+              <button
+                type="button"
+                data-testid="sound-toggle"
+                onClick={() => {
+                  toggleSoundEnabled();
+                }}
+                aria-label={i18n.t(
+                  soundOn ? "mobile.board.soundOnAria" : "mobile.board.soundOffAria"
+                )}
+                aria-pressed={soundOn}
+                title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
+                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+              >
+                {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+              </button>
+              <button
+                type="button"
+                data-testid="theme-toggle"
+                onClick={() => {
+                  toggleTheme();
+                }}
+                aria-label={i18n.t(
+                  theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
+                )}
+                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+              >
+                {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+              </button>
+              <button
+                type="button"
+                data-testid="font-scale-quick"
+                onClick={() => {
+                  const index = REMOTE_FONT_SCALES.indexOf(remotePreferences.fontScale);
+                  const next =
+                    REMOTE_FONT_SCALES[(index + 1) % REMOTE_FONT_SCALES.length] ??
+                    REMOTE_FONT_SCALES[0];
+                  updateRemotePreferences({ fontScale: next });
+                }}
+                aria-label={i18n.t("mobile.detail.fontScale")}
+                title={`${i18n.t("mobile.detail.fontScale")} · ${Math.round(
+                  remotePreferences.fontScale * 100
+                )}%`}
+                className="flex items-center gap-0.5 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+              >
+                <Type size={14} aria-hidden="true" />
+                <span aria-hidden="true" className="text-[10px] leading-none font-medium">
+                  {Math.round(remotePreferences.fontScale * 100)}
+                </span>
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            data-testid="sound-toggle"
-            onClick={() => {
-              toggleSoundEnabled();
-            }}
-            aria-label={i18n.t(soundOn ? "mobile.board.soundOnAria" : "mobile.board.soundOffAria")}
-            aria-pressed={soundOn}
-            title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-          >
-            {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
-          </button>
-          <button
-            type="button"
-            data-testid="theme-toggle"
-            onClick={() => {
-              toggleTheme();
-            }}
-            aria-label={i18n.t(
-              theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
-            )}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-          >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
-          {/* 语言切换（三终端语言自适应 M4 / U4）：换肤图标旁、与同排图标按钮同构
-              （同壳类 + size 14 图标），短码展示当前语言（ZH/EN 自指豁免，见 state 注）；
-              二值切换无三态（U6）。data-testid 供测试精确定位 */}
+          {/* 语言沿用现有入口（低频项不并入齿轮——远程设置页没有语言控件）。 */}
           <button
             type="button"
             data-testid="language-toggle"
@@ -1895,10 +2066,76 @@ export default function Board({
             className="flex items-center gap-1 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
           >
             <Languages size={14} />
-            <span aria-hidden="true" className="text-[10px] leading-none font-medium">
+            <span
+              aria-hidden="true"
+              className={`text-[10px] leading-none font-medium ${compactHeader ? "hidden" : ""}`}
+            >
               {lang === "zh" ? "ZH" : "EN"}
             </span>
           </button>
+          {/* 齿轮：窄容器下音量/皮肤/文字都收进这里（远程设置页有同源控件）；
+              另有「切换布局」直达（已选过会话后回到仅看板时仍可改回其他组合）。 */}
+          <div className="relative">
+            <button
+              type="button"
+              ref={(element) => {
+                settingsMenuTriggerRef.current = element;
+                if (settingsTriggerRef) settingsTriggerRef.current = element;
+              }}
+              data-testid="board-settings-menu"
+              aria-label={i18n.t("mobile.workspace.settingsMenuAria")}
+              aria-haspopup="dialog"
+              aria-expanded={settingsMenuOpen}
+              title={i18n.t("mobile.workspace.settingsMenuAria")}
+              onClick={() => setSettingsMenuOpen((open) => !open)}
+              className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            >
+              <Settings size={15} aria-hidden="true" />
+            </button>
+            {settingsMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  aria-hidden="true"
+                  onClick={() => setSettingsMenuOpen(false)}
+                />
+                <div
+                  data-testid="board-settings-menu-panel"
+                  role="dialog"
+                  aria-modal="false"
+                  aria-label={i18n.t("mobile.workspace.settingsMenuAria")}
+                  className="absolute top-full right-0 z-50 mt-1 w-44 rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
+                >
+                  {onOpenLayout && (
+                    <button
+                      type="button"
+                      data-testid="board-layout-entry"
+                      onClick={() => {
+                        setSettingsMenuOpen(false);
+                        onOpenLayout();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                    >
+                      {i18n.t("mobile.workspace.layoutEntry")}
+                    </button>
+                  )}
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      data-testid="board-settings-open"
+                      onClick={() => {
+                        setSettingsMenuOpen(false);
+                        onOpenSettings(settingsMenuTriggerRef.current);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                    >
+                      {i18n.t("mobile.remoteSettings.open")}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </span>
       </header>
 
@@ -1995,7 +2232,7 @@ export default function Board({
           <button
             type="button"
             onClick={() => setChipsExpanded((v) => !v)}
-            className="shrink-0 rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 py-1 text-xs text-[var(--mut)]"
+            className="inline-flex min-h-8 shrink-0 items-center rounded-full border border-[var(--cb)] bg-[var(--cbg)] px-3 text-xs text-[var(--mut)]"
           >
             {chipsExpanded ? i18n.t("mobile.board.collapse") : i18n.t("mobile.board.expand")}
           </button>
@@ -2059,6 +2296,7 @@ export default function Board({
       {(createOpen || createActive) && (
         <div hidden={!createOpen}>
           <CreateSessionSheet
+            visible={createOpen}
             enabledTools={enabledTools}
             installedTools={installedTools}
             boardSessions={data?.sessions ?? []}

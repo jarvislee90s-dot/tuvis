@@ -248,6 +248,7 @@ interface CreateSessionSheetProps {
   /** 创建动作开始后通知 Board 只隐藏不卸载；显式回表单才结束持有。 */
   onActivityChange?: (active: boolean) => void;
   onClose: () => void;
+  visible?: boolean;
 }
 
 export default function CreateSessionSheet({
@@ -259,6 +260,7 @@ export default function CreateSessionSheet({
   onOpenSession,
   onActivityChange,
   onClose,
+  visible = true,
 }: CreateSessionSheetProps) {
   // ---- 步骤（填写 / 核对）：进度态由 taskId !== null 判定，不占 step ----
   const [step, setStep] = useState<CreateStep>("form");
@@ -286,10 +288,16 @@ export default function CreateSessionSheet({
   const [taskId, setTaskId] = useState<number | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [resolvedRequestId, setResolvedRequestId] = useState<string | null>(null);
+  /** C05：跟踪中曾被用户关闭 Sheet（主动离场）。此后终态只结算原请求，不再抢导航
+   *  ——包括用户稍后重开查看时（重开只展示真实状态与手动入口）。新一轮创建或
+   *  显式回表单时复位。 */
+  const [dismissedWhileTracking, setDismissedWhileTracking] = useState(false);
   const [receiptYellow, setReceiptYellow] = useState(false); // 回执 hasActiveSession 黄字
   const [phase, setPhase] = useState<string | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  /** C05：宿主规范化实际目录（status 回传）；用于 done 后按真实路径上板。 */
+  const [hostPath, setHostPath] = useState<string | null>(null);
   const [noTask, setNoTask] = useState(false);
   // 设备失效（评审修复④）：进度轮询/提交遇 403 = 设备 cookie 已判废——停拍并
   // 如实告知重新配对（此前只依赖 Board 通道判废，面板内无反馈）
@@ -318,7 +326,7 @@ export default function CreateSessionSheet({
   // 通过 ref 调用避免每次父更新都重装监听器或把焦点抢回初始控件。
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog) return;
+    if (!visible || !dialog) return;
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusableElements = () =>
@@ -364,7 +372,14 @@ export default function CreateSessionSheet({
       document.removeEventListener("keydown", onKeyDown, true);
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     };
-  }, []);
+  }, [visible]);
+
+  useEffect(() => {
+    // C05：仅「已发出原请求、正在跟踪」期间被关闭才记为主动离场。
+    // 表单/核对页关闭（requestId=null）不算——Board 会直接卸载 Sheet。
+    if (visible || requestId === null) return;
+    setDismissedWhileTracking(true);
+  }, [visible, requestId]);
 
   const effectivePath = manualMode ? manualPath.trim() : selectedPath;
   // 表单黄字数据源：仅候选路径有 activeTools；手填路径无数据 → 不显示（计划权威）
@@ -389,6 +404,8 @@ export default function CreateSessionSheet({
   const reviewHostName = hostName?.trim()
     ? hostName.trim()
     : i18n.t("mobile.create.reviewHostUnknown");
+  /** C05：done 但结果自报待核对——文案层也不得承诺「自动打开」。 */
+  const uncertainDone = phase === "done" && acceptanceUnknown;
 
   // 挂载拉目录候选（days=7 计划权威）。失败口径：403（null）/网络异常/非 2xx
   // 一律静默降级为手填 + 灰字提示，不阻塞表单（fetchCreateProjects 文档约定）
@@ -475,6 +492,8 @@ export default function CreateSessionSheet({
     const originalRequestId = newActionId();
     setRequestId(originalRequestId);
     setResolvedRequestId(null);
+    // 新请求 = 新跟踪生命周期：清掉上一轮的「跟踪中关闭过」标记
+    setDismissedWhileTracking(false);
     startedAtRef.current = Date.now();
     onActivityChange?.(true);
     setSubmitting(true);
@@ -532,6 +551,7 @@ export default function CreateSessionSheet({
       setPhase(null);
       setDetail(null);
       setSessionId(null);
+      setHostPath(null);
       setNoTask(false);
       setWaitHint(false);
       setStalledHint(false);
@@ -615,6 +635,7 @@ export default function CreateSessionSheet({
           setPhase(r.phase);
           setDetail(r.detail);
           setSessionId(r.sessionId);
+          setHostPath(r.hostPath ?? null);
           if (r.phase === "done" || r.phase === "failed") scheduleNext = false;
         }
       } catch (e) {
@@ -647,29 +668,47 @@ export default function CreateSessionSheet({
   // 字段、不拿同名旧项顶替。快照未到时等 Board 的 SSE/轮询推进，至多 WAIT_BOARD_MS
   useEffect(() => {
     if (
+      !visible ||
       phase !== "done" ||
       sessionId === null ||
+      // C05：跟踪期间用户已主动关闭过面板 → 迟到 done 只结算原请求，不再抢导航；
+      // 重开也按原请求查看（手动入口），不把用户从当前位置带走。
+      dismissedWhileTracking ||
+      // C05：状态回执自报「结果待核对」（uncertain）或仍处受理未知时，即使相位是
+      // done 也不得自动导航——待核对只能由用户手动回看板确认，不能把未知当完成。
+      acceptanceUnknown ||
       resolvedRequestId !== requestId ||
       navigatedRef.current
     )
       return;
-    const hit = boardSessions.find(
-      (s) =>
-        s.agentType === tool &&
-        s.id === sessionId &&
-        normalizeProjectPath(s.projectPath) === normalizeProjectPath(reviewPath)
-    );
+    const hit = boardSessions.find((s) => {
+      if (s.agentType !== tool || s.id !== sessionId) return false;
+      // C05：原提交路径与宿主规范化实际路径都接受——Windows 别名/junction 下二者
+      // 可能不同（分隔符/尾斜杠形态经 normalizeProjectPath 归并；大小写差异不折叠，
+      // 宁可不上板交用户手动核对，也不猜）。done 是后端已验证归属，不能仅因路径
+      // 形态差异拒绝上板。
+      const expected = new Set(
+        [reviewPath, hostPath ?? ""]
+          .map((path) => normalizeProjectPath(path))
+          .filter((path) => path !== "")
+      );
+      return expected.has(normalizeProjectPath(s.projectPath));
+    });
     if (!hit) return;
     navigatedRef.current = true;
     onActivityChange?.(false);
     onOpenSession?.(hit);
     onClose();
   }, [
+    visible,
     phase,
     sessionId,
     boardSessions,
     tool,
     reviewPath,
+    hostPath,
+    acceptanceUnknown,
+    dismissedWhileTracking,
     onActivityChange,
     onOpenSession,
     onClose,
@@ -697,12 +736,14 @@ export default function CreateSessionSheet({
       setPhase(null);
       setDetail(null);
       setSessionId(null);
+      setHostPath(null);
       setNoTask(false);
       setWaitHint(false);
       setStalledHint(false);
       setDeviceInvalid(false);
       setAcceptanceUnknown(false);
       setReceiptYellow(false);
+      setDismissedWhileTracking(false);
       if (msg !== undefined) {
         setFormError(null);
         setNotice(msg);
@@ -1199,6 +1240,21 @@ export default function CreateSessionSheet({
               )}
               {sessionId === null ? (
                 <p className="text-sm text-[var(--mut)]">
+                  {i18n.t("mobile.create.createdGoBoard")}
+                </p>
+              ) : uncertainDone ? (
+                // C05：done 但回执自报 uncertain（结果待核对）→ 不承诺自动打开，
+                // 如实说明需手动到看板核对
+                <p
+                  data-testid="create-uncertain-done-hint"
+                  className="text-sm text-amber-600 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.create.uncertainDoneHint")}
+                </p>
+              ) : dismissedWhileTracking ? (
+                // C05：跟踪期间主动关闭过面板 → 重开只按原请求查看结果，不承诺
+                // 自动打开（迟到的 done 不再抢导航），如实指向看板手动进入
+                <p data-testid="create-dismissed-hint" className="text-sm text-[var(--mut)]">
                   {i18n.t("mobile.create.createdGoBoard")}
                 </p>
               ) : waitHint ? (

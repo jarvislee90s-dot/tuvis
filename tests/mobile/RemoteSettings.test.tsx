@@ -13,6 +13,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
+import { resetConfirmedHostIdForTests } from "@/mobile/api";
+import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import RemoteSettings from "@/mobile/RemoteSettings";
 import {
   applyInitialTheme,
@@ -93,6 +95,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "light",
       fontScale: 1,
       sound: false,
+      attachmentEntry: true,
     });
 
     // 首次写入落成完整记录（含迁移来的另外两项）
@@ -102,6 +105,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
 
     // 新记录存在后，旧 key 的外部变化不再影响读取（权威性锁定）
@@ -112,6 +116,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
   });
 
@@ -125,6 +130,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
 
     setRemotePreferencesScope("https://host-b.example");
@@ -134,6 +140,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
 
     setRemotePreferencesScope("https://scope-a.example");
@@ -141,6 +148,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
   });
 
@@ -154,6 +162,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
     updateRemotePreferences({ theme: "dark", fontScale: 0.5, sound: true });
 
@@ -180,6 +189,7 @@ describe("T07 远程本地偏好记录", () => {
       theme: "dark",
       fontScale: 1,
       sound: true,
+      attachmentEntry: true,
     });
 
     const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
@@ -278,6 +288,7 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
       theme: "light",
       fontScale: 1.25,
       sound: false,
+      attachmentEntry: true,
     });
 
     // 主机写调用 / 网络请求均为 0：手机不改 desktop remote_ui_config
@@ -298,6 +309,7 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
       theme: "light",
       fontScale: 0.75,
       sound: false,
+      attachmentEntry: true,
     });
     first.unmount();
 
@@ -420,7 +432,12 @@ function sessionFixture(): Session {
 }
 
 function sessionsPayload(): SessionsResponse {
-  return { sessions: [sessionFixture()], totalCount: 1, waitingCount: 0 };
+  return {
+    hostId: "board-test-host",
+    sessions: [sessionFixture()],
+    totalCount: 1,
+    waitingCount: 0,
+  };
 }
 
 function installSse(snapshot: SessionsResponse) {
@@ -460,10 +477,11 @@ function installAppFetch(counters: AppFetchCounters) {
       if (url.pathname.endsWith("/m/api/v1/sessions")) {
         return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (url.pathname.endsWith("/session-messages/guarded")) {
         counters.messageReads += 1;
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             messages: [
               {
                 seq: 0,
@@ -479,9 +497,10 @@ function installAppFetch(counters: AppFetchCounters) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (url.pathname.endsWith("/session-files/guarded")) {
         return new Response(
           JSON.stringify({
+            hostId: "board-test-host",
             files: [
               { path: "/tmp/proj-a/readme.md", lastSeq: 1, lastTs: 1000, hits: 1, modified: true },
             ],
@@ -530,10 +549,119 @@ function openSession() {
   fireEvent.click(card as HTMLLIElement);
 }
 
+/** C11：设置入口随场景而变——有对话顶栏时在 ⋯（conversation-more）菜单里；
+ *  仅看板（无 App 顶栏）时在看板齿轮菜单里。 */
 async function openSettings() {
-  fireEvent.click(screen.getByTestId("settings-open"));
+  if (screen.queryByTestId("conversation-more") !== null) {
+    // 菜单可能已被前序步骤打开：只在入口不在场时才点 ⋯
+    if (screen.queryByTestId("settings-open") === null) {
+      fireEvent.click(screen.getByTestId("conversation-more"));
+    }
+    fireEvent.click(screen.getByTestId("settings-open"));
+  } else {
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
+    fireEvent.click(screen.getByTestId("board-settings-open"));
+  }
   expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
 }
+
+describe("C11 主机事件连续发生时的焦点", () => {
+  beforeEach(() => {
+    resetPairingEpochForTests();
+    resetConfirmedHostIdForTests();
+  });
+
+  it("换机关闭设置回焦齿轮后，当前代际 403 将焦点移到配对标题", async () => {
+    let hostId = "host-a";
+    let forbidden = false;
+    const snapshot = () => ({
+      ...sessionsPayload(),
+      hostId,
+      sessions: [{ ...sessionFixture(), form: "app" as const }],
+    });
+    class HostEvents extends MockEventSource {
+      constructor(url: string) {
+        super(url);
+        setTimeout(() => this.emit("snapshot", snapshot()), 0);
+      }
+    }
+    vi.stubGlobal("EventSource", HostEvents);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/m/api/v1/host")) {
+          return new Response(
+            JSON.stringify({
+              host: { hostId, name: hostId, platform: "macos", version: "0.4.1" },
+              enabledTools: ["claude"],
+              installedTools: ["claude"],
+            })
+          );
+        }
+        if (path.endsWith("/m/api/v1/sessions")) {
+          return forbidden
+            ? new Response("{}", { status: 403 })
+            : new Response(JSON.stringify(snapshot()));
+        }
+        if (path.endsWith("/session-hide/guarded"))
+          return new Response(JSON.stringify({ ok: true }));
+        return new Response("{}", { status: 404 });
+      })
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<App />);
+    await screen.findByText("proj-a");
+    await screen.findByText("host-a");
+    await openSettings();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("remote-settings-back"))
+    );
+
+    hostId = "host-b";
+    await act(async () => MockEventSource.latest().emit("snapshot", snapshot()));
+    await screen.findByText("host-b");
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("board-settings-menu"))
+    );
+
+    forbidden = true;
+    fireEvent.click(screen.getByTestId("card-close-sess-a"));
+    expect(await screen.findByTestId("pin-input")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+  });
+
+  it("首次配对探测返回 403 时不抢占已有焦点", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", MockEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        return new Response("{}", { status: path.endsWith("/m/api/v1/sessions") ? 403 : 404 });
+      })
+    );
+    try {
+      render(
+        <>
+          <button type="button">已有焦点</button>
+          <App />
+        </>
+      );
+      const existingFocus = screen.getByRole("button", { name: "已有焦点" });
+      existingFocus.focus();
+      expect(document.activeElement).toBe(existingFocus);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(screen.getByTestId("pin-input")).toBeTruthy();
+      expect(document.activeElement).toBe(existingFocus);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("T07 App 集成：设置页面层", () => {
   it("关闭设置后恢复同一会话、草稿、滚动、文件筛选与预览目标；Board 常驻未卸载", async () => {
@@ -633,9 +761,12 @@ describe("T07 App 集成：设置页面层", () => {
     render(<App />);
 
     expect(await screen.findByText("proj-a")).toBeTruthy();
-    const trigger = screen.getByTestId("settings-open") as HTMLButtonElement;
-    trigger.focus();
-    fireEvent.click(trigger);
+    // C11：仅看板无 App 顶栏，设置入口在看板齿轮菜单里
+    expect(screen.queryByTestId("workspace-bar")).toBeNull();
+    const gear = screen.getByTestId("board-settings-menu") as HTMLButtonElement;
+    gear.focus();
+    fireEvent.click(gear);
+    fireEvent.click(screen.getByTestId("board-settings-open"));
 
     const page = await screen.findByTestId("remote-settings-page");
     await waitFor(() =>
@@ -648,7 +779,86 @@ describe("T07 App 集成：设置页面层", () => {
     fireEvent.click(screen.getByTestId("remote-settings-back"));
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
     expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(false);
-    expect(document.activeElement).toBe(trigger);
+    // 触发它的菜单项已随菜单卸载；焦点归位由下方回归用例验证
+    expect(screen.queryByTestId("board-settings-open")).toBeNull();
+  });
+
+  it("看板齿轮进设置后返回，焦点应回到仍挂载的齿轮按钮", async () => {
+    const counters: AppFetchCounters = { messageReads: 0 };
+    installSse(sessionsPayload());
+    installAppFetch(counters);
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    await openSettings();
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByTestId("board-settings-menu"));
+  });
+
+  it("看板入口在缩窗后隐藏时，关闭设置将焦点转到可见会话菜单", async () => {
+    class ControlledResizeObserver {
+      static instances: ControlledResizeObserver[] = [];
+      constructor(private readonly callback: ResizeObserverCallback) {
+        ControlledResizeObserver.instances.push(this);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      trigger(width: number) {
+        this.callback(
+          [{ contentRect: { width } } as ResizeObserverEntry],
+          this as unknown as ResizeObserver
+        );
+      }
+    }
+    const resize = (width: number) => {
+      act(() => {
+        for (const observer of ControlledResizeObserver.instances) observer.trigger(width);
+      });
+    };
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    installSse(sessionsPayload());
+    installAppFetch({ messageReads: 0 });
+    render(<App />);
+
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession();
+    expect(await screen.findByText("A 消息")).toBeTruthy();
+    resize(1300);
+    expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "abc");
+    const gear = screen.getByTestId("board-settings-menu") as HTMLButtonElement;
+    const nativeFocus = gear.focus.bind(gear);
+    // jsdom 不阻止 hidden 祖先内的元素获取焦点，模拟浏览器的实际行为。
+    vi.spyOn(gear, "focus").mockImplementation(() => {
+      if (!gear.closest("[hidden]")) nativeFocus();
+    });
+    fireEvent.click(gear);
+    fireEvent.click(screen.getByTestId("board-settings-open"));
+    expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
+    resize(1000);
+    expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "bc");
+    expect(screen.getByTestId("workspace-pane-a")).toHaveAttribute("hidden");
+    expect(gear.isConnected).toBe(true);
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByTestId("conversation-more"));
+  });
+
+  it("会话菜单进入设置后返回，焦点回到会话菜单按钮", async () => {
+    installSse(sessionsPayload());
+    installAppFetch({ messageReads: 0 });
+    render(<App />);
+
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    openSession();
+    expect(await screen.findByText("A 消息")).toBeTruthy();
+    const more = screen.getByTestId("conversation-more");
+    fireEvent.click(more);
+    fireEvent.click(screen.getByTestId("settings-open"));
+    expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
+    await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
+    expect(document.activeElement).toBe(more);
   });
 
   it("设置选中字号与详情快捷字号共用同一偏好（双向即时）", async () => {
@@ -668,6 +878,8 @@ describe("T07 App 集成：设置页面层", () => {
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
 
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
+    // C11：快捷字号在对话顶栏 ⋯ 菜单里
+    fireEvent.click(screen.getByTestId("conversation-more"));
     const quick = screen.getByTestId("font-scale-select") as HTMLSelectElement;
     expect(quick.value).toBe("1.25");
 
@@ -733,5 +945,63 @@ describe("T07 App 集成：设置页面层", () => {
     fireEvent.click(screen.getByTestId("layout-control"));
     fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+  });
+});
+
+// ============================================================
+// C11：附件入口偏好（attachment-pref-toggle）
+// ============================================================
+
+describe("C11 附件入口偏好开关", () => {
+  it("attachment-pref-toggle 默认开启（aria-pressed=true），attachmentEntry 默认 true", () => {
+    expect(currentRemotePreferences().attachmentEntry).toBe(true);
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("点击关闭 → aria-pressed=false 并落到当前 host scope 的记录；再点回 true", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const toggle = () => screen.getByTestId("attachment-pref-toggle");
+    const stored = () =>
+      JSON.parse(localStorage.getItem(remotePreferencesKey("https://scope-a.example")) ?? "null");
+
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(stored()).toMatchObject({ version: 1, attachmentEntry: false });
+    expect(currentRemotePreferences().attachmentEntry).toBe(false);
+
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(stored()).toMatchObject({ attachmentEntry: true });
+  });
+
+  it("开关按配对主机隔离：A 关闭不影响 B；切回 A 仍为关闭", () => {
+    updateRemotePreferences({ attachmentEntry: false });
+    setRemotePreferencesScope("https://host-b.example");
+    expect(currentRemotePreferences().attachmentEntry).toBe(true);
+    setRemotePreferencesScope("https://scope-a.example");
+    expect(currentRemotePreferences().attachmentEntry).toBe(false);
+  });
+
+  it("v1 旧记录缺 attachmentEntry 字段时按 true 解析", () => {
+    localStorage.setItem(
+      remotePreferencesKey(),
+      JSON.stringify({ version: 1, theme: "light", fontScale: 1.25, sound: false })
+    );
+    expect(currentRemotePreferences()).toEqual({
+      version: 1,
+      theme: "light",
+      fontScale: 1.25,
+      sound: false,
+      attachmentEntry: true,
+    });
+  });
+
+  it("附件说明文案（mobile.composer.attachHint）在设置页常显，无需展开", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByText(/附件将保存到用户项目目录/)).toBeTruthy();
+    // 关闭开关后说明仍在（说明与开关状态无关）
+    fireEvent.click(screen.getByTestId("attachment-pref-toggle"));
+    expect(screen.getByText(/附件将保存到用户项目目录/)).toBeTruthy();
   });
 });

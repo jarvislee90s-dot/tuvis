@@ -129,18 +129,9 @@ export default function InteractiveCard({
   dataAttributes,
 }: InteractiveCardProps) {
   const t = TONES[tone];
-  return (
-    <div
-      data-testid={testId}
-      data-mode={mode}
-      data-tone={tone}
-      {...Object.fromEntries(
-        Object.entries(dataAttributes ?? {})
-          .filter(([, value]) => value !== undefined)
-          .map(([key, value]) => [`data-${key}`, value])
-      )}
-      className={`${animateEntry ? "card-slide-enter" : ""} shrink-0 px-3 py-2 ${t.box}`}
-    >
+  const question = tone === "question";
+  const body = (
+    <>
       {/* 状态色条头部：脉冲圆点 + 类型徽标（+ 可选附加）。计划卡标题为空时
           整个头部不渲染，避免只留一个无名圆点。 */}
       {title !== "" && (
@@ -157,8 +148,32 @@ export default function InteractiveCard({
       {children}
       {/* 动作区 */}
       {actions != null && <div className="mt-2">{actions}</div>}
-      {/* 底注 */}
-      {footer}
+    </>
+  );
+  return (
+    <div
+      data-testid={testId}
+      data-mode={mode}
+      data-tone={tone}
+      data-question-sheet-card={question || undefined}
+      {...Object.fromEntries(
+        Object.entries(dataAttributes ?? {})
+          .filter(([, value]) => value !== undefined)
+          .map(([key, value]) => [`data-${key}`, value])
+      )}
+      className={`${animateEntry ? "card-slide-enter" : ""} shrink-0 px-3 py-2 ${t.box}`}
+    >
+      {question ? (
+        <>
+          <div data-question-sheet-body>{body}</div>
+          {footer != null && <div data-question-sheet-actions>{footer}</div>}
+        </>
+      ) : (
+        <>
+          {body}
+          {footer}
+        </>
+      )}
     </div>
   );
 }

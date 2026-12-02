@@ -8,7 +8,15 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Toaster, toast } from "sonner";
-import { ArrowLeft, Check, ChevronDown, MessageSquare, PanelLeft, Settings } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  FoldVertical,
+  MessageSquare,
+  MoreHorizontal,
+  PanelLeft,
+} from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
 import { sessionIdentityKey } from "./board-logic";
@@ -17,18 +25,25 @@ import RemoteSettings from "./RemoteSettings";
 import SessionDetail, { type SessionDetailPresentation } from "./SessionDetail";
 import {
   EMPTY_WORKSPACE_STATE,
+  bindWorkspaceSend,
   createWorkspaceStore,
   workspaceKey,
   type WorkspacePatch,
-  type WorkspaceStore,
+  type WorkspacePendingSend,
 } from "./workspace-state";
+import type { PendingAttachment } from "./attachments";
 import {
+  REMOTE_FONT_SCALES,
   REMOTE_PREFERENCES_PENDING_SCOPE,
+  currentRemotePreferences,
   remotePreferencesHostScope,
   setRemotePreferencesScope,
+  subscribeRemotePreferences,
+  updateRemotePreferences,
 } from "./remote-preferences";
 import { applyRemoteTheme } from "./theme";
 import { advancePairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import { rememberConfirmedHostId } from "./api";
 import {
   layoutIncludes,
   layoutOptions,
@@ -134,8 +149,24 @@ export default function App() {
     fullscreenReturn: null,
   }));
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  /** C11：仅看板（layout a）时 App 顶栏隐藏，看板齿轮菜单可打开同一套布局组合。 */
+  const [boardLayoutMenuOpen, setBoardLayoutMenuOpen] = useState(false);
+  /** C11：对话顶栏 `⋯`（低频：字号 / 刷新 / 设置）。 */
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   /** T07：远程设置是工作区内的独立页面层（覆盖层，不卸载 Board / SessionDetail） */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** C11：对话顶栏两个直达快捷键——过程开关信号与刷新信号（自增触发）。 */
+  const [processToggleSignal, setProcessToggleSignal] = useState(0);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+  const [processControl, setProcessControl] = useState<{
+    available: boolean;
+    allCollapsed: boolean;
+  } | null>(null);
+  const remotePreferences = useSyncExternalStore(
+    subscribeRemotePreferences,
+    currentRemotePreferences,
+    currentRemotePreferences
+  );
   /** T06 修复：发送区阻断/失败/结果未知（由 SessionDetail 的 composer 上报） */
   const [conversationAttention, setConversationAttention] = useState(false);
   /** R08：创建请求跟踪归 App 所有，Sheet 开关/卸载不丢原请求；换主机立即作废。 */
@@ -145,6 +176,8 @@ export default function App() {
   const layoutTriggerRef = useRef<HTMLButtonElement>(null);
   /** T07：设置入口（关闭设置时焦点归位） */
   const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+  /** C11：`⋯` 触发钮——设置入口已收进菜单，关闭设置后焦点回到可用的 ⋯。 */
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
   /** ResizeObserver / window resize 回调读取最新选中态（回调本身保持稳定） */
   const selectedRef = useRef<Session | null>(selected);
   useEffect(() => {
@@ -157,11 +190,7 @@ export default function App() {
   // - 同一地址换绑另一台主机（name|platform 不同）绝不共享选中/草稿/预览；
   // - 主机身份未确认时 scope 落到 `unconfirmed`，不恢复任何已记录主机的状态；
   // - 配对失效由 handleUnpaired 直接换掉 store 实例，旧组件迟到写入只落旧 store。
-  const workspaceStoreRef = useRef<WorkspaceStore | null>(null);
-  if (workspaceStoreRef.current === null) {
-    workspaceStoreRef.current = createWorkspaceStore();
-  }
-  const workspaceStore = workspaceStoreRef.current;
+  const [workspaceStore, setWorkspaceStore] = useState(createWorkspaceStore);
   const workspaceScope = `${workspaceOrigin}|${hostIdentity ?? "unconfirmed"}`;
   const activeWorkspaceKey = selected === null ? null : workspaceKey(workspaceScope, selected);
   const subscribeWorkspace = useCallback(
@@ -202,6 +231,36 @@ export default function App() {
     (submittedVersion: number) => {
       if (activeWorkspaceKey === null) return;
       workspaceStore.clearDraftIfVersion(activeWorkspaceKey, submittedVersion);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
+  // C07：附件批次与未决 Codex 发送身份同样按「当前 key」绑定；旧组件卸载后的
+  // 迟到回调只会写它当时的 key，不会碰新会话的批次/动作。
+  const setWorkspaceAttachments = useCallback(
+    (value: PendingAttachment[] | ((prev: PendingAttachment[]) => PendingAttachment[])) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.setAttachments(activeWorkspaceKey, value);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
+  const clearSubmittedWorkspaceAttachments = useCallback(
+    (ids: readonly string[]) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.clearSubmittedAttachments(activeWorkspaceKey, ids);
+    },
+    [activeWorkspaceKey, workspaceStore]
+  );
+  const workspaceSendBinding = useMemo(
+    () =>
+      activeWorkspaceKey === null
+        ? undefined
+        : bindWorkspaceSend(workspaceStore, activeWorkspaceKey),
+    [activeWorkspaceKey, workspaceStore]
+  );
+  const setWorkspacePendingSend = useCallback(
+    (pending: WorkspacePendingSend | null) => {
+      if (activeWorkspaceKey === null) return;
+      workspaceStore.setPendingSend(activeWorkspaceKey, pending);
     },
     [activeWorkspaceKey, workspaceStore]
   );
@@ -280,7 +339,14 @@ export default function App() {
   }, []);
 
   /** T07：打开远程设置（先收起布局菜单，避免两层浮层叠加） / 返回工作区 */
-  const openSettings = useCallback(() => {
+  const settingsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const boardSettingsTriggerRef = useRef<HTMLButtonElement>(null);
+  const pairTitleRef = useRef<HTMLHeadingElement>(null);
+  const workspaceShellRef = useRef<HTMLDivElement>(null);
+  const focusPairAfterUnpairRef = useRef(false);
+  const settingsContextLostRef = useRef(false);
+  const openSettings = useCallback((returnFocus?: HTMLElement | null) => {
+    settingsReturnFocusRef.current = returnFocus ?? moreTriggerRef.current;
     setLayoutMenuOpen(false);
     setSettingsOpen(true);
   }, []);
@@ -294,9 +360,35 @@ export default function App() {
     }
     if (settingsWasOpenRef.current) {
       settingsWasOpenRef.current = false;
-      settingsTriggerRef.current?.focus();
+      const target = settingsReturnFocusRef.current;
+      settingsReturnFocusRef.current = null;
+      const candidates = settingsContextLostRef.current
+        ? [paired === false ? pairTitleRef.current : boardSettingsTriggerRef.current]
+        : [target, settingsTriggerRef.current, moreTriggerRef.current];
+      settingsContextLostRef.current = false;
+      for (const candidate of candidates) {
+        if (!candidate?.isConnected) continue;
+        candidate.focus();
+        if (document.activeElement === candidate) break;
+      }
     }
-  }, [settingsOpen]);
+  }, [settingsOpen, paired]);
+  useEffect(() => {
+    if (paired === false && focusPairAfterUnpairRef.current) {
+      focusPairAfterUnpairRef.current = false;
+      pairTitleRef.current?.focus();
+    }
+  }, [paired]);
+
+  // C11：`⋯` 菜单 Escape 关闭（点击外部由菜单遮罩承担）。
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [moreMenuOpen]);
 
   // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）；Escape 焦点归位
   useEffect(() => {
@@ -471,6 +563,7 @@ export default function App() {
    *  workspace store 换成全新实例——旧 SessionDetail 卸载后在途回执的闭包只
    *  持有旧 store，迟到写入碰不到下一台主机。 */
   const resetWorkspaceForNewHost = useCallback(() => {
+    if (settingsWasOpenRef.current) settingsContextLostRef.current = true;
     setSelected(null);
     setCreateRequestActive(false);
     setConversationAttention(false);
@@ -485,7 +578,7 @@ export default function App() {
       fullscreen: false,
       fullscreenReturn: null,
     }));
-    workspaceStoreRef.current = createWorkspaceStore();
+    setWorkspaceStore(createWorkspaceStore());
   }, []);
 
   // onPaired 双通道复用（PairPage 手动配对成功 / Board 首拍探测成功）：
@@ -505,7 +598,10 @@ export default function App() {
   const handleUnpaired = useCallback(
     (epoch: number) => {
       if (!isPairingEpochCurrent(epoch)) return;
+      focusPairAfterUnpairRef.current =
+        workspaceShellRef.current?.contains(document.activeElement) === true;
       advancePairingEpoch();
+      rememberConfirmedHostId(null);
       pairedRef.current = false;
       setPaired(false);
       resetWorkspaceForNewHost();
@@ -658,6 +754,7 @@ export default function App() {
           未配对（paired=false）时不渲染；探测中（null）仍隐藏挂载 Board 完成首拍探测。 */}
       {paired !== false && (
         <div
+          ref={workspaceShellRef}
           data-testid="workspace-shell"
           data-lang={language}
           // T07：设置页打开时背景保持挂载但不可交互（inert），关闭即移除
@@ -668,212 +765,308 @@ export default function App() {
               : "hidden"
           }
         >
-          <header
-            data-testid="workspace-bar"
-            className="workspace-bar frosted-bar relative z-[60] flex shrink-0 items-center gap-2 px-3"
-          >
-            {hasSelection ? (
-              <button
-                type="button"
-                data-testid="detail-back"
-                aria-label={backLabel}
-                title={backLabel}
-                onClick={handleWorkspaceBack}
-                className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-              >
-                <ArrowLeft size={18} />
-              </button>
-            ) : (
-              <span className="shrink-0 text-sm font-semibold">
-                {i18n.t("mobile.workspace.barTitle")}
-              </span>
-            )}
-            {hasSelection && selected !== null ? (
-              <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
-                {selected.title
-                  ? `${selected.projectName} · ${selected.title}`
-                  : selected.projectName}
-              </span>
-            ) : (
-              <span className="min-w-0 flex-1" />
-            )}
-            {hasSelection && selected !== null && (
-              <span
-                data-testid="workspace-status-dot"
-                aria-hidden="true"
-                className={`inline-block h-2 w-2 shrink-0 rounded-full ${
-                  selected.status === "waiting"
-                    ? "animate-pulse bg-[var(--status-waiting)]"
-                    : "bg-[var(--status-good)]"
-                }`}
-              />
-            )}
-            {/* 乙隐藏时的常驻入口：无论是否已证明阻断，用户都能一步回到对话；
-                有等待/发送阻断时加重强调并带角标。 */}
-            {bHidden && (
-              <button
-                type="button"
-                data-testid="open-conversation"
-                aria-label={i18n.t("mobile.workspace.waitingEnter")}
-                title={i18n.t("mobile.workspace.waitingEnter")}
-                onClick={showConversation}
-                className={`relative flex shrink-0 items-center gap-1 rounded-full px-1.5 py-1 ${
-                  attentionActive
-                    ? "border border-[var(--danger-edge)] bg-[var(--danger-fill)] text-[var(--status-waiting)]"
-                    : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
-                }`}
-              >
-                <MessageSquare size={16} aria-hidden="true" />
-                <span className="hidden text-xs sm:inline">
-                  {i18n.t("mobile.workspace.waitingEnter")}
-                </span>
-                {attentionActive && (
-                  <span
-                    data-testid="open-conversation-badge"
-                    aria-hidden="true"
-                    className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--status-waiting)] ring-2 ring-[var(--cbg)]"
-                  />
-                )}
-              </button>
-            )}
-            {/* 统一布局控件：六种可读组合 + 乙丙上下 + 全屏阅读。任一单栏都从同一
-                入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件，仍可达。 */}
-            <div ref={layoutMenuRef} className="relative shrink-0">
-              <button
-                ref={layoutTriggerRef}
-                type="button"
-                data-testid="layout-control"
-                aria-haspopup="dialog"
-                aria-expanded={layoutMenuOpen}
-                aria-label={i18n.t("mobile.workspace.layoutAria")}
-                onClick={() => setLayoutMenuOpen((open) => !open)}
-                className="ui-button"
-              >
-                <PanelLeft size={14} aria-hidden="true" />
-                <span className="max-w-[7.5rem] truncate">{currentLayoutLabel}</span>
-                <ChevronDown size={12} aria-hidden="true" />
-              </button>
-              {layoutMenuOpen && (
-                <div
-                  data-testid="layout-menu"
-                  role="dialog"
-                  aria-modal="false"
-                  aria-label={i18n.t("mobile.workspace.layoutAria")}
-                  className="absolute top-full right-0 z-50 mt-1 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
-                >
-                  {options.map((option) => {
-                    const pressed =
-                      option.layout === layoutState.layout &&
-                      !(option.layout === "bc" && stackedActive);
-                    return (
-                      <button
-                        key={option.layout}
-                        type="button"
-                        data-testid={`layout-option-${option.layout}`}
-                        aria-pressed={pressed}
-                        disabled={!option.available}
-                        onClick={() => chooseLayout(option.layout)}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                          pressed
-                            ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                            : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                        } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                      >
-                        <span className="min-w-0 flex-1 truncate">
-                          {layoutLabel(option.layout)}
-                        </span>
-                        {option.reason !== null && (
-                          <span
-                            data-testid={`layout-reason-${option.layout}`}
-                            className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                          >
-                            {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
-                          </span>
-                        )}
-                        {pressed && <Check size={13} aria-hidden="true" />}
-                      </button>
-                    );
-                  })}
-                  <div className="my-1 border-t border-[var(--cb)]" />
-                  <button
-                    type="button"
-                    data-testid="layout-option-stacked"
-                    aria-pressed={stackedActive}
-                    disabled={!stackedAvailable}
-                    onClick={chooseStacked}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                      stackedActive
-                        ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                        : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                  >
-                    <span className="min-w-0 flex-1 truncate">
-                      {i18n.t("mobile.workspace.layoutStacked")}
-                    </span>
-                    {!stackedAvailable && (
-                      <span
-                        data-testid="layout-reason-stacked"
-                        className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                      >
-                        {i18n.t(
-                          hasSelection
-                            ? "mobile.workspace.reasonNeedsTwoPane"
-                            : "mobile.workspace.reasonNeedsSession"
-                        )}
-                      </span>
-                    )}
-                    {stackedActive && <Check size={13} aria-hidden="true" />}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="layout-option-fullscreen"
-                    aria-pressed={layoutState.fullscreen}
-                    disabled={!fullscreenAvailable}
-                    onClick={toggleFullscreen}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                      layoutState.fullscreen
-                        ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                        : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                  >
-                    <span className="min-w-0 flex-1 truncate">
-                      {i18n.t(
-                        layoutState.fullscreen
-                          ? "mobile.workspace.exitFullscreen"
-                          : "mobile.workspace.layoutFullscreen"
-                      )}
-                    </span>
-                    {!fullscreenAvailable && (
-                      <span
-                        data-testid="layout-reason-fullscreen"
-                        className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                      >
-                        {i18n.t(
-                          hasSelection
-                            ? "mobile.workspace.reasonNeedsDetail"
-                            : "mobile.workspace.reasonNeedsSession"
-                        )}
-                      </span>
-                    )}
-                    {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
-                  </button>
-                </div>
-              )}
-            </div>
-            {/* T07：独立远程设置入口（工作区顶栏常驻，页面层可返回同一工作区） */}
-            <button
-              ref={settingsTriggerRef}
-              type="button"
-              data-testid="settings-open"
-              aria-label={i18n.t("mobile.remoteSettings.openAria")}
-              title={i18n.t("mobile.remoteSettings.openAria")}
-              onClick={openSettings}
-              className="ui-button shrink-0"
+          {/* C11：仅看板（甲）时首页顶栏由 Board 自己持有（单一顶栏）；含对话/详情
+              栏时本工作区顶栏承担对话一行的返回/标题/分栏/过程/⋯。 */}
+          {layoutState.layout !== "a" && (
+            <header
+              data-testid="workspace-bar"
+              className="workspace-bar frosted-bar relative z-[60] flex shrink-0 items-center gap-2 px-3"
             >
-              <Settings size={14} aria-hidden="true" />
-              <span className="hidden sm:inline">{i18n.t("mobile.remoteSettings.open")}</span>
-            </button>
-          </header>
+              {hasSelection ? (
+                <button
+                  type="button"
+                  data-testid="detail-back"
+                  aria-label={backLabel}
+                  title={backLabel}
+                  onClick={handleWorkspaceBack}
+                  className="shrink-0 rounded-full p-1 text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+                >
+                  <ArrowLeft size={18} />
+                </button>
+              ) : (
+                <span className="shrink-0 text-sm font-semibold">
+                  {i18n.t("mobile.workspace.barTitle")}
+                </span>
+              )}
+              {hasSelection && selected !== null ? (
+                <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--tx)]">
+                  {selected.title
+                    ? `${selected.projectName} · ${selected.title}`
+                    : selected.projectName}
+                </span>
+              ) : (
+                <span className="min-w-0 flex-1" />
+              )}
+              {hasSelection && selected !== null && (
+                <span
+                  data-testid="workspace-status-dot"
+                  aria-hidden="true"
+                  className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                    selected.status === "waiting"
+                      ? "animate-pulse bg-[var(--status-waiting)]"
+                      : "bg-[var(--status-good)]"
+                  }`}
+                />
+              )}
+              {/* 乙隐藏时的常驻入口：无论是否已证明阻断，用户都能一步回到对话；
+                有等待/发送阻断时加重强调并带角标。 */}
+              {bHidden && (
+                <button
+                  type="button"
+                  data-testid="open-conversation"
+                  aria-label={i18n.t("mobile.workspace.waitingEnter")}
+                  title={i18n.t("mobile.workspace.waitingEnter")}
+                  onClick={showConversation}
+                  className={`relative flex shrink-0 items-center gap-1 rounded-full px-1.5 py-1 ${
+                    attentionActive
+                      ? "border border-[var(--danger-edge)] bg-[var(--danger-fill)] text-[var(--status-waiting)]"
+                      : "text-[var(--mut)] hover:bg-[var(--cb)] dark:hover:bg-[var(--btnp)]"
+                  }`}
+                >
+                  <MessageSquare size={16} aria-hidden="true" />
+                  <span className="hidden text-xs sm:inline">
+                    {i18n.t("mobile.workspace.waitingEnter")}
+                  </span>
+                  {attentionActive && (
+                    <span
+                      data-testid="open-conversation-badge"
+                      aria-hidden="true"
+                      className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--status-waiting)] ring-2 ring-[var(--cbg)]"
+                    />
+                  )}
+                </button>
+              )}
+              {/* 统一布局控件：六种可读组合 + 乙丙上下 + 全屏阅读。任一单栏都从同一
+                入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件，仍可达。 */}
+              <div ref={layoutMenuRef} className="relative shrink-0">
+                <button
+                  ref={layoutTriggerRef}
+                  type="button"
+                  data-testid="layout-control"
+                  aria-haspopup="dialog"
+                  aria-expanded={layoutMenuOpen}
+                  aria-label={i18n.t("mobile.workspace.layoutAria")}
+                  onClick={() => setLayoutMenuOpen((open) => !open)}
+                  className="ui-button"
+                >
+                  <PanelLeft size={14} aria-hidden="true" />
+                  <span className="hidden max-w-[7.5rem] truncate sm:inline">
+                    {currentLayoutLabel}
+                  </span>
+                  <ChevronDown size={12} aria-hidden="true" />
+                </button>
+                {layoutMenuOpen && (
+                  <div
+                    data-testid="layout-menu"
+                    role="dialog"
+                    aria-modal="false"
+                    aria-label={i18n.t("mobile.workspace.layoutAria")}
+                    className="absolute top-full right-0 z-50 mt-1 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
+                  >
+                    {options.map((option) => {
+                      const pressed =
+                        option.layout === layoutState.layout &&
+                        !(option.layout === "bc" && stackedActive);
+                      return (
+                        <button
+                          key={option.layout}
+                          type="button"
+                          data-testid={`layout-option-${option.layout}`}
+                          aria-pressed={pressed}
+                          disabled={!option.available}
+                          onClick={() => chooseLayout(option.layout)}
+                          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                            pressed
+                              ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                              : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                          } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            {layoutLabel(option.layout)}
+                          </span>
+                          {option.reason !== null && (
+                            <span
+                              data-testid={`layout-reason-${option.layout}`}
+                              className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
+                            >
+                              {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
+                            </span>
+                          )}
+                          {pressed && <Check size={13} aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                    <div className="my-1 border-t border-[var(--cb)]" />
+                    <button
+                      type="button"
+                      data-testid="layout-option-stacked"
+                      aria-pressed={stackedActive}
+                      disabled={!stackedAvailable}
+                      onClick={chooseStacked}
+                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                        stackedActive
+                          ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                          : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                      } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {i18n.t("mobile.workspace.layoutStacked")}
+                      </span>
+                      {!stackedAvailable && (
+                        <span
+                          data-testid="layout-reason-stacked"
+                          className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
+                        >
+                          {i18n.t(
+                            hasSelection
+                              ? "mobile.workspace.reasonNeedsTwoPane"
+                              : "mobile.workspace.reasonNeedsSession"
+                          )}
+                        </span>
+                      )}
+                      {stackedActive && <Check size={13} aria-hidden="true" />}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="layout-option-fullscreen"
+                      aria-pressed={layoutState.fullscreen}
+                      disabled={!fullscreenAvailable}
+                      onClick={toggleFullscreen}
+                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                        layoutState.fullscreen
+                          ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                          : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                      } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {i18n.t(
+                          layoutState.fullscreen
+                            ? "mobile.workspace.exitFullscreen"
+                            : "mobile.workspace.layoutFullscreen"
+                        )}
+                      </span>
+                      {!fullscreenAvailable && (
+                        <span
+                          data-testid="layout-reason-fullscreen"
+                          className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
+                        >
+                          {i18n.t(
+                            hasSelection
+                              ? "mobile.workspace.reasonNeedsDetail"
+                              : "mobile.workspace.reasonNeedsSession"
+                          )}
+                        </span>
+                      )}
+                      {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {/* C11：过程是直达快捷键（仅对话可见时出现）：点击直接展开/收起当前可见
+                来源的过程；没有可折叠内容时禁用并给可读原因。审批/待答卡和最终回复
+                不在过程段内。 */}
+              {layoutIncludes(layoutState.layout, "b") && hasSelection && (
+                <button
+                  type="button"
+                  data-testid="process-toggle"
+                  disabled={processControl === null || !processControl.available}
+                  aria-label={
+                    processControl?.allCollapsed
+                      ? i18n.t("mobile.detail.expandAll")
+                      : i18n.t("mobile.detail.collapseAll")
+                  }
+                  title={
+                    processControl === null || !processControl.available
+                      ? i18n.t("mobile.workspace.processUnavailable")
+                      : processControl.allCollapsed
+                        ? i18n.t("mobile.detail.expandAll")
+                        : i18n.t("mobile.detail.collapseAll")
+                  }
+                  onClick={() => setProcessToggleSignal((n) => n + 1)}
+                  className="ui-button shrink-0"
+                >
+                  <FoldVertical size={14} aria-hidden="true" />
+                </button>
+              )}
+              {/* C11：`⋯` 只装低频项（字号 / 刷新 / 远程设置）；分栏与过程保持直达。 */}
+              <div className="relative shrink-0">
+                <button
+                  ref={moreTriggerRef}
+                  type="button"
+                  data-testid="conversation-more"
+                  aria-haspopup="dialog"
+                  aria-expanded={moreMenuOpen}
+                  aria-label={i18n.t("mobile.workspace.moreAria")}
+                  title={i18n.t("mobile.workspace.moreAria")}
+                  onClick={() => setMoreMenuOpen((open) => !open)}
+                  className="ui-button shrink-0"
+                >
+                  <MoreHorizontal size={16} aria-hidden="true" />
+                </button>
+                {moreMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      aria-hidden="true"
+                      onClick={() => setMoreMenuOpen(false)}
+                    />
+                    <div
+                      data-testid="conversation-more-menu"
+                      role="dialog"
+                      aria-modal="false"
+                      aria-label={i18n.t("mobile.workspace.moreAria")}
+                      className="absolute top-full right-0 z-50 mt-1 w-[min(17rem,calc(100vw-1.5rem))] rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
+                    >
+                      <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--tx)]">
+                        <span>{i18n.t("mobile.detail.fontScale")}</span>
+                        <select
+                          data-testid="font-scale-select"
+                          aria-label={i18n.t("mobile.detail.fontScale")}
+                          value={String(remotePreferences.fontScale)}
+                          onChange={(e) => {
+                            const next = REMOTE_FONT_SCALES.find(
+                              (scale) => String(scale) === e.target.value
+                            );
+                            if (next !== undefined) updateRemotePreferences({ fontScale: next });
+                          }}
+                          className="rounded-md border border-[var(--cb)] bg-transparent px-1 py-0.5 text-xs text-[var(--tx)]"
+                        >
+                          {REMOTE_FONT_SCALES.map((v) => (
+                            <option key={v} value={String(v)}>
+                              {Math.round(v * 100)}%
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="detail-refresh"
+                        onClick={() => {
+                          setRefreshSignal((n) => n + 1);
+                          setMoreMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                      >
+                        {i18n.t("mobile.detail.refresh")}
+                      </button>
+                      <button
+                        ref={settingsTriggerRef}
+                        type="button"
+                        data-testid="settings-open"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          openSettings();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                      >
+                        {i18n.t("mobile.remoteSettings.open")}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </header>
+          )}
           {/* 乙隐藏且有需要处理的事项（等待批准/答题，或发送阻断/失败/结果未知）：
               可发现状态提示 + 回到对话的入口。中性状态只保留顶栏 chat 钮。 */}
           {attentionActive && (
@@ -924,6 +1117,10 @@ export default function App() {
                 onSessionsChanged={handleSessionsChanged}
                 createRequestActive={createRequestActive}
                 onCreateRequestActiveChange={setCreateRequestActive}
+                // C11：看板单一顶栏的齿轮菜单（布局直达 + 远程设置）。
+                onOpenSettings={openSettings}
+                settingsTriggerRef={boardSettingsTriggerRef}
+                onOpenLayout={() => setBoardLayoutMenuOpen(true)}
               />
             </div>
             {/* 乙/丙：唯一 SessionDetail 实例（切会话才按 workspaceKey 重挂；
@@ -945,15 +1142,119 @@ export default function App() {
                   onWorkspaceChange={updateWorkspace}
                   onDraftChange={setWorkspaceDraft}
                   onClearSubmittedDraft={clearSubmittedWorkspaceDraft}
+                  onAttachmentsChange={setWorkspaceAttachments}
+                  onClearSubmittedAttachments={clearSubmittedWorkspaceAttachments}
+                  onPendingSendChange={setWorkspacePendingSend}
+                  workspaceSendBinding={workspaceSendBinding}
+                  // C07：冻结 App 已确认的稳定 hostId 供原 ID 只读核对。
+                  expectedHostId={hostIdentity ?? undefined}
                   presentation={presentation}
                   onRequestDetail={requestDetail}
                   onRequestConversation={showConversation}
                   onConversationAttentionChange={setConversationAttention}
                   onHideDetail={hideDetail}
                   onExitFullscreen={toggleFullscreen}
+                  // C11：对话顶栏直达快捷键（过程/刷新）与过程状态回报。
+                  processToggleSignal={processToggleSignal}
+                  onProcessControlChange={setProcessControl}
+                  refreshSignal={refreshSignal}
                 />
               </div>
             )}
+          </div>
+        </div>
+      )}
+      {/* C11：仅看板时 App 顶栏隐藏；看板齿轮菜单的「切换布局」在这里打开同一套
+          六组合（不新增顶栏、不复制布局状态机）。 */}
+      {paired === true && boardLayoutMenuOpen && (
+        <div
+          data-testid="board-layout-menu"
+          role="dialog"
+          aria-modal="true"
+          aria-label={i18n.t("mobile.workspace.layoutAria")}
+          className="fixed inset-0 z-[75] flex items-start justify-end p-3"
+        >
+          <div
+            className="absolute inset-0 bg-black/25"
+            aria-hidden="true"
+            onClick={() => setBoardLayoutMenuOpen(false)}
+          />
+          <div className="relative mt-12 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]">
+            {options.map((option) => {
+              const pressed =
+                option.layout === layoutState.layout && !(option.layout === "bc" && stackedActive);
+              return (
+                <button
+                  key={option.layout}
+                  type="button"
+                  data-testid={`board-layout-option-${option.layout}`}
+                  aria-pressed={pressed}
+                  disabled={!option.available}
+                  onClick={() => {
+                    chooseLayout(option.layout);
+                    setBoardLayoutMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                    pressed
+                      ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                      : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+                  } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+                >
+                  <span className="min-w-0 flex-1 truncate">{layoutLabel(option.layout)}</span>
+                  {option.reason !== null && (
+                    <span className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]">
+                      {i18n.t(LAYOUT_REASON_KEYS[option.reason])}
+                    </span>
+                  )}
+                  {pressed && <Check size={13} aria-hidden="true" />}
+                </button>
+              );
+            })}
+            <div className="my-1 border-t border-[var(--cb)]" />
+            <button
+              type="button"
+              data-testid="board-layout-option-stacked"
+              aria-pressed={stackedActive}
+              disabled={!stackedAvailable}
+              onClick={() => {
+                chooseStacked();
+                setBoardLayoutMenuOpen(false);
+              }}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                stackedActive
+                  ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                  : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+              } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {i18n.t("mobile.workspace.layoutStacked")}
+              </span>
+              {stackedActive && <Check size={13} aria-hidden="true" />}
+            </button>
+            <button
+              type="button"
+              data-testid="board-layout-option-fullscreen"
+              aria-pressed={layoutState.fullscreen}
+              disabled={!fullscreenAvailable}
+              onClick={() => {
+                toggleFullscreen();
+                setBoardLayoutMenuOpen(false);
+              }}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                layoutState.fullscreen
+                  ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
+                  : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
+              } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {i18n.t(
+                  layoutState.fullscreen
+                    ? "mobile.workspace.exitFullscreen"
+                    : "mobile.workspace.layoutFullscreen"
+                )}
+              </span>
+              {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
+            </button>
           </div>
         </div>
       )}
@@ -970,7 +1271,9 @@ export default function App() {
       )}
       {/* M5 P3-b：null（探测中）与 false（未配对）分診——探测期渲染连接指示器，
           不再出现密码表单（实测走隧道探测有一二十秒延迟，密码页先出像「时滞掉线」） */}
-      {paired !== true && <PairPage onPaired={onPaired} probing={paired === null} />}
+      {paired !== true && (
+        <PairPage onPaired={onPaired} probing={paired === null} titleRef={pairTitleRef} />
+      )}
       {/* T3 未信任预检的 toast 承载面：移动端入口此前零 sonner 挂载（toast 会落进
           虚空，UsageExportActions 同款顾虑）——App 根常驻一枚，路由切换不丢 */}
       <Toaster position="top-center" />

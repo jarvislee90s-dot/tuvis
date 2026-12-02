@@ -33,12 +33,15 @@ const DEFAULT_PAGE = {
   truncated: false,
 };
 
+/** 已确认的主机身份（历史正文读取必须绑定它；来源 = App 已核对的 hostId）。 */
+const HOST_ID = "host-a-stable-id";
+
 function installFetch(routes: Record<string, unknown>) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/session-open")) {
+      if (url.includes("/session-open/guarded")) {
         const body = routes["sessionOpen"] as Record<string, string> | undefined;
         const status = routes["sessionOpenStatus"] as number | undefined;
         return new Response(JSON.stringify(body ?? { status: "opening" }), {
@@ -49,7 +52,14 @@ function installFetch(routes: Record<string, unknown>) {
       if (url.includes("/session-messages")) {
         const page =
           (routes["messagesPage"] as Record<string, unknown> | undefined) ?? DEFAULT_PAGE;
-        return new Response(JSON.stringify(page), {
+        // guarded 读取要求响应回带主机身份且与请求一致：缺省回显请求里的
+        // expected_host_id（模拟主机按自身身份作答）；messagesHostId 可覆写为
+        // 不匹配值，覆盖 409 host_changed 的丢弃路径。
+        const expectedHostId = new URL(url, "http://localhost").searchParams.get(
+          "expected_host_id"
+        );
+        const hostId = (routes["messagesHostId"] as string | undefined) ?? expectedHostId;
+        return new Response(JSON.stringify({ ...page, ...(hostId ? { hostId } : {}) }), {
           headers: { "content-type": "application/json" },
         });
       }
@@ -71,8 +81,14 @@ describe("ArchiveDetail：归档详情与恢复", () => {
   });
 
   it("渲染历史消息内容 + 「在主机恢复原会话」按钮与目标说明存在", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     expect(await screen.findByText("旧消息")).toBeTruthy();
+    // 正文读取走 guarded 端点，并携带 App 已确认的 hostId
+    const messageCall = vi
+      .mocked(fetch)
+      .mock.calls.find(([url]) => String(url).includes("/session-messages"));
+    expect(String(messageCall?.[0])).toContain("/m/api/v1/session-messages/guarded?");
+    expect(String(messageCall?.[0])).toContain(`expected_host_id=${HOST_ID}`);
     expect(screen.getByTestId("session-open").textContent).toBe("在主机恢复原会话");
     const target = screen.getByTestId("resume-target");
     expect(target.textContent).toContain("当前配对主机");
@@ -83,7 +99,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   it("opening 回执 → 仍显示只读历史与主机正在打开状态（不乐观跳看板）", async () => {
     installFetch({ sessionOpen: { status: "opening" } });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(
       await screen.findByText("主机正在打开原会话。归档历史保持只读；确认会话上板后可从看板打开。")
@@ -93,21 +109,23 @@ describe("ArchiveDetail：归档详情与恢复", () => {
   });
 
   it("R05：恢复原会话携带确认时的 expectedHostId", async () => {
-    render(<ArchiveDetail session={card} hostId="host-a-stable-id" onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(await screen.findByTestId("resume-status")).toBeTruthy();
-    const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/session-open"));
+    const call = vi
+      .mocked(fetch)
+      .mock.calls.find(([url]) => String(url).includes("/session-open/guarded"));
     expect(call).toBeTruthy();
     expect(JSON.parse(String((call?.[1] as RequestInit).body))).toMatchObject({
       sessionId: "dead-1",
-      expectedHostId: "host-a-stable-id",
+      expectedHostId: HOST_ID,
       agentType: "codex",
     });
   });
 
   it("T3 未信任预检：opening + trustPromptExpected → 状态条提醒去主机终端应答", async () => {
     installFetch({ sessionOpen: { status: "opening", trustPromptExpected: true } });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     const prompt = await screen.findByTestId("resume-trust-prompt");
     expect(prompt.textContent).toContain("请在主机终端应答信任提示");
@@ -117,7 +135,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   it("failed 回执 → 恢复失败文案上屏，入口可重试", async () => {
     installFetch({ sessionOpen: { status: "failed", error: "终端启动失败（模拟）" } });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(await screen.findByText("恢复失败：终端启动失败（模拟）")).toBeTruthy();
     expect((screen.getByTestId("session-open") as HTMLButtonElement).disabled).toBe(false);
@@ -125,14 +143,14 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   it("恢复失败哨兵分诊：no_session（404 载荷）→ 归档不存在文案", async () => {
     installFetch({ sessionOpen: { error: "no_session" }, sessionOpenStatus: 404 });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(await screen.findByText("归档记录已不存在，请刷新列表")).toBeTruthy();
   });
 
   it("恢复失败哨兵分诊：no_resume_command（404 载荷）→ 复用工具不支持文案并禁用入口", async () => {
     installFetch({ sessionOpen: { error: "no_resume_command" }, sessionOpenStatus: 404 });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(
       await screen.findByText("恢复失败：该工具 resume 命令待查证，暂不支持一键打开")
@@ -142,7 +160,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
 
   it("恢复失败哨兵分诊：no_cwd（404 载荷）→ 原目录不可用原因并禁用入口", async () => {
     installFetch({ sessionOpen: { error: "no_cwd" }, sessionOpenStatus: 404 });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     fireEvent.click(screen.getByTestId("session-open"));
     expect(
       await screen.findByText("恢复失败：该会话没有项目目录信息，无法在电脑上打开")
@@ -152,29 +170,48 @@ describe("ArchiveDetail：归档详情与恢复", () => {
   });
 
   it("信息行 agentType 用 TOOL_LABEL_KEYS 解析的显示名（不再裸显工具 id）", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     await screen.findByText("旧消息");
     expect(screen.getByText(/Codex · \/tmp\/p1 · /)).toBeTruthy();
   });
 
-  it("不支持 resume 的工具 → 按钮禁用 + 原因（门迁移回归锁）", () => {
-    render(<ArchiveDetail session={{ ...card, agentType: "workbuddy" }} onBack={() => {}} />);
+  it("不支持 resume 的工具 → 按钮禁用 + 原因（门迁移回归锁）", async () => {
+    render(
+      <ArchiveDetail
+        session={{ ...card, agentType: "workbuddy" }}
+        hostId={HOST_ID}
+        onBack={() => {}}
+      />
+    );
+    // 等消息加载落定，避免测试结束后的 state 更新触发 act 警告。
+    await screen.findByText("旧消息");
     const btn = screen.getByTestId("session-open") as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(screen.getByText("该工具 resume 命令待查证，暂不支持一键打开")).toBeTruthy();
   });
 
-  it("从归档移除 → DELETE 后返回", async () => {
+  it("从归档移除 → DELETE 携带已确认 hostId 后返回", async () => {
     const back = vi.fn();
-    render(<ArchiveDetail session={card} onBack={back} />);
+    const hostId = HOST_ID;
+    render(<ArchiveDetail session={card} hostId={hostId} onBack={back} />);
     fireEvent.click(screen.getByTestId("archive-remove"));
     fireEvent.click(screen.getByTestId("archive-remove-confirm"));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(back).toHaveBeenCalled();
+    await waitFor(() => expect(back).toHaveBeenCalled());
+    const call = vi
+      .mocked(fetch)
+      .mock.calls.find(
+        ([url, init]) =>
+          String(url).includes("/sessions-archived") &&
+          (init as RequestInit | undefined)?.method === "DELETE"
+      );
+    expect(call).toBeTruthy();
+    expect(String(call?.[0])).toContain("/m/api/v1/sessions-archived/guarded");
+    expect(String(call?.[0])).toContain(`session_id=${card.sessionId}`);
+    expect(String(call?.[0])).toContain(`expectedHostId=${hostId}`);
   });
 
   it("从归档移除是描边真按钮（样式契约：border + button 元素）", async () => {
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     await screen.findByText("旧消息");
     const btn = screen.getByTestId("archive-remove");
     expect(btn.tagName).toBe("BUTTON");
@@ -192,7 +229,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
           })
       )
     );
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     const area = screen.getByTestId("message-area");
     // 几何量先注入再放行响应（活会话测试同款：jsdom 无布局引擎，scrollHeight 恒 0）
     Object.defineProperty(area, "scrollHeight", { value: 5000, configurable: true });
@@ -206,6 +243,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
               { seq: 2, role: "assistant", content: "结尾回复", kind: "assistant", ts: 2 },
             ],
             truncated: false,
+            hostId: HOST_ID,
           }),
           { headers: { "content-type": "application/json" } }
         )
@@ -227,7 +265,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
         truncated: false,
       },
     });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     await screen.findByText("第 1 条");
     const area = screen.getByTestId("message-area");
     Object.defineProperty(area, "scrollHeight", { value: 8000, configurable: true });
@@ -290,7 +328,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
         truncated: false,
       },
     });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     expect(await screen.findByText("帮我查下")).toBeTruthy();
     // user 与最后 assistant 直显；更早 assistant 与过程消息默认折叠
     expect(screen.getByText("最终总结回复")).toBeTruthy();
@@ -309,10 +347,99 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(screen.queryByText("thinking 过程内容")).toBeNull();
   });
 
+  it("归档工具参数复制保留原始空白和换行，而非复制格式化展示或消息正文", async () => {
+    const toolArgs = ' \n{ "command" : "ls",\n\t"path": "/tmp" }  \n';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      installFetch({
+        messagesPage: {
+          messages: [
+            {
+              seq: 3,
+              role: "assistant",
+              content: "独立的工具调用正文",
+              kind: "tool-call",
+              toolName: "Bash",
+              toolArgs,
+              collapsed: true,
+              ts: 3,
+            },
+          ],
+          truncated: false,
+        },
+      });
+      render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+      fireEvent.click(await screen.findByTestId("msg-3-toggle"));
+      expect(screen.getByText("独立的工具调用正文")).toBeTruthy();
+      const args = screen.getByTestId("archive-tool-args-3");
+      expect(args.querySelector("pre")?.textContent).toBe(
+        JSON.stringify(JSON.parse(toolArgs), null, 2)
+      );
+      fireEvent.click(args.querySelector("button")!);
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(toolArgs));
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("truncated → 窗口顶显示截断提示行", async () => {
     installFetch({ messagesPage: { ...DEFAULT_PAGE, truncated: true } });
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     expect((await screen.findByTestId("archive-truncated")).textContent).toContain("200");
+  });
+
+  it("只读归档正文不渲染文档链接：不读取文件，也不触发会话恢复", async () => {
+    installFetch({
+      messagesPage: {
+        messages: [
+          {
+            seq: 1,
+            role: "assistant",
+            content: "[设计文档](rel/design.md)",
+            kind: "assistant",
+            ts: 1,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+
+    // 归档页没有会话上下文/授权预览端点：正文按纯文本如实显示，不冒充可点链接
+    expect(await screen.findByText("[设计文档](rel/design.md)")).toBeTruthy();
+    expect(screen.queryByTestId("doc-link")).toBeNull();
+    expect(screen.queryByTestId("file-link")).toBeNull();
+    const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(urls.some((url) => url.includes("/file?"))).toBe(false);
+    expect(urls.some((url) => url.includes("/session-open/guarded"))).toBe(false);
+  });
+
+  it("缺已确认 hostId：不发起消息读取，也不展示旧消息", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ArchiveDetail session={card} hostId={null} onBack={() => {}} />);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 未确认身份时正文读取整体跳过（不落 plain 也不落 guarded）
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByText("旧消息")).toBeNull();
+    expect(screen.getByTestId("message-area").textContent).toContain("加载中");
+  });
+
+  it("消息响应 hostId 与已确认身份不符：guarded 读取结果按 host_changed 丢弃，不展示正文", async () => {
+    installFetch({ messagesHostId: "host-b-other" });
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+
+    expect(await screen.findByText("内容暂不可读（会话文件可能已被工具清理）")).toBeTruthy();
+    expect(screen.queryByText("旧消息")).toBeNull();
+    const messageCall = vi
+      .mocked(fetch)
+      .mock.calls.find(([url]) => String(url).includes("/session-messages"));
+    expect(String(messageCall?.[0])).toContain("/m/api/v1/session-messages/guarded?");
+    expect(String(messageCall?.[0])).toContain(`expected_host_id=${HOST_ID}`);
   });
 });
 
@@ -323,36 +450,94 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
     cleanup();
   });
 
-  it("hiddenAlive 会话：未结束徽标 + 移回看板（无打开按钮），成功后回历史页", async () => {
+  it("hiddenAlive 会话：带已确认 hostId 移回看板，请求体绑定同一身份，成功后刷新并回历史页", async () => {
     const back = vi.fn();
-    const unhideCalls: string[] = [];
+    const archiveChanged = vi.fn();
+    const unhideCalls: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes("/session-unhide")) {
-          unhideCalls.push(url);
+          unhideCalls.push({ url, init });
           return new Response(JSON.stringify({ ok: true, removed: 1 }), {
             status: 200,
             headers: { "content-type": "application/json" },
           });
         }
         if (url.includes("/session-messages")) {
-          return new Response(JSON.stringify(DEFAULT_PAGE), {
+          const expectedHostId = new URL(url, "http://localhost").searchParams.get(
+            "expected_host_id"
+          );
+          return new Response(JSON.stringify({ ...DEFAULT_PAGE, hostId: expectedHostId }), {
             headers: { "content-type": "application/json" },
           });
         }
         return new Response("{}", { status: 404 });
       })
     );
-    render(<ArchiveDetail session={{ ...card, hiddenAlive: true }} onBack={back} />);
+    render(
+      <ArchiveDetail
+        session={{ ...card, hiddenAlive: true }}
+        hostId={HOST_ID}
+        onArchiveChanged={archiveChanged}
+        onBack={back}
+      />
+    );
     expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
     expect(screen.queryByTestId("session-open")).toBeNull();
     expect(screen.queryByTestId("archive-remove")).toBeNull();
     fireEvent.click(screen.getByTestId("unhide-session"));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(unhideCalls).toHaveLength(1);
-    expect(back).toHaveBeenCalled();
+    await waitFor(() => expect(unhideCalls).toHaveLength(1));
+    expect(unhideCalls[0].url).toContain("/m/api/v1/session-unhide");
+    expect(unhideCalls[0].init?.method).toBe("POST");
+    // 请求体与已确认 hostId 完全一致（与 session-open 的 expectedHostId 同契约）
+    expect(JSON.parse(String(unhideCalls[0].init?.body))).toEqual({
+      sessionId: "dead-1",
+      expectedHostId: HOST_ID,
+    });
+    // 成功后：先通知外层刷新列表，再返回历史页
+    await waitFor(() => expect(archiveChanged).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(back).toHaveBeenCalledTimes(1));
+  });
+
+  it("hiddenAlive 会话缺 hostId：零 POST、不返回，保留详情并显示失败提示", async () => {
+    const back = vi.fn();
+    const archiveChanged = vi.fn();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-messages")) {
+        return new Response(JSON.stringify(DEFAULT_PAGE), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ArchiveDetail
+        session={{ ...card, hiddenAlive: true }}
+        hostId={null}
+        onArchiveChanged={archiveChanged}
+        onBack={back}
+      />
+    );
+    expect(await screen.findByTestId("hidden-alive-badge")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("unhide-session"));
+    expect(await screen.findByText("操作失败，请重试")).toBeTruthy();
+    // 未确认 hostId 时客户端在发请求前即拒绝：任何开往 unhide 的请求（含 POST）都为 0
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/session-unhide"))).toBe(
+      false
+    );
+    expect(
+      fetchMock.mock.calls.some(
+        ([input, init]) =>
+          String(input).includes("/session-unhide") &&
+          (init as RequestInit | undefined)?.method === "POST"
+      )
+    ).toBe(false);
+    expect(archiveChanged).not.toHaveBeenCalled();
+    expect(back).not.toHaveBeenCalled();
   });
 
   it("加载更早消息：达 limit 显按钮，点击以翻倍 limit 整页重拉并锚定原顶部", async () => {
@@ -363,7 +548,8 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes("/session-messages")) {
-          const limit = Number(new URL(url, "http://localhost").searchParams.get("limit") ?? "0");
+          const params = new URL(url, "http://localhost").searchParams;
+          const limit = Number(params.get("limit") ?? "0");
           requested.push(limit);
           return new Response(
             JSON.stringify({
@@ -375,6 +561,7 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
                 ts: i + 1,
               })),
               truncated: false,
+              hostId: params.get("expected_host_id"),
             }),
             { headers: { "content-type": "application/json" } }
           );
@@ -382,7 +569,7 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
         return new Response("{}", { status: 404 });
       })
     );
-    render(<ArchiveDetail session={card} onBack={() => {}} />);
+    render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
     expect(await screen.findByText("m200")).toBeTruthy();
     expect(screen.getByTestId("load-more")).toBeTruthy();
     fireEvent.click(screen.getByTestId("load-more"));

@@ -68,7 +68,12 @@ const SESSION_A = sessionFixture("sess-a", "proj-a");
 const SESSION_B = sessionFixture("sess-b", "proj-b");
 
 function sessionsPayload(): SessionsResponse {
-  return { sessions: [SESSION_A, SESSION_B], totalCount: 2, waitingCount: 0 };
+  return {
+    hostId: "board-test-host",
+    sessions: [SESSION_A, SESSION_B],
+    totalCount: 2,
+    waitingCount: 0,
+  };
 }
 
 /** 脚本化 EventSource：连接后送达一次看板快照（App 探测成功 → 看板可点） */
@@ -152,18 +157,29 @@ function installFetch(counters: Counters) {
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-messages")) {
+      if (url.pathname.endsWith("/session-messages/guarded")) {
         counters.messagesBySession[sessionId] = (counters.messagesBySession[sessionId] ?? 0) + 1;
         return new Response(
-          JSON.stringify({ messages: messageList(sessionId), truncated: false }),
+          JSON.stringify({
+            hostId: "board-test-host",
+            messages: messageList(sessionId),
+            truncated: false,
+          }),
           { status: 200 }
         );
       }
-      if (url.pathname.endsWith("/session-files")) {
+      if (url.pathname.endsWith("/session-files/guarded")) {
         counters.filesBySession[sessionId] = (counters.filesBySession[sessionId] ?? 0) + 1;
-        return new Response(JSON.stringify({ files: fileList(sessionId), truncated: false }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            hostId: "board-test-host",
+            files: fileList(sessionId),
+            truncated: false,
+          }),
+          {
+            status: 200,
+          }
+        );
       }
       if (url.pathname.endsWith("/file")) {
         return new Response(JSON.stringify({ content: "文件内容", mime: "text/plain" }), {
@@ -270,10 +286,13 @@ describe("T05 工作区状态：A→B→A 恢复，预览开合不重拉消息",
     expect(screen.getByTestId("detail-back")).toBe(detailHeaderNode);
     expect(MockEventSource.instances.length).toBe(eventSourceCount);
     // Board 仍常驻挂载（hidden 而非卸载）
-    expect(screen.getByText("会话看板")).toBeTruthy();
+    // C11：看板单一顶栏已无「会话看板」标题；以 board-root 与卡片文本作为常驻证据
+    expect(screen.getByTestId("board-root")).toBeTruthy();
 
-    // 重新打开文件面板：把追溯档位改为 500（会话筛选，返回 A 时应恢复）
-    fireEvent.click(screen.getByTestId("file-panel-button"));
+    // 重新打开文件面板：C11 起工作区外壳不再挂 SessionDetail 页头，
+    // 文件看板由布局控件恢复（对话＋详情），而不是页头 file-panel-button。
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     expect(await screen.findByTestId("file-scope-select")).toBeTruthy();
     fireEvent.change(screen.getByTestId("file-scope-select"), { target: { value: "500" } });
     await waitFor(() =>
@@ -462,7 +481,7 @@ function installDetailFetch(options: DetailFetchOptions = {}): string[] {
         );
       }
       // F04：发送端点——默认即时 delivered；sendHang 时挂起，由用例手动放行
-      if (url.pathname.endsWith("/session-send")) {
+      if (url.pathname.endsWith("/session-send/guarded")) {
         if (options.sendHang) {
           return new Promise<Response>((resolve) => {
             releaseDetailSend = resolve;
