@@ -103,6 +103,8 @@ export const ZCODE_ERROR_CODES = [
   "storage_failed",
   "payload_too_large",
   "stop_target_changed",
+  "written_unconfirmed",
+  "write_unknown",
 ] as const;
 
 export type ZcodeErrorCode = (typeof ZCODE_ERROR_CODES)[number];
@@ -456,6 +458,13 @@ export interface HeldQueueChoice {
 }
 
 /** 统一控制动作（tagged `kind`；全部携带 `sessionId,generation`）。 */
+/** 会话选项写入的显式编辑意图（见 `ControlAction.selection.edited`）。 */
+export interface SelectionFieldIntent {
+  provider?: boolean;
+  model?: boolean;
+  thought?: boolean;
+}
+
 export type ControlAction =
   | {
       kind: "send";
@@ -500,6 +509,11 @@ export type ControlAction =
       provider?: string;
       model: string;
       thought: string;
+      /**
+       * 本次操作显式编辑的字段。写前权威回读只替换**未编辑**字段；编辑字段若与
+       * 权威生效值冲突则整笔拒绝（不拿旧组合覆盖宿主）。仅客户端语义，不上送宿主。
+       */
+      edited?: SelectionFieldIntent;
       /** 目标 provider 可用性未知时，用户已显式确认；仅在 true 时上行。 */
       confirmUnknownProvider?: boolean;
     }
@@ -644,6 +658,102 @@ export async function postZcodeAction(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ actionId, action }),
   });
+}
+
+/**
+ * **C07 只读原 ID 核对**：直发动作的 guarded GET。
+ *
+ * 只按冻结的原身份查询；任何非 200 / 坏响应都抛错，由调用方保持 unknown。
+ * 本函数**绝不** POST、不建连、不派发。
+ */
+export async function getGuardedZcodeAction(input: {
+  expectedHostId: string;
+  sessionId: string;
+  actionId: string;
+  generation: number;
+}): Promise<ActionReceipt> {
+  const params = new URLSearchParams({
+    expectedHostId: input.expectedHostId,
+    sessionId: input.sessionId,
+    actionId: input.actionId,
+    kind: "send",
+    generation: String(input.generation),
+  });
+  const receipt = await request<ActionReceipt & { kind?: unknown }>(
+    `${ZCODE_ACTIONS_PATH}/verify/guarded?${params.toString()}`
+  );
+  if (
+    !receipt ||
+    receipt.kind !== "send" ||
+    receipt.actionId !== input.actionId ||
+    receipt.sessionId !== input.sessionId ||
+    receipt.generation !== input.generation ||
+    !["accepted", "confirmed", "noop", "rejected", "send_failed", "unknown"].includes(
+      receipt.state
+    ) ||
+    (receipt.reasonCode != null && typeof receipt.reasonCode !== "string")
+  )
+    throw new Error("Invalid guarded action receipt");
+  return receipt;
+}
+
+/**
+ * **C07 只读原 ID 核对**：入队请求的 guarded GET。
+ *
+ * 返回 `completed + receipt` 才证明原入队已完成；未命中/坏响应一律抛错，
+ * 调用方保持 unknown，绝不据此释放原稿或重投。
+ */
+export async function getGuardedZcodeEnqueue(input: {
+  expectedHostId: string;
+  sessionId: string;
+  requestId: string;
+}): Promise<EnqueueReceipt & { requestId: string; sessionId: string }> {
+  const params = new URLSearchParams({
+    expectedHostId: input.expectedHostId,
+    sessionId: input.sessionId,
+    requestId: input.requestId,
+  });
+  const body = await request<{
+    requestId?: unknown;
+    sessionId?: unknown;
+    kind?: unknown;
+    state?: unknown;
+    receipt?: unknown;
+  }>(`${ZCODE_LOCAL_QUEUE_PATH}/operations/guarded?${params.toString()}`);
+  // 运行时严格校验：身份回显必须原样；receipt 必须是 1..u32 的合法入队回执。
+  if (
+    body.requestId !== input.requestId ||
+    body.sessionId !== input.sessionId ||
+    body.kind !== "enqueue" ||
+    body.state !== "completed" ||
+    typeof body.receipt !== "object" ||
+    body.receipt === null ||
+    Array.isArray(body.receipt)
+  ) {
+    throw new Error("unverified_enqueue_receipt");
+  }
+  const receipt = body.receipt as Record<string, unknown>;
+  if (
+    typeof receipt.itemId !== "string" ||
+    receipt.itemId.trim() === "" ||
+    !Number.isSafeInteger(receipt.itemVersion) ||
+    (receipt.itemVersion as number) < 1 ||
+    !Number.isSafeInteger(receipt.queueVersion) ||
+    (receipt.queueVersion as number) < 1 ||
+    !Number.isSafeInteger(receipt.position) ||
+    (receipt.position as number) < 1 ||
+    (receipt.position as number) > 0xffff_ffff
+  ) {
+    throw new Error("unverified_enqueue_receipt");
+  }
+  return {
+    requestId: body.requestId,
+    sessionId: body.sessionId,
+    itemId: receipt.itemId,
+    itemVersion: receipt.itemVersion as number,
+    queueVersion: receipt.queueVersion as number,
+    position: receipt.position as number,
+  };
 }
 
 /** 配对 SSE 事件流地址（会话作用域：唯一查询参数 = 原样编码的 sessionId）。 */

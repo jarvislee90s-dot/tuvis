@@ -44,6 +44,8 @@ import {
   type ZcodeErrorCode,
 } from "@/lib/api/zcodeControl";
 import InteractiveCard from "./InteractiveCard";
+import QuestionChoiceRow from "./QuestionChoiceRow";
+import QuestionNavigation, { QuestionProgress } from "./QuestionNavigation";
 
 /**
  * 冻结原因码 → 本地化文案键（全码覆盖；`Record<ZcodeErrorCode, string>` 保证漏码
@@ -80,6 +82,9 @@ export const ZCODE_REASON_KEYS: Record<ZcodeErrorCode, string> = {
   storage_failed: "mobile.zcodeControl.reasonStorageFailed",
   payload_too_large: "mobile.zcodeControl.reasonPayloadTooLarge",
   stop_target_changed: "mobile.zcodeControl.reasonStopTargetChanged",
+  // C01 写出事实：已写待确认 vs 写出未知（两者都绝不自动重投）。
+  written_unconfirmed: "mobile.zcodeControl.reasonWrittenUnconfirmed",
+  write_unknown: "mobile.zcodeControl.reasonWriteUnknown",
 };
 
 /** 原因码 → 当前语言的用户文案；词表外的码一律中性兜底（绝不回显码原文）。 */
@@ -676,32 +681,31 @@ function ZcodePendingCard({
               {i18n.t("mobile.zcodeControl.pendingReviewBack")}
             </button>
           ) : (
-            <>
-              <button
-                type="button"
-                data-testid="zcode-pending-prev"
-                disabled={current === 0}
-                onClick={() => setStep(Math.max(current - 1, 0))}
-                className="rounded-full border border-[var(--cb)] px-3 py-1 text-sm text-[var(--tx)] disabled:opacity-40"
-              >
-                {i18n.t("mobile.zcodeControl.pendingPrev")}
-              </button>
-              <button
-                type="button"
-                data-testid="zcode-pending-next"
-                onClick={() => {
-                  if (current < total - 1) setStep(current + 1);
-                  else setConfirming(true);
-                }}
-                className="rounded-full border border-[var(--cb)] px-3 py-1 text-sm text-[var(--tx)]"
-              >
-                {i18n.t(
-                  current < total - 1
-                    ? "mobile.zcodeControl.pendingNext"
-                    : "mobile.zcodeControl.pendingReview"
-                )}
-              </button>
-            </>
+            // C12：逐题导航使用共享组件（单题不渲染上一题/下一题）；
+            // 末题的「下一题」语义保持为进入确认页（pendingReview）。
+            <QuestionNavigation
+              current={current}
+              total={total}
+              mode="host"
+              onPrev={() => setStep(Math.max(current - 1, 0))}
+              onNext={() => {
+                if (current < total - 1) setStep(current + 1);
+                else setConfirming(true);
+              }}
+              prevDisabled={current === 0}
+              prevLabel={i18n.t("mobile.zcodeControl.pendingPrev")}
+              nextLabel={i18n.t(
+                current < total - 1
+                  ? "mobile.zcodeControl.pendingNext"
+                  : "mobile.zcodeControl.pendingReview"
+              )}
+              prevTestId="zcode-pending-prev"
+              nextTestId="zcode-pending-next"
+              // 单题仍需「确认答案」这一真实步骤（提交只在确认页可用）——
+              // 只渲染确认键，不渲染题号/上一题（C12 短单题内联纪律）。
+              showForSingle
+              className="mt-0"
+            />
           )}
           <button
             type="button"
@@ -720,6 +724,7 @@ function ZcodePendingCard({
   return (
     <div
       data-testid="zcode-pending-card"
+      data-question-sheet-branch
       data-interaction-id={pending.interactionId}
       data-kind={pending.kind}
       data-plan-approval={planApprovalReadonly ? "true" : "false"}
@@ -742,9 +747,14 @@ function ZcodePendingCard({
         {!planApprovalReadonly && pending.toolName !== null && (
           <p className="text-xs text-[var(--mut)]">{pending.toolName}</p>
         )}
-        {!planApprovalReadonly && pending.summary !== null && (
-          <p className="text-sm text-[var(--tx)]">{pending.summary}</p>
-        )}
+        {!planApprovalReadonly &&
+          pending.summary !== null &&
+          !(
+            isUserInput &&
+            pending.questions.length === 1 &&
+            typeof pending.questions[0].questionText === "string" &&
+            pending.summary.trim() === pending.questions[0].questionText.trim()
+          ) && <p className="text-sm text-[var(--tx)]">{pending.summary}</p>}
         {/* 命令正文（官方 payload.detail）：普通审批默认折叠；计划卡使用专用入口。 */}
         {isPermission && pending.detail !== null && (
           <div className="mt-1">
@@ -843,12 +853,8 @@ function ZcodePendingCard({
         )}
         {isUserInput && !readOnlyInput && !confirming && question !== null && (
           <div className="mt-1">
-            <p data-testid="zcode-pending-step" className="text-xs text-[var(--mut)]">
-              {i18n.t("mobile.zcodeControl.pendingStep", {
-                current: current + 1,
-                total,
-              })}
-            </p>
+            {/* C12：题号进度使用共享组件；单题（1/1）不渲染无意义页码。 */}
+            <QuestionProgress current={current + 1} total={total} testId="zcode-pending-step" />
             <p className="text-sm text-[var(--tx)]">{question.header}</p>
             <p className="text-sm text-[var(--tx)]">{question.questionText}</p>
             {question.options.length > 0 && (
@@ -861,12 +867,16 @@ function ZcodePendingCard({
                   const flag = flagFor(question);
                   const selected = picked[question.questionText]?.includes(option.value) === true;
                   return (
-                    <button
+                    <QuestionChoiceRow
                       key={option.value}
-                      type="button"
-                      data-testid={`zcode-pending-option-${index}`}
-                      data-value={option.value}
-                      aria-pressed={selected}
+                      index={index}
+                      label={option.label}
+                      description={option.description ?? undefined}
+                      checked={selected}
+                      multiSelect={question.multiSelect}
+                      marker={question.multiSelect ? "checkbox" : "radio"}
+                      dataValue={option.value}
+                      testId={`zcode-pending-option-${index}`}
                       disabled={answerDisabled || !flag.enabled}
                       onClick={() => {
                         if (blocked !== null || submitting || settledRef.current || !flag.enabled) {
@@ -898,12 +908,7 @@ function ZcodePendingCard({
                         });
                         snoozeOnce();
                       }}
-                      className={`w-full rounded-lg border px-3 py-2 text-left text-sm text-[var(--tx)] disabled:opacity-40 ${
-                        selected ? "border-[var(--btnp)] bg-[var(--btnp)]/10" : "border-[var(--cb)]"
-                      }`}
-                    >
-                      {option.label}
-                    </button>
+                    />
                   );
                 })}
               </div>

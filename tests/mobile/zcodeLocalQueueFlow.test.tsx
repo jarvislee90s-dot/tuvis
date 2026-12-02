@@ -378,9 +378,9 @@ it("continued_draft_survives_enqueue_ack", async () => {
   expect(draft).toHaveValue("回执期间续写");
 });
 
-it("unknown_enqueue_retry_reuses_request_id", async () => {
+it("unknown_enqueue_blocks_resend_and_shows_review", async () => {
   let attempts = 0;
-  let queue = emptyQueue();
+  const queue = emptyQueue();
   const bodies: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -392,9 +392,7 @@ it("unknown_enqueue_retry_reuses_request_id", async () => {
       if (url === `${ZCODE_LOCAL_QUEUE_PATH}/enqueue`) {
         attempts += 1;
         bodies.push(String(init?.body));
-        if (attempts === 1) throw new TypeError("synthetic network down");
-        queue = queued();
-        return json({ itemId: "item-1", itemVersion: 1, queueVersion: 2, position: 1 });
+        throw new TypeError("synthetic network down");
       }
       throw new Error(`unexpected fetch: ${url}`);
     })
@@ -406,12 +404,15 @@ it("unknown_enqueue_retry_reuses_request_id", async () => {
   fireEvent.change(draft, { target: { value: "重试同一条" } });
   fireEvent.click(screen.getByTestId("zcode-send"));
   await waitFor(() => expect(attempts).toBe(1));
+  await waitFor(() => expect(screen.getByTestId("zcode-send-pending")).toBeVisible());
   expect(draft).toHaveValue("重试同一条");
-  fireEvent.click(screen.getByTestId("zcode-send"));
-  await waitFor(() => expect(attempts).toBe(2));
   const first = JSON.parse(bodies[0]) as { requestId: string };
-  const second = JSON.parse(bodies[1]) as { requestId: string };
-  expect(second.requestId).toBe(first.requestId);
+  expect(first.requestId).toEqual(expect.any(String));
+  expect(screen.getByTestId("zcode-send")).toBeDisabled();
+  fireEvent.click(screen.getByTestId("zcode-send"));
+  await act(async () => {});
+  expect(attempts).toBe(1);
+  expect(draft).toHaveValue("重试同一条");
 });
 
 it("unknown_recovery_buttons_review_each_barrier_without_resend", async () => {

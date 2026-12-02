@@ -18,6 +18,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import i18n from "@/i18n";
 import MessageComposer from "@/mobile/MessageComposer";
 import CodexQueuePanel from "@/mobile/CodexQueuePanel";
+import * as codexIpcApi from "@/mobile/codexIpcApi";
 import type { CodexActionState, CodexQueueView } from "@/mobile/codexIpcApi";
 import type { CodexTurnControl } from "@/mobile/useCodexTurnControl";
 
@@ -28,9 +29,12 @@ beforeAll(async () => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 beforeEach(() => {
+  let actionSequence = 0;
+  vi.spyOn(codexIpcApi, "newActionId").mockImplementation(() => `user-${++actionSequence}`);
   sendPosts.length = 0;
 });
 
@@ -62,12 +66,8 @@ class D23HostSim {
   relayOutbound: { body: string; turnId: string | null; actionId: string }[] = [];
   /** 浏览器 POST /session-send 的正文（只应包含用户显式发送）。 */
   userSendBodies: string[] = [];
-  private seq = 0;
-
   /** HTTP handler：用户发送 -> 按当前回合状态入队（运行中）或拒绝直发。 */
-  userSend(body: string) {
-    this.seq += 1;
-    const actionId = `user-${this.seq}`;
+  userSend(body: string, actionId: string) {
     this.userSendBodies.push(body);
     this.pending.push({ actionId, body, state: "queued" });
     return { status: "codex_queued" as const, actionId, position: this.pending.length };
@@ -231,10 +231,10 @@ function installFetch(sim: D23HostSim) {
       });
     }
     if (url.includes("/session-send")) {
-      const payload = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      const payload = JSON.parse(String(init?.body ?? "{}")) as { text?: string; actionId: string };
       const text = payload.text ?? "";
       sendPosts.push(text);
-      return json(sim.userSend(text));
+      return json(sim.userSend(text, payload.actionId));
     }
     if (url.includes("/session-approve-options")) {
       return json({

@@ -47,6 +47,10 @@ import {
   isSessionOptionOperationBusy,
   sessionOptionOperationRevision,
   sessionOptionOperationStoreRevision,
+  sessionOptionNeedsRecheck,
+  sessionOptionRecheckRevision,
+  sessionOptionRecheckFields,
+  setSessionOptionNeedsRecheck,
   shouldAcceptSessionOptionRead,
   subscribeSessionOptionOperations,
 } from "./session-option-operations";
@@ -79,6 +83,8 @@ export interface SessionOptionWriteOutcome {
   key: string;
   state: SessionOptionWriteState;
   message?: string | null;
+  /** 写入尚未开始时保留用户编辑，等待重新核对。 */
+  preserveDraft?: boolean;
 }
 
 export interface SessionOptionDraftResult {
@@ -95,6 +101,7 @@ export interface SessionOptionsSlotProps {
   busy?: boolean;
   /** 打开面板触发的权威重读在途：期间不允许用旧草案 Apply。 */
   refreshing?: boolean;
+  requiresRecheck?: boolean;
   onApply: (
     changes: readonly SessionOptionChange[]
   ) => Promise<readonly SessionOptionWriteOutcome[]> | readonly SessionOptionWriteOutcome[];
@@ -674,6 +681,7 @@ export default function SessionOptionsSlot({
   options,
   busy = false,
   refreshing = false,
+  requiresRecheck = false,
   onApply,
   onRecheck,
   reduceDraft,
@@ -917,7 +925,8 @@ export default function SessionOptionsSlot({
         setOutcomes(result);
         // unknown/failed 一律回到最后已知真实值（不把尝试值伪装成已生效）。
         const needsReset = result.filter(
-          (outcome) => outcome.state === "unknown" || outcome.state === "failed"
+          (outcome) =>
+            !outcome.preserveDraft && (outcome.state === "unknown" || outcome.state === "failed")
         );
         if (needsReset.length > 0) {
           setDraft((previous) => {
@@ -1019,9 +1028,9 @@ export default function SessionOptionsSlot({
   // F09 修复轮 1：收起 Sheet 后仍要可见的非操作性状态（失败/结果未知优先，
   // 其次「已提交待核对」）。重新打开不清空——由下一次 Apply / 重新核对成功 /
   // 换会话覆盖；父层据此在 status-row 保留提示，不新增第二套操作入口。
-  const badOutcome = outcomes.find(
-    (outcome) => outcome.state === "failed" || outcome.state === "unknown"
-  );
+  const badOutcome =
+    outcomes.find((outcome) => outcome.state === "failed" || outcome.state === "unknown") ??
+    (requiresRecheck ? { key: "*", state: "unknown" as const, message: null } : undefined);
   const persistentNotice =
     badOutcome !== undefined
       ? (badOutcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown"))
@@ -1037,7 +1046,7 @@ export default function SessionOptionsSlot({
 
   const changes = collectChanges(sheetOptions, draft, baselineValues);
   const widenOption = pendingWiden === null ? null : (sheetByKey.get(pendingWiden.key) ?? null);
-  const hasOutcomes = outcomes.length > 0;
+  const hasOutcomes = outcomes.length > 0 || requiresRecheck;
   const acceptedOutcome = outcomes.find((outcome) => outcome.state === "accepted");
   const confirmedOnly = hasOutcomes && outcomes.every((outcome) => outcome.state === "confirmed");
 
@@ -1372,6 +1381,39 @@ export default function SessionOptionsSlot({
   );
 }
 
+/** 一次终端选项 Apply 的总时限（C08）：多步写 + 写前/步间/写后回读共用同一预算。
+ *
+ * 网络挂起（fetch 永不 settle）时，旧实现会让 Sheet 永久停在「应用中…」且写 owner
+ * 永不释放——既不能重新核对，也不能重试。超时后必须进入「结果未知 + 重新核对」
+ * 的手动核对态：不静默解锁、不把过期回读当成功。 */
+export const TERMINAL_OPTION_APPLY_TIMEOUT_MS = 10_000;
+
+/** Apply 总时限到期的内部信号（只在本模块内转换成 `unknown` 结果）。 */
+class SessionOptionApplyTimeoutError extends Error {
+  constructor() {
+    super("session_option_apply_timeout");
+    this.name = "SessionOptionApplyTimeoutError";
+  }
+}
+
+/** 在剩余预算内等待；超时以 [`SessionOptionApplyTimeoutError`] 拒绝（预算耗尽立即拒绝）。 */
+function withinApplyDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (timeoutMs <= 0) return Promise.reject(new SessionOptionApplyTimeoutError());
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new SessionOptionApplyTimeoutError()), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 /** 最近一次写入结果 → 收起 Sheet 后保留的非操作性提示。
  *  failed/unknown 优先（带具体原因），其次 accepted（已提交待回读）；confirmed
  *  不需要额外提示（摘要已反映新值）。 */
@@ -1417,6 +1459,8 @@ export function TerminalSessionOptions({
   const [view, setView] = useState<SessionModeView | null>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyOwnerRef = useRef<{ id: number; epoch: number } | null>(null);
+  const [busyEpoch, setBusyEpoch] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const aliveRef = useRef(true);
   const sessionRef = useRef(session.id);
@@ -1448,6 +1492,7 @@ export function TerminalSessionOptions({
   const load = useCallback(
     async (keepOnError = false): Promise<boolean> => {
       const seq = ++readSeqRef.current;
+      const epochAtStart = currentPairingEpoch();
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
       try {
@@ -1455,6 +1500,7 @@ export function TerminalSessionOptions({
         if (
           aliveRef.current &&
           sessionRef.current === session.id &&
+          isPairingEpochCurrent(epochAtStart) &&
           seq === readSeqRef.current &&
           shouldAcceptSessionOptionRead(ticket)
         ) {
@@ -1465,15 +1511,34 @@ export function TerminalSessionOptions({
           const projected = projectTerminalModeOptions(next, {
             questionPending: next.questionPending,
           });
-          applied = projected.length > 0 && projected.every((option) => option.current !== null);
+          const requiredFields = sessionOptionRecheckFields(
+            session.id,
+            TERMINAL_MODE_OPERATION_CHANNEL
+          );
+          applied =
+            projected.length > 0 &&
+            projected.every((option) => option.current !== null) &&
+            requiredFields.every((key) =>
+              projected.some((option) => option.key === key && option.current !== null)
+            );
         }
       } catch {
-        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+        if (
+          aliveRef.current &&
+          sessionRef.current === session.id &&
+          isPairingEpochCurrent(epochAtStart) &&
+          seq === readSeqRef.current
+        ) {
           // 刷新失败保留上一次可用视图；只有首次加载失败才隐藏（避免面板被临时断网关掉）。
           if (!keepOnError) setView(null);
         }
       } finally {
-        if (aliveRef.current && sessionRef.current === session.id && seq === readSeqRef.current) {
+        if (
+          aliveRef.current &&
+          sessionRef.current === session.id &&
+          isPairingEpochCurrent(epochAtStart) &&
+          seq === readSeqRef.current
+        ) {
           setReady(true);
         }
       }
@@ -1503,6 +1568,34 @@ export function TerminalSessionOptions({
     lastSharedReadRevisionRef.current = sharedOperationRevision;
     void refreshOptions();
   }, [sharedOperationRevision, sharedBusy, disabled, refreshOptions]);
+
+  const recheckOptions = useCallback(async (): Promise<boolean> => {
+    const epoch = currentPairingEpoch();
+    if (isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL)) return false;
+    const revision = sessionOptionRecheckRevision(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+    const operationRevision = sessionOptionOperationRevision(
+      session.id,
+      TERMINAL_MODE_OPERATION_CHANNEL
+    );
+    const confirmed = await refreshOptions();
+    if (
+      confirmed &&
+      isPairingEpochCurrent(epoch) &&
+      !isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL) &&
+      sessionOptionOperationRevision(session.id, TERMINAL_MODE_OPERATION_CHANNEL) ===
+        operationRevision
+    ) {
+      setSessionOptionNeedsRecheck(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        epoch,
+        false,
+        revision
+      );
+      return !sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+    }
+    return false;
+  }, [refreshOptions, session.id]);
 
   /** 打开 Sheet 的权威重读（结果由 Slot 的 refreshing 状态呈现，调用方不关心成败）。 */
   const handleOpen = useCallback(() => {
@@ -1589,6 +1682,14 @@ export function TerminalSessionOptions({
   ): Promise<readonly SessionOptionWriteOutcome[]> => {
     const requestSession = session.id;
     const pairingEpochAtStart = currentPairingEpoch();
+    if (sessionOptionNeedsRecheck(requestSession, TERMINAL_MODE_OPERATION_CHANNEL)) {
+      return changes.map((change) => ({
+        key: change.key,
+        state: "failed" as const,
+        message: i18n.t("mobile.sessionOptions.writeNotSubmitted"),
+        preserveDraft: true,
+      }));
+    }
     const operation = beginSessionOptionOperation(requestSession, TERMINAL_MODE_OPERATION_CHANNEL);
     if (operation === null) {
       return changes.map((change) => ({
@@ -1597,8 +1698,16 @@ export function TerminalSessionOptions({
         message: i18n.t("mobile.sessionOptions.actionBusy"),
       }));
     }
+    busyOwnerRef.current = { id: operation.id, epoch: pairingEpochAtStart };
+    setBusyEpoch(pairingEpochAtStart);
     setBusy(true);
     const outcomes: SessionOptionWriteOutcome[] = [];
+    // C08：整次 Apply（写前读 + 全部步 + 步间读 + 写后读）共用一个总时限。挂起的
+    // fetch 不得让 Sheet 永久「应用中…」或让写 owner 永不释放：预算耗尽即转为
+    // 「结果未知 + 重新核对」，此时任何后续落地的旧 GET 都不再参与结算。
+    const applyDeadlineAt = Date.now() + TERMINAL_OPTION_APPLY_TIMEOUT_MS;
+    const bounded = <T,>(promise: Promise<T>): Promise<T> =>
+      withinApplyDeadline(promise, Math.max(0, applyDeadlineAt - Date.now()));
     try {
       // **C08 / R10**：发第一个写之前先**权威重读**一次，用重读结果做组合基线。
       //
@@ -1607,16 +1716,66 @@ export function TerminalSessionOptions({
       // **旧基线 + 新目标**拼出一个组合，并且循环里每个 change 各自 POST 一次，
       // 中途失败后后续 change 仍沿同一旧 `view` 继续。
       //
-      // 重读失败不阻断本次写入（沿用原视图），但成功时以新视图为准：这样
-      // 「只改强度」不会把旧的模型/提供方一起写回去。
-      let baseline: SessionModeView | null = view;
+      // 无法重读时没有可信写前基线，保留编辑并要求用户核对。
+      let baseline: SessionModeView;
       try {
-        const fresh = await fetchSessionMode(requestSession);
-        if (isPairingEpochCurrent(pairingEpochAtStart)) baseline = fresh;
-      } catch {
-        /* 重读失败：沿用原视图（与旧行为一致，不因重读失败而拒绝用户操作） */
+        baseline = await bounded(fetchSessionMode(requestSession));
+      } catch (error) {
+        if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+        lastSharedReadRevisionRef.current = operation.revision;
+        // 读超时 = 结果未知（可能已在途），不是「明确未提交」：登记待核对锁，
+        // 让用户拿到显式的「重新核对」入口，而不是被当成可重试的普通失败。
+        const timedOut = error instanceof SessionOptionApplyTimeoutError;
+        if (timedOut) {
+          setSessionOptionNeedsRecheck(
+            requestSession,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pairingEpochAtStart,
+            true,
+            undefined,
+            changes.map((change) => change.key)
+          );
+        }
+        const failed = changes.map((change) => ({
+          key: change.key,
+          state: timedOut ? ("unknown" as const) : ("failed" as const),
+          message: timedOut
+            ? i18n.t("mobile.sessionOptions.writeUnknown")
+            : terminalModeErrorText(error),
+          preserveDraft: true,
+        }));
+        if (aliveRef.current && sessionRef.current === requestSession) {
+          reportNotice(terminalOutcomeNotice(failed));
+        }
+        return failed;
       }
-      for (const change of changes) {
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+      const hasConflict = changes.some((change) => {
+        const original = view?.groups?.find((group) => group.id === change.key);
+        const current = baseline.groups?.find((group) => group.id === change.key);
+        return (
+          !original || !current || original.current === null || original.current !== current.current
+        );
+      });
+      if (hasConflict) {
+        setSessionOptionNeedsRecheck(
+          requestSession,
+          TERMINAL_MODE_OPERATION_CHANNEL,
+          pairingEpochAtStart,
+          true,
+          undefined,
+          changes.map((change) => change.key)
+        );
+        lastSharedReadRevisionRef.current = operation.revision;
+        return changes.map((change) => ({
+          key: change.key,
+          state: "failed" as const,
+          message: i18n.t("mobile.sessionOptions.writeNotSubmitted"),
+          preserveDraft: true,
+        }));
+      }
+      let pendingReadRevision: number | undefined;
+      for (const [index, change] of changes.entries()) {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
         const group = (baseline?.groups ?? []).find(
           (candidate: ModeGroupView) => candidate.id === change.key
@@ -1627,11 +1786,28 @@ export function TerminalSessionOptions({
             state: "failed",
             message: i18n.t("mobile.mode.noMechanism"),
           });
-          continue;
+          break;
         }
         try {
-          const result = await sessionModeSwitch(requestSession, change.value as MamMode, group.id);
+          if (Date.now() >= applyDeadlineAt) throw new SessionOptionApplyTimeoutError();
+          const result = await bounded(
+            sessionModeSwitch(requestSession, change.value as MamMode, group.id)
+          );
           if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+          if (result.status === "key_sent" && !result.verified) {
+            setSessionOptionNeedsRecheck(
+              requestSession,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              changes.map((change) => change.key)
+            );
+            pendingReadRevision = sessionOptionRecheckRevision(
+              requestSession,
+              TERMINAL_MODE_OPERATION_CHANNEL
+            );
+          }
           if (!aliveRef.current || sessionRef.current !== requestSession) return [];
           if (result.status === "key_sent") {
             outcomes.push({
@@ -1647,20 +1823,164 @@ export function TerminalSessionOptions({
               state: "failed",
               message: formatInvokeError(result.error, i18n.t),
             });
+            break;
+          }
+          if (index < changes.length - 1) {
+            try {
+              const next = await bounded(fetchSessionMode(requestSession));
+              if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+              const observed = next.groups?.find((candidate) => candidate.id === change.key);
+              if (!aliveRef.current || sessionRef.current !== requestSession) {
+                if (observed?.current !== change.value) {
+                  setSessionOptionNeedsRecheck(
+                    requestSession,
+                    TERMINAL_MODE_OPERATION_CHANNEL,
+                    pairingEpochAtStart,
+                    true,
+                    undefined,
+                    changes.map((change) => change.key)
+                  );
+                }
+                return [];
+              }
+              if (observed?.current !== change.value) {
+                setSessionOptionNeedsRecheck(
+                  requestSession,
+                  TERMINAL_MODE_OPERATION_CHANNEL,
+                  pairingEpochAtStart,
+                  true,
+                  undefined,
+                  changes.map((change) => change.key)
+                );
+                outcomes[outcomes.length - 1] = {
+                  key: change.key,
+                  state: "unknown",
+                  message: i18n.t("mobile.sessionOptions.writeUnknown"),
+                  preserveDraft: true,
+                };
+                break;
+              }
+              outcomes[outcomes.length - 1] = {
+                key: change.key,
+                state: "confirmed",
+                message: i18n.t("mobile.sessionOptions.writeConfirmed"),
+              };
+              if (pendingReadRevision !== undefined) {
+                setSessionOptionNeedsRecheck(
+                  requestSession,
+                  TERMINAL_MODE_OPERATION_CHANNEL,
+                  pairingEpochAtStart,
+                  false,
+                  pendingReadRevision
+                );
+                pendingReadRevision = undefined;
+              }
+              const remainingConflict = changes.slice(index + 1).some((remaining) => {
+                const before = baseline.groups?.find((candidate) => candidate.id === remaining.key);
+                const after = next.groups?.find((candidate) => candidate.id === remaining.key);
+                return (
+                  !before || !after || before.current === null || before.current !== after.current
+                );
+              });
+              baseline = next;
+              if (remainingConflict) {
+                setSessionOptionNeedsRecheck(
+                  requestSession,
+                  TERMINAL_MODE_OPERATION_CHANNEL,
+                  pairingEpochAtStart,
+                  true,
+                  undefined,
+                  changes.map((change) => change.key)
+                );
+                break;
+              }
+            } catch {
+              if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+              setSessionOptionNeedsRecheck(
+                requestSession,
+                TERMINAL_MODE_OPERATION_CHANNEL,
+                pairingEpochAtStart,
+                true,
+                undefined,
+                changes.map((change) => change.key)
+              );
+              outcomes[outcomes.length - 1] = {
+                key: change.key,
+                state: "unknown",
+                message: i18n.t("mobile.sessionOptions.writeUnknown"),
+                preserveDraft: true,
+              };
+              break;
+            }
           }
         } catch (error) {
+          const state = classifyTerminalModeWriteError(error);
+          if (state === "unknown")
+            setSessionOptionNeedsRecheck(
+              requestSession,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              changes.map((change) => change.key)
+            );
           if (!aliveRef.current || sessionRef.current !== requestSession) return [];
           outcomes.push({
             key: change.key,
-            state: classifyTerminalModeWriteError(error),
-            message: terminalModeErrorText(error),
+            state,
+            // 预算到期 = 结果未知：用与「未验证回读」一致的冻结文案，不外泄内部错误串。
+            message:
+              error instanceof SessionOptionApplyTimeoutError
+                ? i18n.t("mobile.sessionOptions.writeUnknown")
+                : terminalModeErrorText(error),
+            preserveDraft: state === "unknown",
+          });
+          break;
+        }
+      }
+      const attempted = new Set(outcomes.map((outcome) => outcome.key));
+      for (const change of changes) {
+        if (!attempted.has(change.key)) {
+          outcomes.push({
+            key: change.key,
+            state: "failed",
+            message: i18n.t("mobile.sessionOptions.writeNotSubmitted"),
+            preserveDraft: true,
           });
         }
+      }
+      // C08：总预算已耗尽（后续步骤/回读都会被立即拒绝）→ 明确收口为「结果未知」，
+      // 登记待核对锁并停止后续写。绝不静默解锁、绝不把未回读的步当成已生效。
+      if (Date.now() >= applyDeadlineAt) {
+        setSessionOptionNeedsRecheck(
+          requestSession,
+          TERMINAL_MODE_OPERATION_CHANNEL,
+          pairingEpochAtStart,
+          true,
+          undefined,
+          changes.map((change) => change.key)
+        );
+        for (const outcome of outcomes) {
+          if (outcome.state === "accepted") {
+            outcome.state = "unknown";
+            outcome.message = i18n.t("mobile.sessionOptions.writeUnknown");
+          }
+        }
+        outcomes.push({
+          key: "*",
+          state: "unknown",
+          message: i18n.t("mobile.sessionOptions.writeUnknown"),
+          preserveDraft: true,
+        });
       }
       // F09 修复轮 2：**先落会话级 notice，再做回读**——回读若降级（step/toggle/
       // 只读/无选项）会让工具带当场返回 null，Slot 内的 outcome 来不及上报；
       // 提示必须先送出，否则「已提交/失败」在收起/降级后丢失。
-      if (aliveRef.current && sessionRef.current === requestSession) {
+      if (
+        aliveRef.current &&
+        sessionRef.current === requestSession &&
+        isPairingEpochCurrent(pairingEpochAtStart)
+      ) {
         reportNotice(terminalOutcomeNotice(outcomes));
       }
       // 回读证实：只有 GET 真的读到新值才会更新摘要；失败保留原视图。
@@ -1675,23 +1995,92 @@ export function TerminalSessionOptions({
             TERMINAL_MODE_OPERATION_CHANNEL,
             operation
           );
-          const next = await fetchSessionMode(requestSession);
+          const next = await bounded(fetchSessionMode(requestSession));
+          if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+          if (pendingReadRevision !== undefined) {
+            const accepted = [...outcomes]
+              .reverse()
+              .find((outcome) => outcome.state === "accepted");
+            const target = changes.find((change) => change.key === accepted?.key);
+            const observed = next.groups?.find((candidate) => candidate.id === target?.key);
+            const requiredFields = sessionOptionRecheckFields(
+              requestSession,
+              TERMINAL_MODE_OPERATION_CHANNEL
+            );
+            // **C08 降级回读**：回读载荷出现 step/toggle 结构（或 groups 缺失）时
+            // 说明这是通用终端的降级视图，不能作为设置已确认的权威证据；只接受
+            // 与提交时同结构的直接可编辑组。否则保留「已提交，等待回读核对」。
+            const degraded =
+              !next.groups ||
+              next.groups.some((group) => group.step === true || group.layout === "toggle");
+            const covered = requiredFields.every((key) =>
+              next.groups?.some((group) => group.id === key && group.current !== null)
+            );
+            if (
+              !degraded &&
+              target &&
+              observed?.current === target.value &&
+              covered &&
+              shouldAcceptSessionOptionRead(ticket)
+            ) {
+              setSessionOptionNeedsRecheck(
+                requestSession,
+                TERMINAL_MODE_OPERATION_CHANNEL,
+                pairingEpochAtStart,
+                false,
+                pendingReadRevision
+              );
+              const outcomeIndex = outcomes.findIndex((outcome) => outcome === accepted);
+              if (outcomeIndex >= 0)
+                outcomes[outcomeIndex] = {
+                  key: target.key,
+                  state: "confirmed",
+                  message: i18n.t("mobile.sessionOptions.writeConfirmed"),
+                };
+            }
+          }
           if (
             aliveRef.current &&
             sessionRef.current === requestSession &&
+            isPairingEpochCurrent(pairingEpochAtStart) &&
             shouldAcceptSessionOptionRead(ticket)
           ) {
             setView(next);
           }
-        } catch {
-          /* 回读失败：保留已知值，由用户重新核对 */
+        } catch (error) {
+          if (
+            error instanceof SessionOptionApplyTimeoutError &&
+            isPairingEpochCurrent(pairingEpochAtStart)
+          ) {
+            setSessionOptionNeedsRecheck(
+              requestSession,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              changes.map((change) => change.key)
+            );
+            const last = outcomes[outcomes.length - 1];
+            if (last) {
+              last.state = "unknown";
+              last.message = i18n.t("mobile.sessionOptions.writeUnknown");
+              last.preserveDraft = true;
+            }
+          }
         }
       }
+      if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+      if (aliveRef.current && sessionRef.current === requestSession)
+        reportNotice(terminalOutcomeNotice(outcomes));
       lastSharedReadRevisionRef.current = operation.revision;
       return outcomes;
     } finally {
       finishSessionOptionOperation(operation);
-      if (aliveRef.current && sessionRef.current === requestSession) setBusy(false);
+      if (busyOwnerRef.current?.id === operation.id) {
+        busyOwnerRef.current = null;
+        if (aliveRef.current) setBusyEpoch(null);
+        if (aliveRef.current && sessionRef.current === requestSession) setBusy(false);
+      }
     }
   };
 
@@ -1701,10 +2090,11 @@ export function TerminalSessionOptions({
       toolLabel={toolLabel}
       sessionLabel={sessionLabel}
       options={options}
-      busy={busy || sharedBusy}
+      busy={(busy && busyEpoch === currentPairingEpoch()) || sharedBusy}
       refreshing={refreshing}
+      requiresRecheck={sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL)}
       onApply={handleApply}
-      onRecheck={refreshOptions}
+      onRecheck={recheckOptions}
       onOpen={handleOpen}
       onNoticeChange={reportNotice}
       className="composer-session-options"

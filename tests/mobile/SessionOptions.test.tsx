@@ -50,6 +50,10 @@ afterAll(() => {
   unpinZh();
 });
 
+beforeEach(() => {
+  resetSessionOptionOperationsForTests();
+});
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -1127,10 +1131,16 @@ describe("SessionOptions：终端适配器", () => {
     const status = await within(sheet).findByTestId("session-options-status");
     expect(status).toHaveTextContent("结果未知");
     expect(status).not.toHaveTextContent("修改失败");
-    // 已知真实值保留
-    expect(
-      (within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value
-    ).toBe("plan");
+    // 结果未知时保留用户选择，明确核对之前不得再次提交。
+    expect
+      .soft((within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value)
+      .toBe("default");
+    const switchCalls = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-mode/switch"));
+    expect(switchCalls()).toHaveLength(1);
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await flush();
+    expect(switchCalls()).toHaveLength(1);
   });
 
   it("后端明确 409 拒绝 → 修改失败并显示原因", async () => {
@@ -1697,7 +1707,7 @@ describe("SessionOptions：320px 输入区", () => {
       const method = String(call[1]?.method ?? "GET").toUpperCase();
       if (method === "GET") return false;
       return (
-        /\/session-send$/.test(url) ||
+        /\/session-send(?:\/guarded)?$/.test(url) ||
         url.includes("/session-queue") ||
         url.includes("/codex/turn/interrupt")
       );
@@ -1708,6 +1718,380 @@ describe("SessionOptions：320px 输入区", () => {
 
 // ==== C08 / R10：组合写入必须用写前端权威重读的基线 =====
 describe("C08：会话选项写前重读", () => {
+  it.each(["mode", "permission"] as const)(
+    "写前重读发现已编辑的 %s 被外部修改时不发送任何 POST",
+    async (changed) => {
+      let reads = 0;
+      const posts: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts.push(init?.body);
+            return json({ status: "key_sent", verified: true });
+          }
+          if (url.includes("/session-mode")) {
+            reads += 1;
+            return json(
+              reads >= 3
+                ? codexView(
+                    changed === "mode"
+                      ? { modeCurrent: "default" }
+                      : { permissionCurrent: "acceptEdits" }
+                  )
+                : codexView()
+            );
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        })
+      );
+      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      const sheet = await screen.findByTestId("session-options-sheet");
+      await waitFor(() => expect(reads).toBe(2));
+      await waitFor(() =>
+        expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+      );
+      fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+        target: { value: "default" },
+      });
+      fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+        target: { value: "readOnly" },
+      });
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await within(sheet).findByTestId("session-options-status");
+      expect(reads).toBeGreaterThanOrEqual(3);
+      expect(posts).toHaveLength(0);
+    }
+  );
+
+  it.each(["目标值", "旧值", "读取失败"] as const)(
+    "首步写入后回读%s时才决定是否发送第二步",
+    async (result) => {
+      let reads = 0;
+      const posts: Array<Record<string, unknown>> = [];
+      const readback = deferred<Response>();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+            return json({ status: "key_sent", verified: true });
+          }
+          if (url.includes("/session-mode")) {
+            reads += 1;
+            if (reads === 4) return readback.promise;
+            return json(
+              reads > 4
+                ? codexView({ modeCurrent: "default", permissionCurrent: "readOnly" })
+                : codexView()
+            );
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        })
+      );
+      render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      const sheet = await screen.findByTestId("session-options-sheet");
+      await waitFor(() => expect(reads).toBe(2));
+      await waitFor(() =>
+        expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+      );
+      fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+        target: { value: "default" },
+      });
+      fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+        target: { value: "readOnly" },
+      });
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      try {
+        await waitFor(() => expect(reads).toBe(4));
+        expect(posts).toHaveLength(1);
+        expect(posts[0]).toMatchObject({ sessionId: SID, group: "mode", target: "default" });
+      } finally {
+        await act(async () => {
+          readback.resolve(
+            result === "读取失败"
+              ? json({ error: "read_failed" }, 503)
+              : json(codexView({ modeCurrent: result === "目标值" ? "default" : "plan" }))
+          );
+        });
+      }
+      if (result === "目标值") {
+        await waitFor(() => expect(posts).toHaveLength(2));
+        expect(posts[1]).toMatchObject({ sessionId: SID, group: "permission", target: "readOnly" });
+      } else {
+        await within(sheet).findByTestId("session-options-status");
+        expect(posts).toHaveLength(1);
+      }
+    }
+  );
+
+  it("首步生效但步间读取失败后重新核对，只提交剩余字段", async () => {
+    let reads = 0;
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          reads += 1;
+          if (reads === 4) return json({ error: "read_failed" }, 503);
+          return json(
+            reads >= 5
+              ? codexView({
+                  modeCurrent: "default",
+                  permissionCurrent: posts.length >= 2 ? "readOnly" : "default",
+                })
+              : codexView()
+          );
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(reads).toBe(2));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    const mode = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
+    const permission = within(sheet).getByTestId(
+      "session-option-select-permission"
+    ) as HTMLSelectElement;
+    fireEvent.change(mode, { target: { value: "default" } });
+    fireEvent.change(permission, { target: { value: "readOnly" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-recheck");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ sessionId: SID, group: "mode", target: "default" });
+
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(5));
+    await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
+    expect(mode.value).toBe("default");
+    expect(permission.value).toBe("readOnly");
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]).toMatchObject({ sessionId: SID, group: "permission", target: "readOnly" });
+  });
+
+  it("步间读取发现剩余字段被外部修改时保留草稿并停止第二 POST", async () => {
+    let reads = 0;
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          reads += 1;
+          return json(
+            reads >= 4
+              ? codexView({ modeCurrent: "default", permissionCurrent: "acceptEdits" })
+              : codexView()
+          );
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(reads).toBe(2));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-status");
+    expect(reads).toBeGreaterThanOrEqual(4);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ sessionId: SID, group: "mode", target: "default" });
+    expect(
+      (within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value
+    ).toBe("default");
+    expect(
+      (within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement).value
+    ).toBe("readOnly");
+  });
+
+  it("C08 首步 POST 网络错误但实际生效，重核后只提交剩余字段", async () => {
+    let reads = 0;
+    let hostMode: "plan" | "default" = "plan";
+    let hostPermission: "default" | "readOnly" = "default";
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          posts.push(body);
+          if (posts.length === 1) {
+            hostMode = "default";
+            throw new TypeError("response lost");
+          }
+          if (body.group === "mode") hostMode = body.target as typeof hostMode;
+          if (body.group === "permission") hostPermission = body.target as typeof hostPermission;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          reads += 1;
+          return json(codexView({ modeCurrent: hostMode, permissionCurrent: hostPermission }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(reads).toBe(2));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    const mode = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
+    const permission = within(sheet).getByTestId(
+      "session-option-select-permission"
+    ) as HTMLSelectElement;
+    fireEvent.change(mode, { target: { value: "default" } });
+    fireEvent.change(permission, { target: { value: "readOnly" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    fireEvent.click(await within(sheet).findByTestId("session-options-recheck"));
+    await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
+    const modeAfterRecheck = mode.value;
+    const permissionAfterRecheck = permission.value;
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts.length).toBeGreaterThanOrEqual(2));
+    expect(posts).toEqual([
+      expect.objectContaining({ sessionId: SID, group: "mode", target: "default" }),
+      expect.objectContaining({ sessionId: SID, group: "permission", target: "readOnly" }),
+    ]);
+    expect(modeAfterRecheck).toBe("default");
+    expect(permissionAfterRecheck).toBe("readOnly");
+  });
+
+  it("C08 步间剩余字段漂移后未重新核对直接应用，不再发送 POST", async () => {
+    let reads = 0;
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          reads += 1;
+          return json(
+            reads >= 4
+              ? codexView({ modeCurrent: "default", permissionCurrent: "acceptEdits" })
+              : codexView()
+          );
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    await waitFor(() => expect(reads).toBe(2));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-status");
+    expect(posts).toEqual([
+      expect.objectContaining({ sessionId: SID, group: "mode", target: "default" }),
+    ]);
+    expect(
+      (within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement).value
+    ).toBe("default");
+    expect(
+      (within(sheet).getByTestId("session-option-select-permission") as HTMLSelectElement).value
+    ).toBe("readOnly");
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await flush();
+    expect(posts).toHaveLength(1);
+  });
+
+  it.each(["写前 GET", "首个 POST"] as const)(
+    "%s 失败时同次应用的后续字段不得发出 POST",
+    async (failure) => {
+      let reads = 0;
+      const posts: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+            if (failure === "首个 POST" && posts.length === 1) {
+              return json({ error: "blocked_by_dialog", reason: "终端有待决对话框" }, 409);
+            }
+            return json({ status: "key_sent", verified: true });
+          }
+          if (url.includes("/session-mode")) {
+            reads += 1;
+            if (failure === "写前 GET" && reads === 3) {
+              return json({ error: "read_failed" }, 503);
+            }
+            return json(codexView());
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        })
+      );
+
+      render(
+        <TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />
+      );
+      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      const sheet = await screen.findByTestId("session-options-sheet");
+      await waitFor(() => expect(reads).toBe(2));
+      await waitFor(() =>
+        expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+      );
+      fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+        target: { value: "default" },
+      });
+      fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+        target: { value: "readOnly" },
+      });
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await within(sheet).findByTestId("session-options-status");
+
+      expect(reads).toBeGreaterThanOrEqual(3);
+      if (failure === "写前 GET") {
+        expect(posts).toHaveLength(0);
+      } else {
+        expect(posts).toHaveLength(1);
+        expect(posts[0]).toMatchObject({ sessionId: SID, group: "mode", target: "default" });
+      }
+    }
+  );
+
   it("面板打开后宿主被别处改动：只改强度时不得把旧模型一起写回去", async () => {
     let modeGets = 0;
     const switchBodies: Array<Record<string, unknown>> = [];

@@ -48,6 +48,7 @@
 
 import { createElement, useState, useSyncExternalStore } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MockEventSource } from "./eventSourceMock";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import enLocale from "@/i18n/locales/en.json";
@@ -75,6 +76,7 @@ import {
   type QueueView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
+import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
 import { pinZhNavigator } from "./pinZhNavigator";
 import { ZCODE_TAKEOVER_PATH } from "@/mobile/api";
 import { createWorkspaceStore, workspaceKey, type WorkspaceStore } from "@/mobile/workspace-state";
@@ -388,6 +390,9 @@ beforeEach(() => {
   // jsdom 无 EventSource；显式置空让 hook 走「GET 首拍权威」路径（本文件只测面板）。
   vi.stubGlobal("EventSource", undefined);
   ControllableUploadXhr.instances = [];
+  // C08：选项写 owner 保留到写后回读落地；跨用例清空避免上一用例的延迟 owner
+  // 让后续动作误判 busy。
+  resetSessionOptionOperationsForTests();
 });
 
 afterEach(async () => {
@@ -741,6 +746,70 @@ describe("ZCode 控制面板：失败不吞草稿、不拖垮阅读面", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
     expect(postedActions()).toHaveLength(1);
+  });
+});
+
+describe("C12b: ZCode question sheet", () => {
+  it("pins the native actions, keeps the selected answer, and returns focus on close", async () => {
+    const pending = pendingView({ questions: [questionView()] });
+    installFetch((url) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`))
+        return json(sessionView({ pending: [pending] }));
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    render(<ZcodeControlPanel sessionId={SID} />);
+    const opener = await screen.findByRole("button", { name: "展开题目" });
+    expect(screen.getAllByText("等待回答", { exact: true })).toHaveLength(1);
+    const option = cardIn().getByTestId("zcode-pending-option-0");
+    fireEvent.click(option);
+    opener.focus();
+    fireEvent.click(opener);
+    const dock = screen.getByRole("dialog");
+    const close = within(dock).getByRole("button", { name: "收起题目" });
+    expect(close).toHaveFocus();
+    const body = dock.querySelector("[data-question-sheet-body]");
+    const actions = dock.querySelector("[data-question-sheet-actions]");
+    expect(body).toContainElement(option);
+    expect(actions).toBe(body?.nextElementSibling);
+    expect(actions).toContainElement(cardIn().getByTestId("zcode-pending-next"));
+    fireEvent.scroll(body!);
+    fireEvent.click(close);
+    expect(opener).toHaveFocus();
+    expect(cardIn().getByTestId("zcode-pending-option-0")).toBe(option);
+    expect(option).toHaveAttribute("aria-pressed", "true");
+    expect(postedActions()).toHaveLength(0);
+  });
+
+  it("exits when the host clears the pending question and stays closed if it returns", async () => {
+    MockEventSource.reset();
+    vi.stubGlobal("EventSource", MockEventSource);
+    const pending = pendingView({ questions: [questionView()] });
+    installFetch((url) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`))
+        return json(sessionView({ pending: [pending] }));
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    render(<ZcodeControlPanel sessionId={SID} />);
+    fireEvent.click(await screen.findByRole("button", { name: "展开题目" }));
+    expect(screen.getByRole("dialog")).toBeVisible();
+    act(() => {
+      MockEventSource.latest().emit("snapshot", { session: sessionView({ revision: 13 }) });
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("zcode-question-dock")).toHaveAttribute(
+      "data-question-sheet",
+      "false"
+    );
+    expect(screen.queryByRole("button", { name: "展开题目" })).toBeNull();
+    act(() => {
+      MockEventSource.latest().emit("snapshot", {
+        session: sessionView({ revision: 14, pending: [pending] }),
+      });
+    });
+    expect(await screen.findByRole("button", { name: "展开题目" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
@@ -1258,9 +1327,10 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
   it("上传中附件 → 主按钮禁用并保留既有提示（不得翻成打断）", async () => {
     vi.stubGlobal("XMLHttpRequest", PendingUploadXhr);
     installRunning(runningSession());
-    render(<ZcodeControlPanel sessionId={SID} />);
+    render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic" />);
 
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
+    fireEvent.click(screen.getByTestId("zcode-attach"));
     const input = screen.getByTestId("zcode-attachment-input") as HTMLInputElement;
     fireEvent.change(input, {
       target: { files: [new File(["binary"], "shot.png", { type: "image/png" })] },
@@ -1343,9 +1413,10 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     // 否则用户上传好的附件将永远发不出去。
     vi.stubGlobal("XMLHttpRequest", ControllableUploadXhr);
     installRunning(runningSession());
-    render(<ZcodeControlPanel sessionId={SID} />);
+    render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic" />);
 
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
+    fireEvent.click(screen.getByTestId("zcode-attach"));
     const input = screen.getByTestId("zcode-attachment-input") as HTMLInputElement;
     fireEvent.change(input, {
       target: { files: [new File(["binary"], "shot.png", { type: "image/png" })] },
@@ -1381,10 +1452,11 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     // 失败附件绝不能被静默丢掉后照发文字 —— 按钮必须禁用且保留既有失败提示。
     vi.stubGlobal("XMLHttpRequest", ControllableUploadXhr);
     installRunning(runningSession());
-    render(<ZcodeControlPanel sessionId={SID} />);
+    render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic" />);
 
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
     const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("zcode-attach"));
     const input = screen.getByTestId("zcode-attachment-input") as HTMLInputElement;
     fireEvent.change(input, {
       target: { files: [new File(["binary"], "shot.png", { type: "image/png" })] },
@@ -1421,10 +1493,11 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     // 与 failed 附件同口径：附件在途时发送位锁死，且**绝不**退化成打断。
     vi.stubGlobal("XMLHttpRequest", PendingUploadXhr);
     installRunning(runningSession());
-    render(<ZcodeControlPanel sessionId={SID} />);
+    render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic" />);
 
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
     const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("zcode-attach"));
     const input = screen.getByTestId("zcode-attachment-input") as HTMLInputElement;
     fireEvent.change(input, {
       target: { files: [new File(["binary"], "shot.png", { type: "image/png" })] },
@@ -1449,10 +1522,11 @@ describe("ZCode 控制面板：主按钮在发送与打断之间切换（R5/U3�
     // 组合态：文字与就绪附件同时在手 → 仍是发送，且正文两者都在（不得只发一半）。
     vi.stubGlobal("XMLHttpRequest", ControllableUploadXhr);
     installRunning(runningSession());
-    render(<ZcodeControlPanel sessionId={SID} />);
+    render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic" />);
 
     const primary = (await screen.findByTestId("zcode-send")) as HTMLButtonElement;
     const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("zcode-attach"));
     const input = screen.getByTestId("zcode-attachment-input") as HTMLInputElement;
     fireEvent.change(input, {
       target: { files: [new File(["binary"], "shot.png", { type: "image/png" })] },

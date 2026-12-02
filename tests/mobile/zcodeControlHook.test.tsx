@@ -11,9 +11,11 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import useZcodeControl from "@/mobile/useZcodeControl";
+import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
 import {
   ZCODE_ACTIONS_PATH,
   ZCODE_CONNECTION_PATH,
+  ZCODE_LOCAL_QUEUE_PATH,
   ZCODE_SESSION_PATH,
   ZcodeControlApiError,
   zcodeEventsUrl,
@@ -136,6 +138,9 @@ function deferred<T>() {
 beforeEach(() => {
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource);
+  // C08：选项写 owner 会保留到写后回读落地；跨用例清空，避免上一用例的
+  // 延迟收口造成下一个用例误判 busy。
+  resetSessionOptionOperationsForTests();
 });
 
 afterEach(() => {
@@ -180,6 +185,49 @@ describe("useZcodeControl：连接态唯一来自服务端 GET", () => {
 });
 
 describe("useZcodeControl：回执语义", () => {
+  it("普通发送等待超过选项预算仍可收到宿主确认", async () => {
+    const gate = deferred<Response>();
+    installFetch((url) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH) return gate.promise;
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const { result } = renderHook(() => useZcodeControl(SID));
+    await flush();
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      let receipt: ActionReceipt | undefined;
+      let error: unknown;
+      act(() => {
+        void result.current.submit(sendAction).then(
+          (value) => {
+            receipt = value;
+            settled = true;
+          },
+          (e) => {
+            error = e;
+            settled = true;
+          }
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(settled).toBe(false);
+      const actionId = postedActions()[0].actionId;
+      await act(async () => {
+        gate.resolve(
+          json({ actionId, sessionId: SID, generation: 3, state: "accepted", reasonCode: null })
+        );
+      });
+      expect(error).toBeUndefined();
+      expect(receipt?.state).toBe("accepted");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("accepted_and_unknown_keep_distinct_copy", async () => {
     let state: ActionReceipt["state"] = "accepted";
     installFetch((url, init) => {
@@ -368,6 +416,33 @@ describe("useZcodeControl：回执语义", () => {
     expect(result.current.reason).toBeNull();
   });
 
+  it("mismatched_action_id_is_unknown_and_preserves_draft", async () => {
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        return json({
+          actionId: `${body.actionId}-different`,
+          sessionId: SID,
+          generation: 3,
+          state: "accepted",
+          reasonCode: null,
+        } satisfies ActionReceipt);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const { result } = renderHook(() => useZcodeControl(SID));
+    await flush();
+    await act(async () => {
+      const error = await result.current.submit(sendAction).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+    });
+    expect(postedActions()).toHaveLength(1);
+    expect(result.current.draftCleared).toBe(false);
+    expect(result.current.reason).toBe("unknown");
+  });
+
   it("failure_preserves_draft", async () => {
     let response: "send_failed" | "rejected" | "network" = "send_failed";
     const gate = deferred<Response>();
@@ -402,7 +477,7 @@ describe("useZcodeControl：回执语义", () => {
     await act(async () => {
       gate.resolve(
         json({
-          actionId: "11111111-1111-4111-8111-111111111111",
+          actionId: postedActions()[0].actionId,
           sessionId: SID,
           generation: 3,
           state: "send_failed",
@@ -1657,5 +1732,121 @@ describe("R10 ZCode 会话级共享写门与有序回读", () => {
       await result.current.refresh();
     });
     expect(result.current.session?.revision).toBe(14);
+  });
+});
+
+describe("useZcodeControl：selection 写入口的显式编辑意图（edited）", () => {
+  const selectionModels = [
+    { modelId: "model-a", thoughtLevels: ["low", "high"] },
+    { modelId: "model-b", thoughtLevels: ["low", "high"] },
+  ];
+
+  /**
+   * 初次 GET = 本地基线 provider/model-a/thought-high（rev12, ready）；
+   * 写前现读 GET = 宿主权威 provider/model-b/thought-high（同代同序号）。
+   * 用来证明合并依据是 `edited` 标记，而不是「值是否与本地基线不同」。
+   */
+  function installAuthorityShift() {
+    let sessionGets = 0;
+    installFetch((url, init) => {
+      if (url === ZCODE_CONNECTION_PATH) return json(connection());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+        sessionGets += 1;
+        return json(
+          sessionView({
+            revision: 12,
+            selection: {
+              provider: "a",
+              model: sessionGets === 1 ? "model-a" : "model-b",
+              thought: "high",
+              models: selectionModels,
+            },
+          })
+        );
+      }
+      if (url.startsWith(`${ZCODE_LOCAL_QUEUE_PATH}?`)) {
+        return json({
+          sessionId: SID,
+          version: 0,
+          autoDrain: true,
+          pauseReason: null,
+          items: [],
+          recoverableEdits: [],
+        });
+      }
+      if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { actionId: string };
+        return json({
+          actionId: body.actionId,
+          sessionId: SID,
+          generation: 3,
+          state: "accepted",
+          reasonCode: null,
+        } satisfies ActionReceipt);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    return { sessionGets: () => sessionGets };
+  }
+
+  it("edited_field_conflicts_with_authority_rejects_and_posts_nothing", async () => {
+    const { sessionGets } = installAuthorityShift();
+    const { result } = renderHook(() => useZcodeControl(SID));
+    await flush();
+    // 本地基线仍是 model-a：面板眼里模型没变、只有 thought 变了。
+    expect(result.current.session?.selection?.model).toBe("model-a");
+
+    // 用户显式选了 model-a（与本地基线相同）并改了 thought；但宿主权威已换成 model-b。
+    // 显式意图下的 model 冲突必须整笔拒绝，不能把未编辑 model 换掉后照发。
+    await act(async () => {
+      await expect(
+        result.current.submit({
+          kind: "selection",
+          sessionId: SID,
+          generation: 3,
+          model: "model-a",
+          thought: "low",
+          edited: { model: true, thought: true },
+        })
+      ).rejects.toThrow(/not_ready/);
+    });
+
+    // 写前确实现读了权威组合，但零 POST。
+    expect(sessionGets()).toBe(2);
+    expect(postedActions()).toHaveLength(0);
+  });
+
+  it("unmarked_field_takes_authority_value_and_edited_never_reaches_wire", async () => {
+    const { sessionGets } = installAuthorityShift();
+    const { result } = renderHook(() => useZcodeControl(SID));
+    await flush();
+
+    // 正向对照：只标 thought 被编辑，model 写的是本地旧值 model-a 但未标 edited。
+    // 因 model 未编辑，POST 必须换成权威值 model-b；thought 用用户选择 low。
+    let receipt!: ActionReceipt;
+    await act(async () => {
+      receipt = await result.current.submit({
+        kind: "selection",
+        sessionId: SID,
+        generation: 3,
+        provider: "a",
+        model: "model-a",
+        thought: "low",
+        edited: { thought: true },
+      });
+    });
+
+    expect(receipt.state).toBe("accepted");
+    expect(sessionGets()).toBe(2);
+    const posted = postedActions();
+    expect(posted).toHaveLength(1);
+    const action = posted[0].action;
+    expect(action.kind).toBe("selection");
+    if (action.kind !== "selection") throw new Error("expected selection action");
+    expect(action.provider).toBe("a");
+    expect(action.model).toBe("model-b");
+    expect(action.thought).toBe("low");
+    // `edited` 只是客户端意图：后端 deny_unknown_fields，上线请求体不得带该键。
+    expect("edited" in action).toBe(false);
   });
 });

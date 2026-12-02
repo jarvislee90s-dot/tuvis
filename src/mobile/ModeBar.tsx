@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { formatInvokeError } from "@/lib/invokeError";
 import i18n from "@/i18n";
 import { toneTokens } from "./InteractiveCard";
@@ -12,13 +19,18 @@ import {
   type ModeGroupView,
   type SessionModeView,
 } from "./api";
-import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
+import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
 import {
   TERMINAL_MODE_OPERATION_CHANNEL,
   beginSessionOptionOperation,
   beginSessionOptionRead,
   finishSessionOptionOperation,
   isSessionOptionOperationBusy,
+  sessionOptionNeedsRecheck,
+  sessionOptionRecheckFields,
+  sessionOptionRecheckRevision,
+  setSessionOptionNeedsRecheck,
+  sessionOptionOperationRevision,
   sessionOptionOperationStoreRevision,
   shouldAcceptSessionOptionRead,
   subscribeSessionOptionOperations,
@@ -66,8 +78,27 @@ export default function ModeBar({
   onBusyChange?: (busy: boolean) => void;
 }) {
   const [view, setView] = useState<SessionModeView | null>(null);
+  const [viewSession, setViewSession] = useState(session.id);
+  const [viewEpoch, setViewEpoch] = useState(currentPairingEpoch);
+  const pairingEpoch = useSyncExternalStore(
+    subscribePairingEpoch,
+    currentPairingEpoch,
+    currentPairingEpoch
+  );
   const [ready, setReady] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyOwner, setBusyOwner] = useState<{
+    id: number;
+    epoch: number;
+    sessionId: string;
+  } | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const readSequenceRef = useRef(0);
+  const sessionRef = useRef(session.id);
+  useLayoutEffect(() => {
+    sessionRef.current = session.id;
+    readSequenceRef.current += 1;
+    setRechecking(false);
+  }, [session.id, pairingEpoch]);
   const [error, setError] = useState<string | null>(null);
   /** 切档回执提示（成功后展示；verified=false 时是人工核对提示） */
   const [receipt, setReceipt] = useState<string | null>(null);
@@ -77,24 +108,81 @@ export default function ModeBar({
     sessionOptionOperationStoreRevision
   );
   const sharedBusy = isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+  const needsRecheck = sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+
+  const recheck = async () => {
+    const epoch = currentPairingEpoch();
+    const requestSession = session.id;
+    const sequence = ++readSequenceRef.current;
+    const channel = TERMINAL_MODE_OPERATION_CHANNEL;
+    if (isSessionOptionOperationBusy(session.id, channel)) return;
+    const revision = sessionOptionRecheckRevision(session.id, channel);
+    const operationRevision = sessionOptionOperationRevision(session.id, channel);
+    const fields = sessionOptionRecheckFields(session.id, channel);
+    const ticket = beginSessionOptionRead(session.id, channel);
+    setRechecking(true);
+    try {
+      const next = await fetchSessionMode(session.id);
+      if (
+        sessionRef.current !== requestSession ||
+        sequence !== readSequenceRef.current ||
+        !isPairingEpochCurrent(epoch) ||
+        isSessionOptionOperationBusy(session.id, channel) ||
+        sessionOptionOperationRevision(session.id, channel) !== operationRevision ||
+        !shouldAcceptSessionOptionRead(ticket)
+      )
+        return;
+      const groups = modeGroups(next);
+      if (
+        groups.length === 0 ||
+        groups.some((group) => group.current === null) ||
+        !fields.every((key) =>
+          next.groups?.some((group) => group.id === key && group.current !== null)
+        )
+      )
+        return;
+      setView(next);
+      setViewSession(requestSession);
+      setViewEpoch(epoch);
+      setReady(true);
+      setSessionOptionNeedsRecheck(session.id, channel, epoch, false, revision);
+    } catch {
+      // 读取失败时保留待核对锁，可再次尝试。
+    } finally {
+      if (sessionRef.current === requestSession && sequence === readSequenceRef.current)
+        setRechecking(false);
+    }
+  };
 
   useEffect(() => {
     let alive = true;
+    const sequence = ++readSequenceRef.current;
+    const epoch = currentPairingEpoch();
     const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
     fetchSessionMode(session.id)
       .then((v) => {
-        if (alive && shouldAcceptSessionOptionRead(ticket)) setView(v);
+        if (
+          alive &&
+          sequence === readSequenceRef.current &&
+          isPairingEpochCurrent(epoch) &&
+          shouldAcceptSessionOptionRead(ticket)
+        ) {
+          setView(v);
+          setViewSession(session.id);
+          setViewEpoch(epoch);
+        }
       })
       .catch(() => {
         /* 拉取失败静默自隐（approve/question 同惯例） */
       })
       .finally(() => {
-        if (alive) setReady(true);
+        if (alive && sequence === readSequenceRef.current && isPairingEpochCurrent(epoch))
+          setReady(true);
       });
     return () => {
       alive = false;
     };
-  }, [session.id]);
+  }, [session.id, pairingEpoch]);
 
   // 后端是否下发了结构表（旧后端没有 → 前端合成的单轴视图，POST 不带 `group`）。
   // 抽成**布尔**再进依赖数组：直接依赖 `view?.groups` 会让 useCallback 的依赖
@@ -104,9 +192,14 @@ export default function ModeBar({
   const handleSwitch = useCallback(
     async (target: MamMode, group?: ModeGroupId) => {
       const pairingEpochAtStart = currentPairingEpoch();
+      if (
+        !isPairingEpochCurrent(viewEpoch) ||
+        sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL)
+      )
+        return;
       const operation = beginSessionOptionOperation(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       if (operation === null) return;
-      setBusy(true);
+      setBusyOwner({ id: operation.id, epoch: pairingEpochAtStart, sessionId: session.id });
       onBusyChange?.(true);
       setError(null);
       setReceipt(null);
@@ -126,7 +219,8 @@ export default function ModeBar({
         // 后端给的，故不带 `group` 发（后端按 target 自行归组，与旧调用逐字一致）
         const g = hasServerGroups ? group : undefined;
         const res = await sessionModeSwitch(session.id, target, g);
-        if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
+        if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
+          return;
         if (res.status === "key_sent") {
           if (res.verified) {
             // 回读命中：回执 + 重拉一次 GET 刷新显示（**不拿回执字段去改本地状态**：
@@ -139,13 +233,23 @@ export default function ModeBar({
             // 不存在（点切换必然发键），hint 只剩命中/不符/未生效三态。
             reportReceipt(res.hint ?? i18n.t("mobile.mode.switched"), "ok");
             try {
+              const sequence = ++readSequenceRef.current;
               const ticket = beginSessionOptionRead(
                 session.id,
                 TERMINAL_MODE_OPERATION_CHANNEL,
                 operation
               );
               const next = await fetchSessionMode(session.id);
-              if (shouldAcceptSessionOptionRead(ticket)) setView(next);
+              if (
+                sessionRef.current === session.id &&
+                isPairingEpochCurrent(pairingEpochAtStart) &&
+                sequence === readSequenceRef.current &&
+                shouldAcceptSessionOptionRead(ticket)
+              ) {
+                setView(next);
+                setViewSession(session.id);
+                setViewEpoch(pairingEpochAtStart);
+              }
             } catch {
               /* 回读失败不清回执（切换本身已投递且已核实） */
             }
@@ -159,6 +263,8 @@ export default function ModeBar({
           reportError(formatInvokeError(res.error, i18n.t));
         }
       } catch (e) {
+        if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
+          return;
         if (e instanceof ApiError) {
           if (e.status === 404 && e.data?.error === "no_session") {
             reportError(i18n.t("mobile.mode.sessionEnded"));
@@ -195,15 +301,33 @@ export default function ModeBar({
         }
       } finally {
         finishSessionOptionOperation(operation);
-        setBusy(false);
-        onBusyChange?.(false);
+        setBusyOwner((current) => (current?.id === operation.id ? null : current));
+        if (sessionRef.current === session.id && isPairingEpochCurrent(pairingEpochAtStart))
+          onBusyChange?.(false);
       }
     },
-    [session.id, hasServerGroups, onReceiptChange, onBusyChange]
+    [session.id, hasServerGroups, onReceiptChange, onBusyChange, viewEpoch]
   );
 
   // 未就绪 / 拉取失败 / 无实测机制：不渲染
-  if (!ready || view === null || view.switchKind === "unsupported") return null;
+  if (
+    !ready ||
+    viewSession !== session.id ||
+    viewEpoch !== pairingEpoch ||
+    view === null ||
+    view.switchKind === "unsupported"
+  ) {
+    return needsRecheck ? (
+      <button
+        type="button"
+        data-testid="session-options-recheck"
+        disabled={rechecking || sharedBusy}
+        onClick={() => void recheck()}
+      >
+        {i18n.t(rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck")}
+      </button>
+    ) : null;
+  }
 
   // T10：本组件是**状态条**（非「等待用户输入」交互卡，任务书 §2.2 的容器契约
   // 针对 ApproveCard/QuestionCard 两类交互卡），故保留自身的横向布局；但**取色
@@ -228,10 +352,26 @@ export default function ModeBar({
           key={g.id}
           group={g}
           showGroupLabel={groups.length > 1}
-          busy={busy || sharedBusy || questionPending}
+          busy={
+            (busyOwner?.epoch === pairingEpoch && busyOwner.sessionId === session.id) ||
+            sharedBusy ||
+            questionPending
+          }
           onSwitch={(target) => handleSwitch(target, g.id)}
         />
       ))}
+      {needsRecheck && (
+        <button
+          type="button"
+          data-testid="session-options-recheck"
+          disabled={rechecking || sharedBusy}
+          onClick={() => void recheck()}
+        >
+          {i18n.t(
+            rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+          )}
+        </button>
+      )}
       {questionPending && (
         <span
           data-testid="mode-question-pending-hint"

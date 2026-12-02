@@ -14,9 +14,13 @@ import {
   validatePreview,
   workspaceKey,
   type SerializablePreview,
+  type WorkspacePendingSend,
+  type WorkspaceSendOutcome,
   type WorkspaceState,
   type WorkspaceStore,
 } from "@/mobile/workspace-state";
+import type { PendingAttachment } from "@/mobile/attachments";
+import { currentPairingEpoch, advancePairingEpoch } from "@/mobile/pairing-epoch";
 
 const SESSION_A = { agentType: "claude", id: "sess-a" } as const;
 const SESSION_B = { agentType: "claude", id: "sess-b" } as const;
@@ -56,6 +60,17 @@ describe("workspaceKey：主机 + 工具 + 会话身份", () => {
     expect(workspaceKey("https://host-a", SESSION_B)).not.toBe(
       workspaceKey("https://host-a", SESSION_A)
     );
+  });
+});
+
+describe("附件上传租约", () => {
+  it("直接替换附件时撤销被移除条目的租约", () => {
+    const store = createWorkspaceStore();
+    const key = "upload-replacement";
+    store.setAttachments(key, [{ id: "old", name: "old", isImage: false, status: "uploading" }]);
+    expect(store.beginAttachmentUpload(key, "old", "attempt")).toBe(true);
+    store.setAttachments(key, [{ id: "new", name: "new", isImage: false, status: "ready" }]);
+    expect(store.ownsAttachmentUpload(key, "old", "attempt")).toBe(false);
   });
 });
 
@@ -297,6 +312,769 @@ describe("store：草稿版本与条件清稿", () => {
     expect(store.get(keyA).draft).toBe("");
     expect(store.get(keyB).draft).toBe("B 的新草稿");
   });
+});
+
+// ============================================================
+// C07：附件批次 + 未决 Codex 发送身份（跨卸载重挂的共享 store 语义）
+// ============================================================
+
+/** 附件条目夹具（默认就绪且已有落盘路径）。 */
+function pendingAttachment(id: string, over: Partial<PendingAttachment> = {}): PendingAttachment {
+  return {
+    id,
+    name: `${id}.bin`,
+    isImage: false,
+    status: "ready",
+    path: `/tmp/${id}.bin`,
+    ...over,
+  };
+}
+
+/** 未决发送身份夹具。 */
+type EpochPendingSend = WorkspacePendingSend & { pairingEpoch: number };
+
+function pendingSend(actionId: string, over: Partial<EpochPendingSend> = {}): EpochPendingSend {
+  return {
+    actionId,
+    pairingEpoch: currentPairingEpoch(),
+    payload: `载荷 ${actionId}`,
+    draftVersion: 1,
+    attachmentIds: [],
+    createdAt: 1,
+    ...over,
+  };
+}
+
+describe("store：C07 附件批次与未决发送身份", () => {
+  it("默认无附件/无未决动作；setPendingSend 同 actionId+载荷不通知，clearPendingSendIfAction 只清匹配动作", () => {
+    const store = createWorkspaceStore();
+    const keyA = workspaceKey("https://host", SESSION_A);
+    const keyB = workspaceKey("https://host", SESSION_B);
+    const listener = vi.fn();
+    store.subscribe(keyA, listener);
+
+    expect(store.get(keyA).attachments).toEqual([]);
+    expect(store.get(keyA).attachmentVersion).toBe(0);
+    expect(store.get(keyA).pendingSend).toBeNull();
+
+    const first = pendingSend("act-1");
+    store.setPendingSend(keyA, first);
+    expect(store.get(keyA).pendingSend).toEqual(first);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 同一 actionId + 同一载荷：不换引用、不再通知（动作建立时重复写入不刷屏）
+    const snapshot = store.get(keyA);
+    store.setPendingSend(keyA, pendingSend("act-1"));
+    expect(store.get(keyA)).toBe(snapshot);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 不同 actionId：实际变化 → 通知
+    const second = pendingSend("act-2");
+    store.setPendingSend(keyA, second);
+    expect(store.get(keyA).pendingSend).toEqual(second);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    // 迟到结果只清与它同 actionId 的未决身份：不匹配 → 原样保留
+    store.clearPendingSendIfAction(keyA, "act-1");
+    expect(store.get(keyA).pendingSend).toEqual(second);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    store.clearPendingSendIfAction(keyA, "act-2");
+    expect(store.get(keyA).pendingSend).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    // 按 key 隔离：A 的身份绝不作用于 B
+    store.setPendingSend(keyA, first);
+    store.setPendingSend(keyB, second);
+    store.clearPendingSendIfAction(keyB, first.actionId);
+    expect(store.get(keyB).pendingSend).toEqual(second);
+    expect(store.get(keyA).pendingSend).toEqual(first);
+  });
+
+  it("setAttachments 同值不推版本；实际增删/状态变化推 attachmentVersion 并通知", () => {
+    const store = createWorkspaceStore();
+    const key = workspaceKey("https://host", SESSION_A);
+    const listener = vi.fn();
+    store.subscribe(key, listener);
+
+    store.setAttachments(key, [
+      pendingAttachment("a"),
+      pendingAttachment("b", { status: "uploading" }),
+    ]);
+    expect(store.get(key).attachmentVersion).toBe(1);
+    expect(store.get(key).attachments.map((a) => a.id)).toEqual(["a", "b"]);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 同值（新对象、字段逐一相等）：不换引用、不推版本、不通知
+    const snapshot = store.get(key);
+    store.setAttachments(key, [
+      pendingAttachment("a"),
+      pendingAttachment("b", { status: "uploading" }),
+    ]);
+    expect(store.get(key)).toBe(snapshot);
+    expect(store.get(key).attachmentVersion).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 实际变化（在传 → 失败）：版本前移
+    store.setAttachments(key, (prev) =>
+      prev.map((a) => (a.id === "b" ? { ...a, status: "failed", error: "断了" } : a))
+    );
+    expect(store.get(key).attachmentVersion).toBe(2);
+    expect(store.get(key).attachments[1]).toMatchObject({ id: "b", status: "failed" });
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it("clearSubmittedAttachments 只删给定 ID：新加/在途附件保留；无匹配不推版本", () => {
+    const store = createWorkspaceStore();
+    const key = workspaceKey("https://host", SESSION_A);
+    const listener = vi.fn();
+    store.subscribe(key, listener);
+
+    // 提交批次 = 就绪 A；等待期新加 B（在途）、C（就绪）
+    store.setAttachments(key, [
+      pendingAttachment("a"),
+      pendingAttachment("b", { status: "uploading", path: undefined }),
+      pendingAttachment("c"),
+    ]);
+    expect(store.get(key).attachmentVersion).toBe(1);
+    listener.mockClear();
+
+    store.clearSubmittedAttachments(key, ["a", "not-there"]);
+    expect(store.get(key).attachments.map((a) => a.id)).toEqual(["b", "c"]);
+    expect(store.get(key).attachmentVersion).toBe(2);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 在途 B 不被清（只有显式给定 ID 才删）；空列表/无匹配都不产生新版本
+    store.clearSubmittedAttachments(key, []);
+    store.clearSubmittedAttachments(key, ["not-there"]);
+    expect(store.get(key).attachments.map((a) => a.id)).toEqual(["b", "c"]);
+    expect(store.get(key).attachmentVersion).toBe(2);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // 新加 A'（同名不同 ID）不受旧 A 的清理影响
+    store.setAttachments(key, (prev) => [...prev, pendingAttachment("a-2")]);
+    store.clearSubmittedAttachments(key, ["a"]);
+    expect(store.get(key).attachments.map((a) => a.id)).toEqual(["b", "c", "a-2"]);
+  });
+});
+
+// 拟议新增接口：配对代际在动作开始时冻结，store 在写入时校验当前代际；
+// key 与 expectedActionId 共同限定所有权。false 表示 CAS 未命中且完全无副作用。
+// 结算数据来自当前 pendingSend，不能由迟到回执提供可伪造的草稿版本/附件 ID。
+interface AtomicPendingStore extends WorkspaceStore {
+  // 仅当前代际且工作区无锁时建立动作；已持锁的后继必须走 transferPendingSend。
+  beginPendingSend(key: string, pending: WorkspacePendingSend): boolean;
+  // not_sent 结算产生的 A 专属一次性凭据，仅可在原工作区和配对代际消费。
+  beginAfterNotSent(
+    key: string,
+    pairingEpoch: number,
+    oldId: string,
+    replacement: WorkspacePendingSend
+  ): boolean;
+  // 明确未送达后的用户显式重试：CAS 替换原动作，使用新提交的冻结草稿和附件。
+  replacePendingSend(
+    key: string,
+    pairingEpoch: number,
+    expectedActionId: string,
+    replacement: WorkspacePendingSend
+  ): boolean;
+  settlePendingSend(
+    key: string,
+    pairingEpoch: number,
+    expectedActionId: string,
+    outcome: "confirmed" | "not_sent",
+    retryActionId?: string
+  ): boolean;
+  transferPendingSend(
+    key: string,
+    pairingEpoch: number,
+    expectedActionId: string,
+    successor: EpochPendingSend
+  ): boolean;
+}
+
+function atomicFixture() {
+  const store = createWorkspaceStore() as AtomicPendingStore;
+  const key = workspaceKey("https://host", SESSION_A);
+  const otherKey = workspaceKey("https://host", SESSION_B);
+  store.setDraft(key, "原稿");
+  store.setAttachments(key, [pendingAttachment("submitted"), pendingAttachment("later")]);
+  const original = pendingSend("original", {
+    draftVersion: store.get(key).draftVersion,
+    attachmentIds: ["submitted"],
+  });
+  store.setPendingSend(key, original);
+  store.setDraft(otherKey, "另一工作区");
+  store.setAttachments(otherKey, [pendingAttachment("submitted")]);
+  store.setPendingSend(otherKey, original);
+  const seen: WorkspaceState[] = [];
+  const otherListener = vi.fn();
+  store.subscribe(key, () => seen.push(store.get(key)));
+  store.subscribe(otherKey, otherListener);
+  return { store, key, otherKey, original, seen, otherListener, epoch: currentPairingEpoch() };
+}
+
+describe("store：C07 原子建立未决发送", () => {
+  it("当前代际且无锁时建立动作，一次通知且不影响其他工作区", () => {
+    const store = createWorkspaceStore() as AtomicPendingStore;
+    const key = workspaceKey("https://host", SESSION_A);
+    const otherKey = workspaceKey("https://host", SESSION_B);
+    const pending = pendingSend("first");
+    const before = store.get(key);
+    const other = store.get(otherKey);
+    const seen: WorkspaceState[] = [];
+    const otherListener = vi.fn();
+    store.subscribe(key, () => seen.push(store.get(key)));
+    store.subscribe(otherKey, otherListener);
+    expect(store.beginPendingSend(key, pending)).toBe(true);
+    expect(seen).toEqual([{ ...before, pendingSend: pending }]);
+    expect(store.get(otherKey)).toBe(other);
+    expect(otherListener).not.toHaveBeenCalled();
+  });
+
+  it("旧代际不能在无锁工作区创建动作", () => {
+    const store = createWorkspaceStore() as AtomicPendingStore;
+    const key = workspaceKey("https://host", SESSION_A);
+    const pending = pendingSend("stale");
+    const before = store.get(key);
+    const listener = vi.fn();
+    store.subscribe(key, listener);
+    advancePairingEpoch();
+    expect(store.beginPendingSend(key, pending)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("同 key 已有在途或未知动作时，新动作不能无条件覆盖", () => {
+    const { store, key, seen } = atomicFixture();
+    const before = store.get(key);
+    expect(store.beginPendingSend(key, pendingSend("second"))).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("仅匹配原动作及代际的显式转移可以替换锁", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    const successor = pendingSend("successor");
+    expect(store.transferPendingSend(key, epoch, "wrong-action", successor)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+    expect(store.transferPendingSend(key, epoch, original.actionId, successor)).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].pendingSend).toMatchObject({
+      actionId: successor.actionId,
+      pairingEpoch: epoch,
+      draftVersion: original.draftVersion,
+      attachmentIds: original.attachmentIds,
+    });
+  });
+
+  it("旧代际不能转移同 key 同 actionId 的现有锁", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    advancePairingEpoch();
+    expect(store.transferPendingSend(key, epoch, original.actionId, pendingSend("successor"))).toBe(
+      false
+    );
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe("store：C07 not_sent 后的一次性重试凭据", () => {
+  it("A 结算释放后可用 A 凭据建立 B，采用本次新提交并只通知一次", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+    store.setDraft(key, "重试的新稿");
+    store.setAttachments(key, [pendingAttachment("new")]);
+    const before = store.get(key);
+    const replacement = pendingSend("retry-b", {
+      draftVersion: before.draftVersion,
+      attachmentIds: ["new"],
+    });
+    seen.length = 0;
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, replacement)).toBe(true);
+    expect(seen).toEqual([{ ...before, pendingSend: replacement }]);
+  });
+
+  it("B 已创建后重复使用 A 凭据失败，不覆盖 B 或通知", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-b"))).toBe(
+      true
+    );
+    const before = store.get(key);
+    seen.length = 0;
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-c"))).toBe(
+      false
+    );
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each(["confirmed", "not_sent"] as const)(
+    "B 已以 %s 结算后，即使槽为空也不能再次消费 A 凭据",
+    (outcome) => {
+      const { store, key, original, seen, epoch } = atomicFixture();
+      expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+      expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-b"))).toBe(
+        true
+      );
+      expect(store.settlePendingSend(key, epoch, "retry-b", outcome)).toBe(true);
+      const before = store.get(key);
+      expect(before.pendingSend).toBeNull();
+      seen.length = 0;
+      expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-c"))).toBe(
+        false
+      );
+      expect(store.get(key)).toBe(before);
+      expect(seen).toHaveLength(0);
+    }
+  );
+
+  it("其他工作区不能消费 A 凭据，原工作区仍能消费", () => {
+    const { store, key, otherKey, original, seen, otherListener, epoch } = atomicFixture();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+    // 另一工作区无锁，排除被已有锁拒绝而掩盖跨 key 消费。
+    store.clearPendingSendIfAction(otherKey, original.actionId);
+    const otherBefore = store.get(otherKey);
+    seen.length = 0;
+    otherListener.mockClear();
+    expect(
+      store.beginAfterNotSent(otherKey, epoch, original.actionId, pendingSend("retry-b"))
+    ).toBe(false);
+    expect(store.get(otherKey)).toBe(otherBefore);
+    expect(otherListener).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(0);
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-b"))).toBe(
+      true
+    );
+  });
+
+  it("旧配对代际不能消费 A 凭据，即使工作区槽为空", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+    const before = store.get(key);
+    const replacement = pendingSend("retry-b");
+    seen.length = 0;
+    advancePairingEpoch();
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, replacement)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("新配对代际不能消费旧代际 A 的凭据，即使 key 与 actionId 相同", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent")).toBe(true);
+    const before = store.get(key);
+    seen.length = 0;
+    const currentEpoch = advancePairingEpoch();
+    expect(
+      store.beginAfterNotSent(key, currentEpoch, original.actionId, pendingSend("retry-b"))
+    ).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+});
+
+function successorOutcome(epoch: number, delivery: "accepted" | "not_sent"): WorkspaceSendOutcome {
+  return {
+    pairingEpoch: epoch,
+    originalActionId: "original",
+    actionId: "successor-b",
+    queued: false,
+    receipt: {
+      actionId: "successor-b",
+      delivery,
+      route: "desktop_ipc",
+      turnId: null,
+      envelopeId: null,
+      reasonCode: null,
+    },
+  };
+}
+
+describe("store：C07 人工继续后继终态", () => {
+  it.each(["parent", "successor"] as const)(
+    "持有 %s 时 accepted 原子结算原版本与附件并保存终态；新动作后重复回执无效",
+    (owner) => {
+      const { store, key, original, seen, epoch } = atomicFixture();
+      if (owner === "successor") {
+        expect(
+          store.transferPendingSend(
+            key,
+            epoch,
+            original.actionId,
+            pendingSend("successor-b", {
+              resumedFrom: original.actionId,
+            })
+          )
+        ).toBe(true);
+      }
+      const before = store.get(key);
+      const outcome = successorOutcome(epoch, "accepted");
+      seen.length = 0;
+      expect(store.settleSuccessor(key, outcome)).toBe(true);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({
+        pendingSend: null,
+        sendOutcome: outcome,
+        draft: "",
+        draftVersion: before.draftVersion + 1,
+        attachmentVersion: before.attachmentVersion + 1,
+      });
+      expect(seen[0].attachments.map((item) => item.id)).toEqual(["later"]);
+      expect(store.beginPendingSend(key, pendingSend("action-c"))).toBe(true);
+      const afterC = store.get(key);
+      seen.length = 0;
+      expect(store.settleSuccessor(key, outcome)).toBe(false);
+      expect(store.get(key)).toBe(afterC);
+      expect(seen).toHaveLength(0);
+    }
+  );
+
+  it.each(["parent", "successor"] as const)(
+    "持有 %s 时 not_sent 一次通知保留草稿附件并保存 B 终态；新动作后重复回执无效",
+    (owner) => {
+      const { store, key, original, seen, epoch } = atomicFixture();
+      if (owner === "successor") {
+        expect(
+          store.transferPendingSend(
+            key,
+            epoch,
+            original.actionId,
+            pendingSend("successor-b", {
+              resumedFrom: original.actionId,
+            })
+          )
+        ).toBe(true);
+      }
+      const before = store.get(key);
+      const outcome = successorOutcome(epoch, "not_sent");
+      seen.length = 0;
+      expect(store.settleSuccessor(key, outcome)).toBe(true);
+      expect(seen).toEqual([{ ...before, pendingSend: null, sendOutcome: outcome }]);
+      expect(store.beginPendingSend(key, pendingSend("action-c"))).toBe(true);
+      const afterC = store.get(key);
+      seen.length = 0;
+      expect(store.settleSuccessor(key, outcome)).toBe(false);
+      expect(store.get(key)).toBe(afterC);
+      expect(seen).toHaveLength(0);
+    }
+  );
+
+  it("accepted 保留后改新版本草稿和后来附件，只清原提交附件", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    expect(
+      store.transferPendingSend(
+        key,
+        epoch,
+        original.actionId,
+        pendingSend("successor-b", {
+          resumedFrom: original.actionId,
+        })
+      )
+    ).toBe(true);
+    store.setDraft(key, "新稿");
+    store.setAttachments(key, (items) => [...items, pendingAttachment("new")]);
+    const before = store.get(key);
+    seen.length = 0;
+    expect(store.settleSuccessor(key, successorOutcome(epoch, "accepted"))).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].draft).toBe("新稿");
+    expect(seen[0].draftVersion).toBe(before.draftVersion);
+    expect(seen[0].attachments.map((item) => item.id)).toEqual(["later", "new"]);
+  });
+
+  it.each(["wrong-parent", "wrong-successor", "wrong-receipt", "old-epoch"] as const)(
+    "%s 不匹配时拒绝结算且零通知",
+    (mismatch) => {
+      const { store, key, original, seen, epoch } = atomicFixture();
+      expect(
+        store.transferPendingSend(
+          key,
+          epoch,
+          original.actionId,
+          pendingSend("successor-b", {
+            resumedFrom: original.actionId,
+          })
+        )
+      ).toBe(true);
+      const outcome = successorOutcome(epoch, "accepted");
+      if (mismatch === "wrong-parent") outcome.originalActionId = "other-parent";
+      if (mismatch === "wrong-successor") outcome.actionId = "other-successor";
+      if (mismatch === "wrong-receipt" && outcome.receipt)
+        outcome.receipt.actionId = "other-successor";
+      if (mismatch === "old-epoch") advancePairingEpoch();
+      const before = store.get(key);
+      seen.length = 0;
+      expect(store.settleSuccessor(key, outcome)).toBe(false);
+      expect(store.get(key)).toBe(before);
+      expect(seen).toHaveLength(0);
+    }
+  );
+});
+
+describe("store：C07 人工继续后继未送达的凭据归属", () => {
+  it("以 A 所有权原子释放锁并把一次性凭据交给 B，A 无权消费", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent", "successor-b")).toBe(
+      true
+    );
+    expect(seen).toEqual([{ ...before, pendingSend: null }]);
+    const unlocked = store.get(key);
+    seen.length = 0;
+    expect(store.beginAfterNotSent(key, epoch, original.actionId, pendingSend("retry-c"))).toBe(
+      false
+    );
+    expect(store.get(key)).toBe(unlocked);
+    expect(seen).toHaveLength(0);
+    expect(store.beginAfterNotSent(key, epoch, "successor-b", pendingSend("retry-c"))).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(store.get(key).pendingSend?.actionId).toBe("retry-c");
+    expect(store.settlePendingSend(key, epoch, "retry-c", "confirmed")).toBe(true);
+    const settled = store.get(key);
+    seen.length = 0;
+    expect(store.beginAfterNotSent(key, epoch, "successor-b", pendingSend("retry-d"))).toBe(false);
+    expect(store.get(key)).toBe(settled);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("错 owner 不能释放 A 或给 B 建立凭据", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    expect(store.settlePendingSend(key, epoch, "wrong-owner", "not_sent", "successor-b")).toBe(
+      false
+    );
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+    expect(store.settlePendingSend(key, epoch, original.actionId, "confirmed")).toBe(true);
+    const settled = store.get(key);
+    seen.length = 0;
+    expect(store.beginAfterNotSent(key, epoch, "successor-b", pendingSend("retry-c"))).toBe(false);
+    expect(store.get(key)).toBe(settled);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("旧配对代际不能释放 A 或给 B 建立凭据", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    advancePairingEpoch();
+    expect(store.settlePendingSend(key, epoch, original.actionId, "not_sent", "successor-b")).toBe(
+      false
+    );
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+    expect(store.beginAfterNotSent(key, epoch, "successor-b", pendingSend("retry-c"))).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe("store：C07 明确未送达后的显式重试", () => {
+  it("一次 CAS 从 A 交接到 B，保留本次新提交的草稿版本和附件且无空锁", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    store.setDraft(key, "用户修改后的稿");
+    store.setAttachments(key, [
+      pendingAttachment("new"),
+      pendingAttachment("uploading", {
+        status: "uploading",
+        path: undefined,
+      }),
+    ]);
+    const before = store.get(key);
+    const replacement = pendingSend("retry-b", {
+      draftVersion: before.draftVersion,
+      attachmentIds: ["new"],
+    });
+    expect(replacement.draftVersion).not.toBe(original.draftVersion);
+    expect(replacement.attachmentIds).not.toEqual(original.attachmentIds);
+    seen.length = 0;
+
+    expect(store.replacePendingSend(key, epoch, original.actionId, replacement)).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({ ...before, pendingSend: replacement });
+    expect(seen.every((snapshot) => snapshot.pendingSend !== null)).toBe(true);
+  });
+
+  it("旧 action 的重试交接失败，保留 A 及整个工作区快照", () => {
+    const { store, key, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    expect(store.replacePendingSend(key, epoch, "old-action", pendingSend("retry-b"))).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("旧配对代际的重试交接失败，保留 A 及整个工作区快照", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    const replacement = pendingSend("retry-b");
+    advancePairingEpoch();
+    expect(store.replacePendingSend(key, epoch, original.actionId, replacement)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("替换动作代际不匹配时校验失败，保留 A 及整个工作区快照", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    const replacement = pendingSend("retry-b", { pairingEpoch: epoch - 1 });
+    expect(store.replacePendingSend(key, epoch, original.actionId, replacement)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("当前代际不能替换留存在同 key 同 actionId 的旧代际 A", () => {
+    const { store, key, original, seen } = atomicFixture();
+    const before = store.get(key);
+    const currentEpoch = advancePairingEpoch();
+    expect(
+      store.replacePendingSend(key, currentEpoch, original.actionId, pendingSend("retry-b"))
+    ).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe("store：C07 原子结算与后继转移", () => {
+  it("confirmed 一次通知同时清原版本草稿、原附件和锁，其他工作区不变", () => {
+    const { store, key, otherKey, seen, otherListener, epoch } = atomicFixture();
+    const before = store.get(key);
+    const other = store.get(otherKey);
+    expect(store.settlePendingSend(key, epoch, "original", "confirmed")).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(store.get(key));
+    expect(seen[0]).toMatchObject({
+      draft: "",
+      draftVersion: before.draftVersion + 1,
+      attachmentVersion: before.attachmentVersion + 1,
+      pendingSend: null,
+    });
+    expect(seen[0].attachments.map((a) => a.id)).toEqual(["later"]);
+    expect(store.get(otherKey)).toBe(other);
+    expect(otherListener).not.toHaveBeenCalled();
+  });
+
+  it("confirmed 保留编辑后又改回同文的新版草稿和后加在途附件", () => {
+    const { store, key, seen, epoch } = atomicFixture();
+    store.setDraft(key, "修改");
+    store.setDraft(key, "原稿");
+    store.setAttachments(key, (prev) => [
+      ...prev,
+      pendingAttachment("uploading", { status: "uploading", path: undefined }),
+    ]);
+    const before = store.get(key);
+    seen.length = 0;
+    expect(store.settlePendingSend(key, epoch, "original", "confirmed")).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].draft).toBe("原稿");
+    expect(seen[0].draftVersion).toBe(before.draftVersion);
+    expect(seen[0].attachments.map((a) => a.id)).toEqual(["later", "uploading"]);
+    expect(seen[0].pendingSend).toBeNull();
+  });
+
+  it("not_sent 一次通知仅释放锁，原稿、附件和版本均不变", () => {
+    const { store, key, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    expect(store.settlePendingSend(key, epoch, "original", "not_sent")).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({ ...before, pendingSend: null });
+    expect(seen[0].attachments).toBe(before.attachments);
+  });
+
+  it("转移继承原动作冻结版本和附件，仅通知一次且不出现空锁", () => {
+    const { store, key, original, seen, epoch } = atomicFixture();
+    const before = store.get(key);
+    const successor = pendingSend("successor", {
+      draftVersion: original.draftVersion + 42,
+      attachmentIds: ["later", "forged"],
+    });
+    expect(store.transferPendingSend(key, epoch, "original", successor)).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({
+      ...before,
+      pendingSend: {
+        ...successor,
+        draftVersion: original.draftVersion,
+        attachmentIds: original.attachmentIds,
+      },
+    });
+    expect(seen.every((snapshot) => snapshot.pendingSend !== null)).toBe(true);
+  });
+
+  it.each(["confirmed", "not_sent"] as const)(
+    "旧动作的 %s 结算与转移均零副作用，重复结算也无副作用",
+    (outcome) => {
+      const { store, key, seen, epoch } = atomicFixture();
+      const successor = pendingSend("successor");
+      expect(store.transferPendingSend(key, epoch, "original", successor)).toBe(true);
+      seen.length = 0;
+      const before = store.get(key);
+      expect(store.settlePendingSend(key, epoch, "original", outcome)).toBe(false);
+      expect(store.transferPendingSend(key, epoch, "original", pendingSend("intruder"))).toBe(
+        false
+      );
+      expect(store.get(key)).toBe(before);
+      expect(seen).toHaveLength(0);
+      expect(store.settlePendingSend(key, epoch, "successor", outcome)).toBe(true);
+      seen.length = 0;
+      const settled = store.get(key);
+      expect(store.settlePendingSend(key, epoch, "successor", outcome)).toBe(false);
+      expect(store.get(key)).toBe(settled);
+      expect(seen).toHaveLength(0);
+    }
+  );
+
+  it.each(["confirmed", "not_sent"] as const)(
+    "留存旧代际动作时，即使传入当前代际也拒绝 %s 结算",
+    (outcome) => {
+      const { store, key, otherKey, original, seen, otherListener, epoch } = atomicFixture();
+      expect(original.pairingEpoch).toBe(epoch);
+      const before = store.get(key);
+      const other = store.get(otherKey);
+      const currentEpoch = advancePairingEpoch();
+      expect(currentEpoch).not.toBe(original.pairingEpoch);
+      expect(store.settlePendingSend(key, currentEpoch, original.actionId, outcome)).toBe(false);
+      expect(store.get(key)).toBe(before);
+      expect(store.get(otherKey)).toBe(other);
+      expect(seen).toHaveLength(0);
+      expect(otherListener).not.toHaveBeenCalled();
+    }
+  );
+
+  it("留存旧代际动作时，即使传入当前代际也拒绝后继转移", () => {
+    const { store, key, otherKey, original, seen, otherListener, epoch } = atomicFixture();
+    expect(original.pairingEpoch).toBe(epoch);
+    const before = store.get(key);
+    const other = store.get(otherKey);
+    const currentEpoch = advancePairingEpoch();
+    const successor = pendingSend("successor", { pairingEpoch: currentEpoch });
+    expect(store.transferPendingSend(key, currentEpoch, original.actionId, successor)).toBe(false);
+    expect(store.get(key)).toBe(before);
+    expect(store.get(otherKey)).toBe(other);
+    expect(seen).toHaveLength(0);
+    expect(otherListener).not.toHaveBeenCalled();
+  });
+
+  it.each(["confirmed", "not_sent"] as const)(
+    "旧配对代际的 %s 结算及后继转移均零副作用，即使 key 和 actionId 相同",
+    (outcome) => {
+      const { store, key, otherKey, seen, otherListener, epoch } = atomicFixture();
+      const before = store.get(key);
+      const other = store.get(otherKey);
+      advancePairingEpoch();
+      expect(store.settlePendingSend(key, epoch, "original", outcome)).toBe(false);
+      expect(store.transferPendingSend(key, epoch, "original", pendingSend("successor"))).toBe(
+        false
+      );
+      expect(store.get(key)).toBe(before);
+      expect(store.get(otherKey)).toBe(other);
+      expect(seen).toHaveLength(0);
+      expect(otherListener).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe("validatePreview：预览目标失效退回文件列表", () => {

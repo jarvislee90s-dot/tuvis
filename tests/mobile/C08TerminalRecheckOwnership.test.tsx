@@ -1,0 +1,1509 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
+import i18n from "@/i18n";
+import ModeBar from "@/mobile/ModeBar";
+import { TerminalSessionOptions } from "@/mobile/SessionOptions";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
+import {
+  TERMINAL_MODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  finishSessionOptionOperation,
+  isSessionOptionOperationBusy,
+  resetSessionOptionOperationsForTests,
+  sessionOptionNeedsRecheck,
+  sessionOptionRecheckRevision,
+  setSessionOptionNeedsRecheck,
+} from "@/mobile/session-option-operations";
+import { pinZhNavigator } from "./pinZhNavigator";
+
+const SID = "session_0000000000000000000000000000000a";
+const session = { id: SID, agentType: "codex", title: "测试会话" };
+const json = (body: unknown) =>
+  new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+function view(current: "plan" | "default" = "plan") {
+  return {
+    tool: "codex",
+    current,
+    currentLabel: current === "plan" ? "计划" : "操作",
+    readback: true,
+    switchKind: "slashCommand",
+    structure: "singleAxis",
+    groups: [
+      {
+        id: "mode",
+        label: "模式",
+        step: false,
+        readback: true,
+        layout: "tiers",
+        current,
+        currentLabel: current === "plan" ? "计划" : "操作",
+        tiers: [
+          { mode: "plan", label: "计划", selectable: true },
+          { mode: "default", label: "操作", selectable: true },
+        ],
+        legacy: [],
+      },
+    ],
+  };
+}
+function twoAxisView() {
+  const base = view();
+  return {
+    ...base,
+    structure: "twoAxis",
+    groups: [
+      ...base.groups,
+      {
+        id: "permission",
+        label: "权限",
+        step: false,
+        readback: true,
+        layout: "picker",
+        current: "default",
+        currentLabel: "默认",
+        tiers: [
+          { mode: "default", label: "默认", selectable: true },
+          { mode: "readOnly", label: "只读", selectable: true },
+        ],
+        legacy: [],
+      },
+    ],
+  };
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  let reject!: (reason: unknown) => void;
+  const rejected = new Promise<T>((_, r) => {
+    reject = r;
+  });
+  return { promise: Promise.race([promise, rejected]), resolve, reject };
+}
+let unpin: () => void;
+beforeAll(async () => {
+  unpin = await pinZhNavigator();
+});
+afterAll(() => unpin());
+beforeEach(() => {
+  resetPairingEpochForTests();
+  resetSessionOptionOperationsForTests();
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function open() {
+  fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+  const sheet = await screen.findByTestId("session-options-sheet");
+  await waitFor(() =>
+    expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+  );
+  return sheet;
+}
+function editAndApply(sheet: HTMLElement) {
+  fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+    target: { value: "default" },
+  });
+  fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+}
+
+describe("C08 终端 Sheet 核对所有权", () => {
+  it("写前回读耗尽预算后不发 POST", async () => {
+    let gets = 0;
+    let posts = 0;
+    let expired = false;
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + (expired ? 20_000 : 0));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          const response = json(view());
+          if (gets === 3) {
+            const parse = response.json.bind(response);
+            response.json = async () => {
+              const result = await parse();
+              expired = true;
+              return result;
+            };
+          }
+          return response;
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    expect(posts).toBe(0);
+  });
+  it("首步后预算耗尽时不发第二步 POST", async () => {
+    let posts = 0;
+    let gets = 0;
+    let expired = false;
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + (expired ? 20_000 : 0));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          const next = twoAxisView();
+          if (gets >= 4) next.groups[0] = { ...next.groups[0], current: "default" };
+          const response = json(next);
+          if (gets === 4) {
+            const parse = response.json.bind(response);
+            response.json = async () => {
+              const result = await parse();
+              expired = true;
+              return result;
+            };
+          }
+          return response;
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    expect(posts).toBe(1);
+  });
+  it("旧配对 POST 未返回时新配对按钮可用并能发送新写入", async () => {
+    const oldPost = deferred<Response>();
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return posts === 1 ? oldPost.promise : json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    act(() => {
+      advancePairingEpoch();
+    });
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    const button = await screen.findByTestId("mode-switch-mode-default");
+    expect.soft(button).toBeEnabled();
+    fireEvent.click(button);
+    await act(async () => {});
+    expect.soft(posts).toBe(2);
+    await act(async () => {
+      oldPost.resolve(json({ status: "key_sent", verified: true }));
+    });
+  });
+
+  it("旧会话 POST 网络失败迟到时不向新会话上报错误", async () => {
+    const sidB = "session_0000000000000000000000000000000b";
+    const oldPost = deferred<Response>();
+    const receipts = vi.fn();
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return oldPost.promise;
+        }
+        if (url.includes("/session-mode"))
+          return json(view(url.includes(sidB) ? "default" : "plan"));
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    const mounted = render(<ModeBar session={{ id: SID }} onReceiptChange={receipts} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    mounted.rerender(<ModeBar session={{ id: sidB }} onReceiptChange={receipts} />);
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+    receipts.mockClear();
+    await act(async () => {
+      oldPost.reject(new TypeError("旧会话网络失败"));
+    });
+    expect(receipts).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("mode-error")).toBeNull();
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it("ModeBar 仅推进配对代际便自动隐藏旧值并重读", async () => {
+    const newRead = deferred<Response>();
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/session-mode"))
+          throw new Error(`unexpected fetch ${String(input)}`);
+        gets++;
+        return gets === 1 ? json(view()) : newRead.promise;
+      })
+    );
+    render(<ModeBar session={session} />);
+    expect(await screen.findByTestId("mode-current-mode")).toHaveTextContent("计划");
+    act(() => {
+      advancePairingEpoch();
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    expect(screen.queryByTestId("mode-current-mode")).toBeNull();
+    await act(async () => {
+      newRead.resolve(json(view("default")));
+    });
+    expect(await screen.findByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it("旧配对核对在途时换代，新配对的锁仍可核对且不受旧回读影响", async () => {
+    const oldRead = deferred<Response>();
+    const newRead = deferred<Response>();
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/session-mode"))
+          throw new Error(`unexpected fetch ${String(input)}`);
+        gets++;
+        if (gets === 2) return oldRead.promise;
+        if (gets === 4) return newRead.promise;
+        return json(view(gets >= 3 ? "default" : "plan"));
+      })
+    );
+    act(() =>
+      setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+        "mode",
+      ])
+    );
+    render(<ModeBar session={session} />);
+    await screen.findByTestId("mode-bar");
+    fireEvent.click(screen.getByRole("button", { name: /重新核对/ }));
+    await waitFor(() => expect(gets).toBe(2));
+    act(() => {
+      const epoch = advancePairingEpoch();
+      setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, epoch, true, undefined, [
+        "mode",
+      ]);
+    });
+    await waitFor(() => expect(gets).toBe(3));
+    const recheck = await screen.findByRole("button", { name: /重新核对/ });
+    await waitFor(() => expect(recheck).toBeEnabled());
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBe(4));
+    await act(async () => {
+      oldRead.resolve(json(view()));
+    });
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect(recheck).toBeDisabled();
+    await act(async () => {
+      newRead.resolve(json(view("default")));
+    });
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it("ModeBar 的 A POST 迟到后不能使已在途的 B 首读失效", async () => {
+    const sidB = "session_0000000000000000000000000000000b";
+    const aPost = deferred<Response>();
+    const bRead = deferred<Response>();
+    let posts = 0;
+    let bGets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return aPost.promise;
+        }
+        if (url.includes("/session-mode")) {
+          if (url.includes(sidB)) {
+            bGets++;
+            return bRead.promise;
+          }
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    const mounted = render(<ModeBar session={{ id: SID }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    await waitFor(() => expect(bGets).toBe(1));
+    await act(async () => {
+      aPost.resolve(json({ status: "key_sent", verified: true }));
+    });
+    await act(async () => {
+      bRead.resolve(json(view("default")));
+    });
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+  });
+
+  it("ModeBar 同会话换配对后隐藏旧视图并加载新配对状态", async () => {
+    const newRead = deferred<Response>();
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/session-mode"))
+          throw new Error(`unexpected fetch ${String(input)}`);
+        gets++;
+        return gets === 1 ? json(view()) : newRead.promise;
+      })
+    );
+    const mounted = render(<ModeBar session={{ id: SID }} />);
+    expect(await screen.findByTestId("mode-current-mode")).toHaveTextContent("计划");
+    act(() => {
+      advancePairingEpoch();
+    });
+    mounted.rerender(<ModeBar session={{ id: SID }} />);
+    expect.soft(screen.queryByTestId("mode-current-mode")).toBeNull();
+    expect.soft(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
+    await act(async () => {
+      newRead.resolve(json(view("default")));
+    });
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+    expect(gets).toBe(2);
+  });
+
+  it("ModeBar 换会话后 A 写后迟到回读不覆盖 B 的显示", async () => {
+    const sidB = "session_0000000000000000000000000000000b";
+    const oldRead = deferred<Response>();
+    let aGets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          if (url.includes(sidB)) return json(view("default"));
+          aGets++;
+          return aGets === 2 ? oldRead.promise : json(view());
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    const mounted = render(<ModeBar session={{ id: SID }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(aGets).toBe(2));
+    expect(posts).toBe(1);
+    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+    await act(async () => {
+      oldRead.resolve(json(view()));
+    });
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it("ModeBar 换会话后 B 首读未返回时不展示 A 的切换按钮", async () => {
+    const sidB = "session_0000000000000000000000000000000b";
+    const bRead = deferred<Response>();
+    let bGets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (!url.includes("/session-mode")) throw new Error(`unexpected fetch ${url}`);
+        if (url.includes(sidB)) {
+          bGets++;
+          return bRead.promise;
+        }
+        return json(view());
+      })
+    );
+    const mounted = render(<ModeBar session={{ id: SID }} />);
+    expect(await screen.findByTestId("mode-switch-mode-default")).toBeVisible();
+    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    await waitFor(() => expect(bGets).toBe(1));
+    expect.soft(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
+    expect.soft(screen.queryByTestId("mode-switch-mode-plan")).toBeNull();
+    await act(async () => {
+      bRead.resolve(json(view("default")));
+    });
+    expect(await screen.findByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it("同一 ModeBar 实例切换 A 到 B 后，A 的迟到核对不覆盖 B 或解除其锁", async () => {
+    const sidB = "session_0000000000000000000000000000000b";
+    const oldRecheck = deferred<Response>();
+    let aGets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (!url.includes("/session-mode")) throw new Error(`unexpected fetch ${url}`);
+        if (url.includes(sidB)) return json(view("default"));
+        aGets++;
+        return aGets === 2 ? oldRecheck.promise : json(view());
+      })
+    );
+    act(() => {
+      setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+        "mode",
+      ]);
+      setSessionOptionNeedsRecheck(sidB, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+        "mode",
+      ]);
+    });
+    const mounted = render(<ModeBar session={{ id: SID }} />);
+    await screen.findByTestId("mode-current-mode");
+    fireEvent.click(screen.getByRole("button", { name: /重新核对/ }));
+    await waitFor(() => expect(aGets).toBe(2));
+    mounted.rerender(<ModeBar session={{ id: sidB }} />);
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+    await act(async () => {
+      oldRecheck.resolve(json(view()));
+    });
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作");
+    expect(sessionOptionNeedsRecheck(sidB, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect(screen.getByRole("button", { name: /重新核对/ })).toBeEnabled();
+  });
+
+  it("ModeBar 首读晚于显式核对返回时不得覆盖核对得到的新值", async () => {
+    const initialRead = deferred<Response>();
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/session-mode"))
+          throw new Error(`unexpected fetch ${String(input)}`);
+        gets++;
+        return gets === 1 ? initialRead.promise : json(view("default"));
+      })
+    );
+    act(() =>
+      setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+        "mode",
+      ])
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByRole("button", { name: /重新核对/ }));
+    await waitFor(() => expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作"));
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    await act(async () => {
+      initialRead.resolve(json(view()));
+    });
+    expect(screen.getByTestId("mode-current-mode")).toHaveTextContent("操作");
+  });
+
+  it.each(["读取失败", "不支持"] as const)(
+    "ModeBar 首读%s时仍可重新核对并恢复写入",
+    async (failure) => {
+      let gets = 0;
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input).includes("/session-mode/switch")) {
+            posts++;
+            return json({ status: "key_sent", verified: true });
+          }
+          if (String(input).includes("/session-mode")) {
+            gets++;
+            if (gets === 1 && failure === "读取失败") return new Response("error", { status: 500 });
+            if (gets === 1) return json({ ...twoAxisView(), switchKind: "unsupported" });
+            return json(twoAxisView());
+          }
+          throw new Error(`unexpected fetch ${String(input)}`);
+        })
+      );
+      act(() =>
+        setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+          "mode",
+        ])
+      );
+      render(<ModeBar session={session} />);
+      const recheck = await screen.findByRole("button", { name: /重新核对/ });
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      fireEvent.click(recheck);
+      await waitFor(() =>
+        expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+      );
+      fireEvent.click(await screen.findByTestId("mode-switch-permission-readOnly"));
+      await waitFor(() => expect(posts).toBe(1));
+    }
+  );
+
+  it.each(["读取失败", "缺少待核对字段", "空分组"] as const)(
+    "ModeBar 显式核对%s时保留锁，成功重试后恢复写入",
+    async (failure) => {
+      let gets = 0;
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input).includes("/session-mode/switch")) {
+            posts++;
+            return json({ status: "key_sent", verified: true });
+          }
+          if (String(input).includes("/session-mode")) {
+            gets++;
+            if (gets === 2 && failure === "读取失败") return new Response("error", { status: 500 });
+            const next = twoAxisView();
+            if (gets === 2 && failure === "缺少待核对字段")
+              next.groups = next.groups.filter((group) => group.id !== "mode");
+            if (gets === 2 && failure === "空分组") next.groups = [];
+            return json(next);
+          }
+          throw new Error(`unexpected fetch ${String(input)}`);
+        })
+      );
+      act(() =>
+        setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true, undefined, [
+          "mode",
+        ])
+      );
+      render(<ModeBar session={session} />);
+      const modeBar = await screen.findByTestId("mode-bar");
+      const recheck = within(modeBar).getByTestId("session-options-recheck");
+      fireEvent.click(recheck);
+      await waitFor(() => expect(gets).toBe(2));
+      await waitFor(() => expect(recheck).toBeEnabled());
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      fireEvent.click(screen.getByTestId("mode-switch-permission-readOnly"));
+      await act(async () => {});
+      expect(posts).toBe(0);
+      fireEvent.click(recheck);
+      await waitFor(() =>
+        expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+      );
+      fireEvent.click(screen.getByTestId("mode-switch-permission-readOnly"));
+      await waitFor(() => expect(posts).toBe(1));
+    }
+  );
+
+  it("降级 ModeBar 后可显式核对并恢复切换", async () => {
+    let degraded = false;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          if (posts === 1) throw new TypeError("network down");
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          const next = view();
+          if (degraded) next.groups[0] = { ...next.groups[0], layout: "toggle" };
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    function Harness() {
+      const [available, setAvailable] = useState(false);
+      return (
+        <>
+          <TerminalSessionOptions session={session} onAvailabilityChange={setAvailable} />
+          {!available && <ModeBar session={session} />}
+        </>
+      );
+    }
+    render(<Harness />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-recheck");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    degraded = true;
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    const modeBar = await screen.findByTestId("mode-bar");
+    const switchButton = within(modeBar).getByTestId("mode-switch-mode-default");
+    fireEvent.click(switchButton);
+    await act(async () => {});
+    expect(posts).toBe(1);
+    const recheck = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(recheck);
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    fireEvent.click(switchButton);
+    await waitFor(() => expect(posts).toBe(2));
+  });
+
+  it("双字段最终自动回读缺少首字段时保留待核对锁", async () => {
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: posts === 1 });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          const next = twoAxisView();
+          if (gets >= 4)
+            next.groups[0] = { ...next.groups[0], current: "default", currentLabel: "操作" };
+          if (gets >= 5) {
+            next.groups[1] = { ...next.groups[1], current: "readOnly", currentLabel: "只读" };
+            next.groups = next.groups.filter((group) => group.id !== "mode");
+          }
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(gets).toBe(5));
+    await waitFor(() =>
+      expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(2);
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+  });
+
+  it("Sheet 未知写入后降级到 ModeBar，旧入口不得绕过待核对锁发送 POST", async () => {
+    let degraded = false;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          if (posts === 1) throw new TypeError("network down");
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          const next = view();
+          if (degraded) next.groups[0] = { ...next.groups[0], layout: "toggle" };
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    function Harness() {
+      const [available, setAvailable] = useState(false);
+      return (
+        <>
+          <TerminalSessionOptions session={session} onAvailabilityChange={setAvailable} />
+          {!available && <ModeBar session={session} />}
+        </>
+      );
+    }
+    render(<Harness />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-recheck");
+    expect(posts).toBe(1);
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    degraded = true;
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    const button = await screen.findByTestId("mode-switch-mode-default");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    fireEvent.click(button);
+    await act(async () => {});
+    expect(posts).toBe(1);
+  });
+
+  it("显式核对返回的结构缺少待核对字段时保留锁并禁止后续 POST", async () => {
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          const next = twoAxisView();
+          if (gets === 4) next.groups = next.groups.filter((group) => group.id !== "mode");
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    fireEvent.click(await within(sheet).findByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBe(4));
+    await act(async () => {});
+    expect.soft(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    const permission = within(sheet).getByTestId("session-option-select-permission");
+    fireEvent.change(permission, { target: { value: "readOnly" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await act(async () => {});
+    expect.soft(posts).toBe(1);
+  });
+
+  it("显式核对 GET 在途时另一写操作开始并结束，旧回读不得解锁", async () => {
+    const read = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          return gets === 4 ? read.promise : json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    fireEvent.click(await within(sheet).findByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBe(4));
+    act(() => {
+      const owner = beginSessionOptionOperation(SID, TERMINAL_MODE_OPERATION_CHANNEL);
+      expect(owner).not.toBeNull();
+      finishSessionOptionOperation(owner!);
+    });
+    await act(async () => {
+      read.resolve(json(view()));
+    });
+    expect.soft(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await act(async () => {});
+    expect.soft(posts).toBe(1);
+  });
+
+  it("写操作仍在途时显式核对不能解除待核对锁或允许后续 POST", async () => {
+    const post = deferred<Response>();
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return post.promise;
+        }
+        if (String(input).includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    act(() => setSessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, 0, true));
+    editAndApply(sheet);
+    const recheck = await within(sheet).findByTestId("session-options-recheck");
+    let owner: ReturnType<typeof beginSessionOptionOperation> = null;
+    act(() => {
+      owner = beginSessionOptionOperation(SID, TERMINAL_MODE_OPERATION_CHANNEL);
+    });
+    expect(owner).not.toBeNull();
+    const activePost = fetch("/session-mode/switch", { method: "POST" });
+    expect(posts).toBe(1);
+    await act(async () => {
+      fireEvent.click(recheck);
+    });
+    expect.soft(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect.soft(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await act(async () => {});
+    expect.soft(posts).toBe(1);
+    await act(async () => {
+      post.resolve(json({ status: "key_sent", verified: true }));
+      await activePost;
+      finishSessionOptionOperation(owner!);
+    });
+  });
+
+  it.each([false, true])("双字段最终回读超时保持可核对（第二步 verified=%s）", async (verified) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let gets = 0;
+      let posts = 0;
+      const staleReadback = deferred<Response>();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts++;
+            // 第一步（mode）已核实；第二步（permission）只受理未核实（accepted）。
+            return json({ status: "key_sent", verified: posts === 1 || verified });
+          }
+          if (url.includes("/session-mode")) {
+            gets++;
+            // 第 5 次 = 第二步写后的最终回读：挂起不返回（stale/旧载荷稍后才到）。
+            if (gets === 5) return staleReadback.promise;
+            const next = twoAxisView();
+            if (gets >= 4) next.groups[0] = { ...next.groups[0], current: "default" };
+            return json(next);
+          }
+          throw new Error(`unexpected fetch ${url}`);
+        })
+      );
+      render(<TerminalSessionOptions session={session} />);
+      const sheet = await open();
+      fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+        target: { value: "default" },
+      });
+      fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+        target: { value: "readOnly" },
+      });
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await waitFor(() => expect(posts).toBe(2));
+      await waitFor(() => expect(gets).toBe(5));
+      // 第二步回读在途：Sheet 仍在应用、第二步绝不能被旧值提前判成已生效。
+      const applyButton = () => within(sheet).getByTestId("session-options-apply");
+      expect(applyButton()).toBeDisabled();
+      expect(applyButton().textContent).toContain(i18n.t("mobile.sessionOptions.applying"));
+      expect(
+        within(sheet).queryByTestId("session-options-status")?.textContent ?? ""
+      ).not.toContain(i18n.t("mobile.sessionOptions.writeConfirmed"));
+
+      // 未到总时限：仍在应用（证明超时收口来自预算而不是别的路径）。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(applyButton().textContent).toContain(i18n.t("mobile.sessionOptions.applying"));
+
+      // 总时限到期：没等到回读也必须收口为「可手动核对」，不能停在 applying。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      await waitFor(() => expect(applyButton()).toBeEnabled());
+      expect(applyButton().textContent).not.toContain(i18n.t("mobile.sessionOptions.applying"));
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      const recheck = within(sheet).getByTestId("session-options-recheck");
+      await waitFor(() => expect(recheck).toBeEnabled());
+      // 超时 ≠ 已生效：第二步只能停在「待核对」语义（accepted 或 unknown）。
+      const status = within(sheet).getByTestId("session-options-status");
+      expect(status).not.toHaveTextContent(i18n.t("mobile.sessionOptions.writeConfirmed"));
+      expect(
+        status.textContent?.includes(i18n.t("mobile.sessionOptions.writeAccepted")) ||
+          status.textContent?.includes(i18n.t("mobile.sessionOptions.writeUnknown"))
+      ).toBe(true);
+
+      // 迟到的旧回读（旧载荷）抵达：不得结算第二步、不得解除待核对锁。
+      await act(async () => {
+        staleReadback.resolve(json(twoAxisView()));
+      });
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      expect(within(sheet).getByTestId("session-options-status")).not.toHaveTextContent(
+        i18n.t("mobile.sessionOptions.writeConfirmed")
+      );
+
+      // 未重新核对前再次 Apply：零新增 POST（不是「静默解锁」）。
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await act(async () => {});
+      expect(posts).toBe(2);
+      expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("双字段首写未验证但步间回读命中时整体显示已生效", async () => {
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: posts !== 1 });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          const next = twoAxisView();
+          if (gets >= 4)
+            next.groups[0] = { ...next.groups[0], current: "default", currentLabel: "操作" };
+          if (gets >= 5)
+            next.groups[1] = { ...next.groups[1], current: "readOnly", currentLabel: "只读" };
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts).toBe(2));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("已生效")
+    );
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+  });
+
+  it("同实例换配对后旧写结束，当前字段恢复可编辑", async () => {
+    const oldPost = deferred<Response>();
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return oldPost.promise;
+        }
+        if (String(input).includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await waitFor(() => expect(posts).toBe(1));
+    expect(within(sheet).getByTestId("session-option-select-mode")).toBeDisabled();
+    act(() => {
+      advancePairingEpoch();
+    });
+    await act(async () => {
+      oldPost.resolve(json({ status: "key_sent", verified: true }));
+    });
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+  });
+
+  it.each(["写前", "步间"] as const)("同实例换配对后旧代%s GET 失败不显示旧提示", async (stage) => {
+    const oldRead = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    const notices: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          if (gets === (stage === "写前" ? 3 : 4)) return oldRead.promise;
+          return json(stage === "步间" ? twoAxisView() : view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(
+      <TerminalSessionOptions session={session} onNoticeChange={(notice) => notices.push(notice)} />
+    );
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    if (stage === "步间")
+      fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+        target: { value: "readOnly" },
+      });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(gets).toBe(stage === "写前" ? 3 : 4));
+    expect(posts).toBe(stage === "写前" ? 0 : 1);
+    act(() => {
+      advancePairingEpoch();
+    });
+    await act(async () => {
+      oldRead.reject(new TypeError("旧配对读取失败"));
+    });
+    expect.soft(within(sheet).queryByTestId("session-options-status")).toBeNull();
+    expect(notices.filter((notice) => notice !== null)).toEqual([]);
+  });
+
+  it("未验证写入经目标回读确证后显示已生效并清除待核对提示", async () => {
+    let gets = 0;
+    const notices: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch"))
+          return json({ status: "key_sent", verified: false });
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          return json(view(gets >= 4 ? "default" : "plan"));
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(
+      <TerminalSessionOptions session={session} onNoticeChange={(notice) => notices.push(notice)} />
+    );
+    const sheet = await open();
+    editAndApply(sheet);
+    await waitFor(() =>
+      expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作")
+    );
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("已生效");
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    expect(notices.at(-1) ?? null).toBeNull();
+  });
+  it("待核对锁更新到 V2 后，持有 V1 的核对不能删除 V2", () => {
+    const channel = TERMINAL_MODE_OPERATION_CHANNEL;
+    setSessionOptionNeedsRecheck(SID, channel, 0, true);
+    const v1 = sessionOptionRecheckRevision(SID, channel);
+    expect(v1).toEqual(expect.any(Number));
+    setSessionOptionNeedsRecheck(SID, channel, 0, true);
+    const v2 = sessionOptionRecheckRevision(SID, channel);
+    expect(v2).not.toBe(v1);
+    setSessionOptionNeedsRecheck(SID, channel, 0, false, v1);
+    expect(sessionOptionNeedsRecheck(SID, channel)).toBe(true);
+    expect(sessionOptionRecheckRevision(SID, channel)).toBe(v2);
+    setSessionOptionNeedsRecheck(SID, channel, 0, false, v2);
+    expect(sessionOptionNeedsRecheck(SID, channel)).toBe(false);
+  });
+
+  it.each(["failed", "old"] as const)(
+    "未验证回执后最终回读%s，仍挂载时禁止再次 POST",
+    async (result) => {
+      let gets = 0;
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input).includes("/session-mode/switch")) {
+            posts++;
+            return json({ status: "key_sent", verified: false });
+          }
+          if (String(input).includes("/session-mode")) {
+            gets++;
+            if (gets === 4 && result === "failed") return new Response("failed", { status: 500 });
+            return json(view());
+          }
+          throw new Error(`unexpected fetch ${String(input)}`);
+        })
+      );
+      render(<TerminalSessionOptions session={session} />);
+      const sheet = await open();
+      editAndApply(sheet);
+      await waitFor(() => expect(gets).toBe(4));
+      await within(sheet).findByTestId("session-options-status");
+      await waitFor(() => expect(within(sheet).getByTestId("session-options-apply")).toBeEnabled());
+      expect.soft(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      await act(async () => {
+        fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      });
+      expect(posts).toBe(1);
+      expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+    }
+  );
+
+  it("写后回读等待期间换配对，旧回执不进入 Sheet 或回退新草稿", async () => {
+    const readback = deferred<Response>();
+    const laterRefresh = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          if (posts === 1) return json({ status: "key_sent", verified: true });
+          return new Response(JSON.stringify({ error: "blocked_by_dialog", reason: "旧代拒绝" }), {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          if (gets === 4) {
+            const updated = twoAxisView();
+            updated.groups[0] = { ...updated.groups[0], current: "default", currentLabel: "操作" };
+            return json(updated);
+          }
+          if (gets === 5) return readback.promise;
+          if (gets > 5) return laterRefresh.promise;
+          return json(twoAxisView());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(gets).toBe(5));
+    expect(posts).toBe(2);
+    act(() => {
+      advancePairingEpoch();
+    });
+    await act(async () => {
+      readback.resolve(json(twoAxisView()));
+    });
+    expect.soft(within(sheet).queryByTestId("session-options-status")).toBeNull();
+    expect(within(sheet).getByTestId("session-option-select-permission")).toHaveValue("readOnly");
+  });
+  it("未验证的 POST 回执在卸载后到达时仍登记待核对", async () => {
+    const post = deferred<Response>();
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return posts === 1 ? post.promise : json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    const first = render(<TerminalSessionOptions session={session} />);
+    editAndApply(await open());
+    await waitFor(() => expect(posts).toBe(1));
+    first.unmount();
+    await act(async () => {
+      post.resolve(json({ status: "key_sent", verified: false }));
+    });
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+  });
+
+  it("步间回读在卸载后显示首步未生效，重挂仍须核对", async () => {
+    const between = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          return gets === 4 ? between.promise : json(twoAxisView());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    const first = render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
+      target: { value: "readOnly" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(gets).toBe(4));
+    expect(posts).toBe(1);
+    first.unmount();
+    await act(async () => {
+      between.resolve(json(twoAxisView()));
+    });
+    render(<TerminalSessionOptions session={session} />);
+    const reopened = await open();
+    editAndApply(reopened);
+    await within(reopened).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    expect(within(reopened).getByTestId("session-options-recheck")).toBeEnabled();
+  });
+
+  it("写后回读在旧实例仍挂载时跨配对代际返回，不得更新终端值", async () => {
+    const readback = deferred<Response>();
+    const laterRefresh = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          if (gets === 4) return readback.promise;
+          if (gets > 4) return laterRefresh.promise;
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    editAndApply(await open());
+    await waitFor(() => expect(gets).toBe(4));
+    expect(posts).toBe(1);
+    act(() => {
+      advancePairingEpoch();
+    });
+    await act(async () => {
+      readback.resolve(json(view("default")));
+    });
+    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+  });
+  it("POST 卸载后才网络失败，重挂仍须核对后才能再次发送", async () => {
+    const post = deferred<Response>();
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          return posts === 1 ? post.promise : json({ status: "key_sent", verified: true });
+        }
+        if (String(input).includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    const first = render(<TerminalSessionOptions session={session} />);
+    editAndApply(await open());
+    await waitFor(() => expect(posts).toBe(1));
+    first.unmount();
+    await act(async () => {
+      post.reject(new TypeError("network down"));
+    });
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+  });
+
+  it("旧核对在新未知写入后返回，不得解除新写入的核对锁", async () => {
+    const oldRead = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          if (gets === 4) return oldRead.promise;
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    const first = render(<TerminalSessionOptions session={session} />);
+    const oldSheet = await open();
+    editAndApply(oldSheet);
+    fireEvent.click(await within(oldSheet).findByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBe(4));
+    const second = render(<TerminalSessionOptions session={session} />);
+    fireEvent.click(await within(second.container).findByTestId("session-option-trigger-mode"));
+    const newSheet = screen.getAllByTestId("session-options-sheet")[1];
+    const newRecheck = await within(newSheet).findByTestId("session-options-recheck");
+    await waitFor(() => expect(newRecheck).toBeEnabled());
+    fireEvent.click(newRecheck);
+    await waitFor(() =>
+      expect(within(newSheet).queryByTestId("session-options-recheck")).toBeNull()
+    );
+    await waitFor(() =>
+      expect(within(newSheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    editAndApply(newSheet);
+    await waitFor(() => expect(posts).toBe(2));
+    await within(newSheet).findByTestId("session-options-recheck");
+    await act(async () => {
+      oldRead.resolve(json(view()));
+    });
+    first.unmount();
+    fireEvent.click(within(newSheet).getByTestId("session-options-apply"));
+    await waitFor(() =>
+      expect(within(newSheet).getByTestId("session-options-status")).toHaveTextContent("未提交")
+    );
+    expect(posts).toBe(2);
+  });
+
+  it("旧实例仍挂载时换配对，旧代 GET 不得更新当前终端值", async () => {
+    const oldRead = deferred<Response>();
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          return gets === 2 ? oldRead.promise : json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    await waitFor(() => expect(gets).toBe(2));
+    act(() => {
+      advancePairingEpoch();
+    });
+    await act(async () => {
+      oldRead.resolve(json(view("default")));
+    });
+    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+  });
+  it.each(["unknown", "conflict"] as const)(
+    "%s 核对门跨卸载重挂保留，普通打开读取不能放行写入",
+    async (kind) => {
+      let gets = 0;
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts++;
+            throw new TypeError("network down");
+          }
+          if (url.includes("/session-mode")) {
+            gets++;
+            return json(view(kind === "conflict" && gets === 3 ? "default" : "plan"));
+          }
+          throw new Error(`unexpected fetch ${url}`);
+        })
+      );
+      const mounted = render(<TerminalSessionOptions session={session} />);
+      const first = await open();
+      editAndApply(first);
+      await within(first).findByTestId("session-options-status");
+      expect(posts).toBe(kind === "unknown" ? 1 : 0);
+      mounted.unmount();
+      render(<TerminalSessionOptions session={session} />);
+      const second = await open();
+      editAndApply(second);
+      await within(second).findByTestId("session-options-status");
+      expect(posts).toBe(kind === "unknown" ? 1 : 0);
+      expect(within(second).getByTestId("session-options-recheck")).toBeEnabled();
+    }
+  );
+
+  it("未知写入后继续编辑，仍可显式重新核对", async () => {
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-recheck");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "plan" },
+    });
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    const recheck = within(sheet).getByTestId("session-options-recheck");
+    expect(recheck).toBeEnabled();
+    const before = gets;
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBeGreaterThan(before));
+    expect(posts).toBe(1);
+  });
+
+  it("同 sessionId 换配对后旧核对迟到，不得覆盖新配对的终端值", async () => {
+    const oldRead = deferred<Response>();
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (String(input).includes("/session-mode")) {
+          gets++;
+          if (gets === 4) return oldRead.promise;
+          return json(view());
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      })
+    );
+    const old = render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    fireEvent.click(await within(sheet).findByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBe(4));
+    act(() => {
+      advancePairingEpoch();
+    });
+    old.unmount();
+    render(<TerminalSessionOptions session={session} />);
+    const current = await open();
+    editAndApply(current);
+    await within(current).findByTestId("session-options-recheck");
+    expect(posts).toBe(2);
+    await act(async () => {
+      oldRead.resolve(json(view("default")));
+    });
+    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    fireEvent.click(within(current).getByTestId("session-options-apply"));
+    await waitFor(() =>
+      expect(within(current).getByTestId("session-options-status")).toHaveTextContent("未提交")
+    );
+    expect(posts).toBe(2);
+  });
+});

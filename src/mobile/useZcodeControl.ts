@@ -81,8 +81,18 @@ export interface UseZcodeControlResult {
    * false（草稿必须保留）；非 send 动作不改动本标记。
    */
   draftCleared: boolean;
-  /** 提交一次统一控制动作；服务端回执原样返回，传输层失败抛 ZcodeControlApiError。 */
-  submit(action: ControlAction): Promise<ActionReceipt>;
+  /** 提交一次统一控制动作；服务端回执原样返回，传输层失败抛 ZcodeControlApiError。
+   *  `awaitReadback=true`：会话选项写成功后 owner 保留到调用方的有序回读落地
+   *  （3s 兜底释放）；面板的 selection/mode 路径使用。 */
+  submit(
+    action: ControlAction,
+    options?: {
+      awaitReadback?: boolean;
+      onPrepared?: (action: ControlAction) => void;
+      actionId?: string;
+      deadlineAt?: number;
+    }
+  ): Promise<ActionReceipt>;
   /** 重拉连接 + 会话（SSE 重连/换代后的 GET 纠偏；不重放动作）。
    *  返回本次 **真正落地** 的会话投影（被旧的代次/序号守卫丢弃、或读失败 → null）：
    *  队列事务（撤回/恢复）要拿它当「新鲜队列」证据，绝不用本地缓存猜。 */
@@ -414,7 +424,48 @@ const SSE_RECONNECT_MAX_MS = 30_000;
  *  也不得被单次失败毒化——每次 ready=false 清恢复标记，但尝试次数封顶。 */
 const MAX_RECOVERY_ATTEMPTS_PER_GENERATION = 2;
 
-export default function useZcodeControl(sessionId: string): UseZcodeControlResult {
+/**
+ * 一次统一控制动作（C08）的总时限：写前现读 + POST 共用一个预算。
+ *
+ * 传输层挂起（fetch 永不 settle）时旧实现会让 Sheet 永久停在「应用中…」且写 owner
+ * 永不释放。超时后必须按「结果未知」收口——调用方据此展示重新核对入口，绝不自动重发。
+ */
+export const ZCODE_SUBMIT_TIMEOUT_MS = 10_000;
+
+/** 动作预算到期的内部信号：只在本 hook 内转换成「结果未知」。 */
+class ZcodeSubmitTimeoutError extends Error {
+  constructor() {
+    super("zcode_submit_timeout");
+    this.name = "ZcodeSubmitTimeoutError";
+  }
+}
+
+/** 在剩余预算内等待；预算耗尽立即以 [`ZcodeSubmitTimeoutError`] 拒绝。 */
+function withinSubmitDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (timeoutMs <= 0) return Promise.reject(new ZcodeSubmitTimeoutError());
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ZcodeSubmitTimeoutError()), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+export default function useZcodeControl(
+  sessionId: string,
+  operationScope?: string
+): UseZcodeControlResult {
+  const operationChannel =
+    operationScope === undefined
+      ? ZCODE_OPERATION_CHANNEL
+      : `${ZCODE_OPERATION_CHANNEL}:${operationScope}`;
   const [connection, setConnection] = useState<ConnectionView | null>(null);
   const [session, setSession] = useState<SessionView | null>(null);
   const [localQueue, setLocalQueue] = useState<LocalQueueView | null>(null);
@@ -548,6 +599,15 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
     return true;
   }, []);
 
+  /** C08：写 owner 等待「写后权威回读落地」再释放的待收口记录。 */
+  const pendingOptionFinishRef = useRef<SessionOptionOperation | null>(null);
+  const finishPendingOption = useCallback((sid: string) => {
+    const operation = pendingOptionFinishRef.current;
+    if (operation === null || operation.sessionId !== sid) return;
+    pendingOptionFinishRef.current = null;
+    finishSessionOptionOperation(operation);
+  }, []);
+
   /** 读连接 + 会话并落地；返回本次**落地**的会话投影（旧会话/旧轮次/被守卫丢弃 → null）。 */
   const applyRead = useCallback(
     async (
@@ -556,12 +616,13 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
       origin: SessionOrigin = "get",
       owner?: SessionOptionOperation
     ): Promise<SessionView | null> => {
-      const ticket = beginSessionOptionRead(sid, ZCODE_OPERATION_CHANNEL, owner);
+      const ticket = beginSessionOptionRead(sid, operationChannel, owner);
       const isCurrent = () =>
         sessionRef.current === sid &&
         readRunRef.current === run &&
         shouldAcceptSessionOptionRead(ticket);
-      // 本次真正落地（`applySessionView` 返回 true）的视图：队列事务的新鲜证据。
+      // 本次真正落地（`applySessionView` 返回 true）的视图：设置/队列调用方
+      // 各自按需再核 queue.known（队列事务不把 unknown 当证据）。
       // 该赋值发生在 `Promise.all` 之前注册的 then 里，微任务按注册顺序执行，故
       // 下面 await 结束时它已就绪。
       let landed: SessionView | null = null;
@@ -587,8 +648,11 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
           outcome.value.ready ? origin : "safety-degrade"
         );
         if (!applied) return;
-        if (outcome.value.ready && outcome.value.queue?.known === true) {
-          // 队列证据只认**权威现读且真的落地**的那一份（被丢弃的旧快照不算）。
+        // C08：设置写后回读只需要「权威现读且真的落地」的会话视图。官方队列
+        // `known=false` 属于另一个面，不得把这份视图降格成 null（否则已确认的
+        // 设置回执会被队列未知改写成「等待回读核对」）。队列调用方
+        // （waitFreshQueue / waitForQueueItemAbsent）自行要求 queue.known。
+        if (outcome.value.ready) {
           landed = outcome.value;
         }
         // 只有 **GET 落地** 的 ready=true 才算权威恢复（能力矩阵已现算）：清掉失效/
@@ -623,9 +687,11 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
         nextReason = errorReason(sessionResult.error);
       }
       setReason(nextReason);
+      // C08：写后权威回读已落地（ready=true）→ 释放等待中的会话选项写 owner。
+      if (landed !== null) finishPendingOption(sid);
       return landed;
     },
-    [applyConnection, applySessionView]
+    [applyConnection, applySessionView, finishPendingOption, operationChannel]
   );
 
   useEffect(() => {
@@ -887,40 +953,181 @@ export default function useZcodeControl(sessionId: string): UseZcodeControlResul
     requestStaleRefresh,
   ]);
 
-  const submit = useCallback(async (action: ControlAction): Promise<ActionReceipt> => {
-    // F05 修复轮 1：配对代际在提交开始时冻结；换主机后不写、不落回执。
-    const pairingEpochAtStart = currentPairingEpoch();
-    const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
-    const operation = beginSessionOptionOperation(action.sessionId, ZCODE_OPERATION_CHANNEL);
-    if (operation === null) throw new Error("zcode_action_busy");
-    // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。
-    const actionId = newActionId();
-    if (action.kind === "send") setDraftCleared(false);
-    inflightSubmitsRef.current += 1;
-    setSubmitting(true);
-    setReason(null);
-    try {
-      // 真正 POST 前再核（调用可能排在换主机的同一事件循环之后）
-      if (stalePairing()) throw new Error("pairing_epoch_changed");
-      const receipt = await postZcodeAction(actionId, action);
-      // 迟到回执不得写新主机的 hook 状态（草稿清除标记/原因码）
-      if (stalePairing()) throw new Error("pairing_epoch_changed");
-      setReason(receiptReason(receipt));
-      // 仅 send 的 accepted 允许清本次草稿。`accepted` 已由服务端按 F2 的完整
-      // `inputAccepted` 四元组（type/inputId/delivery）验证过——手机侧**绝不再**
-      // 自行放宽成「status 看起来像成功」；`confirmed` 只表示已生效，不冒充发送结果。
-      if (action.kind === "send" && receipt.state === "accepted") setDraftCleared(true);
-      return receipt;
-    } catch (error) {
-      // 不伪造回执：传输/非 2xx 原样抛出，原因已置为冻结码，草稿保持。
-      if (!stalePairing()) setReason(errorReason(error));
-      throw error;
-    } finally {
-      finishSessionOptionOperation(operation);
-      inflightSubmitsRef.current -= 1;
-      if (inflightSubmitsRef.current === 0 && !stalePairing()) setSubmitting(false);
-    }
-  }, []);
+  const submit = useCallback(
+    async (
+      action: ControlAction,
+      options?: {
+        awaitReadback?: boolean;
+        onPrepared?: (action: ControlAction) => void;
+        actionId?: string;
+        deadlineAt?: number;
+      }
+    ): Promise<ActionReceipt> => {
+      // F05 修复轮 1：配对代际在提交开始时冻结；换主机后不写、不落回执。
+      const pairingEpochAtStart = currentPairingEpoch();
+      const stalePairing = () => !isPairingEpochCurrent(pairingEpochAtStart);
+      const operation = beginSessionOptionOperation(action.sessionId, operationChannel);
+      if (operation === null) throw new Error("zcode_action_busy");
+      // C08：一次提交（写前现读 + POST）共用一个总时限。挂起的传输不得让写 owner
+      // 永不释放：预算耗尽按「结果未知」抛错（unknown ≠ 未发送，绝不自动重发），
+      // 调用方据此进入重新核对。
+      const submitDeadlineAt = options?.deadlineAt ?? Date.now() + ZCODE_SUBMIT_TIMEOUT_MS;
+      const bounded = <T>(promise: Promise<T>): Promise<T> =>
+        withinSubmitDeadline(promise, Math.max(0, submitDeadlineAt - Date.now()));
+      // 一次提交 = 一个 actionId：请求体与回执同一个；重试是新提交 → 新 ID。
+      const actionId = options?.actionId ?? newActionId();
+      if (action.kind === "send") setDraftCleared(false);
+      inflightSubmitsRef.current += 1;
+      setSubmitting(true);
+      setReason(null);
+      // C08：会话选项写成功后，owner 保留到「写后权威回读落地」再释放。
+      let deferredFinish = false;
+      try {
+        // 真正 POST 前再核（调用可能排在换主机的同一事件循环之后）
+        if (stalePairing()) throw new Error("pairing_epoch_changed");
+        let outgoing = action;
+        if (action.kind === "selection") {
+          const previous = session?.selection;
+          if (!previous || session?.sessionId !== action.sessionId) throw new Error("not_ready");
+          const readRun = readRunRef.current;
+          const fresh = await bounded(getZcodeSession(action.sessionId));
+          const effective = fresh.selection;
+          const current = appliedSessionRef.current;
+          if (
+            stalePairing() ||
+            sessionRef.current !== action.sessionId ||
+            fresh.sessionId !== action.sessionId ||
+            fresh.generation !== action.generation ||
+            readRunRef.current !== readRun ||
+            current?.sessionId !== action.sessionId ||
+            current.generation !== fresh.generation ||
+            generationRef.current.connection > fresh.generation ||
+            isOlderRevision(current, fresh) ||
+            !fresh.ready ||
+            !effective ||
+            !fresh.capabilities.model.enabled ||
+            !fresh.capabilities.thoughtLevel.enabled
+          ) {
+            throw new Error("not_ready");
+          }
+          // 显式编辑意图优先：真实入口知道自己改了哪几项；值恰好等于本地基线也可能
+          // 是用户明确选择（例如把宿主已改走的字段选回眼里所见的值）。只有缺省
+          // （无意图的旧调用方）才退回「与本地基线不同」的推断。
+          const intent = action.edited;
+          const changesProvider = intent
+            ? intent.provider === true
+            : action.provider !== undefined && action.provider !== previous.provider;
+          const changesModel = intent ? intent.model === true : action.model !== previous.model;
+          const changesThought = intent
+            ? intent.thought === true
+            : action.thought !== previous.thought;
+          if (
+            (changesProvider && previous.provider !== effective.provider) ||
+            (changesModel && previous.model !== effective.model) ||
+            (changesThought && previous.thought !== effective.thought)
+          ) {
+            throw new Error("not_ready");
+          }
+          const provider = changesProvider ? action.provider : effective.provider;
+          const model = changesModel ? action.model : effective.model;
+          const thought = changesThought ? action.thought : effective.thought;
+          const models =
+            effective.providers?.find((group) => group.providerId === provider)?.models ??
+            (provider === effective.provider ? effective.models : []);
+          if (
+            !thought ||
+            !models.some(
+              (choice) => choice.modelId === model && choice.thoughtLevels.includes(thought)
+            )
+          ) {
+            throw new Error("not_ready");
+          }
+          // 未编辑字段取此次权威读值，不能用较早的面板组合覆盖宿主。
+          outgoing = {
+            ...action,
+            ...(action.provider === undefined ? {} : { provider }),
+            model,
+            thought,
+          };
+        }
+        // `edited` 只是客户端合并意图，不是宿主协议字段：后端请求体按
+        // deny_unknown_fields 解析，不能让它看到这个键。
+        let wireAction: ControlAction = outgoing;
+        if (wireAction.kind === "selection" && wireAction.edited !== undefined) {
+          wireAction = {
+            kind: "selection",
+            sessionId: wireAction.sessionId,
+            generation: wireAction.generation,
+            ...(wireAction.provider === undefined ? {} : { provider: wireAction.provider }),
+            model: wireAction.model,
+            thought: wireAction.thought,
+            ...(wireAction.confirmUnknownProvider ? { confirmUnknownProvider: true } : {}),
+          };
+        }
+        if (action.kind !== "send" && Date.now() >= submitDeadlineAt) {
+          throw new Error("zcode_submit_timeout");
+        }
+        options?.onPrepared?.(wireAction);
+        const posted = postZcodeAction(actionId, wireAction);
+        const receipt = await (action.kind === "send" ? posted : bounded(posted));
+        if (
+          action.kind === "send" &&
+          (receipt === null ||
+            typeof receipt !== "object" ||
+            receipt.actionId !== actionId ||
+            receipt.sessionId !== action.sessionId ||
+            receipt.generation !== action.generation ||
+            !["accepted", "confirmed", "noop", "rejected", "send_failed", "unknown"].includes(
+              receipt.state
+            ) ||
+            (receipt.reasonCode !== null && typeof receipt.reasonCode !== "string") ||
+            (receipt.state === "accepted" && receipt.reasonCode !== null) ||
+            ((receipt.state === "send_failed" || receipt.state === "rejected") &&
+              (receipt.reasonCode === "write_unknown" ||
+                receipt.reasonCode === "written_unconfirmed")) ||
+            (receipt.sendAdmission !== undefined &&
+              (!receipt.sendAdmission ||
+                !["startNow", "queue", "guide"].includes(receipt.sendAdmission.delivery) ||
+                typeof receipt.sendAdmission.inputId !== "string" ||
+                receipt.sendAdmission.inputId.trim() === "")))
+        ) {
+          throw new Error("unverified_action_receipt");
+        }
+        // 迟到回执不得写新主机的 hook 状态（草稿清除标记/原因码）
+        if (stalePairing()) throw new Error("pairing_epoch_changed");
+        setReason(receiptReason(receipt));
+        // 仅 send 的 accepted 允许清本次草稿。`accepted` 已由服务端按 F2 的完整
+        // `inputAccepted` 四元组（type/inputId/delivery）验证过——手机侧**绝不再**
+        // 自行放宽成「status 看起来像成功」；`confirmed` 只表示已生效，不冒充发送结果。
+        if (action.kind === "send" && receipt.state === "accepted") setDraftCleared(true);
+        // C08（复审 major）：会话选项写入的权威回读由调用方的有序 refresh 承担；
+        // 回读落地前**不释放写 owner**——第二入口/重挂的读不得抢在回读前落地。
+        // 仅调用方显式声明 awaitReadback（面板的 selection/mode 路径）时启用；
+        // 3s 安全兜底：调用方未回读时也不会永久锁死入口。
+        if (options?.awaitReadback === true) {
+          deferredFinish = true;
+          pendingOptionFinishRef.current = operation;
+          const operationId = operation.id;
+          window.setTimeout(() => {
+            if (pendingOptionFinishRef.current?.id !== operationId) return;
+            pendingOptionFinishRef.current = null;
+            finishSessionOptionOperation(operation);
+          }, 3_000);
+        }
+        return receipt;
+      } catch (error) {
+        // 不伪造回执：传输/非 2xx 原样抛出，原因已置为冻结码，草稿保持。
+        if (!stalePairing()) setReason(errorReason(error));
+        throw error;
+      } finally {
+        // C08：会话选项写成功时 owner 由写后回读（或 3s 兜底）释放；其余出口立即释放。
+        if (!deferredFinish) finishSessionOptionOperation(operation);
+        inflightSubmitsRef.current -= 1;
+        if (inflightSubmitsRef.current === 0 && !stalePairing()) setSubmitting(false);
+      }
+    },
+    [session, operationChannel]
+  );
 
   return {
     connection,

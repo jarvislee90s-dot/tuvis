@@ -241,11 +241,16 @@ function installInjectableFetch() {
 /** 某一 URL 前缀的**请求**次数（前缀用完整路径，避免 /session-send 命中 /session-send-info 这类误配） */
 const fetched = (prefix: string) =>
   fetchMock.mock.calls.filter((c) => String(c[0]).startsWith(prefix)).length;
-/** 某个 POST 端点是否被调用过（发送/审批是写动作，计数只看 POST） */
+/** 某个 POST 端点是否被调用过（发送/审批是写动作，计数只看 POST）。
+ *  受保护写端点以 `<path>/guarded` 下发，同属该端点的写动作，一并计数。 */
 const postedTo = (path: string) =>
-  fetchMock.mock.calls.filter(
-    (c) => String(c[0]) === path && (c[1] as RequestInit | undefined)?.method === "POST"
-  ).length;
+  fetchMock.mock.calls.filter((c) => {
+    const url = String(c[0]);
+    return (
+      (url === path || url === `${path}/guarded`) &&
+      (c[1] as RequestInit | undefined)?.method === "POST"
+    );
+  }).length;
 
 /** 旧发送 / 无头通道请求数：ZCode 活路径（面板）零回退——含 GET send-info。 */
 const legacySendCalls = () =>
@@ -422,8 +427,8 @@ describe("ZCode 发送区（活路径 = 统一控制面板）：保留草稿、�
     expect(fetchMock.mock.calls).toHaveLength(callsBefore);
     expect(draft.value).toBe("外跳前就写好的草稿");
     // 尤其不是「标已读／归档／打开」这类会动未读池的写接口，也不是发送/审批
-    expect(postedTo("/m/api/v1/session-hide")).toBe(0);
-    expect(postedTo("/m/api/v1/session-open")).toBe(0);
+    expect(postedTo("/m/api/v1/session-hide/guarded")).toBe(0);
+    expect(postedTo("/m/api/v1/session-open/guarded")).toBe(0);
     expect(postedTo("/m/api/v1/session-send")).toBe(0);
     expect(postedTo("/m/api/v1/session-approve")).toBe(0);
     expect(legacySendCalls()).toBe(0);

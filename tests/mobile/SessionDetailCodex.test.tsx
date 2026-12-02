@@ -69,6 +69,10 @@ let interruptResponse: unknown;
 let interruptBodies: string[];
 /** T05：interrupt 挂起放行器（stopping 窗断言用） */
 let releaseInterrupt: ((r: Response) => void) | null = null;
+/** 最近一次 /session-send 请求携带的 actionId（真实后端队列回执/队列视图回显它）。 */
+let lastSendActionId = "";
+/** 队列视图夹具占位符：按最近一次发送请求的实际 actionId 回显。 */
+const ECHO_SENT_ACTION_ID = "__echo_sent_action_id__";
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status });
@@ -91,15 +95,34 @@ function installFetch() {
   interruptResponse = null;
   interruptBodies = [];
   releaseInterrupt = null;
+  lastSendActionId = "";
   const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/codex/queue/retract")) {
       retractBodies.push(String(init?.body ?? ""));
-      return json({ actionId: "act-q", state: "cancelled", position: null, receipt: null });
+      const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+      // 真实后端回执回显请求 actionId。
+      return json({
+        actionId: body.actionId,
+        state: "cancelled",
+        position: null,
+        receipt: null,
+      });
     }
     if (url.includes("/codex/queue")) {
       queueCalls.push(url);
-      return json(compatSent && afterSendQueue ? afterSendQueue : queueResponse);
+      const view = compatSent && afterSendQueue ? afterSendQueue : queueResponse;
+      // 队列视图中的占位身份按本端刚发送的动作回显（真实后端同源账本）。
+      if (view && typeof view === "object" && "actions" in view) {
+        const typed = view as { actions?: Array<Record<string, unknown>> };
+        const actions = (typed.actions ?? []).map((action) =>
+          action.actionId === ECHO_SENT_ACTION_ID
+            ? { ...action, actionId: lastSendActionId }
+            : action
+        );
+        return json({ ...typed, actions });
+      }
+      return json(view);
     }
     if (url.includes("/codex/turn/interrupt")) {
       interruptBodies.push(String(init?.body ?? ""));
@@ -125,11 +148,14 @@ function installFetch() {
     }
     if (url.includes("/session-send")) {
       sendCalls.push(String(init?.body ?? ""));
+      const body = JSON.parse(String(init?.body ?? "{}")) as { actionId?: string };
+      lastSendActionId = String(body.actionId ?? "");
       if (nextSend) {
         compatSent = true;
         return json(nextSend);
       }
-      return json({ status: "codex_queued", actionId: "act-q", position: 1 });
+      // 真实后端 codex_queued 回执回显请求 actionId（不写死夹具身份）。
+      return json({ status: "codex_queued", actionId: body.actionId, position: 1 });
     }
     if (url.includes("/session-messages")) {
       return json(messagesResponse ?? { messages: [], truncated: false });
@@ -147,7 +173,7 @@ function installFetch() {
     }
     if (url.includes("/session-question")) return json({ available: false, questions: [] });
     if (url.includes("/session-subagents")) return json({ subagents: [] });
-    if (url.includes("/session-open")) return json({ status: "opening" });
+    if (url.includes("/session-open/guarded")) return json({ status: "opening" });
     return json({});
   });
   fetchMock = fn;
@@ -234,7 +260,7 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
 
     // 发送回执 queued：本地信号刷新队列（Desktop revision 未变）
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
     };
     const input = await screen.findByTestId("composer-input");
@@ -243,17 +269,20 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
     expect(sendBtn.disabled).toBe(false);
     fireEvent.click(sendBtn);
     await waitFor(() => expect(sendCalls.length).toBe(1), { timeout: 3000 });
+    // 队列真值与回执身份 = 本次请求的实际 actionId（后端同源账本）。
+    const actionId = (JSON.parse(sendCalls[0]) as { actionId: string }).actionId;
+    expect(actionId).toBeTruthy();
     expect(
       await screen.findByTestId("send-receipt-codex-queued", undefined, { timeout: 3000 })
     ).toBeTruthy();
     // C04：面板折叠摘要出现，展开后行可见
     fireEvent.click(await screen.findByTestId("codex-queue-toggle"));
-    const row = await screen.findByTestId("codex-queue-row-act-q");
+    const row = await screen.findByTestId(`codex-queue-row-${actionId}`);
     expect(row).toBeTruthy();
 
-    fireEvent.click(await screen.findByTestId("codex-queue-retract-act-q"));
+    fireEvent.click(await screen.findByTestId(`codex-queue-retract-${actionId}`));
     await waitFor(() => expect(retractBodies.length).toBe(1));
-    expect(JSON.parse(retractBodies[0])).toEqual({ actionId: "act-q" });
+    expect(JSON.parse(retractBodies[0])).toEqual({ actionId });
   });
 
   it("R02：空暂停下发送入队后立即重拉 send-info，暂停展示收敛到队列区摘要", async () => {
@@ -266,7 +295,7 @@ describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
     expect(screen.queryByTestId("send-queue-paused")).toBeNull();
     // 发送回执 queued 后，服务端仍有持久暂停；暂停解释只由队列区摘要承担。
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
       queuePaused: true,
     };
@@ -1321,7 +1350,7 @@ describe("SessionDetail × Codex IPC：T05 composer 停止与共享控制器", (
     expect(screen.queryByTestId("send-queue-paused")).toBeNull();
     expect(screen.queryByTestId("queue-bypass-arm")).toBeNull();
     queueResponse = {
-      actions: [{ actionId: "act-q", state: "queued", position: 1, receipt: null }],
+      actions: [{ actionId: ECHO_SENT_ACTION_ID, state: "queued", position: 1, receipt: null }],
       blockedReasonCode: null,
     };
     fireEvent.change(input, { target: { value: "排队一条" } });
@@ -1332,12 +1361,15 @@ describe("SessionDetail × Codex IPC：T05 composer 停止与共享控制器", (
     });
     // 紧凑「排队第 N 位」（zh/en 各有措辞，断言位次数字）
     expect(chip.textContent).toMatch(/第1位|position 1/);
+    // 队列真值 = 本次请求的实际 actionId（后端同源账本）
+    const actionId = (JSON.parse(sendCalls[0]) as { actionId: string }).actionId;
+    expect(actionId).toBeTruthy();
     // 展开入口：队列面板折叠摘要（计数更新不自动展开）→ 展开（撤回入口）
     fireEvent.click(await screen.findByTestId("codex-queue-toggle", undefined, { timeout: 3000 }));
     expect(
-      await screen.findByTestId("codex-queue-row-act-q", undefined, { timeout: 3000 })
+      await screen.findByTestId(`codex-queue-row-${actionId}`, undefined, { timeout: 3000 })
     ).toBeTruthy();
-    expect(screen.getByTestId("codex-queue-retract-act-q")).toBeTruthy();
+    expect(screen.getByTestId(`codex-queue-retract-${actionId}`)).toBeTruthy();
     // 未暂停：插队提示不常驻
     expect(screen.queryByTestId("queue-bypass-arm")).toBeNull();
   });

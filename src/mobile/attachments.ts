@@ -8,6 +8,10 @@
 /** 在途附件条目（上传中/就绪/失败；取消=移除 chip 并中断 XHR，无独立状态）。 */
 export type PendingAttachment = {
   id: string;
+  /** ZCode 附件的配对、会话与项目目录归属。 */
+  zcodeOwner?: { pairingEpoch: number; sessionId: string; projectPath: string };
+  /** 本次 ZCode 上传的不可复用标识，用于拒绝旧回调。 */
+  zcodeUploadAttempt?: string;
   name: string;
   isImage: boolean;
   status: "uploading" | "ready" | "failed";

@@ -448,7 +448,7 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
     } as unknown as SendResult;
     const r1 = await sessionSend("s1", "hi", undefined, "act-9");
     expect(r1).toEqual(routes.send);
-    let call = fetchMock.mock.calls.find(([u]) => /\/session-send$/.test(String(u)));
+    let call = fetchMock.mock.calls.find(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)));
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
       sessionId: "s1",
       text: "hi",
@@ -462,7 +462,7 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
     } as unknown as SendResult;
     const r2 = await sessionSend("s1", "hi", undefined, "act-9");
     expect(r2).toEqual(routes.send);
-    call = fetchMock.mock.calls.filter(([u]) => /\/session-send$/.test(String(u)))[1];
+    call = fetchMock.mock.calls.filter(([u]) => /\/session-send(?:\/guarded)?$/.test(String(u)))[1];
     expect(JSON.parse(String((call![1] as RequestInit).body)).actionId).toBe("act-9");
   });
 
@@ -470,7 +470,9 @@ describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
     installFetch();
     routes.send = { status: "delivered" };
     await sessionSend("s1", "hi");
-    const call = fetchMock.mock.calls.find(([u]) => /\/session-send$/.test(String(u)));
+    const call = fetchMock.mock.calls.find(([u]) =>
+      /\/session-send(?:\/guarded)?$/.test(String(u))
+    );
     expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
       sessionId: "s1",
       text: "hi",
@@ -1321,12 +1323,23 @@ describe("reconcileCodexQueuedReceipt", () => {
     receipt: null,
   });
 
-  it("action_gone_converges_to_null：动作已离队（派发/撤回/他端清空）→ null，chip 收敛清除", () => {
-    expect(reconcileCodexQueuedReceipt(prev, view([]))).toBeNull();
-    expect(reconcileCodexQueuedReceipt(prev, view([queued("other", 1)]))).toBeNull();
+  it("action_missing_is_not_terminal：reserved 暂缺（空列表 / 仅他项）→ 保留动作身份，位次未知", () => {
+    const unknownPosition = { kind: "codexQueued" as const, position: null, actionId: "act-1" };
+    expect(reconcileCodexQueuedReceipt(prev, view([]))).toEqual(unknownPosition);
+    expect(reconcileCodexQueuedReceipt(prev, view([queued("other", 1)]))).toEqual(unknownPosition);
   });
 
-  it("position_follows_and_stable：位次变化 → 跟随；位次不变 / null → 原引用（不触发无谓重渲）", () => {
+  it("same_action_requeued_after_gap：暂缺后同 ID 回队 → 跟随新位次", () => {
+    const retained = reconcileCodexQueuedReceipt(prev, view([]));
+    expect(retained.actionId).toBe("act-1");
+    expect(reconcileCodexQueuedReceipt(retained, view([queued("act-1", 1)]))).toEqual({
+      kind: "codexQueued",
+      position: 1,
+      actionId: "act-1",
+    });
+  });
+
+  it("position_follows_and_stable：位次变化 → 跟随；位次不变 → 原引用；在位但位次未知 → 清旧位次", () => {
     expect(reconcileCodexQueuedReceipt(prev, view([queued("act-1", 1)]))).toEqual({
       kind: "codexQueued",
       position: 1,
@@ -1335,7 +1348,13 @@ describe("reconcileCodexQueuedReceipt", () => {
     const same = view([queued("act-1", 2)]);
     expect(reconcileCodexQueuedReceipt(prev, same)).toBe(prev);
     const nullPos = view([queued("act-1", null)]);
-    expect(reconcileCodexQueuedReceipt(prev, nullPos)).toBe(prev);
+    expect(reconcileCodexQueuedReceipt(prev, nullPos)).toEqual({
+      kind: "codexQueued",
+      position: null,
+      actionId: "act-1",
+    });
+    const unknownPosition = { ...prev, position: null };
+    expect(reconcileCodexQueuedReceipt(unknownPosition, view([]))).toBe(unknownPosition);
   });
 });
 

@@ -153,12 +153,13 @@ function installServer() {
 it("retrieve_with_only_uploading_attachment_must_confirm_and_cancel_makes_no_edit_call", async () => {
   vi.stubGlobal("XMLHttpRequest", PendingUploadXhr);
   const calls = installServer();
-  render(<ZcodeControlPanel sessionId={SID} />);
+  render(<ZcodeControlPanel sessionId={SID} projectPath="/tmp/synthetic-project" />);
   await waitFor(() => expect(screen.getByTestId("zcode-local-item")).toBeVisible());
 
   // 正文为空；唯一附件仍在上传 → 不算可发送内容，但属于「用户正在组装的草稿」。
   const draft = screen.getByTestId("zcode-draft") as HTMLTextAreaElement;
   expect(draft).toHaveValue("");
+  fireEvent.click(screen.getByTestId("zcode-attach"));
   fireEvent.change(screen.getByTestId("zcode-attachment-input"), {
     target: { files: [new File(["binary"], "still-uploading.png", { type: "image/png" })] },
   });
