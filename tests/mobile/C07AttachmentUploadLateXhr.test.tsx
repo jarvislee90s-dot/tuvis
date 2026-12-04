@@ -12,7 +12,7 @@
 // - 切换配对时旧代际回执不得写旧批次或新配对工作区。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
 import {
   bindWorkspaceSend,
@@ -22,6 +22,11 @@ import {
 import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 
 import i18n from "@/i18n";
+import {
+  rememberConfirmedHostId,
+  rememberSessionTool,
+  resetConfirmedHostIdForTests,
+} from "@/mobile/api";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
@@ -39,11 +44,16 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   resetPairingEpochForTests();
+  resetConfirmedHostIdForTests();
 });
 
 const KEY_A = "https://test-host|codex:sess-c07-attach";
 const SESSION_A = "sess-c07-attach";
 const SESSION_NEW_PAIR = "sess-c07-attach-new-pair";
+/** C04 / C-1：附件上传需完整目标身份（主机 + 工具）。本套件测的是「晚到 XHR 的
+ *  归属」，夹具显式确认一台主机并登记会话工具——产品行为未变（未确认主机时
+ *  上传必须 fail-closed）。 */
+const TEST_HOST_ID = "c07-attach-test-host";
 
 /** 共享工作区 harness：与 SessionDetail 传给 MessageComposer 的四个写入口同口径。 */
 function SharedWorkspaceComposer({
@@ -182,6 +192,17 @@ class FakeUploadXhr {
 }
 
 let uploads: FakeUploadXhr[] = [];
+
+/** C04 / C-1 夹具：附件上传的目标 = (已确认主机, 会话工具, 会话)。本文件只测
+ *  「晚到 XHR 归属」，不测身份派生——显式登记后走生产派生路径（与 App 的
+ *  /host + /sessions 快照同口径）。 */
+beforeEach(() => {
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId(TEST_HOST_ID);
+  for (const sessionId of [SESSION_A, SESSION_NEW_PAIR]) {
+    rememberSessionTool({ hostId: TEST_HOST_ID, sessionId, agentType: "codex" });
+  }
+});
 
 function installUploadXhr() {
   uploads = [];

@@ -185,6 +185,9 @@ async fn exercise(operation: Operation, change: Change) {
         timing: BridgeTiming::default(),
         limits: BridgeLimits::default(),
         commands,
+        invalidate_epoch: std::sync::atomic::AtomicU64::new(0),
+        write_qualification_hook: Mutex::new(None),
+        enum_generation_reset_hook: Mutex::new(None),
     });
     let manager = Arc::new(BridgeManager {
         shared: shared.clone(),
@@ -192,7 +195,7 @@ async fn exercise(operation: Operation, change: Change) {
         setup: Arc::new(AsyncMutex::new(())),
         resync: AsyncMutex::new(()),
     });
-    let actor = tokio::spawn(run_actor(shared.clone(), receiver));
+    let actor = tokio::spawn(run_actor(std::sync::Arc::downgrade(&shared), receiver));
     let task = tokio::spawn(async move {
         match operation {
             Operation::Queue => {
@@ -297,6 +300,9 @@ async fn priority_deadline_relay_case(writing_before_pause: bool) {
         timing: BridgeTiming::default(),
         limits: BridgeLimits::default(),
         commands,
+        invalidate_epoch: std::sync::atomic::AtomicU64::new(0),
+        write_qualification_hook: Mutex::new(None),
+        enum_generation_reset_hook: Mutex::new(None),
     });
     let manager = Arc::new(BridgeManager {
         shared: shared.clone(),
@@ -304,7 +310,7 @@ async fn priority_deadline_relay_case(writing_before_pause: bool) {
         setup: Arc::new(AsyncMutex::new(())),
         resync: AsyncMutex::new(()),
     });
-    let actor = tokio::spawn(run_actor(shared, receiver));
+    let actor = tokio::spawn(run_actor(std::sync::Arc::downgrade(&shared), receiver));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
     let task = tokio::spawn(async move {
         manager
@@ -420,6 +426,9 @@ async fn call_after_same_session_bridge_rebuilt(use_old_target: bool) {
         timing: BridgeTiming::default(),
         limits: BridgeLimits::default(),
         commands,
+        invalidate_epoch: std::sync::atomic::AtomicU64::new(0),
+        write_qualification_hook: Mutex::new(None),
+        enum_generation_reset_hook: Mutex::new(None),
     });
     let manager = BridgeManager {
         shared: shared.clone(),
@@ -444,7 +453,7 @@ async fn call_after_same_session_bridge_rebuilt(use_old_target: bool) {
         old_target.bridge_generation(),
         new_target.bridge_generation()
     );
-    let actor = tokio::spawn(run_actor(shared, receiver));
+    let actor = tokio::spawn(run_actor(std::sync::Arc::downgrade(&shared), receiver));
     let selected = if use_old_target {
         &old_target
     } else {

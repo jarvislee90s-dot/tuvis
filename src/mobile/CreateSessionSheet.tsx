@@ -11,8 +11,10 @@ import i18n from "@/i18n";
 import {
   ApiError,
   createSession,
+  currentHostPlatform,
   fetchCreateProjects,
   fetchCreateStatus,
+  fetchHost,
   type CreateProjectView,
 } from "./api";
 import { formatRelativeTime, toolLabel } from "./board-logic";
@@ -296,6 +298,18 @@ export default function CreateSessionSheet({
   const [phase, setPhase] = useState<string | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  /** C-8：状态回执里的已证实启动归属来源。null = 归属未证明——即使相位是 done
+   *  也不得自动导航（后端已降级，前端再守一道，防旧后端/坏回执）。 */
+  const [launchAttribution, setLaunchAttribution] = useState<string | null>(null);
+  /** C-7：最后已证的非终态阶段（失败/待核对时保留进度条位置，不把「未知」画成
+   *  「全未开始」）。只在真实回执推进时更新。 */
+  const [lastPhase, setLastPhase] = useState<string | null>(null);
+  /** C-7：后端回执自报「结果待核对」（可能已起窗/已写首句，但未被权威确认）。
+   *  与 `acceptanceUnknown`（POST 回执丢失）分列：两者都禁止普通重试与自动导航。 */
+  const [outcomeUncertain, setOutcomeUncertain] = useState(false);
+  /** 主机平台（/host 只读自取）：新建会话依赖 Windows 终端起窗能力——已知非
+   *  Windows 时在提交前如实呈现不支持，不让用户走完表单才在管线里失败。 */
+  const [hostPlatform, setHostPlatform] = useState<string | null>(null);
   /** C05：宿主规范化实际目录（status 回传）；用于 done 后按真实路径上板。 */
   const [hostPath, setHostPath] = useState<string | null>(null);
   const [noTask, setNoTask] = useState(false);
@@ -394,9 +408,17 @@ export default function CreateSessionSheet({
     tool !== null &&
     ((enabledTools !== null && !enabledTools.has(tool)) ||
       (installedTools !== null && !installedTools.has(tool)));
-  const canSubmit = tool !== null && !toolBlocked && !!effectivePath && !submitting;
-  // 核对页的启动闸：host 名单晚到导致已选工具失效时，确认按钮必须立刻禁用并说明原因
-  const reviewToolUnavailable = tool === null || toolBlocked;
+  // C-7：平台能力门——非 Windows 主机没有终端起窗通道（生产 spawn 会 fail），
+  // 必须在提交前如实呈现，不让用户走完流程才收到失败。
+  const platformUnsupported = hostPlatform !== null && hostPlatform !== "windows";
+  const platformUnsupportedText = platformUnsupported
+    ? i18n.t("mobile.create.platformUnsupported", { platform: hostPlatform })
+    : null;
+  const canSubmit =
+    tool !== null && !toolBlocked && !platformUnsupported && !!effectivePath && !submitting;
+  // 核对页的启动闸：host 名单晚到导致已选工具失效（或平台不支持）时，确认按钮
+  // 必须立刻禁用并说明原因
+  const reviewToolUnavailable = tool === null || toolBlocked || platformUnsupported;
   // 核对页展示的实际首句：留空 → 后端缺省 hi（本地显式展示，不让默认值隐形）
   const outgoingFirstMessage = firstMessage.trim() || "hi";
   // 核对页只在有效路径时可达（handleReview 已拦截空路径）；TS 收窄用
@@ -405,7 +427,10 @@ export default function CreateSessionSheet({
     ? hostName.trim()
     : i18n.t("mobile.create.reviewHostUnknown");
   /** C05：done 但结果自报待核对——文案层也不得承诺「自动打开」。 */
-  const uncertainDone = phase === "done" && acceptanceUnknown;
+  const uncertainDone = phase === "done" && (acceptanceUnknown || outcomeUncertain);
+  /** C-8：done 但缺少已证实的启动归属——后端会降级；前端防御旧后端/坏回执。 */
+  const doneUnproven =
+    phase === "done" && (launchAttribution === null || launchAttribution.trim().length === 0);
 
   // 挂载拉目录候选（days=7 计划权威）。失败口径：403（null）/网络异常/非 2xx
   // 一律静默降级为手填 + 灰字提示，不阻塞表单（fetchCreateProjects 文档约定）
@@ -427,6 +452,30 @@ export default function CreateSessionSheet({
     };
   }, []);
 
+  // 平台能力（C-7）：优先读 Board 已拉取的 /host 平台缓存（`fetchHost` 侧记录），
+  // 缓存为空才自取一次（与 ArchiveBoard/FilePreview 同一只读模式——不新增宿主写，
+  // 也不改 Board 的请求节奏）。失败/403/非 Windows 之外一律按「平台未知」处理：
+  // 不猜、不阻塞表单（服务端仍有最终门禁）；只有已知非 Windows 才前置呈现不支持。
+  useEffect(() => {
+    const cached = currentHostPlatform(hostId);
+    if (cached !== null) {
+      setHostPlatform(cached);
+      return;
+    }
+    let alive = true;
+    fetchHost()
+      .then((payload) => {
+        if (!alive) return;
+        setHostPlatform(payload?.host?.platform ?? null);
+      })
+      .catch(() => {
+        /* 平台未知：不阻塞表单 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hostId]);
+
   /** 快捷标签点击：非手填态 = 直接选中该候选（与候选项点击同口径，黄字/已选
    *  回显天然复用）；手填态 = 只把路径灌入输入框、不切态（以候选为起点可再
    *  微调）。不清 formError/notice——点 chip 是路径操作，不该抹错误反馈 */
@@ -446,6 +495,10 @@ export default function CreateSessionSheet({
    *  永远不承载非法表单（工具不可用 / 路径空 / 首句超长） */
   const handleReview = useCallback(() => {
     if (submitting) return;
+    if (platformUnsupported) {
+      setFormError(platformUnsupportedText ?? i18n.t("mobile.create.rejectToolUnavailable"));
+      return;
+    }
     if (tool === null || toolBlocked) {
       setFormError(i18n.t("mobile.create.rejectToolUnavailable"));
       return;
@@ -464,14 +517,29 @@ export default function CreateSessionSheet({
     setNotice(null);
     setReviewHostId(hostId ?? null);
     setStep("review");
-  }, [submitting, tool, toolBlocked, effectivePath, firstMessage, hostId]);
+  }, [
+    submitting,
+    tool,
+    toolBlocked,
+    effectivePath,
+    firstMessage,
+    hostId,
+    platformUnsupported,
+    platformUnsupportedText,
+  ]);
 
   /** 核对 → 创建：**唯一** POST /session-create 出口。ref + state 双闩保证
    *  连点/Enter 只发一次；400/409 明确拒绝回表单保留草稿并显示可读原因；
    *  其余异常（网络/5xx/响应丢失）一律视为受理未知，不回表单、不可重试 */
   const handleCreate = useCallback(async () => {
     if (createInFlightRef.current || submitting || acceptanceUnknown) return;
-    // 复核核对期间可能变化的准入/路径（host 名单晚到、用户开新页签等），不合法回表单
+    // 复核核对期间可能变化的准入/路径（host 名单晚到、平台能力、用户开新页签等），
+    // 不合法回表单
+    if (platformUnsupported) {
+      setStep("form");
+      setFormError(platformUnsupportedText ?? i18n.t("mobile.create.rejectToolUnavailable"));
+      return;
+    }
     if (tool === null || toolBlocked) {
       setStep("form");
       setFormError(i18n.t("mobile.create.rejectToolUnavailable"));
@@ -551,6 +619,9 @@ export default function CreateSessionSheet({
       setPhase(null);
       setDetail(null);
       setSessionId(null);
+      setLaunchAttribution(null);
+      setLastPhase(null);
+      setOutcomeUncertain(false);
       setHostPath(null);
       setNoTask(false);
       setWaitHint(false);
@@ -589,6 +660,8 @@ export default function CreateSessionSheet({
     acceptanceUnknown,
     reviewHostId,
     onActivityChange,
+    platformUnsupported,
+    platformUnsupportedText,
   ]);
 
   // 原 requestId 是唯一的跨 Sheet/宿主重启核对锚；数字 taskId 只作显示兼容。
@@ -627,7 +700,12 @@ export default function CreateSessionSheet({
           setNoTask(true);
           setAcceptanceUnknown(true);
         } else {
-          setAcceptanceUnknown(r.uncertain === true);
+          // 身份核对通过的状态回执是权威读：此前「POST 回执丢失」的未知到这里
+          // 已被解除（请求确实被受理，结果以本回执为准）。
+          setAcceptanceUnknown(false);
+          // C-7：`uncertain` 是「结果可能已产生但未证实」的后端判据——与
+          // 「POST 回执丢失」（acceptanceUnknown）分列维护；两者都禁止普通重试。
+          setOutcomeUncertain(r.uncertain === true);
           setNoTask(false);
           setResolvedRequestId(r.requestId ?? requestId);
           if (r.taskId !== undefined) setTaskId(r.taskId);
@@ -635,6 +713,10 @@ export default function CreateSessionSheet({
           setPhase(r.phase);
           setDetail(r.detail);
           setSessionId(r.sessionId);
+          // C-8：归属证据必须被消费——null 表示未证明，自动导航另有一道门。
+          setLaunchAttribution(r.launchAttribution ?? null);
+          // C-7：保留最后已证的非终态阶段（失败时进度条不被画成「全未开始」）。
+          if (r.phase !== "done" && r.phase !== "failed") setLastPhase(r.phase);
           setHostPath(r.hostPath ?? null);
           if (r.phase === "done" || r.phase === "failed") scheduleNext = false;
         }
@@ -677,6 +759,9 @@ export default function CreateSessionSheet({
       // C05：状态回执自报「结果待核对」（uncertain）或仍处受理未知时，即使相位是
       // done 也不得自动导航——待核对只能由用户手动回看板确认，不能把未知当完成。
       acceptanceUnknown ||
+      outcomeUncertain ||
+      // C-8：持久 done + 已证 SID 归属都成立才跳转；归属缺失只给手动出口。
+      doneUnproven ||
       resolvedRequestId !== requestId ||
       navigatedRef.current
     )
@@ -708,6 +793,8 @@ export default function CreateSessionSheet({
     reviewPath,
     hostPath,
     acceptanceUnknown,
+    outcomeUncertain,
+    doneUnproven,
     dismissedWhileTracking,
     onActivityChange,
     onOpenSession,
@@ -736,6 +823,9 @@ export default function CreateSessionSheet({
       setPhase(null);
       setDetail(null);
       setSessionId(null);
+      setLaunchAttribution(null);
+      setLastPhase(null);
+      setOutcomeUncertain(false);
       setHostPath(null);
       setNoTask(false);
       setWaitHint(false);
@@ -758,10 +848,11 @@ export default function CreateSessionSheet({
   const primaryBtnCls =
     "min-w-[8rem] flex-1 rounded-[var(--rr)] bg-[var(--btnp)] px-3 py-2 text-sm font-medium text-[var(--btnpt)] disabled:opacity-40";
   let footer: ReactNode;
-  if (acceptanceUnknown) {
-    // 受理未知（F07）：唯一主入口 = 回看板核对真实结果；「关闭」是次要出口。
-    // 绝不渲染 create-confirm / create-retry / 返回编辑——同一次创建可能已在主机
-    // 受理，再次提交会生成第二个任务
+  if (acceptanceUnknown || outcomeUncertain) {
+    // 受理未知（F07）或结果待核对（C-7）：主入口 = 回看板核对真实结果；「关闭」
+    // 是次要出口。绝不渲染 create-confirm / create-retry / 返回编辑——同一次创建
+    // 可能已在主机受理或已产生会话，再次提交会生成第二个任务。只有「确定零写」
+    // 的失败（outcomeUncertain=false）才允许普通重试。
     footer = (
       <div className="flex flex-wrap gap-2">
         <button
@@ -839,6 +930,8 @@ export default function CreateSessionSheet({
       </div>
     );
   } else if (phase === "failed") {
+    // 到这里只剩「确定零写」的失败（可能已写的失败已被上面的 outcomeUncertain
+    // 分支接管）：可按实际规则解除未决，允许普通重试。
     footer = (
       <div className="flex flex-wrap gap-2">
         <button
@@ -932,7 +1025,15 @@ export default function CreateSessionSheet({
                     ? i18n.t("mobile.create.reviewHostNote", { host: reviewHostName })
                     : i18n.t("mobile.create.reviewHostNoteUnknown")}
                 </p>
-                {reviewToolUnavailable && (
+                {platformUnsupportedText && (
+                  <p
+                    data-testid="create-platform-unsupported"
+                    className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    {platformUnsupportedText}
+                  </p>
+                )}
+                {reviewToolUnavailable && !platformUnsupported && (
                   <p
                     data-testid="create-review-tool-warning"
                     className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
@@ -1033,6 +1134,14 @@ export default function CreateSessionSheet({
                     className="mb-3 rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
                   >
                     {formError}
+                  </p>
+                )}
+                {platformUnsupportedText && (
+                  <p
+                    data-testid="create-platform-unsupported"
+                    className="mb-3 rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    {platformUnsupportedText}
                   </p>
                 )}
 
@@ -1194,17 +1303,48 @@ export default function CreateSessionSheet({
               {i18n.t("mobile.create.deviceInvalid")}
             </p>
           ) : noTask ? (
-            // 404 no_task：兔维斯 重启丢内存任务簿（或 taskId 非法）——如实告知；
-            // 页脚保留「返回重试」（草稿可用）与「返回看板查看」（回查真实结果）
-            <p
-              data-testid="create-error"
-              className="rounded-[var(--rr)] bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400"
-            >
-              {i18n.t("mobile.create.taskStale")}
-            </p>
+            // 404 no_task：主机重启丢了内存任务簿（或 taskId 非法）——结果**未知**，
+            // 主文案用中性「待核对」（不是「失败」，也不能引导普通重试）。
+            <>
+              <p
+                data-testid="create-phase"
+                className="mb-2 text-sm font-medium text-amber-600 dark:text-amber-400"
+              >
+                {i18n.t("mobile.create.pendingReview")}
+              </p>
+              <p
+                data-testid="create-detail"
+                className="rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+              >
+                {i18n.t("mobile.create.taskStale")}
+              </p>
+            </>
+          ) : phase === "failed" && outcomeUncertain ? (
+            // C-7：可能已写/已起窗但结果未证实的失败——主文案中性「待核对」，
+            // 保留最后已证阶段（进度条不重画成「全未开始」），不承诺自动打开、
+            // 不挂普通重试（页脚只有返回看板/关闭）。
+            <>
+              <p
+                data-testid="create-phase"
+                className="mb-2 text-sm font-medium text-amber-600 dark:text-amber-400"
+              >
+                {i18n.t("mobile.create.pendingReview")}
+              </p>
+              {lastPhase !== null && <PhaseSteps phase={lastPhase} />}
+              <p
+                data-testid="create-detail"
+                className="rounded-[var(--rr)] bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+              >
+                {detail ?? i18n.t("mobile.create.pendingReviewFallback")}
+              </p>
+              <p className="mt-2 text-xs text-[var(--mut)]">
+                {i18n.t("mobile.create.pendingReviewHint")}
+              </p>
+            </>
           ) : phase === "failed" ? (
-            // 失败：后端 detail 即分阶段中文现场（api.rs fail_create_task 逐码产出中文，
-            // 终端窗口保留时附「保留供查看现场」减压指引）——展示原文，不二次转译
+            // 「确定零写」的失败：后端 detail 即分阶段中文现场（api.rs
+            // fail_create_task 逐码产出中文，终端窗口保留时附「保留供查看现场」
+            // 减压指引）——展示原文，不二次转译；只有这一档允许普通重试。
             <>
               <p
                 data-testid="create-phase"
@@ -1241,6 +1381,15 @@ export default function CreateSessionSheet({
               {sessionId === null ? (
                 <p className="text-sm text-[var(--mut)]">
                   {i18n.t("mobile.create.createdGoBoard")}
+                </p>
+              ) : doneUnproven ? (
+                // C-8：后端已按「缺归属」降级；旧后端/坏回执仍可能回 done——
+                // 前端不得据此自动导航，只给手动核对出口。
+                <p
+                  data-testid="create-unproven-done-hint"
+                  className="text-sm text-amber-600 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.create.pendingReviewHint")}
                 </p>
               ) : uncertainDone ? (
                 // C05：done 但回执自报 uncertain（结果待核对）→ 不承诺自动打开，

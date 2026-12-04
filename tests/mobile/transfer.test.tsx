@@ -1,7 +1,7 @@
 // 文件传输进度（Task 10 §C5）：下行流式读进度 + 上行 XHR 进度 + 通道装饰端点。
 // fetch 全量 stub（盖过 setup.ts 的 msw）——transfer.test 与 api.test.ts 同款纪律。
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchFile, uploadAttachment } from "@/mobile/api";
 import FilePanel from "@/mobile/FilePanel";
 import FilePreview from "@/mobile/FilePreview";
@@ -12,6 +12,7 @@ import type { SessionFileEntry } from "@/mobile/api";
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
 // 语言一并钉到 zh（language-toggle 同款）
 import { pinZhNavigator } from "./pinZhNavigator";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 
 let unpinZh: () => void;
 
@@ -23,9 +24,13 @@ afterAll(() => {
   unpinZh();
 });
 
+// C04 / C-1：上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+beforeEach(() => installConfirmedTarget({ sessions: [["s1", "claude"]] }));
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 /** jsdom 无 createObjectURL（图片分支落 object URL）——与 FilePreview.test.tsx 同款桩 */

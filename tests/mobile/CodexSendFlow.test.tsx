@@ -20,6 +20,7 @@ import { createWorkspaceStore } from "@/mobile/workspace-state";
 import type { SendInfo } from "@/mobile/api";
 
 import i18n from "@/i18n";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
@@ -36,6 +37,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 /** 可注入的 Codex APP 会话（channels 带 headless_codex_ 前缀 → 需要 actionId） */
@@ -145,6 +147,8 @@ beforeEach(() => {
   resumeBodies.length = 0;
   forceBodies.length = 0;
   queueResumeBodies.length = 0;
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+  installConfirmedTarget({ sessions: [["sess-1", "codex"]] });
 });
 
 function json(body: unknown, status = 200) {
@@ -913,8 +917,11 @@ describe("CodexSendFlow：报告入口安全引用（S5）", () => {
     const reportedActionId = (JSON.parse(sendBodies[0]) as Record<string, string>).actionId;
     fireEvent.click(screen.getByTestId("codex-report-notsent"));
     await flushAsync();
-    // 未部署 → 明确不可用 + 复制出口（不伪造成功）
-    expect(screen.getByTestId("codex-report-unavailable").textContent).toContain("诊断服务未开启");
+    // UI-3：诊断信息按需展开（不占常驻首行）——展开后再给「未部署」与复制出口。
+    fireEvent.click(screen.getByTestId("composer-status-more"));
+    expect(await screen.findByTestId("codex-report-unavailable")).toHaveTextContent(
+      "诊断服务未开启"
+    );
     expect(screen.getByTestId("codex-report-copy")).toBeTruthy();
     const writeText = vi.fn(async () => {});
     Object.defineProperty(window.navigator, "clipboard", {

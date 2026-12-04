@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures::{SinkExt, StreamExt};
+use futures::{Sink as _, SinkExt, StreamExt};
 use hyper_util::client::proxy::matcher::Matcher;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -69,7 +69,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::auth::AuthService;
 use super::config::validate_official_url;
-use super::types::{codes, ConnectionState, ConnectionView, RelaySink, ZResult, ZcodeError};
+use super::types::{
+    codes, ConnectionState, ConnectionView, QualificationOutcome, RelaySink, WriteQualification,
+    WriteReceipt, ZResult, ZcodeError,
+};
 
 /// 官方 relay WebSocket 路径（固定源码 `shared/web-remote-relay/contract.ts:102`）。
 pub const OFFICIAL_RELAY_WS_PATH: &str = "/api/v1/remote/ws2";
@@ -221,15 +224,16 @@ enum Command {
         /// `send_data` 捕获的代际；actor 写帧前必须与当前代际复核。
         generation: u64,
         payload: Value,
-        /// **C01 / R04**：写出前的最后一道判定（仅插队写帧携带）。
-        ///
-        /// 在 `send_json` **紧邻之前**执行：入站帧经 `emit_data` 交给事件泵、
-        /// 由 Hub 异步应用，若判定放在更早的位置，排队期间仍可能被漂移穿透。
-        /// 返回 `Some(reason)` = 拒绝写出（确证零帧）。
+        /// **C01 / R04**：旧式无参写前复核（仅测试假体/兼容路径携带）。
+        /// 在 `poll_ready` 成功之后、`start_send` 之前执行；返回 `Some(reason)`
+        /// = 拒绝写出（确证零帧）。
         pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        /// **C-2**：桥级资格提交（生产写路径）。实现方在自身资格锁存活期间
+        /// 调用 `accept`，把最终复核与 `start_send` 做成一次不可分割的提交。
+        pre_write_qualification: Option<std::sync::Arc<dyn WriteQualification>>,
         /// 信封 id：写前拒绝时登记到 `refused_envelopes`，供桥判定「确证零写」。
         envelope_id: Option<String>,
-        reply: oneshot::Sender<ZResult<()>>,
+        reply: oneshot::Sender<WriteReceipt>,
     },
 }
 
@@ -306,6 +310,13 @@ struct Shared {
     skipped_outbound: Arc<std::sync::atomic::AtomicUsize>,
     ws_origin: String,
     timing: RelayTiming,
+    /// **C-2**：受控传输测试缝（生产恒 `None`，见 [`WriteControl`]）。
+    ///
+    /// 不是「另一个慢 sink」：writer 仍走生产 `poll_ready`/`start_send` 路径，
+    /// 本缝只在真实 sink 的 `poll_ready` 之前把写冻结在「已入队、尚未接纳」，
+    /// 让测试能在该窗口内触发 disconnect/Stop/桥失效。
+    #[cfg(test)]
+    write_control: Mutex<Option<Arc<WriteControl>>>,
     state: Mutex<InnerState>,
     /// 单飞锁：同一时刻只允许一个「开始新连接」流程（含 token 与 WS 升级）。
     connect_lock: tokio::sync::Mutex<()>,
@@ -405,7 +416,8 @@ impl ConnectionTask {
     fn drain_unstarted_commands(&mut self) {
         self.commands.close();
         while let Ok(Command::SendData { reply, .. }) = self.commands.try_recv() {
-            let _ = reply.send(Err(ZcodeError::of(codes::NOT_READY)));
+            // 未启动的写：确证零接纳。
+            let _ = reply.send(WriteReceipt::not_accepted(ZcodeError::of(codes::NOT_READY)));
         }
     }
 
@@ -413,7 +425,7 @@ impl ConnectionTask {
         self.commands.close();
         // close 后已有的发送许可仍可入队；等许可释放后才确认队列完全排空。
         while let Some(Command::SendData { reply, .. }) = self.commands.recv().await {
-            let _ = reply.send(Err(ZcodeError::of(codes::NOT_READY)));
+            let _ = reply.send(WriteReceipt::not_accepted(ZcodeError::of(codes::NOT_READY)));
         }
     }
 }
@@ -433,6 +445,107 @@ struct ActorExitGuard(Arc<Shared>);
 impl Drop for ActorExitGuard {
     fn drop(&mut self) {
         self.0.actor_exits.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// **C-2 受控传输测试缝**（生产不构造；`#[doc(hidden)]` setter 同 codex
+/// `set_write_guard_gate` 的注参纪律）。
+///
+/// 它包装的是**生产 writer 自己的本次写**，不是替代 sink：
+/// - 闸门关闭期间，`send_data_frame` 的 `poll_ready` 返回 `Pending`（真实
+///   `WsSink` 尚未被问过），写停在「已入队、尚未接纳」；
+/// - `start_send` 计数在 writer 真正把帧交给 transport sink 的同一点递增，
+///   因此「资格失效 → 零接纳」与「健康 → 恰一帧」是同一处的观测。
+#[cfg(test)]
+pub(crate) struct WriteControl {
+    gate: Mutex<WriteGate>,
+    /// 已停在闸门的 writer 次数（每次关闭最多记一次；测试轮询替代固定睡眠）。
+    blocked: AtomicUsize,
+    /// 已交给 transport sink（`start_send` 成功）的帧数 = 首次接纳次数。
+    accepted: AtomicUsize,
+}
+
+#[cfg(test)]
+struct WriteGate {
+    open: bool,
+    waker: Option<std::task::Waker>,
+    /// 本次关闭是否已记过一次 `blocked`。
+    counted: bool,
+}
+
+#[cfg(test)]
+impl WriteControl {
+    /// 以「关闭」状态注入：下一次写会停在首次接纳之前。
+    pub(crate) fn closed() -> Self {
+        Self {
+            gate: Mutex::new(WriteGate {
+                open: false,
+                waker: None,
+                counted: false,
+            }),
+            blocked: AtomicUsize::new(0),
+            accepted: AtomicUsize::new(0),
+        }
+    }
+
+    /// 以「放行」状态注入：仍统计真正接纳的帧数（健康路径/接纳后失败用例）。
+    pub(crate) fn open() -> Self {
+        let control = Self::closed();
+        control.release();
+        control
+    }
+
+    /// 重新关闭闸门（同一测试内做第二段冻结）。
+    pub(crate) fn close(&self) {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.open = false;
+        gate.waker = None;
+        gate.counted = false;
+    }
+
+    /// 放行：唤醒停在 `poll_ready` 的 writer，此后不再拦截。
+    pub(crate) fn release(&self) {
+        let waker = {
+            let mut gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.open = true;
+            gate.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// 已停在闸门的 writer 次数（关闭期间首轮 poll 记一次）。
+    pub(crate) fn blocked(&self) -> usize {
+        self.blocked.load(Ordering::SeqCst)
+    }
+
+    /// 已真正交给 transport sink 的帧数（= 首次接纳次数，测试观测用）。
+    pub(crate) fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// `poll_ready` 前咨询：`true` = 放行到真实 sink；`false` = 本次仍未接纳。
+    fn poll_open(&self, cx: &mut std::task::Context<'_>) -> bool {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.open {
+            return true;
+        }
+        if !gate.counted {
+            gate.counted = true;
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+        }
+        gate.waker = Some(cx.waker().clone());
+        false
     }
 }
 
@@ -486,6 +599,8 @@ impl RelayClient {
                 )),
                 ws_origin,
                 timing,
+                #[cfg(test)]
+                write_control: Mutex::new(None),
                 state: Mutex::new(InnerState {
                     generation: 0,
                     view: ConnectionView {
@@ -707,6 +822,21 @@ impl RelayClient {
         &self.shared.pending_inbound
     }
 
+    /// **C-2** 受控传输测试缝：注入/清除首次接纳前的冻结闸门。
+    ///
+    /// 生产构造从不调用（恒 `None`）；只改变「本 writer 何时询真实 sink」，
+    /// 不替换判据、不替换 sink。`#[doc(hidden)]` 与 codex
+    /// `set_write_guard_gate`/`set_conn_tuning` 同款受控注参纪律。
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub(crate) fn set_write_control(&self, control: Option<Arc<WriteControl>>) {
+        *self
+            .shared
+            .write_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = control;
+    }
+
     /// 发送一条 `data` 帧；仅 `matched` 后允许，未配对返回错误且不写帧。
     pub async fn send_data(&self, payload: Value) -> ZResult<()> {
         self.send_data_with_write_fact(payload, false, None).await.1
@@ -744,16 +874,18 @@ impl RelayClient {
                 generation,
                 payload,
                 pre_write_recheck: None,
+                pre_write_qualification: None,
                 envelope_id: None,
                 reply,
             }),
         )
         .await;
         if !matches!(submitted, Ok(Ok(()))) {
+            // 命令未入队：确证零接纳。
             return (false, Err(ZcodeError::offline()));
         }
         // 调用方可先超时，但桥 actor 必须等已入队的序号结算，不能丢掉迟到的零写结论。
-        let result = if sequenced {
+        let receipt = if sequenced {
             reply_rx.await.ok()
         } else {
             tokio::time::timeout_at(deadline, reply_rx)
@@ -761,8 +893,10 @@ impl RelayClient {
                 .ok()
                 .and_then(Result::ok)
         };
-        match result {
-            Some(result) => (may_have_written(&result), result),
+        match receipt {
+            // 回执自带「是否已接纳」：就绪失败不得再按 offline 冒充可能已写。
+            Some(receipt) => (receipt.accepted, receipt.result),
+            // actor 未在预算内回执：无法证明是否接纳，按未知保守结算。
             None => (true, Err(ZcodeError::offline())),
         }
     }
@@ -775,27 +909,28 @@ impl RelayClient {
     /// 注意：终态 State 发送**没有超时**——事件队列满时本调用会无期限等待消费端，
     /// 因此整体返回时间不以上述 15s 为上界（终态不丢是有意取舍）。
     pub async fn disconnect(&self) {
-        let live = {
-            let _emit = self.shared.emit_lock.lock().await;
-            let (previous_state, view, live) = {
-                let mut inner = self.shared.lock();
-                let previous_state = inner.view.state;
-                inner.generation = inner.generation.wrapping_add(1);
-                inner.view.state = ConnectionState::Offline;
-                inner.view.reason_code = None;
-                inner.view.generation = inner.generation;
-                (previous_state, inner.view.clone(), inner.live.take())
-            };
-            if let Some(live) = &live {
-                live.signal_shutdown();
-            }
-            if previous_state != ConnectionState::Offline {
-                // 终态-critical：队列满时无超时等待消费端，绝不静默丢弃 Offline
-                //（丢失终态会让 Hub 永远停在 paired；等待时间不设上界）。
-                self.shared.send_state(view).await;
-            }
-            live
+        // **C-2**：换代与 writer 的首次接纳共用同一把 `state` 锁，因此这里不再
+        // 需要「等在途计数归零」——未接纳的写在锁内必然看到新代际并零帧返回，
+        // 已接纳的写只能按未知结算（见 `send_data_frame`）。
+        let _emit = self.shared.emit_lock.lock().await;
+        let (previous_state, view, live) = {
+            let mut inner = self.shared.lock();
+            let previous_state = inner.view.state;
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.view.state = ConnectionState::Offline;
+            inner.view.reason_code = None;
+            inner.view.generation = inner.generation;
+            (previous_state, inner.view.clone(), inner.live.take())
         };
+        if let Some(live) = &live {
+            live.signal_shutdown();
+        }
+        if previous_state != ConnectionState::Offline {
+            // 终态-critical：队列满时无超时等待消费端，绝不静默丢弃 Offline
+            //（丢失终态会让 Hub 永远停在 paired；等待时间不设上界）。
+            self.shared.send_state(view).await;
+        }
+        drop(_emit);
         if let Some(live) = live {
             let _ = live.wait_closed(self.shared.timing.shutdown_wait).await;
         }
@@ -814,12 +949,21 @@ impl RelayClient {
     }
 }
 
-/// 桥接域的窄端口实现：只暴露 `send_data`（未配对 → 冻结码 `not_ready`，零写帧）。
-// 这两种 writer 结果发生在调用 socket sink 之前。
-pub(super) fn may_have_written(result: &ZResult<()>) -> bool {
-    !result
-        .as_ref()
-        .is_err_and(|error| error.is(codes::NOT_READY) || error.is(codes::STALE_GENERATION))
+/// 写前拒绝记账：该帧已消耗序号但不会写出。
+///
+/// `skipped_outbound` 供桥在下次编码时回退；信封 id 登记供桥在 ACK 超时时
+/// 判定「确证零写」。只在**确证零接纳**的拒绝路径调用（不含代际失效）。
+fn record_refused_frame(shared: &Shared, envelope_id: Option<&str>) {
+    shared.skipped_outbound.fetch_add(1, Ordering::SeqCst);
+    if let Some(id) = envelope_id {
+        if let Ok(mut pending) = shared.refused_envelopes.lock() {
+            pending.push_back(id.to_owned());
+            // 有界：只保留最近 64 条，避免长连接下无界增长。
+            while pending.len() > 64 {
+                pending.pop_front();
+            }
+        }
+    }
 }
 
 impl RelaySink for RelayClient {
@@ -883,6 +1027,40 @@ impl RelaySink for RelayClient {
         payload: Value,
         pre_write_recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
     ) -> ZResult<oneshot::Receiver<ZResult<()>>> {
+        let receipt =
+            self.enqueue_send_data(expected_generation, payload, Some(pre_write_recheck), None)?;
+        // 兼容旧端口：把接纳回执降级成 `ZResult`（拒绝/接纳失败的 Err 已暗含零写）。
+        let (sender, out) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = match receipt.await {
+                Ok(receipt) => receipt.result,
+                Err(_) => Err(ZcodeError::offline()),
+            };
+            let _ = sender.send(result);
+        });
+        Ok(out)
+    }
+
+    /// **C-2**：桥级原子资格提交（生产写路径唯一入口）。
+    fn enqueue_qualified_data(
+        &self,
+        expected_generation: Option<u64>,
+        payload: Value,
+        qualification: std::sync::Arc<dyn WriteQualification>,
+    ) -> ZResult<oneshot::Receiver<WriteReceipt>> {
+        self.enqueue_send_data(expected_generation, payload, None, Some(qualification))
+    }
+}
+
+impl RelayClient {
+    /// 入队一条 `SendData`（资格/复核/两者皆无），返回 writer 回执接收端。
+    fn enqueue_send_data(
+        &self,
+        expected_generation: Option<u64>,
+        payload: Value,
+        pre_write_recheck: Option<std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        pre_write_qualification: Option<std::sync::Arc<dyn WriteQualification>>,
+    ) -> ZResult<oneshot::Receiver<WriteReceipt>> {
         let (live, generation) = {
             let inner = self.shared.lock();
             if expected_generation.is_some_and(|expected| expected != inner.generation) {
@@ -903,7 +1081,8 @@ impl RelaySink for RelayClient {
             .try_send(Command::SendData {
                 generation,
                 payload,
-                pre_write_recheck: Some(pre_write_recheck),
+                pre_write_recheck,
+                pre_write_qualification,
                 envelope_id: None,
                 reply,
             })
@@ -1056,11 +1235,34 @@ impl Shared {
     }
 }
 
+#[cfg(test)]
+impl Shared {
+    /// 受控传输缝：`true` = 放行到真实 sink 的 `poll_ready`；`false` = 本次仍未接纳。
+    fn poll_write_gate(&self, cx: &mut std::task::Context<'_>) -> bool {
+        let control = self
+            .write_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        control.is_none_or(|control| control.poll_open(cx))
+    }
+
+    /// writer 真正把帧交给 transport sink（`start_send` 成功）后记一次接纳。
+    fn record_accepted_frame(&self) {
+        let control = self
+            .write_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(control) = control {
+            control.accepted.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl ConnectionTask {
-    /// 写一条已配对的数据帧（actor 内复核代际与 paired，避免 check-then-write 漂移）。
-    ///
-    /// 命令携带 `send_data` 捕获的代际；actor 在真正写帧前复核「代际未变且仍为当前连接」，
-    /// 断开/换代后到达的旧命令一律丢帧（`stale_generation`），不得污染新目标。
+    /// 兼容入口：只返回 `ZResult`（仅既有单测使用；生产 actor 走 receipt 版本）。
+    #[cfg(test)]
     async fn send_data_frame(
         &mut self,
         generation: u64,
@@ -1069,55 +1271,157 @@ impl ConnectionTask {
         pre_write_recheck: Option<&std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
         envelope_id: Option<&str>,
     ) -> ZResult<()> {
+        self.send_data_frame_receipt(
+            generation,
+            payload,
+            matched,
+            pre_write_recheck,
+            None,
+            envelope_id,
+        )
+        .await
+        .result
+    }
+
+    /// 写一条已配对的数据帧，返回「接纳事实 + 连接结果」的独立回执。
+    ///
+    /// **C-2 首次接纳边界**（本文件唯一权威写点）：
+    /// 1. `poll_ready`：等真实 transport 可接纳（不持任何锁）。受控传输缝可把写
+    ///    冻结在此（生产恒无闸门，见 [`WriteControl`]）；
+    /// 2. **桥级资格提交**（`pre_write_qualification`）：实现方在自身资格锁存活
+    ///    期间调用 `accept`——`accept` 内部取 relay 状态锁复核代际/配对并同步
+    ///    `start_send`（锁序：桥状态锁 → relay 状态锁，无跨锁 await）。因此
+    ///    「最后资格复核」与「首次接纳」是一次不可分割的提交：同代 invalidate /
+    ///    订阅刷新 / 回合漂移无法插进两者之间；
+    /// 3. 旧式 `pre_write_recheck`（仅假体/兼容路径）也在 readiness 之后执行；
+    /// 4. 未接纳（就绪失败/资格拒绝/代际失效/start_send 失败）→ `accepted=false`
+    ///    = 确证零写；接纳后 flush 失败/超时 → `accepted=true` + Err（未知，
+    ///    不报零写、不重投）。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_data_frame_receipt(
+        &mut self,
+        generation: u64,
+        payload: Value,
+        matched: bool,
+        pre_write_recheck: Option<&std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+        pre_write_qualification: Option<&std::sync::Arc<dyn WriteQualification>>,
+        envelope_id: Option<&str>,
+    ) -> WriteReceipt {
         if generation != self.generation || !self.shared.is_current(generation) {
-            return Err(ZcodeError::of(codes::STALE_GENERATION));
+            return WriteReceipt::not_accepted(ZcodeError::of(codes::STALE_GENERATION));
         }
         if !matched || !self.paired.load(Ordering::SeqCst) {
-            return Err(ZcodeError::of(codes::NOT_READY));
-        }
-        // C01：写出前的最后一道队列复核（紧邻 send_json，之后不再有 await 点）。
-        if let Some(recheck) = pre_write_recheck {
-            if recheck().is_some()
-                || self.shared.pending_inbound.load(Ordering::SeqCst) != 0
-                || self.shared.lag.pending_epoch().is_some()
-            {
-                // 该帧已消耗序号但不会写出：记账，供桥在下次编码时回退。
-                self.shared.skipped_outbound.fetch_add(1, Ordering::SeqCst);
-                // 登记信封 id：桥在 ACK 超时时据此判定「确证零写」（第 7 轮复审 Blocker 2）。
-                if let Some(id) = envelope_id {
-                    if let Ok(mut pending) = self.shared.refused_envelopes.lock() {
-                        pending.push_back(id.to_owned());
-                        // 有界：只保留最近 64 条，避免长连接下无界增长。
-                        while pending.len() > 64 {
-                            pending.pop_front();
-                        }
-                    }
-                }
-                return Err(ZcodeError::of(codes::NOT_READY));
-            }
+            return WriteReceipt::not_accepted(ZcodeError::of(codes::NOT_READY));
         }
         let frame = json!({
             "type": "data",
             "payload": payload,
             "client_ts": now_secs(),
         });
-        // C01：复核闭包可能持锁/等待；返回后再确认代际未被换代——
-        // 换代后不得在旧 socket 上开始新写（旧连接已与当前 live 隔离）。
-        if generation != self.generation || !self.shared.is_current(generation) {
-            return Err(ZcodeError::of(codes::STALE_GENERATION));
-        }
-        match tokio::time::timeout(
-            self.shared.timing.send_timeout,
-            send_json(&mut self.sink, &frame),
+        // 编码失败不可能发生在 `Value` 上；零接纳 + 未知（不冒充已写/零写）。
+        let Ok(text) = serde_json::to_string(&frame) else {
+            return WriteReceipt::not_accepted(ZcodeError::unknown());
+        };
+
+        // 1) 等真实 transport 可接纳（不持锁）。受控传输缝（生产 `None`）在真实
+        //    sink 的 `poll_ready` 之前冻结本次写，测试据此构造「已入队、尚未接纳」。
+        //    这次写的可接纳 + flush 共用同一 send_timeout 预算（与旧单次 send 一致）。
+        let deadline = tokio::time::Instant::now() + self.shared.timing.send_timeout;
+        #[cfg(test)]
+        let gate_shared = self.shared.clone();
+        let sink = &mut self.sink;
+        let readiness = tokio::time::timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| {
+                #[cfg(test)]
+                if !gate_shared.poll_write_gate(cx) {
+                    return std::task::Poll::Pending;
+                }
+                std::pin::Pin::new(&mut *sink).poll_ready(cx)
+            }),
         )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(())) | Err(_) => {
-                // 写失败/写超时（半开 WS）：离线终态，actor 退出，绝不继续排队。
+        .await;
+        match readiness {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => {
+                // 未等到可接纳（poll_ready 报错/超时）：本帧从未接纳 → 零写。
+                // 连接按离线终态收口（offline 只表达连接结果，不表达「可能已写」）。
                 self.terminal = true;
                 self.paired.store(false, Ordering::SeqCst);
-                Err(ZcodeError::offline())
+                return WriteReceipt::not_accepted(ZcodeError::offline());
+            }
+        }
+
+        // 2) 首次接纳提交（同步、无 await）。桥级资格由实现方在自身锁内调用
+        //    `accept`：`accept` 取 relay 状态锁复核代际/配对并 `start_send`。
+        let refusal_shared = self.shared.clone();
+        let committed: Result<(), ZcodeError> = {
+            let shared = self.shared.clone();
+            let paired = self.paired.clone();
+            let accept_text = text.clone();
+            let mut accept = move || -> Result<(), ZcodeError> {
+                let inner = shared.lock();
+                if generation != inner.generation {
+                    return Err(ZcodeError::of(codes::STALE_GENERATION));
+                }
+                if !paired.load(Ordering::SeqCst) {
+                    return Err(ZcodeError::of(codes::NOT_READY));
+                }
+                // `SplitSink::start_send` 是 futures Sink 契约的接纳点：帧进入 sink
+                // 的 slot，所有权移交 transport（此后不可撤回）；真正的 tungstenite
+                // 写队列在紧随的 flush 中推进。Err = 帧未被接纳。
+                std::pin::Pin::new(&mut *sink)
+                    .start_send(Message::Text(accept_text.clone().into()))
+                    .map_err(|_| ZcodeError::offline())?;
+                #[cfg(test)]
+                shared.record_accepted_frame();
+                Ok(())
+            };
+            if let Some(qualification) = pre_write_qualification {
+                match qualification.qualify(&mut accept) {
+                    QualificationOutcome::Refused(reason) => {
+                        log::debug!("relay: write qualification refused: {reason}");
+                        record_refused_frame(&refusal_shared, envelope_id);
+                        return WriteReceipt::not_accepted(ZcodeError::of(codes::NOT_READY));
+                    }
+                    QualificationOutcome::Committed(result) => result,
+                }
+            } else {
+                // 旧式复核（仅假体/兼容路径）：readiness 之后、接纳之前。
+                if let Some(recheck) = pre_write_recheck {
+                    if recheck().is_some()
+                        || refusal_shared.pending_inbound.load(Ordering::SeqCst) != 0
+                        || refusal_shared.lag.pending_epoch().is_some()
+                    {
+                        record_refused_frame(&refusal_shared, envelope_id);
+                        return WriteReceipt::not_accepted(ZcodeError::of(codes::NOT_READY));
+                    }
+                }
+                accept()
+            }
+        };
+        if let Err(error) = committed {
+            // start_send 失败 = 帧未被接纳；半开连接按离线终态收口。
+            if error.is(codes::OFFLINE) {
+                self.terminal = true;
+                self.paired.store(false, Ordering::SeqCst);
+            }
+            return WriteReceipt::not_accepted(error);
+        }
+
+        // 3) flush：接纳之后失败/超时只能保留「原动作未知」——该帧可能已经上线。
+        let flush = tokio::time::timeout_at(
+            deadline,
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut self.sink).poll_flush(cx)),
+        )
+        .await;
+        match flush {
+            Ok(Ok(())) => WriteReceipt::accepted(Ok(())),
+            Ok(Err(_)) | Err(_) => {
+                // 半开 WS：离线终态，actor 退出，绝不继续排队。
+                self.terminal = true;
+                self.paired.store(false, Ordering::SeqCst);
+                WriteReceipt::accepted(Err(ZcodeError::offline()))
             }
         }
     }
@@ -1268,19 +1572,21 @@ async fn run_connection(mut task: ConnectionTask) {
                         generation,
                         payload,
                         pre_write_recheck,
+                        pre_write_qualification,
                         envelope_id,
                         reply,
                     }) => {
-                        let result = task
-                            .send_data_frame(
+                        let receipt = task
+                            .send_data_frame_receipt(
                                 generation,
                                 payload,
                                 session.matched,
                                 pre_write_recheck.as_ref(),
+                                pre_write_qualification.as_ref(),
                                 envelope_id.as_deref(),
                             )
                             .await;
-                        let _ = reply.send(result);
+                        let _ = reply.send(receipt);
                         if task.terminal {
                             // 先交付本次结果，再由终态入口结算未启动写。
                             task.fail(
@@ -3798,6 +4104,7 @@ mod tests {
             generation,
             payload: json!({"probe":"late-permit"}),
             pre_write_recheck: None,
+            pre_write_qualification: None,
             envelope_id: None,
             reply,
         });
@@ -3814,10 +4121,14 @@ mod tests {
             "permit 命令不得上 wire"
         );
         closed.expect("通知终态前必须关闭写队列");
-        let error = early
+        let receipt = early
             .expect("终态通知前必须结算 permit 写")
-            .expect("回执不得丢失")
-            .expect_err("未启动写须拒绝");
+            .expect("回执不得丢失");
+        assert!(
+            !receipt.accepted,
+            "未启动写必须回执 accepted=false（确证零写）"
+        );
+        let error = receipt.result.expect_err("未启动写须拒绝");
         assert_eq!(error.code, codes::NOT_READY);
     }
 
@@ -3983,7 +4294,325 @@ mod tests {
         assert!(log.data().is_empty(), "超限帧不得上报 Data");
     }
 
-    /// 写 data 帧前复核代际：断开推进代际后，旧代际捕获的写必须被丢弃。
+    /// **C-2（首次接纳边界）**：writer 等在 `poll_ready`、尚未接纳时换代，
+    /// 旧代动作必须零帧，且 `disconnect` **不得**等待该未接纳的写。
+    ///
+    /// 受控传输缝把生产 writer 冻结在「已入队、真实 sink 尚未接纳」：
+    /// - 修复前（在途计数 + disconnect 等归零）`disconnect` 会被未接纳的写拖住，
+    ///   放行后该帧仍会写进旧 socket；
+    /// - 修复后换代与接纳共用 `state` 锁：放行后 writer 看到新代际，`start_send`
+    ///   不发生（`accepted == 0`），宿主一帧都收不到。
+    #[tokio::test]
+    async fn c2_disconnect_while_waiting_for_transport_acceptance_writes_nothing() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let patient = Arc::new(relay_client(auth, events, &fake_relay.origin));
+        let control = Arc::new(WriteControl::closed());
+        patient.set_write_control(Some(control.clone()));
+
+        assert!(patient
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+        let generation = patient.view().generation;
+
+        let writer = tokio::spawn({
+            let patient = patient.clone();
+            async move {
+                patient
+                    .send_sequenced_data(json!({"c2": "gated-before-accept"}), None)
+                    .await
+            }
+        });
+        wait_until(
+            || control.blocked() >= 1,
+            "writer 必须停在首次接纳前的传输闸门",
+        )
+        .await;
+        assert_eq!(control.accepted(), 0, "停在 poll_ready 时不得接纳任何帧");
+
+        // 换代不得等这条未接纳的写：generation 立即推进。
+        let disconnect = tokio::spawn({
+            let patient = patient.clone();
+            async move { patient.disconnect().await }
+        });
+        wait_until(
+            || patient.view().generation == generation + 1,
+            "disconnect 必须独立推进代际（不得等待未接纳写）",
+        )
+        .await;
+
+        control.release();
+        let (may_have_written, result) = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer 不得挂死")
+            .expect("writer 任务不得 panic");
+        assert!(!may_have_written, "资格失效的旧代写必须确证零写");
+        assert_eq!(
+            result.expect_err("旧代际写必须被拒").code,
+            codes::STALE_GENERATION
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), disconnect)
+            .await
+            .expect("disconnect 必须收尸完成");
+
+        assert_eq!(
+            control.accepted(),
+            0,
+            "资格失效发生在首次接纳之前 → transport 零接纳"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            fake_relay.data_payloads().is_empty(),
+            "旧代写不得有任何帧到达宿主"
+        );
+    }
+
+    /// **C-2（健康路径）**：释放闸门后恰好接纳一帧、到达宿主一帧，不重投。
+    #[tokio::test]
+    async fn c2_healthy_write_is_accepted_exactly_once() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let patient = Arc::new(relay_client(auth, events, &fake_relay.origin));
+        let control = Arc::new(WriteControl::closed());
+        patient.set_write_control(Some(control.clone()));
+
+        assert!(patient
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+
+        let writer = tokio::spawn({
+            let patient = patient.clone();
+            async move {
+                patient
+                    .send_sequenced_data(json!({"c2": "healthy-once"}), None)
+                    .await
+            }
+        });
+        wait_until(
+            || control.blocked() >= 1,
+            "writer 必须停在首次接纳前的传输闸门",
+        )
+        .await;
+        assert_eq!(control.accepted(), 0, "闸门未开时不得接纳");
+        control.release();
+        let (may_have_written, result) = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer 不得挂死")
+            .expect("writer 任务不得 panic");
+        assert!(may_have_written, "健康写必须按已写结算");
+        result.expect("健康写必须成功");
+        assert_eq!(control.accepted(), 1, "健康写必须在首次接纳点恰好接纳一次");
+        wait_until(
+            || fake_relay.data_payloads().len() == 1,
+            "健康帧必须到达宿主",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake_relay.data_payloads().len(), 1, "健康写不得重复写出");
+        assert_eq!(control.accepted(), 1, "健康写不得重投");
+        patient.disconnect().await;
+    }
+
+    /// **C-2 / C01**：桥级资格复核必须发生在 readiness **之后**的首次接纳点。
+    ///
+    /// 冻结期间把复核结论从「放行」改为「拒绝」（模拟排队/等传输期间回合或队列
+    /// 漂移），放行后必须零接纳。若复核仍在入队时执行（旧位置），本帧会被写出、
+    /// `accepted` 变 1 —— 该断言直接钉住复核位置。
+    #[tokio::test]
+    async fn c2_guarded_recheck_runs_at_acceptance_not_at_enqueue() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let patient = relay_client(auth, events, &fake_relay.origin);
+        let control = Arc::new(WriteControl::closed());
+        patient.set_write_control(Some(control.clone()));
+
+        assert!(patient
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+
+        let verdict = Arc::new(Mutex::new(None::<&'static str>));
+        let recheck: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = {
+            let verdict = verdict.clone();
+            Arc::new(move || *verdict.lock().expect("裁决锁"))
+        };
+        let receiver = patient
+            .enqueue_guarded_data(None, json!({"c2": "guarded-drift"}), recheck)
+            .expect("已配对时必须能入队");
+        wait_until(|| control.blocked() >= 1, "守卫写必须停在首次接纳前").await;
+        assert_eq!(control.accepted(), 0, "入队/等传输期间不得接纳");
+
+        // 等传输期间资格失效（队列/回合/覆盖漂移）。
+        *verdict.lock().expect("裁决锁") = Some("write_eligibility_changed");
+        control.release();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("writer 回执不得挂死")
+            .expect("writer 通道不得断");
+        assert_eq!(
+            result.expect_err("资格在接纳点失效必须零帧拒绝").code,
+            codes::NOT_READY
+        );
+        assert_eq!(
+            control.accepted(),
+            0,
+            "复核拒绝必须在 start_send 之前 → transport 零接纳"
+        );
+        assert_eq!(
+            RelaySink::skipped_outbound(&patient)
+                .expect("生产实现必须提供欠账计数")
+                .load(Ordering::SeqCst),
+            1,
+            "拒绝帧必须登记序号欠账（与旧写前拒绝同一记账）"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(fake_relay.data_payloads().is_empty(), "被拒帧不得到达宿主");
+        patient.disconnect().await;
+    }
+
+    /// **C-2（接纳后失败）**：`start_send` 已把帧交给 transport 后 flush 失败/超时，
+    /// 只能按未知（`may_have_written = true`）结算，不得报零写、不得重投。
+    #[tokio::test]
+    async fn c2_flush_failure_after_acceptance_is_unknown_and_never_resent() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            heartbeat: HeartbeatReply::Matched,
+            stall_after_match: true,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let timing = RelayTiming {
+            send_timeout: Duration::from_millis(500),
+            ..fast_timing(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+        };
+        let patient = relay_client_with_timing(auth, events, &fake_relay.origin, timing);
+        let control = Arc::new(WriteControl::open());
+        patient.set_write_control(Some(control.clone()));
+
+        assert!(patient
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+
+        // 4MiB 帧：对端停止读取 → start_send 入队（接纳）后 flush 阻塞到超时。
+        let payload = json!({"blob": "z".repeat(4 * 1024 * 1024)});
+        let (may_have_written, result) = tokio::time::timeout(
+            Duration::from_secs(5),
+            patient.send_sequenced_data(payload, None),
+        )
+        .await
+        .expect("writer 必须在上限内收口");
+        assert!(
+            may_have_written,
+            "接纳后的 flush 失败必须按未知（可能已写）结算，不得报零写"
+        );
+        assert_eq!(
+            result.expect_err("flush 失败必须回 Err").code,
+            codes::OFFLINE
+        );
+        assert_eq!(
+            control.accepted(),
+            1,
+            "flush 失败前帧必须已在首次接纳点交给 transport 一次"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            control.accepted(),
+            1,
+            "接纳后的失败不得重投（接纳次数不得增长）"
+        );
+        assert_eq!(
+            patient.view().state,
+            ConnectionState::Offline,
+            "flush 失败必须收口为离线终态"
+        );
+        assert!(
+            fake_relay.data_payloads().is_empty(),
+            "对端停止读取时不得把「接纳」伪报为已送达"
+        );
+        let _ = patient.disconnect().await;
+    }
+
+    /// **C-2 / Major 4**：就绪超时发生在首次接纳之前 → 回执 `accepted=false`
+    /// （确证零写）；`offline` 只表达连接结果，不得再被当成「可能已写」。
+    #[tokio::test]
+    async fn c2_readiness_timeout_reports_zero_acceptance() {
+        let fake_auth = FakeAuthHttp::start().await;
+        let auth = authorized_service(&fake_auth).await;
+        let fake_relay = FakeRelay::start(RelayScript {
+            handshake: HandshakeMode::Matched,
+            ..RelayScript::default()
+        })
+        .await;
+        let (events, _log) = EventLog::start();
+        let timing = RelayTiming {
+            send_timeout: Duration::from_millis(80),
+            ..fast_timing(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+        };
+        let patient = relay_client_with_timing(auth, events, &fake_relay.origin, timing);
+        let control = Arc::new(WriteControl::closed());
+        patient.set_write_control(Some(control.clone()));
+        assert!(patient
+            .connect(route(Some(SYNTHETIC_MID)))
+            .await
+            .expect("matched 应建立连接")
+            .is_paired());
+
+        // 闸门保持关闭超过 send_timeout：本帧从未被接纳。
+        let (accepted, result) = tokio::time::timeout(
+            Duration::from_secs(5),
+            patient.send_sequenced_data(json!({"c2": "readiness-timeout"}), None),
+        )
+        .await
+        .expect("writer 必须在上限内收口");
+        assert!(!accepted, "就绪超时不得报已接纳（必须确证零写）");
+        assert_eq!(
+            result.expect_err("就绪超时必须回 Err").code,
+            codes::OFFLINE,
+            "连接结果仍是 offline，但接纳事实由 accepted=false 单独表达"
+        );
+        assert_eq!(control.accepted(), 0, "就绪超时不得有任何接纳");
+        assert!(
+            fake_relay.data_payloads().is_empty(),
+            "就绪超时不得写出任何帧"
+        );
+    }
     #[tokio::test]
     async fn send_path_rechecks_generation_before_write() {
         let fake_auth = FakeAuthHttp::start().await;

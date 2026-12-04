@@ -131,8 +131,9 @@ use super::selection::build_selection_command_for_provider;
 use super::types::{
     codes, ActionContext, ActionReceipt, ActionState, ActiveWork, BoundTarget, CapabilitySource,
     CapabilityView, CollaborationMode, CommandPort, ControlAction, HeldQueueChoice, PendingPort,
-    PlanApprovalDecision, SelectionPort, SendAdmission, SendDelivery, SessionView, StopPort,
-    StopRequest, ZResult, ZcodeError, PROTOCOL_CLIENT_ID, WRITABLE_DISPATCH_STATES,
+    PlanApprovalDecision, QueueGuardedCall, SelectionPort, SendAdmission, SendDelivery,
+    SessionView, StopPort, StopRequest, WriteEligibility, WriteFact, ZResult, ZcodeError,
+    PROTOCOL_CLIENT_ID, WRITABLE_DISPATCH_STATES,
 };
 
 /// 官方发送方法名（`zcodeAgent.ts:937`、探针 `SendOnceLoop`）。
@@ -1597,17 +1598,54 @@ impl CommandSender {
                     }
                 }
             }
-            None => self
-                .bridge
-                .call(
-                    target,
-                    AGENT_CHANNEL,
-                    AGENT_SEND_COMMAND_METHOD,
-                    vec![envelope],
-                    self.ack_timeout,
-                )
-                .await
-                .map_err(PreparedDispatchError::MayHaveWritten)?,
+            None => {
+                // **C-2（Blocker 2）**：手动 Stop 同样把目标回合带到最终写闸；
+                // 只带回合资格，不按队列身份拒绝。回合在确认读之后结束/换掉 →
+                // 确证零写（动作行已预留，必须落成确定失败回执）。
+                let call = self
+                    .bridge
+                    .call_with_turn_eligibility(
+                        target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![envelope],
+                        self.ack_timeout,
+                        super::types::WriteEligibility {
+                            expected_foreground_execution_id: Some(execution_id.clone()),
+                            requires_idle_input: false,
+                            deadline,
+                        },
+                    )
+                    .await;
+                match call {
+                    super::types::QueueGuardedCall::NotSubmitted(error) => {
+                        let receipt = self.make_receipt(
+                            ctx,
+                            target,
+                            ActionState::SendFailed,
+                            Some(error.code.clone()),
+                        );
+                        self.record(&receipt);
+                        return Err(PreparedDispatchError::BeforeWrite(error));
+                    }
+                    super::types::QueueGuardedCall::Written(result) => match result {
+                        Ok(value) => value,
+                        Err(error) if error.is(codes::CLIENT_MISMATCH) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(error))
+                        }
+                        Err(_) => {
+                            return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                                codes::WRITTEN_UNCONFIRMED,
+                            )))
+                        }
+                    },
+                    super::types::QueueGuardedCall::Unknown(_error) => {
+                        return Err(PreparedDispatchError::MayHaveWritten(ZcodeError::of(
+                            codes::WRITE_UNKNOWN,
+                        )))
+                    }
+                }
+            }
         };
         let (state, reason_code) = classify_ack(&ack);
         let mut receipt = self.make_receipt(ctx, target, state, reason_code);
@@ -2707,19 +2745,32 @@ impl CommandSender {
             "payload": { "expectedForegroundExecutionId": execution_id },
             "issuedAt": now_ms(),
         });
-        let (state, reason_code) = match self
+        // **C-2（Blocker 2）**：手动 Stop 也把目标回合一路带到 writer 的首次接纳
+        // 前复核（只带回合资格，不要求队列身份）。命令层 fresh control 复核之后、
+        // 真正写帧之前回合已结束/已换 → `NotSubmitted`（确证零写），不得再写 stop。
+        let call = self
             .bridge
-            .call(
+            .call_with_turn_eligibility(
                 target,
                 AGENT_CHANNEL,
                 AGENT_SEND_COMMAND_METHOD,
                 vec![envelope],
                 self.ack_timeout,
+                WriteEligibility {
+                    expected_foreground_execution_id: Some(execution_id.to_owned()),
+                    requires_idle_input: false,
+                    deadline: None,
+                },
             )
-            .await
-        {
-            Err(error) => classify_port_error(&error),
-            Ok(ack) => classify_ack(&ack),
+            .await;
+        let (state, reason_code) = match call {
+            // 确证零写：明确的发送失败，不得冒充「可能已写」。
+            QueueGuardedCall::NotSubmitted(error) => (ActionState::SendFailed, Some(error.code)),
+            QueueGuardedCall::Written(Ok(ack)) => classify_ack(&ack),
+            QueueGuardedCall::Written(Err(error)) => classify_port_error(&error),
+            QueueGuardedCall::Unknown(_) => {
+                (ActionState::Unknown, Some(codes::WRITE_UNKNOWN.to_owned()))
+            }
         };
         self.make_receipt(ctx, target, state, reason_code)
     }
@@ -2849,15 +2900,26 @@ impl CommandSender {
                 }
             }
             None => {
-                self.bridge
-                    .call(
+                // **C-2 / Major 4**：普通写入口也拿 writer 的「接纳事实」。
+                // 就绪失败/代际失效 = 确证零写 → BeforeWrite（不得按 offline 猜成
+                // 可能已写）；已接纳后的失败仍按可能已写结算。
+                let (fact, result) = self
+                    .bridge
+                    .call_with_write_fact(
                         target,
                         AGENT_CHANNEL,
                         AGENT_SEND_COMMAND_METHOD,
                         vec![envelope],
                         self.ack_timeout,
                     )
-                    .await
+                    .await;
+                match (fact, result) {
+                    (WriteFact::NotWritten, Err(error)) => {
+                        return Err(PreparedDispatchError::BeforeWrite(error))
+                    }
+                    (_, Ok(ack)) => Ok(ack),
+                    (_, Err(error)) => Err(error),
+                }
             }
         };
         let (state, reason_code, delivery) = match ack_result {
@@ -2984,6 +3046,97 @@ impl CommandPort for BridgeManager {
                 queue_item_ids.to_vec(),
                 requires_choice,
                 eligibility,
+            )
+            .await
+        })
+    }
+
+    /// **C-2**：手动 Stop 的写入口——只携带回合资格（目标前台执行 id），
+    /// 不按队列身份拒绝；执行 id 一路带到 writer 的首次接纳前复核。
+    fn call_with_turn_eligibility<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        eligibility: WriteEligibility,
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        Box::pin(async move {
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::INVALID_ACTION));
+            };
+            if args.next().is_some() {
+                return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::INVALID_ACTION));
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_and_turn_eligibility(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
+                eligibility,
+            )
+            .await
+        })
+    }
+
+    /// **C-2 / Major 4**：普通写入口的接纳事实回执。
+    fn call_with_write_fact<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+        Box::pin(async move {
+            let mut args = args.into_iter();
+            let Some(envelope) = args.next() else {
+                return (
+                    WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::INVALID_ACTION)),
+                );
+            };
+            if args.next().is_some() {
+                return (
+                    WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::INVALID_ACTION)),
+                );
+            }
+            let mut params = Map::new();
+            params.insert(
+                "workspacePath".to_owned(),
+                Value::from(target.workspace_path.clone()),
+            );
+            if let Some(identity) = &target.workspace_identity {
+                params.insert(
+                    "workspaceIdentity".to_owned(),
+                    Value::from(identity.clone()),
+                );
+            }
+            params.insert("envelope".to_owned(), envelope);
+            BridgeManager::call_with_timeout_tracked(
+                self,
+                target,
+                channel,
+                method,
+                vec![Value::Object(params)],
+                timeout,
             )
             .await
         })
@@ -3242,6 +3395,29 @@ mod tests {
                 let result = CommandPort::call(self, target, channel, method, args, timeout).await;
                 // 假体没有「入队后又超时」的分离：一律按已写语义返回。
                 crate::services::zcode_control::types::QueueGuardedCall::Written(result)
+            })
+        }
+
+        /// **C-2**：假体显式支持「只带回合资格」的手动 Stop 写入口（无真实出站
+        /// 窗口，直接转发；默认实现 fail-closed 会让既有 Stop 正例凭空失败）。
+        fn call_with_turn_eligibility<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+            _eligibility: WriteEligibility,
+        ) -> BoxFuture<'a, QueueGuardedCall> {
+            Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
+                }
+                if self.guarded_unknown.load(Ordering::SeqCst) {
+                    return QueueGuardedCall::Unknown(ZcodeError::offline());
+                }
+                let result = CommandPort::call(self, target, channel, method, args, timeout).await;
+                QueueGuardedCall::Written(result)
             })
         }
 

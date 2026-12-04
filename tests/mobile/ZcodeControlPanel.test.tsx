@@ -77,6 +77,7 @@ import {
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 import { ZCODE_TAKEOVER_PATH } from "@/mobile/api";
 import { createWorkspaceStore, workspaceKey, type WorkspaceStore } from "@/mobile/workspace-state";
@@ -393,12 +394,15 @@ beforeEach(() => {
   // C08：选项写 owner 保留到写后回读落地；跨用例清空避免上一用例的延迟 owner
   // 让后续动作误判 busy。
   resetSessionOptionOperationsForTests();
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+  installConfirmedTarget({ sessions: [[SID, "zcode"]] });
 });
 
 afterEach(async () => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   // 双语用例会临时切到 en：逐例还原 zh，避免污染后续以 zh 文案断言的文件内用例。
   if (i18n.language !== "zh") await i18n.changeLanguage("zh");
 });
@@ -1681,11 +1685,9 @@ describe("ZCode 控制面板：写面门禁（paired + ready）", () => {
     const submit = cardIn("int_00000000000000000000000000000002").getByTestId(
       "zcode-pending-submit"
     ) as HTMLButtonElement;
-    const model = screen.getByTestId("zcode-model-select") as HTMLSelectElement;
-    const thought = screen.getByTestId("zcode-thought-select") as HTMLSelectElement;
     // R5/U3：独立打断行已删除——打断位并入主按钮，陈旧投影下同样禁用。
     const primary = screen.getByTestId("zcode-send") as HTMLButtonElement;
-    for (const control of [option, submit, model, thought, primary]) {
+    for (const control of [option, submit, primary]) {
       expect(control).toBeVisible();
       expect(control).toBeDisabled();
     }
@@ -1696,9 +1698,6 @@ describe("ZCode 控制面板：写面门禁（paired + ready）", () => {
       expect(reason.textContent?.trim().length ?? 0).toBeGreaterThan(0);
       expect(reason.textContent).not.toContain("not_ready");
     }
-    expect(screen.getByTestId("zcode-selection-reason").getAttribute("data-reason-code")).toBe(
-      "not_ready"
-    );
     // 主按钮旁的原因（不再有独立的打断原因行）
     expect(screen.getByTestId("zcode-send-reason").getAttribute("data-reason-code")).toBe(
       "not_ready"
@@ -1706,12 +1705,20 @@ describe("ZCode 控制面板：写面门禁（paired + ready）", () => {
     expect(screen.queryByTestId("zcode-interrupt")).toBeNull();
     expect(screen.queryByTestId("zcode-interrupt-reason")).toBeNull();
 
+    // UI-3：配置字段只在同一个 Sheet；陈旧投影下如实不可用，且不出现第二套入口。
+    const summary = await screen.findByTestId("session-options-summary");
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const modelRow = within(sheet).getByTestId("session-option-unavailable-zcode.model");
+    expect(modelRow).toHaveTextContent("模型");
+    expect(modelRow.textContent).not.toContain("not_ready");
+    expect(within(sheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+
     // 可见组内的点击/改值均零动作 POST（隐藏组不参与本断言）。
     fireEvent.click(option);
     fireEvent.click(submit);
     fireEvent.click(primary);
-    fireEvent.change(model, { target: { value: "model-a" } });
-    fireEvent.change(thought, { target: { value: "low" } });
     await act(async () => {});
     expect(postedActions()).toHaveLength(0);
     expect(legacySendCalls()).toBe(0);
@@ -2229,9 +2236,18 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     });
 
     const first = render(<ZcodeControlPanel sessionId={SID} />);
-    const model = (await screen.findByTestId("zcode-model-select")) as HTMLSelectElement;
-    const thought = screen.getByTestId("zcode-thought-select") as HTMLSelectElement;
-    // 模型目录只含当前 provider；档位目录只含当前模型的合法值
+    // UI-3：唯一入口 = 摘要；字段编辑只在同一个 Sheet。
+    const summary = await screen.findByTestId("session-options-summary");
+    expect(screen.queryByTestId("zcode-model-select")).toBeNull();
+    expect(screen.queryByTestId("zcode-thought-select")).toBeNull();
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const model = within(sheet).getByTestId(
+      "session-option-select-zcode.model"
+    ) as HTMLSelectElement;
+    const thought = within(sheet).getByTestId(
+      "session-option-select-zcode.thought"
+    ) as HTMLSelectElement;
     expect([...model.options].map((option) => option.value)).toEqual(["model-a", "model-b"]);
     expect(model.value).toBe("model-a");
     expect([...thought.options].map((option) => option.value)).toEqual(["low", "high"]);
@@ -2241,7 +2257,7 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     await waitFor(() => expect(thought.value).toBe("low"));
     // 只会改本地待选：确认前零 POST。
     expect(postedActions()).toHaveLength(0);
-    fireEvent.click(screen.getByTestId("zcode-selection-apply"));
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(postedActions()).toHaveLength(1));
     expect(postedActions()[0].action).toEqual({
       kind: "selection",
@@ -2252,33 +2268,32 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     });
     first.unmount();
 
-    // model 能力关闭：两个控件都禁用并给出可见原因，改值/点击零动作 POST
+    // model 能力关闭：Sheet 内如实只读/不可用并给可见原因，改值/点击零动作 POST。
     caps = capabilities();
     caps.model = flag(false);
     const gatedModel = render(<ZcodeControlPanel sessionId={SID} />);
-    const modelSelect = (await screen.findByTestId("zcode-model-select")) as HTMLSelectElement;
-    const thoughtSelect = screen.getByTestId("zcode-thought-select") as HTMLSelectElement;
-    expect(modelSelect).toBeDisabled();
-    expect(thoughtSelect).toBeDisabled();
-    const reason = screen.getByTestId("zcode-selection-reason");
-    expect(reason).toBeVisible();
-    expect(reason.textContent).not.toContain("needs_evidence");
-    // 按码如实呈现：needs_evidence 有自己的 zh 文案，不再与其他原因共用同一句
-    expect(reason.textContent).toBe("该操作还需终端侧确认，请在终端处理");
-    fireEvent.change(modelSelect, { target: { value: "model-b" } });
-    fireEvent.change(thoughtSelect, { target: { value: "low" } });
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const gatedSheet = await screen.findByTestId("session-options-sheet");
+    const gatedRow = within(gatedSheet).getByTestId("session-option-unavailable-zcode.model");
+    expect(gatedRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    expect(gatedRow.textContent).not.toContain("needs_evidence");
+    expect(within(gatedSheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
+    expect(within(gatedSheet).queryByTestId("session-option-select-zcode.thought")).toBeNull();
+    fireEvent.click(within(gatedSheet).getByTestId("session-options-cancel"));
     await act(async () => {});
     expect(postedActions()).toHaveLength(1);
     gatedModel.unmount();
 
-    // thoughtLevel 能力关闭：同样的禁用 + 原因，零动作
+    // thoughtLevel 能力关闭：同样的不可用 + 原因，零动作。
     caps = capabilities();
     caps.thoughtLevel = flag(false);
     render(<ZcodeControlPanel sessionId={SID} />);
-    expect(await screen.findByTestId("zcode-model-select")).toBeDisabled();
-    expect(screen.getByTestId("zcode-thought-select")).toBeDisabled();
-    expect(screen.getByTestId("zcode-selection-reason")).toBeVisible();
-    fireEvent.change(screen.getByTestId("zcode-thought-select"), { target: { value: "low" } });
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const thoughtSheet = await screen.findByTestId("session-options-sheet");
+    expect(
+      within(thoughtSheet).getByTestId("session-option-unavailable-zcode.thought")
+    ).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    fireEvent.click(within(thoughtSheet).getByTestId("session-options-cancel"));
     await act(async () => {});
     expect(postedActions()).toHaveLength(1);
   });
@@ -2322,7 +2337,7 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     });
     render(<ZcodeControlPanel sessionId={SID} />);
 
-    fireEvent.click(await screen.findByTestId("session-option-trigger-zcode.provider"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const provider = within(sheet).getByTestId(
       "session-option-select-zcode.provider"
@@ -2393,7 +2408,7 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     });
     render(<ZcodeControlPanel sessionId={SID} />);
 
-    fireEvent.click(await screen.findByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.model"), {
       target: { value: "m2" },
@@ -2577,11 +2592,13 @@ describe("ZCode 控制面板：原因码 zh/en 全覆盖", () => {
     expect(pendingReason.textContent).toBe(
       "This action still needs confirmation in the terminal — continue there"
     );
-    const selectionReason = screen.getByTestId("zcode-selection-reason");
-    expect(selectionReason.getAttribute("data-reason-code")).toBe("needs_evidence");
-    expect(selectionReason.textContent).toBe(
-      "This action still needs confirmation in the terminal — continue there"
-    );
+    // UI-3：只读原因在同一个 Sheet 的字段行内如实显示。
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const optionsSheet = await screen.findByTestId("session-options-sheet");
+    expect(
+      within(optionsSheet).getByTestId("session-option-unavailable-zcode.model")
+    ).toHaveTextContent("This action still needs confirmation in the terminal — continue there");
+    fireEvent.click(within(optionsSheet).getByTestId("session-options-cancel"));
     // R5/U3：独立打断行删除后，多目标歧义的原因并到主按钮旁（不再有第二行原因）。
     const interruptReason = await screen.findByTestId("zcode-send-reason");
     await waitFor(() =>
@@ -2597,10 +2614,9 @@ describe("ZCode 控制面板：原因码 zh/en 全覆盖", () => {
     expect(screen.getByTestId("zcode-send").getAttribute("data-primary-mode")).toBe("send");
     expect(screen.getByTestId("zcode-send").textContent).toBe("Send");
     expect(screen.queryByTestId("zcode-interrupt")).toBeNull();
-    expect(screen.getByTestId("zcode-model-select").getAttribute("aria-label")).toBe("Model");
-    expect(screen.getByTestId("zcode-thought-select").getAttribute("aria-label")).toBe(
-      "Thinking level"
-    );
+    // 旧外置控件不挂载；字段标签在 Sheet 内（英文）。
+    expect(screen.queryByTestId("zcode-model-select")).toBeNull();
+    expect(screen.queryByTestId("zcode-control-toolbar")).toBeNull();
 
     // 英文界面整屏无中文；常见中文短语一个都不应出现（宿主数据本身为英文）。
     const panel = screen.getByTestId("zcode-control-panel");
@@ -3123,7 +3139,7 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     });
   }
 
-  it("three_controls_share_one_toolbar_container_and_keep_protocol", async () => {
+  it("ui3_single_summary_opens_one_sheet_and_keeps_selection_protocol", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
     installFetch((url, init) => {
       if (url.includes("/official-control")) {
@@ -3139,33 +3155,37 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     });
 
     render(<ZcodeControlPanel sessionId={SID} />);
-    const toolbar = await screen.findByTestId("zcode-control-toolbar");
-    const scope = within(toolbar);
-
-    // 三个控件同处一个容器（不再散落在面板各处）。
-    const official = await scope.findByTestId("zcode-open-official");
-    const model = scope.getByTestId("zcode-model-select") as HTMLSelectElement;
-    const thought = scope.getByTestId("zcode-thought-select") as HTMLSelectElement;
-
-    // 当前选择与目录不变。
-    expect(model.value).toBe("model-a");
-    expect([...model.options].map((option) => option.value)).toEqual(["model-a", "model-b"]);
-    expect(thought.value).toBe("high");
-    expect([...thought.options].map((option) => option.value)).toEqual(["low", "high"]);
+    // 唯一配置触发器：没有旧的 provider/model/thought 外置控件与工具条。
+    const summary = await screen.findByTestId("session-options-summary");
+    expect(screen.queryByTestId("zcode-control-toolbar")).toBeNull();
+    expect(screen.queryByTestId("zcode-model-select")).toBeNull();
+    expect(screen.queryByTestId("zcode-selection-apply")).toBeNull();
+    expect(screen.getAllByTestId("session-options-summary")).toHaveLength(1);
 
     // 官方页仍是显式辅助动作：挂载不外跳，点击只开已保存链接（零动作 POST）。
+    const official = await screen.findByTestId("zcode-open-official");
     expect(openSpy).not.toHaveBeenCalled();
     fireEvent.click(official);
     expect(openSpy).toHaveBeenCalledWith(OFFICIAL_URL, "_blank", "noopener,noreferrer");
     expect(postedActions()).toHaveLength(0);
 
-    // 换模型协议不变：仍是同形状的 tagged selection 动作——但下拉只改待选，
-    // 必须点「确认修改」才提交（2026-11-04 契约）。
+    // 打开同一个 Sheet：目录与当前值不变；换模型仍只改待选，显式 Apply 才提交。
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const model = within(sheet).getByTestId(
+      "session-option-select-zcode.model"
+    ) as HTMLSelectElement;
+    const thought = within(sheet).getByTestId(
+      "session-option-select-zcode.thought"
+    ) as HTMLSelectElement;
+    expect(model.value).toBe("model-a");
+    expect([...model.options].map((option) => option.value)).toEqual(["model-a", "model-b"]);
+    expect(thought.value).toBe("high");
+    expect([...thought.options].map((option) => option.value)).toEqual(["low", "high"]);
     fireEvent.change(model, { target: { value: "model-b" } });
-    expect(model.value).toBe("model-b");
     await act(async () => {});
     expect(postedActions()).toHaveLength(0);
-    fireEvent.click(scope.getByTestId("zcode-selection-apply"));
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(postedActions()).toHaveLength(1));
     expect(postedActions()[0].action).toEqual({
       kind: "selection",
@@ -3176,7 +3196,7 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     });
   });
 
-  it("disabled_selection_keeps_reason_semantics_next_to_toolbar", async () => {
+  it("disabled_selection_keeps_reason_semantics_in_the_same_sheet", async () => {
     const caps = capabilities();
     caps.model = flag(false);
     installFetch((url) => {
@@ -3191,27 +3211,20 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     });
 
     render(<ZcodeControlPanel sessionId={SID} />);
-    const toolbar = await screen.findByTestId("zcode-control-toolbar");
-    const scope = within(toolbar);
-
-    // 两个控件都禁用（能力关闭 → 零动作）。
-    expect(scope.getByTestId("zcode-model-select")).toBeDisabled();
-    expect(scope.getByTestId("zcode-thought-select")).toBeDisabled();
-    fireEvent.change(scope.getByTestId("zcode-model-select"), {
-      target: { value: "model-b" },
-    });
-    fireEvent.change(scope.getByTestId("zcode-thought-select"), { target: { value: "low" } });
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 能力关闭：字段不渲染伪选择器，原因语义在行内（冻结码只进数据面）。
+    const modelRow = within(sheet).getByTestId("session-option-unavailable-zcode.model");
+    const thoughtRow = within(sheet).getByTestId("session-option-unavailable-zcode.thought");
+    expect(modelRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    expect(thoughtRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    expect(within(sheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
     await act(async () => {});
     expect(postedActions()).toHaveLength(0);
-
-    // 禁用原因语义不变：冻结码进 data-reason-code，文本是本地化文案。
-    const reason = screen.getByTestId("zcode-selection-reason");
-    expect(reason).toBeVisible();
-    expect(reason.getAttribute("data-reason-code")).toBe("needs_evidence");
-    expect(reason.textContent).toBe("该操作还需终端侧确认，请在终端处理");
   });
 
-  it("toolbar_exposes_row_layout_hook_and_keeps_long_model_name_accessible", async () => {
+  it("summary_keeps_long_model_name_readable_without_single_line_truncation", async () => {
     installFetch((url) => {
       if (url.includes("/official-control")) {
         return json({ configState: "saved", url: OFFICIAL_URL });
@@ -3233,34 +3246,17 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     });
 
     render(<ZcodeControlPanel sessionId={SID} />);
-    const toolbar = await screen.findByTestId("zcode-control-toolbar");
-    const scope = within(toolbar);
-
-    // 行数钩子：容器自报布局口径（供截图核对时对照）。
-    expect(toolbar.getAttribute("data-layout")).toBe("single-row");
-    // 极窄场景的行数上限（计划 §1 裁决：320px/125% 等场景最多两行）。
-    expect(toolbar.getAttribute("data-max-rows")).toBe("2");
-
-    // ⚠️ 以下是**代理条件**，不是像素级证明（像素证据见截图目录
-    // docs/superpowers/reviews/2026-10-29-zcode-ui-screenshots/）：
-    // - 容器可换行：极窄时换到第二行，**不**横向溢出；
-    // - 弹性项（模型 select）有最小宽度下限 + max-w-full：
-    //   长模型名由浏览器裁剪显示，但控件既不被压成 0 宽（不隐藏必要动作）、
-    //   也不撑破容器（不横向溢出）；
-    // - 固定项（官方页入口 / 档位 select）不收缩：动作与档位不被裁掉。
-    expect(toolbar.className).toContain("flex-wrap");
-    const model = scope.getByTestId("zcode-model-select");
-    expect(model.className).toContain("min-w-");
-    expect(model.className).toContain("max-w-full");
-    expect(model.className).toContain("flex-1");
-    expect(scope.getByTestId("zcode-thought-select").className).toContain("shrink-0");
-    expect(scope.getByTestId("zcode-open-official").className).toContain("shrink-0");
-
-    // 长模型名：视觉可省略，但可访问全名必须仍在（title + option 原文）。
-    expect(model.getAttribute("title")).toBe(LONG_MODEL);
-    expect([...(model as HTMLSelectElement).options].map((option) => option.textContent)).toEqual([
-      LONG_MODEL,
-    ]);
+    const summary = await screen.findByTestId("session-options-summary");
+    // 摘要允许换行（CSS flex-wrap + white-space: normal），长模型名完整可读；
+    // 不是单行省略号截断，也不把提供方/模式从摘要里删掉。
+    expect(summary.textContent).toContain(LONG_MODEL);
+    expect(summary.textContent).toContain("zai");
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 单模型目录不足以构成「可选目标」→ 同一 Sheet 内如实只读，完整长名仍可读。
+    const modelRow = within(sheet).getByTestId("session-option-readonly-zcode.model");
+    expect(modelRow.textContent).toContain(LONG_MODEL);
+    expect(within(sheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
   });
 });
 

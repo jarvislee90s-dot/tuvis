@@ -193,7 +193,12 @@ pub fn write_attachment(
     ensure_git_exclude(cwd, GIT_EXCLUDE_LINE);
     use std::io::Write;
     let (path, mut file) = create_unique_target(&dir, &sanitize_file_name(raw_name))?;
-    file.write_all(bytes)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -202,6 +207,9 @@ pub fn write_attachment(
 // 附件分散在各项目目录（.tuvis-attachments/<会话>/），桌面端要列出/清理就必须
 // 知道「哪些项目有附件」——索引文件 ~/.tuvis/attachments-index.json 在上传时
 // 追加一条（服务端写入，客户端零路径输入），是项目发现的唯一可信来源。
+
+// 所有索引写入共用锁，避免并发读改写互相覆盖。
+static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 索引条目（~/.tuvis/attachments-index.json 数组元素）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -234,6 +242,7 @@ pub fn read_index(home: &Path) -> Vec<AttachmentIndexEntry> {
 /// 追加索引条目（IO）：目录不存在即建；写失败仅日志（索引是管理面数据源，
 /// 丢失只影响桌面列出，不影响附件本身）
 pub fn append_index_entry(home: &Path, entry: &AttachmentIndexEntry) {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = read_index(home);
     all.push(entry.clone());
     let file = index_path(home);
@@ -252,6 +261,7 @@ pub fn append_index_entry(home: &Path, entry: &AttachmentIndexEntry) {
 
 /// 剔除某项目的全部索引条目（清理动作后调用，与磁盘删除配套）
 pub fn prune_index_for_project(home: &Path, project: &str) {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let all = read_index(home);
     let kept: Vec<_> = all
         .into_iter()

@@ -6,6 +6,7 @@ import {
   type WorkspaceStore,
 } from "@/mobile/workspace-state";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import { currentPairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
@@ -49,6 +50,7 @@ function Panel({ store }: { store: WorkspaceStore }) {
     <ZcodeControlPanel
       sessionId={SID}
       projectPath="/tmp"
+      expectedHostId="receipt-edge-host"
       draftText={state.draft}
       draftVersion={state.draftVersion}
       onDraftTextChange={(value) => store.setDraft(KEY, value)}
@@ -137,12 +139,14 @@ function expectOriginal() {
 
 beforeEach(() => {
   vi.stubGlobal("EventSource", undefined);
+  installConfirmedTarget({ hostId: "receipt-edge-host", sessions: [[SID, "zcode"]] });
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });

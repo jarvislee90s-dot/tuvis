@@ -38,7 +38,8 @@ const COLS: &str = "seq, action_id, device_id, device_name, thread_id, kind, req
      context_token, payload_hash, client_message_id, state, route, queued_text, created_at, \
      updated_at, receipt_json, compat_outstanding, compat_message_id, compat_turn_id, \
      compat_rollout_path, compat_rollout_baseline, compat_wire_hash, barrier_force_released_at, \
-     signature_applied, async_answer_route";
+     signature_applied, async_answer_route, frozen_text, frozen_signature_applied, \
+     zero_write_at, zero_write_reason";
 /// 只允许开回合路径建立顺序屏障；未知新词也不能按旧 idle 放行。
 const TURN_FENCE_ELIGIBLE: &str = "(kind <> 'async_question' OR async_answer_route IS NULL \
      OR async_answer_route = 'idle_start')";
@@ -100,7 +101,7 @@ fn delivery_to_state(d: Delivery) -> ActionState {
 // ============================================================
 
 /// 账本整行（内部读取类型；不发给浏览器——对外只出 [`CodexActionView`]）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActionRow {
     pub seq: i64,
     pub action_id: String,
@@ -131,6 +132,15 @@ pub(crate) struct ActionRow {
     pub signature_applied: Option<bool>,
     /// 显式运行中答案不产生新回合；旧 NULL 保留 legacy idle 语义。
     pub async_answer_route: Option<AsyncAnswerRoute>,
+    /// C03：reserve 时冻结的最终 wire 文本（`queued_text` 派发时清零后仍可恢复）。
+    /// None = 升级前 reserve 的行（无冻结副本；重启恢复不得据此自动回队）。
+    pub frozen_text: Option<String>,
+    /// C03：reserve 时冻结的签名事实（与 frozen_text 成对写入）。
+    pub frozen_signature_applied: Option<bool>,
+    /// C03：持久零写证据（writer 证实首字节前退出）。只有非 NULL 才允许重启后
+    /// 自动恢复待发；缺冻结原文时保守转 unknown。
+    pub zero_write_at: Option<i64>,
+    pub zero_write_reason: Option<String>,
 }
 
 impl ActionRow {
@@ -205,6 +215,10 @@ fn row_action(row: &rusqlite::Row) -> rusqlite::Result<ActionRow> {
         barrier_force_released_at: row.get(22)?,
         signature_applied: row.get::<_, Option<i64>>(23)?.map(|v| v != 0),
         async_answer_route,
+        frozen_text: row.get(25)?,
+        frozen_signature_applied: row.get::<_, Option<i64>>(26)?.map(|v| v != 0),
+        zero_write_at: row.get(27)?,
+        zero_write_reason: row.get(28)?,
     })
 }
 
@@ -327,6 +341,26 @@ pub(crate) fn queued_for_thread_conn(
     rows.collect()
 }
 
+/// 一次超龄 reserved 清扫的结果。C03（同一 Hub 运行期恢复）把「零写恢复事务
+/// 已提交」与「普通 unknown 收敛」分成两条事实：只有前者可作为解除内存旧占位的
+/// 持久事务证据；单纯在账本里看到 `queued` 不构成解除依据。
+#[derive(Debug, Default)]
+pub struct StaleReservedSweep {
+    /// 凭持久零写证据完成原位恢复（reserved→queued，seq 不变，事务已提交）的
+    /// `(action_id, thread_id)`。
+    pub(crate) restored: Vec<(String, String)>,
+    /// 收敛为 unknown 的 `(action_id, thread_id)`。恢复失败仍保持 reserved 的行
+    /// 不在任何列表（下一轮重试）。
+    pub(crate) converged_unknown: Vec<(String, String)>,
+}
+
+impl StaleReservedSweep {
+    /// 本轮命中动作全集（调度器枚举待发 thread 用）。
+    pub(crate) fn action_rows(&self) -> impl Iterator<Item = &(String, String)> {
+        self.restored.iter().chain(self.converged_unknown.iter())
+    }
+}
+
 /// 启动恢复：reserved → unknown（writer 已接手但进程消失 = 投递结果未知；绝不回
 /// queued）。queued 行不受影响，仍按序可发。返回恢复条数。
 /// R9 复审 P2-2：运行期收敛——派发等待者被取消后，reserved 行可能永远停留在
@@ -337,7 +371,7 @@ pub(crate) fn mark_stale_reserved_unknown_conn(
     conn: &Connection,
     max_age_ms: i64,
     now_ms: i64,
-) -> rusqlite::Result<Vec<(String, String)>> {
+) -> rusqlite::Result<StaleReservedSweep> {
     let cutoff = now_ms - max_age_ms;
     let mut stmt = conn.prepare(
         "SELECT seq, action_id, thread_id FROM codex_actions
@@ -351,8 +385,31 @@ pub(crate) fn mark_stale_reserved_unknown_conn(
     let rows: Vec<(i64, String, String)> = stmt
         .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let mut converged = Vec::new();
+    let mut sweep = StaleReservedSweep::default();
     for (seq, action_id, thread_id) in rows {
+        // C03：持久零写证据在册 → 先凭证据恢复原待发项（seq 不变）。恢复失败
+        // （DB 故障等）时**保持 reserved 冻结**等下一轮，绝不把「有零写证据但
+        // 暂未恢复成功」的行收敛成 unknown（unknown 屏障会永久阻止自动恢复）。
+        // 仅成功的持久恢复事务释放冻结载荷，也只有它进入 `restored`（同一 Hub
+        // 的运行期闭环只能凭这条已提交事务解除旧占位）。
+        match get_row(conn, &action_id)? {
+            Some(row) if row.zero_write_at.is_some() && row.frozen_text.is_some() => {
+                match restore_zero_write_conn(conn, &action_id, now_ms) {
+                    Ok(true) => {
+                        sweep.restored.push((action_id, thread_id));
+                        continue;
+                    }
+                    Ok(false) => continue, // 证据在册但恢复未成：保守保持 reserved
+                    Err(e) => {
+                        log::error!(
+                            "codex_actions: 零写恢复失败（保持 reserved）action={action_id} err={e}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
         let tx = conn.unchecked_transaction()?;
         // 2026-10-17 复审 P3-3：desktop_ipc 普通消息的 unknown 收敛同时存**保守
         // 屏障**（compat_outstanding=1、无 turn 身份）——Original Turn 可能已收到
@@ -398,9 +455,9 @@ pub(crate) fn mark_stale_reserved_unknown_conn(
         // 复审 round 4（V2）：reserved → unknown 收尾，同事务演进 claim（清除）
         clear_write_claim_conn(&tx, &action_id)?;
         tx.commit()?;
-        converged.push((action_id, thread_id));
+        sweep.converged_unknown.push((action_id, thread_id));
     }
-    Ok(converged)
+    Ok(sweep)
 }
 
 pub(crate) fn recover_reserved_conn(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
@@ -418,10 +475,117 @@ pub(crate) fn recover_reserved_conn(conn: &Connection, now_ms: i64) -> rusqlite:
     Ok(n)
 }
 
-/// 单条恢复：unknown 回执带保留 route 与 reason（供界面「投递结果未知，请在 Desktop
-/// 核对」）
+/// C03：写入**持久零写证据**（writer 已证实首字节前退出）。只作用于仍 reserved 的
+/// 行；不刷新 `updated_at`（龄期继续按原派发时点起算，运行期清扫可及时接管）。
+/// 幂等：重复写入覆盖原因不影响语义。返回是否命中 reserved 行。
+pub(crate) fn mark_zero_write_conn(
+    conn: &Connection,
+    action_id: &str,
+    reason: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE codex_actions SET zero_write_at = ?2, zero_write_reason = ?3 \
+ WHERE action_id = ?1 AND state = 'reserved'",
+        params![action_id, now_ms, reason],
+    )?;
+    Ok(n > 0)
+}
+
+/// C03：**凭持久零写证据恢复原待发项**（reserved → queued；seq 不变 = 原 FIFO
+/// 位置不变）。硬条件：`zero_write_at` 非 NULL（确证零写）且 `frozen_text` 非 NULL
+/// （原文可恢复）。任一缺失 → 保守保持 reserved（调用方按既有 unknown+屏障收敛），
+/// 绝不拿 UI 现存草稿补旧动作。成功后清冻结副本与零写证据（**只有成功的持久
+/// 事务才释放**）、清写权 claim（允许重新派发），记 `requeued_zero_write` 审计。
+/// 返回是否本次实际恢复。
+pub(crate) fn restore_zero_write_conn(
+    conn: &Connection,
+    action_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(row) = get_row(&tx, action_id)? else {
+        return Ok(false);
+    };
+    if row.state != ActionState::Reserved
+        || row.zero_write_at.is_none()
+        || row.frozen_text.is_none()
+    {
+        return Ok(false);
+    }
+    // 原文与签名事实按 reserve 时的冻结值恢复（**只**用冻结副本，绝不取 UI 现存
+    // 草稿或当前设置）；签名列 NULL（旧行）保持旧行语义。
+    let frozen_text = row
+        .frozen_text
+        .clone()
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let frozen_signed = row.frozen_signature_applied;
+    // 审计要记录**恢复依据**（取材于 UPDATE 前；UPDATE 会同时清零证据列）。
+    let zero_reason = row.zero_write_reason.clone().unwrap_or_default();
+    let n = tx.execute(
+        "UPDATE codex_actions SET state = 'queued', route = 'none', \
+ queued_text = ?3, signature_applied = ?4, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL, updated_at = ?2 \
+ WHERE action_id = ?1 AND state = 'reserved' \
+ AND zero_write_at IS NOT NULL AND frozen_text IS NOT NULL",
+        params![
+            action_id,
+            now_ms,
+            frozen_text,
+            frozen_signed.map(|b| b as i64)
+        ],
+    )?;
+    if n != 1 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE codex_write_revoke SET claimed_at = NULL WHERE action_id = ?1",
+        [action_id],
+    )?;
+    let row = get_row(&tx, action_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    super::write_audit::record_conn_checked(
+        &tx,
+        now_ms,
+        &row.device_id,
+        &row.device_name,
+        "codex",
+        &row.thread_id,
+        "codex_desktop_ipc",
+        audit_action_of(&row.kind),
+        &audit_summary(&row),
+        &format!("requeued_zero_write:{zero_reason}"),
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// 单条恢复：C03 起先看**持久零写证据**——`zero_write_at` 非 NULL 且冻结原文可
+/// 恢复（reserved→queued，seq 不变）时凭证据恢复原待发项，**不**转 unknown；
+/// 其余 reserved 按既有语义转 unknown（可能已写出，屏障保留；冻结载荷保留供
+/// 人工核对，绝不自动重发）。unknown 回执带保留 route 与 reason（供界面
+///「投递结果未知，请在 Desktop 核对」）。
 fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite::Result<usize> {
     let row = get_row(conn, action_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    // C03：只有**持久**零写证据 + 可恢复原文才自动恢复待发。证据在册但恢复
+    // 事务失败（DB 故障等）→ 保守保持 reserved（冻结载荷与证据都在，下一轮
+    // 重试），绝不转 unknown（unknown 屏障会让原载荷永久退出自动接力）。
+    // 证据在册但缺冻结原文 → 无法重发，按未知屏障保守收尾（不猜 UI 草稿）。
+    if row.state == ActionState::Reserved
+        && row.zero_write_at.is_some()
+        && row.frozen_text.is_some()
+    {
+        match restore_zero_write_conn(conn, action_id, now_ms) {
+            Ok(true) => return Ok(1),
+            Ok(false) => return Ok(0),
+            Err(e) => {
+                log::error!(
+                    "codex_actions: 零点恢复失败（保持 reserved）action={action_id} err={e}"
+                );
+                return Ok(0);
+            }
+        }
+    }
     let receipt = ActionReceipt {
         action_id: action_id.to_string(),
         delivery: Delivery::UnknownDelivery,
@@ -465,7 +629,9 @@ fn recover_one_conn(conn: &Connection, action_id: &str, now_ms: i64) -> rusqlite
 // ============================================================
 
 /// CAS queued→reserved，**与审计起始行同事务**（reserve 被审计表拒绝时整体回滚，
-/// 动作保持 queued——DB 失败零投递）。成功时清 queued_text（派发后不保留正文）。
+/// 动作保持 queued——DB 失败零投递）。queued_text 照旧在派发时清零（队列视图
+/// 语义不变），但原文与签名事实**同语句拷贝到冻结列**——此后零写回队的持久事务
+/// 失败/进程退出，原载荷仍可恢复（C03）。
 pub(crate) fn reserve_conn(
     conn: &Connection,
     action_id: &str,
@@ -475,6 +641,7 @@ pub(crate) fn reserve_conn(
     let tx = conn.unchecked_transaction()?;
     let n = tx.execute(
         "UPDATE codex_actions SET state = 'reserved', route = ?2, queued_text = NULL, \
+ frozen_text = queued_text, frozen_signature_applied = signature_applied, \
  updated_at = ?3 \
  WHERE action_id = ?1 AND state = 'queued'",
         params![action_id, route_to_str(route), now_ms],
@@ -517,6 +684,7 @@ pub(crate) fn reserve_async_answer_conn(
     }
     let n = tx.execute(
         "UPDATE codex_actions SET state='reserved', route='desktop_ipc', queued_text=NULL, \
+         frozen_text=queued_text, frozen_signature_applied=signature_applied, \
          async_answer_route=?2, updated_at=?3, effect_probe_key=?4, \
          effect_package_sha256=?5, effect_rule_version=?6 \
          WHERE action_id=?1 AND state='queued' AND kind='async_question' \
@@ -579,7 +747,9 @@ pub(crate) fn requeue_after_busy_conn(
     if !members.is_empty() {
         // 写前明确零投递才能解散；每员恢复自己的冻结正文，不能把整批塞回队首。
         for (member, text, signed) in &members {
-            let n = tx.execute("UPDATE codex_actions SET state='queued', route='none', queued_text=?2, signature_applied=?4, updated_at=?3 WHERE action_id=?1 AND state='reserved'", params![member, text, now_ms, signed])?;
+            let n = tx.execute("UPDATE codex_actions SET state='queued', route='none', queued_text=?2, signature_applied=?4, \
+ frozen_text=NULL, frozen_signature_applied=NULL, zero_write_at=NULL, zero_write_reason=NULL, updated_at=?3 \
+ WHERE action_id=?1 AND state='reserved'", params![member, text, now_ms, signed])?;
             if n != 1 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -607,10 +777,12 @@ pub(crate) fn requeue_after_busy_conn(
 
     // `queued_text` 回填的是**已冻结的最终 wire**——必须同时把签名标志写成具体值，
     // 否则旧行（NULL）下次派发会再按「恒签名」组装，造成双签名/换正文
-    // （2026-10-20 第三轮复审 Important）。
+    // （2026-10-20 第三轮复审 Important）。C03：只有本事务成功提交才清冻结副本与
+    // 零写证据——回队是唯一被允许释放载荷屏障的持久事务。
     let n = tx.execute(
         "UPDATE codex_actions SET state = 'queued', route = 'none', queued_text = ?2, \
- signature_applied = ?3, updated_at = ?4 \
+ signature_applied = ?3, frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL, updated_at = ?4 \
  WHERE action_id = ?1 AND state = 'reserved'",
         params![action_id, wire_text, signature_applied as i64, now_ms],
     )?;
@@ -985,17 +1157,22 @@ pub(crate) fn finish_conn(
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let state = state_to_str(delivery_to_state(receipt.delivery));
     if receipt.delivery == Delivery::NotSent {
-        // 明确零投递：无 Turn 产生，fence 与落账同事务清除
+        // 明确零投递：无 Turn 产生，fence 与落账同事务清除；C03 冻结副本与零写
+        // 证据随终态释放（载荷不再有恢复用途）。
         conn.execute(
             "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
  compat_outstanding = 0, compat_message_id = NULL, compat_turn_id = NULL, \
- compat_rollout_path = NULL, compat_rollout_baseline = NULL, compat_wire_hash = NULL \
+ compat_rollout_path = NULL, compat_rollout_baseline = NULL, compat_wire_hash = NULL, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved'",
             params![receipt.action_id, state, receipt_json, now_ms],
         )?;
     } else {
         conn.execute(
-            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4 \
+            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved'",
             params![receipt.action_id, state, receipt_json, now_ms],
         )?;
@@ -1048,7 +1225,9 @@ pub(crate) fn finish_late_result_conn(
     let state = state_to_str(delivery_to_state(receipt.delivery));
     if active_answer {
         let n = conn.execute(
-            "UPDATE codex_actions SET state=?2, receipt_json=?3, updated_at=?4 \
+            "UPDATE codex_actions SET state=?2, receipt_json=?3, updated_at=?4, \
+             frozen_text = NULL, frozen_signature_applied = NULL, \
+             zero_write_at = NULL, zero_write_reason = NULL \
              WHERE action_id=?1 AND state IN ('reserved','unknown')",
             params![receipt.action_id, state, receipt_json, now_ms],
         )?;
@@ -1061,16 +1240,17 @@ pub(crate) fn finish_late_result_conn(
     const CLEARED_NATIVE_SEND: &str =
         "kind = 'send' AND route = 'desktop_ipc' AND state = 'unknown' AND compat_outstanding = 0";
     let n = match receipt.delivery {
-        // 明确拒绝（迟到才知道的拒绝）：无 Turn 产生，清屏障
+        // 明确拒绝（迟到才知道的拒绝）：无 Turn 产生，清屏障；C03 终态释放
+        // 冻结载荷与零写证据（不再有恢复用途）。
         Delivery::Rejected => conn.execute(
-            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, compat_outstanding = 0, compat_turn_id = NULL WHERE action_id = ?1 AND state IN ('reserved', 'unknown') AND barrier_force_released_at IS NULL",
+            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, compat_outstanding = 0, compat_turn_id = NULL, frozen_text = NULL, frozen_signature_applied = NULL, zero_write_at = NULL, zero_write_reason = NULL WHERE action_id = ?1 AND state IN ('reserved', 'unknown') AND barrier_force_released_at IS NULL",
             params![receipt.action_id, state, receipt_json, now_ms],
         )?,
         // Accepted / Unknown：accepted 绑 Turn 身份（unknown 保守屏障语义不变）；
         // verified 核销在册的源动作被主臂排除（不得 out0→1）
         _ => {
             let main_arm = format!(
-                "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, compat_outstanding = 1, compat_turn_id = ?5 WHERE action_id = ?1 AND state IN ('reserved', 'unknown') AND barrier_force_released_at IS NULL AND NOT ({CLEARED_NATIVE_SEND}) AND NOT {}",
+                "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, compat_outstanding = 1, compat_turn_id = ?5, frozen_text = NULL, frozen_signature_applied = NULL, zero_write_at = NULL, zero_write_reason = NULL WHERE action_id = ?1 AND state IN ('reserved', 'unknown') AND barrier_force_released_at IS NULL AND NOT ({CLEARED_NATIVE_SEND}) AND NOT {}",
                 VERIFIED_RESOLVED_PREDICATE
             );
             let n = conn.execute(
@@ -1086,7 +1266,9 @@ pub(crate) fn finish_late_result_conn(
             if n == 0 {
                 // 已清障的普通发送和 verified 核销只补投递事实，保留屏障及绑定槽原值。
                 let resolved_arm = format!(
-                    "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4 \
+                    "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
+                     frozen_text = NULL, frozen_signature_applied = NULL, \
+                     zero_write_at = NULL, zero_write_reason = NULL \
                      WHERE action_id = ?1 AND state IN ('reserved', 'unknown') \
                      AND ({CLEARED_NATIVE_SEND} OR {VERIFIED_RESOLVED_PREDICATE})"
                 );
@@ -1237,20 +1419,24 @@ pub(crate) fn finish_with_turn_barrier_conn(
     let state = state_to_str(delivery_to_state(receipt.delivery));
     let main_arm = format!(
         "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
- compat_outstanding = 1, compat_message_id = NULL, compat_turn_id = ?5 \
+ compat_outstanding = 1, compat_message_id = NULL, compat_turn_id = ?5, \
+ zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved' \
  AND barrier_force_released_at IS NULL AND NOT {}",
         VERIFIED_RESOLVED_PREDICATE
     );
+    // C03：Unknown/Accepted 终态**保留冻结载荷**（frozen_text 不清）——未知结果的
+    // 原文是人工核对与屏障核销的证据；只清零写证据（终态不再自动回队）。
     let n = conn.execute(
         &main_arm,
         params![receipt.action_id, state, receipt_json, now_ms, turn_id],
     )?;
     if n == 0 {
         // Task2 核销补记臂：verified 在册（未人工解除）的源动作——落账事实保留，
-        // 运行屏障列一律不动（out 不复活、turn 绑定不改）。
+        // 运行屏障列一律不动（out 不复活、turn 绑定不改）。C03 零写证据同样清除。
         let resolved_arm = format!(
-            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4 \
+            "UPDATE codex_actions SET state = ?2, receipt_json = ?3, updated_at = ?4, \
+             zero_write_at = NULL, zero_write_reason = NULL \
  WHERE action_id = ?1 AND state = 'reserved' AND {}",
             VERIFIED_RESOLVED_PREDICATE
         );
@@ -1491,6 +1677,7 @@ fn reserve_with_barrier_takeover_in_tx(
     // 无审计、claim/源行原样。
     let n = tx.execute(
         "UPDATE codex_actions SET state = 'reserved', route = ?2, queued_text = NULL, \
+ frozen_text = queued_text, frozen_signature_applied = signature_applied, \
  updated_at = ?3 WHERE action_id = ?1 AND thread_id = ?4 AND state = 'queued' \
  AND compat_outstanding = 0",
         params![
@@ -1638,7 +1825,9 @@ pub(crate) fn retract_conn(
 ) -> rusqlite::Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let n = tx.execute(
-        "UPDATE codex_actions SET state = 'cancelled', queued_text = NULL, updated_at = ?3 \
+        "UPDATE codex_actions SET state = 'cancelled', queued_text = NULL, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL, updated_at = ?3 \
  WHERE action_id = ?1 AND device_id = ?2 AND state = 'queued'",
         params![action_id, device_id, now_ms],
     )?;
@@ -2378,7 +2567,11 @@ pub(crate) fn finish_manual_resume_unknown_conn(
     let receipt_json = serde_json::to_string(receipt)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let n = conn.execute(
-        "UPDATE codex_actions SET state = 'unknown', receipt_json = ?2, updated_at = ?3, compat_outstanding = 0, compat_turn_id = NULL WHERE action_id = ?1 AND state = 'reserved'",
+        "UPDATE codex_actions SET state = 'unknown', receipt_json = ?2, updated_at = ?3, \
+ compat_outstanding = 0, compat_turn_id = NULL, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL \
+ WHERE action_id = ?1 AND state = 'reserved'",
         params![receipt.action_id, receipt_json, now_ms],
     )?;
     // 复审 round 4（V2）：撤销臂定格 unknown 同为收尾（manual_resume_revoked 行已
@@ -2437,6 +2630,8 @@ pub(crate) fn tombstone_expired_terminal_conn(
     let sql = format!(
         "UPDATE codex_actions SET \
  queued_text = NULL, receipt_json = NULL, \
+ frozen_text = NULL, frozen_signature_applied = NULL, \
+ zero_write_at = NULL, zero_write_reason = NULL, \
  compat_message_id = NULL, compat_turn_id = NULL, compat_rollout_path = NULL, \
  compat_rollout_baseline = NULL, compat_wire_hash = NULL, updated_at = ?3 \
  WHERE seq IN ({SQL_TOMBSTONE_CANDIDATES})"
@@ -2633,7 +2828,7 @@ pub(crate) fn reserve_send_batch_conn(
         .collect::<Vec<_>>()
         .join("\n\n");
     for (row, text) in &members {
-        let n = tx.execute("UPDATE codex_actions SET state='reserved', route='desktop_ipc', queued_text=NULL, updated_at=?2 WHERE action_id=?1 AND state='queued'", params![row.action_id, now_ms])?;
+        let n = tx.execute("UPDATE codex_actions SET state='reserved', route='desktop_ipc', queued_text=NULL, frozen_text=queued_text, frozen_signature_applied=signature_applied, updated_at=?2 WHERE action_id=?1 AND state='queued'", params![row.action_id, now_ms])?;
         if n != 1 {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -3012,7 +3207,8 @@ mod tests {
                     assert_eq!(
                         mark_stale_reserved_unknown_conn(&c, 1000, 3000)
                             .unwrap()
-                            .len(),
+                            .action_rows()
+                            .count(),
                         1
                     );
                 } else {
@@ -3875,11 +4071,193 @@ mod tests {
         assert_eq!(row.state, ActionState::Reserved);
         assert_eq!(row.route, ControlRoute::DesktopIpc);
         assert_eq!(row.queued_text, None, "派发后清正文");
+        assert_eq!(
+            row.frozen_text.as_deref(),
+            Some("甲"),
+            "C03：reserve 同语句冻结原文（回队失败可恢复）"
+        );
+        assert!(
+            row.zero_write_at.is_none(),
+            "reserve 本身不产生零写证据（证据只来自 writer 裁决）"
+        );
         // 审计起始行落库
         let audits = super::super::write_audit::recent_conn(&c, 10);
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].action, "codex_send");
         assert_eq!(audits[0].result, "reserved");
+    }
+
+    /// C03（I3）：reserve 之后回队持久事务失败 → 进程重启：凭**持久零写证据**
+    /// 恢复原 B（原文 + 原 FIFO 位置），C 不得越队；无零写证据的 reserved 行
+    /// 保持既有 unknown 屏障语义（可能已写出，绝不自动重发）。
+    #[test]
+    fn zero_write_evidence_restores_original_item_after_restart() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        insert(&conn, "b", Some("乙原文"), 1000);
+        insert(&conn, "c", Some("丙原文"), 1001);
+        assert!(reserve_conn(&conn, "b", ControlRoute::DesktopIpc, 2000).unwrap());
+        // writer 证实零写（例如 front_budget_exhausted）；回队 UPDATE 随后失败。
+        assert!(mark_zero_write_conn(&conn, "b", "front_budget_exhausted", 2100).unwrap());
+        // 回队事务失败模拟：不执行 requeue，直接「进程消失」。
+        let reserved = get_row(&conn, "b").unwrap().unwrap();
+        assert_eq!(reserved.state, ActionState::Reserved);
+        assert_eq!(reserved.frozen_text.as_deref(), Some("乙原文"));
+        assert!(reserved.zero_write_at.is_some());
+
+        // 重启：recover_reserved 必须凭持久证据恢复 B，而不是转 unknown。
+        assert_eq!(recover_reserved_conn(&conn, 3000).unwrap(), 1);
+        let b = get_row(&conn, "b").unwrap().unwrap();
+        assert_eq!(b.state, ActionState::Queued, "B 必须恢复为待发");
+        assert_eq!(b.queued_text.as_deref(), Some("乙原文"), "原文恢复");
+        assert!(b.frozen_text.is_none(), "恢复成功后释放冻结副本");
+        assert!(b.zero_write_at.is_none(), "恢复成功后清零写证据");
+        assert!(b.receipt.is_none(), "恢复项不得携带终态回执");
+        assert_eq!(
+            next_queued_conn(&conn, THREAD, false)
+                .unwrap()
+                .unwrap()
+                .action_id,
+            "b",
+            "B 必须回到原 FIFO 队首（seq 不变），C 不得越队"
+        );
+        assert_eq!(
+            get_row(&conn, "c").unwrap().unwrap().state,
+            ActionState::Queued
+        );
+    }
+
+    /// C03（同一 Hub 运行期闭环）：超龄清扫必须把「零写恢复事务已提交」与
+    /// 「普通 unknown 收敛」分成两条结果——调度器只允许前者解除内存旧占位。
+    #[test]
+    fn stale_sweep_separates_zero_write_restore_from_unknown_convergence() {
+        let c = mem();
+        insert(&c, "restore", Some("乙"), 1000);
+        insert(&c, "blocked", Some("丙"), 1001);
+        assert!(reserve_conn(&c, "restore", ControlRoute::DesktopIpc, 1002).unwrap());
+        assert!(mark_zero_write_conn(&c, "restore", "front_budget_exhausted", 1003).unwrap());
+        assert!(reserve_conn(&c, "blocked", ControlRoute::DesktopIpc, 1004).unwrap());
+
+        let swept = mark_stale_reserved_unknown_conn(&c, 60_000, 200_000).unwrap();
+        assert_eq!(
+            swept
+                .restored
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect::<Vec<_>>(),
+            vec!["restore"],
+            "零写恢复事务提交项必须单独列出（旧占位解除的唯一持久证据）"
+        );
+        assert_eq!(
+            swept
+                .converged_unknown
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect::<Vec<_>>(),
+            vec!["blocked"],
+            "无零写证据的 reserved 只能收敛 unknown，不得冒充恢复"
+        );
+        let restored = get_row(&c, "restore").unwrap().unwrap();
+        assert_eq!(restored.state, ActionState::Queued);
+        assert!(restored.zero_write_at.is_none());
+        let blocked = get_row(&c, "blocked").unwrap().unwrap();
+        assert_eq!(blocked.state, ActionState::Unknown);
+        assert!(blocked.zero_write_at.is_none());
+    }
+
+    /// C03：**无持久零写证据**的 reserved 行（证据只在内存、进程已退出）恢复后
+    /// 仍为 unknown + 保守屏障，冻结载荷保留供人工核对，绝不自动重发。
+    #[test]
+    fn restart_without_persisted_zero_write_keeps_unknown_barrier() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::migration::migrate(&conn).unwrap();
+        insert(&conn, "b", Some("乙原文"), 1000);
+        assert!(reserve_conn(&conn, "b", ControlRoute::DesktopIpc, 2000).unwrap());
+        assert_eq!(recover_reserved_conn(&conn, 3000).unwrap(), 1);
+        let b = get_row(&conn, "b").unwrap().unwrap();
+        assert_eq!(b.state, ActionState::Unknown);
+        assert!(b.compat_outstanding, "未知结果必须保留保守屏障");
+        assert!(b.receipt.is_some());
+        assert_eq!(
+            b.frozen_text.as_deref(),
+            Some("乙原文"),
+            "未知行的冻结原文保留（人工核对证据），但不得自动回队"
+        );
+        assert_eq!(
+            next_queued_conn(&conn, THREAD, false).unwrap(),
+            None,
+            "unknown 行不得进入待发队列"
+        );
+    }
+
+    /// C03：零写证据在册但**缺冻结原文**（升级前 reserve / 数据损坏）→ 保守转
+    /// unknown + 屏障，绝不拿任何现存草稿补旧动作。
+    #[test]
+    fn zero_write_without_frozen_text_does_not_auto_restore() {
+        let c = mem();
+        insert(&c, "b", Some("乙"), 1000);
+        assert!(reserve_conn(&c, "b", ControlRoute::DesktopIpc, 2000).unwrap());
+        // 模拟升级前 reserve：无冻结副本。
+        c.execute(
+            "UPDATE codex_actions SET frozen_text = NULL WHERE action_id = 'b'",
+            [],
+        )
+        .unwrap();
+        assert!(mark_zero_write_conn(&c, "b", "front_budget_exhausted", 2100).unwrap());
+        assert_eq!(recover_reserved_conn(&c, 3000).unwrap(), 1);
+        let b = get_row(&c, "b").unwrap().unwrap();
+        assert_eq!(b.state, ActionState::Unknown);
+        assert!(b.compat_outstanding);
+        assert_eq!(b.queued_text, None);
+    }
+
+    /// C03：回队成功（requeue_after_busy）是**唯一**释放冻结载荷的持久事务——
+    /// 成功后 frozen/zero_write 列均清；CAS 失败（已离队）则原样保留。
+    #[test]
+    fn requeue_success_releases_frozen_payload_only_on_commit() {
+        let c = mem();
+        insert(&c, "b", Some("乙"), 1000);
+        assert!(reserve_conn(&c, "b", ControlRoute::DesktopIpc, 2000).unwrap());
+        assert!(mark_zero_write_conn(&c, "b", "busy_before_write", 2100).unwrap());
+        assert!(requeue_after_busy_conn(&c, "b", "乙", true, 2200).unwrap());
+        let b = get_row(&c, "b").unwrap().unwrap();
+        assert_eq!(b.state, ActionState::Queued);
+        assert_eq!(b.queued_text.as_deref(), Some("乙"));
+        assert!(b.frozen_text.is_none());
+        assert!(b.zero_write_at.is_none());
+
+        // CAS 失败（行已不在 reserved）：不返回成功，原行不受影响。
+        assert!(!requeue_after_busy_conn(&c, "b", "乙", true, 2300).unwrap());
+        assert_eq!(
+            get_row(&c, "b").unwrap().unwrap().state,
+            ActionState::Queued
+        );
+    }
+
+    /// C03：mark_zero_write 只作用于仍 reserved 的行（终态/已离队行不得被写入
+    /// 证据，避免把「已回队」误标成「零写待恢复」）。
+    #[test]
+    fn mark_zero_write_only_targets_reserved() {
+        let c = mem();
+        insert(&c, "b", Some("乙"), 1000);
+        assert!(!mark_zero_write_conn(&c, "b", "front_budget_exhausted", 1100).unwrap());
+        assert!(reserve_conn(&c, "b", ControlRoute::DesktopIpc, 2000).unwrap());
+        assert!(mark_zero_write_conn(&c, "b", "front_budget_exhausted", 2100).unwrap());
+        let receipt = ActionReceipt {
+            action_id: "b".into(),
+            delivery: Delivery::Accepted,
+            route: ControlRoute::DesktopIpc,
+            turn_id: Some("t".into()),
+            envelope_id: None,
+            reason_code: None,
+        };
+        finish_with_turn_barrier_conn(&c, &receipt, Some("t"), 2200).unwrap();
+        assert!(
+            !mark_zero_write_conn(&c, "b", "late", 2300).unwrap(),
+            "终态行不得再被标零写证据"
+        );
     }
 
     /// S2 持久暂停与一次性越队授权的账本语义：
@@ -4420,11 +4798,15 @@ mod tests {
 
         let swept = mark_stale_reserved_unknown_conn(&c, 60_000, 61_000).unwrap();
         assert_eq!(
-            swept.len(),
+            swept.action_rows().count(),
             1,
             "只收敛超龄 reserved/desktop_ipc/send：{swept:?}"
         );
-        assert_eq!(swept[0].0, "old-send");
+        assert!(
+            swept.restored.is_empty(),
+            "无零写证据不得走恢复臂：{swept:?}"
+        );
+        assert_eq!(swept.converged_unknown[0].0, "old-send");
 
         let old = get_row(&c, "old-send").unwrap().unwrap();
         assert_eq!(old.state, ActionState::Unknown);
@@ -4455,7 +4837,8 @@ mod tests {
         assert_eq!(
             mark_stale_reserved_unknown_conn(&c, 60_000, 62_000)
                 .unwrap()
-                .len(),
+                .action_rows()
+                .count(),
             0
         );
     }
@@ -5862,7 +6245,7 @@ mod tests {
         claim_write_right_conn(&c, "old-c", 65_002).unwrap();
         let swept = mark_stale_reserved_unknown_conn(&c, 60_000, 70_000).unwrap();
         assert!(
-            swept.iter().any(|(a, _)| a == "old-m"),
+            swept.action_rows().any(|(a, _)| a == "old-m"),
             "对账收尾命中（old-m）"
         );
         assert!(

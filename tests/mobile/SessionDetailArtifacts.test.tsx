@@ -12,6 +12,7 @@ import type { ProjectedArtifact, ProjectedMessage, ThreadProjection } from "@/mo
 import type { SessionFileEntry } from "@/mobile/api";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { MockIntersectionObserver } from "./intersectionObserverMock";
 
 function makeSession(over: Partial<Session> = {}): Session {
@@ -227,11 +228,15 @@ beforeEach(async () => {
     configurable: true,
     value: undefined,
   });
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）；未确认时按契约
+  // fail-closed（不建流、不拉取），本套件据此统一确认一台测试主机。
+  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 describe("SessionDetail × IPC 附件：正文链接与卡片接线", () => {
@@ -1272,7 +1277,11 @@ describe("C13 同会话 ID 切换工具隔离", () => {
     const view = render(
       <SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />
     );
-    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    // UI-3：toggle 由同一 Sheet 承接（ModeBar 不再挂载）。
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.click(within(sheet).getByTestId("session-option-toggle-mode-default"));
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(posts).toBe(1));
     view.rerender(
       <SessionDetail session={makeSession({ agentType: "claude" })} onBack={() => {}} />

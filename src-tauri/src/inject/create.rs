@@ -134,10 +134,105 @@ fn anchor_confirm_step(pending: (u32, u32), alive: bool, screen_ok: bool) -> Con
 /// 调用——新鲜度下界以本函数入口为基准，起窗与轮询之间不得插入 >1s 的耗时步骤，
 /// 否则新 TUI 自身会被误滤为陈旧实例（假超时）；若装配时序确实收不进 1s，调宽
 /// [`freshest_candidate`] 的松量（单点可调，测试同步改）。
+///
+/// **C-8**：本函数（不带 launch 标记）只用于旧调用面/实机 E2E 探针，**不提供**
+/// 「该 pid 由本次启动产生」的证明。首键前归属必须走
+/// [`find_tui_pid_attributed`]。
 pub fn find_tui_pid(
     tool: &str,
     dir: &std::path::Path,
     timeout: std::time::Duration,
+) -> Result<u32, String> {
+    find_tui_pid_inner(tool, dir, timeout, None)
+}
+
+/// 归属未证明时的失败码前缀（api.rs 据此映射 task 失败码 `attribution_unproven`）。
+pub const ATTRIBUTION_UNPROVEN_CODE: &str = "CREATE_ATTRIBUTION_UNPROVEN";
+
+/// 生产唯一可用的归属证明来源标识（与 `CreatePidAnchor.launch_attribution` 同词）。
+pub const LAUNCH_ATTRIBUTION_MARKER_ENV: &str = "launch_marker_env";
+
+/// **C-8 首键前归属**：只锚定「目标进程环境里带本次 launch 唯一标记」的 TUI。
+///
+/// 为什么目录 / 最新 PID / 同名 / 相同首句都不够：同工具同目录并发启动时，另一
+/// 个由用户（或其他实例）启动的进程同样满足这些条件；「只剩一个新 PID」也可能是
+/// 外部启动。唯一可复核的关联是**本次 spawn 写入的环境标记**随继承链进入目标
+/// 进程（S2 实测 conhost/WT 4/4 透传同通道），且外部进程无法预知该 nonce。
+///
+/// 语义：
+/// - 命中标记 → 返回 pid（首枚处置键/首句之前调用方即可据此确信归属）；
+/// - 进程环境读不到（权限 / 平台不支持 / 空环境）→ **不算证明**，继续轮询；
+/// - 超时仍无已证候选 → Err([`ATTRIBUTION_UNPROVEN_CODE`])，调用方必须保留已起
+///   窗事实、原请求与「待核对」，**不得**退回「最新 PID」猜测注入。
+///
+/// 已知边界（如实申报）：Windows Terminal 单实例接管（已有 WindowsTerminal
+/// 进程时 `wt` 把请求转交既有实例）的 env 继承链未实机验证——若标记未继承，
+/// 本函数只会超时（未证明），不会误注入；macOS 构建当前不装配本管线。
+pub fn find_tui_pid_attributed(
+    tool: &str,
+    dir: &std::path::Path,
+    timeout: std::time::Duration,
+    launch_marker: &str,
+) -> Result<u32, String> {
+    find_tui_pid_inner(tool, dir, timeout, Some(launch_marker))
+}
+
+/// 进程环境里是否携带本次 launch 标记（纯函数，可测）：
+/// - `Ok(true)` = 找到同名键且值等于 `marker`（本次启动的唯一证明）；
+/// - `Ok(false)` = 环境可读但无该键或值不同；
+/// - `Err` = 环境为空/读不到（权限、平台不支持）——**不是**证明，调用方必须继续
+///   轮询直到超时，不得降级成「最新 PID」。
+fn environ_has_launch_marker(environ: &[std::ffi::OsString], marker: &str) -> Result<bool, String> {
+    if environ.is_empty() {
+        return Err("process_environ_unreadable".to_string());
+    }
+    for entry in environ {
+        let entry = entry.to_string_lossy();
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let name_matches = if cfg!(windows) {
+            key.eq_ignore_ascii_case(crate::inject::resume::CREATE_LAUNCH_MARKER_ENV)
+        } else {
+            key == crate::inject::resume::CREATE_LAUNCH_MARKER_ENV
+        };
+        if name_matches {
+            return Ok(value == marker);
+        }
+    }
+    Ok(false)
+}
+
+fn process_launch_marker_match(process: &sysinfo::Process, marker: &str) -> Result<bool, String> {
+    environ_has_launch_marker(process.environ(), marker)
+}
+
+/// **C-8 候选过滤纯核**：`roots` = 目录/名字命中的候选根 `(pid, start_time)`，
+/// `marks` = 与之一一对应的归属复核结果。只保留「start_time 新鲜（+1s 松量）且
+/// 归属复核为 Ok(true)」的候选。
+///
+/// 关键性质（必验反例 4）：同工具同目录的**外部窗口**即使更晚就绪（start_time
+/// 更新）、同名、首句相同，只要它的环境里没有本次 launch 标记（`Ok(false)`）
+/// 或环境读不到（`Err`），就会被排除——`freshest_candidate` 之后已无它，后续
+/// 零处置键、零正文。
+fn attributed_live_roots(
+    roots: &[(u32, u64)],
+    marks: &[Result<bool, String>],
+    not_before: u64,
+) -> Vec<(u32, u64)> {
+    roots
+        .iter()
+        .zip(marks.iter())
+        .filter(|((_, st), mark)| *st + 1 >= not_before && matches!(mark, Ok(true)))
+        .map(|((pid, st), _)| (*pid, *st))
+        .collect()
+}
+
+fn find_tui_pid_inner(
+    tool: &str,
+    dir: &std::path::Path,
+    timeout: std::time::Duration,
+    launch_marker: Option<&str>,
 ) -> Result<u32, String> {
     let want = crate::monitor::cwd::normalize_cwd_for_match(&dir.to_string_lossy());
     // 时钟早于纪元（异常态）→ 0：fail-open 不过滤，仅失去防误锚保护
@@ -147,18 +242,23 @@ pub fn find_tui_pid(
         .unwrap_or(0);
     let t0 = std::time::Instant::now();
     let mut cwd_self_checked = false;
+    // 归属复核失败计数（仅诊断用：超时回执要能区分「没找到 TUI」与「找到了但
+    // 环境标记读不到/不匹配」）
+    let mut marker_unreadable = 0usize;
+    let mut marker_mismatch = 0usize;
     // 存活复核中的候选（P1-3）：Some((pid, 剩余轮数))——选中不即返，见
     // [`ANCHOR_CONFIRM_ROUNDS`] doc；复核期间不再跑发现（已锚定语义）
     let mut pending: Option<(u32, u32)> = None;
     loop {
         let mut system = sysinfo::System::new();
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing()
-                .with_cmd(sysinfo::UpdateKind::Always)
-                .with_cwd(sysinfo::UpdateKind::Always),
-        );
+        let mut refresh = sysinfo::ProcessRefreshKind::nothing()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_cwd(sysinfo::UpdateKind::Always);
+        if launch_marker.is_some() {
+            // 归属复核要求读取目标进程环境；仅带标记的调用面承担该开销。
+            refresh = refresh.with_environ(sysinfo::UpdateKind::Always);
+        }
+        system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, refresh);
         // 首轮一次性自检（C4 评审 Minor 3，resume.rs 先例）：自身进程 cwd 读不到 =
         // 刷新配置在本机失效，cwd 判据将恒假阴性——log::error 点名诊断，不改控制流
         if !cwd_self_checked {
@@ -178,11 +278,20 @@ pub fn find_tui_pid(
         }
         // 存活复核（P1-3）：上轮选中的候选先过「进程仍在 + 屏读仍非空」——蹦床
         // 自退在此暴露（进程表已无该 pid → Drop → 本轮落回重新发现，真 TUI 会以
-        // 根候选身份重新入选）；复核通过（Return）才定锚返回
+        // 根候选身份重新入选）；复核通过（Return）才定锚返回。
+        // **C-8**：带 launch 标记时，复核轮也必须**再次**确认环境标记仍在——蹦床
+        // 与真 TUI 共享控制台，环境是分清「本次启动的进程树」的判据。
         let mut confirm_kept = false;
         if let Some(p) = pending.take() {
-            let alive = system.process(sysinfo::Pid::from_u32(p.0)).is_some();
-            match anchor_confirm_step(p, alive, alive && screen_has_content(p.0)) {
+            let process = system.process(sysinfo::Pid::from_u32(p.0));
+            let alive = process.is_some();
+            let marker_ok = match (process, launch_marker) {
+                (Some(process), Some(marker)) => {
+                    matches!(process_launch_marker_match(process, marker), Ok(true))
+                }
+                _ => launch_marker.is_none(),
+            };
+            match anchor_confirm_step(p, alive, alive && marker_ok && screen_has_content(p.0)) {
                 ConfirmStep::Return(pid) => return Ok(pid),
                 ConfirmStep::Keep(pid, left) => {
                     pending = Some((pid, left));
@@ -193,7 +302,7 @@ pub fn find_tui_pid(
         }
         if !confirm_kept {
             // 收集全部判据命中者（含父 pid）→ 候选树取根（MCP 直子排除）→ 新鲜度
-            // 过滤 → 屏读内容终判（screen_has_content doc：蹦床/私有空控制台恒无画面）
+            // 过滤 → **launch 标记归属**（C-8）→ 屏读内容终判
             let mut candidates: Vec<(u32, u64, Option<u32>)> = Vec::new();
             for (pid, process) in system.processes() {
                 if let Some(cwd) = process.cwd() {
@@ -212,12 +321,35 @@ pub fn find_tui_pid(
                 }
             }
             let roots = candidate_roots(&candidates);
-            let mut live: Vec<(u32, u64)> = Vec::new();
-            for (pid, st) in &roots {
-                if *st + 1 >= not_before && screen_has_content(*pid) {
-                    live.push((*pid, *st));
+            // C-8：只保留「新鲜 + 携带本次 launch 标记（且环境可读）+ 屏非空」的根。
+            // 任一候选未通过标记复核即被排除——同目录的外部窗口即使更晚就绪、PID
+            // 更新、首句相同，也进不了 `live`，后续不会对它发任何键/正文。
+            let mut marks = Vec::with_capacity(roots.len());
+            for (pid, _start_time) in &roots {
+                let mark = match system.process(sysinfo::Pid::from_u32(*pid)).map(|process| {
+                    match launch_marker {
+                        Some(marker) => process_launch_marker_match(process, marker),
+                        // 无标记调用面（实机探针/兼容）：不做归属复核，恒通过。
+                        None => Ok(true),
+                    }
+                }) {
+                    Some(mark) => mark,
+                    None => Err("process_vanished".to_string()),
+                };
+                marks.push(mark);
+            }
+            let live = attributed_live_roots(&roots, &marks, not_before);
+            for mark in &marks {
+                match mark {
+                    Ok(true) => {}
+                    Ok(false) => marker_mismatch += 1,
+                    Err(_) => marker_unreadable += 1,
                 }
             }
+            let live: Vec<(u32, u64)> = live
+                .into_iter()
+                .filter(|(pid, _)| screen_has_content(*pid))
+                .collect();
             // 多个非空屏（同目录多实例 = 配对不确定域）取最新——freshest 复用并列
             // 裁决；选中入复核（P1-3：不即返，先存活复核 ANCHOR_CONFIRM_ROUNDS 轮）
             if let Some(pid) = freshest_candidate(&live, not_before) {
@@ -225,6 +357,18 @@ pub fn find_tui_pid(
             }
         }
         if t0.elapsed() >= timeout {
+            if launch_marker.is_some() {
+                // 码前缀写字面量：`check-error-codes.mjs` 只认字面量形态，
+                // 用 `{ATTRIBUTION_UNPROVEN_CODE}` 插值会被当成"未迁移裸串"计入棘轮。
+                // 常量本身保留——`api.rs:11885` 依赖 `starts_with(ATTRIBUTION_UNPROVEN_CODE)`。
+                // 两者必须同值（下方有测试守护）。
+                return Err(format!(
+                    "CREATE_ATTRIBUTION_UNPROVEN: 起窗后 {timeout:?} 内未发现可证明属于本次启动的 \
+                     {tool} 进程（目录 {}；环境标记不可读轮 {marker_unreadable} 次、不匹配轮 \
+                     {marker_mismatch} 次）——未注入任何按键或首句，请人工核对终端现场",
+                    dir.display()
+                ));
+            }
             return Err(format!(
                 "CREATE_WINDOW_TIMEOUT: 起窗后 {timeout:?} 内未发现 {tool} 进程（目录 {}）；\
                  若终端窗口确已弹出且进程在跑，疑似被 start_time 新鲜度过滤\
@@ -722,6 +866,97 @@ mod tests {
         assert_eq!(
             anchor_confirm_step((9, 1), true, true),
             ConfirmStep::Return(9)
+        );
+    }
+
+    /// **C-8**：launch 标记 env 复核——只有「同名键 + 同值」才算归属证明；
+    /// 无该键/值不同是「可读但不匹配」，空环境是「读不到」——后两者都不是证明。
+    #[test]
+    fn launch_marker_env_requires_matching_key_and_value() {
+        use std::ffi::OsString;
+        let key = crate::inject::resume::CREATE_LAUNCH_MARKER_ENV;
+        let env = |key: &str, value: &str| {
+            vec![
+                OsString::from("PATH=/usr/bin"),
+                OsString::from(format!("{key}={value}")),
+            ]
+        };
+        assert_eq!(
+            environ_has_launch_marker(&env(key, "nonce-a"), "nonce-a"),
+            Ok(true),
+            "同名键同值 = 本次启动的证明"
+        );
+        assert_eq!(
+            environ_has_launch_marker(&env(key, "nonce-b"), "nonce-a"),
+            Ok(false),
+            "同名键不同值 = 外部进程，不得认领"
+        );
+        assert_eq!(
+            environ_has_launch_marker(&[OsString::from("PATH=/usr/bin")], "nonce-a"),
+            Ok(false),
+            "环境可读但无标记 = 不匹配"
+        );
+        assert_eq!(
+            environ_has_launch_marker(&[], "nonce-a"),
+            Err("process_environ_unreadable".to_string()),
+            "empty environ means unreadable, not a successful mismatch"
+        );
+        // 大小写：Windows 环境变量名大小写不敏感（`GetEnvironmentStrings` 保留写入
+        // 时的 casing，外部注入可能改写大小写）；Unix 严格。
+        //
+        // 注意：`CREATE_LAUNCH_MARKER_ENV` 本身已是全大写，`to_ascii_uppercase()`
+        // 不产生任何变化，会退化成"同名同值"用例、测不到大小写语义。这里改用
+        // `to_ascii_lowercase()` 构造真正不同 casing 的键。
+        let other_case = env(&key.to_ascii_lowercase(), "nonce-a");
+        assert_eq!(
+            environ_has_launch_marker(&other_case, "nonce-a"),
+            Ok(cfg!(windows)),
+            "Windows 键名大小写不敏感、Unix 严格"
+        );
+    }
+
+    /// **C-8**：超时错误的码前缀必须与 `ATTRIBUTION_UNPROVEN_CODE` 同值。
+    ///
+    /// 错误串里写字面量（`check-error-codes.mjs` 只认字面量形态，插值会被计入
+    /// "未迁移裸串"棘轮），而 `api.rs:11885` 用 `starts_with(常量)` 分流失败码——
+    /// 两处一旦漂移，归属未证明会被误判成 `tui_not_found`。此测试锁定同值。
+    #[test]
+    fn attribution_unproven_literal_prefix_matches_const() {
+        assert_eq!(
+            ATTRIBUTION_UNPROVEN_CODE, "CREATE_ATTRIBUTION_UNPROVEN",
+            "常量值不得漂移（错误串里的字面量前缀与之同值）"
+        );
+    }
+
+    /// **C-8 必验反例 4**：同工具同目录的外部窗口更晚就绪（start_time 更大）、
+    /// 同名同首句——只要环境里没有本次 launch 标记，就必须被过滤掉；本次启动
+    /// 的进程（标记命中）才是唯一候选。
+    #[test]
+    fn attributed_live_roots_excludes_later_external_window_without_marker() {
+        let not_before = 1_000u64;
+        // (本次启动 pid=100, st=1005) / (外部窗口 pid=200, st=1_010 更晚)
+        let roots = vec![(100u32, 1_005u64), (200u32, 1_010u64)];
+        let marks = vec![Ok(true), Ok(false)];
+        assert_eq!(
+            attributed_live_roots(&roots, &marks, not_before),
+            vec![(100, 1_005)],
+            "外部窗口更新更晚也不得入选"
+        );
+        // 只有外部窗口（无标记）→ 空集 → 上层超时按 attribution_unproven 收口。
+        assert!(attributed_live_roots(&[(200, 1_010)], &[Ok(false)], not_before).is_empty());
+        // 环境读不到 = 未证明，同样排除（不得降级为「最新 PID」）。
+        assert!(attributed_live_roots(
+            &[(300, 1_020)],
+            &[Err("process_environ_unreadable".to_string())],
+            not_before
+        )
+        .is_empty());
+        // 陈旧（start_time 早于 not_before）即使标记命中也不算本次启动。
+        assert!(attributed_live_roots(&[(400, 100)], &[Ok(true)], not_before).is_empty());
+        // 无标记调用面（marks 恒 Ok(true)）保持旧选新行为。
+        assert_eq!(
+            attributed_live_roots(&roots, &[Ok(true), Ok(true)], not_before),
+            vec![(100, 1_005), (200, 1_010)]
         );
     }
 }

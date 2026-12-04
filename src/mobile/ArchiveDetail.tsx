@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronRight } from "lucide-react";
 import i18n from "@/i18n";
 import {
@@ -13,9 +21,11 @@ import {
 // 复用既有导出（勿自造）：statusLabel 状态显示名（M5 Task 7 键化后现取）/ formatRelativeTime 相对时间
 import { formatRelativeTime, statusLabel } from "./board-logic";
 import { chipLabel } from "./archive-logic";
-import { collapsedLabel, isProcessKind } from "./message-fold";
-import { formatToolArgs } from "./message-render";
-import { CopyButton } from "./CopyableTextBlock";
+// C09/UI-4：折叠资格、摘要与分页稳定身份共用 message-fold 的单一来源；
+// 正文渲染与活会话同源（Markdown/代码/工具参数），只读模式不产生文件入口。
+import { collapsedLabel, isProcessFoldable, stableMessageKeys } from "./message-fold";
+import { useMessageRenderers } from "./message-render";
+import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
 import { JUMP_SHOW_THRESHOLD_PX } from "./SessionDetail";
 import { resumeUnavailableReason, resumeUnsupportedReason } from "./resume-gate";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -24,6 +34,9 @@ import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 const ARCHIVE_PAGE_LIMIT = 200;
 /** limit 翻倍上限（与活会话 load-more 同标尺）：到达后不再提供「加载更早消息」 */
 const MAX_LIMIT = 1000;
+
+/** 归档正文没有文件面板/授权预览端点：始终用空文件集，不按路径猜可点目标。 */
+const EMPTY_FILES = new Set<string>();
 
 /** 恢复失败文案分诊（评审 Minor：归档语境哨兵引导）。哨兵串与后端 api.rs 的
  *  Err 哨兵对应（404 载荷 data.error）：no_session=活/档双未命中（归档记录可能
@@ -89,20 +102,36 @@ export default function ArchiveDetail({
   // 禁用入口，避免继续给假路径
   const [hostBlockedReason, setHostBlockedReason] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const removeOwnerRef = useRef<{ hostId: string; epoch: number } | null>(null);
+  // I6 + T01：冻结「用户看到并确认的那条记录」的完整身份（host + epoch + 工具 +
+  // 目录 + 版本 lastSeenAt）。agent_type / last_seen 都可被桌面注册路径原地 UPDATE
+  // 改变——只带 session_id（或漏版本）的删除会在「确认后、删除前」被另一工具或
+  // 同工具换版本的行替换时误删新行。
+  const removeOwnerRef = useRef<{
+    hostId: string;
+    epoch: number;
+    agentType: string;
+    projectPath: string;
+    lastSeenAt: string;
+  } | null>(null);
   // 移除失败行内反馈（终审 Finding 3：Promise 拒绝无 .catch → 按钮无反应 +
-  // unhandled rejection）；不复用 contentError/resume 状态（语义不同），下次点击清除
-  const [removeError, setRemoveError] = useState(false);
+  // unhandled rejection）；不复用 contentError/resume 状态（语义不同），下次点击清除。
+  // "gone" = 后端 deleted: 0（用户确认的版本已不在）：不得假装删除成功返回列表。
+  const [removeFailure, setRemoveFailure] = useState<"error" | "gone" | null>(null);
+  // T01：没有可确认的版本（协议缺字段）时不允许删除——不省略参数赌后端，直接禁用入口。
+  const removeVersionMissing = typeof session.lastSeenAt !== "string" || !session.lastSeenAt.trim();
   // 移回看板失败行内反馈（软归档活会话的动作）；下次点击清除
   const [unhideError, setUnhideError] = useState(false);
-  // 折叠覆盖表：seq → 强制折叠/展开（活会话同款语义；「收起」= 清空回默认折叠态）
-  const [expandedOverride, setExpandedOverride] = useState<Map<number, boolean>>(new Map());
+  // 折叠覆盖表：稳定消息键 → 强制折叠/展开（活会话同款语义；「收起」= 清空回
+  // 默认折叠态）。**不用 seq 当键**：分页重拉会整体重排 seq，同一消息换页后
+  // 拿到新 seq，覆盖表与翻页锚点都会错位到别的消息。
+  const [expandedOverride, setExpandedOverride] = useState<Map<string, boolean>>(new Map());
   // 浮动钮显隐（onScroll 驱动；阈值与活会话「跳到最新」同源）
   const [showJumpTop, setShowJumpTop] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const areaRef = useRef<HTMLDivElement>(null);
-  // 加载更早消息的滚动锚：重拉后把视图锚回原顶部消息（不把用户甩到底部）
-  const anchorSeqRef = useRef<number | null>(null);
+  // 加载更早消息的滚动锚：重拉后把视图锚回原顶部消息（不把用户甩到底部）。
+  // 存稳定键而非 seq：limit 翻倍重编号后 seq 指向的是另一条消息。
+  const anchorKeyRef = useRef<string | null>(null);
   // 归档内阅读位置：窄屏返回列表时详情只隐藏不卸载，重新打开同一条时还原消息区滚动
   const areaScrollTopRef = useRef<number | null>(null);
   const wasActiveRef = useRef(active);
@@ -131,10 +160,30 @@ export default function ArchiveDetail({
   // 经 board-logic.statusLabel 渲染期现取 i18n，中英随语言切换）
   const lastStatusLabel = statusLabel(session.lastStatus);
 
+  // 归档与活会话共用阅读字号：只读页也按同一偏好缩放正文/代码/工具参数。
+  const remotePreferences = useSyncExternalStore(
+    subscribeRemotePreferences,
+    currentRemotePreferences,
+    currentRemotePreferences
+  );
+  const fontScale = remotePreferences.fontScale;
+  // 正文渲染与活会话同源（Markdown / 代码块 / 工具参数 / 计划卡）；只读模式把
+  // 文件与文档目标降级为可见文本——归档没有授权预览端点，不冒充可点链接。
+  const openArchiveFile = useCallback(() => undefined, []);
+  const { renderBody } = useMessageRenderers({
+    openFile: openArchiveFile,
+    files: EMPTY_FILES,
+    // 相对文档链接以归档记录的会话目录为基准解析（只读展示仍保留完整候选路径，
+    // 供 T09 授权宿主预览接线时复用同一地址表示；不读取文件）。
+    projectPath: session.projectPath,
+    readOnly: true,
+  });
+
   useLayoutEffect(() => {
     setMessages(null);
     setContentError(false);
     setTruncated(false);
+    setExpandedOverride(new Map());
   }, [hostId, session.sessionId, session.agentType]);
 
   useEffect(() => {
@@ -155,6 +204,13 @@ export default function ArchiveDetail({
     };
   }, [session.agentType, session.sessionId, limit, hostId]);
 
+  // 消息稳定身份（C09/UI-4）：seq 每页重编号，不能当身份；键 = 内容指纹 +
+  // 从尾部数的同指纹序号（见 message-fold.stableMessageKeys）。
+  const messageKeys = useMemo(
+    () => (messages === null ? [] : stableMessageKeys(messages)),
+    [messages]
+  );
+
   // 加载更早消息（活会话同款）：limit 翻倍整页重拉，锚定原顶部消息不甩屏
   const hasLoadMore =
     messages !== null &&
@@ -163,61 +219,56 @@ export default function ArchiveDetail({
     limit < MAX_LIMIT;
 
   const loadMore = useCallback(() => {
-    const first = messages?.[0];
-    anchorSeqRef.current = first ? first.seq : null;
+    // 锚 = 当前窗口第一条的稳定键；新页（更大 limit）里它仍是同一条内容。
+    anchorKeyRef.current = messageKeys[0] ?? null;
     setLimit((l) => Math.min(l * 2, MAX_LIMIT));
-  }, [messages]);
+  }, [messageKeys]);
 
-  // 折叠判定（活会话总结模式同款，归档恒总结模式）：过程消息可折叠；
-  // assistant 只直显最后一条总结（更早 assistant 折叠）
-  const lastAssistantSeq = useMemo(() => {
-    if (messages === null) return null;
-    let last: number | null = null;
-    for (const m of messages) {
-      if (m.kind === "assistant") last = m.seq;
-    }
-    return last;
-  }, [messages]);
-
-  const isToggleable = useCallback(
-    (m: SessionMessage) =>
-      isProcessKind(m.kind) || (m.kind === "assistant" && m.seq !== lastAssistantSeq),
-    [lastAssistantSeq]
-  );
+  // 折叠判定（C09/UI-4 共用逐工具规则）：只有明确的过程类别可折叠。助手正文
+  // （含更早回合的最终答复与无法归属的正文）一律直显——不再用「最后一条
+  // assistant」猜回合终稿，归档打开时不会把实际答复藏起来。
+  const isToggleable = useCallback((m: SessionMessage) => isProcessFoldable(m), []);
 
   const isCollapsed = useCallback(
-    (m: SessionMessage) => {
-      const forced = expandedOverride.get(m.seq);
+    (key: string, m: SessionMessage) => {
+      const forced = expandedOverride.get(key);
       return forced !== undefined ? forced : isToggleable(m);
     },
     [expandedOverride, isToggleable]
   );
 
   const toggleCollapsed = useCallback(
-    (m: SessionMessage) => {
+    (key: string, m: SessionMessage) => {
       setExpandedOverride((prev) => {
         const next = new Map(prev);
-        next.set(m.seq, !isCollapsed(m));
+        next.set(key, !isCollapsed(key, m));
         return next;
       });
     },
     [isCollapsed]
   );
 
-  const toggleableMessages = useMemo(
-    () => (messages !== null ? messages.filter((m) => isToggleable(m)) : []),
-    [messages, isToggleable]
+  const toggleableEntries = useMemo(
+    () =>
+      messages === null
+        ? []
+        : messages
+            .map((message, index) => ({ message, key: messageKeys[index] ?? `seq-${message.seq}` }))
+            .filter(({ message }) => isToggleable(message)),
+    [messages, messageKeys, isToggleable]
   );
-  const collapsedCount = toggleableMessages.filter((m) => isCollapsed(m)).length;
+  const collapsedCount = toggleableEntries.filter(({ key, message }) =>
+    isCollapsed(key, message)
+  ).length;
 
   const expandAll = useCallback(() => {
     setExpandedOverride((prev) => {
       const next = new Map(prev);
       // 覆盖表值语义 = 强制折叠与否（false = 强制展开，见 isCollapsed）
-      for (const m of toggleableMessages) next.set(m.seq, false);
+      for (const { key } of toggleableEntries) next.set(key, false);
       return next;
     });
-  }, [toggleableMessages]);
+  }, [toggleableEntries]);
 
   const collapseAll = useCallback(() => setExpandedOverride(new Map()), []);
 
@@ -263,9 +314,12 @@ export default function ArchiveDetail({
   useEffect(() => {
     const el = areaRef.current;
     if (messages === null || el === null) return;
-    if (anchorSeqRef.current !== null) {
-      const target = el.querySelector(`[data-testid="msg-${anchorSeqRef.current}"]`);
-      anchorSeqRef.current = null;
+    if (anchorKeyRef.current !== null) {
+      const anchorKey = anchorKeyRef.current;
+      const target = el.querySelector<HTMLElement>(
+        `[data-msg-key="${anchorKey.replace(/["\\]/g, "\\$&")}"]`
+      );
+      anchorKeyRef.current = null;
       if (target) {
         target.scrollIntoView({ block: "start" });
         return;
@@ -365,7 +419,7 @@ export default function ArchiveDetail({
 
       {/* 折叠提示行（活会话 Bug 8 同款）：有可折叠内容即出现（不看当前折叠数——
           全部展开后「收起」仍要可达），计数如实显示 */}
-      {toggleableMessages.length > 0 && (
+      {toggleableEntries.length > 0 && (
         <div
           data-testid="archive-fold-banner"
           className="mt-2 flex shrink-0 items-center justify-between rounded-lg bg-[var(--cbg)] px-3 py-1.5 text-xs text-[var(--mut)]"
@@ -393,11 +447,13 @@ export default function ArchiveDetail({
       )}
 
       {/* 消息滚动区（活会话 MessageScrollArea 同款形态）：wrapper 持 relative，
-          浮动按钮放 wrapper 才不随内容滚走 */}
+          浮动按钮放 wrapper 才不随内容滚走。data-font-scale 与活会话同一阅读
+          作用域：正文/代码/工具参数随远程设置字号缩放。 */}
       <div className="relative mt-2 min-h-0 flex-1">
         <div
           ref={areaRef}
           data-testid="message-area"
+          data-font-scale={fontScale}
           className="h-full overflow-y-auto pr-1"
           onScroll={handleAreaScroll}
         >
@@ -428,67 +484,51 @@ export default function ArchiveDetail({
             </button>
           )}
           <ul className="flex flex-col gap-2 pb-2">
-            {messages?.map((m) => {
+            {messages?.map((m, index) => {
+              const key = messageKeys[index] ?? `seq-${m.seq}`;
               const toggleable = isToggleable(m);
-              const collapsed = isCollapsed(m);
-              // C14：归档展开与实时详情同源——独立 toolArgs 结构化呈现 + 复制原文。
-              const toolArgsView =
-                !collapsed && m.kind === "tool-call" && m.toolArgs
-                  ? formatToolArgs(m.toolArgs)
-                  : null;
+              const collapsed = isCollapsed(key, m);
+              const isUser = m.kind === "user";
               return (
                 <li
-                  key={m.seq}
+                  key={key}
+                  // data-testid 仍按当前页 seq 命名（阅读/取证便利）；**身份**一律是
+                  // data-msg-key（分页重编号后锚点与展开态都认它）。
                   data-testid={`msg-${m.seq}`}
+                  data-msg-key={key}
                   data-kind={m.kind}
-                  className="rounded-lg bg-[var(--cbg)] px-3 py-2 text-sm"
+                  className={
+                    isUser
+                      ? "relative flex flex-col items-end"
+                      : "relative flex flex-col items-start"
+                  }
                 >
                   {toggleable ? (
-                    <>
+                    // UI-4：过程折叠保留四圆角容器；边界/焦点与活会话逐工具折叠同源。
+                    <div data-testid={`archive-fold-entry-${m.seq}`} className="fold-entry w-full">
                       <button
                         type="button"
                         data-testid={`msg-${m.seq}-toggle`}
                         aria-expanded={!collapsed}
-                        onClick={() => toggleCollapsed(m)}
-                        className="-mx-1 flex w-[calc(100%+8px)] items-center gap-1 rounded-lg px-1 py-0.5 text-left text-xs text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
+                        onClick={() => toggleCollapsed(key, m)}
+                        className="fold-toggle text-xs"
                       >
                         {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <span className="truncate">{collapsedLabel(m)}</span>
                       </button>
                       {!collapsed && (
-                        <div className="mt-1">
-                          {m.content !== "" && (
-                            <div className="break-words whitespace-pre-wrap">{m.content}</div>
-                          )}
-                          {toolArgsView !== null && (
-                            <div
-                              data-testid={`archive-tool-args-${m.seq}`}
-                              data-format={toolArgsView.format}
-                              className="mt-1 rounded-lg bg-[var(--cbg)] p-2 text-xs"
-                            >
-                              <div className="mb-1 flex items-center justify-between gap-2">
-                                <span className="text-[10px] tracking-wide text-[var(--mut)] uppercase">
-                                  {i18n.t("mobile.msgRender.toolArgsLabel")}
-                                </span>
-                                <CopyButton
-                                  text={toolArgsView.original}
-                                  label={i18n.t("mobile.msgRender.copyToolArgs")}
-                                  showOriginalOnFailure
-                                />
-                              </div>
-                              <pre className="font-mono break-words whitespace-pre-wrap">
-                                {toolArgsView.display}
-                              </pre>
-                            </div>
-                          )}
+                        <div className="mt-1" data-msg-body={m.seq}>
+                          {renderBody(m)}
                         </div>
                       )}
-                    </>
-                  ) : (
-                    <div className="break-words whitespace-pre-wrap">
-                      <span className="mr-2 text-xs text-[var(--mut)]">{m.role}</span>
-                      {m.content}
                     </div>
+                  ) : isUser ? (
+                    // 用户短消息：浅底四圆角；助手/计划/未知正文平铺（透明、无描边）。
+                    <div className="max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2 text-sm text-[var(--tx)]">
+                      {renderBody(m)}
+                    </div>
+                  ) : (
+                    <div className="w-full px-0 py-0 text-sm text-[var(--tx)]">{renderBody(m)}</div>
                   )}
                 </li>
               );
@@ -635,19 +675,34 @@ export default function ArchiveDetail({
                 data-testid="archive-remove-confirm"
                 className="flex-1 rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-600"
                 onClick={() => {
-                  setRemoveError(false);
+                  setRemoveFailure(null);
                   const owner = removeOwnerRef.current;
                   if (!owner || !isPairingEpochCurrent(owner.epoch) || owner.hostId !== hostId)
                     return;
+                  // T01：冻结的版本缺失（协议缺字段）→ 零请求，如实提示（不赌后端）
+                  if (owner.lastSeenAt.trim() === "") {
+                    setRemoveFailure("gone");
+                    return;
+                  }
                   const epochAtStart = owner.epoch;
-                  deleteArchivedSession(session.sessionId, owner.hostId)
-                    .then(() => {
+                  deleteArchivedSession(session.sessionId, owner.hostId, {
+                    agentType: owner.agentType,
+                    projectPath: owner.projectPath,
+                    lastSeenAt: owner.lastSeenAt,
+                  })
+                    .then((deleted) => {
                       if (!isPairingEpochCurrent(epochAtStart)) return;
+                      // T01：deleted: 0 = 用户确认的版本已不在（被替换/移除）——
+                      // 不得假装删除成功返回列表，如实提示并留在详情页。
+                      if (typeof deleted !== "number" || deleted < 1) {
+                        setRemoveFailure("gone");
+                        return;
+                      }
                       onArchiveChanged?.(epochAtStart);
                       onBack();
                     })
                     .catch(() => {
-                      if (isPairingEpochCurrent(epochAtStart)) setRemoveError(true);
+                      if (isPairingEpochCurrent(epochAtStart)) setRemoveFailure("error");
                     });
                 }}
               >
@@ -665,18 +720,38 @@ export default function ArchiveDetail({
             <button
               type="button"
               data-testid="archive-remove"
-              className="w-full rounded-lg border border-red-300 px-3 py-2 text-sm text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/40"
+              disabled={removeVersionMissing}
+              title={removeVersionMissing ? i18n.t("mobile.archive.gone") : undefined}
+              className="w-full rounded-lg border border-red-300 px-3 py-2 text-sm text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:hover:bg-red-950/40"
               onClick={() => {
-                removeOwnerRef.current = { hostId: hostId ?? "", epoch: currentPairingEpoch() };
+                setRemoveFailure(null);
+                removeOwnerRef.current = {
+                  hostId: hostId ?? "",
+                  epoch: currentPairingEpoch(),
+                  agentType: session.agentType,
+                  projectPath: session.projectPath,
+                  // 原文透传：不做格式转换/trim，后端按同一文本比对版本
+                  lastSeenAt: typeof session.lastSeenAt === "string" ? session.lastSeenAt : "",
+                };
                 setConfirmRemove(true);
               }}
             >
               {i18n.t("mobile.archive.remove")}
             </button>
           )}
-          {removeError && (
+          {removeFailure !== null && (
             <p data-testid="archive-remove-error" className="mt-1 text-center text-xs text-red-600">
-              {i18n.t("mobile.archive.manageError")}
+              {i18n.t(
+                removeFailure === "gone" ? "mobile.archive.gone" : "mobile.archive.manageError"
+              )}
+            </p>
+          )}
+          {removeVersionMissing && (
+            <p
+              data-testid="archive-remove-version-missing"
+              className="mt-1 text-center text-xs text-[var(--mut)]"
+            >
+              {i18n.t("mobile.archive.gone")}
             </p>
           )}
         </div>

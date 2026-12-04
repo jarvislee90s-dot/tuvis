@@ -11,11 +11,12 @@
 // - backToList=false 的直达链接目标不按文件表判死；
 // - previewInitialized 语义与「快照+写回」成对 props 守卫。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createElement, useCallback, useSyncExternalStore } from "react";
+import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import SessionDetail from "@/mobile/SessionDetail";
 import {
+  bindWorkspaceSend,
   createWorkspaceState,
   createWorkspaceStore,
   workspaceKey,
@@ -401,6 +402,10 @@ function WorkspaceBoundDetail({
     (submittedVersion: number) => store.clearDraftIfVersion(workspaceId, submittedVersion),
     [store, workspaceId]
   );
+  // T05：生产形态 = 完整外部绑定（草稿四件套 + 附件写入口 + 未决写回 + 发送绑定）。
+  // 只传草稿四件套现在会被判为「外部绑定不完整」→ 只读禁发（Blocker 2），那不再是
+  // 本文件要覆盖的 F04 迟回执/清稿路径。
+  const binding = useMemo(() => bindWorkspaceSend(store, workspaceId), [store, workspaceId]);
   return createElement(SessionDetail, {
     session,
     onBack: () => {},
@@ -409,6 +414,13 @@ function WorkspaceBoundDetail({
     onWorkspaceChange: updateWorkspace,
     onDraftChange: setDraft,
     onClearSubmittedDraft: clearSubmittedDraft,
+    onAttachmentsChange: (value: Parameters<WorkspaceStore["setAttachments"]>[1]) =>
+      store.setAttachments(workspaceId, value),
+    onClearSubmittedAttachments: (ids: readonly string[]) =>
+      store.clearSubmittedAttachments(workspaceId, ids),
+    onPendingSendChange: (pending: Parameters<WorkspaceStore["setPendingSend"]>[1]) =>
+      store.setPendingSend(workspaceId, pending),
+    workspaceSendBinding: binding,
   });
 }
 

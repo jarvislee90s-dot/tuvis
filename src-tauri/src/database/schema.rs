@@ -282,6 +282,17 @@ pub fn init(conn: &Connection) {
             -- 签名开关的登记时冻结值（1 = 正文已带 `[mobile 花名]` 签名）。
             -- NULL = 本列上线前登记的旧行：按升级前语义（恒带签名）派发。
             signature_applied       INTEGER,
+            -- C03（2026-12-03）：reserve 时把 queued_text/签名事实**原值拷贝**到冻结列
+            -- （queued_text 仍在派发时清零，保持既有视图语义）。reserve 之后若「零写
+            -- 回队」持久事务失败/进程退出，原文与签名事实仍可从本列恢复；仅成功的
+            -- 持久事务（回队成 queued）才清空。旧行 NULL = 升级前 reserve、无冻结副本。
+            frozen_text             TEXT,
+            frozen_signature_applied INTEGER,
+            -- C03：零写证据（writer 已证实首字节前退出）。非 NULL = 本次派发确证零写、
+            -- 原载荷须回队；重启恢复只认这份**持久证据**才自动恢复待发。仅在回队成功
+            -- 或转 unknown 的终态收尾时清除；缺冻结原文时保守转 unknown（屏障保留）。
+            zero_write_at           INTEGER,
+            zero_write_reason       TEXT,
             -- C02（R05 残留收口）：优先处理「停止尝试」的持久占有状态机。占有在
             -- **首次可能写出 interrupt 之前** CAS 落库（claim），覆盖「writer 已接收/
             -- 写出帧后 handler 被取消/服务退出」的事后记录盲窗——同 actionId 重放读到

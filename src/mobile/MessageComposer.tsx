@@ -42,16 +42,14 @@
 //   审批对话框里更可能被读成选项（kimi 误批准实锤）。本组件挂载/状态跃迁时探测两类
 //   卡片的在场（与两张卡自己拉的是同两个端点），在场则按**四态**分流：
 //   - **`questionFreeText`（问答在场 + answerable + 单题 + 非多选 + 工具已验）** →
-//     placeholder 承诺**真发送**语义；发送**转向**卡内同一条 freeText 出口
-//     （`sessionQuestionAnswer(action="freeText")`，端点自 T5 起存在）——不再是
-//     拦截（§2.4 裁3「三个入口，同一个作答序列出口」；丁T3 原实现因序列未定案而
-//     拦截，T5 定案后由本批合并前复评收口）。成功后与 delivered 同口径清空输入框；
+//     **不再作为第二个作答入口**：问答卡是唯一可操作表单（UI-3，设计 §9.1
+//     「审批和提问沿原待办只挂一份可操作表单」）。普通 composer 只说明去问答案卡
+//     作答、保留草稿，发送主位禁用且零问答/正文 POST；
 //   - **`questionBlocked`（未验工具 / 多题 / 多选）** → 拦截（不假装能发：
 //     未验不出键；多题只读卡 §2.3；多选屏自由作答行判据不匹配，后端恒 409）；
 //   - **审批卡 / 计划待确认在场（`approve`）** → 拦截 + 「终端等待审批，请用卡片按钮」；
 //   - **`none`** → 原 `sessionSend` 路径不变。
-//   **转向路径不带附件标记行**（自由作答是「回答」不是「消息」，走字符通道、无
-//   `[mobile]` 签名）；带附件时**拦截**而不是静默丢（静默丢用户内容是坏体验）。
+//   四态都只影响「本输入框能否发送」；任何在场卡片的作答/审批动作只在卡片上发生。
 //   **发送时刻再探一次**（快照可能陈旧：挂载后对话框才出现）——探针本身是前端
 //   尽力而为的第二道闸，**权威守卫**在后端注入时刻的屏读（接入①覆盖控制类；
 //   普通消息的屏读守卫不在本任务范围，见未覆盖面申报）。
@@ -91,8 +89,7 @@ import {
   fetchSessionQuestion,
   queueJump,
   queueRetract,
-  questionAnswerErrorCopy,
-  sessionQuestionAnswer,
+  resolveSessionTargetIdentity,
   sessionSend,
   uploadAttachment,
   type ChannelInfo,
@@ -129,6 +126,8 @@ import { previewBody, stripMobileSignature } from "./messagePreview";
 import { reportIssue, reportIssueSummary, type ReportIssueRef } from "@/lib/reportIssue";
 // T08：会话选项槽（终端来源：fetchSessionMode / sessionModeSwitch，仅改选项）
 import { TerminalSessionOptions } from "./SessionOptions";
+// UI-3：输入区共享状态区（详情与两套 composer 同一结构化呈现/去重/收拢）
+import InputStatusArea, { type InputStatusEntry } from "./input-status";
 // T11：共享发送／终止主位（视觉与结构单点；发送/终止门仍由本组件提供）
 import ComposerPrimaryAction, {
   derivePrimaryAction,
@@ -137,6 +136,7 @@ import ComposerPrimaryAction, {
 import type { SessionStatus } from "@/types/session";
 import { untrackedSendScope } from "./workspace-state";
 import type {
+  PersistentSuccessorIdentity,
   WorkspacePendingSend,
   WorkspaceSendBinding,
   WorkspaceSendOutcome,
@@ -166,6 +166,10 @@ interface MessageComposerProps {
   attachments?: PendingAttachment[];
   /** C07：附件批次版本（store 每次实际变化 +1；用于重挂时归一 uploading）。 */
   attachmentVersion?: number;
+  /** **C07 / I9：附件区只读**（外部批次非空但缺写入口 → 无法在送达后按批次
+   *  清理，复用会重复携带）。只读时禁新增/删除/粘贴/拖放，并禁发；已有批次
+   *  照常显示。 */
+  attachmentsReadOnly?: boolean;
   onAttachmentsChange?: (
     value: PendingAttachment[] | ((prev: PendingAttachment[]) => PendingAttachment[])
   ) => void;
@@ -395,34 +399,25 @@ const PREVIEW_MAX_CHARS = 12;
  *    **且** `freeText === true`（E4-E6 起四家定案，见 api.ts 的 `QuestionInfoView.freeText`）
  *    **且** `questions.length === 1`（多题只读卡，§2.3）**且** `!multiSelect`
  *    （多选屏的自由作答行带勾选框，判据不匹配 → 后端恒 409，见
- *    `question::free_text_shape_supported`）。composer 发送**转向**
- *    `sessionQuestionAnswer(action="freeText")`——与卡内输入框**同一条出口**。
+ *    `question::free_text_shape_supported`）。**UI-3 起 composer 不再转向
+ *    `sessionQuestionAnswer`**：问答卡是唯一可操作表单，本框只说明去处并禁用发送。
  *  - `questionBlocked`：问答在场但**不能**走自由作答（工具未验 / 多题 / 多选）。
  *    **拦截**（不假装能发，引导去终端或卡片按钮）。
  *  - `none`：都不在场（或探针不可用）。原 `sessionSend` 路径。
  */
 type TerminalCardPresence = "none" | "questionFreeText" | "questionBlocked" | "approve";
 
-/** 分流文案（丁T3 §2.4 裁3；丁T6 复评按四态改写）：
- *  - 问答在场**可自由作答**：placeholder 承诺**真发送**（发送即调 freeText 端点）；
- *  - 问答在场但不可自由作答（未验工具 / 多题 / 多选）：不承诺——引导终端；
+/** 分流文案（丁T3 §2.4 裁3；UI-3 改写为「单一可操作表单」）：
+ *  - 问答在场（无论能否自由作答）：本框都不是作答入口——placeholder 与状态条
+ *    说明去问答卡作答、草稿保留；零问答/正文 POST；
  *  - 审批在场：裁3 的安全面——此类对话框**没有自由作答语义**，放行=误触选项
  *    （kimi 误批准实锤），故拦截并指路卡片按钮。
- *
- *  **成功回执不另编文案**：转向 freeText 成功后复用本组件既有的 receipt 词汇
- *  （`delivered` / `submitted`），按端点自带的 `verified` 三态分派——语义见
- *  `SessionQuestionAnswerResult.verified`（true=屏读到终态锚 / false=读到屏但未见锚
- *  / null=读屏不可用；**后两者都不是失败，是「未确认」**）。 */
+ */
 const QUESTION_FREETEXT_PLACEHOLDER = "mobile.composer.questionFreePlaceholder";
 const QUESTION_BLOCKED_RECEIPT = "mobile.composer.questionBlockedReceipt";
 const APPROVE_PRESENT_RECEIPT = "mobile.composer.approvePresent";
-
-/** 附件与「作为回答发送」的冲突拦截（丁T6 复评的用户裁决：**拦截而不是静默丢**）。
- *  理由：自由作答是「回答」不是「消息」——后端 freeText 走**字符通道**（不带签名、
- *  也不带附件标记行），卡内输入框同样没有附件入口。若 composer 带着附件转向
- *  freeText，那些附件**必然被静默丢弃**（用户以为发出去了，agent 看不到路径）——
- *  静默丢用户内容是坏体验（本仓「回执如实」纪律的同一面）。故拦截并说清去处。 */
-const FREETEXT_WITH_ATTACHMENT_RECEIPT = "mobile.composer.freetextWithAttachment";
+/** 问答待答时普通 composer 的去处说明（草稿保留，不发送）。 */
+const QUESTION_REDIRECT_RECEIPT = "mobile.composer.questionRedirect";
 
 /** 队列条目预览（D8）：剥尾部 [mobile …] 签名 → 附件标记替换 [附件] → 截前 12 字符
  *  （不足则全显）。仅用于展示；「修改」放回正文只剥签名、保留附件标记行。
@@ -577,6 +572,7 @@ export default function MessageComposer({
   attachments: sharedAttachments,
   attachmentVersion = 0,
   onAttachmentsChange,
+  attachmentsReadOnly = false,
   onClearSubmittedAttachments,
   pendingSend,
   sendOutcome,
@@ -654,6 +650,11 @@ export default function MessageComposer({
   const [sending, setSending] = useState(false);
   // 插队/撤回进行中（与发送互斥，防连点）
   const [busy, setBusy] = useState(false);
+  /** **C-5**：持久发送槽的可解释结果（存储不可用/配额/被另一动作占用）。
+   *  出现即表示「本次未发送、草稿已保留」。 */
+  const [sendSlotNotice, setSendSlotNotice] = useState<
+    "storage_unavailable" | "storage_quota" | "storage_failed" | "slot_busy" | null
+  >(null);
   /** F03：运行中「立即发送」的打断确认目标（null = 无待确认）。
    *  只有 running（processing/thinking/compacting）才置位；取消即清空、零请求。 */
   const [jumpConfirmItem, setJumpConfirmItem] = useState<QueueItemView | null>(null);
@@ -815,6 +816,22 @@ export default function MessageComposer({
       };
     });
   }, [pendingSend, sendOutcome, workspaceSendBinding]);
+
+  /**
+   * **C-5：挂载时从持久槽恢复未决动作**（刷新/新标签/旧页恢复）。
+   *
+   * 刷新后新实例的内存里没有任何未决痕迹，若不恢复就会把「可能已写出」的
+   * 原动作当成不存在，再点即第二条 POST。这里只恢复仍属当前配对代际的记录，
+   * 并以 `unknown` 进入只读核对——绝不自动重投。
+   */
+  const hydratedRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!workspaceSendBinding) return;
+    const scopeKey = `${session.id}|${currentPairingEpoch()}`;
+    if (hydratedRef.current === scopeKey) return;
+    hydratedRef.current = scopeKey;
+    workspaceSendBinding.hydratePendingSend();
+  }, [workspaceSendBinding, session.id]);
 
   // C07 修复（复审 blocker）：普通发送入口必须读取**会话工作区**的未决身份，
   // 不能在组件 ref 释放后凭原稿重新分配 actionId 并覆盖核对记录。用 ref 镜像
@@ -1424,6 +1441,10 @@ export default function MessageComposer({
     }
   }, [lastReportRef, session.id]);
 
+  /** **T05**：异步持久认领在途时同步占住本页发送位（React 状态在同一 tick 内
+   *  读不到新值，两次点击会并发进入认领）。 */
+  const claimOwnedRef = useRef(false);
+
   const handleSend = useCallback(
     async (options?: {
       supersedePending?: boolean;
@@ -1435,6 +1456,10 @@ export default function MessageComposer({
         !body ||
         sending ||
         busy ||
+        // **T05 / Blocker 2**：外部绑定不完整（partial）时禁止一切写入口——
+        // 恢复面板的「重试/人工继续」也走本函数，必须在最上游统一拒绝。
+        attachmentsReadOnly ||
+        claimOwnedRef.current ||
         (untrackedScope.unknown?.pairingEpoch === currentPairingEpoch() &&
           untrackedScope.unknown.sessionId === session.id) ||
         sendInfo === null ||
@@ -1527,28 +1552,57 @@ export default function MessageComposer({
           phase: "in_flight",
           resumedFrom: options?.predecessorActionId ?? null,
           payload: fullText,
+          // **T05**：认领槽绑定**与首次写边界同一个**冻结主机身份（`frozenHostId`
+          // 与 send 请求的 expectedHostId 同源）。独立渲染/合成键才退回键里的
+          // 主机分区段；绝不把整个 scope 当 hostId。
+          target: {
+            hostId:
+              frozenHostId !== ""
+                ? frozenHostId
+                : workspaceSendBinding?.hostPartition !== undefined &&
+                    workspaceSendBinding.hostPartition !== ""
+                  ? workspaceSendBinding.hostPartition
+                  : null,
+            sessionId: session.id,
+            generation: null,
+          },
           draftVersion: submittedDraftVersion,
           attachmentIds: submittedAttachmentIds,
           createdAt: Date.now(),
         };
         if (workspaceSendBinding) {
-          const replaced =
-            options?.predecessorActionId !== undefined &&
-            workspaceSendBinding.replace(pairingEpochAtStart, options.predecessorActionId, pending);
-          const started =
-            replaced ||
-            (options?.predecessorActionId === undefined
-              ? workspaceSendBinding.begin(pending)
-              : options.allowSettledRetry === true &&
-                workspaceSendBinding.beginAfterNotSent(
-                  pairingEpochAtStart,
-                  options.predecessorActionId,
-                  pending
-                ));
-          if (!started) {
+          // **C-5 / T05**：首次 POST 之前必须拿到跨页面持久写权（直发与入队共用
+          // 同一目标槽）。存储不可用/已被占用时**零 POST**，草稿与附件原样保留。
+          // 认领窗口同步占位：同页另一个入口不得并发认领。
+          if (claimOwnedRef.current) return;
+          claimOwnedRef.current = true;
+          let claimResult;
+          try {
+            claimResult = await workspaceSendBinding.claimPersistent(
+              pending,
+              options?.predecessorActionId === undefined
+                ? undefined
+                : options.allowSettledRetry === true
+                  ? {
+                      kind: "retry",
+                      predecessorActionId: options.predecessorActionId,
+                      allowSettledRetry: true,
+                    }
+                  : { kind: "replace", predecessorActionId: options.predecessorActionId }
+            );
+          } finally {
+            claimOwnedRef.current = false;
+          }
+          if (claimResult.kind !== "ok") {
             setSending(false);
+            if (claimResult.kind === "rejected") {
+              setSendSlotNotice(claimResult.error);
+            } else {
+              setSendSlotNotice("slot_busy");
+            }
             return;
           }
+          setSendSlotNotice(null);
         } else {
           onPendingSendChange?.(pending);
         }
@@ -1562,8 +1616,13 @@ export default function MessageComposer({
         workspaceSendBinding.owns(pairingEpochAtStart, actionId);
       const settleOwned = (outcome: "confirmed" | "not_sent"): boolean => {
         if (actionId === undefined) return true;
-        if (workspaceSendBinding)
-          return workspaceSendBinding.settle(pairingEpochAtStart, actionId, outcome);
+        if (workspaceSendBinding) {
+          const settled = workspaceSendBinding.settle(pairingEpochAtStart, actionId, outcome);
+          // **C-5**：内存结算成功才释放持久槽（失败说明归属已变，不能误释放）。
+          if (settled)
+            void workspaceSendBinding.releasePersistent(pairingEpochAtStart, actionId, outcome);
+          return settled;
+        }
         onPendingSendChange?.(null);
         return true;
       };
@@ -1647,70 +1706,11 @@ export default function MessageComposer({
           return;
         }
         if (presence === "questionFreeText") {
-          // 附件不能随「回答」发送：freeText 走字符通道（不带附件标记行），卡内输入框
-          // 也没有附件入口——带了附件转向 freeText 必然**静默丢弃**它们（用户以为发
-          // 出去了）。故拦截而不是忽略（理由见常量注）。
-          if (attachments.length > 0) {
-            if (!settleOwned("not_sent")) return;
-            setReceipt({ kind: "blocked", message: FREETEXT_WITH_ATTACHMENT_RECEIPT });
-            return;
-          }
-          // 转向自由作答：**不带附件标记行**（自由作答是「回答」不是「消息」——
-          // 后端归一后走字符通道，不带 [mobile] 签名，见 api.ts 的
-          // `sessionQuestionAnswer` 注释）。
-          //
-          // **非 2xx 分诊在本臂内单独处理**（不复用外层 catch）：问答端点的错误码在
-          // `data.error`（`no_question`/`multi_questions`/`tool_readonly`/`bad_index`），
-          // 而 `/session-send` 的失败细节在 `data.reason`——两个端点的载荷字段**不同**
-          // （丁T6 复评核出：曾用同一段 `reason` 读取，问答 409 会显示成
-          // 「session-question/answer 409」这种对用户无意义的串）。文案走
-          // [`questionAnswerErrorCopy`]（与卡内**同一函数**，两入口不漂移）。
-          let res: Awaited<ReturnType<typeof sessionQuestionAnswer>>;
-          try {
-            // F05：真正写请求前的最后一道配对门（探针之后可能已换主机）
-            if (stalePairing()) return;
-            res = await sessionQuestionAnswer(session.id, "freeText", undefined, text);
-          } catch (err) {
-            if (stalePairing()) return;
-            setReceipt({
-              kind: "failed",
-              error: err instanceof ApiError ? questionAnswerErrorCopy(err) : String(err),
-            });
-            return;
-          }
-          // R7：应答返回同为异步边界——迟到结果先核归属（B 已开新发送时，A 的自由
-          // 作答回执不得写入 B 的回执槽）；本发预算已到期移交呈现的同样不再写
-          //（面板是唯一呈现，回执不得覆盖）。F05：换配对后同样作废。
-          if (stalePairing()) return;
-          if (!settleOwned(res.status === "key_sent" ? "confirmed" : "not_sent")) return;
-          if (staleEpoch()) return;
-          if (myExpired) {
-            // F04 修复轮 1：晚到的真实成功（key_sent）仍条件清稿，其余一律不动
-            if (res.status === "key_sent") {
-              clearSubmittedDraftText(submittedDraftVersion);
-              clearSubmittedAttachments(submittedAttachmentIds);
-            }
-            return;
-          }
-          if (res.status === "key_sent") {
-            // 回执与卡内路径**同口径**（不另编一套文案）：
-            // - `verified === true`（屏读到终态锚 = 走完整条闭环）= delivered；
-            // - `verified === false`（读到屏但未见终态锚）/ `null`|缺省（读屏不可用）
-            //   → **中性** submitted（D7/T3 同一纪律：未确认 ≠ 失败，也**不得**冒充
-            //   已完成——`false` 的语义逐字是「已按屏读完成提交，但未在屏上见到完成
-            //   回执」，卡内也如实显示）。
-            // 两种都算「已投递」→ 与 delivered 同口径清空输入框（留着会让用户以为
-            // 没发出去）。**不提供重试语义**（TUI 那份无法撤回，重按 = 重发）。
-            // F04：条件清稿——只有草稿仍是本次提交的那份才清（等待期/重挂后的新稿保留）
-            clearSubmittedDraftText(submittedDraftVersion);
-            clearSubmittedAttachments(submittedAttachmentIds);
-            setReceipt(res.verified === true ? { kind: "delivered" } : { kind: "submitted" });
-          } else {
-            // failed：分诊与卡内同源——`aborted:true` 是阶段机中止（带段名，卡内
-            // 渲染段名徽标；composer 无该视觉位，展示 `error` 整句原文即可，其中已
-            // 含段名与原因），其余是投递失败（可重试）。**不另编文案**。
-            setReceipt({ kind: "failed", error: formatInvokeError(res.error, i18n.t) });
-          }
+          // UI-3：问答卡是唯一可操作表单。普通 composer 不再把正文当作答案发送
+          // （即使单题 + 可自由作答）：零问答 POST、零正文 POST，草稿原样保留，
+          // 由状态条与 placeholder 说明去问答案卡作答。
+          if (!settleOwned("not_sent")) return;
+          setReceipt({ kind: "blocked", message: QUESTION_REDIRECT_RECEIPT });
           return;
         }
         // 附件标记行（文件池既有约定 <image|file path>）：拼在正文之后随消息注入，
@@ -1733,7 +1733,10 @@ export default function MessageComposer({
           forceQueue ? true : undefined,
           actionId,
           undefined,
-          frozenHostId
+          frozenHostId,
+          // **C04 / C-6**：目标工具随写请求上行——同 id 不同工具并存时后端按
+          // (session_id, agent_type) 选取并落库，绝不跨工具串行。
+          session.agentType
         );
         // S5：代际已前进（新发送已开）或本次预算已到期移交面板的，本响应一律
         // 作废不回写（计时器清理在 finally，按闭包归属——碰不到新动作的计时器）。
@@ -2093,6 +2096,8 @@ export default function MessageComposer({
       busy,
       sendInfo,
       session.id,
+      session.agentType,
+      expectedHostId,
       queueOnlyNext,
       probeCardPresence,
       onQueueChanged,
@@ -2111,23 +2116,53 @@ export default function MessageComposer({
   // （「永远重放原失败」正是本按钮要消灭的形态）。
   const retryNotSent = useCallback(
     (predecessorActionId: string) => {
-      if (sending || busy) return;
+      if (sending || busy || attachmentsReadOnly || claimOwnedRef.current) return;
       codexActionIdRef.current = null;
       codexActionPayloadRef.current = null;
-      // 用户显式选择「人为新动作」；原未决身份到此才可释放（ref 同步清，避免
-      // 普通发送闸把这次显式重试也挡回去）。
-      if (!workspaceSendBinding) {
-        pendingSendRef.current = null;
-        onPendingSendChange?.(null);
-      }
       retriedFromRef.current = predecessorActionId;
+      // **T05 / Blocker 1**：这条入口只在核对已给出「明确未送达」证据后出现——
+      // 那正是「原动作零写」的可验证证据。必须先在**槽事务**里按原 actionId
+      // 结算为 not_sent（删记录解锁），再建立新动作；槽里若仍有未决记录，新认领
+      // 只会拿到只读身份（pending_original），绝不凭页内计数越过。
+      const predecessorEpoch =
+        pendingSendRef.current?.pairingEpoch ??
+        codexRecoveryOwnerRef.current?.pairingEpoch ??
+        currentPairingEpoch();
       const allowSettledRetry =
         receipt?.kind === "codex" &&
         receipt.receipt.actionId === predecessorActionId &&
         (receipt.receipt.delivery === "not_sent" || receipt.receipt.delivery === "rejected");
+      if (workspaceSendBinding) {
+        // **T05 / Major 4/5**：先**等待槽释放提交**；`released === true` 才结算
+        // 内存并发起新认领。失败（abort/ID 失配/存储不可用）保留原核对入口。
+        void (async () => {
+          const released = await workspaceSendBinding.releasePersistent(
+            predecessorEpoch,
+            predecessorActionId,
+            "not_sent"
+          );
+          if (!released) return;
+          // 内存已无该未决（如 settleSuccessor 已结算）时 settle 返回 false，但
+          // retryToken 可能已就绪——仍走认领，由内存 CAS/槽事务决定成败。
+          workspaceSendBinding.settle(predecessorEpoch, predecessorActionId, "not_sent");
+          void handleSend({ supersedePending: true, predecessorActionId, allowSettledRetry: true });
+        })();
+        return;
+      }
+      // 无绑定：原未决身份到此才可释放（ref 同步清，避免普通发送闸把重试挡回）。
+      pendingSendRef.current = null;
+      onPendingSendChange?.(null);
       void handleSend({ supersedePending: true, predecessorActionId, allowSettledRetry });
     },
-    [sending, busy, handleSend, onPendingSendChange, workspaceSendBinding, receipt]
+    [
+      sending,
+      busy,
+      attachmentsReadOnly,
+      handleSend,
+      onPendingSendChange,
+      workspaceSendBinding,
+      receipt,
+    ]
   );
 
   // 自动查账或人工核对已证明原动作送达：只消解原 Unknown 与原提交批次，
@@ -2145,7 +2180,9 @@ export default function MessageComposer({
       }
       if (workspaceSendBinding) {
         if (!workspaceSendBinding.settle(owner.pairingEpoch, actionId, "confirmed")) return;
-      } else {
+        void workspaceSendBinding.releasePersistent(owner.pairingEpoch, actionId, "confirmed");
+      } else if (!attachmentsReadOnly) {
+        // **T05 / Blocker 2**：partial 下核对确认只读——没有写入主权，不得清稿。
         clearSubmittedDraftText(owner.draftVersion);
         clearSubmittedAttachments(owner.attachmentIds);
         onPendingSendChange?.(null);
@@ -2169,7 +2206,7 @@ export default function MessageComposer({
       successorActionId: string;
       text: string;
       send: CodexSuccessorSend | null;
-    }) => {
+    }): boolean | Promise<boolean> => {
       // ===== Q2（复审 round 6）：归属守卫——全部副作用之前 =====
       // 本回调是父组件回调，不受面板按 actionId 重挂的局部状态保护：旧面板卸载
       // 后，在途的人工继续 promise 依然会调用它。落地第一件事核对「当前恢复动作
@@ -2177,15 +2214,16 @@ export default function MessageComposer({
       // 恢复现场已切到别的动作）→ 一律作废：不释放锚、不覆盖回执、不清草稿。
       //（不只保护 setReceipt——Accepted/空 send 路径的锚释放同在守卫之后。）
       const owner = codexRecoveryOwnerRef.current;
-      if (owner === null || !isPairingEpochCurrent(owner.pairingEpoch)) return;
+      if (owner === null || !isPairingEpochCurrent(owner.pairingEpoch)) return false;
       const r = info.send?.receipt;
-      if (r && r.actionId !== info.successorActionId) return;
+      if (r && r.actionId !== info.successorActionId) return false;
       const pendingSuccessor =
         info.send === null ||
         (info.send.receipt === undefined && info.send.queued !== true) ||
         r?.delivery === "unknown_delivery";
       if (workspaceSendBinding && !pendingSuccessor) {
-        workspaceSendBinding.settleSuccessor({
+        // 后继已拿到明确终态：结算成功才算「锚已释放」，否则面板保留原核对入口。
+        return workspaceSendBinding.settleSuccessor({
           pairingEpoch: owner.pairingEpoch,
           originalActionId: info.originalActionId,
           actionId: info.successorActionId,
@@ -2193,11 +2231,133 @@ export default function MessageComposer({
           queued: info.send?.queued === true,
           position: info.send?.position ?? undefined,
         });
-        return;
       }
-      if (owner.actionId !== info.originalActionId || owner.epoch !== sendEpochRef.current) return;
-      if (workspaceSendBinding) {
-        const settled = workspaceSendBinding.transfer(owner.pairingEpoch, owner.actionId, {
+      if (owner.actionId !== info.originalActionId || owner.epoch !== sendEpochRef.current)
+        return false;
+      // 后继的全部内存副作用（面板锚、回执、写回）——只有持久槽原子提交成功后才执行。
+      const applySuccessor = () => {
+        if (info.send === null || (info.send.receipt === undefined && info.send.queued !== true)) {
+          // already_resumed / 空 send：面板会把核对锚切到后继，owner 必须同步转移；
+          // 保留原 epoch、配对代际、草稿版本与附件批次，后继 delivered 才可结算原 Unknown。
+          codexRecoveryOwnerRef.current = { ...owner, actionId: info.successorActionId };
+          // C07（复审 major）：后继仍是未决身份 → 写回会话工作区，重挂后仍只核对它。
+          if (!workspaceSendBinding)
+            onPendingSendChange?.({
+              actionId: info.successorActionId,
+              pairingEpoch: owner.pairingEpoch,
+              payload: info.text,
+              draftVersion: owner.draftVersion,
+              attachmentIds: owner.attachmentIds,
+              createdAt: Date.now(),
+            });
+        }
+        codexActionIdRef.current = null;
+        codexActionPayloadRef.current = null;
+        if (r && (r.delivery === "not_sent" || r.delivery === "rejected")) {
+          // 后继明确未送达（如 pending 门拒绝）→ 标准 NotSent 五分类：理由文案 +
+          // 重试沿**后继 ID** + 报告；父子关联 = retriedFrom 展示原动作短 ID
+          retriedFromRef.current = info.originalActionId;
+          setReceipt({ kind: "codex", receipt: r, retriedFrom: info.originalActionId });
+          // 明确未送达 = 原未决身份终局，普通重试由用户显式发起新动作。
+          if (!workspaceSendBinding) onPendingSendChange?.(null);
+        } else if (info.send?.queued === true) {
+          // 后继忙态留队 → 标准「已排队」五分类：位次 chip，队列对账沿后继 actionId。
+          // F04 修复轮 1：正文清稿走**共享版本门**（等待期只增附件时正文仍按提交版本
+          // 条件清空）；附件继续走**本地**规则——本地草稿版本变化（含只增附件）不代清。
+          codexReceiptSetAtRef.current = Date.now();
+          if (!workspaceSendBinding && !attachmentsReadOnly) {
+            clearSubmittedDraftText(owner.draftVersion);
+            clearSubmittedAttachments(owner.attachmentIds);
+            onPendingSendChange?.(null);
+          }
+          setReceipt({
+            kind: "codexQueued",
+            position: info.send.position ?? 0,
+            actionId: info.successorActionId,
+            resumedFrom: info.originalActionId,
+          });
+          onQueueChanged?.();
+        } else if (r && r.delivery === "accepted") {
+          // F04 修复轮 1：人工继续 accepted = 后继已受理（明确成功面）——旧稿不应
+          // 继续留在输入框。用**原提交版本**走共享条件清稿：版本相等清空、版本
+          // 变化（等待期/重挂后新输入）保留。面板「已重新发送」呈现不变（本回调
+          // 不碰回执槽）；附件同样只清原动作批次。
+          if (!workspaceSendBinding && !attachmentsReadOnly) {
+            clearSubmittedDraftText(owner.draftVersion);
+            clearSubmittedAttachments(owner.attachmentIds);
+            onPendingSendChange?.(null);
+          } else {
+            setReceipt({
+              kind: "codex",
+              receipt: r,
+              retriedFrom: info.originalActionId,
+              resumed: true,
+            });
+          }
+        } else if (r && r.delivery === "unknown_delivery") {
+          // 后继结果未知 → 面板按**后继 ID** 重挂（F7 隔离）：核对沿后继、只核对
+          // 不自动重发；父子关联行 + 理由码随后继回执
+          setReceipt({
+            kind: "codexUnknown",
+            actionId: info.successorActionId,
+            text: info.text,
+            reasonCode: r.reasonCode,
+            deadline: false,
+            resumedFrom: info.originalActionId,
+          });
+          // Q2：恢复现场随面板切到后继——归属快照同刻重登记（该后继自己的人工
+          // 继续/迟到响应此后沿新快照核对归属）。Q2（复审 round 7）：后继**继承
+          // 原提交版本**而不是重读当前草稿版本——后继重发的就是原消息
+          //（ManualResumeBody.text 契约），其提交版本即原动作提交时点冻结的
+          // owner.draftVersion；重读当前值会把等待期编辑出的新稿版本记到后继
+          // 头上，多层 Unknown 时版本门同样误清新稿。
+          codexRecoveryOwnerRef.current = {
+            actionId: info.successorActionId,
+            epoch: sendEpochRef.current,
+            pairingEpoch: owner.pairingEpoch,
+            draftVersion: owner.draftVersion,
+            localDraftVersion: owner.localDraftVersion,
+            attachmentIds: owner.attachmentIds,
+          };
+          // C07（复审 major）：后继未知身份写回会话工作区（跨重挂只核对后继 ID）。
+          if (!workspaceSendBinding)
+            onPendingSendChange?.({
+              actionId: info.successorActionId,
+              pairingEpoch: owner.pairingEpoch,
+              payload: info.text,
+              draftVersion: owner.draftVersion,
+              attachmentIds: owner.attachmentIds,
+              createdAt: Date.now(),
+            });
+        }
+      };
+      if (!workspaceSendBinding) {
+        applySuccessor();
+        return true;
+      }
+      const successorBinding = workspaceSendBinding;
+      // **T05 / Blocker 6**：比较原 ID 并把完整后继核对身份原子写进槽；失败保留
+      // 原身份与锁（不切内存、不释放锚），由用户重新核对原动作。
+      const successorHostId = expectedHostId ?? currentConfirmedHostId();
+      const successor: PersistentSuccessorIdentity = {
+        actionId: info.successorActionId,
+        target: {
+          hostId: successorHostId === "" ? null : successorHostId,
+          sessionId: session.id,
+          generation: null,
+        },
+        verify: null,
+      };
+      // **T05 / Major 5**：等槽事务提交、内存转移成功后再让面板切锚；失败返回
+      // false，面板保留原动作的核对入口。无绑定路径保持同步返回（独立渲染）。
+      return (async () => {
+        const replaced = await successorBinding.replacePersistentAction(
+          owner.pairingEpoch,
+          owner.actionId,
+          successor
+        );
+        if (replaced !== "replaced") return false;
+        const settled = successorBinding.transfer(owner.pairingEpoch, owner.actionId, {
           actionId: info.successorActionId,
           pairingEpoch: owner.pairingEpoch,
           phase: "unknown",
@@ -2207,102 +2367,10 @@ export default function MessageComposer({
           attachmentIds: owner.attachmentIds,
           createdAt: Date.now(),
         });
-        if (!settled) return;
-      }
-      if (info.send === null || (info.send.receipt === undefined && info.send.queued !== true)) {
-        // already_resumed / 空 send：面板会把核对锚切到后继，owner 必须同步转移；
-        // 保留原 epoch、配对代际、草稿版本与附件批次，后继 delivered 才可结算原 Unknown。
-        codexRecoveryOwnerRef.current = { ...owner, actionId: info.successorActionId };
-        // C07（复审 major）：后继仍是未决身份 → 写回会话工作区，重挂后仍只核对它。
-        if (!workspaceSendBinding)
-          onPendingSendChange?.({
-            actionId: info.successorActionId,
-            pairingEpoch: owner.pairingEpoch,
-            payload: info.text,
-            draftVersion: owner.draftVersion,
-            attachmentIds: owner.attachmentIds,
-            createdAt: Date.now(),
-          });
-      }
-      codexActionIdRef.current = null;
-      codexActionPayloadRef.current = null;
-      if (r && (r.delivery === "not_sent" || r.delivery === "rejected")) {
-        // 后继明确未送达（如 pending 门拒绝）→ 标准 NotSent 五分类：理由文案 +
-        // 重试沿**后继 ID** + 报告；父子关联 = retriedFrom 展示原动作短 ID
-        retriedFromRef.current = info.originalActionId;
-        setReceipt({ kind: "codex", receipt: r, retriedFrom: info.originalActionId });
-        // 明确未送达 = 原未决身份终局，普通重试由用户显式发起新动作。
-        if (!workspaceSendBinding) onPendingSendChange?.(null);
-      } else if (info.send?.queued === true) {
-        // 后继忙态留队 → 标准「已排队」五分类：位次 chip，队列对账沿后继 actionId。
-        // F04 修复轮 1：正文清稿走**共享版本门**（等待期只增附件时正文仍按提交版本
-        // 条件清空）；附件继续走**本地**规则——本地草稿版本变化（含只增附件）不代清。
-        codexReceiptSetAtRef.current = Date.now();
-        if (!workspaceSendBinding) {
-          clearSubmittedDraftText(owner.draftVersion);
-          clearSubmittedAttachments(owner.attachmentIds);
-          onPendingSendChange?.(null);
-        }
-        setReceipt({
-          kind: "codexQueued",
-          position: info.send.position ?? 0,
-          actionId: info.successorActionId,
-          resumedFrom: info.originalActionId,
-        });
-        onQueueChanged?.();
-      } else if (r && r.delivery === "accepted") {
-        // F04 修复轮 1：人工继续 accepted = 后继已受理（明确成功面）——旧稿不应
-        // 继续留在输入框。用**原提交版本**走共享条件清稿：版本相等清空、版本
-        // 变化（等待期/重挂后新输入）保留。面板「已重新发送」呈现不变（本回调
-        // 不碰回执槽）；附件同样只清原动作批次。
-        if (!workspaceSendBinding) {
-          clearSubmittedDraftText(owner.draftVersion);
-          clearSubmittedAttachments(owner.attachmentIds);
-          onPendingSendChange?.(null);
-        } else {
-          setReceipt({
-            kind: "codex",
-            receipt: r,
-            retriedFrom: info.originalActionId,
-            resumed: true,
-          });
-        }
-      } else if (r && r.delivery === "unknown_delivery") {
-        // 后继结果未知 → 面板按**后继 ID** 重挂（F7 隔离）：核对沿后继、只核对
-        // 不自动重发；父子关联行 + 理由码随后继回执
-        setReceipt({
-          kind: "codexUnknown",
-          actionId: info.successorActionId,
-          text: info.text,
-          reasonCode: r.reasonCode,
-          deadline: false,
-          resumedFrom: info.originalActionId,
-        });
-        // Q2：恢复现场随面板切到后继——归属快照同刻重登记（该后继自己的人工
-        // 继续/迟到响应此后沿新快照核对归属）。Q2（复审 round 7）：后继**继承
-        // 原提交版本**而不是重读当前草稿版本——后继重发的就是原消息
-        //（ManualResumeBody.text 契约），其提交版本即原动作提交时点冻结的
-        // owner.draftVersion；重读当前值会把等待期编辑出的新稿版本记到后继
-        // 头上，多层 Unknown 时版本门同样误清新稿。
-        codexRecoveryOwnerRef.current = {
-          actionId: info.successorActionId,
-          epoch: sendEpochRef.current,
-          pairingEpoch: owner.pairingEpoch,
-          draftVersion: owner.draftVersion,
-          localDraftVersion: owner.localDraftVersion,
-          attachmentIds: owner.attachmentIds,
-        };
-        // C07（复审 major）：后继未知身份写回会话工作区（跨重挂只核对后继 ID）。
-        if (!workspaceSendBinding)
-          onPendingSendChange?.({
-            actionId: info.successorActionId,
-            pairingEpoch: owner.pairingEpoch,
-            payload: info.text,
-            draftVersion: owner.draftVersion,
-            attachmentIds: owner.attachmentIds,
-            createdAt: Date.now(),
-          });
-      }
+        if (!settled) return false;
+        applySuccessor();
+        return true;
+      })();
       // accepted：面板保留「已重新发送」；send 无 receipt 且未排队：面板呈现
       // 「此前已创建后继…待查」——两种都不在此换回执
     },
@@ -2441,7 +2509,7 @@ export default function MessageComposer({
         setJumpConfirmItem(null);
         return;
       }
-      if (busy) return;
+      if (busy || attachmentsReadOnly) return;
       const { id: itemId, position, content } = item;
       // C04 / R05：插队目标主机在点击时冻结。
       const frozenHostId = expectedHostId ?? currentConfirmedHostId();
@@ -2456,7 +2524,13 @@ export default function MessageComposer({
       try {
         // F03 repair③：只有用户在打断确认框点确认后 interruptConfirmed 才为 true；
         // 非运行路径传 false（后端只在 is_running 时要求 true）
-        const j = await queueJump(session.id, itemId, interruptConfirmed, frozenHostId);
+        const j = await queueJump(
+          session.id,
+          itemId,
+          interruptConfirmed,
+          frozenHostId,
+          session.agentType
+        );
         if (stale()) return;
         if (j.status === "delivered") {
           // 本地认知翻转：该条已出队（时序防御见 queueMutatedAtRef 声明处）
@@ -2522,7 +2596,7 @@ export default function MessageComposer({
         if (!stale()) setBusy(false);
       }
     },
-    [busy, session.id, expectedHostId, reconcileQueued]
+    [busy, session.id, session.agentType, expectedHostId, reconcileQueued]
   );
 
   /** 撤回/修改共用的出队执行器（评审必须1 的复核收敛逻辑单点保留，两钮不复制）：
@@ -2532,6 +2606,7 @@ export default function MessageComposer({
    *  修改用它把正文放回输入框 */
   const retractWithOutcome = useCallback(
     async (itemId: number, position: number, content: string, onConfirmed: () => void) => {
+      if (attachmentsReadOnly) return;
       // C04 / R05：撤回目标主机在动作建立时冻结。
       const frozenHostId = expectedHostId ?? currentConfirmedHostId();
       const epoch = currentPairingEpoch();
@@ -2543,7 +2618,7 @@ export default function MessageComposer({
       if (stale()) return;
       setBusy(true);
       try {
-        const r = await queueRetract(session.id, itemId, frozenHostId);
+        const r = await queueRetract(session.id, itemId, frozenHostId, session.agentType);
         if (stale()) return;
         if ("ok" in r) {
           /* 服务端确认已撤（{ok:true}）：免复核，直接收敛（评审必须1——撤回目的已达成）；
@@ -2586,7 +2661,7 @@ export default function MessageComposer({
         if (!stale()) setBusy(false);
       }
     },
-    [session.id, expectedHostId, reconcileQueued]
+    [session.id, session.agentType, expectedHostId, reconcileQueued]
   );
 
   /** 撤回（W4）：完全取消——确认出队后清回执 + 行移除，正文不保留（2026-09-20
@@ -2639,7 +2714,7 @@ export default function MessageComposer({
   const handleEdit = useCallback(
     (item: QueueItemView) => {
       if (queueItemNeedsReview(item)) return;
-      if (busy) return;
+      if (busy || attachmentsReadOnly) return;
       if (text.trim() !== "" || attachments.length > 0) {
         // 先保护现场：用户确认替换之前，撤回请求与本地改写都为零。
         setRecallConfirmItem(item);
@@ -2656,7 +2731,7 @@ export default function MessageComposer({
   // 全局判废通道，此处不重复处理）
   const addFiles = useCallback(
     async (files: File[]) => {
-      if (busy) return;
+      if (busy || attachmentsReadOnly) return;
       // C11：浏览器附件偏好关闭 = 任何入口（+ / 粘贴 / 文件选择）都不新增附件。
       // 已有批次与在途上传不动（关闭开关不清理历史）。
       if (!attachmentsEnabled) return;
@@ -2687,24 +2762,43 @@ export default function MessageComposer({
         try {
           // §C5 上行进度：onProgress 是 uploadAttachment 的**第 4 参**（第 3 参是
           // 既有 signal）。进度落 chip：已传字节 + 百分比（有 total 才有）+ 预估剩余
-          const res = await uploadAttachment(session.id, f, ctrl.signal, (loaded, total) => {
-            if (!uploadIsCurrent()) return;
-            const atMs = Date.now();
-            const first = uploadFirstSampleRef.current.get(id) ?? { loaded, atMs };
-            uploadFirstSampleRef.current.set(id, first);
-            setAttachments((prev) =>
-              prev.map((a) =>
-                a.id === id
-                  ? {
-                      ...a,
-                      loaded,
-                      total: total > 0 ? total : null, // 事件报 0 = 未知，不编百分比
-                      rateBps: transferRateBps(first, { loaded, atMs }),
-                    }
-                  : a
+          // **C04 / C-1**：附件落盘目标 =（冻结主机, 工具, 会话）。gated 端点在
+          // 任何落盘之前核对这三项；缺身份时本地就拒绝（HostNotConfirmedError），
+          // 绝不发只有 session_id 的写请求。身份取本组件已持有的冻结值——不在回执
+          // 时重读可变缓存（那会在换主机后落到另一台主机）。
+          const frozenUploadTarget = expectedHostId
+            ? resolveSessionTargetIdentity(
+                { expectedHostId, agentType: session.agentType ?? "" },
+                session.id
               )
-            );
-          });
+            : resolveSessionTargetIdentity(undefined, session.id);
+          const res = await uploadAttachment(
+            session.id,
+            f,
+            ctrl.signal,
+            (loaded, total) => {
+              if (!uploadIsCurrent()) return;
+              const atMs = Date.now();
+              const first = uploadFirstSampleRef.current.get(id) ?? { loaded, atMs };
+              uploadFirstSampleRef.current.set(id, first);
+              setAttachments((prev) =>
+                prev.map((a) =>
+                  a.id === id
+                    ? {
+                        ...a,
+                        loaded,
+                        total: total > 0 ? total : null, // 事件报 0 = 未知，不编百分比
+                        rateBps: transferRateBps(first, { loaded, atMs }),
+                      }
+                    : a
+                )
+              );
+            },
+            {
+              expectedHostId: frozenUploadTarget.expectedHostId,
+              agentType: frozenUploadTarget.agentType,
+            }
+          );
           uploadFirstSampleRef.current.delete(id);
           // 换主机后：本次上传已是旧配对残影，不写 chip、不再进入下一轮
           if (!uploadIsCurrent()) return;
@@ -2734,12 +2828,12 @@ export default function MessageComposer({
         }
       }
     },
-    [session.id, busy, attachmentsEnabled]
+    [session.id, session.agentType, expectedHostId, busy, attachmentsEnabled, attachmentsReadOnly]
   );
 
   const removeAttachment = useCallback(
     (id: string) => {
-      if (busy) return;
+      if (busy || attachmentsReadOnly) return;
       // Q2：附件移除也是草稿变更（版本前移）
       draftVersionRef.current += 1;
       // 上传中移除 = 取消：中断在途传输（XHR abort），防止白传到底（2026-09-20 用户反馈）
@@ -2748,7 +2842,7 @@ export default function MessageComposer({
       uploadFirstSampleRef.current.delete(id);
       setAttachments((prev) => prev.filter((a) => a.id !== id));
     },
-    [busy]
+    [busy, attachmentsReadOnly]
   );
 
   /** 粘贴图片（2026-09-20）：clipboard 里的图片文件走同上传链路（桌面浏览器粘贴
@@ -2794,6 +2888,9 @@ export default function MessageComposer({
     !untrackedSend &&
     !sending &&
     !busy &&
+    !attachmentsReadOnly &&
+    // UI-3：问答待答时普通 composer 不是作答入口——禁用发送，零问答/正文 POST。
+    cardPresence !== "questionFreeText" &&
     text.trim().length > 0 &&
     !attachments.some((a) => a.status === "uploading");
 
@@ -2832,6 +2929,395 @@ export default function MessageComposer({
     if (!turnControl) return;
     void turnControl.stop();
   };
+
+  /** 单回执槽（T4 复评 M3 语义对齐）——作为共享输入状态区的一个条目呈现。 */
+  const deliveryReceipt =
+    receipt !== null && receipt.kind !== "queued" && receipt.kind !== "codexUnknown" ? (
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        {receipt.kind === "delivered" && (
+          <span
+            data-testid="send-receipt-delivered"
+            className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
+          >
+            {i18n.t("mobile.composer.delivered")}
+          </span>
+        )}
+        {receipt.kind === "submitted" && (
+          // D7/T3 中性回执（非确认成功亦非失败）：已投递未确认——agent 空闲后
+          // 处理 TUI 内部队列里的消息；配色与 gone 同族（中性 slate），不带
+          // 「（可重试）」——该语义仅属于 failed 态，出现在此会诱导双发
+          <span
+            data-testid="send-receipt-submitted"
+            className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t("mobile.composer.submitted")}
+          </span>
+        )}
+        {receipt.kind === "failed" && (
+          <span
+            data-testid="send-receipt-failed"
+            className="rounded-full bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-400/10 dark:text-rose-400"
+          >
+            {i18n.t("mobile.composer.sendFailedRetry", { error: receipt.error })}
+          </span>
+        )}
+        {receipt.kind === "gone" && (
+          // 中性收敛（评审裁决）：条目经复核确认已离开队列——大概率已送达，
+          // 不标失败红色、不带「（可重试）」，防重复注入。
+          // message 存 i18n 键（M5），渲染期现取——语言切换后旧回执也跟随
+          <span
+            data-testid="send-receipt-gone"
+            className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t(receipt.message)}
+          </span>
+        )}
+        {receipt.kind === "blocked" && (
+          // 丁T3 接入②：分流拦截（非失败——无注入尝试、无「可重试」语义）。
+          // 配色同 gone（中性 slate）：红 chip 会暗示「操作出错」，而这是**安全
+          // 侧的正确行为**（终端在等对话框，此刻直发会误触选项）。
+          // message 存 i18n 键（M5），渲染期现取
+          <span
+            data-testid="send-receipt-blocked"
+            className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t(receipt.message)}
+          </span>
+        )}
+        {receipt.kind === "unavailable" && (
+          // F03：插队未执行（未证实原回合已停/目标变化）——中性 amber，不是
+          // failed（无「可重试」失败语义），也不是 delivered/submitted（绝不能
+          // 显示「已发送」）。原因码渲染期映 i18n；队列行保留在下方列表。
+          <span
+            data-testid="send-receipt-unavailable"
+            data-reason={receipt.reason}
+            className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-800 dark:bg-amber-400/10 dark:text-amber-300"
+          >
+            {jumpUnavailableCopy(receipt.reason)}
+          </span>
+        )}
+        {receipt.kind === "codex" && receipt.receipt.delivery === "accepted" && (
+          // 已受理 ≠ Turn 完成（终态以投影为准）——措辞只说「正在执行」，
+          // 绝不写「已完成/已送达」（设计 §11.1）
+          <span
+            data-testid="send-receipt-codex-accepted"
+            className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
+          >
+            {receipt.resumed
+              ? i18n.t("mobile.codex.composer.recoveryResumed", {
+                  short: receipt.receipt.actionId.slice(0, 8),
+                })
+              : i18n.t("mobile.codex.composer.codexAccepted")}
+          </span>
+        )}
+        {receipt.kind === "codex" && receipt.retriedFrom && (
+          // S5：重试关联——新动作由「明确未送达后的重试」创建（安全引用，前 8 位）
+          <span data-testid="codex-retried-from" className="w-full text-[10px] text-[var(--mut)]">
+            {i18n.t("mobile.codex.composer.retriedFrom", {
+              short: receipt.retriedFrom.slice(0, 8),
+            })}
+          </span>
+        )}
+        {receipt.kind === "codex" &&
+          (receipt.receipt.delivery === "not_sent" || receipt.receipt.delivery === "rejected") && (
+            <>
+              <span
+                data-testid="send-receipt-codex-failed"
+                className="rounded-full bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-400/10 dark:text-rose-400"
+              >
+                {/* S2 理由码专属文案（词表内）优先；词表外回落 {{reason}} 模板 */}
+                {notSentReasonCopy(receipt.receipt.reasonCode) ??
+                  i18n.t("mobile.codex.composer.codexNotDelivered", {
+                    reason: receipt.receipt.reasonCode ?? receipt.receipt.delivery,
+                  })}
+              </span>
+              {/* 明确未送达（§5.2）：保留草稿（在输入框），重试 = 新动作 + 关联展示；
+                报告问题 = 统一安全引用入口。queue_paused 的重试预期再得同一拒绝
+                ——先在上方二选一条处理队列选择。 */}
+              <button
+                type="button"
+                data-testid="codex-retry-notsent"
+                disabled={sending || busy}
+                onClick={() => retryNotSent(receipt.receipt.actionId)}
+                className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
+              >
+                {i18n.t("mobile.codex.composer.codexRetry")}
+              </button>
+              <button
+                type="button"
+                data-testid="codex-report-notsent"
+                onClick={() =>
+                  handleReportIssue(receipt.receipt.reasonCode, receipt.receipt.actionId)
+                }
+                className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)]"
+              >
+                {i18n.t("reportIssue.button")}
+              </button>
+            </>
+          )}
+        {receipt.kind === "codexUntracked" && (
+          <span
+            data-testid="send-receipt-codex-untracked"
+            className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t("mobile.codex.composer.codexUntracked")}
+          </span>
+        )}
+        {receipt.kind === "codexQueueTerminal" && (
+          <span
+            data-testid={
+              receipt.terminal === "accepted"
+                ? "send-receipt-codex-accepted"
+                : receipt.terminal === "rejected"
+                  ? "send-receipt-codex-failed"
+                  : "send-receipt-codex-cancelled"
+            }
+            className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+          >
+            {i18n.t(
+              receipt.terminal === "accepted"
+                ? "mobile.codex.composer.codexQueueAccepted"
+                : receipt.terminal === "rejected"
+                  ? "mobile.codex.composer.codexQueueRejected"
+                  : "mobile.codex.composer.codexQueueCancelled"
+            )}
+          </span>
+        )}
+        {receipt.kind === "codexQueued" && (
+          // 忙 Thread 留队——中性 chip（队列查看/撤回在 CodexQueuePanel）
+          <>
+            <span
+              data-testid="send-receipt-codex-queued"
+              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
+            >
+              {receipt.position === null
+                ? i18n.t("mobile.codex.composer.codexQueuePositionUnknown")
+                : i18n.t("mobile.codex.composer.codexQueued", { position: receipt.position })}
+            </span>
+            {receipt.resumedFrom && (
+              // W2：人工继续后继的父子关联（安全引用，前 8 位）
+              <span
+                data-testid="codex-queued-resumed-from"
+                className="w-full text-[10px] text-[var(--mut)]"
+              >
+                {i18n.t("mobile.codex.composer.retriedFrom", {
+                  short: receipt.resumedFrom.slice(0, 8),
+                })}
+              </span>
+            )}
+          </>
+        )}
+        {receipt.kind === "headless" && (
+          <span
+            data-testid="send-receipt-headless"
+            data-status={receipt.status}
+            className={
+              receipt.status === "failed" || receipt.status === "cancelled"
+                ? "rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
+                : "rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
+            }
+          >
+            {i18n.t(`mobile.codex.composer.headless_${receipt.status}`, {
+              reason: receipt.reason ?? "",
+            })}
+          </span>
+        )}
+      </div>
+    ) : null;
+
+  /**
+   * UI-3：共享输入状态区条目。未知/阻断优先（由组件统一排序），同内容跨来源
+   * 只呈现一次；可能已写的未知回执放在最前，诊断类按需展开。
+   */
+  const statusEntries: (InputStatusEntry | null)[] = [
+    sendSlotNotice !== null
+      ? {
+          dedupeKey: `send-slot:${sendSlotNotice}`,
+          tone: "blocked" as const,
+          content: (
+            <p
+              role="alert"
+              data-testid="composer-send-slot-error"
+              data-slot-error={sendSlotNotice}
+              className="text-xs text-rose-600 dark:text-rose-400"
+            >
+              {i18n.t(
+                sendSlotNotice === "storage_unavailable"
+                  ? "mobile.zcodeControl.sendSlotStorageUnavailable"
+                  : sendSlotNotice === "storage_quota"
+                    ? "mobile.zcodeControl.sendSlotStorageQuota"
+                    : sendSlotNotice === "storage_failed"
+                      ? "mobile.zcodeControl.sendSlotStorageFailed"
+                      : "mobile.zcodeControl.sendSlotBusy"
+              )}
+            </p>
+          ),
+        }
+      : null,
+    !injectable
+      ? {
+          dedupeKey: `send-disabled:${sendInfo.reasonCode ?? ""}:${sendInfo.reason ?? ""}`,
+          tone: "blocked" as const,
+          content: (
+            <p
+              data-testid="send-disabled-reason"
+              data-reason-code={sendInfo.reasonCode ?? undefined}
+              className="text-xs text-[var(--mut)]"
+            >
+              {i18n.t("mobile.composer.sendDisabledPrefix")}
+              {sendInfo.reason ?? i18n.t("mobile.composer.sendDisabledFallback")}
+            </p>
+          ),
+          // UI-3：原始 reason code 只进按需诊断，不再拼进面向用户的首行文案。
+          detail: sendInfo.reasonCode
+            ? i18n.t("mobile.composer.sendDisabledCode", { code: sendInfo.reasonCode })
+            : undefined,
+        }
+      : null,
+    injectable && cardPresence === "approve"
+      ? {
+          dedupeKey: "card-presence:approve",
+          tone: "blocked" as const,
+          content: (
+            <p
+              data-testid="composer-card-presence"
+              data-presence={cardPresence}
+              className="text-xs text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.composer.presenceApprove")}
+            </p>
+          ),
+        }
+      : null,
+    injectable && cardPresence === "questionFreeText"
+      ? {
+          dedupeKey: "card-presence:questionFreeText",
+          tone: "blocked" as const,
+          content: (
+            <p
+              data-testid="composer-card-presence"
+              data-presence={cardPresence}
+              className="text-xs text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t(QUESTION_REDIRECT_RECEIPT)}
+            </p>
+          ),
+        }
+      : null,
+    sending
+      ? {
+          dedupeKey: "sending",
+          tone: "info" as const,
+          content: (
+            <span
+              data-testid="send-receipt-delivering"
+              className="inline-flex flex-wrap items-center rounded-full bg-[var(--btnp)]/10 px-2 py-0.5 text-xs text-[var(--tx)]"
+            >
+              <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
+              {i18n.t("mobile.composer.delivering")}
+              <span className="ml-1 text-[var(--mut)]">
+                {i18n.t("mobile.composer.deliveringHint")}
+              </span>
+            </span>
+          ),
+        }
+      : null,
+    deliveryReceipt !== null
+      ? {
+          dedupeKey: `receipt:${receipt?.kind ?? ""}:${receipt?.kind === "codex" ? receipt.receipt.actionId : ""}`,
+          tone:
+            receipt !== null &&
+            (receipt.kind === "failed" ||
+              receipt.kind === "blocked" ||
+              receipt.kind === "unavailable" ||
+              receipt.kind === "codexUntracked" ||
+              (receipt.kind === "codex" &&
+                (receipt.receipt.delivery === "not_sent" ||
+                  receipt.receipt.delivery === "rejected")))
+              ? ("blocked" as const)
+              : ("receipt" as const),
+          content: deliveryReceipt,
+        }
+      : null,
+    reportUnavailable
+      ? {
+          dedupeKey: "report-unavailable",
+          tone: "diagnostic" as const,
+          content: (
+            <div data-testid="codex-report-unavailable" className="text-xs text-[var(--mut)]">
+              <p>{i18n.t("reportIssue.unavailable")}</p>
+            </div>
+          ),
+          detail: (
+            <>
+              <p>{i18n.t("reportIssue.unavailableHint")}</p>
+              <button
+                type="button"
+                data-testid="codex-report-copy"
+                onClick={() => {
+                  void copyReportSummary();
+                }}
+                className="mt-1.5 rounded-full bg-[var(--cb)] px-2 py-0.5"
+              >
+                {i18n.t("reportIssue.copySummary")}
+              </button>
+            </>
+          ),
+        }
+      : null,
+    turnControl?.turnRunning && !turnControl.canStop
+      ? {
+          dedupeKey: "stop-unavailable",
+          tone: "blocked" as const,
+          content: (
+            <p data-testid="composer-stop-unavailable" className="text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.composer.stopUnavailable")}
+            </p>
+          ),
+        }
+      : null,
+    turnControl?.result?.kind === "uncertain"
+      ? {
+          dedupeKey: "stop-uncertain",
+          tone: "unknown" as const,
+          content: (
+            <p
+              data-testid="composer-stop-uncertain"
+              className="text-[11px] text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.codex.queue.interruptUncertain")}
+            </p>
+          ),
+        }
+      : null,
+    turnControl?.result?.kind === "no_active_turn"
+      ? {
+          dedupeKey: "stop-no-turn",
+          tone: "info" as const,
+          content: (
+            <p data-testid="composer-stop-no-turn" className="text-[11px] text-[var(--mut)]">
+              {i18n.t("mobile.codex.queue.interruptNoTurn")}
+            </p>
+          ),
+        }
+      : null,
+    turnControl?.result?.kind === "failed"
+      ? {
+          dedupeKey: "stop-failed",
+          tone: "blocked" as const,
+          content: (
+            <p
+              data-testid="composer-stop-failed"
+              className="text-[11px] text-rose-700 dark:text-rose-400"
+            >
+              {i18n.t("mobile.codex.queue.interruptFailed", {
+                message: turnControl.result.message,
+              })}
+            </p>
+          ),
+        }
+      : null,
+  ];
 
   return (
     <div data-testid="message-composer" className="shrink-0 border-t border-[var(--cb)] px-3 py-2">
@@ -2872,253 +3358,17 @@ export default function MessageComposer({
           </button>
         </div>
       )}
-      {/* 不可注入：输入区整体禁用，仅留 reason 展示（输入行保留占位但不可用） */}
-      {!injectable && (
-        <p data-testid="send-disabled-reason" className="mb-2 text-xs text-[var(--mut)]">
-          {i18n.t("mobile.composer.sendDisabledPrefix")}
-          {sendInfo.reason ?? i18n.t("mobile.composer.sendDisabledFallback")}
-          {sendInfo.reasonCode
-            ? i18n.t("mobile.composer.sendDisabledCode", { code: sendInfo.reasonCode })
-            : ""}
-        </p>
-      )}
-      {/* 丁T3 接入② / 丁T6 复评：终端卡片在场提示条（**输入区仍可用**——不把输入框
-          整个禁用是刻意的：用户可能正想把内容复制到卡片输入框；发送按钮仍可点，
-          点了会按分流走。四态各一句话：可自由作答 → 承诺「作为回答发送」；
-          不可作答/审批 → 指路卡片按钮或终端）。文案与回执同源常量，两处不会漂移。 */}
-      {/* questionBlocked（待答问题不可在本框作答）不在此渲染——ModeBar 的
-          「终端有待回答的问题」提示 + 输入框占位语已各说一次（2026-10-10 用户
-          指令：同一条指引只显示一遍，三条同义提示堆叠是噪音） */}
-      {injectable && cardPresence !== "none" && cardPresence !== "questionBlocked" && (
-        <p
-          data-testid="composer-card-presence"
-          data-presence={cardPresence}
-          className="mb-2 text-xs text-amber-700 dark:text-amber-400"
-        >
-          {cardPresence === "approve"
-            ? i18n.t("mobile.composer.presenceApprove")
-            : i18n.t("mobile.composer.presenceQuestion")}
-        </p>
-      )}
+      <InputStatusArea entries={statusEntries} testId="composer-status" />
       {/* C04（队列展示收纳）：codex 队列暂停的解释与恢复入口**只在队列区**
           （CodexQueuePanel）——composer 不再常驻暂停说明/恢复/「本条先发送」；
           发送后只保留简短入队回执。C05：暂停期发送**入队但不派发**（服务端回
           codex_queued），用户在队列区对它「先处理这条」/撤回，或恢复整队。 */}
-      {/* 投递中（灰3）：send await 全程在场——慢消费者长文投递可达分钟级，
-          期间不空白；与既有回执并存（排队态的撤回/插队按钮不因发送而失联），
-          完成后被结果 chip 覆盖（sending 翻转 false 即消失） */}
-      {sending && (
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <span
-            data-testid="send-receipt-delivering"
-            className="rounded-full bg-[var(--btnp)]/10 px-2 py-0.5 text-xs text-[var(--tx)]"
-          >
-            <span className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--btnp)] align-middle" />
-            {i18n.t("mobile.composer.delivering")}
-            <span className="ml-1 text-[var(--mut)]">
-              {i18n.t("mobile.composer.deliveringHint")}
-            </span>
-          </span>
-        </div>
-      )}
+      {/* 投递中 / 单回执 / 诊断 / 停止结果都由共享状态区统一呈现（上方）。 */}
       {/* 单回执槽（T4 复评 M3 语义对齐）：保留**最近一次队列操作**的终态——本端
           发送，或对任意行（含他端排队条目）的立即发送/修改/撤回：
           delivered/submitted/failed/gone。queued 态不再渲染 chip（由下方多列队
           列表取代），回执状态本身保留——乐观行即时反馈、失败对账与 3s 轮询仍以
-          其驱动。codexUnknown 由待确认面板接管（下方独立块），不进 chip 容器 */}
-      {receipt !== null && receipt.kind !== "queued" && receipt.kind !== "codexUnknown" && (
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          {receipt.kind === "delivered" && (
-            <span
-              data-testid="send-receipt-delivered"
-              className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
-            >
-              {i18n.t("mobile.composer.delivered")}
-            </span>
-          )}
-          {receipt.kind === "submitted" && (
-            // D7/T3 中性回执（非确认成功亦非失败）：已投递未确认——agent 空闲后
-            // 处理 TUI 内部队列里的消息；配色与 gone 同族（中性 slate），不带
-            // 「（可重试）」——该语义仅属于 failed 态，出现在此会诱导双发
-            <span
-              data-testid="send-receipt-submitted"
-              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t("mobile.composer.submitted")}
-            </span>
-          )}
-          {receipt.kind === "failed" && (
-            <span
-              data-testid="send-receipt-failed"
-              className="rounded-full bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-400/10 dark:text-rose-400"
-            >
-              {i18n.t("mobile.composer.sendFailedRetry", { error: receipt.error })}
-            </span>
-          )}
-          {receipt.kind === "gone" && (
-            // 中性收敛（评审裁决）：条目经复核确认已离开队列——大概率已送达，
-            // 不标失败红色、不带「（可重试）」，防重复注入。
-            // message 存 i18n 键（M5），渲染期现取——语言切换后旧回执也跟随
-            <span
-              data-testid="send-receipt-gone"
-              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t(receipt.message)}
-            </span>
-          )}
-          {receipt.kind === "blocked" && (
-            // 丁T3 接入②：分流拦截（非失败——无注入尝试、无「可重试」语义）。
-            // 配色同 gone（中性 slate）：红 chip 会暗示「操作出错」，而这是**安全
-            // 侧的正确行为**（终端在等对话框，此刻直发会误触选项）。
-            // message 存 i18n 键（M5），渲染期现取
-            <span
-              data-testid="send-receipt-blocked"
-              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t(receipt.message)}
-            </span>
-          )}
-          {receipt.kind === "unavailable" && (
-            // F03：插队未执行（未证实原回合已停/目标变化）——中性 amber，不是
-            // failed（无「可重试」失败语义），也不是 delivered/submitted（绝不能
-            // 显示「已发送」）。原因码渲染期映 i18n；队列行保留在下方列表。
-            <span
-              data-testid="send-receipt-unavailable"
-              data-reason={receipt.reason}
-              className="rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-800 dark:bg-amber-400/10 dark:text-amber-300"
-            >
-              {jumpUnavailableCopy(receipt.reason)}
-            </span>
-          )}
-          {receipt.kind === "codex" && receipt.receipt.delivery === "accepted" && (
-            // 已受理 ≠ Turn 完成（终态以投影为准）——措辞只说「正在执行」，
-            // 绝不写「已完成/已送达」（设计 §11.1）
-            <span
-              data-testid="send-receipt-codex-accepted"
-              className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
-            >
-              {receipt.resumed
-                ? i18n.t("mobile.codex.composer.recoveryResumed", {
-                    short: receipt.receipt.actionId.slice(0, 8),
-                  })
-                : i18n.t("mobile.codex.composer.codexAccepted")}
-            </span>
-          )}
-          {receipt.kind === "codex" && receipt.retriedFrom && (
-            // S5：重试关联——新动作由「明确未送达后的重试」创建（安全引用，前 8 位）
-            <span data-testid="codex-retried-from" className="w-full text-[10px] text-[var(--mut)]">
-              {i18n.t("mobile.codex.composer.retriedFrom", {
-                short: receipt.retriedFrom.slice(0, 8),
-              })}
-            </span>
-          )}
-          {receipt.kind === "codex" &&
-            (receipt.receipt.delivery === "not_sent" ||
-              receipt.receipt.delivery === "rejected") && (
-              <>
-                <span
-                  data-testid="send-receipt-codex-failed"
-                  className="rounded-full bg-rose-500/10 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-400/10 dark:text-rose-400"
-                >
-                  {/* S2 理由码专属文案（词表内）优先；词表外回落 {{reason}} 模板 */}
-                  {notSentReasonCopy(receipt.receipt.reasonCode) ??
-                    i18n.t("mobile.codex.composer.codexNotDelivered", {
-                      reason: receipt.receipt.reasonCode ?? receipt.receipt.delivery,
-                    })}
-                </span>
-                {/* 明确未送达（§5.2）：保留草稿（在输入框），重试 = 新动作 + 关联展示；
-                    报告问题 = 统一安全引用入口。queue_paused 的重试预期再得同一拒绝
-                    ——先在上方二选一条处理队列选择。 */}
-                <button
-                  type="button"
-                  data-testid="codex-retry-notsent"
-                  disabled={sending || busy}
-                  onClick={() => retryNotSent(receipt.receipt.actionId)}
-                  className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-800 disabled:opacity-40 dark:bg-emerald-400/15 dark:text-emerald-300"
-                >
-                  {i18n.t("mobile.codex.composer.codexRetry")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="codex-report-notsent"
-                  onClick={() =>
-                    handleReportIssue(receipt.receipt.reasonCode, receipt.receipt.actionId)
-                  }
-                  className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)]"
-                >
-                  {i18n.t("reportIssue.button")}
-                </button>
-              </>
-            )}
-          {receipt.kind === "codexUntracked" && (
-            <span
-              data-testid="send-receipt-codex-untracked"
-              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t("mobile.codex.composer.codexUntracked")}
-            </span>
-          )}
-          {receipt.kind === "codexQueueTerminal" && (
-            <span
-              data-testid={
-                receipt.terminal === "accepted"
-                  ? "send-receipt-codex-accepted"
-                  : receipt.terminal === "rejected"
-                    ? "send-receipt-codex-failed"
-                    : "send-receipt-codex-cancelled"
-              }
-              className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-            >
-              {i18n.t(
-                receipt.terminal === "accepted"
-                  ? "mobile.codex.composer.codexQueueAccepted"
-                  : receipt.terminal === "rejected"
-                    ? "mobile.codex.composer.codexQueueRejected"
-                    : "mobile.codex.composer.codexQueueCancelled"
-              )}
-            </span>
-          )}
-          {receipt.kind === "codexQueued" && (
-            // 忙 Thread 留队——中性 chip（队列查看/撤回在 CodexQueuePanel）
-            <>
-              <span
-                data-testid="send-receipt-codex-queued"
-                className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
-              >
-                {receipt.position === null
-                  ? i18n.t("mobile.codex.composer.codexQueuePositionUnknown")
-                  : i18n.t("mobile.codex.composer.codexQueued", { position: receipt.position })}
-              </span>
-              {receipt.resumedFrom && (
-                // W2：人工继续后继的父子关联（安全引用，前 8 位）
-                <span
-                  data-testid="codex-queued-resumed-from"
-                  className="w-full text-[10px] text-[var(--mut)]"
-                >
-                  {i18n.t("mobile.codex.composer.retriedFrom", {
-                    short: receipt.resumedFrom.slice(0, 8),
-                  })}
-                </span>
-              )}
-            </>
-          )}
-          {receipt.kind === "headless" && (
-            <span
-              data-testid="send-receipt-headless"
-              data-status={receipt.status}
-              className={
-                receipt.status === "failed" || receipt.status === "cancelled"
-                  ? "rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-400/10 dark:text-amber-400"
-                  : "rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400"
-              }
-            >
-              {i18n.t(`mobile.codex.composer.headless_${receipt.status}`, {
-                reason: receipt.reason ?? "",
-              })}
-            </span>
-          )}
-        </div>
-      )}
+          其驱动。codexUnknown 由待确认面板接管（下方独立块），不进状态区 */}
       {/* S5：发送结果待确认（第五分类）——面板接管（结束转圈后保留消息与原动作；
           检查是否送达 / 报告问题 / 人工继续三件风险；绝不普通重试） */}
       {receipt !== null && receipt.kind === "codexUnknown" && (
@@ -3134,32 +3384,14 @@ export default function MessageComposer({
             initialReasonCode={receipt.reasonCode}
             resumedFrom={receipt.resumedFrom}
             onRetryNewAction={retryNotSent}
+            writeBlocked={attachmentsReadOnly}
             onReportIssue={(code) => handleReportIssue(code, receipt.actionId)}
             onSuccessorResolved={handleSuccessorResolved}
             onDeliveryConfirmed={handleDeliveryConfirmed}
           />
         </div>
       )}
-      {/* S5：诊断服务未部署的如实出口（不伪造上传成功）：明确「未开启」+ 复制摘要 */}
-      {reportUnavailable && (
-        <div
-          data-testid="codex-report-unavailable"
-          className="mb-2 rounded-lg bg-[var(--cb)]/70 px-3 py-2 text-xs text-[var(--mut)]"
-        >
-          <p>{i18n.t("reportIssue.unavailable")}</p>
-          <p className="mt-0.5">{i18n.t("reportIssue.unavailableHint")}</p>
-          <button
-            type="button"
-            data-testid="codex-report-copy"
-            onClick={() => {
-              void copyReportSummary();
-            }}
-            className="mt-1.5 rounded-full bg-[var(--cb)] px-2 py-0.5"
-          >
-            {i18n.t("reportIssue.copySummary")}
-          </button>
-        </div>
-      )}
+      {/* S5：诊断服务未部署的如实出口由共享状态区按需展开（上方 diagnostic）。 */}
       {/* D8 多列队列表（验收问题 #6）：完整 /session-queue 渲染——逐条预览 + 位次 +
           立即发送/修改/撤回三钮（按条 id，不限本端发送的条目）；「排队中 第 N 位」
           chip 已由本列表取代。位次沿用 position=0 容忍口径（并发消费窗口值 →
@@ -3456,7 +3688,7 @@ export default function MessageComposer({
                     <button
                       type="button"
                       data-testid={`attach-remove-${a.id}`}
-                      disabled={busy}
+                      disabled={busy || attachmentsReadOnly}
                       aria-label={i18n.t("mobile.composer.removeAttachmentAria", { name: a.name })}
                       onClick={() => removeAttachment(a.id)}
                       className="text-[var(--mut)] hover:text-[var(--mut)]"
@@ -3518,7 +3750,8 @@ export default function MessageComposer({
           const files = Array.from(e.dataTransfer.files);
           if (files.length === 0) return;
           e.preventDefault();
-          if (attachmentsEnabled && injectable && !noCwd) void addFiles(files);
+          if (attachmentsEnabled && !attachmentsReadOnly && injectable && !noCwd)
+            void addFiles(files);
         }}
         rows={2}
         disabled={!injectable || busy}
@@ -3546,7 +3779,7 @@ export default function MessageComposer({
               multiple
               className="hidden"
               data-testid="attach-file-input"
-              disabled={busy}
+              disabled={busy || attachmentsReadOnly}
               onChange={(e) => {
                 const fs = Array.from(e.target.files ?? []);
                 e.target.value = "";
@@ -3557,8 +3790,12 @@ export default function MessageComposer({
               type="button"
               data-testid="attach-add"
               aria-label={i18n.t("mobile.composer.attachAddAria")}
-              title={i18n.t("mobile.composer.attachAddTitle")}
-              disabled={busy}
+              title={
+                attachmentsReadOnly
+                  ? i18n.t("mobile.composer.attachReadOnlyTitle")
+                  : i18n.t("mobile.composer.attachAddTitle")
+              }
+              disabled={busy || attachmentsReadOnly}
               onClick={() => fileInputRef.current?.click()}
               className="ui-button composer-attachment-button"
             >
@@ -3594,36 +3831,8 @@ export default function MessageComposer({
           />
         </span>
       </div>
-      {/* T05：就近短状态（spec §5 最后行）。仅运行中且不可执行停止时出现一次；
-          停止结果（不确定/无回合/失败）复用队列面板既有键，同一事实不两套措辞 */}
-      {turnControl?.turnRunning && !turnControl.canStop && (
-        <p data-testid="composer-stop-unavailable" className="mt-1 text-[11px] text-[var(--mut)]">
-          {i18n.t("mobile.composer.stopUnavailable")}
-        </p>
-      )}
-      {turnControl?.result?.kind === "uncertain" && (
-        <p
-          data-testid="composer-stop-uncertain"
-          className="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
-        >
-          {i18n.t("mobile.codex.queue.interruptUncertain")}
-        </p>
-      )}
-      {turnControl?.result?.kind === "no_active_turn" && (
-        <p data-testid="composer-stop-no-turn" className="mt-1 text-[11px] text-[var(--mut)]">
-          {i18n.t("mobile.codex.queue.interruptNoTurn")}
-        </p>
-      )}
-      {turnControl?.result?.kind === "failed" && (
-        <p
-          data-testid="composer-stop-failed"
-          className="mt-1 text-[11px] text-rose-700 dark:text-rose-400"
-        >
-          {i18n.t("mobile.codex.queue.interruptFailed", {
-            message: turnControl.result.message,
-          })}
-        </p>
-      )}
+      {/* 停止相关的就近短状态（不可停止/不确定/无回合/失败）由上方共享状态区统一
+          呈现，避免同一事实在输入框上下各说一次。 */}
       {/* 附件知情披露已由 C11 移到首页齿轮 → 远程设置「上传附件」常显（原问号移除）。 */}
     </div>
   );

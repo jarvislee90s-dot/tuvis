@@ -122,6 +122,51 @@ pub fn visible_for_session_conn(conn: &Connection, session_id: &str) -> Vec<Queu
     rows.filter_map(|r| r.ok()).collect()
 }
 
+/// **C04 / C-6**：某会话**指定工具**的仍在队列行（pending + held），FIFO。
+///
+/// 为什么必须带工具：会话 id 只在工具内唯一，队列行本身携带 `agent_type`。跨工具
+/// 同 id 时按裸 `session_id` 查询会把两个工具的待发行混在一起——列表混列、位次
+/// （`position`）把别人的行也算进来、点名操作（jump/retract）能点到别的工具的队
+/// 列项。端点侧一律走本函数；内部投递路径（按 `(session_id, agent_type)` 复核目标）
+/// 继续用 [`visible_for_session_conn`]。
+pub fn visible_for_session_tool_conn(
+    conn: &Connection,
+    session_id: &str,
+    agent_type: &str,
+) -> Vec<QueueRow> {
+    let sql = format!(
+        "SELECT {COLS} FROM inject_queue WHERE session_id = ?1 AND agent_type = ?2 AND {VISIBLE_PREDICATE} ORDER BY id ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        log::error!("inject_queue 查询 visible（工具范围）失败（prepare）");
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![session_id, agent_type], row_to_queue) else {
+        log::error!("inject_queue 查询 visible（工具范围）失败（query）");
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+/// **C04 / C-6**：按 `(session_id, agent_type, item_id)` 取一条仍在队列的行。
+///
+/// 点名操作（jump / retract）的单行归属核验：同 id 不同工具的队列行不得被点中。
+/// `None` = 该会话该工具下没有这条可见行（含「行属于别的工具」）。
+pub fn visible_item_scoped_conn(
+    conn: &Connection,
+    session_id: &str,
+    agent_type: &str,
+    item_id: i64,
+) -> Option<QueueRow> {
+    let sql = format!(
+        "SELECT {COLS} FROM inject_queue WHERE id = ?1 AND session_id = ?2 AND agent_type = ?3 AND {VISIBLE_PREDICATE}"
+    );
+    conn.query_row(&sql, params![item_id, session_id, agent_type], row_to_queue)
+        .optional()
+        .ok()
+        .flatten()
+}
+
 /// 队首：该会话最小 id 的**仍在队列**行；若它是 held / reserved / recovery 行 →
 /// `None`（阻塞）。
 ///
@@ -151,6 +196,59 @@ pub fn next_pending_conn(conn: &Connection, session_id: &str) -> Option<QueueRow
         }
         _ => None,
     }
+}
+
+/// **C04 / C-6**：工具范围队首——该会话**该工具**最小 id 的仍在队列行。
+///
+/// 为什么需要：`next_pending_conn` 按裸 `session_id` 取队首。同 id 不同工具并存时，
+/// 另一个工具的队首会被领走并投递（它的行、它的会话——但由本工具页面的发送动作
+/// 触发，属于跨工具错误派发），本工具的消息则被**跨工具队头阻塞**。投递路径知道
+/// 来源工具时必须走本函数；`(id, tool)` 下的 held/reserved/recovery 语义与
+/// [`next_pending_conn`] 完全一致。
+pub fn next_pending_for_tool_conn(
+    conn: &Connection,
+    session_id: &str,
+    agent_type: &str,
+) -> Option<QueueRow> {
+    let sql = format!(
+        "SELECT {COLS} FROM inject_queue WHERE session_id = ?1 AND agent_type = ?2 AND {VISIBLE_PREDICATE} ORDER BY id ASC LIMIT 1"
+    );
+    let head: Option<QueueRow> = conn
+        .query_row(&sql, params![session_id, agent_type], row_to_queue)
+        .optional()
+        .ok()
+        .flatten();
+    match head {
+        Some(row)
+            if row.held_reason.is_none()
+                && row.dispatch_reserved_at.is_none()
+                && row.recovery_reason.is_none() =>
+        {
+            Some(row)
+        }
+        _ => None,
+    }
+}
+
+/// **C04 / C-6**：pending 会话的 `(session_id, agent_type)` 对（自动接力作用域）。
+///
+/// 自动接力按会话串行、但**归属必须落到工具**：只回 id 会让扫表/对账把同 id 另一
+/// 工具的队首当成待投对象。每对按该对最小行 id 升序（与原「按会话首次出现序」
+/// 同口径）。
+pub fn pending_session_targets_conn(conn: &Connection) -> Vec<(String, String)> {
+    let sql = format!(
+        "SELECT session_id, agent_type FROM inject_queue WHERE {PENDING_PREDICATE} GROUP BY session_id, agent_type ORDER BY MIN(id) ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        log::error!("inject_queue 查询 pending 会话目标失败（prepare）");
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        log::error!("inject_queue 查询 pending 会话目标失败（query）");
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
 }
 
 /// 释放派发占位（R01）：`dispatch_reserved_at` / `dispatch_token` 归 NULL。
@@ -461,6 +559,11 @@ pub fn get_conn(conn: &Connection, id: i64) -> Option<QueueRow> {
 /// **口径同源**：pending 谓词经 [`PENDING_PREDICATE`] 常量与 [`pending_for_session_conn`]
 /// 物理同源（单一字符串常量，漂移不可能）；GROUP BY session_id + ORDER BY MIN(id)：
 /// 按各会话最早入队行稳定排序（对账逐会话补投的确定性顺序）
+///
+/// **C04 / C-6（2026-12-02）**：生产对账改走工具范围的
+/// [`pending_session_targets_conn`]（只回裸 id 会让同 id 另一工具的队首被当成待投
+/// 对象）。本函数保留给既有单测的「无工具上下文」断言，因此仅测试构建可见。
+#[cfg(test)]
 pub fn pending_session_ids_conn(conn: &Connection) -> Vec<String> {
     let sql = format!(
         "SELECT session_id FROM inject_queue WHERE {PENDING_PREDICATE} GROUP BY session_id ORDER BY MIN(id) ASC"

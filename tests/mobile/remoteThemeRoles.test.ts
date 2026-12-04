@@ -444,7 +444,10 @@ describe("T01 共享交互样式", () => {
     const block = cssAtRuleBlock("@media (pointer: coarse)");
     expect(block).toContain(".ui-button");
     expect(block).toContain(".ui-tab");
-    expect(block).toMatch(/min-height:\s*44px/);
+    // UI-2（2026-12-02）：界面大小可缩到 90%，此时 2.75rem = 39.6px。
+    // 用 max(44px, 2.75rem) 保证任意界面档位都不低于 44px 的触控起测值；
+    // 界面放大（125%）时取较大值，控件只增不减。
+    expect(block).toMatch(/min-height:\s*max\(\s*44px\s*,\s*2\.75rem\s*\)/);
   });
 });
 
@@ -500,13 +503,13 @@ describe("T01 昼夜皮肤选择", () => {
 // ---------------------------------------------------------------------------
 
 describe("T01 生产入口边界", () => {
-  it("桌面下发配置器仍只有六套皮肤，品牌点缀不含 DIY 强调色", () => {
+  it("桌面远程端外观卡不写宿主，网页是唯一编辑入口（§11.1）", () => {
     const appearance = readFileSync(
       resolve(__dirname, "../../src/components/settings/RemoteAppearanceSection.tsx"),
       "utf8"
     );
-    // T07：六皮肤色板提升到共享模块，桌面预览与手机设置样本同源；
-    // 本断言从共享模块取键集，并锁桌面组件确实消费该模块（而非再抄一份）。
+    // 六皮肤键集仍由共享模块唯一承载（T07），且生产样式不挂 data-accent
+    // （蓝/橙/石墨切换只留在 demo/开发样板）。
     const skinsSource = readFileSync(
       resolve(__dirname, "../../src/mobile/skin-swatches.ts"),
       "utf8"
@@ -515,14 +518,15 @@ describe("T01 生产入口边界", () => {
     // 顶层皮肤键缩进两格；皮肤字段缩进四格，不会混入
     const previewSkins = [...skinBlock.matchAll(/^ {2}([a-z]+): \{/gm)].map((m) => m[1]);
     expect(previewSkins.sort()).toEqual([...PRODUCTION_SKINS].sort());
-    expect(appearance).toContain("SKIN_SWATCHES");
-    expect(appearance).toContain('"remote_ui_config"');
-    expect(appearance).toContain('const ACCENTS = ["edge", "top", "tint", "none"];');
-    // 生产样式不挂 data-accent（蓝/橙/石墨切换只留在 demo/开发样板）
+    // 2026-12-02 UI-1：桌面远程端外观卡改为指引，不再读写 remote_ui_config，
+    // 也不再内嵌一份皮肤键/点缀键表；旧 KV 只作网页首次初值（只读下发）。
+    expect(appearance).not.toContain('"remote_ui_config"');
+    expect(appearance).not.toContain("SKIN_SWATCHES");
+    expect(appearance).not.toContain('const ACCENTS = ["edge", "top", "tint", "none"];');
     expect(css).not.toContain("data-accent");
   });
 
-  it("桌面预览 SKINS 六皮肤基色与 mobile.css 同源（含 lpure/npure 参考对）", () => {
+  it("共享皮肤色板六皮肤基色与 mobile.css 同源（含 lpure/npure 参考对）", () => {
     const skinsSource = readFileSync(
       resolve(__dirname, "../../src/mobile/skin-swatches.ts"),
       "utf8"

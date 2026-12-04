@@ -19,7 +19,14 @@ import {
   type QueueView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
-import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
+import {
+  ZCODE_OPERATION_CHANNEL,
+  beginSessionOptionOperation,
+  finishSessionOptionOperation,
+  isSessionOptionOperationBusy,
+  resetSessionOptionOperationsForTests,
+} from "@/mobile/session-option-operations";
 import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -43,6 +50,7 @@ beforeEach(() => {
   MockEventSource.reset();
   // C08：选项写 owner 保留到写后回读落地；跨用例清空避免延迟 owner 干扰。
   resetSessionOptionOperationsForTests();
+  resetConfirmedHostIdForTests();
 });
 afterEach(() => {
   cleanup();
@@ -114,21 +122,25 @@ const localQueueEmpty = () => ({
 });
 
 describe("C08：真实 Sheet 同时修改模型与模式", () => {
-  const view = (model = "model-a", revision = 12): SessionView => {
+  const view = (
+    model = "model-a",
+    revision = 12,
+    mode: "build" | "plan" = "build"
+  ): SessionView => {
     const base = sessionView(model, "high", revision);
     return {
       ...base,
       capabilities: { ...caps(), mode: flag(true) },
-      selection: { ...base.selection!, mode: { effectiveMode: "build" } },
+      selection: { ...base.selection!, mode: { effectiveMode: mode } },
     };
   };
 
   async function applyBoth() {
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect(within(shell).getByTestId("zcode-model-select")).toHaveValue("model-a")
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.model"), {
       target: { value: "model-b" },
@@ -138,6 +150,14 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     return sheet;
+  }
+
+  function fieldState(sheet: HTMLElement, key: string): string | null {
+    return (
+      sheet
+        .querySelector(`[data-option-key="${key}"] [data-field-state]`)
+        ?.getAttribute("data-field-state") ?? null
+    );
   }
 
   it("步间回读挂起时总时限到期并保留待核对选项", async () => {
@@ -167,7 +187,7 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
       })
     );
     render(<ZcodeControlPanel sessionId={SID} />);
-    await screen.findByTestId("zcode-model-select");
+    await screen.findByTestId("session-options-summary");
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const sheet = await applyBoth();
@@ -178,8 +198,11 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
       expect(within(sheet).getByTestId("session-options-apply").textContent).not.toContain(
         i18n.t("mobile.sessionOptions.applying")
       );
-      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent(
-        i18n.t("mobile.sessionOptions.writeUnknown")
+      // 逐字段：selection 已发出且步间回读超时 → unknown；mode 尚未发出 → 明确零写。
+      expect(fieldState(sheet, "zcode.model")).toBe("unknown");
+      expect(fieldState(sheet, "zcode.collaboration")).toBe("failed");
+      expect(within(sheet).getByTestId("session-options-status")).not.toHaveTextContent(
+        i18n.t("mobile.sessionOptions.writeConfirmed")
       );
       expect(within(sheet).getByTestId("session-option-select-zcode.model")).toHaveValue("model-b");
       expect(within(sheet).getByTestId("session-option-select-zcode.collaboration")).toHaveValue(
@@ -264,9 +287,9 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     render(<ZcodeControlPanel sessionId={SID} />);
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect(within(shell).getByTestId("zcode-model-select")).toHaveValue("model-a")
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.thought"), {
       target: { value: "low" },
@@ -404,7 +427,9 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     // 回执前的 SSE GET 不计入首步回执后的有效读回。
     expect(readsByPhase[1] - readsBeforeReceipt).toBeGreaterThanOrEqual(1);
     await waitFor(() =>
-      expect(screen.getByTestId("zcode-mode-current")).toHaveAttribute("data-mode", "plan")
+      expect(screen.getByTestId("session-options-summary")).toHaveTextContent(
+        i18n.t("mobile.zcodeControl.modePlan")
+      )
     );
   });
 
@@ -447,6 +472,367 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
       readback.resolve(json(view("model-b", 13)));
     });
     await waitFor(() => expect(posts.map((action) => action.kind)).toEqual(["selection", "mode"]));
+  });
+
+  it("末读断网：步间已证实的 selection 字段保 confirmed，mode 待核对，面板不得称已生效", async () => {
+    vi.stubGlobal("EventSource", undefined);
+    const posts: ControlAction[] = [];
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === ZCODE_CONNECTION_PATH) return json(connection());
+        if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+          reads += 1;
+          // #1 首拍 / #2 selection 写前现读 → 本地基线 build；
+          // #3 步间回读 → selection 目标已生效（mode 仍 build）；
+          // #4+ 终态回读 → 断网（无权威证据）。
+          if (reads >= 4) return new Response("boom", { status: 500 });
+          if (reads === 3) return json(view("model-b", 13));
+          return json(view());
+        }
+        if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+        if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { actionId: string; action: ControlAction };
+          posts.push(body.action);
+          return json({
+            actionId: body.actionId,
+            sessionId: SID,
+            generation: GEN,
+            state: "confirmed",
+            reasonCode: null,
+          } satisfies ActionReceipt);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<ZcodeControlPanel sessionId={SID} />);
+    const sheet = await applyBoth();
+    await waitFor(() => expect(posts.map((action) => action.kind)).toEqual(["selection", "mode"]));
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(4));
+    await within(sheet).findByTestId("session-options-status");
+
+    // 逐字段：步间已独立证实的 selection 三元组保住 confirmed；mode 只有终态读
+    // 且末读断网 → unknown（绝不因同批其它字段而全部降级）。
+    expect(fieldState(sheet, "zcode.model")).toBe("confirmed");
+    expect(fieldState(sheet, "zcode.collaboration")).toBe("unknown");
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+    expect(within(sheet).getByTestId("session-options-status")).not.toHaveTextContent(
+      i18n.t("mobile.sessionOptions.writeConfirmed")
+    );
+    // 面板与 Sheet 同步：不得显示「已生效」。
+    const panelStatus = await screen.findByTestId("zcode-action-status");
+    expect(panelStatus).toHaveAttribute("data-action-state", "unknown");
+    expect(panelStatus).not.toHaveTextContent(i18n.t("mobile.zcodeControl.statusConfirmed"));
+    expect(posts).toHaveLength(2);
+  });
+
+  it("整批单 owner：mode POST 在途时 ready GET 落地，竞争入口仍取不到写权", async () => {
+    vi.stubGlobal("EventSource", MockEventSource);
+    const posts: ControlAction[] = [];
+    const modePost = deferred<Response>();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === ZCODE_CONNECTION_PATH) return json(connection());
+        if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+          reads += 1;
+          if (reads === 3) return json(view("model-b", 13));
+          // SSE action 帧触发的 refresh（#4）与终态回读（#5+）都读到更高 revision、
+          // mode 已生效：任何一次落地都不得释放整批 owner。
+          if (reads >= 4) return json(view("model-b", 14, "plan"));
+          return json(view());
+        }
+        if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+        if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { actionId: string; action: ControlAction };
+          posts.push(body.action);
+          if (posts.length === 2) return modePost.promise;
+          return json({
+            actionId: body.actionId,
+            sessionId: SID,
+            generation: GEN,
+            state: "confirmed",
+            reasonCode: null,
+          } satisfies ActionReceipt);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<ZcodeControlPanel sessionId={SID} />);
+    await applyBoth();
+    await waitFor(() => expect(posts.map((action) => action.kind)).toEqual(["selection", "mode"]));
+    // 第二步在途：另一个 ready GET（SSE action 帧 → refresh）落地。
+    await act(async () => {
+      MockEventSource.latest().emit("action", {
+        seq: 1,
+        generation: GEN,
+        sessionId: SID,
+        kind: "action",
+        data: { actionId: "sse-correction", state: "confirmed" },
+      });
+    });
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(4));
+    // 整批 owner 仍是生产 Apply 持有的那个：竞争入口拿不到写权。
+    expect(beginSessionOptionOperation(SID, ZCODE_OPERATION_CHANNEL)).toBeNull();
+    await act(async () => {
+      modePost.resolve(
+        json({
+          actionId: "mode-2",
+          sessionId: SID,
+          generation: GEN,
+          state: "confirmed",
+          reasonCode: null,
+        })
+      );
+    });
+    // 收口后 owner 才释放（可再次取得）。
+    await waitFor(() =>
+      expect(isSessionOptionOperationBusy(SID, ZCODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    const owner = beginSessionOptionOperation(SID, ZCODE_OPERATION_CHANNEL);
+    expect(owner).not.toBeNull();
+    finishSessionOptionOperation(owner!);
+  });
+
+  it.each(["read_failed", "drifted"] as const)(
+    "mode 写前现读%s：零 mode POST，字段待核对",
+    async (kind) => {
+      vi.stubGlobal("EventSource", undefined);
+      const posts: ControlAction[] = [];
+      let reads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === ZCODE_CONNECTION_PATH) return json(connection());
+          if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+            reads += 1;
+            if (reads === 1) return json(view());
+            // mode-only Apply 的写前现读：读取失败或宿主 mode 已漂移（plan），
+            // 本地基线是 build —— 两者都不得产生 mode POST。
+            if (kind === "read_failed") return new Response("boom", { status: 500 });
+            return json(view(undefined, 12, "plan"));
+          }
+          if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+          if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+            const body = JSON.parse(String(init.body)) as {
+              actionId: string;
+              action: ControlAction;
+            };
+            posts.push(body.action);
+            return json({
+              actionId: body.actionId,
+              sessionId: SID,
+              generation: GEN,
+              state: "confirmed",
+              reasonCode: null,
+            } satisfies ActionReceipt);
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        })
+      );
+      render(<ZcodeControlPanel sessionId={SID} />);
+      const shell = await screen.findByTestId("zcode-control-panel");
+      await waitFor(() =>
+        expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
+      );
+      fireEvent.click(within(shell).getByTestId("session-options-summary"));
+      const sheet = await screen.findByTestId("session-options-sheet");
+      fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.collaboration"), {
+        target: { value: "plan" },
+      });
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await within(sheet).findByTestId("session-options-status");
+      expect(posts).toHaveLength(0);
+      // 写前现读失败/漂移 = mode POST 未发出：明确零写，不显示未知、不留待核对。
+      expect(fieldState(sheet, "zcode.collaboration")).toBe("failed");
+      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("未提交");
+      expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    }
+  );
+
+  it("显式核对：旧值不清锁，逐字段命中目标才清，核对本身零 POST", async () => {
+    vi.stubGlobal("EventSource", undefined);
+    const posts: ControlAction[] = [];
+    let reads = 0;
+    /** 核对读到的宿主 mode：先是旧值 build（未决目标是 plan），后是目标 plan。 */
+    let recheckMode: "build" | "plan" = "build";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === ZCODE_CONNECTION_PATH) return json(connection());
+        if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+          reads += 1;
+          // #1 首拍 / #2 selection 写前现读 → 本地基线 model-a + build。
+          if (reads <= 2) return json(view());
+          if (reads === 3) return json(view("model-b", 13));
+          // #4 = 末读：断网（mode 只剩未证实 → 待核对）。
+          if (reads === 4) return new Response("boom", { status: 500 });
+          // 显式核对只 GET：读到旧值或目标值都由同一个权威视图给出。
+          return json(view("model-b", 14, recheckMode));
+        }
+        if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+        if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as {
+            actionId: string;
+            action: ControlAction;
+          };
+          posts.push(body.action);
+          return json({
+            actionId: body.actionId,
+            sessionId: SID,
+            generation: GEN,
+            state: "confirmed",
+            reasonCode: null,
+          } satisfies ActionReceipt);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<ZcodeControlPanel sessionId={SID} />);
+    const sheet = await applyBoth();
+    await waitFor(() => expect(posts.map((action) => action.kind)).toEqual(["selection", "mode"]));
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(4));
+    await within(sheet).findByTestId("session-options-status");
+    expect(fieldState(sheet, "zcode.collaboration")).toBe("unknown");
+    await waitFor(() =>
+      expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
+        "data-action-state",
+        "unknown"
+      )
+    );
+    await waitFor(() =>
+      expect(isSessionOptionOperationBusy(SID, ZCODE_OPERATION_CHANNEL)).toBe(false)
+    );
+
+    // 旧值：核对读到宿主仍是 build ≠ 未决目标 plan → 不得清锁，也不得新增 POST。
+    recheckMode = "build";
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(5));
+    await act(async () => {});
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeInTheDocument();
+    expect(fieldState(sheet, "zcode.collaboration")).toBe("unknown");
+    expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
+      "data-action-state",
+      "unknown"
+    );
+    expect(posts).toHaveLength(2);
+
+    // 目标命中：核对读到 mode=plan → 解锁；核对过程零新增 POST。
+    recheckMode = "plan";
+    await waitFor(() => expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled());
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
+    expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
+      "data-action-state",
+      "confirmed"
+    );
+    expect(posts).toHaveLength(2);
+  });
+
+  it("Apply 中换宿主：冻结绑定失效，不再发第二个 POST", async () => {
+    rememberConfirmedHostId("host-A");
+    const posts: ControlAction[] = [];
+    const stepRead = deferred<Response>();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === ZCODE_CONNECTION_PATH) return json(connection());
+        if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) {
+          reads += 1;
+          if (reads === 3) return stepRead.promise;
+          if (reads >= 4) return json(view("model-b", 14, "plan"));
+          return json(view());
+        }
+        if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+        if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as {
+            actionId: string;
+            action: ControlAction;
+          };
+          posts.push(body.action);
+          return json({
+            actionId: body.actionId,
+            sessionId: SID,
+            generation: GEN,
+            state: "confirmed",
+            reasonCode: null,
+          } satisfies ActionReceipt);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<ZcodeControlPanel sessionId={SID} expectedHostId="host-A" />);
+    const sheet = await applyBoth();
+    await waitFor(() => expect(posts.map((action) => action.kind)).toEqual(["selection"]));
+    // selection POST 已发出；步间回读在途时换宿主。
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(3));
+    await act(async () => {
+      rememberConfirmedHostId("host-B");
+    });
+    await act(async () => {
+      stepRead.resolve(json(view("model-b", 13)));
+    });
+    await act(async () => {});
+    // 冻结绑定失效：不再发 mode POST；已发出的 selection 结果不可归新目标。
+    expect(posts).toHaveLength(1);
+    expect(fieldState(sheet, "zcode.model")).toBe("unknown");
+    expect(fieldState(sheet, "zcode.collaboration")).toBe("failed");
+  });
+
+  it("宿主绑定失效：Apply 零 POST 且明确未提交", async () => {
+    rememberConfirmedHostId("host-A");
+    const posts: ControlAction[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === ZCODE_CONNECTION_PATH) return json(connection());
+        if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(view());
+        if (url.startsWith("/m/api/v1/zcode/local-queue?")) return json(localQueueEmpty());
+        if (url === ZCODE_ACTIONS_PATH && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as {
+            actionId: string;
+            action: ControlAction;
+          };
+          posts.push(body.action);
+          return json({
+            actionId: body.actionId,
+            sessionId: SID,
+            generation: GEN,
+            state: "confirmed",
+            reasonCode: null,
+          } satisfies ActionReceipt);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<ZcodeControlPanel sessionId={SID} expectedHostId="host-A" />);
+    const shell = await screen.findByTestId("zcode-control-panel");
+    await waitFor(() =>
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
+    );
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.collaboration"), {
+      target: { value: "plan" },
+    });
+    // 写前宿主确认失效：冻结绑定不再成立 → 只读可继续，写一律零 POST。
+    act(() => {
+      rememberConfirmedHostId("");
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-status");
+    expect(posts).toHaveLength(0);
+    expect(fieldState(sheet, "zcode.collaboration")).toBe("failed");
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("未提交");
   });
 });
 
@@ -498,9 +884,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     // 陈旧模型 M0 起手：当前下拉显示 model-a。
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect((within(shell).getByTestId("zcode-model-select") as HTMLSelectElement).value).toBe(
-        "model-a"
-      )
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
     expect(sessionGetCount).toBe(1);
 
@@ -508,7 +892,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     hostModel = "model-b";
 
     // 打开会话选项 Sheet：草案以陈旧模型 M0 为基线。
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
 
     // 只编辑思考强度：high -> low，不动模型。
@@ -581,9 +965,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
 
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect((within(shell).getByTestId("zcode-model-select") as HTMLSelectElement).value).toBe(
-        "model-a"
-      )
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
     expect(sessionGetCount).toBe(1);
 
@@ -604,9 +986,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
       });
     });
     await waitFor(() =>
-      expect((within(shell).getByTestId("zcode-model-select") as HTMLSelectElement).value).toBe(
-        "model-b"
-      )
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-b")
     );
 
     // 迟到的 r12 GET 现在才返回：不得把 r13 权威视图倒退回 r12。
@@ -615,7 +995,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     });
 
     // 打开选项 Sheet，只编辑思考强度 high -> low（不动模型）。
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const thought = within(sheet).getByTestId(
       "session-option-select-zcode.thought"
@@ -666,14 +1046,12 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     render(<ZcodeControlPanel sessionId={SID} />);
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect((within(shell).getByTestId("zcode-model-select") as HTMLSelectElement).value).toBe(
-        "model-a"
-      )
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
     expect(sessionGetCount).toBe(1);
 
     // 真实入口：Sheet 只改思考强度 high -> low，点 Apply。
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const thought = within(sheet).getByTestId(
       "session-option-select-zcode.thought"
@@ -755,15 +1133,13 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     render(<ZcodeControlPanel sessionId={SID} />);
     const shell = await screen.findByTestId("zcode-control-panel");
     await waitFor(() =>
-      expect((within(shell).getByTestId("zcode-model-select") as HTMLSelectElement).value).toBe(
-        "model-a"
-      )
+      expect(within(shell).getByTestId("session-options-summary")).toHaveTextContent("model-a")
     );
     // 队列面初始已知：官方队列根节点存在（与「未知」形成前置对照）。
     await waitFor(() => expect(screen.getByTestId("zcode-queue")).toBeVisible());
 
     // 真实入口：Sheet 改 thought high -> low，Apply。
-    fireEvent.click(within(shell).getByTestId("session-option-trigger-zcode.model"));
+    fireEvent.click(within(shell).getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const thought = within(sheet).getByTestId(
       "session-option-select-zcode.thought"

@@ -27,7 +27,7 @@ import {
   type ThreadProjection,
 } from "@/mobile/codexIpcApi";
 import { sessionSend, type SendResult } from "@/mobile/api";
-import { ApiError } from "@/mobile/api";
+import { ApiError, rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { MockEventSource } from "./eventSourceMock";
 
 // Task 9：Codex Desktop IPC 客户端（src/mobile/codexIpcApi.ts）契约锁。
@@ -110,14 +110,31 @@ interface Routes {
 
 let routes: Routes;
 let fetchMock: ReturnType<typeof vi.fn>;
+/** C04 / C-1：codex 线程端点现在必须带目标身份。全局确认一台测试主机（未确认时
+ *  按契约 fail-closed，不建流/不拉取）；sessionSend 传奇档显式清空以锁旧请求体。 */
+const TEST_HOST_ID = "codex-ipc-test-host";
+
+/** 线程读面用例统一确认一台主机。 */
+function confirmTestHostForThreads() {
+  beforeEach(() => {
+    resetConfirmedHostIdForTests();
+    rememberConfirmedHostId(TEST_HOST_ID);
+  });
+  afterEach(() => {
+    resetConfirmedHostIdForTests();
+  });
+}
 
 beforeEach(() => {
   routes = {};
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId(TEST_HOST_ID);
 });
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetConfirmedHostIdForTests();
 });
 
 function installFetch() {
@@ -286,12 +303,46 @@ describe("queue_resolution_reason_api_preserves_backend_result", () => {
 });
 
 describe("codexIpcApi：Thread 投影拉取", () => {
+  confirmTestHostForThreads();
   it("fetch_codex_thread_get：GET /m/api/v1/codex/thread?session_id=，载荷逐字段透传", async () => {
     installFetch();
     routes.thread = projection({ availability: "send_only", revision: 9 });
     const p = await fetchCodexThread("s1");
     expect(p).toEqual(routes.thread);
-    expect(String(fetchMock.mock.calls[0][0])).toBe(`${CODEX_THREAD_PATH}?session_id=s1`);
+    // C04 / C-1：请求必须同时携带 agent_type 与 expected_host_id（裸 session_id
+    // 在「同地址换主机」时会落到另一台主机的同名会话）。
+    const u = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost");
+    expect(u.pathname).toBe(CODEX_THREAD_PATH);
+    expect(u.searchParams.get("session_id")).toBe("s1");
+    expect(u.searchParams.get("agent_type")).toBe("codex");
+    expect(u.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
+  });
+
+  it("fetch_codex_thread_host_required_without_confirmed_host：主机未确认 → 可识别错误且零请求（不发裸 session_id）", async () => {
+    installFetch();
+    resetConfirmedHostIdForTests();
+    const err = (await fetchCodexThread("s1").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.data?.error).toBe("host_required");
+    expect(String(err.message)).toContain("host_required");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // SSE 订阅同契约：不建流、不回调 onUnavailable（身份缺失不是「通道不可用」），
+    // 也不发只有 session_id 的建流 URL。
+    MockEventSource.reset();
+    vi.stubGlobal("EventSource", MockEventSource);
+    const onUnavailable = vi.fn();
+    expect(() => subscribeCodexThread("s1", vi.fn(), onUnavailable)).toThrow(/host_required/);
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(onUnavailable).not.toHaveBeenCalled();
+
+    // 历史分页同契约：拒绝且零请求。
+    const pageErr = (await fetchCodexMessagesPage({
+      sessionId: "s1",
+      historyToken: "v1",
+    }).catch((e: unknown) => e)) as ApiError;
+    expect(pageErr.data?.error).toBe("host_required");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("fetch_codex_thread_403_null：设备失效同 fetchSendInfo 语义返回 null（不抛）", async () => {
@@ -440,6 +491,11 @@ describe("codexIpcApi：动作查询 / 队列查看与撤回", () => {
 });
 
 describe("codexIpcApi：sessionSend 的 Codex APP actionId 契约", () => {
+  // 本组锁的是「actionId 键的有无」这一旧合同（零漂移）；C04 的 expectedHostId
+  // 注入是既有独立契约（见 api 层 sessionSend），这里清空确认主机保持请求体原形。
+  beforeEach(() => {
+    resetConfirmedHostIdForTests();
+  });
   it("session_send_with_action_id：传入 actionId → body 携带；desktop_ipc / codex_queued 回执透传", async () => {
     installFetch();
     routes.send = {
@@ -505,19 +561,25 @@ describe("codexIpcApi：actionId 生成", () => {
 });
 
 describe("codexIpcApi：subscribeCodexThread（SSE 订阅）", () => {
+  confirmTestHostForThreads();
   beforeEach(() => {
     MockEventSource.reset();
     vi.useFakeTimers();
     vi.stubGlobal("EventSource", MockEventSource);
   });
 
-  it("首帧 snapshot 与后续 state 均转 onState；URL 带 session_id", () => {
+  it("首帧 snapshot 与后续 state 均转 onState；URL 带 session_id 与目标身份", () => {
     installFetch();
     const onState = vi.fn();
     const onUnavailable = vi.fn();
     const stop = subscribeCodexThread("s1", onState, onUnavailable);
     const es = MockEventSource.latest();
-    expect(es.url).toBe(`${CODEX_THREAD_EVENTS_PATH}?session_id=s1`);
+    // C04 / C-1：建流 URL 必须同时带 agent_type 与 expected_host_id。
+    const u = new URL(es.url, "http://localhost");
+    expect(u.pathname).toBe(CODEX_THREAD_EVENTS_PATH);
+    expect(u.searchParams.get("session_id")).toBe("s1");
+    expect(u.searchParams.get("agent_type")).toBe("codex");
+    expect(u.searchParams.get("expected_host_id")).toBe(TEST_HOST_ID);
     es.emit("snapshot", projection({ revision: 1 }));
     es.emit("state", projection({ revision: 2 }));
     expect(onState).toHaveBeenCalledTimes(2);
@@ -1201,6 +1263,7 @@ describe("codexIpcApi：historyToken 归一化（Task 5）", () => {
 });
 
 describe("codexIpcApi：fetchCodexMessagesPage（同代只读历史页）", () => {
+  confirmTestHostForThreads();
   it("messages_page_query_contract：session_id/history_token/before_id/limit 与 AbortSignal 原样上送", async () => {
     installFetch();
     const ctrl = new AbortController();

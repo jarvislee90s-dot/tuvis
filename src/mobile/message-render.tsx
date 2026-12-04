@@ -19,6 +19,7 @@ import rehypeHighlight from "rehype-highlight";
 import { unified } from "unified";
 import i18n from "@/i18n";
 import { CopyableTextBlock, CopyButton, reactTextContent } from "./CopyableTextBlock";
+import type { ArtifactAddress, ArtifactNodeIdentity } from "./artifact-links";
 import type { SessionMessage } from "./api";
 
 /** 已知路径按长度降序（最长优先替换：路径互为前缀时不被短路径截断）。
@@ -115,28 +116,84 @@ export function linkifyMarkdownSegments(text: string, files: string[]): LinkSegm
   return segments;
 }
 
-/** remark 插件：只把可见 Markdown 文本节点中的已知路径改成文件链接。 */
-export function remarkFileLinks(files: string[]) {
+/** 规范化 remark 树上的 `data-tuvis-node-index`（hast 为 camelCase；两种形态都认）。 */
+function nodeIndexOf(node: { properties?: Record<string, unknown> } | undefined): number | null {
+  const raw = node?.properties?.dataTuvisNodeIndex ?? node?.properties?.["data-tuvis-node-index"];
+  const value = typeof raw === "string" ? Number(raw) : raw;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** 正文引用节点身份（T09 `ArtifactNodeIdentity`）：至少 `{kind:"body"}`；能稳定
+ *  计数时带 nodeIndex。索引口径与 `artifact-links.collectReferences` 相同（文档
+ *  顺序：正文链接在前、附件节点在后），用于同消息同文件多处引用时选中点中那一处。 */
+function bodyNodeIdentity(nodeIndex: number | null): ArtifactNodeIdentity {
+  const identity: ArtifactNodeIdentity = { kind: "body" };
+  if (nodeIndex !== null) identity.nodeIndex = nodeIndex;
+  return identity;
+}
+
+/** remark 插件：把可见 Markdown 文本节点中的已知路径改成文件链接，并给每个
+ *  正文引用节点标上与反查一致的 `data-tuvis-node-index`（T09/T13 共享）。
+ *
+ *  计数口径（与 `artifact-links` 的 `markdownDocumentLinks` 文档顺序一致）：
+ *  每个可解析为本地目标的 link/linkReference、每个文本路径段各占一个序号；
+ *  脚注定义内的链接不计数（保守省略 → 反查退化为同消息同文件，不猜节点）。
+ *  `projectPath` 与渲染期解析必须同一基准，否则相对链接的本地判定会漂移。 */
+export function remarkFileLinks(files: string[], projectPath?: string) {
   return () => (tree: MarkdownNode, file: { value: unknown }) => {
     const source = typeof file.value === "string" ? file.value : "";
+    /** UNC 改写用（原行为）：只存明确的 UNC 源文本，普通链接保持 `<a>`。 */
     const definitions = new Map<string, string | null>();
+    /** 计数用：definition 的完整目标（UNC 恢复串或普通 URL），判定本地引用。 */
+    const referenceHrefs = new Map<string, string>();
     const collect = (node: MarkdownNode) => {
       if (node.type === "definition" && typeof node.identifier === "string") {
         const id = node.identifier.toLowerCase();
         if (!definitions.has(id)) definitions.set(id, sourceUncHref(node, source));
+        if (typeof node.url === "string" && !referenceHrefs.has(id)) {
+          referenceHrefs.set(id, sourceUncHref(node, source) ?? node.url);
+        }
       }
       node.children?.forEach(collect);
     };
     collect(tree);
-    const transform = (node: MarkdownNode): MarkdownNode[] => {
+    const fileSet = new Set(files);
+    let bodyIndex = 0;
+    const attachIndex = (node: MarkdownNode, index: number | null) => {
+      if (index === null) return;
+      const data = (node.data ?? {}) as { hProperties?: Record<string, unknown> };
+      node.data = {
+        ...data,
+        hProperties: { ...data.hProperties, "data-tuvis-node-index": index },
+      };
+    };
+    const localHrefOf = (node: MarkdownNode): string | null => {
+      if (node.type === "link") {
+        return sourceUncHref(node, source) ?? (typeof node.url === "string" ? node.url : null);
+      }
+      const id = typeof node.identifier === "string" ? node.identifier.toLowerCase() : "";
+      return referenceHrefs.get(id) ?? null;
+    };
+    const transform = (node: MarkdownNode, counted = true): MarkdownNode[] => {
+      // 脚注定义在 GFM 里统一排到文末；T09 的收集器也在正文之后处理它们。
+      // 为了不让「文内位置 vs 文末位置」改变前面的序号，这里整段保守省略计数。
+      if (node.type === "footnoteDefinition") {
+        if (node.children !== undefined) {
+          node.children = node.children.flatMap((child) => transform(child, false));
+        }
+        return [node];
+      }
       if (node.type === "link" || node.type === "linkReference") {
+        const href = localHrefOf(node);
+        const isLocal = href !== null && resolveDocHref(href, projectPath, fileSet) !== null;
+        const index = isLocal && counted ? bodyIndex++ : null;
         const raw =
           node.type === "link"
             ? sourceUncHref(node, source)
             : typeof node.identifier === "string"
               ? (definitions.get(node.identifier.toLowerCase()) ?? null)
               : null;
-        const path = raw === null ? null : resolveDocHref(raw, undefined, new Set(files));
+        const path = raw === null ? null : resolveDocHref(raw, undefined, fileSet);
         if (path !== null) {
           node.type = "link";
           node.url = `#file:${encodeURIComponent(path)}`;
@@ -147,6 +204,7 @@ export function remarkFileLinks(files: string[]) {
             },
           };
         }
+        attachIndex(node, index);
         const references: MarkdownNode[] = [];
         const stripFootnotes = (child: MarkdownNode): MarkdownNode | null => {
           if (child.type === "footnoteReference") {
@@ -186,22 +244,31 @@ export function remarkFileLinks(files: string[]) {
       )
         return [node];
       if (node.type === "text" && typeof node.value === "string") {
-        return linkifySegments(node.value, files).map((segment): MarkdownNode =>
-          segment.type === "file"
-            ? {
-                type: "link",
-                url: `#file:${encodeURIComponent(segment.value)}`,
-                title: null,
-                data: { hProperties: { "data-tuvis-file-path": segment.value } },
-                children: [{ type: "text", value: segment.value }],
-              }
-            : { type: "text", value: segment.value }
-        );
+        return linkifySegments(node.value, files).map((segment): MarkdownNode => {
+          if (segment.type !== "file") return { type: "text", value: segment.value };
+          const index = counted ? bodyIndex++ : null;
+          return {
+            type: "link",
+            url: `#file:${encodeURIComponent(segment.value)}`,
+            title: null,
+            data: {
+              hProperties: {
+                "data-tuvis-file-path": segment.value,
+                ...(index !== null ? { "data-tuvis-node-index": index } : {}),
+              },
+            },
+            children: [{ type: "text", value: segment.value }],
+          };
+        });
       }
-      if (node.children !== undefined) node.children = node.children.flatMap(transform);
+      if (node.children !== undefined) {
+        node.children = node.children.flatMap((child) => transform(child, counted));
+      }
       return [node];
     };
-    if (tree.children !== undefined) tree.children = tree.children.flatMap(transform);
+    if (tree.children !== undefined) {
+      tree.children = tree.children.flatMap((child) => transform(child));
+    }
   };
 }
 
@@ -390,12 +457,34 @@ export function markdownUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-/** 与正文渲染使用相同的 Markdown 解析器和目标规则收集可定位文件。 */
-export function markdownFileReferences(
+/** C13：正文链接里的片段（与 MarkdownAnchor 同一口径：原始 `#` 之后全部内容，
+ *  不解码——编码后的 `%23` 属于文件名，不是片段分隔符）。 */
+function linkFragment(href: string | undefined): string | null {
+  if (href === undefined) return null;
+  const index = href.indexOf("#");
+  if (index < 0) return null;
+  const fragment = href.slice(index + 1);
+  return fragment === "" ? null : fragment;
+}
+
+/** 正文里一个可打开的本地文档目标（C13 单一地址表示的正文侧来源）。 */
+export interface MarkdownDocumentLink {
+  /** 解析后的宿主路径（绝对路径，或相对工作区拼接后的候选——由 `/file` 如实裁决）。 */
+  path: string;
+  /** 原始片段（无则 null）；不参与同目标判等。 */
+  fragment: string | null;
+}
+
+/** 与正文渲染使用相同的 Markdown 解析器和目标规则收集本地文档链接。
+ *
+ *  与 `markdownFileReferences` 的区别只在**是否要求已在文件表里**：本函数保留
+ *  「合法但尚未列入 `/session-files`」的链接候选（如刚写入、尚未被文件池收录的
+ *  文档），供点击打开与反向定位共用同一份路径/片段——不按 basename 猜身份。 */
+export function markdownDocumentLinks(
   text: string,
   files: ReadonlySet<string>,
   projectPath?: string
-): string[] {
+): MarkdownDocumentLink[] {
   const tree = markdownParser.parse(text) as unknown as MarkdownNode;
   const paths = sortedPaths(new Set(files));
   const definitions = new Map<string, string>();
@@ -417,7 +506,7 @@ export function markdownFileReferences(
     node.children?.forEach(collectDefinitions);
   };
   collectDefinitions(tree);
-  const result: string[] = [];
+  const result: MarkdownDocumentLink[] = [];
   const usedFootnotes: string[] = [];
   const collectFootnoteReferences = (node: MarkdownNode) => {
     if (node.type === "footnoteReference" && typeof node.identifier === "string") {
@@ -448,14 +537,14 @@ export function markdownFileReferences(
             ? definitions.get(node.identifier.toLowerCase())
             : undefined;
       const resolved = resolveDocHref(href, projectPath, files);
-      if (resolved !== null && files.has(resolved)) result.push(resolved);
+      if (resolved !== null) result.push({ path: resolved, fragment: linkFragment(href) });
       // 标签内的普通文字不会再次链接化，但脚注引用仍会渲染到文末。
       node.children?.forEach(collectFootnoteReferences);
       return;
     }
     if (node.type === "text" && typeof node.value === "string") {
       for (const segment of linkifySegments(node.value, paths)) {
-        if (segment.type === "file") result.push(segment.value);
+        if (segment.type === "file") result.push({ path: segment.value, fragment: null });
       }
       return;
     }
@@ -465,6 +554,17 @@ export function markdownFileReferences(
   // GFM 将被引用的脚注按首次引用顺序放在正文末尾，未引用定义不渲染。
   for (const identifier of usedFootnotes) footnotes.get(identifier)?.children?.forEach(visit);
   return result;
+}
+
+/** 与正文渲染使用相同的 Markdown 解析器和目标规则收集**已在文件表内**的可定位文件。 */
+export function markdownFileReferences(
+  text: string,
+  files: ReadonlySet<string>,
+  projectPath?: string
+): string[] {
+  return markdownDocumentLinks(text, files, projectPath)
+    .filter((link) => files.has(link.path))
+    .map((link) => link.path);
 }
 
 /** ReactMarkdown 的 code 元素属性：rehype-highlight 会附加 hljs / language-* 类。 */
@@ -497,6 +597,38 @@ interface MarkdownLinkContext {
   openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
   projectPath?: string;
+  /** 只读阅读面（归档历史）：文件/文档目标保留可见文本，但不生成可点入口。
+   *  归档页没有会话上下文与授权预览端点——不得冒充可点链接，也不触发读取。 */
+  readOnly?: boolean;
+  /** C13：当前正文所属消息身份 + 会话身份；点击时构造单一地址表示上报。 */
+  messageId?: string;
+  artifactIdentity?: {
+    sessionId: string;
+    agentType: string;
+    hostId?: string;
+  };
+  onArtifactReference?: (address: ArtifactAddress) => void;
+}
+
+/** C13：点击正文链接 → 单一地址（T09 `ArtifactAddress` 单一形状，含
+ *  messageId/fragment/nodeIdentity），供反查精确定位。nodeIdentity=body 时
+ *  SessionDetail 的 `jumpHitNode` 按 `data-file-fragment` + `data-node-index`
+ *  选中同消息同路径的那一处，而不是永远取最后一个同路径节点。 */
+function reportArtifactReference(
+  context: MarkdownLinkContext,
+  path: string,
+  fragment: string | null,
+  nodeIndex: number | null
+): void {
+  if (context.artifactIdentity === undefined || context.onArtifactReference === undefined) return;
+  const address: ArtifactAddress = {
+    ...context.artifactIdentity,
+    path,
+    nodeIdentity: bodyNodeIdentity(nodeIndex),
+  };
+  if (context.messageId !== undefined) address.messageId = context.messageId;
+  if (fragment !== null && fragment !== "") address.fragment = fragment;
+  context.onArtifactReference(address);
 }
 
 const MarkdownLinks = createContext<MarkdownLinkContext | null>(null);
@@ -509,20 +641,40 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
         {children}
       </a>
     );
+  const nodeIndex = nodeIndexOf(node);
   const internalPath =
     node?.properties?.dataTuvisFilePath ?? node?.properties?.["data-tuvis-file-path"];
   if (typeof internalPath === "string") {
+    const rawFragment =
+      node?.properties?.dataTuvisFragment ?? node?.properties?.["data-tuvis-fragment"];
+    const fragment = typeof rawFragment === "string" && rawFragment ? rawFragment : null;
+    if (context.readOnly === true) {
+      // 归档只读：保留链接文本、目标、片段与节点序号（data 属性供将来授权预览/
+      // 反查接线），不生成按钮。
+      return (
+        <span
+          data-testid="file-link-readonly"
+          data-file-path={internalPath}
+          data-file-fragment={fragment ?? undefined}
+          data-node-index={nodeIndex ?? undefined}
+          className="break-all"
+        >
+          {Children.count(children) === 0 ? internalPath : children}
+        </span>
+      );
+    }
     return (
       <button
         type="button"
         data-testid="file-link"
         aria-label={props["aria-label"] ? internalPath : undefined}
         data-file-path={internalPath}
+        data-file-fragment={fragment ?? undefined}
+        data-node-index={nodeIndex ?? undefined}
         className="inline text-left break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
         onClick={() => {
-          const fragment =
-            node?.properties?.dataTuvisFragment ?? node?.properties?.["data-tuvis-fragment"];
-          if (typeof fragment === "string" && fragment) context.openFile(internalPath, fragment);
+          reportArtifactReference(context, internalPath, fragment, nodeIndex);
+          if (fragment) context.openFile(internalPath, fragment);
           else context.openFile(internalPath);
         }}
       >
@@ -532,15 +684,31 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
   }
   const docPath = resolveDocHref(href, context.projectPath, context.files);
   if (docPath !== null) {
+    const fragment = linkFragment(href);
+    if (context.readOnly === true) {
+      return (
+        <span
+          data-testid="doc-link-readonly"
+          data-file-path={docPath}
+          data-file-fragment={fragment ?? undefined}
+          data-node-index={nodeIndex ?? undefined}
+          className="break-all"
+        >
+          {Children.count(children) === 0 ? docPath : children}
+        </span>
+      );
+    }
     return (
       <button
         type="button"
         data-testid="doc-link"
         aria-label={props["aria-label"] ? docPath : undefined}
         data-file-path={docPath}
+        data-file-fragment={fragment ?? undefined}
+        data-node-index={nodeIndex ?? undefined}
         className="inline cursor-pointer break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
         onClick={() => {
-          const fragment = href?.split("#").slice(1).join("#");
+          reportArtifactReference(context, docPath, fragment, nodeIndex);
           if (fragment) context.openFile(docPath, fragment);
           else context.openFile(docPath);
         }}
@@ -564,10 +732,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({ href, children, node, ..
 function MessageMarkdown({
   text,
   sorted,
+  projectPath,
   components,
 }: {
   text: string;
   sorted: string[];
+  /** 相对链接解析基准；与反查收集器同一基准，nodeIndex 才不会漂移。 */
+  projectPath?: string;
   components: Components;
 }) {
   const instanceId = useId().replace(/:/g, "_");
@@ -591,7 +762,11 @@ function MessageMarkdown({
   );
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkFileLinks(sorted), remarkIsolateFootnoteIdentifiers]}
+      remarkPlugins={[
+        remarkGfm,
+        remarkFileLinks(sorted, projectPath),
+        remarkIsolateFootnoteIdentifiers,
+      ]}
       remarkRehypeOptions={{ clobberPrefix: `user-content-${instanceId}-` }}
       rehypePlugins={[rehypeHighlight, isolateFootnoteLabel]}
       components={components}
@@ -608,11 +783,25 @@ export function useMessageRenderers({
   openFile,
   files,
   projectPath,
+  artifactIdentity,
+  onArtifactReference,
+  readOnly = false,
 }: {
   openFile: (path: string, fragment?: string) => void;
   files: Set<string>;
   /** C13：相对文档链接的基准目录（会话工作区）；缺省时相对链接不猜基准。 */
   projectPath?: string;
+  /** C13：会话 + 工具 + 已确认主机身份；给出时点击会额外上报单一地址表示。 */
+  artifactIdentity?: {
+    sessionId: string;
+    agentType: string;
+    hostId?: string;
+  };
+  /** C13：点击正文文件链接时的地址上报（含 messageId）；缺省不上报（既有用法不变）。 */
+  onArtifactReference?: (address: ArtifactAddress) => void;
+  /** 只读阅读面（归档历史）：Markdown 正文照常渲染，但文件/文档目标不生成可点
+   *  入口，计划文件卡也不提供「查看计划」按钮。缺省 false（活会话行为不变）。 */
+  readOnly?: boolean;
 }) {
   const sorted = sortedPaths(files);
   // ↓ 以下 renderMarkdown / renderLinkifiedText / renderBody 三段 useCallback =
@@ -671,20 +860,49 @@ export function useMessageRenderers({
     }),
     []
   );
+  /** C13：`messageId` = 本条正文所属消息身份（Codex 投影 id）。给出时点击上报的
+   *  地址会携带它，反查因此能精确回到这条消息；旧调用只传 text，行为不变。 */
   const renderMarkdown = useCallback(
-    (text: string) => (
-      <MarkdownLinks.Provider value={{ openFile, files, projectPath }}>
-        <MessageMarkdown text={text} sorted={sorted} components={markdownComponents} />
+    (text: string, messageId?: string) => (
+      <MarkdownLinks.Provider
+        value={{
+          openFile,
+          files,
+          projectPath,
+          readOnly,
+          messageId,
+          artifactIdentity,
+          onArtifactReference,
+        }}
+      >
+        <MessageMarkdown
+          text={text}
+          sorted={sorted}
+          projectPath={projectPath}
+          components={markdownComponents}
+        />
       </MarkdownLinks.Provider>
     ),
-    [markdownComponents, sorted, openFile, files, projectPath]
+    [
+      markdownComponents,
+      sorted,
+      openFile,
+      files,
+      projectPath,
+      readOnly,
+      artifactIdentity,
+      onArtifactReference,
+    ]
   );
 
   // 纯文本链接化渲染（thinking / tool-result：正文常含路径，值得可点）
   const renderLinkifiedText = useCallback(
-    (text: string) =>
-      linkifySegments(text, sorted).map((seg, i) =>
+    (text: string, messageId?: string) => {
+      let nodeIndex = 0;
+      return linkifySegments(text, sorted).map((seg, i) =>
         seg.type === "text" ? (
+          <span key={i}>{seg.value}</span>
+        ) : readOnly ? (
           <span key={i}>{seg.value}</span>
         ) : (
           <button
@@ -692,33 +910,44 @@ export function useMessageRenderers({
             type="button"
             data-testid="file-link"
             data-file-path={seg.value}
+            data-node-index={nodeIndex++}
             className="break-all text-blue-600 underline underline-offset-2 data-[jump-node=true]:rounded data-[jump-node=true]:bg-amber-500/40 dark:text-blue-400"
-            onClick={() => openFile(seg.value)}
+            onClick={(event) => {
+              const index = Number(event.currentTarget.dataset.nodeIndex);
+              reportArtifactReference(
+                { openFile, files, artifactIdentity, onArtifactReference, messageId },
+                seg.value,
+                null,
+                index
+              );
+              openFile(seg.value);
+            }}
           >
             {seg.value}
           </button>
         )
-      ),
-    [openFile, sorted]
+      );
+    },
+    [openFile, sorted, files, artifactIdentity, onArtifactReference, readOnly]
   );
 
   const renderBody = useCallback(
-    (m: SessionMessage) => {
+    (m: SessionMessage, messageId?: string) => {
       switch (m.kind) {
         case "assistant":
         case "user":
           // md-body：markdown 排版层（Bug 5——preflight 拍平标题/列表的修复锚点）
-          return <div className="md-body text-sm">{renderMarkdown(m.content)}</div>;
+          return <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>;
         case "thinking":
           return (
             <div className="text-xs break-words whitespace-pre-wrap text-[var(--mut)]">
-              {renderLinkifiedText(m.content)}
+              {renderLinkifiedText(m.content, messageId)}
             </div>
           );
         case "tool-result":
           return (
             <pre className="overflow-x-auto rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs break-words whitespace-pre-wrap text-[var(--tx)]">
-              {renderLinkifiedText(m.content)}
+              {renderLinkifiedText(m.content, messageId)}
             </pre>
           );
         case "plan": {
@@ -749,7 +978,7 @@ export function useMessageRenderers({
                   真机证据：本机 rollout `~/.codex/sessions/2026/09/21/
                   rollout-2026-09-21T17-38-17-…jsonl` 行 115 的计划含 4 个 `###` 小标题
                   + 14 行列表——正是任务书问题 11 说的「markdown 不完整」。 */}
-              <div className="md-body">{renderMarkdown(m.content)}</div>
+              <div className="md-body">{renderMarkdown(m.content, messageId)}</div>
             </div>
           );
         }
@@ -776,14 +1005,26 @@ export function useMessageRenderers({
                 >
                   {name}
                 </span>
-                <button
-                  type="button"
-                  data-testid={`plan-file-open-${m.seq}`}
-                  className="shrink-0 rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700"
-                  onClick={() => openFile(full)}
-                >
-                  {i18n.t("mobile.msgRender.openPlan")}
-                </button>
+                {/* 归档只读：没有授权预览端点，不渲染死按钮（文件名仍可见）。 */}
+                {!readOnly && (
+                  <button
+                    type="button"
+                    data-testid={`plan-file-open-${m.seq}`}
+                    className="shrink-0 rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700"
+                    data-file-path={full}
+                    onClick={() => {
+                      reportArtifactReference(
+                        { openFile, files, artifactIdentity, onArtifactReference, messageId },
+                        full,
+                        null,
+                        null
+                      );
+                      openFile(full);
+                    }}
+                  >
+                    {i18n.t("mobile.msgRender.openPlan")}
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -792,8 +1033,9 @@ export function useMessageRenderers({
           // 计划类工具（ExitPlanMode / zcode 同形）：plan 字段是整篇 markdown，
           // 抽出来走 markdown 渲染；其余工具按 C14 投影：合法 JSON 两空格缩进，
           // 非法/超长/普通文本原样降级，复制仍取原串。
-          const planBody = m.toolArgs ? extractPlanBody(m.toolArgs) : null;
-          const argsView = m.toolArgs ? formatToolArgs(m.toolArgs) : null;
+          const rawArgs = typeof m.toolArgs === "string" && m.toolArgs !== "" ? m.toolArgs : null;
+          const planBody = rawArgs !== null ? extractPlanBody(rawArgs) : null;
+          const argsView = rawArgs !== null ? formatToolArgs(rawArgs) : null;
           return (
             <div className="space-y-1">
               <p className="text-xs font-medium text-[var(--tx)]">
@@ -823,7 +1065,7 @@ export function useMessageRenderers({
                   </pre>
                 </div>
               )}
-              {planBody !== null && (
+              {planBody !== null && rawArgs !== null && (
                 <div
                   data-testid={`tool-args-${m.seq}`}
                   className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
@@ -832,13 +1074,25 @@ export function useMessageRenderers({
                     <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
                       {i18n.t("mobile.msgRender.planLabel")}
                     </p>
-                    <CopyButton text={planBody} label={i18n.t("mobile.msgRender.copyPlan")} />
+                    {/* UI-4/C14：计划正文与原始参数是两份事实——「复制计划」只取
+                        plan 字段；「复制原文」逐字取整串 toolArgs（含额外字段、
+                        转义与空白），不复制格式化展示。 */}
+                    <span className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+                      <CopyButton text={planBody} label={i18n.t("mobile.msgRender.copyPlan")} />
+                      <span data-testid={`tool-args-original-${m.seq}`}>
+                        <CopyButton
+                          text={rawArgs}
+                          label={i18n.t("mobile.msgRender.copyToolArgs")}
+                          showOriginalOnFailure
+                        />
+                      </span>
+                    </span>
                   </div>
                   {/* 丁T5 复评 F6-1：本支（**工具参数升格**——claude 的 ExitPlanMode 走这
                       里，任务书问题 11 点名的路径）与上面的 `case "plan"` 是同一缺陷的
                       两半：都漏挂 `.md-body`，故 `###` 标题与 `-` 列表被 preflight 拍平。
                       本次两张一起补齐。 */}
-                  <div className="md-body">{renderMarkdown(planBody)}</div>
+                  <div className="md-body">{renderMarkdown(planBody, messageId)}</div>
                 </div>
               )}
             </div>
@@ -848,7 +1102,15 @@ export function useMessageRenderers({
           return <div className="text-sm">{m.content}</div>;
       }
     },
-    [renderLinkifiedText, renderMarkdown, openFile]
+    [
+      renderLinkifiedText,
+      renderMarkdown,
+      openFile,
+      readOnly,
+      files,
+      artifactIdentity,
+      onArtifactReference,
+    ]
   );
   return { renderMarkdown, renderLinkifiedText, renderBody };
 }

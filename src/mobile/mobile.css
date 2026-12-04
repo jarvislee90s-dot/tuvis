@@ -223,6 +223,42 @@ html[data-radius="22"] {
   background: var(--surface-tint);
 }
 
+/* C09/UI-4（T13）：逐工具折叠的可点区——普通详情、归档历史与原生执行段共用。
+ * 过程折叠保留四圆角浅底；按钮有可辨边界，悬停/展开与键盘焦点取强调色，
+ * 浅深两态只消费语义 token（--stroke-subtle / --control-edge / --focus-ring）。 */
+.fold-entry {
+  border: 1px solid var(--stroke-subtle);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-tint) 55%, transparent);
+  padding: 4px 8px;
+}
+.fold-toggle {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 1px 2px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  color: var(--mut);
+  text-align: left;
+}
+.fold-toggle:hover {
+  border-color: var(--control-edge);
+  background: var(--control-hover);
+  color: var(--tx);
+}
+.fold-toggle[aria-expanded="true"] {
+  color: var(--tx);
+}
+.fold-focus:focus-visible,
+.fold-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 /* C10（设计 §6）：可输入区域的语义单点——独立实色表面 + 未聚焦也有可辨边界，
  * 覆盖生产 Composer / 问答自由输入 / ZCode 输入面。组件自带的工具类仍负责
  * 圆角、字号与内边距；这里只把「输入面」这一角色换成共享 token。 */
@@ -331,21 +367,31 @@ html[data-radius="22"] {
 
 /* 普通按钮：轻描边 + 浅强调底；主操作与选中态才提高强调强度。
  * 终止 / 失败只走状态变量，不随交互强调换义。 */
+/* UI-2（2026-12-02）：共享控件外壳改用 rem —— 随界面大小（html font-size）
+ * 缩放操作文字、内边距、最小高度与圆角；阅读正文由 [data-font-scale] 单独控制，
+ * 两套互不叠乘。100% 档数值不变（12px = 0.75rem@16px，32px = 2rem）。 */
 .ui-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 4px 9px;
+  gap: 0.3125rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.5625rem;
   border: 1px solid var(--control-edge);
-  border-radius: 8px;
+  border-radius: 0.5rem;
   background: var(--control-fill);
   color: var(--accent-label);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
+}
+/* 控件内图标随控件字号缩放（em），界面放大时图标与文字同步变大 */
+.ui-button > svg,
+.ui-tab > svg {
+  width: 1.15em;
+  height: 1.15em;
+  flex: none;
 }
 .ui-button:hover:not(:disabled) {
   background: var(--control-hover);
@@ -381,14 +427,14 @@ html[data-radius="22"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 4px 10px;
+  gap: 0.3125rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.625rem;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 0.5rem;
   background: transparent;
   color: var(--mut);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
@@ -434,6 +480,19 @@ html[data-radius="22"] {
  * coarse pointer 媒体查询里统一抬到 44px。 */
 .composer-primary {
   min-width: 66px;
+  position: relative;
+}
+/* 触控命中热区：可见高度保持 32px（界面 125% 为 40px），命中区向下扩 0.75rem
+ * （标准界面使总命中高度 ≥44px）。只向下扩，不侵占上方输入框；不改变布局占位与
+ * 视觉高度。对所有指针类型生效（桌面鼠标/混合设备同样受益），粗指针另有 44px
+ * 最小高度规则兜底。 */
+.composer-primary::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: -0.75rem;
+  left: -0.25rem;
+  right: -0.25rem;
 }
 .queue-sheet {
   margin-bottom: 7px;
@@ -563,43 +622,74 @@ html[data-radius="22"] {
   }
 }
 
-/* 触屏指针：共享按钮与页签至少 44px 高，消费方仍可按自身布局加宽 */
+/* 触屏指针：共享按钮与页签至少 44px 高，消费方仍可按自身布局加宽。
+ * UI-2：44 是**绝对 CSS px** 下限（不随界面大小 90% 缩到 39.6px）；
+ * 界面 125% 时取两者较大值，控件只增不减。 */
 @media (pointer: coarse) {
   .ui-button,
   .ui-tab {
-    min-height: 44px;
+    min-height: max(44px, 2.75rem);
   }
 }
 
 /* ============================================================
- * 字号档位（2026-09-16 用户裁决）：50% / 75% / 100% / 125% 四档，
- * 只作用于**消息正文**与**文件预览内容**（UI 与页头不受影响）。
- * 机制：Tailwind v4 的 text-xs/sm/base/lg… 均读 var(--text-*)，
- * 在容器作用域覆写这组变量即整体缩放（含 .md-body 的 em 级联与代码块）。
- * 容器挂 data-font-scale="<倍率>"，选择器按倍率列出四档。
+ * 字号档位（2026-09-16 用户裁决；2026-12-02 UI-2 重写为双变量）：
+ * 正文字号仍是 50% / 75% / 100% / 125% 四档，但只读 **--cb-font-scale**。
+ *
+ * 两套大小彻底分离（spec §11.2）：
+ * - --cb-font-scale：阅读正文（正文/代码/预览/问答文字）。本组规则把
+ *   --text-* 覆写成「px × var(--cb-font-scale)」——px 基准不随根字号变化，
+ *   因此界面放大（改变 html font-size）不会让正文再乘一次；
+ * - --cb-ui-scale：界面大小（操作文字、图标、间距、控件外壳），见下方
+ *   html[data-ui-scale] 规则；阅读作用域内不引用它。
+ *
+ * 容器挂 data-font-scale="<倍率>"；四档只改 --cb-font-scale 一个变量，
+ * --text-* 由同一条 calc 规则派生，避免四份手抄数值漂移。
  * ============================================================ */
+[data-font-scale] {
+  --text-xs: calc(12px * var(--cb-font-scale, 1));
+  --text-sm: calc(14px * var(--cb-font-scale, 1));
+  --text-base: calc(16px * var(--cb-font-scale, 1));
+  --text-lg: calc(18px * var(--cb-font-scale, 1));
+  --text-xl: calc(20px * var(--cb-font-scale, 1));
+}
 [data-font-scale="0.5"] {
-  --text-xs: 0.375rem;
-  --text-sm: 0.4375rem;
-  --text-base: 0.5rem;
-  --text-lg: 0.5625rem;
-  --text-xl: 0.625rem;
+  --cb-font-scale: 0.5;
 }
 [data-font-scale="0.75"] {
-  --text-xs: 0.5625rem;
-  --text-sm: 0.65625rem;
-  --text-base: 0.75rem;
-  --text-lg: 0.84375rem;
-  --text-xl: 0.9375rem;
+  --cb-font-scale: 0.75;
+}
+[data-font-scale="1"] {
+  --cb-font-scale: 1;
 }
 [data-font-scale="1.25"] {
-  --text-xs: 0.9375rem;
-  --text-sm: 1.09375rem;
-  --text-base: 1.25rem;
-  --text-lg: 1.40625rem;
-  --text-xl: 1.5625rem;
+  --cb-font-scale: 1.25;
 }
-/* 100%（默认）不覆写：沿用主题原值 */
+
+/* ============================================================
+ * 界面大小（UI-2，2026-12-02）：百分比，默认 100%，起测 90/100/110/125。
+ * 机制：html font-size = 1rem × --cb-ui-scale（1rem = 浏览器/系统基准，
+ * 因此系统大字与界面倍率相乘，不覆盖用户可访问设置）。Tailwind 的 rem 类
+ * （间距、控件文字、宽高）随之缩放；阅读作用域已用 px 基准钉住 --text-*，
+ * 不会二次乘。不用 transform: scale（会破坏布局高度/滚动/软键盘）。
+ * 仅由本文件所在的 mobile 入口加载；桌面入口不引入 mobile.css。
+ * 触控目标另用绝对 px 下限兜住（见 @media (pointer: coarse) 段）。
+ * ============================================================ */
+html {
+  font-size: calc(1rem * var(--cb-ui-scale, 1));
+}
+html[data-ui-scale="90"] {
+  --cb-ui-scale: 0.9;
+}
+html[data-ui-scale="100"] {
+  --cb-ui-scale: 1;
+}
+html[data-ui-scale="110"] {
+  --cb-ui-scale: 1.1;
+}
+html[data-ui-scale="125"] {
+  --cb-ui-scale: 1.25;
+}
 
 /* ============================================================
  * markdown 排版层（Bug 5，M3 验收）：Tailwind v4 preflight 把 h1-h6/ul/ol
@@ -894,11 +984,12 @@ html[data-radius="22"] {
  *
  * App 只渲染两个网格子项：甲（看板）与乙/丙外壳（唯一 SessionDetail 实例）。
  * 甲乙/甲乙丙时 Board 与详情外壳并排；乙丙/乙/丙只有详情外壳一列，乙丙内部
- * 再按「左右 / 上下」排列。所有格子 min-width/height 归零，长内容在格内滚动。
- * 顶栏高度变量同时供全屏阅读的 fixed 覆盖层留出布局控件入口。
+ * 恒为左右并排（UI-2 取消「乙丙上下」）。所有格子 min-width/height 归零，
+ * 长内容在格内滚动。顶栏高度按 rem 随界面大小增长，同时保留 48px 绝对下限
+ * （界面 90% 时操作按钮仍有足够高度）。
  * ============================================================ */
 :root {
-  --workspace-bar-h: 48px;
+  --workspace-bar-h: max(48px, 3rem);
 }
 .workspace-bar {
   height: var(--workspace-bar-h);
@@ -912,10 +1003,12 @@ html[data-radius="22"] {
 }
 .workspace-grid[data-layout="ab"],
 .workspace-grid[data-layout="abc"] {
-  /* 甲约 23%（最小 240px，与 demo 的甲栏下限一致）：余下全部给乙丙外壳
-     （乙丙内部再按用户拖出的比例分）。窄甲栏由 Board 自己的 ResizeObserver
-     切紧凑页头，不依赖视口宽度。 */
-  grid-template-columns: minmax(240px, 0.3fr) minmax(0, 1fr);
+  /* UI-2（2026-12-02）：甲栏宽度由 App 的 boardWidth 内联像素宽决定（默认约
+     30% 容器宽；最低 20rem、上限 35rem，按实际根字号换算，拖动限幅见
+     workspace-layout 的 boardPaneWidthRange）。三列 = 甲 | 分隔条 | 乙丙外壳；
+     余下全部给乙丙外壳（乙丙内部再按用户拖出的比例分）。窄甲栏由 Board 自己的
+     ResizeObserver 切紧凑页头，不依赖视口宽度。 */
+  grid-template-columns: auto auto minmax(0, 1fr);
 }
 .workspace-pane {
   display: flex;
@@ -940,78 +1033,77 @@ html[data-radius="22"] {
   border-right: 1px solid var(--stroke);
 }
 
+/* UI-2 返修：甲右缘分隔条。布局占位仍是 8px（0.5rem）：
+ * - ::after 常驻抓手（默认可见的短竖条），不改变栏宽/命中区；
+ * - ::before 仅在粗指针下向两侧扩展命中区（1.25rem/20px 每侧）；
+ * - 焦点/单向到限/无可调范围分别可见：
+ *   · 焦点：外描边（:focus-visible）
+ *   · 到 min 或 max：抓手变强调色并缩短
+ *   · 无调节余量（data-range=none / aria-disabled）：虚线短条 + 默认光标。 */
+.board-split-handle {
+  position: relative;
+  /* 命中区向右扩到相邻栏时也要盖在其上，否则 elementFromPoint 会命中邻栏内容 */
+  z-index: 1;
+}
+.board-split-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0.1875rem;
+  height: 1.75rem;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--cbg);
+  opacity: 0.9;
+  pointer-events: none;
+}
+.board-split-handle[data-at-min="true"]::after,
+.board-split-handle[data-at-max="true"]::after {
+  /* 到限改成横向短横（形状 + 强调色 + 底衬描边三重区分，不只靠焦点环） */
+  width: 1rem;
+  height: 0.25rem;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--cbg);
+  opacity: 1;
+}
+.board-split-handle[data-range="none"] {
+  cursor: default;
+}
+.board-split-handle[data-range="none"]::after {
+  width: 0.375rem;
+  height: 0.875rem;
+  background: transparent;
+  border-inline: 1px dashed var(--mut);
+  opacity: 0.55;
+}
+.board-split-handle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+@media (pointer: coarse) {
+  .board-split-handle::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    inset-inline: -1.25rem;
+  }
+}
+
 /* ============================================================
- * T08 · 会话选项（宽屏短标签 / 窄屏摘要 / 底部 Sheet）
- * 布局按乙的可用宽度（容器查询）切换，不按工具名称或视口宽度切换。
+ * T08 / UI-3 · 会话选项（唯一摘要 + 同一 Sheet）
+ * 宽窄只有一个触发器：实际会话配置摘要。摘要允许换行，长值不截断；
+ * 字段级编辑（含 step/toggle）统一在 Sheet 内完成。
  * ============================================================ */
 .session-options {
   min-width: 0;
   flex: 1 1 auto;
 }
-.session-options-wide {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.session-options-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  max-width: 100%;
-  min-height: 32px;
-  padding: 3px 7px;
-  border: 1px solid var(--control-edge);
-  border-radius: 9px;
-  background: var(--control-fill);
-  color: var(--tx);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.session-options-trigger small {
-  color: var(--mut);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.session-options-trigger-value {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.session-options-readonly,
-.session-options-unavailable {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 2px 6px;
-  border-inline-start: 1px solid var(--stroke);
-  color: var(--mut);
-  font-size: 11px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.session-options-unavailable {
-  color: var(--status-warn);
-}
-.session-options-unavailable-label {
-  flex: none;
-}
-.session-options-unavailable-reason {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--status-warn);
-  font-size: 10px;
-}
 .session-options-summary {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
   max-width: 100%;
@@ -1022,12 +1114,12 @@ html[data-radius="22"] {
   background: var(--control-fill);
   color: var(--tx);
   font-size: 12px;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: start;
 }
 .session-options-summary-text {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .session-options-widened {
   flex: none;
@@ -1049,6 +1141,38 @@ html[data-radius="22"] {
 }
 .session-options-icon-button:hover {
   background: var(--control-hover);
+}
+.session-options-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.session-options-toggle-choice {
+  min-height: 32px;
+  padding: 3px 10px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  background: var(--control-fill);
+  color: var(--tx);
+  font-size: 12px;
+}
+.session-options-toggle-choice[aria-checked="true"] {
+  border-color: var(--tx);
+  font-weight: 600;
+}
+.session-options-toggle-choice:disabled,
+.session-options-action:disabled {
+  opacity: 0.45;
+}
+.session-options-action {
+  align-self: flex-start;
+  min-height: 32px;
+  padding: 3px 10px;
+  border: 1px solid var(--control-edge);
+  border-radius: 9px;
+  background: var(--control-fill);
+  color: var(--tx);
+  font-size: 12px;
 }
 .board-full-card {
   container: board-full-card / inline-size;
@@ -1081,19 +1205,6 @@ html[data-radius="22"] {
 .ui-button.composer-attachment-button {
   min-width: 32px;
   padding: 0;
-}
-@container (max-width: 520px) {
-  .session-options-wide {
-    display: none;
-  }
-  .session-options-summary {
-    flex: 1 1 auto;
-  }
-}
-@container (min-width: 521px) {
-  .session-options-summary {
-    display: none;
-  }
 }
 
 /* 面板：桌面居中，手机/窄屏贴底；字段区独立滚动，底部操作行不参与滚动。 */

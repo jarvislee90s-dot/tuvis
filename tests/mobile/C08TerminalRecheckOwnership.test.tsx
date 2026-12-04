@@ -1,6 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { useState } from "react";
 import i18n from "@/i18n";
 import ModeBar from "@/mobile/ModeBar";
 import { TerminalSessionOptions } from "@/mobile/SessionOptions";
@@ -98,7 +97,7 @@ afterEach(() => {
 });
 
 async function open() {
-  fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+  fireEvent.click(await screen.findByTestId("session-options-summary"));
   const sheet = await screen.findByTestId("session-options-sheet");
   await waitFor(() =>
     expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
@@ -146,10 +145,12 @@ describe("C08 终端 Sheet 核对所有权", () => {
     render(<TerminalSessionOptions session={session} />);
     const sheet = await open();
     editAndApply(sheet);
-    await waitFor(() =>
-      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
-    );
+    await within(sheet).findByTestId("session-options-status");
+    // 预算在首个 POST 之前耗尽 = 明确零写：不建未决、不显示结果未知。
     expect(posts).toBe(0);
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("未提交");
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
   });
   it("首步后预算耗尽时不发第二步 POST", async () => {
     let posts = 0;
@@ -613,7 +614,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
     }
   );
 
-  it("降级 ModeBar 后可显式核对并恢复切换", async () => {
+  it("UI-3：写后回读降级为 toggle 仍保持同一 Sheet；显式核对解锁后可在 Sheet 内切换", async () => {
     let degraded = false;
     let posts = 0;
     vi.stubGlobal(
@@ -627,43 +628,47 @@ describe("C08 终端 Sheet 核对所有权", () => {
         if (String(input).includes("/session-mode")) {
           const next = view();
           if (degraded) next.groups[0] = { ...next.groups[0], layout: "toggle" };
+          // 写入可能已在终端生效但回执丢失：POST 之后的读取都读到本次目标档
+          // （核对据此解锁；旧值/记忆不得解锁）。
+          if (posts > 0)
+            next.groups[0] = {
+              ...next.groups[0],
+              current: "default",
+              currentLabel: "操作",
+            };
           return json(next);
         }
         throw new Error(`unexpected fetch ${String(input)}`);
       })
     );
-    function Harness() {
-      const [available, setAvailable] = useState(false);
-      return (
-        <>
-          <TerminalSessionOptions session={session} onAvailabilityChange={setAvailable} />
-          {!available && <ModeBar session={session} />}
-        </>
-      );
-    }
-    render(<Harness />);
+    render(<TerminalSessionOptions session={session} />);
     const sheet = await open();
     editAndApply(sheet);
     await within(sheet).findByTestId("session-options-recheck");
     expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
     degraded = true;
     fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
-    const modeBar = await screen.findByTestId("mode-bar");
-    const switchButton = within(modeBar).getByTestId("mode-switch-mode-default");
-    fireEvent.click(switchButton);
-    await act(async () => {});
-    expect(posts).toBe(1);
-    const recheck = await screen.findByRole("button", { name: /重新核对/ });
+    // 单入口：回读降级为 toggle 也不退回 ModeBar。
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    const nextSheet = await screen.findByTestId("session-options-sheet");
+    const recheck = within(nextSheet).getByTestId("session-options-recheck");
     fireEvent.click(recheck);
     await waitFor(() =>
       expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
     );
-    fireEvent.click(switchButton);
+    // 核对确认 default 已生效；切换另一档仍须在 Sheet 内显式 Apply，才产生第二次 POST。
+    expect(
+      within(nextSheet)
+        .getByTestId("session-option-toggle-mode-default")
+        .getAttribute("aria-checked")
+    ).toBe("true");
+    fireEvent.click(within(nextSheet).getByTestId("session-option-toggle-mode-plan"));
+    fireEvent.click(within(nextSheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(posts).toBe(2));
   });
 
-  it("双字段最终自动回读缺少首字段时保留待核对锁", async () => {
+  it("双字段末读只缺已确认首字段：逐字段结算，已确认项不重复列入未决", async () => {
     let gets = 0;
     let posts = 0;
     vi.stubGlobal(
@@ -701,10 +706,13 @@ describe("C08 终端 Sheet 核对所有权", () => {
       expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
     );
     expect(posts).toBe(2);
-    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // mode 已由步间回读独立确认、permission 末读命中目标 → 无「可能已写未确认」项，
+    // 不得把已确认字段再次列入待核对（末读缺该组也不改变其已确认结论）。
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
   });
 
-  it("Sheet 未知写入后降级到 ModeBar，旧入口不得绕过待核对锁发送 POST", async () => {
+  it("UI-3：未知写入后回读降级仍只有同一 Sheet；待核对锁阻止再次 POST", async () => {
     let degraded = false;
     let posts = 0;
     vi.stubGlobal(
@@ -718,21 +726,20 @@ describe("C08 终端 Sheet 核对所有权", () => {
         if (String(input).includes("/session-mode")) {
           const next = view();
           if (degraded) next.groups[0] = { ...next.groups[0], layout: "toggle" };
+          // 写入可能已在终端生效但回执丢失：POST 之后的读取都读到本次目标档
+          // （核对据此解锁；旧值/记忆不得解锁）。
+          if (posts > 0)
+            next.groups[0] = {
+              ...next.groups[0],
+              current: "default",
+              currentLabel: "操作",
+            };
           return json(next);
         }
         throw new Error(`unexpected fetch ${String(input)}`);
       })
     );
-    function Harness() {
-      const [available, setAvailable] = useState(false);
-      return (
-        <>
-          <TerminalSessionOptions session={session} onAvailabilityChange={setAvailable} />
-          {!available && <ModeBar session={session} />}
-        </>
-      );
-    }
-    render(<Harness />);
+    render(<TerminalSessionOptions session={session} />);
     const sheet = await open();
     editAndApply(sheet);
     await within(sheet).findByTestId("session-options-recheck");
@@ -740,11 +747,109 @@ describe("C08 终端 Sheet 核对所有权", () => {
     expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
     degraded = true;
     fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
-    const button = await screen.findByTestId("mode-switch-mode-default");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    const nextSheet = await screen.findByTestId("session-options-sheet");
     expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
-    fireEvent.click(button);
+    // 待核对锁未解除：Sheet 内再切换也必须是零 POST（不因入口变化绕过原动作）。
+    fireEvent.click(within(nextSheet).getByTestId("session-option-toggle-mode-plan"));
+    fireEvent.click(within(nextSheet).getByTestId("session-options-apply"));
     await act(async () => {});
+    expect(posts).toBe(1);
+  });
+
+  it.each(["memory", "stale"] as const)(
+    "显式核对读到%s值不得解除未决锁且不新增 POST",
+    async (kind) => {
+      let gets = 0;
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/session-mode/switch")) {
+            posts++;
+            throw new TypeError("network down");
+          }
+          if (url.includes("/session-mode")) {
+            gets++;
+            const next = twoAxisView();
+            // 写入回执丢失后，每一次读取都只给出「记忆值恰等目标」或「非空旧值」；
+            // 两者都不是本次写入的证据，显式核对不得据此解锁。
+            if (posts > 0) {
+              next.groups[0] = {
+                ...next.groups[0],
+                current: kind === "memory" ? "default" : "plan",
+                currentLabel: kind === "memory" ? "操作" : "计划",
+                currentSource: kind === "memory" ? "memory" : "screen",
+              };
+            }
+            return json(next);
+          }
+          throw new Error(`unexpected fetch ${url}`);
+        })
+      );
+      render(<TerminalSessionOptions session={session} />);
+      const sheet = await open();
+      editAndApply(sheet);
+      await waitFor(() =>
+        expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled()
+      );
+      await waitFor(() =>
+        expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+      );
+      expect(posts).toBe(1);
+      fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+      await waitFor(() => expect(gets).toBeGreaterThanOrEqual(4));
+      await act(async () => {});
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+      fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+      await act(async () => {});
+      expect(posts).toBe(1);
+    }
+  );
+
+  it("显式核对读到屏读目标值才解锁：核对本身零 POST", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (url.includes("/session-mode")) {
+          // 写入可能已在终端生效但回执丢失：后续所有读取（含 Apply 完成后的
+          // 有序刷新）都读到本次目标档；核对必须据此解锁。
+          const next = twoAxisView();
+          if (posts > 0) {
+            next.groups[0] = {
+              ...next.groups[0],
+              current: "default",
+              currentLabel: "操作",
+              currentSource: "screen",
+            };
+          }
+          return json(next);
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await waitFor(() => expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled());
+    await waitFor(() =>
+      expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
     expect(posts).toBe(1);
   });
 
@@ -1080,7 +1185,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
     const sheet = await open();
     editAndApply(sheet);
     await waitFor(() =>
-      expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作")
+      expect(screen.getByTestId("session-options-summary")).toHaveTextContent("操作")
     );
     expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
     expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("已生效");
@@ -1288,7 +1393,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
     await act(async () => {
       readback.resolve(json(view("default")));
     });
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
   });
   it("POST 卸载后才网络失败，重挂仍须核对后才能再次发送", async () => {
     const post = deferred<Response>();
@@ -1323,6 +1428,9 @@ describe("C08 终端 Sheet 核对所有权", () => {
     const oldRead = deferred<Response>();
     let gets = 0;
     let posts = 0;
+    /** 新实例的显式核对一旦点击，后续读取才返回本次未决目标（default）；此前
+     *  mount/open 仍读到屏上旧档 plan，保证草案基线可编辑。 */
+    let confirmReads = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -1333,7 +1441,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
         if (String(input).includes("/session-mode")) {
           gets++;
           if (gets === 4) return oldRead.promise;
-          return json(view());
+          return json(view(confirmReads ? "default" : "plan"));
         }
         throw new Error(`unexpected fetch ${String(input)}`);
       })
@@ -1344,18 +1452,26 @@ describe("C08 终端 Sheet 核对所有权", () => {
     fireEvent.click(await within(oldSheet).findByTestId("session-options-recheck"));
     await waitFor(() => expect(gets).toBe(4));
     const second = render(<TerminalSessionOptions session={session} />);
-    fireEvent.click(await within(second.container).findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await within(second.container).findByTestId("session-options-summary"));
     const newSheet = screen.getAllByTestId("session-options-sheet")[1];
     const newRecheck = await within(newSheet).findByTestId("session-options-recheck");
     await waitFor(() => expect(newRecheck).toBeEnabled());
-    fireEvent.click(newRecheck);
+    await waitFor(() =>
+      expect(isSessionOptionOperationBusy(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    confirmReads = true;
+    fireEvent.click(within(newSheet).getByTestId("session-options-recheck"));
     await waitFor(() =>
       expect(within(newSheet).queryByTestId("session-options-recheck")).toBeNull()
     );
     await waitFor(() =>
       expect(within(newSheet).getByTestId("session-option-select-mode")).toBeEnabled()
     );
-    editAndApply(newSheet);
+    // 核对已把基线推进到 default：再写另一个目标（plan）产生第二次未知写入。
+    fireEvent.change(within(newSheet).getByTestId("session-option-select-mode"), {
+      target: { value: "plan" },
+    });
+    fireEvent.click(within(newSheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(posts).toBe(2));
     await within(newSheet).findByTestId("session-options-recheck");
     await act(async () => {
@@ -1383,7 +1499,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
       })
     );
     render(<TerminalSessionOptions session={session} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     await waitFor(() => expect(gets).toBe(2));
     act(() => {
       advancePairingEpoch();
@@ -1391,7 +1507,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
     await act(async () => {
       oldRead.resolve(json(view("default")));
     });
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
   });
   it.each(["unknown", "conflict"] as const)(
     "%s 核对门跨卸载重挂保留，普通打开读取不能放行写入",
@@ -1417,13 +1533,24 @@ describe("C08 终端 Sheet 核对所有权", () => {
       const first = await open();
       editAndApply(first);
       await within(first).findByTestId("session-options-status");
-      expect(posts).toBe(kind === "unknown" ? 1 : 0);
+      if (kind === "unknown") {
+        // POST 网络失败 → 可能已写：建未决，卸载重挂仍挡第二入口。
+        expect(posts).toBe(1);
+        expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      } else {
+        // 写前基线冲突 = 明确零写：不建未决，重挂后允许重新提交。
+        expect(posts).toBe(0);
+        expect(within(first).getByTestId("session-options-status")).toHaveTextContent("未提交");
+        expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+      }
       mounted.unmount();
       render(<TerminalSessionOptions session={session} />);
       const second = await open();
       editAndApply(second);
       await within(second).findByTestId("session-options-status");
-      expect(posts).toBe(kind === "unknown" ? 1 : 0);
+      // unknown：第二入口被共享未决挡住（仍 1 次 POST）；conflict：零写后重试发出
+      // 首次 POST（共 1 次，网络失败 → 进入未决）。
+      expect(posts).toBe(1);
       expect(within(second).getByTestId("session-options-recheck")).toBeEnabled();
     }
   );
@@ -1499,7 +1626,7 @@ describe("C08 终端 Sheet 核对所有权", () => {
     await act(async () => {
       oldRead.resolve(json(view("default")));
     });
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
     fireEvent.click(within(current).getByTestId("session-options-apply"));
     await waitFor(() =>
       expect(within(current).getByTestId("session-options-status")).toHaveTextContent("未提交")

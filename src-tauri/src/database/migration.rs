@@ -180,19 +180,46 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // codex_question_skip_actions 无历史形状（首版即全列 DDL，动作账本不删行）：
     // 老库缺表由 schema::init 直接补建，无 ALTER 需求，不在此重复。
 
+    // C03（2026-12-03）：reserve 时冻结原载荷（queued_text/签名事实）与持久零写
+    // 证据列。老库缺列 → ALTER 补可空列（存量行 NULL = 升级前无冻结副本/无零写
+    // 证据，读侧保守：不得据此自动恢复待发）。新库已由 schema::init 建表带全列。
+    for (column, ddl) in [
+        (
+            "frozen_text",
+            "ALTER TABLE codex_actions ADD COLUMN frozen_text TEXT",
+        ),
+        (
+            "frozen_signature_applied",
+            "ALTER TABLE codex_actions ADD COLUMN frozen_signature_applied INTEGER",
+        ),
+        (
+            "zero_write_at",
+            "ALTER TABLE codex_actions ADD COLUMN zero_write_at INTEGER",
+        ),
+        (
+            "zero_write_reason",
+            "ALTER TABLE codex_actions ADD COLUMN zero_write_reason TEXT",
+        ),
+    ] {
+        if !column_exists(conn, "codex_actions", column) {
+            conn.execute(ddl, []).map_err(|e| {
+                format!("MIGRATE_CODEX_FROZEN_FAIL: alter codex_actions failed: {e}")
+            })?;
+        }
+    }
     if !column_exists(conn, "zcode_actions", "send_admission") {
         conn.execute(
             "ALTER TABLE zcode_actions ADD COLUMN send_admission TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_FAIL: {}", e))?;
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {}", e))?;
     }
     if !column_exists(conn, "zcode_send_queue", "request_input_hash") {
         conn.execute(
             "ALTER TABLE zcode_send_queue ADD COLUMN request_input_hash TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_FAIL: {}", e))?;
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {}", e))?;
     }
     // R03 第 7 修轮：官方回合终态结果必须跨重启保留。旧行 NULL = 升级前
     // 未记录结果，由读取侧保守暂停，不得把「统一 terminal」猜成 success。
@@ -210,7 +237,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "ALTER TABLE zcode_send_queue ADD COLUMN predecessor_evidence TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_FAIL: {e}"))?;
+        .map_err(|e| format!("MIGRATE_FAIL: ddl failed: {e}"))?;
     }
     // §12.2：宿主本地回合也可成为 FIFO 的实际前序。两列仅存最小关联事实；
     // 旧行 NULL = 无前序记录，绝不据 `_queueTerminal` 回填成功。幂等补列后由

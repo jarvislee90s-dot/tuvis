@@ -7,8 +7,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#f8f3e9" />
-    <!-- 相对路径：页面伺服在 /m 下，构建后解析为 /m/manifest.json（public-mobile 拷入 dist-mobile 根） -->
-    <link rel="manifest" href="manifest.json" />
+    <!-- 使用构建的挂载前缀，使 /m 和 /m/ 都读取同一份安装清单。 -->
+    <link rel="manifest" href="%BASE_URL%manifest.json" />
     <title>Tuvis 远程</title>
     <!-- P8f 防闪白（F05 修复轮 1）：首帧前（早于 React 挂载）只按**系统偏好**
          设置 dark 类。全局 `tuvis-theme` 是跨主机的旧镜像，同一浏览器换主机时

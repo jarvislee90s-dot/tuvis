@@ -111,7 +111,16 @@ function installHarness(
       }
       if (parsed.pathname === "/m/api/v1/sessions-archived/guarded" && method === "DELETE") {
         const expected = parsed.searchParams.get("expectedHostId");
+        // I6：生产端点对缺工具身份一律 400 identity_required——假后端同口径，
+        // 否则「客户端漏传身份」会在本测试里被静默放行成成功删除。
+        const scope = parsed.searchParams.get("agent_type");
         if (expected !== null && expected === currentHostId) {
+          if (scope === null || scope.trim() === "") {
+            return jsonResponse(
+              { error: "identity_required", reasonCode: "identity_required" },
+              400
+            );
+          }
           harness.deleted.push(parsed.searchParams.get("session_id"));
           return jsonResponse({ ok: true, deleted: 1 });
         }
@@ -152,6 +161,11 @@ function deleteHostId(call: FetchCall): string | null {
   return new URL(call.url, "http://localhost").searchParams.get("expectedHostId");
 }
 
+/** I6：删除必须带作用域声明（单删 = 具体工具，批量 = `all` 令牌）。 */
+function deleteScope(call: FetchCall): string | null {
+  return new URL(call.url, "http://localhost").searchParams.get("agent_type");
+}
+
 async function flushAsync() {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -180,16 +194,23 @@ describe("C04 历史删除客户端身份门", () => {
     const harness = installHarness();
     for (const bad of [undefined, null, "", "   "]) {
       await expect(
-        deleteArchivedSession("dead-host-history", bad as unknown as string)
+        deleteArchivedSession("dead-host-history", bad as unknown as string, {
+          agentType: "codex",
+        })
       ).rejects.toMatchObject({ status: 409 });
       expect(deleteCalls(harness), `hostId=${String(bad)} 不得发 DELETE`).toHaveLength(0);
     }
     expect(harness.legacyDeletes, "身份缺失时不得回退旧版原 DELETE").toEqual([]);
   });
 
-  it("单删请求携带冻结的 expectedHostId", async () => {
+  it("单删请求携带冻结的 expectedHostId 与用户确认的行版本", async () => {
     const harness = installHarness(HOST_A);
-    await expect(deleteArchivedSession("dead-host-history", HOST_A)).resolves.toBe(1);
+    await expect(
+      deleteArchivedSession("dead-host-history", HOST_A, {
+        agentType: "codex",
+        lastSeenAt: "2026-11-30T00:00:00Z",
+      })
+    ).resolves.toBe(1);
     const calls = deleteCalls(harness);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/m/api/v1/sessions-archived/guarded");
@@ -200,7 +221,7 @@ describe("C04 历史删除客户端身份门", () => {
 
   it("清空请求携带冻结的 expectedHostId", async () => {
     const harness = installHarness(HOST_A);
-    await expect(deleteArchivedSession(undefined, HOST_A)).resolves.toBe(1);
+    await expect(deleteArchivedSession(undefined, HOST_A, { agentType: "all" })).resolves.toBe(1);
     const calls = deleteCalls(harness);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("/m/api/v1/sessions-archived/guarded");
@@ -233,6 +254,7 @@ describe("C04 历史单删：A 的旧确认不得落到 B", () => {
     for (const call of calls) {
       expect(call.url).toContain("/m/api/v1/sessions-archived/guarded");
       expect(deleteHostId(call), `旧确认不得使用 B/缺失身份：${call.url}`).toBe(HOST_A);
+      expect(deleteScope(call), `删除必须带身份作用域：${call.url}`).not.toBeNull();
     }
     expect(harness.legacyDeletes, "旧确认不得回退旧版原 DELETE").toEqual([]);
     expect(harness.deleted, "B 的历史不得被删除").toEqual([]);
@@ -277,6 +299,7 @@ describe("C04 历史清空：A 的旧确认不得清空 B", () => {
     for (const call of calls) {
       expect(call.url).toContain("/m/api/v1/sessions-archived/guarded");
       expect(deleteHostId(call), `旧确认不得使用 B/缺失身份：${call.url}`).toBe(HOST_A);
+      expect(deleteScope(call), `删除必须带身份作用域：${call.url}`).not.toBeNull();
     }
     expect(harness.legacyDeletes, "旧确认不得回退旧版原 DELETE").toEqual([]);
     expect(harness.deleted, "B 的历史不得被清空").toEqual([]);

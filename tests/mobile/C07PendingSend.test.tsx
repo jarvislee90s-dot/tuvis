@@ -269,7 +269,10 @@ function installFetch() {
 async function flushAsync() {
   for (let i = 0; i < 10; i += 1) {
     await act(async () => {
-      await Promise.resolve();
+      // T05：持久发送槽是 IndexedDB 事务（macrotask 调度）；只等 microtask
+      // 不足以让「认领提交 → POST」落地（fake timers 下推进 1ms 排空即时任务）。
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(1);
+      else await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
   }
 }
@@ -301,6 +304,7 @@ function SharedWorkspaceComposer({
   );
   return (
     <MessageComposer
+      expectedHostId="test-host"
       workspaceSendBinding={workspaceSendBinding}
       onQueueChanged={onQueueChanged}
       refreshSendInfoSignal={refreshSendInfoSignal}
@@ -770,7 +774,7 @@ describe("C07：迟到回执的所有权", () => {
     expect(store.get(KEY_B).attachments.map((a) => a.id)).toEqual(["b"]);
   });
 
-  it("配对代际改变后旧回执不影响新配对的同键工作区", async () => {
+  it("配对代际改变后旧未决仍只读：不授予新 POST，迟到旧回执不清新稿", async () => {
     installFetch();
     routes.sendMode = "hang";
     const oldStore = createWorkspaceStore();
@@ -778,6 +782,7 @@ describe("C07：迟到回执的所有权", () => {
     const view = await mountComposer(oldStore, KEY_A, "sess-a");
     fireEvent.click(screen.getByTestId("composer-send"));
     await waitFor(() => expect(hangingSends).toHaveLength(1));
+    const oldActionId = String(sendBodies[0].actionId);
     const newStore = createWorkspaceStore();
     act(() => advancePairingEpoch());
     view.unmount();
@@ -786,12 +791,14 @@ describe("C07：迟到回执的所有权", () => {
     act(() => newStore.setAttachments(KEY_A, [attachment("new-pair")]));
     routes.sendMode = "unknown";
     fireEvent.click(screen.getByTestId("composer-send"));
-    await screen.findByTestId("codex-recovery-panel");
-    const pending = newStore.get(KEY_A).pendingSend;
-    expect(pending?.actionId).toBe(sendBodies[1].actionId);
+    await flushAsync();
+    // **T05 / Blocker 1**：pairingEpoch 只是页内计数，不是跨页身份证明。旧未决
+    // 动作仍可能已写出 → 只读核对，绝不凭「已换配对」授予第二笔 POST。
+    expect(sendBodies).toHaveLength(1);
+    expect(newStore.get(KEY_A).pendingSend?.actionId).toBe(oldActionId);
+    expect(newStore.get(KEY_A).pendingSend?.phase).toBe("unknown");
     await act(async () => hangingSends[0](json({ status: "delivered" })));
     await flushAsync();
-    expect(newStore.get(KEY_A).pendingSend).toEqual(pending);
     expect(newStore.get(KEY_A).draft).toBe("新配对草稿");
     expect(newStore.get(KEY_A).attachments.map((a) => a.id)).toEqual(["new-pair"]);
   });
@@ -1883,7 +1890,11 @@ describe("C07：结果未知不释放普通重投", () => {
 
     // 原动作直接交接后继，后继从在途进入未知，期间没有空锁窗口。
     unsubscribe();
+    // **T05 / Blocker 1**：显式重试先按「核对已证未送达」把原动作结算为 not_sent
+    // （一次 null 通知 = 槽按原 ID 删除），随后新动作立即接管；不存在未被证据
+    // 允许的替换。
     expect(observedPending).toEqual([
+      null,
       { actionId: secondActionId, phase: "in_flight" },
       { actionId: secondActionId, phase: "unknown" },
     ]);

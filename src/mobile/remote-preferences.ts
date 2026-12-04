@@ -6,8 +6,20 @@
 // remote_ui_config 不因手机操作改变。
 //
 // 记录形状有意保持最小且可版本化：
-//   { version: 1, theme: "light"|"dark", fontScale: 0.5|0.75|1|1.25, sound: boolean,
+//   { version: 1, theme: "light"|"dark", textSize: "small"|"compact"|"standard"|"large",
+//     uiScale: 90|100|110|125, fontScale: 0.5|0.75|1|1.25, sound: boolean,
 //     attachmentEntry: boolean }
+//
+// UI-2（2026-12-02）两套大小：
+// - `textSize` 是**正文字号**的权威语义档（小／较小／标准／大）；
+// - `uiScale` 是**界面大小**百分比（操作文字/图标/间距/控件外壳），默认 100；
+// - `fontScale` 保留为 `textSize` 的派生兼容字段（旧代码/旧测试继续读），
+//   0.5/0.75/1/1.25 与四档一一对应；
+// - 版本仍为 1（additive 字段，与 attachmentEntry 先例一致）：旧客户端解析
+//   新记录时只会忽略未知字段，继续按 fontScale 工作，不会整体判损坏；
+// - 读旧记录（只有 fontScale）时按顺序映射出 textSize，uiScale 固定 100——
+//   **旧阅读偏好永不迁入界面大小**；两者都存在且冲突时以 textSize 为准
+//   （它是用户在新界面里的显式选择）。
 //
 // 兼容策略（F05 修复轮 1）：
 // - 主机专属 scope 只读本主机记录（缺失/损坏 → 默认值，绝不回退旧镜像）；
@@ -25,9 +37,42 @@ export const REMOTE_FONT_SCALES = [0.5, 0.75, 1, 1.25] as const;
 export type RemoteFontScale = (typeof REMOTE_FONT_SCALES)[number];
 export type RemoteTheme = "light" | "dark";
 
+/** UI-2：正文字号语义四档（小／较小／标准／大）——权威字段，顺序对应旧倍率 */
+export const REMOTE_TEXT_SIZES = ["small", "compact", "standard", "large"] as const;
+export type RemoteTextSize = (typeof REMOTE_TEXT_SIZES)[number];
+
+/** 语义档 → 阅读倍率（旧 fontScale 的派生来源） */
+export const REMOTE_TEXT_SIZE_SCALE: Record<RemoteTextSize, RemoteFontScale> = {
+  small: 0.5,
+  compact: 0.75,
+  standard: 1,
+  large: 1.25,
+};
+
+/** 阅读倍率 → 语义档（旧记录迁移的唯一映射，顺序对应四档） */
+export function textSizeFromFontScale(scale: RemoteFontScale): RemoteTextSize {
+  const index = REMOTE_FONT_SCALES.indexOf(scale);
+  return REMOTE_TEXT_SIZES[index] ?? "standard";
+}
+
+/** 语义档 → 阅读倍率（越界值按标准档兜底） */
+export function fontScaleFromTextSize(size: RemoteTextSize): RemoteFontScale {
+  return REMOTE_TEXT_SIZE_SCALE[size] ?? 1;
+}
+
+/** UI-2：界面大小百分比起测白名单（90 / 100 / 110 / 125） */
+export const REMOTE_UI_SCALES = [90, 100, 110, 125] as const;
+export type RemoteUiScale = (typeof REMOTE_UI_SCALES)[number];
+export const DEFAULT_UI_SCALE: RemoteUiScale = 100;
+
 export interface RemotePreferences {
   version: 1;
   theme: RemoteTheme;
+  /** UI-2：正文字号语义档（权威） */
+  textSize: RemoteTextSize;
+  /** UI-2：界面大小百分比（白名单 90/100/110/125） */
+  uiScale: RemoteUiScale;
+  /** 兼容派生字段：=== REMOTE_TEXT_SIZE_SCALE[textSize]；旧代码继续读 */
   fontScale: RemoteFontScale;
   sound: boolean;
   /** C11：是否允许新增附件（默认开启）。只决定新附件入口；关闭不清理已有批次，
@@ -173,6 +218,8 @@ function migrateLegacyIntoHost(origin: string, hostScope: string): void {
     const migrated: RemotePreferences = {
       version: VERSION,
       theme: legacy.theme ?? defaults.theme,
+      textSize: "standard",
+      uiScale: DEFAULT_UI_SCALE,
       fontScale: 1,
       sound: legacy.sound ?? true,
       attachmentEntry: true,
@@ -212,6 +259,8 @@ function defaultPreferences(): RemotePreferences {
   return {
     version: VERSION,
     theme: prefersLight() ? "light" : "dark",
+    textSize: "standard",
+    uiScale: DEFAULT_UI_SCALE,
     fontScale: 1,
     sound: true,
     attachmentEntry: true,
@@ -237,17 +286,58 @@ export function isRemoteFontScale(value: unknown): value is RemoteFontScale {
   return typeof value === "number" && (REMOTE_FONT_SCALES as readonly number[]).includes(value);
 }
 
+/** UI-2：正文字号语义档白名单 */
+export function isRemoteTextSize(value: unknown): value is RemoteTextSize {
+  return typeof value === "string" && (REMOTE_TEXT_SIZES as readonly string[]).includes(value);
+}
+
+/** UI-2：界面大小白名单——任意数值（手改 localStorage / 截断）一律拒绝，
+ *  避免 3% / 500% 这类不可控界面进入 CSS 变量。 */
+export function isRemoteUiScale(value: unknown): value is RemoteUiScale {
+  return typeof value === "number" && (REMOTE_UI_SCALES as readonly number[]).includes(value);
+}
+
+/**
+ * 解析记录里的文字大小（UI-2 迁移）：
+ * - 两者都在 → **以 textSize 为准**（新界面里的显式选择）；fontScale 只作派生校验。
+ * - 只有旧 fontScale → 按 0.5/0.75/1/1.25 顺序映射四档（旧 75% → 「较小」）。
+ * - 只有 textSize → 用它，fontScale 由它派生。
+ * - 都非法 → null（记录按损坏处理，走旧 key 迁移/默认值；不猜）。
+ */
+function resolveTextSize(
+  textSizeValue: unknown,
+  fontScaleValue: unknown
+): { textSize: RemoteTextSize; fontScale: RemoteFontScale } | null {
+  if (isRemoteTextSize(textSizeValue)) {
+    return {
+      textSize: textSizeValue,
+      fontScale: fontScaleFromTextSize(textSizeValue),
+    };
+  }
+  if (isRemoteFontScale(fontScaleValue)) {
+    return {
+      textSize: textSizeFromFontScale(fontScaleValue),
+      fontScale: fontScaleValue,
+    };
+  }
+  return null;
+}
+
 function parseRecord(raw: string): RemotePreferences | null {
   try {
     const value = JSON.parse(raw) as Partial<RemotePreferences>;
     if (value.version !== VERSION) return null;
     if (!isRemoteTheme(value.theme)) return null;
-    if (!isRemoteFontScale(value.fontScale)) return null;
+    const text = resolveTextSize(value.textSize, value.fontScale);
+    if (text === null) return null;
     if (typeof value.sound !== "boolean") return null;
     return {
       version: VERSION,
       theme: value.theme,
-      fontScale: value.fontScale,
+      textSize: text.textSize,
+      // 白名单外（手改/截断）→ 回落 100，不让任意数值进入 CSS 变量
+      uiScale: isRemoteUiScale(value.uiScale) ? value.uiScale : DEFAULT_UI_SCALE,
+      fontScale: text.fontScale,
       sound: value.sound,
       // v1 旧记录没有该字段：缺失/非布尔按默认开启（新开关 additive，不改版本号，
       // 避免旧记录整体作废导致用户主题/字号丢失）。
@@ -296,6 +386,8 @@ function loadPreferences(): RemotePreferences {
   return {
     version: VERSION,
     theme: legacy.theme ?? (prefersLight() ? "light" : "dark"),
+    textSize: "standard",
+    uiScale: DEFAULT_UI_SCALE,
     fontScale: 1,
     sound: legacy.sound ?? true,
     attachmentEntry: true,
@@ -306,6 +398,8 @@ function samePreferences(a: RemotePreferences, b: RemotePreferences): boolean {
   return (
     a.version === b.version &&
     a.theme === b.theme &&
+    a.textSize === b.textSize &&
+    a.uiScale === b.uiScale &&
     a.fontScale === b.fontScale &&
     a.sound === b.sound &&
     a.attachmentEntry === b.attachmentEntry
@@ -337,6 +431,22 @@ export function subscribeRemotePreferences(listener: () => void): () => void {
   };
 }
 
+/**
+ * UI-2：把界面大小应用到根元素（`html[data-ui-scale]`，由 mobile.css 换成
+ * `--cb-ui-scale` 再缩放 rem）。只写 data 属性、不写 inline font-size：
+ * 用户浏览器/系统字号基准由 CSS 的 `1rem` 继承，不被覆盖。
+ * 非法值按 100 处理（白名单外数值不进入 CSS 变量）。
+ */
+export function applyRemoteUiScale(uiScale: number = currentRemotePreferences().uiScale): void {
+  if (typeof document === "undefined") return;
+  const value = isRemoteUiScale(uiScale) ? uiScale : DEFAULT_UI_SCALE;
+  try {
+    document.documentElement.dataset.uiScale = String(value);
+  } catch {
+    // 极端内核/只读 document：界面按 CSS 默认 100% 渲染
+  }
+}
+
 /** 读「持久化可见」的偏好（忽略写入失败时的会话内存降级值）。
  *  仅用于启动时推导初始主题：此刻应还原到用户真正保存的状态，而不是上一次
  *  失败写入留下的临时值。pending scope 没有持久化记录 → 默认值。 */
@@ -355,10 +465,19 @@ export function updateRemotePreferences(
   patch: Partial<Omit<RemotePreferences, "version">>
 ): RemotePreferences {
   const current = currentRemotePreferences();
+  // UI-2：textSize 优先于兼容字段 fontScale；只给旧 fontScale 时反推档位
+  // （旧调用方/旧测试仍可按 fontScale 写入，语义不变）。
+  const textSize: RemoteTextSize = isRemoteTextSize(patch.textSize)
+    ? patch.textSize
+    : isRemoteFontScale(patch.fontScale)
+      ? textSizeFromFontScale(patch.fontScale)
+      : current.textSize;
   const next: RemotePreferences = {
     version: VERSION,
     theme: isRemoteTheme(patch.theme) ? patch.theme : current.theme,
-    fontScale: isRemoteFontScale(patch.fontScale) ? patch.fontScale : current.fontScale,
+    textSize,
+    uiScale: isRemoteUiScale(patch.uiScale) ? patch.uiScale : current.uiScale,
+    fontScale: fontScaleFromTextSize(textSize),
     sound: typeof patch.sound === "boolean" ? patch.sound : current.sound,
     attachmentEntry:
       typeof patch.attachmentEntry === "boolean" ? patch.attachmentEntry : current.attachmentEntry,

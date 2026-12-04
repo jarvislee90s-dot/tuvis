@@ -64,6 +64,9 @@ fn shared(relay: Arc<GateRelay>) -> (Arc<Shared>, mpsc::Receiver<Command>) {
             timing: BridgeTiming::default(),
             limits: BridgeLimits::default(),
             commands,
+            invalidate_epoch: std::sync::atomic::AtomicU64::new(0),
+            write_qualification_hook: Mutex::new(None),
+            enum_generation_reset_hook: Mutex::new(None),
         }),
         receiver,
     )
@@ -102,7 +105,7 @@ async fn c01_unguarded_subscription_full_actor_queue_obeys_budget_and_is_not_wri
 async fn c01_unguarded_subscription_hung_writer_is_unknown_and_next_sequence_is_unique() {
     let relay = Arc::new(GateRelay::default());
     let (shared, receiver) = shared(relay.clone());
-    let actor = tokio::spawn(run_actor(shared.clone(), receiver));
+    let actor = tokio::spawn(run_actor(std::sync::Arc::downgrade(&shared), receiver));
     let started = Instant::now();
     let call = {
         let shared = shared.clone();
@@ -205,7 +208,7 @@ async fn c01_expired_queued_subscription_is_not_written_after_actor_resumes() {
     .expect("排队请求必须有界返回");
     assert!(result.is_err());
     assert_ne!(fact, super::super::types::WriteFact::Written);
-    let actor = tokio::spawn(run_actor(shared.clone(), receiver));
+    let actor = tokio::spawn(run_actor(std::sync::Arc::downgrade(&shared), receiver));
     // 等到后续屏障入队，保证 actor 有机会消费过期命令。
     tokio::time::timeout(OUTER, shared.commands.send(Command::Reset))
         .await

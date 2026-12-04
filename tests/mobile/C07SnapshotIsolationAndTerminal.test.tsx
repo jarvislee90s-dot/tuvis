@@ -123,6 +123,7 @@ function WorkspaceComposer({ store }: { store: WorkspaceStore }) {
   const workspaceSendBinding = useMemo(() => bindWorkspaceSend(store, WORKSPACE_KEY), [store]);
   return (
     <MessageComposer
+      expectedHostId="test-host"
       workspaceSendBinding={workspaceSendBinding}
       session={{ id: "sess-c07-isolation" }}
       draftText={state.draft}
@@ -252,7 +253,11 @@ function installFetch(): void {
 async function flushAsync(): Promise<void> {
   for (let i = 0; i < 12; i += 1) {
     await act(async () => {
-      await Promise.resolve();
+      // T05：持久发送槽是 IndexedDB 事务（fake-indexeddb 用 macrotask 调度）。
+      // 只等 microtask 会让「认领提交 → POST」永远不落地；fake timers 下推进
+      // 1ms 排空即时任务（0ms 不会点火 setImmediate），真实计时器下让出 macrotask。
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(1);
+      else await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
   }
 }

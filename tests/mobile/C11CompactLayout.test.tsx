@@ -1,7 +1,7 @@
 // C11：对话顶栏收敛（App 层集成）。
 //
-// 规格：layout 含 b/c 时，App 工作区顶栏一行承载 返回/标题/状态/布局/process-toggle（过程直达）
-// /conversation-more（⋯：font-scale-select、detail-refresh、settings-open）；
+// 规格：layout 含 b/c 时，App 工作区顶栏一行承载 返回/标题/状态/分栏/过程/只读刷新/设置
+// 四键直达；字号统一归远程设置，顶栏不再有 ⋯ 二级入口。
 // 工作区外壳下的 SessionDetail 不再渲染自己的页头，因此页面上不会出现第二份
 // detail-refresh / font-scale-select。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -159,12 +159,13 @@ async function openConversation(counters: Counters = { messageReads: 0 }) {
 }
 
 describe("C11 App 对话顶栏", () => {
-  it("打开会话后 workspace-bar 同时有 process-toggle 与 conversation-more；布局入口在同一行", async () => {
+  it("打开会话后 workspace-bar 有分栏/过程/刷新/设置四键直达；布局入口在同一行", async () => {
     await openConversation();
     const bar = screen.getByTestId("workspace-bar");
-    expect(bar.contains(screen.getByTestId("process-toggle"))).toBe(true);
-    expect(bar.contains(screen.getByTestId("conversation-more"))).toBe(true);
-    expect(bar.contains(screen.getByTestId("layout-control"))).toBe(true);
+    for (const id of ["process-toggle", "layout-control", "detail-refresh", "settings-open"]) {
+      expect(bar.contains(screen.getByTestId(id))).toBe(true);
+    }
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
     expect(bar.textContent).toContain("proj-c11");
     // 顶栏只有一行：不存在第二个工作区顶栏
     expect(screen.getAllByTestId("workspace-bar")).toHaveLength(1);
@@ -214,42 +215,38 @@ describe("C11 App 对话顶栏", () => {
     expect(screen.getByText("最终结论")).toBeTruthy();
   });
 
-  it("conversation-more 菜单含 font-scale-select / detail-refresh / settings-open；关闭时三者都不在 DOM", async () => {
+  it("UI-3：顶栏为分栏/过程/只读刷新/设置四键直达；字号只在远程设置", async () => {
     await openConversation();
-    // 菜单未开：整页没有这三项（页头已并入顶栏，没有常驻的第二份）
+    // 设计 §9.1：「会话顶栏依次为分栏、折叠／展开、只读刷新、设置」。
+    expect(screen.queryAllByTestId("layout-control")).toHaveLength(1);
+    expect(screen.queryAllByTestId("process-toggle")).toHaveLength(1);
+    expect(screen.queryAllByTestId("detail-refresh")).toHaveLength(1);
+    expect(screen.queryAllByTestId("settings-open")).toHaveLength(1);
+    // 顶栏不再有 ⋯ / font-scale-select；字号统一在 settings-open 页面
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
+    expect(screen.queryByTestId("conversation-more-menu")).toBeNull();
     expect(screen.queryAllByTestId("font-scale-select")).toHaveLength(0);
-    expect(screen.queryAllByTestId("detail-refresh")).toHaveLength(0);
-    expect(screen.queryAllByTestId("settings-open")).toHaveLength(0);
-
-    fireEvent.click(screen.getByTestId("conversation-more"));
-    const menu = screen.getByTestId("conversation-more-menu");
-    // 菜单打开：每项恰好 1 份（不是页头 + 菜单各一份），且都在菜单内
-    for (const id of ["font-scale-select", "detail-refresh", "settings-open"]) {
-      const all = screen.queryAllByTestId(id);
-      expect(all).toHaveLength(1);
-      expect(menu.contains(all[0])).toBe(true);
-    }
-
-    // 再点 ⋯ 收起
-    fireEvent.click(screen.getByTestId("conversation-more"));
-    expect(screen.queryAllByTestId("font-scale-select")).toHaveLength(0);
-    expect(screen.queryAllByTestId("detail-refresh")).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("settings-open"));
+    expect(await screen.findByTestId("text-size-option-standard")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
   });
 
-  it("detail-refresh 走真实刷新：点击后重新拉取消息，并收起菜单", async () => {
+  it("detail-refresh 走真实刷新：点击顶栏直达键后重新拉取消息", async () => {
     const counters = await openConversation();
     const before = counters.messageReads;
-    fireEvent.click(screen.getByTestId("conversation-more"));
+    // UI-3：刷新已是顶栏直达键，不需要先开 ⋯ 菜单。
     fireEvent.click(screen.getByTestId("detail-refresh"));
     await waitFor(() => expect(counters.messageReads).toBeGreaterThan(before));
-    expect(screen.queryByTestId("conversation-more-menu")).toBeNull();
+    // 顶栏没有二级菜单可被顺带打开
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
   });
 
-  it("菜单内字号切换写本地偏好并即时作用到消息区", async () => {
+  it("设置页字号切换写本地偏好并即时作用到消息区", async () => {
     await openConversation();
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1");
-    fireEvent.click(screen.getByTestId("conversation-more"));
-    fireEvent.change(screen.getByTestId("font-scale-select"), { target: { value: "1.25" } });
+    fireEvent.click(screen.getByTestId("settings-open"));
+    fireEvent.click(screen.getByTestId("text-size-option-large"));
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
   });
 
@@ -271,6 +268,7 @@ describe("C11 App 对话顶栏", () => {
     expect(await screen.findByText("proj-c11")).toBeTruthy();
     expect(screen.queryByTestId("workspace-bar")).toBeNull();
     expect(screen.queryByTestId("conversation-more")).toBeNull();
+    expect(screen.queryByTestId("font-scale-select")).toBeNull();
     fireEvent.click(screen.getByText("proj-c11").closest("li") as HTMLLIElement);
     expect(await screen.findByTestId("workspace-bar")).toBeTruthy();
   });

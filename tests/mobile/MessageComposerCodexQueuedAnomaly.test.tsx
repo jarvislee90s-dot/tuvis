@@ -24,7 +24,7 @@
 // - 共享绑定 + 已生成 actionId + 错配 ID → 转待核对且原稿/附件保留。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
 import type { SendInfo } from "@/mobile/api";
 import type { PendingAttachment } from "@/mobile/attachments";
@@ -34,6 +34,7 @@ import {
   type WorkspaceStore,
 } from "@/mobile/workspace-state";
 
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
@@ -46,10 +47,21 @@ afterAll(() => {
   unpinZh();
 });
 
+// C04 / C-1：发送附属的附件上传需完整目标身份（主机 + 工具）。
+beforeEach(() =>
+  installConfirmedTarget({
+    sessions: [
+      ["sess-anomaly", "claude"],
+      ["sess-ok", "codex"],
+    ],
+  })
+);
+
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 /** 非 Codex 通道（无 headless_codex_ 前缀）→ composer 不会生成 actionId。 */

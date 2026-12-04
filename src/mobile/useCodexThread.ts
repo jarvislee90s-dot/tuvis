@@ -32,6 +32,12 @@ import {
   type ThreadProjection,
 } from "./codexIpcApi";
 import {
+  HostNotConfirmedError,
+  resolveSessionTargetIdentity,
+  subscribeIdentityRevision,
+  type SessionTargetIdentity,
+} from "./api";
+import {
   buildQuestionSkipFactsSnapshot,
   createQuestionSkipFactsStore,
   questionSkipFactsAttachment,
@@ -125,6 +131,12 @@ export interface UseCodexThreadResult {
   /** 手动重拉（只读 GET；transport 不变） */
   refresh: () => Promise<void>;
   transport: CodexTransport;
+  /**
+   * C04 / C-1：目标身份不可确认时的原因码（`host_required` /
+   * `agent_type_required`；null = 身份已确认或尚未判定）。非 null 时**不建流、
+   * 不拉取**——调用方据此展示原因，而不是把空投影伪装成「会话无内容」。
+   */
+  identityError: "host_required" | "agent_type_required" | null;
 }
 
 /** 历史游标链：下一更早页的 `before_id` + 代际 token（服务端页响应直接给出）。 */
@@ -146,12 +158,39 @@ interface InflightPageRequest {
   promise: Promise<CodexHistoryLoadResult>;
 }
 
-export default function useCodexThread(sessionId: string, enabled: boolean): UseCodexThreadResult {
+export default function useCodexThread(
+  sessionId: string,
+  enabled: boolean,
+  identity?: SessionTargetIdentity
+): UseCodexThreadResult {
   const [state, setState] = useState<ThreadProjection | null>(null);
   const [transport, setTransport] = useState<CodexTransport>("off");
   const [historyPages, setHistoryPages] = useState<CodexHistoryPage[]>([]);
   /** R2 已展示保留缓冲（旧→新；与 ref 同步，供 applyProjection 同步读写） */
   const [retained, setRetained] = useState<readonly ProjectedMessage[]>([]);
+  /** C04 / C-1：身份不可确认的原因（null = 已确认或尚未判定；订阅建立时判定一次）。 */
+  const [identityError, setIdentityError] = useState<
+    "host_required" | "agent_type_required" | null
+  >(null);
+  /** 本次订阅的冻结身份（供 refresh / loadEarlier / pollOnce 同步读取）。 */
+  const identityRef = useRef<SessionTargetIdentity | null>(null);
+  /** 身份迟到重试计数：**仅在身份尚未解析成功时**由身份变化事件推进（见下方
+   *  effect）。已冻结的订阅**不**重新解析——一次会话打开期间目标不变，身份变化
+   *  不得让已经建好的通道换目标（那是 C-1 的另一种形态）。 */
+  const [identityRetryTick, setIdentityRetryTick] = useState(0);
+  /** 显式身份以**键**判定是否为新目标：调用方每次渲染传新字面量时同一目标不重挂
+   *  订阅，只有字段值真正变化才是一次新目标。键同时保留「未传」与「传了但字段
+   *  缺失」的区别——后者由 resolveSessionTargetIdentity 按 fail-closed 处理。 */
+  const identityKey =
+    identity === undefined
+      ? "\u0000unset"
+      : `${identity.expectedHostId ?? ""}\u0000${identity.agentType ?? ""}`;
+  const explicitIdentity = useMemo<SessionTargetIdentity | undefined>(
+    () => identity,
+    // identityKey 已编码被消费的全部字段；同一目标的字面量重建不得重挂订阅。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [identityKey]
+  );
   /** 当前会话哨兵：apply 前比对，旧会话的迟到帧/响应不得写入 */
   const sessionRef = useRef(sessionId);
   /** 当前投影（供 loadEarlier 同步读取，避免回调闭包滞后一帧） */
@@ -331,6 +370,17 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
     [invalidateHistory, mintHandshakeTicket]
   );
 
+  /** 身份迟到补解析：只有**尚未冻结身份**的订阅会被拉起（`identityRef` 为空），
+   *  已建好通道的订阅绝不因 /host 或快照登记变化而换目标（冻结语义）。
+   *  作为独立 effect 而非塞进订阅依赖，是为了让「已冻结」这一分支零副作用。 */
+  useEffect(
+    () =>
+      subscribeIdentityRevision(() => {
+        if (identityRef.current === null) setIdentityRetryTick((tick) => tick + 1);
+      }),
+    []
+  );
+
   useEffect(() => {
     enabledRef.current = enabled;
     // T02：每次订阅重挂（切会话/启用翻转）换新订阅代际——旧代际的在途 GET 一律
@@ -344,9 +394,38 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
       setTransport("off");
       invalidateHistory();
       tokenRef.current = "";
+      identityRef.current = null;
+      setIdentityError(null);
       skipFactsRef.current = createQuestionSkipFactsStore();
       return;
     }
+    // C04 / C-1：目标身份在**订阅建立这一刻**解析并冻结——SSE 重连、降级 GET、
+    // 逐页分页全部复用这一份值（绝不在请求时重读可变缓存，避免订阅中途换主机后
+    // 落到另一台主机）。显式传入以传入为准；未传从已确认 hostId + 会话工具派生。
+    const requestedIdentity = explicitIdentity;
+    let frozen: SessionTargetIdentity;
+    try {
+      frozen = resolveSessionTargetIdentity(requestedIdentity, sessionId, {
+        fixedAgentType: "codex",
+      });
+    } catch (e) {
+      if (e instanceof HostNotConfirmedError) {
+        // 身份不可确认 → **不建流、不拉取**（不发裸 session_id 请求）。视图清空并
+        // 上报原因；transport=off 表示「未建立通道」，不是「通道断开」。
+        stateRef.current = null;
+        setState(null);
+        setTransport("off");
+        invalidateHistory();
+        tokenRef.current = "";
+        identityRef.current = null;
+        setIdentityError(e.reasonCode);
+        skipFactsRef.current = createQuestionSkipFactsStore();
+        return;
+      }
+      throw e;
+    }
+    identityRef.current = frozen;
+    setIdentityError(null);
     sessionRef.current = sessionId;
     const sid = sessionId;
     let alive = true;
@@ -386,7 +465,8 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
       // 补票获得跨 instance 建立权。
       const ticketAtRequest = handshakeTicketRef.current?.seq ?? null;
       try {
-        const p = await fetchCodexThread(sid, ctrl.signal);
+        // C04：降级 GET 复用冻结身份（订阅建立时解析的那一份）。
+        const p = await fetchCodexThread(sid, ctrl.signal, frozen);
         if (!isCurrent() || p === null || tokenRef.current !== startedToken) return;
         applyProjection(p, {
           // 仅当捕获的票仍是当前有效票（未消费、未被新票取代）才有权确立新
@@ -414,7 +494,7 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
       }, CODEX_THREAD_POLL_MS);
     };
 
-    const stop = subscribeCodexThread(sid, applyFrame, startPoll);
+    const stop = subscribeCodexThread(sid, applyFrame, startPoll, frozen);
 
     return () => {
       alive = false;
@@ -428,6 +508,13 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
   }, [
     sessionId,
     enabled,
+    // 身份对象以**键**参与依赖（同一目标重复渲染不应重挂订阅）。
+    // `explicitIdentity` 由 identityKey memo 化，引用只在目标真正变化时更新。
+    identityKey,
+    explicitIdentity,
+    // 身份迟到（挂载早于 /host 确认或快照登记）时的**一次性补解析**：只有尚未
+    // 冻结身份的订阅会被这个计数唤醒；已冻结的订阅不受影响（目标不漂移）。
+    identityRetryTick,
     applyProjection,
     invalidateHistory,
     mintHandshakeTicket,
@@ -436,6 +523,9 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
 
   const refresh = useCallback(async () => {
     const sid = sessionId;
+    // C04：刷新沿用本订阅的冻结身份；未建立订阅（身份不可确认）时**不发请求**。
+    const frozen = identityRef.current;
+    if (frozen === null) return;
     // 请求发出时的代际：在途期间已有更新帧落地则丢弃本次响应（旧 token 不覆盖新状态）
     const startedToken = tokenRef.current;
     // T02：响应必须带回发出时的订阅代际才可落地
@@ -444,7 +534,7 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
     // 重启前已发出的挂起刷新不得借后续补票切换 instance）。
     const ticketAtRequest = handshakeTicketRef.current?.seq ?? null;
     try {
-      const p = await fetchCodexThread(sid);
+      const p = await fetchCodexThread(sid, undefined, frozen);
       if (p === null || sessionRef.current !== sid || tokenRef.current !== startedToken) return;
       applyProjection(p, {
         // 仅当捕获的票仍是当前有效票才可切换 instance（SSE 在线时票为 null：
@@ -466,6 +556,11 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
       const current = stateRef.current;
       if (current === null) {
         return { status: "unavailable", reasonCode: "projection_unavailable", page: null };
+      }
+      // C04：分页同样绑定本订阅的冻结身份；未建立订阅（身份不可确认）时不发请求。
+      const frozen = identityRef.current;
+      if (frozen === null) {
+        return { status: "unavailable", reasonCode: "subscription_disabled", page: null };
       }
       const anchorToken = current.historyToken ?? "";
       if (anchorToken === "") {
@@ -515,6 +610,8 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
             beforeId,
             limit: CODEX_HISTORY_PAGE_LIMIT,
             signal: ctrl.signal,
+            // C04：写入位置/代际核验都用同一份冻结目标（不与新的确认身份混拼）。
+            identity: frozen,
           });
         } catch {
           // 主动 abort（token 换代/切会话/禁用订阅）是**失效态**而非加载失败：
@@ -652,5 +749,6 @@ export default function useCodexThread(sessionId: string, enabled: boolean): Use
     loadEarlier,
     refresh,
     transport,
+    identityError,
   };
 }

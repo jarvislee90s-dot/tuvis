@@ -75,7 +75,7 @@ fn address_rejects_unknown_fields() {
     address["unexpected"] = json!("value");
     assert!(
         parse_task_address(&address).is_none(),
-        "strict address 不接受额外字段"
+        "strict address rejects unknown fields"
     );
 }
 
@@ -114,7 +114,10 @@ fn row_rejects_mismatched_address_and_meta_identity_fields() {
     for key in ["taskId", "workspacePath", "workspaceIdentity"] {
         let mut row = official_remote_row();
         row["meta"][key] = json!("different-value");
-        assert!(parse_task_row(&row).is_none(), "meta.{key} 不一致必须拒绝");
+        assert!(
+            parse_task_row(&row).is_none(),
+            "meta.{key} mismatch must be rejected"
+        );
     }
 }
 

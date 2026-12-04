@@ -110,7 +110,9 @@ describe("App 配对状态机：探测成功 → 配对页卸载（已配对设�
             JSON.stringify({
               host: {
                 name: "same-name",
-                platform: "linux",
+                // C-7：新建会话只在 Windows 主机可用；本用例的 host 请求计数
+                // 不为平台门服务，固定成支持平台以免被前置禁用。
+                platform: "windows",
                 version: "1.0.0",
                 bootId: hostId,
                 hostId,

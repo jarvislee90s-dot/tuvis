@@ -12,11 +12,13 @@ import { toneTokens } from "./InteractiveCard";
 import {
   ApiError,
   appFormPendingCopy,
+  currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
   type MamMode,
   type ModeGroupId,
   type ModeGroupView,
+  type SessionModeTargetIdentity,
   type SessionModeView,
 } from "./api";
 import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
@@ -29,6 +31,8 @@ import {
   sessionOptionNeedsRecheck,
   sessionOptionRecheckFields,
   sessionOptionRecheckRevision,
+  sessionOptionRecheckTargets,
+  sessionOptionTargetKey,
   setSessionOptionNeedsRecheck,
   sessionOptionOperationRevision,
   sessionOptionOperationStoreRevision,
@@ -71,7 +75,9 @@ export default function ModeBar({
   onReceiptChange,
   onBusyChange,
 }: {
-  session: { id: string };
+  /** `agentType`/`pid` = 会话来源已有证据（SessionDetail 传完整 Session）；缺省时
+   *  身份键仍显式下发空值，由后端 fail-closed（无证零写），绝不回落裸 SID。 */
+  session: { id: string; agentType?: string; pid?: number };
   /** 最近一次切档回执/错误（父层会话级保留；null 等价「无回执」，本组件不清旧值）。 */
   onReceiptChange?: (receipt: ModeBarReceipt | null) => void;
   /** 切档是否在途（旧条卸载后仍会收到 false，父层据此收起「切换中」提示）。 */
@@ -102,50 +108,109 @@ export default function ModeBar({
   const [error, setError] = useState<string | null>(null);
   /** 切档回执提示（成功后展示；verified=false 时是人工核对提示） */
   const [receipt, setReceipt] = useState<string | null>(null);
+  /**
+   * **C08 冻结视图身份**：视图、点击、GET、锁 revision、字段目标共用载入该视图时的
+   * 身份（host+tool+pid）。同 SID 换工具/pid 立即作废旧视图与读票；迟到响应丢弃。
+   */
+  const [viewIdentity, setViewIdentity] = useState<SessionModeTargetIdentity | null>(null);
   useSyncExternalStore(
     subscribeSessionOptionOperations,
     sessionOptionOperationStoreRevision,
     sessionOptionOperationStoreRevision
   );
   const sharedBusy = isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
-  const needsRecheck = sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+  /** 终端配置写入口的冻结目标身份：与 Sheet 同一语义（host + 工具 + 实例 pid）。
+   *  缺证（host/tool 为空）时仍显式下发，由后端拒绝——绝不发裸 SID。 */
+  const targetIdentity = (): SessionModeTargetIdentity => ({
+    expectedHostId: currentConfirmedHostId(),
+    agentType: session.agentType ?? "",
+    expectedPid: session.pid,
+  });
+  const targetKey = sessionOptionTargetKey({
+    agentType: session.agentType,
+    pid: session.pid,
+  });
+  const currentTargetKeyRef = useRef(targetKey);
+  useLayoutEffect(() => {
+    currentTargetKeyRef.current = targetKey;
+  }, [targetKey]);
+  const viewTargetKey =
+    viewIdentity === null
+      ? null
+      : sessionOptionTargetKey({
+          agentType: viewIdentity.agentType,
+          pid: viewIdentity.expectedPid,
+        });
+  // 同 SID 换工具/实例：立即作废旧视图与在途读票（迟到响应由 sequence 丢弃）。
+  useLayoutEffect(() => {
+    if (viewTargetKey !== null && viewTargetKey !== targetKey) {
+      readSequenceRef.current += 1;
+      setView(null);
+      setReady(false);
+      setViewIdentity(null);
+      setRechecking(false);
+    }
+  }, [targetKey, viewTargetKey]);
+  const needsRecheck = sessionOptionNeedsRecheck(
+    session.id,
+    TERMINAL_MODE_OPERATION_CHANNEL,
+    targetKey
+  );
 
   const recheck = async () => {
     const epoch = currentPairingEpoch();
     const requestSession = session.id;
     const sequence = ++readSequenceRef.current;
     const channel = TERMINAL_MODE_OPERATION_CHANNEL;
+    // 核对只用**原视图/原锁**的身份与目标键；当前 props 换目标时不拿新身份去清旧锁。
+    const identity = viewIdentity ?? targetIdentity();
+    const recheckTargetKey = viewTargetKey ?? targetKey;
     if (isSessionOptionOperationBusy(session.id, channel)) return;
-    const revision = sessionOptionRecheckRevision(session.id, channel);
+    const revision = sessionOptionRecheckRevision(session.id, channel, recheckTargetKey);
     const operationRevision = sessionOptionOperationRevision(session.id, channel);
-    const fields = sessionOptionRecheckFields(session.id, channel);
+    const fields = sessionOptionRecheckFields(session.id, channel, recheckTargetKey);
+    const targets = sessionOptionRecheckTargets(session.id, channel, recheckTargetKey);
     const ticket = beginSessionOptionRead(session.id, channel);
     setRechecking(true);
     try {
-      const next = await fetchSessionMode(session.id);
+      const next = await fetchSessionMode(session.id, identity);
       if (
         sessionRef.current !== requestSession ||
         sequence !== readSequenceRef.current ||
         !isPairingEpochCurrent(epoch) ||
+        currentTargetKeyRef.current !== recheckTargetKey ||
         isSessionOptionOperationBusy(session.id, channel) ||
         sessionOptionOperationRevision(session.id, channel) !== operationRevision ||
         !shouldAcceptSessionOptionRead(ticket)
       )
         return;
       const groups = modeGroups(next);
-      if (
-        groups.length === 0 ||
-        groups.some((group) => group.current === null) ||
-        !fields.every((key) =>
-          next.groups?.some((group) => group.id === key && group.current !== null)
-        )
-      )
+      // **C08**：待核对字段必须逐字段比对本次提交目标，且来源只能是屏读；
+      // 「读到某个非空值」或「上次切换记忆」都不能解锁。
+      const fieldsVerified = fields.every((key) => {
+        const group = next.groups?.find((candidate) => candidate.id === key);
+        if (group === undefined || group.current === null) return false;
+        if (group.currentSource === "memory" || group.currentSource === "null") return false;
+        const target = targets[key];
+        return target === undefined || group.current === target;
+      });
+      if (groups.length === 0 || groups.some((group) => group.current === null) || !fieldsVerified)
         return;
       setView(next);
       setViewSession(requestSession);
       setViewEpoch(epoch);
+      setViewIdentity(identity);
       setReady(true);
-      setSessionOptionNeedsRecheck(session.id, channel, epoch, false, revision);
+      setSessionOptionNeedsRecheck(
+        session.id,
+        channel,
+        epoch,
+        false,
+        revision,
+        [],
+        {},
+        recheckTargetKey
+      );
     } catch {
       // 读取失败时保留待核对锁，可再次尝试。
     } finally {
@@ -158,31 +223,40 @@ export default function ModeBar({
     let alive = true;
     const sequence = ++readSequenceRef.current;
     const epoch = currentPairingEpoch();
+    const identity = targetIdentity();
+    const identityKey = targetKey;
     const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
-    fetchSessionMode(session.id)
+    fetchSessionMode(session.id, identity)
       .then((v) => {
         if (
           alive &&
           sequence === readSequenceRef.current &&
+          currentTargetKeyRef.current === identityKey &&
           isPairingEpochCurrent(epoch) &&
           shouldAcceptSessionOptionRead(ticket)
         ) {
           setView(v);
           setViewSession(session.id);
           setViewEpoch(epoch);
+          setViewIdentity(identity);
         }
       })
       .catch(() => {
         /* 拉取失败静默自隐（approve/question 同惯例） */
       })
       .finally(() => {
-        if (alive && sequence === readSequenceRef.current && isPairingEpochCurrent(epoch))
+        if (
+          alive &&
+          sequence === readSequenceRef.current &&
+          isPairingEpochCurrent(epoch) &&
+          currentTargetKeyRef.current === identityKey
+        )
           setReady(true);
       });
     return () => {
       alive = false;
     };
-  }, [session.id, pairingEpoch]);
+  }, [session.id, pairingEpoch, targetKey]);
 
   // 后端是否下发了结构表（旧后端没有 → 前端合成的单轴视图，POST 不带 `group`）。
   // 抽成**布尔**再进依赖数组：直接依赖 `view?.groups` 会让 useCallback 的依赖
@@ -192,9 +266,15 @@ export default function ModeBar({
   const handleSwitch = useCallback(
     async (target: MamMode, group?: ModeGroupId) => {
       const pairingEpochAtStart = currentPairingEpoch();
+      // **冻结视图身份**：点击、锁查、GET、POST 全部用载入该视图的身份/目标键；
+      // props 已换目标（视图待作废）时拒绝写入。
+      if (viewIdentity === null || viewTargetKey === null || viewTargetKey !== targetKey) return;
+      const switchTargetKey = viewTargetKey;
+      const switchIdentity = viewIdentity;
       if (
         !isPairingEpochCurrent(viewEpoch) ||
-        sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL)
+        currentTargetKeyRef.current !== switchTargetKey ||
+        sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL, switchTargetKey)
       )
         return;
       const operation = beginSessionOptionOperation(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
@@ -218,10 +298,25 @@ export default function ModeBar({
         // 旧后端（无 groups 字段）回落出来的那组是前端**合成的**——它的 id 不是
         // 后端给的，故不带 `group` 发（后端按 target 自行归组，与旧调用逐字一致）
         const g = hasServerGroups ? group : undefined;
-        const res = await sessionModeSwitch(session.id, target, g);
+        const res = await sessionModeSwitch(session.id, target, g, switchIdentity);
         if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
           return;
         if (res.status === "key_sent") {
+          if (!res.verified) {
+            // 未核实投递 = 可能已写且未确认：登记同一把目标级写锁，Sheet/重挂的
+            // 第二入口在核对前不得再写。
+            const groupKey: ModeGroupId = g ?? "mode";
+            setSessionOptionNeedsRecheck(
+              session.id,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              [groupKey],
+              { [groupKey]: target },
+              switchTargetKey
+            );
+          }
           if (res.verified) {
             // 回读命中：回执 + 重拉一次 GET 刷新显示（**不拿回执字段去改本地状态**：
             // 回执只描述该组那一刻的观测，直接采信会把「屏读快照」当成结构表；
@@ -239,7 +334,7 @@ export default function ModeBar({
                 TERMINAL_MODE_OPERATION_CHANNEL,
                 operation
               );
-              const next = await fetchSessionMode(session.id);
+              const next = await fetchSessionMode(session.id, switchIdentity);
               if (
                 sessionRef.current === session.id &&
                 isPairingEpochCurrent(pairingEpochAtStart) &&
@@ -306,7 +401,18 @@ export default function ModeBar({
           onBusyChange?.(false);
       }
     },
-    [session.id, hasServerGroups, onReceiptChange, onBusyChange, viewEpoch]
+    [
+      session.id,
+      session.agentType,
+      session.pid,
+      hasServerGroups,
+      onReceiptChange,
+      onBusyChange,
+      viewEpoch,
+      targetKey,
+      viewIdentity,
+      viewTargetKey,
+    ]
   );
 
   // 未就绪 / 拉取失败 / 无实测机制：不渲染

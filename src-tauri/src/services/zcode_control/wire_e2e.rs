@@ -49,10 +49,11 @@ mod tests {
     use super::super::credential_store::MemoryCredentialStore;
     use super::super::hub::{HubBackend, PartsBackend, ZcodeHub};
     use super::super::projection::CONVERSATION_TOPIC_PREFIX;
-    use super::super::relay::{DeviceRoute, RelayClient, RelayEvent};
+    use super::super::relay::{DeviceRoute, RelayClient, RelayEvent, WriteControl};
     use super::super::types::{
-        codes, CapabilityFlag, CapabilityView, CommandPort, ConnectionState, ControlEventKind,
-        HostBuildProbe, TargetKey, WriteEligibility, ZResult, PROTOCOL_CLIENT_ID,
+        codes, ActionContext, ActionState, BoundTarget, CapabilityFlag, CapabilityView,
+        CommandPort, ConnectionState, ControlAction, ControlEventKind, HostBuildProbe, TargetKey,
+        WriteEligibility, ZResult, PROTOCOL_CLIENT_ID,
     };
     use crate::database::dao::settings::try_set_setting_conn;
     use crate::database::{migration, schema};
@@ -229,6 +230,10 @@ mod tests {
         /// `primaryTurn` 执行 id（`None` = 空闲）。它同时决定两件事：(a) 快照里下发
         /// 的 `control`；(b) send 的**宿主 admission**（运行中 + 本次请求 queue 才入队）。
         running: Arc<Mutex<Option<String>>>,
+        /// C02：与 `running` 同批 `activeWorks[]` 的 `sourceCommandId`（`None` =
+        /// 有活动但**不可归因**）。官方该字段可选，所以「运行中」并不等于「有可绑定
+        /// 前序」；测试据它构造「可归因成功」正例与「无法归因则永不自动释放」反例。
+        running_source: Arc<Mutex<Option<String>>>,
         /// R2：`sendConversationCommandV4` 实际回出的 ACK body（断言 `result.inputId`
         /// 与发送 `commandId` 同源、`delivery` 是宿主 admission 的结论）。
         send_acks: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -243,6 +248,9 @@ mod tests {
         /// 既有语义）；`Some(id)` = 只把快照推到该会话所在桥（多会话共用一条连接的
         /// 用例需要按会话定向推进）。
         queue_tx: tokio::sync::broadcast::Sender<(Option<String>, serde_json::Value)>,
+        /// C02：宿主终态推送（`turnHeader` 真实形态）。载荷 = `(目标会话, 终态体)`；
+        /// `None` 会话沿用「最近订阅的会话」。收到即按官方 `deltas` 帧下发。
+        turn_tx: tokio::sync::broadcast::Sender<Option<(Option<String>, serde_json::Value)>>,
         /// `drop_link()` 的断链信号：每条连接 select 它，收到即发 Close 并收尾。
         drop_tx: tokio::sync::broadcast::Sender<()>,
         /// C01 序号回归：按真实到达顺序记录生产桥实际写出的每帧物理序号
@@ -343,8 +351,22 @@ mod tests {
         /// R2：让假宿主进入「会话在跑」：官方 `control.activeWorks` 带
         /// `primaryTurn` + 执行 id，并推一条带该 control 的**下一水位快照**（生产投影
         /// 据此观察到运行态；队列显式宣告为空）。此后 send 的 admission 才可能入队。
+        ///
+        /// 该形态**不带** `sourceCommandId`：真实宿主的该字段可选，缺它时活动存在但
+        /// 无法归因（C02 的未知前序正例形态）。可归因运行态用
+        /// [`Self::begin_attributable_running`]。
         fn begin_running(&self, execution_id: &str) {
             *self.running.lock().expect("运行态锁") = Some(execution_id.to_owned());
+            *self.running_source.lock().expect("运行源命令锁") = None;
+            self.push_queue(Some(serde_json::json!({"items": [], "autoDrain": true})));
+        }
+
+        /// C02：让假宿主进入「会话在跑且**可归因**」——`activeWorks[].sourceCommandId`
+        /// 与执行 id 同时宣告。入队时据此绑定具体前序，后续同一 `input_id` 的
+        /// `turnHeader` 自然成功才是可释放的证据。
+        fn begin_attributable_running(&self, input_id: &str, execution_id: &str) {
+            *self.running.lock().expect("运行态锁") = Some(execution_id.to_owned());
+            *self.running_source.lock().expect("运行源命令锁") = Some(input_id.to_owned());
             self.push_queue(Some(serde_json::json!({"items": [], "autoDrain": true})));
         }
 
@@ -370,6 +392,43 @@ mod tests {
                 Some(session_id.to_owned()),
                 queue.unwrap_or(serde_json::Value::Null),
             ));
+        }
+
+        /// C02：宿主宣告**一回合的真实终态**（官方 `turnHeader` 行），并同步清空
+        /// `activeWorks`、推进水位——这是生产 `projection` 唯一识别的自然终态来源
+        /// （`completedSuccess` → success / `completedInterrupted` → cancelled /
+        /// `failed` → failed）。
+        ///
+        /// 形态与真实 wire 一致：一条 `kind="deltas"` 的 conversation 帧，帧内
+        /// `row.upserted(turnHeader)` + `state.updated(control/revision)`。终态只
+        /// 在本帧 `revision` 前进且恰有一个终态行时进入 `executionTerminal`。
+        ///
+        /// `input_id` 是归因键：只有与入队时绑定的前序（`sourceCommandId`）相同的
+        /// `turnHeader`，才可能被 C02 当作可释放证据。
+        fn turn_completed(&self, input_id: &str, state: &str) {
+            *self.running.lock().expect("运行态锁") = None;
+            *self.running_source.lock().expect("运行源命令锁") = None;
+            let _ = self.turn_tx.send(Some((
+                None,
+                serde_json::json!({
+                    "inputId": input_id,
+                    "state": state,
+                }),
+            )));
+        }
+
+        /// C02：把一条终态行**定向**推到指定会话（多会话夹具）。
+        #[allow(dead_code)]
+        fn turn_completed_for(&self, session_id: &str, input_id: &str, state: &str) {
+            *self.running.lock().expect("运行态锁") = None;
+            *self.running_source.lock().expect("运行源命令锁") = None;
+            let _ = self.turn_tx.send(Some((
+                Some(session_id.to_owned()),
+                serde_json::json!({
+                    "inputId": input_id,
+                    "state": state,
+                }),
+            )));
         }
 
         /// 从假体侧主动断链：已建立的连接收到 Close（生产 relay 观察到掉线，但
@@ -435,12 +494,17 @@ mod tests {
         let command_fault_per_conn = command_fault.clone();
         let running = Arc::new(Mutex::new(None));
         let running_per_conn = running.clone();
+        let running_source = Arc::new(Mutex::new(None));
+        let running_source_per_conn = running_source.clone();
         let queue_state = Arc::new(Mutex::new(None));
         let queue_state_per_conn = queue_state.clone();
         let send_acks = Arc::new(Mutex::new(Vec::new()));
         let send_acks_per_conn = send_acks.clone();
         let (queue_tx, _keep_queue_rx) = tokio::sync::broadcast::channel(8);
         let queue_signal = queue_tx.clone();
+        let (turn_tx, _keep_turn_rx) =
+            tokio::sync::broadcast::channel::<Option<(Option<String>, serde_json::Value)>>(8);
+        let turn_signal = turn_tx.clone();
         let (drop_tx, _keep_drop_rx) = tokio::sync::broadcast::channel(8);
         let drop_signal = drop_tx.clone();
         let wire_seqs = Arc::new(Mutex::new(Vec::new()));
@@ -476,6 +540,7 @@ mod tests {
                         strict_client_identity: strict_client_identity_per_conn.clone(),
                         command_fault: command_fault_per_conn.clone(),
                         running: running_per_conn.clone(),
+                        running_source: running_source_per_conn.clone(),
                         queue_state: queue_state_per_conn.clone(),
                         send_acks: send_acks_per_conn.clone(),
                         c01_dual: dual_per_conn.clone(),
@@ -483,6 +548,7 @@ mod tests {
                         c01_identity_mode: identity_per_conn.clone(),
                     },
                     queue_signal.subscribe(),
+                    turn_signal.subscribe(),
                     drop_signal.subscribe(),
                     inject_signal.subscribe(),
                     wire_seqs_per_conn.clone(),
@@ -504,9 +570,11 @@ mod tests {
             strict_client_identity,
             command_fault,
             running,
+            running_source,
             queue_state,
             send_acks,
             queue_tx,
+            turn_tx,
             drop_tx,
             wire_seqs,
             conn_frames,
@@ -619,6 +687,33 @@ mod tests {
         Some((message_type, id, channel, method))
     }
 
+    /// 假宿主「会话在跑」的 `activeWorks` 合成：前台 `primaryTurn` 执行 id
+    /// （`'|'` 分隔多个）与可选 `sourceCommandId`。
+    ///
+    /// 官方 `activeWorks[].sourceCommandId` 是**可选**字段（见
+    /// `docs/engineering/specs/2026-11-01-zcode-local-queue-and-controls-design.md`
+    /// §静态证据）：`None` = 宿主有活动但**无法归因**到具体输入；C02 的未知前序
+    /// 正来自这一形态，任何 idle / 无关成功都不能替它放行。
+    fn synthetic_active_works(
+        executions: &str,
+        source_command_id: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        executions
+            .split('|')
+            .filter(|execution| !execution.is_empty())
+            .map(|execution| {
+                let mut work = serde_json::json!({
+                    "kind": "primaryTurn",
+                    "foregroundExecutionId": execution,
+                });
+                if let Some(input_id) = source_command_id {
+                    work["sourceCommandId"] = serde_json::Value::from(input_id);
+                }
+                work
+            })
+            .collect()
+    }
+
     /// 合成会话快照（与 bridge 单元测试里官方假体的快照同形）：`revision` 可参数化、
     /// 空 pending / 由 `running` 决定的 control、带当前选择 config。生产投影据此
     /// `ready=true`。
@@ -632,6 +727,8 @@ mod tests {
     /// `running` = 官方 `control.activeWorks` 里进行中的前台 `primaryTurn` 执行 id
     /// （`None` = 空闲 → `activeWorks: []`）。R0 §3/§4：这是「会话在跑」的唯一来源，
     /// 也是假宿主 admission 判定的前置。
+    /// `running_source` = 同批 `activeWorks[]` 的 `sourceCommandId`（官方 schema
+    /// 为**可选**）。C02 用它区分「可绑定具体输入的前序」与「有活动但无法归因」。
     fn synthetic_conversation_snapshot_with_model(
         session_id: &str,
         revision: u64,
@@ -639,17 +736,11 @@ mod tests {
         model: &str,
         queue: Option<&serde_json::Value>,
         running: Option<&str>,
+        running_source: Option<&str>,
     ) -> serde_json::Value {
-        let active_works: Vec<_> = running
-            .into_iter()
-            .flat_map(|ids| ids.split('|'))
-            .map(|execution_id| {
-                serde_json::json!({
-                    "kind": "primaryTurn",
-                    "foregroundExecutionId": execution_id,
-                })
-            })
-            .collect();
+        let active_works = running
+            .map(|executions| synthetic_active_works(executions, running_source))
+            .unwrap_or_default();
         let control = serde_json::json!({"activeWorks": active_works});
         let mut snapshot = serde_json::json!({
             "protocolVersion": 1,
@@ -766,6 +857,8 @@ mod tests {
         queue: Option<&'a serde_json::Value>,
         /// 进行中的前台 `primaryTurn` 执行 id（`None` = 空闲）。
         running: Option<&'a str>,
+        /// 同批 `activeWorks[]` 的 `sourceCommandId`（`None` = 有活动但不可归因）。
+        running_source: Option<&'a str>,
     }
 
     /// 推一条该会话 topic 的 conversation snapshot（204 事件帧）：
@@ -783,6 +876,7 @@ mod tests {
             model,
             queue,
             running,
+            running_source,
         } = spec;
         // 生产在订阅 RPC 之前先发 EventListen；缺 listen id 就无法路由事件帧。
         let Some(listen) = peer.listen.get(bridge).copied() else {
@@ -804,6 +898,7 @@ mod tests {
                     model,
                     queue,
                     running,
+                    running_source,
                 ),
             },
         });
@@ -847,6 +942,7 @@ mod tests {
             strict_client_identity,
             command_fault,
             running,
+            running_source,
             send_acks,
             queue_state,
             c01_dual,
@@ -944,6 +1040,7 @@ mod tests {
                         == Some(STOP_TYPE)
                 {
                     *running.lock().expect("运行态锁") = None;
+                    *running_source.lock().expect("运行源命令锁") = None;
                 }
                 let conversation_session = if method == AGENT_SUBSCRIBE_CONVERSATION_METHOD {
                     decode_channel(&bytes).ok().and_then(|message| {
@@ -1120,6 +1217,7 @@ mod tests {
                         .unwrap_or_default();
                     // 运行态读成局部变量：锁不得跨 await 持有（future 必须 Send）。
                     let running_id = running.lock().expect("运行态锁").clone();
+                    let running_source_id = running_source.lock().expect("运行源命令锁").clone();
                     let initial_queue = queue_state.lock().expect("队列状态锁").clone();
                     push_conversation_snapshot(
                         socket,
@@ -1132,6 +1230,7 @@ mod tests {
                             model: "synthetic-model-a",
                             queue: initial_queue.as_ref(),
                             running: running_id.as_deref(),
+                            running_source: running_source_id.as_deref(),
                         },
                     )
                     .await;
@@ -1177,6 +1276,8 @@ mod tests {
                         // 运行态/队列帧已经把水位推进过，硬编码 2 会被去重丢弃）。
                         let revision = peer.revision.saturating_add(1);
                         let running_id = running.lock().expect("运行态锁").clone();
+                        let running_source_id =
+                            running_source.lock().expect("运行源命令锁").clone();
                         push_conversation_snapshot(
                             socket,
                             peer,
@@ -1188,6 +1289,7 @@ mod tests {
                                 model: &model,
                                 queue: queue.as_ref(),
                                 running: running_id.as_deref(),
+                                running_source: running_source_id.as_deref(),
                             },
                         )
                         .await;
@@ -1379,6 +1481,9 @@ mod tests {
         /// `primaryTurn` 执行 id（`None` = 空闲）。快照的 `control` 与 send 的
         /// **admission**（运行中 + 本次请求 queue 才入队）都由它推出。
         running: Arc<Mutex<Option<String>>>,
+        /// C02：与 `running` 同批 `activeWorks[]` 的 `sourceCommandId`（`None` =
+        /// 有活动但**不可归因**）。官方该字段可选；C02 的未知前序正来自缺失形态。
+        running_source: Arc<Mutex<Option<String>>>,
         /// R2：已回出的 send ACK body（断言 `result.inputId` 与发送 `commandId` 同源）。
         send_acks: Arc<Mutex<Vec<serde_json::Value>>>,
         /// 最近一次对外宣告的官方 `state.queue`（`None` = 不宣告队列）。
@@ -1396,6 +1501,7 @@ mod tests {
         echoes: Arc<AtomicUsize>,
         host: FakeHostState,
         mut queue_rx: tokio::sync::broadcast::Receiver<(Option<String>, serde_json::Value)>,
+        mut turn_rx: tokio::sync::broadcast::Receiver<Option<(Option<String>, serde_json::Value)>>,
         mut close_rx: tokio::sync::broadcast::Receiver<()>,
         mut inject_rx: tokio::sync::broadcast::Receiver<serde_json::Value>,
         wire_seqs: Arc<Mutex<Vec<(String, u64, u64)>>>,
@@ -1430,6 +1536,23 @@ mod tests {
                         };
                         if let Some((session_id, bridge)) = resolved {
                             let revision = peer.revision.saturating_add(1);
+                            // z03：显式标记 `z03WithPending` 时把当前 `pending_card`
+                            // 一并放进整份快照（真实宿主快照总带当时的未决卡）。
+                            // 默认不带，既有夹具的队列推送行为不变。
+                            let pending_cards: Vec<serde_json::Value> = if queue
+                                .get("z03WithPending")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                            {
+                                host.pending_card
+                                    .lock()
+                                    .expect("pending 卡锁")
+                                    .clone()
+                                    .into_iter()
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             let queue = (!queue.is_null()).then_some(queue);
                             *host.queue_state.lock().expect("队列状态锁") = queue.clone();
                             let model = host
@@ -1439,6 +1562,8 @@ mod tests {
                                 .clone()
                                 .unwrap_or_else(|| "synthetic-model-a".to_owned());
                             let running_id = host.running.lock().expect("运行态锁").clone();
+                            let running_source_id =
+                                host.running_source.lock().expect("运行源命令锁").clone();
                             push_conversation_snapshot(
                                 &mut socket,
                                 &mut peer,
@@ -1446,13 +1571,94 @@ mod tests {
                                 &session_id,
                                 SnapshotSpec {
                                     revision,
-                                    pending_cards: &[],
+                                    pending_cards: &pending_cards,
                                     model: &model,
                                     queue: queue.as_ref(),
                                     running: running_id.as_deref(),
+                                    running_source: running_source_id.as_deref(),
                                 },
                             )
                             .await;
+                        }
+                    }
+                    continue;
+                }
+                // C02：宿主宣告一回合终态 → 以官方 `deltas` 帧下发
+                // `row.upserted(turnHeader)` + `state.updated`（real wire 形态）。
+                // 生产投影只在这一帧水位前进且恰有一个终态行时产出
+                // `executionTerminal`，绝不手推 SessionView。
+                injected_turn = turn_rx.recv() => {
+                    if let Ok(Some((target_session, turn))) = injected_turn {
+                        let resolved = match target_session {
+                            Some(session_id) => peer
+                                .conversation_bridges
+                                .get(&session_id)
+                                .map(|bridge| (session_id.clone(), bridge.clone())),
+                            None => peer
+                                .conversation
+                                .clone()
+                                .zip(peer.conversation_bridge.clone()),
+                        };
+                        if let Some((session_id, bridge)) = resolved {
+                            let Some(listen) = peer.listen.get(&bridge).copied() else {
+                                continue;
+                            };
+                            let revision = peer.revision.saturating_add(1);
+                            let from_seq = peer.revision;
+                            let input_id = turn
+                                .get("inputId")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let state = turn
+                                .get("state")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let topic = format!("{CONVERSATION_TOPIC_PREFIX}{session_id}");
+                            let logical = serde_json::json!({
+                                "topic": topic,
+                                "subscriptionId": CONVERSATION_SUBSCRIPTION,
+                                "fromSeq": from_seq,
+                                "toSeq": revision,
+                                "sentAt": 0,
+                                "payload": {
+                                    "kind": "deltas",
+                                    "deltas": [
+                                        {
+                                            "op": "row.upserted",
+                                            "row": {
+                                                "kind": "turnHeader",
+                                                "sourceCommandId": input_id,
+                                                "state": state,
+                                            },
+                                        },
+                                        {
+                                            "op": "state.updated",
+                                            "patch": {
+                                                "revision": revision,
+                                                "control": {"activeWorks": []},
+                                            },
+                                        },
+                                    ],
+                                },
+                            });
+                            let wire = serde_json::json!({
+                                "wireVersion": V4_WIRE_PROTOCOL_VERSION,
+                                "kind": "complete",
+                                "deliveryKind": "initial",
+                                "logicalFrameId": format!("synthetic-turn-{revision}"),
+                                "logicalFrameOrdinal": revision,
+                                "topic": topic,
+                                "subscriptionId": CONVERSATION_SUBSCRIPTION,
+                                "frame": logical,
+                            });
+                            send_data(
+                                &mut socket,
+                                peer.frame(&bridge, encode_event_fire(listen, &wire)),
+                            )
+                            .await;
+                            peer.revision = revision;
                         }
                     }
                     continue;
@@ -2336,7 +2542,14 @@ mod tests {
                 unread_mark_read: Arc::new(|_, _| ()),
                 session_close: Arc::new(|_| Ok(())),
                 store: store.clone(),
-                host_source: Box::new(|| serde_json::json!({ "host": { "name": "test-host" } })),
+                host_source: Box::new(|| {
+                    // C04 / C-1：确认类写端点（含附件上传）要求已核对 hostId；
+                    // 夹具提供稳定合成身份，与 server.rs 测试夹具同形。
+                    serde_json::json!({
+                        "host": { "hostId": "test-host-stable", "name": "test-host", "platform": "macos", "version": "0.0.0-test" },
+                        "enabledTools": ["zcode"]
+                    })
+                }),
                 message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
                 path_source: Box::new(|_, _, _| (Vec::new(), false)),
                 watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -2353,7 +2566,7 @@ mod tests {
                 resume_spawner: Arc::new(|_: &crate::inject::resume::SpawnSpec| Ok(())),
                 create_hub: Arc::new(CreateTaskHub::stub()),
                 archive_source: Box::new(Vec::new),
-                archive_delete: Arc::new(|_: Option<&str>| 0usize),
+                archive_delete: Arc::new(|_: Option<&crate::database::ArchiveDeleteTarget>| 0usize),
                 confirm_probe: Arc::new(|_, _, _| true),
                 dialog_probe: Arc::new(|_, _| None),
                 screen_probe: Arc::new(|_, _| None),
@@ -2592,6 +2805,9 @@ mod tests {
         store: DeviceStore,
         hub: Arc<ZcodeHub>,
         injector: Arc<RecordingInjector>,
+        /// **C-2**：生产 bridge 句柄（与 Hub 内部同一实例），供首次接纳边界
+        /// 测试注入失效请求/资格钩子；不替换任何生产判据。
+        bridge_manager: Arc<BridgeManager>,
     }
 
     async fn full_chain(policy: CapabilityView) -> Chain {
@@ -2614,6 +2830,7 @@ mod tests {
         let (parts, events, lag) =
             PartsBackend::production_test(store.clone(), auth.clone(), ws.origin.clone());
         let bridge = parts.pump_bridge();
+        let bridge_manager = parts.bridge_handle();
         let backend: Arc<dyn HubBackend> = Arc::new(parts);
         let hub = Arc::new(ZcodeHub::with_pump_and_lag(
             store.clone(),
@@ -2643,6 +2860,7 @@ mod tests {
             store,
             hub,
             injector: Arc::new(RecordingInjector::default()),
+            bridge_manager,
         }
     }
 
@@ -2673,6 +2891,7 @@ mod tests {
             host_build,
         );
         let bridge = parts.pump_bridge();
+        let bridge_manager = parts.bridge_handle();
         let policy_source = parts.policy_source();
         let ledger = parts.capability_ledger();
         let backend: Arc<dyn HubBackend> = Arc::new(parts);
@@ -2705,6 +2924,7 @@ mod tests {
             store,
             hub,
             injector: Arc::new(RecordingInjector::default()),
+            bridge_manager,
         }
     }
 
@@ -2999,6 +3219,39 @@ mod tests {
         .await
         .expect("synthetic subscription must be ready");
         svc.on_session(&view);
+        let key = TargetKey {
+            session_id: SYNTHETIC_TASK_ID.into(),
+        };
+        let actor = QueueActor {
+            device_id: DEVICE_ID.into(),
+            device_name: "iPhone".into(),
+        };
+        // **D23 / C-3**：无快照入队不是「已证无前序」。连接激活只恢复订阅，
+        // 不构成任何前序终态证据——消息必须保持待发、零出站。
+        for _ in 0..3 {
+            svc.flush_one(&synthetic_target()).await.unwrap();
+        }
+        assert!(
+            chain.ws.commands().is_empty(),
+            "no-trusted-snapshot enqueue must stay queued after activation"
+        );
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "无快照入队必须持久为 unknown:no_trusted_snapshot"
+        );
+        let queue_store = svc.store();
+        let queued = queue_store.view(&actor, &key).unwrap();
+        assert!(!queued.auto_drain, "无证入队不得自动排水");
+        assert_eq!(
+            queued.pause_reason.as_deref(),
+            Some("previous_turn_unknown"),
+            "无证入队必须留下如实的暂停原因"
+        );
+        // 显式人工核对后才允许派发：仍复用既有 relay，且恰一帧。
+        svc.resume(&actor, &key, "z03-offline-review", queued.version)
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if !chain.ws.commands().is_empty() {
@@ -3008,7 +3261,7 @@ mod tests {
             }
         })
         .await
-        .expect("offline item must dispatch after activation");
+        .expect("人工核对后离线项才可派发");
         assert_eq!(chain.ws.commands().len(), 1);
         assert_eq!(chain.ws.commands()[0]["envelope"]["payload"]["text"], "B");
         assert_eq!(
@@ -3018,12 +3271,17 @@ mod tests {
         );
         svc.shutdown();
     }
+    /// C02：**未知前序**在宿主 idle 时仍是零帧（旧夹具的错误期待已拆出）。
+    ///
+    /// 时序与生产一致：宿主 A 先运行（`activeWorks` 不带 `sourceCommandId`）→ 首次
+    /// 排 B、C → A 只剩 idle（`running = None`、`activeWorks` 空、`autoDrain` 真）。
+    /// 无任何 `turnHeader` 终态，所以 B/C 的 `predecessor_evidence` 保持
+    /// `unknown:unattributed_active`，**不得**出站。
     #[tokio::test]
-    async fn local_queue_uses_frozen_wire_once_and_waits_after_ack() {
+    async fn local_queue_unknown_predecessor_stays_zero_frames_when_idle() {
         use crate::services::zcode_control::local_queue::{
             service::{QueueRuntimeGate, ZcodeQueueService},
             store::SqlLocalQueueStore,
-            types::{EnqueueCommand, QueueActor, QueueDraft},
         };
         struct Gate;
         impl QueueRuntimeGate for Gate {
@@ -3048,31 +3306,789 @@ mod tests {
         ));
         bind_and_wait_ready(&app, SYNTHETIC_TASK_ID).await;
         chain.ws.begin_running("A-execution");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if chain.hub.session(&synthetic_target()).await.is_ok_and(|v| {
-                    v.control
-                        .as_ref()
-                        .is_some_and(|c| !c.active_works.is_empty())
-                }) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("synthetic A running");
-        let listing_before = chain
-            .ws
-            .log()
-            .iter()
-            .filter(|entry| entry.as_str() == WORKSPACE_LIST_REQUEST)
-            .count();
+        wait_control_running(&chain).await;
         let svc = ZcodeQueueService::new(
             SqlLocalQueueStore::new(chain.store.clone()),
             chain.hub.clone(),
             Arc::new(Gate),
         );
+        enqueue_b_c(&svc).await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        assert!(
+            chain.ws.commands().is_empty(),
+            "busy A must emit zero upstream frames"
+        );
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2],
+            "不可归因运行态必须持久记为 unknown:unattributed_active"
+        );
+
+        // 宿主进入 idle：`running = None`、空活动列表、`autoDrain` 真。
+        // 没有任何可归因自然成功终态 → B/C 必须仍为零帧。
+        *chain.ws.running.lock().unwrap() = None;
+        chain
+            .ws
+            .push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
+        wait_idle(&chain).await;
+        for _ in 0..3 {
+            svc.flush_one(&synthetic_target()).await.unwrap();
+        }
+        assert!(
+            chain.ws.commands().is_empty(),
+            "idle 不是可归因自然成功，未知前序必须零帧"
+        );
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2],
+            "idle 不得改写 unknown 证据"
+        );
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["B".to_owned(), "C".to_owned()],
+            "B 仍是队首、C 不动"
+        );
+
+        // 无关 X 的成功同样不能释放。
+        chain
+            .ws
+            .turn_completed("unrelated-X-input", "completedSuccess");
+        wait_terminal_visible(&chain, "unrelated-X-input").await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        assert!(
+            chain.ws.commands().is_empty(),
+            "无关 X 的成功不得释放未归因前序"
+        );
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2]
+        );
+
+        // A 失败 / 取消（非自然成功）也不能释放。
+        for state in ["failed", "completedInterrupted"] {
+            chain.ws.turn_completed("A-execution", state);
+            wait_terminal_visible(&chain, "A-execution").await;
+            svc.flush_one(&synthetic_target()).await.unwrap();
+            assert!(
+                chain.ws.commands().is_empty(),
+                "{state} 不是自然成功，不得释放未知前序"
+            );
+        }
+        // A 审批中（未决交互在场、仍无终态）也不能释放。
+        chain.ws.begin_running("A-execution");
+        wait_control_running(&chain).await;
+        assert!(
+            chain.hub.session(&synthetic_target()).await.is_ok(),
+            "审批中的宿主仍可读投影"
+        );
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        assert!(chain.ws.commands().is_empty(), "A 审批中不得派发 B/C");
+
+        // 断链：宿主离线期间同样零帧（不因链路事件伪造终态）。
+        chain.ws.drop_link();
+        wait_until(|| chain.hub.connection().state == ConnectionState::Offline).await;
+        for _ in 0..2 {
+            let _ = svc.flush_one(&synthetic_target()).await;
+        }
+        assert!(chain.ws.commands().is_empty(), "断链期间不得派发 B/C");
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2],
+            "整段负向证据都不得改写持久 unknown 标记"
+        );
+
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["B".to_owned(), "C".to_owned()],
+            "B/C 顺序与身份必须不动"
+        );
+    }
+
+    /// C02：**可归因自然成功**恰好派发队首一条，重复成功不再派发，后继等自己的回合。
+    ///
+    /// 与上一例同一时序，但宿主在运行态宣告 `sourceCommandId`，入队因此绑定到
+    /// 具体 input；随后同 `input_id` 的 `turnHeader(completedSuccess)`（真实 wire
+    /// 形态的 `row.upserted` delta）才是可释放证据。
+    #[tokio::test]
+    async fn local_queue_attributable_success_dispatches_head_once() {
+        use crate::services::zcode_control::local_queue::{
+            service::{QueueRuntimeGate, ZcodeQueueService},
+            store::SqlLocalQueueStore,
+        };
+        struct Gate;
+        impl QueueRuntimeGate for Gate {
+            fn remote_enabled(&self) -> bool {
+                true
+            }
+            fn device_valid(&self, _: &str) -> bool {
+                true
+            }
+            fn shutting_down(&self) -> bool {
+                false
+            }
+        }
+        let chain = full_chain(send_policy()).await;
+        chain
+            .store
+            .with(|c| try_set_setting_conn(c, KEY_ENABLED, "true").unwrap());
+        let app = router(remote_state(
+            &chain.conn,
+            chain.hub.clone(),
+            chain.injector.clone(),
+        ));
+        bind_and_wait_ready(&app, SYNTHETIC_TASK_ID).await;
+        chain
+            .ws
+            .begin_attributable_running("A-input", "A-execution");
+        wait_control_running(&chain).await;
+        let svc = ZcodeQueueService::new(
+            SqlLocalQueueStore::new(chain.store.clone()),
+            chain.hub.clone(),
+            Arc::new(Gate),
+        );
+        enqueue_b_c(&svc).await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        assert!(
+            chain.ws.commands().is_empty(),
+            "A 仍运行：可绑定前序也必须零帧"
+        );
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["actual:A-input".to_owned(); 2],
+            "可归因运行态必须持久绑定具体前序"
+        );
+
+        // 同一 A 的自然成功（真实 turnHeader delta）+ 空活动列表 + 输入就绪。
+        chain.ws.turn_completed("A-input", "completedSuccess");
+        wait_terminal_visible(&chain, "A-input").await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        let commands = chain.ws.commands();
+        assert_eq!(commands.len(), 1, "可归因成功后只派队首 B 一条");
+        assert_eq!(commands[0]["envelope"]["payload"]["text"], "B");
+        let before = commands.len();
+        // B 的真实受理身份来自 harness 回出的 ACK（`inputId` = 出站 `commandId`），
+        // 不是测试自造字面量：C 的释放必须锚定这个真实 ID。
+        let b_input = chain
+            .ws
+            .send_acks()
+            .last()
+            .and_then(|ack| ack.get("result"))
+            .and_then(|result| result.get("inputId"))
+            .and_then(serde_json::Value::as_str)
+            .expect("B 的受理 ACK 必须携带 inputId")
+            .to_owned();
+
+        // 重复成功不得再派发（C 必须等 B 自己的回合）。
+        chain.ws.turn_completed("A-input", "completedSuccess");
+        wait_terminal_visible(&chain, "A-input").await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        assert_eq!(
+            chain.ws.commands().len(),
+            before,
+            "重复成功不得再派发，C 等 B 的回合"
+        );
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["C".to_owned()],
+            "只有 B 出站，C 仍排队"
+        );
+
+        // B 自己的自然成功后才能派 C。
+        chain.ws.turn_completed(&b_input, "completedSuccess");
+        wait_terminal_visible(&chain, &b_input).await;
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        let commands = chain.ws.commands();
+        assert_eq!(commands.len(), before + 1, "B 自然成功后恰好派 C 一条");
+        assert_eq!(commands[before]["envelope"]["payload"]["text"], "C");
+    }
+
+    /// C02：未知前序跨重启**持续保留**——重开同一 DB 后仍零帧。
+    ///
+    /// 用真实磁盘 SQLite（非内存）模拟进程重启：宿主 A 运行中首次排 B、C、停掉
+    /// service → 重新打开同一库、宿主变 idle 无终态 → 必须仍零自动出站，且
+    /// `zcode_queue_state` 的暂停与队列项的 unknown 证据都还在。
+    #[tokio::test]
+    async fn local_queue_unknown_predecessor_survives_restart() {
+        use crate::services::zcode_control::local_queue::{
+            service::{QueueRuntimeGate, ZcodeQueueService},
+            store::SqlLocalQueueStore,
+        };
+        use std::sync::Mutex as StdMutex;
+        struct Gate;
+        impl QueueRuntimeGate for Gate {
+            fn remote_enabled(&self) -> bool {
+                true
+            }
+            fn device_valid(&self, _: &str) -> bool {
+                true
+            }
+            fn shutting_down(&self) -> bool {
+                false
+            }
+        }
+        let chain = full_chain(send_policy()).await;
+        chain
+            .store
+            .with(|c| try_set_setting_conn(c, KEY_ENABLED, "true").unwrap());
+        let app = router(remote_state(
+            &chain.conn,
+            chain.hub.clone(),
+            chain.injector.clone(),
+        ));
+        bind_and_wait_ready(&app, SYNTHETIC_TASK_ID).await;
+        chain.ws.begin_running("A-execution");
+        wait_control_running(&chain).await;
+
+        // 把队列状态落到**磁盘**库上：同一 DB 跨两次 service 构造复用。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c02-restart.sqlite");
+        let open = || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            schema::init(&conn);
+            migration::migrate(&conn).unwrap();
+            DeviceStore::Owned(Arc::new(StdMutex::new(conn)))
+        };
+        let store = open();
+        {
+            let svc = ZcodeQueueService::new(
+                SqlLocalQueueStore::new(store.clone()),
+                chain.hub.clone(),
+                Arc::new(Gate),
+            );
+            enqueue_b_c(&svc).await;
+            svc.flush_one(&synthetic_target()).await.unwrap();
+            assert!(chain.ws.commands().is_empty(), "A 运行中零帧");
+            svc.shutdown();
+        }
+        assert_eq!(
+            queued_evidence(&store, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2],
+            "入队必须持久记录不可归因前序"
+        );
+
+        // 重启：同一 DB、宿主已 idle、无任何终态。
+        *chain.ws.running.lock().unwrap() = None;
+        chain
+            .ws
+            .push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
+        wait_idle(&chain).await;
+        let reopened = open();
+        let restarted = ZcodeQueueService::new(
+            SqlLocalQueueStore::new(reopened.clone()),
+            chain.hub.clone(),
+            Arc::new(Gate),
+        );
+        restarted.recover().await.unwrap();
+        for _ in 0..3 {
+            restarted.flush_one(&synthetic_target()).await.unwrap();
+        }
+        assert!(
+            chain.ws.commands().is_empty(),
+            "重启后 idle 不得解除未知前序（零帧）"
+        );
+        assert_eq!(
+            queued_evidence(&reopened, SYNTHETIC_TASK_ID),
+            vec!["unknown:unattributed_active".to_owned(); 2],
+            "重启不得改写持久证据"
+        );
+        assert_eq!(
+            queued_texts(&reopened, SYNTHETIC_TASK_ID),
+            vec!["B".to_owned(), "C".to_owned()],
+            "重启后顺序不动"
+        );
+        let pause: Option<String> = reopened.with(|c| {
+            c.query_row(
+                "SELECT pause_reason FROM zcode_queue_state WHERE session_id=?1",
+                [SYNTHETIC_TASK_ID],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            pause.as_deref(),
+            Some("previous_turn_unknown"),
+            "重启后暂停必须仍在，且原因如实"
+        );
+        restarted.shutdown();
+    }
+
+    /// C02：可证无前序（空闲入队）照常可派——正例，锁住修复不过度保守。
+    #[tokio::test]
+    async fn local_queue_provable_none_enqueue_dispatches() {
+        use crate::services::zcode_control::local_queue::{
+            service::{QueueRuntimeGate, ZcodeQueueService},
+            store::SqlLocalQueueStore,
+        };
+        struct Gate;
+        impl QueueRuntimeGate for Gate {
+            fn remote_enabled(&self) -> bool {
+                true
+            }
+            fn device_valid(&self, _: &str) -> bool {
+                true
+            }
+            fn shutting_down(&self) -> bool {
+                false
+            }
+        }
+        let chain = full_chain(send_policy()).await;
+        chain
+            .store
+            .with(|c| try_set_setting_conn(c, KEY_ENABLED, "true").unwrap());
+        let app = router(remote_state(
+            &chain.conn,
+            chain.hub.clone(),
+            chain.injector.clone(),
+        ));
+        bind_and_wait_ready(&app, SYNTHETIC_TASK_ID).await;
+        // 宿主空闲、显式宣告空队列 → 入队时为 `none`（已证无前序）。
+        chain
+            .ws
+            .push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
+        wait_idle(&chain).await;
+        let svc = ZcodeQueueService::new(
+            SqlLocalQueueStore::new(chain.store.clone()),
+            chain.hub.clone(),
+            Arc::new(Gate),
+        );
+        enqueue_b_c(&svc).await;
+        assert_eq!(
+            queued_evidence(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["none".to_owned(); 2],
+            "已证空闲入队必须持久为可放行的 none"
+        );
+        svc.flush_one(&synthetic_target()).await.unwrap();
+        let commands = chain.ws.commands();
+        assert_eq!(commands.len(), 1, "可证无前序的空闲入队必须照常派发");
+        assert_eq!(commands[0]["envelope"]["payload"]["text"], "B");
+    }
+
+    // =======================================================================
+    // z03 / T03 · D23 自动接力的生产 worker 与首次接纳资格（C-3 / C00）
+    // =======================================================================
+
+    /// z03 全链自动派发夹具：生产 Hub/Relay/Bridge/事件泵 + 生产队列服务
+    /// （`recover` 已完成；调用方决定何时 `start`）。
+    async fn z03_worker_chain() -> (
+        Chain,
+        Arc<super::super::local_queue::service::ZcodeQueueService>,
+        super::super::local_queue::store::SqlLocalQueueStore,
+    ) {
+        struct Gate;
+        impl super::super::local_queue::service::QueueRuntimeGate for Gate {
+            fn remote_enabled(&self) -> bool {
+                true
+            }
+            fn device_valid(&self, _: &str) -> bool {
+                true
+            }
+            fn shutting_down(&self) -> bool {
+                false
+            }
+        }
+        let chain = full_chain(send_policy()).await;
+        chain
+            .store
+            .with(|c| try_set_setting_conn(c, KEY_ENABLED, "true").unwrap());
+        let app = router(remote_state(
+            &chain.conn,
+            chain.hub.clone(),
+            chain.injector.clone(),
+        ));
+        bind_and_wait_ready(&app, SYNTHETIC_TASK_ID).await;
+        chain
+            .ws
+            .push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
+        wait_idle(&chain).await;
+        let store = super::super::local_queue::store::SqlLocalQueueStore::new(chain.store.clone());
+        let queue = Arc::new(super::super::local_queue::service::ZcodeQueueService::new(
+            store.clone(),
+            chain.hub.clone(),
+            Arc::new(Gate),
+        ));
+        queue.recover().await.expect("synthetic queue recovery");
+        (chain, queue, store)
+    }
+
+    fn z03_actor() -> super::super::local_queue::types::QueueActor {
+        super::super::local_queue::types::QueueActor {
+            device_id: DEVICE_ID.into(),
+            device_name: "iPhone".into(),
+        }
+    }
+
+    fn z03_request_state(store: &DeviceStore, request_id: &str) -> Option<String> {
+        store.with(|c| {
+            c.query_row(
+                "SELECT state FROM zcode_send_queue WHERE request_id=?1",
+                [request_id],
+                |row| row.get(0),
+            )
+            .ok()
+        })
+    }
+
+    fn z03_held_queue_item() -> serde_json::Value {
+        serde_json::json!({
+            "queueItemId": "z03-held-q1",
+            "sourceCommandId": "z03-held-c1",
+            "clientId": PROTOCOL_CLIENT_ID,
+            "kind": "sendText",
+            "text": "z03-held",
+            "delivery": {"requested": "queue", "admitted": "queue"},
+            "order": {"admissionSeq": 1, "queuePosition": 0},
+            "dispatch": {"state": "queued"},
+        })
+    }
+
+    fn z03_permission_card() -> serde_json::Value {
+        serde_json::json!({
+            "interactionId": "z03-approval",
+            "kind": "permission",
+            "createdAt": 1_700_000_000_600u64,
+            "payload": {"kind": "permission", "summary": "synthetic approval"},
+        })
+    }
+
+    /// 等会话投影满足判据（真实 GET/Hub 视图，不用手推 SessionView）。
+    async fn z03_wait_view(
+        chain: &Chain,
+        predicate: impl Fn(&super::super::types::SessionView) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if chain
+                .hub
+                .session(&synthetic_target())
+                .await
+                .is_ok_and(|view| predicate(&view))
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "会话投影未在时限内到达预期状态"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// **z03 / Blocker 3（健康路径）**：生产自动 worker 领取队首后经真实 writer
+    /// 恰写一帧；第二条等队首回合，不超车也不重发。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn z03_auto_worker_healthy_dispatch_writes_exactly_one_frame() {
+        let (chain, queue, _store) = z03_worker_chain().await;
+        queue.start();
+        enqueue_b_c(&queue).await;
+        wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("accepted"))
+            .await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            1,
+            "健康路径只允许写出一帧"
+        );
+        assert_eq!(chain.ws.commands()[0]["envelope"]["payload"]["text"], "B");
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["C".to_owned()],
+            "C 必须等 B 的回合结束"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            1,
+            "健康路径不得重发"
+        );
+        queue.shutdown();
+    }
+
+    /// **z03 / Blocker 3（接纳后未知）**：帧已写但宿主 ACK 不可解释 → 行未知，
+    /// 绝不重投；后继仍排队、不超车。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn z03_auto_worker_unknown_after_acceptance_is_never_reposted() {
+        let (chain, queue, _store) = z03_worker_chain().await;
+        chain.ws.set_ack(AckMode::Malformed);
+        queue.start();
+        enqueue_b_c(&queue).await;
+        wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("unknown"))
+            .await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            1,
+            "已写出但结果未知的帧不得重投"
+        );
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["C".to_owned()],
+            "未知队首仍然阻塞后继"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(c2_action_frames(&chain.ws, SEND_TEXT_TYPE), 1);
+        queue.shutdown();
+    }
+
+    /// **z03 / Blocker 3（失效）**：worker 已领取队首、停在首次写资格提交点，
+    /// 失效请求先行 → 确证零写；SQLite 原行保留、如实暂停、宿主零命令帧。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn z03_auto_worker_invalidation_before_acceptance_writes_nothing() {
+        let (chain, queue, store) = z03_worker_chain().await;
+        let actor = z03_actor();
+        let key = TargetKey {
+            session_id: SYNTHETIC_TASK_ID.into(),
+        };
+        // 首次写资格提交点冻结 writer（生产恒 None）：领取之后、接纳之前。
+        let gate = Arc::new(WriterGate::new());
+        gate.close();
+        chain.bridge_manager.set_write_qualification_hook(Some({
+            let gate = gate.clone();
+            Arc::new(move || gate.wait_until_released())
+        }));
+        queue.start();
+        enqueue_b_c(&queue).await;
+        wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("dispatching"))
+            .await;
+        wait_until(|| gate.entered() > 0).await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            0,
+            "首次接纳点之前宿主不得收到命令帧"
+        );
+
+        // 窗口内失效请求先行（真实 invalidate 的第一步：原子代次 +1）。
+        chain.bridge_manager.request_invalidation_for_test();
+        gate.release();
+
+        // 确证零写：原行回 queued、正文保留、暂停如实、宿主零帧。
+        wait_until(|| z03_request_state(&chain.store, "queue-B").as_deref() == Some("queued"))
+            .await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            0,
+            "资格失效后不得写出命令帧"
+        );
+        assert!(
+            chain
+                .ws
+                .commands()
+                .iter()
+                .all(|cmd| cmd["envelope"]["payload"]["text"].as_str() != Some("B")),
+            "被拒发送的正文绝不能到达宿主账本"
+        );
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain, "零写后必须如实暂停自动排水");
+        assert!(view.pause_reason.is_some());
+        assert_eq!(
+            queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+            vec!["B".to_owned(), "C".to_owned()],
+            "SQLite 原行与 FIFO 顺序必须保留"
+        );
+        chain.bridge_manager.set_write_qualification_hook(None);
+        chain
+            .bridge_manager
+            .invalidate(chain.hub.connection().generation)
+            .await;
+        queue.shutdown();
+    }
+
+    /// **z03 / Blocker 3（服务前置闸）**：worker 观察到回合运行中／真实审批卡／
+    /// 真实问答卡／官方队列非空时，不得领取队首：零命令帧、原行保留。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn z03_auto_worker_never_dispatches_across_turn_pending_and_queue_drift() {
+        for drift in ["turn", "approval", "question", "queue"] {
+            let (chain, queue, store) = z03_worker_chain().await;
+            let actor = z03_actor();
+            let key = TargetKey {
+                session_id: SYNTHETIC_TASK_ID.into(),
+            };
+            match drift {
+                "turn" => {
+                    chain.ws.begin_running("z03-drift-exec");
+                    wait_control_running(&chain).await;
+                }
+                "approval" => {
+                    chain.ws.set_pending_card(z03_permission_card());
+                    chain.ws.push_queue(Some(serde_json::json!({
+                        "items":[], "autoDrain":true, "z03WithPending":true
+                    })));
+                    z03_wait_view(&chain, |view| !view.pending.is_empty()).await;
+                }
+                "question" => {
+                    chain.ws.set_pending_card(synthetic_user_input_card());
+                    chain.ws.push_queue(Some(serde_json::json!({
+                        "items":[], "autoDrain":true, "z03WithPending":true
+                    })));
+                    z03_wait_view(&chain, |view| !view.pending.is_empty()).await;
+                }
+                _ => {
+                    chain.ws.push_queue(Some(serde_json::json!({
+                        "items":[z03_held_queue_item()], "autoDrain":true
+                    })));
+                    z03_wait_view(&chain, |view| !view.queue.items.is_empty()).await;
+                }
+            }
+            queue.start();
+            enqueue_b_c(&queue).await;
+            for _ in 0..3 {
+                queue.flush_one(&synthetic_target()).await.unwrap();
+            }
+            assert_eq!(
+                c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+                0,
+                "{drift}: 条件不成立时不得写出命令帧"
+            );
+            assert_eq!(
+                z03_request_state(&chain.store, "queue-B").as_deref(),
+                Some("queued"),
+                "{drift}: 队首必须保留"
+            );
+            assert_eq!(
+                queued_texts(&chain.store, SYNTHETIC_TASK_ID),
+                vec!["B".to_owned(), "C".to_owned()],
+                "{drift}: FIFO 顺序必须保留"
+            );
+            assert_eq!(store.view(&actor, &key).unwrap().items.len(), 2);
+            queue.shutdown();
+        }
+    }
+
+    /// **z03 / Blocker 3（首次接纳点资格）**：生产 writer 冻结在 `poll_ready` 后、
+    /// 真正 `start_send` 前，回合开始／真实审批卡／真实问答卡／官方队列非空／
+    /// 失效请求分别生效——放行后本次发送必须确证零写。
+    ///
+    /// 时序按生产同形：漂移帧先被 relay 读进事件泵（`pending_inbound > 0`），
+    /// writer 冻结，随后泵应用漂移、writer 放行 → 首次接纳前的资格复核拒绝。
+    ///
+    /// 断言口径：`QueueGuardedCall::NotSubmitted` **只**由 writer 回执
+    /// `accepted=false` 产生（`start_send` 未被调用），配合宿主命令账本与
+    /// `c2_send_frames` 不变，即证明**本次应用帧**零接纳。不断言
+    /// `WriteControl::accepted()` 的全局增量：生产链在冻结窗口前后还会写控制面
+    /// 帧（订阅/ACK/释放），该计数不是「单次动作」计数器。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn z03_auto_send_guard_refuses_drift_at_first_acceptance() {
+        for drift in ["turn", "approval", "question", "queue", "invalidate"] {
+            let (ws, relay, bridge, control, paused, resume, pump) = c2_acceptance_chain().await;
+            let pending_inbound = relay.pending_inbound_counter().clone();
+            let target = c2_bind_ready(&bridge, &relay).await;
+            ws.push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
+            wait_until(|| {
+                bridge.peek_view(SYNTHETIC_TASK_ID).is_some_and(|view| {
+                    view.ready
+                        && view.queue.known
+                        && view.queue.paused == Some(false)
+                        && view.pending.is_empty()
+                }) && pending_inbound.load(Ordering::SeqCst) == 0
+            })
+            .await;
+            let frames_before = c2_send_frames(&ws);
+
+            // 宿主漂移先被 relay 读入事件泵（尚未应用）。
+            paused.store(true, Ordering::SeqCst);
+            match drift {
+                "turn" => ws.begin_running("z03-drift-exec"),
+                "approval" => {
+                    ws.set_pending_card(z03_permission_card());
+                    ws.push_queue(Some(serde_json::json!({
+                        "items":[], "autoDrain":true, "z03WithPending":true
+                    })));
+                }
+                "question" => {
+                    ws.set_pending_card(synthetic_user_input_card());
+                    ws.push_queue(Some(serde_json::json!({
+                        "items":[], "autoDrain":true, "z03WithPending":true
+                    })));
+                }
+                "queue" => ws.push_queue(Some(serde_json::json!({
+                    "items":[z03_held_queue_item()], "autoDrain":true
+                }))),
+                _ => {}
+            }
+            if drift != "invalidate" {
+                wait_until(|| pending_inbound.load(Ordering::SeqCst) > 0).await;
+            }
+
+            control.close();
+            let command_id = format!("cmd-z03-{drift}");
+            let no_queue: Vec<String> = Vec::new();
+            let call = tokio::spawn({
+                let bridge = bridge.clone();
+                let target = target.clone();
+                async move {
+                    // 与自动排水同一资格载荷：空官方队列 + 必须已确认空闲输入面。
+                    CommandPort::call_with_queue_expectation(
+                        bridge.as_ref(),
+                        &target,
+                        AGENT_CHANNEL,
+                        AGENT_SEND_COMMAND_METHOD,
+                        vec![serde_json::json!({
+                            "commandId": command_id,
+                            "clientId": PROTOCOL_CLIENT_ID,
+                            "sessionId": SYNTHETIC_TASK_ID,
+                            "type": SEND_TEXT_TYPE,
+                            "payload": {"text": "z03-drift"},
+                            "issuedAt": 0,
+                        })],
+                        Duration::from_secs(5),
+                        &no_queue,
+                        false,
+                        WriteEligibility {
+                            expected_foreground_execution_id: None,
+                            requires_idle_input: true,
+                            deadline: None,
+                        },
+                    )
+                    .await
+                }
+            });
+            wait_until(|| control.blocked() >= 1).await;
+            assert_eq!(
+                c2_send_frames(&ws),
+                frames_before,
+                "{drift}: 冻结期间不得有命令帧"
+            );
+
+            if drift == "invalidate" {
+                bridge.request_invalidation_for_test();
+            } else {
+                paused.store(false, Ordering::SeqCst);
+                resume.notify_one();
+                let applied = || {
+                    bridge
+                        .peek_view(SYNTHETIC_TASK_ID)
+                        .is_some_and(|view| match drift {
+                            "turn" => view
+                                .control
+                                .as_ref()
+                                .is_some_and(|control| !control.active_works.is_empty()),
+                            "approval" | "question" => !view.pending.is_empty(),
+                            _ => !view.queue.items.is_empty(),
+                        })
+                };
+                wait_until(applied).await;
+            }
+            control.release();
+
+            let (submitted, error) = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("被拒调用不得挂死")
+                .expect("调用任务不得 panic")
+                .into_parts();
+            assert!(!submitted, "{drift}: 首次接纳点必须确证零写");
+            assert!(error.is_err(), "{drift}: 必须返回冻结错误码");
+            assert_eq!(c2_send_frames(&ws), frames_before, "{drift}: 宿主零命令帧");
+            assert!(
+                ws.commands()
+                    .iter()
+                    .all(|cmd| cmd["envelope"]["payload"]["text"].as_str() != Some("z03-drift")),
+                "{drift}: 被拒发送的载荷绝不能到达宿主账本"
+            );
+            pump.abort();
+        }
+    }
+
+    /// 合成队列夹具共用的入队序列（B、C 两条，请求 id 与正文同名）。
+    async fn enqueue_b_c(svc: &super::super::local_queue::service::ZcodeQueueService) {
+        use super::super::local_queue::types::{EnqueueCommand, QueueActor, QueueDraft};
         for text in ["B", "C"] {
             svc.enqueue(EnqueueCommand {
                 request_id: format!("queue-{text}"),
@@ -3093,56 +4109,105 @@ mod tests {
             .await
             .unwrap();
         }
-        svc.flush_one(&synthetic_target()).await.unwrap();
-        assert!(
-            chain.ws.commands().is_empty(),
-            "busy A must emit zero upstream frames"
-        );
-        assert_eq!(
-            chain
-                .ws
-                .log()
-                .iter()
-                .filter(|entry| entry.as_str() == WORKSPACE_LIST_REQUEST)
-                .count(),
-            listing_before,
-            "busy enqueue must not request workspace listing"
-        );
-        *chain.ws.running.lock().unwrap() = None;
-        chain
-            .ws
-            .push_queue(Some(serde_json::json!({"items":[],"autoDrain":true})));
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if chain.hub.session(&synthetic_target()).await.is_ok_and(|v| {
-                    v.queue.known
-                        && v.queue.paused == Some(false)
-                        && v.control
-                            .as_ref()
-                            .is_some_and(|c| c.active_works.is_empty())
-                }) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+    }
+
+    /// 队列项的持久前序证据（按 seq 顺序，只读生产列）。
+    fn queued_evidence(store: &DeviceStore, session_id: &str) -> Vec<String> {
+        store.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT coalesce(predecessor_evidence,'<null>') FROM zcode_send_queue WHERE session_id=?1 AND state='queued' ORDER BY seq",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([session_id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
         })
-        .await
-        .expect("synthetic A ended");
-        svc.flush_one(&synthetic_target()).await.unwrap();
-        svc.flush_one(&synthetic_target()).await.unwrap();
-        assert!(
-            chain
-                .ws
-                .log()
-                .iter()
-                .filter(|entry| entry.as_str() == WORKSPACE_LIST_REQUEST)
-                .count()
-                > listing_before,
-            "idle dispatch must refresh workspace listing"
-        );
-        let commands = chain.ws.commands();
-        assert_eq!(commands.len(), 1, "only B may reach synthetic wire");
-        assert_eq!(commands[0]["envelope"]["payload"]["text"], "B");
+    }
+
+    /// 队列项正文（按 seq 顺序）。
+    fn queued_texts(store: &DeviceStore, session_id: &str) -> Vec<String> {
+        store.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT draft FROM zcode_send_queue WHERE session_id=?1 AND state='queued' AND draft IS NOT NULL ORDER BY seq",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([session_id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows.into_iter()
+                .filter_map(|json| {
+                    serde_json::from_str::<super::super::local_queue::types::QueueDraft>(&json)
+                        .ok()
+                        .map(|draft| draft.text)
+                })
+                .collect()
+        })
+    }
+
+    /// 等 Hub 视图进入「有活动回合」。
+    async fn wait_control_running(chain: &Chain) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if chain.hub.session(&synthetic_target()).await.is_ok_and(|v| {
+                v.control
+                    .as_ref()
+                    .is_some_and(|c| !c.active_works.is_empty())
+            }) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "宿主运行态未在时限内投影"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 等 Hub 视图进入「可发送的空闲」（队列已知且未暂停、无活动回合）。
+    async fn wait_idle(chain: &Chain) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if chain.hub.session(&synthetic_target()).await.is_ok_and(|v| {
+                v.queue.known
+                    && v.queue.paused == Some(false)
+                    && v.control
+                        .as_ref()
+                        .is_some_and(|c| c.active_works.is_empty())
+            }) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "宿主 idle 未在时限内投影"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 等 Hub 视图携带指定 input 的终态（`executionTerminal` 只在同帧水位前进时出现）。
+    async fn wait_terminal_visible(chain: &Chain, input_id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if chain.hub.session(&synthetic_target()).await.is_ok_and(|v| {
+                v.execution_terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.input_id == input_id)
+            }) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "终态 {input_id} 未在时限内投影"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     async fn c01_hub_index_drift(case: &str) {
         use super::super::types::{codes, ActionContext, ControlAction};
@@ -3930,7 +4995,9 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!(
-                        "/m/api/v1/session-attachment?session_id={SYNTHETIC_TASK_ID}&name=hello.txt"
+                        // C04 / C-1：确认类写请求必须携带已核对宿主身份与目标工具
+                        // （生产契约；夹具的 host_source 提供同一合成 hostId）。
+                        "/m/api/v1/session-attachment?session_id={SYNTHETIC_TASK_ID}&name=hello.txt&expected_host_id=test-host-stable&agent_type=zcode"
                     ))
                     .header("cookie", COOKIE)
                     .header("content-type", "application/octet-stream")
@@ -3994,7 +5061,7 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!(
-                        "/m/api/v1/session-attachment?session_id={SYNTHETIC_TASK_ID}&name=x.txt"
+                        "/m/api/v1/session-attachment?session_id={SYNTHETIC_TASK_ID}&name=x.txt&expected_host_id=test-host-stable&agent_type=zcode"
                     ))
                     .header("cookie", COOKIE)
                     .header("content-type", "application/octet-stream")
@@ -4017,7 +5084,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
-                    .uri("/m/api/v1/session-attachment?session_id=unbound-session&name=x.txt")
+                    .uri("/m/api/v1/session-attachment?session_id=unbound-session&name=x.txt&expected_host_id=test-host-stable&agent_type=zcode")
                     .header("cookie", COOKIE)
                     .header("content-type", "application/octet-stream")
                     .body(axum::body::Body::from(b"x".to_vec()))
@@ -9549,6 +10616,659 @@ mod tests {
             assert_eq!(message_seq, expected, "messageSeq 必须同步连续");
         }
         pump.abort();
+    }
+
+    // =======================================================================
+    // C-2 · 生产 writer 首次接纳边界（受控传输缝挂在真实 WsSink 之前）
+    // =======================================================================
+
+    /// 生产同源夹具：真实回环 relay + 生产 `BridgeManager` + 可暂停的生产事件泵。
+    ///
+    /// 唯一注入物是 [`WriteControl`]（生产恒 `None`）：它只决定 writer 何时
+    /// 询真实 sink 的 `poll_ready`，不替换 sink、不替换任何判据。
+    ///
+    /// 泵可暂停：连接 actor 在等传输闸门时不再读入站帧，因此「等传输期间宿主
+    /// 推进」必须先把入站帧读进事件泵（`pending_inbound > 0`），再在闸门内由
+    /// 泵应用到投影——这与生产「relay 已收、投影尚未应用」的窗口同形。
+    async fn c2_acceptance_chain() -> (
+        FakeWsHandshake,
+        Arc<RelayClient>,
+        Arc<BridgeManager>,
+        Arc<WriteControl>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let fake = FakeOfficialHttp::start().await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("测试 HTTP 客户端");
+        let auth = authorized_service(&fake, &http).await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("回环 WS 端口应可绑定");
+        let ws = spawn_ws_handshake(listener);
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let relay = Arc::new(RelayClient::with_endpoint(
+            auth,
+            events_tx,
+            ws.origin.clone(),
+        ));
+        // 装配/绑定期间的建立帧必须照常写出：闸门初始放行，测试在目标动作前
+        // 才 `close()` 冻结它。
+        let control = Arc::new(WriteControl::open());
+        relay.set_write_control(Some(control.clone()));
+        let paired = tokio::time::timeout(
+            Duration::from_secs(10),
+            relay.connect(DeviceRoute {
+                sid: "synthetic-sid".into(),
+                mid: Some("synthetic-mid".into()),
+                label: None,
+            }),
+        )
+        .await
+        .expect("connect 未在时限内完成")
+        .expect("真实回环 relay 应配对成功");
+        assert_eq!(paired.state, ConnectionState::Paired, "桥要求已配对");
+
+        let bridge = Arc::new(BridgeManager::with_timing(
+            relay.clone(),
+            BridgeTiming::default(),
+        ));
+        let pending_inbound = relay.pending_inbound_counter().clone();
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let pump = {
+            let bridge = bridge.clone();
+            let paused = paused.clone();
+            let resume = resume.clone();
+            tokio::spawn(async move {
+                while let Some(event) = events_rx.recv().await {
+                    if let RelayEvent::Data(payload) = event {
+                        while paused.load(Ordering::SeqCst) {
+                            resume.notified().await;
+                        }
+                        let _ = bridge.on_data(payload).await;
+                        pending_inbound.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        (ws, relay, bridge, control, paused, resume, pump)
+    }
+
+    /// 宿主账本里到达写命令的帧数（按解出的 channel 方法名）。
+    fn c2_send_frames(ws: &FakeWsHandshake) -> usize {
+        ws.conn_frames()
+            .iter()
+            .filter(|(_, _, method, _, _)| method.as_deref() == Some(AGENT_SEND_COMMAND_METHOD))
+            .count()
+    }
+
+    /// 绑定合成会话并等到投影 ready、无待应用入站。
+    async fn c2_bind_ready(bridge: &BridgeManager, relay: &RelayClient) -> BoundTarget {
+        let pending = relay.pending_inbound_counter().clone();
+        let target = bridge
+            .bind(&TargetKey {
+                session_id: SYNTHETIC_TASK_ID.to_owned(),
+            })
+            .await
+            .expect("生产桥应绑定合成会话");
+        wait_until(|| {
+            bridge
+                .peek_view(SYNTHETIC_TASK_ID)
+                .is_some_and(|view| view.ready)
+                && pending.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        target
+    }
+
+    /// **C-2（Stop / 首次接纳）**：生产 writer 冻结在 `poll_ready` 时——
+    /// 健康路径放行后恰写一帧；等传输期间回合结束（资格在接纳点失效）则零帧。
+    ///
+    /// 时序（泵暂停，使 actor 初检仍看到「运行中」）：
+    /// 回合终态帧先被 relay 读入事件泵 → writer 冻结 → 泵应用终态、投影转空闲 →
+    /// 放行 → writer 复核在 `start_send` 之前拒绝，宿主零帧。
+    /// 若资格复核仍在入队时执行（旧位置），第二帧会在回合结束后被写出 → 断言红。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c2_stop_gated_write_healthy_once_then_turn_end_refuses_before_acceptance() {
+        let (ws, relay, bridge, control, paused, resume, pump) = c2_acceptance_chain().await;
+        let pending = relay.pending_inbound_counter().clone();
+        let target = c2_bind_ready(&bridge, &relay).await;
+
+        // 投影里是否有指定执行 id 的唯一前台回合。
+        let running = |execution: &str| {
+            bridge.peek_view(SYNTHETIC_TASK_ID).is_some_and(|view| {
+                view.ready
+                    && view.control.as_ref().is_some_and(|control| {
+                        control.active_works.iter().any(|work| {
+                            work.kind == "primaryTurn"
+                                && work.foreground_execution_id.as_deref() == Some(execution)
+                        })
+                    })
+            })
+        };
+
+        // 宿主进入运行态：唯一 primaryTurn = exec-A，stop 资格成立。
+        ws.begin_running("exec-A");
+        wait_until(|| running("exec-A") && pending.load(Ordering::SeqCst) == 0).await;
+
+        let no_queue: Vec<String> = Vec::new();
+        // 真实 Stop 动作帧（不是 sendText 探针）：host 侧按 STOP_TYPE 记账。
+        let stop = |command_id: &'static str, execution: &'static str| {
+            let bridge = bridge.clone();
+            let target = target.clone();
+            let no_queue = no_queue.clone();
+            async move {
+                CommandPort::call_with_queue_expectation(
+                    bridge.as_ref(),
+                    &target,
+                    AGENT_CHANNEL,
+                    AGENT_SEND_COMMAND_METHOD,
+                    vec![serde_json::json!({
+                        "commandId": command_id,
+                        "clientId": PROTOCOL_CLIENT_ID,
+                        "sessionId": SYNTHETIC_TASK_ID,
+                        "type": STOP_TYPE,
+                        "payload": {"expectedForegroundExecutionId": execution},
+                        "issuedAt": 0,
+                    })],
+                    Duration::from_secs(5),
+                    &no_queue,
+                    false,
+                    WriteEligibility {
+                        expected_foreground_execution_id: Some(execution.to_owned()),
+                        requires_idle_input: false,
+                        deadline: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // ---- ① 健康路径（exec-A）：放行后恰写出一帧，回执 Ok ----
+        let send_frames_before = c2_send_frames(&ws);
+        control.close();
+        let healthy = tokio::spawn(stop("cmd-c2-stop-healthy", "exec-A"));
+        wait_until(|| control.blocked() >= 1).await;
+        assert_eq!(
+            c2_send_frames(&ws),
+            send_frames_before,
+            "放行前不得有动作帧到达宿主"
+        );
+        control.release();
+        let (submitted, result) = tokio::time::timeout(Duration::from_secs(10), healthy)
+            .await
+            .expect("健康 stop 不得挂死")
+            .expect("调用任务不得 panic")
+            .into_parts();
+        assert!(
+            submitted && result.is_ok(),
+            "健康 stop 应通过接纳点并真实写出，got submitted={submitted}, result={result:?}"
+        );
+        wait_until(|| c2_send_frames(&ws) == send_frames_before + 1).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            c2_send_frames(&ws),
+            send_frames_before + 1,
+            "健康路径只允许一帧（不得重投）"
+        );
+        assert!(
+            ws.commands()
+                .iter()
+                .any(|cmd| cmd["envelope"]["commandId"] == serde_json::json!("cmd-c2-stop-healthy")),
+            "健康 stop 的应用载荷必须真实到达宿主"
+        );
+        // 假宿主对 stop 的真实语义会清掉前台执行：等投影确认空闲、无待应用入站。
+        wait_until(|| !running("exec-A") && pending.load(Ordering::SeqCst) == 0).await;
+
+        // ---- ② 新回合 exec-B：等传输期间回合结束，资格在首次接纳点失效 → 零帧 ----
+        ws.begin_running("exec-B");
+        wait_until(|| running("exec-B") && pending.load(Ordering::SeqCst) == 0).await;
+        // 先把终态帧读进事件泵（投影尚未应用），再冻结 writer。
+        paused.store(true, Ordering::SeqCst);
+        ws.turn_completed("synthetic-input-c2", "completedInterrupted");
+        wait_until(|| pending.load(Ordering::SeqCst) > 0).await;
+        assert!(
+            running("exec-B"),
+            "泵暂停期间投影必须仍是运行中（否则本用例退化为 actor 初检拒绝）"
+        );
+
+        control.close();
+        let blocked_before = control.blocked();
+        let refused = tokio::spawn(stop("cmd-c2-stop-after-end", "exec-B"));
+        wait_until(|| control.blocked() > blocked_before).await;
+
+        // 泵放行：投影转空闲（回合已结束），writer 仍停在首次接纳前。
+        paused.store(false, Ordering::SeqCst);
+        resume.notify_waiters();
+        resume.notify_one();
+        wait_until(|| !running("exec-B") && pending.load(Ordering::SeqCst) == 0).await;
+        control.release();
+
+        let (submitted, error) = tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("拒绝的 stop 不得挂死")
+            .expect("调用任务不得 panic")
+            .into_parts();
+        assert!(
+            !submitted,
+            "回合结束后 stop 必须在接纳前确证零写，got submitted={submitted}, error={error:?}"
+        );
+        assert_eq!(
+            error.as_ref().expect_err("资格失效必须带冻结错误码").code,
+            codes::NOT_READY,
+            "接纳点资格复核拒绝以 not_ready 收口"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            c2_send_frames(&ws),
+            send_frames_before + 1,
+            "被拒 stop 不得写出任何帧（放行后不得补写）"
+        );
+        assert!(
+            ws.commands()
+                .iter()
+                .all(|cmd| cmd["envelope"]["commandId"]
+                    != serde_json::json!("cmd-c2-stop-after-end")),
+            "被拒 stop 的应用载荷绝不能到达宿主账本"
+        );
+        pump.abort();
+    }
+
+    /// **C-2（桥失效 / 首次接纳）**：桥在 writer 等传输期间失效（同代
+    /// `invalidate`），放行后动作必须零接纳。
+    ///
+    /// 只统计**写命令方法帧**：`invalidate` 自身的退订帧是读面生命周期帧，
+    /// 不属于被冻结的那个动作，不得把两类帧混算。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c2_bridge_invalidate_while_waiting_for_transport_writes_nothing() {
+        let (ws, relay, bridge, control, _paused, _resume, pump) = c2_acceptance_chain().await;
+        let pending = relay.pending_inbound_counter().clone();
+        let target = c2_bind_ready(&bridge, &relay).await;
+
+        // 运行态：stop 资格成立；随后在 writer 等传输期间整桥失效。
+        ws.begin_running("exec-A");
+        wait_until(|| {
+            bridge.peek_view(SYNTHETIC_TASK_ID).is_some_and(|view| {
+                view.ready
+                    && view.control.as_ref().is_some_and(|control| {
+                        control.active_works.iter().any(|work| {
+                            work.kind == "primaryTurn"
+                                && work.foreground_execution_id.as_deref() == Some("exec-A")
+                        })
+                    })
+            }) && pending.load(Ordering::SeqCst) == 0
+        })
+        .await;
+
+        let no_queue: Vec<String> = Vec::new();
+        let send_frames_before = c2_send_frames(&ws);
+        control.close();
+        let refused = tokio::spawn({
+            let bridge = bridge.clone();
+            let target = target.clone();
+            async move {
+                CommandPort::call_with_queue_expectation(
+                    bridge.as_ref(),
+                    &target,
+                    AGENT_CHANNEL,
+                    AGENT_SEND_COMMAND_METHOD,
+                    vec![serde_json::json!({
+                        "commandId": "cmd-c2-invalidate",
+                        "clientId": PROTOCOL_CLIENT_ID,
+                        "sessionId": SYNTHETIC_TASK_ID,
+                        "type": STOP_TYPE,
+                        "payload": {"expectedForegroundExecutionId": "exec-A"},
+                        "issuedAt": 0,
+                    })],
+                    Duration::from_secs(5),
+                    &no_queue,
+                    false,
+                    WriteEligibility {
+                        expected_foreground_execution_id: Some("exec-A".into()),
+                        requires_idle_input: false,
+                        deadline: None,
+                    },
+                )
+                .await
+            }
+        });
+        wait_until(|| control.blocked() >= 1).await;
+        assert_eq!(
+            c2_send_frames(&ws),
+            send_frames_before,
+            "writer 等传输期间不得有动作帧到达宿主"
+        );
+
+        // 同代 invalidate：所属桥的完整视图作废；writer 放行后必须拒绝。
+        bridge.invalidate(target.bridge_generation()).await;
+        control.release();
+
+        let (submitted, error) = tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("被拒调用不得挂死")
+            .expect("调用任务不得 panic")
+            .into_parts();
+        assert!(
+            !submitted,
+            "桥失效后的动作必须在接纳前确证零写，got submitted={submitted}, error={error:?}"
+        );
+        assert_eq!(
+            error.as_ref().expect_err("桥失效必须带冻结错误码").code,
+            codes::NOT_READY,
+            "桥失效在接纳点以 not_ready 收口"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            c2_send_frames(&ws),
+            send_frames_before,
+            "桥失效后动作帧必须零接纳（退订等读面帧不计入）"
+        );
+        assert!(
+            ws.commands()
+                .iter()
+                .all(|cmd| cmd["envelope"]["commandId"] != serde_json::json!("cmd-c2-invalidate")),
+            "桥失效后动作载荷绝不能到达宿主账本"
+        );
+        pump.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // C-2 · 真实 Stop 入口 + 生产 writer 首次接纳（全生产链）
+    // -----------------------------------------------------------------------
+
+    fn c2_stop_action(generation: u64, execution: &str) -> ControlAction {
+        ControlAction::Stop {
+            session_id: SYNTHETIC_TASK_ID.to_owned(),
+            generation,
+            expected_foreground_execution_id: execution.to_owned(),
+        }
+    }
+
+    fn c2_ctx(action_id: &str) -> ActionContext {
+        ActionContext {
+            action_id: action_id.to_owned(),
+            device_id: "c2-device".to_owned(),
+            device_name: "C2".to_owned(),
+        }
+    }
+
+    /// 宿主写命令账本里按信封 `type` 计数的帧数（真实动作类型，不是方法名猜测）。
+    fn c2_action_frames(ws: &FakeWsHandshake, envelope_type: &str) -> usize {
+        ws.commands()
+            .iter()
+            .filter(|cmd| cmd["envelope"]["type"].as_str() == Some(envelope_type))
+            .count()
+    }
+
+    fn c2_ledger_state(chain: &Chain, action_id: &str) -> Option<String> {
+        chain.store.with(|c| {
+            c.query_row(
+                "SELECT state FROM zcode_actions WHERE action_id = ?1",
+                [action_id],
+                |row| row.get(0),
+            )
+            .ok()
+        })
+    }
+
+    /// 等投影里的 control 到达「运行中（指定执行 id）」或「已确认空闲」。
+    async fn c2_wait_control(chain: &Chain, execution: Option<&str>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if chain
+                    .hub
+                    .session(&synthetic_target())
+                    .await
+                    .is_ok_and(|view| match execution {
+                        Some(execution) => view.control.as_ref().is_some_and(|control| {
+                            control.active_works.iter().any(|work| {
+                                work.kind == "primaryTurn"
+                                    && work.foreground_execution_id.as_deref() == Some(execution)
+                            })
+                        }),
+                        None => view
+                            .control
+                            .as_ref()
+                            .is_some_and(|control| control.active_works.is_empty()),
+                    })
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("control 状态未在时限内到达");
+    }
+
+    /// **C-2（Blocker 1/2）**：真实手动 Stop 入口（`/zcode/actions` → CommandSender）
+    /// 在首次接纳提交的最后复核通过后收到失效请求（invalidate 第一步：原子代次
+    /// 先行、真实调用阻塞在桥锁上）→ 零接纳、零帧、账本确定失败。
+    ///
+    /// 这是「最后复核通过后、start_send 前 invalidate」的定点形态：桥锁在本线程
+    /// 存活，失效请求无法改状态，但原子代次先行；提交的最后一道复核必须看见它。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c2_manual_stop_invalidation_at_acceptance_writes_nothing() {
+        let mut policy = send_policy();
+        policy.interrupt = CapabilityFlag {
+            enabled: true,
+            reason_code: None,
+        };
+        let chain = full_chain(policy).await;
+        chain.ws.begin_running("exec-A");
+        c2_wait_control(&chain, Some("exec-A")).await;
+        let generation = chain.hub.connection().generation;
+
+        // 首次接纳提交钩子：第一次资格复核通过后、start_send 前冻住 writer。
+        let gate = Arc::new(WriterGate::new());
+        gate.close();
+        chain.bridge_manager.set_write_qualification_hook(Some({
+            let gate = gate.clone();
+            Arc::new(move || gate.wait_until_released())
+        }));
+        let stopped = tokio::spawn({
+            let hub = chain.hub.clone();
+            async move {
+                hub.execute(
+                    c2_ctx("c2-stop-invalidate"),
+                    c2_stop_action(generation, "exec-A"),
+                )
+                .await
+            }
+        });
+        wait_until(|| gate.entered() > 0).await;
+
+        // 窗口内失效请求先行（真实 invalidate 会阻塞在本线程持有的桥锁上）。
+        chain.bridge_manager.request_invalidation_for_test();
+        gate.release();
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), stopped)
+            .await
+            .expect("stop 不得挂死")
+            .expect("调用任务不得 panic")
+            .expect("动作回执仍需返回");
+        assert_eq!(
+            receipt.state,
+            ActionState::SendFailed,
+            "资格在首次接纳点失效必须确证零写（不得 accepted/unknown）"
+        );
+        assert_eq!(receipt.reason_code.as_deref(), Some(codes::NOT_READY));
+        assert_eq!(
+            c2_action_frames(&chain.ws, STOP_TYPE),
+            0,
+            "失效请求在场时 Stop 不得写出任何帧"
+        );
+        assert!(
+            chain
+                .ws
+                .commands()
+                .iter()
+                .all(|cmd| cmd["envelope"]["commandId"].as_str() != Some("c2-stop-invalidate")),
+            "被拒 Stop 的应用载荷绝不能到达宿主账本"
+        );
+        assert_eq!(
+            c2_ledger_state(&chain, "c2-stop-invalidate").as_deref(),
+            Some("send_failed"),
+            "确证零写必须落成确定失败（不是 unknown）"
+        );
+
+        // 真实 invalidate 仍可完成（writer 已释放桥锁），不与应用打架。
+        chain.bridge_manager.invalidate(generation).await;
+    }
+
+    /// **C-2（Blocker 2）**：回合已结束后的手动 Stop（真实入口）零帧。
+    ///
+    /// 命令层在写前 fresh control 复核就会拒绝（`stale_pending`），端到端断言
+    /// 「回合结束仍能写出 Stop 帧」的缺陷不再存在。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c2_manual_stop_after_turn_end_writes_no_stop_frame() {
+        let mut policy = send_policy();
+        policy.interrupt = CapabilityFlag {
+            enabled: true,
+            reason_code: None,
+        };
+        let chain = full_chain(policy).await;
+        chain.ws.begin_running("exec-A");
+        c2_wait_control(&chain, Some("exec-A")).await;
+        let generation = chain.hub.connection().generation;
+
+        chain
+            .ws
+            .turn_completed("c2-input-A", "completedInterrupted");
+        c2_wait_control(&chain, None).await;
+
+        let error = chain
+            .hub
+            .execute(
+                c2_ctx("c2-stop-after-end"),
+                c2_stop_action(generation, "exec-A"),
+            )
+            .await
+            .expect_err("回合结束后 Stop 必须被拒（零帧）");
+        assert!(
+            error.is(codes::STALE_PENDING) || error.is(codes::STOP_TARGET_CHANGED),
+            "期望 stale_pending/stop_target_changed，实际 {error:?}"
+        );
+        assert_eq!(
+            c2_action_frames(&chain.ws, STOP_TYPE),
+            0,
+            "回合结束后的 Stop 不得写出任何帧"
+        );
+        assert_eq!(
+            c2_ledger_state(&chain, "c2-stop-after-end"),
+            None,
+            "写前拒绝不得占用动作账本"
+        );
+    }
+
+    /// **C-2（Blocker 2）**：健康手动 Stop 恰写一帧（携带目标执行 id），
+    /// 其后宿主进入新回合（资格失效）→ 后续守卫 Send 零帧。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c2_manual_stop_writes_once_then_send_without_eligibility_writes_nothing() {
+        let mut policy = send_policy();
+        policy.interrupt = CapabilityFlag {
+            enabled: true,
+            reason_code: None,
+        };
+        let chain = full_chain(policy).await;
+        chain.ws.begin_running("exec-A");
+        c2_wait_control(&chain, Some("exec-A")).await;
+        let generation = chain.hub.connection().generation;
+
+        let stopped = tokio::spawn({
+            let hub = chain.hub.clone();
+            async move {
+                hub.execute(
+                    c2_ctx("c2-stop-healthy"),
+                    c2_stop_action(generation, "exec-A"),
+                )
+                .await
+            }
+        });
+        wait_until(|| c2_action_frames(&chain.ws, STOP_TYPE) == 1).await;
+        // 宿主宣告回合自然结束：停止确认（终态）在窗内成立。
+        chain
+            .ws
+            .turn_completed("c2-input-A", "completedInterrupted");
+        let receipt = tokio::time::timeout(Duration::from_secs(10), stopped)
+            .await
+            .expect("stop 不得挂死")
+            .expect("调用任务不得 panic")
+            .expect("健康 stop 必须返回回执");
+        assert!(
+            matches!(
+                receipt.state,
+                ActionState::Accepted | ActionState::Confirmed
+            ),
+            "健康 stop 必须被受理/确认，实际 {:?}",
+            receipt.state
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, STOP_TYPE),
+            1,
+            "健康 stop 只允许写出恰好一帧"
+        );
+        let stop_envelopes = chain
+            .ws
+            .commands()
+            .into_iter()
+            .filter(|cmd| cmd["envelope"]["type"].as_str() == Some(STOP_TYPE))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stop_envelopes[0]["envelope"]["payload"]["expectedForegroundExecutionId"].as_str(),
+            Some("exec-A"),
+            "Stop 的回合资格必须来自写前 fresh control"
+        );
+
+        // 宿主进入新回合：旧回合资格失效；后续守卫 Send（队列服务同款入口，
+        // 要求已确认空闲）必须零帧。
+        chain.ws.begin_running("exec-B");
+        c2_wait_control(&chain, Some("exec-B")).await;
+        let target = chain
+            .bridge_manager
+            .bind(&synthetic_target())
+            .await
+            .expect("健康索引应可绑定");
+        let send_before = c2_action_frames(&chain.ws, SEND_TEXT_TYPE);
+        let call = chain
+            .bridge_manager
+            .call_with_queue_expectation(
+                &target,
+                AGENT_CHANNEL,
+                AGENT_SEND_COMMAND_METHOD,
+                vec![serde_json::json!({
+                    "commandId": "c2-send-after-stop",
+                    "clientId": PROTOCOL_CLIENT_ID,
+                    "sessionId": SYNTHETIC_TASK_ID,
+                    "type": SEND_TEXT_TYPE,
+                    "payload": {"text": "should-not-write"},
+                    "issuedAt": 0,
+                })],
+                Duration::from_secs(5),
+                &[],
+                false,
+                WriteEligibility {
+                    expected_foreground_execution_id: None,
+                    requires_idle_input: true,
+                    deadline: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(call, super::super::types::QueueGuardedCall::NotSubmitted(_)),
+            "忙态/资格失效的 Send 必须在写前确证零写"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            c2_action_frames(&chain.ws, SEND_TEXT_TYPE),
+            send_before,
+            "失去资格的后续 Send 不得写出任何帧"
+        );
     }
 
     // =======================================================================

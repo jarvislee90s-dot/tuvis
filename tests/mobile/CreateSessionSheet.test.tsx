@@ -5,7 +5,7 @@ import App from "@/mobile/App";
 import ActualCreateSessionSheet from "@/mobile/CreateSessionSheet";
 import type { ComponentProps } from "react";
 import { MockEventSource } from "./eventSourceMock";
-import type { CreateProjectView } from "@/mobile/api";
+import { resetConfirmedHostIdForTests, type CreateProjectView } from "@/mobile/api";
 import type { Session } from "@/types/session";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
@@ -87,7 +87,14 @@ interface Routes {
     tool?: string;
     projectPath?: string;
     uncertain?: boolean;
+    /** C-8：已证实的启动归属来源（缺省/null = 未证明，不得自动导航）。 */
+    launchAttribution?: string | null;
+    hostPath?: string | null;
   };
+  /** GET /host 的主机平台（C-7 平台能力门回归；缺省不提供 = 平台未知） */
+  hostPlatform?: string;
+  /** GET /host 回执里的 hostId（与面板 hostId 对齐；平台缓存按身份隔离） */
+  hostId?: string;
   statusStatus?: number;
   /** status 端点网络层异常（单拍失败不终止轮询的回归锁） */
   statusReject?: boolean;
@@ -147,6 +154,22 @@ function installFetch() {
     if (url.includes("/create-projects")) {
       if (routes.projectsStatus) return new Response("", { status: routes.projectsStatus });
       return new Response(JSON.stringify({ projects: routes.projects ?? [] }), { status: 200 });
+    }
+    if (url.includes("/m/api/v1/host")) {
+      return new Response(
+        JSON.stringify({
+          host: {
+            hostId: routes.hostId ?? "host-test",
+            name: "test-host",
+            platform: routes.hostPlatform ?? "windows",
+            version: "0.0.0-test",
+            bootId: "boot-test",
+          },
+          enabledTools: ["claude", "codex", "kimi", "opencode"],
+          installedTools: ["claude", "codex", "kimi", "opencode"],
+        }),
+        { status: 200 }
+      );
     }
     return new Response("{}", { status: 404 });
   });
@@ -210,6 +233,8 @@ async function submitWithManualPath(first?: string) {
 }
 
 beforeEach(() => {
+  // C-7：平台能力缓存是模块级状态——逐用例清空，避免上一用例的主机平台串味。
+  resetConfirmedHostIdForTests();
   vi.useFakeTimers();
   // 固定时钟：目录候选的相对时长断言（1 天前）可确定
   vi.setSystemTime(new Date("2026-10-02T10:00:00Z"));
@@ -1127,7 +1152,9 @@ describe("CreateSessionSheet 进度轮询", () => {
     routes.statusStatus = 404;
     installFetch();
     await submitWithManualPath("第一句");
-    expect(screen.getByTestId("create-error").textContent).toBe(
+    // C-7：404 = 结果未知 → 中性「待核对」，不是失败，也不引导普通重试。
+    expect(screen.getByTestId("create-phase").textContent).toBe("待核对");
+    expect(screen.getByTestId("create-detail").textContent).toBe(
       "任务已失效（主机可能重启），请返回看板确认结果"
     );
     expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
@@ -1142,6 +1169,7 @@ describe("CreateSessionSheet 进度轮询", () => {
       detail: null,
       sessionId: "sess-original",
       spawnedPid: 42,
+      launchAttribution: "launch_marker_env",
     };
     await advance(2000);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
@@ -1167,7 +1195,18 @@ describe("CreateSessionSheet 进度轮询", () => {
 
 // ==== 终态分支（failed 重试 / done 跳转 / 取消）====
 describe("CreateSessionSheet 终态与跳转", () => {
-  it("R08：failed + uncertain 只允许手动核对，普通重试和再次创建均为零", async () => {
+  it("R08：failed + uncertain 主文案中性「待核对」并保留最后已证阶段；普通重试/再次创建均为零", async () => {
+    // 先到真实阶段（开终端），再收口为「可能已写」的失败——进度条必须停在
+    // 最后已证阶段，主文案不得用红色「失败」冒充确定结论。
+    routes.status = {
+      phase: "opening_terminal",
+      detail: null,
+      sessionId: null,
+      spawnedPid: null,
+    };
+    installFetch();
+    await submitWithManualPath("original-first-message");
+    expect(screen.getByTestId("create-phase").textContent).toBe("开终端");
     routes.status = {
       phase: "failed",
       detail: "首句可能已写入，结果待核对",
@@ -1175,17 +1214,100 @@ describe("CreateSessionSheet 终态与跳转", () => {
       spawnedPid: 42,
       uncertain: true,
     };
-    installFetch();
-    await submitWithManualPath("original-first-message");
-    expect(screen.getByTestId("create-phase").textContent).toBe("失败");
+    await advance(2000);
+    expect(screen.getByTestId("create-phase").textContent).toBe("待核对");
     expect(screen.getByTestId("create-detail").textContent).toContain("结果待核对");
+    // 最后已证阶段保留：开终端标为当前步（不是全未开始）。
+    expect(screen.getByTestId("create-phase-step-opening_terminal")).toHaveAttribute(
+      "data-state",
+      "current"
+    );
     expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
     expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
     expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
+    expect(screen.getByTestId("create-close-secondary")).toBeInTheDocument();
     const creates = createCalls();
     await advance(6000);
     expect(createCalls()).toBe(creates);
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/session-send"))).toBe(false);
+  });
+
+  it("done 缺已证归属：即使 sid 已上板也不自动导航，只给待核对出口", async () => {
+    // 后端会按缺归属降级；本用例守前端防线（旧后端/坏回执仍可能回 done）。
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "s9",
+      spawnedPid: 1,
+      launchAttribution: null,
+    };
+    installFetch();
+    const onOpenSession = vi.fn();
+    const onClose = vi.fn();
+    const view = render(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "E:\\proj\\alpha" },
+    });
+    fireEvent.click(screen.getByTestId("create-submit"));
+    fireEvent.click(screen.getByTestId("create-confirm"));
+    await advance(2000);
+    // 看板快照出现同身份新卡——缺归属仍不得自动跳转。
+    view.rerender(
+      <CreateSessionSheet
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[
+          boardSession({ id: "s9", agentType: "claude", projectPath: "E:\\proj\\alpha" }),
+        ]}
+        onOpenSession={onOpenSession}
+        onClose={onClose}
+      />
+    );
+    await advance(0);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-unproven-done-hint")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
+  });
+
+  it("非 Windows 主机：提交前如实呈现不支持，零 POST（不走完流程才报错）", async () => {
+    routes.hostPlatform = "macos";
+    routes.hostId = "mac-host";
+    installFetch();
+    render(
+      <CreateSessionSheet
+        hostId="mac-host"
+        enabledTools={new Set(["claude"])}
+        installedTools={new Set(["claude", "codex", "kimi", "opencode"])}
+        boardSessions={[]}
+        onClose={vi.fn()}
+      />
+    );
+    await advance(0);
+    const notice = screen.getByTestId("create-platform-unsupported");
+    expect(notice.textContent).toContain("macos");
+    expect(notice.textContent).toContain("本主机不支持");
+    fireEvent.click(screen.getByTestId("create-tool-claude"));
+    fireEvent.click(screen.getByTestId("create-manual-toggle"));
+    fireEvent.change(screen.getByTestId("create-manual-input"), {
+      target: { value: "/tmp/proj-mac" },
+    });
+    expect(screen.getByTestId("create-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("create-submit"));
+    await advance(0);
+    expect(screen.queryByTestId("create-review")).not.toBeInTheDocument();
+    expect(createCalls()).toBe(0);
   });
 
   it("failed：展示后端中文 detail（分阶段原因），重试回表单且已填项保留，停轮询", async () => {
@@ -1243,7 +1365,13 @@ describe("CreateSessionSheet 终态与跳转", () => {
     expect(screen.getByTestId("create-phase").textContent).toBe("等待上板");
 
     // 下一拍 done + sessionId：快照尚无新卡 → 不跳转，等待
-    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "s9",
+      spawnedPid: 1,
+      launchAttribution: "launch_marker_env",
+    };
     await advance(2000);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
     expect(onOpenSession).not.toHaveBeenCalled();
@@ -1323,7 +1451,13 @@ describe("CreateSessionSheet 终态与跳转", () => {
     await advance(2000);
 
     // done + sessionId，但快照还没有新卡：不跳
-    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "s9",
+      spawnedPid: 1,
+      launchAttribution: "launch_marker_env",
+    };
     await advance(2000);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
     expect(onOpenSession).not.toHaveBeenCalled();
@@ -1375,7 +1509,13 @@ describe("CreateSessionSheet 终态与跳转", () => {
   });
 
   it("done 后 15s 仍未上板：不伪造跳转，如实提示去看板查看；上板后仍自动跳", async () => {
-    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "s9",
+      spawnedPid: 1,
+      launchAttribution: "launch_marker_env",
+    };
     installFetch();
     const onOpenSession = vi.fn();
     const view = render(
@@ -1483,6 +1623,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
       detail: null,
       sessionId: "sess-original",
       spawnedPid: 42,
+      launchAttribution: "launch_marker_env",
     };
     await act(async () => {
       resolvePendingCreate?.(
@@ -1572,6 +1713,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
       detail: null,
       sessionId: "sess-original",
       spawnedPid: 42,
+      launchAttribution: "launch_marker_env",
     };
     await advance(2000);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
@@ -1607,7 +1749,13 @@ describe("CreateSessionSheet 终态与跳转", () => {
   });
 
   it("done+sessionId 但看板只有同名旧项/同 id 异工具 → 不跳转，提供返回看板查看", async () => {
-    routes.status = { phase: "done", detail: null, sessionId: "s9", spawnedPid: 1 };
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "s9",
+      spawnedPid: 1,
+      launchAttribution: "launch_marker_env",
+    };
     installFetch();
     const onOpenSession = vi.fn();
     const onClose = vi.fn();
@@ -1666,6 +1814,7 @@ describe("CreateSessionSheet 终态与跳转", () => {
       sessionId: "shared-id",
       spawnedPid: 42,
       projectPath: "E:\\proj\\other",
+      launchAttribution: "launch_marker_env",
     };
     installFetch();
     const onOpenSession = vi.fn();
@@ -1688,7 +1837,9 @@ describe("CreateSessionSheet 终态与跳转", () => {
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
     expect(onOpenSession).not.toHaveBeenCalled();
-    expect(screen.getByTestId("create-error")).toBeInTheDocument();
+    // C-7：身份不符（异目录回执）按未知处理 → 中性「待核对」，不提供重试。
+    expect(screen.getByTestId("create-phase").textContent).toBe("待核对");
+    expect(screen.getByTestId("create-detail")).toBeInTheDocument();
     expect(screen.queryByTestId("create-confirm")).not.toBeInTheDocument();
     expect(screen.queryByTestId("create-retry")).not.toBeInTheDocument();
   });
@@ -1718,7 +1869,9 @@ describe("CreateSessionSheet 终态与跳转", () => {
     fireEvent.click(screen.getByTestId("create-submit"));
     fireEvent.click(screen.getByTestId("create-confirm"));
     await advance(0);
-    expect(screen.getByTestId("create-error").textContent).toBe(
+    // C-7：404 = 结果未知 → 中性「待核对」，不是失败，也不引导普通重试。
+    expect(screen.getByTestId("create-phase").textContent).toBe("待核对");
+    expect(screen.getByTestId("create-detail").textContent).toBe(
       "任务已失效（主机可能重启），请返回看板确认结果"
     );
     expect(screen.getByTestId("create-check-board")).toBeInTheDocument();
@@ -1940,6 +2093,7 @@ describe("Board 新建会话入口", () => {
               detail: null,
               sessionId: "s9",
               spawnedPid: 1,
+              launchAttribution: "launch_marker_env",
             }),
             { status: 200 }
           );
@@ -2417,6 +2571,7 @@ describe("C05 归属不猜", () => {
       sessionId: "sid-ours",
       spawnedPid: 42,
       uncertain: false,
+      launchAttribution: "launch_marker_env",
     });
     const onOpenSession = vi.fn();
     const view = await submitForC05(onOpenSession, [
@@ -2494,6 +2649,7 @@ describe("C05 归属不猜", () => {
       sessionId: "sid-maybe",
       spawnedPid: 42,
       uncertain: true,
+      launchAttribution: "launch_marker_env",
     });
     const onOpenSession = vi.fn();
     await submitForC05(onOpenSession, [
@@ -2529,6 +2685,7 @@ describe("C05 关闭后移到他处", () => {
             sessionId: statusPhase === "done" ? "sid-late" : null,
             spawnedPid: statusPhase === "done" ? 42 : null,
             uncertain: false,
+            launchAttribution: statusPhase === "done" ? "launch_marker_env" : null,
           }),
           { status: 200 }
         );

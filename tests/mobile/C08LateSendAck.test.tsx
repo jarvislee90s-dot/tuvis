@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
   bindWorkspaceSend,
@@ -13,7 +14,7 @@ import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-op
 const SID = "session_0000000000000000000000000000000a";
 const HOST = "host-c07-original";
 const GEN = 3;
-const KEY = "https://example.test|host-c07-original|zcode:session";
+const KEY = `https://example.test|host-c07-original|zcode:${SID}`;
 const ACTION = "/m/api/v1/zcode/actions/verify/guarded";
 type Mode = "send" | "enqueue";
 const flag = { enabled: true, reasonCode: null };
@@ -88,12 +89,14 @@ function accepted(mode: Mode, id: string) {
 
 beforeEach(() => {
   vi.stubGlobal("EventSource", undefined);
+  installConfirmedTarget({ hostId: "host-c07-original", sessions: [[SID, "zcode"]] });
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });

@@ -194,6 +194,70 @@ impl ConnectionView {
 // 端口：relay 发送面（T2.2 裁决的最小抽象）
 // ---------------------------------------------------------------------------
 
+/// **C-2**：首次接纳的同步提交回调（writer 在「桥资格锁存活期间」调用）。
+///
+/// 只允许同步动作（取 relay 状态锁 + `start_send`），不得 `await`。
+pub type AcceptWriteFn<'a> = dyn FnMut() -> Result<(), ZcodeError> + 'a;
+
+/// **C-2**：桥级写资格提交结果。
+#[derive(Debug)]
+pub enum QualificationOutcome {
+    /// 桥资格拒绝（确证零接纳）。
+    Refused(&'static str),
+    /// 已执行接纳提交：`Ok` = 帧已交给 transport sink；`Err` = 接纳前失败（零接纳）。
+    Committed(Result<(), ZcodeError>),
+}
+
+/// **C-2**：桥级写资格。
+///
+/// 实现方必须在**自身资格锁存活期间**调用 `accept`，把「最后资格复核」与
+/// 「底层首次接纳」做成一次不可分割的提交（既有锁序：桥状态锁 → relay 状态锁）。
+pub trait WriteQualification: Send + Sync {
+    fn qualify(&self, accept: &mut AcceptWriteFn<'_>) -> QualificationOutcome;
+}
+
+/// **C-2 / Major 4**：writer 写出回执：把「本帧是否已被 transport 接纳」与
+/// 连接结果分开，禁止再按错误码猜是否写出。
+///
+/// - `accepted == true`：帧已交给 transport sink（`Ok` = 已 flush；`Err` = 未知，
+///   只能按「可能已写」结算，绝不重投）；
+/// - `accepted == false`：帧从未被接纳（拒绝/代际失效/就绪失败/start_send 失败），
+///   可确证零写（`WriteFact::NotWritten`）。
+#[derive(Debug)]
+pub struct WriteReceipt {
+    pub accepted: bool,
+    pub result: ZResult<()>,
+}
+
+impl WriteReceipt {
+    /// 确证零接纳。
+    pub fn not_accepted(error: ZcodeError) -> Self {
+        Self {
+            accepted: false,
+            result: Err(error),
+        }
+    }
+
+    /// 已接纳；`result` 只表达 flush 结果（Err = 未知）。
+    pub fn accepted(result: ZResult<()>) -> Self {
+        Self {
+            accepted: true,
+            result,
+        }
+    }
+
+    /// C01 三态写出事实：未接纳 = 确证零写；接纳后 Err = 未知。
+    pub fn write_fact(&self) -> WriteFact {
+        if !self.accepted {
+            WriteFact::NotWritten
+        } else if self.result.is_ok() {
+            WriteFact::Written
+        } else {
+            WriteFact::Unknown
+        }
+    }
+}
+
 /// 桥接域唯一需要的 relay 能力：把一条 `data` 帧写到已配对的 socket。
 ///
 /// 生产实现 = [`RelayClient`](super::relay::RelayClient)（见 `relay.rs` 的
@@ -218,6 +282,9 @@ pub trait RelaySink: Send + Sync {
     }
 
     /// 带序号的帧需要区分确证零写和可能已写。未知结果不能回收序号。
+    ///
+    /// **C-2**：bool 的语义收紧为「本帧是否已被 transport 接纳」（`accepted`）。
+    /// 就绪失败/代际失效 = `false`（确证零写）；接纳后的 flush 失败 = `true`（未知）。
     fn send_sequenced_data(
         &self,
         payload: Value,
@@ -234,6 +301,51 @@ pub trait RelaySink: Send + Sync {
         _pre_write_recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>,
     ) -> ZResult<tokio::sync::oneshot::Receiver<ZResult<()>>> {
         Err(ZcodeError::of(codes::NOT_READY))
+    }
+
+    /// **C-2**：原子资格提交入口。桥的最终复核与首次接纳在同一临界区完成
+    /// （实现方在 `qualification.qualify(accept)` 内调用 `accept`）。
+    ///
+    /// 默认实现把旧式 `enqueue_guarded_data` 适配成「入队时评估一次」的接收面
+    /// （仅测试假体；生产 `RelayClient` 必须覆盖，才能把 accept 纳入桥锁）。
+    fn enqueue_qualified_data(
+        &self,
+        expected_generation: Option<u64>,
+        payload: Value,
+        qualification: std::sync::Arc<dyn WriteQualification>,
+    ) -> ZResult<tokio::sync::oneshot::Receiver<WriteReceipt>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_in_check = accepted.clone();
+        let qualification_in_check = qualification.clone();
+        let check: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> = Arc::new(move || {
+            match qualification_in_check.qualify(&mut || {
+                accepted_in_check.store(true, Ordering::SeqCst);
+                Ok(())
+            }) {
+                QualificationOutcome::Refused(reason) => Some(reason),
+                QualificationOutcome::Committed(Ok(())) => None,
+                QualificationOutcome::Committed(Err(_)) => Some("qualification_failed"),
+            }
+        });
+        let receiver = self.enqueue_guarded_data(expected_generation, payload, check)?;
+        let (sender, out) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let receipt = match receiver.await {
+                Ok(Ok(())) => WriteReceipt {
+                    accepted: accepted.load(Ordering::SeqCst),
+                    result: Ok(()),
+                },
+                Ok(Err(error)) => WriteReceipt::not_accepted(error),
+                // writer 通道断开：未接纳无法证明，按未知保守结算。
+                Err(_) => WriteReceipt {
+                    accepted: true,
+                    result: Err(ZcodeError::offline()),
+                },
+            };
+            let _ = sender.send(receipt);
+        });
+        Ok(out)
     }
 
     /// **C01 / R04**：被写前复核拒绝、未真正写出的出站帧计数（序号欠账）。
@@ -753,6 +865,44 @@ pub trait CommandPort: Send + Sync {
     ) -> BoxFuture<'a, QueueGuardedCall> {
         let _ = (target, channel, method, args, timeout);
         Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
+    }
+
+    /// **C-2**：手动 Stop 的写入口——只携带**回合资格**（目标前台执行 id），
+    /// 不要求队列身份。执行 id 一路带到 writer 的首次接纳前复核：命令层复核
+    /// 之后、真正写帧之前回合已结束/已换 → 零 stop 帧。
+    ///
+    /// **默认实现直接拒绝**（fail-closed）：假体必须显式选择支持与否。
+    fn call_with_turn_eligibility<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+        _eligibility: WriteEligibility,
+    ) -> BoxFuture<'a, QueueGuardedCall> {
+        let _ = (target, channel, method, args, timeout, _eligibility);
+        Box::pin(async { QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY)) })
+    }
+
+    /// **C-2 / Major 4**：普通写入口的「接纳事实」回执——不能按错误码猜是否写出。
+    ///
+    /// 默认保守：`Ok` = 已写；`Err` = 未知（假体不区分零写）。生产 `BridgeManager`
+    /// 覆盖为 writer 的真实回执（就绪失败/代际失效 → `NotWritten`）。
+    fn call_with_write_fact<'a>(
+        &'a self,
+        target: &'a BoundTarget,
+        channel: &'a str,
+        method: &'a str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+        Box::pin(async move {
+            match self.call(target, channel, method, args, timeout).await {
+                Ok(value) => (WriteFact::Written, Ok(value)),
+                Err(error) => (WriteFact::Unknown, Err(error)),
+            }
+        })
     }
 }
 

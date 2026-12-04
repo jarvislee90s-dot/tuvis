@@ -154,17 +154,20 @@ impl NaturalTerminal {
 /// `Idle`/`Finished` 只承载**监控颜色**，同一颜色下「自然完成 / 用户取消 / 回合失败 /
 /// 会话终结 / 无证据」完全不可区分——只有 `Completed` 能证明「同一回合自然结束」。
 ///
-/// 规则（brief 原文，逐条可测）：
-/// - `Idle` | `Finished` → `NaturalComplete`，**仅当** `dialog_present != Some(true)`
-///   **且** `termination == Completed`；其余 termination → `Undeterminable`；
+/// 规则（逐条可测，与实现一一对应）：
+/// - `Idle` | `Finished` → `NaturalComplete`，**仅当** `termination == Completed`
+///   **且** `dialog_present == Some(false)`（屏读成功且确认无编号选项簇）；其余
+///   termination（取消/失败/会话终结/无证据）与 `dialog_present == None`（无屏读
+///   能力/读屏失败）一律 `Undeterminable`；
 /// - `Waiting` → 不是自然终态：`Some(true)` → `WaitingForUser`；否则 `Undeterminable`
 ///   （无对话框证据 / 屏读不可用都不能证明是自然结束）；
 /// - `Processing` / `Thinking` / `Compacting` → `Undeterminable`。
 ///
-/// 注意 `Idle`/`Finished` 在 `dialog_present == None` 时仍可 `NaturalComplete`：
-/// 明确完成态 + 完成证据本身即可证明回合已结束，不依赖对话框探测（macOS 无屏读也
-/// 不能因此让自动接力永久停用）。反向（`Waiting` + `None`）必须保守，因为「完成」与
-/// 「等待」在该状态下不可区分。
+/// **`None` = 不可判定，不释放**：`None` 既不是「对话框在场」也不是「无对话框」，
+/// 而是「没有屏读证据」。非 Windows / 无屏读能力 / 读屏失败时，即使完成态 + `Completed`
+/// 也判 `Undeterminable`——证据不足不授予自动接力资格（只有屏读成功且 `Some(false)` +
+/// `Completed` 才是 `NaturalComplete`）。这是刻意的保守语义，不是「永久停用」的缺陷
+/// 修补点：授予写资格必须靠可核对的证据。
 pub fn natural_terminal_evidence(
     status: &SessionStatus,
     dialog_present: Option<bool>,
@@ -2767,6 +2770,11 @@ pub(crate) fn flush_one_with(
 /// 的唯一差别 = 受 DB 接力屏障约束——同一自然终态派过一条后，直到观察到该条开启的
 /// 回合运行过并再次回到可输入态之前，返回 `Deferred`（不投递不消费队首）。会话快照
 /// 运行中时同样 `Deferred`。
+///
+/// **C04 / C-6（2026-12-02）**：生产自动路径全部改走工具范围的
+/// [`flush_one_auto_scoped`]（裸 id 会领走同 id 另一个工具的队首）；本函数保留给
+/// 既有单测的「无工具上下文」调用形态，因此仅测试构建可见。
+#[cfg(test)]
 pub(crate) fn flush_one_auto(
     st: &crate::remote::server::RemoteState,
     session_id: &str,
@@ -2779,6 +2787,26 @@ pub(crate) fn flush_one_auto(
         TurnStopMode::Production,
         true,
         false,
+    )
+    .outcome
+}
+
+/// **C04 / C-6**：工具范围自动接力（事件批 / 扫表 / 启动对账的落点）——
+/// 队首只取该工具的队列行，其余闸门与 [`flush_one_auto`] 完全一致。
+pub(crate) fn flush_one_auto_scoped(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    agent_type: &str,
+) -> FlushOutcome {
+    flush_one_full_scoped(
+        st,
+        session_id,
+        false,
+        None,
+        TurnStopMode::Production,
+        true,
+        false,
+        Some(agent_type),
     )
     .outcome
 }
@@ -2834,10 +2862,40 @@ pub(crate) fn flush_one_full(
     auto_relay: bool,
     interrupt_confirmed: bool,
 ) -> DispatchResult {
+    flush_one_full_scoped(
+        st,
+        session_id,
+        jump,
+        confirm_timeout_override,
+        turn_stop_mode,
+        auto_relay,
+        interrupt_confirmed,
+        None,
+    )
+}
+
+/// [`flush_one_full`] 的**工具范围**形态（C04 / C-6）。
+///
+/// `agent_type = Some(tool)` 时，队首只在该工具的队列行里选（[`inject_queue::
+/// next_pending_for_tool_conn`]）：同 id 不同工具并存时不得领走别人的队首，也不得
+/// 把别人的 held 行当成本工具的队头阻塞。`None` = 旧语义（裸 session_id 取队首），
+/// 供内部按 `(session_id, agent_type)` 已复核过目标的自动路径与既有测试使用。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flush_one_full_scoped(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    jump: bool,
+    confirm_timeout_override: Option<u64>,
+    turn_stop_mode: TurnStopMode,
+    auto_relay: bool,
+    interrupt_confirmed: bool,
+    agent_type: Option<&str>,
+) -> DispatchResult {
     // 1) 取队首：短临界区，临界区内只做 SQL（M4 死锁教训；DeviceStore::with 即锁语义）
-    let pending = st
-        .store
-        .with(|conn| inject_queue::next_pending_conn(conn, session_id));
+    let pending = st.store.with(|conn| match agent_type {
+        Some(tool) => inject_queue::next_pending_for_tool_conn(conn, session_id, tool),
+        None => inject_queue::next_pending_conn(conn, session_id),
+    });
     // 2) 无待发：无可投递亦非失败（编排裁决：与黄态同形 Deferred，端点按 queued 回执）
     let Some(item) = pending else {
         if auto_relay {
@@ -2933,6 +2991,28 @@ pub fn flush_one_detailed(
         TurnStopMode::Production,
         false,
         false,
+    )
+}
+
+/// **C04 / C-6**：工具范围直发尝试（session-send 端点用）。
+///
+/// 队首只取该工具的行（见 [`flush_one_full_scoped`]）——同 id 不同工具并存时不得
+/// 领走别人的队首。其余语义与 [`flush_one_detailed`] 完全一致。
+pub fn flush_one_detailed_scoped(
+    st: &crate::remote::server::RemoteState,
+    session_id: &str,
+    jump: bool,
+    agent_type: &str,
+) -> DispatchResult {
+    flush_one_full_scoped(
+        st,
+        session_id,
+        jump,
+        None,
+        TurnStopMode::Production,
+        false,
+        false,
+        Some(agent_type),
     )
 }
 
@@ -3078,7 +3158,7 @@ pub(crate) fn flush_given_if_visible_confirmed(
 }
 
 /// 启动对账补投内核（P2-5，[`spawn_flush_loop`] 启动时与周期兜底共用）：取 distinct
-/// pending 会话列表（短临界区只 SQL，口径同源 [`inject_queue::pending_session_ids_conn`]）
+/// pending 会话列表（短临界区只 SQL，口径同源 [`inject_queue::pending_session_targets_conn`]）
 /// → 逐会话取 in-flight 守卫（与 flush 循环事件臂/端点直发/插队互斥，防双投）→
 /// [`flush_one_auto`] 常规路径补投。调用方保证运行于 spawn_blocking（flush_one 内的
 /// session_source 是同步阻塞调用）。结果处置与 flush 循环事件臂同口径：
@@ -3104,15 +3184,17 @@ pub(crate) fn flush_given_if_visible_confirmed(
 /// future 不打阻塞段），不存在循环事件臂「future 先 drop 释放守卫、阻塞段仍在跑」
 /// 的窗口，无需再入更内层闭包。
 pub(crate) fn reconcile_once(state: &std::sync::Arc<crate::remote::server::RemoteState>) {
+    // **C04 / C-6**：对账按 (工具, 会话) 目标补投——只取裸 id 会让同 id 另一工具
+    // 的队首被当成待投对象，或让本工具的队首被别人的 held 行阻塞。
     let sessions = state
         .store
-        .with(crate::database::dao::inject_queue::pending_session_ids_conn);
-    for sid in sessions {
+        .with(crate::database::dao::inject_queue::pending_session_targets_conn);
+    for (sid, agent_type) in sessions {
         // 该会话已有投递进行中 → 跳过（进行中的那次已覆盖；残留由下轮兜底再收）
         let Some(_guard) = try_acquire_inflight(&sid) else {
             continue;
         };
-        match flush_one_auto(state, &sid) {
+        match flush_one_auto_scoped(state, &sid, &agent_type) {
             FlushOutcome::Sent => {}
             FlushOutcome::Failed(e) => log::warn!("对账补投失败（会话 {sid}）: {e}"),
             // Submitted（D7/T3）：已投递未确认，settle 已按 unconfirmed 落账——
@@ -3235,9 +3317,11 @@ fn collect_event_batch(
     st: &crate::remote::server::RemoteState,
     first: TransitionEvent,
     next: &mut impl FnMut() -> Option<TransitionEvent>,
-) -> Vec<String> {
-    // (session_id, 最近一条可输入事件的扫描纪元)：用于「同会话后续运行中事件是否更新」
-    let mut batch: Vec<(String, u64)> = Vec::new();
+) -> Vec<(String, String)> {
+    // (session_id, agent_type, 最近一条可输入事件的扫描纪元)：
+    // **C04 / C-6**：作用域键 = (工具, 会话)——同 id 不同工具的会话各自独立排队与
+    // 派发，事件批不得按裸 id 去重（否则一个工具的事件会唤醒另一个工具的队首）。
+    let mut batch: Vec<(String, String, u64)> = Vec::new();
     let mut consider = |ev: TransitionEvent| {
         if is_running_str(&ev.to) {
             let after = event_is_after_dispatch(st, &ev.session_id, ev.scan_epoch);
@@ -3254,9 +3338,12 @@ fn collect_event_batch(
             if running_event_reject_reason(ev.source_pid, barrier_pid).is_some() {
                 return;
             }
-            match batch.iter_mut().find(|(sid, _)| sid == &ev.session_id) {
-                Some(slot) => slot.1 = ev.scan_epoch,
-                None => batch.push((ev.session_id.clone(), ev.scan_epoch)),
+            match batch
+                .iter_mut()
+                .find(|(sid, agent, _)| sid == &ev.session_id && agent == &ev.agent_type)
+            {
+                Some(slot) => slot.2 = ev.scan_epoch,
+                None => batch.push((ev.session_id.clone(), ev.agent_type.clone(), ev.scan_epoch)),
             }
             return;
         }
@@ -3272,16 +3359,22 @@ fn collect_event_batch(
             );
             return;
         }
-        match batch.iter_mut().find(|(sid, _)| sid == &ev.session_id) {
-            Some(slot) => slot.1 = ev.scan_epoch,
-            None => batch.push((ev.session_id.clone(), ev.scan_epoch)),
+        match batch
+            .iter_mut()
+            .find(|(sid, agent, _)| sid == &ev.session_id && agent == &ev.agent_type)
+        {
+            Some(slot) => slot.2 = ev.scan_epoch,
+            None => batch.push((ev.session_id.clone(), ev.agent_type.clone(), ev.scan_epoch)),
         }
     };
     consider(first);
     while let Some(more) = next() {
         consider(more);
     }
-    batch.into_iter().map(|(sid, _)| sid).collect()
+    batch
+        .into_iter()
+        .map(|(sid, agent, _)| (sid, agent))
+        .collect()
 }
 
 /// flush 循环事件臂的投递内核（**执行层**，生产循环与测试共用）：逐会话取 in-flight
@@ -3295,9 +3388,11 @@ async fn consume_event_batch(
     mut next: impl FnMut() -> Option<TransitionEvent>,
 ) {
     let batch = collect_event_batch(&state, first, &mut next);
-    for sid in batch {
+    for (sid, agent_type) in batch {
         let st = state.clone();
         let sid_blocking = sid.clone();
+        // **C04 / C-6**：事件批按 (工具, 会话) 结算——自动接力也只领该工具的队首。
+        let agent_blocking = agent_type.clone();
         match tokio::task::spawn_blocking(move || {
             let Some(_guard) = try_acquire_inflight(&sid_blocking) else {
                 // 该会话已有投递进行中（含停服后 detached 的旧投递）→ 让位：进行中
@@ -3305,7 +3400,7 @@ async fn consume_event_batch(
                 return FlushOutcome::Deferred;
             };
             // D23：自动接力闸门入口（同一自然终态只派一条；F01：旧事件不推进闸门）
-            flush_one_auto(&st, &sid_blocking)
+            flush_one_auto_scoped(&st, &sid_blocking, &agent_blocking)
         })
         .await
         {
@@ -3941,7 +4036,9 @@ mod tests {
             // C6：create 缝束缺省 stub（flush 路径不消费）
             create_hub: std::sync::Arc::new(crate::remote::server::CreateTaskHub::stub()),
             archive_source: Box::new(Vec::new),
-            archive_delete: std::sync::Arc::new(|_: Option<&str>| 0usize),
+            archive_delete: std::sync::Arc::new(
+                |_: Option<&crate::database::ArchiveDeleteTarget>| 0usize,
+            ),
             // Codex Desktop IPC：fixture 显式 disabled hub（一切能力关闭）
             codex_control: crate::remote::codex_ipc::CodexControlHub::disabled_arc(),
             desktop_language: Default::default(),

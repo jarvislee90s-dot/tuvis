@@ -21,9 +21,21 @@ const ORIGIN = "https://same-origin.example";
 const HOST_A = "host-a|macos";
 const HOST_B = "host-b|macos";
 
+/** 旧版（UI-2 前）记录：只有 fontScale，没有 textSize/uiScale */
 const LEGACY_RECORD = {
   version: 1,
   theme: "light",
+  fontScale: 1.25,
+  sound: false,
+  attachmentEntry: true,
+} as const;
+
+/** LEGACY_RECORD 迁移后的生效形态：textSize 由 fontScale 派生，uiScale 固定 100 */
+const LEGACY_RECORD_MIGRATED = {
+  version: 1,
+  theme: "light",
+  textSize: "large",
+  uiScale: 100,
   fontScale: 1.25,
   sound: false,
   attachmentEntry: true,
@@ -63,10 +75,10 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(scope).toBe(`${ORIGIN}|${HOST_A}`);
     setRemotePreferencesScope(scope);
 
-    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD);
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_MIGRATED);
     expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scope)) ?? "null")).toEqual(
-      LEGACY_RECORD
+      LEGACY_RECORD_MIGRATED
     );
   });
 
@@ -89,7 +101,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
 
     const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
     setRemotePreferencesScope(scopeA);
-    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD);
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_MIGRATED);
     // A 首次写入会镜像旧 key 并认领 legacy-owner
     updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
 
@@ -100,15 +112,17 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
     });
     expect(localStorage.getItem(remotePreferencesKey(scopeB))).toBeNull();
     expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
-    // A 的槽位原样保留
+    // A 的槽位原样保留（其内容也是迁移后的规范形态）
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual(
-      LEGACY_RECORD
+      LEGACY_RECORD_MIGRATED
     );
   });
 
@@ -133,6 +147,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -150,6 +166,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -173,6 +191,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -189,6 +209,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "light",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: false,
       attachmentEntry: true,
@@ -196,6 +218,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")).toEqual({
       version: 1,
       theme: "light",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: false,
       attachmentEntry: true,
@@ -206,6 +230,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -230,6 +256,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
       expect(currentRemotePreferences()).toEqual({
         version: 1,
         theme: "dark",
+        textSize: "standard",
+        uiScale: 100,
         fontScale: 1,
         sound: true,
         attachmentEntry: true,
@@ -265,6 +293,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,

@@ -13,6 +13,7 @@ import {
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
+import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
 
 const SID = "session_0000000000000000000000000000000a";
 const GEN = 3;
@@ -23,6 +24,7 @@ beforeAll(async () => {
 afterAll(() => unpinZh());
 afterEach(() => {
   cleanup();
+  resetSessionOptionOperationsForTests();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -53,14 +55,20 @@ const providerA: ProviderChoice = {
   label: "Provider A",
   available: true,
   availabilityKnown: true,
-  models: [{ modelId: "a-model", thoughtLevels: ["low", "high"] }],
+  models: [
+    { modelId: "a-model", thoughtLevels: ["low", "high"] },
+    { modelId: "a-model2", thoughtLevels: ["low"] },
+  ],
 };
 const providerB: ProviderChoice = {
   providerId: "b",
   label: "Provider B",
   available: true,
   availabilityKnown: true,
-  models: [{ modelId: "b-model", thoughtLevels: ["low"] }],
+  models: [
+    { modelId: "b-model", thoughtLevels: ["low"] },
+    { modelId: "b-model2", thoughtLevels: ["low"] },
+  ],
 };
 /** 缺 `available` 字段的服务端投影：目录仍可选，由宿主运行时判定。 */
 const unknownProviderB: ProviderChoice = {
@@ -68,7 +76,10 @@ const unknownProviderB: ProviderChoice = {
   label: "Provider B",
   available: false,
   availabilityKnown: false,
-  models: [{ modelId: "b-model", thoughtLevels: ["low"] }],
+  models: [
+    { modelId: "b-model", thoughtLevels: ["low"] },
+    { modelId: "b-model2", thoughtLevels: ["low"] },
+  ],
 };
 /** 宿主显式宣告不可用：不再发送前禁用，仍由宿主判定。 */
 const disabledProviderC: ProviderChoice = {
@@ -76,7 +87,10 @@ const disabledProviderC: ProviderChoice = {
   label: "Provider C",
   available: false,
   availabilityKnown: true,
-  models: [{ modelId: "c-model", thoughtLevels: ["low"] }],
+  models: [
+    { modelId: "c-model", thoughtLevels: ["low"] },
+    { modelId: "c-model2", thoughtLevels: ["low"] },
+  ],
 };
 
 const session = (providers: ProviderChoice[] = [providerA, providerB]): SessionView => ({
@@ -90,7 +104,10 @@ const session = (providers: ProviderChoice[] = [providerA, providerB]): SessionV
     provider: "a",
     model: "a-model",
     thought: "low",
-    models: [{ modelId: "a-model", thoughtLevels: ["low", "high"] }],
+    models: [
+      { modelId: "a-model", thoughtLevels: ["low", "high"] },
+      { modelId: "a-model2", thoughtLevels: ["low"] },
+    ],
     providers,
   },
   capabilities: caps(),
@@ -135,31 +152,40 @@ function install(view: SessionView = session()) {
   return posts;
 }
 
-const providerSelect = () => screen.getByTestId("zcode-provider-select") as HTMLSelectElement;
-const modelSelect = () => screen.getByTestId("zcode-model-select") as HTMLSelectElement;
-const thoughtSelect = () => screen.getByTestId("zcode-thought-select") as HTMLSelectElement;
+/** UI-3：唯一入口 = 会话配置摘要；字段编辑只在同一个 Sheet 内。 */
+async function openOptions() {
+  fireEvent.click(await screen.findByTestId("session-options-summary"));
+  return screen.findByTestId("session-options-sheet");
+}
+const providerSelect = () =>
+  screen.getByTestId("session-option-select-zcode.provider") as HTMLSelectElement;
+const modelSelect = () =>
+  screen.getByTestId("session-option-select-zcode.model") as HTMLSelectElement;
+const thoughtSelect = () =>
+  screen.getByTestId("session-option-select-zcode.thought") as HTMLSelectElement;
 
 describe("ZcodeProviderSelection", () => {
   it("provider_and_model_stay_pending_until_apply_sends_one_full_triple", async () => {
     const posts = install();
     render(<ZcodeControlPanel sessionId={SID} />);
-    await waitFor(() => expect(screen.getByTestId("zcode-provider-select")).toBeVisible());
-    // 初始投影落地后 effect 会把 pendingProvider 清回服务端值；等这次同步完成再改，
-    // 否则慢机上 change 会被 late effect 覆盖，模型目录仍停在 a-model。
+    await openOptions();
     await waitFor(() => expect(providerSelect().value).toBe("a"));
     await waitFor(() => expect(modelSelect().value).toBe("a-model"));
-    const apply = screen.getByTestId("zcode-selection-apply") as HTMLButtonElement;
+    const apply = screen.getByTestId("session-options-apply") as HTMLButtonElement;
     // 无待选偏离：确认修改禁用（下拉只是浏览，不构成变更）。
     expect(apply).toBeDisabled();
 
-    fireEvent.change(screen.getByTestId("zcode-provider-select"), { target: { value: "b" } });
+    fireEvent.change(providerSelect(), { target: { value: "b" } });
     await waitFor(() => expect(posts).toHaveLength(0));
     // 待选偏离 → 确认修改可点，但此刻仍零 POST。
     await waitFor(() => expect(apply).toBeEnabled());
     // provider 变更后的模型目录由 React 状态刷新；不能只等 posts==0（初始即为 0），
     // 否则旧 model 在 CI 慢机上仍是 a-model，形成与实现无关的竞态。
     await waitFor(() => {
-      expect(Array.from(modelSelect().options).map((option) => option.value)).toEqual(["b-model"]);
+      expect(Array.from(modelSelect().options).map((option) => option.value)).toEqual([
+        "b-model",
+        "b-model2",
+      ]);
     });
     fireEvent.change(modelSelect(), { target: { value: "b-model" } });
     // 模型下拉同样只改本地待选：下拉显示用户选值，但零 POST。
@@ -180,7 +206,7 @@ describe("ZcodeProviderSelection", () => {
   it("availability_fields_do_not_disable_provider_options", async () => {
     install(session([providerA, disabledProviderC, unknownProviderB]));
     render(<ZcodeControlPanel sessionId={SID} />);
-    await waitFor(() => expect(screen.getByTestId("zcode-provider-select")).toBeVisible());
+    await openOptions();
     for (const id of ["b", "c"]) {
       const option = Array.from(providerSelect().options).find((item) => item.value === id);
       expect(option).toBeDefined();
@@ -192,14 +218,17 @@ describe("ZcodeProviderSelection", () => {
   it("unknown_provider_switch_posts_only_after_apply_without_confirmation", async () => {
     const posts = install(session([providerA, unknownProviderB]));
     render(<ZcodeControlPanel sessionId={SID} />);
-    await waitFor(() => expect(screen.getByTestId("zcode-provider-select")).toBeVisible());
-    // 同上：等初始投影（a / a-model）落定，避免 late effect 把 pendingProvider 清回 a。
+    await openOptions();
     await waitFor(() => expect(providerSelect().value).toBe("a"));
     await waitFor(() => expect(modelSelect().value).toBe("a-model"));
-    const apply = screen.getByTestId("zcode-selection-apply") as HTMLButtonElement;
+    const apply = screen.getByTestId("session-options-apply") as HTMLButtonElement;
 
     fireEvent.change(providerSelect(), { target: { value: "b" } });
     await waitFor(() => expect(posts).toHaveLength(0));
+    // provider 变更后的模型目录由草案联动刷新，等它落定再改模型。
+    await waitFor(() =>
+      expect(Array.from(modelSelect().options).map((option) => option.value)).toContain("b-model")
+    );
     fireEvent.change(modelSelect(), { target: { value: "b-model" } });
     expect(modelSelect().value).toBe("b-model");
     await waitFor(() => expect(apply).toBeEnabled());
@@ -225,11 +254,12 @@ describe("ZcodeProviderSelection", () => {
     // 按钮保持 disabled，点击是硬门，不得发出 selection。
     const posts = install();
     render(<ZcodeControlPanel sessionId={SID} />);
+    await openOptions();
     await waitFor(() => expect(providerSelect().value).toBe("a"));
     await waitFor(() => expect(modelSelect().value).toBe("a-model"));
-    const apply = screen.getByTestId("zcode-selection-apply") as HTMLButtonElement;
-    // 文案来自 mobile.zcodeControl.selectionApply（zh=确认修改），不是裸 testid 按钮。
-    expect(apply.textContent).toBe("确认修改");
+    const apply = screen.getByTestId("session-options-apply") as HTMLButtonElement;
+    // 文案来自 mobile.sessionOptions.apply，不是裸 testid 按钮。
+    expect(apply.textContent).toBe("应用");
     expect(apply).toBeDisabled();
     // 同值 change 不构成偏离：按钮保持禁用。
     fireEvent.change(modelSelect(), { target: { value: "a-model" } });
@@ -245,6 +275,7 @@ describe("ZcodeProviderSelection", () => {
     // 下拉保持用户待选值，不能被旧投影立刻拉回——这正是「显式生效时间点」的可见承诺。
     const posts = install();
     render(<ZcodeControlPanel sessionId={SID} />);
+    await openOptions();
     await waitFor(() => expect(providerSelect().value).toBe("a"));
     await waitFor(() => expect(modelSelect().value).toBe("a-model"));
     await waitFor(() =>
@@ -253,7 +284,7 @@ describe("ZcodeProviderSelection", () => {
         "high",
       ])
     );
-    const apply = screen.getByTestId("zcode-selection-apply") as HTMLButtonElement;
+    const apply = screen.getByTestId("session-options-apply") as HTMLButtonElement;
     expect(apply).toBeDisabled();
 
     // 档位 low → high：待选偏离，但确认前零 POST。

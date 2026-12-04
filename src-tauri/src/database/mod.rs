@@ -24,7 +24,7 @@ pub use dao::agent_tool::{
 };
 pub use dao::archive::{
     agent_type_from_tool_id, delete_archive, query_archive_all, register_sessions,
-    SessionArchiveRow,
+    ArchiveDeleteTarget, SessionArchiveRow,
 };
 pub use dao::base_snapshot::{
     destroy_base_snapshot, get_base_snapshot, save_base_snapshot, set_active_preset,

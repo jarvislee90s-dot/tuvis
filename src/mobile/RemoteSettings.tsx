@@ -1,17 +1,19 @@
 // T07：远程设置页（工作区内的独立页面层）。
 //
-// 规格依据 spec §3.3 / §11：手机设置用单列卡片；先放常用的日夜、内容字号与提示音，
-// 次级区只读展示桌面下发的皮肤摘要。两组标题旁明示写入范围：
-// - 外观与阅读 = 仅此浏览器（本地偏好记录）；
-// - 远程端皮肤 = 桌面下发（只读摘要，无「保存并下发」）。
+// 规格依据 spec §3.3 / §11.1（UI-1 起以 §11.1 为准）：网页／PWA 是远程皮肤唯一
+// 可编辑入口。卡片分两组，标题旁明示写入范围：
+// - 外观与阅读 = 仅此浏览器（主题/正文字号/界面大小/提示音，本地偏好记录）；
+// - 远程端皮肤 = 本页设置（四组皮肤控件，写按配对主机隔离的用户层）。
 //
 // 所有权边界：本页任何操作都不调用 Tauri invoke / 网络接口，不写桌面
-// remote_ui_config；只写 remote-preferences 中按配对 origin 隔离的记录。
+// remote_ui_config；皮肤只写 theme.ts 的用户层（不广播、不跨页同步），
+// 其它偏好只写 remote-preferences 中按配对主机隔离的记录。
 import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowLeft, Check } from "lucide-react";
 import i18n from "@/i18n";
 import {
-  REMOTE_FONT_SCALES,
+  REMOTE_TEXT_SIZES,
+  REMOTE_UI_SCALES,
   currentRemotePreferences,
   subscribeRemotePreferences,
   updateRemotePreferences,
@@ -19,37 +21,26 @@ import {
 } from "./remote-preferences";
 import { SKIN_SWATCHES } from "./skin-swatches";
 import {
+  ACCENT_NAME_KEYS,
+  DAY_SKINS,
+  DEFAULT_UI_CONFIG,
+  FONT_NAME_KEYS,
+  NIGHT_SKINS,
+  UI_ACCENTS,
+  UI_FONTS,
+  UI_RADII,
   applyTheme,
+  applyUserUiConfig,
+  clearUserUiConfig,
   currentUiConfig,
+  currentUiConfigClearFailed,
+  currentUiConfigIsUserSet,
   currentUiConfigRevision,
+  currentUiConfigSaveFailed,
   currentUiConfigSource,
   subscribeUiConfig,
-  type UiConfig,
   type UiConfigSource,
 } from "./theme";
-
-/** 无下发配置时的展示回退 = mobile.css 默认纸感对 / 标准 / 12px / 左侧彩檐 */
-const DEFAULT_UI_CONFIG: UiConfig = {
-  daySkin: "lpaper",
-  nightSkin: "npaper",
-  font: "std",
-  radius: 12,
-  accent: "edge",
-};
-
-const FONT_NAME_KEYS: Record<string, string> = {
-  std: "fontStd",
-  term: "fontTerm",
-  round: "fontRound",
-  serif: "fontSerif",
-};
-
-const ACCENT_NAME_KEYS: Record<string, string> = {
-  edge: "a_edge",
-  top: "a_top",
-  tint: "a_tint",
-  none: "a_none",
-};
 
 const SOURCE_KEYS: Record<UiConfigSource, string> = {
   host: "sourceHost",
@@ -108,6 +99,9 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
   useSyncExternalStore(subscribeUiConfig, currentUiConfigRevision, currentUiConfigRevision);
   const config = currentUiConfig() ?? DEFAULT_UI_CONFIG;
   const source = currentUiConfigSource();
+  const userSet = currentUiConfigIsUserSet();
+  const clearPending = currentUiConfigClearFailed();
+  const saveFailed = currentUiConfigSaveFailed();
 
   const daySwatch =
     SKIN_SWATCHES[config.daySkin as keyof typeof SKIN_SWATCHES] ?? SKIN_SWATCHES.lpaper;
@@ -151,6 +145,42 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
     );
   };
 
+  /** 皮肤组：复用 ui-tab，不另造样式体系；触屏 44px 由 ui-tab 全局媒体查询承担。
+   *  窄屏（390 及以下）标签在上、选项组占满剩余宽度并可换行——四字标签
+   *  （如「品牌点缀」）不得被右侧控件挤成竖排。 */
+  const skinGroup = <T extends string | number>(
+    labelKey: string,
+    options: readonly T[],
+    selected: T,
+    optionLabel: (value: T) => string,
+    testId: (value: T) => string,
+    onSelect: (value: T) => void
+  ) => (
+    <div className="flex flex-col gap-1.5 border-b border-[var(--stroke)] py-2.5 last:border-b-0">
+      <span className="block text-sm font-medium text-[var(--tx)]">
+        {i18n.t(`mobile.remoteSettings.${labelKey}`)}
+      </span>
+      <div
+        role="group"
+        aria-label={i18n.t(`mobile.remoteSettings.${labelKey}`)}
+        className="flex flex-wrap gap-0.5 self-start rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] p-0.5"
+      >
+        {options.map((value) => (
+          <button
+            key={String(value)}
+            type="button"
+            data-testid={testId(value)}
+            aria-pressed={selected === value}
+            onClick={() => onSelect(value)}
+            className="ui-tab"
+          >
+            {optionLabel(value)}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div
       data-testid="remote-settings-page"
@@ -173,7 +203,10 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
         <h1 className="mt-3 text-xl font-bold tracking-tight">
           {i18n.t("mobile.remoteSettings.title")}
         </h1>
-        <p className="mt-1 text-xs text-[var(--mut)]">{i18n.t("mobile.remoteSettings.intro")}</p>
+        <p className="mt-1 text-xs text-[var(--mut)]">
+          {i18n.t("mobile.remoteSettings.skinScope")} ·{" "}
+          {i18n.t("mobile.remoteSettings.appearanceScope")}
+        </p>
 
         {/* ① 仅此浏览器：日夜 / 内容字号 / 提示音（写入本地偏好记录） */}
         <Card
@@ -182,7 +215,9 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
         >
           <Row
             title={i18n.t("mobile.remoteSettings.theme")}
-            detail={i18n.t("mobile.remoteSettings.themeDetail")}
+            detail={`${i18n.t("mobile.remoteSettings.skinScope")} · ${i18n.t(
+              "mobile.remoteSettings.skinDayLabel"
+            )} / ${i18n.t("mobile.remoteSettings.skinNightLabel")}`}
           >
             <div
               role="group"
@@ -207,6 +242,8 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
               ))}
             </div>
           </Row>
+          {/* UI-2（2026-12-02）：正文字号用四档语义名（小／较小／标准／大），
+              只作用于阅读正文与行高；操作文字、图标与栏宽由下方「界面大小」管。 */}
           <Row
             title={i18n.t("mobile.remoteSettings.font")}
             detail={i18n.t("mobile.remoteSettings.fontDetail")}
@@ -216,18 +253,41 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
               aria-label={i18n.t("mobile.remoteSettings.font")}
               className="inline-flex rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] p-0.5"
             >
-              {REMOTE_FONT_SCALES.map((scale) => (
+              {REMOTE_TEXT_SIZES.map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  data-testid={`text-size-option-${size}`}
+                  aria-pressed={preferences.textSize === size}
+                  onClick={() => updateRemotePreferences({ textSize: size })}
+                  className="ui-tab"
+                >
+                  {i18n.t(`mobile.remoteSettings.textSizeOptions.${size}`)}
+                </button>
+              ))}
+            </div>
+          </Row>
+          {/* UI-2：界面大小（百分比）与正文字号是两套独立设置：只缩放操作文字、
+              图标、间距与控件外壳，不改变阅读字号，也不会二次乘正文倍率。 */}
+          <Row
+            title={i18n.t("mobile.remoteSettings.uiScale")}
+            detail={i18n.t("mobile.remoteSettings.uiScaleDetail")}
+          >
+            <div
+              role="group"
+              aria-label={i18n.t("mobile.remoteSettings.uiScale")}
+              className="inline-flex rounded-lg border border-[var(--control-edge)] bg-[var(--control-fill)] p-0.5"
+            >
+              {REMOTE_UI_SCALES.map((scale) => (
                 <button
                   key={scale}
                   type="button"
-                  data-testid={`font-option-${scale}`}
-                  aria-pressed={preferences.fontScale === scale}
-                  onClick={() => updateRemotePreferences({ fontScale: scale })}
+                  data-testid={`ui-scale-option-${scale}`}
+                  aria-pressed={preferences.uiScale === scale}
+                  onClick={() => updateRemotePreferences({ uiScale: scale })}
                   className="ui-tab"
                 >
-                  {i18n.t("mobile.remoteSettings.fontOption", {
-                    percent: Math.round(scale * 100),
-                  })}
+                  {i18n.t("mobile.remoteSettings.uiScaleOption", { percent: scale })}
                 </button>
               ))}
             </div>
@@ -276,32 +336,108 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
           </Row>
         </Card>
 
-        {/* ② 桌面下发：只读摘要（名称/色样/字体/圆角/点缀 + 来源） */}
+        {/* ② 远程端皮肤：网页/PWA 是唯一编辑入口（spec §11.1）。四组控件写
+            theme.ts 的用户层（按配对主机隔离、只作用于本页），不发广播、不写宿主。 */}
         <Card
           title={i18n.t("mobile.remoteSettings.hostTitle")}
-          scope={i18n.t("mobile.remoteSettings.hostScope")}
+          scope={i18n.t("mobile.remoteSettings.skinScope")}
         >
+          {/* 保存失败提示放在皮肤卡首行（预览旁）：900px 高视口打开设置即见，
+              无需滚动到卡片底部；按字段追踪，全部落盘后才消失。 */}
+          {saveFailed && (
+            <p
+              data-testid="skin-save-failed"
+              role="alert"
+              className="status-warn mt-1.5 text-[11px]"
+            >
+              {i18n.t("mobile.remoteSettings.skinSaveFailed")}
+            </p>
+          )}
           <p className="mt-1.5 text-[12px] text-[var(--mut)]">
             {i18n.t("mobile.remoteSettings.hostIntro")}
           </p>
+
           <div className="mt-2 grid grid-cols-2 gap-2">
             {skinSample("day")}
             {skinSample("night")}
           </div>
+
+          {skinGroup(
+            "skinDayLabel",
+            DAY_SKINS,
+            config.daySkin as (typeof DAY_SKINS)[number],
+            (key) => skinName(key),
+            (key) => `day-skin-option-${key}`,
+            (key) => applyUserUiConfig({ daySkin: key })
+          )}
+          {skinGroup(
+            "skinNightLabel",
+            NIGHT_SKINS,
+            config.nightSkin as (typeof NIGHT_SKINS)[number],
+            (key) => skinName(key),
+            (key) => `night-skin-option-${key}`,
+            (key) => applyUserUiConfig({ nightSkin: key })
+          )}
+          {skinGroup(
+            "skinFontLabel",
+            UI_FONTS,
+            config.font as (typeof UI_FONTS)[number],
+            (key) => i18n.t(`settings.remoteAppearance.${FONT_NAME_KEYS[key] ?? "fontStd"}`),
+            (key) => `skin-font-option-${key}`,
+            (key) => applyUserUiConfig({ font: key })
+          )}
+          {skinGroup(
+            "skinRadiusLabel",
+            UI_RADII,
+            config.radius as (typeof UI_RADII)[number],
+            (value) => i18n.t(`settings.remoteAppearance.r_${value}`),
+            (value) => `skin-radius-option-${value}`,
+            (value) => applyUserUiConfig({ radius: value })
+          )}
+          {skinGroup(
+            "skinAccentLabel",
+            UI_ACCENTS,
+            config.accent as (typeof UI_ACCENTS)[number],
+            (key) => i18n.t(`settings.remoteAppearance.${ACCENT_NAME_KEYS[key] ?? "a_edge"}`),
+            (key) => `skin-accent-option-${key}`,
+            (key) => applyUserUiConfig({ accent: key })
+          )}
+
           <p data-testid="host-appearance-summary" className="mt-2 text-xs text-[var(--tx)]">
             {summary}
           </p>
-          <p
-            data-testid="host-appearance-source"
-            role="status"
-            className="mt-1 text-[11px] text-[var(--mut)]"
-          >
-            {i18n.t("mobile.remoteSettings.hostSource", {
-              source: i18n.t(`mobile.remoteSettings.${SOURCE_KEYS[source]}`),
-            })}
-          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <p
+              data-testid="host-appearance-source"
+              role="status"
+              className="text-[11px] text-[var(--mut)]"
+            >
+              {i18n.t("mobile.remoteSettings.hostSource", {
+                source: i18n.t(`mobile.remoteSettings.${SOURCE_KEYS[source]}`),
+              })}
+            </p>
+            {userSet && (
+              <span
+                data-testid="skin-user-set"
+                className="rounded-md border border-[var(--control-edge)] bg-[var(--control-fill)] px-1.5 py-0.5 text-[11px] text-[var(--accent-label)]"
+              >
+                {i18n.t("mobile.remoteSettings.skinUserSet")}
+              </span>
+            )}
+            {(userSet || clearPending) && (
+              <button
+                type="button"
+                data-testid="skin-restore-host"
+                data-clear-pending={clearPending ? "true" : "false"}
+                onClick={() => clearUserUiConfig()}
+                className="ui-button"
+              >
+                {i18n.t("mobile.remoteSettings.skinRestoreHost")}
+              </button>
+            )}
+          </div>
           <p className="mt-1 text-[11px] text-[var(--mut)]">
-            {i18n.t("mobile.remoteSettings.hostReadonly")}
+            {i18n.t("mobile.remoteSettings.skinLocalNote")}
           </p>
         </Card>
       </div>

@@ -971,6 +971,8 @@ fn e2e_engine_matrix_long() {
 // Test 3 —— HTTP 全链闭环：真 HTTP → 路由 → 队列 → 引擎 → 确认 → 审计
 // ============================================================
 
+const M9R_HOST_ID: &str = "m9r-e2e-host";
+
 #[tokio::test]
 #[ignore = "实机显式跑：真 claude TUI 会话 + 真 HTTP 服务器全链闭环"]
 async fn e2e_http_full_chain() {
@@ -1068,14 +1070,18 @@ async fn e2e_http_full_chain() {
         // 路径，注空桩。本文件 #![cfg(windows)]——macOS 开发机上编译为空，漏补会在
         // Windows 测试构建上 E0063 missing fields（评审 Critical，2026-09-20）
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         // 真 confirm_probe（生产同源装配：读路径 + 尾戳 user 侧命中）
         confirm_probe: Arc::new(|tool: &str, s: &str, stamp: &str| -> bool {
             read_session_messages(tool, s, PROBE_LIMIT)
                 .map(|pg| stamp_hit_in_page(&pg, stamp))
                 .unwrap_or(false)
         }),
-        host_source: Box::new(|| serde_json::Value::Null),
+        host_source: Box::new(
+            || serde_json::json!({ "host": { "hostId": M9R_HOST_ID, "name": "m9r-e2e-host" } }),
+        ),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -1172,7 +1178,12 @@ async fn e2e_http_full_chain() {
         "M9R-E2E3 HTTP full-chain probe; run={run_id}; TAIL-{:04}",
         std::process::id() % 10000
     );
-    let body = serde_json::json!({ "sessionId": sid, "text": text });
+    let body = serde_json::json!({
+        "sessionId": sid,
+        "text": text,
+        "expectedHostId": M9R_HOST_ID,
+        "agentType": "claude"
+    });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()

@@ -1101,6 +1101,12 @@ impl PartsBackend {
         })
     }
 
+    /// **C-2 测试访问器**：生产 bridge 句柄（与事件泵共用同一实例）。
+    #[cfg(test)]
+    pub(crate) fn bridge_handle(&self) -> Arc<BridgeManager> {
+        self.bridge.clone()
+    }
+
     fn advance_projection(&self) -> u64 {
         self.projection_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -2188,6 +2194,18 @@ impl super::local_queue::service::QueueRuntimeGate for ZcodeHub {
     }
 }
 
+/// 一次已构造发送的写资格模式（自动排水 / 插队两路共用同一实现）。
+///
+/// 两路只在「是否追加持久资格复核 + 官方队列 CAS」与截止时间上不同；收进一个
+/// 私有入参结构，避免共用实现退化成 8 个位置参数。
+struct QueueSendMode {
+    /// `(停止已确认, 插队截止时间)`；自动/手动路径无截止时间。
+    send_state: (bool, Option<tokio::time::Instant>),
+    /// 本调用来自本地队列自动排水：追加 `dispatch_predecessor_released` 与
+    /// 「官方队列已知、完整且为空」的期待值捕获。
+    auto_dispatch: bool,
+}
+
 impl ZcodeHub {
     fn queue_runtime_check(&self, ctx: &ActionContext) -> ZResult<()> {
         use super::local_queue::service::QueueRuntimeGate;
@@ -2420,8 +2438,22 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        self.queue_send_prepared_with_expectation(ctx, target, body, held, None, (false, None))
-            .await
+        // **D23：自动接力也必须带齐首次接纳资格**——本地认领 + 队首原前序放行
+        // 证据 + 官方队列预期 + 当前输入就绪（后者由命令层/writer 的
+        // `requires_idle_input` 复核）。这里只把「本次动作要不要按空闲直发结算」
+        // 打开：任何一条不成立都按**确证零写**返回，本地项回队列并如实暂停。
+        self.queue_send_prepared_with_expectation(
+            ctx,
+            target,
+            body,
+            held,
+            None,
+            QueueSendMode {
+                send_state: (false, None),
+                auto_dispatch: true,
+            },
+        )
+        .await
     }
     /// 插队发送：手动/自动排水契约不变，额外把动作前已核验的官方队列身份带进
     /// `execute_prepared_send`，由命令层在 reserve/发送信封前对命令层新鲜视图复核。
@@ -2443,10 +2475,25 @@ impl ZcodeHub {
             body,
             held,
             Some(expected_queue),
-            (stop_confirmed, Some(deadline)),
+            QueueSendMode {
+                send_state: (stop_confirmed, Some(deadline)),
+                auto_dispatch: false,
+            },
         )
         .await
     }
+    /// `mode.auto_dispatch`：本调用来自本地队列自动排水（不是用户插队/手动停止）。
+    ///
+    /// 为 `true` 时在**任何写帧之前**追加两道只读复核，并把官方队列身份交给
+    /// 命令层与 writer：
+    /// 1. 本地认领（`dispatching` + 本次 action/device）与队首原前序证据必须仍按
+    ///    原回合释放（`SqlLocalQueueStore::dispatch_predecessor_released`）；
+    /// 2. 从 Hub 已发布的当前视图捕获「官方队列已知、完整且为空」的期待值；队列
+    ///    未知/残损/非空一律零写（`PriorityQueueExpectation::matches` 在命令层与
+    ///    actor 写帧前各复核一次）。
+    ///
+    /// 传 `Some(expectation)` 同时让命令层把 `requires_idle_input: true` 写进
+    /// writer 守卫：首次接纳前若出现未决审批/问答卡或活动回合，帧不会进 socket。
     async fn queue_send_prepared_with_expectation(
         &self,
         ctx: &ActionContext,
@@ -2454,9 +2501,9 @@ impl ZcodeHub {
         body: &super::command::PreparedSend,
         held: Option<&super::types::HeldQueueChoice>,
         expected_queue: Option<&super::local_queue::types::PriorityQueueExpectation>,
-        send_state: (bool, Option<tokio::time::Instant>),
+        mode: QueueSendMode,
     ) -> super::command::PreparedResult<ActionReceipt> {
-        let (stop_already_confirmed, deadline) = send_state;
+        let (stop_already_confirmed, deadline) = mode.send_state;
         self.queue_runtime_check(ctx)?;
         let generation = self.control_generation()?;
         if generation != target.generation {
@@ -2486,6 +2533,16 @@ impl ZcodeHub {
             return Err(ZcodeError::of(codes::NO_SESSION).into());
         }
         let store = super::local_queue::store::SqlLocalQueueStore::new(self.store.clone());
+        // **D23 自动接力：首次写前的持久资格复核。**
+        //
+        // 只读、零写：认领仍是本次 action/device，且队首原前序已按原回合释放；
+        // 任何一条不成立都按确证零写返回（服务层把本地项放回 queued 并如实暂停）。
+        // 插队/手动路径（`mode.auto_dispatch == false`）不经过这里，契约不变。
+        if mode.auto_dispatch
+            && !store.dispatch_predecessor_released(&key, &ctx.device_id, &ctx.action_id)?
+        {
+            return Err(ZcodeError::of(codes::NOT_READY).into());
+        }
         if !store.dispatch_attachments_valid(
             &key,
             &ctx.device_id,
@@ -2494,6 +2551,37 @@ impl ZcodeHub {
         )? {
             return Err(ZcodeError::of(codes::ATTACHMENT_MISSING).into());
         }
+        // 官方队列期待值：自动排水只允许在「宿主已宣告队列、投影完整、队列为空」
+        // 时写出；未知/残损/非空都不算空闲。捕获的是本会话已发布的当前视图，
+        // 命令层与 writer 会各自用刷新后的视图再核一次（CAS 语义）。
+        let auto_expectation = if mode.auto_dispatch {
+            let captured = {
+                let inner = self.lock();
+                inner
+                    .tracked_sessions
+                    .get(&key.session_id)
+                    .filter(|view| {
+                        view.generation == inner.generation
+                            && view.session_id == key.session_id
+                            && view.ready
+                            && view.queue.decision_grade()
+                    })
+                    .map(|view| {
+                        super::local_queue::types::PriorityQueueExpectation::capture(view, None)
+                    })
+            };
+            let Some(captured) = captured else {
+                return Err(ZcodeError::of(codes::NOT_READY).into());
+            };
+            Some(captured)
+        } else {
+            None
+        };
+        let expected_queue = match (expected_queue, auto_expectation.as_ref()) {
+            (Some(priority), _) => Some(priority),
+            (None, Some(auto)) => Some(auto),
+            (None, None) => None,
+        };
         self.backend
             .execute_prepared(
                 ctx,
@@ -5435,6 +5523,9 @@ mod tests {
     async fn queue_host_sends_frozen_body_once_and_rejects_stale_target() {
         use crate::services::zcode_control::local_queue::host::QueueHostPort;
         let fake = Arc::new(FakeBackend::default());
+        // D23：自动排水要求宿主已宣告的官方队列完整且为空（期待值由当前发布视图
+        // 捕获）；未宣告队列不得按「空闲」写出。
+        fake.queue_ready.store(true, Ordering::SeqCst);
         let hub = paired_hub(fake.clone()).await;
         enable_queue_test_device(&hub);
         let key = TargetKey {
@@ -5452,12 +5543,77 @@ mod tests {
                 .is_err()
         );
         assert!(fake.prepared_texts.lock().unwrap().is_empty());
-        hub.store.with(|c| c.execute("INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,draft,state,dispatch_action_id) VALUES ('synthetic-request','synthetic-item','hash','synthetic-device','sess_synthetic0000','Synthetic','/synthetic/workspace','frozen',1,1,?1,'dispatching','ok')", [r#"{"text":"synthetic","attachments":[]}"#]).unwrap());
+        // 认领行必须带**已证无前序**的持久证据；旧账缺列（NULL）在新纪律下按
+        // 未证处理，不会因为一次领取就变成可派。
+        hub.store.with(|c| c.execute("INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,draft,state,dispatch_action_id,predecessor_evidence) VALUES ('synthetic-request','synthetic-item','hash','synthetic-device','sess_synthetic0000','Synthetic','/synthetic/workspace','frozen',1,1,?1,'dispatching','ok','none')", [r#"{"text":"synthetic","attachments":[]}"#]).unwrap());
         QueueHostPort::send_prepared(hub.as_ref(), &ctx("ok"), &bound.target, &body, None)
             .await
             .unwrap();
         assert_eq!(*fake.prepared_texts.lock().unwrap(), vec!["frozen"]);
         assert_eq!(fake.execute_calls.load(Ordering::SeqCst), 0);
+    }
+    /// D23：自动排水缺少**队首原前序放行证据**时，生产 writer 前即确证零写
+    /// （`execute_prepared` 不会被调用；本地项由服务层放回 queued）。
+    #[tokio::test]
+    async fn queue_host_auto_dispatch_without_predecessor_release_never_reaches_sender() {
+        use crate::services::zcode_control::local_queue::host::QueueHostPort;
+        let fake = Arc::new(FakeBackend::default());
+        fake.queue_ready.store(true, Ordering::SeqCst);
+        let hub = paired_hub(fake.clone()).await;
+        enable_queue_test_device(&hub);
+        let key = TargetKey {
+            session_id: "sess_synthetic0000".into(),
+        };
+        let bound = QueueHostPort::read(hub.as_ref(), &key, Duration::ZERO)
+            .await
+            .unwrap();
+        let body = super::super::command::PreparedSend::from_stored("frozen".into()).unwrap();
+        for (case, marker) in [
+            ("legacy-null", None),
+            ("legacy-deferred", Some("deferred")),
+            ("idle-observed", Some("idle_observed")),
+            ("unattributed", Some("unknown:unattributed_active")),
+            ("no-snapshot", Some("unknown:no_trusted_snapshot")),
+            ("actual-without-terminal", Some("actual:A-input")),
+        ] {
+            hub.store.with(|c| {
+                c.execute("DELETE FROM zcode_send_queue", []).unwrap();
+                c.execute("DELETE FROM zcode_queue_state", []).unwrap();
+                c.execute("INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,draft,state,dispatch_action_id,predecessor_evidence) VALUES (?1,?1,'hash','synthetic-device','sess_synthetic0000','Synthetic','/synthetic/workspace','frozen',1,1,?2,'dispatching',?1,?3)", rusqlite::params![format!("case-{case}"), r#"{"text":"synthetic","attachments":[]}"#, marker]).unwrap();
+            });
+            let ctx = ActionContext {
+                action_id: format!("case-{case}"),
+                device_id: "synthetic-device".into(),
+                device_name: "Synthetic".into(),
+            };
+            let result =
+                QueueHostPort::send_prepared(hub.as_ref(), &ctx, &bound.target, &body, None).await;
+            assert!(result.is_err(), "{case}: 未释放的前序必须零写");
+            assert!(
+                fake.prepared_texts.lock().unwrap().is_empty(),
+                "{case}: 不得到达命令层/writer"
+            );
+        }
+        // 正例：同一行改为已释放证据后，健康路径恰好一次。
+        hub.store.with(|c| {
+            c.execute("DELETE FROM zcode_send_queue", []).unwrap();
+            c.execute("DELETE FROM zcode_queue_state", []).unwrap();
+            c.execute("INSERT INTO zcode_send_queue(request_id,item_id,payload_hash,device_id,session_id,device_name,workspace_path,prepared,receipt_queue_version,receipt_position,draft,state,dispatch_action_id,predecessor_evidence) VALUES ('released','released','hash','synthetic-device','sess_synthetic0000','Synthetic','/synthetic/workspace','frozen',1,1,?1,'dispatching','released','none')", [r#"{"text":"synthetic","attachments":[]}"#]).unwrap();
+        });
+        QueueHostPort::send_prepared(
+            hub.as_ref(),
+            &ActionContext {
+                action_id: "released".into(),
+                device_id: "synthetic-device".into(),
+                device_name: "Synthetic".into(),
+            },
+            &bound.target,
+            &body,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*fake.prepared_texts.lock().unwrap(), vec!["frozen"]);
     }
     #[tokio::test]
     async fn queue_host_rejects_backend_revision_older_than_published_view() {

@@ -178,6 +178,18 @@ describe("mobile theme：mobile.html 内联脚本与 mobile.css 策略一致性"
   const html = readFileSync(resolve(__dirname, "../../mobile.html"), "utf8");
   const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
 
+  it("manifest 链接在 /m 和 /m/ 入口均解析到移动端 manifest", () => {
+    const manifest = html.match(/<link\b[^>]*\brel=["']manifest["'][^>]*>/i)?.[0];
+    const href = manifest?.match(/\bhref=["']([^"']+)["']/i)?.[1];
+    expect(href).toBeDefined();
+    const builtHref = href!.replaceAll("%BASE_URL%", "/m/");
+    const paths = ["/m", "/m/"].map(
+      (entry) => new URL(builtHref, `https://example.test${entry}`).pathname
+    );
+    expect(paths).toEqual(["/m/manifest.json", "/m/manifest.json"]);
+    expect(href).toBe("%BASE_URL%manifest.json");
+  });
+
   it("b6_next_primary_colors_are_defined_in_both_mobile_themes", () => {
     for (const rule of [/^:root\s*\{([^}]*)\}/m, /^\.dark\s*\{([^}]*)\}/m]) {
       const declarations = css.match(rule)?.[1] ?? "";

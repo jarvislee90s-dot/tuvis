@@ -4,11 +4,14 @@ import SessionDetail from "@/mobile/SessionDetail";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
 import { MockIntersectionObserver } from "./intersectionObserverMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 
 it("引用消息存在但文件节点缺失时不显示定位命中", async () => {
   MockEventSource.reset();
   MockIntersectionObserver.install();
   vi.stubGlobal("EventSource", MockEventSource);
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
+  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
   const path = "/tmp/proj/notes.md";
   const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
   vi.stubGlobal(
@@ -111,4 +114,5 @@ it("引用消息存在但文件节点缺失时不显示定位命中", async () =
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });

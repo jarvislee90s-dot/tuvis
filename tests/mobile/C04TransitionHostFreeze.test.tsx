@@ -177,6 +177,12 @@ async function settle(ms = 0) {
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
   });
+  // IDB 事务走真实 setImmediate（未 fake）：让保存回执/派生缓存落地。
+  await act(async () => {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  });
 }
 
 /** 分步推进直到条件成立；用于等待补发复核等由生产逻辑决定时序的请求。 */
@@ -188,7 +194,31 @@ async function advanceUntil(predicate: () => boolean, maxMs: number, stepMs = 10
   expect(predicate()).toBe(true);
 }
 
-beforeEach(() => {
+/** T08：偏好权威在 IndexedDB；每个用例前清空 protocol 仓。 */
+async function clearBoardPreferencesIdb(): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("tuvis-board-prefs", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("protocol")) {
+        request.result.createObjectStore("protocol");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction("protocol", "readwrite");
+    transaction.objectStore("protocol").clear();
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+beforeEach(async () => {
+  await clearBoardPreferencesIdb();
   localStorage.clear();
   resetFirstSeenHostCacheForTests();
   resetPairingEpochForTests();
@@ -198,7 +228,9 @@ beforeEach(() => {
   MockEventSource.setFixtureHostId(null);
   installMatchMedia();
   vi.spyOn(window, "confirm").mockReturnValue(true);
-  vi.useFakeTimers();
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+  });
 });
 
 afterEach(() => {
@@ -263,7 +295,7 @@ describe("C04 transition 的主机冻结门", () => {
 
     fireEvent.click(screen.getByTestId("board-sort-project"));
     await settle();
-    expect(localStorage.getItem(boardPreferencesStorageKey(HOST_A))).not.toBeNull();
+    expect(localStorage.getItem(`${boardPreferencesStorageKey(HOST_A)}:idb-cache`)).not.toBeNull();
 
     fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
     await settle();
@@ -339,7 +371,7 @@ describe("C04 transition 的主机冻结门", () => {
     // 确认 B 后恢复写：偏好落 B 槽位，归档请求带 B 的 expectedHostId。
     fireEvent.click(screen.getByTestId("board-sort-project"));
     await settle();
-    expect(localStorage.getItem(boardPreferencesStorageKey(HOST_B))).not.toBeNull();
+    expect(localStorage.getItem(`${boardPreferencesStorageKey(HOST_B)}:idb-cache`)).not.toBeNull();
     expect(localStorage.getItem(boardPreferencesStorageKey(HOST_A))).toBeNull();
 
     fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));

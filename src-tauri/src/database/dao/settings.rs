@@ -86,6 +86,40 @@ pub(crate) fn set_setting_conn(conn: &Connection, key: &str, value: &str) {
     let _ = try_set_setting_conn(conn, key, value);
 }
 
+/// **首次插入唯一**（C05/C-7）：键已存在时**不覆盖**原值，返回 `Ok(false)`。
+///
+/// 用于「原请求账本」这类一旦落库就代表外部副作用已受理的记录：读取失败被误当
+/// 缺行时，`INSERT OR REPLACE` 会覆盖重建并再次预留原 ID / 重发首条消息。本函数
+/// 提供 `ON CONFLICT(key) DO NOTHING` 语义，冲突方必须回读原记录而不是覆盖。
+/// 单条语句自身即原子；需要「插入 + 冲突回读」一次完成时在同一个连接闭包内调用。
+pub(crate) fn try_insert_setting_conn(
+    conn: &Connection,
+    key: &str,
+    value: &str,
+) -> rusqlite::Result<bool> {
+    let inserted = conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+        params![key, value],
+    )?;
+    Ok(inserted == 1)
+}
+
+/// **仅更新既有行**（C05/C-7）：键不存在时**不插入**，返回 `Ok(false)`。
+///
+/// 与 [`try_insert_setting_conn`] 配对：首次写入走唯一插入，后续相位/终态推进只
+/// 更新已存在的原记录。值为空也照写（不把缺行与空值混为一谈）。
+pub(crate) fn try_update_setting_conn(
+    conn: &Connection,
+    key: &str,
+    value: &str,
+) -> rusqlite::Result<bool> {
+    let updated = conn.execute(
+        "UPDATE settings SET value = ?2 WHERE key = ?1",
+        params![key, value],
+    )?;
+    Ok(updated == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +194,67 @@ mod tests {
         assert_eq!(
             try_get_setting_conn(&conn, marker_key).unwrap().as_deref(),
             Some("false")
+        );
+    }
+
+    /// **C05/C-7**：首次插入唯一——已存在的键绝不被覆盖（原请求记录一旦落库就
+    /// 代表外部副作用已受理，覆盖重建等于允许重复起窗/重发首句）。
+    #[test]
+    fn unique_insert_never_overwrites_existing_value() {
+        let conn = mem();
+        assert!(
+            try_insert_setting_conn(&conn, "remote.create_request.req-1", "first").unwrap(),
+            "缺键时首次插入必须成功"
+        );
+        assert_eq!(
+            try_get_setting_conn(&conn, "remote.create_request.req-1")
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        assert!(
+            !try_insert_setting_conn(&conn, "remote.create_request.req-1", "second").unwrap(),
+            "已存在时唯一插入必须报告未写入"
+        );
+        assert_eq!(
+            try_get_setting_conn(&conn, "remote.create_request.req-1")
+                .unwrap()
+                .as_deref(),
+            Some("first"),
+            "冲突时原值必须保留（禁止 INSERT OR REPLACE 覆盖）"
+        );
+        // 无 settings 表：唯一插入必须报错，不得伪装成功。
+        assert!(
+            try_insert_setting_conn(
+                &Connection::open_in_memory().unwrap(),
+                "remote.create_request.req-1",
+                "x"
+            )
+            .is_err(),
+            "无表时写入必须报错"
+        );
+    }
+
+    /// **C05/C-7**：仅更新既有行——缺键时不插入（相位推进不得凭空造出记录）。
+    #[test]
+    fn update_only_never_creates_missing_row() {
+        let conn = mem();
+        assert!(
+            !try_update_setting_conn(&conn, "remote.create_request.req-2", "value").unwrap(),
+            "缺键时仅更新必须报告未写入"
+        );
+        assert_eq!(
+            try_get_setting_conn(&conn, "remote.create_request.req-2").unwrap(),
+            None,
+            "仅更新不得造出新行"
+        );
+        set_setting_conn(&conn, "remote.create_request.req-2", "old");
+        assert!(try_update_setting_conn(&conn, "remote.create_request.req-2", "new").unwrap());
+        assert_eq!(
+            try_get_setting_conn(&conn, "remote.create_request.req-2")
+                .unwrap()
+                .as_deref(),
+            Some("new")
         );
     }
 }

@@ -59,9 +59,10 @@ use super::codec::{
 use super::projection::{Projection, CONVERSATION_TOPIC_PREFIX};
 use super::selection::parse_selection_view;
 use super::types::{
-    codes, BoundTarget, CommandPort, HostBuildProbe, HostEvidence, PendingKind, PendingPort,
-    PendingView, RelaySink, SelectionPort, SelectionView, SessionView, StopPort, TargetKey,
-    ZResult, ZcodeError, PROTOCOL_CLIENT_ID,
+    codes, AcceptWriteFn, BoundTarget, CommandPort, HostBuildProbe, HostEvidence, PendingKind,
+    PendingPort, PendingView, QualificationOutcome, RelaySink, SelectionPort, SelectionView,
+    SessionView, StopPort, TargetKey, WriteQualification, WriteReceipt, ZResult, ZcodeError,
+    PROTOCOL_CLIENT_ID,
 };
 
 /// agent 服务 channel（`channels.ts:114`）。
@@ -300,6 +301,11 @@ struct RpcGuard {
     /// **C01**：操作级最终写前资格（stop 目标回合 / send 空闲输入面）。命令层
     /// 复核与真正写帧之间，回合/交互可能漂移而队列不变——必须由 writer 再核。
     eligibility: super::types::WriteEligibility,
+    /// **C-2**：本次调用发起时的失效请求代次（`invalidate()` 取锁前先 +1）。
+    ///
+    /// 首次接纳提交的最后一步复核它：调用开始之后到达的失效请求（即使正阻塞
+    /// 在桥状态锁上、状态尚未清）也必须拒绝本帧。
+    invalidate_epoch: u64,
 }
 
 /// 每桥出站计数（actor 独占；`seq`/`messageSeq` 从 1 起）。
@@ -346,7 +352,7 @@ fn guard_permits_write(inner: &Inner, guard: &RpcGuard) -> bool {
     if view.generation != guard.generation {
         return false;
     }
-    if !inner.index_confirms_target(&entry.target) {
+    if !inner.index_grants_write(&entry.target) {
         return false;
     }
     if let Some(expected) = guard.queue_expectation.as_ref() {
@@ -903,9 +909,12 @@ impl WorkspaceCache {
 
     /// 当前可证的窗口行：全部「确认视图」的行并集。
     ///
-    /// 并集是唯一性判定的正确方向——任一视图报告的目标都必须参与判重，不能被
+    /// 并集是**枚举输出**的正确方向——任一视图报告的目标都必须参与判重，不能被
     /// 另一视图的旧快照遮蔽。删除由各视图自己的 deltas/新快照推进：协议上窗口级
     /// 索引的同一变更会投递到每个订阅，因此并集不会残留已删除行。
+    ///
+    /// **注意（C-4）**：并集只用于枚举/诊断，**不得**单独授予写权——外桥的陈旧行
+    /// 可能回填所属桥已删除的目标。写资格的当代性证明见 [`Self::confirmed_row`]。
     fn all_rows(&self) -> Vec<TaskRow> {
         let mut rows: std::collections::BTreeSet<TaskRow> = std::collections::BTreeSet::new();
         for view in self.confirming_views() {
@@ -914,14 +923,90 @@ impl WorkspaceCache {
         rows.into_iter().collect()
     }
 
+    /// 视图能否代表其范围做**当代**确认（完整快照、未耗尽、未被拒收）。
+    fn bridge_confirms(bridge: &EnumBridge) -> bool {
+        bridge.snapshot_seen && !bridge.retired_controller_exhausted && !bridge.controller_invalid
+    }
+
+    /// 目标 workspace 对应的**所属枚举桥**（按当代 listing 的候选 key 查）。
+    fn own_bridge(&self, workspace_path: &str) -> Option<&EnumBridge> {
+        self.candidate_workspaces()
+            .into_iter()
+            .find(|(_, path, _)| path == workspace_path)
+            .and_then(|(key, _, _)| self.enum_bridges.get(&key))
+    }
+
+    /// 同一**完整地址**（路径 + taskId + 来源 + 远端会话；身份不参与）。
+    ///
+    /// 删除与唯一性必须按完整地址判定：同一 taskId 的不同来源是合法歧义，
+    /// 不能因为路径相同就折叠成一行。
+    fn same_address(left: &TaskRow, right: &TaskRow) -> bool {
+        left.workspace_path == right.workspace_path
+            && left.task_id == right.task_id
+            && left.source_server_id == right.source_server_id
+            && left.remote_session_id == right.remote_session_id
+    }
+
+    /// workspace 身份按「通配兼容」比较：显式身份与省略身份可视为同一行。
+    fn identity_compatible(left: &TaskRow, right: &TaskRow) -> bool {
+        match (
+            left.workspace_identity.as_deref(),
+            right.workspace_identity.as_deref(),
+        ) {
+            (None, _) | (_, None) => true,
+            (Some(a), Some(b)) => a == b,
+        }
+    }
+
+    /// 唯一性判定的目标行：**只能**由所属桥的当代完整视图授予写权。
+    ///
+    /// C-4 的两条纪律：
+    /// 1. **所属桥当代性**：命中行必须出现在「其 workspace_path 对应的枚举桥」的
+    ///    当前 `view_rows` 中，且该桥仍是确认视图。外桥仍报的旧行不能授予写权
+    ///    ——所属桥已用新快照删除该目标时，外桥的陈旧并集不得把它复活。
+    /// 2. **冲突范围当代覆盖**：所有可能冲突范围都必须有当代证据——确认视图的
+    ///    行并集参与判重；耗尽/被拒收桥的**当代残存视图**与隔离行参与保守阻断。
+    ///    历史路径不重叠**不能**作为互斥证明（只能用于保守阻断，绝不能授予写权）；
+    ///    耗尽桥的空列表也不能证明不存在重复。
     fn confirmed_row(&self, session_id: &str) -> ZResult<TaskRow> {
         if !self.rows_ready() {
             return Err(ZcodeError::of(codes::NOT_READY));
         }
-        let rows = self.all_rows();
-        let mut matches = rows.into_iter().filter(|row| row.task_id == session_id);
-        let row = matches.next().ok_or_else(|| {
-            ZcodeError::of(
+        // ① 候选行只来自确认视图（并集里可能含外桥旧行，下一步单独核所属桥）。
+        let mut merged: Vec<TaskRow> = Vec::new();
+        for view in self.confirming_views() {
+            for row in view
+                .view_rows
+                .iter()
+                .filter(|row| row.task_id == session_id)
+            {
+                match merged
+                    .iter_mut()
+                    .find(|known| Self::same_address(known, row))
+                {
+                    Some(known) => {
+                        // 同一完整地址在不同视图里出现：身份必须兼容，显式覆盖通配。
+                        if !Self::identity_compatible(known, row) {
+                            return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+                        }
+                        if known.workspace_identity.is_none() && row.workspace_identity.is_some() {
+                            known.workspace_identity = row.workspace_identity.clone();
+                        }
+                    }
+                    None => merged.push(row.clone()),
+                }
+            }
+        }
+        if merged.len() > 1 {
+            // 多个**不同完整地址**共用同一 taskId：唯一性不可证。
+            return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+        }
+        // 记录并集观测到的显式身份：外桥可能只带通配身份，所属桥也可能如此。
+        let merged_identity = merged
+            .iter()
+            .find_map(|item| item.workspace_identity.clone());
+        let Some(mut row) = merged.pop() else {
+            return Err(ZcodeError::of(
                 if self.has_exhausted_controller()
                     || self
                         .quarantined_rows
@@ -932,42 +1017,83 @@ impl WorkspaceCache {
                 } else {
                     codes::NO_SESSION
                 },
-            )
-        })?;
-        if matches.next().is_some()
-            || self.quarantined_rows.values().any(|q| {
-                q.row.task_id == session_id
-                    && (q.row.workspace_path != row.workspace_path
-                        || q.row.source_server_id != row.source_server_id
-                        || q.row.remote_session_id != row.remote_session_id)
-            })
+            ));
+        };
+        // ② 所属桥当代性：该行必须确在所属桥的当前完整视图中。
+        let own = self
+            .own_bridge(&row.workspace_path)
+            .filter(|bridge| Self::bridge_confirms(bridge))
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        let verified = own
+            .view_rows
+            .iter()
+            .find(|item| Self::same_address(item, &row) && Self::identity_compatible(item, &row))
+            .cloned()
+            .ok_or_else(|| ZcodeError::of(codes::NOT_READY))?;
+        row = verified;
+        if row.workspace_identity.is_none() {
+            row.workspace_identity = merged_identity;
+        }
+        // ③ 冲突范围：确认视图并集参与判重（不同完整地址 = 歧义）。
+        for view in self.confirming_views() {
+            for item in view
+                .view_rows
+                .iter()
+                .filter(|item| item.task_id == session_id)
+            {
+                if !Self::same_address(item, &row) || !Self::identity_compatible(item, &row) {
+                    return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+                }
+            }
+        }
+        // ④ 未确认桥（`rows_ready` 之后只剩耗尽桥）的当代残存视图与隔离行：
+        //    任何同名任务的出现都意味着一个不可信视图报告过该会话——不同地址 = 歧义，
+        //    同地址也不能证明当前仍唯一（保守 NOT_READY）。空列表不授予写权。
+        for (key, _, _) in self.candidate_workspaces() {
+            let Some(bridge) = self.enum_bridges.get(&key) else {
+                continue;
+            };
+            if Self::bridge_confirms(bridge) {
+                continue;
+            }
+            let mentions_target = bridge
+                .view_rows
+                .iter()
+                .any(|item| item.task_id == session_id);
+            for item in bridge
+                .view_rows
+                .iter()
+                .filter(|item| item.task_id == session_id)
+            {
+                if !Self::same_address(item, &row) || !Self::identity_compatible(item, &row) {
+                    return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+                }
+            }
+            // 耗尽桥：历史路径证据只允许用于**保守阻断**，绝不能用于授予写权。
+            // 目标路径属于该桥曾报告的路径集时，该桥可能隐藏同路径的重复目标。
+            if bridge.retired_controller_exhausted
+                && (bridge.seen_workspace_paths_overflow
+                    || bridge.seen_workspace_paths.contains(&row.workspace_path)
+                    || bridge.workspace_path == row.workspace_path)
+            {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
+            if mentions_target {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            }
+        }
+        for quarantined in self
+            .quarantined_rows
+            .values()
+            .filter(|q| q.row.task_id == session_id)
         {
-            return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
-        }
-        let own_bridge_ready = self.candidate_workspaces().iter().any(|(key, path, _)| {
-            *path == row.workspace_path
-                && self.enum_bridges.get(key).is_some_and(|bridge| {
-                    bridge.snapshot_seen
-                        && !bridge.controller_invalid
-                        && !bridge.retired_controller_exhausted
-                })
-        });
-        if !own_bridge_ready {
-            return Err(ZcodeError::of(codes::NOT_READY));
-        }
-        if self.candidate_workspaces().iter().any(|(key, _, _)| {
-            self.enum_bridges.get(key).is_some_and(|bridge| {
-                bridge.retired_controller_exhausted
-                    && (bridge.seen_workspace_paths_overflow
-                        || bridge.seen_workspace_paths.contains(&row.workspace_path)
-                        || self.confirming_views().iter().any(|view| {
-                            view.view_rows
-                                .iter()
-                                .any(|item| item.workspace_path == bridge.workspace_path)
-                        }))
-            })
-        }) {
-            return Err(ZcodeError::of(codes::NOT_READY));
+            // 隔离行只证明「曾有一个不可信视图报告过该 taskId」：同地址不构成重复
+            // （所属桥当代视图已确认该行），不同完整地址才是无法排除的重复目标。
+            if !Self::same_address(&quarantined.row, &row)
+                || !Self::identity_compatible(&quarantined.row, &row)
+            {
+                return Err(ZcodeError::of(codes::TARGET_AMBIGUOUS));
+            }
         }
         if row.source_server_id.is_some() || row.remote_session_id.is_some() {
             return Err(ZcodeError::of(codes::NOT_READY));
@@ -982,6 +1108,30 @@ impl WorkspaceCache {
             .as_ref()
             .is_some_and(|identity| entry.workspace_identity.as_ref() != Some(identity))
         {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        }
+        Ok(row)
+    }
+
+    /// **C-4（写资格）**：在只读 [`Self::confirmed_row`] 之上追加「当前覆盖」证明。
+    ///
+    /// 只读枚举（bind/列表/GET）与写资格**分离**：
+    /// - 只读：耗尽桥残存视图为空、历史路径不交、无隔离行时仍可读取目标；
+    /// - 写入：必须证明**所有候选范围当前完整覆盖**。耗尽桥的当代视图为空
+    ///   不能证明目标缺席，历史路径不交也不是互斥证明（同一目录的不同路径
+    ///   拼写/同 taskId 跨 workspace 都合法存在），且协议不提供跨 workspace 的
+    ///   taskId 唯一域——因此任何非确认桥都拒绝写，只保留有证据时的健康写入。
+    fn write_confirmed_row(&self, session_id: &str) -> ZResult<TaskRow> {
+        let row = self.confirmed_row(session_id)?;
+        // `rows_ready()` 之后，非确认桥只剩「耗尽桥」：它们不再产出完整快照，
+        // 残存视图为空也不构成「目标不存在」的证据。
+        for (key, _, _) in self.candidate_workspaces() {
+            let Some(bridge) = self.enum_bridges.get(&key) else {
+                return Err(ZcodeError::of(codes::NOT_READY));
+            };
+            if Self::bridge_confirms(bridge) {
+                continue;
+            }
             return Err(ZcodeError::of(codes::NOT_READY));
         }
         Ok(row)
@@ -1558,6 +1708,14 @@ pub struct DataOutcome {
 }
 
 /// 管理器与 actor 共享的部分（状态锁 + sender 通道）。
+/// **C-2 测试缝**：写资格提交钩子（生产恒不注入；`None` = 无钩子）。
+#[cfg(test)]
+type WriteQualificationHook = Arc<dyn Fn() + Send + Sync>;
+
+/// **I10 测试缝**：枚举流程 generation reset 注入钩子（生产恒 `None`）。
+#[cfg(test)]
+type EnumGenerationResetHook = Arc<dyn Fn(&Shared) + Send + Sync>;
+
 struct Shared {
     state: Arc<Mutex<Inner>>,
     relay: Arc<dyn RelaySink>,
@@ -1565,6 +1723,17 @@ struct Shared {
     limits: BridgeLimits,
     /// 有界命令队列：半开/拥塞时满队列立即以 `offline` 暴露，不无界增长。
     commands: mpsc::Sender<Command>,
+    /// **C-2**：失效请求代次。`invalidate()` 在**取桥状态锁之前**先 +1，
+    /// writer 的首次接纳提交据此拒绝「请求已到但状态尚未清」窗口内的旧帧。
+    invalidate_epoch: std::sync::atomic::AtomicU64,
+    /// **C-2 测试缝**：首次接纳提交的最后一次复核通过后、`start_send` 之前
+    /// 调用的测试钩子（生产恒 `None`；`take()` 语义 = 只生效一次）。
+    #[cfg(test)]
+    write_qualification_hook: Mutex<Option<WriteQualificationHook>>,
+    /// **I10 测试缝**：真实枚举流程释放锁后、二次取锁前注入 generation reset
+    /// （生产恒 `None`）。
+    #[cfg(test)]
+    enum_generation_reset_hook: Mutex<Option<EnumGenerationResetHook>>,
 }
 
 impl BridgeManager {
@@ -1594,13 +1763,22 @@ impl BridgeManager {
             timing,
             limits,
             commands,
+            invalidate_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            write_qualification_hook: Mutex::new(None),
+            #[cfg(test)]
+            enum_generation_reset_hook: Mutex::new(None),
         });
-        tokio::spawn(run_actor(shared.clone(), receiver));
+        tokio::spawn(run_actor(Arc::downgrade(&shared), receiver));
         // TTL 监视器：分片重组过期是**时间驱动**的事实，而 `accept()` 只在有新入站
         // 帧时才被调用。静默丢失末片时永远没有下一帧，过期就永远检测不到——必须
         // 有独立的定时任务把「已过期的组装」标成需要重新同步，下一次读才会重新订阅。
+        //
+        // **M1（生命周期）**：任务只持 `Weak`，管理器销毁后自动退出——否则这个
+        // 长驻任务会永久持有 `Arc<Shared>`，连带 `commands` sender 与状态锁一起
+        // 泄漏（每次新建 manager 泄漏一整份实例与定时任务）。
         let setup = Arc::new(AsyncMutex::new(()));
-        spawn_assembly_ttl_watch(shared.clone(), setup.clone());
+        spawn_assembly_ttl_watch(Arc::downgrade(&shared), Arc::downgrade(&setup));
         Self {
             shared,
             host_build: super::host::default_probe(),
@@ -1614,6 +1792,36 @@ impl BridgeManager {
     pub(crate) fn with_host_build(mut self, host_build: HostBuildProbe) -> Self {
         self.host_build = host_build;
         self
+    }
+
+    /// **C-2 测试缝**：在首次接纳提交的最后一次资格复核之后、`start_send` 之前
+    /// 执行一次钩子（桥锁仍存活）。生产恒 `None`。
+    #[cfg(test)]
+    pub(crate) fn set_write_qualification_hook(&self, hook: Option<WriteQualificationHook>) {
+        *self
+            .shared
+            .write_qualification_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// **C-2 测试缝**：复现 `invalidate()` 的第一步（取锁前的失效请求代次 +1）。
+    #[cfg(test)]
+    pub(crate) fn request_invalidation_for_test(&self) {
+        self.shared
+            .invalidate_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// **I10 测试缝**：真实枚举流程释放第一把锁后、第二次取锁前注入 generation
+    /// reset（模拟换代把 `workspaces` 清空）。
+    #[cfg(test)]
+    fn set_enum_generation_reset_hook(&self, hook: Option<EnumGenerationResetHook>) {
+        *self
+            .shared
+            .enum_generation_reset_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     /// 本轮运行真实观测到的宿主证据（未握手/未应用 schema = 未知）。
@@ -1735,6 +1943,12 @@ impl BridgeManager {
 
     /// 连接代际变化：丢弃旧代际的全部桥/投影/临时绑定。
     pub async fn invalidate(&self, generation: u64) {
+        // **C-2**：失效请求先行（放在取锁之前）。writer 的最后一次接纳提交会
+        // 比对这一代次：请求已到、状态尚未清（本调用可能正阻塞在桥锁上）时，
+        // 旧帧也不得被接纳。与 start_send 的互斥由同一把桥锁提供。
+        self.shared
+            .invalidate_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         {
             let mut inner = lock(&self.shared.state);
             if generation < inner.generation {
@@ -2262,6 +2476,12 @@ impl BridgeManager {
         args: Vec<Value>,
         timeout: Duration,
     ) -> ZResult<Value> {
+        // **C-2**：失效请求代次在调用入口捕获：调用开始之后到达的任何
+        // invalidate（即使仍阻塞在桥锁上）都让首次接纳提交拒绝本帧。
+        let invalidate_epoch = self
+            .shared
+            .invalidate_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         let (bridge_id, needs_resync) = {
             let inner = lock(&self.shared.state);
             if inner.generation != target.bridge_generation() {
@@ -2298,12 +2518,84 @@ impl BridgeManager {
             bridge_id: bridge_id.clone(),
             queue_expectation: None,
             eligibility: Default::default(),
+            invalidate_epoch,
         };
         let message = self
             .shared
             .rpc_call(&bridge_id, channel, method, args, timeout, Some(guard))
             .await?;
         Ok(message.body)
+    }
+
+    /// **C-2 / Major 4**：与 [`Self::call_with_timeout`] 同一条路径，额外返回
+    /// writer 的三态写出事实（`NotWritten` = 确证零写；`Unknown` = 可能已写）。
+    ///
+    /// 用于手动 Send/Stop 等普通写入口：就绪失败/代际失效不能再被按错误码
+    /// 猜成「可能已写」。
+    pub(crate) async fn call_with_timeout_tracked(
+        &self,
+        target: &BoundTarget,
+        channel: &str,
+        method: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> (super::types::WriteFact, ZResult<Value>) {
+        let invalidate_epoch = self
+            .shared
+            .invalidate_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (bridge_id, needs_resync) = {
+            let inner = lock(&self.shared.state);
+            if inner.generation != target.bridge_generation() {
+                return (super::types::WriteFact::NotWritten, Err(stale()));
+            }
+            let Some(entry) = inner.sessions.get(&target.session_id) else {
+                return (
+                    super::types::WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::NO_SESSION)),
+                );
+            };
+            if !entry.committed || !entry.target.same_binding(target) {
+                return (super::types::WriteFact::NotWritten, Err(stale()));
+            }
+            (entry.bridge_id.clone(), entry.needs_resync)
+        };
+        if needs_resync {
+            if let Err(error) = self.shared.resync(target, &self.resync).await {
+                return (super::types::WriteFact::NotWritten, Err(error));
+            }
+        }
+        {
+            let inner = lock(&self.shared.state);
+            let ready = inner
+                .sessions
+                .get(&target.session_id)
+                .map(|entry| entry.projection.is_ready())
+                .unwrap_or(false);
+            if !ready {
+                return (
+                    super::types::WriteFact::NotWritten,
+                    Err(ZcodeError::of(codes::NOT_READY)),
+                );
+            }
+        }
+        let guard = RpcGuard {
+            session_id: target.session_id.clone(),
+            generation: target.bridge_generation(),
+            target: target.clone(),
+            bridge_id: bridge_id.clone(),
+            queue_expectation: None,
+            eligibility: Default::default(),
+            invalidate_epoch,
+        };
+        let (fact, result) = self
+            .shared
+            .rpc_call_tracked(&bridge_id, channel, method, args, timeout, Some(guard))
+            .await;
+        match result {
+            Ok(message) => (fact, Ok(message.body)),
+            Err(error) => (fact, Err(error)),
+        }
     }
 
     /// **C01 / R04**：插队写帧——与 [`Self::call_with_timeout`] 同一条路径，
@@ -2320,21 +2612,76 @@ impl BridgeManager {
         requires_choice: bool,
         eligibility: super::types::WriteEligibility,
     ) -> super::types::QueueGuardedCall {
+        self.call_with_timeout_and_optional_expectation(
+            target,
+            channel,
+            method,
+            args,
+            timeout,
+            Some((queue_item_ids, requires_choice)),
+            eligibility,
+        )
+        .await
+    }
+
+    /// **C-2**：只带回合资格、不带队列身份的守卫写入口（手动 Stop）。
+    ///
+    /// 与队列版本共用同一 writer 就绪闸；区别只在 `queue_expectation = None`
+    /// （不按队列身份拒绝），回合资格（`expected_foreground_execution_id`）
+    /// 一路带到首次接纳前复核。
+    pub async fn call_with_timeout_and_turn_eligibility(
+        &self,
+        target: &BoundTarget,
+        channel: &str,
+        method: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+        eligibility: super::types::WriteEligibility,
+    ) -> super::types::QueueGuardedCall {
+        self.call_with_timeout_and_optional_expectation(
+            target,
+            channel,
+            method,
+            args,
+            timeout,
+            None,
+            eligibility,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_timeout_and_optional_expectation(
+        &self,
+        target: &BoundTarget,
+        channel: &str,
+        method: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+        queue: Option<(Vec<String>, bool)>,
+        eligibility: super::types::WriteEligibility,
+    ) -> super::types::QueueGuardedCall {
         use super::types::QueueGuardedCall;
+        let invalidate_epoch = self
+            .shared
+            .invalidate_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         // 用纯数据重建判据：`known` 必为 true（调用方只在已知队列上传期望），
         // `held` 用一个「与 ids 完全一致」的占位选择表达「要求处置」。
-        let expectation = super::local_queue::types::PriorityQueueExpectation {
-            known: true,
-            item_ids: queue_item_ids.clone(),
-            held: if requires_choice {
-                Some(super::types::HeldQueueChoice {
-                    disposition: super::types::HeldQueueDisposition::KeepQueueAndSend,
-                    expected_queue_item_ids: queue_item_ids,
-                })
-            } else {
-                None
-            },
-        };
+        let expectation = queue.map(|(queue_item_ids, requires_choice)| {
+            super::local_queue::types::PriorityQueueExpectation {
+                known: true,
+                item_ids: queue_item_ids.clone(),
+                held: if requires_choice {
+                    Some(super::types::HeldQueueChoice {
+                        disposition: super::types::HeldQueueDisposition::KeepQueueAndSend,
+                        expected_queue_item_ids: queue_item_ids,
+                    })
+                } else {
+                    None
+                },
+            }
+        });
         let (bridge_id, needs_resync) = {
             let inner = lock(&self.shared.state);
             if inner.generation != target.bridge_generation() {
@@ -2357,7 +2704,10 @@ impl BridgeManager {
         {
             let inner = lock(&self.shared.state);
             let ready = inner.sessions.get(&target.session_id).is_some_and(|entry| {
-                entry.projection.is_ready() && expectation.matches(&entry.projection.view())
+                entry.projection.is_ready()
+                    && expectation
+                        .as_ref()
+                        .is_none_or(|expectation| expectation.matches(&entry.projection.view()))
             });
             if !ready {
                 return QueueGuardedCall::NotSubmitted(ZcodeError::of(codes::NOT_READY));
@@ -2368,8 +2718,9 @@ impl BridgeManager {
             generation: target.bridge_generation(),
             target: target.clone(),
             bridge_id: bridge_id.clone(),
-            queue_expectation: Some(Box::new(expectation)),
+            queue_expectation: expectation.map(Box::new),
             eligibility,
+            invalidate_epoch,
         };
         let (fact, result) = self
             .shared
@@ -3074,6 +3425,44 @@ impl BridgeManager {
 }
 
 impl Shared {
+    /// **C-2 测试缝**：取走一次性写资格钩子（生产恒 `None`）。
+    #[cfg(test)]
+    fn take_write_qualification_hook(&self) -> Option<WriteQualificationHook> {
+        self.write_qualification_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// **I10 测试缝**：在枚举流程的两次取锁之间运行一次 reset 注入。
+    #[cfg(test)]
+    fn run_enum_generation_reset_hook(&self) {
+        let hook = self
+            .enum_generation_reset_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    /// **I10**：重新取 cache 并判定分片是否仍在组装。
+    ///
+    /// 调用方在**释放锁之后**才走到这里（`load_tasks` 的候选快照与逐桥状态检查之间）。
+    /// 期间 `generation reset` 可能把 `workspaces` 清成 `None`——这是可处理失效，
+    /// 必须返回 `STALE_GENERATION`/`NOT_READY`，绝不能用 `expect` panic。
+    fn fragments_pending_for_generation(&self, generation: u64) -> ZResult<bool> {
+        let inner = lock(&self.state);
+        if inner.generation != generation {
+            return Err(stale());
+        }
+        let Some(cache) = inner.workspaces.as_ref() else {
+            return Err(ZcodeError::of(codes::NOT_READY));
+        };
+        Ok(!inner.index_fragments_complete(cache))
+    }
+
     /// 只读 app payload 请求（bootstrap/workspace-list/workspace-bridge-open）。
     async fn app_request(
         &self,
@@ -3303,12 +3692,13 @@ impl Shared {
             let bridge_id = match existing {
                 Some((bridge_id, subscribed, subscribing, misses, next_subscribe_at)) => {
                     // 分片未完成：即使表面就绪也必须重新订阅，取同覆盖范围的新快照。
-                    let fragments_pending = {
-                        let inner = lock(&self.state);
-                        !inner.index_fragments_complete(
-                            inner.workspaces.as_ref().expect("cache checked above"),
-                        )
-                    };
+                    //
+                    // I10：这里与上面的候选快照之间**释放过锁**——`generation reset`
+                    // 可能把 `workspaces` 清成 `None`。绝不能用 `expect` 假定它还
+                    // 在：那是「可处理失效」而不是崩溃。
+                    #[cfg(test)]
+                    self.run_enum_generation_reset_hook();
+                    let fragments_pending = self.fragments_pending_for_generation(generation)?;
                     if fragments_pending && subscribed && !subscribing {
                         // 落到下面的重订阅窗口（旧订阅在发请求前摘掉）。
                     } else if subscribed || subscribing {
@@ -3444,6 +3834,7 @@ impl Shared {
                 workspace_key: workspace_key.clone(),
                 bridge_id: bridge_id.clone(),
                 attempt,
+                armed: true,
             };
             match self.subscribe_controller(&bridge_id).await {
                 Ok((subscription, epoch)) => {
@@ -3587,8 +3978,9 @@ impl Shared {
                     return Err(error);
                 }
             }
-            // 成功/失败都在上面各自收敛了状态，不让 Drop 再改。
-            std::mem::forget(inflight);
+            // 成功/失败都在上面各自收敛了状态：解除守卫（正常 drop，字段释放），
+            // 不再用 `mem::forget` 泄漏 Arc/String（M1）。
+            inflight.disarm();
         }
 
         // 有界收帧窗：等全部枚举桥的首个 controller 快照（或窗口到期）。
@@ -4628,8 +5020,29 @@ impl Inner {
         })
     }
 
-    /// 写前只接受当前完整索引中唯一且仍指向原绑定的任务。
+    /// 读路径确认：当前完整索引中唯一且仍指向原绑定（绑定/读刷新使用）。
+    ///
+    /// **C-4**：只读与写资格分离——本函数保留 `confirmed_row` 的读语义；写路径
+    /// 必须改用 [`Self::index_grants_write`]（额外要求所有候选范围当前完整覆盖）。
     fn index_confirms_target(&self, target: &BoundTarget) -> bool {
+        self.index_confirms_target_with(target, |cache, session_id| cache.confirmed_row(session_id))
+    }
+
+    /// **C-4（写资格）**：在只读确认之上要求所有候选范围当前完整覆盖。
+    ///
+    /// 耗尽桥只对**它自己的 workspace** 保守拒绝（`confirmed_row` 已按目标路径
+    /// 判定），不得把「一个耗尽桥 + 一个健康 workspace」整体误拒。
+    fn index_grants_write(&self, target: &BoundTarget) -> bool {
+        self.index_confirms_target_with(target, |cache, session_id| {
+            cache.write_confirmed_row(session_id)
+        })
+    }
+
+    fn index_confirms_target_with(
+        &self,
+        target: &BoundTarget,
+        confirm: impl Fn(&WorkspaceCache, &str) -> ZResult<TaskRow>,
+    ) -> bool {
         let Some(cache) = self
             .workspaces
             .as_ref()
@@ -4641,7 +5054,7 @@ impl Inner {
         if !self.index_fragments_complete(cache) {
             return false;
         }
-        let Ok(row) = cache.confirmed_row(&target.session_id) else {
+        let Ok(row) = confirm(cache, &target.session_id) else {
             return false;
         };
         let listing_identity = cache
@@ -5675,10 +6088,27 @@ async fn recover_controller_index(shared: &Shared, setup: &AsyncMutex<()>, gener
     let _ = shared.load_tasks(generation).await;
 }
 
-fn spawn_assembly_ttl_watch(shared: Arc<Shared>, setup: Arc<AsyncMutex<()>>) {
+/// 后台 TTL 监视：把到期的未完成重组标记为「索引不可证」，促使下一次读重新订阅。
+///
+/// 只做状态标记（不 await 网络），因此不会与事件泵抢锁；`next_expiry_ms()`
+/// 无组装时挂起到下一次轮询，空转成本可忽略。
+///
+/// **M1**：入口持 `Weak<Shared>`/`Weak<AsyncMutex<()>>`。管理器被销毁后升级失败，
+/// 任务在第一轮轮询（≤250ms）即退出并释放自身——不再永久持有实例。
+fn spawn_assembly_ttl_watch(
+    shared: std::sync::Weak<Shared>,
+    setup: std::sync::Weak<AsyncMutex<()>>,
+) {
     tokio::spawn(async move {
         loop {
+            // **M1（生命周期）**：只在读取/更新状态时短暂升级；sleep 期间必须
+            // 不持强引用，否则 `BridgeManager::drop` 后本任务会把 `Arc<Shared>`
+            // （连同状态锁与命令 sender）拖到下一次醒来，与「销毁后 ≤250ms
+            // 退出」的合同不符。
             let sleep_for = {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
                 let inner = lock(&shared.state);
                 let earliest = inner
                     .bridges
@@ -5701,9 +6131,11 @@ fn spawn_assembly_ttl_watch(shared: Arc<Shared>, setup: Arc<AsyncMutex<()>>) {
                 }
             };
             tokio::time::sleep(sleep_for).await;
-            // 锁内只做状态变更与投递；`MutexGuard` 不是 `Send`，必须把守卫收在
-            // 这个块里，让它在 `load_tasks(...).await` 之前随块结束被释放。
+            // 醒后重新升级：管理器已销毁 → 立即退出（≤250ms 上界）。
             let resubscribe_generation: Option<u64> = {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
                 let mut inner = lock(&shared.state);
                 let mut expired: Vec<String> = Vec::new();
                 for (bridge_id, bridge) in inner.bridges.iter_mut() {
@@ -5728,6 +6160,10 @@ fn spawn_assembly_ttl_watch(shared: Arc<Shared>, setup: Arc<AsyncMutex<()>>) {
                 resubscribe_generation
             };
             if let Some(generation) = resubscribe_generation {
+                // 恢复是真实工作，允许在其等待期间持强引用；管理器已销毁则不启动。
+                let (Some(shared), Some(setup)) = (shared.upgrade(), setup.upgrade()) else {
+                    return;
+                };
                 // 与 bind 使用同一串行入口，等待期间可能已有其他调用完成恢复。
                 recover_controller_index(&shared, &setup, generation).await;
             }
@@ -5738,17 +6174,34 @@ fn spawn_assembly_ttl_watch(shared: Arc<Shared>, setup: Arc<AsyncMutex<()>>) {
 /// 在途 controller 订阅 attempt 的取消守卫。
 ///
 /// 只有「调用方 future 被丢弃」这一种路径需要它：正常成功/失败都在
-/// `load_tasks` 内显式收敛状态并 `forget`，不会走 Drop。
+/// `load_tasks` 内显式 `disarm`，之后 Drop 是空操作。
+///
+/// **M1（生命周期）**：这里不再用 `std::mem::forget(inflight)`。`forget` 会让
+/// 守卫持有的 `Arc<Mutex<Inner>>` 与两个 `String` 永不释放——每次成功订阅泄漏
+/// 一份，长连接下无界增长。改成 `armed` 标志：正常路径置 `false` 后正常 drop，
+/// 字段全部释放；只有调用方被取消时才进入 Drop 的状态复位分支。
 struct InflightControllerAttempt {
     state: Arc<Mutex<Inner>>,
     generation: u64,
     workspace_key: String,
     bridge_id: String,
     attempt: u64,
+    /// `false` = 本次 attempt 已在 `load_tasks` 内显式收敛，Drop 不再改状态。
+    armed: bool,
+}
+
+impl InflightControllerAttempt {
+    /// 显式收敛后解除守卫：Drop 仍会执行，但只释放字段、不改状态。
+    fn disarm(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for InflightControllerAttempt {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut inner = lock(&self.state);
         if inner.generation != self.generation {
             return;
@@ -6090,26 +6543,39 @@ fn parse_task_address(value: &Value) -> Option<TaskRow> {
 }
 
 /// **C01**：writer 的 `ZResult<()>` → 三态写出事实（不能把「可能已写」当已写）。
-fn write_fact_for(result: &ZResult<()>) -> super::types::WriteFact {
-    match result {
-        Ok(()) => super::types::WriteFact::Written,
-        // 编码期/容量/就绪类失败发生在 socket 之前，可确证零写。
-        Err(error)
-            if !super::relay::may_have_written(result)
-                || error.is(codes::UNSUPPORTED_PROTOCOL)
-                || error.is(codes::PAYLOAD_TOO_LARGE)
-                || error.is(codes::INVALID_ACTION) =>
-        {
-            super::types::WriteFact::NotWritten
-        }
-        Err(_) => super::types::WriteFact::Unknown,
+/// **C-2**：writer 的「接纳事实 + 连接结果」→ 三态写出事实。
+///
+/// `accepted == false` 发生在调用 socket sink 之前（编码/就绪/资格/代际），
+/// 可确证零写；`accepted == true` 后任何 Err 都只能是未知（可能已写）。
+fn write_fact_for(accepted: bool, result: &ZResult<()>) -> super::types::WriteFact {
+    if !accepted {
+        super::types::WriteFact::NotWritten
+    } else if result.is_ok() {
+        super::types::WriteFact::Written
+    } else {
+        super::types::WriteFact::Unknown
     }
 }
 
 /// 出站 actor：全部 seq/messageSeq 分配与 socket 写入的唯一串行点。
-async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
+///
+/// **M1**：只持 `Weak<Shared>`——任务存活期间每轮从 `Weak` 升级，管理器销毁后
+/// （sender 通道关闭）命令流结束，升级也失败，任务随即退出。这样 actor 与 TTL
+/// watcher 都不会把 `Arc<Shared>` 永久挂在后台任务里（否则 manager 一旦 `drop`，
+/// 状态锁、relay 句柄与命令通道全部泄漏）。
+async fn run_actor(shared: std::sync::Weak<Shared>, mut commands: mpsc::Receiver<Command>) {
     let mut counters: HashMap<String, SeqCounters> = HashMap::new();
     while let Some(command) = commands.recv().await {
+        let Some(shared) = shared.upgrade() else {
+            // 管理器已销毁：把尚未结算的命令以 offline 结清后退出。
+            if let Command::SendRpc { reply, .. } = command {
+                let _ = reply.send((
+                    super::types::WriteFact::NotWritten,
+                    Err(ZcodeError::offline()),
+                ));
+            }
+            continue;
+        };
         match command {
             Command::SendRpc {
                 bridge_id,
@@ -6147,19 +6613,22 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                             Err(error) => (super::types::WriteFact::NotWritten, Err(error)),
                             Ok((next, writer)) => {
                                 // 同一 actor 串行等待真实 writer，普通帧也不能越过这个结果。
-                                let result =
-                                    writer.await.unwrap_or_else(|_| Err(ZcodeError::offline()));
-                                let fact = write_fact_for(&result);
+                                let receipt = writer.await.unwrap_or_else(|_| WriteReceipt {
+                                    // 回执通道断了：接纳事实无法证明，按未知保守结算。
+                                    accepted: true,
+                                    result: Err(ZcodeError::offline()),
+                                });
+                                let fact = receipt.write_fact();
                                 if fact != super::types::WriteFact::NotWritten {
                                     // 写出未知也占号，不得复用可能已写的序号。
                                     counters.insert(bridge_id.clone(), next);
                                 }
-                                (fact, result)
+                                (fact, receipt.result)
                             }
                         }
                     }
                     None => {
-                        let result = send_rpc_frame(
+                        let (accepted, result) = send_rpc_frame(
                             &shared,
                             &mut counters,
                             &bridge_id,
@@ -6169,7 +6638,7 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                             args,
                         )
                         .await;
-                        (write_fact_for(&result), result)
+                        (write_fact_for(accepted, &result), result)
                     }
                 };
                 let _ = reply.send((fact, result));
@@ -6206,7 +6675,7 @@ async fn run_actor(shared: Arc<Shared>, mut commands: mpsc::Receiver<Command>) {
                 arg,
                 reply,
             } => {
-                let result = send_listen_frame(
+                let (_, result) = send_listen_frame(
                     &shared,
                     &mut counters,
                     &bridge_id,
@@ -6261,7 +6730,7 @@ fn submit_rpc_frame_locked(
     method: &str,
     args: Vec<Value>,
     guard: &RpcGuard,
-) -> ZResult<(SeqCounters, oneshot::Receiver<ZResult<()>>)> {
+) -> ZResult<(SeqCounters, oneshot::Receiver<WriteReceipt>)> {
     let (identity, relay_generation) = inner
         .bridges
         .get(bridge_id)
@@ -6272,31 +6741,77 @@ fn submit_rpc_frame_locked(
     let seq = next.seq.saturating_add(1);
     let message_seq = next.message_seq.saturating_add(1);
     let frame = encode_frame(&identity, seq, message_seq, &bytes)?;
-    // **写出前复核**：连接任务在 `send_json` 紧邻之前调用它。入站增量由事件泵
-    // 异步应用，只核入队时机会留下「排队期间被漂移穿透」的窗口。
-    let recheck_shared = shared.clone();
-    let recheck_guard = guard.clone();
-    let recheck_relay = shared.relay.clone();
-    let recheck: std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
-        std::sync::Arc::new(move || {
-            // **第 6 轮复审 Blocker 1**：入站帧可能已交给事件泵但 Hub 尚未应用，
-            // 此时投影不含该增量 —— 读它得到的「队列仍完整」不可信，必须拒发。
-            // （上一轮只加了计数、闭包没读它，等于没接。）
-            if recheck_relay.has_unapplied_inbound() {
-                return Some("inbound_not_applied");
-            }
-            let inner = lock(&recheck_shared.state);
-            // **C01**：同一资格判据（代际 + 队列身份 + stop 回合 / send 空闲）
-            // 在真正写 socket 前再核一次；命令层通过之后的回合/交互漂移不得穿透。
-            if !guard_permits_write(&inner, &recheck_guard) {
-                return Some("write_eligibility_changed");
-            }
-            None
+    // **C-2**：把「最后资格复核」+「首次接纳」交给同一个提交对象。writer 在
+    // readiness 之后调用它：桥状态锁存活期间完成 relay 代际复核与 `start_send`
+    // （桥锁 → relay 锁，无跨锁 await），同代 invalidate / 订阅刷新无法插进中间。
+    let qualification: std::sync::Arc<dyn WriteQualification> =
+        std::sync::Arc::new(BridgeWriteQualification {
+            shared: shared.clone(),
+            relay: shared.relay.clone(),
+            guard: guard.clone(),
+            // 调用发起时的失效请求代次：之后任何 invalidate（即使仍阻塞在桥锁上）
+            // 都会让最后复核拒绝本帧。
+            invalidate_epoch: guard.invalidate_epoch,
+            #[cfg(test)]
+            hook: shared.take_write_qualification_hook(),
         });
     let writer = shared
         .relay
-        .enqueue_guarded_data(relay_generation, frame, recheck)?;
+        .enqueue_qualified_data(relay_generation, frame, qualification)?;
     Ok((SeqCounters { seq, message_seq }, writer))
+}
+
+/// **C-2**：桥级写资格提交。
+///
+/// `qualify` 在**桥状态锁存活期间**调用 `accept`：accept 内部取 relay 状态锁
+/// 复核代际/配对并同步 `start_send`（既有锁序：桥状态锁 → relay 状态锁）。
+/// 因此同代 `invalidate` / 订阅刷新 / 回合漂移不可能落在「最后复核通过」与
+/// 「首次接纳」之间——它们要么在复核前生效（拒绝），要么在接纳后生效。
+struct BridgeWriteQualification {
+    shared: Arc<Shared>,
+    relay: Arc<dyn RelaySink>,
+    guard: RpcGuard,
+    /// 提交对象创建时的失效请求代次（`invalidate()` 在取锁前先 +1）。
+    invalidate_epoch: u64,
+    /// **C-2 测试缝**：最后复核通过后、`start_send` 前执行（生产恒 `None`）。
+    #[cfg(test)]
+    hook: Option<WriteQualificationHook>,
+}
+
+impl WriteQualification for BridgeWriteQualification {
+    fn qualify(&self, accept: &mut AcceptWriteFn<'_>) -> QualificationOutcome {
+        // **第 6 轮复审 Blocker 1**：入站帧可能已交给事件泵但 Hub 尚未应用，
+        // 此时投影不含该增量 —— 读它得到的「队列仍完整」不可信，必须拒发。
+        if self.relay.has_unapplied_inbound() {
+            return QualificationOutcome::Refused("inbound_not_applied");
+        }
+        let inner = lock(&self.shared.state);
+        // **C01**：同一资格判据（代际 + 队列身份 + stop 回合 / send 空闲）在真正
+        // 写 socket 前再核一次；命令层/actor 预检之后到达的漂移不得穿透。
+        if !guard_permits_write(&inner, &self.guard) {
+            return QualificationOutcome::Refused("write_eligibility_changed");
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.hook.as_ref() {
+            // 在桥锁存活期间触发「失效请求」（invalidate 的第一步）。请求会
+            // 在原子代次上先行、随后阻塞在本锁上；下面的最后复核必须看见它。
+            hook();
+        }
+        // **最后一道**：失效请求已发生（原子先行）→ 本帧不得接纳。
+        if self
+            .shared
+            .invalidate_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.invalidate_epoch
+        {
+            return QualificationOutcome::Refused("invalidation_requested");
+        }
+        // 桥状态 guard 必须存活到 accept 返回：accept = relay 锁复核 + start_send。
+        match accept() {
+            Ok(()) => QualificationOutcome::Committed(Ok(())),
+            Err(error) => QualificationOutcome::Committed(Err(error)),
+        }
+    }
 }
 
 async fn send_rpc_frame(
@@ -6307,15 +6822,18 @@ async fn send_rpc_frame(
     channel: &str,
     method: &str,
     args: Vec<Value>,
-) -> ZResult<()> {
-    let (identity, relay_generation) = {
+) -> (bool, ZResult<()>) {
+    let identity_and_generation = {
         let inner = lock(&shared.state);
         inner
             .bridges
             .get(bridge_id)
             .map(|bridge| (bridge.identity.clone(), bridge.relay_generation))
-    }
-    .ok_or_else(stale)?;
+    };
+    let (identity, relay_generation) = match identity_and_generation {
+        Some(pair) => pair,
+        None => return (false, Err(stale())),
+    };
     emit_rpc_frame(
         shared,
         counters,
@@ -6342,8 +6860,12 @@ async fn emit_rpc_frame(
     channel: &str,
     method: &str,
     args: Vec<Value>,
-) -> ZResult<()> {
-    let bytes = encode_call(id, channel, method, args)?;
+) -> (bool, ZResult<()>) {
+    let bytes = match encode_call(id, channel, method, args) {
+        Ok(bytes) => bytes,
+        // 编码失败发生在任何 socket 之前：确证零写。
+        Err(error) => return (false, Err(error)),
+    };
     emit_sequenced_frame(
         shared,
         counters,
@@ -6363,16 +6885,22 @@ async fn send_listen_frame(
     channel: &str,
     event: &str,
     arg: Value,
-) -> ZResult<()> {
-    let (identity, relay_generation) = {
+) -> (bool, ZResult<()>) {
+    let identity_and_generation = {
         let inner = lock(&shared.state);
         inner
             .bridges
             .get(bridge_id)
             .map(|bridge| (bridge.identity.clone(), bridge.relay_generation))
-    }
-    .ok_or_else(stale)?;
-    let bytes = encode_listen(id, channel, event, arg)?;
+    };
+    let (identity, relay_generation) = match identity_and_generation {
+        Some(pair) => pair,
+        None => return (false, Err(stale())),
+    };
+    let bytes = match encode_listen(id, channel, event, arg) {
+        Ok(bytes) => bytes,
+        Err(error) => return (false, Err(error)),
+    };
     emit_sequenced_frame(
         shared,
         counters,
@@ -6391,21 +6919,24 @@ async fn emit_sequenced_frame(
     identity: &RpcIdentity,
     relay_generation: Option<u64>,
     bytes: &[u8],
-) -> ZResult<()> {
+) -> (bool, ZResult<()>) {
     let current = counters.get(bridge_id).copied().unwrap_or_default();
     let next = SeqCounters {
         seq: current.seq.saturating_add(1),
         message_seq: current.message_seq.saturating_add(1),
     };
-    let frame = encode_frame(identity, next.seq, next.message_seq, bytes)?;
-    let (may_have_written, result) = shared
+    let frame = match encode_frame(identity, next.seq, next.message_seq, bytes) {
+        Ok(frame) => frame,
+        Err(error) => return (false, Err(error)),
+    };
+    let (accepted, result) = shared
         .relay
         .send_sequenced_data(frame, relay_generation)
         .await;
-    if may_have_written {
+    if accepted {
         counters.insert(bridge_id.to_owned(), next);
     }
-    result
+    (accepted, result)
 }
 
 #[cfg(test)]
@@ -6522,6 +7053,7 @@ mod tests {
             bridge_id: entry.bridge_id.clone(),
             queue_expectation: Some(Box::new(expectation)),
             eligibility: Default::default(),
+            invalidate_epoch: 0,
         };
 
         // 守卫按公开代际比较；这里让两者一致，确保唯一变量是队列完整性。
@@ -6720,6 +7252,7 @@ mod tests {
                 requires_idle_input: false,
                 deadline: None,
             },
+            invalidate_epoch: 0,
         };
         let mut inner = Inner {
             generation: target.generation,
@@ -6865,6 +7398,7 @@ mod tests {
                 requires_idle_input: true,
                 deadline: None,
             },
+            invalidate_epoch: 0,
         };
         let mut inner = Inner {
             generation: target.generation,
@@ -12255,11 +12789,393 @@ mod tests {
             workspace_key: workspace_key.clone(),
             bridge_id,
             attempt: 1,
+            // 直接构造守卫以验证 Drop 行为：必须 armed 才会收敛状态。
+            armed: true,
         });
         let inner = lock(&manager.shared.state);
         assert!(
             inner.workspaces.as_ref().unwrap().enum_bridges[&workspace_key].controller_subscribing,
             "旧 attempt 取消不能清除新 attempt 的在途状态"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // C-4：所属桥当代性 / 冲突范围当代覆盖
+    // -----------------------------------------------------------------------
+
+    /// 反例 1：所属桥（A）已用新快照删除目标，外桥（B）仍报旧行 →
+    /// 不得授予写权（`all_rows()` 并集会把它带回来；`confirmed_row` 必须
+    /// 以所属桥的当代 `view_rows` 为准）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn c04_deleted_target_hidden_by_foreign_stale_row_is_not_writable() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![
+                task_row(WS_A, SESSION_A, "target"),
+                task_row(WS_B, SESSION_B, "other"),
+            ],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("完整索引下先建立绑定");
+
+        // 反例前提：A 的所属桥仍健康，但当代视图不再含目标；B（外桥）仍报旧行。
+        {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            let b_bridge_id = cache
+                .enum_bridges
+                .values()
+                .find(|bridge| bridge.workspace_path == WS_B)
+                .map(|bridge| bridge.bridge_id.clone())
+                .expect("B 枚举桥");
+            let stale_row = {
+                let a = cache
+                    .enum_bridges
+                    .values()
+                    .find(|bridge| bridge.workspace_path == WS_A)
+                    .expect("A 枚举桥");
+                a.view_rows
+                    .iter()
+                    .find(|row| row.task_id == SESSION_A)
+                    .cloned()
+                    .expect("A 当代视图原有目标行")
+            };
+            let a = cache
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap();
+            // 按 taskId 删除（快照行的 workspace_identity 可能为 `None`，按值删不可靠）。
+            a.view_rows.retain(|row| row.task_id != SESSION_A);
+            assert!(
+                !a.view_rows.iter().any(|row| row.task_id == SESSION_A),
+                "前置：所属桥的当代视图必须已不含目标"
+            );
+            // 所属桥仍确认（有快照、未耗尽、未拒收）：这正是「健康但已删除」。
+            assert!(a.snapshot_seen && !a.controller_invalid && !a.retired_controller_exhausted);
+            let b = cache
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.bridge_id == b_bridge_id)
+                .unwrap();
+            b.view_rows.insert(stale_row);
+            assert!(WorkspaceCache::bridge_confirms(b));
+            // 并集仍能看到该行（证明本用例不是空断言：旧实现正因此放行）。
+            assert!(cache.all_rows().iter().any(|row| row.task_id == SESSION_A));
+        }
+
+        let error = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect_err("所属桥已删除目标时不得沿用外桥旧行");
+        assert!(
+            error.is(codes::NOT_READY),
+            "期望 NOT_READY（所属桥当代视图缺行），实际 {error:?}"
+        );
+        // 零新 socket/订阅：拒绝发生在索引层，不再追求「换一个桥再试」。
+        assert!(peer.enum_bridge_ids().len() <= 2, "不得为旧行新开枚举桥");
+    }
+
+    /// 反例 2：耗尽桥 A 的**当代残存视图**里仍有一个同 ID 目标（不同地址），
+    /// 但它与目标 workspace 的历史/当代路径证据不相交 → 旧实现会按「路径不重叠」
+    /// 放行 B 的同 ID 目标。C-4 要求：耗尽桥无法证明不含重复时不得授予写权。
+    ///
+    /// 这是与旧实现严格可区分的形态：`seen_workspace_paths` 只含 A 自己的路径，
+    /// 确认视图（B）里也没有 A 路径的行——旧三条判据全部通过，只有「不可信视图
+    /// 曾报告过同 taskId」这一条能拦下它。
+    #[tokio::test(flavor = "current_thread")]
+    async fn c04_exhausted_bridge_cannot_hide_healthy_duplicate() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_B, SESSION_A, "B")],
+            ..PeerConfig::default()
+        };
+        let (manager, _peer) = manager_with(config).await;
+        manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("初始完整索引可绑定");
+
+        // A 桥耗尽，且它的当代残存视图仍列着 WS_A 里同 taskId 的另一行；
+        // 同时把历史路径证据收窄到只有 A 自己的路径（等价于「路径不重叠」）。
+        {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            let a = cache
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("exhaust-now");
+            assert!(a.retired_controller_exhausted);
+            a.seen_workspace_paths.clear();
+            a.seen_workspace_paths.insert(WS_A.to_owned());
+            a.seen_workspace_paths_overflow = false;
+            a.view_rows.clear();
+            a.view_rows.insert(TaskRow {
+                workspace_path: WS_A.to_owned(),
+                task_id: SESSION_A.to_owned(),
+                workspace_identity: Some("ws-a-identity".to_owned()),
+                source_server_id: None,
+                remote_session_id: None,
+            });
+            // 前置：路径证据确实与目标（WS_B）不相交——旧实现因此会放行。
+            assert!(!a.seen_workspace_paths.contains(WS_B));
+            assert!(!WorkspaceCache::bridge_confirms(a));
+        }
+        let error = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect_err("耗尽 workspace 无法证明不含同 ID 重复时，健康桥目标也不得放行");
+        assert!(
+            error.is(codes::NOT_READY) || error.is(codes::TARGET_AMBIGUOUS),
+            "期望 NOT_READY/TARGET_AMBIGUOUS（冲突范围无当代覆盖），实际 {error:?}"
+        );
+    }
+
+    /// 正例：健康匹配仍各写一次（索引权威不因新判定退化）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn c04_healthy_match_still_binds() {
+        let (manager, _peer) = manager_with(single_workspace_config()).await;
+        let target = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("健康匹配必须绑定");
+        assert_eq!(target.session_id, SESSION_A);
+        assert_eq!(target.workspace_path, WS_A);
+        let row = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .confirmed_row(SESSION_A)
+                .expect("所属桥当代视图授予写权")
+        };
+        assert_eq!(row.workspace_path, WS_A);
+    }
+
+    /// I10 反例：两次加锁之间发生 generation reset（`workspaces` 变 `None`）→
+    /// 必须返回可处理失效，不得 panic。
+    #[tokio::test(flavor = "current_thread")]
+    async fn i10_generation_reset_between_locks_is_handled_without_panic() {
+        let (manager, _peer) = manager_with(basic_config()).await;
+        manager.shared.load_workspaces(1).await.unwrap();
+        // 第一次加锁拿到候选快照。
+        let candidates = {
+            let inner = lock(&manager.shared.state);
+            inner
+                .workspaces
+                .as_ref()
+                .expect("初始 cache")
+                .candidate_workspaces()
+        };
+        assert!(!candidates.is_empty(), "前置：候选非空");
+        // 第二次加锁前换代并清空 workspaces（正是 generation reset 的效果）。
+        {
+            let mut inner = lock(&manager.shared.state);
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.workspaces = None;
+        }
+        // 旧实现这里 `expect("cache checked above")` 会 panic；新实现返回 stale。
+        let result = manager.shared.fragments_pending_for_generation(1);
+        assert!(
+            result.as_ref().err().is_some_and(|error| {
+                error.is(codes::STALE_GENERATION) || error.is(codes::NOT_READY)
+            }),
+            "换代后必须可处理失效而非 panic，实际 {result:?}"
+        );
+    }
+
+    /// **I10 端到端**：真实枚举流程（`Shared::load_tasks`）在**两次取锁之间**
+    /// 发生 generation reset（`workspaces` 清成 `None`）→ 可处理失效，不 panic；
+    /// 复位后可重新枚举（不是永久损坏）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn i10_enumeration_generation_reset_between_locks_is_handled() {
+        let (manager, _peer) = manager_with(basic_config()).await;
+        manager.shared.load_workspaces(1).await.expect("listing");
+        manager.shared.load_tasks(1).await.expect("首次完整索引");
+        {
+            // 让覆盖状态变为「未知」：`load_tasks` 不早退，强制走逐桥枚举分支
+            // （两次取锁之间的真实路径）。
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            for bridge in cache.enum_bridges.values_mut() {
+                bridge.snapshot_seen = false;
+            }
+        }
+
+        // 在真实枚举流程释放第一把锁之后、第二次取锁之前注入 reset。
+        manager.set_enum_generation_reset_hook(Some(Arc::new(|shared| {
+            let mut inner = lock(&shared.state);
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.workspaces = None;
+        })));
+        let result = manager.shared.load_tasks(1).await;
+        assert!(
+            result.as_ref().err().is_some_and(|error| {
+                error.is(codes::STALE_GENERATION) || error.is(codes::NOT_READY)
+            }),
+            "两次取锁之间换代必须返回可处理失效（不得 panic），实际 {result:?}"
+        );
+
+        // 新代际可重新加载并枚举。
+        let generation = lock(&manager.shared.state).generation;
+        manager
+            .shared
+            .load_workspaces(generation)
+            .await
+            .expect("新代际 listing");
+        manager
+            .shared
+            .load_tasks(generation)
+            .await
+            .expect("新代际重新枚举");
+    }
+
+    /// **C-4（Blocker 3）**：耗尽桥残存视图为空、历史路径不相交、无隔离行时，
+    /// 只读枚举保留（可绑定），真实写入口必须零帧（无法证明当前覆盖/互斥）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn c04_empty_exhausted_residual_view_keeps_reads_but_blocks_writes() {
+        let config = PeerConfig {
+            workspaces: vec![
+                workspace_entry(WS_A, Some("ws-a-identity"), "A"),
+                workspace_entry(WS_B, Some("ws-b-identity"), "B"),
+            ],
+            tasks: vec![task_row(WS_B, SESSION_A, "B")],
+            ..PeerConfig::default()
+        };
+        let (manager, peer) = manager_with(config).await;
+        let target = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("完整索引下先建立绑定");
+
+        {
+            let mut inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_mut().unwrap();
+            let a = cache
+                .enum_bridges
+                .values_mut()
+                .find(|bridge| bridge.workspace_path == WS_A)
+                .unwrap();
+            a.retired_controller_budget = a.retired_controller_bytes;
+            a.retire_controller_subscription("exhaust-now");
+            assert!(a.retired_controller_exhausted);
+            a.seen_workspace_paths.clear();
+            a.seen_workspace_paths.insert(WS_A.to_owned());
+            a.seen_workspace_paths_overflow = false;
+            // 空残存视图：不报告任何行。
+            a.view_rows.clear();
+            assert!(a.view_rows.is_empty());
+            assert!(
+                !a.seen_workspace_paths.contains(WS_B),
+                "前置：历史路径证据与目标 workspace 不相交"
+            );
+            assert!(cache.quarantined_rows.is_empty(), "前置：无隔离行");
+        }
+
+        // 只读保留：只读枚举本身仍返回目标（与写资格分离）。
+        {
+            let inner = lock(&manager.shared.state);
+            let cache = inner.workspaces.as_ref().unwrap();
+            assert!(
+                cache.confirmed_row(SESSION_A).is_ok(),
+                "只读枚举不得因耗尽桥空视图被拒"
+            );
+        }
+        assert_eq!(
+            manager
+                .bind(&key(SESSION_A))
+                .await
+                .expect("只读绑定仍应可用")
+                .session_id,
+            SESSION_A
+        );
+
+        // 写资格拒绝：真实写入口零帧。
+        let requests_before = peer.inner.lock().unwrap().requests.len();
+        let error = manager
+            .call(&target, AGENT_CHANNEL, "c04WriteProbe", vec![])
+            .await
+            .expect_err("无法证明当前覆盖时写入必须拒绝");
+        assert!(
+            error.is(codes::NOT_READY),
+            "写拒绝以 not_ready 收口，实际 {error:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let inner = peer.inner.lock().unwrap();
+        assert_eq!(
+            inner.requests.len(),
+            requests_before,
+            "被拒写不得产生任何宿主请求"
+        );
+        assert_eq!(
+            inner
+                .requests
+                .iter()
+                .filter(|(_, method, _)| method == "c04WriteProbe")
+                .count(),
+            0,
+            "空残存视图下的写必须零帧"
+        );
+    }
+
+    /// **C-4 正例**：证据完整（单一健康 workspace）时写入照常一次。
+    #[tokio::test(flavor = "current_thread")]
+    async fn c04_healthy_match_still_writes_once() {
+        let (manager, peer) = manager_with(single_workspace_config()).await;
+        let target = manager
+            .bind(&key(SESSION_A))
+            .await
+            .expect("健康匹配必须绑定");
+        manager
+            .call(&target, AGENT_CHANNEL, "c04HealthyWrite", vec![])
+            .await
+            .expect("健康证据下必须授予写资格");
+        assert_eq!(
+            peer.inner
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|(_, method, _)| method == "c04HealthyWrite")
+                .count(),
+            1,
+            "健康写必须恰好一帧"
+        );
+    }
+
+    /// **M1（TTL 生命周期）**：TTL watcher 在 sleep 期间不得持有 manager 强引用；
+    /// manager 销毁后 ≤250ms 退出。
+    #[tokio::test(flavor = "current_thread")]
+    async fn m1_ttl_watcher_holds_no_strong_ref_while_sleeping() {
+        let (manager, _peer) = manager_with(basic_config()).await;
+        // 先让 watcher 跑到首轮 sleep（旧实现从这里开始持有强引用）。
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let shared = Arc::downgrade(&manager.shared);
+        drop(manager);
+        // 首轮 sleep 为 250ms：30ms 后不得再有强引用（旧实现会在 sleep 期间持有）。
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            shared.upgrade().is_none(),
+            "TTL watcher 休眠期间不得持有 manager 强引用"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            shared.upgrade().is_none(),
+            "manager 销毁后 TTL watcher 必须退出并释放全部引用"
         );
     }
 

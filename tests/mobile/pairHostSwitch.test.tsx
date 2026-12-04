@@ -289,7 +289,39 @@ function installMatchMedia() {
   });
 }
 
-beforeEach(() => {
+/** T08：偏好权威在 IndexedDB；用例前清空 protocol 仓，并在断言前冲干净事务。 */
+async function clearBoardPreferencesIdb(): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("tuvis-board-prefs", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("protocol")) {
+        request.result.createObjectStore("protocol");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction("protocol", "readwrite");
+    transaction.objectStore("protocol").clear();
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+async function flushBoardPreferencesIdb(): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  });
+}
+
+beforeEach(async () => {
+  await clearBoardPreferencesIdb();
   localStorage.clear();
   resetFirstSeenHostCacheForTests();
   resetPairingEpochForTests();
@@ -439,7 +471,8 @@ describe("设置打开期间主机状态变化的焦点归位", () => {
     await screen.findByText("proj-shared");
     await screen.findByText("host-a");
     await openCardAndWaitForDetail();
-    fireEvent.click(screen.getByTestId("conversation-more"));
+    // UI-3：设置是顶栏直达键；顶栏不再有 ⋯ 二级入口。
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
     fireEvent.click(screen.getByTestId("settings-open"));
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     await waitFor(() =>
@@ -487,7 +520,6 @@ describe("设置打开期间主机状态变化的焦点归位", () => {
     await screen.findByText("host-a");
     fireEvent.click(screen.getByTestId(`card-close-${SESSION_ID}`));
     fireEvent.click(screen.getByTestId("board-settings-menu"));
-    fireEvent.click(screen.getByTestId("board-settings-open"));
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     await waitFor(() =>
       expect(document.activeElement).toBe(screen.getByTestId("remote-settings-back"))
@@ -1356,7 +1388,9 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
   it("普通同地址换主机：B 的非空会话快照先于 /host 到达时不得渲染成 A 或写 A 偏好", async () => {
     // C04 / R05 普通（非 403）同地址换主机：凭据不变、底层换机。
     // B 的 SSE 快照与 REST 列表先于 /host 身份到达；必须等身份对齐后才消费。
-    vi.useFakeTimers();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    });
     const origin = window.location.origin;
     // B 的快照与 A 会话不同（id/项目名/标题都不同），才能判断被当成谁。
     const sessionA = sessionFixture({ id: "sess-A", projectName: "proj-A", title: "A 专属会话" });
@@ -1421,7 +1455,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
         await vi.advanceTimersByTimeAsync(0);
         await Promise.resolve();
       });
-      const aPrefsKey = boardPreferencesStorageKey(HOST_A);
+      await flushBoardPreferencesIdb();
+      const aPrefsKey = `${boardPreferencesStorageKey(HOST_A)}:idb-cache`;
       const aPrefsBefore = localStorage.getItem(aPrefsKey);
       expect(aPrefsBefore).not.toBeNull();
       expect(JSON.parse(aPrefsBefore!).pinned["claude:sess-A"]).toBeTypeOf("number");

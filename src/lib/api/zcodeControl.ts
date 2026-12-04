@@ -643,11 +643,31 @@ export async function getZcodeSession(sessionId: string): Promise<SessionView> {
 }
 
 /**
+ * **C08 / T06：ZCode 会话配置 Apply 的写能力（未交付）。**
+ *
+ * 现有 `/zcode/actions` 信封**不携带**服务端可验证的冻结宿主身份：服务端能证明
+ * 「设备与当前主机配对」（gate 的 host 本地 cookie 校验）和「会话代际未过期」，
+ * 但无法证明「用户看到的正是原宿主上的原会话实例」——同地址换主机/同地址重配对
+ * 后页面残留的旧视图与冻结 host 只能由客户端本地比较。按计划「若现有通道不能
+ * 证明原宿主，相关写入保持不可用」：
+ * - 契约：`optionApplyWritable=false` + `optionApplyBlockReason="host_unverifiable"`；
+ * - 界面（T12）必须只读呈现 selection/mode 并给出原因，**不得调用**
+ *   [`postZcodeAction`] 提交这两类动作；
+ * - 可信读取（connection/session/SSE）不受影响。
+ * 这是**能力未交付**，不是产品缺陷。
+ */
+export const ZCODE_OPTION_APPLY_WRITABLE = false;
+export const ZCODE_OPTION_APPLY_BLOCK_REASON = "host_unverifiable";
+
+/**
  * 提交一次统一控制动作（POST `/m/api/v1/zcode/actions`）。
  *
  * 请求体**只有** `{actionId, action}`：设备身份/workspace/能力/供应商字段由服务端
  * 配对门与本机 DB 填充，多一个键都会被 400 `invalid_action` 拒绝。回执 `state`
  * 区分 accepted/confirmed/noop/unknown（200 恒定），`accepted` ≠ 已生效。
+ *
+ * **C08**：`selection`/`mode` 的 Apply 写能力未交付（见
+ * [`ZCODE_OPTION_APPLY_WRITABLE`]）；调用方必须先检查该契约，不得提交这两类动作。
  */
 export async function postZcodeAction(
   actionId: string,

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
@@ -109,7 +110,15 @@ function server(
   return writes;
 }
 
-function Panel({ store, projectPath }: { store: WorkspaceStore; projectPath: string }) {
+function Panel({
+  store,
+  projectPath,
+  expectedHostId,
+}: {
+  store: WorkspaceStore;
+  projectPath: string;
+  expectedHostId?: string;
+}) {
   const subscribe = useCallback((notify: () => void) => store.subscribe(KEY, notify), [store]);
   const getSnapshot = useCallback(() => store.get(KEY), [store]);
   const state = useSyncExternalStore(subscribe, getSnapshot);
@@ -118,6 +127,7 @@ function Panel({ store, projectPath }: { store: WorkspaceStore; projectPath: str
     <ZcodeControlPanel
       sessionId={SID}
       projectPath={projectPath}
+      {...(expectedHostId === undefined ? {} : { expectedHostId })}
       draftText={state.draft}
       draftVersion={state.draftVersion}
       onDraftTextChange={(value) => store.setDraft(KEY, value)}
@@ -141,12 +151,14 @@ async function send() {
 
 beforeEach(() => {
   vi.stubGlobal("EventSource", undefined);
+  installConfirmedTarget({ hostId: "host", sessions: [[SID, "zcode"]] });
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });
@@ -174,10 +186,80 @@ describe("ZCode 发送身份与队列策略边界", () => {
     expect(store.get(KEY).draft).toBe("原始内容");
   });
 
-  // TODO：接入按原 requestId 的只读查询后，分别注入 404/409，验证仍保留
-  // unknown、原 ID 和锁，且查询前后均无第二次入队 POST。
-  it.todo("未知入队的原 ID 只读查询返回 404 时保留身份与锁且零重投");
-  it.todo("未知入队的原 ID 只读查询返回 409 时保留身份与锁且零重投");
+  /**
+   * **T05 补四条防御性覆盖（本文件两条）**：未知入队的原 ID 只读查询返回
+   * 404 / 409 都不是「未执行/已执行」的证据 → 保留 unknown、原 ID 与锁，
+   * 查询前后均无第二次入队 POST。
+   */
+  it.each([
+    ["404", 404, "no_session"],
+    ["409", 409, "not_ready"],
+  ])("未知入队的原 ID 只读查询返回 %s 时保留身份与锁且零重投", async (_label, status, code) => {
+    const HOST = "host"; // 与 KEY 的主机分区一致（认领会比对两者）
+    const posts: Array<Record<string, unknown>> = [];
+    const guardedReads: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/m/api/v1/zcode/connection")
+          return json({ state: "paired", generation: GEN, reasonCode: null, deviceLabel: "test" });
+        if (url.pathname === "/m/api/v1/zcode/session")
+          return json({
+            sessionId: SID,
+            generation: GEN,
+            revision: 1,
+            ready: true,
+            pending: [],
+            control: {
+              activeWorks: [{ kind: "primaryTurn", foregroundExecutionId: "exec" }],
+            },
+            selection: null,
+            capabilities,
+          });
+        if (url.pathname === "/m/api/v1/zcode/local-queue")
+          return json({
+            sessionId: SID,
+            version: 1,
+            autoDrain: true,
+            pauseReason: null,
+            items: [],
+            recoverableEdits: [],
+          });
+        if (url.pathname.includes("official-control"))
+          return json({ configState: "missing", url: null });
+        if (method === "POST" && url.pathname === "/m/api/v1/zcode/local-queue/enqueue") {
+          posts.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          // 结果未知：原入队可能已登记；只能按原 requestId 只读核对。
+          throw new TypeError("network lost");
+        }
+        if (method === "GET" && url.pathname === "/m/api/v1/zcode/local-queue/operations/guarded") {
+          guardedReads.push(url.searchParams.get("requestId") ?? "");
+          return json({ error: code }, status);
+        }
+        throw new Error(`unexpected fetch: ${method} ${url.pathname}`);
+      })
+    );
+    const store = createWorkspaceStore();
+    store.setDraft(KEY, "未知入队原稿");
+    render(<Panel store={store} projectPath="/project/a" expectedHostId={HOST} />);
+    await send();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const id = String(posts[0].requestId);
+    expect(id).not.toBe("");
+    await waitFor(() => expect(store.get(KEY).pendingSend?.phase).toBe("unknown"));
+    // 只读核对按原 requestId 发生（不是缺席就放行）。
+    await waitFor(() => expect(guardedReads.length).toBeGreaterThan(0));
+    expect(guardedReads.every((requestId) => requestId === id)).toBe(true);
+    // 404/409 均非终态证据：身份、锁与原稿保留，零重投。
+    expect(store.get(KEY).pendingSend).toMatchObject({ actionId: id, phase: "unknown" });
+    fireEvent.click(screen.getByTestId("zcode-send"));
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    expect(store.get(KEY).pendingSend).toMatchObject({ actionId: id, phase: "unknown" });
+    expect(store.get(KEY).draft).toBe("未知入队原稿");
+  });
 
   it.each([
     ["代理非 JSON 4xx", () => new Response("proxy error", { status: 404 })],

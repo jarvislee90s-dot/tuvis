@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
@@ -12,6 +12,7 @@ import {
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
+import { resetSessionOptionOperationsForTests } from "@/mobile/session-option-operations";
 
 const SID = "session_0000000000000000000000000000000a";
 const GEN = 3;
@@ -22,6 +23,7 @@ beforeAll(async () => {
 afterAll(() => unpinZh());
 afterEach(() => {
   cleanup();
+  resetSessionOptionOperationsForTests();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -107,23 +109,26 @@ describe("ZcodeModeControl", () => {
   it("full_access_cancel_sends_nothing_and_confirm_sends_one_mode_action", async () => {
     const posts = install();
     render(<ZcodeControlPanel sessionId={SID} />);
-    await waitFor(() => expect(screen.getByTestId("zcode-mode-select")).toBeVisible());
-    const modeSelect = screen.getByTestId("zcode-mode-select") as HTMLSelectElement;
-    const apply = screen.getByTestId("zcode-mode-apply") as HTMLButtonElement;
-    // 初始投影到达后 pendingMode 会被 effect 同步到 build；必须先等这一次同步完成，
-    // 否则慢机上随后 fireEvent.change(yolo) 会被 late effect 覆盖回 build，apply 仍禁用。
+    // UI-3：模式字段只在同一个 Sheet 内编辑。
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const modeSelect = within(sheet).getByTestId(
+      "session-option-select-zcode.collaboration"
+    ) as HTMLSelectElement;
     await waitFor(() => expect(modeSelect.value).toBe("build"));
     fireEvent.change(modeSelect, { target: { value: "yolo" } });
+    const apply = within(sheet).getByTestId("session-options-apply") as HTMLButtonElement;
     await waitFor(() => expect(apply).not.toBeDisabled());
     fireEvent.click(apply);
-    expect(await screen.findByTestId("zcode-mode-confirm-dialog")).toBeVisible();
-    fireEvent.click(screen.getByTestId("zcode-mode-cancel"));
+    const confirm = await screen.findByTestId("session-options-widen-confirm");
+    fireEvent.click(within(confirm).getByTestId("session-options-widen-confirm-no"));
     expect(posts).toHaveLength(0);
 
     fireEvent.change(modeSelect, { target: { value: "yolo" } });
     await waitFor(() => expect(apply).not.toBeDisabled());
     fireEvent.click(apply);
-    fireEvent.click(screen.getByTestId("zcode-mode-confirm"));
+    const confirm2 = await screen.findByTestId("session-options-widen-confirm");
+    fireEvent.click(within(confirm2).getByTestId("session-options-widen-confirm-yes"));
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0].action).toMatchObject({
       kind: "mode",
@@ -137,14 +142,19 @@ describe("ZcodeModeControl", () => {
   it("mode_ack_does_not_optimistically_change_confirmed_label", async () => {
     install();
     render(<ZcodeControlPanel sessionId={SID} />);
-    await waitFor(() => expect(screen.getByTestId("zcode-mode-current")).toBeVisible());
-    const label = screen.getByTestId("zcode-mode-current");
-    expect(label.textContent).toBe("变更前确认");
-    fireEvent.change(screen.getByTestId("zcode-mode-select"), { target: { value: "plan" } });
-    fireEvent.click(screen.getByTestId("zcode-mode-apply"));
+    const summary = await screen.findByTestId("session-options-summary");
+    // 初始摘要取新鲜 mode 投影（build = 变更前确认）。
+    await waitFor(() => expect(summary.textContent).toContain("变更前确认"));
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-zcode.collaboration"), {
+      target: { value: "plan" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(screen.getByTestId("zcode-action-status")).toBeVisible());
-    // 回执 accepted ≠ 配置已生效：确认标签仍取新鲜 mode 投影。
-    expect(label.textContent).toBe("变更前确认");
-    expect(label.getAttribute("data-mode")).toBe("build");
+    // 回执 accepted ≠ 配置已生效：摘要仍取新鲜 mode 投影（旧值），不乐观改名。
+    const after = screen.getByTestId("session-options-summary");
+    expect(after.textContent).toContain("变更前确认");
+    expect(after.textContent).not.toContain("计划");
   });
 });

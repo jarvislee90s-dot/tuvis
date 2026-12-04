@@ -25,6 +25,7 @@ import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import { advancePairingEpoch } from "@/mobile/pairing-epoch";
 import { setRemotePreferencesScope, updateRemotePreferences } from "@/mobile/remote-preferences";
 import { ZCODE_ACTIONS_PATH } from "@/lib/api/zcodeControl";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 const SID = "session_0000000000000000000000000000000a";
@@ -182,12 +183,20 @@ async function attachOneFile(responder?: (xhr: FakeXHR) => void) {
 beforeEach(() => {
   vi.stubGlobal("EventSource", undefined);
   installXhr();
+  // C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+  installConfirmedTarget({
+    sessions: [
+      [SID, "zcode"],
+      [SID2, "zcode"],
+    ],
+  });
 });
 
 afterEach(async () => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   if (i18nLang() !== "zh") await changeLang("zh");
 });
 
@@ -696,10 +705,9 @@ describe("ZCode 面板：附件接入（三轮 C）", () => {
     expect(action.kind).toBe("send");
     expect(action.text).toContain("看这个");
     expect(action.text).toContain('<image path="/tmp/travel/.tuvis-attachments/s-1/a.png">');
-    // 先等清理 effect 落地（chip 移除），再断言草稿——POST 计数到位早于 hook 的
-    // accepted 清理，直接断言草稿会与 effect 竞态。
+    // 附件与草稿的清理可能分开渲染，分别等待 accepted 后的结果。
     await waitFor(() => expect(screen.queryByTestId("zcode-attachment")).toBeNull());
-    expect(screen.getByTestId("zcode-draft").value).toBe("");
+    await waitFor(() => expect(screen.getByTestId("zcode-draft").value).toBe(""));
     expect(legacySendCalls()).toBe(0);
     expect(attachOpens[0]).toContain(
       `/m/api/v1/session-attachment?session_id=${SID}&name=shot.png`

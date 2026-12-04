@@ -12,6 +12,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { CopyButton } from "./CopyableTextBlock";
+import type { ProjectedCommandExecution } from "./codexIpcApi";
 import {
   collapsedLabel,
   projectTurnActivity,
@@ -25,6 +27,48 @@ import {
   type TurnActivitySegmentRow,
   type TurnActivityStatus,
 } from "./message-fold";
+
+/** 展示并逐字复制服务端已授权的命令与输出投影。 */
+export function CommandExecutionCard({
+  execution,
+  messageId,
+}: {
+  execution: ProjectedCommandExecution;
+  messageId: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      data-testid={`codex-command-${messageId}`}
+      className="mt-1 max-w-full rounded-lg border border-[var(--cb)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--tx)]"
+    >
+      {execution.command !== null && (
+        <div>
+          <CopyButton text={execution.command} label={t("mobile.msgRender.copy")} />
+          <pre className="overflow-x-auto font-mono break-words whitespace-pre-wrap">
+            {execution.command}
+          </pre>
+        </div>
+      )}
+      <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[var(--mut)]">
+        {execution.cwd !== null && <span>{execution.cwd}</span>}
+        {execution.status !== null && <span>{execution.status}</span>}
+        {execution.exitCode !== null && <span>exit {execution.exitCode}</span>}
+      </div>
+      {execution.output !== null && (
+        <div>
+          <CopyButton text={execution.output} label={t("mobile.msgRender.copy")} />
+          <pre
+            data-testid={`codex-command-output-${messageId}`}
+            className="mt-2 max-h-60 overflow-auto font-mono break-words whitespace-pre-wrap"
+          >
+            {execution.output}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export interface TurnActivityRevealTarget {
   /** 按消息 seq 定位（书签/锚点跳转）。 */
@@ -294,13 +338,16 @@ export default function TurnActivityGroup<
         data-kind={message.kind}
         data-seq={message.seq}
         data-message-id={message.id}
+        // UI-4：过程折叠保留四圆角容器；边界与焦点由共享 .fold-toggle 提供，
+        // 与普通详情/归档的逐工具折叠同一可点区样式（浅深两态一致）。
+        className="fold-entry"
       >
         <button
           type="button"
           data-testid={toggleTestId}
           aria-expanded={open}
           onClick={() => toggleEntry(entryKey, message)}
-          className="-mx-1 flex w-[calc(100%+8px)] items-center gap-1 rounded-lg px-1 py-0.5 text-left text-xs text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
+          className="fold-toggle text-xs"
         >
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className="truncate">{collapsedLabel(message)}</span>
@@ -318,7 +365,7 @@ export default function TurnActivityGroup<
             type="button"
             data-testid="turn-activity-batch"
             onClick={toggleAllSegments}
-            className="rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--tx)]"
+            className="fold-focus rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--tx)]"
           >
             {allSegmentsOpen
               ? t("mobile.turnActivity.collapseAll")
@@ -397,7 +444,7 @@ export default function TurnActivityGroup<
                 data-testid={`turn-activity-segment-toggle-${row.turnId}-${row.segmentIndex}`}
                 aria-expanded={open}
                 onClick={() => toggleSegment(row.key)}
-                className="flex w-full items-center gap-1.5 rounded-xl border border-dashed border-[var(--cb)] bg-[var(--cbg)]/60 px-2 py-1.5 text-left text-xs text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
+                className="fold-focus flex w-full items-center gap-1.5 rounded-xl border border-dashed border-[var(--cb)] bg-[var(--cbg)]/60 px-2 py-1.5 text-left text-xs text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
               >
                 {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className="min-w-0 flex-1 truncate">{segmentSummary(row)}</span>

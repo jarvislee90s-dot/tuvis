@@ -16,7 +16,7 @@
 // 覆盖，是因为第三条行为在 MessageComposer 已有所有权守卫、而 ZCode 面板没有。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import MessageComposer from "@/mobile/MessageComposer";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
@@ -25,7 +25,12 @@ import {
   type WorkspaceStore,
 } from "@/mobile/workspace-state";
 import type { PendingAttachment } from "@/mobile/attachments";
-import type { SendInfo } from "@/mobile/api";
+import {
+  rememberConfirmedHostId,
+  rememberSessionTool,
+  resetConfirmedHostIdForTests,
+  type SendInfo,
+} from "@/mobile/api";
 import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 
 import i18n from "@/i18n";
@@ -47,12 +52,24 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   resetPairingEpochForTests();
+  resetConfirmedHostIdForTests();
 });
 
 const KEY_A = "https://test-host|codex:sess-c07-owner";
 const SESSION_A = "sess-c07-owner";
 const KEY_Z = "https://test-host|zcode:sess-c07-zcode-owner";
 const ZCODE_SESSION = "session_0000000000000000000000000000000a";
+/** C04 / C-1：附件上传需完整目标身份（主机 + 工具）。本套件测的是工作区所有权，
+ *  夹具显式确认一台主机并登记两条会话的工具——产品行为未变（未确认主机时上传
+ *  必须 fail-closed，不发裸 session_id 请求）。 */
+const TEST_HOST_ID = "c07-owner-test-host";
+
+beforeEach(() => {
+  resetConfirmedHostIdForTests();
+  rememberConfirmedHostId(TEST_HOST_ID);
+  rememberSessionTool({ hostId: TEST_HOST_ID, sessionId: SESSION_A, agentType: "codex" });
+  rememberSessionTool({ hostId: TEST_HOST_ID, sessionId: ZCODE_SESSION, agentType: "zcode" });
+});
 
 function attachment(id: string, over: Partial<PendingAttachment> = {}): PendingAttachment {
   return {

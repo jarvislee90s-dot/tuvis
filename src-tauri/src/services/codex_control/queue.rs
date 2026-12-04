@@ -618,6 +618,18 @@ impl ActionStore {
         })
     }
 
+    /// C03：写入**持久零写证据**（writer 已证实首字节前退出）——回队事务前先落库，
+    /// 回队 UPDATE 单独失败/进程退出时重启仍可凭证据恢复原待发项（seq 不变）。
+    pub fn mark_zero_write(&self, action_id: &str, reason: &str) -> Result<bool, StoreError> {
+        self.with(|c| dao::mark_zero_write_conn(c, action_id, reason, now_ms()).map_err(db_err))
+    }
+
+    /// C03：凭持久零写证据把 reserved 恢复为 queued（原 FIFO seq 不变）。缺证据/
+    /// 缺冻结原文 → false（保守保持 reserved）。
+    pub fn restore_zero_write(&self, action_id: &str) -> Result<bool, StoreError> {
+        self.with(|c| dao::restore_zero_write_conn(c, action_id, now_ms()).map_err(db_err))
+    }
+
     /// S3：迟到证据归账（reserved/unknown → 真实终态的单次 CAS；已终态 = false，
     /// 同一证据只收敛一次）。消费方：派发任务的迟到等待 + 调度循环对账兜底。
     pub fn finish_late_result(&self, receipt: &ActionReceipt) -> Result<bool, StoreError> {
@@ -2058,8 +2070,9 @@ impl ActionStore {
     /// 有待发工作（queued 普通消息 / 在册屏障）的 thread 全集（hub 启动恢复与周期
     /// 对账的枚举输入，R7.1/R7.2；空集合零开销）。
     /// R9 复审 P2-2：运行期把超龄 reserved 行收敛为 unknown（等待者取消后账本
-    /// 不再永久 Reserved；与启动 recover 同语义）。返回 (action_id, thread_id)。
-    pub fn mark_stale_reserved_unknown(&self, max_age_ms: i64) -> Vec<(String, String)> {
+    /// 不再永久 Reserved；与启动 recover 同语义）。返回值区分**已提交的零写恢复
+    /// 事务**与普通 unknown 收敛——同一 Hub 的旧占位只能凭前者解除。
+    pub fn mark_stale_reserved_unknown(&self, max_age_ms: i64) -> dao::StaleReservedSweep {
         self.with(|c| {
             dao::mark_stale_reserved_unknown_conn(c, max_age_ms, now_ms())
                 .map_err(|e| StoreError::Database(e.to_string()))

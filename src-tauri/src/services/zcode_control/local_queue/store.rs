@@ -273,6 +273,150 @@ fn previous_turn_non_success(observation: &ExecutionObservation) -> bool {
     observation.result_type.as_deref().filter(|r| !r.is_empty()) != Some("success")
 }
 
+/// 自然成功终态的唯一取值：投影（`projection.rs`）只把
+/// `completedSuccess` 映射为 `success`；`completedInterrupted` → `cancelled`、
+/// `failed` → `failed`，缺失/取消/失败都不算自然成功。
+pub(crate) fn is_natural_success(result_type: Option<&str>) -> bool {
+    result_type.filter(|value| !value.is_empty()) == Some("success")
+}
+
+/// 持久前序身份 + 水位（`previous_turn_active` / `previous_turn_terminal` 的解码面）。
+fn decode_queue_observations(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> ZResult<(Option<ExecutionObservation>, Option<ExecutionObservation>)> {
+    use rusqlite::OptionalExtension;
+    let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT previous_turn_active,previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| err())?;
+    let Some((active_raw, terminal_raw)) = row else {
+        return Ok((None, None));
+    };
+    let decode = |raw: Option<String>| {
+        raw.map(|json| serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err()))
+            .transpose()
+    };
+    Ok((decode(active_raw)?, decode(terminal_raw)?))
+}
+
+/// 持久标记 → 前序类别。标记是队首自己的原身份；解码只用于判定「是否已释放」，
+/// 绝不把标记本身当成新的终态证据。
+fn decode_predecessor_marker(marker: Option<&str>) -> PredecessorEvidence {
+    match marker {
+        Some("none") | Some("attributed_success") | Some("reviewed_unknown") => {
+            PredecessorEvidence::None
+        }
+        Some("deferred") | Some("idle_observed") => PredecessorEvidence::Deferred,
+        Some(marker) if marker.starts_with("actual:") => {
+            PredecessorEvidence::Actual(ExecutionObservation {
+                input_id: marker["actual:".len()..].to_owned(),
+                // 身份/水位一律回查持久 active/terminal/accepted 行；这里只承载
+                // 「原前序是哪个 input」，不构造任何看似可信的代际或水位。
+                execution_id: None,
+                terminal: false,
+                revision: 0,
+                generation: 0,
+                result_type: None,
+            })
+        }
+        Some(marker) => PredecessorEvidence::Unknown {
+            reason: marker.strip_prefix("unknown:").unwrap_or(marker).to_owned(),
+        },
+        None => PredecessorEvidence::Unknown {
+            reason: "legacy_missing".to_owned(),
+        },
+    }
+}
+
+/// **D23：队首前序证据是否已按原回合释放**（领取与生产 writer 首次接纳共用）。
+///
+/// 入队时持久化的 `predecessor_evidence` 是队首自己的原身份，不能用会话级后来
+/// 事实替换。允许自动派发的只有四类：
+/// - `none`：入队时已证无前序（就绪、当前代际、显式空闲、无未决交互）；
+/// - `attributed_success`：同一原回合的可归因自然成功已放行（历史标记）；
+/// - `reviewed_unknown`：用户显式核对后继续（`resume` 写入）；
+/// - `actual:{input}`：该 input 的自然成功终态（同 input + 同 generation），或该
+///   回合是本队列自己发出的 accepted 行且已自然成功（`_queueTerminal` + `success`）。
+///
+/// 其余一律不放行：`NULL`（旧账缺事实）、`deferred`/`idle_observed`（旧版本「待定」、
+/// 只凭空闲推断）、`unknown:*`（不可归因/无可信快照）、`actual:*` 的非成功/无终态/
+/// 换代同 id。旧标记不得因为「当前宿主 idle」而被提升——idle 不是终态证据。
+fn predecessor_released_conn(
+    conn: &rusqlite::Connection,
+    session: &str,
+    marker: Option<&str>,
+) -> ZResult<bool> {
+    match decode_predecessor_marker(marker) {
+        PredecessorEvidence::None => Ok(true),
+        PredecessorEvidence::Actual(observation) => {
+            actual_predecessor_released(conn, session, &observation.input_id)
+        }
+        PredecessorEvidence::Deferred | PredecessorEvidence::Unknown { .. } => Ok(false),
+    }
+}
+
+/// `actual:{input}` 的释放判据：原回合的自然成功（不是任何成功）。
+fn actual_predecessor_released(
+    conn: &rusqlite::Connection,
+    session: &str,
+    input_id: &str,
+) -> ZResult<bool> {
+    use rusqlite::OptionalExtension;
+    let err = || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+
+    // ① 本队列自己发出的回合：accepted 行是它的持久身份与水位；终态成功同时
+    //    必须未被重启/目标/人工核对标记改写成「未确认」。
+    let local: Option<(String, String)> = conn
+        .query_row(
+            "SELECT coalesce(q.result_type,''),coalesce(json_extract(q.receipt,'$.sendAdmission.delivery'),'') FROM zcode_send_queue q WHERE q.session_id=?1 AND q.state='accepted' AND coalesce(json_extract(q.receipt,'$.sendAdmission.inputId'),'')=?2 AND coalesce(json_extract(q.receipt,'$._queueTerminal'),0)=1 AND coalesce(json_extract(q.receipt,'$._queueUnconfirmed'),0)=0 AND coalesce(json_extract(q.receipt,'$._queueRestartUnconfirmed'),0)=0 AND coalesce(json_extract(q.receipt,'$._queueTargetUnconfirmed'),0)=0 ORDER BY q.seq DESC LIMIT 1",
+            rusqlite::params![session, input_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| err())?;
+    if let Some((result_type, delivery)) = local {
+        return Ok(delivery == "startNow" && is_natural_success(Some(result_type.as_str())));
+    }
+
+    // ② 宿主本地/外部前序：持久 active（原身份）与 terminal（终态事实）必须同时
+    //    指向同一 input + 同一 generation 的自然成功。换代后同名 input 不算——
+    //    `previous_turn_active.generation` 是入队时绑定原回合的代际锚点。
+    let (active, terminal) = decode_queue_observations(conn, session)?;
+    let Some(terminal) = terminal.filter(|terminal| {
+        terminal.input_id == input_id && is_natural_success(terminal.result_type.as_deref())
+    }) else {
+        return Ok(false);
+    };
+    if let Some(active) = active {
+        if active.input_id != input_id || active.generation != terminal.generation {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// FIFO 队首（`state='queued'` 的最小 seq）的持久前序证据；空队列 = `None`。
+/// 只读队首，绝不为了派发跳过它去找下一条（D23 只派 FIFO 一条）。
+fn head_predecessor_marker_conn(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> ZResult<Option<Option<String>>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT predecessor_evidence FROM zcode_send_queue WHERE session_id=?1 AND state='queued' ORDER BY seq LIMIT 1",
+        [session],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|_| super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED))
+}
+
 /// 非成功终态是否尚未被显式 resume 核对。暂停文案不是权威：普通 pause、
 /// external stop、priority 都可覆盖它，但不得清除这条持久事实。
 fn has_unresolved_previous_turn_conn(conn: &rusqlite::Connection, session: &str) -> ZResult<bool> {
@@ -520,7 +664,9 @@ impl SqlLocalQueueStore {
         self.store.with(|c| {
             let tx = c.unchecked_transaction().map_err(|_| err())?;
             mark_restart_unconfirmed_conn(&tx, now)?;
-            tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE auto_drain<>0 AND session_id IN (SELECT session_id FROM zcode_send_queue WHERE state='queued' AND predecessor_evidence IS NULL)", []).map_err(|_| err())?;
+            // 重启不允许把「无证」提升成可派：旧记账缺列、旧版本 `deferred`/
+            // `idle_observed`、不可归因 `unknown:*` 一律保持/恢复暂停，等人工核对。
+            tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE auto_drain<>0 AND session_id IN (SELECT session_id FROM zcode_send_queue WHERE state='queued' AND (predecessor_evidence IS NULL OR predecessor_evidence IN ('deferred','idle_observed') OR predecessor_evidence LIKE 'unknown:%'))", []).map_err(|_| err())?;
             type RecoveryRow = (String, String, String, String, String, String, String, Option<String>);
             let rows: Vec<RecoveryRow> = {
                 let mut stmt = tx.prepare("SELECT q.item_id,q.device_id,q.device_name,q.prepared,q.dispatch_action_id,q.dispatch_target,q.session_id,o.stop_action_id FROM zcode_send_queue q LEFT JOIN zcode_queue_operations o ON o.request_id=q.priority_request AND o.stop_claimed=1 WHERE q.state IN ('dispatching','unknown') AND q.dispatch_action_id IS NOT NULL ORDER BY q.seq").map_err(|_| err())?;
@@ -948,7 +1094,11 @@ impl SqlLocalQueueStore {
             let changed = tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=1,pause_reason=NULL WHERE session_id=?1 AND version=?2", rusqlite::params![key.session_id,version]).map_err(|_| err())?;
             if changed != 1 { return Err(invalid()); }
             review_previous_turn_conn(&tx, &key.session_id)?;
-            tx.execute("UPDATE zcode_send_queue SET predecessor_evidence='reviewed_unknown' WHERE session_id=?1 AND state='queued' AND predecessor_evidence IS NULL", [&key.session_id]).map_err(|_| err())?;
+            // 显式 resume 是用户知情的「继续」：把**尚未按原回合释放**的队首证据
+            // 统一标成人工已核对（旧账缺列 / deferred / idle_observed / unknown:* /
+            // 未获自然成功的 actual:*）。原队列项与正文保留，只改「是否还挡自动
+            // 派发」这一项证据状态——否则 resume 之后队首会因为原证据永久卡死。
+            tx.execute("UPDATE zcode_send_queue SET predecessor_evidence='reviewed_unknown' WHERE session_id=?1 AND state='queued' AND (predecessor_evidence IS NULL OR predecessor_evidence NOT IN ('none','attributed_success','reviewed_unknown'))", [&key.session_id]).map_err(|_| err())?;
             // 显式 resume 是对历史结果的知情恢复。旧未知行只写“已人工处理”
             // 标记，不补造 result_type；后续重启不再重复挂同一旧账的暂停。
             tx.execute("UPDATE zcode_send_queue SET receipt=json_set(receipt,'$._queueResultReviewed',1) WHERE session_id=?1 AND state='accepted' AND coalesce(json_extract(receipt,'$._queueTerminal'),0)=1 AND result_type IS NULL AND coalesce(json_extract(receipt,'$._queueResultType'),'')=''", [&key.session_id]).map_err(|_| err())?;
@@ -1501,7 +1651,12 @@ impl SqlLocalQueueStore {
         })
     }
 
-    /// 无输入身份的运行工作在同一会话新鲜空闲时结束；保留其他暂停和已知前序。
+    /// C-3 废止：idle（`active_works` 为空）不是「前序已可归因地自然结束」。
+    /// 旧实现在宿主一空闲就改写 `unknown:unattributed_active` 并放开
+    /// `auto_drain`，会让后续消息越过一个实际仍在跑/结果未知的前序（违反 D23
+    /// 排序）。生产释放路径已收敛到 [`Self::observe_previous_turn`] 的 success
+    /// 分支（可归因终态才放开），本函数仅保留供历史对照，**不得再被调用**。
+    #[allow(dead_code)]
     pub(crate) fn release_unattributed_idle(&self, key: &TargetKey) -> ZResult<()> {
         let err =
             || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
@@ -1513,6 +1668,97 @@ impl SqlLocalQueueStore {
             }
             tx.commit().map_err(|_| err())?;
             Ok(())
+        })
+    }
+
+    /// C-3：**守卫语义（非放开路径）**——这里是「纯 Unknown 永不自动释放」的
+    /// 显式代码化。本函数在当前 schema 下恒返回 `Ok(false)`：归因条件（要求
+    /// `previous_turn_active` 或 `previous_turn_terminal` 之一非空）与幂等 WHERE
+    /// （要求两列均为空）互斥。真正的状态迁移由 [`Self::observe_previous_turn`]
+    /// 的 success 分支单一持有（`active_match` / `synthetic_match` 且活动前序
+    /// 兼容时才清 `previous_turn_active` 并解除 `previous_turn_unknown`）。
+    /// 本函数存在的意义：在调用点显式表达「这里**不是**释放点」，并在未来
+    /// schema 变化时提供唯一的收口位置——任何"可归因才放开"的扩展都必须先改
+    /// 这里的判据，而不是在 flush 路径上另开一个 idle 闸。
+    ///
+    /// 调用方必须传入同一代际、`terminal=true` 且 `result_type = "success"`
+    /// 的观察（见 [`is_natural_success`]；失败/取消/审批都不算）。归因匹配
+    /// （满足其一，仅用于判定"该观察确实属于持久前序"）：
+    /// - **A**：持久 `previous_turn_active` 的 `input_id`/`generation` 与
+    ///   observation 相同，且 `observation.revision` 不早于 active.revision；
+    /// - **B**：持久 `previous_turn_terminal` 是 `settle_previous_turn_missing`
+    ///   写入的合成 unknown（`result_type = None`），`input_id`/`generation`
+    ///   相同，且 `observation.revision` 不早于该终态（同一回合的迟到 success
+    ///   精确替换）。
+    ///
+    /// 纯 Unknown（两列都空，即入队时 activeWork 没有 `sourceCommandId`）**永不
+    /// 自动释放**：`ExecutionTerminal` 不携带 `foregroundExecutionId`，宿主后来
+    /// 报出的无关 X success 同样具备非空 `input_id`，只有持久绑定能区分二者。
+    ///
+    /// 本函数只**放开闸门并标记证据**，不写 `previous_turn_terminal`：终态事实
+    /// 由紧随其后的 `observe_previous_turn` 单一负责，避免两处写同一列让 success
+    /// 分支命中“完全相同的重复事实”去重而漏清 `previous_turn_active`。
+    pub(crate) fn release_unattributed_on_attributable_success(
+        &self,
+        key: &TargetKey,
+        input_id: &str,
+        generation: u64,
+        revision: u64,
+    ) -> ZResult<bool> {
+        use rusqlite::OptionalExtension;
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        self.store.with(|conn| {
+            let tx = conn.unchecked_transaction().map_err(|_| err())?;
+            let row: Option<(Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT previous_turn_active,previous_turn_terminal FROM zcode_queue_state WHERE session_id=?1",
+                    [&key.session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| err())?;
+            // 尚无本地队列状态（或状态行缺失）时没有可释放的暂停。
+            let Some((active_raw, terminal_raw)) = row else {
+                return Ok(false);
+            };
+            let decode = |raw: Option<String>| {
+                raw.map(|json| {
+                    serde_json::from_str::<ExecutionObservation>(&json).map_err(|_| err())
+                })
+                .transpose()
+            };
+            let active = decode(active_raw)?;
+            let terminal = decode(terminal_raw)?;
+            let attributed = active.as_ref().is_some_and(|active| {
+                active.input_id == input_id
+                    && active.generation == generation
+                    && active.revision <= revision
+            }) || terminal.as_ref().is_some_and(|terminal| {
+                terminal.input_id == input_id
+                    && terminal.generation == generation
+                    && terminal.result_type.is_none()
+                    && terminal.revision <= revision
+            });
+            if !attributed {
+                return Ok(false);
+            }
+            // 幂等条件：只有“已无持久前序列”的窗口才由本函数放开；仍挂着
+            // active/terminal 的状态交给 observe_previous_turn 的 success 分支
+            // 做原子清理（那里同时核对活动前序兼容性）。
+            let changed = tx.execute(
+                "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL,version=version+1 WHERE session_id=?1 AND previous_turn_active IS NULL AND previous_turn_terminal IS NULL",
+                [&key.session_id],
+            ).map_err(|_| err())?;
+            if changed == 1 {
+                tx.execute(
+                    "UPDATE zcode_send_queue SET predecessor_evidence='attributed_success' WHERE session_id=?1 AND state='queued' AND predecessor_evidence='unknown:unattributed_active'",
+                    [&key.session_id],
+                )
+                .map_err(|_| err())?;
+            }
+            tx.commit().map_err(|_| err())?;
+            Ok(changed == 1)
         })
     }
 
@@ -1580,19 +1826,27 @@ impl SqlLocalQueueStore {
                 }) {
                     return Ok(false);
                 }
-                let replace = active.as_ref().is_none_or(|current| {
-                    observation.generation > current.generation
-                        || (observation.generation == current.generation
-                            && observation.revision > current.revision)
+                // 已绑定前序只能由同一 input 和 generation 推进；不能让后来
+                // 回合覆盖，也不能给未知前序补造身份。入队时已证空闲的队首，
+                // 则必须记录其后新出现的宿主回合并暂停，直到该回合结算。
+                let bound = active.as_ref().filter(|current| {
+                    current.generation == observation.generation
+                        && current.input_id == observation.input_id
                 });
-                if replace {
+                let may_bind_new = active.is_none()
+                    && head_predecessor_marker_conn(&tx, &key.session_id)?
+                        .is_some_and(|marker| marker.as_deref() == Some("none"));
+                let advanced = may_bind_new || bound.is_some_and(|current| observation.revision > current.revision);
+                if advanced {
                     tx.execute(
                         "UPDATE zcode_queue_state SET previous_turn_active=?2 WHERE session_id=?1",
                         rusqlite::params![key.session_id, encoded],
                     )
                     .map_err(|_| err())?;
                 }
-                if auto_drain != 0 {
+                // 仍在运行：只要自动排水是开的就停下（发送前还会核空闲输入面），
+                // 但暂停本身不构成任何终态证据。
+                if auto_drain != 0 && (active.is_some() || may_bind_new) {
                     tx.execute(
                         "UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_running' WHERE session_id=?1",
                         [&key.session_id],
@@ -1600,7 +1854,7 @@ impl SqlLocalQueueStore {
                     .map_err(|_| err())?;
                 }
                 tx.commit().map_err(|_| err())?;
-                return Ok(replace || auto_drain != 0);
+                return Ok(advanced || (auto_drain != 0 && active.is_some()));
             }
 
             // 未核对的**具体**非成功证据不能被新回合 success 或其他终态覆盖。
@@ -1662,14 +1916,24 @@ impl SqlLocalQueueStore {
                 });
                 // 只有同一 input+generation 的活动前序能释放自动暂停；单独的
                 // 旧 success 不能抵消另一个活动回合或人工暂停。
+                //
+                // **C-3：这是全仓唯一的真实释放路径。** `flush_one_inner` 不再
+                // 因 idle 释放，`release_unattributed_on_attributable_success`
+                // 只是显式守卫（恒 false）。可归因自然成功在这里完成三件事：
+                // 落终态事实、清活动前序、解除 `previous_turn_unknown`。
                 if (active_match || synthetic_match) && active_compatible {
                     tx.execute(
                         "UPDATE zcode_queue_state SET previous_turn_active=NULL WHERE session_id=?1",
                         [&key.session_id],
                     )
                     .map_err(|_| err())?;
+                    // C-3：可归因自然成功同样要解除 `previous_turn_unknown`
+                    // 暂停。该暂停可能来自入队时的纯 Unknown（后来同一回合的
+                    // sourceCommandId 才出现），或来自合成 unknown 终态；
+                    // 归因成立（active_match / synthetic_match 且 active 兼容）
+                    // 才允许放开，纯 Unknown（两列皆空）永远走不到这里。
                     if pause_reason.as_deref() == Some("previous_turn_running")
-                        || (synthetic_match
+                        || ((active_match || synthetic_match)
                             && pause_reason.as_deref() == Some("previous_turn_unknown"))
                     {
                         tx.execute(
@@ -1786,6 +2050,12 @@ impl SqlLocalQueueStore {
             if covered || (active.generation == generation && active.revision > revision) {
                 return Ok(false);
             }
+            // **换代后的 idle 不能结算旧代际绑定的前序**：此时旧回合的终态已不可
+            // 观察，合成一个「新代际 unknown」等于把 A 的终态事实改写成新桥的结论，
+            // 后续同 inputId 的新代际回合会被误当成 A（C-3 跨代际负例）。
+            if generation != active.generation {
+                return Ok(false);
+            }
             // 已有其他未核对非成功事实时保留它，不用新的 unknown 覆盖证据。
             if terminal.as_ref().is_some_and(|terminal| {
                 previous_turn_non_success(terminal) && reviewed.as_ref() != Some(terminal)
@@ -1797,7 +2067,9 @@ impl SqlLocalQueueStore {
                 execution_id: active.execution_id,
                 terminal: true,
                 revision: revision.max(active.revision),
-                generation,
+                // 合成终态必须沿用原前序自己的代际（此处已校验同代），否则
+                // `covered`/`synthetic_match` 的身份核对会出现代际错位。
+                generation: active.generation,
                 result_type: None,
             };
             let encoded = serde_json::to_string(&unknown).map_err(|_| err())?;
@@ -2003,6 +2275,17 @@ impl SqlLocalQueueStore {
             if priority != 0 { return Ok(None); }
             let stopping: i64 = tx.query_row("SELECT count(*) FROM zcode_queue_operations WHERE kind='stop' AND item_id=?1 AND (operation_state='in_flight' OR (operation_state='unknown' AND stop_reviewed=0))",[&key.session_id],|r|r.get(0)).map_err(|_|err())?;
             if stopping != 0 { return Ok(None); }
+            // **领取前重核队首自己的原证据**：暂停被其他路径放开（旧账 / 旧版本
+            // deferred / 人工 resume 之外的状态漂移）也不能让无证队首出站。只核
+            // 队首、不跳过它找下一条（D23 一次只派 FIFO 一条）。
+            let Some(marker) = head_predecessor_marker_conn(&tx, &key.session_id)? else {
+                return Ok(None);
+            };
+            if !predecessor_released_conn(&tx, &key.session_id, marker.as_deref())? {
+                tx.execute("UPDATE zcode_queue_state SET version=version+1,auto_drain=0,pause_reason='previous_turn_unknown' WHERE session_id=?1 AND auto_drain<>0", [&key.session_id]).map_err(|_| err())?;
+                tx.commit().map_err(|_| err())?;
+                return Ok(None);
+            }
             let row: Option<(String,String,String,String,String,Option<String>)> = tx.query_row("SELECT item_id,device_id,device_name,prepared,workspace_path,workspace_identity FROM zcode_send_queue WHERE session_id=?1 AND state='queued' ORDER BY seq LIMIT 1", [&key.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|_| err())?;
             let Some((item_id, device_id, device_name, text, path, identity)) = row else { return Ok(None); };
             if !workspace_matches(&path, &target.workspace_path) || (identity.is_some() && identity != target.workspace_identity) { return Err(super::super::types::ZcodeError::of(super::super::types::codes::INVALID_ACTION)); }
@@ -2011,13 +2294,52 @@ impl SqlLocalQueueStore {
             }
             let action_id = super::super::command::new_command_id();
             let target_json = encode_dispatch_target(target).map_err(|_| err())?;
-            let changed = tx.execute("UPDATE zcode_send_queue SET state='dispatching',item_version=item_version+1,dispatch_action_id=?1,dispatch_target=?2,predecessor_evidence=CASE WHEN predecessor_evidence='deferred' THEN 'none' ELSE predecessor_evidence END WHERE item_id=?3 AND state='queued'", rusqlite::params![action_id,target_json,item_id]).map_err(|_| err())?;
+            // 证据原样保留：领取不是「把待定改成已证」的时机。旧版本曾在这里
+            // 把 `deferred → none`，等于用「现在能派」倒推「当时无前序」。
+            let changed = tx.execute("UPDATE zcode_send_queue SET state='dispatching',item_version=item_version+1,dispatch_action_id=?1,dispatch_target=?2 WHERE item_id=?3 AND state='queued'", rusqlite::params![action_id,target_json,item_id]).map_err(|_| err())?;
             if changed != 1 { return Err(super::super::types::ZcodeError::of(super::super::types::codes::INVALID_ACTION)); }
             tx.execute("UPDATE zcode_queue_state SET version=version+1 WHERE session_id=?1", [&key.session_id]).map_err(|_| err())?;
             super::super::audit::record_start_conn(&tx, now, &device_id, &device_name, &key.session_id, "queue_dispatch", "dispatch").map_err(|_| err())?;
             let prepared = super::super::command::PreparedSend::from_stored(text)?;
             tx.commit().map_err(|_| err())?;
             Ok(Some(DispatchClaim { item_id, ctx: super::super::types::ActionContext { action_id,device_id,device_name }, target: target.clone(), prepared }))
+        })
+    }
+
+    /// **生产 writer 首次接纳前的队列资格**（`ZcodeHub::queue_send_prepared` 用）。
+    ///
+    /// 需要同时成立：
+    /// 1. 本地认领仍属于本次 `action_id` + 设备：行仍是 `dispatching`（未被恢复/
+    ///    人工改写/别的动作替换）——只按原认领身份核对，绝不按「最新一条」猜；
+    /// 2. 会话没有未核对的非成功前序终态（`previous_turn_terminal` 未 reviewed）；
+    /// 3. 队首自己的原前序证据已按原回合释放（见 [`predecessor_released_conn`]）。
+    ///
+    /// 纯读；任一条不成立都返回 `false`，调用方按**确证零写**结算。
+    pub(crate) fn dispatch_predecessor_released(
+        &self,
+        key: &TargetKey,
+        device_id: &str,
+        action_id: &str,
+    ) -> ZResult<bool> {
+        use rusqlite::OptionalExtension;
+        let err =
+            || super::super::types::ZcodeError::of(super::super::types::codes::STORAGE_FAILED);
+        self.store.with(|c| {
+            let marker: Option<Option<String>> = c
+                .query_row(
+                    "SELECT predecessor_evidence FROM zcode_send_queue WHERE session_id=?1 AND device_id=?2 AND dispatch_action_id=?3 AND state='dispatching'",
+                    rusqlite::params![key.session_id, device_id, action_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| err())?;
+            let Some(marker) = marker else {
+                return Ok(false);
+            };
+            if has_unresolved_previous_turn_conn(c, &key.session_id)? {
+                return Ok(false);
+            }
+            predecessor_released_conn(c, &key.session_id, marker.as_deref())
         })
     }
     pub(crate) fn retract(&self, actor: &QueueActor, cmd: &ItemCommand) -> ZResult<LocalQueueView> {
@@ -6950,5 +7272,363 @@ mod tests {
                 .code,
             codes::INVALID_ACTION
         );
+    }
+
+    // ==== z03 / D23：队首原前序证据、原身份与水位 ====
+
+    fn z03_observation(
+        input_id: &str,
+        generation: u64,
+        revision: u64,
+        terminal: bool,
+        result_type: Option<&str>,
+    ) -> ExecutionObservation {
+        ExecutionObservation {
+            input_id: input_id.into(),
+            execution_id: Some(format!("{input_id}-execution")),
+            terminal,
+            revision,
+            generation,
+            result_type: result_type.map(str::to_owned),
+        }
+    }
+
+    fn z03_command(actor: &QueueActor, session: &str, text: &str) -> EnqueueCommand {
+        EnqueueCommand {
+            request_id: format!("z03-{text}-{session}"),
+            actor: actor.clone(),
+            session_id: session.into(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            draft: QueueDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            prepared: PreparedSend::from_stored(text.into()).unwrap(),
+            edited_from: None,
+        }
+    }
+
+    fn z03_target(session: &str) -> super::super::super::types::BoundTarget {
+        super::super::super::types::BoundTarget {
+            session_id: session.into(),
+            workspace_path: "/synthetic".into(),
+            workspace_identity: None,
+            workspace_key: "/synthetic".into(),
+            generation: 7,
+            bridge_generation: Some(3),
+            binding_lease: Some("z03-lease".into()),
+        }
+    }
+
+    /// `(previous_turn_active, previous_turn_terminal, auto_drain, pause_reason)`。
+    fn z03_previous_turn(
+        store: &SqlLocalQueueStore,
+        session: &str,
+    ) -> (Option<String>, Option<String>, i64, Option<String>) {
+        store.store.with(|conn| {
+            conn.query_row(
+                "SELECT previous_turn_active,previous_turn_terminal,auto_drain,pause_reason FROM zcode_queue_state WHERE session_id=?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        })
+    }
+
+    /// **z03 / Blocker 1**：领取必须重核队首自己的原证据，不得把「待定」提升为
+    /// 「已证无前序」，也不得用会话级其它事实替换它。
+    #[test]
+    fn z03_claim_gates_on_head_predecessor_evidence_and_keeps_it() {
+        let actor = QueueActor {
+            device_id: "device".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "z03-gate".into(),
+        };
+        let target = z03_target(&key.session_id);
+        for (name, marker) in [
+            ("legacy-null", None),
+            ("legacy-deferred", Some("deferred")),
+            ("legacy-idle", Some("idle_observed")),
+            ("unattributed", Some("unknown:unattributed_active")),
+            ("no-snapshot", Some("unknown:no_trusted_snapshot")),
+            ("actual-no-terminal", Some("actual:A-input")),
+        ] {
+            let store = SqlLocalQueueStore::new(DeviceStore::memory());
+            store
+                .enqueue_with_predecessor(
+                    &z03_command(&actor, &key.session_id, "B"),
+                    1,
+                    &PredecessorEvidence::None,
+                )
+                .unwrap();
+            // 只验证「领取」这道闸：把自动排水强行打开，排除上游暂停的干扰。
+            store.with_test_conn(|conn| {
+                conn.execute(
+                    "UPDATE zcode_send_queue SET predecessor_evidence=?1",
+                    rusqlite::params![marker],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL",
+                    [],
+                )
+                .unwrap();
+            });
+            assert!(
+                store.claim_next(&key, &target, 2).unwrap().is_none(),
+                "{name}: 未释放的前序不得领取"
+            );
+            let (stored, auto): (Option<String>, i64) = store.with_test_conn(|conn| {
+                let stored = conn
+                    .query_row(
+                        "SELECT predecessor_evidence FROM zcode_send_queue",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let auto = conn
+                    .query_row("SELECT auto_drain FROM zcode_queue_state", [], |r| r.get(0))
+                    .unwrap();
+                (stored, auto)
+            });
+            assert_eq!(stored.as_deref(), marker, "{name}: 领取不得改写队首证据");
+            assert_eq!(auto, 0, "{name}: 无证领取必须留下如实暂停");
+        }
+
+        // 正例①：已证无前序 → 领取成功且证据原样保留（不再改写为另一种）。
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::None,
+            )
+            .unwrap();
+        assert!(store.claim_next(&key, &target, 2).unwrap().is_some());
+        let stored: Option<String> = store.with_test_conn(|conn| {
+            conn.query_row(
+                "SELECT predecessor_evidence FROM zcode_send_queue",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(stored.as_deref(), Some("none"), "领取不是改写证据的时机");
+
+        // 正例②：同一原回合的自然成功（同 input + 同 generation）→ 领取成功。
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Actual(z03_observation("A-input", 1, 1, false, None)),
+            )
+            .unwrap();
+        store
+            .observe_previous_turn(
+                &key,
+                &z03_observation("A-input", 1, 2, true, Some("success")),
+            )
+            .unwrap();
+        assert!(store.claim_next(&key, &target, 3).unwrap().is_some());
+
+        // 负例：换代后同 inputId 的成功不是原回合 → 零领取。
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Actual(z03_observation("A-input", 1, 1, false, None)),
+            )
+            .unwrap();
+        store
+            .observe_previous_turn(
+                &key,
+                &z03_observation("A-input", 2, 2, true, Some("success")),
+            )
+            .unwrap();
+        store.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL",
+                [],
+            )
+            .unwrap();
+        });
+        assert!(
+            store.claim_next(&key, &target, 3).unwrap().is_none(),
+            "换代后同 inputId 的终态不得释放旧前序"
+        );
+
+        // 正例③：用户显式核对标记 → 领取成功。
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Unknown {
+                    reason: "unattributed_active".into(),
+                },
+            )
+            .unwrap();
+        store.with_test_conn(|conn| {
+            conn.execute(
+                "UPDATE zcode_send_queue SET predecessor_evidence='reviewed_unknown'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE zcode_queue_state SET auto_drain=1,pause_reason=NULL",
+                [],
+            )
+            .unwrap();
+        });
+        assert!(store.claim_next(&key, &target, 3).unwrap().is_some());
+    }
+
+    /// **z03 / Blocker 2**：后来回合的 running/success 不得顶掉绑定的原前序，
+    /// 也不得给纯 unknown 造一个「前序」；只有同一原回合的自然成功才释放。
+    #[test]
+    fn z03_later_turn_never_becomes_bound_predecessor() {
+        let actor = QueueActor {
+            device_id: "device".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "z03-identity".into(),
+        };
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Actual(z03_observation("A-input", 1, 1, false, None)),
+            )
+            .unwrap();
+        // X 在 A 之后开始运行：不得顶掉 A 的身份/水位。
+        store
+            .observe_previous_turn(&key, &z03_observation("X-input", 1, 2, false, None))
+            .unwrap();
+        let (active, terminal, auto, _) = z03_previous_turn(&store, &key.session_id);
+        assert!(
+            active.as_deref().is_some_and(|raw| raw.contains("A-input")),
+            "后来 running 不得替换已绑定前序：{active:?}"
+        );
+        assert!(terminal.is_none());
+        assert_eq!(auto, 0);
+
+        // X 自然成功：不是原回合 → 不得解除暂停。
+        store
+            .observe_previous_turn(
+                &key,
+                &z03_observation("X-input", 1, 3, true, Some("success")),
+            )
+            .unwrap();
+        let (_, terminal, auto, _) = z03_previous_turn(&store, &key.session_id);
+        assert!(terminal
+            .as_deref()
+            .is_some_and(|raw| raw.contains("X-input")));
+        assert_eq!(auto, 0, "另一个回合的成功不得解除暂停");
+
+        // 真正的 A 自然成功：唯一释放，且只派队首一条。
+        store
+            .observe_previous_turn(
+                &key,
+                &z03_observation("A-input", 1, 4, true, Some("success")),
+            )
+            .unwrap();
+        let (active, terminal, auto, pause) = z03_previous_turn(&store, &key.session_id);
+        assert!(active.is_none());
+        assert!(terminal
+            .as_deref()
+            .is_some_and(|raw| raw.contains("\"inputId\":\"A-input\"")));
+        assert_eq!(auto, 1);
+        assert!(pause.is_none());
+        assert!(store
+            .claim_next(&key, &z03_target(&key.session_id), 5)
+            .unwrap()
+            .is_some());
+
+        // 纯 unknown：后来 X 的 running 不得被记成前序，X success 也不得释放。
+        let key = TargetKey {
+            session_id: "z03-identity-unknown".into(),
+        };
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Unknown {
+                    reason: "unattributed_active".into(),
+                },
+            )
+            .unwrap();
+        store
+            .observe_previous_turn(&key, &z03_observation("X-input", 1, 2, false, None))
+            .unwrap();
+        let (active, _, auto, _) = z03_previous_turn(&store, &key.session_id);
+        assert!(
+            active.is_none(),
+            "纯 unknown 不得凭空得到 active：{active:?}"
+        );
+        assert_eq!(auto, 0);
+        store
+            .observe_previous_turn(
+                &key,
+                &z03_observation("X-input", 1, 3, true, Some("success")),
+            )
+            .unwrap();
+        let (_, _, auto, pause) = z03_previous_turn(&store, &key.session_id);
+        assert_eq!(auto, 0, "无关成功不得释放纯 unknown");
+        assert_eq!(pause.as_deref(), Some("previous_turn_unknown"));
+    }
+
+    /// **z03 / Blocker 2**：换代后的 idle 不得把合成 unknown 写成新代际，
+    /// 同代 idle 的合成终态必须沿用原前序自己的代际。
+    #[test]
+    fn z03_idle_settlement_never_invents_a_new_generation_terminal() {
+        let actor = QueueActor {
+            device_id: "device".into(),
+            device_name: "phone".into(),
+        };
+        let key = TargetKey {
+            session_id: "z03-settle".into(),
+        };
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        store
+            .enqueue_with_predecessor(
+                &z03_command(&actor, &key.session_id, "B"),
+                1,
+                &PredecessorEvidence::Actual(z03_observation("A-input", 3, 10, false, None)),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .settle_previous_turn_missing(&key, 4, 11, true)
+                .unwrap(),
+            "换代 idle 不得写入新代际合成终态"
+        );
+        let (active, terminal, auto, pause) = z03_previous_turn(&store, &key.session_id);
+        assert!(active.as_deref().is_some_and(|raw| raw.contains("A-input")));
+        assert!(terminal.is_none());
+        assert_eq!(auto, 0);
+        assert_eq!(pause.as_deref(), Some("previous_turn_running"));
+
+        // 同代 idle 才结算；合成终态沿用原代际 3。
+        assert!(store
+            .settle_previous_turn_missing(&key, 3, 11, true)
+            .unwrap());
+        let (active, terminal, auto, pause) = z03_previous_turn(&store, &key.session_id);
+        assert!(active.is_none());
+        let terminal: ExecutionObservation =
+            serde_json::from_str(&terminal.expect("合成终态必须落库")).unwrap();
+        assert_eq!(terminal.generation, 3);
+        assert_eq!(terminal.input_id, "A-input");
+        assert!(terminal.terminal);
+        assert_eq!(terminal.result_type, None);
+        assert_eq!(auto, 0);
+        assert_eq!(pause.as_deref(), Some("previous_turn_unknown"));
     }
 }

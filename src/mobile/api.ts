@@ -58,7 +58,11 @@ export async function pairWithPin(pin: string): Promise<{ ok: boolean }> {
 export async function fetchSessions<T>(): Promise<T | null> {
   const r = await fetch("/m/api/v1/sessions");
   if (r.status === 403) return null; // 设备失效 → 回配对页
-  return r.json() as Promise<T>;
+  const payload = (await r.json()) as T;
+  // C04 / C-1：快照带回权威 (hostId, agentType, sessionId) 三元组——登记后
+  // 只拿得到 sessionId 的入口（附件上传等）才能派生完整目标身份。
+  rememberSessionsSnapshotTargets(payload);
+  return payload;
 }
 
 // host 载荷（GET /m/api/v1/host）：host 部分对应 Rust host_payload 的 "host" 键；
@@ -87,14 +91,49 @@ export interface HostPayload {
   manualLanguage?: "zh" | "en" | null;
 }
 
-export async function fetchHost<T = HostPayload>(signal?: AbortSignal): Promise<T | null> {
+/** 最近一次成功 `/host` 回执里的主机平台（C-7：新建会话的 Windows 能力门）。
+ *
+ * 为什么做模块级缓存而不是让 `CreateSessionSheet` 再拉一次：新建面板是看板
+ * 动作的子视图，Board 挂载时已拉过 `/host`；重复拉取既增加配对通道流量，也会
+ * 打乱「同地址换主机」回归里的 host 请求计数。未确认时返回 null（平台未知
+ * 不猜；服务端仍有最终门禁）。
+ */
+let confirmedHostPlatform: { hostId: string; platform: string } | null = null;
+export function currentHostPlatform(hostId?: string | null): string | null {
+  if (confirmedHostPlatform === null) return null;
+  // 平台必须对应到本次目标的已确认主机身份：同地址换主机后，旧主机的平台
+  // 不能拿来判新主机的能力（例如 Windows → macOS）。
+  if (hostId && confirmedHostPlatform.hostId && confirmedHostPlatform.hostId !== hostId) {
+    return null;
+  }
+  return confirmedHostPlatform.platform;
+}
+
+function rememberHostPlatform(payload: unknown): void {
+  const host = (payload as { host?: { hostId?: unknown; platform?: unknown } } | null)?.host;
+  const platform = host?.platform;
+  if (typeof platform === "string" && platform.trim()) {
+    confirmedHostPlatform = {
+      hostId: typeof host?.hostId === "string" ? host.hostId.trim() : "",
+      platform: platform.trim(),
+    };
+  }
+}
+
+export async function fetchHost<T = HostPayload>(
+  signal?: AbortSignal,
+  options?: { cachePlatform?: boolean }
+): Promise<T | null> {
   // F05 修复轮 2：可选 signal——Board 的 /host 重试链用应用层超时取消挂起请求
   const r =
     signal === undefined
       ? await fetch("/m/api/v1/host")
       : await fetch("/m/api/v1/host", { signal });
   if (r.status === 403) return null; // 设备失效 → 与 sessions 同语义
-  return r.json() as Promise<T>;
+  if (!r.ok && options?.cachePlatform === false) throw new Error(`host ${r.status}`);
+  const payload = (await r.json()) as T;
+  if (options?.cachePlatform !== false) rememberHostPlatform(payload);
+  return payload;
 }
 
 /** 远程端手动语言记账回执（POST /device-language 响应，与 Rust `device_language`
@@ -500,8 +539,26 @@ export function connectEvents(
       return;
     }
     es = next;
-    next.addEventListener("snapshot", (e) => dispatch(e, onSnapshot));
-    next.addEventListener("transition", (e) => dispatch(e, onTransition));
+    next.addEventListener("snapshot", (e) =>
+      dispatch(e, (data: SessionsResponse) => {
+        // C04 / C-1：SSE 快照同样是权威 (hostId, agentType, sessionId) 来源——
+        // 登记供附件上传一类只拿得到 sessionId 的入口派生完整目标身份。
+        rememberSessionsSnapshotTargets(data);
+        onSnapshot(data);
+      })
+    );
+    next.addEventListener("transition", (e) => {
+      // C04 / C-1：跃迁帧带 (hostId, agentType, sessionId)——先登记再转交回调，
+      // 让只拿得到 sessionId 的上传入口也能派生完整目标身份。
+      dispatch(e, (ev: TransitionEvent) => {
+        rememberSessionTool({
+          hostId: ev.hostId ?? null,
+          sessionId: ev.sessionId,
+          agentType: ev.agentType,
+        });
+        onTransition(ev);
+      });
+    });
     next.onerror = () => {
       if (stopped || degraded) return;
       next.close(); // 关掉内建重连（见函数注释的断线策略）
@@ -543,9 +600,44 @@ export function connectEvents(
  */
 let confirmedHostId = "";
 
+/** 目标身份变更版本号（已确认主机或会话工具登记实际变化时 +1；供 hook 订阅）。 */
+let identityRevision = 0;
+
+/** 目标身份变更的订阅者（身份晚到时让尚未建立读面的 hook 补一次解析机会）。 */
+const identityListeners = new Set<() => void>();
+
+function notifyIdentityChanged(): void {
+  identityRevision += 1;
+  for (const listener of identityListeners) listener();
+}
+
+/**
+ * 订阅「目标身份」变化（C04：主机确认或会话工具登记可能晚于详情挂载）。
+ *
+ * 只在实际变化（含清空）时回调；订阅方**不得**据此重新瞄准已冻结的目标——
+ * 它的用途只有一个：身份此前不可得、读面尚未建立时补一次解析机会。
+ */
+export function subscribeIdentityRevision(listener: () => void): () => void {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
+}
+
+/** 目标身份版本号快照（`useSyncExternalStore` 的 getSnapshot）。 */
+export function currentIdentityRevision(): number {
+  return identityRevision;
+}
+
 /** 记录当前已确认的 hostId（由 `/host` 读取方调用）。 */
 export function rememberConfirmedHostId(hostId: string | null | undefined): void {
-  confirmedHostId = typeof hostId === "string" ? hostId.trim() : "";
+  const next = typeof hostId === "string" ? hostId.trim() : "";
+  if (next === confirmedHostId) return;
+  confirmedHostId = next;
+  // C-7：主机身份被清空/切换时，平台能力缓存随之失效——不能拿上一台主机的
+  // 平台判定本台是否支持新建会话。
+  if (next === "") confirmedHostPlatform = null;
+  notifyIdentityChanged();
 }
 
 /** 读取当前已确认的 hostId（空串 = 尚未确认）。 */
@@ -553,9 +645,154 @@ export function currentConfirmedHostId(): string {
   return confirmedHostId;
 }
 
-/** 测试隔离：清空缓存，避免用例间串味。 */
+/**
+ * C04 / C-1：一条请求要绑定的**完整目标身份**——已确认主机 + 会话所属工具。
+ *
+ * 为什么必须成对：`sessionId` 只在工具内唯一、`agentType` 与 `hostId` 共同限定
+ * 后端该读/写哪一份同名对象。只带 `session_id` 的请求在「同地址换主机」时会被
+ * 落到另一台主机的同名会话上（C-1 缺陷本体）。
+ */
+export interface SessionTargetIdentity {
+  /** 会话所属工具（wire `agent_type`） */
+  agentType: string;
+  /** 动作建立/页面打开时冻结的已确认 hostId */
+  expectedHostId: string;
+}
+
+/**
+ * 目标身份不可确认时的**可识别客户端错误**（`reasonCode` 即机器码）。
+ *
+ * 语义：fail-closed——主机或工具身份任一未知，调用方**不得**发只有 `session_id`
+ * 的请求（旧客户端兼容例外已在 C04 取消）。调用方据 `reasonCode` 分诊展示原因。
+ */
+export class HostNotConfirmedError extends ApiError {
+  readonly reasonCode: HostNotConfirmedReason;
+  constructor(reasonCode: HostNotConfirmedReason, detail: string) {
+    super(null, `${reasonCode}: ${detail}`, { error: reasonCode });
+    this.name = "HostNotConfirmedError";
+    this.reasonCode = reasonCode;
+  }
+}
+
+/** 身份不可确认的原因码（`host_required` = 主机未知；`agent_type_required` = 工具未知）。 */
+export type HostNotConfirmedReason = "host_required" | "agent_type_required";
+
+/**
+ * 会话工具登记表：`(hostId, sessionId) → agentType`。
+ *
+ * 为什么需要：`uploadAttachment` 一类入口只拿得到 `sessionId`（调用方本来就知道
+ * `agentType`，但现有调用面尚未传第五参）。快照/读取回执天然携带权威的
+ * `(hostId, agentType)`，这里做单点登记供缺省身份派生；**按 hostId 分键**——
+ * 同 `sessionId` 在两台主机上可能是不同工具，绝不能跨主机复用。
+ */
+const rememberedSessionTools = new Map<string, string>();
+
+function sessionToolKey(hostId: string, sessionId: string): string {
+  return `${hostId}\u0000${sessionId}`;
+}
+
+/** 登记一条会话工具身份（快照/读取回执的消费点调用；任一字段空则忽略）。 */
+export function rememberSessionTool(input: {
+  hostId?: string | null;
+  sessionId?: string | null;
+  agentType?: string | null;
+}): void {
+  const hostId = typeof input.hostId === "string" ? input.hostId.trim() : "";
+  const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+  const agentType = typeof input.agentType === "string" ? input.agentType.trim() : "";
+  if (hostId === "" || sessionId === "" || agentType === "") return;
+  const key = sessionToolKey(hostId, sessionId);
+  if (rememberedSessionTools.get(key) === agentType) return;
+  rememberedSessionTools.set(key, agentType);
+  notifyIdentityChanged();
+}
+
+/**
+ * 只读查询：某主机下该会话登记的工具（未登记 → `undefined`）。
+ *
+ * 写入口（发送/插队/撤回）在调用方没直接拿到 `agentType` 时据此补齐目标工具；
+ * **不抛错**——身份缺失的最终裁决在后端（400 `tool_required`），这里只做尽力补齐，
+ * 避免把「未登记」误报成前端阻塞。
+ */
+export function rememberedAgentTypeFor(hostId: string, sessionId: string): string | undefined {
+  const hid = hostId.trim();
+  const sid = sessionId.trim();
+  if (hid === "" || sid === "") return undefined;
+  return rememberedSessionTools.get(sessionToolKey(hid, sid));
+}
+
+/** 测试隔离：清空会话工具登记（与 hostId 缓存同生命周期）。 */
+export function resetRememberedSessionToolsForTests(): void {
+  rememberedSessionTools.clear();
+}
+
+/** `/sessions` 快照登记：载荷宿主身份 + 每条会话的 `(id, agentType)`。 */
+function rememberSessionsSnapshotTargets(payload: unknown): void {
+  if (payload === null || typeof payload !== "object") return;
+  const record = payload as { hostId?: unknown; sessions?: unknown };
+  const hostId = typeof record.hostId === "string" ? record.hostId : "";
+  if (hostId.trim() === "" || !Array.isArray(record.sessions)) return;
+  for (const entry of record.sessions) {
+    if (entry === null || typeof entry !== "object") continue;
+    const session = entry as { id?: unknown; agentType?: unknown };
+    if (typeof session.id !== "string" || typeof session.agentType !== "string") continue;
+    rememberSessionTool({ hostId, sessionId: session.id, agentType: session.agentType });
+  }
+}
+
+/**
+ * 解析**一次请求**的目标身份（C04 / C-1）。
+ *
+ * - 显式传入 → 以传入为准（调用方在动作建立/页面打开时冻结）；字段不合法即抛
+ *   [`HostNotConfirmedError`]，**不**与当前缓存混合拼出一个「半新半旧」目标；
+ * - 未传入 → `currentConfirmedHostId()` + 会话工具登记派生（`fixedAgentType`
+ *   用于端点域已固定的场景，如 codex 线程端点恒为 codex）；
+ * - 任一未知 → 抛 [`HostNotConfirmedError`]，绝不发裸 `session_id` 请求。
+ */
+export function resolveSessionTargetIdentity(
+  identity: SessionTargetIdentity | undefined,
+  sessionId: string,
+  options: { fixedAgentType?: string } = {}
+): SessionTargetIdentity {
+  if (identity !== undefined) {
+    const expectedHostId =
+      typeof identity.expectedHostId === "string" ? identity.expectedHostId.trim() : "";
+    const agentType = typeof identity.agentType === "string" ? identity.agentType.trim() : "";
+    if (expectedHostId === "") {
+      throw new HostNotConfirmedError("host_required", "显式目标缺少已确认主机，拒绝发送");
+    }
+    if (agentType === "") {
+      throw new HostNotConfirmedError("agent_type_required", "显式目标缺少会话工具，拒绝发送");
+    }
+    return { agentType, expectedHostId };
+  }
+  const expectedHostId = currentConfirmedHostId();
+  if (expectedHostId === "") {
+    throw new HostNotConfirmedError("host_required", "尚未确认主机身份，拒绝发送无主机目标的请求");
+  }
+  const fixedAgentType =
+    typeof options.fixedAgentType === "string" ? options.fixedAgentType.trim() : "";
+  const agentType =
+    fixedAgentType !== ""
+      ? fixedAgentType
+      : (rememberedSessionTools.get(sessionToolKey(expectedHostId, sessionId)) ?? "");
+  if (agentType === "") {
+    throw new HostNotConfirmedError(
+      "agent_type_required",
+      `会话 ${sessionId} 的工具身份未登记，拒绝发送无工具目标的请求`
+    );
+  }
+  return { agentType, expectedHostId };
+}
+
+/** 测试隔离：清空缓存，避免用例间串味（hostId + 会话工具登记一并清）。 */
 export function resetConfirmedHostIdForTests(): void {
   confirmedHostId = "";
+  // C-7：平台能力缓存与主机身份同源——测试隔离时一并清空，避免用例间串味。
+  confirmedHostPlatform = null;
+  resetRememberedSessionToolsForTests();
+  // 无条件通知：登记表可能变过（身份派生结果随之变化），订阅方需要重算一次。
+  notifyIdentityChanged();
 }
 
 /** 输入区可用性矩阵（GET /session-send-info 载荷，与 Rust `session_send_info`
@@ -758,8 +995,17 @@ export async function sessionSend(
   bypassPausedQueue?: boolean,
   // **C04 / R05**：发起时的目标主机。同 origin 换主机后，旧页面的在途发送
   // 必须被后端 fail-closed（409 host_changed），不得在新主机上执行。
-  expectedHostId?: string
+  expectedHostId?: string,
+  // **C04 / C-6**：发起时的目标工具。会话 id 只在工具内唯一——不带工具的请求会被
+  // 后端 fail-closed（400 tool_required），绝不按 id 撞第一个工具的会话。
+  agentType?: string
 ): Promise<SendResult> {
+  // C04 / C-6：工具身份缺省时按「已确认 host + 会话」的登记补齐；仍缺 → 不带该键，
+  // 由后端返回 400 tool_required（不再发出「只按 id 撞第一个工具」的请求）。
+  const frozenAgentType =
+    agentType !== undefined && agentType.trim() !== ""
+      ? agentType.trim()
+      : rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-send/guarded", {
@@ -775,6 +1021,7 @@ export async function sessionSend(
         ...((expectedHostId ?? currentConfirmedHostId())
           ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
           : {}),
+        ...(frozenAgentType !== undefined ? { agentType: frozenAgentType } : {}),
       }),
     });
   } catch (e) {
@@ -806,14 +1053,20 @@ export async function sessionSend(
  *  （顺序错收不到任何事件）。onProgress 是**第 4 参**——第 3 参是既有 signal
  *  （插错位会被当成 signal，编译期不一定报错、运行时静默失效）。
  *  signal 语义保留：已中止 → 不发请求直接拒绝；中止事件 → xhr.abort()。
+ *  **C04 / C-1：第 5 参 identity（可选）**——附件落盘目标 = (主机, 工具, 会话)。
+ *  显式传入以传入为准（页面冻结身份）；未传则从已确认 hostId + 会话工具登记派生；
+ *  派生失败抛 [`HostNotConfirmedError`]，**绝不**发只有 session_id 的落盘请求
+ *  （同地址换主机时那会写进另一台主机的项目目录）。
  *  错误契约：403 → null（设备失效，与 fetchSendInfo 同口径）；404 →
  *  ApiError(404, "no_session"|"no_cwd")（composer 据后者禁用上传钮）；
- *  413 → ApiError(413, "too_large")；其余非 2xx → ApiError(status) */
+ *  413 → ApiError(413, "too_large")；409 → ApiError(409, ...)（host_changed 等
+ *  目标漂移，调用方不得按可重试处理）；其余非 2xx → ApiError(status) */
 export async function uploadAttachment(
   sessionId: string,
   file: File,
   signal?: AbortSignal,
-  onProgress?: (loaded: number, total: number) => void
+  onProgress?: (loaded: number, total: number) => void,
+  identity?: SessionTargetIdentity
 ): Promise<{ path: string; size: number } | null> {
   if (signal?.aborted) {
     throw new ApiError(
@@ -821,7 +1074,14 @@ export async function uploadAttachment(
       `MOBILE_NETWORK_FAIL:session-attachment: session-attachment 网络异常: AbortError（上传已取消）`
     );
   }
-  const q = new URLSearchParams({ session_id: sessionId, name: file.name });
+  // C04 / C-1：目标身份在发请求前解析；未知即拒绝，不发裸 session_id 请求。
+  const target = resolveSessionTargetIdentity(identity, sessionId);
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    name: file.name,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  });
   return new Promise<{ path: string; size: number } | null>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/m/api/v1/session-attachment?${q}`);
@@ -954,8 +1214,14 @@ export async function queueJump(
   itemId: number,
   interruptConfirmed = false,
   // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
-  expectedHostId?: string
+  expectedHostId?: string,
+  // **C04 / C-6**：目标工具（缺省 → 后端 400 tool_required；绝不跨工具点名）。
+  agentType?: string
 ): Promise<QueueJumpResult> {
+  const frozenAgentType =
+    agentType !== undefined && agentType.trim() !== ""
+      ? agentType.trim()
+      : rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-queue/jump/guarded", {
@@ -969,6 +1235,7 @@ export async function queueJump(
         ...((expectedHostId ?? currentConfirmedHostId())
           ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
           : {}),
+        ...(frozenAgentType !== undefined ? { agentType: frozenAgentType } : {}),
       }),
     });
   } catch (e) {
@@ -989,8 +1256,14 @@ export async function queueRetract(
   sessionId: string,
   itemId: number,
   // C04 / R05：动作建立时冻结的目标主机；缺省时退回当前确认缓存（测试/旧调用面）。
-  expectedHostId?: string
+  expectedHostId?: string,
+  // **C04 / C-6**：目标工具（缺省 → 后端 400 tool_required；绝不跨工具撤回）。
+  agentType?: string
 ): Promise<{ ok: true } | { status: "failed"; error: string }> {
+  const frozenAgentType =
+    agentType !== undefined && agentType.trim() !== ""
+      ? agentType.trim()
+      : rememberedAgentTypeFor(expectedHostId ?? currentConfirmedHostId(), sessionId);
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-queue/retract/guarded", {
@@ -1003,6 +1276,7 @@ export async function queueRetract(
         ...((expectedHostId ?? currentConfirmedHostId())
           ? { expectedHostId: expectedHostId ?? currentConfirmedHostId() }
           : {}),
+        ...(frozenAgentType !== undefined ? { agentType: frozenAgentType } : {}),
       }),
     });
   } catch (e) {
@@ -1564,9 +1838,58 @@ export type SessionModeSwitchResult =
     }
   | { status: "failed"; error: string; dialogChecked?: boolean };
 
-/** 拉取当前模式（卡头显示用）。非 2xx → 抛 ApiError（调用方静默降级不显示） */
-export async function fetchSessionMode(sessionId: string): Promise<SessionModeView> {
+/** 终端配置读写（GET /session-mode、POST /session-mode/switch）的**冻结目标身份**
+ *  （C08 / T01 共用语义）。
+ *
+ * 会话 id 只在工具内唯一，且同地址可换主机——只带 `session_id` 的终端配置读写
+ * 可能落到另一台主机的同名会话/另一个工具的同 id 会话。新入口（会话选项 Sheet）
+ * 在动作开始时冻结并显式传入本身份：
+ * - `expectedHostId`：`/host` 已确认的稳定主机身份；空串 = 未确认 → 后端
+ *   fail-closed（零写）；
+ * - `agentType`：会话所属工具；空串 = 未确认 → 后端 400 `tool_required`；
+ * - `expectedPid`：来源已有的**实例证据**（扫描快照 pid）；进程被 resume/替换后
+ *   同 SID 不再是原目标，后端 409 `target_changed`。
+ *
+ * **旧调用方兼容**：省略 `identity` 时按已确认 hostId + 会话工具登记尽力补齐；
+ * 仍缺的键不发送（后端按旧口径处理）。Sheet 一律显式传 identity（含空值），
+ * 不允许回落到裸 SID。 */
+export interface SessionModeTargetIdentity {
+  expectedHostId: string;
+  agentType: string;
+  expectedPid?: number;
+}
+
+function appendSessionModeIdentity(
+  params: URLSearchParams,
+  identity: SessionModeTargetIdentity
+): void {
+  params.set("expected_host_id", identity.expectedHostId.trim());
+  params.set("agent_type", identity.agentType.trim());
+  if (
+    identity.expectedPid !== undefined &&
+    Number.isSafeInteger(identity.expectedPid) &&
+    identity.expectedPid > 0
+  ) {
+    params.set("expected_pid", String(identity.expectedPid));
+  }
+}
+
+/** 拉取当前模式（卡头显示用）。非 2xx → 抛 ApiError（调用方静默降级不显示）。
+ *  `identity` 缺省 = 旧调用方：尽力派生已确认身份，缺失键不发送。 */
+export async function fetchSessionMode(
+  sessionId: string,
+  identity?: SessionModeTargetIdentity
+): Promise<SessionModeView> {
   const q = new URLSearchParams({ session_id: sessionId });
+  if (identity !== undefined) {
+    appendSessionModeIdentity(q, identity);
+  } else {
+    const host = currentConfirmedHostId();
+    const tool = rememberedAgentTypeFor(host, sessionId);
+    if (host !== "" && tool !== undefined) {
+      appendSessionModeIdentity(q, { expectedHostId: host, agentType: tool });
+    }
+  }
   let r: Response;
   try {
     r = await fetch(`/m/api/v1/session-mode?${q}`);
@@ -1585,12 +1908,27 @@ export async function fetchSessionMode(sessionId: string): Promise<SessionModeVi
  *  为中文文案）→ 非 2xx 抛 ApiError。
  *
  *  `group` 是**可选**参数（丁T4）：不传 = 由后端按 target 归组（旧客户端的调用面，
- *  语义见 Rust `inject::mode::resolve_group`）；二维工具（codex/kimi）的新前端传它。 */
+ *  语义见 Rust `inject::mode::resolve_group`）；二维工具（codex/kimi）的新前端传它。
+ *  `identity` 缺省 = 旧调用方（尽力派生；缺失不发送），Sheet 一律显式传入。 */
 export async function sessionModeSwitch(
   sessionId: string,
   target: MamMode,
-  group?: ModeGroupId
+  group?: ModeGroupId,
+  identity?: SessionModeTargetIdentity
 ): Promise<SessionModeSwitchResult> {
+  const body: Record<string, unknown> = { sessionId, target };
+  if (group !== undefined) body.group = group;
+  if (identity !== undefined) {
+    body.expectedHostId = identity.expectedHostId.trim();
+    body.agentType = identity.agentType.trim();
+    if (
+      identity.expectedPid !== undefined &&
+      Number.isSafeInteger(identity.expectedPid) &&
+      identity.expectedPid > 0
+    ) {
+      body.expectedPid = identity.expectedPid;
+    }
+  }
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-mode/switch", {
@@ -1598,9 +1936,7 @@ export async function sessionModeSwitch(
       headers: { "content-type": "application/json" },
       // group 缺省时**不发字段**（旧后端不认识它，发了也只是被 serde 忽略——
       // 但省掉字段可让请求体与旧版本逐字一致，便于抓包比对）
-      body: JSON.stringify(
-        group === undefined ? { sessionId, target } : { sessionId, target, group }
-      ),
+      body: JSON.stringify(body),
     });
   } catch (e) {
     throw new ApiError(
@@ -1809,18 +2145,48 @@ export async function fetchArchivedSessions(days: 1 | 3 | 7): Promise<ArchivedPa
   return r.json() as Promise<ArchivedPayload>;
 }
 
-/** 归档手动管理（spec 裁决 8）：带 id = 单条移除；缺省 = 清空全部 */
+/**
+ * 归档手动管理（spec 裁决 8）：带 id = 单条移除；缺省 = 清空全部。
+ *
+ * **I6（2026-12-02）**：删除必须复现「用户看到且仍匹配」的记录身份——
+ * - `identity.agentType` **必填**：`agent_type` 可被桌面注册路径原地 UPDATE 改变，
+ *   只按 `session_id` 删除会在「确认后、删除前」被另一工具的行替换时误删新行；
+ *   缺工具身份时本地即拒绝（400 `identity_required`），不发请求（后端同码兜底）；
+ * - `identity.projectPath` 可选：列表回执里带了项目目录就一并作为条件。
+ *
+ * **T01（2026-12-04）**：单条删除还必须带「用户看到并确认的原记录版本」——
+ * - `identity.lastSeenAt` **单删必填**：同工具同目录换版本（归档行被原地改写）
+ *   时，只按 `session_id + agent_type + project_path` 会误删新版本行；后端把
+ *   `expected_last_seen` 与 `last_seen` 放同一条 DELETE 条件里核验（不拆开）；
+ * - 值 = 用户确认的归档行 `lastSeenAt` **原文**（不做格式转换、不 trim 内部），
+ *   缺版本时本地即拒绝（400 `version_required`），不发请求（fail closed）；
+ * - 批量清空不发送该参数（一次确认不得绑定到某个具体行版本）。
+ *
+ * 批量清空（`sessionId === undefined`）同样要求 `agentType`：一次确认不得跨工具清空。
+ */
 export async function deleteArchivedSession(
   sessionId: string | undefined,
-  expectedHostId: string
+  expectedHostId: string,
+  identity?: { agentType?: string; projectPath?: string; lastSeenAt?: string }
 ): Promise<number> {
   if (typeof expectedHostId !== "string" || !expectedHostId.trim())
     throw new ApiError(409, "host_changed");
   if (sessionId !== undefined && !sessionId.trim()) throw new ApiError(400, "invalid_action");
+  const agentType = typeof identity?.agentType === "string" ? identity.agentType.trim() : "";
+  if (agentType === "") throw new ApiError(400, "identity_required");
+  // 版本原文直接透传；只在判空时看 trim（空白串按缺失处理，避免后端拿空版本匹配）
+  const lastSeenAt = typeof identity?.lastSeenAt === "string" ? identity.lastSeenAt : "";
+  if (sessionId !== undefined && lastSeenAt.trim() === "")
+    throw new ApiError(400, "version_required");
   const params = new URLSearchParams(
     sessionId !== undefined ? { session_id: sessionId } : { all: "1" }
   );
   params.set("expectedHostId", expectedHostId);
+  params.set("agent_type", agentType);
+  const projectPath = typeof identity?.projectPath === "string" ? identity.projectPath.trim() : "";
+  if (projectPath !== "") params.set("project_path", projectPath);
+  // T01：单删把用户确认的版本放进同一条 DELETE 查询串（后端核验与删除同一条 SQL）
+  if (sessionId !== undefined) params.set("expected_last_seen", lastSeenAt);
   const r = await fetch(`/m/api/v1/sessions-archived/guarded?${params}`, {
     method: "DELETE",
     redirect: "error",
@@ -2058,6 +2424,10 @@ export interface CreateStatusPayload {
   detail: string | null;
   sessionId: string | null;
   spawnedPid: number | null;
+  /** C-8：本次启动归属的已证实来源（当前唯一取值 `launch_marker_env`：目标进程
+   *  环境复核到本次 launch 唯一标记）。null/缺省 = 归属未证明——只能按「待核对」
+   *  呈现，不得当作自动导航的成功依据。旧后端缺省。 */
+  launchAttribution?: string | null;
 }
 
 /** 任务失效（404 no_task）：兔维斯 重启丢内存任务簿，或 taskId 非法——C11 文案

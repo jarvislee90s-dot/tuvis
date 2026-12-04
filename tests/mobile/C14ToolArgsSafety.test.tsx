@@ -186,18 +186,58 @@ describe("C14 实时工具参数", () => {
       else Reflect.deleteProperty(navigator, "clipboard");
     }
   });
+
+  it("旧计划调用：复制计划只取 plan 正文，复制原文逐字保留额外字段/转义/空白", async () => {
+    const plan = "第一行\n第二行";
+    // 含 plan + 额外字段、JSON 转义（\u0062）与首尾空白/制表符：原文复制必须逐字一致。
+    const original = ` \n{ "plan": ${JSON.stringify(plan)}, "extra": {"a":"\\u0062"}, "n": 1 }\t\n`;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const { result } = renderHook(() =>
+        messageRender.useMessageRenderers({ openFile: vi.fn(), files: new Set() })
+      );
+      render(
+        result.current.renderBody({
+          seq: 1,
+          role: "assistant",
+          kind: "tool-call",
+          content: "计划调用",
+          toolName: "ExitPlanMode",
+          toolArgs: original,
+          ts: 1,
+        })
+      );
+      const card = screen.getByTestId("tool-args-1");
+      // 计划正文走 Markdown；额外字段与转义原文不混进计划展示。
+      expect(card.textContent).toContain("第一行");
+      expect(card.textContent).not.toContain("extra");
+      expect(card.textContent).not.toContain("\\u0062");
+      fireEvent.click(within(card).getByText("复制计划"));
+      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(plan));
+      fireEvent.click(
+        within(within(card).getByTestId("tool-args-original-1")).getByTestId("copy-button")
+      );
+      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(original));
+      expect(writeText).toHaveBeenCalledTimes(2);
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
 });
 
 describe("C14 归档工具参数", () => {
-  it("折叠时不格式化参数，展开后才格式化", async () => {
-    const format = vi.spyOn(messageRender, "formatToolArgs");
+  it("折叠时不渲染参数，展开后才出结构化参数", async () => {
     archiveWithArgs('{"command":"ls"}');
     const toggle = await screen.findByTestId("msg-1-toggle");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(format).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("tool-args-1")).toBeNull();
     fireEvent.click(toggle);
-    expect(format).toHaveBeenCalledWith('{"command":"ls"}');
-    expect(screen.getByTestId("archive-tool-args-1")).toBeTruthy();
+    const args = screen.getByTestId("tool-args-1");
+    expect(args.getAttribute("data-format")).toBe("json");
+    expect(args.querySelector("pre")?.textContent).toBe('{\n  "command": "ls"\n}');
   });
 
   it("剪贴板拒绝时提示失败并允许选择逐字原文", async () => {
@@ -208,7 +248,7 @@ describe("C14 归档工具参数", () => {
     try {
       archiveWithArgs(original);
       fireEvent.click(await screen.findByTestId("msg-1-toggle"));
-      const args = screen.getByTestId("archive-tool-args-1");
+      const args = screen.getByTestId("tool-args-1");
       fireEvent.click(within(args).getByTestId("copy-button"));
       await waitFor(() => expect(within(args).getByRole("alert")).toBeTruthy());
       expect(writeText).toHaveBeenCalledWith(original);
@@ -232,7 +272,7 @@ describe("C14 归档工具参数", () => {
     archiveWithArgs();
     fireEvent.click(await screen.findByTestId("msg-1-toggle"));
     const message = screen.getByTestId("msg-1");
-    expect(within(message).queryByTestId("archive-tool-args-1")).toBeNull();
+    expect(within(message).queryByTestId("tool-args-1")).toBeNull();
     expect(within(message).queryByTestId("copy-button")).toBeNull();
   });
 });

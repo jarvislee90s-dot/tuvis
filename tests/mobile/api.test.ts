@@ -237,19 +237,49 @@ describe("mobile api", () => {
     expect(await fetchArchivedSessions(1)).toBeNull();
   });
 
-  it("deleteArchivedSession 带 id 走单条、缺省走 all=1，均走受保护路由并携带 hostId", async () => {
+  it("deleteArchivedSession 带 id 走单条、缺省走 all=1，均走受保护路由并携带 hostId + 身份", async () => {
     const f = vi.fn(async () => new Response('{"ok":true,"deleted":2}', { status: 200 }));
     vi.stubGlobal("fetch", f);
     const hostId = "host-api";
-    expect(await deleteArchivedSession("sess-1", hostId)).toBe(2);
+    // T01：单删必须带用户确认的原记录版本（lastSeenAt 原文，不做格式转换）。
+    const seen = "2026-11-30T00:00:00Z";
+    // I6：单删必须带工具身份（agent_type 可被生产注册路径原地改写，裸 id 会误删新行）。
+    expect(
+      await deleteArchivedSession("sess-1", hostId, { agentType: "codex", lastSeenAt: seen })
+    ).toBe(2);
     expect(f).toHaveBeenLastCalledWith(
-      `/m/api/v1/sessions-archived/guarded?session_id=sess-1&expectedHostId=${hostId}`,
+      `/m/api/v1/sessions-archived/guarded?session_id=sess-1&expectedHostId=${hostId}&agent_type=codex&expected_last_seen=${encodeURIComponent(seen)}`,
       expect.objectContaining({ method: "DELETE" })
     );
-    await deleteArchivedSession(undefined, hostId);
+    // projectPath 提供即参与条件；版本原文原样带在查询串里。
+    await deleteArchivedSession("sess-1", hostId, {
+      agentType: "codex",
+      projectPath: "/tmp/proj",
+      lastSeenAt: seen,
+    });
     expect(f).toHaveBeenLastCalledWith(
-      `/m/api/v1/sessions-archived/guarded?all=1&expectedHostId=${hostId}`,
+      `/m/api/v1/sessions-archived/guarded?session_id=sess-1&expectedHostId=${hostId}&agent_type=codex&project_path=%2Ftmp%2Fproj&expected_last_seen=${encodeURIComponent(seen)}`,
       expect.objectContaining({ method: "DELETE" })
     );
+    // 批量清空同样要作用域声明（后端缺字段即 400 identity_required）。
+    await deleteArchivedSession(undefined, hostId, { agentType: "all" });
+    expect(f).toHaveBeenLastCalledWith(
+      `/m/api/v1/sessions-archived/guarded?all=1&expectedHostId=${hostId}&agent_type=all`,
+      expect.objectContaining({ method: "DELETE" })
+    );
+  });
+
+  it("deleteArchivedSession 缺工具身份在本地即拒绝，不发 DELETE（I6 fail-closed）", async () => {
+    const f = vi.fn(async () => new Response('{"ok":true,"deleted":0}', { status: 200 }));
+    vi.stubGlobal("fetch", f);
+    await expect(deleteArchivedSession("sess-1", "host-api")).rejects.toMatchObject({
+      status: 400,
+      message: "identity_required",
+    });
+    await expect(deleteArchivedSession(undefined, "host-api")).rejects.toMatchObject({
+      status: 400,
+      message: "identity_required",
+    });
+    expect(f).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -9,10 +9,7 @@ import RemoteAppearanceSection from "@/components/settings/RemoteAppearanceSecti
 
 beforeEach(async () => {
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (command: string) => {
-    if (command === "get_setting") return null;
-    return null;
-  });
+  invokeMock.mockResolvedValue(null);
   await i18n.changeLanguage("zh");
 });
 
@@ -20,57 +17,32 @@ afterEach(() => {
   cleanup();
 });
 
-describe("UI-C：桌面远程外观保存反馈", () => {
-  it("失败可见并保留未保存修改；成功重试后才显示已下发", async () => {
-    invokeMock.mockImplementation(async (command: string) => {
-      if (command === "get_setting") return null;
-      if (command === "set_setting") throw new Error("disk full");
-      return null;
-    });
+// 2026-12-02 UI-1：spec §11.1 定「网页／PWA 是远程皮肤唯一编辑入口」，桌面远程端
+// 外观卡从「编辑 + 保存并下发」改为指引卡。本套用例锁新边界：
+// - 桌面不得再改写 remote_ui_config（旧配置只作网页首次初值）；
+// - 不得暴露任何皮肤编辑/保存入口；
+// - 本机主题由「外观与皮肤」卡管理，不在本卡职责内。
+describe("UI-1 桌面远程端外观：只读指引（网页唯一编辑）", () => {
+  it("不发起任何 get_setting / set_setting：旧 KV 只作网页首次初值", async () => {
     render(<RemoteAppearanceSection />);
-    await screen.findByText("与已保存配置一致");
-    fireEvent.click(screen.getByText("胶囊", { exact: true }));
-    fireEvent.click(screen.getByRole("button", { name: "保存并下发", exact: true }));
-
-    const error = await screen.findByTestId("remote-appearance-save-error");
-    expect(error.getAttribute("role")).toBe("alert");
-    expect(error.textContent).toContain("disk full");
-    expect(screen.getByText("● 有未保存的更改")).toBeTruthy();
-    expect(screen.queryByText("✓ 已保存并下发")).toBeNull();
-
-    invokeMock.mockImplementation(async (command: string) => {
-      if (command === "get_setting") return null;
-      if (command === "set_setting") return null;
-      return null;
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存并下发", exact: true }));
-    await screen.findByText("✓ 已保存并下发");
-    expect(screen.queryByTestId("remote-appearance-save-error")).toBeNull();
-    await waitFor(() =>
-      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "set_setting")).toHaveLength(2)
-    );
+    expect(await screen.findByText("远程端皮肤在网页／PWA 中编辑")).toBeTruthy();
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  it("初始慢读取不得覆盖用户已编辑或已提交的草稿", async () => {
-    let resolveInitial!: (value: null) => void;
-    const initial = new Promise<null>((resolve) => {
-      resolveInitial = resolve;
-    });
-    invokeMock.mockImplementation(async (command: string) => {
-      if (command === "get_setting") return initial;
-      if (command === "set_setting") throw new Error("disk full");
-      return null;
-    });
+  it("不再暴露编辑控件与「保存并下发」入口", async () => {
     render(<RemoteAppearanceSection />);
-    fireEvent.click(screen.getByText("胶囊", { exact: true }));
-    fireEvent.click(screen.getByRole("button", { name: "保存并下发", exact: true }));
-    await screen.findByTestId("remote-appearance-save-error");
-    resolveInitial(null);
-    await screen.findByText("● 有未保存的更改");
-    expect(screen.getByRole("button", { name: "胶囊22px" }).className).toContain("bg-primary/5");
-    expect(screen.getByRole("button", { name: "标准12px" }).className).not.toContain(
-      "bg-primary/5"
-    );
-    expect(screen.getByTestId("remote-appearance-save-error").textContent).toContain("disk full");
+    await screen.findByText("远程端皮肤在网页／PWA 中编辑");
+    expect(screen.queryByRole("button", { name: "保存并下发", exact: true })).toBeNull();
+    expect(screen.queryByText("● 有未保存的更改")).toBeNull();
+    expect(screen.queryByTestId("remote-appearance-save-error")).toBeNull();
+    expect(screen.queryByText("暖白纸感")).toBeNull();
+  });
+
+  it("明示改在已配对网页编辑，且指向桌面本机主题的位置", async () => {
+    render(<RemoteAppearanceSection />);
+    const body = await screen.findByText(/昼夜底色、字体风格、卡片圆角和品牌点缀/);
+    expect(body.textContent).toContain("已配对的网页／PWA");
+    expect(body.textContent).toContain("不会反过来改写本机");
+    expect(body.textContent).toContain("外观与皮肤");
   });
 });

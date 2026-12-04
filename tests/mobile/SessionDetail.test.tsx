@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/mobile/App";
 import SessionDetail, { isPlanPending } from "@/mobile/SessionDetail";
+import { updateRemotePreferences } from "@/mobile/remote-preferences";
+import { createWorkspaceState, type WorkspacePatch } from "@/mobile/workspace-state";
 import type { SessionFileEntry, SessionMessage, SessionModeView, SubagentView } from "@/mobile/api";
 import { BOOKMARK_COLORS, clearBookmarks, messageAnchor } from "@/mobile/bookmarks";
 import { MockEventSource } from "./eventSourceMock";
@@ -393,7 +395,7 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
     expect(screen.queryByTestId("tool-args-2")).toBeNull();
   });
 
-  it("idle 会话（总结模式）：过程消息与更早 assistant 自动折叠，只显最后 assistant 总结", async () => {
+  it("idle 会话（总结模式）：只折叠明确过程消息；旧 assistant 与最终总结都直显", async () => {
     installFetch();
     routes.messages = [
       msg({ seq: 0, kind: "user", content: "查一下" }),
@@ -403,17 +405,16 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
       msg({ seq: 4, kind: "assistant", content: "最终总结" }),
     ];
     render(<SessionDetail session={makeSession({ status: "idle" })} onBack={() => {}} />);
-    // user 与最后 assistant 直显；过程消息与中间 assistant 折叠
+    // user / 旧 assistant / 最终 assistant 全部直显（不再用「最后一条」猜终稿）；
+    // 只有明确过程类别（thinking / tool-call）折叠。
     expect(await screen.findByText("查一下")).toBeTruthy();
     expect(screen.getByText("最终总结")).toBeTruthy();
+    expect(screen.getByText("中间回复")).toBeTruthy();
     expect(screen.queryByText("内部思考内容")).toBeNull();
-    expect(screen.queryByText("中间回复")).toBeNull();
+    expect(screen.queryByTestId("msg-2-toggle")).toBeNull();
     // tool-call 只剩折叠头（标签=「调用 Grep」），无展开内容
     expect(screen.getByTestId("msg-3-toggle").textContent).toContain("调用 Grep");
-    // 更早 assistant 折叠头标签 =「更早的回复」，点击展开
-    fireEvent.click(screen.getByTestId("msg-2-toggle"));
-    expect(screen.getByText("中间回复")).toBeTruthy();
-    // 过程消息同样可展开
+    // 过程消息可展开
     fireEvent.click(screen.getByTestId("msg-1-toggle"));
     expect(screen.getByText("内部思考内容")).toBeTruthy();
   });
@@ -572,11 +573,11 @@ describe("SessionDetail：文件链接化与预览联动", () => {
       <SessionDetail session={makeSession({ status: "idle" })} onBack={() => {}} />
     );
     await screen.findByText("最终总结");
-    // 计数 = 当前被折叠的可折叠条数（thinking / 中间 assistant / tool-call = 3；
-    // user 直显、最终 assistant 总结直显，不计入）
+    // 计数 = 当前被折叠的过程条数（thinking / tool-call = 2）；user 与两段
+    // assistant 正文均直显，不再计入折叠数。
     const banner = screen.getByTestId("summary-banner");
     expect(banner.textContent).toContain("总结模式");
-    expect(banner.textContent).toContain("已折叠 3 条过程消息");
+    expect(banner.textContent).toContain("已折叠 2 条过程消息");
     // 展开全部：过程消息全部可见，计数归零，收起全部出现
     fireEvent.click(screen.getByTestId("expand-all"));
     expect(screen.getByText("内部思考内容")).toBeTruthy();
@@ -585,7 +586,7 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     // 收起全部：恢复默认折叠语义
     fireEvent.click(screen.getByTestId("collapse-all"));
     expect(screen.queryByText("内部思考内容")).toBeNull();
-    expect(screen.getByTestId("summary-banner").textContent).toContain("已折叠 3 条过程消息");
+    expect(screen.getByTestId("summary-banner").textContent).toContain("已折叠 2 条过程消息");
     unmount();
     // 运行中模式：折叠是 wire 语义，不出现总结提示行
     render(<SessionDetail session={makeSession({ status: "processing" })} onBack={() => {}} />);
@@ -1030,22 +1031,110 @@ describe("SessionDetail：文件链接化与预览联动", () => {
     expect(btn.getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("字号档位（2026-09-16 用户裁决）：面板按钮旁选择，50/75/100/125 四档，主对话窗口生效", async () => {
+  it("字号档位（UI-2 语义四档）：唯一入口在远程设置；正文按派生倍率生效", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "正文" })];
     routes.files = [fileEntry("/tmp/proj/src/app.rs")];
     render(<SessionDetail session={makeSession()} onBack={() => {}} />);
     await screen.findByText("正文");
-    const sel = (await screen.findByTestId("font-scale-select")) as HTMLSelectElement;
-    // 四档可选，默认 100
-    expect([...sel.options].map((o) => o.value)).toEqual(["0.5", "0.75", "1", "1.25"]);
-    expect(sel.value).toBe("1");
-    // 切到 125% → 消息区容器带档位类（字号经 CSS 变量缩放）
-    fireEvent.change(sel, { target: { value: "1.25" } });
+    // UI-3：详情页头不再挂第二套字号入口（字号只归远程设置）。
+    expect(screen.queryByTestId("font-scale-select")).toBeNull();
+    expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1");
+    act(() => updateRemotePreferences({ textSize: "large" }));
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
-    // 切到 50%
-    fireEvent.change(sel, { target: { value: "0.5" } });
+    act(() => updateRemotePreferences({ textSize: "small" }));
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("0.5");
+  });
+
+  it("T09：通用会话正文点击 → 预览定位能回到原消息节点（稳定消息身份）", async () => {
+    installFetch();
+    routes.messages = [
+      msg({
+        seq: 0,
+        kind: "assistant",
+        content: "改了 /tmp/proj/src/app.rs 请看",
+      }),
+    ];
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "fn main() {}";
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    fireEvent.click(await screen.findByTestId("file-link"));
+    expect(await screen.findByTestId("preview-shell")).toBeTruthy();
+    fireEvent.click(await screen.findByTestId("preview-locate"));
+    // 反查按点击捕获的稳定消息身份命中同一条消息，并高亮正文链接节点。
+    await waitFor(() =>
+      expect(screen.getByTestId("msg-0").getAttribute("data-jump-hit")).toBe("true")
+    );
+    expect(document.querySelector('[data-jump-node="true"]')).toHaveAttribute(
+      "data-file-path",
+      "/tmp/proj/src/app.rs"
+    );
+  });
+
+  it("预览快照重挂保留地址片段和打开来源", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "[第一处](src/app.rs#section)" })];
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "fn main() {}";
+    let workspace = createWorkspaceState();
+    const update = (patch: WorkspacePatch) => {
+      workspace = { ...workspace, ...patch };
+    };
+    const props = {
+      session: makeSession(),
+      onBack: () => {},
+      workspace,
+      onWorkspaceChange: update,
+      onDraftChange: () => {},
+      onClearSubmittedDraft: () => {},
+    };
+    const mounted = render(<SessionDetail {...props} />);
+    fireEvent.click(await screen.findByText("第一处"));
+    await waitFor(() => expect(workspace.preview?.address?.fragment).toBe("section"));
+    expect(workspace.preview?.openFrom).toBe("message");
+    expect(workspace.preview?.address?.messageId).toBeTruthy();
+    mounted.unmount();
+    render(<SessionDetail {...props} workspace={workspace} />);
+    const preview = await screen.findByTestId("file-preview");
+    expect(preview).toHaveAttribute(
+      "data-artifact-message-id",
+      workspace.preview?.address?.messageId
+    );
+    expect(screen.getByTestId("preview-locate")).toBeTruthy();
+  });
+
+  it("同一消息中同路径同片段的两个链接定位到实际点击的节点", async () => {
+    installFetch();
+    routes.messages = [
+      msg({
+        seq: 0,
+        kind: "assistant",
+        content: "[第一处](src/app.rs#section) [第二处](src/app.rs#section)",
+      }),
+    ];
+    routes.files = [fileEntry("/tmp/proj/src/app.rs")];
+    routes.fileContent = "fn main() {}";
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    const first = await screen.findByText("第一处");
+    fireEvent.click(first);
+    fireEvent.click(await screen.findByTestId("preview-locate"));
+    await waitFor(() => expect(first).toHaveAttribute("data-jump-node", "true"));
+    expect(screen.getByText("第二处")).not.toHaveAttribute("data-jump-node");
+  });
+
+  it("UI-3：通用会话顶栏刷新只重读 /session-messages（不碰线程 GET）", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "正文" })];
+    const fn = fetchMock;
+    const session = makeSession();
+    const view = render(<SessionDetail session={session} onBack={() => {}} refreshSignal={0} />);
+    await screen.findByText("正文");
+    const count = (fragment: string) =>
+      fn.mock.calls.filter(([url]) => String(url).includes(fragment)).length;
+    const before = count("/session-messages");
+    view.rerender(<SessionDetail session={session} onBack={() => {}} refreshSignal={1} />);
+    await waitFor(() => expect(count("/session-messages")).toBe(before + 1));
+    expect(count("/codex/thread")).toBe(0);
   });
 
   it("进入详情默认滚到底部（最新消息）；加载更早按钮在消息列表最上方", async () => {
@@ -3612,7 +3701,7 @@ describe("F09 会话选项单入口", () => {
     };
   }
 
-  /** 当前档未知：非 step，但 current=null（unavailable，不可替代旧条）。 */
+  /** 当前档未知：非 step，但 current=null（未知原因需在字段行内如实显示）。 */
   function claudeUnknownView(): SessionModeView {
     return {
       tool: "claude",
@@ -3640,90 +3729,87 @@ describe("F09 会话选项单入口", () => {
     };
   }
 
-  it("可等价工具（kimi 两轴 tiers 直达）：只有新工具带摘要，不再叠加 ModeBar", async () => {
-    installFetch();
-    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = kimiDirectView();
-    render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
-
-    const summary = await screen.findByTestId("session-options-summary");
-    expect(summary).toBeVisible();
-    expect(summary.textContent).toContain("计划");
-    // 旧可操作模式条是第二套入口——工具带可等价替代时不得渲染（等 true 上报落地）
-    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
-    // 发送主位仍在且语义不变（通用终端主位 = 发送，不是终止）
-    expect(screen.getByTestId("composer-send")).toBeVisible();
-  });
-
-  it("codex toggle 视图不得替代：仅 ModeBar；verified/observed 不符也不可能由新带呈现", async () => {
-    installFetch();
-    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = codexToggleView();
-    // toggle 是翻转而不是目标档直达：即便 switch 回 verified=true 且 observed 与
-    // 用户所选不一致，新工具带也不得存在（不存在即不存在「已切到所选档」的呈现）。
-    routes.modeSwitch = {
-      body: {
-        status: "key_sent",
-        verified: true,
-        observed: "default",
-        current: "default",
-      },
-    };
-    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
-
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
-    expect(screen.queryByTestId("session-options")).toBeNull();
-    expect(screen.queryByTestId("session-options-summary")).toBeNull();
-    expect(screen.queryByTestId("session-option-trigger-mode")).toBeNull();
-  });
-
-  it("Claude step 视图即使写入可成功返回也不提供目标档下拉（防操作丢失）", async () => {
-    installFetch();
-    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-    routes.sessionMode = claudeStepView();
-    // step 写入的最终落点由环序决定；即便 switch 端点回 key_sent+verified，
-    // 新工具带也不得把「计划/默认」渲染成可选目标（选了也可能切到反向档）。
-    routes.modeSwitch = { body: { status: "key_sent", verified: true } };
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
-
-    const modeBar = await screen.findByTestId("mode-bar");
-    expect(modeBar).toBeTruthy();
-    // 旧条保留自己的单步语义（切换模式 = shift+tab 一次）
-    expect(screen.getByTestId("mode-switch-next-mode")).toBeVisible();
-    expect(screen.queryByTestId("session-options")).toBeNull();
-    expect(screen.queryByTestId("session-options-summary")).toBeNull();
-  });
-
-  it("旧后端 shiftTab-only 兼容载荷：ModeBar 作为唯一入口", async () => {
-    installFetch();
-    routes.sessionMode = claudeLegacyStepView();
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
-
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
-    expect(screen.getByTestId("mode-switch-next-mode")).toBeVisible();
-    expect(screen.queryByTestId("session-options")).toBeNull();
-  });
-
-  it("只读载荷（无目标可选）：ModeBar 保留，工具带不替代", async () => {
-    installFetch();
-    routes.sessionMode = claudeReadOnlyView();
-    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
-
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
-    expect(screen.queryByTestId("session-options")).toBeNull();
-    expect(screen.queryByTestId("session-options-summary")).toBeNull();
-  });
-
-  it("当前档未知：ModeBar 保留并在 status-row 显示未知提示，不出现工具带", async () => {
+  it("UI-3：当前档未知不屏蔽 Sheet；未知原因在字段行内如实显示", async () => {
     installFetch();
     routes.sessionMode = claudeUnknownView();
     render(<SessionDetail session={makeSession()} onBack={() => {}} />);
 
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    const summary = await screen.findByTestId("session-options-summary");
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-option-unavailable-mode")).toHaveTextContent(
+      "请人工核对终端当前模式"
+    );
+  });
+
+  it("UI-3：codex toggle 视图在同一 Sheet 内两态切换，不再叠加 ModeBar", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = codexToggleView();
+    render(<SessionDetail session={makeSession({ agentType: "codex" })} onBack={() => {}} />);
+
+    const summary = await screen.findByTestId("session-options-summary");
+    expect(summary).toHaveTextContent("计划");
+    // 单一入口：旧 ModeBar 不再是第二套入口。
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 翻转语义：两态切换（当前档高亮），不是「目标档下拉」。
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
     expect(
-      within(screen.getByTestId("status-row")).getByTestId("mode-unknown-hint-mode")
-    ).toBeVisible();
-    expect(screen.queryByTestId("session-options")).toBeNull();
+      within(sheet).getByTestId("session-option-toggle-mode-plan").getAttribute("aria-checked")
+    ).toBe("true");
+    expect(
+      within(sheet).getByTestId("session-option-toggle-mode-default").getAttribute("aria-checked")
+    ).toBe("false");
+  });
+
+  it("UI-3：Claude step 视图以单步动作进同一 Sheet，不提供目标档下拉", async () => {
+    installFetch();
+    routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
+    routes.sessionMode = claudeStepView();
+    routes.modeSwitch = { body: { status: "key_sent", verified: true } };
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    const summary = await screen.findByTestId("session-options-summary");
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // step 的落点由环序决定：只给一次「切换模式」动作，绝不伪装成目标档下拉。
+    const step = within(sheet).getByTestId("session-option-step-mode");
+    expect(step).toHaveTextContent("切换模式");
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    const switchCalls = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-mode/switch")).length;
+    expect(switchCalls()).toBe(0);
+    fireEvent.click(step);
+    await waitFor(() => expect(switchCalls()).toBe(1));
+  });
+
+  it("UI-3：旧后端 shiftTab-only 兼容载荷同样由同一 Sheet 承接单步动作", async () => {
+    installFetch();
+    routes.sessionMode = claudeLegacyStepView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    const summary = await screen.findByTestId("session-options-summary");
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-option-step-mode")).toHaveTextContent("切换模式");
+  });
+
+  it("UI-3：只读载荷仍在同一 Sheet 内如实展示（不退回第二入口）", async () => {
+    installFetch();
+    routes.sessionMode = claudeReadOnlyView();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+
+    const summary = await screen.findByTestId("session-options-summary");
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    fireEvent.click(summary);
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-option-readonly-mode")).toHaveTextContent("默认");
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
   });
 
   it("send-info 失败导致 composer 不挂载：ModeBar 仍在，不出现空窗", async () => {
@@ -3785,14 +3871,13 @@ describe("F09 会话选项单入口", () => {
     expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
   });
 
-  it("已提交 → 回读降级为 step 视图：工具带退场，提示保留且旧 ModeBar 回场", async () => {
+  it("UI-3：写后回读降级为 step 视图仍保持单入口，提示保留在状态区", async () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
     routes.sessionMode = kimiDirectView();
     routes.modeSwitch = {
       body: { status: "key_sent", verified: false, hint: "已发送，请到终端核对" },
     };
-    // 投递后的权威回读降级为 step 视图 → 工具带不再可替代，Slot 随降级卸载
     routes.sessionModeAfterSwitch = claudeStepView();
     render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
@@ -3803,17 +3888,23 @@ describe("F09 会话选项单入口", () => {
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
 
-    // 降级后工具带消失、旧条回场；「已提交待核对」不得随 Slot 卸载被吞掉
-    await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
+    // 回读降级后不回退第二入口：Sheet/摘要仍在，step 动作按真实语义呈现；
+    // 「已提交待核对」不得随视图变化被吞掉。
+    expect(await screen.findByTestId("session-options-summary")).toBeVisible();
+    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    const nextSheet = await screen.findByTestId("session-options-sheet");
+    expect(within(nextSheet).getByTestId("session-option-step-mode")).toBeVisible();
     expect(await screen.findByTestId("session-options-notice")).toHaveTextContent(
-      "已提交，等待回读核对"
+      "结果未知：已保留当前已知值，请到终端核对"
     );
   });
 
   it("同会话换配对后旧 ModeBar 回执与忙态立即隐藏且迟到回调不能恢复", async () => {
     installFetch();
     routes.sessionMode = codexToggleView();
+    // Slot 随 composer 一起不自持写面（send-info 失败）→ ModeBar 是唯一入口。
+    routes.sendInfoFails = true;
     const oldPost = deferred<Response>();
     const baseFetch = fetchMock;
     let posts = 0;
@@ -3858,8 +3949,7 @@ describe("F09 会话选项单入口", () => {
   it("A 旧条卸载并切到 B 后，A 迟到错误与完成回调不覆盖 B 的回执和忙态", async () => {
     installFetch();
     routes.sessionMode = codexToggleView();
-    const stripRead = deferred<SessionModeView>();
-    routes.sessionModeResponses = [codexToggleView(), stripRead.promise];
+    routes.sendInfoFails = true;
     const oldPost = deferred<Response>();
     const newPost = deferred<Response>();
     const baseFetch = fetchMock;
@@ -3885,11 +3975,6 @@ describe("F09 会话选项单入口", () => {
     );
     fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
     await waitFor(() => expect(posts).toBe(1));
-    await act(async () => {
-      stripRead.resolve(kimiDirectView());
-    });
-    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
-    expect(await screen.findByTestId("session-options-summary")).toBeVisible();
     mounted.rerender(
       <SessionDetail session={makeSession({ id: "sess-B", agentType: "kimi" })} onBack={() => {}} />
     );
@@ -3914,54 +3999,35 @@ describe("F09 会话选项单入口", () => {
   it.each([
     [
       "失败",
-      { status: 409, body: { error: "blocked_by_dialog", reason: "接管后迟到的失败回执" } },
+      { status: 409, body: { error: "blocked_by_dialog", reason: "迟到的失败回执" } },
       "error",
-      "接管后迟到的失败回执",
+      "迟到的失败回执",
     ],
     [
       "成功",
-      { body: { status: "key_sent", verified: true, hint: "接管后迟到的切换回执" } },
+      { body: { status: "key_sent", verified: true, hint: "迟到的切换回执" } },
       "ok",
-      "接管后迟到的切换回执",
+      "迟到的切换回执",
     ],
   ] as const)(
-    "旧 ModeBar POST 在途 → 工具带接管 → POST %s回执仍显示在 status-row",
+    "ModeBar POST 在途时回执与忙态由共享状态区呈现（%s）",
     async (_label, modeSwitch, kind, text) => {
       installFetch();
       routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
-      // 后续 GET（含工具带回读降级/旧条重挂/ModeBar 自身回读）统一落在 step 视图
-      routes.sessionMode = claudeStepView();
-      const toolStripGate = deferred<SessionModeView>();
-      // 第 1 次 = 旧 ModeBar（toggle 视图）；第 2 次 = 工具带（后到 → 接管）；
-      // 第 3 次 = 打开摘要触发的重读（step → 工具带退场、旧条重挂）
-      routes.sessionModeResponses = [codexToggleView(), toolStripGate.promise, claudeStepView()];
+      // Slot 随 composer 缺失（send-info 失败）→ ModeBar 是唯一入口；POST 在途期间
+      // status-row 的忙态/迟到回执必须由共享状态区承接，不因旧条重挂丢失。
+      routes.sessionMode = codexToggleView();
+      routes.sendInfoFails = true;
       const switchGate = deferred<void>();
       routes.modeSwitchGate = switchGate.promise;
       routes.modeSwitch = modeSwitch;
       render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
-      // 旧条先加载并发出切换 POST（POST 被闸住，芯片进入 disabled）
       const toggleChip = await screen.findByTestId("mode-switch-mode-default");
       fireEvent.click(toggleChip);
       await waitFor(() => expect(toggleChip).toBeDisabled());
-
-      // 工具带 GET 后到：接管 → 旧条卸载，但 POST 仍在途
-      await act(async () => {
-        toolStripGate.resolve(kimiDirectView());
-        await Promise.resolve();
-      });
-      await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
-      expect(await screen.findByTestId("session-options-summary")).toBeVisible();
       expect(await screen.findByTestId("mode-switch-busy")).toBeVisible();
 
-      // 工具带回读降级 → 不可替代 → 旧条重新挂载（新实例自身没有回执）
-      fireEvent.click(screen.getByTestId("session-options-summary"));
-      await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
-      expect(await screen.findByTestId("mode-bar")).toBeTruthy();
-      // 在途态在旧条重挂后仍显示（不再以「旧条不在场」为条件）
-      expect(screen.getByTestId("mode-switch-busy")).toBeVisible();
-
-      // POST 迟到返回：回执必须落到 status-row（不随旧条卸载/重挂丢失）
       await act(async () => {
         switchGate.resolve();
         await Promise.resolve();
@@ -3980,6 +4046,8 @@ describe("F09 会话选项单入口", () => {
     installFetch();
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
     routes.sessionMode = claudeStepView();
+    // Slot 随 composer 缺失 → ModeBar 唯一入口（旧条回执路径仍需如实）。
+    routes.sendInfoFails = true;
     routes.modeSwitch = {
       body: { status: "key_sent", verified: true, hint: "旧条在场回执" },
     };
@@ -4110,12 +4178,12 @@ describe("F09 会话选项单入口", () => {
       await Promise.resolve();
     });
 
-    // 工具带因 unknown 不可替代而退场，旧条回场；会话级提示不得被 200 假清
-    await waitFor(() => expect(screen.queryByTestId("session-options")).toBeNull());
-    expect(await screen.findByTestId("mode-bar")).toBeTruthy();
-    expect(
-      within(screen.getByTestId("status-row")).getByTestId("mode-unknown-hint-mode")
-    ).toBeVisible();
+    // UI-3：字段未知不屏蔽 Sheet、也不退回旧条；会话级提示不得被 200 假清。
+    expect(await screen.findByTestId("session-options")).toBeTruthy();
+    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    expect(within(sheet).getByTestId("session-option-unavailable-mode")).toHaveTextContent(
+      "请人工核对终端当前模式"
+    );
     expect(screen.getByTestId("session-options-notice")).toHaveTextContent("终端有待决对话框");
   });
 
@@ -4130,7 +4198,9 @@ describe("F09 会话选项单入口", () => {
     // 修复轮 3：状态行是 composer 上方独立常驻行，绝不能是 card-dock 的后代
     // （card-dock max-h 35dvh + overflow-y-auto，360 真机会把提示裁掉）。
     expect(cardDock.contains(statusRow)).toBe(false);
-    expect(within(statusRow).getByTestId("mode-bar")).toBeVisible();
+    // UI-3：唯一入口是 composer 工具带里的会话配置摘要；状态行不含旧 ModeBar。
+    await waitFor(() => expect(screen.queryByTestId("mode-bar")).toBeNull());
+    expect(screen.getAllByTestId("session-options-summary")).toHaveLength(1);
   });
 
   it("split/fullscreen 布局下 status-row 仍渲染且在 card-dock 之外", async () => {

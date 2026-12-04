@@ -149,7 +149,9 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
         resume_spawner: Arc::new(|_: &SpawnSpec| Ok(())),
         create_hub: Arc::new(CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize) as Arc<ArchiveDeleteFn>,
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ) as Arc<ArchiveDeleteFn>,
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),

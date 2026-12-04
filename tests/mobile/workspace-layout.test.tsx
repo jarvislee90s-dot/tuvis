@@ -453,8 +453,7 @@ function openSession(projectName: string) {
 /** C11：layout==="a" 时工作区顶栏不渲染，改走看板齿轮 → 切换布局；其余走顶栏 layout-control。 */
 function chooseLayout(layout: WorkspaceLayout) {
   if (screen.queryByTestId("layout-control") === null) {
-    fireEvent.click(screen.getByTestId("board-settings-menu"));
-    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    fireEvent.click(screen.getByTestId("board-layout-open"));
     fireEvent.click(screen.getByTestId(`board-layout-option-${layout}`));
     return;
   }
@@ -511,20 +510,14 @@ describe("App 工作区外壳：六种组合从统一控件可达", () => {
     chooseLayout("abc");
     expectPanes({ a: true, b: true, c: true });
 
-    // 乙丙上下仍是乙丙：排列参数变化，组合标签保留（上下）
+    // UI-2：多栏恒为左右并排；「乙丙上下」「全屏阅读」入口不存在
     fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-stacked"));
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("stacked");
-    expectPanes({ a: false, b: true, c: true });
-    fireEvent.click(screen.getByTestId("layout-control"));
-    expect(screen.getByTestId("layout-control").textContent).toContain("上下");
-    expect(screen.getByTestId("layout-option-stacked").getAttribute("aria-pressed")).toBe("true");
-    // 关闭菜单。跨档时上下参数不继承：三栏档的乙丙上下 → 双栏档默认并排乙丙
-    fireEvent.click(screen.getByTestId("layout-control"));
+    expect(screen.queryByTestId("layout-option-stacked")).toBeNull();
+    expect(screen.queryByTestId("layout-option-fullscreen")).toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    // 跨档：三栏档的乙丙 → 双栏档默认并排乙丙
     setViewportWidth(1000);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("false");
     expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("side");
     setViewportWidth(1400);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
@@ -618,21 +611,24 @@ describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () 
     const boardRoot = screen.getByTestId("board-root");
     triggerObservedWidthFor(boardRoot, 330);
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("true");
+    // UI-3：甲栏实际宽度不足时新建/历史收为有名图标（文字不渲染）。
     expect(screen.getByTestId("create-open").getAttribute("aria-label")).toBe("新建会话");
-    expect(screen.getByTestId("create-open").textContent).toContain("新建");
+    expect(screen.getByTestId("create-open").textContent).not.toContain("新建");
     expect(screen.getByTestId("history-open").getAttribute("aria-label")).toBe("历史会话");
-    expect(screen.getByTestId("history-open").textContent).toContain("历史");
+    expect(screen.getByTestId("history-open").textContent).not.toContain("历史");
     // 视口与三栏布局不受甲栏紧凑页头影响
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
 
     triggerObservedWidthFor(boardRoot, 900);
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
+    expect(screen.getByTestId("create-open").textContent).toContain("新建");
+    expect(screen.getByTestId("history-open").textContent).toContain("历史");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
   });
 });
 
-describe("App 工作区外壳：自动乙丙不继承上下参数", () => {
-  it("手选乙丙上下 → 返回看板 → 重新选会话，自动乙丙回到并排", async () => {
+describe("App 工作区外壳：多栏恒为左右并排（UI-2 取消上下）", () => {
+  it("双栏档进入乙丙后排列恒为 side，菜单里没有上下/全屏入口", async () => {
     setViewportWidth(1000);
     installSse(sessionsPayload([SESSION_A]));
     installFetch();
@@ -641,20 +637,15 @@ describe("App 工作区外壳：自动乙丙不继承上下参数", () => {
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("false");
+    expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("side");
 
     fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-stacked"));
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("true");
-
-    // 回看板再选同一会话：自动档进入乙丙，不得继承上次手选的上下
-    fireEvent.click(screen.getByTestId("detail-back"));
-    expect(await screen.findByText("proj-a")).toBeTruthy();
-    openSession("proj-a");
-    expect(await screen.findByTestId("session-detail")).toBeTruthy();
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-bc-stacked")).toBe("false");
-    expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("side");
+    expect(screen.queryByTestId("layout-option-stacked")).toBeNull();
+    expect(screen.queryByTestId("layout-option-fullscreen")).toBeNull();
+    // 六种组合齐全，且「仅详情」承接独立阅读
+    for (const layout of ["a", "b", "c", "ab", "bc", "abc"] as const) {
+      expect(screen.getByTestId(`layout-option-${layout}`)).toBeTruthy();
+    }
   });
 });
 
@@ -703,6 +694,25 @@ describe("App 工作区外壳：乙隐藏时的进入对话入口", () => {
 });
 
 describe("App 工作区外壳：手机返回与文件返回", () => {
+  it("系统返回连续两次从丙回乙再回甲", async () => {
+    setViewportWidth(320);
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    await screen.findByText("proj-a");
+    openSession("proj-a");
+    await screen.findByTestId("session-detail");
+    chooseLayout("c");
+    expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "c");
+    window.history.back();
+    await waitFor(() =>
+      expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "b")
+    );
+    window.history.back();
+    await waitFor(() => expect(screen.queryByTestId("session-detail")).toBeNull());
+    expect(screen.getByTestId("workspace-pane-a")).toBeVisible();
+  });
+
   it("320px 单栏档：丙 → 乙 → 甲逐级返回；详情页内文件返回回到文件列表", async () => {
     // 规格要求单栏重排基准 320 CSS px：统一布局控件在该宽度下仍可达
     setViewportWidth(320);
@@ -753,8 +763,7 @@ describe("App 工作区外壳：不可用组合显示可见原因", () => {
     expect(await screen.findByText("proj-a")).toBeTruthy();
     // 未选会话（仅看板，无工作区顶栏）：走看板齿轮 → 切换布局；除甲以外全部禁用，原因优先「需先选会话」
     expect(screen.queryByTestId("layout-control")).toBeNull();
-    fireEvent.click(screen.getByTestId("board-settings-menu"));
-    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    fireEvent.click(screen.getByTestId("board-layout-open"));
     const optionB = screen.getByTestId("board-layout-option-b") as HTMLButtonElement;
     expect(optionB.disabled).toBe(true);
     expect(optionB.textContent).toContain("需先选会话");
@@ -778,11 +787,8 @@ describe("App 工作区外壳：不可用组合显示可见原因", () => {
     expect(screen.getByTestId("layout-option-ab").className).not.toContain("opacity-50");
     expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("layout-reason-abc").textContent).toBe("需三栏空间");
-    // 乙布局不含丙：全屏阅读入口禁用并给出「需先显示详情栏」
-    expect((screen.getByTestId("layout-option-fullscreen") as HTMLButtonElement).disabled).toBe(
-      true
-    );
-    expect(screen.getByTestId("layout-reason-fullscreen").textContent).toBe("需先显示详情栏");
+    // UI-2：全屏阅读入口已删除，六组合之外没有额外入口
+    expect(screen.queryByTestId("layout-option-fullscreen")).toBeNull();
     fireEvent.click(screen.getByTestId("layout-option-b"));
 
     // 放宽到双栏档：甲乙/乙丙可用，甲乙丙仍给三栏原因
@@ -841,7 +847,7 @@ describe("App 工作区外壳：唯一 SessionDetail 与 T05 状态保持", () =
     expect((screen.getByTestId("message-area") as HTMLDivElement).scrollTop).toBe(1500);
   });
 
-  it("丙隐藏→再显示 / 全屏进入→退出：预览节点与文件阅读位置保持不变", async () => {
+  it("丙隐藏→再显示 / 仅详情进入→返回：预览节点与文件阅读位置保持不变", async () => {
     setViewportWidth(1400);
     installSse(sessionsPayload([SESSION_A]));
     installFetch();
@@ -870,22 +876,19 @@ describe("App 工作区外壳：唯一 SessionDetail 与 T05 状态保持", () =
     expect(screen.getByTestId("file-preview")).toBe(filePreview);
     expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
 
-    // 全屏进入/退出共用同一丙子树：节点身份与阅读位置都不重建
-    fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
-    expect(screen.getByTestId("pane-detail").className).toContain("fixed");
+    // 仅详情（丙）进入/返回共用同一丙子树：节点身份与阅读位置都不重建
+    chooseLayout("c");
+    expect(screen.getByTestId("pane-detail").hidden).toBe(false);
     expect(screen.getByTestId("file-preview")).toBe(filePreview);
     expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
-    fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
-    expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
+    chooseLayout("abc");
     expect(screen.getByTestId("file-preview")).toBe(filePreview);
     expect((screen.getByTestId("preview-content") as HTMLDivElement).scrollTop).toBe(640);
   });
 });
 
-describe("App 工作区外壳：全屏阅读跨档与退出恢复", () => {
-  it("同档退出恢复进入前组合；跨档退出采用当前档默认", async () => {
+describe("App 工作区外壳：仅详情跨档与返回恢复（UI-2 承接全屏阅读）", () => {
+  it("同档返回恢复进入前组合；跨档期间保持丙，返回采用当前档规则", async () => {
     setViewportWidth(1400);
     installSse(sessionsPayload([SESSION_A]));
     installFetch();
@@ -896,31 +899,24 @@ describe("App 工作区外壳：全屏阅读跨档与退出恢复", () => {
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
 
-    // 进入全屏：布局记为用户视角的丙，详情栏 fixed 覆盖工作区（顶栏仍可达）
-    fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    // 进入「仅详情」：布局为丙，详情栏不再有 fixed 全屏层
+    chooseLayout("c");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("c");
-    expect(screen.getByTestId("pane-detail").className).toContain("fixed");
+    expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
     expect(screen.getByTestId("layout-control").textContent).toContain("仅详情");
 
-    // 同档退出：恢复进入前的甲乙丙
-    fireEvent.click(screen.getByTestId("layout-control"));
-    expect(screen.getByTestId("layout-option-fullscreen").getAttribute("aria-pressed")).toBe(
-      "true"
-    );
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    // 同档返回：恢复进入前的甲乙丙
+    fireEvent.click(screen.getByTestId("detail-back"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
-    expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
 
-    // 再次进入全屏后跨档（1400 → 500）：阅读保持丙
-    fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    // 再次进入仅详情后跨档（1400 → 500）：阅读保持丙
+    chooseLayout("c");
     setViewportWidth(500);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("c");
-    expect(screen.getByTestId("pane-detail").className).toContain("fixed");
+    expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
 
-    // 跨档退出：采用单栏档默认乙（不回三栏时代的 abc），详情隐藏但预览目标保留
-    fireEvent.click(screen.getByTestId("preview-close"));
+    // 跨档返回：采用单栏档默认乙（不回三栏时代的 abc），预览目标保留
+    fireEvent.click(screen.getByTestId("detail-back"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
     expectPanes({ a: false, b: true, c: false });
     expect(screen.getByTestId("detail-back").getAttribute("aria-label")).toBe("返回看板");

@@ -7,8 +7,8 @@
 // - 设置页是工作区内的独立页面层：打开/关闭不卸载 Board/SessionDetail，
 //   返回后会话、草稿、滚动、筛选与预览目标原样保留；
 // - 手机上的三项可写控件只写本地偏好，绝不写桌面 remote_ui_config；
-// - 「远程端皮肤」只读摘要展示当前 UiConfig，来源如实表达
-//   （使用主机下发 / 使用最近收到的设置 / 使用默认皮肤），断连不冒充已同步；
+// - 「远程端皮肤」（UI-1 起）是网页唯一编辑入口：四组控件写本页用户层，
+//   来源如实表达（使用主机下发 / 使用最近收到的设置 / 使用默认皮肤），断连不冒充已同步；
 // - 设置字号与详情页快捷字号共用同一偏好。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -93,6 +93,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "light",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: false,
       attachmentEntry: true,
@@ -103,6 +105,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toEqual({
       version: 1,
       theme: "light",
+      textSize: "large",
+      uiScale: 100,
       fontScale: 1.25,
       sound: false,
       attachmentEntry: true,
@@ -114,6 +118,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "light",
+      textSize: "large",
+      uiScale: 100,
       fontScale: 1.25,
       sound: false,
       attachmentEntry: true,
@@ -128,6 +134,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toEqual({
       version: 1,
       theme: "light",
+      textSize: "large",
+      uiScale: 100,
       fontScale: 1.25,
       sound: false,
       attachmentEntry: true,
@@ -138,6 +146,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -160,6 +170,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -187,6 +199,8 @@ describe("T07 远程本地偏好记录", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "dark",
+      textSize: "standard",
+      uiScale: 100,
       fontScale: 1,
       sound: true,
       attachmentEntry: true,
@@ -215,7 +229,7 @@ describe("T07 远程本地偏好记录", () => {
 // 设置页：本地卡片即时生效 + 桌面摘要只读 + 来源如实
 // ============================================================
 
-describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
+describe("T07 远程设置页：本地三项与远程端皮肤摘要", () => {
   const CONFIG = {
     daySkin: "lmist",
     nightSkin: "ndeep",
@@ -229,11 +243,11 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     updateRemotePreferences({ theme: "light" });
     render(<RemoteSettings onBack={vi.fn()} />);
 
-    // 两组标题与写入范围明示
+    // 两组标题与写入范围明示（UI-1：皮肤卡从只读摘要改为本页编辑入口）
     expect(screen.getByText("外观与阅读")).toBeTruthy();
     expect(screen.getByText("仅此浏览器")).toBeTruthy();
     expect(screen.getByText("远程端皮肤")).toBeTruthy();
-    expect(screen.getByText("桌面下发")).toBeTruthy();
+    expect(screen.getByText("本页设置")).toBeTruthy();
 
     // 昼夜皮肤名与色样来自同一份 UiConfig / 共享色板
     const day = screen.getByTestId("skin-sample-day");
@@ -245,13 +259,13 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     expect(night.getAttribute("data-pg")).toBe(SKIN_SWATCHES.ndeep.pg);
     expect(night.textContent).toContain("深青");
 
-    // 只读摘要：字体/圆角/品牌点缀 + 来源行
+    // 摘要：字体/圆角/品牌点缀 + 来源行
     const summary = screen.getByTestId("host-appearance-summary").textContent ?? "";
     expect(summary).toContain("圆润");
     expect(summary).toContain("18px");
     expect(summary).toContain("顶部细线");
     expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用主机下发");
-    // 手机上不存在「保存并下发」入口
+    // 手机上不存在「保存并下发」入口（网页编辑只写本页用户层，不写宿主）
     expect(screen.queryByText("保存并下发")).toBeNull();
   });
 
@@ -273,8 +287,8 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(false);
 
     // 字号 125%
-    fireEvent.click(screen.getByTestId("font-option-1.25"));
-    expect(screen.getByTestId("font-option-1.25").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("text-size-option-large"));
+    expect(screen.getByTestId("text-size-option-large").getAttribute("aria-pressed")).toBe("true");
 
     // 声音：开 → 关
     expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("true");
@@ -286,6 +300,8 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "light",
+      textSize: "large",
+      uiScale: 100,
       fontScale: 1.25,
       sound: false,
       attachmentEntry: true,
@@ -303,7 +319,7 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     applyUiConfig(CONFIG);
     const first = render(<RemoteSettings onBack={vi.fn()} />);
     fireEvent.click(screen.getByTestId("theme-option-light"));
-    fireEvent.click(screen.getByTestId("font-option-0.75"));
+    fireEvent.click(screen.getByTestId("text-size-option-compact"));
     fireEvent.click(screen.getByTestId("sound-pref-toggle"));
     expect(currentRemotePreferences()).toMatchObject({
       theme: "light",
@@ -317,7 +333,9 @@ describe("T07 远程设置页：本地三项与桌面下发摘要", () => {
     setRemotePreferencesScope("https://scope-a.example");
     render(<RemoteSettings onBack={vi.fn()} />);
     expect(screen.getByTestId("theme-option-light").getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("font-option-0.75").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("text-size-option-compact").getAttribute("aria-pressed")).toBe(
+      "true"
+    );
     expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("false");
   });
 
@@ -549,18 +567,13 @@ function openSession() {
   fireEvent.click(card as HTMLLIElement);
 }
 
-/** C11：设置入口随场景而变——有对话顶栏时在 ⋯（conversation-more）菜单里；
- *  仅看板（无 App 顶栏）时在看板齿轮菜单里。 */
+/** 设置入口：有对话顶栏时直接点 settings-open；仅看板时走看板齿轮菜单。
+ *  顶栏不再有 ⋯ 二级入口（字号统一归设置）。 */
 async function openSettings() {
-  if (screen.queryByTestId("conversation-more") !== null) {
-    // 菜单可能已被前序步骤打开：只在入口不在场时才点 ⋯
-    if (screen.queryByTestId("settings-open") === null) {
-      fireEvent.click(screen.getByTestId("conversation-more"));
-    }
+  if (screen.queryByTestId("settings-open") !== null) {
     fireEvent.click(screen.getByTestId("settings-open"));
   } else {
     fireEvent.click(screen.getByTestId("board-settings-menu"));
-    fireEvent.click(screen.getByTestId("board-settings-open"));
   }
   expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
 }
@@ -766,7 +779,6 @@ describe("T07 App 集成：设置页面层", () => {
     const gear = screen.getByTestId("board-settings-menu") as HTMLButtonElement;
     gear.focus();
     fireEvent.click(gear);
-    fireEvent.click(screen.getByTestId("board-settings-open"));
 
     const page = await screen.findByTestId("remote-settings-page");
     await waitFor(() =>
@@ -779,8 +791,8 @@ describe("T07 App 集成：设置页面层", () => {
     fireEvent.click(screen.getByTestId("remote-settings-back"));
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
     expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(false);
-    // 触发它的菜单项已随菜单卸载；焦点归位由下方回归用例验证
-    expect(screen.queryByTestId("board-settings-open")).toBeNull();
+    // UI-3：齿轮是常驻直达键（无二级菜单可卸载）；焦点归位由下方回归用例验证。
+    expect(screen.getByTestId("board-settings-menu")).toBeTruthy();
   });
 
   it("看板齿轮进设置后返回，焦点应回到仍挂载的齿轮按钮", async () => {
@@ -833,7 +845,7 @@ describe("T07 App 集成：设置页面层", () => {
       if (!gear.closest("[hidden]")) nativeFocus();
     });
     fireEvent.click(gear);
-    fireEvent.click(screen.getByTestId("board-settings-open"));
+    fireEvent.click(screen.getByTestId("board-settings-menu"));
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     resize(1000);
     expect(screen.getByTestId("workspace-grid")).toHaveAttribute("data-layout", "bc");
@@ -841,7 +853,9 @@ describe("T07 App 集成：设置页面层", () => {
     expect(gear.isConnected).toBe(true);
     fireEvent.click(screen.getByTestId("remote-settings-back"));
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
-    expect(document.activeElement).toBe(screen.getByTestId("conversation-more"));
+    // UI-3：设置入口已是顶栏直达键（不再藏在 ⋯ 菜单里），焦点回落到
+    // 「刚才触发设置的那个可见按钮」——看板齿轮此时已 hidden，故回落到顶栏设置键。
+    expect(document.activeElement).toBe(screen.getByTestId("settings-open"));
   });
 
   it("会话菜单进入设置后返回，焦点回到会话菜单按钮", async () => {
@@ -852,13 +866,14 @@ describe("T07 App 集成：设置页面层", () => {
     expect(await screen.findByText("proj-a")).toBeTruthy();
     openSession();
     expect(await screen.findByText("A 消息")).toBeTruthy();
-    const more = screen.getByTestId("conversation-more");
-    fireEvent.click(more);
-    fireEvent.click(screen.getByTestId("settings-open"));
+    // UI-3：settings-open 是顶栏直达键，点击它直接进设置（无需先开 ⋯ 菜单），
+    // 关闭后焦点回落到**同一个入口按钮**（从哪进回哪）。
+    const settingsBtn = screen.getByTestId("settings-open");
+    fireEvent.click(settingsBtn);
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     fireEvent.click(screen.getByTestId("remote-settings-back"));
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
-    expect(document.activeElement).toBe(more);
+    expect(document.activeElement).toBe(settingsBtn);
   });
 
   it("设置选中字号与详情快捷字号共用同一偏好（双向即时）", async () => {
@@ -873,25 +888,26 @@ describe("T07 App 集成：设置页面层", () => {
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1");
 
     await openSettings();
-    fireEvent.click(screen.getByTestId("font-option-1.25"));
+    fireEvent.click(screen.getByTestId("text-size-option-large"));
     fireEvent.click(screen.getByTestId("remote-settings-back"));
     await waitFor(() => expect(screen.queryByTestId("remote-settings-page")).toBeNull());
 
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
-    // C11：快捷字号在对话顶栏 ⋯ 菜单里
-    fireEvent.click(screen.getByTestId("conversation-more"));
-    const quick = screen.getByTestId("font-scale-select") as HTMLSelectElement;
-    expect(quick.value).toBe("1.25");
-
-    // 详情快捷调整 → 设置页再次打开时同一值被选中
-    fireEvent.change(quick, { target: { value: "0.5" } });
-    expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("0.5");
+    // 顶栏不再有重复字号入口；设置页回显同一值
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
+    expect(screen.queryByTestId("font-scale-select")).toBeNull();
     await openSettings();
-    expect(screen.getByTestId("font-option-0.5").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("text-size-option-large").getAttribute("aria-pressed")).toBe("true");
+    // 设置页改「小」→ 正文即时 0.5，再次打开仍回显同一值
+    fireEvent.click(screen.getByTestId("text-size-option-small"));
+    expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("0.5");
+    fireEvent.click(screen.getByTestId("remote-settings-back"));
+    await openSettings();
+    expect(screen.getByTestId("text-size-option-small").getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByTestId("remote-settings-back"));
   });
 
-  it("设置打开期间跨档：关闭后按当前档应用布局；全屏阅读跨档仍保持", async () => {
+  it("设置打开期间跨档：关闭后按当前档应用布局；仅详情跨档仍保持丙", async () => {
     class ControlledResizeObserver {
       static instances: ControlledResizeObserver[] = [];
       private readonly callback: ResizeObserverCallback;
@@ -930,9 +946,9 @@ describe("T07 App 集成：设置页面层", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
 
-    // 全屏阅读（丙）后打开设置，跨档仍保持丙
+    // 仅详情（丙）：打开设置，跨档后仍保持丙（独立阅读由丙承接，无全屏层）
     fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    fireEvent.click(screen.getByTestId("layout-option-c"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("c");
     await openSettings();
     triggerWidth(1000);
@@ -941,9 +957,8 @@ describe("T07 App 集成：设置页面层", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("c");
 
-    // 退出全屏：按当前档（tier 2）默认恢复为乙丙
-    fireEvent.click(screen.getByTestId("layout-control"));
-    fireEvent.click(screen.getByTestId("layout-option-fullscreen"));
+    // 从仅详情返回：已跨档 → 采用当前双栏档默认（乙丙），不回三栏时代的甲乙丙
+    fireEvent.click(screen.getByTestId("detail-back"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
   });
 });
@@ -991,6 +1006,8 @@ describe("C11 附件入口偏好开关", () => {
     expect(currentRemotePreferences()).toEqual({
       version: 1,
       theme: "light",
+      textSize: "large",
+      uiScale: 100,
       fontScale: 1.25,
       sound: false,
       attachmentEntry: true,

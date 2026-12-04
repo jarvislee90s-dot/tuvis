@@ -1105,10 +1105,15 @@ enum FileReadOutcome {
 /// 安全文件只读读取（read_file_safe：任意路径可读、只读、双阈值 500KB/5MB，
 /// 实际读取同样有界——2026-11-12 note §三（宪法 D22）取消目录级准入，
 /// 信任边界回到已授权总闸门；`SENSITIVE_DIRS` 仅创建域消费）。
-/// - 缺参 / 空白 → 400；session_id 不在会话快照 → 404；
+/// - 缺参 / 空白 → 400（身份字段缺失用可识别 reasonCode：missing_expected_host_id
+///   等）；session_id 不在会话快照 → 404；
+/// - 身份三分（T09）：客户端缺 host → 400；**服务器自身无法验证身份** → 503
+///   `host_unverified`（不是换主机，不能永久失效）；双方已验证但不一致 → 409
+///   `host_changed`（文件 I/O 之前拒绝）；
 /// - 图片 mime → 二进制响应 + Content-Type；文本 → JSON `{content, mime, size}`；
-/// - 拒绝（不存在/超限/目录/IO）→ 403 + `{"error":"<reason>"}`（snake_case
-///   原因码：too_large/not_found/not_file/io，前端据此分診文案）+ log::warn；
+/// - 拒绝（不存在/超限/目录/权限不足/IO）→ 403 + `{"error":"<reason>"}`（snake_case
+///   原因码：too_large/not_found/not_file/permission_denied/io，前端据此分診文案）
+///   + log::warn；
 /// - cwd 查找与文件读取同在一个 `spawn_blocking` 里：会话快照源是同步阻塞调用
 ///   （sysinfo 全进程刷新，实机教训见 commands/session.rs），文件 IO 同为重活。
 pub async fn read_file(
@@ -1120,14 +1125,15 @@ pub async fn read_file(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        // C13 / I7：缺参必须是可识别的 400（reasonCode），前端才能区分是哪一参。
+        return Ok(bad_request_reason("missing_session_id"));
     };
     let Some(path) = params
         .get("path")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Ok(bad_request_reason("missing_path"));
     };
     // C13（复审 major）：文件读取必须绑定点击时冻结的**主机身份 + 完整会话身份**，
     // 缺字段不授予旧客户端兼容例外；主机不符在文件 I/O 之前拒绝。
@@ -1136,19 +1142,38 @@ pub async fn read_file(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Ok(bad_request_reason("missing_expected_host_id"));
     };
     let Some(agent_type) = params
         .get("agent_type")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Ok(bad_request_reason("missing_agent_type"));
     };
+    // C13 / I7 / T09 Major 1：身份失败三分，不共用 host_changed：
+    // ① 客户端缺 expected_host_id → 上面 400 missing_expected_host_id（可重新确认补上）；
+    // ② 服务器自己拿不出 hostId → 503 host_unverified（**不是**换主机：不能据此让
+    //    预览永久失效；服务器稍后能验证身份时重试即可恢复）；
+    // ③ 双方都有身份但不一致 → 409 host_changed（已证换主机，旧目标零重读）。
     let current_host = host_id_from_payload(&(st.host_source)());
-    if current_host.as_str() != Some(expected_host_id.as_str()) {
-        log::warn!("file: 主机身份不符（expected={expected_host_id} current={current_host:?}）");
-        return Err(StatusCode::FORBIDDEN);
+    let Some(current_host_id) = current_host.as_str() else {
+        log::warn!("file: 服务器主机身份暂不可验证（expected={expected_host_id}）");
+        return Ok(json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "host_unverified", "reasonCode": "host_unverified" }),
+        ));
+    };
+    if current_host_id != expected_host_id.as_str() {
+        log::warn!("file: 主机身份不符（expected={expected_host_id} current={current_host_id}）");
+        // C13 / I7：主机不符必须是**可识别**的 409，不能是空体 403 ——
+        // 前端按 409 `host_changed` 显示「重新确认主机」入口；403 只会落到
+        // 「无法预览」且无恢复路径（评审 I7 的根因）。与 session_attachment /
+        // guarded_session_messages 的同族契约一致。
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "host_changed", "reasonCode": "host_changed" }),
+        ));
     }
     let st = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -1210,7 +1235,11 @@ pub async fn read_file(
             )
                 .into_response())
         }
-        FileReadOutcome::NoSession => Err(StatusCode::NOT_FOUND),
+        // 归档记录本身不能证明当前活会话目标；不以同 SID 的历史记录推断 cwd。
+        FileReadOutcome::NoSession => Ok(json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "live_session_required" }),
+        )),
         FileReadOutcome::Rejected(reason) => {
             // 原因细分（M5 P2-a 用户裁决「把看不了的原因写在报错的地方」）：
             // 403 + snake_case 原因码，仅已过闸设备可见；日志保留中文明细
@@ -1381,6 +1410,11 @@ pub struct SessionSendReq {
     /// 缺字段 = 旧客户端，同样 fail-closed（既有 `confirmed_host_guard` 语义）。
     #[serde(default)]
     pub expected_host_id: String,
+    /// **C04 / C-6**：发起时确认的目标工具（`session.agentType`）。
+    /// 会话 id 只在工具内唯一——同 id 不同工具的会话必须忽略来源工具就会混写。
+    /// 缺字段 = 旧客户端：fail-closed（400 `tool_required`），不按 id 撞第一个。
+    #[serde(default)]
+    pub agent_type: String,
 }
 
 /// POST /session-queue/jump 与 /retract 请求体（camelCase；item_id 走 Option——
@@ -1399,6 +1433,9 @@ pub struct QueueItemReq {
     /// **C04 / R05**：见 [`SessionSendReq::expected_host_id`]。
     #[serde(default)]
     pub expected_host_id: String,
+    /// **C04 / C-6**：见 [`SessionSendReq::agent_type`]——点名操作同样必须带工具身份。
+    #[serde(default)]
+    pub agent_type: String,
 }
 
 /// 状态码 + JSON 载荷的统一 no-store 响应（本文件各端点带状态码的 Json 回执共用
@@ -1479,6 +1516,110 @@ fn find_session_sync(st: &Arc<RemoteState>, session_id: &str) -> Option<crate::s
         .sessions
         .into_iter()
         .find(|s| s.id == session_id)
+}
+
+/// **C04 / C-6**：会话身份（tool + session_id）解析结论。
+///
+/// 会话 id 只在工具内唯一（与 watcher / inject queue 的复合键口径一致），因此任何
+/// 「按 id 取第一个」的会话选取在跨工具同 id 时都会读到别的工具的会话。本枚举把
+/// 三种事实分开报，调用方据此给出可识别错误，而不是回退到按 id 撞第一个：
+/// - `Found`：快照中恰有一条 `(id, tool)` 匹配——唯一可信目标；
+/// - `Missing`：快照中没有该 id——目标不存在，既不能写也不能读；
+/// - `ToolMismatch`：该 id 存在但属于别的工具——身份不符，绝不改投；
+/// - `ToolMissing`：请求未带工具身份（旧客户端）——无从核验，必须 fail-closed。
+#[derive(Debug)]
+pub(crate) enum ToolScopedSession {
+    /// 装箱：`Session` 约 256 字节，其余变体无载荷——不装箱会被 clippy 判
+    /// `large_enum_variant`（本枚举只在错误/定位路径产生，一次分配可接受）。
+    Found(Box<crate::session::Session>),
+    Missing,
+    ToolMismatch,
+    ToolMissing,
+}
+
+/// **C04 / C-6**：按 `(session_id, agent_type)` 复合键在快照中定位会话。
+///
+/// 与 [`find_session_sync`] 的差别只有一点：**工具必填且参与匹配**。同 id 不同工具的
+/// 两条会话不再撞第一个——只有工具也相同的那条才算命中；工具不同即 `ToolMismatch`
+/// （单独成态，让调用方能给可识别原因），id 完全不在快照才 `Missing`。
+pub(crate) fn find_session_by_tool_sync(
+    sessions: impl IntoIterator<Item = crate::session::Session>,
+    session_id: &str,
+    tools: &[String],
+) -> ToolScopedSession {
+    if tools.is_empty() {
+        return ToolScopedSession::ToolMissing;
+    }
+    let mut found = None;
+    let mut id_exists = false;
+    for session in sessions {
+        if session.id != session_id {
+            continue;
+        }
+        id_exists = true;
+        if !tools
+            .iter()
+            .any(|tool| session.agent_type.tool_id() == tool)
+        {
+            continue;
+        }
+        if found.is_some() {
+            // 同 (id, tool) 双行理论上不可达（扫描层按复合键去重）；真出现时不猜，
+            // 按「无法证明唯一」处理，宁可缺失也不写。
+            return ToolScopedSession::Missing;
+        }
+        found = Some(Box::new(session));
+    }
+    match (found, id_exists) {
+        (Some(session), _) => ToolScopedSession::Found(session),
+        (None, true) => ToolScopedSession::ToolMismatch,
+        (None, false) => ToolScopedSession::Missing,
+    }
+}
+
+/// **C04 / C-6**：请求里的工具身份归一（trim + 小写；空 = 未提供）。
+pub(crate) fn normalize_tool_param(raw: Option<&String>) -> Vec<String> {
+    raw.map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .map(|value| vec![value])
+        .unwrap_or_default()
+}
+
+/// **C04 / C-6**：`tool_mismatch` 回执（目标 id 存在但属于别的工具，或工具身份
+/// 无法核验）。带可识别原因码，绝不静默退化为按 id 选取。
+pub(crate) fn tool_mismatch_response() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "tool_mismatch",
+            "reasonCode": "tool_mismatch",
+        }),
+    )
+}
+
+/// **C04 / C-6**：工具身份缺失回执（旧客户端未带 `agent_type`）——fail-closed。
+pub(crate) fn tool_required_response() -> Response {
+    json_no_store(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({
+            "error": "tool_required",
+            "reasonCode": "tool_required",
+        }),
+    )
+}
+
+/// **C08 / T06**：目标实例已被替换（同 SID 但 pid 不再是冻结的实例）——零写。
+///
+/// `pid` 是终端来源已有的实例证据：进程被 resume/重启后，旧页面发起的终端配置
+/// 写入不得落到新进程上（它可能已恢复成另一套模式/权限）。
+pub(crate) fn target_changed_response() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "error": "target_changed",
+            "reasonCode": "target_changed",
+        }),
+    )
 }
 
 /// 附件上传拒绝码：扫描快照的项目目录与 ZCode 桥的精确绑定工作区不一致。
@@ -1704,6 +1845,13 @@ pub async fn session_send(
     if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
         return response;
     }
+    // ①.6 **C04 / C-6**：目标工具必填——会话 id 只在工具内唯一，忽略来源工具就会
+    // 在跨工具同 id 时把正文写进另一个工具的会话。旧客户端（无 agentType）= 400
+    // `tool_required`，不按 id 撞第一个。
+    let tools = normalize_tool_param(Some(&req.agent_type));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
     // ② 设备身份（防御 403 + 花名）
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
@@ -1711,12 +1859,14 @@ pub async fn session_send(
     // ③ 会话查找（spawn_blocking：扫描是重活）+ 路由判定
     let probe_st = st.clone();
     let probe_sid = sid.clone();
-    let (session, pairing_ambiguous) = match tokio::task::spawn_blocking(move || {
-        let session = find_session_sync(&probe_st, &probe_sid);
+    let probe_tools = tools.clone();
+    let (scoped, pairing_ambiguous) = match tokio::task::spawn_blocking(move || {
+        let sessions = probe_st.fresh_session_source().sessions;
+        let scoped = find_session_by_tool_sync(sessions, &probe_sid, &probe_tools);
         // C7：配对不确定集合与快照同段取得（缝 = 运行进程表；生产为 sysinfo 全量
         // 扫描，与 session_source 同为同步重活，不留在 async worker）
         let ambiguous = pairing_ambiguous_set(&probe_st);
-        (session, ambiguous)
+        (scoped, ambiguous)
     })
     .await
     {
@@ -1729,11 +1879,17 @@ pub async fn session_send(
             );
         }
     };
-    let Some(session) = session else {
-        return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "no_session" }),
-        );
+    let session = match scoped {
+        ToolScopedSession::Found(session) => *session,
+        // 同 id 的会话存在但属于别的工具：明确告诉调用方身份不符，绝不改投。
+        ToolScopedSession::ToolMismatch => return tool_mismatch_response(),
+        ToolScopedSession::Missing => {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_session" }),
+            );
+        }
+        ToolScopedSession::ToolMissing => return tool_required_response(),
     };
     // ③b **ZCode 路由边界（T7.1）**：官方控制接口是唯一写通道——旧 session-send
     //     在路由/注入/入队**之前** 409 兼容拒绝（M11 无头门已退役，绝不让 ZCode
@@ -1855,8 +2011,8 @@ pub async fn session_send(
             &content,
             now,
         );
-        let pos =
-            crate::database::dao::inject_queue::visible_for_session_conn(c, &sid).len() as i64;
+        let pos = crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+            .len() as i64;
         (id, pos)
     });
     if item_id == 0 {
@@ -1922,6 +2078,8 @@ pub async fn session_send(
     if !queue_only && input_ready {
         let flush_st = st.clone();
         let flush_sid = sid.clone();
+        // **C04 / C-6**：直发也只领本工具的队首（同 id 不同工具并存时不得跨工具派发）。
+        let flush_tool = tool.clone();
         // **R01 修复轮 2（Important 2）**：必须知道本次实际尝试的是哪一条。
         // `flush_one` 领的是该会话**队首**——若队列里已有更早的 B，本次尝试的是 B
         // 而不是刚入队的 C。把「尝试条目」带出来，下方才能把结果归属于正确的行。
@@ -1937,7 +2095,12 @@ pub async fn session_send(
                     attempted_item_id: None,
                 };
             };
-            crate::inject::queue::flush_one_detailed(&flush_st, &flush_sid, false)
+            crate::inject::queue::flush_one_detailed_scoped(
+                &flush_st,
+                &flush_sid,
+                false,
+                &flush_tool,
+            )
         })
         .await
         .unwrap_or_else(|e| {
@@ -1967,7 +2130,7 @@ pub async fn session_send(
         // （action=queue 与既有「运行中留队」同口径）。
         let queued_receipt = |st: &Arc<RemoteState>, sid: &str, item_id: i64| {
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::visible_for_session_conn(c, sid)
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, sid, &tool)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2049,10 +2212,12 @@ pub async fn session_send(
                 if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_SENT_PERSIST_FAIL) =>
             {
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2085,10 +2250,12 @@ pub async fn session_send(
                 if owns_result && e.contains(crate::inject::queue::ERR_QUEUE_HELD_PERSIST_FAIL) =>
             {
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2105,10 +2272,12 @@ pub async fn session_send(
                     && e.contains(crate::inject::queue::ERR_QUEUE_FAILED_PERSIST_FAIL) =>
             {
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2153,10 +2322,12 @@ pub async fn session_send(
             // 终端里；行也仍然保留占位（重启后阻塞后继）。
             crate::inject::queue::FlushOutcome::HeldReserved(reason) if owns_result => {
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2188,10 +2359,12 @@ pub async fn session_send(
             // 正常排队——必须回 queued，否则前端会把 C 标成「不可用/待人工处理」。
             crate::inject::queue::FlushOutcome::Held(reason) if owns_result => {
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2211,10 +2384,12 @@ pub async fn session_send(
                     dispatch.attempted_item_id
                 );
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2243,10 +2418,12 @@ pub async fn session_send(
                 // ——len() 会把队首误报为 1 条以后）；并发消费致条目已不在 pending →
                 // 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
                 let pos = st.store.with(|c| {
-                    crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-                        .iter()
-                        .position(|i| i.id == item_id)
-                        .map_or(0, |p| p as i64 + 1)
+                    crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                        c, &sid, &tool,
+                    )
+                    .iter()
+                    .position(|i| i.id == item_id)
+                    .map_or(0, |p| p as i64 + 1)
                 });
                 json_no_store(
                     StatusCode::OK,
@@ -2541,14 +2718,17 @@ pub async fn guarded_session_queue(
     }
     let sid = params.get("session_id").map(String::as_str).unwrap_or("");
     let agent = params.get("agent_type").map(String::as_str).unwrap_or("");
-    if sid.is_empty()
-        || agent.is_empty()
-        || !(st.session_source)()
-            .sessions
-            .iter()
-            .any(|s| s.id == sid && s.agent_type.tool_id() == agent)
-    {
+    if sid.is_empty() || agent.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    // **C04 / C-6**：工具必须参与匹配——同 id 不同工具的会话不得共享队列。
+    match find_session_by_tool_sync(
+        (st.session_source)().sessions,
+        sid,
+        &[agent.trim().to_lowercase()],
+    ) {
+        ToolScopedSession::Found(_) => {}
+        _ => return StatusCode::NOT_FOUND.into_response(),
     }
     session_queue(State(st), Query(params)).await
 }
@@ -2564,9 +2744,18 @@ pub async fn session_queue(
     else {
         return bad_request();
     };
-    let items = st
-        .store
-        .with(|c| crate::database::dao::inject_queue::visible_for_session_conn(c, &sid));
+    // **C04 / C-6**：队列是会话级共享但**行带工具**——跨工具同 id 时按裸 session_id
+    // 查询会混列（另一工具的待发行出现在本页、位次把别人的行也算进来）。列表必须
+    // 按 (session_id, agent_type) 取；旧客户端不带 agent_type → fail-closed，不回退
+    // 到混列视图。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
+    let items = st.store.with(|c| {
+        crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
+    });
     let views: Vec<serde_json::Value> = items
         .iter()
         .enumerate()
@@ -2659,6 +2848,13 @@ pub async fn session_queue_jump(
     if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
         return response;
     }
+    // **C04 / C-6**：点名投递同样必须带工具身份——否则同 id 不同工具的队列行可被
+    // 点中，正文会写进另一个工具的会话。缺 = 400 `tool_required`。
+    let tools = normalize_tool_param(Some(&req.agent_type));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
     let item_id = req.item_id.unwrap_or(0);
     if device_identity(&st, &headers).is_none() {
         return forbidden_defense();
@@ -2671,10 +2867,10 @@ pub async fn session_queue_jump(
     };
     // 前查归属（借 retract 语义）+ 取整行（点名投递需要 item 字段），无可见项 → 404。
     // F03 repair⑤：visible 含 held——用户显式重试都要能点到保留行（随后清 held）。
+    // **C04 / C-6**：单行归属按 (session_id, agent_type, item_id) 复合键核验——行属于
+    // 别的工具时按 not_found 处理，绝不把它的正文投进本工具会话。
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-            .into_iter()
-            .find(|i| i.id == item_id)
+        crate::database::dao::inject_queue::visible_item_scoped_conn(c, &sid, &tool, item_id)
     });
     let Some(item) = target else {
         return json_no_store(
@@ -2735,7 +2931,7 @@ pub async fn session_queue_jump(
         // submitted/failed 保持兼容）
         crate::inject::queue::FlushOutcome::Held(reason) => {
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2755,7 +2951,7 @@ pub async fn session_queue_jump(
         // 重启后仍阻塞后继）。
         crate::inject::queue::FlushOutcome::HeldReserved(reason) => {
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2798,7 +2994,7 @@ pub async fn session_queue_jump(
                 crate::inject::queue::REASON_FAILED_PERSIST_FAILED
             };
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2821,7 +3017,7 @@ pub async fn session_queue_jump(
             // position = 条目位次（第 1 位 = 1，评审 Minor 5）；并发消费致条目已不在
             // pending → 0（**前端 Task 8 须容忍 0**：语义为「已不在队列，由投递循环接力」）
             let pos = st.store.with(|c| {
-                crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
+                crate::database::dao::inject_queue::visible_for_session_tool_conn(c, &sid, &tool)
                     .iter()
                     .position(|i| i.id == item_id)
                     .map_or(0, |p| p as i64 + 1)
@@ -2862,6 +3058,12 @@ pub async fn session_queue_retract(
     if let Some(response) = confirmed_host_guard(&st, &req.expected_host_id) {
         return response;
     }
+    // **C04 / C-6**：撤回必须带工具身份——同 id 不同工具的行号不得互删。
+    let tools = normalize_tool_param(Some(&req.agent_type));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
+    let tool = tools[0].clone();
     let item_id = req.item_id.unwrap_or(0);
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
@@ -2876,11 +3078,11 @@ pub async fn session_queue_retract(
     let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
         return failed_body("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
     };
-    // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验
+    // 前查：拿条目供审计（agent_type / 已 compose 的 content），同时完成归属校验。
+    // **C04 / C-6**：归属按 (session_id, agent_type, item_id) 复合键——行属于别的
+    // 工具时与「不存在」同口径（404），绝不删别人的队列项。
     let target = st.store.with(|c| {
-        crate::database::dao::inject_queue::visible_for_session_conn(c, &sid)
-            .into_iter()
-            .find(|i| i.id == item_id)
+        crate::database::dao::inject_queue::visible_item_scoped_conn(c, &sid, &tool, item_id)
     });
     let Some(item) = target else {
         return json_no_store(
@@ -2937,6 +3139,11 @@ pub async fn session_queue_retract(
 /// 错误契约（与既有端点同族）：400 参数空；403 防御；404 {"error":"no_session"|"no_cwd"}
 /// （no_cwd 与 resume 同源口径）；413 {"error":"too_large"}；200 {path,size}。
 /// 安全边界：cwd 由服务端解析（客户端零路径输入），文件名服务端消毒——杜绝任意写。
+///
+/// **C04 / C-1**：上传是**跨宿主写**（落盘到会话 cwd）——必须冻结并核对宿主身份与
+/// 目标工具：`expected_host_id` 缺失/不匹配 → 409 `host_changed`；`agent_type` 缺失
+/// → 400 `tool_required`；同 id 属于别的工具 → 409 `tool_mismatch`。任一失败都在
+/// 任何落盘之前，旧客户端无法靠「只发 session_id」把文件写进别人的项目目录。
 pub async fn session_attachment(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
@@ -2955,6 +3162,19 @@ pub async fn session_attachment(
     else {
         return bad_request();
     };
+    // ①.5 **C04 / C-1**：上传也是确认类写请求——主机门必须先于任何落盘。
+    let expected_host_id = params
+        .get("expected_host_id")
+        .map(String::as_str)
+        .unwrap_or("");
+    if let Some(response) = confirmed_host_guard(&st, expected_host_id) {
+        return response;
+    }
+    // ①.6 **C04 / C-1**：目标工具必填（同 id 不同工具的目录解析不得混用）。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return tool_required_response();
+    }
     // ② 容量上限（结构化 413；Content-Length 预检可测，DefaultBodyLimit 为硬兜底）
     if body.len() > crate::remote::attachments::MAX_ATTACHMENT_BYTES {
         return json_no_store(
@@ -2966,26 +3186,38 @@ pub async fn session_attachment(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    // ④ 会话查找（spawn_blocking：扫描是重活）——cwd 服务端解析的唯一来源
+    // ④ 会话查找（spawn_blocking：扫描是重活）——cwd 服务端解析的唯一来源。
+    // **C04 / C-1**：按 (session_id, agent_type) 复合键选取——同 id 的另一个工具的
+    // 会话不得被选中（否则文件落进别人的项目目录）。
     let probe_st = st.clone();
     let probe_sid = sid.clone();
-    let session =
-        match tokio::task::spawn_blocking(move || find_session_sync(&probe_st, &probe_sid)).await {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return json_no_store(
-                    StatusCode::NOT_FOUND,
-                    serde_json::json!({ "error": "no_session" }),
-                );
-            }
-            Err(e) => {
-                log::error!("session-attachment 会话扫描任务异常: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
-        };
+    let probe_tools = tools.clone();
+    let session = match tokio::task::spawn_blocking(move || {
+        find_session_by_tool_sync(
+            probe_st.fresh_session_source().sessions,
+            &probe_sid,
+            &probe_tools,
+        )
+    })
+    .await
+    {
+        Ok(ToolScopedSession::Found(s)) => *s,
+        Ok(ToolScopedSession::ToolMismatch) => return tool_mismatch_response(),
+        Ok(ToolScopedSession::Missing) => {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_session" }),
+            );
+        }
+        Ok(ToolScopedSession::ToolMissing) => return tool_required_response(),
+        Err(e) => {
+            log::error!("session-attachment 会话扫描任务异常: {e}");
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            );
+        }
+    };
     let cwd = session.project_path.trim().to_string();
     if cwd.is_empty() {
         // 与 resume 的 no_cwd 同源口径（该会话没有项目目录信息）
@@ -4991,10 +5223,49 @@ pub async fn sessions_archived(
 
 /// DELETE /m/api/v1/sessions-archived?session_id=… 或 ?all=1：手动管理
 /// （spec 裁决 8：只增不删+手动）。归档管理不写 write_audit（W5 词表为注入动作域）。
+///
+/// **I6（2026-12-02）**：单条删除必须复现「用户看到且仍匹配」的身份——
+/// `agent_type` 必填（缺 → 400 `identity_required`，删除缝零调用），`project_path`
+/// 可选参与条件。`agent_type` 可被 `register_sessions_conn` 的 UPDATE 原地改变，
+/// 只按 `session_id` 删除会在「用户确认后、删除前」被另一工具的行替换时误删新行。
+/// 批量清空（`all=1`）同样要求 `agent_type`：否则一次确认会跨工具清空。
+///
+/// **I6 复审（2026-12-03）**：查询参数用**保序键值对**解析，不直接收 `HashMap`
+/// —— `?all=1&agent_type=codex&agent_type=all` 这类**重复键**在 `HashMap` 里会被
+/// 后值覆盖，从而把"具体工具批量"静默升级成"清空全部工具"（实测会删掉两条记录）。
+/// 安全相关字段出现重复即判歧义，返回 400 `ambiguous_scope` 且删除缝零调用。
+///
+/// **T01（2026-12-04）**：单条删除还必须带 `expected_last_seen`（值 = 用户确认的
+/// 归档行 `lastSeenAt` 原文），与 `session_id + agent_type + project_path` 一起进
+/// **同一条 DELETE 条件**（`delete_archive_conn`）——同工具同目录被原地改写后只按
+/// 身份删除会误删用户没看到过的新版本。缺版本 / 空白 → 400 `version_required`，
+/// 删除缝零调用（fail closed）。批量清空不适用该参数：`all=1` 同时携带即
+/// `conflicting_scope`（一次确认不得绑定到某个具体行版本，也不得静默忽略一个
+/// 破坏性请求里多出来的条件——与既有 all/session_id、all/project_path 同风格）。
 pub async fn sessions_archived_delete(
     State(st): State<Arc<RemoteState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    const SCOPE_KEYS: [&str; 6] = [
+        "agent_type",
+        "all",
+        "session_id",
+        "project_path",
+        "expected_last_seen",
+        "expectedHostId",
+    ];
+    let mut params: HashMap<String, String> = HashMap::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        if params.insert(key.clone(), value).is_some() && SCOPE_KEYS.contains(&key.as_str()) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "ambiguous_scope",
+                    "reasonCode": "ambiguous_scope",
+                }),
+            );
+        }
+    }
     let expected_host_id = params
         .get("expectedHostId")
         .map(String::as_str)
@@ -5010,8 +5281,64 @@ pub async fn sessions_archived_delete(
     if !all && sid.is_none() {
         return bad_request();
     }
-    let target: Option<String> = if all { None } else { sid };
-    let deleted = (st.archive_delete)(target.as_deref());
+    // I6：工具身份必填（单删与批量清空同一门）。
+    let tools = normalize_tool_param(params.get("agent_type"));
+    if tools.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "identity_required",
+                "reasonCode": "identity_required",
+            }),
+        );
+    }
+    let project_path = params
+        .get("project_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // T01：版本原文**不做 trim**（用户确认的 lastSeenAt 必须逐字节匹配库里
+    // last_seen）；只在判空时看 trim——空白串按缺失处理，不能拿空版本去匹配。
+    let expected_last_seen = params
+        .get("expected_last_seen")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    if all
+        && (params.contains_key("session_id")
+            || params.contains_key("project_path")
+            || params.contains_key("expected_last_seen"))
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "conflicting_scope", "reasonCode": "conflicting_scope"
+            }),
+        );
+    }
+    // T01：单删必须带版本（fail closed，删除缝零调用）。
+    if !all && expected_last_seen.is_none() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "version_required",
+                "reasonCode": "version_required",
+            }),
+        );
+    }
+    let target = if all && tools[0] == "all" {
+        None
+    } else {
+        Some(crate::database::ArchiveDeleteTarget {
+            session_id: if all {
+                String::new()
+            } else {
+                sid.unwrap_or_default()
+            },
+            agent_type: tools[0].clone(),
+            project_path: if all { None } else { project_path },
+            expected_last_seen: if all { None } else { expected_last_seen },
+        })
+    };
+    let deleted = (st.archive_delete)(target.as_ref());
     json_no_store(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "deleted": deleted }),
@@ -8628,25 +8955,96 @@ struct ModeScanHit {
     session: crate::session::Session,
 }
 
+/// 终端配置端点（GET /session-mode、POST /session-mode/switch）目标定位失败码。
+///
+/// **C08 / T01**：新客户端在请求里冻结 `(hostId, agentType, sessionId, pid)`；
+/// 身份一旦出现就必须按它定位目标——同 id 不同工具、同地址换主机、同 SID 但已是
+/// 另一个进程实例，全部拒绝且零写；旧客户端（不带任何身份键）保持既有按 id 查找
+/// 的兼容口径（迁移边界，见 [`select_mode_session`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeTargetError {
+    /// 快照里没有该会话（或同 (id, tool) 出现双行，无法证明唯一）。
+    NoSession,
+    /// 该 id 存在但属于别的工具。
+    ToolMismatch,
+    /// 请求带了身份但没有工具字段（无法核验）。
+    ToolRequired,
+    /// 实例证据（pid）与当前目标不一致：原进程已被替换。
+    TargetChanged,
+}
+
+impl ModeTargetError {
+    /// 上行错误码（与响应 `error` 字段逐字一致）。
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            ModeTargetError::NoSession => "no_session",
+            ModeTargetError::ToolMismatch => "tool_mismatch",
+            ModeTargetError::ToolRequired => "tool_required",
+            ModeTargetError::TargetChanged => "target_changed",
+        }
+    }
+}
+
+/// 按冻结身份选取终端配置的目标会话（C08 / T01 共用）。
+///
+/// - `tools` 非空：必须 `(session_id, agent_type)` 唯一命中（跨工具同 id 不撞第一个）；
+/// - `expected_pid` 给出：来源已有的实例证据必须与当前扫描到的 pid 相同；
+/// - `tools` 为空 = 旧客户端兼容路径：维持既有「按 id 取第一个」。
+pub(crate) fn select_mode_session(
+    sessions: impl IntoIterator<Item = crate::session::Session>,
+    session_id: &str,
+    tools: &[String],
+    expected_pid: Option<u32>,
+) -> Result<crate::session::Session, ModeTargetError> {
+    let session = if tools.is_empty() {
+        sessions
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ModeTargetError::NoSession)?
+    } else {
+        match find_session_by_tool_sync(sessions, session_id, tools) {
+            ToolScopedSession::Found(session) => *session,
+            ToolScopedSession::ToolMismatch => return Err(ModeTargetError::ToolMismatch),
+            ToolScopedSession::ToolMissing => return Err(ModeTargetError::ToolRequired),
+            ToolScopedSession::Missing => return Err(ModeTargetError::NoSession),
+        }
+    };
+    if let Some(pid) = expected_pid {
+        // 0 = 无实例证据，不得被当成「与 pid=0 的会话相同」而放行。
+        if pid == 0 || session.pid != pid {
+            return Err(ModeTargetError::TargetChanged);
+        }
+    }
+    Ok(session)
+}
+
 /// 模式扫描（同步，spawn_blocking 内调用）：会话查找 → 结构表 → 屏读（一次）解析
 /// 当前模式档。非 Windows / 屏读失败 / 形态认不出 → current=None（降级）。
 ///
 /// **屏读只做一次**（阻塞 FFI 的代价不可重复付）：四家的**模式组**共用这一份行集；
 /// 权限组（codex 回执行 / kimi 底栏）不走这份快照——GET 组装处经
 /// [`read_axis_from_screen`] 单独读（权限组 current 见 `session_mode` 组载荷段）。
-fn mode_scan_sync(st: &Arc<RemoteState>, session_id: &str) -> Option<ModeScanHit> {
+///
+/// `tools`/`expected_pid` = 冻结目标身份；空/None 为旧客户端兼容路径。
+fn mode_scan_sync(
+    st: &Arc<RemoteState>,
+    session_id: &str,
+    tools: &[String],
+    expected_pid: Option<u32>,
+) -> Result<ModeScanHit, ModeTargetError> {
     // 动作路径（模式/审批控制前定位会话）：取新鲜快照
-    let session = st
-        .fresh_session_source()
-        .sessions
-        .into_iter()
-        .find(|s| s.id == session_id)?;
+    let session = select_mode_session(
+        st.fresh_session_source().sessions,
+        session_id,
+        tools,
+        expected_pid,
+    )?;
     let tool = session.agent_type.tool_id().to_string();
     let structure = crate::inject::mode::mode_structure(&tool);
     let kind = crate::inject::mode::switch_kind(&tool);
     let readback = crate::inject::mode::mode_readback_supported(&tool);
     let current = read_mode_from_screen(st, &session, &tool, readback);
-    Some(ModeScanHit {
+    Ok(ModeScanHit {
         tool,
         current,
         readback,
@@ -8832,9 +9230,41 @@ pub async fn session_mode(
     else {
         return bad_request();
     };
+    // **C08 / T01**：终端配置读取也按冻结身份定位目标——会话 id 只在工具内唯一，
+    // 同地址还能换主机。三个身份键任一出现即视为新客户端并 fail-closed 校验；
+    // 一个都不带 = 旧客户端/旧夹具，保持既有兼容口径（迁移边界）。
+    let identity_requested = params.contains_key("expected_host_id")
+        || params.contains_key("agent_type")
+        || params.contains_key("expected_pid");
+    let mut tools: Vec<String> = Vec::new();
+    let mut expected_pid: Option<u32> = None;
+    if identity_requested {
+        let expected_host = params
+            .get("expected_host_id")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(response) = confirmed_host_guard(&st, expected_host) {
+            return response;
+        }
+        tools = normalize_tool_param(params.get("agent_type"));
+        if tools.is_empty() {
+            return tool_required_response();
+        }
+        // 身份键出现 → 实例证据必填且 >0（null/空/缺键都不能证明原进程）。
+        expected_pid = match params.get("expected_pid").map(|raw| raw.trim()) {
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(pid) if pid > 0 => Some(pid),
+                _ => return target_changed_response(),
+            },
+            None => return target_changed_response(),
+        };
+    }
     let scan_sid = sid.clone();
     let probe_st = st.clone();
-    let scan = match tokio::task::spawn_blocking(move || mode_scan_sync(&probe_st, &scan_sid)).await
+    let scan = match tokio::task::spawn_blocking(move || {
+        mode_scan_sync(&probe_st, &scan_sid, &tools, expected_pid)
+    })
+    .await
     {
         Ok(v) => v,
         Err(e) => {
@@ -8845,11 +9275,17 @@ pub async fn session_mode(
             );
         }
     };
-    let Some(hit) = scan else {
-        return json_no_store(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "no_session" }),
-        );
+    let hit = match scan {
+        Ok(hit) => hit,
+        Err(ModeTargetError::NoSession) => {
+            return json_no_store(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "no_session" }),
+            );
+        }
+        Err(ModeTargetError::ToolMismatch) => return tool_mismatch_response(),
+        Err(ModeTargetError::ToolRequired) => return tool_required_response(),
+        Err(ModeTargetError::TargetChanged) => return target_changed_response(),
     };
     let kind = match hit.kind {
         crate::inject::mode::ModeSwitchKind::ShiftTabCycle => "shiftTab",
@@ -8960,6 +9396,24 @@ pub async fn session_mode(
 /// 的 `error` 码分诊并列——码供程序分支，文案供用户阅读）。
 const DIALOG_BLOCKS_CONTROL_REASON: &str = "终端有待决对话框，请先处理";
 
+/// **C08 / T01**：真正的三态反序列化——`Option<Option<T>>` 的 serde 派生会把
+/// JSON `null` 折叠成外层 `None`（与缺键相同），必须自定义：
+/// - 缺键 → `#[serde(default)]` 给出外层 `None`（旧客户端兼容）；
+/// - `null` → 本函数收到 `Option<T>=None`，包成 `Some(None)`（键在场但无值）；
+/// - 有效值 → `Some(Some(value))`。
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// 身份键是否**在场**（缺键 = 旧客户端；null/空/有效都算在场，必须 fail-closed）。
+fn mode_identity_present(req: &SessionModeReq) -> bool {
+    req.expected_host_id.is_some() || req.agent_type.is_some() || req.expected_pid.is_some()
+}
+
 /// POST /m/api/v1/session-mode 请求体（camelCase；字段全 default 防 422）。
 ///
 /// **前向兼容**：`group` 是丁T4 的**新增可选字段**——旧客户端只发
@@ -8976,6 +9430,17 @@ pub struct SessionModeReq {
     /// 目标组（wire 词：mode/permission；缺省 = 按 target 推断）
     #[serde(default)]
     pub group: Option<String>,
+    /// **C08 / T01**：冻结的已确认主机身份。缺键 = 旧客户端；`null`/空串 = 键在场
+    /// 但无法核验（必须 fail-closed），**绝不与缺键合并**。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub expected_host_id: Option<Option<String>>,
+    /// **C08 / T01**：冻结的会话工具身份（三态同上：缺键 vs null/空 vs 有效）。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub agent_type: Option<Option<String>>,
+    /// **C08 / T01**：来源已有的实例证据（扫描快照 pid）。三态同上；身份键出现时
+    /// 必填且必须 >0 并与当前目标的 pid 相同，否则 409 `target_changed`。
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub expected_pid: Option<Option<u32>>,
 }
 
 /// 两段式注入的**菜单轮询预算**（毫秒）——第一段 `/permissions` 回车后，轮询等菜单画出，
@@ -9806,6 +10271,34 @@ pub async fn session_mode_switch(
     if sid.is_empty() {
         return bad_request();
     }
+    // **C08 / T01**：终端配置写入必须按冻结身份定位目标。任一身份键在场即视为
+    // 新客户端：host 必须匹配、工具必填、**实例 pid 必填且同一**；旧客户端三键
+    // 全缺才走既有按 id 查找的兼容路径（迁移边界）。`null`/空串视为「键在场但
+    // 无法核验」（fail-closed），绝不与「缺键」合并。校验全部发生在任何屏读/
+    // 注入/审计之前——身份不符 = 零写。
+    let identity_requested = mode_identity_present(&req);
+    let mut tools: Vec<String> = Vec::new();
+    let mut expected_pid: Option<u32> = None;
+    if identity_requested {
+        let expected_host = req
+            .expected_host_id
+            .as_ref()
+            .and_then(|value| value.as_deref())
+            .unwrap_or("");
+        if let Some(response) = confirmed_host_guard(&st, expected_host) {
+            return response;
+        }
+        let agent_raw = req.agent_type.as_ref().and_then(|value| value.as_ref());
+        tools = normalize_tool_param(agent_raw.filter(|value| !value.trim().is_empty()));
+        if tools.is_empty() {
+            return tool_required_response();
+        }
+        // 实例证据必填：null / 缺键 / 0 都不能证明「还是原进程」→ 零写。
+        expected_pid = match req.expected_pid.as_ref().and_then(|value| *value) {
+            Some(pid) if pid > 0 => Some(pid),
+            _ => return target_changed_response(),
+        };
+    }
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
@@ -9813,13 +10306,16 @@ pub async fn session_mode_switch(
     // 动作路径（写终端换模式）：取新鲜快照
     let probe_st = st.clone();
     let probe_sid = sid.clone();
+    let probe_tools = tools.clone();
+    let probe_pid = expected_pid;
     let lookup = match tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let session = probe_st
-            .fresh_session_source()
-            .sessions
-            .into_iter()
-            .find(|s| s.id == probe_sid)
-            .ok_or_else(|| "no_session".to_string())?;
+        let session = select_mode_session(
+            probe_st.fresh_session_source().sessions,
+            &probe_sid,
+            &probe_tools,
+            probe_pid,
+        )
+        .map_err(|err| err.code().to_string())?;
         let tool = session.agent_type.tool_id().to_string();
         // codex APP 止血门（Task 3）：门位 = 会话定位后、组推断与**任何屏读/注入之前**
         //（下方的 read_mode_from_screen 对 APP 会话就是 AttachConsole 0x80070006 的
@@ -9891,6 +10387,18 @@ pub async fn session_mode_switch(
                 let audit_content = mode_audit_content(group, label);
                 audit_app_form_pending(&st, &device_id, &device_name, &sid, &audit_content, "mode");
                 return app_form_pending_response();
+            }
+            // **C08 / T01**：目标身份不符一律可识别拒绝且零写。tool_required /
+            // tool_mismatch / target_changed 使用与 C04 同族的响应形状；no_session
+            // 维持 404。拒绝发生在任何屏读/注入/审计之前。
+            if code == "tool_required" {
+                return tool_required_response();
+            }
+            if code == "tool_mismatch" {
+                return tool_mismatch_response();
+            }
+            if code == "target_changed" {
+                return target_changed_response();
             }
             let status = if code == "no_session" {
                 StatusCode::NOT_FOUND
@@ -10015,12 +10523,50 @@ pub async fn session_mode_switch(
     // 屏读缝专用的 st 副本（spawn_blocking 是 move 闭包——闭包内再 clone 外层 st
     // 会把外层 st 一起 move 走，审计/回读段还要用它，故在闭包外备好）
     let screen_st = st.clone();
+    // **C08 / T01 首副作用边界复核**：注入闭包内（已持 INFLIGHT）重新按冻结身份
+    // 解析目标——探测与注入之间进程被 resume/替换或宿主换绑时，**零投递**。
+    // 拒绝用独立前缀上报：外层据此返回 4xx 拒绝（与投递失败 200 failed 分开），
+    // 不落审计、不进入任何注入。
+    const MODE_TARGET_REJECT: &str = "mode_target_reject:";
+    let inject_identity = identity_requested;
+    let inject_tools = tools.clone();
+    let inject_pid = expected_pid;
+    let inject_expected_host = req
+        .expected_host_id
+        .as_ref()
+        .and_then(|value| value.as_deref())
+        .unwrap_or("")
+        .to_string();
     // ===== 注入：三路（Key / Text / Menu 两段式/三段式）=====
     //
     // 忙让位（None 哨兵）表达为外层 Option 的 `?`：None = 忙（不投递亦不落审计），
     // Some(inner) = 真投递（inner 是投递结果）
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&switch_sid)?;
+        if inject_identity {
+            if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
+                return Some(Err(format!("{MODE_TARGET_REJECT}host_changed")));
+            }
+            // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
+            let snapshot = screen_st.fresh_session_source();
+            let current = match select_mode_session(
+                snapshot.sessions,
+                &switch_sid,
+                &inject_tools,
+                inject_pid,
+            ) {
+                Ok(session) => session,
+                Err(err) => {
+                    return Some(Err(format!("{MODE_TARGET_REJECT}{}", err.code())));
+                }
+            };
+            if current.pid != pid || current.agent_type.tool_id() != tool_for_inject.as_str() {
+                return Some(Err(format!("{MODE_TARGET_REJECT}target_changed")));
+            }
+            if codex_app_form(&current) {
+                return Some(Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")));
+            }
+        }
         Some(match plan {
             crate::inject::mode::ModeSwitchPlan::Key(key) => {
                 // **T4-F3 族隔离分派**（spec §3.1；claude/opencode 走 else 逐字保留）：
@@ -10161,6 +10707,33 @@ pub async fn session_mode_switch(
             );
         }
     };
+    // **首副作用边界的零写拒绝**：与「投递失败」分开——4xx 可识别拒绝，零审计、
+    // 零注入；投递失败仍走下方 200 failed + 审计。
+    if let Err(code) = &result {
+        if let Some(reject) = code.strip_prefix(MODE_TARGET_REJECT) {
+            return match reject {
+                "host_changed" => json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": "host_changed",
+                        "reasonCode": "host_changed",
+                    }),
+                ),
+                "tool_mismatch" => tool_mismatch_response(),
+                "target_changed" => target_changed_response(),
+                "tool_required" => tool_required_response(),
+                "no_session" => json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "no_session" }),
+                ),
+                "app_form_pending" => app_form_pending_response(),
+                _ => json_no_store(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "error": reject, "reasonCode": reject }),
+                ),
+            };
+        }
+    }
     // 组+档进审计摘要（二维工具的组是语义的一部分：只记「切换至默认」无法区分
     // 是模式组的默认还是权限组的默认）。2026-10-10 用户指令：零投递闸移除——
     // toggle 臂恒真发键，审计摘要不再有 zero-key 标注态。**判据单点**
@@ -10960,40 +11533,407 @@ struct CreateRequestRecord {
     spawned_pid: Option<u32>,
     #[serde(default)]
     uncertain: bool,
+    /// **C-8**：本次启动归属的**已证实来源**（当前唯一取值 `launch_marker_env`：
+    /// 目标进程环境复核到本次 launch 唯一标记）。`None` = 归属未证明——状态回执
+    /// 必须如实呈现，不得当作完成或自动跳转依据。旧记录缺省 None。
+    #[serde(default)]
+    launch_attribution: Option<String>,
 }
 
 fn create_request_key(request_id: &str) -> String {
     format!("remote.create_request.{request_id}")
 }
 
-fn load_create_request(st: &Arc<RemoteState>, request_id: &str) -> Option<CreateRequestRecord> {
+/// **C-7**：原请求记录的读取结果三态。
+///
+/// 旧实现用 best-effort `get_setting_conn` + `serde_json::from_str(...).ok()`，把
+/// 「查库错误」「坏 JSON」「缺行」折叠成同一个 `None`——创建路径据此把读失败当作
+/// 首次提交，重新 mkdir / 起窗 / 预留原 ID / 重发首句。三态让调用方必须显式区分：
+/// `Unreadable` 不得触发任何副作用，也不得覆盖原记录。
+enum CreateRequestRead {
+    /// 键不存在：真正的首次提交，允许新建。
+    Missing,
+    /// 键存在但读取或解析失败：结果未知，禁止重放副作用。
+    Unreadable(String),
+    /// 读取并反序列化成功（Box 收窄枚举变体尺寸——大 enum variant 是 clippy lint）。
+    Loaded(Box<CreateRequestRecord>),
+}
+
+fn load_create_request(st: &Arc<RemoteState>, request_id: &str) -> CreateRequestRead {
+    let key = create_request_key(request_id);
+    let read = match st
+        .store
+        .with(|conn| crate::database::dao::settings::try_get_setting_conn(conn, &key))
+    {
+        Err(error) => CreateRequestRead::Unreadable(format!("db_read_failed: {error}")),
+        Ok(None) => CreateRequestRead::Missing,
+        Ok(Some(raw)) => match serde_json::from_str::<CreateRequestRecord>(&raw) {
+            Ok(record) => CreateRequestRead::Loaded(Box::new(record)),
+            Err(error) => CreateRequestRead::Unreadable(format!("record_corrupt: {error}")),
+        },
+    };
+    // 测试闸门（修复 1 回归）：读到 `Unreadable` 后、返回调用方之前停住，让用例
+    // 有机会恢复记录，从而确定性地造出「第一次读不可读、第二次读已恢复」的
+    // 瞬时读错恢复序列。`#[cfg(test)]` 保证非测试构建完全不存在。
+    #[cfg(test)]
+    load_gate::fire_if_unreadable(request_id, &read);
+    read
+}
+
+/// **C-7**：首次写入原请求记录的结果。
+///
+/// 原记录一旦落库就代表「该请求已受理、可能已起窗/发首句」——因此首次写入必须
+/// 唯一（`ON CONFLICT DO NOTHING`），冲突时回读原记录而不是覆盖重建。
+enum CreateRequestReserve {
+    /// 首次写入成功：外部副作用（mkdir/起窗）尚未发生，可继续管线。
+    Inserted,
+    /// 键已存在：回读原记录（Loaded 或 Unreadable，后者不得覆盖）。
+    Existing(Box<CreateRequestRead>),
+}
+
+/// **C-7**：唯一插入原请求记录；冲突时在同一事务内回读原记录。
+///
+/// 写入本身失败（锁/磁盘）→ `Err`，调用方回 `create_persist_failed` 且不得起窗；
+/// 冲突回读失败 → `Existing(Unreadable)`，调用方回 `request_unreadable` 且保持原记录。
+fn reserve_create_request(
+    st: &Arc<RemoteState>,
+    record: &CreateRequestRecord,
+) -> Result<CreateRequestReserve, String> {
+    let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    let key = create_request_key(&record.request_id);
     st.store.with(|conn| {
-        let raw = crate::database::dao::settings::get_setting_conn(
-            conn,
-            &create_request_key(request_id),
-        )?;
-        serde_json::from_str(&raw).ok()
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 事务开启失败: {e}"))?;
+        let inserted = crate::database::dao::settings::try_insert_setting_conn(&tx, &key, &raw)
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: INSERT 失败: {e}"))?;
+        let outcome = if inserted {
+            CreateRequestReserve::Inserted
+        } else {
+            // 冲突（并发实例/外部写入）：回读原记录，绝不 REPLACE 覆盖。
+            let read = match crate::database::dao::settings::try_get_setting_conn(&tx, &key) {
+                Ok(Some(raw)) => match serde_json::from_str::<CreateRequestRecord>(&raw) {
+                    Ok(record) => CreateRequestRead::Loaded(Box::new(record)),
+                    Err(error) => CreateRequestRead::Unreadable(format!("record_corrupt: {error}")),
+                },
+                Ok(None) => CreateRequestRead::Unreadable(
+                    "conflict_row_missing_inside_transaction".to_string(),
+                ),
+                Err(error) => CreateRequestRead::Unreadable(format!("db_read_failed: {error}")),
+            };
+            CreateRequestReserve::Existing(Box::new(read))
+        };
+        tx.commit()
+            .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 事务提交失败: {e}"))?;
+        Ok(outcome)
     })
 }
 
+/// **仅测试构建**：create 域确定性停点闸门（两个槽位共享同一套到达/放行语义）。
+///
+/// 槽位一 [`persist_gate`]（既有）：`persist_create_request` 的「真实 UPDATE 之前」。
+/// 发布顺序回归需要一个确定停点：`load_create_request` 已完成、真正的
+/// `try_update_setting_conn` **尚未执行**。用真实 DB 连接锁造不出这个停点——
+/// 管线会先卡在 `load_create_request` 的读锁上，写前的发布窗口在锁窗内根本
+/// 不可见（既有用例的盲区：把发布挪到「回读之后、UPDATE 之前」这种部分回归
+/// 无法被捕获）。
+///
+/// 槽位二 [`load_gate`]（修复 1 回归新增）：`load_create_request` 读到 `Unreadable`
+/// 之后、返回调用方之前。用例在该停点内把记录改回可读，即可确定性构造
+/// 「完成臂第一次读不可读 → 失败收口第二次读已恢复」的瞬时读错序列。
+///
+/// 契约（两槽同款）：
+/// - **key 匹配**：只有被观察的那条请求阻塞；其它 create 测试并行调用时 key 不符
+///   立即返回（不阻塞、不计数）。两槽彼此独立，互不覆盖。
+/// - **不持槽锁跨阻塞**：`fire` 先 clone 出 `Arc<Gate>` 并释放槽锁，再阻塞。
+/// - **超时兜底**：30s 未放行即放行继续，由用例后续断言失败，绝不永久悬挂。
+/// - **Drop 清理**：`install` 返回的句柄 Drop 时 `clear()`（按 Arc 身份判定），
+///   panic 的用例不污染后续用例。
+#[cfg(test)]
+mod gate_impl {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    pub(super) struct Gate {
+        /// 被观察的请求 id（唯一阻塞条件）
+        pub(super) key: String,
+        /// 到达报信：阻塞前一次性通知测试「已到停点」
+        pub(super) arrived: mpsc::Sender<()>,
+        /// 测试放行通道（单消费者：同 key 的并发命中串行等待）
+        pub(super) release: Mutex<mpsc::Receiver<()>>,
+        /// 命中次数 = 该请求到达本槽停点的次数
+        pub(super) hits: Arc<AtomicUsize>,
+    }
+
+    /// 每个槽位自己的全局闸实例表（`OnceLock` 惰性建，槽间互不影响）。
+    pub(super) type Slot = Mutex<Option<Arc<Gate>>>;
+
+    /// 测试侧句柄：读到达信号 / 放行 / 读命中次数；Drop 自动卸闸。
+    pub(crate) struct GateGuard {
+        /// 本句柄安装的闸实例（Drop/`clear()` 只卸**自己**那一个）。
+        gate: Arc<Gate>,
+        arrived: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        hits: Arc<AtomicUsize>,
+        /// 本闸所属槽位（卸闸只动这一个槽）
+        slot: &'static Slot,
+    }
+
+    impl GateGuard {
+        pub(crate) fn wait_arrived(
+            &self,
+            timeout: std::time::Duration,
+        ) -> Result<(), mpsc::RecvTimeoutError> {
+            self.arrived.recv_timeout(timeout)
+        }
+
+        pub(crate) fn release(&self) {
+            let _ = self.release.send(());
+        }
+
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        /// 卸闸：**仅当槽内 Arc 与自身持有的实例是同一个**才置 None。
+        ///
+        /// 防御性加固：若将来出现第二个并行安装点，先装 guard 的 Drop 不得清掉
+        /// 后装的那个闸——否则后装的用例会静默失去停点。用 `Arc::ptr_eq` 做身份
+        /// 判定，无需额外 id 字段。
+        pub(crate) fn clear(&self) {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, &self.gate))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(super) fn install(slot: &'static Slot, key: impl Into<String>) -> GateGuard {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate {
+            key: key.into(),
+            arrived: arrived_tx,
+            release: Mutex::new(release_rx),
+            hits: hits.clone(),
+        });
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        GateGuard {
+            gate,
+            arrived: arrived_rx,
+            release: release_tx,
+            hits,
+            slot,
+        }
+    }
+
+    /// 命中 `request_id` 才阻塞在本槽；未命中立即返回（并行测试零影响）。
+    pub(super) fn fire(slot: &'static Slot, request_id: &str) {
+        // 先 clone Arc 再释放槽锁：绝不持槽锁跨阻塞（否则并行用例互相卡死）。
+        let gate = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        if gate.key != request_id {
+            return;
+        }
+        gate.hits.fetch_add(1, Ordering::SeqCst);
+        let _ = gate.arrived.send(());
+        // 30s 超时兜底即放行：由用例后续断言失败，绝不永久悬挂。
+        let release = gate.release.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+    }
+}
+
+/// `persist_create_request` 停点（见 [`gate_impl`] 模块文档的槽位一）。
+#[cfg(test)]
+pub(crate) mod persist_gate {
+    use std::sync::OnceLock;
+
+    pub(crate) use super::gate_impl::GateGuard;
+
+    static SLOT: OnceLock<super::gate_impl::Slot> = OnceLock::new();
+
+    fn slot() -> &'static super::gate_impl::Slot {
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> GateGuard {
+        super::gate_impl::install(slot(), key)
+    }
+
+    /// 命中 `request_id` 才阻塞在本闸；未命中立即返回（并行测试零影响）。
+    pub(crate) fn fire(request_id: &str) {
+        super::gate_impl::fire(slot(), request_id)
+    }
+}
+
+/// `load_create_request` 读到 `Unreadable` 之后的停点（见 [`gate_impl`] 模块文档
+/// 的槽位二）。只对不可读结果触发——可读/缺行的读路径零开销、不设停点。
+#[cfg(test)]
+pub(crate) mod load_gate {
+    use std::sync::OnceLock;
+
+    pub(crate) use super::gate_impl::GateGuard;
+
+    static SLOT: OnceLock<super::gate_impl::Slot> = OnceLock::new();
+
+    fn slot() -> &'static super::gate_impl::Slot {
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// 装闸并返回测试句柄（同一槽位同一时刻只支持一个闸；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> GateGuard {
+        super::gate_impl::install(slot(), key)
+    }
+
+    /// 读到 `Unreadable` 且命中被观察的 requestId 才阻塞；其余结果直接返回。
+    /// 只由父模块 [`super::load_create_request`] 调用——`pub(super)` 避免把私有
+    /// 三态类型暴露到 crate 级（private_interfaces 警告）。
+    pub(super) fn fire_if_unreadable(request_id: &str, read: &super::CreateRequestRead) {
+        if matches!(read, super::CreateRequestRead::Unreadable(_)) {
+            super::gate_impl::fire(slot(), request_id);
+        }
+    }
+}
+
+/// **仅测试构建**：失败收口「持久写尝试」计数器（修复 2 回归专用）。
+///
+/// 为什么不能用 [`persist_gate`]：闸门按 requestId 命中**所有** `persist_create_request`
+/// 调用（归属证据合并落账也会命中），无法单独观察失败收口那一次。而 UPDATE-only
+/// 写缺行不产生行变动，TEMP 触发器也计不到。故用非阻塞计数探针，只在失败收口
+/// 真正发起写入前自增——修复 2 之后缺行分支必须为 0 次尝试。
+#[cfg(test)]
+pub(crate) mod fail_persist_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct Probe {
+        key: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    static SLOT: OnceLock<Mutex<Option<Arc<Probe>>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<Arc<Probe>>> {
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// 测试侧句柄：读尝试次数；Drop 自动卸探针（按 Arc 身份判定，不误清他人）。
+    pub(crate) struct ProbeGuard {
+        probe: Arc<Probe>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl ProbeGuard {
+        pub(crate) fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, &self.probe))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    /// 装探针并返回测试句柄（同一时刻只支持一个探针；后装覆盖前装）。
+    pub(crate) fn install(key: impl Into<String>) -> ProbeGuard {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let probe = Arc::new(Probe {
+            key: key.into(),
+            hits: hits.clone(),
+        });
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(probe.clone());
+        ProbeGuard { probe, hits }
+    }
+
+    /// 失败收口发起持久写之前调用；命中被观察的 requestId 才计数（非阻塞）。
+    pub(crate) fn fire(request_id: &str) {
+        let probe = slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(probe) = probe {
+            if probe.key == request_id {
+                probe.hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// **C-7**：推进已存在的原请求记录（相位/终态）。只更新，不插入——记录缺失时
+/// 报告失败而不是凭空造一条「已完成/已失败」的账。首次落库必须走
+/// [`reserve_create_request`]。
 fn persist_create_request(
     st: &Arc<RemoteState>,
     record: &CreateRequestRecord,
 ) -> Result<(), String> {
     let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    let key = create_request_key(&record.request_id);
+    // 测试闸门：停在「回读/序列化完成、真实 UPDATE 尚未执行」这一刻。
+    // `#[cfg(test)]` 保证非测试构建完全不存在（生产语义零改动）。
+    #[cfg(test)]
+    persist_gate::fire(&record.request_id);
     st.store
-        .with(|conn| {
-            crate::database::dao::settings::try_set_setting_conn(
-                conn,
-                &create_request_key(&record.request_id),
-                &raw,
+        .with(|conn| crate::database::dao::settings::try_update_setting_conn(conn, &key, &raw))
+        .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 持久新建请求失败: {e}"))?
+        .then_some(())
+        .ok_or_else(|| {
+            format!(
+                "REMOTE_CREATE_REQUEST_PERSIST_FAIL: 原请求记录缺失（{}），拒绝凭空重建",
+                record.request_id
             )
         })
-        .map_err(|e| format!("REMOTE_CREATE_REQUEST_PERSIST_FAIL: 持久新建请求失败: {e}"))
 }
 
 /// 默认探针首句（spec §2：空回车不物化）
 const CREATE_DEFAULT_FIRST_MESSAGE: &str = "hi";
+
+/// **C-7**：受理回账响应——原请求身份核对通过则回原 taskId（不重放任何副作用），
+/// 身份不符按 `request_conflict` 拒绝。
+fn create_request_replay_response(
+    request_id: &str,
+    req: &SessionCreateReq,
+    text: &str,
+    existing: CreateRequestRecord,
+) -> Response {
+    let same_request = existing.host_id == req.expected_host_id.trim()
+        && existing.tool == req.tool.trim().to_lowercase()
+        && existing.project_path == req.project_path.trim()
+        && existing.first_message == text;
+    if !same_request {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "request_conflict", "requestId": request_id }),
+        );
+    }
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "taskId": existing.task_id,
+            "requestId": existing.request_id,
+            "projectPath": existing.project_path,
+            "hostPath": existing.host_path,
+            "hasActiveSession": existing.has_active_session,
+        }),
+    )
+}
 
 /// 400 bad_request + reasonCode（校验链机器可判失败码：tool_unavailable / 路径码 /
 /// mkdir_failed）
@@ -11097,28 +12037,29 @@ pub async fn session_create(
         .to_string();
     let request_id = req.request_id.trim().to_string();
     // 已受理原请求先回账：不得因响应丢失或宿主重启再 mkdir / spawn / 注入首句。
+    // **C-7**：读库错误 / 坏 JSON 绝不能被当成「缺行」——那会让同一 requestId
+    // 再次走完整创建管线（第二窗口 + 重发首句）。Unreadable 一律 503 + 可识别
+    // reasonCode，原记录保持原样；只有 Missing 才允许首次插入。
     if !request_id.is_empty() {
-        if let Some(existing) = load_create_request(&st, &request_id) {
-            let same_request = existing.host_id == req.expected_host_id.trim()
-                && existing.tool == req.tool.trim().to_lowercase()
-                && existing.project_path == req.project_path.trim()
-                && existing.first_message == text;
-            if !same_request {
+        match load_create_request(&st, &request_id) {
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!(
+                    "session-create 原请求记录不可读（{request_id}）：{reason}——拒绝重放副作用"
+                );
                 return json_no_store(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": "request_conflict", "requestId": request_id }),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "request_unreadable",
+                        "reasonCode": "request_unreadable",
+                        "requestId": request_id,
+                    }),
                 );
             }
-            return json_no_store(
-                StatusCode::OK,
-                serde_json::json!({
-                    "taskId": existing.task_id,
-                    "requestId": existing.request_id,
-                    "projectPath": existing.project_path,
-                    "hostPath": existing.host_path,
-                    "hasActiveSession": existing.has_active_session,
-                }),
-            );
+            CreateRequestRead::Loaded(existing) => {
+                // 已在受理回账路径命中：按原记录回执，绝不推进任何副作用。
+                return create_request_replay_response(&request_id, &req, &text, *existing);
+            }
+            CreateRequestRead::Missing => {}
         }
     }
     // ② 工具门（三道：白名单 ∧ enabledTools ∧ 安装探测）
@@ -11199,6 +12140,8 @@ pub async fn session_create(
         );
     };
     // ⑥ 组装首句前先把原请求持久化；落账失败不得起窗或发送首句。
+    // **C-7**：首次写入必须**唯一**（ON CONFLICT DO NOTHING）。若并发/外部先写了
+    // 同键记录，回读原记录而不是覆盖重建——身份一致则幂等回执，否则 request_conflict。
     let request_record = if request_id.is_empty() {
         None
     } else {
@@ -11217,18 +12160,69 @@ pub async fn session_create(
             session_id: None,
             spawned_pid: None,
             uncertain: false,
+            launch_attribution: None,
         };
-        if let Err(error) = persist_create_request(&st, &record) {
-            hub.update(task_id, |task| {
-                task.phase = "failed".to_string();
-                task.detail = Some(error.clone());
-            });
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": "create_persist_failed", "reason": error }),
-            );
+        match reserve_create_request(&st, &record) {
+            Ok(CreateRequestReserve::Inserted) => Some(record),
+            Ok(CreateRequestReserve::Existing(existing)) => match *existing {
+                CreateRequestRead::Loaded(existing) => {
+                    // 抢占前已被同键写入：本任务从未起窗/注入，作废占位后按原记录回执。
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail =
+                            Some("同一原请求已被并发受理；本次未起窗、未发送首句".to_string());
+                        task.uncertain = true;
+                    });
+                    return create_request_replay_response(&request_id, &req, &text, *existing);
+                }
+                CreateRequestRead::Unreadable(reason) => {
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail = Some(format!(
+                            "REMOTE_CREATE_REQUEST_PERSIST_FAIL: 原请求记录不可读：{reason}"
+                        ));
+                        task.uncertain = true;
+                    });
+                    log::error!(
+                        "session-create 唯一插入冲突且原记录不可读（{request_id}）：{reason}——拒绝覆盖"
+                    );
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({
+                            "error": "request_unreadable",
+                            "reasonCode": "request_unreadable",
+                            "requestId": request_id,
+                        }),
+                    );
+                }
+                CreateRequestRead::Missing => {
+                    // 事务内回读不可能得到 Missing（刚判定冲突）；防御臂按不可读处理。
+                    hub.update(task_id, |task| {
+                        task.phase = "failed".to_string();
+                        task.detail = Some("原请求记录冲突但回读缺失".to_string());
+                        task.uncertain = true;
+                    });
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({
+                            "error": "request_unreadable",
+                            "reasonCode": "request_unreadable",
+                            "requestId": request_id,
+                        }),
+                    );
+                }
+            },
+            Err(error) => {
+                hub.update(task_id, |task| {
+                    task.phase = "failed".to_string();
+                    task.detail = Some(error.clone());
+                });
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "create_persist_failed", "reason": error }),
+                );
+            }
         }
-        Some(record)
     };
     let accepted_request_id = request_record
         .as_ref()
@@ -11254,6 +12248,7 @@ pub async fn session_create(
         device_id,
         device_name,
         request: request_record,
+        launch_attribution: None,
     };
     // 管线 detached 跑 + panic 兜底（C6 评审 M4）：spawn_blocking panic 会留下
     // 非终态任务 → 单飞额度被永久占用（后续 create 恒 409）。监视 JoinHandle，
@@ -11264,21 +12259,93 @@ pub async fn session_create(
     tokio::spawn(async move {
         if handle.await.is_err() {
             const DETAIL: &str = "创建管线异常中止，结果待核对——请返回看板手动核对";
-            let mut interrupted = false;
-            watch_st.create_hub.update(task_id, |t| {
-                if t.phase != "done" && t.phase != "failed" {
-                    t.phase = "failed".to_string();
-                    t.detail = Some(DETAIL.to_string());
-                    t.uncertain = true;
-                    interrupted = true;
+            // **发布顺序纪律（与失败臂同一条）**：先落账、后发布内存终态。
+            // 反序留下的窗口里进程若被杀/重启，重启收口只能给出通用
+            // 「主机重启后…」文案，真实原因（管线 panic）随之丢失。
+            //
+            // 为什么这里「先写库、后发布」不存在并发写者：`handle.await.is_err()`
+            // 只在 `spawn_blocking` 闭包**已经 panic 并 unwind 之后**才成立——该
+            // 任务的唯一生产者此刻已从 hub 上退出，此后不可能再有任何
+            // `create_hub.update`；本块是唯一收口方。
+            //
+            // 先看内存态：已是终态（正常路径自置）→ 直接返回，保持原 `interrupted
+            // == false` 的效果。
+            let reached_terminal = watch_st
+                .create_hub
+                .snapshot(task_id)
+                .map(|snapshot| snapshot.phase == "done" || snapshot.phase == "failed")
+                .unwrap_or(false);
+            if reached_terminal {
+                return;
+            }
+            if let Some(mut settled) = watch_request {
+                // **C-7/C-8**：panic 兜底不得用受理时的初始快照覆盖已落账的
+                // 事实——管线可能已写入已证归属/pid，甚至已落账成功终态
+                // （panic 发生在发布 done 之后）。先回读原记录：
+                // - 持久终态 done/failed → 采纳该终态（含 detail/session_id/
+                //   uncertain）到内存态后返回，**不得**用 failed 覆盖它
+                //   （把成功记录写成失败比原缺陷更糟）；
+                // - Missing → **明确零 UPDATE**：persist 是 UPDATE-only，缺行必然
+                //   失败；「回读到缺行后、UPDATE 前出现同键新行」的窗口还会让旧
+                //   快照覆盖新行。只收口内存态与日志，不写库；
+                // - Unreadable → **禁止写库**（见分支内注释），只发布内存失败态。
+                let mut persist_settled = true;
+                match load_create_request(&watch_st, &settled.request_id) {
+                    CreateRequestRead::Loaded(existing) => {
+                        if existing.phase == "done" || existing.phase == "failed" {
+                            let existing = *existing;
+                            watch_st.create_hub.update(task_id, |t| {
+                                t.phase = existing.phase.clone();
+                                t.detail = existing.detail.clone();
+                                t.session_id = existing.session_id.clone();
+                                // **修复 3**：归属证据（launch_attribution/
+                                // spawned_pid）必须一并采纳——状态 GET 会以内存态
+                                // 覆盖持久值，漏掉它们会让有效 `done` 被判
+                                // `CREATE_DONE_UNPROVEN` 降级为待核对，用户失去
+                                // 跳转入口。
+                                t.launch_attribution = existing.launch_attribution.clone();
+                                t.spawned_pid = existing.spawned_pid;
+                                t.uncertain = existing.uncertain;
+                            });
+                            return;
+                        }
+                        settled = *existing;
+                    }
+                    CreateRequestRead::Missing => {
+                        // **C-7（2026-12-04 返修）**：缺行 = 无可更新之账。显式
+                        // 零 UPDATE（不凭空重建、不覆盖同键新行），只发布内存态。
+                        log::error!(
+                            "新建请求异常中止且原记录缺失（{}）：不凭空重建/覆盖",
+                            settled.request_id
+                        );
+                        persist_settled = false;
+                    }
+                    // **为什么 panic 路径上 Unreadable 不可写：done 可达。**
+                    // 本分支只在 `handle.await.is_err()`（管线闭包已 panic）后
+                    // 进入，而管线可能已完成 `persist_create_request(done)` 却
+                    // 还没执行 `create_hub.update(done)` 就 panic——此时内存仍
+                    // 非终态（不走上面的 reached_terminal 早退），回读若因 DB
+                    // 瞬时错误/部分损坏返回 Unreadable，拿受理时的
+                    // opening_terminal 快照改写成 failed 落库，就会把**已成功
+                    // 的记录写成失败**。`CreateRequestRead` 的不变式也明写：
+                    // Unreadable 结果未知，不得覆盖原记录。因此这里只记日志、
+                    // 跳过落账；内存失败态仍由块末尾发布（释放单飞额度）。
+                    CreateRequestRead::Unreadable(reason) => {
+                        log::error!(
+                            "新建请求异常中止但原记录不可读（{}）：{reason}——结果未知，拒绝覆盖原记录",
+                            settled.request_id
+                        );
+                        persist_settled = false;
+                    }
                 }
-            });
-            if interrupted {
-                if let Some(record) = watch_request {
-                    let mut settled = record;
-                    settled.phase = "failed".to_string();
-                    settled.detail = Some(DETAIL.to_string());
-                    settled.uncertain = true;
+                settled.phase = "failed".to_string();
+                settled.detail = Some(DETAIL.to_string());
+                settled.uncertain = true;
+                // 落账失败只记日志、不 return：内存失败态仍必须发布，
+                // 否则单飞额度被永久占用（后续 create 恒 409）。
+                // Unreadable 时整段跳过（persist_settled = false）：覆盖不可读
+                // 记录可能抹掉已落账的 done。
+                if persist_settled {
                     if let Err(error) = persist_create_request(&watch_st, &settled) {
                         log::error!(
                             "新建请求异常中止落账失败（{}）：{error}",
@@ -11287,6 +12354,14 @@ pub async fn session_create(
                     }
                 }
             }
+            // 最后才发布内存终态；保留原守卫（正常路径可能已在回读期间置终态）。
+            watch_st.create_hub.update(task_id, |t| {
+                if t.phase != "done" && t.phase != "failed" {
+                    t.phase = "failed".to_string();
+                    t.detail = Some(DETAIL.to_string());
+                    t.uncertain = true;
+                }
+            });
         }
     });
     // ⑦ 立即回执（任务在飞；黄字信号随行）
@@ -11314,6 +12389,10 @@ struct CreateRun {
     device_id: String,
     device_name: String,
     request: Option<CreateRequestRecord>,
+    /// **C-8**：首键前已证实的启动归属来源。进入处置/注入阶段后恒为 `Some`
+    /// （未证明的路径已在锚定后立即 fail-closed）；`done` 判定再复核一次，防止
+    /// 将来有人把门挪走。
+    launch_attribution: Option<String>,
 }
 
 /// create 审计行的 content 摘要（目标目录+tool；**不写首句原文**——首句走 send 行）
@@ -11321,11 +12400,54 @@ fn create_audit_summary(run: &CreateRun) -> String {
     format!("create {} @ {}", run.tool, run.dir)
 }
 
+/// **修复 1**：失败收口的持久账本写策略。
+///
+/// 完成臂在回读到 `Unreadable` / `Missing` 后已持有 `verified = Some(sid)`
+/// （本次创建**确实成功**的证据），却因无法可靠落账而转入失败收口。收口函数会
+/// 再回读一次——若这次瞬时读错已恢复（读到 `Loaded(opening_terminal)`），按
+/// 默认策略就会写 `failed`：**把已知成功记成失败**，用户看到失败提示后很可能
+/// 重开新请求 → 第二个窗口 + 重复首句。因此完成臂的这两条分支必须显式传
+/// `Forbid`，把「此刻禁止写持久账本」的结论传递到收口函数内部。
+#[derive(Clone, Copy)]
+enum CreatePersistPolicy {
+    /// 允许按回读三态推进失败终态（常规失败路径的现状）。
+    Allow,
+    /// 禁止写持久账本（无论回读结果如何）。只记录跳过原因，内存态与审计照常。
+    Forbid { reason: &'static str },
+}
+
+/// **C-7**：失败收口的**写入证据**（审计与用户文案共用同一判据）。
+///
+/// 「确定零写」与「可能已写」是两条不同的账：
+/// - `ProvenZeroWrite`：本次失败发生在任何键/正文送达目标终端之前（起窗失败、
+///   基线不可读、归属未证明……）→ 审计记 `zero_write:<code>`；
+/// - `PossiblyWritten`：首句可能已经写出（物化未证实/落账失败/未识别屏且执行层
+///   无法排除已写）→ 审计记 `uncertain:<code>`。
+///
+/// 旧实现把两者统一写成 `failed:<code>`，用户与复盘无法区分「重试安全」和
+/// 「可能已产生第二个会话」。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateWriteProof {
+    /// 已确定没有任何按键或首句写出。
+    ProvenZeroWrite,
+    /// 可能已写出（或无法证明未写出）——只能按未知处理。
+    PossiblyWritten,
+}
+
 /// 任务置 failed（detail = 中文现场；`window_kept` = 终端窗口在场，追加
 /// 「保留供查看现场」减压指引——失败不自动清场）并落 create 审计行。
 /// `evidence`（§4.4 补实现）：unrecognized_screen 失败的证据快照路径——追加到
-/// detail（用户可见排障入口）与审计 result（`failed:<code> evidence=<path>`，
-/// spec「审计行附路径」的落点）
+/// detail（用户可见排障入口）与审计 result（`zero_write:`/`uncertain:<code>`
+/// 的 evidence 后缀，spec「审计行附路径」的落点）
+/// `persist`（修复 1）：本收口是否允许写持久账本——完成臂已持有 `verified` 证据
+/// 时传 `Forbid`，见 [`CreatePersistPolicy`]。
+/// `write_proof`（C-7）：本次失败能否证明「零写」——决定审计前缀，见
+/// [`CreateWriteProof`]。
+///
+/// `allow(clippy::too_many_arguments)`：9 个形参全是「本次失败现场」的一次性字段，
+/// 收成结构体只会把 10 处调用点各撑成 6-8 行且无一处复用该结构（先例：DAO 层
+/// `write_audit::record_conn` 同口径）。
+#[allow(clippy::too_many_arguments)]
 fn fail_create_task(
     st: &Arc<RemoteState>,
     run: &CreateRun,
@@ -11334,6 +12456,8 @@ fn fail_create_task(
     window_kept: bool,
     evidence: Option<&str>,
     uncertain: bool,
+    persist: CreatePersistPolicy,
+    write_proof: CreateWriteProof,
 ) {
     let detail = if window_kept {
         format!("{detail}（终端窗口保留供查看现场）")
@@ -11344,23 +12468,132 @@ fn fail_create_task(
         Some(p) => format!("{detail}（现场快照：{p}）"),
         None => detail,
     };
-    st.create_hub.update(run.task_id, |t| {
-        t.phase = "failed".to_string();
-        t.detail = Some(detail.clone());
-        t.uncertain = uncertain;
-    });
+    // **发布顺序纪律（与完成臂同一条）**：先落账终态，再发布内存终态。
+    // 反序会留下真实窗口——HB 快照已 seen failed、持久行仍是 opening_terminal；
+    // 进程恰在此窗口内被杀/重启，重启收口会把假「启动中」转成通用「主机重启后…」，
+    // 真实失败原因（如 attribution_unproven）随之丢失。
+    // 落账失败仍必须发布内存失败态（否则单飞额度被永久占用）——错误只记日志。
+    // 回读结果是否为「已落账成功终态」——用于采纳终态（内存不发布失败）与审计
+    // 结果改写（修复 4）。
+    let mut adopted_persisted_done = false;
     if let Some(record) = &run.request {
-        let mut settled = record.clone();
-        settled.phase = "failed".to_string();
-        settled.detail = Some(detail.clone());
-        settled.uncertain = uncertain;
-        if let Err(error) = persist_create_request(st, &settled) {
-            log::error!("新建请求失败态落账失败（{}）：{error}", record.request_id);
+        // **C-7/C-8**：失败态只推进终态字段；若原记录已含已证归属/pid（锚定后
+        // 的失败路径），必须保留，不得用 `run.request` 的旧快照覆盖回去。
+        //
+        // **先回读原记录，按三态决定是否允许写失败态**（终审三条）：
+        // - `Loaded(done)`：真实成功已落账——例如前一次 `persist_create_request(done)`
+        //   虽返回 `Err` 但实际已写入（SQLite `AFTER UPDATE` 触发器的 `RAISE(FAIL)`
+        //   语义会保留报错前已执行的修改），或未来出现其它写者。此时**不得改写**，
+        //   把该终态采纳到内存后只落审计；把成功篡改成失败比原缺陷更糟。
+        // - `Loaded(其它)`：按失败终态推进（失败路径可重入）。
+        // - `Missing`（修复 2）：无记录可写——persist 是 UPDATE-only，缺行必然
+        //   返回 Err（无效 SQL + 误导性 error 日志）。更关键的是「回读到缺行后、
+        //   UPDATE 前若有同键新行出现」的窗口：旧快照会覆盖新行。不写即消除该窗口。
+        // - `Unreadable(reason)`：**不得覆盖原记录**。来源有二：`db_read_failed`
+        //   是**瞬时**读库错误，`record_corrupt` 才是真损坏；瞬时读错时记录可能
+        //   完好、甚至已是 `done`，此时拿受理快照写 `failed` 就是数据损坏。
+        //   `CreateRequestRead` 契约明写「Unreadable 不得覆盖原记录」，故与 panic
+        //   兜底同一处置：只记日志、跳过落账。**代价**：持久态可能停在
+        //   `opening_terminal`，重启后 GET 走通用「主机重启后…」文案，丢失具体
+        //   失败原因——这是数据完整性优先于文案精度的可接受降级。
+        let mut persist_settled = matches!(persist, CreatePersistPolicy::Allow);
+        // 回读结果已是已落账成功终态：不改写、不发布失败（采纳到内存）。
+        let mut already_done = false;
+        let mut settled = match load_create_request(st, &record.request_id) {
+            CreateRequestRead::Loaded(existing) => {
+                already_done = existing.phase == "done";
+                *existing
+            }
+            CreateRequestRead::Missing => {
+                // **修复 2**：缺行不尝试写（persist UPDATE-only 必失败；且写入
+                // 会与「同键新行刚出现」的窗口竞态，用旧快照覆盖新行）。
+                log::error!(
+                    "新建请求失败态未落账——原记录缺失（{}）：不凭空重建/覆盖",
+                    record.request_id
+                );
+                persist_settled = false;
+                record.clone()
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!(
+                    "新建请求失败态未落账——原记录不可读（{}）：{reason}；结果未知，拒绝覆盖原记录",
+                    record.request_id
+                );
+                persist_settled = false;
+                record.clone()
+            }
+        };
+        if let CreatePersistPolicy::Forbid { reason } = persist {
+            // **修复 1 核心**：完成臂已持有 `verified` 证据（本次创建确实成功），
+            // 此刻即使回读恢复为可读的 `opening_terminal`，也**不得**凭空写
+            // `failed`——那等于把已知成功记成失败，用户会重开新请求造成第二个
+            // 窗口 + 重复首句。禁止写入时无论回读结果如何都不落库。
+            log::error!(
+                "新建请求失败态跳过落账（{}）：{reason}——不写持久账本，仅收口内存态与审计",
+                record.request_id
+            );
+            persist_settled = false;
         }
+        if !already_done {
+            settled.phase = "failed".to_string();
+            settled.detail = Some(detail.clone());
+            settled.uncertain = uncertain;
+            if persist_settled {
+                // 测试探针：失败收口真正发起持久写（修复 2 回归观测点）。
+                #[cfg(test)]
+                fail_persist_probe::fire(&record.request_id);
+                if let Err(error) = persist_create_request(st, &settled) {
+                    log::error!("新建请求失败态落账失败（{}）：{error}", record.request_id);
+                }
+            }
+        } else {
+            adopted_persisted_done = true;
+        }
+        st.create_hub.update(run.task_id, |t| {
+            if already_done {
+                // 与 panic 兜底同名分支同款：采纳已落账终态（保留其 detail/
+                // session_id/归属证据），不发布失败。
+                // **修复 3**：`launch_attribution` 与 `spawned_pid` 必须一并采纳——
+                // 状态 GET 会以内存态覆盖持久值，漏掉它们会让一条有效 `done` 因
+                // 归属缺失被判 `CREATE_DONE_UNPROVEN` 降级为待核对。
+                t.phase = settled.phase.clone();
+                t.detail = settled.detail.clone();
+                t.session_id = settled.session_id.clone();
+                t.launch_attribution = settled.launch_attribution.clone();
+                t.spawned_pid = settled.spawned_pid;
+                t.uncertain = settled.uncertain;
+            } else {
+                t.phase = "failed".to_string();
+                t.detail = Some(detail.clone());
+                t.uncertain = uncertain;
+            }
+        });
+    } else {
+        st.create_hub.update(run.task_id, |t| {
+            t.phase = "failed".to_string();
+            t.detail = Some(detail.clone());
+            t.uncertain = uncertain;
+        });
     }
-    let result = match evidence {
-        Some(p) => format!("failed:{code} evidence={p}"),
-        None => format!("failed:{code}"),
+    let result = if adopted_persisted_done {
+        // **修复 4**：审计是操作流水、终态是结论——本次失败尝试仍留痕，但不得
+        // 声称任务终态为失败（内存与持久都已是 done）。用
+        // `superseded_by_persisted_done` 记录「本尝试已被已落账的成功终态取代」。
+        let mut superseded = format!("superseded_by_persisted_done attempted={code}");
+        if let Some(p) = evidence {
+            superseded.push_str(&format!(" evidence={p}"));
+        }
+        superseded
+    } else {
+        // **C-7**：审计前缀按写入证据分轨（不再统一 `failed:<code>`）。
+        let prefix = match write_proof {
+            CreateWriteProof::ProvenZeroWrite => "zero_write",
+            CreateWriteProof::PossiblyWritten => "uncertain",
+        };
+        match evidence {
+            Some(p) => format!("{prefix}:{code} evidence={p}"),
+            None => format!("{prefix}:{code}"),
+        }
     };
     endpoint_audit(
         st,
@@ -11411,7 +12644,7 @@ fn write_create_evidence(
 /// 3. waiting_materialize：物化轮询（[`MATERIALIZE_MAX_ROUNDS`] 轮 × 2s 步距预算）
 ///    → discover 缝逐候选 → confirm_probe 戳命中 → done；
 /// 4. 超时 → failed（materialize_timeout）。失败一律不自动清场。
-fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
+fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
     let hub = st.create_hub.clone();
     let task_id = run.task_id;
     // since 在管线起点采样（信任处置即建 rollout 的工具——codex——其落盘早于首句
@@ -11442,20 +12675,28 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                     &st,
                     &run,
                     "baseline_unavailable",
-                    "CREATE_BASELINE_UNAVAILABLE: 无法读取起窗前已有会话，结果待核对——请重试或返回看板手动核对".to_string(),
+                    "CREATE_BASELINE_UNAVAILABLE: 无法读取起窗前已有会话（数据缺失或不可读），未启动终端、未发送任何按键或首句，结果待核对——请返回看板手动核对".to_string(),
                     false,
                     None,
                     true,
+                    CreatePersistPolicy::Allow,
+                    CreateWriteProof::ProvenZeroWrite,
                 );
             return;
         }
     };
     // ---- 1. opening_terminal ----
     hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
-    let spec = crate::inject::resume::build_create_spawn_spec(
+    // **C-8 首键前归属**：每次 launch 生成唯一标记，随 spawn 环境进入目标进程
+    // 继承链（S2 实测的同一条 env 通道）；锚定阶段只在目标进程环境复核到同一
+    // 标记时才认定 pid——目录/最新 PID/同名/同首句都不作为证明。标记只进环境，
+    // 不进首句正文（保持首句原文，未加任何令牌）。
+    let launch_marker = format!("{:032x}", rand::random::<u128>());
+    let spec = crate::inject::resume::build_create_spawn_spec_with_marker(
         crate::inject::resume::windows_terminal_path().as_deref(),
         &run.dir,
         &run.tool,
+        Some(&launch_marker),
     );
     if let Err(e) = (st.resume_spawner)(&spec) {
         fail_create_task(
@@ -11466,17 +12707,116 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             false,
             None,
             false,
+            CreatePersistPolicy::Allow,
+            CreateWriteProof::ProvenZeroWrite,
         );
         return;
     }
-    let pid = match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir)) {
-        Ok(p) => p,
+    let anchor = match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir), &launch_marker) {
+        Ok(anchor) => anchor,
         Err(e) => {
-            fail_create_task(&st, &run, "tui_not_found", e, true, None, false);
+            // 归属未证明 ≠ 起窗失败：窗口可能已在，但不注入任何键/正文。
+            // 保留已起窗事实 + 原请求 + 待核对；不退回最新 PID 猜测。
+            let code = if e.starts_with(crate::inject::create::ATTRIBUTION_UNPROVEN_CODE) {
+                "attribution_unproven"
+            } else {
+                "tui_not_found"
+            };
+            fail_create_task(
+                &st,
+                &run,
+                code,
+                e,
+                true,
+                None,
+                true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::ProvenZeroWrite,
+            );
             return;
         }
     };
+    let pid = anchor.pid;
     hub.update(task_id, |t| t.spawned_pid = Some(pid));
+    // **C-8 关键门**：锚定成功但**没有可核实的关联来源** = 未证明归属。此时目标
+    // 窗口可能是外部进程，绝不能发第一枚处置键或首句——保留已起窗事实、原请求
+    // 与待核对状态，如实呈现 `launch_attribution = None`。
+    let Some(attribution) = anchor.launch_attribution else {
+        const UNPROVEN: &str = "CREATE_ATTRIBUTION_UNPROVEN: 找到了候选终端进程，但无法证明它由本次启动创建（缺少可核实的启动标记）——未发送任何按键或首句，请人工核对终端现场后在看板处理";
+        hub.update(task_id, |t| {
+            t.launch_attribution = None;
+        });
+        fail_create_task(
+            &st,
+            &run,
+            "attribution_unproven",
+            UNPROVEN.to_string(),
+            true,
+            None,
+            true,
+            CreatePersistPolicy::Allow,
+            CreateWriteProof::ProvenZeroWrite,
+        );
+        return;
+    };
+    hub.update(task_id, |t| {
+        t.launch_attribution = Some(attribution.to_string());
+    });
+    run.launch_attribution = Some(attribution.to_string());
+    // 归属证明与已起窗事实同步落到原请求账（失败不阻塞——内存态与审计仍有事实，
+    // 状态 GET 会以内存态为准；此处只为重启后仍能看到已证来源）。
+    if let Some(record) = &mut run.request {
+        record.launch_attribution = Some(attribution.to_string());
+        record.spawned_pid = Some(pid);
+        // 写前回读守卫：只在「记录仍是非终态、且可读」时合并写入。
+        // 理由：本块写的是非终态字段（launch_attribution/spawned_pid），
+        // 若记录此刻已是 done/failed，本写入会把终态相位改写回 opening_terminal
+        // 并抹掉 session_id；若 Unreadable（瞬时读错），覆盖原记录同样可能
+        // 抹掉已落账的真实结果。契约：Unreadable 不得覆盖原记录。
+        // 不写库不影响管线继续：内存 run.launch_attribution 与 hub 已持有
+        // 已证事实，状态 GET 以内存态为准；这里只为重启后仍能看到已证来源。
+        let writable = match load_create_request(&st, &record.request_id) {
+            CreateRequestRead::Loaded(existing) => {
+                if existing.phase == "done" || existing.phase == "failed" {
+                    log::warn!(
+                        "归属证据跳过落账（{}）：原记录已是终态 {}，不覆盖",
+                        record.request_id,
+                        existing.phase
+                    );
+                    false
+                } else {
+                    // 合并到最新记录上再写（保留其它字段的最新值）
+                    let mut merged = *existing;
+                    merged.launch_attribution = record.launch_attribution.clone();
+                    merged.spawned_pid = record.spawned_pid;
+                    *record = merged;
+                    true
+                }
+            }
+            // **C-7（2026-12-04 返修）**：缺行时**明确零 UPDATE**。`persist_create_request`
+            // 是 UPDATE-only，缺行必然失败；更关键的是「回读到缺行后、UPDATE 前若
+            // 出现同键新行」的窗口——旧快照会覆盖那条新行。不写即消除该窗口。
+            CreateRequestRead::Missing => {
+                log::warn!(
+                    "归属证据跳过落账（{}）：原记录已缺失，不凭空重建/覆盖",
+                    record.request_id
+                );
+                false
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::warn!(
+                    "归属证据跳过落账（{}）：原记录不可读（{reason}），拒绝覆盖",
+                    record.request_id
+                );
+                false
+            }
+        };
+        if writable {
+            if let Err(error) = persist_create_request(&st, record) {
+                log::warn!("新建请求归属证据落账失败（{}）：{error}", record.request_id);
+            }
+        }
+    }
     // ---- 2. dialog_handling（run_pipeline 缝装配）----
     hub.update(task_id, |t| t.phase = "dialog_handling".to_string());
     // 族规格：None → FALLBACK_SPEC + 登记一条 log（families 单点，勿自造规格）
@@ -11596,11 +12936,17 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             } else {
                 None
             };
-            // 是否允许重试只取决于执行层是否可能写入正文。
+            // 是否允许重试只取决于执行层是否可能写入正文；审计前缀同一判据。
+            let write_fact = *write_fact.lock().unwrap_or_else(|e| e.into_inner());
             let uncertain = matches!(
-                *write_fact.lock().unwrap_or_else(|e| e.into_inner()),
+                write_fact,
                 crate::inject::engine::InjectWriteFact::MayHaveWritten
             );
+            let write_proof = if uncertain {
+                CreateWriteProof::PossiblyWritten
+            } else {
+                CreateWriteProof::ProvenZeroWrite
+            };
             fail_create_task(
                 &st,
                 &run,
@@ -11609,6 +12955,8 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 true,
                 evidence.as_deref(),
                 uncertain,
+                CreatePersistPolicy::Allow,
+                write_proof,
             );
             return;
         }
@@ -11634,6 +12982,8 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 true,
                 evidence.as_deref(),
                 true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::PossiblyWritten,
             );
             return;
         }
@@ -11650,15 +13000,21 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
             .filter(|sid| !baseline.contains(sid))
             .filter(|sid| (st.confirm_probe)(&run.tool, sid, &stamp))
             .collect();
-        // **C05 归属铁律**：目录 + 首句尾戳 + 唯一性只是线索，不是「本次启动
-        // 实例 → 宿主会话」的证明。只有 launch_attribution 给出已证实 sid（且仍
-        // 是命中的新候选）才允许 `done`；否则最多提示疑似候选，绝不写完成的账。
+        // **C05/C-8 归属铁律（双重门）**：
+        // ① 首键前：本次 launch → 目标进程的关联必须已证（`run.launch_attribution`
+        //    Some；未证明的路径早已 fail-closed，这里是纵深防御）；
+        // ② 首写后：物化出的会话 sid 是**另一项证据**——必须命中新的、带本人首句
+        //    尾戳的候选，且 `launch_attribution` 缝给出的 sid 与之一致。
+        // 目录 + 尾戳 + 唯一性仍然只是线索，任何一门不成立都不得写 `done`。
         let request_id = run
             .request
             .as_ref()
             .map(|record| record.request_id.as_str())
             .unwrap_or("");
-        let verified = (hub.launch_attribution)(request_id, &run.tool, &run.dir)
+        let pre_write_attributed = run.launch_attribution.is_some();
+        let verified = pre_write_attributed
+            .then(|| (hub.launch_attribution)(request_id, &run.tool, &run.dir))
+            .flatten()
             .filter(|sid| matched.iter().any(|candidate| candidate == sid));
         // 已证实归属才进入完成路径。
         if let Some(sid) = verified {
@@ -11666,7 +13022,68 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 // C05：**先持久化成功，再发布 done**。落账失败不得先跳转/自称完成——
                 // 内存态转待核对，原请求保留（重启后由状态查询收口为待核对）。
                 if let Some(record) = &run.request {
-                    let mut settled = record.clone();
+                    // 回读最新记录再推进（保留已落账的 launch_attribution/pid）。
+                    //
+                    // **回读不成功时不得盲写 done（终审结论）**：`record` 是**受理
+                    // 时**的快照（`spawned_pid` 可能为 None、`session_id` 必缺）。
+                    // - `Unreadable`：来源有二——`db_read_failed` 是**瞬时**读库
+                    //   错误（真实记录可能完好，甚至已含正确 session_id/归属），
+                    //   `record_corrupt` 才是真损坏。用旧快照写 `done` 会**抹掉真实
+                    //   session_id**——而 done 决定前端能否导航，session_id 错了会
+                    //   跳到错误会话，比停在待核对更糟。
+                    // - `Missing`：记录被删后又重建的窗口，同样不该凭空写 done。
+                    // 无法可靠落账 → 不宣称成功：按待核对收口（与下面 persist 失败
+                    // 分支完全同一处置，语义统一）。
+                    let mut settled = match load_create_request(&st, &record.request_id) {
+                        CreateRequestRead::Loaded(existing) => *existing,
+                        CreateRequestRead::Missing => {
+                            log::error!(
+                                "新建请求完成态未落账——原记录缺失（{}）：拒绝凭空重建 done",
+                                record.request_id
+                            );
+                            // **修复 1**：此刻管线已持有 `verified = Some(sid)`——本次
+                            // 创建确实成功。失败收口不得再回读后写 failed（缺行可能
+                            // 只是瞬时窗口/并发删除），故显式禁止持久写。
+                            fail_create_task(
+                                &st,
+                                &run,
+                                "create_persist_failed",
+                                "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                                true,
+                                None,
+                                true,
+                                CreatePersistPolicy::Forbid {
+                                    reason: "完成臂已持有 verified 证据且原记录缺失",
+                                },
+                                CreateWriteProof::PossiblyWritten,
+                            );
+                            return;
+                        }
+                        CreateRequestRead::Unreadable(reason) => {
+                            log::error!(
+                                "新建请求完成态未落账——原记录不可读（{}）：{reason}；结果未知，拒绝覆盖原记录",
+                                record.request_id
+                            );
+                            // **修复 1（Blocker）**：本次回读不可读，但失败收口内部会
+                            // **再读一次**——若瞬时读错已恢复（读到 `opening_terminal`），
+                            // 默认策略就会写 `failed`，把我们手上的 `verified` 证据
+                            // （真实成功）记成失败。必须显式禁止持久写。
+                            fail_create_task(
+                                &st,
+                                &run,
+                                "create_persist_failed",
+                                "CREATE_PERSIST_FAILED: 新建结果落账失败，结果待核对——请返回看板手动核对".to_string(),
+                                true,
+                                None,
+                                true,
+                                CreatePersistPolicy::Forbid {
+                                    reason: "完成臂已持有 verified 证据，回读不可读仅为瞬时错误",
+                                },
+                                CreateWriteProof::PossiblyWritten,
+                            );
+                            return;
+                        }
+                    };
                     settled.phase = "done".to_string();
                     settled.session_id = Some(sid.clone());
                     settled.spawned_pid = Some(pid);
@@ -11680,6 +13097,8 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                             true,
                             None,
                             true,
+                            CreatePersistPolicy::Allow,
+                            CreateWriteProof::PossiblyWritten,
                         );
                         return;
                     }
@@ -11742,6 +13161,8 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
                 true,
                 None,
                 true,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::PossiblyWritten,
             );
             return;
         }
@@ -11761,6 +13182,8 @@ fn run_create_pipeline(st: Arc<RemoteState>, run: CreateRun) {
         true,
         None,
         true,
+        CreatePersistPolicy::Allow,
+        CreateWriteProof::PossiblyWritten,
     );
 }
 
@@ -11783,11 +13206,28 @@ pub async fn session_create_status(
             return response;
         }
         let requested_tool = params.get("tool").map(|value| value.trim()).unwrap_or("");
-        let Some(mut record) = load_create_request(&st, request_id) else {
-            return json_no_store(
-                StatusCode::NOT_FOUND,
-                serde_json::json!({ "error": "no_task", "requestId": request_id }),
-            );
+        // **C-7**：读库错误/坏 JSON ≠ 任务不存在。旧实现折叠成 None 后回 404——
+        // 前端据此引导重新发起（可能二次起窗/重发首句）。Unreadable 回 503 +
+        // request_unreadable，只有真正缺行才 404。
+        let mut record = match load_create_request(&st, request_id) {
+            CreateRequestRead::Loaded(record) => *record,
+            CreateRequestRead::Missing => {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "no_task", "requestId": request_id }),
+                );
+            }
+            CreateRequestRead::Unreadable(reason) => {
+                log::error!("session-create/status 原请求记录不可读（{request_id}）：{reason}");
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({
+                        "error": "request_unreadable",
+                        "reasonCode": "request_unreadable",
+                        "requestId": request_id,
+                    }),
+                );
+            }
         };
         let requested_path = params
             .get("projectPath")
@@ -11803,6 +13243,14 @@ pub async fn session_create_status(
                 serde_json::json!({ "error": "no_task", "requestId": request_id }),
             );
         }
+        // **C-7 / C-8（2026-12-04 返修）**：`done` 是**两条独立证据同时成立**才算：
+        // ① 持久记录本身是 `done`（管线先落账、后发布内存态——内存 done 不能替
+        //    持久账作证；旧实现把内存态覆盖到已加载记录后只看 SID/归属非空，等于
+        //    用「谁更新，谁就是 done」）；
+        // ② 已物化 SID 与本次启动归属都非空（C-8 归属铁律）。
+        // 任一门不成立 → 一律降级为待核对：不返回可导航的成功态，用户只能回看板
+        // 手动核对，不会自动跳转。
+        let persisted_phase = record.phase.clone();
         let volatile_owner = st.create_hub.snapshot(record.task_id).filter(|task| {
             task.request_id.as_deref() == Some(record.request_id.as_str())
                 && task.tool.as_deref() == Some(record.tool.as_str())
@@ -11815,6 +13263,8 @@ pub async fn session_create_status(
             record.session_id = task.session_id;
             record.spawned_pid = task.spawned_pid;
             record.uncertain = task.uncertain;
+            // C-8：内存态是实时权威（持久记录可能停在更早相位）；None 表示归属未证明。
+            record.launch_attribution = task.launch_attribution;
         } else if record.phase != "done" && record.phase != "failed" {
             // 重启后原管线已不存在；同号新任务不是原请求。既不能永久显示启动中，
             // 也不能冒领新会话，原请求只能转为结果待核对并等待人工确认。
@@ -11824,6 +13274,27 @@ pub async fn session_create_status(
             );
             record.session_id = None;
             record.uncertain = true;
+        }
+        // `done` 只在「持久 done + 可信 SID + 可信归属」时成立；其余 done 一律降级
+        // 为待核对，不返回可导航的成功态。
+        if record.phase == "done" {
+            let proven_sid = record
+                .session_id
+                .as_deref()
+                .is_some_and(|sid| !sid.trim().is_empty());
+            let proven_attribution = record
+                .launch_attribution
+                .as_deref()
+                .is_some_and(|source| !source.trim().is_empty());
+            if persisted_phase != "done" || !proven_sid || !proven_attribution {
+                record.phase = "failed".to_string();
+                record.detail = Some(
+                    "CREATE_DONE_UNPROVEN: 创建结果缺少持久完成账或可核实的归属证据，按待核对处理——请返回看板手动核对"
+                        .to_string(),
+                );
+                record.session_id = None;
+                record.uncertain = true;
+            }
         }
         // 查询只投影实时状态，进度和终态由创建管线落账。迟到的 GET 不回写旧快照。
         return json_no_store(
@@ -11839,6 +13310,7 @@ pub async fn session_create_status(
                 "sessionId": record.session_id,
                 "spawnedPid": record.spawned_pid,
                 "uncertain": record.uncertain,
+                "launchAttribution": record.launch_attribution,
             }),
         );
     }
@@ -12056,6 +13528,148 @@ mod tests {
 
     use super::*;
     use crate::remote::content::SessionMessage;
+
+    /// C08 / T06 夹具：最小可反序列化会话（只填本组用例关心的身份字段）。
+    fn mode_target_session(id: &str, agent_type: &str, pid: u32) -> crate::session::Session {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "agentType": agent_type,
+            "projectName": "p",
+            "projectPath": "/p",
+            "title": null,
+            "gitBranch": null,
+            "githubUrl": null,
+            "status": "waiting",
+            "lastMessage": null,
+            "lastMessageRole": null,
+            "lastMessageSubagentReport": false,
+            "flapFromSubagentActivity": false,
+            "lastActivityAt": "2026-12-04T00:00:00Z",
+            "pid": pid,
+            "cpuUsage": 0.0,
+            "activeSubagentCount": 0,
+            "form": "cli",
+            "jumpSupported": false,
+            "unread": false
+        }))
+        .expect("mode target session fixture")
+    }
+
+    /// **C08 / T06 回归锁**：终端配置按冻结 `(session_id, agent_type, pid)` 定位目标——
+    /// 同 SID 跨工具不撞第一个；pid 不再相同 = 原实例已被替换；三键全缺才走旧口径。
+    #[test]
+    fn mode_target_identity_selects_scoped_session_only() {
+        let sessions = vec![
+            mode_target_session("sess-same", "claude", 111),
+            mode_target_session("sess-same", "codex", 222),
+        ];
+        // 工具参与匹配：要求 codex 时命中 codex 那条。
+        let codex = select_mode_session(
+            sessions.clone(),
+            "sess-same",
+            &["codex".to_string()],
+            Some(222),
+        )
+        .expect("codex 目标应命中");
+        assert_eq!(codex.agent_type, crate::session::AgentType::Codex);
+        assert_eq!(codex.pid, 222);
+        // 同 SID 但请求的是第三家工具 → ToolMismatch（零写，绝不改投）。
+        assert_eq!(
+            select_mode_session(
+                sessions.clone(),
+                "sess-same",
+                &["opencode".to_string()],
+                None
+            )
+            .expect_err("跨工具同 id 必须拒绝"),
+            ModeTargetError::ToolMismatch
+        );
+        // 同工具但 pid 已是另一个进程实例 → TargetChanged。
+        assert_eq!(
+            select_mode_session(
+                sessions.clone(),
+                "sess-same",
+                &["codex".to_string()],
+                Some(111)
+            )
+            .expect_err("pid 不符必须拒绝"),
+            ModeTargetError::TargetChanged
+        );
+        // 旧客户端（不带工具/pid）保持既有按 id 取第一个的兼容口径。
+        let legacy =
+            select_mode_session(sessions.clone(), "sess-same", &[], None).expect("旧口径应命中");
+        assert_eq!(legacy.agent_type, crate::session::AgentType::Claude);
+        // 完全不存在的 id → NoSession。
+        assert_eq!(
+            select_mode_session(sessions, "sess-missing", &[], None).expect_err("缺失会话必须拒绝"),
+            ModeTargetError::NoSession
+        );
+    }
+
+    /// **C08 / T06 回归锁**：POST /session-mode 的身份三态必须真正区分
+    /// 缺键 / 显式 null / 有效值——缺键走旧客户端兼容，null 与部分键必须 fail-closed。
+    #[test]
+    fn session_mode_req_identity_distinguishes_missing_null_and_partial() {
+        // ① 缺键：旧客户端 → 三键全 None，identity 不成立（兼容裸 SID 路径）。
+        let missing: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan"
+        }))
+        .expect("缺键请求可解析");
+        assert!(missing.expected_host_id.is_none());
+        assert!(missing.agent_type.is_none());
+        assert!(missing.expected_pid.is_none());
+        assert!(!mode_identity_present(&missing), "缺键 = 旧客户端兼容路径");
+
+        // ② 显式 null：键在场但无值 → Some(None)，必须 fail-closed（不得并入缺键）。
+        let nulls: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": null,
+            "agentType": null,
+            "expectedPid": null
+        }))
+        .expect("null 请求可解析");
+        assert!(matches!(nulls.expected_host_id, Some(None)));
+        assert!(matches!(nulls.agent_type, Some(None)));
+        assert!(matches!(nulls.expected_pid, Some(None)));
+        assert!(mode_identity_present(&nulls), "null 是「在场但不可核验」");
+
+        // ③ 部分键（host 有效、工具/pid 缺）：仍视为新客户端，工具/实例必须拒绝。
+        let partial: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": "host-A"
+        }))
+        .expect("部分键请求可解析");
+        assert!(matches!(
+            partial.expected_host_id.as_ref(),
+            Some(Some(value)) if value == "host-A"
+        ));
+        assert!(partial.agent_type.is_none());
+        assert!(partial.expected_pid.is_none());
+        assert!(mode_identity_present(&partial));
+
+        // ④ 完整有效值：三键均在场且有值。
+        let valid: SessionModeReq = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "target": "plan",
+            "expectedHostId": "host-A",
+            "agentType": "codex",
+            "expectedPid": 4242
+        }))
+        .expect("完整身份请求可解析");
+        assert!(matches!(
+            valid.expected_host_id.as_ref(),
+            Some(Some(value)) if value == "host-A"
+        ));
+        assert!(matches!(
+            valid.agent_type.as_ref(),
+            Some(Some(value)) if value == "codex"
+        ));
+        assert!(matches!(valid.expected_pid, Some(Some(4242))));
+        assert!(mode_identity_present(&valid));
+    }
 
     /// Task 6 回归锁：SSE 首帧快照帧必须携带 `version`（客户端据此做快照对账/纠偏）。
     /// C04：同帧必须携带可信 `hostId`（消费前与 /host 确认对齐）；缺失如实为 null。

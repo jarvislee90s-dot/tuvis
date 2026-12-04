@@ -12,6 +12,7 @@ import type { SessionFileEntry, SessionMessage } from "@/mobile/api";
 import { BOOKMARK_COLORS, clearBookmarks, messageAnchor } from "@/mobile/bookmarks";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { MockIntersectionObserver } from "./intersectionObserverMock";
 
 function makeSession(over: Partial<Session> = {}): Session {
@@ -141,6 +142,8 @@ beforeEach(async () => {
   MockEventSource.reset();
   MockIntersectionObserver.install();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
+  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
   Object.defineProperty(window, "matchMedia", {
     writable: true,
     configurable: true,
@@ -206,6 +209,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 describe("SessionDetail × 折叠段定位揭示（C09）", () => {

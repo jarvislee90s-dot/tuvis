@@ -28,7 +28,7 @@ import SessionOptionsSlot, { type SessionOption } from "@/mobile/SessionOptions"
 import TurnActivityGroup from "@/mobile/TurnActivityGroup";
 import RemoteUiGallery from "@/mobile/dev/RemoteUiGallery";
 import { GALLERY_COPY } from "@/mobile/dev/gallery-copy";
-import type { ArchivedSession } from "@/mobile/api";
+import { resetConfirmedHostIdForTests, type ArchivedSession } from "@/mobile/api";
 import type { Session, SessionsResponse } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
@@ -46,6 +46,8 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  // C-7：主机平台缓存逐用例清空（模块级状态，避免上一用例的平台串味）。
+  resetConfirmedHostIdForTests();
   MockEventSource.reset();
 });
 
@@ -223,8 +225,7 @@ function chooseLayout(layout: string): void {
     fireEvent.click(screen.getByTestId(`layout-option-${layout}`));
     return;
   }
-  fireEvent.click(screen.getByTestId("board-settings-menu"));
-  fireEvent.click(screen.getByTestId("board-layout-entry"));
+  fireEvent.click(screen.getByTestId("board-layout-open"));
   fireEvent.click(screen.getByTestId(`board-layout-option-${layout}`));
 }
 
@@ -293,8 +294,8 @@ describe("T17 组合：出发为甲、档位默认、六组合往返、设置返
     const messagesBeforeSettings = calls.filter((url) => url.includes("/session-messages")).length;
 
     // 打开远程设置：外壳 inert 但仍挂载，工作区不卸载
-    // C11：远程设置入口在对话顶栏「⋯」菜单里
-    fireEvent.click(screen.getByTestId("conversation-more"));
+    // UI-3：设置是顶栏直达键；顶栏不再有 ⋯ 二级入口。
+    expect(screen.queryByTestId("conversation-more")).toBeNull();
     fireEvent.click(screen.getByTestId("settings-open"));
     expect(await screen.findByTestId("remote-settings-page")).toBeTruthy();
     expect(screen.getByTestId("workspace-shell").hasAttribute("inert")).toBe(true);
@@ -383,15 +384,15 @@ describe("T17 会话选项：合法可编辑、只读、未支持", () => {
     );
 
     // 合法可编辑：短标签 + 打开面板后有选择集
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(within(sheet).getByTestId("session-option-select-mode")).toBeVisible();
     // 只读：只有值说明，没有选择器
     expect(within(sheet).getByTestId("session-option-readonly-legacy")).toHaveTextContent("仅展示");
     expect(within(sheet).queryByTestId("session-option-select-legacy")).toBeNull();
-    // 未支持：工具带与面板里都不出现任何控件/字段名
-    expect(screen.queryByTestId("session-option-trigger-unsupported")).toBeNull();
+    // 未支持：工具带与面板里都不出现任何控件/字段名；唯一摘要仍在（其他字段可用）。
+    expect(screen.getByTestId("session-options-summary")).toBeTruthy();
     expect(screen.queryByTestId("session-option-select-unsupported")).toBeNull();
     expect(screen.queryByText("未支持字段")).toBeNull();
     // 打开面板本身不触发写入
@@ -528,7 +529,13 @@ describe("T17 新建会话：精确上板身份才跳转", () => {
     await advance(0);
 
     // 进度完成但看板尚无该身份：不跳转
-    routes.status = { phase: "done", detail: null, sessionId: "sess-new-t17", spawnedPid: 1 };
+    routes.status = {
+      phase: "done",
+      detail: null,
+      sessionId: "sess-new-t17",
+      spawnedPid: 1,
+      launchAttribution: "launch_marker_env",
+    };
     await advance(2000);
     expect(screen.getByTestId("create-phase").textContent).toBe("完成");
     expect(onOpenSession).not.toHaveBeenCalled();

@@ -8,80 +8,75 @@ export function isProcessKind(kind: string): boolean {
   return kind === "thinking" || kind === "tool-call" || kind === "tool-result";
 }
 
+/**
+ * 通用消息折叠资格（**逐工具判定的唯一来源**，UI-4/C09）。
+ *
+ * 只有明确的过程类别可以折叠：thinking / tool-call / tool-result，以及 Codex
+ * canonical 执行项 `commandExecution`。用户输入、助手正文、结构化计划与一切
+ * 未知类别**一律直显**——不得再用「是否最后一条 assistant」猜回合终稿，也不得
+ * 因会话状态（idle/finished 总结模式、终端问答状态滞后）把实际答复藏起来。
+ *
+ * 消费方：ArchiveDetail 的逐条折叠、`projectTurnActivity` 的活动段判定；
+ * SessionDetail 的通用折叠待 T12 释放后切到本函数。
+ */
+export function isProcessFoldable(message: { kind: string }): boolean {
+  return isProcessKind(message.kind) || message.kind === "commandExecution";
+}
+
 /** 摘要只允许白名单短字段：描述最多取前 60 字符；绝不带整段命令/原始参数。 */
 const SUMMARY_FIELD_MAX = 60;
-/** 只有尺寸合适的合法 JSON 才参与摘要解析（与详情格式化同一上限纪律）。 */
-const SUMMARY_ARGS_MAX = 20_000;
-
-function parseSummaryArgs(toolArgs: string | null | undefined): unknown {
-  if (typeof toolArgs !== "string" || toolArgs.length === 0 || toolArgs.length > SUMMARY_ARGS_MAX) {
-    return null;
-  }
-  try {
-    return JSON.parse(toolArgs);
-  } catch {
-    return null; // 非法 JSON 不猜字段
-  }
-}
-
-function summaryField(args: unknown, keys: readonly string[]): string | null {
-  if (args === null || typeof args !== "object" || Array.isArray(args)) return null;
-  for (const key of keys) {
-    const value = (args as Record<string, unknown>)[key];
-    if (typeof value === "string") {
-      const text = value.replace(/\s+/g, " ").trim();
-      if (text !== "") return text.slice(0, SUMMARY_FIELD_MAX);
-    }
-  }
-  return null;
-}
-
-/** 单行工具摘要（C14）：`Skill` → 技能名；`Agent` → 子 Agent + 描述；未知工具只在
- *  有白名单描述字段时附一句，否则返回 null 由调用方回落动作名。 */
+/** 通用参数未提供可证明的脱敏标记，不能用于折叠摘要。 */
 export function toolSummaryLabel(m: {
   kind: string;
   toolName?: string | null;
   toolArgs?: string | null;
 }): string | null {
-  if (m.kind !== "tool-call" && m.kind !== "commandExecution") return null;
-  const name = typeof m.toolName === "string" ? m.toolName.trim() : "";
-  const lower = name.toLowerCase();
-  const args = parseSummaryArgs(m.toolArgs);
-  if (lower === "skill" || lower === "skills") {
-    const skill = summaryField(args, ["skill", "skill_name", "name"]);
-    if (skill !== null) return i18n.t("mobile.fold.skillSummary", { name: skill });
-    return null;
-  }
-  if (lower === "agent" || lower === "task" || lower === "subagent") {
-    const agent = summaryField(args, ["subagent_type", "agent_type", "agent", "name"]);
-    const description = summaryField(args, ["description", "summary"]);
-    if (agent !== null && description !== null) {
-      return i18n.t("mobile.fold.agentSummaryWithDescription", { agent, description });
-    }
-    if (agent !== null) return i18n.t("mobile.fold.agentSummary", { agent });
-    if (description !== null) return i18n.t("mobile.fold.agentSummaryPlain", { description });
-    return null;
-  }
-  const description = summaryField(args, ["description"]);
-  if (name !== "" && description !== null) {
-    return i18n.t("mobile.fold.toolCallWithDescription", { tool: name, description });
-  }
+  // 保留兼容接口；原始工具参数可能包含秘密，字段名白名单不能证明安全。
+  void m;
   return null;
 }
 
-/** 折叠行摘要标签（只读 kind/toolName/白名单摘要字段，不读取正文猜类别）。 */
-export function collapsedLabel(m: {
+/** 折叠行可消费的结构化事实（均为来源已下发的字段；缺失不回退解析正文）。 */
+export interface CollapsedLabelMessage {
   kind: string;
   toolName?: string | null;
   toolArgs?: string | null;
-}): string {
+  /** Codex canonical 执行项：服务端已脱敏/有界化；本层只取单行摘要。 */
+  commandExecution?: {
+    command?: string | null;
+    redacted?: boolean;
+    truncated?: boolean;
+  } | null;
+}
+
+/** 原生执行项单行摘要（C14/UI-4）：只用服务端已授权、脱敏、有界的 command。
+ *  压成单行并封顶摘要长度；redacted/truncated 如实附注；无 command 时返回
+ *  null，由调用方回退动作名（不解析正文猜命令）。 */
+function commandExecutionSummary(m: CollapsedLabelMessage): string | null {
+  const execution = m.commandExecution;
+  if (execution === null || execution === undefined) return null;
+  const raw = typeof execution.command === "string" ? execution.command : "";
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (text === "") return null;
+  const marks: string[] = [];
+  if (execution.redacted === true) marks.push(i18n.t("mobile.fold.redactedMark"));
+  if (execution.truncated === true) marks.push(i18n.t("mobile.fold.truncatedMark"));
+  const label = i18n.t("mobile.fold.commandSummary", {
+    command: text.slice(0, SUMMARY_FIELD_MAX),
+  });
+  return marks.length > 0 ? `${label} · ${marks.join(" · ")}` : label;
+}
+
+/** 折叠行摘要标签（只读 kind/toolName/白名单摘要字段/结构化执行项，不读取正文猜类别）。 */
+export function collapsedLabel(m: CollapsedLabelMessage): string {
   const summary = toolSummaryLabel(m);
   if (summary !== null) return summary;
   switch (m.kind) {
     case "thinking":
       return i18n.t("mobile.fold.thinking");
-    case "tool-call":
     case "commandExecution":
+      return commandExecutionSummary(m) ?? i18n.t("mobile.fold.toolCallPlain");
+    case "tool-call":
       return m.toolName
         ? i18n.t("mobile.fold.toolCall", { tool: m.toolName })
         : i18n.t("mobile.fold.toolCallPlain");
@@ -95,6 +90,73 @@ export function collapsedLabel(m: {
     default:
       return i18n.t("mobile.fold.collapsed");
   }
+}
+
+// ===== 通用消息稳定身份（分页不重名） =====
+
+/**
+ * 分页身份输入：只取跨页稳定的内容事实。`seq` **不参与**——`/session-messages`
+ * 每次按修订后的 limit 重新编号（`content.rs` 的 `finalize`），同一消息在不同页
+ * 的 `seq` 不同，不能当身份；翻页锚点与展开覆盖表必须用本文件的稳定键。
+ */
+export interface StableMessageIdentity {
+  role: string;
+  kind: string;
+  ts: number | null;
+  content: string;
+  toolName?: string | null;
+  toolArgs?: string | null;
+}
+
+const FNV_PRIME_1 = 0x01000193;
+const FNV_PRIME_2 = 0x85ebca6b;
+const FNV_OFFSET_1 = 0x811c9dc5;
+const FNV_OFFSET_2 = 0x9e3779b9;
+/** 字段分隔符：避免「ab」+「c」与「a」+「bc」拼成同一输入。 */
+const FNV_FIELD_SEP = 0x1f;
+
+/** 内容指纹：两条不同种子的 32 位 FNV-1a 串成 64 位十六进制。
+ *  不把全文拼进键（长 tool-result 会放大内存与比较成本），也不重新解析正文；
+ *  指纹只用于建索引，真实身份还叠加下面的稳定出现序号。 */
+function messageFingerprint(m: StableMessageIdentity): string {
+  let first = FNV_OFFSET_1;
+  let second = FNV_OFFSET_2;
+  const feed = (text: string) => {
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      first = Math.imul(first ^ code, FNV_PRIME_1) >>> 0;
+      second = Math.imul(second ^ code, FNV_PRIME_2) >>> 0;
+    }
+    first = Math.imul(first ^ FNV_FIELD_SEP, FNV_PRIME_1) >>> 0;
+    second = Math.imul(second ^ FNV_FIELD_SEP, FNV_PRIME_2) >>> 0;
+  };
+  feed(m.role);
+  feed(m.kind);
+  feed(m.ts === null ? "" : String(m.ts));
+  feed(m.toolName ?? "");
+  feed(m.toolArgs ?? "");
+  feed(m.content);
+  return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * 为整页消息生成稳定键（与入参下标一一对应）。
+ *
+ * 身份 = 内容指纹 + **从尾部数**的同指纹出现序号。尾部方向是分页稳定的关键：
+ * 加大 limit 只会在文件尾窗前追加更早条目（`finalize` 取尾部），既有消息的
+ * 相对尾距不变；同一内容出现多次（如两条相同 tool-result）也能各自稳定区分。
+ * `seq` 重排、页窗口扩大都不会让相邻消息互借身份。
+ */
+export function stableMessageKeys(messages: readonly StableMessageIdentity[]): string[] {
+  const keys = new Array<string>(messages.length);
+  const seen = new Map<string, number>();
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const fingerprint = messageFingerprint(messages[index]);
+    const occurrence = (seen.get(fingerprint) ?? 0) + 1;
+    seen.set(fingerprint, occurrence);
+    keys[index] = `${fingerprint}.${occurrence}`;
+  }
+  return keys;
 }
 
 // ===== 外层工作段投影 =====
@@ -302,7 +364,7 @@ function isFinalBodyKind(kind: string): boolean {
 }
 
 function isActivityMessage(message: TurnActivityMessage): boolean {
-  return isProcessKind(message.kind) || message.kind === "commandExecution";
+  return isProcessFoldable(message);
 }
 
 /** Desktop canonical 已投影类别白名单。新/未知 item 一律可见，但关闭该 Turn 外层。 */

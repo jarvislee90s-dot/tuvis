@@ -2,7 +2,7 @@ use super::super::types::{TargetKey, ZResult};
 use super::{
     host::QueueHostPort,
     store::SqlLocalQueueStore,
-    types::{EnqueueCommand, EnqueueReceipt, PriorityQueueExpectation},
+    types::{EnqueueCommand, EnqueueReceipt, PredecessorEvidence, PriorityQueueExpectation},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -1258,34 +1258,8 @@ impl ZcodeQueueService {
         };
         let lock = self.host.session_lock(&key);
         let _guard = lock.lock().await;
-        use super::types::PredecessorEvidence;
-        let predecessor = match self.host.enqueue_snapshot(&key) {
-            Some(view)
-                if view.session_id == key.session_id && view.ready && view.revision.is_some() =>
-            {
-                match &view.control {
-                    Some(control) if control.active_works.is_empty() => {
-                        PredecessorEvidence::Deferred
-                    }
-                    Some(control) if control.active_works.len() == 1 => {
-                        let observations = Self::session_observations(&view);
-                        match observations
-                            .iter()
-                            .find(|observation| !observation.terminal)
-                        {
-                            Some(observation) => PredecessorEvidence::Actual(observation.clone()),
-                            None => PredecessorEvidence::Unknown {
-                                reason: "unattributed_active".into(),
-                            },
-                        }
-                    }
-                    _ => PredecessorEvidence::Unknown {
-                        reason: "unattributed_session".into(),
-                    },
-                }
-            }
-            _ => PredecessorEvidence::Deferred,
-        };
+        let snapshot = self.enqueue_snapshot_for(&key).await;
+        let predecessor = Self::predecessor_evidence(snapshot.as_ref());
         let result = self.store.enqueue_with_predecessor(
             &cmd,
             chrono::Utc::now().timestamp_millis(),
@@ -1295,6 +1269,73 @@ impl ZcodeQueueService {
             self.notify(&key);
         }
         result
+    }
+
+    /// **D23 入队快照的唯一来源**：先用宿主已发布的当前视图；没有可用视图时
+    /// 尝试一次新鲜读取（读失败 = 无可信快照）。
+    ///
+    /// 不能「读不到就当空闲」：入队与队列项/版本/前序证据同事务提交，分类错一次
+    /// 就会把无证消息写成可自动出站。新鲜读取也覆盖「手机直接入队、宿主侧尚未
+    /// 被本进程跟踪」的正常路径。
+    async fn enqueue_snapshot_for(
+        &self,
+        key: &TargetKey,
+    ) -> Option<super::super::types::SessionView> {
+        if let Some(view) = self.host.enqueue_snapshot(key) {
+            if view.session_id == key.session_id && view.ready && view.revision.is_some() {
+                return Some(view);
+            }
+        }
+        match self.host.read(key, std::time::Duration::from_secs(2)).await {
+            Ok(bound)
+                if bound.target.session_id == key.session_id
+                    && bound.view.session_id == key.session_id
+                    && bound.view.ready
+                    && bound.view.revision.is_some() =>
+            {
+                Some(bound.view)
+            }
+            _ => None,
+        }
+    }
+
+    /// 入队时的前序分类（`PredecessorEvidence` 的三类 + 不可归因细分）。
+    ///
+    /// - **已证无前序**（`None`）：就绪、当前代际、宿主显式宣告空闲、无未决交互；
+    /// - **已绑定原前序**（`Actual`）：活动工作恰一条且带 `sourceCommandId`；
+    /// - **未知**（`Unknown`）：无可信快照 / 有未决交互 / 活动工作多于一条或缺少
+    ///   归因键。未知必须持久阻塞，等原回合的自然成功或人工核对。
+    fn predecessor_evidence(
+        view: Option<&super::super::types::SessionView>,
+    ) -> PredecessorEvidence {
+        let Some(view) = view else {
+            return PredecessorEvidence::Unknown {
+                reason: "no_trusted_snapshot".into(),
+            };
+        };
+        match &view.control {
+            Some(control) if control.active_works.len() == 1 => {
+                let observations = Self::session_observations(view);
+                match observations
+                    .iter()
+                    .find(|observation| !observation.terminal)
+                {
+                    Some(observation) => PredecessorEvidence::Actual(observation.clone()),
+                    None => PredecessorEvidence::Unknown {
+                        reason: "unattributed_active".into(),
+                    },
+                }
+            }
+            Some(control) if control.active_works.is_empty() && view.pending.is_empty() => {
+                PredecessorEvidence::None
+            }
+            Some(control) if control.active_works.is_empty() => PredecessorEvidence::Unknown {
+                reason: "pending_interaction".into(),
+            },
+            _ => PredecessorEvidence::Unknown {
+                reason: "unattributed_session".into(),
+            },
+        }
     }
     fn session_observations(
         view: &super::super::types::SessionView,
@@ -1636,13 +1677,27 @@ impl ZcodeQueueService {
         // C02：宿主 A 在**首次入队时已在运行**——必须在任何早退之前把前序观察
         // 持久化。否则 flush 在下面的空闲/队列前置直接返回，等 A 结束后到来的
         // 任意 success 都会被误当成放行 B 的证据（旧结果/宿主本地新回合替 A）。
-        self.observe_bound(key, &bound)?;
-        if v.control
-            .as_ref()
-            .is_some_and(|control| control.active_works.is_empty())
-        {
-            self.store.release_unattributed_idle(key)?;
+        //
+        // C-3：idle 不是可归因终态。这里**不再**因 `active_works` 为空就释放
+        // 未归因前序；只有当新鲜视图携带**可归因自然成功**终态（同一代际、
+        // `terminal.revision == view.revision`、`result_type = success`）时，
+        // 才交由 `release_unattributed_on_attributable_success` 放开闸门，
+        // 且必须发生在 `observe_bound` 之前——`observe_previous_turn` 的 success
+        // 分支会先清空 `previous_turn_active`，之后再按可见前序判定就无法归因。
+        if v.ready {
+            if let Some(terminal) = v.execution_terminal.as_ref().filter(|terminal| {
+                v.revision == Some(terminal.revision)
+                    && super::store::is_natural_success(Some(terminal.result_type.as_str()))
+            }) {
+                self.store.release_unattributed_on_attributable_success(
+                    key,
+                    &terminal.input_id,
+                    v.generation,
+                    terminal.revision,
+                )?;
+            }
         }
+        self.observe_bound(key, &bound)?;
         if !v.capabilities.send.enabled
             || !v.pending.is_empty()
             || v.control
@@ -2147,8 +2202,9 @@ mod tests {
             send_failure: Mutex::new(None),
         });
         let gate = Arc::new(ToggleGate(AtomicBool::new(false)));
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
         let svc = Arc::new(ZcodeQueueService::new(
-            SqlLocalQueueStore::new(DeviceStore::memory()),
+            store.clone(),
             fake.clone(),
             gate.clone(),
         ));
@@ -2175,7 +2231,44 @@ mod tests {
         assert_eq!(fake.refresh_calls.load(Ordering::SeqCst), 0);
         gate.0.store(true, Ordering::SeqCst);
         svc.on_connected().await;
-        tokio::time::timeout(Duration::from_secs(1), async {
+        assert_eq!(fake.activate_calls.load(Ordering::SeqCst), 2);
+        // D23：连接激活只恢复订阅，不是前序终态证据。无证入队必须保持待发。
+        let view = store
+            .view(
+                &QueueActor {
+                    device_id: "d".into(),
+                    device_name: "phone".into(),
+                },
+                &TargetKey {
+                    session_id: "session".into(),
+                },
+            )
+            .unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(
+            queued_evidence(&store, "session"),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "激活不得把无证入队提升为可派"
+        );
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "激活本身不得写出任何消息"
+        );
+        // 显式人工核对后才由生产 worker 派发。
+        svc.resume(
+            &QueueActor {
+                device_id: "d".into(),
+                device_name: "phone".into(),
+            },
+            &TargetKey {
+                session_id: "session".into(),
+            },
+            "z03-activation-review",
+            view.version,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if !fake.sent.lock().unwrap().is_empty() {
                     break;
@@ -2184,8 +2277,7 @@ mod tests {
             }
         })
         .await
-        .expect("paired activation must permit dispatch");
-        assert_eq!(fake.activate_calls.load(Ordering::SeqCst), 2);
+        .expect("人工核对后生产 worker 必须派发");
         assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
         svc.shutdown();
     }
@@ -2669,8 +2761,8 @@ mod tests {
                 identity: None,
                 blocked_session: AtomicBool::new(false),
                 read_calls: std::sync::atomic::AtomicUsize::new(0),
-                read_failures: std::sync::atomic::AtomicUsize::new(usize::from(!fail_refresh)),
-                refresh_failures: std::sync::atomic::AtomicUsize::new(usize::from(fail_refresh)),
+                read_failures: std::sync::atomic::AtomicUsize::new(0),
+                refresh_failures: std::sync::atomic::AtomicUsize::new(0),
                 send_failure: Mutex::new(None),
             });
             let svc = Arc::new(ZcodeQueueService::new(
@@ -2696,6 +2788,10 @@ mod tests {
             })
             .await
             .unwrap();
+            fake.read_failures
+                .store(usize::from(!fail_refresh), Ordering::SeqCst);
+            fake.refresh_failures
+                .store(usize::from(fail_refresh), Ordering::SeqCst);
             svc.wake.notified().await;
             svc.start();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -2938,13 +3034,18 @@ mod tests {
         assert!(svc.activation_lock.try_lock().is_err());
         fake.b_release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while fake.sent.lock().unwrap().is_empty() {
+            while fake.a_activations.load(Ordering::SeqCst) < 3
+                || fake.a_bound.load(Ordering::SeqCst) != 2
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("completion must revalidate A after invalidate without another paired event");
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["a"]);
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "入队时无可信快照，重新绑定不得自动发送"
+        );
         assert_eq!(fake.a_activations.load(Ordering::SeqCst), 3);
         assert_eq!(fake.max_active.load(Ordering::SeqCst), 1);
         svc.shutdown();
@@ -3183,13 +3284,18 @@ mod tests {
         );
         fake.release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while fake.sent.lock().unwrap().is_empty() {
+            while fake.a_activations.load(Ordering::SeqCst) < 2
+                || fake.a_bound.load(Ordering::SeqCst) != 2
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("A must reactivate after reconnect without another event");
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["a"]);
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "无证入队不得因重连自动发送"
+        );
         assert_eq!(fake.a_activations.load(Ordering::SeqCst), 2);
         assert_eq!(fake.max_active.load(Ordering::SeqCst), 1);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6447,6 +6553,7 @@ mod tests {
         enqueue_priority_item(&svc, &actor, "B", "B").await;
         let selected = enqueue_priority_item(&svc, &actor, "C", "C").await;
         enqueue_priority_item(&svc, &actor, "D", "D").await;
+        let reads_before_priority = host.inner.read_calls.load(Ordering::SeqCst);
         let result = svc
             .prioritize(&actor, confirm_stop_cmd(&selected, Some("A")))
             .await;
@@ -6457,7 +6564,10 @@ mod tests {
             host.send_calls.load(Ordering::SeqCst)
         );
         assert_eq!(result.err().unwrap().code, codes::NOT_READY);
-        assert_eq!(host.inner.read_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            host.inner.read_calls.load(Ordering::SeqCst) - reads_before_priority,
+            2
+        );
         assert!(host.stop_executions.lock().unwrap().is_empty());
         assert_eq!(host.send_calls.load(Ordering::SeqCst), 0);
         let view = store
@@ -9434,21 +9544,19 @@ mod tests {
             refresh_failures: std::sync::atomic::AtomicUsize::new(0),
             send_failure: Mutex::new(None),
         });
-        let svc = ZcodeQueueService::new(
-            SqlLocalQueueStore::new(DeviceStore::memory()),
-            fake.clone(),
-            Arc::new(Gate),
-        );
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), fake.clone(), Arc::new(Gate));
         let key = TargetKey {
             session_id: "session".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
         };
         for text in ["B", "C"] {
             svc.enqueue(EnqueueCommand {
                 request_id: text.into(),
-                actor: QueueActor {
-                    device_id: "d".into(),
-                    device_name: "phone".into(),
-                },
+                actor: actor.clone(),
                 session_id: "session".into(),
                 workspace_path: "/synthetic".into(),
                 workspace_identity: None,
@@ -9462,17 +9570,34 @@ mod tests {
             .await
             .unwrap();
         }
+        // C-3：忙碌且无 `sourceCommandId` → 不可归因前序，必须持久阻塞。
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["unknown:unattributed_active".to_owned(); 2]
+        );
         svc.flush_one(&key).await.unwrap();
         assert!(fake.sent.lock().unwrap().is_empty());
         assert_eq!(fake.refresh_calls.load(Ordering::SeqCst), 0);
         *fake.busy.lock().unwrap() = false;
-        svc.flush_one(&key).await.unwrap();
-        svc.flush_one(&key).await.unwrap();
-        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        // D23：宿主只是 idle 不是终态证据——未知前序不得因空闲自动放行。
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "idle 不得解除未归因前序"
+        );
         assert!(
             fake.refresh_calls.load(Ordering::SeqCst) > 0,
-            "idle dispatch must refresh target"
+            "idle 时仍会刷新目标（但领取必须被前序证据拒绝）"
         );
+        // 显式人工核对后队首才派发。
+        let reviewed = store.view(&actor, &key).unwrap();
+        svc.resume(&actor, &key, "z03-review-unknown", reviewed.version)
+            .await
+            .unwrap();
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"]);
         let mut view = fake.read(&key, Duration::ZERO).await.unwrap().view;
         view.revision = Some(2);
         view.control
@@ -9525,8 +9650,106 @@ mod tests {
         assert_eq!(*fake.sent.lock().unwrap(), vec!["B", "C"]);
     }
 
+    /// **z03 / C-3**：无可信快照的入队在**同进程**与**重开 SQLite**两条路径上
+    /// 都不得自动出站；证据必须是 `unknown:no_trusted_snapshot`，暂停如实保留。
+    #[tokio::test]
+    async fn z03_enqueue_without_trusted_snapshot_never_dispatches_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z03-no-snapshot.sqlite");
+        let open = || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::database::schema::init(&conn);
+            crate::database::migration::migrate(&conn).unwrap();
+            SqlLocalQueueStore::new(DeviceStore::Owned(Arc::new(Mutex::new(conn))))
+        };
+        let fake = d23_fake();
+        // 未绑定：入队既没有已发布视图，也读不到新鲜视图。
+        fake.bound.store(false, Ordering::SeqCst);
+        let host = D23TurnHost::new(fake.clone());
+        let key = TargetKey {
+            session_id: "z03-no-snapshot".into(),
+        };
+        let actor = QueueActor {
+            device_id: "d".into(),
+            device_name: "phone".into(),
+        };
+        let store = open();
+        {
+            let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+            enqueue_text(&svc, &key, "B").await;
+        }
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "无可信快照必须持久为未知，不得与已证空闲共用标记"
+        );
+        let view = store.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+
+        // 同进程：宿主变可用、显式空闲后仍不得自动出站（纯 idle 不是终态证据）。
+        fake.bound.store(true, Ordering::SeqCst);
+        host.set_turn(vec![], 1);
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        for _ in 0..3 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "无证入队即使宿主空闲也不得出站"
+        );
+
+        // 重启（同一 DB 重开 + 新 service + recover）：证据与暂停原样，零出站。
+        let reopened = open();
+        let restarted = ZcodeQueueService::new(reopened.clone(), host, Arc::new(Gate));
+        restarted.recover().await.unwrap();
+        for _ in 0..3 {
+            restarted.flush_one(&key).await.unwrap();
+        }
+        assert!(
+            fake.sent.lock().unwrap().is_empty(),
+            "重启后无证入队仍零出站"
+        );
+        assert_eq!(
+            queued_evidence(&reopened, &key.session_id),
+            vec!["unknown:no_trusted_snapshot".to_owned()],
+            "重启不得改写持久证据"
+        );
+        let view = reopened.view(&actor, &key).unwrap();
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("previous_turn_unknown"));
+    }
+
+    /// **z03**：已证空闲入队写 `none` 且只派队首一条；第二条等队首回合结束。
+    #[tokio::test]
+    async fn z03_proven_idle_enqueue_dispatches_one_fifo_head() {
+        let fake = d23_fake();
+        let host = D23TurnHost::new(fake.clone());
+        let store = SqlLocalQueueStore::new(DeviceStore::memory());
+        let svc = ZcodeQueueService::new(store.clone(), host.clone(), Arc::new(Gate));
+        let key = TargetKey {
+            session_id: "z03-proven-idle".into(),
+        };
+        enqueue_text(&svc, &key, "B").await;
+        enqueue_text(&svc, &key, "C").await;
+        assert_eq!(
+            queued_evidence(&store, &key.session_id),
+            vec!["none".to_owned(); 2],
+            "已证空闲入队必须持久为可放行的 none"
+        );
+        svc.flush_one(&key).await.unwrap();
+        assert_eq!(*fake.sent.lock().unwrap(), vec!["B"], "只派队首一条");
+        for _ in 0..2 {
+            svc.flush_one(&key).await.unwrap();
+        }
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            vec!["B"],
+            "队首回合未结束，C 不得超车"
+        );
+    }
+
     // ==== D23（T13-Z）：A→B→C 顺序向量、插队边界与迟到回执 ====
-    //
     // 本组用例只经服务层公开路径驱动（`flush_one`/`prioritize`/`recover`），
     // 断言的是**实际出站正文序列**与账本状态，不把「行消失」当成功证据。
     // 宿主能力/回合终态由 `D23TurnHost` 脚本化：真实 ZCode 宿主的可确认自然终态
@@ -9765,6 +9988,21 @@ mod tests {
             .filter(|item| item.state == QueueItemState::Queued)
             .map(|item| item.text_preview.clone())
             .collect()
+    }
+
+    /// 队列项持久前序证据（按 seq 顺序；只读生产列，不经过任何 service 状态）。
+    fn queued_evidence(store: &SqlLocalQueueStore, session_id: &str) -> Vec<String> {
+        store.with_test_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT coalesce(predecessor_evidence,'<null>') FROM zcode_send_queue WHERE session_id=?1 AND state='queued' ORDER BY seq")
+                .unwrap();
+            let rows = stmt
+                .query_map([session_id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        })
     }
 
     /// D23 测试宿主：在 `Fake` 的数据面上脚本化 control / 回合终态 / 能力，并把

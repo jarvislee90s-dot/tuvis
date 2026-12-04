@@ -14,6 +14,9 @@ import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import ArchiveDetail from "./ArchiveDetail";
 import type { WidthTier } from "./workspace-layout";
 
+/** I6：批量清空的显式作用域令牌（后端 `agent_type` 必填；`all` 表示「全部工具归档」）。 */
+const ARCHIVE_SCOPE_ALL = "all";
+
 type Days = 1 | 3 | 7;
 
 /** 空态文案：无筛选时按当前天数给扩窗引导（7 天已到顶 → 暂无）；有筛选残留
@@ -139,7 +142,12 @@ export default function ArchiveBoard({
               if (!window.confirm(i18n.t("mobile.archive.clearConfirm"))) return;
               if (!isPairingEpochCurrent(epochAtStart)) return;
               setManageError(false);
-              deleteArchivedSession(undefined, expectedHostId)
+              // I6：批量清空必须带作用域声明（后端对缺字段一律 400 identity_required，
+              // 旧客户端不再能只凭 session 目标清库）。此处的作用域就是「全部工具归档」，
+              // 用显式令牌 `all` 表达，而不是伪造某个具体工具名。
+              deleteArchivedSession(undefined, expectedHostId, {
+                agentType: ARCHIVE_SCOPE_ALL,
+              })
                 .then(() => {
                   if (!isPairingEpochCurrent(epochAtStart)) return;
                   void load(days, epochAtStart);

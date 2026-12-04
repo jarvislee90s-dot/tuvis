@@ -146,6 +146,12 @@ const DEVICE_REVOKED_REASON: &str = "device_revoked";
 const BARRIER_OUTSTANDING_REASON: &str = "barrier_outstanding";
 /// 终审 F4 + Gate C #4 理由码：写边界守卫的撤销标记**读取失败**（DB 故障）——
 /// 与 [`MANUAL_RESUME_REVOKED_REASON`]（撤销确实发生）区分，避免排障误读。
+///
+/// **这是分类表达，不是行为契约**：它与 `manual_resume_revoked` 在路由侧**同处置**
+/// （都落 S4 撤销臂 → `finish_manual_resume_unknown`），差异只在回执 reason_code
+/// 与日志可读性；把它换成 `manual_resume_revoked` 后用户可见行为不变（审查确认
+/// 「变异后仍绿」）。因此不把它当独立契约逐项测——只在需要区分排障语义的
+/// 边界（写守卫读失败）断言该码，其余路径按共同处置行为测。
 pub const WRITE_GUARD_READ_FAILED_REASON: &str = "write_guard_read_failed";
 
 /// S3 理由码（截止原因枚举的机器词，消费方 S4/S5/R1 只认这里的单一出处）：
@@ -1543,6 +1549,38 @@ impl CodexControlRouter {
         action_id: &str,
     ) -> bool {
         self.clear_active_observed(key, owner, action_id)
+    }
+
+    /// C03（同一 Hub 运行期恢复）：超龄清扫**之前**的簿记快照——`(key, action,
+    /// owner)`。恢复事务提交后只按这份**恢复前**身份解除旧占位：迟到恢复结果
+    /// 不得清新登记的 owner，也不在解除时重新认领「当前 owner」。
+    pub(crate) fn turn_limit_snapshot_all(&self) -> Vec<(ThreadKey, String, TurnOwner)> {
+        let turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns
+            .iter()
+            .map(|(key, turn)| (key.clone(), turn.action_id.clone(), turn.owner))
+            .collect()
+    }
+
+    /// C03：凭**已提交的持久零写恢复事务**解除恢复前观察到的旧占位。
+    ///
+    /// 调用纪律：
+    /// * 只有 `mark_stale_reserved_unknown_conn` 明确返回「零写恢复事务已提交」
+    ///   （`StaleReservedSweep::restored`）才可调用——账本上单纯看到 `queued`
+    ///   不构成解除依据；
+    /// * `observed_owner` 必须取自事务**之前**的 [`Self::turn_limit_snapshot_all`]；
+    ///   本函数不重新观察当前 owner（防迟到结果清新占位）；
+    /// * 身份不匹配（action/owner 已换代）或无快照 → 不解除，返回 false。
+    pub(crate) fn release_recovered_zero_write(
+        &self,
+        key: &ThreadKey,
+        action_id: &str,
+        observed_owner: Option<&TurnOwner>,
+    ) -> bool {
+        matches!(
+            observed_owner,
+            Some(owner) if book::forget_if(&self.active_turns, key, owner, action_id)
+        )
     }
 
     /// Task4（orphan book 对账候选源）：当前在册限制的**只读快照**——原子携带
@@ -4255,12 +4293,41 @@ impl CodexControlRouter {
                         boundary.cancel();
                         match boundary.wait_sealed(tokio::time::Instant::now() + std::time::Duration::from_secs(1)).await {
                             crate::services::codex_desktop_ipc::types::RelaySealOutcome::NotSent => {
-                                DispatchOutcome {
-                                    delivery: Delivery::NotSent,
-                                    envelope_id: None,
-                                    turn_id: None,
-                                    reason_code: boundary.not_sent_reason(),
-                                    revision: None,
+                                let reason = boundary.not_sent_reason();
+                                // C03 延伸（wrap 超时分支的撤销同码语义）：本分支拿不到
+                                // send_fut 的 outcome（它已到期被丢弃），但 boundary 的
+                                // NotSent 是**独立证据**（first-decision-wins，只有真正
+                                // 零写的路径才会封它）。撤销类封口必须保持 Unknown：
+                                // * 人工继续事务已把旧行定格 Unknown 并建立后继；若这里
+                                //   构造 NotSent，settle 的「撤销零写落账」臂会走
+                                //   `store.finish`（reserved CAS 必败）→ 回执退化为
+                                //   `finish_persist_failed`（用户看到「落账失败」而不是
+                                //   「已撤销·待核对」）。保持 Unknown 才能落到 settle 的
+                                //   S4 撤销臂（`finish_manual_resume_unknown`，n=0 幂等）。
+                                //   撤销已建后继，旧动作再被任何路径重发都是重复发送。
+                                // * `write_guard_read_failed` 一并纳入：settle 的 C03
+                                //   转换臂（`automatic && UnknownDelivery && 该码`）先把它
+                                //   改回 NotSent，**继续落入** settle inner 的「先持久零写
+                                //   证据再原位回队」路径（不 return）——回队能力不丢失，
+                                //   与 adapter 否决路径同一分类，故两侧共用同一判据。
+                                // 判据集合必须与 [`seal_dispatch_outcome`] 的同码集合一致
+                                // （见 [`is_revoke_seal_reason`]）。
+                                if is_revoke_seal_reason(reason.as_deref()) {
+                                    DispatchOutcome {
+                                        delivery: Delivery::UnknownDelivery,
+                                        envelope_id: None,
+                                        turn_id: None,
+                                        reason_code: reason,
+                                        revision: None,
+                                    }
+                                } else {
+                                    DispatchOutcome {
+                                        delivery: Delivery::NotSent,
+                                        envelope_id: None,
+                                        turn_id: None,
+                                        reason_code: reason,
+                                        revision: None,
+                                    }
                                 }
                             }
                             _ => DispatchOutcome {
@@ -4405,8 +4472,8 @@ impl CodexControlRouter {
             )),
             SettleOutcome::RequeueFailed => HeadOutcome::DbBlocked,
             SettleOutcome::PersistFailed => {
-                // R9.3：终态持久化失败——不对外虚称完成，保持 reserved（下次
-                // recover 成 unknown），顺序限制**不释放**
+                // R9.3：终态持久化失败不虚称完成，顺序限制不释放。行可能仍为
+                // reserved，也可能缺失或处于冲突状态；下方日志的状态描述并非证明。
                 log::error!(
                     "codex_control: 落账失败（保持 reserved）action={}",
                     head.ctx.action_id
@@ -4446,13 +4513,40 @@ async fn seal_dispatch_outcome(
             .await;
     }
     match seal {
-        RelaySealOutcome::NotSent => DispatchOutcome {
-            delivery: Delivery::NotSent,
-            envelope_id: None,
-            turn_id: None,
-            reason_code: boundary.not_sent_reason(),
-            revision: outcome.revision,
-        },
+        RelaySealOutcome::NotSent => {
+            // 撤销类封口的语义判据（C03 延伸）：两条来源都会产生同码——
+            // ① adapter 层否决发生在 FrameCmd 构造之前（`RejectRevoked` /
+            //   `RejectGuardReadFailed`），此刻 RPC 回执已带着写前守卫的原因返回
+            //   （`outcome.reason_code` 同码），封口只是补上「边界确证零写」的证据；
+            // ② writer 侧的首写前放弃点（`connection` 的写右判定 `RejectRevoked` /
+            //   `RejectGuardReadFailed`、claim 的 `LostToRevoke` 等）同样以撤销码
+            //   封 `seal_not_sent`，此时回执码与封存码同码但 `outcome` 可能来自
+            //   RPC 超时等路径——只要两侧同码，语义仍是「确证零写的撤销类拒绝」。
+            // 若在这里改写 `Delivery::NotSent`：
+            // * `manual_resume_revoked` 保持 Unknown 以进入 S4 撤销臂；异码
+            //   封口及 writer 直返的 NotSent 则由撤销零写臂处理。后者在行已被
+            //   人工继续事务定格为 Unknown 时采用账本回执，不伪报落账失败。
+            // * `write_guard_read_failed` 由 settle 的 C03 转换臂按「确证零写」
+            //   决定回队（DB 读故障的保守拒绝，非人工撤销）——分类权留在 settle
+            //   单点，边界层不越权替它把语义定死。
+            // 判据要求**两侧同码**（outcome 已带该码 ∧ 边界封存同码，集合见
+            // [`is_revoke_seal_reason`]）：writer 侧封口后改写 NotSent 的既有路径
+            //（rpc_timeout 收尾等）语义不变。
+            // 其余 NotSent 封口（front_budget_exhausted / disconnected / owner_invalid
+            // 等）仍是可重试的明确零投递，照旧落 NotSent。
+            let reason = boundary.not_sent_reason();
+            let revoke_class = is_revoke_seal_reason(outcome.reason_code.as_deref());
+            if revoke_class && reason == outcome.reason_code {
+                return outcome;
+            }
+            DispatchOutcome {
+                delivery: Delivery::NotSent,
+                envelope_id: None,
+                turn_id: None,
+                reason_code: reason,
+                revision: outcome.revision,
+            }
+        }
         RelaySealOutcome::PossiblyWritten => {
             outcome.delivery = Delivery::UnknownDelivery;
             outcome
@@ -4465,6 +4559,23 @@ fn wrap_instant(deadline: &Deadline) -> Option<tokio::time::Instant> {
     deadline
         .remaining()
         .map(|remaining| tokio::time::Instant::now() + remaining)
+}
+
+/// C03 延伸：撤销类封口的原因码集合（**单点**——`seal_dispatch_outcome` 的
+/// 「两侧同码」判据与派发任务 `wrap.within(send_fut)` 超时分支的「边界独立证据」
+/// 判据共用本函数，避免两处集合漂移）。
+///
+/// * `manual_resume_revoked`：两侧同码时保持 `UnknownDelivery`，由 S4 撤销臂
+///   收尾；异码封口或 writer 带边界直返可能产生 `NotSent`，由撤销零写臂收尾，
+///   已定格 Unknown 时采用账本回执。
+/// * `write_guard_read_failed`：同属确证零写，但 settle 会先转回 `NotSent` 再走
+///   「持久零写证据 + 原位回队」——回队能力不丢，故与撤销码同集合。
+fn is_revoke_seal_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(crate::services::codex_control::MANUAL_RESUME_REVOKED_REASON)
+            | Some(crate::services::codex_control::WRITE_GUARD_READ_FAILED_REASON)
+    )
 }
 
 /// S3：派发任务的终态落账 + Turn 簿记（唯一写点；前台等待者取消/到期/进程内 future
@@ -4489,6 +4600,20 @@ fn settle_dispatch_outcome(
     automatic: bool,
 ) -> SettleOutcome {
     // 撤销已生效的原动作不能再次排队；零写回执作为终态持久化。
+    //
+    // 三种收尾来源：① 外层 wrap 超时的撤销封口由上游规范为 UnknownDelivery，
+    // 走 S4，不直接进入本臂；② RPC 软超时与撤销封口异码时合成
+    // NotSent + manual_resume_revoked，进入本臂（本轮红绿正例）；③ writer 的
+    // RejectRevoked 或 LostToRevoke 带写边界时直返同码 NotSent，进入本臂。
+    //
+    // 收尾语义：旧行**仍为 Reserved** → `store.finish` 把 reserved→rejected，
+    // 零写事实如实终态化（撤销已建后继，原动作绝不能再排队/重发）。但人工继续
+    // 事务可能**已先把同一行定格为 Unknown**（reserved→unknown；结果不确定事实
+    // 保持、不置屏障）——此时 `finish` 的 reserved CAS 必败，那**不是落账失败**
+    // 而是幂等已达成（与 S4 撤销臂 `finish_manual_resume_unknown` 的「n=0 =
+    // 事务已定格」同一语义）。识别该事实后采用其定格回执、清掉本次派发占位，
+    // 按 `SettleOutcome::Persisted` 收尾——绝不退化为 `finish_persist_failed`
+    //（用户可见：已撤销·待核对，而不是「落账失败」）。
     if automatic
         && receipt.delivery == Delivery::NotSent
         && receipt.reason_code.as_deref() == Some(MANUAL_RESUME_REVOKED_REASON)
@@ -4500,11 +4625,27 @@ fn settle_dispatch_outcome(
             }
             Err(_) if keep_dispatch_acceptance(store, receipt) => SettleOutcome::Persisted,
             Err(error) => {
-                log::error!(
-                    "codex_control: 撤销零写落账失败 action={} err={error}",
-                    head.ctx.action_id
-                );
-                SettleOutcome::PersistFailed
+                // 幂等收尾：动作已被人工继续事务定格为 Unknown（或任何等价终态
+                // 的 Unknown 定格）——本次零写占位不再需要写库。
+                match store.get_for_device_unisolated(&head.ctx.action_id) {
+                    Some(view) if view.state == ActionState::Unknown => {
+                        book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
+                        match view.receipt {
+                            // 回执以账本定格事实为准（撤销语义 + 结果不确定）。
+                            Some(finalized) => *receipt = finalized,
+                            // 防御形态（Unknown 无回执）：不虚称 NotSent 零投递。
+                            None => receipt.delivery = Delivery::UnknownDelivery,
+                        }
+                        SettleOutcome::Persisted
+                    }
+                    _ => {
+                        log::error!(
+                            "codex_control: 撤销零写落账失败 action={} err={error}",
+                            head.ctx.action_id
+                        );
+                        SettleOutcome::PersistFailed
+                    }
+                }
             }
         };
     }
@@ -4527,12 +4668,40 @@ fn settle_dispatch_outcome(
             Some(MANUAL_RESUME_REVOKED_REASON) | Some(WRITE_GUARD_READ_FAILED_REASON)
         )
     {
-        book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
+        // C03（S4 撤销臂的 owner/落账顺序）：**先落账，后解除占位**。
+        // * 成功提交（Ok(true)）或已核实的持久定格（Ok(false) 且账本为 Unknown）
+        //   才 `forget_if`——落账 UPDATE 失败时原占位必须保留，后继不得越过仍在
+        //   Reserved 的队首；
+        // * Ok(false) 不能只凭「CAS 未命中」就当已定格：必须核实账本状态；
+        // * 解除一律携带本次派发的登记身份（owner），不重新认领当前 owner。
         match store.finish_manual_resume_unknown(receipt) {
-            Ok(_) => SettleOutcome::Persisted,
+            Ok(true) => {
+                book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
+                SettleOutcome::Persisted
+            }
+            Ok(false) => match store.get_for_device_unisolated(&head.ctx.action_id) {
+                Some(view) if view.state == ActionState::Unknown => {
+                    // 幂等收尾：人工继续事务已把同一行定格为 Unknown——采用账本
+                    // 定格回执（结果不确定事实保持），再解除本次占位。
+                    book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
+                    match view.receipt {
+                        Some(finalized) => *receipt = finalized,
+                        None => receipt.delivery = Delivery::UnknownDelivery,
+                    }
+                    SettleOutcome::Persisted
+                }
+                _ => {
+                    log::error!(
+                        "codex_control: 撤销臂 CAS 未命中且未核实到持久定格（保留占位）action={}",
+                        head.ctx.action_id
+                    );
+                    SettleOutcome::PersistFailed
+                }
+            },
             Err(e) => {
+                // 落账失败：占位保留（后继不得越过仍未决的队首）。
                 log::error!(
-                    "codex_control: 撤销臂落账失败 action={} err={e}",
+                    "codex_control: 撤销臂落账失败（保留占位）action={} err={e}",
                     head.ctx.action_id
                 );
                 SettleOutcome::PersistFailed
@@ -4558,6 +4727,21 @@ fn settle_dispatch_outcome_inner(
         Delivery::NotSent
             if automatic || receipt.reason_code.as_deref() == Some(BUSY_BEFORE_WRITE_REASON) =>
         {
+            // C03：**先持久化零写证据**，再做回队持久事务。回队 UPDATE 单独失败
+            //（DB 故障/进程退出）时，行仍为 reserved 且带冻结原文 + 零写证据——
+            // 重启恢复（或运行期清扫）凭这份证据把原动作按原 seq 恢复为待发，
+            // 绝不靠内存里的「已证明零写」猜。证据写入失败不阻止尝试回队（回队
+            // 事务本身是更强的持久事实）；两者都失败则保持 reserved 阻塞后继。
+            let zero_reason = receipt
+                .reason_code
+                .as_deref()
+                .unwrap_or("zero_write_proven");
+            if let Err(e) = store.mark_zero_write(&head.ctx.action_id, zero_reason) {
+                log::warn!(
+                    "codex_control: 零写证据持久化失败（仍尝试回队）action={} err={e}",
+                    head.ctx.action_id
+                );
+            }
             // 持久回队失败时保留本次 owner，不能让后续项越过仍在 Reserved 的队首。
             // 旧行（NULL）在 dispatch_head 已按升级前语义组装为签名 wire——
             // 回队时把标志钉成具体值，避免下次再组装（双签名）。
@@ -4568,9 +4752,29 @@ fn settle_dispatch_outcome_inner(
                     SettleOutcome::RequeuedBusy
                 }
                 Ok(false) => {
-                    book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
-                    // CAS 失败（并发撤回/已离开 reserved）：保持既有终态，不重投
-                    SettleOutcome::BusyRequeueLost
+                    // CAS 未命中：**先核实持久状态**再决定是否解除占位。账本已
+                    // 离开 reserved（并发撤回/已终态/已被恢复事务回队）→ 本次派发
+                    // 的占位已无阻塞意义，按既有「回队竞争失败」收尾；账本仍
+                    // reserved / 行缺失 / 读失败 → 保留原占位（仍是有零写证据但
+                    // 回队未生效的队首，后继不得越过）。
+                    match ledger_left_reserved(store, &head.ctx.action_id) {
+                        Some(_) => {
+                            book::forget_if(book, &head.ctx.key, owner, &head.ctx.action_id);
+                            SettleOutcome::BusyRequeueLost
+                        }
+                        None => {
+                            log::error!(
+                                "codex_control: 回队 CAS 未命中但账本仍 reserved/不可读（保留占位）action={}",
+                                head.ctx.action_id
+                            );
+                            // 回队确未生效（0 行且账本仍 reserved/不可读）＝与回队
+                            // DB 失败同义：保持原占位、不重投、不推进后继，交给后续
+                            // 生产 tick 的超龄零写恢复（或重启恢复）处理。调用方把
+                            // `RequeueFailed` 映射为 `HeadOutcome::DbBlocked`（flush
+                            // 直接停住；手动路径只回零写 store_error），不虚报终态。
+                            SettleOutcome::RequeueFailed
+                        }
+                    }
                 }
                 Err(e) => {
                     log::error!(
@@ -4640,6 +4844,15 @@ fn settle_dispatch_outcome_inner(
             SettleOutcome::Persisted
         }
     }
+}
+
+/// C03：CAS 未命中时的「清占位」前置核实——返回账本状态仅当它已**离开
+/// reserved**；行缺失 / 读失败 / 仍 reserved 一律 `None`（保守保留占位）。
+fn ledger_left_reserved(store: &ActionStore, action_id: &str) -> Option<ActionState> {
+    store
+        .action_terminal_state(action_id)
+        .map(|(state, _)| state)
+        .filter(|state| *state != ActionState::Reserved)
 }
 
 /// 原派发收尾输给主动核对时沿用已确认事实。不再操作 owner 或屏障。
@@ -4784,6 +4997,73 @@ mod priority_owner_tests {
         assert!(boundary.is_cancelled());
     }
 
+    #[tokio::test]
+    async fn writer_reject_revoked_with_boundary_returns_not_sent() {
+        use crate::services::codex_desktop_ipc::{
+            codec, connection, profile, types::RelayWriteBoundary,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let conn = connection::spawn(
+            Box::new(client),
+            profile::profile_for("macos", "26.1013.31256").unwrap(),
+            1,
+        );
+        let mut decoder = codec::FrameDecoder::default();
+        let mut bytes = [0; 4096];
+        let init = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let n = peer.read(&mut bytes).await.unwrap();
+                assert!(n > 0);
+                if let Some(frame) = decoder.push(&bytes[..n]).unwrap().into_iter().next() {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("initialize 帧必须到达");
+        let response = serde_json::json!({"type":"response","requestId":init["requestId"],"resultType":"success","method":"initialize","handledByClientId":"owner","result":{"clientId":"owner"}});
+        peer.write_all(&codec::encode_frame(&response).unwrap())
+            .await
+            .unwrap();
+        conn.set_write_right_check(Some(Arc::new(|_, _| WriteGuardVerdict::RejectRevoked)));
+        let boundary = RelayWriteBoundary::new();
+        let req = connection::RpcRequest {
+            method: "start-turn".into(),
+            params: serde_json::json!({}),
+            version: None,
+            target: None,
+            mutating: true,
+            validity: None,
+            source_client_id: None,
+            timeout_ms: None,
+            action_id: Some("writer-revoked".into()),
+            compat_licensed: false,
+            pre_dispatch_turns: Default::default(),
+            deadline: None,
+            interaction_recheck: None,
+            async_write_recheck: None,
+            wire_text: None,
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            conn.request_with_admission(req, None, None, Some(boundary.clone())),
+        )
+        .await
+        .expect("writer 必须返回");
+        assert_eq!(outcome.delivery, Delivery::NotSent);
+        assert_eq!(
+            outcome.reason_code.as_deref(),
+            Some(MANUAL_RESUME_REVOKED_REASON)
+        );
+        assert_eq!(
+            boundary.not_sent_reason().as_deref(),
+            Some(MANUAL_RESUME_REVOKED_REASON)
+        );
+        conn.shutdown().await;
+    }
+
     struct UnusedDispatch;
 
     impl DesktopDispatch for UnusedDispatch {
@@ -4860,6 +5140,644 @@ mod priority_owner_tests {
         );
         drop(new);
         assert!(!router.priority_intents.lock().unwrap().contains_key(&key));
+    }
+
+    /// 假体派发 future 的返回形态（对应生产上三条真实入口）。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SealedReturn {
+        /// 封口后挂起 → 外层 `wrap.within` 到期收尾（wrap 超时入口）。
+        Pending,
+        /// 封口后立刻返回 `UnknownDelivery + timeout`：connector 的 RPC 软超时回执，
+        /// 与边界封存码**不同码**（正常返回分支的改写路径）。
+        UnknownTimeout,
+        /// 封口后返回 `UnknownDelivery + 撤销码`（与边界同码 → `seal_dispatch_outcome`
+        /// 原样保留 Unknown，进入 S4 撤销臂）。
+        UnknownRevoke,
+        /// 封口后立刻返回 `NotSent + 撤销码`：writer 的 `RejectRevoked` /
+        /// `LostToRevoke` 携带写边界时走 `RpcOutcome::not_sent` 的原样映射。
+        NotSent,
+        /// 直返撤销零写，并单独阻断终态更新。
+        NotSentFinishFailure,
+        /// 直返零写，并让回队 UPDATE **静默未命中**（`RAISE(IGNORE)`）——行仍
+        /// reserved 但 `requeue_after_busy` 返回 `Ok(false)`。
+        NotSentSilentRequeueMiss,
+    }
+
+    struct SealedPendingDispatch {
+        store: Arc<ActionStore>,
+        reason: &'static str,
+        entered: Arc<tokio::sync::Notify>,
+        ret: SealedReturn,
+        /// true = 先模拟人工继续事务把旧行定格为 Unknown（撤销已生效的常态）；
+        /// false = 旧行仍 Reserved（撤销标记在场但人工继续事务尚未定格）。
+        pre_finalize: bool,
+    }
+
+    impl LeasedDispatch for SealedPendingDispatch {
+        fn send_text_ordinary(
+            &self,
+            _: &ThreadKey,
+            action_id: &str,
+            _: &str,
+            _: &str,
+            _: Deadline,
+            context: LeasedSendContext,
+        ) -> BoxDispatchFut {
+            if self.pre_finalize && self.reason == MANUAL_RESUME_REVOKED_REASON {
+                // 预置人工继续事务的定格事实：旧行 reserved→unknown。
+                let mut receipt = unknown_receipt(action_id);
+                receipt.reason_code = Some(self.reason.into());
+                assert!(self.store.finish_manual_resume_unknown(&receipt).unwrap());
+                // 独立断言（不依赖上面 CAS 的返回值）：此刻旧行必须**已是**
+                // Unknown——删掉上面的预置步骤后，依赖「CAS reserved 必败」
+                // 的用例会立刻变红，夹具不会退化成「行仍 reserved」的假场景。
+                assert_eq!(
+                    self.store
+                        .get_for_device_unisolated(action_id)
+                        .unwrap()
+                        .state,
+                    ActionState::Unknown,
+                    "前置：人工继续事务必须已把旧行定格为 Unknown"
+                );
+            }
+            context
+                .relay_write_boundary
+                .expect("自动接力须携带写边界")
+                .seal_not_sent(self.reason);
+            self.entered.notify_one();
+            match self.ret {
+                SealedReturn::Pending => Box::pin(std::future::pending()),
+                SealedReturn::UnknownTimeout => {
+                    let reason = crate::services::codex_desktop_ipc::connection::RPC_TIMEOUT_REASON;
+                    Box::pin(async move {
+                        DispatchOutcome {
+                            delivery: Delivery::UnknownDelivery,
+                            envelope_id: None,
+                            turn_id: None,
+                            reason_code: Some(reason.to_string()),
+                            revision: None,
+                        }
+                    })
+                }
+                SealedReturn::UnknownRevoke => {
+                    let reason = self.reason;
+                    Box::pin(async move {
+                        DispatchOutcome {
+                            delivery: Delivery::UnknownDelivery,
+                            envelope_id: None,
+                            turn_id: None,
+                            reason_code: Some(reason.to_string()),
+                            revision: None,
+                        }
+                    })
+                }
+                SealedReturn::NotSent
+                | SealedReturn::NotSentFinishFailure
+                | SealedReturn::NotSentSilentRequeueMiss => {
+                    let reason = self.reason;
+                    Box::pin(async move {
+                        DispatchOutcome {
+                            delivery: Delivery::NotSent,
+                            envelope_id: None,
+                            turn_id: None,
+                            reason_code: Some(reason.to_string()),
+                            revision: None,
+                        }
+                    })
+                }
+            }
+        }
+
+        fn answer_async_ordinary(
+            &self,
+            _: &ThreadKey,
+            _: &str,
+            _: &crate::services::codex_desktop_ipc::async_question::AsyncAnswerCommand,
+            _: &str,
+            _: Deadline,
+            _: LeasedAnswerContext,
+        ) -> BoxDispatchFut {
+            panic!("测试只派发文本")
+        }
+    }
+
+    async fn sealed_timeout_case(
+        reason: &'static str,
+    ) -> (Option<RouterOutcome>, Arc<ActionStore>) {
+        let (out, store, _devices) = sealed_pending_case(reason, SealedReturn::Pending, true).await;
+        (out, store)
+    }
+
+    /// 共用夹具：登记一条自动接力动作，进入租约派发假体后按需推动虚拟时钟。
+    /// `ret` = 假体返回形态（wrap 挂起 / RPC 软超时 / writer 直回 NotSent）；
+    /// `pre_finalize` = 假体先模拟人工继续事务把旧行定格为 Unknown。
+    async fn sealed_pending_case(
+        reason: &'static str,
+        ret: SealedReturn,
+        pre_finalize: bool,
+    ) -> (Option<RouterOutcome>, Arc<ActionStore>, DeviceStore) {
+        let (out, store, devices, _) =
+            sealed_pending_case_with(reason, ret, pre_finalize, false).await;
+        (out, store, devices)
+    }
+
+    /// 同上，额外 `fail_requeue`：在动作行上装一枚 trigger，令
+    /// `reserved→queued` 的回队 UPDATE 单独失败（其余写路径不受影响）——
+    /// 用来观察 C03「先持久零写证据、再回队」在回队事务失败时的证据留存。
+    /// 返回共享同一库的 [`DeviceStore`]，供测试直读证据列 / 移除 trigger。
+    async fn sealed_pending_case_with(
+        reason: &'static str,
+        ret: SealedReturn,
+        pre_finalize: bool,
+        fail_requeue: bool,
+    ) -> (
+        Option<RouterOutcome>,
+        Arc<ActionStore>,
+        DeviceStore,
+        TurnBook,
+    ) {
+        let devices = DeviceStore::memory();
+        devices.with(|conn| {
+            crate::remote::pairing::persist_device(
+                conn,
+                &crate::remote::pairing::NewDevice {
+                    id: "dev-1".into(),
+                    name: "dev".into(),
+                    ua: "test".into(),
+                    origin_ip: "127.0.0.1".into(),
+                    via: "lan".into(),
+                    paired_at: chrono::Utc::now().timestamp_millis(),
+                },
+            )
+            .unwrap();
+        });
+        // 与 store 共享同一连接（Owned 形态共享 Arc<Mutex<Connection>>）。
+        let probe = devices.clone();
+        let store = Arc::new(ActionStore::new(devices.clone()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let leased = Arc::new(SealedPendingDispatch {
+            store: store.clone(),
+            reason,
+            entered: entered.clone(),
+            ret,
+            pre_finalize,
+        });
+        let router = Arc::new(CodexControlRouter::with_leased_dispatch(
+            store.clone(),
+            Arc::new(UnusedDispatch),
+            Some(leased),
+        ));
+        router.set_wrap_up_ms(100);
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "timeout-thread".into(),
+        };
+        let ctx = ActionContext {
+            action_id: "timeout-action".into(),
+            device_id: "dev-1".into(),
+            device_name: "dev".into(),
+            kind: ActionKind::Send,
+            key: key.clone(),
+        };
+        let hash = payload_hash(
+            ActionKind::Send,
+            &key,
+            None,
+            None,
+            &ActionPayload::Text("文本".into()),
+        );
+        store
+            .register(&ctx, ActionKind::Send, None, None, &hash, Some("文本"))
+            .unwrap();
+        if fail_requeue {
+            // 回队 UPDATE 单独失败：只拦 reserved→queued，不波及证据写入与
+            // reserve/finish 等其它路径。
+            probe
+                .with(|conn| {
+                    conn.execute(
+                        "CREATE TRIGGER fail_requeue BEFORE UPDATE ON codex_actions \
+                     WHEN OLD.state = 'reserved' AND NEW.state = 'queued' \
+                     BEGIN SELECT RAISE(ABORT, 'requeue blocked by test trigger'); END",
+                        [],
+                    )
+                })
+                .expect("安装回队失败 trigger");
+        }
+        if ret == SealedReturn::NotSentFinishFailure {
+            probe
+                .with(|conn| {
+                    conn.execute(
+                        "CREATE TRIGGER fail_finish BEFORE UPDATE ON codex_actions \
+                 WHEN OLD.state = 'reserved' AND NEW.state = 'rejected' \
+                 BEGIN SELECT RAISE(ABORT, 'finish blocked by test trigger'); END",
+                        [],
+                    )
+                })
+                .expect("安装终态更新失败 trigger");
+        }
+        if ret == SealedReturn::UnknownRevoke {
+            // S4 撤销臂的定格 UPDATE（reserved→unknown）单独失败：只拦这一条。
+            probe
+                .with(|conn| {
+                    conn.execute(
+                        "CREATE TRIGGER fail_manual_resume_unknown BEFORE UPDATE ON codex_actions \
+                 WHEN OLD.state = 'reserved' AND NEW.state = 'unknown' \
+                 BEGIN SELECT RAISE(ABORT, 'manual resume unknown blocked by test trigger'); END",
+                        [],
+                    )
+                })
+                .expect("安装撤销定格失败 trigger");
+        }
+        if ret == SealedReturn::NotSentSilentRequeueMiss {
+            // 回队 UPDATE 静默未命中（RAISE(IGNORE)）：行仍 reserved，但
+            // `requeue_after_busy` 以 0 行更新返回 Ok(false)。
+            probe
+                .with(|conn| {
+                    conn.execute(
+                        "CREATE TRIGGER silent_requeue_miss BEFORE UPDATE ON codex_actions \
+                 WHEN OLD.action_id = 'timeout-action' AND OLD.state = 'reserved' \
+                      AND NEW.state = 'queued' \
+                 BEGIN SELECT RAISE(IGNORE); END",
+                        [],
+                    )
+                })
+                .expect("安装回队静默未命中 trigger");
+        }
+        let book = router.active_turns.clone();
+        let task = tokio::spawn(async move { router.flush_thread(&key).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("必须进入租约派发假体");
+        // 只有「封口后挂起」形态需要推动虚拟时钟到 wrap 到期；另两种形态由
+        // 假体立刻返回，无待到点。
+        if ret == SealedReturn::Pending {
+            tokio::time::advance(std::time::Duration::from_millis(101)).await;
+        }
+        (task.await.unwrap(), store, probe, book)
+    }
+
+    /// 2a（审查覆盖缺口）：**RPC 软超时 + 边界不同码**——connector 先返回
+    /// `UnknownDelivery + timeout`，随后 writer 在 wrap 内以 `manual_resume_revoked`
+    /// 封口。正常返回分支（`seal_dispatch_outcome`）因两侧**不同码**不改写回执，
+    /// 边界 NotSent 把投递改写为 `NotSent + manual_resume_revoked` → 撤销臂收尾
+    /// 撞上「人工继续事务已把旧行定格 Unknown」的 CAS。回执不得退化为
+    /// `finish_persist_failed`（用户可见「落账失败」而非「已撤销·待核对」）。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrap_normal_return_boundary_revoke_keeps_unknown() {
+        let (out, store, _devices) = sealed_pending_case(
+            MANUAL_RESUME_REVOKED_REASON,
+            SealedReturn::UnknownTimeout,
+            true,
+        )
+        .await;
+        let Some(RouterOutcome::Completed(receipt)) = out else {
+            panic!("必须返回回执")
+        };
+        assert_ne!(
+            receipt.reason_code.as_deref(),
+            Some("finish_persist_failed"),
+            "撤销已生效的零写收尾不得退化为落账失败：{receipt:?}"
+        );
+        // 定格事实保持：投递口径如实为 Unknown（人工继续事务已写定事实），
+        // 回执码保持撤销语义。
+        assert_eq!(receipt.delivery, Delivery::UnknownDelivery, "{receipt:?}");
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some(MANUAL_RESUME_REVOKED_REASON),
+            "{receipt:?}"
+        );
+        assert_eq!(
+            store
+                .get_for_device_unisolated("timeout-action")
+                .unwrap()
+                .state,
+            ActionState::Unknown,
+            "旧行定格事实不得被改写"
+        );
+    }
+
+    /// 硬约束：**旧行仍为 Reserved** 时，`NotSent + manual_resume_revoked` 必须
+    /// 正常落账为终态（撤销已生效 → 原动作绝不能再排队/重发）。幂等容错分支只在
+    /// 「已被人工继续事务定格 Unknown」时生效，不得把该落账的吞掉。
+    /// 入口形态用 writer 的 `RejectRevoked` / `LostToRevoke`（携带写边界时
+    /// `RpcOutcome::not_sent(manual_resume_revoked)` 原样映射回 `NotSent`）。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn writer_revoke_not_sent_finalizes_reserved_action() {
+        let (out, store, _devices) =
+            sealed_pending_case(MANUAL_RESUME_REVOKED_REASON, SealedReturn::NotSent, false).await;
+        let Some(RouterOutcome::Completed(receipt)) = out else {
+            panic!("必须返回回执")
+        };
+        assert_ne!(
+            receipt.reason_code.as_deref(),
+            Some("finish_persist_failed"),
+            "仍为 Reserved 的撤销零写必须正常落账：{receipt:?}"
+        );
+        let view = store.get_for_device_unisolated("timeout-action").unwrap();
+        assert_eq!(
+            view.state,
+            ActionState::Rejected,
+            "撤销零写终态 = rejected（NotSent 落账）：{view:?}"
+        );
+        assert!(
+            store
+                .queued_action_by_id("timeout-action")
+                .unwrap()
+                .is_none(),
+            "撤销已生效的原动作不得回队/重发"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn revoke_settle_persist_failure_keeps_reserved_and_reports_failed() {
+        let (out, store, _, book) = sealed_pending_case_with(
+            MANUAL_RESUME_REVOKED_REASON,
+            SealedReturn::NotSentFinishFailure,
+            false,
+            false,
+        )
+        .await;
+        let Some(RouterOutcome::Completed(receipt)) = out else {
+            panic!("必须返回回执")
+        };
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("finish_persist_failed")
+        );
+        assert_eq!(
+            store
+                .get_for_device_unisolated("timeout-action")
+                .unwrap()
+                .state,
+            ActionState::Reserved
+        );
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "timeout-thread".into(),
+        };
+        assert!(
+            book::held_by(&book, &key, "timeout-action"),
+            "落账失败不得提前清理占位"
+        );
+    }
+
+    /// C03（S4 Unknown 撤销臂）：定格 UPDATE 单独失败时**先落账、后解除**——原
+    /// 占位必须连同**原 owner** 保留（只比 actionId 不够：陈旧证据不得清掉新
+    /// owner 的占位），回执如实为落账失败。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn s4_unknown_arm_persist_failure_keeps_original_owner() {
+        let (out, store, _, book) = sealed_pending_case_with(
+            MANUAL_RESUME_REVOKED_REASON,
+            SealedReturn::UnknownRevoke,
+            false,
+            false,
+        )
+        .await;
+        let Some(RouterOutcome::Completed(receipt)) = out else {
+            panic!("必须返回回执")
+        };
+        assert_eq!(receipt.delivery, Delivery::UnknownDelivery, "{receipt:?}");
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("finish_persist_failed"),
+            "S4 定格失败必须如实上报落账失败：{receipt:?}"
+        );
+        assert_eq!(
+            store
+                .get_for_device_unisolated("timeout-action")
+                .unwrap()
+                .state,
+            ActionState::Reserved,
+            "定格 UPDATE 失败 → 行保持 reserved"
+        );
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "timeout-thread".into(),
+        };
+        // 原占位连同原 owner 保留（先落账失败不得 forget）。
+        let original = {
+            let turns = book.lock().unwrap_or_else(|e| e.into_inner());
+            let turn = turns
+                .get(&key)
+                .expect("S4 落账失败必须保留原占位（不是只比 actionId）");
+            assert_eq!(turn.action_id, "timeout-action");
+            assert!(turn.turn_id.is_none());
+            turn.owner
+        };
+        // 保留的占位确实属于本次派发登记的身份：携带该 owner 可精确解除。
+        assert!(
+            book::forget_if(&book, &key, &original, "timeout-action"),
+            "保留的占位必须仍是本次派发登记的 owner"
+        );
+        // 交错：同 Thread 上新的派发登记（新 owner）不得被旧恢复结果清掉。
+        let new_owner = book::mark(&book, &key, "timeout-action");
+        assert!(!book::forget_if(&book, &key, &original, "timeout-action"));
+        assert!(!book::forget_if(&book, &key, &original, "other-action"));
+        assert_eq!(
+            book.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|turn| turn.owner),
+            Some(new_owner),
+            "旧 owner 的清理证据不得清新登记"
+        );
+    }
+
+    /// C03：回队 UPDATE **静默未命中**（行仍 reserved）时 `Ok(false)` 不能当作
+    /// 「已离开 reserved」——必须核实持久状态并保留占位（后继不得越过）。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn requeue_silent_miss_with_reserved_row_keeps_owner() {
+        let (out, store, devices, book) = sealed_pending_case_with(
+            "front_budget_exhausted",
+            SealedReturn::NotSentSilentRequeueMiss,
+            false,
+            false,
+        )
+        .await;
+        assert!(
+            out.is_none(),
+            "回队未生效且行仍 reserved 时不得报告终态/越队：{out:?}"
+        );
+        assert_eq!(
+            store
+                .get_for_device_unisolated("timeout-action")
+                .unwrap()
+                .state,
+            ActionState::Reserved,
+            "静默未命中后行仍 reserved"
+        );
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "timeout-thread".into(),
+        };
+        assert!(
+            book::held_by(&book, &key, "timeout-action"),
+            "未核实到账本离开 reserved 时不得清占位"
+        );
+        let (zero_at, frozen): (Option<i64>, Option<String>) = devices
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT zero_write_at, frozen_text FROM codex_actions WHERE action_id='timeout-action'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .expect("读取零写证据");
+        assert!(zero_at.is_some(), "零写证据仍持久在册（恢复依据）");
+        assert!(frozen.is_some(), "冻结原文仍在");
+    }
+
+    /// C03（同一 Hub 恢复闭环）：`release_recovered_zero_write` 只按恢复**之前**
+    /// 观察到的 (action, owner) 解除；身份换代后旧恢复结果不得清新占位。
+    #[tokio::test]
+    async fn recovered_zero_write_release_is_owner_conditioned() {
+        let store = Arc::new(ActionStore::new(DeviceStore::memory()));
+        let router = CodexControlRouter::new(store, Arc::new(UnusedDispatch));
+        let key = ThreadKey {
+            host_id: "local".into(),
+            thread_id: "owner-thread".into(),
+        };
+        let book = router.active_turns.clone();
+        let original = book::mark(&book, &key, "recovered-b");
+        let snapshot = router.turn_limit_snapshot_all();
+        assert!(router.release_recovered_zero_write(
+            &key,
+            "recovered-b",
+            snapshot
+                .iter()
+                .find(|(k, action, _)| k == &key && action == "recovered-b")
+                .map(|(_, _, owner)| owner)
+        ));
+        assert!(!book::held_by(&book, &key, "recovered-b"));
+
+        // 迟到恢复结果（旧 owner 快照）不得清新登记的占位。
+        let new_owner = book::mark(&book, &key, "recovered-b");
+        assert_ne!(original, new_owner);
+        assert!(!router.release_recovered_zero_write(&key, "recovered-b", Some(&original)));
+        assert_eq!(
+            book.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|turn| turn.owner),
+            Some(new_owner)
+        );
+        // 无快照（事务前无占位）→ 不解除。
+        assert!(!router.release_recovered_zero_write(&key, "recovered-b", None));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrap_timeout_revoke_seal_keeps_unknown_receipt() {
+        let (out, store) = sealed_timeout_case(MANUAL_RESUME_REVOKED_REASON).await;
+        let Some(RouterOutcome::Completed(receipt)) = out else {
+            panic!("必须返回回执")
+        };
+        assert_eq!(receipt.delivery, Delivery::UnknownDelivery, "{receipt:?}");
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some(MANUAL_RESUME_REVOKED_REASON),
+            "{receipt:?}"
+        );
+        assert_eq!(
+            store
+                .get_for_device_unisolated("timeout-action")
+                .unwrap()
+                .state,
+            ActionState::Unknown
+        );
+    }
+
+    /// 2c（C03 证据链补强）：**回队事务单独失败**时，零写证据必须已经持久化——
+    /// 行保持 reserved 且带 `zero_write_at/zero_write_reason` + 冻结原文，重启恢复
+    /// （`restore_zero_write`）才能凭证据按原 seq 恢复为待发，绝不靠内存猜。
+    /// 若把 `mark_zero_write` 撤掉，本用例的「证据留存」断言必须变红。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrap_timeout_requeue_failure_keeps_zero_write_evidence() {
+        let (out, store, devices, _) =
+            sealed_pending_case_with("front_budget_exhausted", SealedReturn::Pending, false, true)
+                .await;
+        // 回队 UPDATE 失败 → RequeueFailed → flush 有界收尾返回 None（保留阻塞）。
+        assert!(out.is_none(), "回队失败后不得越队: {out:?}");
+        let view = store
+            .get_for_device_unisolated("timeout-action")
+            .expect("动作行仍在账本");
+        assert_eq!(
+            view.state,
+            ActionState::Reserved,
+            "回队失败时行必须保持 reserved 阻塞后继：{view:?}"
+        );
+        let (zero_at, zero_reason, frozen) = devices
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT zero_write_at, zero_write_reason, frozen_text \
+                     FROM codex_actions WHERE action_id='timeout-action'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+            })
+            .expect("读取零写证据列");
+        assert!(
+            zero_at.is_some(),
+            "回队失败时零写证据必须已持久化（zero_write_at={zero_at:?}）"
+        );
+        assert_eq!(
+            zero_reason.as_deref(),
+            Some("front_budget_exhausted"),
+            "零写证据必须带真实零写原因"
+        );
+        assert!(frozen.is_some(), "回队失败时冻结原文必须仍在（恢复依赖它）");
+        // 证据可驱动恢复：清掉 trigger 后按证据恢复为待发（原 seq）。
+        devices
+            .with(|conn| conn.execute("DROP TRIGGER fail_requeue", []))
+            .expect("移除测试 trigger");
+        assert!(
+            store
+                .restore_zero_write("timeout-action")
+                .expect("按证据恢复"),
+            "凭零写证据 + 冻结原文必须能恢复为待发"
+        );
+        assert!(
+            store
+                .queued_action_by_id("timeout-action")
+                .unwrap()
+                .is_some(),
+            "恢复后原动作重新可派发"
+        );
+    }
+
+    /// 以下两例只验证**回队的最终结果**（`flush_thread` 返回 None、动作重新可派发）：
+    /// * `wrap_timeout_guard_read_failure_requeues_action`：撤销标记读失败按确证零写
+    ///   转回 `NotSent` 后原位回队；
+    /// * `wrap_timeout_other_seal_requeues_action`：普通零写封口（front_budget_exhausted）
+    ///   原位回队。
+    /// **不**验证「内部是否构造过 `NotSent`」，也**不**验证 C03 零写证据
+    /// （`zero_write_at` / `zero_write_reason`）的持久化——回队 UPDATE 成功后清掉
+    /// 冻结副本与证据列（`requeue_after_busy` 同事务），该证据只在「回队事务单独
+    /// 失败」时才是可观察事实（见上例 `wrap_timeout_requeue_failure_keeps_zero_write_evidence`）。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrap_timeout_guard_read_failure_requeues_action() {
+        let (out, store) = sealed_timeout_case(WRITE_GUARD_READ_FAILED_REASON).await;
+        assert!(out.is_none(), "回队后 flush 停止: {out:?}");
+        assert!(store
+            .queued_action_by_id("timeout-action")
+            .unwrap()
+            .is_some());
+    }
+
+    /// 同 [`wrap_timeout_guard_read_failure_requeues_action`]：只验证回队结果。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrap_timeout_other_seal_requeues_action() {
+        let (out, store) = sealed_timeout_case("front_budget_exhausted").await;
+        assert!(out.is_none(), "自动接力零写后应回队: {out:?}");
+        assert!(store
+            .queued_action_by_id("timeout-action")
+            .unwrap()
+            .is_some());
     }
 
     /// A5.1（F5.21）：写前门（dispatch_head_takeover 的二次 fresh gate）的三种

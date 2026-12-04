@@ -10,7 +10,7 @@
 //   raw method 由服务端 Owner Registry 解析（S3），HTTP 写请求一律不上送；
 // - `unknown_delivery` 是 200 的**明确回执**（S5：不确定结果绝不自动重试、绝不
 //   自动 fallback），不是网络错误——调用方不得按可重试异常处理。
-import { ApiError } from "./api";
+import { ApiError, resolveSessionTargetIdentity, type SessionTargetIdentity } from "./api";
 import {
   parseQuestionSkipFactFrame,
   recordQuestionSkipFactFrame,
@@ -902,12 +902,23 @@ function asThreadProjection(v: unknown): ThreadProjection {
 
 /** 拉取 Thread 投影（useCodexThread 的轮询/refresh 通道）。
  *  403（设备失效）→ null，与 fetchSendInfo 同语义——由上层全局判废通道处理；
- *  其余非 2xx / 网络异常 / 残缺载荷 → 抛 ApiError。 */
+ *  其余非 2xx / 网络异常 / 残缺载荷 → 抛 ApiError。
+ *
+ *  **C04 / C-1**：可选 `identity`（主机 + 工具，页面打开时冻结）。未传时从已确认
+ *  hostId 派生、工具域固定为 `codex`（本端点只服务 codex 线程）；主机未确认 →
+ *  抛 `HostNotConfirmedError`（`host_required`），**绝不发裸 session_id 请求**。
+ *  同主机换 SID 的延迟响应由调用方的代际守卫作废，本层只保证请求目标正确。 */
 export async function fetchCodexThread(
   sessionId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  identity?: SessionTargetIdentity
 ): Promise<ThreadProjection | null> {
-  const q = new URLSearchParams({ session_id: sessionId });
+  const target = resolveSessionTargetIdentity(identity, sessionId, { fixedAgentType: "codex" });
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  });
   let r: Response;
   try {
     r = await fetch(`${CODEX_THREAD_PATH}?${q}`, { signal });
@@ -969,6 +980,9 @@ export interface CodexMessagesPageQuery {
   /** 页大小（1..=50）；缺省由服务端按 50 处理。 */
   limit?: number;
   signal?: AbortSignal;
+  /** C04 / C-1：目标身份（主机 + 工具）。缺省从已确认 hostId 派生（工具域固定
+   *  `codex`）；主机未确认 → `HostNotConfirmedError`（不发裸 session_id 请求）。 */
+  identity?: SessionTargetIdentity;
 }
 
 /**
@@ -980,9 +994,14 @@ export interface CodexMessagesPageQuery {
  * 改变设备失效语义（与 `fetchCodexThread` 的 null 约定分列）。
  */
 export async function fetchCodexMessagesPage(query: CodexMessagesPageQuery): Promise<MessagesPage> {
+  const target = resolveSessionTargetIdentity(query.identity, query.sessionId, {
+    fixedAgentType: "codex",
+  });
   const params = new URLSearchParams({
     session_id: query.sessionId,
     history_token: query.historyToken,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
   });
   if (query.beforeId) params.set("before_id", query.beforeId);
   if (query.limit !== undefined) params.set("limit", String(query.limit));
@@ -1017,13 +1036,27 @@ export const CODEX_SSE_DEGRADE_AFTER = 3;
  * 由调用方接管轮询。坏帧（截断/代理注入/合法 JSON 但缺字段的残缺载荷）跳过该帧
  * 不断流——与 GET 通道同一形状守卫（asThreadProjection），残缺 DTO 绝不直入
  * onState 渲染出「四档全空」的假界面。
+ *
+ * **C04 / C-1**：第 4 参 `identity`（可选）——订阅是一次目标绑定：建流 URL 带
+ * `agent_type` + `expected_host_id`，**重连沿用同一份值**（本函数内只解析一次）；
+ * 未传时从已确认 hostId 派生（工具域固定 `codex`），主机未确认 →
+ * `HostNotConfirmedError`（不建裸 session_id 的流，也不调 onUnavailable 假装
+ * "通道不可用"——身份缺失是配置错误，由调用方展示原因）。
  */
 export function subscribeCodexThread(
   sessionId: string,
   onState: (s: ThreadProjection, event: "snapshot" | "state") => void,
-  onUnavailable: () => void
+  onUnavailable: () => void,
+  identity?: SessionTargetIdentity
 ): () => void {
-  const path = `${CODEX_THREAD_EVENTS_PATH}?${new URLSearchParams({ session_id: sessionId })}`;
+  // C04：身份在订阅建立时解析一次并冻结——重连 URL 与首建完全一致（不在重连时
+  // 重读可变缓存，避免订阅中途换主机后新连接落到另一台主机）。
+  const target = resolveSessionTargetIdentity(identity, sessionId, { fixedAgentType: "codex" });
+  const path = `${CODEX_THREAD_EVENTS_PATH}?${new URLSearchParams({
+    session_id: sessionId,
+    agent_type: target.agentType,
+    expected_host_id: target.expectedHostId,
+  })}`;
   let es: EventSource | null = null;
   let failures = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;

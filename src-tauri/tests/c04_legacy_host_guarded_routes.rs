@@ -55,10 +55,21 @@ const GUARDED_CLOSE: &str = "/m/api/v1/session-close/guarded";
 const GUARDED_HIDE: &str = "/m/api/v1/session-hide/guarded";
 const GUARDED_UNHIDE: &str = "/m/api/v1/session-unhide/guarded";
 
+/// 归档行夹具的 `last_seen`（单源）：T01 起单删必须携带用户确认的行版本，
+/// 请求里的 `expected_last_seen` 必须与夹具行实际版本一致，否则端点按契约删除 0 行。
+const ARCHIVE_VERSION: &str = "2026-12-01T00:00:00Z";
+/// 同上（查询串编码形态：`:` → `%3A`；夹具版本无 `+`，无需 `%2B`）
+const ARCHIVE_VERSION_QUERY: &str = "2026-12-01T00%3A00%3A00Z";
+
+/// I6 / T01：删除缝实参 = «身份 + 版本条件描述»。`None` = 清空全部；
+/// `Some` = (session_id, agent_type, project_path, expected_last_seen)。
+type ArchiveDeleteCall = Option<(String, String, Option<String>, Option<String>)>;
+
 /// 缝实参记录（与写缝共享同一份 `Arc<Mutex<Vec<_>>>`：闭包写入后断言侧立即可见）。
 #[derive(Default, Clone)]
 struct Probes {
-    archive_deletes: Arc<Mutex<Vec<Option<String>>>>,
+    /// I6 / T01：None = 清空全部；Some = 四元条件组。
+    archive_deletes: Arc<Mutex<Vec<ArchiveDeleteCall>>>,
     session_closes: Arc<Mutex<Vec<u32>>>,
     unread_mark_reads: Arc<Mutex<Vec<(String, String)>>>,
     hidden_hides: Arc<Mutex<Vec<String>>>,
@@ -137,7 +148,7 @@ fn archive_row(id: &str, tool: &str) -> SessionArchiveRow {
         title: None,
         last_status: "idle".into(),
         first_seen: "2026-12-01T00:00:00Z".into(),
-        last_seen: "2026-12-01T00:00:00Z".into(),
+        last_seen: ARCHIVE_VERSION.into(),
         updated_at: String::new(),
     }
 }
@@ -162,10 +173,19 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
 
     let archive_delete: Arc<ArchiveDeleteFn> = {
         let recorded = probes.archive_deletes.clone();
-        Arc::new(move |target: Option<&str>| {
-            recorded.lock().unwrap().push(target.map(str::to_string));
-            1 // 固定返回计数：正例断言响应 deleted 来源于本缝
-        })
+        Arc::new(
+            move |target: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| {
+                recorded.lock().unwrap().push(target.map(|target| {
+                    (
+                        target.session_id.clone(),
+                        target.agent_type.clone(),
+                        target.project_path.clone(),
+                        target.expected_last_seen.clone(),
+                    )
+                }));
+                1 // 固定返回计数：正例断言响应 deleted 来源于本缝
+            },
+        )
     };
     let session_close = {
         let recorded = probes.session_closes.clone();
@@ -421,17 +441,24 @@ async fn c04_guarded_delete_requires_explicit_all_flag() {
     assert_eq!(status, 400, "缺目标参数必须 400：{body}");
 }
 
+/// **I6 契约演进（2026-12-02）**：归档删除不再只按 `session_id` 出手——单删必须携带
+/// 用户看到且仍匹配的身份（`agent_type` 必填，`project_path` 可选），批量清空同样
+/// 要求 `agent_type`。原「`?session_id=X` → 缝收到 `Some(X)`」的映射已作废：
+/// 裸 id 删除会在「确认后、删除前」被另一工具的行替换时误删新行。本用例保留原
+/// 「唯一命中删除一次 / 显式 all=1 才清空」的**意图**，只把断言换成身份条件形态。
 #[tokio::test]
 async fn c04_guarded_delete_single_and_all_keep_legacy_mapping() {
     let (state, probes) = state_with_probes();
     let app = router(state);
 
-    // 单删正例：Some(sid)
+    // 单删正例：身份条件 (sid, codex, 无目录) + 用户确认版本 → 缝收到 Some(target)。
     let (status, body) = call(
         &app,
         req(
             "DELETE",
-            &format!("{GUARDED_ARCHIVE_DELETE}?session_id={SESSION_ID}&expectedHostId={HOST_ID}"),
+            &format!(
+                "{GUARDED_ARCHIVE_DELETE}?session_id={SESSION_ID}&expectedHostId={HOST_ID}&agent_type=codex&expected_last_seen={ARCHIVE_VERSION_QUERY}"
+            ),
             None,
         ),
     )
@@ -444,11 +471,71 @@ async fn c04_guarded_delete_single_and_all_keep_legacy_mapping() {
     );
     assert_eq!(
         probes.archive_deletes.lock().unwrap().as_slice(),
-        &[Some(SESSION_ID.to_string())],
-        "单删正例必须恰好删除请求指定的单条"
+        &[Some((
+            SESSION_ID.to_string(),
+            "codex".to_string(),
+            None,
+            Some(ARCHIVE_VERSION.to_string())
+        ))],
+        "单删正例必须恰好删除请求指定的单条（带工具身份与用户确认版本）"
     );
 
-    // 清空正例：显式 all=1 → None
+    // 清空正例：显式 all=1 且 agent_type=all → None
+    let (status, body) = call(
+        &app,
+        req(
+            "DELETE",
+            &format!("{GUARDED_ARCHIVE_DELETE}?all=1&expectedHostId={HOST_ID}&agent_type=all"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        probes.archive_deletes.lock().unwrap().as_slice(),
+        &[
+            Some((
+                SESSION_ID.to_string(),
+                "codex".to_string(),
+                None,
+                Some(ARCHIVE_VERSION.to_string())
+            )),
+            None
+        ],
+        "显式 all=1 才允许清空全部（批量不绑定行版本）"
+    );
+}
+
+/// **I6 负例**：单删缺 `agent_type` → 400 `identity_required`，删除缝零调用。
+/// 这是旧客户端（只带 session_id + host）会看到的形态：可识别原因，绝不按裸 id 删。
+#[tokio::test]
+async fn c04_guarded_delete_single_without_agent_type_rejects_before_side_effect() {
+    let (state, probes) = state_with_probes();
+    let app = router(state);
+
+    let (status, body) = call(
+        &app,
+        req(
+            "DELETE",
+            &format!("{GUARDED_ARCHIVE_DELETE}?session_id={SESSION_ID}&expectedHostId={HOST_ID}"),
+            None,
+        ),
+    )
+    .await;
+
+    probes.assert_zero_side_effects("单删缺 agent_type");
+    assert_eq!(status, 400, "缺工具身份必须 400：{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON 回执");
+    assert_eq!(value["error"], "identity_required", "{body}");
+    assert_eq!(value["reasonCode"], "identity_required", "{body}");
+}
+
+/// **I6 负例**：批量清空缺 `agent_type` → 400，删除缝零调用（批量同样不得跨工具清空）。
+#[tokio::test]
+async fn c04_guarded_delete_all_without_agent_type_rejects_before_side_effect() {
+    let (state, probes) = state_with_probes();
+    let app = router(state);
+
     let (status, body) = call(
         &app,
         req(
@@ -458,12 +545,11 @@ async fn c04_guarded_delete_single_and_all_keep_legacy_mapping() {
         ),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        probes.archive_deletes.lock().unwrap().as_slice(),
-        &[Some(SESSION_ID.to_string()), None],
-        "显式 all=1 才允许清空全部"
-    );
+
+    probes.assert_zero_side_effects("批量清空缺 agent_type");
+    assert_eq!(status, 400, "缺工具身份必须 400：{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON 回执");
+    assert_eq!(value["error"], "identity_required", "{body}");
 }
 
 #[tokio::test]
@@ -725,6 +811,10 @@ fn c04_archive_rejects_same_session_id_across_tools() {
 }
 
 /// 历史删除正例：唯一 id 的归档行仍按原语义删除一次。
+/// **I6 契约演进（2026-12-02）**：请求必须带 `agent_type`（身份条件）；「唯一命中
+/// 删除一次」的意图不变。旧形态 `?session_id=X&expectedHostId=X` 现在会得到 400。
+/// **T01（2026-12-04）**：单删还必须带 `expected_last_seen`（= 夹具行实际
+/// `last_seen`，单源常量 `ARCHIVE_VERSION`），版本随 target 透传到删除缝。
 #[tokio::test]
 async fn c04_guarded_archive_delete_unique_session_still_deletes_once() {
     let (state, probes) = state_with_probes_and(C04Fixture {
@@ -732,7 +822,9 @@ async fn c04_guarded_archive_delete_unique_session_still_deletes_once() {
         ..C04Fixture::default()
     });
     let app = router(state);
-    let uri = format!("{GUARDED_ARCHIVE_DELETE}?session_id={SESSION_ID}&expectedHostId={HOST_ID}");
+    let uri = format!(
+        "{GUARDED_ARCHIVE_DELETE}?session_id={SESSION_ID}&expectedHostId={HOST_ID}&agent_type=codex&expected_last_seen={ARCHIVE_VERSION_QUERY}"
+    );
 
     let (status, response_body) = call(&app, req("DELETE", &uri, None)).await;
 
@@ -745,7 +837,12 @@ async fn c04_guarded_archive_delete_unique_session_still_deletes_once() {
     );
     assert_eq!(
         probes.archive_deletes.lock().unwrap().as_slice(),
-        &[Some(SESSION_ID.to_string())],
-        "唯一命中时归档删除缝收到请求指定的单条"
+        &[Some((
+            SESSION_ID.to_string(),
+            "codex".to_string(),
+            None,
+            Some(ARCHIVE_VERSION.to_string())
+        ))],
+        "唯一命中时归档删除缝收到请求指定的单条（带工具身份与用户确认版本）"
     );
 }

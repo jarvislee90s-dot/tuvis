@@ -40,6 +40,9 @@ export interface CodexSendRecoveryProps {
   resumedFrom?: string | null;
   /** 明确未送达后的重试：composer 建新动作（新 actionId）并展示关联——本面板不自行发送 */
   onRetryNewAction: (predecessorActionId: string) => void;
+  /** **T05 / Blocker 2**：写入主权未证（partial 外部绑定）时，本面板只允许只读
+   *  核对；人工继续（POST resume）与解除运行限制（POST release）一律拒绝。 */
+  writeBlocked?: boolean;
   /** 统一报告入口（composer 注入安全引用；诊断服务未部署时由 composer 呈现不可用出口） */
   onReportIssue: (errorCode: string | null) => void;
   /** W2：resumed / already_resumed 的后继结果上抛——composer 释放原动作锚并按
@@ -47,12 +50,14 @@ export interface CodexSendRecoveryProps {
    *  Unknown → 面板按后继 ID 重挂）。Accepted 仍由本面板呈现「已重新发送」；
    *  send=null（already_resumed / 无 send 信息）→ 本面板呈现「待查」并自行把
    *  核对锚切到后继。 */
+  /** 后继身份落账结果：`false` = 持久槽原子替换/结算失败——面板必须保留原动作的
+   *  核对入口，不得先切锚。同步返回也接受（无绑定的独立用法）。 */
   onSuccessorResolved?: (info: {
     originalActionId: string;
     successorActionId: string;
     text: string;
     send: CodexSuccessorSend | null;
-  }) => void;
+  }) => Promise<boolean> | boolean | void;
   /** 自动或手动核对已证明送达：交由原动作 owner 条件清稿并收敛 Unknown。 */
   onDeliveryConfirmed?: (actionId: string) => void;
 }
@@ -87,6 +92,7 @@ export default function CodexSendRecoveryPanel({
   initialReasonCode,
   resumedFrom = null,
   onRetryNewAction,
+  writeBlocked = false,
   onReportIssue,
   onSuccessorResolved,
   onDeliveryConfirmed,
@@ -186,7 +192,7 @@ export default function CodexSendRecoveryPanel({
   // W2：靶向 = 产生该结论的核对锚（核对后继 accepted_unbound 时沿后继解除）
   const releaseRunLimit = useCallback(
     async (target: string) => {
-      if (releaseBusy) return;
+      if (releaseBusy || writeBlocked) return;
       setReleaseBusy(true);
       setNote(null);
       try {
@@ -216,12 +222,12 @@ export default function CodexSendRecoveryPanel({
         setReleaseBusy(false);
       }
     },
-    [releaseBusy]
+    [releaseBusy, writeBlocked]
   );
 
   // ---- 人工继续（S4）：两步确认（三件风险）→ 唯一后继 ----
   const doManualResume = useCallback(async () => {
-    if (resendBusy) return;
+    if (resendBusy || writeBlocked) return;
     setResendArmed(false);
     setResendBusy(true);
     setNote(null);
@@ -244,19 +250,27 @@ export default function CodexSendRecoveryPanel({
         //（即将让位或按后继 ID 重挂）。
         const send: CodexSuccessorSend | null = r.send ?? null;
         const receipt = send?.receipt;
-        if (receipt && receipt.delivery === "accepted") {
-          setResult({ kind: "resumed", successor: r.successorActionId });
-        } else if (send === null || (receipt === undefined && send.queued !== true)) {
-          // 无 send 信息（旧后端/空对象）：与 already 同面的「待查」——核对锚切后继
-          switchAnchor(r.successorActionId);
-          setResult({ kind: "already", successor: r.successorActionId });
-        }
-        onSuccessorResolved?.({
+        // **T05 / Major 5**：先让 compose 侧把后继身份原子写进持久槽并转移内存
+        // 锚；只有它回报成功后，面板才允许切到后继核对。失败 = 保留原核对入口。
+        const resolved = onSuccessorResolved?.({
           originalActionId: actionId,
           successorActionId: r.successorActionId,
           text,
           send,
         });
+        // 同步返回（独立渲染/无绑定）不额外让出 tick；异步（绑定路径）必须等落账。
+        const committed = typeof resolved === "boolean" ? resolved : (await resolved) !== false;
+        if (receipt && receipt.delivery === "accepted") {
+          setResult({ kind: "resumed", successor: r.successorActionId });
+        } else if (send === null || (receipt === undefined && send.queued !== true)) {
+          if (!committed) {
+            setNote(i18n.t("mobile.codex.composer.recoveryStillPending"));
+            return;
+          }
+          // 无 send 信息（旧后端/空对象）：与 already 同面的「待查」——核对锚切后继
+          switchAnchor(r.successorActionId);
+          setResult({ kind: "already", successor: r.successorActionId });
+        }
       } else if (r.status === "converged") {
         // converged 没有后继。同锚的持久送达事实在 POST 期间可能已由 GET 确认。
         if (checkAnchorRef.current !== actionId || deliveredRef.current) return;
@@ -277,14 +291,20 @@ export default function CodexSendRecoveryPanel({
         // W2：already_resumed **不凭存在关系宣称投递成功**——既有后继的真实状态
         // 未知，如实显示「此前已创建后继（ID…）状态待查」，并把核对锚切到后继
         //（对原动作的核对永远 unresolved，冒充不了后继结果）。
-        switchAnchor(r.successorActionId);
-        setResult({ kind: "already", successor: r.successorActionId });
-        onSuccessorResolved?.({
+        // **T05 / Major 5**：切锚前先等持久槽替换成功；失败保留原动作核对入口。
+        const resolved = onSuccessorResolved?.({
           originalActionId: actionId,
           successorActionId: r.successorActionId,
           text,
           send: null,
         });
+        const committed = typeof resolved === "boolean" ? resolved : (await resolved) !== false;
+        if (!committed) {
+          setNote(i18n.t("mobile.codex.composer.recoveryStillPending"));
+          return;
+        }
+        switchAnchor(r.successorActionId);
+        setResult({ kind: "already", successor: r.successorActionId });
       }
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.data?.error === "queued_use_retract") {
@@ -311,7 +331,15 @@ export default function CodexSendRecoveryPanel({
     } finally {
       setResendBusy(false);
     }
-  }, [actionId, text, resendBusy, onSuccessorResolved, switchAnchor, confirmFromAction]);
+  }, [
+    actionId,
+    text,
+    resendBusy,
+    writeBlocked,
+    onSuccessorResolved,
+    switchAnchor,
+    confirmFromAction,
+  ]);
 
   // 结论行的统一渲染（测试锚 codex-recovery-result；未知结论绝不渲染 raw i18n 键）
   const resultText = (() => {

@@ -5,7 +5,15 @@ import { resolve } from "node:path";
 import Board from "@/mobile/Board";
 import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import { applyInitialTheme, applyUiConfig, resetUiConfigForTests } from "@/mobile/theme";
-import { boardPreferencesStorageKey } from "@/mobile/board-preferences";
+import {
+  boardPreferencesStorageKey,
+  createDefaultBoardPreferences,
+  loadBoardPreferencesFromAuthority,
+  nextBoardPreferenceOperationId,
+  publishBoardMilestone,
+  saveBoardPreferenceOperationWithReceipt,
+  saveBoardPreferences,
+} from "@/mobile/board-preferences";
 import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import { MockEventSource } from "./eventSourceMock";
 import type { Session, SessionsResponse, TransitionEvent } from "@/types/session";
@@ -136,8 +144,125 @@ async function failSse(times: number) {
   }
 }
 
-beforeEach(() => {
-  vi.useFakeTimers();
+/** T08：Board 偏好权威在 IndexedDB；每个用例前清空 protocol 仓（host 固定）。 */
+async function clearBoardPreferencesIdb(): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("tuvis-board-prefs", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("protocol")) {
+        request.result.createObjectStore("protocol");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction("protocol", "readwrite");
+    transaction.objectStore("protocol").clear();
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+async function readBoardPreferencesIdbHost(host: string): Promise<unknown | null> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("tuvis-board-prefs", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("protocol")) {
+        request.result.createObjectStore("protocol");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("protocol", "readonly");
+    const request = transaction.objectStore("protocol").get(host);
+    let result: unknown | null = null;
+    request.onsuccess = () => {
+      result = (request.result as unknown) ?? null;
+    };
+    transaction.oncomplete = () => {
+      database.close();
+      resolve(result);
+    };
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+/** 把 IDB 权威状态回退成低 token（默认正高度 1，模拟乱序旧读取）。 */
+async function resetBoardPreferencesIdbState(host: string, height = 1): Promise<void> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("tuvis-board-prefs", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("protocol")) {
+        request.result.createObjectStore("protocol");
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction("protocol", "readwrite");
+    const store = transaction.objectStore("protocol");
+    const get = store.get(host);
+    get.onsuccess = () => {
+      const current = get.result as Record<string, unknown>;
+      const initial = {
+        round: 0,
+        preferences: createDefaultBoardPreferences(host),
+        clock: 0,
+        legacyIds: [],
+        appliedOperationIds: [],
+        foldedThroughId: null,
+        foldedLogIds: [],
+        versions: {},
+        pinFloor: null,
+        parentDigest: null,
+        digest: null,
+      };
+      const checkpoint = {
+        ...initial,
+        round: height,
+        clock: 1,
+        parentDigest: "00000000",
+        digest: "00000000",
+      };
+      const checkpoints: Record<string, unknown> = { "0": initial };
+      if (height > 0) checkpoints[String(height)] = checkpoint;
+      store.put(
+        {
+          ...current,
+          clock: 1,
+          attempts: [],
+          legacyRounds: [],
+          legacyNoRound: [],
+          late: [],
+          sealedThrough: height,
+          doneThrough: height,
+          checkpoints,
+          head: null,
+          milestone: null,
+        },
+        host
+      );
+    };
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+beforeEach(async () => {
+  await clearBoardPreferencesIdb();
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+  });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) =>
@@ -177,6 +302,13 @@ afterEach(async () => {
 async function advance(ms: number) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
+  });
+  // IDB 事务完成走真实 setImmediate（未 fake）；在 act 内让出事件循环，
+  // 等保存回执/派生缓存落地后再断言。
+  await act(async () => {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   });
 }
 
@@ -2050,6 +2182,7 @@ describe("Board 看板视图（T03 排序 / 密度 / 项目分组）", () => {
 describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => {
   // okHost 固定返回 hostId=board-test-host；当前主机槽位
   const PREFS_KEY = boardPreferencesStorageKey("board-test-host");
+  const CACHE_KEY = `${PREFS_KEY}:idb-cache`;
   const OTHER_PREFS_KEY = boardPreferencesStorageKey("OTHER-Mac|macos");
 
   const A = chipSession({
@@ -2110,11 +2243,16 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       )
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} onOpenHistory={vi.fn()} />);
+    // IDB 权威读是异步的：等 /host 装载 + 暂存快照消费完成（出现会话卡）再返回。
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("session-claude-a") !== null) return;
+    }
     await advance(0);
   }
 
   function storedPreferences(): Record<string, unknown> | null {
-    const raw = localStorage.getItem(PREFS_KEY);
+    const raw = localStorage.getItem(CACHE_KEY);
     return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
   }
 
@@ -2172,9 +2310,282 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(keysInDom()).toEqual(["codex:b", "codex:c", "claude:a", "opencode:d", "kimi:e"]);
   });
 
+  it("连续在途动作合并：最终权威态包含全部动作，慢回执不得回退", async () => {
+    await renderT04();
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    fireEvent.click(screen.getByTestId("board-density-compact"));
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      const stored = storedPreferences() as {
+        view?: { sort?: string; density?: string };
+        pinned?: Record<string, number>;
+      } | null;
+      if (stored?.view?.density === "compact" && stored.pinned?.["claude:a"] !== undefined) break;
+    }
+    const stored = storedPreferences() as {
+      view?: { sort?: string; density?: string };
+      pinned?: Record<string, number>;
+    } | null;
+    expect(stored?.view).toEqual({ sort: "project", density: "compact" });
+    expect(stored?.pinned?.["claude:a"]).toBeTypeOf("number");
+    expect(screen.getByTestId("pinned-section")).toBeTruthy();
+  });
+
+  it("派生缓存缺失时接受异步权威读：首屏最终显示 IDB 已存偏好", async () => {
+    const HOST = "board-test-host";
+    await saveBoardPreferenceOperationWithReceipt(HOST, {
+      kind: "pin",
+      key: "claude:a",
+      pinned: true,
+      at: 1234,
+    });
+    // 清掉派生缓存/旧槽位，模拟首次打开：同步读只能拿默认，必须靠异步权威读补齐。
+    localStorage.clear();
+    await renderT04();
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(screen.getByTestId("pinned-section")).toBeTruthy();
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+  });
+
+  it("focus/pageshow 唤醒重读：另一页权威动作出现且不回退", async () => {
+    const HOST = "board-test-host";
+    await renderT04();
+    await saveBoardPreferenceOperationWithReceipt(HOST, {
+      kind: "pin",
+      key: "claude:a",
+      pinned: true,
+      at: 2000,
+    });
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+
+    await saveBoardPreferenceOperationWithReceipt(HOST, {
+      kind: "pin",
+      key: "codex:b",
+      pinned: true,
+      at: 2001,
+    });
+    window.dispatchEvent(new Event("pageshow"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      if (
+        screen.queryByTestId("pinned-section") !== null &&
+        within(screen.getByTestId("pinned-section")).queryByTestId("session-codex-b") !== null
+      ) {
+        break;
+      }
+    }
+    const pinned = within(screen.getByTestId("pinned-section"));
+    expect(pinned.getByTestId("session-claude-a")).toBeTruthy();
+    expect(pinned.getByTestId("session-codex-b")).toBeTruthy();
+  });
+
+  it("保存失败只保留失败动作：后续成功同步/刷新不吞该动作", async () => {
+    const HOST = "board-test-host";
+    await renderT04();
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, "put");
+    putSpy.mockImplementationOnce(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    });
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    await advance(0);
+    expect(screen.getByTestId("board-prefs-save-failed")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+    // 无权威 token 时 focus 走兼容读，也必须重放失败动作而不是覆盖。
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) await advance(0);
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+
+    // 后续动作成功写入权威（不含失败的 pin）；刷新应用权威后仍须重放失败动作。
+    fireEvent.click(screen.getByTestId("board-sort-project"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      const stored = storedPreferences() as { view?: { sort?: string } } | null;
+      if (stored?.view?.sort === "project") break;
+    }
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+    const authority = await loadBoardPreferencesFromAuthority(HOST);
+    expect(authority?.preferences.pinned).not.toHaveProperty("claude:a");
+    expect(authority?.preferences.view.sort).toBe("project");
+  });
+
+  it("更晚的成功动作覆盖同目标的更早失败乐观态", async () => {
+    await renderT04();
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, "put");
+    putSpy.mockImplementationOnce(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    });
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    await advance(0);
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+    // 同一目标（pin claude:a）后一次成功：失败乐观态被覆盖，权威视图生效。
+    fireEvent.click(screen.getByTestId("pin-claude-a"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") === null) break;
+    }
+    expect(screen.queryByTestId("pinned-section")).toBeNull();
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+    }
+    expect(screen.queryByTestId("pinned-section")).toBeNull();
+  });
+
+  it("正高度低 token 晚到读取不覆盖本页较新权威视图", async () => {
+    const HOST = "board-test-host";
+    await renderT04();
+    await saveBoardPreferenceOperationWithReceipt(HOST, {
+      kind: "pin",
+      key: "claude:a",
+      pinned: true,
+      at: 3000,
+    });
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+
+    // 权威仍在完成高度 1，但 clock 更旧：token 高度相同、时钟更小必须拒绝。
+    await resetBoardPreferencesIdbState(HOST, 1);
+    window.dispatchEvent(new Event("focus"));
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await advance(0);
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+  });
+
+  it("四事件在途只触发一次权威重读", async () => {
+    const HOST = "board-test-host";
+    await renderT04();
+    for (let i = 0; i < 5; i += 1) await advance(0);
+    const originalGet = IDBObjectStore.prototype.get;
+    let readonlyHostReads = 0;
+    let readwriteHostReads = 0;
+    const getSpy = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
+      this: IDBObjectStore,
+      key: IDBValidKey
+    ) {
+      if (this.name === "protocol" && key === HOST) {
+        if (this.transaction.mode === "readonly") readonlyHostReads += 1;
+        else readwriteHostReads += 1;
+      }
+      return originalGet.call(this, key);
+    } as typeof IDBObjectStore.prototype.get);
+    try {
+      fireEvent.click(screen.getByTestId("pin-claude-a"));
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: `${boardPreferencesStorageKey(HOST)}:idb-cache`,
+        })
+      );
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("pageshow"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        await advance(0);
+        const stored = storedPreferences() as { pinned?: Record<string, number> } | null;
+        if (stored?.pinned?.["claude:a"] !== undefined && readonlyHostReads >= 1) break;
+      }
+    } finally {
+      getSpy.mockRestore();
+    }
+    // 保存事务自身一次 readwrite + 四事件归零后恰好一次 readonly 权威重读。
+    expect(readwriteHostReads).toBeGreaterThanOrEqual(1);
+    expect(readonlyHostReads).toBe(1);
+  });
+
+  it("升级后只打开不点击：旧 cp + accepted 尾部由只读预览直接显示", async () => {
+    const HOST = "board-test-host";
+    const slot = boardPreferencesStorageKey(HOST);
+    const base = createDefaultBoardPreferences(HOST);
+    saveBoardPreferences(HOST, base, localStorage);
+    expect(publishBoardMilestone(HOST, base, localStorage, [], 0, null, []).kind).toBe("published");
+    const id = nextBoardPreferenceOperationId(5000);
+    localStorage.setItem(
+      `${slot}:op/2/${encodeURIComponent(id)}`,
+      JSON.stringify({
+        id,
+        round: 2,
+        state: "accepted",
+        clock: 5000,
+        operation: { kind: "pin", key: "claude:a", pinned: true, at: 1234 },
+      })
+    );
+    await renderT04();
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+    // 只读预览不得写 IDB、不得迁移标记、不得删旧键。
+    expect(await readBoardPreferencesIdbHost(HOST)).toBeNull();
+    expect(localStorage.getItem(`${slot}:op/2/${encodeURIComponent(id)}`)).not.toBeNull();
+  });
+
+  it("只有旧 late 记录的首开：可信只读预览 height=0 仍显示旧置顶", async () => {
+    const HOST = "board-test-host";
+    const slot = boardPreferencesStorageKey(HOST);
+    const lateId = nextBoardPreferenceOperationId(6000);
+    const lateKey = `${slot}:late/${encodeURIComponent(lateId)}`;
+    localStorage.setItem(
+      lateKey,
+      JSON.stringify({
+        id: lateId,
+        state: "accepted",
+        clock: 6000,
+        operation: { kind: "pin", key: "claude:a", pinned: true, at: 4321 },
+      })
+    );
+    await renderT04();
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await advance(0);
+      if (screen.queryByTestId("pinned-section") !== null) break;
+    }
+    expect(
+      within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+    ).toBeTruthy();
+    expect(await readBoardPreferencesIdbHost(HOST)).toBeNull();
+    expect(localStorage.getItem(lateKey)).not.toBeNull();
+  });
+
   it("排序/密度/置顶/组序动作才写偏好：初次渲染不写，动作后立即落盘", async () => {
     await renderT04();
     expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+    expect(localStorage.getItem(CACHE_KEY)).toBeNull();
 
     fireEvent.click(screen.getByTestId("board-sort-project"));
     await advance(0);
@@ -2203,24 +2614,17 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
   it("C06：当前主机偏好保存真实失败时显示常驻横幅", async () => {
     await renderT04();
     expect(screen.queryByTestId("board-prefs-save-failed")).not.toBeInTheDocument();
-    const originalSetItem = Storage.prototype.setItem;
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-      this: Storage,
-      key: string,
-      value: string
-    ) {
-      // 当前主机的快照与日志都写不进（配额耗尽/存储被禁）：保存是真实失败。
-      if (String(key).startsWith(PREFS_KEY)) {
-        throw new DOMException("quota exceeded", "QuotaExceededError");
-      }
-      originalSetItem.call(this, key, value);
+    // 权威提交在 IDB：注入一次 put 配额失败（事务 abort = 真实未保存）。
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, "put");
+    putSpy.mockImplementationOnce(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
     });
     try {
       fireEvent.click(screen.getByTestId("pin-codex-b"));
       await advance(0);
       expect(screen.getByTestId("board-prefs-save-failed")).toBeInTheDocument();
     } finally {
-      setItemSpy.mockRestore();
+      putSpy.mockRestore();
     }
   });
 
@@ -2409,7 +2813,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       expect(target).toHaveAttribute("data-drop-target", "true");
       fireEvent.pointerUp(window);
       await advance(0);
-      prefWrites = setItemSpy.mock.calls.filter(([key]) => String(key) === PREFS_KEY);
+      prefWrites = setItemSpy.mock.calls.filter(([key]) => String(key) === CACHE_KEY);
     } finally {
       setItemSpy.mockRestore();
       if (originalElementFromPoint) document.elementFromPoint = originalElementFromPoint;
@@ -2430,7 +2834,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await renderT04();
     fireEvent.click(screen.getByTestId("board-sort-project"));
     await advance(0);
-    const saved = localStorage.getItem(PREFS_KEY);
+    const saved = localStorage.getItem(CACHE_KEY);
 
     const target = screen.getByTestId("project-group-/other/alpha");
     const originalElementFromPoint = document.elementFromPoint;
@@ -2457,7 +2861,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     const expectCancelled = () => {
       expect(screen.getByTestId("project-group-/work/alpha")).not.toHaveAttribute("data-dragging");
       expect(target).not.toHaveAttribute("data-drop-target");
-      expect(localStorage.getItem(PREFS_KEY)).toBe(saved);
+      expect(localStorage.getItem(CACHE_KEY)).toBe(saved);
     };
 
     try {
@@ -2518,7 +2922,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     fireEvent.click(screen.getByTestId("pin-codex-b"));
     await advance(0);
     expect(localStorage.getItem(OTHER_PREFS_KEY)).toBe(foreign);
-    const own = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const own = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       hostFingerprint: string;
       view: { sort: string };
       pinned: Record<string, number>;
@@ -2584,14 +2988,14 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await advance(0);
 
     // 早动作（排序）保留；未改的密度/置顶/组序来自磁盘记录；随后补写合并结果
-    expect(JSON.parse(localStorage.getItem(PREFS_KEY) as string).view.sort).toBe("project");
+    expect(JSON.parse(localStorage.getItem(CACHE_KEY) as string).view.sort).toBe("project");
     expect(screen.getAllByTestId("session-codex-b")).toHaveLength(1);
     expect(screen.getByTestId("board-sort-project")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("board-density-compact")).toHaveAttribute("aria-pressed", "true");
     expect(
       within(screen.getByTestId("pinned-section")).getByTestId("session-codex-b")
     ).toBeInTheDocument();
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       view: { sort: string; density: string };
       pinned: Record<string, number>;
       projectOrder: string[];
@@ -2680,7 +3084,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(within(pinned).getByTestId("session-claude-p3")).toBeInTheDocument();
 
     // 组序重放在磁盘 [X,P2,Z] 上：Z 前移到 X 之前，P2（当前被置顶隐藏）保留原槽位
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       pinned: Record<string, number>;
       projectOrder: string[];
     };
@@ -2725,7 +3129,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     await advance(0);
 
     // 早改的单值字段生效并写入已确认主机的偏好槽位。
-    expect(JSON.parse(localStorage.getItem(PREFS_KEY) as string).view).toEqual({
+    expect(JSON.parse(localStorage.getItem(CACHE_KEY) as string).view).toEqual({
       sort: "project",
       density: "compact",
     });
@@ -2736,7 +3140,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(
       within(screen.getByTestId("pinned-section")).getByTestId("session-codex-b")
     ).toBeInTheDocument();
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       view: { sort: string; density: string };
       pinned: Record<string, number>;
       projectOrder: string[];
@@ -2812,7 +3216,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     // 重放目标态 true→false：最终取消（旧「按磁盘取反」会先删后加 → 复活磁盘置顶）
     expect(screen.queryByTestId("pinned-section")).not.toBeInTheDocument();
     expect(pinA()).toHaveAttribute("aria-pressed", "false");
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       pinned: Record<string, number>;
     };
     expect(persisted.pinned).toEqual({});
@@ -2855,7 +3259,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
       el.getAttribute("data-session-key")
     );
     expect(pinnedKeys).toEqual(["codex:b", "claude:a"]);
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       pinned: Record<string, number>;
     };
     expect(Object.keys(persisted.pinned).sort()).toEqual(["claude:a", "codex:b"]);
@@ -2910,7 +3314,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
 
     // 磁盘组序已是 [Z,X]：方位已满足 → 保持原序，不得按合并后下标反向成 [X,Z]
     expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       projectOrder: string[];
     };
     expect(persisted.projectOrder).toEqual(["/proj/z", "/proj/x"]);
@@ -2974,7 +3378,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
 
     // 重放：磁盘为空 → 先按可见顺序补全 [A,B,C]，再上移 C → [A,C,B]（A 不得丢失）
     expect(groupOrder()).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
-    const persisted = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const persisted = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       projectOrder: string[];
     };
     expect(persisted.projectOrder).toEqual(["/proj/a", "/proj/c", "/proj/b"]);
@@ -3044,7 +3448,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
     fireEvent.click(screen.getByTestId("project-move-up-/proj/z"));
     await advance(0);
-    const afterLoad = JSON.parse(localStorage.getItem(PREFS_KEY) as string) as {
+    const afterLoad = JSON.parse(localStorage.getItem(CACHE_KEY) as string) as {
       projectOrder: string[];
     };
     expect(afterLoad.projectOrder).toEqual(["/proj/z", "/proj/x", "/proj/h", "/proj/y"]);
@@ -3054,7 +3458,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     fireEvent.click(within(chips).getByText("Claude").closest("button") as HTMLElement);
     expect(groupOrder()).toEqual(["/proj/z", "/proj/x"]);
     expect(
-      (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
+      (JSON.parse(localStorage.getItem(CACHE_KEY) as string) as { projectOrder: string[] })
         .projectOrder
     ).toEqual(["/proj/z", "/proj/x", "/proj/h", "/proj/y"]);
 
@@ -3063,7 +3467,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(groupOrder()).toEqual(["/proj/x", "/proj/z"]);
     await advance(0);
     expect(
-      (JSON.parse(localStorage.getItem(PREFS_KEY) as string) as { projectOrder: string[] })
+      (JSON.parse(localStorage.getItem(CACHE_KEY) as string) as { projectOrder: string[] })
         .projectOrder
     ).toEqual(["/proj/x", "/proj/z", "/proj/h", "/proj/y"]);
 
@@ -3096,6 +3500,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(screen.queryByText("4 个会话")).not.toBeInTheDocument();
     expect(screen.getByTestId("board-sort-time")).toHaveAttribute("aria-pressed", "true");
     expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+    expect(localStorage.getItem(CACHE_KEY)).toBeNull();
   });
 
   it("SSE 快照 / 3s 轮询 / 30s 对账 / 筛选 / 归档确认都不写偏好", async () => {
@@ -3152,11 +3557,12 @@ describe("Board 窄栏紧凑页头", () => {
     const create = screen.getByTestId("create-open");
     expect(create.getAttribute("aria-label")).toBe("新建会话");
     expect(create.getAttribute("title")).toBe("新建会话");
-    expect(create.querySelector("span")).toHaveClass("hidden", "min-[480px]:inline");
+    // UI-3：按甲栏实际宽度收为图标（窄栏不渲染文字 span），可访问名仍在。
+    expect(create.querySelector("span")).toBeNull();
     const history = screen.getByTestId("history-open");
     expect(history.getAttribute("aria-label")).toBe("历史会话");
     expect(history.getAttribute("title")).toBe("历史会话");
-    expect(history.querySelector("span")).toHaveClass("hidden", "min-[480px]:inline");
+    expect(history.querySelector("span")).toBeNull();
     // 计数隐藏；C11：音量/皮肤/文字三钮收进齿轮菜单（不再渲染），新建/历史/语言/齿轮仍在
     expect(screen.queryByText("1 个会话")).toBeNull();
     expect(screen.queryByTestId("sound-toggle")).toBeNull();
@@ -3179,10 +3585,10 @@ describe("Board 窄栏紧凑页头", () => {
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
     expect(screen.getByTestId("create-open").textContent).toContain("新建");
     expect(screen.getByText("1 个会话")).toBeTruthy();
-    // 宽容器：三钮回到顶栏
+    // 宽容器：音量/皮肤回到顶栏；字号入口只归远程设置（不在顶栏）。
     expect(screen.getByTestId("sound-toggle")).toBeTruthy();
     expect(screen.getByTestId("theme-toggle")).toBeTruthy();
-    expect(screen.getByTestId("font-scale-quick")).toBeTruthy();
+    expect(screen.queryByTestId("font-scale-quick")).toBeNull();
   });
 });
 
@@ -3266,51 +3672,56 @@ describe("C11 Board 窄屏单一顶栏", () => {
     });
   }
 
-  it("宽容器（≥480）：同一顶栏内含 sound/theme/font 三钮 + 齿轮，仍只有一个 header", async () => {
-    await renderBoard();
+  it("宽容器（≥480）：同一顶栏内含 sound/theme/分栏/齿轮，仍只有一个 header 且无字号快捷", async () => {
+    await renderBoard({ onOpenLayout: vi.fn(), onOpenSettings: vi.fn() });
     setBoardWidth(600);
     const root = screen.getByTestId("board-root");
     expect(root.getAttribute("data-compact-header")).toBe("false");
     expect(root.querySelectorAll("header")).toHaveLength(1);
-    for (const id of ["sound-toggle", "theme-toggle", "font-scale-quick", "board-settings-menu"]) {
+    for (const id of ["sound-toggle", "theme-toggle", "board-layout-open", "board-settings-menu"]) {
       expect(within(root.querySelector("header") as HTMLElement).getByTestId(id)).toBeTruthy();
     }
+    expect(screen.queryByTestId("font-scale-quick")).toBeNull();
   });
 
-  it("齿轮菜单两项回调可达：切换布局 → onOpenLayout；远程设置 → onOpenSettings；点后菜单收起", async () => {
+  it("UI-3：分栏与齿轮各自独立直达——布局一键开菜单，齿轮一击进设置", async () => {
     const onOpenLayout = vi.fn();
     const onOpenSettings = vi.fn();
     await renderBoard({ onOpenLayout, onOpenSettings });
     setBoardWidth(320);
-    expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("board-settings-menu"));
-    expect(screen.getByTestId("board-settings-menu").getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(screen.getByTestId("board-layout-entry"));
+    // 分栏独立入口：不再经过齿轮二级菜单。
+    fireEvent.click(screen.getByTestId("board-layout-open"));
     expect(onOpenLayout).toHaveBeenCalledTimes(1);
     expect(onOpenSettings).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("board-settings-menu"));
-    fireEvent.click(screen.getByTestId("board-settings-open"));
-    expect(onOpenSettings).toHaveBeenCalledTimes(1);
-    expect(onOpenLayout).toHaveBeenCalledTimes(1);
+    // 齿轮一击直达设置（无二级菜单、无 aria-expanded 展开态）。
     expect(screen.queryByTestId("board-settings-menu-panel")).toBeNull();
+    const gear = screen.getByTestId("board-settings-menu");
+    expect(gear.getAttribute("aria-expanded")).toBeNull();
+    fireEvent.click(gear);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onOpenSettings.mock.calls[0][0]).toBe(gear);
   });
 
-  it("齿轮菜单按回调在场渲染：未传 onOpenLayout 时不出现「切换布局」项", async () => {
+  it("未传 onOpenLayout 时不渲染分栏独立入口；齿轮仍可用", async () => {
     await renderBoard({ onOpenSettings: vi.fn() });
+    expect(screen.queryByTestId("board-layout-open")).toBeNull();
     fireEvent.click(screen.getByTestId("board-settings-menu"));
-    expect(screen.queryByTestId("board-layout-entry")).toBeNull();
-    expect(screen.getByTestId("board-settings-open")).toBeTruthy();
+    expect(screen.getByTestId("board-settings-menu")).toBeTruthy();
   });
 
   it("工具筛选行与排序/密度行按钮同为 32px 最小高度（两排同高）", async () => {
-    // 工具筛选 chips 用 Tailwind min-h-8；排序/密度走 .ui-tab（样式表 min-height:32px）。
+    // 工具筛选 chips 用 Tailwind min-h-8；排序/密度走 .ui-tab。
     // jsdom 不加载样式表，所以对 .ui-tab 直接读源 CSS，避免「类名在场但无高度」的假绿。
+    //
+    // UI-2：`.ui-tab` 的 min-height 由 `32px` 改为 `2rem` —— 界面大小档
+    // （`html { font-size: calc(1rem * var(--cb-ui-scale)) }`）放大时控件应同比
+    // 增大，硬编码 px 会与 125% 档脱节。`2rem` 在标准档（16px 根字号）恰为
+    // 32px，与 chips 的 min-h-8 同高；放大档下两排同步变大，仍满足「两排同高」。
     const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
     const tabRule = /\.ui-tab\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
-    expect(tabRule).toMatch(/min-height:\s*32px/);
+    expect(tabRule).toMatch(/min-height:\s*(32px|2rem)/);
 
     await renderBoard();
     setBoardWidth(320);

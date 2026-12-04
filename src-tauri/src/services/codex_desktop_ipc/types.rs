@@ -262,6 +262,52 @@ impl RelayWriteBoundary {
     }
 }
 
+/// C03：构帧前请求 future 被丢弃时写入首写边界的零写原因码。帧尚未交给 writer
+/// 队列 → 结构上可证零字节写出；外层 wrap 到期/调用方取消不得把它误落为 Unknown。
+pub(crate) const PRE_FRAME_ZERO_WRITE_REASON: &str = "pre_frame_zero_write";
+
+/// C03：构帧前零写守卫。持有一条尚未交给 writer 的首写边界；若请求 future 在
+/// **任何 await 点**被丢弃（外层 wrap 到期、调用方取消），`Drop` 把「零字节可证」
+/// 封存到边界上——外层即按明确零写收尾（回队/终态），而不是退化为 Unknown。
+///
+/// 交棒纪律：帧一旦进入 writer 队列（`FrameCmd` 已生成并入队）必须立即
+/// [`Self::disarm`]；此后由 `FrameCmd` 的 Drop / writer 首写裁决负责，守卫不得
+/// 再替 writer 声称零写（否则会把已写出的帧误判为可重发）。
+pub(crate) struct PreFrameZeroWriteGuard {
+    boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
+    armed: bool,
+    reason: &'static str,
+}
+
+impl PreFrameZeroWriteGuard {
+    pub(crate) fn new(
+        boundary: Option<std::sync::Arc<RelayWriteBoundary>>,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            boundary,
+            armed: true,
+            reason,
+        }
+    }
+
+    /// 帧已交给 writer 队列（或调用方已显式封存）：此后 Drop 不再发言。
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreFrameZeroWriteGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(boundary) = self.boundary.as_deref() {
+            boundary.seal_not_sent(self.reason);
+        }
+    }
+}
+
 /// Task7：私有 Frame 写出伴随（crate 内可见、可 Clone）——租约 keepalive 钩子
 /// 与调度准入标记成组传递（adapter 私有 start-turn/dispatch → connection crate
 /// 内 `request_with_admission`）。不进 public 协议面：`RpcRequest` 字段与 public

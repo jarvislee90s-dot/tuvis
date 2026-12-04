@@ -14,8 +14,9 @@ import {
   ChevronDown,
   FoldVertical,
   MessageSquare,
-  MoreHorizontal,
   PanelLeft,
+  RotateCw,
+  Settings,
 } from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
@@ -33,18 +34,21 @@ import {
 } from "./workspace-state";
 import type { PendingAttachment } from "./attachments";
 import {
-  REMOTE_FONT_SCALES,
   REMOTE_PREFERENCES_PENDING_SCOPE,
+  applyRemoteUiScale,
   currentRemotePreferences,
   remotePreferencesHostScope,
   setRemotePreferencesScope,
   subscribeRemotePreferences,
-  updateRemotePreferences,
 } from "./remote-preferences";
 import { applyRemoteTheme } from "./theme";
 import { advancePairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { rememberConfirmedHostId } from "./api";
 import {
+  boardPaneWidthRange,
+  clampBoardPaneWidth,
+  downgradeLayoutForSpace,
+  layoutFits,
   layoutIncludes,
   layoutOptions,
   layoutWithConversation,
@@ -53,11 +57,13 @@ import {
   resolveAutoLayout,
   resolveResizeLayout,
   resolveWidthTier,
+  workspacePaneMetrics,
   type LayoutUnavailableReason,
   type ResizeLayoutState,
   type WidthTier,
   type WorkspaceLayout,
 } from "./workspace-layout";
+import BoardSplitHandle from "./BoardSplitHandle";
 import i18n from "@/i18n";
 import type { Session } from "@/types/session";
 
@@ -68,6 +74,19 @@ function shallowEqualSession(a: Session, b: Session): boolean {
   const keys = Object.keys(a) as (keyof Session)[];
   if (keys.length !== Object.keys(b).length) return false;
   return keys.every((k) => a[k] === b[k]);
+}
+
+/** UI-2：读取页面实际根字号（CSS px）。界面大小（data-ui-scale）与系统大字都会
+ *  改变它；栏位最低宽与分隔条都按该实际值换算（rem → px），不用 DPR 推算倍率。
+ *  jsdom/旧内核拿不到有效值按标准 16px 兜底。 */
+function readRootFontSizePx(): number {
+  if (typeof window === "undefined" || typeof document === "undefined") return 16;
+  try {
+    const size = Number.parseFloat(window.getComputedStyle(document.documentElement).fontSize);
+    return Number.isFinite(size) && size > 0 ? size : 16;
+  } catch {
+    return 16;
+  }
 }
 
 /** T05：工作区快照每次草稿/滚动写回都会让 App 重渲染；Board 常驻挂载，
@@ -95,17 +114,18 @@ function layoutLabel(layout: WorkspaceLayout): string {
   return i18n.t(LAYOUT_LABEL_KEYS[layout]);
 }
 
-/** 工作区布局状态机（T06）：档位、当前组合、手选标记、乙丙上下与全屏阅读。
- *  fullscreenReturn 记录进入全屏前的布局/档位/手选标记，退出时按「原档恢复、跨档取
- *  当前默认」还原（spec §1.2）。 */
+/** 工作区布局状态机（T06；UI-2 2026-12-02 修订）：档位、当前组合、手选标记、
+ *  甲栏宽度。六种组合全部水平并排；「乙丙上下」与「全屏阅读」已删除，
+ *  独立阅读由「仅详情」（丙）承接。 */
 interface WorkspaceLayoutState {
   tier: WidthTier;
   layout: WorkspaceLayout;
   manual: boolean;
-  /** 乙丙上下是乙丙组合的呈现参数（不单独成为一种组合） */
-  bcStacked: boolean;
-  fullscreen: boolean;
-  fullscreenReturn: ResizeLayoutState | null;
+  /** 甲栏用户拖动宽度（CSS px）；null = 尚未拖动，按 CSS 默认比例 */
+  boardWidth: number | null;
+  /** 「仅详情」（丙）进入前的组合：跨档保持丙，返回时按「同档恢复进入前 /
+   *  跨档取当前默认」还原（spec §1.2；原全屏阅读保护的承接者）。 */
+  readingReturn: ResizeLayoutState | null;
 }
 
 function initialTier(): WidthTier {
@@ -144,15 +164,12 @@ export default function App() {
     tier: initialTier(),
     layout: "a",
     manual: false,
-    bcStacked: false,
-    fullscreen: false,
-    fullscreenReturn: null,
+    boardWidth: null,
+    readingReturn: null,
   }));
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   /** C11：仅看板（layout a）时 App 顶栏隐藏，看板齿轮菜单可打开同一套布局组合。 */
   const [boardLayoutMenuOpen, setBoardLayoutMenuOpen] = useState(false);
-  /** C11：对话顶栏 `⋯`（低频：字号 / 刷新 / 设置）。 */
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   /** T07：远程设置是工作区内的独立页面层（覆盖层，不卸载 Board / SessionDetail） */
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** C11：对话顶栏两个直达快捷键——过程开关信号与刷新信号（自增触发）。 */
@@ -167,6 +184,19 @@ export default function App() {
     currentRemotePreferences,
     currentRemotePreferences
   );
+  /** UI-2：界面大小只写根元素 data-ui-scale（mobile.css 换成 --cb-ui-scale）。
+   *  正文不读它，阅读档与界面档互不叠乘。 */
+  useEffect(() => {
+    applyRemoteUiScale(remotePreferences.uiScale);
+  }, [remotePreferences.uiScale]);
+  /** UI-2：页面实际根字号（系统大字 × 界面百分比）。栏位最低宽、分隔条与键盘步长
+   *  都按它换算，界面放大时随控件一起增长；意图上只依赖 CSS 实际可用宽度。 */
+  const [rootFontPx, setRootFontPx] = useState(readRootFontSizePx);
+  useEffect(() => {
+    // applyRemoteUiScale 的 effect 在前：先落 data-ui-scale，再读计算后的根字号。
+    const next = readRootFontSizePx();
+    setRootFontPx((prev) => (prev === next ? prev : next));
+  }, [remotePreferences.uiScale]);
   /** T06 修复：发送区阻断/失败/结果未知（由 SessionDetail 的 composer 上报） */
   const [conversationAttention, setConversationAttention] = useState(false);
   /** R08：创建请求跟踪归 App 所有，Sheet 开关/卸载不丢原请求；换主机立即作废。 */
@@ -176,8 +206,6 @@ export default function App() {
   const layoutTriggerRef = useRef<HTMLButtonElement>(null);
   /** T07：设置入口（关闭设置时焦点归位） */
   const settingsTriggerRef = useRef<HTMLButtonElement>(null);
-  /** C11：`⋯` 触发钮——设置入口已收进菜单，关闭设置后焦点回到可用的 ⋯。 */
-  const moreTriggerRef = useRef<HTMLButtonElement>(null);
   /** ResizeObserver / window resize 回调读取最新选中态（回调本身保持稳定） */
   const selectedRef = useRef<Session | null>(selected);
   useEffect(() => {
@@ -268,7 +296,9 @@ export default function App() {
   // ===== T06：容器宽度 → 自动档位 =====
   // 量**实际工作区内容宽度**：ResizeObserver 直接消费 entry.contentRect.width，
   // window.resize 回退 documentElement.clientWidth（不含滚动条），无布局环境再回退
-  // innerWidth。跨档才重算布局：同档缩放保留手选，跨档由新档默认接管（全屏保持丙）。
+  // innerWidth。跨档才重算布局：同档缩放保留手选，跨档由新档默认接管。
+  // 全部用 CSS 可用宽度判定（不读 devicePixelRatio；浏览器页面缩放已直接改变布局宽度，
+  // 不再手动除一次倍率）。
   const readWorkspaceWidth = useCallback((): number => {
     const el = workspaceGridRef.current;
     if (el !== null && el.clientWidth > 0) return el.clientWidth;
@@ -279,10 +309,14 @@ export default function App() {
     return typeof window === "undefined" ? 0 : window.innerWidth;
   }, []);
 
+  /** 工作区实测宽度（甲栏拖动限幅要按容器当前宽现算） */
+  const [workspaceWidth, setWorkspaceWidth] = useState(0);
+
   /** 应用一次实测宽度。0 / 非有限值（隐藏容器、旧内核）不参与判定，避免把 0
    *  误读成单栏档导致布局抖动。 */
   const applyWorkspaceWidth = useCallback((width: number) => {
     if (!Number.isFinite(width) || width <= 0) return;
+    setWorkspaceWidth(width);
     const next = resolveWidthTier(width);
     setLayoutState((prev) => {
       if (prev.tier === next) return prev;
@@ -290,24 +324,22 @@ export default function App() {
         { layout: prev.layout, tier: prev.tier, manual: prev.manual },
         next,
         selectedRef.current !== null,
-        prev.fullscreen
+        // 「仅详情」阅读跨档保持丙（原全屏阅读保护的等价承接）
+        prev.layout === "c"
       );
-      // 跨档自动接管时「乙丙上下」回到外侧默认（上下是乙丙的呈现参数，不跨档继承）；
-      // 同档缩放 / 手选甲 / 全屏阅读保持参数，退出全屏时再按档位决定是否恢复。
-      // 自动档进入乙丙时同样不继承上下参数（manual=false 的组合没有上下含义）。
-      const takeover = !prev.fullscreen && prev.layout !== "a";
-      const autoBc = resolved.layout === "bc" && !resolved.manual;
       return {
         ...prev,
         tier: next,
         layout: resolved.layout,
         manual: resolved.manual,
-        bcStacked: takeover || autoBc ? false : prev.bcStacked,
       };
     });
   }, []);
 
   const measureTier = useCallback(() => {
+    // 系统大字/无缩放重排也可能改根字号：与工作区宽度一起重读。
+    const nextFont = readRootFontSizePx();
+    setRootFontPx((prev) => (prev === nextFont ? prev : nextFont));
     applyWorkspaceWidth(readWorkspaceWidth());
   }, [applyWorkspaceWidth, readWorkspaceWidth]);
 
@@ -346,7 +378,7 @@ export default function App() {
   const focusPairAfterUnpairRef = useRef(false);
   const settingsContextLostRef = useRef(false);
   const openSettings = useCallback((returnFocus?: HTMLElement | null) => {
-    settingsReturnFocusRef.current = returnFocus ?? moreTriggerRef.current;
+    settingsReturnFocusRef.current = returnFocus ?? settingsTriggerRef.current;
     setLayoutMenuOpen(false);
     setSettingsOpen(true);
   }, []);
@@ -364,7 +396,7 @@ export default function App() {
       settingsReturnFocusRef.current = null;
       const candidates = settingsContextLostRef.current
         ? [paired === false ? pairTitleRef.current : boardSettingsTriggerRef.current]
-        : [target, settingsTriggerRef.current, moreTriggerRef.current];
+        : [target, settingsTriggerRef.current];
       settingsContextLostRef.current = false;
       for (const candidate of candidates) {
         if (!candidate?.isConnected) continue;
@@ -379,16 +411,6 @@ export default function App() {
       pairTitleRef.current?.focus();
     }
   }, [paired]);
-
-  // C11：`⋯` 菜单 Escape 关闭（点击外部由菜单遮罩承担）。
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMoreMenuOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [moreMenuOpen]);
 
   // 布局菜单：点击外部或 Escape 关闭（触屏/键盘同一入口）；Escape 焦点归位
   useEffect(() => {
@@ -408,20 +430,8 @@ export default function App() {
     };
   }, [closeLayoutMenu, layoutMenuOpen]);
 
-  // 菜单打开时把焦点放到当前组合（键盘/读屏用户不必从头 Tab）
-  useEffect(() => {
-    if (!layoutMenuOpen) return;
-    const currentId =
-      layoutState.layout === "bc" && layoutState.manual && layoutState.bcStacked
-        ? "layout-option-stacked"
-        : `layout-option-${layoutState.layout}`;
-    layoutMenuRef.current?.querySelector<HTMLElement>(`[data-testid="${currentId}"]`)?.focus();
-  }, [layoutMenuOpen, layoutState.layout, layoutState.manual, layoutState.bcStacked]);
-
   // ===== T06：布局状态机动作 =====
   const hasSelection = selected !== null;
-  /** 乙丙上下只在「同档 + 用户手选乙丙」时有效：自动档进入乙丙一律回到外侧并排 */
-  const stackedActive = layoutState.layout === "bc" && layoutState.manual && layoutState.bcStacked;
 
   // 语言切换时 App 顶栏与布局菜单的 i18n 文案需即时刷新：App 是无父级订阅者的
   // 顶层组件，Board 内的切换只重渲染 Board；这里订阅 languageChanged 触发重渲染。
@@ -437,70 +447,30 @@ export default function App() {
   /** 用户手选六种组合之一（跨档规则由宽度变化路径处理；手选本身固定当前档） */
   const chooseLayout = useCallback(
     (layout: WorkspaceLayout) => {
+      if (
+        layout === "c" &&
+        selectedRef.current !== null &&
+        resolveWidthTier(window.innerWidth) === 1 &&
+        window.history.state?.tuvisPane !== "detail"
+      ) {
+        window.history.pushState({ ...window.history.state, tuvisPane: "detail" }, "");
+      }
       setLayoutState((prev) => ({
         ...prev,
         layout,
         manual: true,
-        // 乙丙上下只是乙丙的呈现参数：只有「乙丙上下」动作保留 true；用户改选
-        // 任何其他组合即结束该手选，之后回到乙丙按外侧并排。
-        bcStacked: false,
-        fullscreen: false,
-        fullscreenReturn: null,
+        // 进入「仅详情」记录进入前组合：跨档保持丙，返回时按同档/跨档规则还原
+        readingReturn:
+          layout === "c" && prev.layout !== "c"
+            ? { layout: prev.layout, tier: prev.tier, manual: prev.manual }
+            : layout === "c"
+              ? prev.readingReturn
+              : null,
       }));
       closeLayoutMenu(true);
     },
     [closeLayoutMenu]
   );
-
-  /** 乙丙上下（选中即进入乙丙组合的上下排布） */
-  const chooseStacked = useCallback(() => {
-    const available = layoutOptions(layoutState.tier, hasSelection).some(
-      (option) => option.layout === "bc" && option.available
-    );
-    if (!available) return;
-    setLayoutState((prev) => ({
-      ...prev,
-      layout: "bc",
-      manual: true,
-      bcStacked: true,
-      fullscreen: false,
-      fullscreenReturn: null,
-    }));
-    closeLayoutMenu(true);
-  }, [closeLayoutMenu, hasSelection, layoutState.tier]);
-
-  /** 进入/退出全屏阅读：进入时记录原布局，退出按「原档恢复 / 跨档取默认」 */
-  const toggleFullscreen = useCallback(() => {
-    if (layoutMenuOpen) closeLayoutMenu(true);
-    setLayoutState((prev) => {
-      if (prev.fullscreen) {
-        const returned = prev.fullscreenReturn;
-        const resolved =
-          returned !== null
-            ? resolveResizeLayout(returned, prev.tier, true, false)
-            : { layout: resolveAutoLayout(prev.tier, true), manual: false };
-        // 原档恢复保留进入前的上下参数；跨档采用新档默认（外侧并排）
-        const restoreSameTier = returned !== null && returned.tier === prev.tier;
-        return {
-          ...prev,
-          layout: resolved.layout,
-          manual: resolved.manual,
-          bcStacked: restoreSameTier ? prev.bcStacked : false,
-          fullscreen: false,
-          fullscreenReturn: null,
-        };
-      }
-      if (selectedRef.current === null || !layoutIncludes(prev.layout, "c")) return prev;
-      return {
-        ...prev,
-        fullscreen: true,
-        fullscreenReturn: { layout: prev.layout, tier: prev.tier, manual: prev.manual },
-        // 全屏阅读语义 = 只看丙；退出时再恢复进入前组合
-        layout: "c",
-        manual: false,
-      };
-    });
-  }, [closeLayoutMenu, layoutMenuOpen]);
 
   /** 乙隐藏时的待处理提示入口：确保对话（乙）可见 */
   const showConversation = useCallback(() => {
@@ -508,18 +478,52 @@ export default function App() {
       ...prev,
       layout: layoutWithConversation(prev.layout, prev.tier),
       manual: true,
-      fullscreen: false,
-      fullscreenReturn: null,
     }));
   }, []);
 
-  /** SessionDetail 请求显示丙（点文件链接/子代理/文件面板） */
+  /** SessionDetail 请求显示丙（点文件链接/子代理/文件面板）。
+   *  UI-2 返修：按**当前实际可用宽**判断，而不是原布局+固定档位：
+   *  并排放不下（如 1080 CSS px + 界面 125%）就进入「仅详情」（丙），
+   *  并记录进入前组合供返回恢复；阅读锚点由常驻 SessionDetail/工作区状态保留。 */
   const requestDetail = useCallback(() => {
+    if (
+      selectedRef.current !== null &&
+      typeof window !== "undefined" &&
+      resolveWidthTier(window.innerWidth) === 1 &&
+      window.history.state?.tuvisPane !== "detail"
+    ) {
+      window.history.pushState({ ...window.history.state, tuvisPane: "detail" }, "");
+    }
     setLayoutState((prev) => {
       if (selectedRef.current === null) return prev;
-      const next = layoutWithDetail(prev.layout, prev.tier);
+      // 点击时现读根字号（界面百分比/系统大字已落到 DOM）；宽度用实测值。
+      // 不在回调里吃渲染期快照，避免「界面刚切 125% 就点链接」的时序窗口。
+      const grid = workspaceGridRef.current;
+      const width =
+        grid !== null && grid.clientWidth > 0
+          ? grid.clientWidth
+          : typeof window === "undefined"
+            ? 0
+            : window.innerWidth;
+      const metrics = workspacePaneMetrics(readRootFontSizePx());
+      // 丙**实际可见**（含按空间降档后的乙丙）时不再改布局；不能只看手选 raw
+      // 布局：1080/125% 时 raw 仍是乙丙，但实际只显示乙。
+      const effective =
+        width > 0 ? downgradeLayoutForSpace(prev.layout, width, metrics) : prev.layout;
+      if (layoutIncludes(effective, "c")) return prev;
+      const requested = layoutWithDetail(prev.layout, prev.tier);
+      let next = requested;
+      if (width > 0 && !layoutFits(next, width, metrics)) {
+        // 先试空间降档（甲乙丙→乙丙）；仍放不下乙+丙并排 → 仅详情。
+        const fallback = downgradeLayoutForSpace(next, width, metrics);
+        next = fallback === "a" || fallback === "b" ? "c" : fallback;
+      }
       if (next === prev.layout) return prev;
-      return { ...prev, layout: next, manual: true, fullscreen: false, fullscreenReturn: null };
+      const readingReturn =
+        next === "c"
+          ? { layout: prev.layout, tier: prev.tier, manual: prev.manual }
+          : prev.readingReturn;
+      return { ...prev, layout: next, manual: true, readingReturn };
     });
   }, []);
 
@@ -528,7 +532,7 @@ export default function App() {
     setLayoutState((prev) => {
       const next = layoutWithoutDetail(prev.layout);
       if (next === prev.layout) return prev;
-      return { ...prev, layout: next, manual: true, fullscreen: false, fullscreenReturn: null };
+      return { ...prev, layout: next, manual: true };
     });
   }, []);
 
@@ -543,16 +547,20 @@ export default function App() {
     }
     setSelected(session);
     setConversationAttention(false);
+    // T09：窄屏工作区压入一条历史记录，系统 Back 走丙→乙→甲（不直接退出页面）。
+    if (typeof window !== "undefined" && resolveWidthTier(window.innerWidth) === 1) {
+      try {
+        window.history.pushState({ tuvisWorkspace: session.id }, "");
+      } catch {
+        /* 历史 API 不可用：保持既有页内返回 */
+      }
+    }
     setLayoutState((prev) => {
       if (prev.layout !== "a") return prev;
       return {
         ...prev,
         layout: resolveAutoLayout(prev.tier, true),
         manual: false,
-        // 自动档进入乙丙不继承上一会话手选的「上下」
-        bcStacked: false,
-        fullscreen: false,
-        fullscreenReturn: null,
       };
     });
   }, []);
@@ -574,9 +582,7 @@ export default function App() {
       ...prev,
       layout: "a",
       manual: false,
-      bcStacked: false,
-      fullscreen: false,
-      fullscreenReturn: null,
+      readingReturn: null,
     }));
     setWorkspaceStore(createWorkspaceStore());
   }, []);
@@ -678,31 +684,44 @@ export default function App() {
       ...prev,
       layout: "a",
       manual: false,
-      bcStacked: false,
-      fullscreen: false,
-      fullscreenReturn: null,
+      readingReturn: null,
     }));
   }, []);
-  /** 工作区返回（统一返回路径）：全屏 → 退出全屏；丙 → 乙；其余 → 看板（甲）。
-   *  手机因此保留 丙 → 乙 → 甲 的逐级返回，桌面/首页仍是一步回看板。 */
+  /** 工作区返回（统一返回路径）：丙 → 乙；其余 → 看板（甲）。
+   *  手机因此保留 丙 → 乙 → 甲 的逐级返回，桌面/首页仍是一步回看板。
+   *  「仅详情”（丙）承接独立阅读与返回，不再有全屏层。 */
   const handleWorkspaceBack = useCallback(() => {
     closeLayoutMenu(false);
-    if (layoutState.fullscreen) {
-      toggleFullscreen();
-      return;
-    }
     if (layoutState.layout === "c") {
-      setLayoutState((prev) => ({ ...prev, layout: "b", manual: true }));
+      setLayoutState((prev) => {
+        const returned = prev.readingReturn;
+        if (returned === null) {
+          // 从文件/子代理入口自动进入的丙：返回对话（既有移动返回路径）
+          return { ...prev, layout: "b", manual: true };
+        }
+        const resolved = resolveResizeLayout(returned, prev.tier, true, false);
+        return {
+          ...prev,
+          layout: resolved.layout,
+          manual: resolved.manual,
+          readingReturn: null,
+        };
+      });
       return;
     }
     onBackToBoard();
-  }, [
-    closeLayoutMenu,
-    layoutState.fullscreen,
-    layoutState.layout,
-    onBackToBoard,
-    toggleFullscreen,
-  ]);
+  }, [closeLayoutMenu, layoutState.layout, onBackToBoard]);
+  // T09：系统 Back（Android/PWA）在窄屏接统一返回路径：丙→乙→甲。
+  // 组件全程常驻挂载，切布局不重建会话/阅读位置/草稿/预览片段。
+  useEffect(() => {
+    if (selected === null) return;
+    const onPopState = () => {
+      handleWorkspaceBack();
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [selected, handleWorkspaceBack]);
+
   // 历史入口回调稳定化（BoardView 是 memo 边界，内联函数会破坏 memo 收益）
   const onOpenHistory = useCallback(() => {
     if (hostIdentityRef.current === null) {
@@ -714,28 +733,47 @@ export default function App() {
     setHistoryOpen(true);
   }, []);
 
+  // ===== UI-2：栏位度量、有效组合与甲栏宽度（2026-12-02）=====
+  // 甲/乙/丙各自最低可用宽 + 实际分隔条（随界面百分比与系统大字增长）共同限幅；
+  // 容器实际可用宽度不足时逐级呈现降档（不写回手选状态），恢复后手选组合自动回来。
+  // 内部拖动不改外层档位；界面百分比变化不再用固定 8px 抵消。
+  const paneMetrics = useMemo(() => workspacePaneMetrics(rootFontPx), [rootFontPx]);
+  const boardTierForRange: 2 | 3 = layoutState.layout === "abc" ? 3 : 2;
+  const boardRange = boardPaneWidthRange(workspaceWidth, boardTierForRange, paneMetrics);
+  const effectiveLayout = downgradeLayoutForSpace(layoutState.layout, workspaceWidth, paneMetrics);
+  /** 窄栏顶栏：隐藏重复的字号 `⋯` 入口并压缩间距，避免 320 CSS px + 界面 125%
+   *  时末尾按钮出视口；字号统一归远程设置。宽栏保留 `⋯` 兼容入口。 */
+  const compactBar = workspaceWidth > 0 && workspaceWidth < 640;
+  const boardVisibleEffective = layoutIncludes(effectiveLayout, "a");
+  const boardWidth = (() => {
+    if (!boardVisibleEffective) return 0;
+    const preferred =
+      layoutState.boardWidth ??
+      Math.max(paneMetrics.boardPaneMin, Math.round(workspaceWidth * 0.3));
+    return clampBoardPaneWidth(preferred, workspaceWidth, boardTierForRange, paneMetrics);
+  })();
+  const boardHandleVisible =
+    boardVisibleEffective && effectiveLayout !== "a" && boardRange.draggable;
+
   // ===== T06：传给 SessionDetail 的呈现参数（单一实例，布局切换只改呈现） =====
+  // UI-2：用**实际生效**组合（已按空间降档）而不是手选组合，避免甲乙丙降为乙丙后
+  // 乙丙内部仍按三栏状态呈现。
   const presentation = useMemo<SessionDetailPresentation | undefined>(() => {
     if (!hasSelection) return undefined;
     return {
-      conversation: layoutIncludes(layoutState.layout, "b"),
-      detail: layoutIncludes(layoutState.layout, "c"),
-      arrangement: stackedActive ? "stacked" : "side",
-      fullscreen: layoutState.fullscreen,
+      conversation: layoutIncludes(effectiveLayout, "b"),
+      detail: layoutIncludes(effectiveLayout, "c"),
     };
-  }, [hasSelection, layoutState.layout, layoutState.fullscreen, stackedActive]);
+  }, [hasSelection, effectiveLayout]);
 
-  const currentLayoutLabel =
-    layoutLabel(layoutState.layout) +
-    (stackedActive ? i18n.t("mobile.workspace.stackedSuffix") : "");
+  const currentLayoutLabel = layoutLabel(effectiveLayout);
 
-  const backLabel = layoutState.fullscreen
-    ? i18n.t("mobile.workspace.exitFullscreen")
-    : layoutState.layout === "c"
+  const backLabel =
+    effectiveLayout === "c"
       ? i18n.t("mobile.workspace.backToConversation")
       : i18n.t("mobile.detail.backToBoard");
 
-  const bHidden = hasSelection && !layoutIncludes(layoutState.layout, "b");
+  const bHidden = hasSelection && !layoutIncludes(effectiveLayout, "b");
   // 乙隐藏时的注意力：等待批准/答题，或对话发送区上报的阻断/失败/结果未知。
   // 注意入口本身无条件存在（顶栏 chat 钮）；这里只决定是否强调 + 横幅说明。
   const attentionActive =
@@ -743,9 +781,31 @@ export default function App() {
   const attentionReason =
     selected !== null && selected.status === "waiting" ? "waiting" : "composer";
 
-  const options = layoutOptions(layoutState.tier, hasSelection);
-  const stackedAvailable = hasSelection && layoutState.tier >= 2;
-  const fullscreenAvailable = hasSelection && layoutIncludes(layoutState.layout, "c");
+  // 布局菜单随实测容器宽判定：界面百分比放大后同档也可能放不下，如实禁用并给原因。
+  const options = layoutOptions(
+    layoutState.tier,
+    hasSelection,
+    workspaceWidth > 0 ? { containerWidth: workspaceWidth, metrics: paneMetrics } : undefined
+  );
+
+  const setBoardWidth = useCallback(
+    (next: number) => {
+      setLayoutState((prev) => ({
+        ...prev,
+        boardWidth: clampBoardPaneWidth(next, workspaceWidth, boardTierForRange, paneMetrics),
+      }));
+    },
+    [boardTierForRange, paneMetrics, workspaceWidth]
+  );
+
+  // 菜单打开时把焦点放到**当前实际呈现**的组合（键盘/读屏用户不必从头 Tab；
+  // 手选 abc 但空间降为 bc 时，焦点跟随实际呈现而不是禁用项）。
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    layoutMenuRef.current
+      ?.querySelector<HTMLElement>(`[data-testid="layout-option-${effectiveLayout}"]`)
+      ?.focus();
+  }, [effectiveLayout, layoutMenuOpen]);
 
   return (
     <>
@@ -767,10 +827,13 @@ export default function App() {
         >
           {/* C11：仅看板（甲）时首页顶栏由 Board 自己持有（单一顶栏）；含对话/详情
               栏时本工作区顶栏承担对话一行的返回/标题/分栏/过程/⋯。 */}
-          {layoutState.layout !== "a" && (
+          {effectiveLayout !== "a" && (
             <header
               data-testid="workspace-bar"
-              className="workspace-bar frosted-bar relative z-[60] flex shrink-0 items-center gap-2 px-3"
+              data-compact-bar={compactBar ? "true" : "false"}
+              className={`workspace-bar frosted-bar relative z-[60] flex shrink-0 items-center ${
+                compactBar ? "gap-1 px-1.5" : "gap-2 px-3"
+              }`}
             >
               {hasSelection ? (
                 <button
@@ -801,7 +864,9 @@ export default function App() {
                 <span
                   data-testid="workspace-status-dot"
                   aria-hidden="true"
-                  className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                  className={`${
+                    compactBar ? "hidden" : "inline-block"
+                  } h-2 w-2 shrink-0 rounded-full ${
                     selected.status === "waiting"
                       ? "animate-pulse bg-[var(--status-waiting)]"
                       : "bg-[var(--status-good)]"
@@ -836,8 +901,9 @@ export default function App() {
                   )}
                 </button>
               )}
-              {/* 统一布局控件：六种可读组合 + 乙丙上下 + 全屏阅读。任一单栏都从同一
-                入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件，仍可达。 */}
+              {/* 统一布局控件：六种可读组合（双栏/三栏均水平并排；「乙丙上下」与
+                「全屏阅读」已由 UI-2 取消，「仅详情」承接独立阅读）。任一单栏都从
+                同一入口恢复其他栏；不可用项带可见原因。窄屏顶栏只留标题与控件。 */}
               <div ref={layoutMenuRef} className="relative shrink-0">
                 <button
                   ref={layoutTriggerRef}
@@ -861,12 +927,14 @@ export default function App() {
                     role="dialog"
                     aria-modal="false"
                     aria-label={i18n.t("mobile.workspace.layoutAria")}
-                    className="absolute top-full right-0 z-50 mt-1 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
+                    className={`z-50 max-h-[min(70vh,28rem)] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)] ${
+                      compactBar
+                        ? "fixed top-[calc(var(--workspace-bar-h)+0.25rem)] right-1.5 left-1.5 w-auto"
+                        : "absolute top-full right-0 mt-1 w-[min(17rem,calc(100vw-1.5rem))]"
+                    }`}
                   >
                     {options.map((option) => {
-                      const pressed =
-                        option.layout === layoutState.layout &&
-                        !(option.layout === "bc" && stackedActive);
+                      const pressed = option.layout === effectiveLayout;
                       return (
                         <button
                           key={option.layout}
@@ -896,76 +964,13 @@ export default function App() {
                         </button>
                       );
                     })}
-                    <div className="my-1 border-t border-[var(--cb)]" />
-                    <button
-                      type="button"
-                      data-testid="layout-option-stacked"
-                      aria-pressed={stackedActive}
-                      disabled={!stackedAvailable}
-                      onClick={chooseStacked}
-                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                        stackedActive
-                          ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                          : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                      } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">
-                        {i18n.t("mobile.workspace.layoutStacked")}
-                      </span>
-                      {!stackedAvailable && (
-                        <span
-                          data-testid="layout-reason-stacked"
-                          className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                        >
-                          {i18n.t(
-                            hasSelection
-                              ? "mobile.workspace.reasonNeedsTwoPane"
-                              : "mobile.workspace.reasonNeedsSession"
-                          )}
-                        </span>
-                      )}
-                      {stackedActive && <Check size={13} aria-hidden="true" />}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="layout-option-fullscreen"
-                      aria-pressed={layoutState.fullscreen}
-                      disabled={!fullscreenAvailable}
-                      onClick={toggleFullscreen}
-                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                        layoutState.fullscreen
-                          ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                          : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                      } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">
-                        {i18n.t(
-                          layoutState.fullscreen
-                            ? "mobile.workspace.exitFullscreen"
-                            : "mobile.workspace.layoutFullscreen"
-                        )}
-                      </span>
-                      {!fullscreenAvailable && (
-                        <span
-                          data-testid="layout-reason-fullscreen"
-                          className="shrink-0 text-[10px] font-medium text-[var(--status-warn)]"
-                        >
-                          {i18n.t(
-                            hasSelection
-                              ? "mobile.workspace.reasonNeedsDetail"
-                              : "mobile.workspace.reasonNeedsSession"
-                          )}
-                        </span>
-                      )}
-                      {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
-                    </button>
                   </div>
                 )}
               </div>
               {/* C11：过程是直达快捷键（仅对话可见时出现）：点击直接展开/收起当前可见
                 来源的过程；没有可折叠内容时禁用并给可读原因。审批/待答卡和最终回复
                 不在过程段内。 */}
-              {layoutIncludes(layoutState.layout, "b") && hasSelection && (
+              {layoutIncludes(effectiveLayout, "b") && hasSelection && (
                 <button
                   type="button"
                   data-testid="process-toggle"
@@ -988,83 +993,31 @@ export default function App() {
                   <FoldVertical size={14} aria-hidden="true" />
                 </button>
               )}
-              {/* C11：`⋯` 只装低频项（字号 / 刷新 / 远程设置）；分栏与过程保持直达。 */}
-              <div className="relative shrink-0">
-                <button
-                  ref={moreTriggerRef}
-                  type="button"
-                  data-testid="conversation-more"
-                  aria-haspopup="dialog"
-                  aria-expanded={moreMenuOpen}
-                  aria-label={i18n.t("mobile.workspace.moreAria")}
-                  title={i18n.t("mobile.workspace.moreAria")}
-                  onClick={() => setMoreMenuOpen((open) => !open)}
-                  className="ui-button shrink-0"
-                >
-                  <MoreHorizontal size={16} aria-hidden="true" />
-                </button>
-                {moreMenuOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40"
-                      aria-hidden="true"
-                      onClick={() => setMoreMenuOpen(false)}
-                    />
-                    <div
-                      data-testid="conversation-more-menu"
-                      role="dialog"
-                      aria-modal="false"
-                      aria-label={i18n.t("mobile.workspace.moreAria")}
-                      className="absolute top-full right-0 z-50 mt-1 w-[min(17rem,calc(100vw-1.5rem))] rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
-                    >
-                      <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--tx)]">
-                        <span>{i18n.t("mobile.detail.fontScale")}</span>
-                        <select
-                          data-testid="font-scale-select"
-                          aria-label={i18n.t("mobile.detail.fontScale")}
-                          value={String(remotePreferences.fontScale)}
-                          onChange={(e) => {
-                            const next = REMOTE_FONT_SCALES.find(
-                              (scale) => String(scale) === e.target.value
-                            );
-                            if (next !== undefined) updateRemotePreferences({ fontScale: next });
-                          }}
-                          className="rounded-md border border-[var(--cb)] bg-transparent px-1 py-0.5 text-xs text-[var(--tx)]"
-                        >
-                          {REMOTE_FONT_SCALES.map((v) => (
-                            <option key={v} value={String(v)}>
-                              {Math.round(v * 100)}%
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <button
-                        type="button"
-                        data-testid="detail-refresh"
-                        onClick={() => {
-                          setRefreshSignal((n) => n + 1);
-                          setMoreMenuOpen(false);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                      >
-                        {i18n.t("mobile.detail.refresh")}
-                      </button>
-                      <button
-                        ref={settingsTriggerRef}
-                        type="button"
-                        data-testid="settings-open"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          openSettings();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                      >
-                        {i18n.t("mobile.remoteSettings.open")}
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
+              {/* UI-3（设计 §9.1）：会话顶栏依次为「分栏、折叠／展开、只读刷新、设置」。
+                  刷新与设置原在 `⋯` 菜单内，现提升为直达键（分栏与过程已在上方直达）。 */}
+              <button
+                type="button"
+                data-testid="detail-refresh"
+                aria-label={i18n.t("mobile.detail.refresh")}
+                title={i18n.t("mobile.detail.refresh")}
+                onClick={() => setRefreshSignal((n) => n + 1)}
+                className="ui-button shrink-0"
+              >
+                <RotateCw size={14} aria-hidden="true" />
+              </button>
+              <button
+                ref={settingsTriggerRef}
+                type="button"
+                data-testid="settings-open"
+                aria-label={i18n.t("mobile.remoteSettings.open")}
+                title={i18n.t("mobile.remoteSettings.open")}
+                // UI-3：设置是顶栏直达键——关闭后焦点回落到这个按钮本身；
+                // 字号等外观项统一归远程设置，顶栏不再有重复的 ⋯ 入口。
+                onClick={(e) => openSettings(e.currentTarget)}
+                className="ui-button shrink-0"
+              >
+                <Settings size={14} aria-hidden="true" />
+              </button>
             </header>
           )}
           {/* 乙隐藏且有需要处理的事项（等待批准/答题，或发送阻断/失败/结果未知）：
@@ -1096,16 +1049,21 @@ export default function App() {
           <div
             ref={workspaceGridRef}
             data-testid="workspace-grid"
-            data-layout={layoutState.layout}
+            data-layout={effectiveLayout}
+            data-layout-requested={layoutState.layout}
             data-tier={layoutState.tier}
-            data-bc-stacked={stackedActive ? "true" : "false"}
+            data-board-width={boardVisibleEffective ? Math.round(boardWidth) : undefined}
             className="workspace-grid"
           >
-            {/* 甲：看板（常驻挂载，hidden 只切换可见性） */}
+            {/* 甲：看板（常驻挂载，hidden 只切换可见性）。UI-2：多栏时宽度由
+              用户拖动（boardWidth）决定，夹在两侧最低可用宽度之间。 */}
             <div
               data-testid="workspace-pane-a"
-              hidden={!layoutIncludes(layoutState.layout, "a")}
+              hidden={!boardVisibleEffective}
               className="workspace-pane workspace-pane-board min-h-0 min-w-0"
+              style={
+                boardVisibleEffective && effectiveLayout !== "a" ? { width: boardWidth } : undefined
+              }
             >
               <BoardView
                 onPaired={onPaired}
@@ -1123,6 +1081,18 @@ export default function App() {
                 onOpenLayout={() => setBoardLayoutMenuOpen(true)}
               />
             </div>
+            {/* UI-2：甲右缘分隔条（鼠标/触屏拖动 + 方向键/Home/End 调整）。
+                只改甲栏像素宽，不触发外层档位切换。 */}
+            {boardHandleVisible && (
+              <BoardSplitHandle
+                width={boardWidth}
+                min={boardRange.min}
+                max={boardRange.max}
+                keyStep={paneMetrics.keyStep}
+                onWidthChange={setBoardWidth}
+                containerRef={workspaceGridRef}
+              />
+            )}
             {/* 乙/丙：唯一 SessionDetail 实例（切会话才按 workspaceKey 重挂；
                 六种栏位只是 presentation 变化，不销毁对话/阅读状态） */}
             {paired === true && selected && activeWorkspaceKey !== null && (
@@ -1153,7 +1123,6 @@ export default function App() {
                   onRequestConversation={showConversation}
                   onConversationAttentionChange={setConversationAttention}
                   onHideDetail={hideDetail}
-                  onExitFullscreen={toggleFullscreen}
                   // C11：对话顶栏直达快捷键（过程/刷新）与过程状态回报。
                   processToggleSignal={processToggleSignal}
                   onProcessControlChange={setProcessControl}
@@ -1181,8 +1150,7 @@ export default function App() {
           />
           <div className="relative mt-12 max-h-[min(70vh,28rem)] w-[min(17rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]">
             {options.map((option) => {
-              const pressed =
-                option.layout === layoutState.layout && !(option.layout === "bc" && stackedActive);
+              const pressed = option.layout === effectiveLayout;
               return (
                 <button
                   key={option.layout}
@@ -1210,51 +1178,6 @@ export default function App() {
                 </button>
               );
             })}
-            <div className="my-1 border-t border-[var(--cb)]" />
-            <button
-              type="button"
-              data-testid="board-layout-option-stacked"
-              aria-pressed={stackedActive}
-              disabled={!stackedAvailable}
-              onClick={() => {
-                chooseStacked();
-                setBoardLayoutMenuOpen(false);
-              }}
-              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                stackedActive
-                  ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                  : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-              } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-            >
-              <span className="min-w-0 flex-1 truncate">
-                {i18n.t("mobile.workspace.layoutStacked")}
-              </span>
-              {stackedActive && <Check size={13} aria-hidden="true" />}
-            </button>
-            <button
-              type="button"
-              data-testid="board-layout-option-fullscreen"
-              aria-pressed={layoutState.fullscreen}
-              disabled={!fullscreenAvailable}
-              onClick={() => {
-                toggleFullscreen();
-                setBoardLayoutMenuOpen(false);
-              }}
-              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                layoutState.fullscreen
-                  ? "border border-[var(--accent-edge)] bg-[var(--selected)] text-[var(--accent-label)]"
-                  : "border border-transparent text-[var(--tx)] hover:bg-[var(--control-hover)]"
-              } disabled:bg-[var(--control-fill)] disabled:text-[var(--mut)]`}
-            >
-              <span className="min-w-0 flex-1 truncate">
-                {i18n.t(
-                  layoutState.fullscreen
-                    ? "mobile.workspace.exitFullscreen"
-                    : "mobile.workspace.layoutFullscreen"
-                )}
-              </span>
-              {layoutState.fullscreen && <Check size={13} aria-hidden="true" />}
-            </button>
           </div>
         </div>
       )}

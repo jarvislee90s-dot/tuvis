@@ -15,12 +15,28 @@
 // - touch-action: none 关掉浏览器滚动手势，避免手机上拖动被识别为滚动。
 import { useCallback, useEffect, useRef } from "react";
 import i18n from "@/i18n";
+import { workspacePaneMetrics } from "./workspace-layout";
 
 /** 文件栏占比下/上限：任一区至少保留 15%（防拖没） */
 export const MIN_RATIO = 0.15;
 export const MAX_RATIO = 0.85;
 /** 键盘方向键步长（占容器比例） */
 const KEY_STEP = 0.02;
+
+/** 工作区乙丙外壳的 testid：只有它需要「乙/丙各自最低可用宽」的像素级限幅；
+ *  预览分屏仍用 15%–85% 的比例下限（文件与对话可交换，不套工作区最低宽）。 */
+const WORKSPACE_PANES_TESTID = "workspace-panes";
+
+/** 实际根字号（CSS px；界面百分比与系统大字都会改变它）。读不到按 16px 兜底。 */
+function readRootFontSizePx(): number {
+  if (typeof window === "undefined" || typeof document === "undefined") return 16;
+  try {
+    const size = Number.parseFloat(window.getComputedStyle(document.documentElement).fontSize);
+    return Number.isFinite(size) && size > 0 ? size : 16;
+  } catch {
+    return 16;
+  }
+}
 
 interface SplitHandleProps {
   /** 分屏方向：split-h = 左右（拖 clientX）/ split = 上下（拖 clientY） */
@@ -51,7 +67,54 @@ export default function SplitHandle({
   // 拖动起始快照（起点坐标 + 起点占比）：每次 pointerdown 重置
   const dragRef = useRef<{ pos: number; ratio: number } | null>(null);
 
-  const clamp = (v: number) => Math.min(MAX_RATIO, Math.max(MIN_RATIO, v));
+  /**
+   * 占比限幅。工作区的乙丙外壳额外按「乙/丙各自最低可用宽 + 实际分隔条」换算
+   * 比例区间：外壳宽恰好等于最低合计时，只有一个合法比例（432 : 6 : 432），
+   * 50/50 会把乙压到最低宽以下。最低宽按实际根字号换算（界面 125% 一起增长）。
+   * 预览分屏的其他容器保持 15%–85%。
+   */
+  const clamp = useCallback(
+    (value: number) => {
+      let lower = MIN_RATIO;
+      let upper = MAX_RATIO;
+      const container = containerRef.current;
+      if (
+        orientation === "horizontal" &&
+        container?.getAttribute("data-testid") === WORKSPACE_PANES_TESTID
+      ) {
+        const span = container.getBoundingClientRect().width;
+        if (span > 0) {
+          const metrics = workspacePaneMetrics(readRootFontSizePx());
+          const minPane = Math.min(metrics.conversationPaneMin, metrics.detailPaneMin);
+          // 恰好等于「乙最低 + 分隔条 + 丙最低」时只有一个合法比例，也必须夹；
+          // 小于该合计说明外层降档尚未生效，此时不假装能保两侧（交给外壳）。
+          if (span >= metrics.detailHandle + minPane * 2) {
+            lower = Math.max(lower, minPane / span);
+            upper = Math.min(upper, (span - metrics.detailHandle - minPane) / span);
+          }
+        }
+      }
+      return Math.min(upper, Math.max(lower, value));
+    },
+    [containerRef, orientation]
+  );
+
+  // 容器尺寸变化（窗口缩放/界面百分比变化让乙丙外壳变宽变窄）时，把当前比例
+  // 重新夹进两侧最低宽允许的区间——不重建对话，只修正这一条阅读比例。
+  useEffect(() => {
+    const container = containerRef.current;
+    if (container === null) return;
+    const enforce = () => {
+      if (container.getBoundingClientRect().width <= 0) return;
+      const next = clamp(ratio);
+      if (Math.abs(next - ratio) > 0.0001) onRatioChange(next);
+    };
+    enforce();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(enforce);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [clamp, containerRef, onRatioChange, ratio]);
 
   const onPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -97,7 +160,7 @@ export default function SplitHandle({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [containerRef, onRatioChange, orientation, ratioPane]);
+  }, [clamp, containerRef, onRatioChange, orientation, ratioPane]);
 
   // 键盘微调：方向键按「让文件栏变大的方向」直觉映射；ratioPane="before"
   // （文件栏在上/左）时取反——竖屏换位后 ArrowDown 才是「文件栏变大」
@@ -127,7 +190,7 @@ export default function SplitHandle({
         onRatioChange(clamp(ratio - KEY_STEP));
       }
     },
-    [onRatioChange, orientation, ratio, ratioPane]
+    [clamp, onRatioChange, orientation, ratio, ratioPane]
   );
 
   return (

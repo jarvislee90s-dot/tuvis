@@ -35,6 +35,7 @@ import {
   beginSessionOptionRead,
   finishSessionOptionOperation,
   resetSessionOptionOperationsForTests,
+  sessionOptionNeedsRecheck,
   shouldAcceptSessionOptionRead,
 } from "@/mobile/session-option-operations";
 import type { SelectionView } from "@/lib/api/zcodeControl";
@@ -576,7 +577,7 @@ describe("SessionOptions：ZCode 关联选择", () => {
       />
     );
 
-    fireEvent.click(screen.getByTestId(`session-option-trigger-${ZCODE_OPTION_KEYS.provider}`));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const provider = within(sheet).getByTestId(
       `session-option-select-${ZCODE_OPTION_KEYS.provider}`
@@ -653,7 +654,7 @@ describe("SessionOptions：ZCode 关联选择", () => {
       />
     );
 
-    fireEvent.click(screen.getByTestId(`session-option-trigger-${ZCODE_OPTION_KEYS.provider}`));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     // 当前 provider 只有 1 个模型 → 模型字段只读
     expect(
@@ -720,25 +721,23 @@ describe("SessionOptions：工具带与 Sheet", () => {
       />
     );
 
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
-    expect(screen.getByTestId("session-option-readonly-legacy")).toHaveTextContent("仅展示");
-    expect(screen.getByTestId("session-option-unavailable-permission")).toHaveTextContent(
-      "终端有待答的问题"
-    );
-    expect(screen.getByTestId("session-option-unavailable-permission")).toHaveAttribute(
-      "title",
-      "终端有待答的问题"
-    );
-    expect(screen.queryByTestId("session-option-trigger-unsupported")).toBeNull();
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
+    // 唯一触发器：摘要只有一份；只读/不可用的值不占常驻空间，进 Sheet 查看。
+    expect(screen.getAllByTestId("session-options-summary")).toHaveLength(1);
+    expect(screen.queryByText("未支持字段")).toBeNull();
     expect(screen.queryByTestId("session-option-readonly-unsupported")).toBeNull();
     expect(screen.queryByTestId("session-option-unavailable-unsupported")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(within(sheet).getByTestId("session-option-select-mode")).toBeVisible();
     expect(within(sheet).queryByTestId("session-option-select-legacy")).toBeNull();
     expect(within(sheet).getByTestId("session-option-readonly-legacy")).toHaveTextContent("仅展示");
     expect(within(sheet).getByTestId("session-option-unavailable-permission")).toHaveTextContent(
+      "终端有待答的问题"
+    );
+    expect(within(sheet).getByTestId("session-option-unavailable-permission")).toHaveAttribute(
+      "title",
       "终端有待答的问题"
     );
     expect(within(sheet).queryByTestId("session-option-select-unsupported")).toBeNull();
@@ -762,7 +761,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
       />
     );
 
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     let sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -772,7 +771,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
     expect(onApply.mock.calls[0][0]).toEqual([{ key: "mode", value: "default" }]);
 
     fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
-    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
       target: { value: "acceptEdits" },
@@ -799,7 +798,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
       />
     );
 
-    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-permission"), {
       target: { value: "bypass" },
@@ -829,7 +828,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
         onApply={vi.fn(async () => [])}
       />
     );
-    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const permissionSelect = within(sheet).getByTestId(
       "session-option-select-permission"
@@ -864,7 +863,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
       />
     );
 
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -899,7 +898,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
         onApply={onApply}
       />
     );
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -923,7 +922,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
     });
     await flush();
     expect(screen.queryByTestId("session-options-status")).toBeNull();
-    expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作");
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("操作");
   });
 
   it("打开/取消面板把焦点移到面板并归还触发点；草稿与队列不受影响", async () => {
@@ -949,7 +948,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
       );
     }
     render(createElement(Harness));
-    const trigger = screen.getByTestId("session-option-trigger-mode");
+    const trigger = screen.getByTestId("session-options-summary");
     trigger.focus();
     fireEvent.click(trigger);
     const sheet = await screen.findByTestId("session-options-sheet");
@@ -972,7 +971,7 @@ describe("SessionOptions：工具带与 Sheet", () => {
         onApply={vi.fn(async () => [])}
       />
     );
-    const trigger = screen.getByTestId("session-option-trigger-mode");
+    const trigger = screen.getByTestId("session-options-summary");
     trigger.focus();
     fireEvent.click(trigger);
     const sheet = await screen.findByTestId("session-options-sheet");
@@ -1014,7 +1013,9 @@ describe("SessionOptions：工具带与 Sheet", () => {
         onApply={vi.fn(async () => [])}
       />
     );
-    fireEvent.click(screen.getByTestId("session-options-open"));
+    // UI-3：没有可编辑字段时摘要仍是唯一触发器（只读/不可用的原因进面板看）。
+    expect(screen.queryByTestId("session-options-wide")).toBeNull();
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     expect(sheet).toBeVisible();
     expect(within(sheet).getByTestId("session-option-readonly-legacy")).toBeVisible();
@@ -1039,13 +1040,13 @@ describe("SessionOptions：终端适配器", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
-    expect(await screen.findByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(await screen.findByTestId("session-options-summary")).toHaveTextContent("计划");
     expect(modeGets).toBe(1);
 
     fireEvent.click(screen.getByTestId("session-options-summary"));
     await waitFor(() => expect(modeGets).toBe(2));
     await waitFor(() =>
-      expect(screen.getByTestId("session-option-trigger-mode")).toHaveTextContent("操作")
+      expect(screen.getByTestId("session-options-summary")).toHaveTextContent("操作")
     );
   });
 
@@ -1070,7 +1071,7 @@ describe("SessionOptions：终端适配器", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-permission"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(modeGets).toBe(2));
     // 重读在途：不允许用旧草案 Apply
@@ -1121,7 +1122,7 @@ describe("SessionOptions：终端适配器", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -1158,7 +1159,7 @@ describe("SessionOptions：终端适配器", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -1201,11 +1202,12 @@ describe("SessionOptions：终端适配器", () => {
     await waitFor(() => expect(disabledSeen.at(-1)).toBe(false));
   });
 
-  it("F09：step（shift+tab 单步）不可替代——写入可成功返回也不渲染目标档下拉", async () => {
+  it("UI-3：step（shift+tab 单步）在同一 Sheet 内以「切换模式」动作呈现，不伪装成目标档下拉", async () => {
+    let switchCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      // 即便写入端点会回成功，step 的落点由环序决定，不能把档位渲染成「目标选择」
       if (url.includes("/session-mode/switch")) {
+        switchCalls += 1;
         return json({ status: "key_sent", verified: true });
       }
       if (url.includes("/session-mode")) return json(opencodeSingleAxis());
@@ -1220,16 +1222,42 @@ describe("SessionOptions：终端适配器", () => {
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
-    await waitFor(() => expect(seen.at(-1)).toBe(false));
-    expect(screen.queryByTestId("session-options")).toBeNull();
-    expect(screen.queryByTestId("session-options-summary")).toBeNull();
+    // 单一入口：摘要出现并把可用性上报 true（不再退场让 ModeBar 成为第二入口）
+    await waitFor(() => expect(seen.at(-1)).toBe(true));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 真实动作语义：没有目标档下拉，只有一次「切换模式」（下一档）动作。
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    const step = within(sheet).getByTestId("session-option-step-mode");
+    expect(step).toHaveTextContent("切换模式");
+    // 打开/取消零 POST。
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("session-options-sheet")).toBeNull());
+    expect(switchCalls).toBe(0);
+    // 显式点击动作才发一次写请求，目标值固定为「下一档」语义的 default。
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    fireEvent.click(await screen.findByTestId("session-option-step-mode"));
+    await waitFor(() => expect(switchCalls).toBe(1));
+    const body = JSON.parse(
+      String(
+        fetchMock.mock.calls.find((call) => String(call[0]).includes("/session-mode/switch"))?.[1]
+          ?.body ?? "{}"
+      )
+    );
+    expect(body.target).toBe("default");
+    expect(body.group).toBe("mode");
   });
 
-  it("F09：只读载荷不可替代——无目标可选时上报 false 且不渲染入口", async () => {
+  it("UI-3：只读载荷仍由同一 Sheet 呈现（只读值不占常驻空间，未知不屏蔽其他字段）", async () => {
+    let switchCalls = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          return json({ status: "key_sent", verified: true });
+        }
         if (url.includes("/session-mode")) {
           return json({
             tool: "claude",
@@ -1264,15 +1292,25 @@ describe("SessionOptions：终端适配器", () => {
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
-    await waitFor(() => expect(seen.at(-1)).toBe(false));
-    expect(screen.queryByTestId("session-options")).toBeNull();
+    await waitFor(() => expect(seen.at(-1)).toBe(true));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-option-readonly-mode")).toHaveTextContent("默认");
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    expect(switchCalls).toBe(0);
   });
 
-  it("F09：toggle（翻转）不可替代——上报 false 且不渲染入口", async () => {
+  it("UI-3：toggle（翻转）在同一 Sheet 内以两态切换呈现，当前档高亮、点另一档才提交", async () => {
+    let switchCalls = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          return json({ status: "key_sent", verified: true });
+        }
         if (url.includes("/session-mode")) {
           return json({
             tool: "codex",
@@ -1310,8 +1348,25 @@ describe("SessionOptions：终端适配器", () => {
         onAvailabilityChange={(available) => seen.push(available)}
       />
     );
-    await waitFor(() => expect(seen.at(-1)).toBe(false));
-    expect(screen.queryByTestId("session-options")).toBeNull();
+    await waitFor(() => expect(seen.at(-1)).toBe(true));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    expect(
+      within(sheet).getByTestId("session-option-toggle-mode-plan").getAttribute("aria-checked")
+    ).toBe("true");
+    expect(
+      within(sheet).getByTestId("session-option-toggle-mode-default").getAttribute("aria-checked")
+    ).toBe("false");
+    fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
+    expect(switchCalls).toBe(0);
+
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    fireEvent.click(await screen.findByTestId("session-option-toggle-mode-default"));
+    fireEvent.click(
+      within(screen.getByTestId("session-options-sheet")).getByTestId("session-options-apply")
+    );
+    await waitFor(() => expect(switchCalls).toBe(1));
   });
 
   it("F09：picker（官方直选）保留资格——有可编辑目标时上报 true 并渲染摘要", async () => {
@@ -1418,6 +1473,9 @@ function json(body: unknown, status = 200): Response {
 }
 
 function installComposerFetch(routes: ComposerRoutes) {
+  // C08：宿主侧模式会随成功 switch 变化——终态回读必须读到新值才算确认
+  // （旧夹具固定返回 plan，使第一次 Apply 成为「非空却错配」，与 §9 冲突）。
+  let hostMode: "plan" | "default" = "plan";
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/m/api/v1/channel")) {
@@ -1439,10 +1497,17 @@ function installComposerFetch(routes: ComposerRoutes) {
       return json({ available: false, questions: [] });
     }
     if (url.includes("/session-mode/switch")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        group?: string;
+        target?: string;
+      };
+      if (body.group === "mode" && (body.target === "plan" || body.target === "default")) {
+        hostMode = body.target;
+      }
       return json({ status: "key_sent", verified: true, hint: "已切换" });
     }
     if (url.includes("/session-mode")) {
-      return json(codexView({ permissionCurrent: "bypass" }));
+      return json(codexView({ modeCurrent: hostMode, permissionCurrent: "bypass" }));
     }
     if (url.includes("/session-send")) {
       return json({ status: "delivered" });
@@ -1514,7 +1579,7 @@ describe("R10 会话选项共享写门与有序回读", () => {
         fetchMock.mock.calls.filter(([url]) => String(url).includes("/session-mode/switch")).length
       ).toBe(1)
     );
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
       target: { value: "default" },
@@ -1553,7 +1618,7 @@ describe("R10 会话选项共享写门与有序回读", () => {
     );
     await screen.findByTestId("mode-switch-permission-acceptEdits");
     await screen.findByTestId("session-options-summary");
-    fireEvent.click(screen.getByTestId("session-option-trigger-mode"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(getCount).toBe(3));
     fireEvent.click(screen.getByTestId("mode-switch-permission-acceptEdits"));
@@ -1747,7 +1812,7 @@ describe("C08：会话选项写前重读", () => {
         })
       );
       render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
       await waitFor(() => expect(reads).toBe(2));
       await waitFor(() =>
@@ -1793,7 +1858,7 @@ describe("C08：会话选项写前重读", () => {
         })
       );
       render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
       await waitFor(() => expect(reads).toBe(2));
       await waitFor(() =>
@@ -1856,7 +1921,7 @@ describe("C08：会话选项写前重读", () => {
       })
     );
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
     await waitFor(() =>
@@ -1898,7 +1963,10 @@ describe("C08：会话选项写前重读", () => {
           reads += 1;
           return json(
             reads >= 4
-              ? codexView({ modeCurrent: "default", permissionCurrent: "acceptEdits" })
+              ? codexView({
+                  modeCurrent: "default",
+                  permissionCurrent: posts.length >= 2 ? "readOnly" : "acceptEdits",
+                })
               : codexView()
           );
         }
@@ -1906,7 +1974,7 @@ describe("C08：会话选项写前重读", () => {
       })
     );
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
     await waitFor(() =>
@@ -1959,7 +2027,7 @@ describe("C08：会话选项写前重读", () => {
       })
     );
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
     await waitFor(() =>
@@ -1986,7 +2054,7 @@ describe("C08：会话选项写前重读", () => {
     expect(permissionAfterRecheck).toBe("readOnly");
   });
 
-  it("C08 步间剩余字段漂移后未重新核对直接应用，不再发送 POST", async () => {
+  it("C08 步间剩余字段漂移：已确认字段不阻塞，第二次 Apply 只提交剩余字段", async () => {
     let reads = 0;
     const posts: Array<Record<string, unknown>> = [];
     vi.stubGlobal(
@@ -2001,7 +2069,10 @@ describe("C08：会话选项写前重读", () => {
           reads += 1;
           return json(
             reads >= 4
-              ? codexView({ modeCurrent: "default", permissionCurrent: "acceptEdits" })
+              ? codexView({
+                  modeCurrent: "default",
+                  permissionCurrent: posts.length >= 2 ? "readOnly" : "acceptEdits",
+                })
               : codexView()
           );
         }
@@ -2009,7 +2080,7 @@ describe("C08：会话选项写前重读", () => {
       })
     );
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
-    fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     await waitFor(() => expect(reads).toBe(2));
     await waitFor(() =>
@@ -2034,7 +2105,11 @@ describe("C08：会话选项写前重读", () => {
     ).toBe("readOnly");
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await flush();
-    expect(posts).toHaveLength(1);
+    // mode 已由步间回读独立确认；permission 从未发出（明确零写），不进入未决。
+    // 第二次 Apply 以新鲜基线重读后只提交剩余字段（不是重发可能已写项）。
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]).toMatchObject({ sessionId: SID, group: "permission", target: "readOnly" });
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
   });
 
   it.each(["写前 GET", "首个 POST"] as const)(
@@ -2067,7 +2142,7 @@ describe("C08：会话选项写前重读", () => {
       render(
         <TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />
       );
-      fireEvent.click(await screen.findByTestId("session-option-trigger-mode"));
+      fireEvent.click(await screen.findByTestId("session-options-summary"));
       const sheet = await screen.findByTestId("session-options-sheet");
       await waitFor(() => expect(reads).toBe(2));
       await waitFor(() =>
@@ -2111,10 +2186,10 @@ describe("C08：会话选项写前重读", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
-    expect(await screen.findByTestId("session-option-trigger-mode")).toHaveTextContent("计划");
+    expect(await screen.findByTestId("session-options-summary")).toHaveTextContent("计划");
 
     // 只改权限（不碰模式）。
-    fireEvent.click(screen.getByTestId("session-option-trigger-permission"));
+    fireEvent.click(screen.getByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
     const select = within(sheet).getByTestId(
       "session-option-select-permission"

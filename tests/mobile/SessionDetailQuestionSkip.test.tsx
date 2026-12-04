@@ -5,6 +5,7 @@ import i18n from "@/i18n";
 import SessionDetail from "@/mobile/SessionDetail";
 import type { PendingView } from "@/mobile/codexIpcApi";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { questionSkipDetailFixture, questionSkipViews } from "./questionSkipFixtures";
 
 const { group, active, skipped: display } = questionSkipViews("thread-1", "gen-1", 1);
@@ -22,6 +23,8 @@ const session = makeSession("skip-session");
 
 beforeEach(() => {
   MockEventSource.reset();
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
+  installConfirmedTarget();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
   vi.stubGlobal(
     "fetch",
@@ -31,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   sessionStorage.clear();
 });
 

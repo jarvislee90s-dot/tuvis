@@ -119,6 +119,9 @@ pub enum FileRejectReason {
     NotFound,
     /// 非常规文件（目录等）
     NotFile,
+    /// OS 权限不足（T09 Minor：不得与「不存在」共用 NotFound——两者对用户是不同
+    /// 事实：缺文件是路径问题，权限是账户/ACL 问题；混报会让用户去错方向排查）
+    PermissionDenied,
     /// 其它读取失败
     Io,
 }
@@ -134,8 +137,20 @@ impl FileRejectReason {
             ),
             FileRejectReason::NotFound => "文件不存在或路径不可解析".into(),
             FileRejectReason::NotFile => "目标不是常规文件".into(),
+            FileRejectReason::PermissionDenied => "无权限读取该文件（系统权限不足）".into(),
             FileRejectReason::Io => "文件读取失败".into(),
         }
+    }
+}
+
+/// 路径/文件系统错误 → 对外拒绝原因（T09 Minor）：按错误类型保留「缺文件 /
+/// 权限不足 / 读取失败」三类事实，不再把所有 canonicalize/metadata 错误都映射成
+/// NotFound。只改分类，不新增路径准入政策（D22 的全盘只读语义不变）。
+fn fs_error_reason(error: &std::io::Error) -> FileRejectReason {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => FileRejectReason::NotFound,
+        std::io::ErrorKind::PermissionDenied => FileRejectReason::PermissionDenied,
+        _ => FileRejectReason::Io,
     }
 }
 
@@ -163,13 +178,11 @@ pub fn read_file_safe(
     if full.is_relative() {
         let cwd = Path::new(session_cwd)
             .canonicalize()
-            .map_err(|_| FileRejectReason::NotFound)?;
+            .map_err(|e| fs_error_reason(&e))?;
         full = cwd.join(full);
     }
-    let canon = full
-        .canonicalize()
-        .map_err(|_| FileRejectReason::NotFound)?;
-    let meta = canon.metadata().map_err(|_| FileRejectReason::NotFound)?;
+    let canon = full.canonicalize().map_err(|e| fs_error_reason(&e))?;
+    let meta = canon.metadata().map_err(|e| fs_error_reason(&e))?;
     if !meta.is_file() {
         return Err(FileRejectReason::NotFile);
     }
@@ -191,20 +204,20 @@ pub fn read_file_safe(
     if let Some(mutator) = STAT_READ_MUTATOR.with(|cell| cell.borrow().clone()) {
         mutator(&canon);
         // 变更后重新 stat：仅当仍是常规文件才继续（增长形态）。
-        let grown = canon.metadata().map_err(|_| FileRejectReason::NotFound)?;
+        let grown = canon.metadata().map_err(|e| fs_error_reason(&e))?;
         if !grown.is_file() {
             return Err(FileRejectReason::NotFile);
         }
     }
     // A5.2/F7：实际读取亦有界——stat 与读取之间的增长不得绕过上限
     //（take(max+1) 截断 + 多读一字节探测超限；恰好上限完整可读、无空成功）。
-    let file = std::fs::File::open(&canon).map_err(|_| FileRejectReason::Io)?;
+    let file = std::fs::File::open(&canon).map_err(|e| fs_error_reason(&e))?;
     let mut limited = file.take(max + 1);
     let mut bytes = Vec::new();
     use std::io::Read as _;
     limited
         .read_to_end(&mut bytes)
-        .map_err(|_| FileRejectReason::Io)?;
+        .map_err(|e| fs_error_reason(&e))?;
     if bytes.len() as u64 > max {
         return Err(FileRejectReason::TooLarge);
     }
@@ -1041,6 +1054,48 @@ mod tests {
             read_file_safe(cwd, "  ", Some(cwd)).unwrap_err(),
             FileRejectReason::NotFound
         );
+    }
+
+    /// T09 Minor：OS 错误按类型映射——权限不足不得冒充「不存在」。
+    #[test]
+    fn fs_error_reason_keeps_not_found_permission_and_io_distinct() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::NotFound)),
+            FileRejectReason::NotFound
+        );
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::PermissionDenied)),
+            FileRejectReason::PermissionDenied
+        );
+        assert_eq!(
+            fs_error_reason(&Error::from(ErrorKind::Other)),
+            FileRejectReason::Io
+        );
+        // 对外原因码：permission_denied 与 not_found 可区分（前端据此给不同文案）
+        assert_eq!(
+            serde_json::to_string(&FileRejectReason::PermissionDenied).unwrap(),
+            "\"permission_denied\""
+        );
+    }
+
+    /// T09 Minor 真机分支：目录不可遍历时 canonicalize 报权限不足，而不是「不存在」。
+    /// root 会绕过权限位（此时 result 为 Ok），故仅在环境确实拒绝时断言原因码。
+    #[cfg(unix)]
+    #[test]
+    fn read_file_safe_reports_permission_denied_for_inaccessible_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("secret.txt"), "x").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = read_file_safe(tmp.path().to_str().unwrap(), "locked/secret.txt", None);
+        // 恢复权限（tempdir Drop 需要遍历/删除）
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(reason) = result {
+            assert_eq!(reason, FileRejectReason::PermissionDenied);
+        }
     }
 
     /// 双阈值（进度台账 #11）：文本 500KB 上限、图片 5MB 上限——

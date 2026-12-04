@@ -26,6 +26,7 @@ import {
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 
 const SID = "session_0000000000000000000000000000000a";
 const GEN = 3;
@@ -35,10 +36,13 @@ beforeAll(async () => {
   unpinZh = await pinZhNavigator();
 });
 afterAll(() => unpinZh());
+// C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+beforeEach(() => installConfirmedTarget({ sessions: [[SID, "zcode"]] }));
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
 });
 
 const flag = (enabled: boolean) => ({ enabled, reasonCode: enabled ? null : "needs_evidence" });

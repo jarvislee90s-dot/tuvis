@@ -229,7 +229,34 @@ pub fn create_command(tool: &str) -> String {
 pub const CREATE_ENV_RM_PREFIXES: &[&str] =
     &["CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CLAUDE_EFFORT"];
 
+/// **C-8**：本次 launch 的唯一标记环境变量（值 = 每次起窗新生成的随机 nonce）。
+///
+/// 用途：首枚处置键与首句注入**之前**，在目标 TUI 进程的**实际环境**中复核该
+/// 标记——目录相同、最新 PID、同名、相同首句都不足以证明「这个进程由本次启动
+/// 产生」，而环境变量随 spawn 继承链进入目标进程，是本进程可控、外部进程不可
+/// 预知的关联证据。读取失败（权限/平台不支持）一律视为**未能证明**。
+///
+/// 子进程继承链已由 S2 实测覆盖（conhost / WT 两宿主 × 父继承 / cmd 行内两种
+/// 形态 4/4 透传，`DISABLE_AUTOUPDATER` 同通道）。
+pub const CREATE_LAUNCH_MARKER_ENV: &str = "TUVIS_CREATE_LAUNCH_MARKER";
+
+/// 新建会话起窗规格（默认不带 launch 标记——既有调用方与测试保持原形态）。
 pub fn build_create_spawn_spec(wt: Option<&str>, cwd: &str, tool: &str) -> SpawnSpec {
+    build_create_spawn_spec_with_marker(wt, cwd, tool, None)
+}
+
+/// **C-8**：带 launch 标记的新建会话起窗规格。
+///
+/// `launch_marker = Some(nonce)` 时把 `TUVIS_CREATE_LAUNCH_MARKER=nonce` 写入
+/// spawn 环境；[`crate::inject::create::find_tui_pid_attributed`] 随后只在目标进程
+/// 环境里复核到同一 nonce 时才认定该 PID 属于本次启动。`None` = 旧行为（仅供
+/// 既有测试/兼容调用，不提供首键前归属证明）。
+pub fn build_create_spawn_spec_with_marker(
+    wt: Option<&str>,
+    cwd: &str,
+    tool: &str,
+    launch_marker: Option<&str>,
+) -> SpawnSpec {
     let mut spec = build_spawn_command_windows(wt, cwd, &create_command(tool));
     if let SpawnSpec::Windows {
         env,
@@ -238,6 +265,9 @@ pub fn build_create_spawn_spec(wt: Option<&str>, cwd: &str, tool: &str) -> Spawn
     } = &mut spec
     {
         *env = vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string())];
+        if let Some(marker) = launch_marker {
+            env.push((CREATE_LAUNCH_MARKER_ENV.to_string(), marker.to_string()));
+        }
         *env_rm_prefixes = CREATE_ENV_RM_PREFIXES
             .iter()
             .map(|s| s.to_string())

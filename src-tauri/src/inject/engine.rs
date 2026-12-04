@@ -227,17 +227,21 @@ pub fn tmux_enter_args(target: &str) -> Vec<String> {
         .collect()
 }
 
-/// 构造 tmux 单键参数："enter"→Enter 键名；"esc"→Escape 键名；其余一律 `-l` 字面。
+/// 构造 tmux 单键参数：已知控制键走键名，其余用 `-l` 发送字面量。
 pub fn tmux_key_args(target: &str, key: &str) -> Vec<String> {
-    match key {
-        "enter" => tmux_enter_args(target),
-        "esc" => ["send-keys", "-t", target, "Escape"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+    let named = match key {
+        "enter" => return tmux_enter_args(target),
+        "esc" => "Escape",
+        "left" => "Left",
+        "right" => "Right",
+        "shift+tab" => "BTab",
         // 未知键名（含单字符）一律字面量，避免撞 tmux 键表
-        _ => tmux_send_args(target, key),
-    }
+        _ => return tmux_send_args(target, key),
+    };
+    ["send-keys", "-t", target, named]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// tmux pane 清单解析定位（P2-3 纯函数，跨平台可测）：每行
@@ -310,8 +314,7 @@ pub fn iterm_write_script(tty_suffix: &str, text: &str) -> String {
     )
 }
 
-/// 构造 iTerm2 单键脚本：enter→`keystroke return`；esc→`key code 53`；
-/// 其余（单字符/未知多字符）→`keystroke "<key>"` 字面（内部完成转义）。
+/// 构造 iTerm2 单键脚本：已知控制键走按键动作，其余发送字面量（内部完成转义）。
 /// tty 匹配为**全路径相等**（P2-3，同 [`iterm_write_script`]）。
 pub fn iterm_send_key_script(tty_suffix: &str, key: &str) -> String {
     format!(
@@ -409,12 +412,15 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
     )
 }
 
-/// 单键动作行（iTerm2/Terminal 通用派发）：enter→`keystroke return`；
-/// esc→`key code 53`；其余→`keystroke "<key>"` 字面（内部完成转义）。
+/// 单键动作行（iTerm2/Terminal 通用派发）：回车、Esc 和方向键走控制键；
+/// 其余用 `keystroke "<key>"` 发送字面量（内部完成转义）。
 fn key_action_line(key: &str) -> String {
     match key {
         "enter" => "keystroke return".to_string(),
         "esc" => "key code 53".to_string(),
+        "left" => "key code 123".to_string(),
+        "right" => "key code 124".to_string(),
+        "shift+tab" => "key code 48 using shift down".to_string(),
         _ => format!("keystroke \"{}\"", applescript_escape(key)),
     }
 }
@@ -781,6 +787,58 @@ mod tests {
             tmux_key_args("t", "bad!"),
             vec!["send-keys", "-t", "t", "-l", "--", "bad!"]
         );
+    }
+
+    #[test]
+    fn shift_tab_uses_backtab_on_macos_channels() {
+        let tmux = tmux_key_args("t", "shift+tab");
+        let iterm = iterm_send_key_script("ttys005", "shift+tab");
+        let terminal = terminal_send_key_script("ttys005", "shift+tab");
+        let action = "key code 48 using shift down";
+        assert!(
+            tmux == ["send-keys", "-t", "t", "BTab"]
+                && iterm.contains(action)
+                && terminal.contains(action)
+                && !iterm.contains("keystroke \"shift+tab\"")
+                && !terminal.contains("keystroke \"shift+tab\""),
+            "tmux: {tmux:?}\niTerm2: {iterm}\nTerminal: {terminal}"
+        );
+    }
+
+    #[test]
+    fn tmux_arrow_keys_use_named_keys_without_literal_mode() {
+        for (key, named) in [("left", "Left"), ("right", "Right")] {
+            assert_eq!(tmux_key_args("t", key), vec!["send-keys", "-t", "t", named]);
+        }
+    }
+
+    #[test]
+    fn iterm_arrow_keys_use_key_codes_without_typing_names() {
+        for (key, code) in [("left", 123), ("right", 124)] {
+            let script = iterm_send_key_script("ttys005", key);
+            assert!(
+                script.contains(&format!("key code {code}")),
+                "{key}: {script}"
+            );
+            assert!(!script.contains(&format!("keystroke \"{key}\"")));
+        }
+    }
+
+    #[test]
+    fn terminal_arrow_keys_use_key_codes_without_typing_names() {
+        for (key, code) in [("left", 123), ("right", 124)] {
+            let script = terminal_send_key_script("ttys005", key);
+            assert!(
+                script.contains(&format!("key code {code}")),
+                "{key}: {script}"
+            );
+            assert!(!script.contains(&format!("keystroke \"{key}\"")));
+        }
+    }
+
+    #[test]
+    fn iterm_enter_remains_a_return_keystroke() {
+        assert!(iterm_send_key_script("ttys005", "enter").contains("keystroke return"));
     }
 
     #[test]

@@ -49,7 +49,6 @@ const EXEMPT = new Map<string, string>([
   ["src/components/settings/SignalHealthSection.tsx", "信号矩阵（密集网格）"],
   ["src/components/settings/RemoteSection.tsx", "远程设备/文件表与模式名（密集网格）"],
   ["src/components/settings/UsageStatusSection.tsx", "采集状态表（密集网格）"],
-  ["src/components/settings/RemoteAppearanceSection.tsx", "缩微设备预览（小字号是缩微的一部分）"],
 ]);
 
 /**
@@ -114,13 +113,15 @@ describe("设置页排版层级（C1）", () => {
       checked += tiered.length;
     }
     // 设置面标题总数：L2 卡片 h2 13 个（settings.tsx 6 张 + 组件卡 7 张）+
-    // L3 卡内小节 h3 10 个（远程 5 + 远程端外观 4 + 用量采集状态 1）= 23。
+    // L3 卡内小节 h3 6 个（远程 5 + 用量采集状态 1）= 19。
     // L1 页面块标题是 h1，单独由 settings.tsx 的色条标题承担，不计入本锁。
     // 2026-10-07 D4 把「快捷键」整节移除 ⇒ 账曾由 14 降为 13；2026-10-11（a）开机自启
     // 分区加入、（b）远程端外观卡头条化并补 h2 语义（原折叠壳无 h2）⇒ 14 → 15；
     // 2026-11-04 层级收口：页面标题 h2→h1、卡内小节统一 h3 + SETTINGS_SECTION_TITLE ⇒ 23。
+    // 2026-12-02 UI-1：spec §11.1 定「网页/PWA 是远程皮肤唯一编辑入口」，桌面远程端
+    // 外观卡改为指引（4 个编辑小节 h3 移除）⇒ 23 → 19。
     // **本锁当场抓到过多次变化**：分区/卡增删时它先红，逼我们把数字与新事实对齐，而不是让计数悄悄漂。
-    expect(checked, "设置面标题总数（少一个就说明有标题漏掉了档位）").toBe(23);
+    expect(checked, "设置面标题总数（少一个就说明有标题漏掉了档位）").toBe(19);
   });
 
   it("③ 字号按值登记：未登记值在任何文件都红；登记小字号的裸字面量不得外溢豁免面", () => {
@@ -200,14 +201,10 @@ describe("设置页排版层级（C1）", () => {
           settings.remote.groupSecurity,
         ].map((label: string) => label.slice(0, 1))
       ).toEqual(["①", "②", "③", "④"]);
-      expect(
-        [
-          settings.remoteAppearance.fontLabel,
-          settings.remoteAppearance.skinLabel,
-          settings.remoteAppearance.radiusLabel,
-          settings.remoteAppearance.accentLabel,
-        ].map((label: string) => label.slice(0, 1))
-      ).toEqual(["①", "②", "③", "④"]);
+      // 2026-12-02 UI-1：桌面远程端外观卡改为网页指引（§11.1 定「网页唯一编辑」），
+      // 原四组圈号小节（①字体②皮肤③圆角④点缀）随编辑控件移除。
+      expect(settings.remoteAppearance.webOnlyTitle).toBeTruthy();
+      expect(settings.remoteAppearance.webOnlyBody).toBeTruthy();
     }
   });
 });

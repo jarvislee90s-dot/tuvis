@@ -17,6 +17,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useCallback, useMemo, useSyncExternalStore, type ComponentProps } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import {
   bindWorkspaceSend,
@@ -61,7 +62,10 @@ afterAll(() => {
 const SID = "session_0000000000000000000000000000000a";
 const GENERATION = 3;
 const SCOPE_A = "https://zcode-ownership.example|host-a";
-const SCOPE_B = "https://zcode-ownership.example|host-b";
+// 同一已确认主机下的另一工作区：分区必须与已确认 host 一致（T05 第九修：
+// 无显式 host 且分区 ≠ 已确认主机 ⇒ 零 POST，不能再靠写资格门「按 B 授权、
+// 槽却记 A」的错位夹具走通）。
+const SCOPE_B = "https://zcode-ownership-b.example|host-a";
 
 const keyOf = (scope: string, sessionId: string = SID) =>
   workspaceKey(scope, { agentType: "zcode", id: sessionId });
@@ -69,6 +73,7 @@ const keyOf = (scope: string, sessionId: string = SID) =>
 beforeEach(() => {
   // jsdom 无 EventSource：走「GET 首拍权威」路径，本文件只测面板写面。
   vi.stubGlobal("EventSource", undefined);
+  installConfirmedTarget({ hostId: "host-a", sessions: [[SID, "zcode"]] });
   resetSessionOptionOperationsForTests();
   resetPairingEpochForTests();
 });
@@ -77,6 +82,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   resetSessionOptionOperationsForTests();
   resetPairingEpochForTests();
 });
@@ -272,10 +278,12 @@ function SharedZcodePanel({
   store,
   scope,
   sessionId = SID,
+  expectedHostId,
 }: {
   store: WorkspaceStore;
   scope: string;
   sessionId?: string;
+  expectedHostId?: string;
 }) {
   const key = keyOf(scope, sessionId);
   const subscribe = useCallback(
@@ -288,6 +296,7 @@ function SharedZcodePanel({
   const props: PendingAwarePanelProps = {
     sessionId,
     projectPath: "/tmp",
+    ...(expectedHostId === undefined ? {} : { expectedHostId }),
     draftText: state.draft,
     draftVersion: state.draftVersion,
     onDraftTextChange: (value) => store.setDraft(key, value),
@@ -306,9 +315,17 @@ function SharedZcodePanel({
 async function mountPanel(
   store: WorkspaceStore,
   scope: string,
-  sessionId: string = SID
+  sessionId: string = SID,
+  expectedHostId?: string
 ): Promise<ReturnType<typeof render>> {
-  const view = render(<SharedZcodePanel store={store} scope={scope} sessionId={sessionId} />);
+  const view = render(
+    <SharedZcodePanel
+      store={store}
+      scope={scope}
+      sessionId={sessionId}
+      {...(expectedHostId === undefined ? {} : { expectedHostId })}
+    />
+  );
   await screen.findByTestId("zcode-draft");
   await flushAsync();
   return view;
@@ -478,9 +495,68 @@ describe("C07 ZCode 直发：明确终态释放锁并只清原提交附件", () 
 });
 
 describe("C07 ZCode HTTP 结果归属", () => {
-  // 原 ID 的只读核对接口尚未实现；核对失败不能释放未知身份或触发重投。
-  it.todo("unknown 入队按原 ID 只读核对遇到 404 no_session 时保留身份与锁");
-  it.todo("unknown 入队按原 ID 只读核对遇到 409 not_ready 时保留身份与锁");
+  /**
+   * **T05 补四条防御性覆盖（本文件两条）**：unknown 入队的原 ID 只读核对遇到
+   * 404 `no_session` / 409 `not_ready` 时，既不是「未执行」也不是「已执行」的
+   * 证据——必须保留原 requestId 与锁、零重投，原稿与原附件批次原样保留。
+   */
+  it.each([
+    ["404 no_session", 404, "no_session"],
+    ["409 not_ready", 409, "not_ready"],
+  ])("unknown 入队按原 ID 只读核对遇到 %s 时保留身份与锁", async (_name, status, code) => {
+    const HOST = "host-a";
+    const enqueuePosts: Array<Record<string, unknown>> = [];
+    const guardedReads: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (url.pathname === ZCODE_CONNECTION_PATH) return json(connectionView());
+        if (url.pathname === ZCODE_SESSION_PATH) return json(sessionView(true));
+        if (url.pathname === ZCODE_LOCAL_QUEUE_PATH) return json(localQueueView());
+        if (url.pathname.includes("/official-control"))
+          return json({ configState: "missing", url: null });
+        if (method === "POST" && url.pathname === `${ZCODE_LOCAL_QUEUE_PATH}/enqueue`) {
+          enqueuePosts.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          // 结果未知：入队可能已登记，核对只能按原 ID 只读再查。
+          throw new TypeError("synthetic network loss");
+        }
+        if (method === "GET" && url.pathname === `${ZCODE_LOCAL_QUEUE_PATH}/operations/guarded`) {
+          guardedReads.push(url.searchParams.get("requestId") ?? "");
+          return json({ error: code }, status);
+        }
+        throw new Error(`unexpected fetch: ${method} ${url.pathname}`);
+      })
+    );
+    const store = createWorkspaceStore();
+    const key = keyOf(SCOPE_A);
+    store.setDraft(key, "入队核对原稿");
+    store.setAttachments(key, [readyAttachment("att-guarded")]);
+    await mountPanel(store, SCOPE_A, SID, HOST);
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(enqueuePosts).toHaveLength(1));
+    const requestId = String(enqueuePosts[0].requestId);
+    expect(requestId).not.toBe("");
+    await waitFor(() => expect(store.get(key).pendingSend?.phase).toBe("unknown"));
+    // 只读核对确实按原 ID 发生（不是缺席就放行）。
+    await waitFor(() => expect(guardedReads.length).toBeGreaterThan(0));
+    expect(guardedReads.every((id) => id === requestId)).toBe(true);
+    // 404/409 都不是终态证据：身份、锁、原稿与原批次全部保留，零重投。
+    expect(store.get(key).pendingSend).toMatchObject({
+      actionId: requestId,
+      phase: "unknown",
+      zcodeVerify: { mode: "enqueue", sessionId: SID },
+    });
+    expect(sendButton()).toBeDisabled();
+    expect(screen.getByTestId("zcode-send-pending")).toBeVisible();
+    fireEvent.click(sendButton());
+    await flushAsync();
+    expect(enqueuePosts).toHaveLength(1);
+    expect(store.get(key).draft).toBe("入队核对原稿");
+    expect(store.get(key).attachments.map((item) => item.id)).toEqual(["att-guarded"]);
+  });
   it.each([
     [400, "payload_too_large"],
     [409, "stale_generation"],
@@ -797,7 +873,7 @@ describe("C07 ZCode 动作归属：晚回执、后继动作与配对隔离", () 
     expect(postedActions()).toHaveLength(2);
   });
 
-  it("换配对后旧 unknown 动作不锁新配对，迟到旧回执也不清新配对草稿", async () => {
+  it("换配对后旧未决仍只读（不授予新 POST），迟到旧回执也不清新稿", async () => {
     installFetch({ send: ["hang", "accept"] });
     const store = createWorkspaceStore();
     const key = keyOf(SCOPE_A);
@@ -812,15 +888,16 @@ describe("C07 ZCode 动作归属：晚回执、后继动作与配对隔离", () 
     expect(store.get(key).pendingSend).toMatchObject({ actionId: oldActionId });
     first.unmount();
 
-    // 换绑 / 重新配对：旧代际的未决动作不得继承到新配对。
+    // **T05 / Blocker 1**：配对代际只是页内计数，不是跨页身份证明。换绑/重新配对
+    // 后旧未决仍可能已写出 → 恢复为只读待核，**不**授予第二笔 POST；解除只能靠
+    // 按原 ID 的只读核对（或用户显式处置）。
     advancePairingEpoch();
     await mountPanel(store, SCOPE_A);
-    await waitFor(() => expect(sendButton()).toBeEnabled());
+    await waitFor(() => expect(store.get(key).pendingSend?.actionId).toBe(oldActionId));
+    expect(sendButton()).toBeDisabled();
     fireEvent.click(sendButton());
-    await waitFor(() => expect(postedActions()).toHaveLength(2));
-    const newActionId = postedActions()[1].actionId;
-    expect(newActionId).not.toBe(oldActionId);
     await flushAsync();
+    expect(postedActions()).toHaveLength(1);
 
     // 新配对下的新未提交内容：旧配对的迟到回执不得清掉它。
     act(() => {

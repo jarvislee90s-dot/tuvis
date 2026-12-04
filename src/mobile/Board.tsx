@@ -15,12 +15,12 @@ import {
   GripVertical,
   Languages,
   Moon,
+  PanelLeft,
   Pin,
   Plus,
   Power,
   Settings,
   Sun,
-  Type,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -40,12 +40,7 @@ import {
 import { currentAccent, currentUiConfigRevision, subscribeUiConfig, toggleTheme } from "./theme";
 import { applyConnectLanguage, fetchConnectPayload, switchMobileLanguage } from "./language";
 import { playCompletionChime, toggleSoundEnabled } from "./sound";
-import {
-  REMOTE_FONT_SCALES,
-  currentRemotePreferences,
-  subscribeRemotePreferences,
-  updateRemotePreferences,
-} from "./remote-preferences";
+import { currentRemotePreferences, subscribeRemotePreferences } from "./remote-preferences";
 import i18n from "@/i18n";
 import type { UiLanguage } from "@/i18n/language-prefs";
 import {
@@ -72,15 +67,18 @@ import {
 } from "./board-view";
 import {
   boardHostFingerprint,
+  boardPreferencesStorageKey,
   createDefaultBoardPreferences,
   isSessionPinned,
   isValidHostIdentity,
   loadBoardPreferences,
+  loadBoardPreferencesFromAuthority,
   moveProjectGroupRelativeTo,
   moveProjectGroupTo,
-  saveBoardPreferenceOperation,
+  saveBoardPreferenceOperationWithReceipt,
   togglePinnedSession,
   type BoardPreferenceOperation,
+  type BoardPreferenceSaveReceipt,
   type BoardPreferences,
 } from "./board-preferences";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -306,8 +304,7 @@ export default function Board({
   // 甲乙/甲乙丙里甲栏可能只有 300~350px；jsdom / 无布局环境回退 innerWidth。
   const boardRootRef = useRef<HTMLDivElement>(null);
   const [compactHeader, setCompactHeader] = useState(false);
-  /** C11：看板齿轮菜单（布局直达 + 远程设置）。 */
-  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  /** C11：看板齿轮是设置直达键；焦点归位仍回这个按钮。 */
   const settingsMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const applyBoardWidth = useCallback((width: number) => {
     if (!Number.isFinite(width) || width <= 0) return;
@@ -356,6 +353,25 @@ export default function Board({
   );
   const preferencesRef = useRef(preferences);
   const persistFingerprintRef = useRef<string | null>(null);
+  /** 权威视图 token：只有 `(height, clock)` 不低于当前值时才覆盖本页显示。 */
+  const viewTokenRef = useRef<{ height: number; clock: number } | null>(null);
+  /** 在途保存数：>0 时推迟 storage/focus 等刷新，归零后合并执行一次。 */
+  const pendingSaveCountRef = useRef(0);
+  const refreshDeferredRef = useRef(false);
+  /** 本页最近一次用户动作序号：只有最新动作的保存回执才允许覆盖乐观态。 */
+  const localPreferenceSeqRef = useRef(0);
+  const latestReceiptRef = useRef<{
+    seq: number;
+    fingerprint: string;
+    receipt: BoardPreferenceSaveReceipt;
+  } | null>(null);
+  /** 任一保存真实失败后，保留本页乐观态，不再用缺少该动作的权威视图覆盖。 */
+  /** 保存失败的本地动作：权威视图应用后按序重放，只保留失败动作的乐观影响。 */
+  const failedOperationsRef = useRef<{ seq: number; operation: BoardPreferenceOperation }[]>([]);
+  /** 主机代际：旧主机未完成保存的 finally 不得改动新主机的在途计数/刷新。 */
+  const saveGenerationRef = useRef(0);
+  /** 跨页刷新入口（由 effect 注入；保存归零时唤醒）。 */
+  const requestRefreshRef = useRef<() => void>(() => undefined);
   /** /host 是否已处理完成（含异常载荷）；false 期间的用户动作记入 early 集合 */
   const hostLoadedRef = useRef(false);
   /** /host 到达前用户已修改的偏好字段（排序/密度装载时只覆盖这些字段，其余吃磁盘记录） */
@@ -469,8 +485,151 @@ export default function Board({
     syncInitialEventEpochRef.current();
   }, [onPaired]);
 
+  /** 与协议一致的「可变目标」：同一目标后写者覆盖先写者。 */
+  const preferenceTarget = useCallback((operation: BoardPreferenceOperation): string => {
+    switch (operation.kind) {
+      case "view":
+        return `view:${operation.field}`;
+      case "pin":
+        return `pin:${operation.key}`;
+      case "moveProject":
+        return "projectOrder";
+    }
+  }, []);
+
+  /** 单条操作应用（用于把保存失败的本地动作重放到权威视图上）。 */
+  const applyOperationToPreferences = useCallback(
+    (current: BoardPreferences, operation: BoardPreferenceOperation): BoardPreferences => {
+      switch (operation.kind) {
+        case "view":
+          return { ...current, view: { ...current.view, [operation.field]: operation.value } };
+        case "pin": {
+          const pinned = { ...current.pinned };
+          if (operation.pinned) pinned[operation.key] = operation.at;
+          else delete pinned[operation.key];
+          return { ...current, pinned };
+        }
+        case "moveProject":
+          return {
+            ...current,
+            projectOrder: moveProjectGroupRelativeTo(
+              current.projectOrder,
+              operation.visibleProjectPaths,
+              operation.movedPath,
+              operation.targetPath,
+              operation.before
+            ),
+          };
+      }
+    },
+    []
+  );
+
+  /**
+   * 应用权威视图：token 单调。`height=0` 的盲提交回执只表示已落盘，
+   * 不携带可验证的完成前缀——保留本页乐观态，不应用低 token。
+   * 保存失败的动作不冻结后续权威同步：应用权威视图后按原顺序重放这些动作。
+   */
+  const applyAuthoritativePreferences = useCallback(
+    (
+      fingerprint: string,
+      preferences: BoardPreferences,
+      height?: number,
+      clock?: number,
+      options: { allowZeroHeight?: boolean } = {}
+    ) => {
+      if (persistFingerprintRef.current !== fingerprint || hostConflictRef.current) return;
+      let merged = preferences;
+      for (const entry of failedOperationsRef.current) {
+        merged = applyOperationToPreferences(merged, entry.operation);
+      }
+      if (height !== undefined && clock !== undefined) {
+        // height=0 仅可信只读预览可显示；非权威保存回执/低 token 不覆盖乐观态。
+        if (height <= 0 && !options.allowZeroHeight) return;
+        const current = viewTokenRef.current;
+        if (
+          current !== null &&
+          (height < current.height || (height === current.height && clock < current.clock))
+        ) {
+          return;
+        }
+        viewTokenRef.current = { height, clock };
+      }
+      // 兼容读（无 token）与权威读共用同一「保留失败动作」的显示路径。
+      preferencesRef.current = merged;
+      setPreferences(merged);
+    },
+    [applyOperationToPreferences]
+  );
+
+  /**
+   * 保存一个操作（回执入口）。
+   *
+   * - 失败（null）：只置 `prefsSaveError`，保留本页乐观态；
+   * - 成功：登记最新回执；所有在途保存归零且这是最后一次用户动作时，
+   *   才按 token 单调应用权威合并结果（避免慢回执覆盖后续乐观动作）；
+   * - 盲提交回执 height=0：保留乐观态、不推进 token（见上方注释）。
+   */
+  const trackPreferenceSave = useCallback(
+    (fingerprint: string, operation: BoardPreferenceOperation) => {
+      const generation = saveGenerationRef.current;
+      const seq = (localPreferenceSeqRef.current += 1);
+      pendingSaveCountRef.current += 1;
+      void saveBoardPreferenceOperationWithReceipt(fingerprint, operation)
+        .then((saved) => {
+          if (
+            generation !== saveGenerationRef.current ||
+            persistFingerprintRef.current !== fingerprint
+          ) {
+            return;
+          }
+          if (saved === null) {
+            failedOperationsRef.current.push({ seq, operation });
+            setPrefsSaveError(true);
+            return;
+          }
+          if (latestReceiptRef.current === null || seq > latestReceiptRef.current.seq) {
+            latestReceiptRef.current = { seq, fingerprint, receipt: saved };
+          }
+          // 更晚的成功动作覆盖同目标的更早失败乐观态。
+          const target = preferenceTarget(operation);
+          failedOperationsRef.current = failedOperationsRef.current.filter(
+            (entry) => entry.seq > seq || preferenceTarget(entry.operation) !== target
+          );
+        })
+        .catch(() => {
+          if (
+            generation === saveGenerationRef.current &&
+            persistFingerprintRef.current === fingerprint
+          ) {
+            failedOperationsRef.current.push({ seq, operation });
+            setPrefsSaveError(true);
+          }
+        })
+        .finally(() => {
+          if (generation !== saveGenerationRef.current) return;
+          pendingSaveCountRef.current = Math.max(0, pendingSaveCountRef.current - 1);
+          if (pendingSaveCountRef.current > 0) return;
+          const latest = latestReceiptRef.current;
+          if (latest !== null && latest.fingerprint === fingerprint) {
+            applyAuthoritativePreferences(
+              fingerprint,
+              latest.receipt.preferences,
+              latest.receipt.height,
+              latest.receipt.clock
+            );
+          }
+          if (refreshDeferredRef.current) {
+            refreshDeferredRef.current = false;
+            requestRefreshRef.current();
+          }
+        });
+    },
+    [applyAuthoritativePreferences, preferenceTarget]
+  );
+
   /** 偏好唯一写点（T04）：只由用户动作调用；先更新内存态，再在主机指纹已确认时
-   *  同步落盘。渲染/投影本身不调用本函数——仅渲染不产生写盘。
+   *  异步提交。渲染/投影本身不调用本函数——仅渲染不产生写盘。
    *  field 用于记录 /host 到达前的早动作：装载磁盘记录时只覆盖这些字段，
    *  避免 host 晚到把用户刚切好的排序/密度/置顶吞掉。
    *  earlyOps（F08）：/host 到达前的置顶/移组动作，按发生顺序入内存日志，
@@ -496,21 +655,12 @@ export default function Board({
       const fingerprint = persistFingerprintRef.current;
       if (fingerprint !== null && operations !== undefined) {
         for (const operation of operations) {
-          // 存储/锁不可用时保留本页内存态；但**必须**让失败可见。
           // C06：失败提示绑定保存发起时的 host 指纹——A 的迟到失败不得画到 B。
-          void saveBoardPreferenceOperation(fingerprint, operation)
-            .then((saved) => {
-              if (persistFingerprintRef.current === fingerprint && saved === null) {
-                setPrefsSaveError(true);
-              }
-            })
-            .catch(() => {
-              if (persistFingerprintRef.current === fingerprint) setPrefsSaveError(true);
-            });
+          trackPreferenceSave(fingerprint, operation);
         }
       }
     },
-    []
+    [trackPreferenceSave]
   );
 
   const commitData = useCallback((snapshot: SessionsResponse, clearError = false) => {
@@ -522,6 +672,96 @@ export default function Board({
     if (clearError) setLoadError(false);
     return visible;
   }, []);
+
+  /**
+   * **T08 跨页偏好刷新**：IDB 是权威，本页只按 token 单调应用权威视图。
+   *
+   * 事件（storage / visibilitychange / focus / pageshow）只作唤醒；在途保存
+   * （`pendingSaveCount > 0`）期间推迟刷新，归零后合并执行一次。权威读失败或
+   * `canPersist=false` 时保留上次可信视图，不用默认值覆盖。
+   */
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let alive = true;
+    let scheduled = false;
+    const refresh = async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (pendingSaveCountRef.current > 0) {
+          refreshDeferredRef.current = true;
+          return;
+        }
+        const fingerprint = persistFingerprintRef.current;
+        if (fingerprint === null || hostConflictRef.current) return;
+        const generationAtRead = saveGenerationRef.current;
+        const seqAtRead = localPreferenceSeqRef.current;
+        const loaded =
+          (await loadBoardPreferencesFromAuthority(fingerprint)) ??
+          loadBoardPreferences(fingerprint);
+        if (
+          !alive ||
+          saveGenerationRef.current !== generationAtRead ||
+          persistFingerprintRef.current !== fingerprint ||
+          hostConflictRef.current
+        ) {
+          return;
+        }
+        // 读发起后用户又改了偏好/有保存在途：本次结果已过期，重读而不是覆盖乐观态。
+        if (pendingSaveCountRef.current > 0) {
+          refreshDeferredRef.current = true;
+          return;
+        }
+        if (localPreferenceSeqRef.current !== seqAtRead) continue;
+        if (!loaded.canPersist) return; // 保留上次可信视图
+        if (loaded.height !== undefined && loaded.clock !== undefined) {
+          applyAuthoritativePreferences(
+            fingerprint,
+            loaded.preferences,
+            loaded.height,
+            loaded.clock,
+            { allowZeroHeight: true }
+          );
+        } else if (viewTokenRef.current === null) {
+          // 旧 localStorage 兼容读（无 token）：与权威读共用失败动作重放路径。
+          applyAuthoritativePreferences(fingerprint, loaded.preferences);
+        }
+        return;
+      }
+      refreshDeferredRef.current = true;
+    };
+    const schedule = () => {
+      if (scheduled) {
+        refreshDeferredRef.current = true;
+        return;
+      }
+      scheduled = true;
+      setTimeout(() => {
+        scheduled = false;
+        void refresh();
+      }, 0);
+    };
+    requestRefreshRef.current = schedule;
+    const onStorage = (event: StorageEvent) => {
+      const prefix = boardPreferencesStorageKey(persistFingerprintRef.current ?? "__no-host__");
+      if (event.key === null || event.key.startsWith(prefix)) schedule();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") schedule();
+    };
+    const onFocus = () => schedule();
+    const onPageShow = () => schedule();
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onPageShow);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      alive = false;
+      requestRefreshRef.current = () => undefined;
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onPageShow);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [applyAuthoritativePreferences]);
 
   /**
    * C04 / R05：快照/REST 载荷的可信主机身份门（消费前与 `/host` 确认对齐）。
@@ -1059,10 +1299,22 @@ export default function Board({
           }
           // A→B 复核时旧 SSE 已被关闭；在已核对的新 host 上重新建立事件通道。
           startEventsRef.current?.();
-          const loaded = loadBoardPreferences(fingerprint);
           // F08：偏好只装载/重放一次——重复 /host 回执（重试成功等）不再回写磁盘记录，
           // 避免覆盖装载后已提交（并已落盘）的新动作。
           if (!hostLoadedRef.current) {
+            // 先用同步派生缓存/旧视图装载（保持首帧与早动作时序）；IDB 权威读在
+            // 后台完成后再按 token 单调补齐（首次派生缓存缺失时即依赖此异步读）。
+            const loaded = loadBoardPreferences(fingerprint);
+            viewTokenRef.current =
+              loaded.height !== undefined && loaded.clock !== undefined
+                ? { height: loaded.height, clock: loaded.clock }
+                : null;
+            failedOperationsRef.current = [];
+            saveGenerationRef.current += 1;
+            localPreferenceSeqRef.current = 0;
+            latestReceiptRef.current = null;
+            pendingSaveCountRef.current = 0;
+            refreshDeferredRef.current = false;
             const early = preferencesRef.current;
             const earlyFields = earlyPreferenceFieldsRef.current;
             const earlyOps = earlyOpsRef.current;
@@ -1114,16 +1366,34 @@ export default function Board({
             if (hadEarlyActions && loaded.canPersist) {
               for (const operation of earlyWrites) {
                 // C06：早动作失败同样按保存发起时的 host 指纹归属。
-                void saveBoardPreferenceOperation(fingerprint, operation)
-                  .then((saved) => {
-                    if (persistFingerprintRef.current === fingerprint && saved === null) {
-                      setPrefsSaveError(true);
-                    }
-                  })
-                  .catch(() => {
-                    if (persistFingerprintRef.current === fingerprint) setPrefsSaveError(true);
-                  });
+                trackPreferenceSave(fingerprint, operation);
               }
+            }
+            if (!hadEarlyActions) {
+              const seqAtLoad = localPreferenceSeqRef.current;
+              const generationAtLoad = saveGenerationRef.current;
+              void loadBoardPreferencesFromAuthority(fingerprint).then((authority) => {
+                if (
+                  !alive ||
+                  pairingInvalidatedRef.current ||
+                  !isPairingEpochCurrent(epochAtRequest) ||
+                  saveGenerationRef.current !== generationAtLoad ||
+                  persistFingerprintRef.current !== fingerprint ||
+                  localPreferenceSeqRef.current !== seqAtLoad ||
+                  pendingSaveCountRef.current > 0
+                ) {
+                  return;
+                }
+                if (authority?.height !== undefined && authority.clock !== undefined) {
+                  applyAuthoritativePreferences(
+                    fingerprint,
+                    authority.preferences,
+                    authority.height,
+                    authority.clock,
+                    { allowZeroHeight: true }
+                  );
+                }
+              });
             }
           }
         })
@@ -1141,7 +1411,14 @@ export default function Board({
       requestController?.abort();
       requestController = null;
     };
-  }, [hostRetryNonce, commitData, notifyPairedOnce, reconcileConfirmedArchives]);
+  }, [
+    hostRetryNonce,
+    commitData,
+    notifyPairedOnce,
+    reconcileConfirmedArchives,
+    trackPreferenceSave,
+    applyAuthoritativePreferences,
+  ]);
 
   // R05：配对 cookie 在同一 origin 换宿主后仍可能有效。低频复核稳定 hostId；
   // 发现 A→B 时先关闭旧核对面板，再走既有 host 装载链，让 App 推进配对代际、
@@ -1985,24 +2262,45 @@ export default function Board({
             type="button"
             data-testid="create-open"
             onClick={() => setCreateOpen(true)}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
+              compactHeader ? "" : "flex items-center gap-1"
+            }`}
             aria-label={i18n.t("mobile.board.createAria")}
             title={i18n.t("mobile.board.createAria")}
           >
-            <Plus size={15} aria-hidden="true" className="min-[480px]:hidden" />
-            <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.create")}</span>
+            <Plus size={15} aria-hidden="true" />
+            {!compactHeader && <span>{i18n.t("mobile.board.create")}</span>}
           </button>
           <button
             type="button"
             data-testid="history-open"
             onClick={onOpenHistory}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
+              compactHeader ? "" : "flex items-center gap-1"
+            }`}
             aria-label={i18n.t("mobile.board.historyAria")}
             title={i18n.t("mobile.board.historyAria")}
           >
-            <Archive size={15} aria-hidden="true" className="min-[480px]:hidden" />
-            <span className="hidden min-[480px]:inline">{i18n.t("mobile.board.history")}</span>
+            <Archive size={15} aria-hidden="true" />
+            {!compactHeader && <span>{i18n.t("mobile.board.history")}</span>}
           </button>
+          {/* UI-3：分栏是独立入口（不塞进齿轮菜单）；按甲栏**实际宽度**决定是否
+              显示文字，窄栏保留图标 + 可访问名称。 */}
+          {onOpenLayout && (
+            <button
+              type="button"
+              data-testid="board-layout-open"
+              onClick={onOpenLayout}
+              aria-label={i18n.t("mobile.workspace.layoutAria")}
+              title={i18n.t("mobile.workspace.layoutAria")}
+              className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
+                compactHeader ? "" : "flex items-center gap-1"
+              }`}
+            >
+              <PanelLeft size={15} aria-hidden="true" />
+              {!compactHeader && <span>{i18n.t("mobile.workspace.layoutEntry")}</span>}
+            </button>
+          )}
           {!compactHeader && (
             <>
               <button
@@ -2033,27 +2331,6 @@ export default function Board({
               >
                 {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
               </button>
-              <button
-                type="button"
-                data-testid="font-scale-quick"
-                onClick={() => {
-                  const index = REMOTE_FONT_SCALES.indexOf(remotePreferences.fontScale);
-                  const next =
-                    REMOTE_FONT_SCALES[(index + 1) % REMOTE_FONT_SCALES.length] ??
-                    REMOTE_FONT_SCALES[0];
-                  updateRemotePreferences({ fontScale: next });
-                }}
-                aria-label={i18n.t("mobile.detail.fontScale")}
-                title={`${i18n.t("mobile.detail.fontScale")} · ${Math.round(
-                  remotePreferences.fontScale * 100
-                )}%`}
-                className="flex items-center gap-0.5 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-              >
-                <Type size={14} aria-hidden="true" />
-                <span aria-hidden="true" className="text-[10px] leading-none font-medium">
-                  {Math.round(remotePreferences.fontScale * 100)}
-                </span>
-              </button>
             </>
           )}
           {/* 语言沿用现有入口（低频项不并入齿轮——远程设置页没有语言控件）。 */}
@@ -2073,69 +2350,22 @@ export default function Board({
               {lang === "zh" ? "ZH" : "EN"}
             </span>
           </button>
-          {/* 齿轮：窄容器下音量/皮肤/文字都收进这里（远程设置页有同源控件）；
-              另有「切换布局」直达（已选过会话后回到仅看板时仍可改回其他组合）。 */}
-          <div className="relative">
-            <button
-              type="button"
-              ref={(element) => {
-                settingsMenuTriggerRef.current = element;
-                if (settingsTriggerRef) settingsTriggerRef.current = element;
-              }}
-              data-testid="board-settings-menu"
-              aria-label={i18n.t("mobile.workspace.settingsMenuAria")}
-              aria-haspopup="dialog"
-              aria-expanded={settingsMenuOpen}
-              title={i18n.t("mobile.workspace.settingsMenuAria")}
-              onClick={() => setSettingsMenuOpen((open) => !open)}
-              className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
-            >
-              <Settings size={15} aria-hidden="true" />
-            </button>
-            {settingsMenuOpen && (
-              <>
-                <div
-                  className="fixed inset-0 z-40"
-                  aria-hidden="true"
-                  onClick={() => setSettingsMenuOpen(false)}
-                />
-                <div
-                  data-testid="board-settings-menu-panel"
-                  role="dialog"
-                  aria-modal="false"
-                  aria-label={i18n.t("mobile.workspace.settingsMenuAria")}
-                  className="absolute top-full right-0 z-50 mt-1 w-44 rounded-xl border border-[var(--stroke)] bg-[var(--cbg)] p-1.5 shadow-[0_9px_26px_var(--glass-shade)]"
-                >
-                  {onOpenLayout && (
-                    <button
-                      type="button"
-                      data-testid="board-layout-entry"
-                      onClick={() => {
-                        setSettingsMenuOpen(false);
-                        onOpenLayout();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    >
-                      {i18n.t("mobile.workspace.layoutEntry")}
-                    </button>
-                  )}
-                  {onOpenSettings && (
-                    <button
-                      type="button"
-                      data-testid="board-settings-open"
-                      onClick={() => {
-                        setSettingsMenuOpen(false);
-                        onOpenSettings(settingsMenuTriggerRef.current);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--tx)] hover:bg-[var(--control-hover)]"
-                    >
-                      {i18n.t("mobile.remoteSettings.open")}
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+          {/* UI-3：齿轮是**一击直达**远程设置的独立入口（不再先开二级菜单）；
+              分栏由同排的 board-layout-open 独立承担。 */}
+          <button
+            type="button"
+            ref={(element) => {
+              settingsMenuTriggerRef.current = element;
+              if (settingsTriggerRef) settingsTriggerRef.current = element;
+            }}
+            data-testid="board-settings-menu"
+            aria-label={i18n.t("mobile.remoteSettings.open")}
+            title={i18n.t("mobile.remoteSettings.open")}
+            onClick={(event) => onOpenSettings?.(event.currentTarget)}
+            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+          >
+            <Settings size={15} aria-hidden="true" />
+          </button>
         </span>
       </header>
 

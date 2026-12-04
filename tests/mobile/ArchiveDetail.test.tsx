@@ -1,7 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import ArchiveDetail from "@/mobile/ArchiveDetail";
 import type { ArchivedSession } from "@/mobile/api";
+import { setRemotePreferencesScope, updateRemotePreferences } from "@/mobile/remote-preferences";
 
 // 文案走 mobile.* 双语键后按 zh 断言（Board.test 同款：显式引入并固定中文）。
 // 只 changeLanguage 不够：jsdom 默认 en-US 会在语言重评估时翻回 en——浏览器
@@ -286,11 +287,11 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(screen.queryByTestId("jump-to-bottom")).toBeNull();
   });
 
-  it("总结模式默认折叠：过程消息折叠头可见、最后 assistant 直显；展开全部/收起", async () => {
+  it("归档按逐工具折叠：两个完整回合与无法归属的助手正文都直显，过程消息只折自己", async () => {
     installFetch({
       messagesPage: {
         messages: [
-          { seq: 1, role: "user", content: "帮我查下", kind: "text", ts: 1 },
+          { seq: 1, role: "user", content: "第一问", kind: "user", ts: 1 },
           {
             seq: 2,
             role: "assistant",
@@ -302,26 +303,36 @@ describe("ArchiveDetail：归档详情与恢复", () => {
           {
             seq: 3,
             role: "assistant",
-            content: "tool-call 过程内容",
-            kind: "tool-call",
-            ts: 3,
-            toolName: "grep",
-            collapsed: true,
-          },
-          {
-            seq: 4,
-            role: "assistant",
-            content: "早先回复",
+            content: "第一回合最终答复",
             kind: "assistant",
-            ts: 4,
+            ts: 3,
             collapsed: false,
           },
+          { seq: 4, role: "user", content: "第二问", kind: "user", ts: 4 },
           {
             seq: 5,
             role: "assistant",
-            content: "最终总结回复",
-            kind: "assistant",
+            content: "tool-result 过程内容",
+            kind: "tool-result",
             ts: 5,
+            collapsed: true,
+          },
+          {
+            seq: 6,
+            role: "assistant",
+            content: "第二回合最终答复",
+            kind: "assistant",
+            ts: 6,
+            collapsed: false,
+          },
+          // 无法归类的助手正文（无回合/身份证据）：归档仍须可读，不得被当成
+          // 「更早的回复」折叠。
+          {
+            seq: 7,
+            role: "assistant",
+            content: "无法归属的助手正文",
+            kind: "assistant",
+            ts: 7,
             collapsed: false,
           },
         ],
@@ -329,22 +340,28 @@ describe("ArchiveDetail：归档详情与恢复", () => {
       },
     });
     render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
-    expect(await screen.findByText("帮我查下")).toBeTruthy();
-    // user 与最后 assistant 直显；更早 assistant 与过程消息默认折叠
-    expect(screen.getByText("最终总结回复")).toBeTruthy();
-    expect(screen.queryByText("早先回复")).toBeNull();
+    expect(await screen.findByText("第一问")).toBeTruthy();
+    // 所有助手正文直显（含早一回合的最终答复与无法归属的正文）。
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
+    expect(screen.getByText("第二回合最终答复")).toBeTruthy();
+    expect(screen.getByText("无法归属的助手正文")).toBeTruthy();
+    // 只有明确过程消息折叠；单条可单独展开，展开/收起全部也只作用于过程消息。
     expect(screen.queryByText("thinking 过程内容")).toBeNull();
+    expect(screen.queryByText("tool-result 过程内容")).toBeNull();
     expect(screen.getByTestId("msg-2-toggle").textContent).toContain("思考过程");
-    expect(screen.getByTestId("msg-3-toggle").textContent).toContain("调用 grep");
-    // 单条点开
+    expect(screen.getByTestId("msg-5-toggle").textContent).toContain("工具结果");
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
     expect(screen.getByText("thinking 过程内容")).toBeTruthy();
-    // 一键展开全部 → 一键收起回默认
     fireEvent.click(screen.getByTestId("expand-all"));
-    expect(screen.getByText("早先回复")).toBeTruthy();
+    expect(screen.getByText("tool-result 过程内容")).toBeTruthy();
     fireEvent.click(screen.getByTestId("collapse-all"));
-    expect(screen.queryByText("早先回复")).toBeNull();
     expect(screen.queryByText("thinking 过程内容")).toBeNull();
+    expect(screen.queryByText("tool-result 过程内容")).toBeNull();
+    // 助手正文从不在折叠集合里（没有「更早的回复」头）。
+    expect(screen.queryByTestId("msg-3-toggle")).toBeNull();
+    expect(screen.queryByTestId("msg-6-toggle")).toBeNull();
+    expect(screen.queryByTestId("msg-7-toggle")).toBeNull();
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
   });
 
   it("归档工具参数复制保留原始空白和换行，而非复制格式化展示或消息正文", async () => {
@@ -372,8 +389,10 @@ describe("ArchiveDetail：归档详情与恢复", () => {
       });
       render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
       fireEvent.click(await screen.findByTestId("msg-3-toggle"));
-      expect(screen.getByText("独立的工具调用正文")).toBeTruthy();
-      const args = screen.getByTestId("archive-tool-args-3");
+      // 与活会话同源的工具卡：工具名（折叠头与卡头各一处）+ 两空格缩进参数。
+      expect(screen.getAllByText("调用 Bash").length).toBeGreaterThanOrEqual(1);
+      const args = screen.getByTestId("tool-args-3");
+      expect(args.getAttribute("data-format")).toBe("json");
       expect(args.querySelector("pre")?.textContent).toBe(
         JSON.stringify(JSON.parse(toolArgs), null, 2)
       );
@@ -391,16 +410,23 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect((await screen.findByTestId("archive-truncated")).textContent).toContain("200");
   });
 
-  it("只读归档正文不渲染文档链接：不读取文件，也不触发会话恢复", async () => {
+  it("只读归档正文按共享 Markdown 呈现，但不渲染可点文档/文件入口", async () => {
     installFetch({
       messagesPage: {
         messages: [
           {
             seq: 1,
             role: "assistant",
-            content: "[设计文档](rel/design.md)",
+            content: "## 结论\n\n- 第一条\n- 参见 [设计文档](rel/design.md#L12)",
             kind: "assistant",
             ts: 1,
+          },
+          {
+            seq: 2,
+            role: "assistant",
+            content: "/tmp/p1/plans/plan.md",
+            kind: "plan-file",
+            ts: 2,
           },
         ],
         truncated: false,
@@ -408,13 +434,87 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     });
     render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
 
-    // 归档页没有会话上下文/授权预览端点：正文按纯文本如实显示，不冒充可点链接
-    expect(await screen.findByText("[设计文档](rel/design.md)")).toBeTruthy();
+    // 共享阅读：标题/列表被 Markdown 解析（不再输出原始语法）。
+    expect(await screen.findByRole("heading", { name: "结论" })).toBeTruthy();
+    expect(screen.getByText("第一条")).toBeTruthy();
+    // 归档页没有会话上下文/授权预览端点：链接文本与完整地址可见，但不冒充可点按钮；
+    // 路径/片段原样保留，供 T09 授权宿主预览接线时复用同一地址表示。
+    expect(screen.getByText("设计文档")).toBeTruthy();
+    const readonlyLink = screen.getByTestId("doc-link-readonly");
+    expect(readonlyLink.getAttribute("data-file-path")).toBe("/tmp/p1/rel/design.md");
+    expect(readonlyLink.getAttribute("data-file-fragment")).toBe("L12");
     expect(screen.queryByTestId("doc-link")).toBeNull();
     expect(screen.queryByTestId("file-link")).toBeNull();
+    // 计划文件卡仍显示文件名，但不渲染「查看计划」死按钮。
+    expect(screen.getByTestId("plan-file-name-2")).toBeTruthy();
+    expect(screen.queryByTestId("plan-file-open-2")).toBeNull();
     const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     expect(urls.some((url) => url.includes("/file?"))).toBe(false);
     expect(urls.some((url) => url.includes("/session-open/guarded"))).toBe(false);
+  });
+
+  it("归档代码块用共享复制块逐字复制", async () => {
+    const code = "const a = 1;\nconsole.log(a);";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      installFetch({
+        messagesPage: {
+          messages: [
+            {
+              seq: 1,
+              role: "assistant",
+              content: `\`\`\`js\n${code}\n\`\`\``,
+              kind: "assistant",
+              ts: 1,
+            },
+          ],
+          truncated: false,
+        },
+      });
+      render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+      const block = await screen.findByTestId("copy-block");
+      expect(block.getAttribute("data-kind")).toBe("code");
+      fireEvent.click(within(block).getByTestId("copy-button"));
+      // 共享复制块按代码块原文复制（Markdown fenced code 的尾换行随块保留）。
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${code}\n`));
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("归档正文随远程阅读字号缩放，长表进入局部滚动容器", async () => {
+    installFetch({
+      messagesPage: {
+        messages: [
+          {
+            seq: 1,
+            role: "assistant",
+            content: "| 列一 | 列二 |\n| --- | --- |\n| 内容甲 | 内容乙 |\n\n正文段落",
+            kind: "assistant",
+            ts: 1,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    setRemotePreferencesScope("https://archive-font.example");
+    try {
+      updateRemotePreferences({ textSize: "large" });
+      render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+      expect(await screen.findByText("正文段落")).toBeTruthy();
+      // 与活会话同一阅读作用域：字号档位经 data-font-scale 生效（large = 1.25）。
+      expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1.25");
+      // 长表在自己的容器里横向滚动，不把页面撑宽。
+      const tableRegion = screen.getByTestId("markdown-table-scroll");
+      expect(tableRegion.className).toContain("overflow-x-auto");
+      expect(tableRegion.getAttribute("role")).toBe("region");
+    } finally {
+      setRemotePreferencesScope(null);
+      localStorage.clear();
+    }
   });
 
   it("缺已确认 hostId：不发起消息读取，也不展示旧消息", async () => {
@@ -540,8 +640,24 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
     expect(back).not.toHaveBeenCalled();
   });
 
-  it("加载更早消息：达 limit 显按钮，点击以翻倍 limit 整页重拉并锚定原顶部", async () => {
-    Element.prototype.scrollIntoView = vi.fn();
+  it("加载更早消息：真实尾窗截取与重新编号后，锚仍回到同一条内容", async () => {
+    // 真实主机形态：/session-messages 取**文件尾窗**并在本页重排 seq（content.rs
+    // finalize）。固定 1000 条历史，limit=200 时返回 m801..m1000（seq 1..200），
+    // limit=400 时返回 m601..m1000（seq 1..400）——旧实现按「原 seq=1」找锚点，
+    // 翻页后会落到 m601（另一条消息）；这里断言锚点仍是 m801 本体。
+    const history: Array<{ role: string; content: string; kind: string; ts: number }> = Array.from(
+      { length: 1000 },
+      (_, i) => ({
+        role: "user",
+        content: `m${i + 1}`,
+        kind: "text",
+        ts: i + 1,
+      })
+    );
+    // 一条过程消息用于验证「展开覆盖表」也按稳定身份跨分页保持。
+    history[899] = { role: "assistant", content: "过程900", kind: "thinking", ts: 900 };
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
     const requested: number[] = [];
     vi.stubGlobal(
       "fetch",
@@ -551,15 +667,10 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
           const params = new URL(url, "http://localhost").searchParams;
           const limit = Number(params.get("limit") ?? "0");
           requested.push(limit);
+          const tail = history.slice(Math.max(0, history.length - limit));
           return new Response(
             JSON.stringify({
-              messages: Array.from({ length: limit }, (_, i) => ({
-                seq: i + 1,
-                role: "user",
-                content: `m${i + 1}`,
-                kind: "text",
-                ts: i + 1,
-              })),
+              messages: tail.map((m, index) => ({ ...m, seq: index + 1 })),
               truncated: false,
               hostId: params.get("expected_host_id"),
             }),
@@ -570,16 +681,30 @@ describe("ArchiveDetail 软归档与加载更早（体验批二）", () => {
       })
     );
     render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
-    expect(await screen.findByText("m200")).toBeTruthy();
+    expect(await screen.findByText("m1000")).toBeTruthy();
+    expect(screen.getByText("m801")).toBeTruthy();
+    // 首屏第一条（m801）的稳定身份；分页后它应仍是同一条。
+    const anchorKey = screen.getByText("m801").closest("li")?.getAttribute("data-msg-key");
+    expect(anchorKey).toBeTruthy();
+    // m900 在本页 seq=100：先手动展开它的过程折叠。
+    expect(screen.getByTestId("msg-100-toggle").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(screen.getByTestId("msg-100-toggle"));
+    expect(screen.getByText("过程900")).toBeTruthy();
     expect(screen.getByTestId("load-more")).toBeTruthy();
     fireEvent.click(screen.getByTestId("load-more"));
-    expect(await screen.findByText("m400")).toBeTruthy();
+    expect(await screen.findByText("m601")).toBeTruthy();
     expect(requested).toEqual([200, 400]);
-    // 锚定在被动 effect 里调度（useEffect [messages]），而 findByText 走 MutationObserver
-    // 微任务可先于 effect flush 解析——同步断言是竞态（CI 慢机红过：run 36207251281）。
-    // 条件等待（同 SessionDetail bookmark-jump 的先例）：等被动 effect 落地再断言。
-    await waitFor(
-      () => expect(Element.prototype.scrollIntoView).toHaveBeenCalled() // 锚定原顶部消息
-    );
+    // 同一内容换页后 seq 变了（m801 现在是本页第 201 条），身份键不变。
+    expect(screen.getByText("m801").closest("li")?.getAttribute("data-msg-key")).toBe(anchorKey);
+    expect(screen.getByText("m801").closest("li")?.getAttribute("data-testid")).toBe("msg-201");
+    // m900 换页后 seq=300：展开覆盖表按稳定键保持，不因重新编号缩回或串到别人。
+    expect(screen.getByTestId("msg-300-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("过程900")).toBeTruthy();
+    // 锚定在被动 effect 里调度（useEffect [messages]），findByText 的微任务可先于
+    // effect flush 解析——条件等待（CI 慢机曾红：run 36207251281）。
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    const target = scrollIntoView.mock.instances[0] as unknown as HTMLElement;
+    expect(target.getAttribute("data-msg-key")).toBe(anchorKey);
+    expect(target.textContent).toContain("m801");
   });
 });

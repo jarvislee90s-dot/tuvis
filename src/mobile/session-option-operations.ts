@@ -26,7 +26,12 @@ interface OperationState {
 }
 
 const states = new Map<string, OperationState>();
-const pendingRechecks = new Map<string, { revision: number; fields: string[] }>();
+/** 待核对锁同时记住**本次提交的目标值**：显式核对必须逐字段比对目标，不能只看
+ *  「读到了某个非空值」——宿主返回的旧值/记忆值不得解除未决写。 */
+const pendingRechecks = new Map<
+  string,
+  { revision: number; fields: string[]; targets: Record<string, string> }
+>();
 let nextRecheckRevision = 0;
 const listeners = new Set<() => void>();
 let nextOperationId = 0;
@@ -34,6 +39,59 @@ let storeRevision = 0;
 
 function operationKey(sessionId: string, channel: string): string {
   return `${currentPairingEpoch()}|${sessionId}|${channel}`;
+}
+
+/**
+ * **C08 / T06 冻结目标键**：未决写按「工具 + 实例 pid」分键（配对代际已在键内）。
+ *
+ * 同 SID 跨工具或 resume 成新进程后不是同一个原动作——旧未决不得被新目标的核对
+ * 清除，新目标也不该继承旧锁。空值 = 旧调用方/无实例证据键（兼容既有手动锁）。
+ */
+export function sessionOptionTargetKey(parts: {
+  agentType?: string | null;
+  pid?: number | null;
+}): string {
+  const tool = typeof parts.agentType === "string" ? parts.agentType.trim() : "";
+  const pid =
+    parts.pid !== undefined &&
+    parts.pid !== null &&
+    Number.isSafeInteger(parts.pid) &&
+    parts.pid > 0
+      ? String(parts.pid)
+      : "";
+  return `${tool}|${pid}`;
+}
+
+function pendingKey(sessionId: string, channel: string, targetKey: string): string {
+  return `${operationKey(sessionId, channel)}|${targetKey}`;
+}
+
+/** 精确目标的未决记录；没有时回退到无目标的旧键（手工/旧入口兼容）。 */
+function findPending(
+  sessionId: string,
+  channel: string,
+  targetKey: string
+): {
+  key: string;
+  record: { revision: number; fields: string[]; targets: Record<string, string> };
+} | null {
+  if (targetKey !== "") {
+    const exactKey = pendingKey(sessionId, channel, targetKey);
+    const exact = pendingRechecks.get(exactKey);
+    if (exact !== undefined) return { key: exactKey, record: exact };
+  }
+  const legacyKey = pendingKey(sessionId, channel, "");
+  const legacy = pendingRechecks.get(legacyKey);
+  if (legacy !== undefined) return { key: legacyKey, record: legacy };
+  if (targetKey === "") {
+    // **旧调用方/旧入口**（不带冻结目标）：该会话/通道任意目标的未决都算「有未决」
+    // ——保守阻断，绝不因为目标键升级而看不见已有锁。
+    const prefix = `${operationKey(sessionId, channel)}|`;
+    for (const [key, record] of pendingRechecks) {
+      if (key.startsWith(prefix)) return { key, record };
+    }
+  }
+  return null;
 }
 
 function notify(): void {
@@ -50,20 +108,46 @@ export function sessionOptionOperationStoreRevision(): number {
   return storeRevision;
 }
 
-/** 待核对状态与会话、通道及配对代际共同归属，跨组件挂载保留。 */
-export function sessionOptionNeedsRecheck(sessionId: string, channel: string): boolean {
-  return pendingRechecks.has(operationKey(sessionId, channel));
+/** 待核对状态与会话、通道、配对代际及冻结目标共同归属，跨组件挂载保留。 */
+export function sessionOptionNeedsRecheck(
+  sessionId: string,
+  channel: string,
+  targetKey = ""
+): boolean {
+  return findPending(sessionId, channel, targetKey) !== null;
 }
 
 export function sessionOptionRecheckRevision(
   sessionId: string,
-  channel: string
+  channel: string,
+  targetKey = ""
 ): number | undefined {
-  return pendingRechecks.get(operationKey(sessionId, channel))?.revision;
+  return findPending(sessionId, channel, targetKey)?.record.revision;
 }
 
-export function sessionOptionRecheckFields(sessionId: string, channel: string): readonly string[] {
-  return pendingRechecks.get(operationKey(sessionId, channel))?.fields ?? [];
+export function sessionOptionRecheckFields(
+  sessionId: string,
+  channel: string,
+  targetKey = ""
+): readonly string[] {
+  return findPending(sessionId, channel, targetKey)?.record.fields ?? [];
+}
+
+/** 未决字段的提交目标值（键缺省 = 该字段只有「读到非空」要求，旧锁兼容）。 */
+export function sessionOptionRecheckTargets(
+  sessionId: string,
+  channel: string,
+  targetKey = ""
+): Readonly<Record<string, string>> {
+  return findPending(sessionId, channel, targetKey)?.record.targets ?? {};
+}
+
+/** 当前代际下该会话/通道所有未决目标键（含旧目标；用于提示「原实例不可核对」）。 */
+export function sessionOptionPendingTargetKeys(sessionId: string, channel: string): string[] {
+  const prefix = `${operationKey(sessionId, channel)}|`;
+  return [...pendingRechecks.keys()]
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length));
 }
 
 export function setSessionOptionNeedsRecheck(
@@ -72,21 +156,56 @@ export function setSessionOptionNeedsRecheck(
   epoch: number,
   required: boolean,
   expectedRevision?: number,
-  fields: readonly string[] = []
+  fields: readonly string[] = [],
+  targets: Readonly<Record<string, string>> = {},
+  targetKey = ""
 ): void {
   if (epoch !== currentPairingEpoch()) return;
-  const key = operationKey(sessionId, channel);
   if (required) {
-    const previous = pendingRechecks.get(key);
+    const found = findPending(sessionId, channel, targetKey);
+    const key = found?.key ?? pendingKey(sessionId, channel, targetKey);
+    const previous = found?.record;
     pendingRechecks.set(key, {
       revision: ++nextRecheckRevision,
       fields: [...new Set([...(previous?.fields ?? []), ...fields])],
+      targets: { ...(previous?.targets ?? {}), ...targets },
     });
   } else {
-    if (expectedRevision === undefined || pendingRechecks.get(key)?.revision !== expectedRevision)
+    const found = findPending(sessionId, channel, targetKey);
+    if (!found || expectedRevision === undefined || found.record.revision !== expectedRevision)
       return;
-    pendingRechecks.delete(key);
+    pendingRechecks.delete(found.key);
   }
+  notify();
+}
+
+/**
+ * **整批结算后的未决**：把该目标的待核对字段**整体替换**为最终仍未确认的集合
+ * （不能沿用 union——已独立确认/明确拒绝/未发送的字段不得留在锁里）。空集合 =
+ * 没有任何可能已写且未确认的字段，撤销该目标的锁。
+ */
+export function replaceSessionOptionPending(
+  sessionId: string,
+  channel: string,
+  epoch: number,
+  fields: readonly string[],
+  targets: Readonly<Record<string, string>> = {},
+  targetKey = ""
+): void {
+  if (epoch !== currentPairingEpoch()) return;
+  const found = findPending(sessionId, channel, targetKey);
+  if (fields.length === 0) {
+    if (found === null) return;
+    pendingRechecks.delete(found.key);
+    notify();
+    return;
+  }
+  const key = found?.key ?? pendingKey(sessionId, channel, targetKey);
+  pendingRechecks.set(key, {
+    revision: ++nextRecheckRevision,
+    fields: [...new Set(fields)],
+    targets: { ...targets },
+  });
   notify();
 }
 
@@ -127,6 +246,18 @@ export function finishSessionOptionOperation(operation: SessionOptionOperation):
   notify();
 }
 
+/**
+ * owner 是否仍是该会话/通道的**当前**写主（C08 整批单 owner）。
+ *
+ * 一次 Apply 从首读前到 finally 只持一个 owner；每次真正 POST 之前必须复核本函数：
+ * 若 owner 已被更新的一代顶掉/清理，后续步骤一律不得再写（零写优先于完成整批）。
+ */
+export function isSessionOptionOperationOwner(operation: SessionOptionOperation): boolean {
+  return (
+    states.get(operationKey(operation.sessionId, operation.channel))?.active?.id === operation.id
+  );
+}
+
 /** 读请求记录发起时 revision；owner 自己的写后回读可带 operation 通过。 */
 export function beginSessionOptionRead(
   sessionId: string,
@@ -140,6 +271,79 @@ export function beginSessionOptionRead(
     ownerId: owner?.id,
     blockedByOwnerId: states.get(key)?.active?.id,
   };
+}
+
+/** 一次 Apply 中字段归属的目标身份：会话 + 目标代际 + 配对代际。
+ *
+ * - `sessionId`：写入与回读必须归属同一会话；
+ * - `generation`：目标自身代际（终端通道用配对代际——GET /session-mode 不携带宿主
+ *   generation；ZCode 用宿主 `session.generation`）；
+ * - `pairingEpoch`：换主机/重配对后旧回执与旧读一律作废。
+ */
+export interface SessionOptionSettlementTarget {
+  sessionId: string;
+  generation: number;
+  pairingEpoch: number;
+}
+
+/** 单字段的有效回执证据。
+ *
+ * - `status`：`none` = 没拿到写回执（未发出/被丢弃/读到旧代）；`key_sent` = 已投递；
+ *   `failed` = 后端明确拒绝（零写）；
+ * - `verified`：`key_sent` 时后端/屏读是否已核实到目标值；
+ * - `observed`：写后权威回读读到的当前值。`undefined` = 本次没有可用回读；
+ *   `null` = 回读成功但该字段/读能力缺失（最多稳态为 accepted，不得 confirmed）。
+ */
+export interface SessionOptionFieldReceipt {
+  status: "none" | "key_sent" | "failed";
+  verified?: boolean;
+  observed?: string | null;
+}
+
+export type SessionOptionFieldSettlement = "confirmed" | "accepted" | "unknown" | "failed";
+
+/**
+ * 逐字段结算一次 Apply（C08 / 总纲 §5.(c) 第 9 条）。
+ *
+ * 规则（顺序即优先级）：
+ * 1. 明确拒绝（`failed`）→ `failed`（零写，可如实显示修改失败）；
+ * 2. 没有有效回执（`none`）→ `unknown`（不得凭空确认）；
+ * 3. 原目标（发起时）与结算时目标逐项相同，任一不同 → `unknown`
+ *    ——换会话/换代际的迟到回执不得贴到本次 Apply；
+ * 4. 有权威回读：读到值与提交值相同 → `confirmed`；读到非空但不同 → `unknown`
+ *    （「返回的正是旧值」不得当成已应用）；回读缺失/无读能力（`null`）→ `accepted`；
+ * 5. 无回读：`verified=true` 的明确回执 → `confirmed`，否则 `accepted`（待核对）。
+ *
+ * `accepted` 与 `unknown` 都要求调用方保留待核对入口；只有 `confirmed` 才能显示
+ * 「已生效」。本函数不读时钟、不碰存储，供 SessionOptions 与 ZcodeControlPanel
+ * 两处 Apply 共用。
+ */
+export function settleField(
+  original: SessionOptionSettlementTarget | null,
+  generation: SessionOptionSettlementTarget | null,
+  submitted: string,
+  receipt: SessionOptionFieldReceipt
+): SessionOptionFieldSettlement {
+  if (receipt.status === "failed") return "failed";
+  if (receipt.status === "none") return "unknown";
+  if (original === null || generation === null) return "unknown";
+  if (
+    original.sessionId !== generation.sessionId ||
+    original.generation !== generation.generation ||
+    original.pairingEpoch !== generation.pairingEpoch
+  ) {
+    return "unknown";
+  }
+  if (receipt.observed !== undefined) {
+    if (receipt.observed === null) return "accepted";
+    return receipt.observed === submitted ? "confirmed" : "unknown";
+  }
+  return receipt.verified === true ? "confirmed" : "accepted";
+}
+
+/** 结算状态是否仍需要用户核对（accepted/unknown 都不是已证实）。 */
+export function settlementNeedsRecheck(state: SessionOptionFieldSettlement): boolean {
+  return state === "accepted" || state === "unknown";
 }
 
 export function shouldAcceptSessionOptionRead(ticket: SessionOptionReadTicket): boolean {

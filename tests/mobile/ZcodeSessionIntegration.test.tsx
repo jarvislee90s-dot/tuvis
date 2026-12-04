@@ -10,6 +10,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
+import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
 import {
   ZCODE_ACTIONS_PATH,
   ZCODE_CONNECTION_PATH,
@@ -216,11 +217,15 @@ beforeEach(() => {
   // jsdom 无 EventSource：hook 走「GET 首拍权威」路径（面板测试同款）。
   vi.stubGlobal("EventSource", undefined);
   window.localStorage.clear();
+  // 生产形态：配对主机已确认（App 由 /host 写入同一模块级身份）。独立渲染不经过
+  // /host，这里补上与生产相同的已证主机——写请求的目标证明来源。
+  rememberConfirmedHostId("test-host");
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedHostIdForTests();
 });
 
 describe("ZCode 会话集成：发送区走统一控制面板", () => {
@@ -309,7 +314,13 @@ describe("ZCode 会话集成：详情页只消费官方原生 pending（R1）", 
     // status=waiting 是旧审批红卡的挂载门：若 ZCode 仍走旧卡，这里必然发生
     // `/session-approve-options` 与 `/session-question` 取数（两卡挂载即拉取）。
     const calls = installFetch({ connectionState: "paired" });
-    render(<SessionDetail session={makeSession({ status: "waiting" })} onBack={() => {}} />);
+    render(
+      <SessionDetail
+        session={makeSession({ status: "waiting" })}
+        onBack={() => {}}
+        expectedHostId="test-host"
+      />
+    );
 
     await screen.findByTestId("zcode-control-panel");
     await act(async () => {});

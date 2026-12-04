@@ -35,7 +35,7 @@
 //   共用同一状态机；直接换共用组件会丢失两段确认与暂停语义（宿主契约变更不在
 //   T12 范围）。D23 的「每回合只派一条」已在服务端 router/flush 生效；共享组件
 //   的生产接线留给后续按来源核验的批次（T17 验收面）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
 import {
   fetchCodexQueue,
@@ -320,10 +320,14 @@ export default function CodexQueuePanel({
   turnControl,
   onEditDraft,
   hasDraft = false,
+  readOnly = false,
 }: {
   onEditDraft?: (draft: { sessionId: string; actionId: string; text: string }) => void;
   /** 当前 Composer 是否有正文或附件草稿；true 时必须先确认再执行撤回取回。 */
   hasDraft?: boolean;
+  /** **T05 / Blocker 2**：发送主权未证（partial 外部绑定）时，本面板只读：
+   *  取回编辑/撤回/解除屏障/恢复队列/插队一律不发出任何写请求。 */
+  readOnly?: boolean;
   sessionId: string;
   /** R11：外部刷新信号（单调递增 tick）。每次递增 → 去抖重拉一次队列视图；
    *  触发源：a) 投影跃迁（SessionDetail）；b) 发送入队回执（MessageComposer）。
@@ -474,6 +478,7 @@ export default function CodexQueuePanel({
   }, [refreshSignal, load]);
 
   const edit = async (actionId: string) => {
+    if (readOnly) return;
     const target = view?.actions.find((action) => action.actionId === actionId);
     if (target?.state !== "queued" || (hasDraft && editArmedId !== actionId)) return;
     if (busyId !== null || forceBusy || prioritizeBusyId !== null) return;
@@ -509,7 +514,7 @@ export default function CodexQueuePanel({
 
   const retract = useCallback(
     async (actionId: string) => {
-      if (busyId !== null || forceBusy) return;
+      if (readOnly || busyId !== null || forceBusy) return;
       setBusyId(actionId);
       setNote(null);
       try {
@@ -531,7 +536,7 @@ export default function CodexQueuePanel({
         await load();
       }
     },
-    [busyId, forceBusy, load]
+    [readOnly, busyId, forceBusy, load]
   );
 
   // 人工解除无出口屏障（确认后调用）：逐个解除在册屏障并重拉。单个 id 的确定性
@@ -539,8 +544,17 @@ export default function CodexQueuePanel({
   // 自动路径清除、该行派发在飞有自动路径等）只收尾该 id，**不中断**剩余 id
   // （2026-10-19 复审 Minor：一败全停修复）；仅真失败（网络/5xx/403 等）→
   // 显示错误不静默（已成功的保留——重拉以服务端账本为权威）。
+  // **T05（第六轮）**：写权限的**实时**镜像。批量解除在每笔写前都要重查——
+  // 第一笔在途期间绑定可能降级为 partial（readOnly=true），返回后不得继续 POST。
+  const readOnlyRef = useRef(readOnly);
+  // 提交阶段（layout effect）同步镜像：批量解除的下一笔写可能在同一个 tick 内
+  // 恢复（被动 effect 尚未运行），必须在这里就拿到最新权限。
+  useLayoutEffect(() => {
+    readOnlyRef.current = readOnly;
+  }, [readOnly]);
+
   const forceContinue = useCallback(async () => {
-    if (busyId !== null || forceBusy) return;
+    if (readOnly || busyId !== null || forceBusy) return;
     const ids = view?.blockedActionIds ?? [];
     setForceArmed(false);
     if (ids.length === 0) return;
@@ -551,7 +565,7 @@ export default function CodexQueuePanel({
     setNote(null);
     try {
       for (const id of ids) {
-        if (stalePairing()) return;
+        if (stalePairing() || readOnlyRef.current) return;
         try {
           await forceContinueCodexAction(id);
           if (stalePairing()) return;
@@ -570,11 +584,12 @@ export default function CodexQueuePanel({
         await load();
       }
     }
-  }, [busyId, forceBusy, view, load]);
+  }, [readOnly, busyId, forceBusy, view, load]);
 
   // S5：恢复用户在这份视图中核对的暂停（唯一解除出口）。token 在点击时冻结；
   // 旧后端/老库 NULL 行没有身份时不得退化为清除“当前任意暂停”。成功/失败都重拉。
   const resumeQueue = useCallback(async () => {
+    if (readOnly) return;
     const pauseToken = view?.queuePauseToken;
     if (resumeBusy || !pauseToken) return;
     setResumeBusy(true);
@@ -590,7 +605,7 @@ export default function CodexQueuePanel({
       // F8：暂停解除 → 同页 composer 的 send-info（queuePaused）已过期，通知重拉
       onQueueStateChanged?.();
     }
-  }, [resumeBusy, sessionId, view?.queuePauseToken, load, onQueueStateChanged]);
+  }, [readOnly, resumeBusy, sessionId, view?.queuePauseToken, load, onQueueStateChanged]);
 
   // T06：已入队消息的显式优先处理（POST /codex/queue/prioritize，两步确认）——
   // 「插队」越队派发的是**原 queued 行**（原 actionId/原文/原 cmid；后端
@@ -601,7 +616,7 @@ export default function CodexQueuePanel({
   // 的行；本入口只对单条显式触发，不提供/不暗示 FIFO 拖动排序。
   const prioritize = useCallback(
     async (actionId: string) => {
-      if (busyId !== null || forceBusy || prioritizeBusyId !== null) return;
+      if (readOnly || busyId !== null || forceBusy || prioritizeBusyId !== null) return;
       const armedId = prioritizeArmedId;
       setPrioritizeArmedId(null);
       if (armedId !== actionId) return; // 确认臂与执行按钮必须同一条
@@ -672,6 +687,7 @@ export default function CodexQueuePanel({
       if (note !== null) setNote(note);
     },
     [
+      readOnly,
       busyId,
       forceBusy,
       prioritizeBusyId,

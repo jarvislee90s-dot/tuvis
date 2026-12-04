@@ -129,8 +129,8 @@ async fn c04_session_hide_null_expected_host_id_rejects_before_side_effects() {
     let (status, response_body) = post_hide(&app, &body).await;
     assert!(
         matches!(status, 409 | 422),
-        "null expectedHostId 必须 fail-closed（409 host_changed 或 422 反序列化拒绝），\
-         实际 {status}: {response_body}"
+        "null expectedHostId must fail closed (409 host_changed or 422 deserialize reject), \
+         got {status}: {response_body}"
     );
     assert_zero_side_effects(&probe);
 }
@@ -178,7 +178,8 @@ async fn c04_session_hide_matching_expected_host_id_archives_app_session() {
     .to_string();
     let (status, response_body) = post_hide(&app, &body).await;
     assert_eq!(status, 200, "{response_body}");
-    let payload: serde_json::Value = serde_json::from_str(&response_body).expect("合法 JSON 回执");
+    let payload: serde_json::Value =
+        serde_json::from_str(&response_body).expect("valid JSON receipt");
     assert_eq!(
         payload,
         serde_json::json!({ "ok": true }),

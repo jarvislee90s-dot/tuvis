@@ -4,13 +4,43 @@
 // 全部消息夹具均为 **SYNTHETIC（合成）**：不是任何真实来源的投影，只用于验证
 // 「稳定回合身份 + 显式分段 + 外层收起 / 内层逐项」的组件行为。产品接入按 T15
 // 取证结论保持逐工具折叠（见 docs/engineering/evidence/remote-web-turn-grouping.md）。
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import TurnActivityGroup from "@/mobile/TurnActivityGroup";
+import TurnActivityGroup, { CommandExecutionCard } from "@/mobile/TurnActivityGroup";
 import { turnActivitySegmentKey, type TurnActivityMessage } from "@/mobile/message-fold";
 import TurnActivitySamples from "@/mobile/dev/TurnActivitySamples";
 import { pinZhNavigator } from "./pinZhNavigator";
+
+it("原生命令卡逐字复制已授权的命令和输出", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    render(
+      <CommandExecutionCard
+        messageId="exec"
+        execution={{
+          command: " cmd  \n",
+          output: "out\n  ",
+          cwd: null,
+          status: "completed",
+          exitCode: 0,
+          redacted: true,
+          truncated: false,
+        }}
+      />
+    );
+    const buttons = screen.getAllByTestId("copy-button");
+    fireEvent.click(buttons[0]);
+    fireEvent.click(buttons[1]);
+    await waitFor(() => expect(screen.getAllByTestId("copy-status")).toHaveLength(2));
+    expect(writeText.mock.calls).toEqual([[" cmd  \n"], ["out\n  "]]);
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
 
 let unpinZh: () => void;
 
@@ -865,6 +895,10 @@ describe("TurnActivityGroup：UI-A Codex 生产接线面", () => {
     expect(screen.getByText("最终交付")).toBeTruthy();
     expect(screen.queryByText(/\$ pnpm test/)).toBeNull();
     fireEvent.click(segmentToggle("t", 1));
+    // UI-4/C14：原生折叠条目显示服务端结构化 command 的一行摘要（不是裸「工具调用」）。
+    expect(screen.getByTestId("turn-activity-entry-toggle-t-1-0").textContent).toContain(
+      "执行 pnpm test"
+    );
     expect(screen.queryByText(/\$ pnpm test/)).toBeNull();
     fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-t-1-0"));
     expect(screen.getByText(/\$ pnpm test/)).toBeTruthy();
@@ -1219,5 +1253,178 @@ describe("TurnActivityGroup：reveal 定位揭示（C09，SYNTHETIC）", () => {
       screen.getByTestId("turn-activity-message-toggle-pt-tool").getAttribute("aria-expanded")
     ).toBe("true");
     expect(screen.getByTestId("body-1")).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// UI-4/C09：实际答复不被误折叠（两个完整回合 + 无法归属的助手正文）
+// ---------------------------------------------------------------------------
+
+describe("TurnActivityGroup：回合终稿与无法归属正文保持可读（UI-4）", () => {
+  /** 两个完整回合：第二回合的 turnStatus 故意滞后（仍 inProgress），但助手终稿
+   *  已到达——正文可见性不得依赖回合状态或「最后一条 assistant」。 */
+  const twoTurns = (): FixtureMessage[] => [
+    msg({
+      seq: 0,
+      kind: "user",
+      role: "user",
+      content: "第一问",
+      turnId: "turn-1",
+      turnStatus: "completed",
+    }),
+    msg({
+      seq: 1,
+      kind: "tool-call",
+      toolName: "Bash",
+      content: "第一回合工具",
+      turnId: "turn-1",
+      turnStatus: "completed",
+    }),
+    msg({
+      seq: 2,
+      kind: "assistant",
+      content: "第一回合最终答复",
+      turnId: "turn-1",
+      turnStatus: "completed",
+    }),
+    msg({
+      seq: 3,
+      kind: "user",
+      role: "user",
+      content: "第二问",
+      turnId: "turn-2",
+      turnStatus: "inProgress",
+    }),
+    msg({
+      seq: 4,
+      kind: "tool-call",
+      toolName: "Read",
+      content: "第二回合工具",
+      turnId: "turn-2",
+      turnStatus: "inProgress",
+    }),
+    msg({
+      seq: 5,
+      kind: "assistant",
+      content: "第二回合最终答复",
+      turnId: "turn-2",
+      turnStatus: "inProgress",
+    }),
+    msg({
+      seq: 6,
+      kind: "assistant",
+      content: "无法归属的助手正文",
+      turnId: null,
+      turnStatus: null,
+    }),
+  ];
+
+  it("批量收起执行段后，两个终稿与无法归属正文仍直显；工具仍可单独展开", () => {
+    render(groupElement(twoTurns()));
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
+    expect(screen.getByText("第二回合最终答复")).toBeTruthy();
+    expect(screen.getByText("无法归属的助手正文")).toBeTruthy();
+    // 执行段默认收起：工具正文不可见。
+    expect(screen.queryByText("第一回合工具")).toBeNull();
+    expect(screen.queryByText("第二回合工具")).toBeNull();
+    // 批量展开执行段（正文可见性不受影响），工具仍可单独展开。
+    fireEvent.click(screen.getByTestId("turn-activity-batch"));
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0"));
+    expect(screen.getByText("第一回合工具")).toBeTruthy();
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
+    // 再批量收起：工具正文收回，正文继续直显。
+    fireEvent.click(screen.getByTestId("turn-activity-batch"));
+    expect(screen.queryByText("第一回合工具")).toBeNull();
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
+  });
+
+  it("Codex 生产资格下出现无法归属正文：外层保守降级，三条正文全部可见", () => {
+    const source = {
+      kind: "codexDesktop",
+      contentState: "ready",
+      stale: false,
+      freshMessageIds: new Set(["u1", "e1", "a1", "u2", "e2", "a2", "orphan"]),
+      freshTurnIds: new Set(["turn-1", "turn-2"]),
+    } as const;
+    const messages: FixtureMessage[] = [
+      msg({
+        seq: 0,
+        id: "u1",
+        kind: "user",
+        role: "user",
+        content: "第一问",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 1,
+        id: "e1",
+        kind: "tool-call",
+        toolName: "Bash",
+        content: "第一回合工具",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 2,
+        id: "a1",
+        kind: "assistant",
+        content: "第一回合最终答复",
+        turnId: "turn-1",
+        turnStatus: "completed",
+      }),
+      msg({
+        seq: 3,
+        id: "u2",
+        kind: "user",
+        role: "user",
+        content: "第二问",
+        turnId: "turn-2",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 4,
+        id: "e2",
+        kind: "tool-call",
+        toolName: "Read",
+        content: "第二回合工具",
+        turnId: "turn-2",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 5,
+        id: "a2",
+        kind: "assistant",
+        content: "第二回合最终答复",
+        turnId: "turn-2",
+        turnStatus: "inProgress",
+      }),
+      msg({
+        seq: 6,
+        id: "orphan",
+        kind: "assistant",
+        content: "无法归属的助手正文",
+        turnId: null,
+        turnStatus: null,
+      }),
+    ];
+    render(
+      <TurnActivityGroup
+        sessionId="sess-1"
+        source={source}
+        messages={messages}
+        renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
+      />
+    );
+    // 归属不可信 → 不生成外层段（保守降级）；正文全部直显。
+    expect(segmentToggles()).toHaveLength(0);
+    expect(screen.getByText("第一回合最终答复")).toBeTruthy();
+    expect(screen.getByText("第二回合最终答复")).toBeTruthy();
+    expect(screen.getByText("无法归属的助手正文")).toBeTruthy();
+    // 执行项逐工具折叠，仍可单独展开。
+    expect(screen.queryByText("第一回合工具")).toBeNull();
+    fireEvent.click(screen.getByTestId("turn-activity-message-toggle-e1"));
+    expect(screen.getByText("第一回合工具")).toBeTruthy();
   });
 });

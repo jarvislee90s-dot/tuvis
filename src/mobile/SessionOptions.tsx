@@ -32,10 +32,14 @@ import { getAgentLabel } from "@/lib/agentBadge";
 import {
   ApiError,
   appFormPendingCopy,
+  currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
+  subscribeIdentityRevision,
+  currentIdentityRevision,
   type MamMode,
   type ModeGroupView,
+  type SessionModeTargetIdentity,
   type SessionModeView,
 } from "./api";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
@@ -45,14 +49,22 @@ import {
   beginSessionOptionRead,
   finishSessionOptionOperation,
   isSessionOptionOperationBusy,
+  isSessionOptionOperationOwner,
+  replaceSessionOptionPending,
   sessionOptionOperationRevision,
   sessionOptionOperationStoreRevision,
   sessionOptionNeedsRecheck,
+  sessionOptionPendingTargetKeys,
   sessionOptionRecheckRevision,
   sessionOptionRecheckFields,
+  sessionOptionRecheckTargets,
+  sessionOptionTargetKey,
   setSessionOptionNeedsRecheck,
+  settleField,
   shouldAcceptSessionOptionRead,
   subscribeSessionOptionOperations,
+  type SessionOptionFieldSettlement,
+  type SessionOptionSettlementTarget,
 } from "./session-option-operations";
 import type { CollaborationMode, SelectionView } from "@/lib/api/zcodeControl";
 import { modeGroups } from "./ModeBar";
@@ -70,6 +82,13 @@ export interface SessionOption {
   availability: "editable" | "readOnly" | "unavailable" | "unsupported";
   choices: readonly SessionOptionChoice[];
   reason?: string;
+  /** 终端来源：`current` 的证据来源（`screen`=实时屏读；`memory`=上次切换记忆；
+   *  `null`=未知；缺省=旧载荷未区分，按屏读对待）。ZCode 投影不带本字段。 */
+  source?: "screen" | "memory" | "null";
+  /** 控件形态（UI-3）：`select`（默认，目标档直达）/ `toggle`（两态翻转）/
+   *  `step`（shift+tab 单步，动作目标是「下一档」而不是某个指定档）。
+   *  形态描述的是**真实写入语义**，不是外观偏好：step 不能伪装成目标档下拉。 */
+  control?: "select" | "toggle" | "step";
 }
 
 export interface SessionOptionChange {
@@ -200,6 +219,78 @@ export function projectTerminalModeOptions(
     const choices = group.tiers
       .filter((tier) => tier.selectable)
       .map((tier) => ({ value: tier.mode, label: tier.label }));
+    const source = group.currentSource;
+    /** 真实写入语义：step = 下一档单步；toggle = 两态翻转；其余按目标档直达。 */
+    const control: SessionOption["control"] = group.step
+      ? "step"
+      : group.layout === "toggle"
+        ? "toggle"
+        : "select";
+    // step 组：动作是「向终端发一次 shift+tab」，落点由环序决定。当前档未知也
+    // 不阻止动作（ModeBar 既有语义：点一下必然动作，结果以屏读核验），故只有
+    // 明确阻断才降级；未知只作原因说明。
+    if (control === "step") {
+      if (blockedReason !== null && blockedReason !== undefined) {
+        return {
+          key: group.id,
+          label: group.label,
+          current,
+          availability: "unavailable",
+          choices: [],
+          source,
+          control,
+          reason: blockedReason,
+        };
+      }
+      return {
+        key: group.id,
+        label: group.label,
+        current,
+        availability: "editable",
+        choices: [],
+        source,
+        control,
+        reason: current === null ? i18n.t("mobile.mode.unknownHint") : undefined,
+      };
+    }
+    // toggle 组：两态翻转。当前档未知时两档都可点（纵深防御；落点以屏读为准），
+    // 不能因为「不知道现在在哪」把整个 Sheet 判死。
+    if (control === "toggle") {
+      if (blockedReason !== null && blockedReason !== undefined) {
+        return {
+          key: group.id,
+          label: group.label,
+          current,
+          availability: "unavailable",
+          choices,
+          source,
+          control,
+          reason: blockedReason,
+        };
+      }
+      if (choices.length === 0) {
+        return {
+          key: group.id,
+          label: group.label,
+          current,
+          availability: "readOnly",
+          choices: [],
+          source,
+          control,
+          reason: context.readOnlyReason ?? i18n.t("mobile.sessionOptions.readOnlyReason"),
+        };
+      }
+      return {
+        key: group.id,
+        label: group.label,
+        current,
+        availability: "editable",
+        choices,
+        source,
+        control,
+        reason: current === null ? i18n.t("mobile.mode.unknownHint") : undefined,
+      };
+    }
     if (group.current === null || current === null) {
       return {
         key: group.id,
@@ -207,6 +298,8 @@ export function projectTerminalModeOptions(
         current: null,
         availability: "unavailable",
         choices,
+        source,
+        control,
         reason: i18n.t("mobile.mode.unknownHint"),
       };
     }
@@ -217,6 +310,8 @@ export function projectTerminalModeOptions(
         current,
         availability: "unavailable",
         choices,
+        source,
+        control,
         reason: blockedReason,
       };
     }
@@ -230,6 +325,8 @@ export function projectTerminalModeOptions(
         current,
         availability: "readOnly",
         choices: [],
+        source,
+        control,
         reason: context.readOnlyReason ?? i18n.t("mobile.sessionOptions.readOnlyReason"),
       };
     }
@@ -239,8 +336,23 @@ export function projectTerminalModeOptions(
       current,
       availability: "editable",
       choices,
+      source,
+      control,
     };
   });
+}
+
+/**
+ * 终端回读值是否可作为**本次写**的权威证据（C08 / I5）。
+ *
+ * `screen` = 终端实时屏读；缺省（旧载荷未区分）= 沿用既有按屏读处理；
+ * `memory` = 「上次切换」记忆、`null` = 未知——都只是**上次状态**，不得据此确认
+ * 写入成功，也不得据此解除待核对锁。
+ */
+export function isAuthoritativeModeObservation(
+  source: "screen" | "memory" | "null" | undefined
+): boolean {
+  return source === undefined || source === "screen";
 }
 
 interface ZcodeCatalog {
@@ -594,34 +706,30 @@ interface SummaryView {
 }
 
 function summarizeOptions(options: readonly SessionOption[]): SummaryView {
-  const model = options.find((option) => option.key === ZCODE_OPTION_KEYS.model);
-  const thought = options.find((option) => option.key === ZCODE_OPTION_KEYS.thought);
-  const collaboration = options.find((option) => option.key === ZCODE_OPTION_KEYS.collaboration);
-  const mode = options.find((option) => option.key === "mode");
+  const byKey = new Map(options.map((option) => [option.key, option]));
+  // 摘要顺序：提供方 → 模型 → 思考强度 → 协作模式 → 模式/权限 → 其余。
+  // 不省略提供方与常规模式（设计 §9.1：窄栏摘要允许换行，不能把字段删掉或
+  // 单行截断）；长值由 CSS 换行，完整值仍在 aria 名与面板内可读。
+  const preferredKeys = [
+    ZCODE_OPTION_KEYS.provider,
+    ZCODE_OPTION_KEYS.model,
+    ZCODE_OPTION_KEYS.thought,
+    ZCODE_OPTION_KEYS.collaboration,
+    "mode",
+    "permission",
+  ];
   const ariaParts: string[] = [];
   const textParts: string[] = [];
-  if (model?.current !== null && model?.current !== undefined) {
-    ariaParts.push(`${model.label} ${model.current}`);
-    textParts.push(model.current);
-  }
-  if (thought?.current !== null && thought?.current !== undefined) {
-    ariaParts.push(`${thought.label} ${thought.current}`);
-    textParts.push(thought.current);
-  }
-  if (textParts.length === 0) {
-    const fallback = collaboration ?? mode;
-    if (fallback?.current !== null && fallback?.current !== undefined) {
-      ariaParts.push(`${fallback.label} ${fallback.current}`);
-      textParts.push(fallback.current);
-    }
-  }
-  if (textParts.length === 0) {
-    const first = options.find((option) => option.current !== null);
-    if (first?.current !== null && first?.current !== undefined) {
-      ariaParts.push(`${first.label} ${first.current}`);
-      textParts.push(first.current);
-    }
-  }
+  const used = new Set<string>();
+  const add = (option: SessionOption | undefined, labelCurrent: boolean) => {
+    if (option === undefined || used.has(option.key)) return;
+    if (option.current === null) return;
+    used.add(option.key);
+    ariaParts.push(`${option.label} ${option.current}`);
+    textParts.push(labelCurrent ? `${option.label} ${option.current}` : option.current);
+  };
+  for (const key of preferredKeys) add(byKey.get(key), false);
+  for (const option of options) add(option, true);
   const widenedOption = options.find((option) => isWidenedCurrent(option));
   const widened =
     widenedOption === undefined || widenedOption.current === null
@@ -743,11 +851,16 @@ export default function SessionOptionsSlot({
     return map;
   }, [options]);
 
-  // 没有合法当前值的字段一律降级为只读：绝不渲染一个「打开就默认第一项」的伪选择器。
+  // 没有合法当前值的**目标档下拉**降级为只读：绝不渲染一个「打开就默认第一项」的
+  // 伪选择器。step/toggle 的动作语义不依赖「知道当前档」（step 只发下一档、
+  // toggle 翻转后由屏读核验），保持可用；未知原因在字段内如实说明。
   const normalized = useMemo(
     () =>
       options.map((option) =>
-        option.availability === "editable" && currentChoiceValue(option) === null
+        option.availability === "editable" &&
+        option.control !== "step" &&
+        option.control !== "toggle" &&
+        currentChoiceValue(option) === null
           ? {
               ...option,
               availability: "readOnly" as const,
@@ -1030,7 +1143,9 @@ export default function SessionOptionsSlot({
   // 换会话覆盖；父层据此在 status-row 保留提示，不新增第二套操作入口。
   const badOutcome =
     outcomes.find((outcome) => outcome.state === "failed" || outcome.state === "unknown") ??
-    (requiresRecheck ? { key: "*", state: "unknown" as const, message: null } : undefined);
+    (!applying && requiresRecheck
+      ? { key: "*", state: "unknown" as const, message: null }
+      : undefined);
   const persistentNotice =
     badOutcome !== undefined
       ? (badOutcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown"))
@@ -1048,7 +1163,33 @@ export default function SessionOptionsSlot({
   const widenOption = pendingWiden === null ? null : (sheetByKey.get(pendingWiden.key) ?? null);
   const hasOutcomes = outcomes.length > 0 || requiresRecheck;
   const acceptedOutcome = outcomes.find((outcome) => outcome.state === "accepted");
-  const confirmedOnly = hasOutcomes && outcomes.every((outcome) => outcome.state === "confirmed");
+  // 空 outcomes 不得因 `every([]) === true` 被当成「全部已生效」（Apply 在途时
+  // 只有 requiresRecheck，没有逐字段结论）。
+  const confirmedOnly =
+    outcomes.length > 0 && outcomes.every((outcome) => outcome.state === "confirmed");
+
+  /** 字段编辑（select/toggle 共用）：用户动作清掉上一轮回执与放宽确认。 */
+  const setFieldValue = (key: string, nextValue: string) => {
+    touchedKeysRef.current.add(key);
+    setPendingWiden(null);
+    setOutcomes([]);
+    setNotice(null);
+    if (reduceDraft === undefined) {
+      setDraft((previous) => ({ ...previous, [key]: nextValue }));
+    } else {
+      const result = reduceDraft(draft, key, nextValue);
+      setDraft(result.draft);
+      setNotice(result.notice ?? null);
+    }
+  };
+
+  /** step 组的真实动作：不选目标档，直接向终端发一次「下一档」。 */
+  const runStepAction = (option: SessionOption) => {
+    if (formDisabled) return;
+    setOutcomes([]);
+    setNotice(null);
+    void applyChanges([{ key: option.key, value: "default" }]);
+  };
 
   const sheet = open ? (
     <div
@@ -1086,6 +1227,78 @@ export default function SessionOptionsSlot({
         <div className="session-options-fields">
           {sheetOptions.map((option) => {
             const outcome = outcomes.find((item) => item.key === option.key);
+            if (option.availability === "editable" && option.control === "step") {
+              // step：动作语义 = 向终端发一次 shift+tab（下一档），目标档不参与
+              // 按键构造。渲染成「切换模式」按钮而不是目标档下拉，避免选「计划」
+              // 实际反向切档的操作丢失。
+              return (
+                <div
+                  key={option.key}
+                  data-option-key={option.key}
+                  data-control="step"
+                  className="session-options-field"
+                >
+                  <span className="session-options-field-label">{option.label}</span>
+                  <span className="session-options-readonly-value">{option.current ?? "—"}</span>
+                  {option.reason !== undefined && (
+                    <span className="session-options-note">{option.reason}</span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid={`session-option-step-${option.key}`}
+                    disabled={formDisabled}
+                    onClick={() => runStepAction(option)}
+                    className="session-options-action"
+                  >
+                    {i18n.t("mobile.mode.switchNext")}
+                  </button>
+                  <FieldStatus outcome={outcome} />
+                </div>
+              );
+            }
+            if (option.availability === "editable" && option.control === "toggle") {
+              const choices = choicesFor?.(option, draft) ?? option.choices;
+              const draftValue = draft[option.key];
+              const currentValue = currentChoiceValue(option);
+              return (
+                <div
+                  key={option.key}
+                  data-option-key={option.key}
+                  data-control="toggle"
+                  className="session-options-field"
+                >
+                  <span className="session-options-field-label">{option.label}</span>
+                  <div
+                    role="radiogroup"
+                    aria-label={option.label}
+                    className="session-options-toggle"
+                  >
+                    {choices.map((choice) => {
+                      const checked = draftValue === choice.value;
+                      return (
+                        <button
+                          key={choice.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={checked}
+                          data-testid={`session-option-toggle-${option.key}-${choice.value}`}
+                          data-current={currentValue === choice.value ? "true" : "false"}
+                          disabled={formDisabled}
+                          onClick={() => setFieldValue(option.key, choice.value)}
+                          className="session-options-toggle-choice"
+                        >
+                          {choice.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {option.reason !== undefined && (
+                    <span className="session-options-note">{option.reason}</span>
+                  )}
+                  <FieldStatus outcome={outcome} />
+                </div>
+              );
+            }
             if (option.availability === "editable") {
               const choices = choicesFor?.(option, draft) ?? option.choices;
               const draftValue = draft[option.key];
@@ -1105,20 +1318,7 @@ export default function SessionOptionsSlot({
                     aria-label={option.label}
                     value={value}
                     disabled={formDisabled}
-                    onChange={(event) => {
-                      const nextValue = event.target.value;
-                      touchedKeysRef.current.add(option.key);
-                      setPendingWiden(null);
-                      setOutcomes([]);
-                      setNotice(null);
-                      if (reduceDraft === undefined) {
-                        setDraft((previous) => ({ ...previous, [option.key]: nextValue }));
-                      } else {
-                        const result = reduceDraft(draft, option.key, nextValue);
-                        setDraft(result.draft);
-                        setNotice(result.notice ?? null);
-                      }
-                    }}
+                    onChange={(event) => setFieldValue(option.key, event.target.value)}
                   >
                     {choices.map((choice) => (
                       <option key={choice.value} value={choice.value}>
@@ -1152,6 +1352,7 @@ export default function SessionOptionsSlot({
                 key={option.key}
                 data-option-key={option.key}
                 data-testid={`session-option-unavailable-${option.key}`}
+                title={option.reason ?? undefined}
                 className="session-options-field"
               >
                 <span className="session-options-field-label">{option.label}</span>
@@ -1221,21 +1422,22 @@ export default function SessionOptionsSlot({
                           message: badOutcome.message ?? "",
                         })}
                   </span>
-                  {onRecheck !== undefined && (
-                    <button
-                      type="button"
-                      data-testid="session-options-recheck"
-                      disabled={rechecking || refreshing}
-                      onClick={() => void handleRecheck()}
-                      className="session-options-quiet"
-                    >
-                      {i18n.t(
-                        rechecking
-                          ? "mobile.sessionOptions.rechecking"
-                          : "mobile.sessionOptions.recheck"
-                      )}
-                    </button>
-                  )}
+                  {onRecheck !== undefined &&
+                    (badOutcome.state === "unknown" || requiresRecheck) && (
+                      <button
+                        type="button"
+                        data-testid="session-options-recheck"
+                        disabled={rechecking || refreshing}
+                        onClick={() => void handleRecheck()}
+                        className="session-options-quiet"
+                      >
+                        {i18n.t(
+                          rechecking
+                            ? "mobile.sessionOptions.rechecking"
+                            : "mobile.sessionOptions.recheck"
+                        )}
+                      </button>
+                    )}
                 </>
               ) : acceptedOutcome ? (
                 <>
@@ -1295,70 +1497,9 @@ export default function SessionOptionsSlot({
       data-session-options="true"
       className={`session-options ${className ?? ""}`}
     >
-      <div data-testid="session-options-wide" className="session-options-wide">
-        {visible.map((option) => {
-          if (option.availability === "editable") {
-            return (
-              <button
-                key={option.key}
-                type="button"
-                data-testid={`session-option-trigger-${option.key}`}
-                aria-label={i18n.t("mobile.sessionOptions.optionLabel", {
-                  label: option.label,
-                  value: option.current ?? "",
-                })}
-                title={`${option.label} · ${option.current ?? ""}`}
-                onClick={(event) => openSheet(option.key, event.currentTarget)}
-                className="session-options-trigger"
-              >
-                <small>{option.label}</small>
-                <span className="session-options-trigger-value">{option.current}</span>
-                <ChevronDown size={12} aria-hidden="true" />
-              </button>
-            );
-          }
-          if (option.availability === "readOnly") {
-            return (
-              <span
-                key={option.key}
-                data-testid={`session-option-readonly-${option.key}`}
-                title={option.reason ?? i18n.t("mobile.sessionOptions.readOnlyReason")}
-                className="session-options-readonly"
-              >
-                {option.label} {option.current ?? "—"} ·{" "}
-                {i18n.t("mobile.sessionOptions.onlyDisplay")}
-              </span>
-            );
-          }
-          return (
-            <span
-              key={option.key}
-              data-testid={`session-option-unavailable-${option.key}`}
-              title={option.reason ?? undefined}
-              className="session-options-unavailable"
-            >
-              <AlertTriangle size={12} aria-hidden="true" />
-              <span className="session-options-unavailable-label">
-                {option.label} {option.current ?? "—"}
-              </span>
-              <span className="session-options-unavailable-reason">
-                {option.reason ?? i18n.t("mobile.sessionOptions.unavailable")}
-              </span>
-            </span>
-          );
-        })}
-        {baseEditable.length === 0 && (
-          <button
-            type="button"
-            data-testid="session-options-open"
-            aria-label={i18n.t("mobile.sessionOptions.openAria")}
-            onClick={(event) => openSheet(null, event.currentTarget)}
-            className="session-options-icon-button"
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" />
-          </button>
-        )}
-      </div>
+      {/* UI-3：所有宽度只有**一个**触发器——实际会话配置摘要。宽/窄字段入口
+          （逐字段按钮、只读/未知标签、无编辑项时的图标钮）全部收进同一个 Sheet；
+          摘要允许换行，不省略提供方/模型/模式，也不做单行截断。 */}
       <button
         type="button"
         data-testid="session-options-summary"
@@ -1441,6 +1582,9 @@ export function TerminalSessionOptions({
     agentType?: string;
     title?: string | null;
     projectName?: string;
+    /** 来源已有的实例证据（扫描快照 pid）：随冻结身份下发，后端据此拒绝
+     *  「同 SID 但已是另一个进程实例」的迟到写。 */
+    pid?: number;
   };
   disabled?: boolean;
   /** F09：工具带可用性上报（父层据此收起旧 ModeBar，保证手机上只有一套会话
@@ -1484,10 +1628,50 @@ export function TerminalSessionOptions({
     TERMINAL_MODE_OPERATION_CHANNEL
   );
   const lastSharedReadRevisionRef = useRef(sharedOperationRevision);
+  /** 冻结身份的会话侧字段（id/工具/实例 pid）：随 props 同步，供每次读写现取。 */
+  const sessionMetaRef = useRef({
+    id: session.id,
+    agentType: session.agentType ?? "",
+    pid: session.pid,
+  });
 
   useLayoutEffect(() => {
     sessionRef.current = session.id;
-  }, [session.id]);
+    sessionMetaRef.current = {
+      id: session.id,
+      agentType: session.agentType ?? "",
+      pid: session.pid,
+    };
+  }, [session.id, session.agentType, session.pid]);
+
+  /** 本次终端配置读写的冻结目标身份（宿主要求已确认；工具来自会话本身；
+   *  实例证据 = 来源 pid）。主机未确认时仍显式下发空串——后端 fail-closed，
+   *  绝不回落到「只带 SID」的旧口径。 */
+  const requestIdentity = useCallback(
+    (): SessionModeTargetIdentity => ({
+      expectedHostId: currentConfirmedHostId(),
+      agentType: sessionMetaRef.current.agentType,
+      expectedPid: sessionMetaRef.current.pid,
+    }),
+    []
+  );
+
+  /** 未决写的目标键（工具+实例；配对代际已在存储键内）。重挂/新入口共用。 */
+  const pendingTargetKey = useCallback(
+    () =>
+      sessionOptionTargetKey({
+        agentType: sessionMetaRef.current.agentType,
+        pid: sessionMetaRef.current.pid,
+      }),
+    []
+  );
+
+  const identityRevision = useSyncExternalStore(
+    subscribeIdentityRevision,
+    currentIdentityRevision,
+    currentIdentityRevision
+  );
+  const lastIdentityRevisionRef = useRef(identityRevision);
 
   const load = useCallback(
     async (keepOnError = false): Promise<boolean> => {
@@ -1496,7 +1680,7 @@ export function TerminalSessionOptions({
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
       try {
-        const next = await fetchSessionMode(session.id);
+        const next = await fetchSessionMode(session.id, requestIdentity());
         if (
           aliveRef.current &&
           sessionRef.current === session.id &&
@@ -1513,14 +1697,36 @@ export function TerminalSessionOptions({
           });
           const requiredFields = sessionOptionRecheckFields(
             session.id,
-            TERMINAL_MODE_OPERATION_CHANNEL
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pendingTargetKey()
           );
+          const targets = sessionOptionRecheckTargets(
+            session.id,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pendingTargetKey()
+          );
+          // **C08 / I5**：显式核对的判据必须逐字段比对**本次未决目标**，且来源
+          // 只能是屏读（`memory` = 上次切换、`null` = 未知都不是本次写的证据）。
+          // 只判断「读到了某个非空值」会把旧值/记忆值当成功并错误解锁。
           applied =
             projected.length > 0 &&
             projected.every((option) => option.current !== null) &&
-            requiredFields.every((key) =>
-              projected.some((option) => option.key === key && option.current !== null)
-            );
+            requiredFields.every((key) => {
+              const option = projected.find((candidate) => candidate.key === key);
+              if (
+                option === undefined ||
+                option.current === null ||
+                !isAuthoritativeModeObservation(option.source)
+              ) {
+                return false;
+              }
+              // `SessionOption.current` 是宿主屏显标签；锁里记的是 wire 值
+              // （plan/default/...），必须经候选表反解后再逐字段比对。
+              const currentValue = currentChoiceValue(option);
+              if (currentValue === null) return false;
+              const target = targets[key];
+              return target === undefined || currentValue === target;
+            });
         }
       } catch {
         if (
@@ -1544,8 +1750,17 @@ export function TerminalSessionOptions({
       }
       return applied;
     },
-    [session.id]
+    [session.id, requestIdentity, pendingTargetKey]
   );
+
+  // 目标身份晚到（/host 或会话工具登记晚于组件挂载）：此前严格身份的 GET 会被
+  // 后端 fail-closed，视图为空；身份一落地补一次读取，不用裸 SID 重新开口子。
+  useEffect(() => {
+    if (lastIdentityRevisionRef.current === identityRevision) return;
+    lastIdentityRevisionRef.current = identityRevision;
+    if (disabled || view !== null) return;
+    void load(true);
+  }, [identityRevision, disabled, view, load]);
 
   /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。
    *  返回值 = 本轮 GET 是否真的落地（false：失败/过期响应）——重新核对据此决定
@@ -1571,8 +1786,13 @@ export function TerminalSessionOptions({
 
   const recheckOptions = useCallback(async (): Promise<boolean> => {
     const epoch = currentPairingEpoch();
+    const targetKey = pendingTargetKey();
     if (isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL)) return false;
-    const revision = sessionOptionRecheckRevision(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+    const revision = sessionOptionRecheckRevision(
+      session.id,
+      TERMINAL_MODE_OPERATION_CHANNEL,
+      targetKey
+    );
     const operationRevision = sessionOptionOperationRevision(
       session.id,
       TERMINAL_MODE_OPERATION_CHANNEL
@@ -1590,12 +1810,15 @@ export function TerminalSessionOptions({
         TERMINAL_MODE_OPERATION_CHANNEL,
         epoch,
         false,
-        revision
+        revision,
+        [],
+        {},
+        targetKey
       );
-      return !sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+      return !sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL, targetKey);
     }
     return false;
-  }, [refreshOptions, session.id]);
+  }, [refreshOptions, session.id, pendingTargetKey]);
 
   /** 打开 Sheet 的权威重读（结果由 Slot 的 refreshing 状态呈现，调用方不关心成败）。 */
   const handleOpen = useCallback(() => {
@@ -1631,22 +1854,13 @@ export function TerminalSessionOptions({
     questionPending: view?.questionPending,
   });
 
-  // F09 修复轮 1（Blocker）：step 组（claude/opencode 的 shift+tab 单步、以及无
-  // groups 的 shiftTab 兼容载荷）**不能**被渲染成「选目标档」下拉——写入端只发
-  // 一次 shift+tab，目标档参数不参与按键构造，选「计划」可能实际切到反向档。
-  // 修复轮 2：`layout="toggle"`（codex 模式组）是**翻转**而非目标档直达，同样
-  // 不可替代；`layout="picker"` 是官方直选（屏读菜单数字直达），保留资格。
-  // 同理，只读/当前档未知/被问答阻断的字段也不能替代旧条。故只有「没有 step 组、
-  // 没有 toggle 组且所有字段都可编辑（已知当前档 + 至少两个可选目标）」才视为
-  // 可替代；其余一律返回 null，让旧 ModeBar 成为唯一入口。
+  // UI-3：唯一入口 = 同一个 Sheet。step/toggle 按真实动作语义在 Sheet 内呈现
+  // （step = 单步按钮，toggle = 两态切换）；只读/未知字段只在 Sheet 内如实展示，
+  // **不得**因为它们存在就把整个 Sheet 判死、把入口退回旧 ModeBar（那会造成
+  // 双入口，且已验证字段也一起失去入口）。
   const projectable =
     view !== null && view.switchKind !== "unsupported" && view.structure !== "none";
-  const modeGroupsForView = view !== null && projectable ? modeGroups(view) : [];
-  const hasStepGroup = modeGroupsForView.some((group) => group.step);
-  const hasToggleGroup = modeGroupsForView.some((group) => group.layout === "toggle");
-  const allDirectEditable =
-    options.length > 0 && options.every((option) => option.availability === "editable");
-  const substitutable = projectable && !hasStepGroup && !hasToggleGroup && allDirectEditable;
+  const available = !disabled && ready && projectable && options.length > 0;
 
   /** 上报最近一次非操作性状态（同一值去重由父层负责）。 */
   const reportNotice = useCallback(
@@ -1659,11 +1873,10 @@ export function TerminalSessionOptions({
 
   // 可用性上报：disabled 立即算不可用；普通加载中（ready=false）不裁决——父层
   // 初始 false 已让 ModeBar 在场，只有收到 true 才隐藏（避免空窗）。
-  // 降级（回读变只读/step/toggle/无选项）时**先上报已保留的 notice，再上报 false**
-  // ——保证旧条回场的同时提示不丢；同一 notice 重报不构成变更。
+  // 无选项（读取失败/无机制）时**先上报已保留的 notice，再上报 false**——旧条
+  // 回场的同时提示不丢；同一 notice 重报不构成变更。
   // 用 layout effect 而非 passive effect：父层收到 true 后同一提交内同步重渲染，
   // 在浏览器绘制前收起旧 ModeBar，避免「摘要已出、旧条未收」的一帧双入口。
-  const available = !disabled && ready && substitutable;
   useLayoutEffect(() => {
     if (!disabled && !ready) return;
     if (!available && lastNoticeRef.current !== null) {
@@ -1672,7 +1885,7 @@ export function TerminalSessionOptions({
     onAvailabilityChange?.(available);
   }, [available, disabled, ready, onAvailabilityChange, reportNotice]);
 
-  if (disabled || !ready || !substitutable) return null;
+  if (disabled || !ready || !projectable || options.length === 0) return null;
 
   const sessionLabel = session.title ?? session.projectName ?? session.id;
   const toolLabel = getAgentLabel(session.agentType ?? view?.tool ?? "");
@@ -1682,7 +1895,21 @@ export function TerminalSessionOptions({
   ): Promise<readonly SessionOptionWriteOutcome[]> => {
     const requestSession = session.id;
     const pairingEpochAtStart = currentPairingEpoch();
-    if (sessionOptionNeedsRecheck(requestSession, TERMINAL_MODE_OPERATION_CHANNEL)) {
+    // **C08 / T06：整次 Apply 的冻结目标身份。**
+    //
+    // 首读、每次写、步间读、末读与每次 POST 前的复核都使用同一份身份；会话切到
+    // 另一个工具/另一个进程实例（同 SID）或换主机后，旧 Apply 不得再写——即使
+    // 组件仍挂载（props 变化）或旧 GET 迟到。
+    const identityAtStart = requestIdentity();
+    /** 未决写按「工具+实例」分键：同 SID 换工具/resume 不继承旧锁，也不清旧锁。 */
+    const applyTargetKey = sessionOptionTargetKey({
+      agentType: identityAtStart.agentType,
+      pid: identityAtStart.expectedPid,
+    });
+    // 任何配置入口先查同一写锁（按冻结目标）。未决时不得用新 Apply 覆盖原动作。
+    if (
+      sessionOptionNeedsRecheck(requestSession, TERMINAL_MODE_OPERATION_CHANNEL, applyTargetKey)
+    ) {
       return changes.map((change) => ({
         key: change.key,
         state: "failed" as const,
@@ -1701,13 +1928,205 @@ export function TerminalSessionOptions({
     busyOwnerRef.current = { id: operation.id, epoch: pairingEpochAtStart };
     setBusyEpoch(pairingEpochAtStart);
     setBusy(true);
-    const outcomes: SessionOptionWriteOutcome[] = [];
+    /** 目标是否仍是发起时的实例（会话/工具/pid/配对代际/已确认主机全部一致）。 */
+    const targetStillCurrent = (): boolean =>
+      isPairingEpochCurrent(pairingEpochAtStart) &&
+      sessionRef.current === requestSession &&
+      sessionMetaRef.current.agentType === identityAtStart.agentType &&
+      sessionMetaRef.current.pid === identityAtStart.expectedPid &&
+      currentConfirmedHostId() === identityAtStart.expectedHostId;
+    /** 整批单 owner：owner 已在别处被清理/顶掉时，后续 POST 一律停止（零写）。 */
+    const ownerStillCurrent = (): boolean =>
+      isSessionOptionOperationOwner(operation) && targetStillCurrent();
     // C08：整次 Apply（写前读 + 全部步 + 步间读 + 写后读）共用一个总时限。挂起的
     // fetch 不得让 Sheet 永久「应用中…」或让写 owner 永不释放：预算耗尽即转为
     // 「结果未知 + 重新核对」，此时任何后续落地的旧 GET 都不再参与结算。
     const applyDeadlineAt = Date.now() + TERMINAL_OPTION_APPLY_TIMEOUT_MS;
     const bounded = <T,>(promise: Promise<T>): Promise<T> =>
       withinApplyDeadline(promise, Math.max(0, applyDeadlineAt - Date.now()));
+    // **C08 / I5：一次 Apply 由同一个 operation 拥有，逐字段结算。**
+    //
+    // 每个字段独立持有「提交值 + 写回执 + 有效关联回读 + 结论」：同批其它字段的失败
+    // 不得把已独立核实的字段牵连成 unknown；任何一项证据对不上原目标（会话 / 代际 /
+    // 配对代际）或对不上提交值，该字段只能是 unknown，绝不 confirmed。
+    const target: SessionOptionSettlementTarget = {
+      sessionId: requestSession,
+      generation: pairingEpochAtStart,
+      pairingEpoch: pairingEpochAtStart,
+    };
+    /** 结算时刻的目标身份：任一维度已不是发起时的目标 → null（证据不再归属本次）。 */
+    const settlementTarget = (): SessionOptionSettlementTarget | null =>
+      targetStillCurrent()
+        ? {
+            sessionId: requestSession,
+            generation: pairingEpochAtStart,
+            pairingEpoch: currentPairingEpoch(),
+          }
+        : null;
+    type FieldRecord = {
+      key: string;
+      submitted: string;
+      /** 是否真的发出过写请求（POST 可能已在途；网络失败也算）。未发出的字段
+       *  不存在「可能已写」，显式核对不需要拿它比对目标。 */
+      attempted: boolean;
+      /** 写回执：none=未发出；key_sent=已投递；failed=明确拒绝（零写）。 */
+      write: "none" | "key_sent" | "failed";
+      verified: boolean;
+      /** 与本次操作关联的权威回读读到的值（null=回读成功但无该字段/无读能力）。 */
+      observed?: string | null;
+      readConfirmed: boolean;
+      /** 明确结论（网络/超时/错配等不能由 settleField 从回执推导的路径）。 */
+      override?: SessionOptionFieldSettlement;
+      message: string | null;
+      preserveDraft: boolean;
+    };
+    const records = new Map<string, FieldRecord>();
+    for (const change of changes) {
+      records.set(change.key, {
+        key: change.key,
+        submitted: change.value,
+        attempted: false,
+        write: "none",
+        verified: false,
+        readConfirmed: false,
+        message: null,
+        preserveDraft: false,
+      });
+    }
+    /** 可能已写且尚未独立确认的字段：只有这些进入待核对（未发出/明确拒绝/已确认
+     *  都不算未决——避免整批锁与逐字段结算脱节）。 */
+    const unresolvedTargets = (): Record<string, string> => {
+      const targets: Record<string, string> = {};
+      for (const change of changes) {
+        const record = records.get(change.key);
+        if (record === undefined) continue;
+        if (!record.attempted) continue;
+        if (record.write === "failed" || record.readConfirmed) continue;
+        targets[change.key] = change.value;
+      }
+      return targets;
+    };
+    /** 早期登记（POST 后、终态结算前卸载也能留下原目标）；最终集合由
+     *  [`settlePendingLock`] 在整批收口时整体替换。 */
+    const lockRecheck = (): void => {
+      const targets = unresolvedTargets();
+      if (Object.keys(targets).length === 0) return;
+      setSessionOptionNeedsRecheck(
+        requestSession,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pairingEpochAtStart,
+        true,
+        undefined,
+        Object.keys(targets),
+        targets,
+        applyTargetKey
+      );
+    };
+    /** 整批收口：把该冻结目标的未决集合替换为「已尝试且未独立确认」的最终字段；
+     *  空集合 = 没有任何可能已写未确认项，撤锁（含已确认/明确拒绝/未发送字段）。 */
+    const settlePendingLock = (): void => {
+      const targets = unresolvedTargets();
+      replaceSessionOptionPending(
+        requestSession,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pairingEpochAtStart,
+        Object.keys(targets),
+        targets,
+        applyTargetKey
+      );
+    };
+    /** 最终回读不可用/来自旧代际：未证实字段一律 unknown（已独立核实的保住证据）。 */
+    const settleUnconfirmed = (): void => {
+      lockRecheck();
+      for (const change of changes) {
+        const record = records.get(change.key);
+        if (record === undefined) continue;
+        if (record.write !== "key_sent" || record.override !== undefined || record.readConfirmed)
+          continue;
+        record.override = "unknown";
+        record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+        record.preserveDraft = true;
+      }
+    };
+    /** 把一次有效最终回读逐字段结算：非空不匹配 → unknown；缺失 → accepted。 */
+    const applyFinalObservation = (observed: Map<string, string | null>): void => {
+      for (const change of changes) {
+        const record = records.get(change.key);
+        if (record === undefined) continue;
+        if (record.write !== "key_sent" || record.override !== undefined) continue;
+        const hasField = observed.has(change.key);
+        // 步间回读已证实的字段：最终读没覆盖它时保留既有证据（不因缺组降格）。
+        if (record.readConfirmed && !hasField) continue;
+        const value = hasField ? (observed.get(change.key) ?? null) : null;
+        const state = settleField(target, settlementTarget(), record.submitted, {
+          status: record.write,
+          verified: record.verified,
+          observed: value,
+        });
+        if (state === "confirmed") {
+          record.readConfirmed = true;
+          record.observed = value;
+          record.message = i18n.t("mobile.sessionOptions.writeConfirmed");
+          record.preserveDraft = false;
+        } else if (state === "unknown") {
+          record.override = "unknown";
+          record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+          record.preserveDraft = true;
+          lockRecheck();
+        } else {
+          // accepted：回读成功但该字段没有权威值（缺失/记忆/未知）。必须把
+          // 「本次没有可用观测」写回 record，否则 buildOutcomes 会拿 verified
+          // 回执重新结算成 confirmed（记忆值恰好命中即假确认的根因）。
+          record.observed = value;
+          record.message = i18n.t(
+            record.verified ? "mobile.mode.sentVerifyHint" : "mobile.sessionOptions.writeAccepted"
+          );
+          lockRecheck();
+        }
+      }
+    };
+    const buildOutcomes = (): SessionOptionWriteOutcome[] =>
+      changes.map((change) => {
+        const record = records.get(change.key);
+        if (record === undefined) {
+          return { key: change.key, state: "failed" as const, message: null, preserveDraft: true };
+        }
+        let state: SessionOptionFieldSettlement;
+        if (record.override !== undefined) state = record.override;
+        else if (record.write === "failed" || record.write === "none") state = "failed";
+        else if (record.readConfirmed) state = "confirmed";
+        else
+          state = settleField(target, settlementTarget(), record.submitted, {
+            status: record.write,
+            verified: record.verified,
+            observed: record.observed,
+          });
+        let message = record.message;
+        if (state === "confirmed" && message === null)
+          message = i18n.t("mobile.sessionOptions.writeConfirmed");
+        if (state === "failed" && message === null)
+          message =
+            record.write === "none"
+              ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
+              : i18n.t("mobile.sessionOptions.writeUnknown");
+        if (state === "unknown" && message === null)
+          message = i18n.t("mobile.sessionOptions.writeUnknown");
+        if (state === "accepted" && message === null)
+          message = i18n.t(
+            record.verified ? "mobile.mode.sentVerifyHint" : "mobile.sessionOptions.writeAccepted"
+          );
+        return {
+          key: change.key,
+          state,
+          message,
+          // 明确拒绝（零写）与未提交才回退到基线；unknown/accepted 保留待核对草稿。
+          preserveDraft:
+            record.preserveDraft ||
+            state === "unknown" ||
+            state === "accepted" ||
+            (state === "failed" && record.write === "none"),
+        };
+      });
     try {
       // **C08 / R10**：发第一个写之前先**权威重读**一次，用重读结果做组合基线。
       //
@@ -1719,29 +2138,19 @@ export function TerminalSessionOptions({
       // 无法重读时没有可信写前基线，保留编辑并要求用户核对。
       let baseline: SessionModeView;
       try {
-        baseline = await bounded(fetchSessionMode(requestSession));
+        baseline = await bounded(fetchSessionMode(requestSession, identityAtStart));
       } catch (error) {
-        if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+        if (!targetStillCurrent()) return [];
         lastSharedReadRevisionRef.current = operation.revision;
-        // 读超时 = 结果未知（可能已在途），不是「明确未提交」：登记待核对锁，
-        // 让用户拿到显式的「重新核对」入口，而不是被当成可重试的普通失败。
-        const timedOut = error instanceof SessionOptionApplyTimeoutError;
-        if (timedOut) {
-          setSessionOptionNeedsRecheck(
-            requestSession,
-            TERMINAL_MODE_OPERATION_CHANNEL,
-            pairingEpochAtStart,
-            true,
-            undefined,
-            changes.map((change) => change.key)
-          );
-        }
+        // 写前基线的任何失败（含超时）都发生在**任何 POST 之前 = 明确零写**：
+        // 不登记待核对、不显示「结果未知」，让用户直接重试。
         const failed = changes.map((change) => ({
           key: change.key,
-          state: timedOut ? ("unknown" as const) : ("failed" as const),
-          message: timedOut
-            ? i18n.t("mobile.sessionOptions.writeUnknown")
-            : terminalModeErrorText(error),
+          state: "failed" as const,
+          message:
+            error instanceof SessionOptionApplyTimeoutError
+              ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
+              : terminalModeErrorText(error),
           preserveDraft: true,
         }));
         if (aliveRef.current && sessionRef.current === requestSession) {
@@ -1749,7 +2158,7 @@ export function TerminalSessionOptions({
         }
         return failed;
       }
-      if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+      if (!targetStillCurrent()) return [];
       const hasConflict = changes.some((change) => {
         const original = view?.groups?.find((group) => group.id === change.key);
         const current = baseline.groups?.find((group) => group.id === change.key);
@@ -1758,14 +2167,6 @@ export function TerminalSessionOptions({
         );
       });
       if (hasConflict) {
-        setSessionOptionNeedsRecheck(
-          requestSession,
-          TERMINAL_MODE_OPERATION_CHANNEL,
-          pairingEpochAtStart,
-          true,
-          undefined,
-          changes.map((change) => change.key)
-        );
         lastSharedReadRevisionRef.current = operation.revision;
         return changes.map((change) => ({
           key: change.key,
@@ -1774,307 +2175,231 @@ export function TerminalSessionOptions({
           preserveDraft: true,
         }));
       }
-      let pendingReadRevision: number | undefined;
       for (const [index, change] of changes.entries()) {
-        if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+        // 中间状态失效（换配对/切会话/切工具实例/owner 被顶掉）：立即停止后续
+        // POST。已获得的字段证据留在 records 里如实结算；切目标后的旧组件结果由
+        // 调用方按会话丢弃。
+        if (!targetStillCurrent()) return [];
+        if (!aliveRef.current) return [];
+        // **整批单 owner**：owner 已不是当前写主 → 后续步骤零写；此前已发出的
+        // 字段仍由收口时的未决集合保留（不把未发送字段算作未决）。
+        if (!isSessionOptionOperationOwner(operation)) {
+          break;
+        }
+        const record = records.get(change.key);
+        if (record === undefined) continue;
         const group = (baseline?.groups ?? []).find(
           (candidate: ModeGroupView) => candidate.id === change.key
         );
         if (group === undefined) {
-          outcomes.push({
-            key: change.key,
-            state: "failed",
-            message: i18n.t("mobile.mode.noMechanism"),
-          });
+          record.write = "none";
+          record.message = i18n.t("mobile.mode.noMechanism");
           break;
         }
         try {
           if (Date.now() >= applyDeadlineAt) throw new SessionOptionApplyTimeoutError();
-          const result = await bounded(
-            sessionModeSwitch(requestSession, change.value as MamMode, group.id)
-          );
-          if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
-          if (result.status === "key_sent" && !result.verified) {
-            setSessionOptionNeedsRecheck(
-              requestSession,
-              TERMINAL_MODE_OPERATION_CHANNEL,
-              pairingEpochAtStart,
-              true,
-              undefined,
-              changes.map((change) => change.key)
-            );
-            pendingReadRevision = sessionOptionRecheckRevision(
-              requestSession,
-              TERMINAL_MODE_OPERATION_CHANNEL
-            );
+          // POST 前最后一次复核：owner + 冻结目标（身份在请求里一并下发）。
+          // 任一失效 → 本步（及后续）明确零写：不登记未决、不显示「结果未知」。
+          if (!ownerStillCurrent()) {
+            record.write = "none";
+            record.message = i18n.t("mobile.sessionOptions.writeNotSubmitted");
+            record.preserveDraft = true;
+            break;
           }
-          if (!aliveRef.current || sessionRef.current !== requestSession) return [];
+          // 从这一刻起本次写请求可能已送达：网络失败/超时也算「可能已写」，
+          // 显式核对必须按目标值比对（未发出的后续字段不在此列）。
+          record.attempted = true;
+          const result = await bounded(
+            sessionModeSwitch(requestSession, change.value as MamMode, group.id, identityAtStart)
+          );
+          if (!targetStillCurrent()) return [];
+          if (!aliveRef.current) return [];
           if (result.status === "key_sent") {
-            outcomes.push({
-              key: change.key,
-              state: result.verified ? "confirmed" : "accepted",
-              message:
-                result.hint ??
-                i18n.t(result.verified ? "mobile.mode.switched" : "mobile.mode.sentVerifyHint"),
-            });
+            record.write = "key_sent";
+            record.verified = result.verified;
+            record.message = result.hint ?? null;
+            // **任何已投递的 POST 都先登记未决**（verified 也一样）：末读确认前
+            // 组件卸载/重挂不得让第二入口绕过核对直接再写。
+            lockRecheck();
           } else {
-            outcomes.push({
-              key: change.key,
-              state: "failed",
-              message: formatInvokeError(result.error, i18n.t),
-            });
+            record.write = "failed";
+            record.message = explicitZeroWriteCode(result.error)
+              ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
+              : formatInvokeError(result.error, i18n.t);
             break;
           }
           if (index < changes.length - 1) {
+            let next: SessionModeView;
             try {
-              const next = await bounded(fetchSessionMode(requestSession));
-              if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
-              const observed = next.groups?.find((candidate) => candidate.id === change.key);
-              if (!aliveRef.current || sessionRef.current !== requestSession) {
-                if (observed?.current !== change.value) {
-                  setSessionOptionNeedsRecheck(
-                    requestSession,
-                    TERMINAL_MODE_OPERATION_CHANNEL,
-                    pairingEpochAtStart,
-                    true,
-                    undefined,
-                    changes.map((change) => change.key)
-                  );
-                }
-                return [];
-              }
-              if (observed?.current !== change.value) {
-                setSessionOptionNeedsRecheck(
-                  requestSession,
-                  TERMINAL_MODE_OPERATION_CHANNEL,
-                  pairingEpochAtStart,
-                  true,
-                  undefined,
-                  changes.map((change) => change.key)
-                );
-                outcomes[outcomes.length - 1] = {
-                  key: change.key,
-                  state: "unknown",
-                  message: i18n.t("mobile.sessionOptions.writeUnknown"),
-                  preserveDraft: true,
-                };
-                break;
-              }
-              outcomes[outcomes.length - 1] = {
-                key: change.key,
-                state: "confirmed",
-                message: i18n.t("mobile.sessionOptions.writeConfirmed"),
-              };
-              if (pendingReadRevision !== undefined) {
-                setSessionOptionNeedsRecheck(
-                  requestSession,
-                  TERMINAL_MODE_OPERATION_CHANNEL,
-                  pairingEpochAtStart,
-                  false,
-                  pendingReadRevision
-                );
-                pendingReadRevision = undefined;
-              }
-              const remainingConflict = changes.slice(index + 1).some((remaining) => {
-                const before = baseline.groups?.find((candidate) => candidate.id === remaining.key);
-                const after = next.groups?.find((candidate) => candidate.id === remaining.key);
-                return (
-                  !before || !after || before.current === null || before.current !== after.current
-                );
-              });
-              baseline = next;
-              if (remainingConflict) {
-                setSessionOptionNeedsRecheck(
-                  requestSession,
-                  TERMINAL_MODE_OPERATION_CHANNEL,
-                  pairingEpochAtStart,
-                  true,
-                  undefined,
-                  changes.map((change) => change.key)
-                );
-                break;
-              }
+              next = await bounded(fetchSessionMode(requestSession, identityAtStart));
             } catch {
-              if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
-              setSessionOptionNeedsRecheck(
-                requestSession,
-                TERMINAL_MODE_OPERATION_CHANNEL,
-                pairingEpochAtStart,
-                true,
-                undefined,
-                changes.map((change) => change.key)
+              if (!targetStillCurrent()) return [];
+              // 步间回读失败 = 该字段未被证实；不能继续拿旧基线写后续字段。
+              // 锁同样先于挂载判定登记（卸载后重挂仍须核对）。
+              lockRecheck();
+              if (!aliveRef.current) return [];
+              record.override = "unknown";
+              record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+              record.preserveDraft = true;
+              break;
+            }
+            if (!targetStillCurrent()) return [];
+            const observed = next.groups?.find((candidate) => candidate.id === change.key);
+            // `memory`（上次切换）/`null`（未知）不是本次写的证据：即使值恰好等于
+            // 目标也不得确认，更不能清锁。旧载荷（undefined）按屏读兼容。
+            if (
+              !isAuthoritativeModeObservation(observed?.currentSource) ||
+              observed?.current !== change.value
+            ) {
+              // 非空旧值、记忆值或读不到都不是确认：本步结果未知，且不再继续后续写。
+              // 锁先登记，卸载/切会话后重挂仍须核对。
+              lockRecheck();
+              if (!aliveRef.current) return [];
+              record.observed = isAuthoritativeModeObservation(observed?.currentSource)
+                ? (observed?.current ?? null)
+                : null;
+              record.override = "unknown";
+              record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+              record.preserveDraft = true;
+              break;
+            }
+            if (!aliveRef.current) return [];
+            record.readConfirmed = true;
+            record.observed = change.value;
+            record.message = i18n.t("mobile.sessionOptions.writeConfirmed");
+            const remainingConflict = changes.slice(index + 1).some((remaining) => {
+              const before = baseline.groups?.find((candidate) => candidate.id === remaining.key);
+              const after = next.groups?.find((candidate) => candidate.id === remaining.key);
+              return (
+                !before || !after || before.current === null || before.current !== after.current
               );
-              outcomes[outcomes.length - 1] = {
-                key: change.key,
-                state: "unknown",
-                message: i18n.t("mobile.sessionOptions.writeUnknown"),
-                preserveDraft: true,
-              };
+            });
+            baseline = next;
+            if (remainingConflict) {
+              // 后续字段的写前基线已漂移：不写，未提交项保持待核对。
+              lockRecheck();
               break;
             }
           }
         } catch (error) {
-          const state = classifyTerminalModeWriteError(error);
-          if (state === "unknown")
-            setSessionOptionNeedsRecheck(
-              requestSession,
-              TERMINAL_MODE_OPERATION_CHANNEL,
-              pairingEpochAtStart,
-              true,
-              undefined,
-              changes.map((change) => change.key)
-            );
-          if (!aliveRef.current || sessionRef.current !== requestSession) return [];
-          outcomes.push({
-            key: change.key,
-            state,
-            // 预算到期 = 结果未知：用与「未验证回读」一致的冻结文案，不外泄内部错误串。
-            message:
-              error instanceof SessionOptionApplyTimeoutError
-                ? i18n.t("mobile.sessionOptions.writeUnknown")
-                : terminalModeErrorText(error),
-            preserveDraft: state === "unknown",
-          });
+          // 本步 POST 未发出（预算/写前复核失败）= 明确零写；已发出后失败才可能是
+          // 未知（网络/超时）。
+          const zeroWrite = !record.attempted;
+          const state = zeroWrite ? "failed" : classifyTerminalModeWriteError(error);
+          record.override = state;
+          record.message = zeroWrite
+            ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
+            : error instanceof SessionOptionApplyTimeoutError
+              ? i18n.t("mobile.sessionOptions.writeUnknown")
+              : terminalModeErrorText(error);
+          record.preserveDraft = true;
+          if (state === "unknown") lockRecheck();
           break;
         }
       }
-      const attempted = new Set(outcomes.map((outcome) => outcome.key));
-      for (const change of changes) {
-        if (!attempted.has(change.key)) {
-          outcomes.push({
-            key: change.key,
-            state: "failed",
-            message: i18n.t("mobile.sessionOptions.writeNotSubmitted"),
-            preserveDraft: true,
-          });
-        }
-      }
-      // C08：总预算已耗尽（后续步骤/回读都会被立即拒绝）→ 明确收口为「结果未知」，
-      // 登记待核对锁并停止后续写。绝不静默解锁、绝不把未回读的步当成已生效。
+      // C08：总预算已耗尽（后续步骤/回读都会被立即拒绝）→ 未被关联回读证实的字段
+      // 一律「结果未知」，已由回读证实的字段保留证据。绝不静默解锁、绝不把未回读
+      // 的步当成已生效。
       if (Date.now() >= applyDeadlineAt) {
-        setSessionOptionNeedsRecheck(
-          requestSession,
-          TERMINAL_MODE_OPERATION_CHANNEL,
-          pairingEpochAtStart,
-          true,
-          undefined,
-          changes.map((change) => change.key)
-        );
-        for (const outcome of outcomes) {
-          if (outcome.state === "accepted") {
-            outcome.state = "unknown";
-            outcome.message = i18n.t("mobile.sessionOptions.writeUnknown");
+        lockRecheck();
+        for (const record of records.values()) {
+          if (
+            record.write === "key_sent" &&
+            !record.readConfirmed &&
+            record.override === undefined
+          ) {
+            record.override = "unknown";
+            record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+            record.preserveDraft = true;
           }
         }
-        outcomes.push({
-          key: "*",
-          state: "unknown",
-          message: i18n.t("mobile.sessionOptions.writeUnknown"),
-          preserveDraft: true,
-        });
       }
       // F09 修复轮 2：**先落会话级 notice，再做回读**——回读若降级（step/toggle/
       // 只读/无选项）会让工具带当场返回 null，Slot 内的 outcome 来不及上报；
       // 提示必须先送出，否则「已提交/失败」在收起/降级后丢失。
-      if (
-        aliveRef.current &&
-        sessionRef.current === requestSession &&
-        isPairingEpochCurrent(pairingEpochAtStart)
-      ) {
-        reportNotice(terminalOutcomeNotice(outcomes));
+      if (aliveRef.current && sessionRef.current === requestSession && targetStillCurrent()) {
+        reportNotice(terminalOutcomeNotice(buildOutcomes()));
       }
-      // 回读证实：只有 GET 真的读到新值才会更新摘要；失败保留原视图。
-      if (
-        aliveRef.current &&
-        sessionRef.current === requestSession &&
-        outcomes.some((outcome) => outcome.state === "confirmed" || outcome.state === "accepted")
-      ) {
+      // **写后权威回读 = 本次 Apply 唯一的确认依据**（C08 / I5）。
+      //
+      // 旧实现只在超时路径收口：非 timeout 的网络异常被吞，字段维持 confirmed；
+      // 非空但仍是旧值的回读也只在「未验证」分支被识别。现在任何终态回读失败
+      // （超时/断网/5xx）与任何不可归因的响应（旧配对代际、被新写顶掉的 ticket）
+      // 都按「未证实」结算，绝不 confirmed。
+      if ([...records.values()].some((record) => record.write === "key_sent")) {
         try {
           const ticket = beginSessionOptionRead(
             requestSession,
             TERMINAL_MODE_OPERATION_CHANNEL,
             operation
           );
-          const next = await bounded(fetchSessionMode(requestSession));
-          if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
-          if (pendingReadRevision !== undefined) {
-            const accepted = [...outcomes]
-              .reverse()
-              .find((outcome) => outcome.state === "accepted");
-            const target = changes.find((change) => change.key === accepted?.key);
-            const observed = next.groups?.find((candidate) => candidate.id === target?.key);
-            const requiredFields = sessionOptionRecheckFields(
-              requestSession,
-              TERMINAL_MODE_OPERATION_CHANNEL
-            );
-            // **C08 降级回读**：回读载荷出现 step/toggle 结构（或 groups 缺失）时
-            // 说明这是通用终端的降级视图，不能作为设置已确认的权威证据；只接受
-            // 与提交时同结构的直接可编辑组。否则保留「已提交，等待回读核对」。
-            const degraded =
-              !next.groups ||
-              next.groups.some((group) => group.step === true || group.layout === "toggle");
-            const covered = requiredFields.every((key) =>
-              next.groups?.some((group) => group.id === key && group.current !== null)
-            );
-            if (
-              !degraded &&
-              target &&
-              observed?.current === target.value &&
-              covered &&
-              shouldAcceptSessionOptionRead(ticket)
-            ) {
-              setSessionOptionNeedsRecheck(
-                requestSession,
-                TERMINAL_MODE_OPERATION_CHANNEL,
-                pairingEpochAtStart,
-                false,
-                pendingReadRevision
-              );
-              const outcomeIndex = outcomes.findIndex((outcome) => outcome === accepted);
-              if (outcomeIndex >= 0)
-                outcomes[outcomeIndex] = {
-                  key: target.key,
-                  state: "confirmed",
-                  message: i18n.t("mobile.sessionOptions.writeConfirmed"),
-                };
-            }
+          const next = await bounded(fetchSessionMode(requestSession, identityAtStart));
+          if (!aliveRef.current) return [];
+          if (!targetStillCurrent()) {
+            // 响应来自旧配对代际/旧目标：**丢弃整条回执**（F05：换主机的残影不得
+            // 进入新配对的界面/锁/草稿）。绝不作成本次 Apply 的有效回执。
+            lastSharedReadRevisionRef.current = operation.revision;
+            return [];
           }
-          if (
-            aliveRef.current &&
-            sessionRef.current === requestSession &&
-            isPairingEpochCurrent(pairingEpochAtStart) &&
-            shouldAcceptSessionOptionRead(ticket)
-          ) {
+          if (!shouldAcceptSessionOptionRead(ticket)) {
+            // 本次回读票已被更新的写顶掉：不能结算本次 Apply 的任何未证实字段。
+            settleUnconfirmed();
+            const superseded = buildOutcomes();
+            if (aliveRef.current && sessionRef.current === requestSession)
+              reportNotice(terminalOutcomeNotice(superseded));
+            lastSharedReadRevisionRef.current = operation.revision;
+            return superseded;
+          }
+          // **C08 降级回读**：回读载荷出现 step/toggle 结构（或 groups 缺失）时
+          // 说明这是通用终端的降级视图，不能作为设置已确认的权威证据；最多 accepted。
+          const degraded =
+            !next.groups ||
+            next.groups.some((group) => group.step === true || group.layout === "toggle");
+          if (degraded) {
+            for (const record of records.values()) {
+              if (
+                record.write === "key_sent" &&
+                !record.readConfirmed &&
+                record.override === undefined
+              ) {
+                record.observed = null;
+                record.message = i18n.t("mobile.sessionOptions.writeAccepted");
+                lockRecheck();
+              }
+            }
+          } else {
+            const observed = new Map<string, string | null>();
+            for (const group of next.groups ?? []) {
+              // `memory`/`null` 只是上次状态/未知：本次写不得据此确认或清锁。
+              observed.set(
+                group.id,
+                isAuthoritativeModeObservation(group.currentSource) ? group.current : null
+              );
+            }
+            applyFinalObservation(observed);
+          }
+          if (aliveRef.current && sessionRef.current === requestSession && targetStillCurrent()) {
             setView(next);
           }
-        } catch (error) {
-          if (
-            error instanceof SessionOptionApplyTimeoutError &&
-            isPairingEpochCurrent(pairingEpochAtStart)
-          ) {
-            setSessionOptionNeedsRecheck(
-              requestSession,
-              TERMINAL_MODE_OPERATION_CHANNEL,
-              pairingEpochAtStart,
-              true,
-              undefined,
-              changes.map((change) => change.key)
-            );
-            const last = outcomes[outcomes.length - 1];
-            if (last) {
-              last.state = "unknown";
-              last.message = i18n.t("mobile.sessionOptions.writeUnknown");
-              last.preserveDraft = true;
-            }
-          }
+        } catch {
+          if (!aliveRef.current) return [];
+          // 终态回读任何失败（超时/断网/HTTP 错误）都不是「已确认」。
+          settleUnconfirmed();
         }
       }
-      if (!isPairingEpochCurrent(pairingEpochAtStart)) return [];
+      if (!targetStillCurrent()) {
+        // 旧配对代际/旧目标：不向当前界面回填任何回执（新配对会重新现读）。
+        lastSharedReadRevisionRef.current = operation.revision;
+        return [];
+      }
+      const finalOutcomes = buildOutcomes();
       if (aliveRef.current && sessionRef.current === requestSession)
-        reportNotice(terminalOutcomeNotice(outcomes));
+        reportNotice(terminalOutcomeNotice(finalOutcomes));
       lastSharedReadRevisionRef.current = operation.revision;
-      return outcomes;
+      return finalOutcomes;
     } finally {
+      // 未决集合只收「已尝试且未独立确认」的最终字段；卸载/提前返回也一致。
+      settlePendingLock();
       finishSessionOptionOperation(operation);
       if (busyOwnerRef.current?.id === operation.id) {
         busyOwnerRef.current = null;
@@ -2084,21 +2409,48 @@ export function TerminalSessionOptions({
     }
   };
 
+  // 旧目标（换工具/resume 成新实例）的未决记录单独保留；本实例无法核对，如实
+  // 提示用户回到原终端确认（不冒充可核对、不自动清）。
+  // 渲染期只读 props（refs 只在 effect/事件里读写；同值镜像布局 effect 更新）。
+  const currentTargetKey = sessionOptionTargetKey({
+    agentType: session.agentType ?? "",
+    pid: session.pid,
+  });
+  const hasStalePending = sessionOptionPendingTargetKeys(
+    session.id,
+    TERMINAL_MODE_OPERATION_CHANNEL
+  ).some((key) => key !== "" && key !== currentTargetKey);
+
   return (
-    <SessionOptionsSlot
-      sessionId={session.id}
-      toolLabel={toolLabel}
-      sessionLabel={sessionLabel}
-      options={options}
-      busy={(busy && busyEpoch === currentPairingEpoch()) || sharedBusy}
-      refreshing={refreshing}
-      requiresRecheck={sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL)}
-      onApply={handleApply}
-      onRecheck={recheckOptions}
-      onOpen={handleOpen}
-      onNoticeChange={reportNotice}
-      className="composer-session-options"
-    />
+    <>
+      {hasStalePending && (
+        <p
+          data-testid="session-options-stale-pending"
+          role="status"
+          className="px-1 pb-1 text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.sessionOptions.stalePending")}
+        </p>
+      )}
+      <SessionOptionsSlot
+        sessionId={session.id}
+        toolLabel={toolLabel}
+        sessionLabel={sessionLabel}
+        options={options}
+        busy={(busy && busyEpoch === currentPairingEpoch()) || sharedBusy}
+        refreshing={refreshing}
+        requiresRecheck={sessionOptionNeedsRecheck(
+          session.id,
+          TERMINAL_MODE_OPERATION_CHANNEL,
+          currentTargetKey
+        )}
+        onApply={handleApply}
+        onRecheck={recheckOptions}
+        onOpen={handleOpen}
+        onNoticeChange={reportNotice}
+        className="composer-session-options"
+      />
+    </>
   );
 }
 
@@ -2109,18 +2461,28 @@ export function TerminalSessionOptions({
  *   app_form_pending）：`failed`。
  * 只有明确拒绝才显示「修改失败」，未知态必须显示「结果未知」并提供重新核对。
  */
+/** 后端/T01 身份校验的**明确零写**错误码（请求在任何注入之前被拒绝）。 */
+export function explicitZeroWriteCode(code: string | null | undefined): boolean {
+  return (
+    code === "no_session" ||
+    code === "no_mechanism" ||
+    code === "blocked_by_dialog" ||
+    code === "blocked_by_question" ||
+    code === "app_form_pending" ||
+    code === "host_changed" ||
+    code === "tool_mismatch" ||
+    code === "target_changed" ||
+    code === "tool_required" ||
+    code === "bad_request"
+  );
+}
+
 export function classifyTerminalModeWriteError(error: unknown): "failed" | "unknown" {
   if (error instanceof ApiError) {
     if (error.status === null || error.status >= 500) return "unknown";
     if (error.status >= 400) {
       const code = error.data?.error;
-      if (
-        code === "no_session" ||
-        code === "no_mechanism" ||
-        code === "blocked_by_dialog" ||
-        code === "blocked_by_question" ||
-        code === "app_form_pending"
-      ) {
+      if (typeof code === "string" && explicitZeroWriteCode(code)) {
         return "failed";
       }
       return "unknown";
@@ -2151,6 +2513,10 @@ function terminalModeErrorText(error: unknown): string {
     }
     if (error.status === 409 && error.data?.error === "app_form_pending") {
       return appFormPendingCopy(error);
+    }
+    if (explicitZeroWriteCode(error.data?.error as string | undefined)) {
+      // 身份/目标在注入前被拒：明确零写，不显示「结果未知」。
+      return i18n.t("mobile.sessionOptions.writeNotSubmitted");
     }
     return formatInvokeError(error.message, i18n.t);
   }

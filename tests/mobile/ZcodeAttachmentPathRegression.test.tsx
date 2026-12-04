@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
 import { ZCODE_ACTIONS_PATH } from "@/lib/api/zcodeControl";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 
 const SID = "session_0000000000000000000000000000000a";
 const validPath = "/tmp/project/.tuvis-attachments/image.png";
@@ -28,9 +29,13 @@ class UploadXhr {
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 
+// C04 / C-1：附件上传需完整目标身份（主机 + 工具）；未确认时按契约 fail-closed。
+beforeEach(() => installConfirmedTarget({ sessions: [[SID, "zcode"]] }));
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   uploadResponses = [];
 });
 

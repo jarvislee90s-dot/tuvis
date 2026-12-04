@@ -179,7 +179,9 @@ fn state_with_hidden(
         resume_spawner: Arc::new(|_: &multi_agents_manager_lib::inject::resume::SpawnSpec| Ok(())),
         create_hub: Arc::new(multi_agents_manager_lib::remote::server::CreateTaskHub::stub()),
         archive_source: Box::new(Vec::new),
-        archive_delete: Arc::new(|_: Option<&str>| 0usize),
+        archive_delete: Arc::new(
+            |_: Option<&multi_agents_manager_lib::database::ArchiveDeleteTarget>| 0usize,
+        ),
         confirm_probe: Arc::new(|_, _, _| true),
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
@@ -204,6 +206,9 @@ fn send_req(session_id: &str, text: &str) -> axum::http::Request<axum::body::Bod
         "sessionId": session_id,
         "text": text,
         "expectedHostId": TEST_HOST_ID,
+        // C04/C-6：通用发送要求工具身份；缺它会先在参数门 400，走不到本用例要验的
+        // ZCode 官方控制短路（409 official_control_required）。
+        "agentType": "zcode",
     })
     .to_string();
     axum::http::Request::builder()

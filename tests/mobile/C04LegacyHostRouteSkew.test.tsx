@@ -31,6 +31,8 @@ import {
 const HOST_A = "c04-legacy-host-a";
 const HOST_B = "c04-legacy-host-b";
 const SESSION_ID = "c04-legacy-target";
+/** T01：单删必须带用户确认的原记录版本（lastSeenAt 原文）。 */
+const SEEN = "2026-12-01T00:00:00Z";
 
 /** 新受保护路由（旧宿主不认识 → 403/404/405，新宿主实现后返回原语义）。 */
 const GUARDED_ARCHIVE_DELETE = "/m/api/v1/sessions-archived/guarded";
@@ -263,8 +265,10 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
     async (guardedStatus) => {
       const harness = installLegacyHostHarness(guardedStatus);
 
-      // A 下建立的确认：携带 A 的稳定 hostId，旧 B 会忽略它。
-      const outcome = await settle(deleteArchivedSession(SESSION_ID, HOST_A));
+      // A 下建立的确认：携带 A 的稳定 hostId 与用户确认的原记录版本，旧 B 会忽略它。
+      const outcome = await settle(
+        deleteArchivedSession(SESSION_ID, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+      );
 
       // 先看危险副作用：旧宿主的原 DELETE 若被触达，B 的历史已经被删。
       expect(
@@ -282,13 +286,16 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
       expect(guarded.searchParams.get("session_id")).toBe(SESSION_ID);
       expect(guarded.searchParams.get("expectedHostId")).toBe(HOST_A);
       expect(guarded.searchParams.get("all"), "单删不得夹带 all=1").toBeNull();
+      // I6：身份作用域必须在场（后端缺字段即 400，旧客户端的裸 session_id 形态
+      // 不再可用）。
+      expect(guarded.searchParams.get("agent_type")).toBe("codex");
     }
   );
 
   it("旧宿主拒绝受保护清空路由时，不回退原 DELETE（A 的旧确认不得清空 B）", async () => {
     const harness = installLegacyHostHarness(403);
 
-    const outcome = await settle(deleteArchivedSession(undefined, HOST_A));
+    const outcome = await settle(deleteArchivedSession(undefined, HOST_A, { agentType: "all" }));
 
     expect(harness.legacyDeletes, "清空确认不得回退旧宿主的原 DELETE").toEqual([]);
     expect(outcome).toMatchObject({
@@ -301,13 +308,17 @@ describe("C04 新客户端 × 旧宿主：删除只走受保护路由", () => {
     expect(guarded.pathname).toBe(GUARDED_ARCHIVE_DELETE);
     expect(guarded.searchParams.get("all")).toBe("1");
     expect(guarded.searchParams.get("expectedHostId")).toBe(HOST_A);
+    // I6：批量清空同样带作用域声明。
+    expect(guarded.searchParams.get("agent_type")).toBe("all");
   });
 
   it("单删时 sessionId 为空串/空白：客户端拒绝，且绝不改写成 all=1", async () => {
     const harness = installLegacyHostHarness(403);
 
     for (const bad of ["", "   "]) {
-      await expect(deleteArchivedSession(bad, HOST_A)).rejects.toMatchObject({
+      await expect(
+        deleteArchivedSession(bad, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+      ).rejects.toMatchObject({
         status: 400,
       });
     }
@@ -354,7 +365,9 @@ describe("C04 新客户端 × 新宿主：受保护路由正例", () => {
   it("新宿主支持受保护单删路由：删除一次且不触达原 DELETE", async () => {
     const harness = installGuardedHostHarness();
 
-    const outcome = await settle(deleteArchivedSession(SESSION_ID, HOST_A));
+    const outcome = await settle(
+      deleteArchivedSession(SESSION_ID, HOST_A, { agentType: "codex", lastSeenAt: SEEN })
+    );
 
     expect(harness.legacyDeletes, "正例也不得走旧路径").toEqual([]);
     expect(outcome).toEqual({ kind: "resolved", value: 1 });

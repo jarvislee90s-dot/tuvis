@@ -170,6 +170,7 @@ function SharedWorkspaceComposer({
   );
   return (
     <MessageComposer
+      expectedHostId="test-host"
       key={`composer-${sessionId}-${workspaceId}`}
       session={{ id: sessionId }}
       workspaceSendBinding={workspaceSendBinding}

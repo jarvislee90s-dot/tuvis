@@ -10,6 +10,7 @@ import {
 import { parseQuestionSkipFactFrame } from "@/mobile/codexQuestionSkipApi";
 import { peekDraftEnvelope } from "@/mobile/draftEnvelope";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import { questionSkipDetailFixture, questionSkipViews, response } from "./questionSkipFixtures";
 
 const { group, active, skipped } = questionSkipViews("closure-thread", "gen-1", 1);
@@ -36,11 +37,14 @@ const routes = (fetchMock: ReturnType<typeof vi.fn>, suffix: string) =>
   fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/${suffix}`));
 beforeEach(() => {
   MockEventSource.reset();
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）。
+  installConfirmedTarget();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
   sessionStorage.clear();
   localStorage.clear();
 });

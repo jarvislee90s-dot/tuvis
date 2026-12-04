@@ -8,7 +8,8 @@
 // - 甲（a）= 会话看板，乙（b）= 当前会话对话，丙（c）= 当前会话文件/子代理详情；
 // - 档位（tier）由工作区容器可用 CSS 宽度决定（880 / 1200 为原型校准起点）；
 // - 手选（manual）只在同一档位内有效；跨档由新档位的默认组合接管；
-// - 全屏阅读是例外：跨档保持丙，退出时按「原档恢复进入前组合 / 跨档取当前默认」。
+// - 甲出现于多栏时，甲右缘分隔条用鼠标/触屏/键盘调整宽度，两侧各保最低可用
+//   宽度（UI-2，2026-12-02）；「仅详情」（丙）承接独立阅读与返回。
 
 /** 六种有效组合（顺序即布局控件的可读展示顺序） */
 export type WorkspaceLayout = "a" | "b" | "c" | "ab" | "bc" | "abc";
@@ -35,6 +36,190 @@ export const WORKSPACE_LAYOUTS: readonly WorkspaceLayout[] = ["a", "b", "c", "ab
 /** 组合是否包含某栏 */
 export function layoutIncludes(layout: WorkspaceLayout, pane: WorkspacePane): boolean {
   return layout.includes(pane);
+}
+
+// ===== UI-2：甲栏分隔条与各栏最低可用宽（2026-12-02）=====
+// 最低宽/分隔条/上限都以**根字号 rem**为基准（标准 16px 时即下面常量标注的 px）。
+// 界面大小（data-ui-scale）与系统大字都改实际根字号，因此百分比放大时分隔条与
+// 内容栏最低宽一起增长——不再用固定 8px 去"抵消"百分比（T11：以甲乙丙各自最低
+// 可用宽和实际分隔条共同限幅）。
+/** 标准界面（根字号 16px）下甲栏起测宽度（spec §11.2：多栏时甲 320 CSS px 起测）= 20rem */
+export const BOARD_PANE_MIN_WIDTH = 320;
+/** 标准界面下乙/丙**各自**的最低可用宽度 = 27rem（432px）：
+ *  - 双栏乙丙 432 + 内部分隔条 6 + 432 = 870 ≤ 双栏阈值 880；
+ *  - 三栏 320 + 甲分隔条 8 + 432 + 内部分隔条 6 + 432 = 1198 ≤ 三栏阈值 1200。
+ *  两栏同宽下限也让默认 50/50 的内部比例在阈值处同时满足各自最低宽。 */
+export const CONTENT_PANE_MIN_WIDTH = 432;
+/** 甲右缘分隔条占位（BoardSplitHandle 的 w-2 = 0.5rem；标准界面 8px） */
+export const BOARD_SPLIT_HANDLE_WIDTH = 8;
+/** 乙丙之间内部分隔条占位（SplitHandle 的 w-1.5 = 0.375rem；标准界面 6px） */
+export const DETAIL_SPLIT_HANDLE_WIDTH = 6;
+/** 甲栏拖动上限（35rem；标准界面 560px）——不许看板在多栏里独占整屏 */
+export const BOARD_PANE_MAX_WIDTH = 560;
+/** 甲栏拖动的键盘步长（1.5rem；标准界面 24px）：方向键一次，Shift 加速 4 倍 */
+export const BOARD_PANE_KEY_STEP = 24;
+
+/** 当前根字号下的实际栏位度量（CSS px）。根字号 = 浏览器/系统基准 × 界面百分比，
+ *  所以这里的数值就是 rem 分隔条与最低宽在页面上的实际尺寸，不读 devicePixelRatio。 */
+export interface WorkspacePaneMetrics {
+  /** 实际根字号（CSS px） */
+  rootFontPx: number;
+  /** 甲栏最低宽 */
+  boardPaneMin: number;
+  /** 乙栏最低宽 */
+  conversationPaneMin: number;
+  /** 丙栏最低宽 */
+  detailPaneMin: number;
+  /** 甲右缘分隔条实际宽 */
+  boardHandle: number;
+  /** 乙丙内部分隔条实际宽 */
+  detailHandle: number;
+  /** 甲栏拖动上限 */
+  boardPaneMax: number;
+  /** 键盘步长 */
+  keyStep: number;
+}
+
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+
+/** 按实际根字号换算栏位度量：0/非有限值按标准 16px 兜底（不猜更大的界面） */
+export function workspacePaneMetrics(rootFontPx: number = 16): WorkspacePaneMetrics {
+  const root = Number.isFinite(rootFontPx) && rootFontPx > 0 ? rootFontPx : 16;
+  const scale = root / 16;
+  return {
+    rootFontPx: root,
+    boardPaneMin: round2(BOARD_PANE_MIN_WIDTH * scale),
+    conversationPaneMin: round2(CONTENT_PANE_MIN_WIDTH * scale),
+    detailPaneMin: round2(CONTENT_PANE_MIN_WIDTH * scale),
+    boardHandle: round2(BOARD_SPLIT_HANDLE_WIDTH * scale),
+    detailHandle: round2(DETAIL_SPLIT_HANDLE_WIDTH * scale),
+    boardPaneMax: round2(BOARD_PANE_MAX_WIDTH * scale),
+    keyStep: round2(BOARD_PANE_KEY_STEP * scale),
+  };
+}
+
+/** 组合在并排时的最低总宽：甲/乙/丙各自最低 + 实际分隔条（单栏组合不参与并排限幅）。
+ *  三栏把乙、丙**分别**计入，而不是只给乙丙一个合计值。 */
+export function layoutMinWidth(
+  layout: WorkspaceLayout,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): number {
+  switch (layout) {
+    case "ab":
+      return round2(metrics.boardPaneMin + metrics.boardHandle + metrics.conversationPaneMin);
+    case "bc":
+      return round2(metrics.conversationPaneMin + metrics.detailHandle + metrics.detailPaneMin);
+    case "abc":
+      return round2(
+        metrics.boardPaneMin +
+          metrics.boardHandle +
+          metrics.conversationPaneMin +
+          metrics.detailHandle +
+          metrics.detailPaneMin
+      );
+    case "a":
+      return metrics.boardPaneMin;
+    case "b":
+      return metrics.conversationPaneMin;
+    case "c":
+      return metrics.detailPaneMin;
+  }
+}
+
+/** 该组合在当前容器里能否并排。单栏组合总能占满可用宽度（重排而非并排），恒 true；
+ *  容器宽未知（0/非有限）视为放不下，由上层保守降档。 */
+export function layoutFits(
+  layout: WorkspaceLayout,
+  containerWidth: number,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): boolean {
+  if (layout.length === 1) return true;
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) return false;
+  return containerWidth >= layoutMinWidth(layout, metrics);
+}
+
+export interface BoardPaneRange {
+  /** 当前容器下甲栏允许的最小宽度 */
+  min: number;
+  /** 当前容器下甲栏允许的最大宽度 */
+  max: number;
+  /** 容器连「甲最低宽 + 相邻各栏最低宽 + 实际分隔条」都放不下 → 不可并排（上层应降档） */
+  draggable: boolean;
+}
+
+/**
+ * 甲栏拖动限幅：按当前容器**实际 CSS 可用宽度**算出甲的 [min, max]。
+ * - 空间不足 → `draggable:false`，上层必须按容器降档，**不假装甲=最低宽**；
+ * - 空间足够 → max = 容器宽 − 相邻栏各自最低宽 − 实际分隔条，再夹拖拽上限。
+ * 三栏时相邻栏 = 乙 + 内部分隔条 + 丙，乙、丙各保自己的最低可用宽（不是只保合计）。
+ * 内部分隔条拖动不改外层档位。
+ */
+export function boardPaneWidthRange(
+  containerWidth: number,
+  tier: 2 | 3 = 2,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): BoardPaneRange {
+  const boardMin = metrics.boardPaneMin;
+  const siblingMin =
+    tier === 3
+      ? metrics.conversationPaneMin + metrics.detailHandle + metrics.detailPaneMin
+      : metrics.conversationPaneMin;
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return { min: boardMin, max: boardMin, draggable: false };
+  }
+  if (containerWidth < boardMin + siblingMin + metrics.boardHandle) {
+    return { min: 0, max: 0, draggable: false };
+  }
+  const max = Math.min(metrics.boardPaneMax, containerWidth - siblingMin - metrics.boardHandle);
+  return { min: boardMin, max: Math.max(boardMin, max), draggable: true };
+}
+
+/** 把期望甲宽限制到当前容器允许的范围（拖动/键盘/窗口变化共用） */
+export function clampBoardPaneWidth(
+  desiredWidth: number,
+  containerWidth: number,
+  tier: 2 | 3 = 2,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): number {
+  const range = boardPaneWidthRange(containerWidth, tier, metrics);
+  if (!range.draggable) return 0;
+  if (!Number.isFinite(desiredWidth)) return range.min;
+  return Math.min(range.max, Math.max(range.min, desiredWidth));
+}
+
+/**
+ * 按容器实际可用宽度做**呈现**降档（不写回手选状态）：
+ * 甲乙丙 → 乙丙 → 乙；甲乙 → 乙；乙丙放不下 → 乙。容器恢复后手选组合自动回来。
+ * 与「档位」解耦：界面百分比/系统大字让各栏最低宽增长时，即使宽度仍在三栏档，
+ * 空间不够也逐级降档（不能靠固定档位与固定 8px 抵消百分比）。
+ */
+export function downgradeLayoutForSpace(
+  layout: WorkspaceLayout,
+  containerWidth: number,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): WorkspaceLayout {
+  if (layout === "ab") return layoutFits("ab", containerWidth, metrics) ? "ab" : "b";
+  if (layout === "bc") return layoutFits("bc", containerWidth, metrics) ? "bc" : "b";
+  if (layout === "abc") {
+    if (layoutFits("abc", containerWidth, metrics)) return "abc";
+    if (layoutFits("bc", containerWidth, metrics)) return "bc";
+    return "b";
+  }
+  return layout;
+}
+
+/**
+ * 甲栏空间不足时的呈现降档（旧布尔入口，保留兼容）：
+ * 甲乙 → 乙、甲乙丙 → 乙丙；其余布局原样。
+ */
+export function layoutWithoutBoardWhenCramped(
+  layout: WorkspaceLayout,
+  draggable: boolean
+): WorkspaceLayout {
+  if (draggable) return layout;
+  if (layout === "ab") return "b";
+  if (layout === "abc") return "bc";
+  return layout;
 }
 
 /** 可用宽度 → 自动档位（临界值归入更高档） */
@@ -68,8 +253,19 @@ export interface LayoutOption {
 /**
  * 当前档位下六个组合的可用性。
  * 「需先选会话」优先于「空间不足」：未选会话时空间再宽也不能进入乙/丙。
+ * 传 fit（当前容器实测宽 + 栏位度量）时，多栏组合还要满足甲乙丙各自最低宽 +
+ * 实际分隔条——界面百分比放大后同档也可能放不下，菜单须如实禁用并给原因。
  */
-export function layoutOptions(tier: WidthTier, hasSelection: boolean): LayoutOption[] {
+export interface LayoutFitInput {
+  containerWidth: number;
+  metrics?: WorkspacePaneMetrics;
+}
+
+export function layoutOptions(
+  tier: WidthTier,
+  hasSelection: boolean,
+  fit?: LayoutFitInput
+): LayoutOption[] {
   return WORKSPACE_LAYOUTS.map((layout) => {
     if (layout === "a") return { layout, available: true, reason: null };
     if (!hasSelection) {
@@ -81,6 +277,17 @@ export function layoutOptions(tier: WidthTier, hasSelection: boolean): LayoutOpt
     }
     if (paneCount === 3 && tier < 3) {
       return { layout, available: false, reason: "needs-three-pane" };
+    }
+    if (
+      fit !== undefined &&
+      paneCount >= 2 &&
+      !layoutFits(layout, fit.containerWidth, fit.metrics ?? workspacePaneMetrics())
+    ) {
+      return {
+        layout,
+        available: false,
+        reason: paneCount === 3 ? "needs-three-pane" : "needs-two-pane",
+      };
     }
     return { layout, available: true, reason: null };
   });

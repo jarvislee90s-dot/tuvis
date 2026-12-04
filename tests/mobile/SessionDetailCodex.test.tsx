@@ -5,8 +5,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionDetail from "@/mobile/SessionDetail";
+import { updateRemotePreferences } from "@/mobile/remote-preferences";
 import type { Session } from "@/types/session";
 import { MockEventSource } from "./eventSourceMock";
+import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 
 function makeSession(over: Partial<Session> = {}): Session {
   return {
@@ -188,6 +190,9 @@ function emit(es: MockEventSource, type: string, body: unknown) {
 beforeEach(() => {
   MockEventSource.reset();
   vi.stubGlobal("EventSource", MockEventSource as unknown as typeof EventSource);
+  // C04 / C-1：Codex 线程读面需完整目标身份（主机 + 工具）；未确认时按契约
+  // fail-closed（不建流、不拉取），本套件据此统一确认一台测试主机。
+  installConfirmedTarget({ sessions: [["sess-codex", "codex"]] });
   // T07：字号偏好记录用例间清理（同 SessionDetail.test，防 125% 泄漏到后续挂载）
   for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
     const key = window.localStorage.key(i);
@@ -197,6 +202,48 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  resetConfirmedTarget();
+});
+
+describe("UI-3：顶栏刷新按可见正文分派", () => {
+  it("原生线程：刷新只走 thread GET，不重读被投影取代的通用消息，零 POST", async () => {
+    const fn = installFetch();
+    const session = makeSession();
+    const view = render(<SessionDetail session={session} onBack={() => {}} refreshSignal={0} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(
+      es,
+      "snapshot",
+      projection({
+        messages: [
+          {
+            id: "m-1",
+            role: "assistant",
+            kind: "agentMessage",
+            text: "旧正文",
+            ts: 1,
+          },
+        ],
+      })
+    );
+    expect(await screen.findByTestId("codex-projection")).toBeTruthy();
+    const count = (fragment: string) =>
+      fn.mock.calls.filter(([url]) => String(url).includes(fragment)).length;
+    const threadBefore = count("/codex/thread?");
+    const messagesBefore = count("/session-messages");
+    const postsBefore = fn.mock.calls.filter(
+      ([, init]) => (init as RequestInit | undefined)?.method === "POST"
+    ).length;
+
+    view.rerender(<SessionDetail session={session} onBack={() => {}} refreshSignal={1} />);
+
+    // 原生可见正文 = thread 投影：刷新必须增加线程 GET，通用消息 GET 不增加。
+    await waitFor(() => expect(count("/codex/thread?")).toBe(threadBefore + 1));
+    expect(count("/session-messages")).toBe(messagesBefore);
+    expect(
+      fn.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
+    ).toHaveLength(postsBefore);
+  });
 });
 
 describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
@@ -488,9 +535,10 @@ describe("SessionDetail × Codex IPC：R6 后端真实状态变化驱动 send-in
     await waitFor(() => {
       expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).disabled).toBe(true);
     });
-    expect(screen.getByTestId("send-disabled-reason").textContent).toContain(
-      "capability_unverified"
-    );
+    // UI-3：首行只给可理解原因；冻结码留在数据面（详情按需展开）。
+    const disabledReason = screen.getByTestId("send-disabled-reason");
+    expect(disabledReason.textContent).toContain("该版本暂不能远程发送");
+    expect(disabledReason.getAttribute("data-reason-code")).toBe("capability_unverified");
     // 重开 → availability 翻回（生产 republish 第二帧，revision 仍不变）→ 解禁
     sendInfoResponse = {
       injectable: true,
@@ -1200,7 +1248,9 @@ describe("T04 唯一其他组入口", () => {
     const card = await screen.findByTestId("codex-async-question");
     // 题干/选项内容在字号档位作用域内（默认 100%）
     expect(card.querySelector("[data-font-scale]")).not.toBeNull();
-    fireEvent.change(screen.getByTestId("font-scale-select"), { target: { value: "1.25" } });
+    // 字号只归远程设置：详情页头不再有第二套入口。
+    expect(screen.queryByTestId("font-scale-select")).toBeNull();
+    act(() => updateRemotePreferences({ textSize: "large" }));
     expect(card.querySelector("[data-font-scale]")?.getAttribute("data-font-scale")).toBe("1.25");
   });
 });

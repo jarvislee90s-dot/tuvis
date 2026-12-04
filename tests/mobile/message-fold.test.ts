@@ -5,7 +5,9 @@
 // 取证结论保持逐工具折叠。
 import { describe, expect, it } from "vitest";
 import {
+  isProcessFoldable,
   projectTurnActivity as projectTurnActivityWithEligibility,
+  stableMessageKeys,
   turnActivityEntryKey,
   turnActivitySegmentKey,
   type TurnActivityMessage,
@@ -649,5 +651,86 @@ describe("projectTurnActivity：计数与时长（SYNTHETIC）", () => {
     expect(segments[0].isLastSegmentOfTurn).toBe(false);
     expect(segments[1].durationMs).toBe(65000);
     expect(segments[1].isLastSegmentOfTurn).toBe(true);
+  });
+});
+
+describe("C09/UI-4：逐工具折叠资格（唯一来源）", () => {
+  it("只有明确过程类别可折叠；正文、计划与未知类别不折叠", () => {
+    for (const kind of ["thinking", "tool-call", "tool-result", "commandExecution"]) {
+      expect(isProcessFoldable({ kind })).toBe(true);
+    }
+    for (const kind of ["user", "assistant", "agentMessage", "plan", "plan-file", "text", ""]) {
+      expect(isProcessFoldable({ kind })).toBe(false);
+    }
+  });
+
+  it("活动段判定与逐工具折叠资格同源（commandExecution 入段，正文不入段）", () => {
+    const messages = [
+      m(0, "user", { turnId: "turn-1", turnStatus: "completed" }),
+      m(1, "commandExecution", {
+        turnId: "turn-1",
+        turnStatus: "completed",
+        commandExecution: {
+          command: "ls",
+          cwd: "/tmp",
+          output: null,
+          status: "completed",
+          exitCode: 0,
+          redacted: false,
+          truncated: false,
+        },
+      } as Partial<TestMessage>),
+      m(2, "assistant", { turnId: "turn-1", turnStatus: "completed" }),
+    ];
+    const projection = projectTurnActivity("sess-1", messages);
+    const segments = segmentsOf(projection);
+    expect(segments).toHaveLength(1);
+    expect(segments[0].messages.map((message) => message.kind)).toEqual(["commandExecution"]);
+  });
+});
+
+describe("C09/UI-4：通用消息稳定身份（分页不按 seq）", () => {
+  const history = Array.from({ length: 6 }, (_, index) => ({
+    role: index % 2 === 0 ? "user" : "assistant",
+    kind: index % 2 === 0 ? "user" : "assistant",
+    ts: index + 1,
+    content: `消息 ${index + 1}`,
+  }));
+
+  it("真实尾窗截取 + 重排 seq 后，同一内容的稳定键不变", () => {
+    const firstPage = history.slice(2).map((message, index) => ({ ...message, seq: index }));
+    const secondPage = history.map((message, index) => ({ ...message, seq: index }));
+    const firstKeys = stableMessageKeys(firstPage);
+    const secondKeys = stableMessageKeys(secondPage);
+    // 第一页第 i 条 = 第二页第 i+2 条：键一致。
+    firstKeys.forEach((key, index) => {
+      expect(secondKeys[index + 2]).toBe(key);
+    });
+    // 页首「消息 3」翻页后仍是同一个键（不随 seq 变成别的消息）。
+    expect(secondKeys[0]).not.toBe(firstKeys[0]);
+  });
+
+  it("同内容重复出现时按从尾部数的序号区分，且分页后各自稳定", () => {
+    const repeated = [
+      { role: "user", kind: "tool-result", ts: 1, content: "ok" },
+      { role: "user", kind: "tool-result", ts: 1, content: "ok" },
+      { role: "user", kind: "tool-result", ts: 1, content: "ok" },
+    ];
+    const keys = stableMessageKeys(repeated);
+    expect(new Set(keys).size).toBe(3);
+    const prefixed = [
+      { role: "user", kind: "tool-result", ts: 0, content: "earlier" },
+      ...repeated,
+    ];
+    expect(stableMessageKeys(prefixed).slice(1)).toEqual(keys);
+  });
+
+  it("内容/时间戳/工具参数变化会得到新身份（不互借）", () => {
+    const base = { role: "assistant", kind: "tool-call", ts: 1, content: "调用", toolName: "Bash" };
+    const first = stableMessageKeys([{ ...base, toolArgs: '{"a":1}' }])[0];
+    const second = stableMessageKeys([{ ...base, toolArgs: '{"a":2}' }])[0];
+    const third = stableMessageKeys([{ ...base, toolArgs: '{"a":1}', ts: 2 }])[0];
+    expect(first).not.toBe(second);
+    expect(first).not.toBe(third);
   });
 });
