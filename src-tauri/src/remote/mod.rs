@@ -2,6 +2,7 @@
 // 范围与红线见 docs/engineering/plans/2026-09-17-m5-access-pin-and-file-pool.md
 
 pub mod api;
+pub mod appearance;
 #[cfg(test)]
 pub mod attachment_fixtures;
 pub mod attachments;

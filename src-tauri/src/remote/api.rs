@@ -790,40 +790,77 @@ pub async fn official_control(
         .into_response())
 }
 
-/// GET /m/api/v1/ui-config（2026-10-05 UI 改版，spec §6.2）：远程端外观配置下发。
-/// 载荷 `{daySkin, nightSkin, font, radius, accent}`（camelCase，与 TS `UiConfig`
-/// 逐字段对应）。KV 未配置 / JSON 解析失败 / 非对象 → 回落默认值（纸感对 + 标准
-/// 字体 + 12px 圆角 + 左彩檐）——外观是增强能力，任何失败都不阻塞看板、不给 4xx。
-/// no-store 同 host 口径：桌面保存后刷新 PWA 必须立刻拿到新值
-pub async fn ui_config(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
-    let mut cfg = (st.ui_config_source)()
+fn legacy_ui_config_snapshot(st: &RemoteState) -> super::appearance::RemoteAppearance {
+    (st.ui_config_source)()
         .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(ui_config_defaults);
-    if let Some(fields) = cfg.as_object_mut() {
-        // 配置响应自身携带可信主机身份：同址换宿主时，浏览器不能把 B 的皮肤写进 A 的镜像。
-        // 旧客户端忽略此附加字段；身份不可用则明确为 null，前端 fail-closed 不落主机槽。
-        fields.insert(
-            "hostId".to_owned(),
-            super::stable_host_id().map_or(serde_json::Value::Null, |id| {
-                serde_json::Value::String(id.to_owned())
-            }),
-        );
-    }
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(cfg)).into_response()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .map_or_else(super::appearance::RemoteAppearance::default, |value| {
+            super::appearance::from_legacy(&value)
+        })
 }
 
-/// 外观配置默认值（单一来源）：白天/夜间各纸感、标准字体、12px 圆角、左彩檐。
-/// 与前端 mobile.css `:root`/`.dark` 默认值及参考稿 04 的 SKINS 初始选择一致
-fn ui_config_defaults() -> serde_json::Value {
-    serde_json::json!({
-        "daySkin": "lpaper",
-        "nightSkin": "npaper",
-        "font": "std",
-        "radius": 12,
-        "accent": "edge",
-    })
+/// GET /m/api/v1/ui-config：读取主机最后保存的完整远程外观快照。
+/// 旧桌面五字段配置仅作未保存过网页快照时的初值；响应附 `/host` 同源 hostId。
+pub async fn ui_config(State(st): State<Arc<RemoteState>>) -> impl IntoResponse {
+    let saved = st.store.with(super::appearance::read_saved);
+    let snapshot = saved.unwrap_or_else(|| legacy_ui_config_snapshot(&st));
+    let host_id = host_id_from_payload(&(st.host_source)());
+    let mut body =
+        serde_json::to_value(snapshot.without_identity()).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("hostId".to_owned(), host_id);
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// PUT /m/api/v1/ui-config：S5 外观写入口。
+/// 路由整体处于配对 gate 内；此外必须提交点击时已确认的 expectedHostId，
+/// 防止同址换机后旧页把草稿写入新主机。baseKnown=false 时只合并 editedFields；
+/// 无来源字段的旧请求及 baseKnown=true 均保留完整快照替换语义。
+pub async fn save_ui_config(
+    State(st): State<Arc<RemoteState>>,
+    Json(request): Json<super::appearance::RemoteAppearanceSaveRequest>,
+) -> Result<Response, StatusCode> {
+    let expected = request.expected_host_id().trim();
+    if expected.is_empty() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let host_id = host_id_from_payload(&(st.host_source)());
+    if host_id.as_str() != Some(expected) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let requested = request.snapshot();
+    requested.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    // ui_config_source 可能读取另一数据库入口，必须在 DeviceStore 锁外求值。
+    let initial = request
+        .has_unknown_base()
+        .then(|| legacy_ui_config_snapshot(&st));
+    let saved = st
+        .store
+        .with(|conn| {
+            let snapshot = match initial {
+                Some(initial) => {
+                    let current = super::appearance::read_saved(conn).unwrap_or(initial);
+                    request.merge_edited_fields(&current)
+                }
+                None => requested,
+            };
+            super::appearance::save_atomic(conn, &snapshot)
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut body = serde_json::to_value(saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("hostId".to_owned(), host_id);
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response())
 }
 
 /// 受限通道的实测速率（§C5，Mbps）：2026-10-06 手机蜂窝 → Funnel → 本机实测——
@@ -1102,7 +1139,7 @@ enum FileReadOutcome {
 }
 
 /// GET /m/api/v1/file?session_id=&path=（M3 Task 8；M5 P2-a 全盘语义）
-/// 安全文件只读读取（read_file_safe：任意路径可读、只读、双阈值 500KB/5MB，
+/// 安全文件只读读取（read_file_safe：任意路径可读、只读、统一 20 MiB 内容上限，
 /// 实际读取同样有界——2026-11-12 note §三（宪法 D22）取消目录级准入，
 /// 信任边界回到已授权总闸门；`SENSITIVE_DIRS` 仅创建域消费）。
 /// - 缺参 / 空白 → 400（身份字段缺失用可识别 reasonCode：missing_expected_host_id
@@ -12088,6 +12125,20 @@ pub async fn session_create(
         log::warn!("session-create 路径拒绝（{dir}）: {}", rej.message);
         return bad_request_reason_detail(rej.code, &rej.message);
     }
+    // F4：Windows 以父目录句柄逐段创建，不使用「字符串预检 + create_dir_all」。
+    // 创建链中的重解析点、实际落点不合格或回滚不完整都拒绝后续起窗/注入。
+    #[cfg(windows)]
+    let dir = match crate::inject::create_path::create_actual_target(&dir) {
+        Ok(path) => path,
+        Err(rej) => {
+            log::warn!(
+                "session-create 创建前实际落点拒绝（{dir}）: {}",
+                rej.message
+            );
+            return bad_request_reason_detail(rej.code, &rej.message);
+        }
+    };
+    #[cfg(not(windows))]
     if let Err(e) = std::fs::create_dir_all(&dir) {
         log::warn!("session-create mkdir 失败（{dir}）: {e}");
         return bad_request_reason("mkdir_failed");

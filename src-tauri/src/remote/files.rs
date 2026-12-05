@@ -9,8 +9,7 @@
 //   路径候选），去重保序。对八工具统一生效；各工具真实 toolArgs 形态由
 //   extract_chain_* 系列 fixture 测试锁定。
 // - `read_file_safe`：文件预览的安全读取内核——canonicalize（含 macOS firmlink
-//   前缀折叠）后按敏感目录黑名单拒凭据，只读、双阈值大小上限（图片扩展名 5MB /
-//   其余 500KB，按 Global Constraints 的 mime 分支）、按扩展名给 MIME。
+//   前缀折叠）后按敏感目录黑名单拒凭据，只读、统一 20 MiB 内容上限、按扩展名给 MIME。
 //   注意：2026-09-18 起**全盘放开**——不再限定会话 cwd（越界拒绝已退役），
 //   路径级防线只剩主目录内的敏感黑名单。
 //
@@ -32,10 +31,8 @@ use super::content::SessionMessage;
 /// 文件路径源函数形态（RemoteState 注入缝的类型别名，生产 = extract_file_paths）
 pub type PathSourceFn = dyn Fn(&str, &str, usize) -> (Vec<FileEntry>, bool) + Send + Sync;
 
-/// 文本类文件大小上限：500KB（Global Constraints）
-const MAX_TEXT_BYTES: u64 = 500 * 1024;
-/// 图片类文件大小上限：5MB（Global Constraints，mime 分支）
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// 可预览文本与图片共用的单文件内容上限：20 MiB。
+const MAX_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 /// 递归收集的参数键集合（小写精确匹配）。基础四键 `file_path`/`path`/`filename`/
 /// `abs_path` 为控制者裁决；Task 9 按各工具真实 toolArgs 形态探测补两键（证据见
 /// task-9-report.md）：`filePath` 驼峰——OpenCode 官方工具 schema（edit/write/read，
@@ -61,7 +58,7 @@ const MAX_PATH_LEN: usize = 4096;
 const ARTIFACT_EXT_ALLOWLIST: &[&str] = &[
     "md", "markdown", "txt", "log", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "html",
     "htm", "rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "go", "java", "c", "h", "cpp", "cc",
-    "hpp", "css", "sh", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico",
+    "hpp", "css", "sh", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff",
 ];
 
 /// 产物候选的扩展名白名单判定（纯函数）：末段扩展名（大小写不敏感）命中即放行。
@@ -130,11 +127,7 @@ impl FileRejectReason {
     /// 日志用中文明细（reason 字段本身走 snake_case 序列化）
     pub fn message(&self) -> String {
         match self {
-            FileRejectReason::TooLarge => format!(
-                "文件超过预览上限（文本 {}KB / 图片 {}MB）",
-                MAX_TEXT_BYTES / 1024,
-                MAX_IMAGE_BYTES / 1024 / 1024
-            ),
+            FileRejectReason::TooLarge => "文件超过预览上限（每个文件 20 MiB）".into(),
             FileRejectReason::NotFound => "文件不存在或路径不可解析".into(),
             FileRejectReason::NotFile => "目标不是常规文件".into(),
             FileRejectReason::PermissionDenied => "无权限读取该文件（系统权限不足）".into(),
@@ -154,8 +147,8 @@ fn fs_error_reason(error: &std::io::Error) -> FileRejectReason {
     }
 }
 
-/// 安全读取文件（全盘语义）：任意路径可读，仅两道约束——① 只读；② 双阈值
-/// 大小上限。目录级准入（主目录内敏感黑名单 + 产物子路径豁免 + 基准缺失
+/// 安全读取文件（全盘语义）：任意路径可读，仅两道约束——① 只读；② 统一 20 MiB
+/// 内容上限。目录级准入（主目录内敏感黑名单 + 产物子路径豁免 + 基准缺失
 /// fail-closed 凭据段）已按 2026-11-12 note §三（宪法 D22）**整体取消**：信任
 /// 边界统一回到已授权总闸门（PIN + 设备 cookie），读取以 OS 实际权限为准，
 /// 不再伪报目录策略拒绝；`SENSITIVE_DIRS` 仍由 `inject/create_path.rs` 的
@@ -188,13 +181,8 @@ pub fn read_file_safe(
     }
     let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mime = mime_from_ext(ext);
-    // 双阈值（进度台账 #11 裁决）：图片扩展名 5MB / 其余 500KB
-    let max = if mime.starts_with("image/") {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_TEXT_BYTES
-    };
-    if meta.len() > max {
+    // 文本与既有图片格式共用同一内容上限；格式只决定响应 MIME，不分容量档。
+    if meta.len() > MAX_PREVIEW_BYTES {
         return Err(FileRejectReason::TooLarge);
     }
     // A5.2/F7（终审 Minor）：stat 与读取之间的**可控变更缝**（仅测试）——
@@ -212,13 +200,13 @@ pub fn read_file_safe(
     // A5.2/F7：实际读取亦有界——stat 与读取之间的增长不得绕过上限
     //（take(max+1) 截断 + 多读一字节探测超限；恰好上限完整可读、无空成功）。
     let file = std::fs::File::open(&canon).map_err(|e| fs_error_reason(&e))?;
-    let mut limited = file.take(max + 1);
+    let mut limited = file.take(MAX_PREVIEW_BYTES + 1);
     let mut bytes = Vec::new();
     use std::io::Read as _;
     limited
         .read_to_end(&mut bytes)
         .map_err(|e| fs_error_reason(&e))?;
-    if bytes.len() as u64 > max {
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return Err(FileRejectReason::TooLarge);
     }
     Ok((bytes, mime))
@@ -279,6 +267,7 @@ fn mime_from_ext(ext: &str) -> String {
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
         _ => "text/plain",
     }
     .to_string()
@@ -1098,35 +1087,35 @@ mod tests {
         }
     }
 
-    /// 双阈值（进度台账 #11）：文本 500KB 上限、图片 5MB 上限——
-    /// 各造阈值两侧样本，图片在「文本会拒」的体量下必须放行
+    /// 文本、常见图片与 TIFF 共用 20 MiB：limit−1 / limit 可完整读取，limit+1 拒绝。
     #[test]
-    fn read_file_safe_enforces_dual_size_thresholds() {
+    fn read_file_safe_enforces_unified_20_mib_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_str().unwrap();
-        // 文本：500KB 恰好放行、+1 字节拒绝
-        let txt = tmp.path().join("big.txt");
-        std::fs::write(&txt, vec![b'a'; 500 * 1024]).unwrap();
-        assert!(
-            read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).is_ok(),
-            "恰 500KB 放行"
-        );
-        std::fs::write(&txt, vec![b'a'; 500 * 1024 + 1]).unwrap();
-        assert!(
-            read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).is_err(),
-            "超 500KB 拒"
-        );
-        // 图片：600KB（超文本上限、低于图片上限）必须放行；>5MB 拒
-        let png = tmp.path().join("pic.png");
-        std::fs::write(&png, vec![0u8; 600 * 1024]).unwrap();
-        let (bytes, mime) = read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).unwrap();
-        assert_eq!(mime, "image/png");
-        assert_eq!(bytes.len(), 600 * 1024);
-        std::fs::write(&png, vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
-        assert!(
-            read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).is_err(),
-            "超 5MB 拒"
-        );
+        for (name, expected_mime) in [
+            ("big.txt", "text/plain"),
+            ("pic.png", "image/png"),
+            ("scan.tiff", "image/tiff"),
+            ("scan.tif", "image/tiff"),
+        ] {
+            let path = tmp.path().join(name);
+            for size in [MAX_PREVIEW_BYTES - 1, MAX_PREVIEW_BYTES] {
+                std::fs::write(&path, vec![b'a'; size as usize]).unwrap();
+                let (bytes, mime) = read_file_safe(cwd, path.to_str().unwrap(), Some(cwd)).unwrap();
+                assert_eq!(
+                    bytes.len(),
+                    size as usize,
+                    "{name} 的 {size} 字节必须完整可读"
+                );
+                assert_eq!(mime, expected_mime, "{name} 的 MIME 不得漂移");
+            }
+            std::fs::write(&path, vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+            assert_eq!(
+                read_file_safe(cwd, path.to_str().unwrap(), Some(cwd)).unwrap_err(),
+                FileRejectReason::TooLarge,
+                "{name} 超过上限一字节必须拒绝"
+            );
+        }
     }
 
     /// A5.2（F7）增长场景：小文件创建 → 复制引用 → 追加至超限 → read_file_safe
@@ -1140,11 +1129,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_str().unwrap();
         let txt = tmp.path().join("grow.txt");
-        std::fs::write(&txt, vec![b'a'; MAX_TEXT_BYTES as usize]).unwrap();
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
         {
             let grown = txt.clone();
             let _guard = install_stat_read_mutator(Some(std::rc::Rc::new(move |_| {
-                let bigger: Vec<u8> = vec![b'a'; MAX_TEXT_BYTES as usize + 1];
+                let bigger: Vec<u8> = vec![b'a'; MAX_PREVIEW_BYTES as usize + 1];
                 let _ = std::fs::write(&grown, bigger);
             })));
             match read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)) {
@@ -1156,13 +1145,13 @@ mod tests {
                 ),
             }
         }
-        // 图片阈值同理（5 MiB + 1，缝内追加）。
+        // 图片也走同一 20 MiB 上限（缝内追加）。
         let png = tmp.path().join("grow.png");
-        std::fs::write(&png, vec![0u8; MAX_IMAGE_BYTES as usize]).unwrap();
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize]).unwrap();
         {
             let grown = png.clone();
             let _guard = install_stat_read_mutator(Some(std::rc::Rc::new(move |_| {
-                let bigger: Vec<u8> = vec![0u8; MAX_IMAGE_BYTES as usize + 1];
+                let bigger: Vec<u8> = vec![0u8; MAX_PREVIEW_BYTES as usize + 1];
                 let _ = std::fs::write(&grown, bigger);
             })));
             match read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)) {
@@ -1182,8 +1171,8 @@ mod tests {
     /// 时序不可控），故本用例钉住可达面（恰上限完整可读 / stat 可见超限明确
     /// 拒绝 TooLarge / 非空文件无空成功）；stat 后增长的注入形态留待实现侧
     /// 补缝（读后上限校验）后以同形样本转 RED→GREEN。
-    /// 既有回归面（不重写断言，仅名称核对）：`read_file_safe_enforces_dual_size_thresholds`
-    /// （双阈值两侧样本）、`read_file_safe_allows_outside_project_and_home`
+    /// 既有回归面（不重写断言，仅名称核对）：`read_file_safe_enforces_unified_20_mib_limit`
+    /// （统一上限三点样本）、`read_file_safe_allows_outside_project_and_home`
     /// （原限制目录隔离已取消、普通文件可读）；认证/响应头（CSP/nosniff/
     /// no-store）/HTML iframe 沙箱/D21 创建路径保护由 codex_ipc_remote 集成面
     /// 既有用例覆盖（file 端点统一 403 + reason 序列化）。
@@ -1193,24 +1182,24 @@ mod tests {
         let cwd = tmp.path().to_str().unwrap();
         // 恰上限：可读且读取字节数 == stat 尺寸（实际读取有限）。
         let txt = tmp.path().join("exact.txt");
-        std::fs::write(&txt, vec![b'a'; MAX_TEXT_BYTES as usize]).unwrap();
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
         let (bytes, _) = read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).unwrap();
-        assert_eq!(bytes.len(), MAX_TEXT_BYTES as usize, "恰上限完整可读");
+        assert_eq!(bytes.len(), MAX_PREVIEW_BYTES as usize, "恰上限完整可读");
         assert!(!bytes.is_empty(), "非空文件无空成功");
         // 上限 + 1（stat 可见）：明确 TooLarge（非 Io/NotFound 误报）。
-        std::fs::write(&txt, vec![b'a'; MAX_TEXT_BYTES as usize + 1]).unwrap();
+        std::fs::write(&txt, vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
         assert_eq!(
             read_file_safe(cwd, txt.to_str().unwrap(), Some(cwd)).unwrap_err(),
             FileRejectReason::TooLarge,
             "stat 可见超限明确拒绝（TooLarge）"
         );
-        // 图片阈值同理（5 MiB 恰上限 / +1）。
+        // 图片同样为 20 MiB 恰上限 / +1。
         let png = tmp.path().join("exact.png");
-        std::fs::write(&png, vec![0u8; MAX_IMAGE_BYTES as usize]).unwrap();
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize]).unwrap();
         let (bytes, mime) = read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).unwrap();
-        assert_eq!(bytes.len(), MAX_IMAGE_BYTES as usize);
+        assert_eq!(bytes.len(), MAX_PREVIEW_BYTES as usize);
         assert_eq!(mime, "image/png");
-        std::fs::write(&png, vec![0u8; MAX_IMAGE_BYTES as usize + 1]).unwrap();
+        std::fs::write(&png, vec![0u8; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
         assert_eq!(
             read_file_safe(cwd, png.to_str().unwrap(), Some(cwd)).unwrap_err(),
             FileRejectReason::TooLarge
@@ -1436,6 +1425,8 @@ mod tests {
         assert_eq!(mime_from_ext("unknownxyz"), "text/plain");
         // 大写扩展名（IMG.PNG 实测形态）不误判为文本
         assert_eq!(mime_from_ext("PNG"), "image/png");
+        assert_eq!(mime_from_ext("tif"), "image/tiff");
+        assert_eq!(mime_from_ext("TIFF"), "image/tiff");
     }
 
     /// 产物扩展名白名单（纯函数）：可预览类放行、二进制交换格式与无扩展名拒绝、

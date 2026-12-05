@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// 附件目录名（项目根下、点前缀隐藏目录）
 pub const ATTACHMENT_DIR_NAME: &str = ".tuvis-attachments";
-/// 单附件字节上限（20MB；端点同时显式 DefaultBodyLimit 硬兜底）
+/// 单附件原始内容上限（20 MiB；端点同时显式 DefaultBodyLimit 硬兜底）
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 /// git/info/exclude 里追加的排除行（尾斜杠 = 目录整体排除）
 pub const GIT_EXCLUDE_LINE: &str = ".tuvis-attachments/";

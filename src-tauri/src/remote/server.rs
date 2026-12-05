@@ -858,7 +858,7 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         .route("/device-language", post(api::device_language))
         // /ui-config（2026-10-05 UI 改版）：远程端外观配置下发（settings KV 只读缝；
         // PIN 门禁内层 gate 结构性覆盖——新端点不需要各自鉴权代码）
-        .route("/ui-config", get(api::ui_config))
+        .route("/ui-config", get(api::ui_config).put(api::save_ui_config))
         // /official-control（A4）：ZCode 官方远控链接配置只读下发（settings KV，
         // 读取即复验）。PIN 门禁内层 gate 结构性覆盖；移动端无写接口——
         // 保存只走桌面端 Tauri 命令（设计 §4.2「首版桌面编辑」）
@@ -1220,6 +1220,10 @@ mod tests {
     // 只锁「拒绝先于 archive_delete 副作用」与正确主机正例，不改生产路径）。
     #[path = "session_archive_delete_host_guard_tests.rs"]
     mod session_archive_delete_host_guard_tests;
+
+    // S5 初读前保存：字段来源合并与旧完整替换契约的隔离回归。
+    #[path = "ui_config_s5_provenance_tests.rs"]
+    mod ui_config_s5_provenance_tests;
 
     fn test_state() -> Arc<RemoteState> {
         Arc::new(RemoteState {
@@ -1686,6 +1690,10 @@ mod tests {
         assert_eq!(v["font"], "std");
         assert_eq!(v["radius"], 12);
         assert_eq!(v["accent"], "edge");
+        assert_eq!(v["theme"], "system");
+        assert_eq!(v["textSize"], "standard");
+        assert_eq!(v["uiScale"], 100);
+        assert_eq!(v["hostId"], "test-host-stable");
     }
 
     #[tokio::test]
@@ -1712,6 +1720,82 @@ mod tests {
         assert_eq!(v["font"], "term");
         assert_eq!(v["radius"], 18);
         assert_eq!(v["accent"], "tint");
+        assert_eq!(v["theme"], "system");
+        assert_eq!(v["textSize"], "standard");
+        assert_eq!(v["uiScale"], 100);
+    }
+
+    #[tokio::test]
+    async fn ui_config_put_persists_complete_snapshot_for_original_host() {
+        let state = test_state();
+        let cookie = paired_cookie(&state, "ui-dev-save");
+        let body = r#"{
+            "theme":"dark","textSize":"large","uiScale":125,
+            "daySkin":"lmist","nightSkin":"ndeep","font":"round","radius":22,"accent":"tint",
+            "expectedHostId":"test-host-stable"
+        }"#;
+        let saved = router(state.clone())
+            .oneshot(req("PUT", "/m/api/v1/ui-config", Some(&cookie), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), 200);
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&body_string(saved).await).unwrap();
+        assert_eq!(saved_json["hostId"], "test-host-stable");
+        assert_eq!(saved_json["textSize"], "large");
+        assert!(saved_json.get("expectedHostId").is_none());
+
+        let read = router(state)
+            .oneshot(req("GET", "/m/api/v1/ui-config", Some(&cookie), None))
+            .await
+            .unwrap();
+        let read_json: serde_json::Value = serde_json::from_str(&body_string(read).await).unwrap();
+        assert_eq!(read_json, saved_json);
+    }
+
+    #[tokio::test]
+    async fn ui_config_put_rejects_wrong_host_invalid_values_and_unpaired_device() {
+        let state = test_state();
+        let cookie = paired_cookie(&state, "ui-dev-reject");
+        let wrong_host = r#"{
+            "theme":"dark","textSize":"large","uiScale":125,
+            "daySkin":"lmist","nightSkin":"ndeep","font":"round","radius":22,"accent":"tint",
+            "expectedHostId":"another-host"
+        }"#;
+        let wrong = router(state.clone())
+            .oneshot(req(
+                "PUT",
+                "/m/api/v1/ui-config",
+                Some(&cookie),
+                Some(wrong_host),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 409);
+
+        let invalid = wrong_host
+            .replace("\"uiScale\":125", "\"uiScale\":101")
+            .replace("another-host", "test-host-stable");
+        let invalid = router(state.clone())
+            .oneshot(req(
+                "PUT",
+                "/m/api/v1/ui-config",
+                Some(&cookie),
+                Some(&invalid),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400);
+
+        let unpaired = router(state.clone())
+            .oneshot(req("PUT", "/m/api/v1/ui-config", None, Some(wrong_host)))
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status(), 403);
+        assert!(state
+            .store
+            .with(super::super::appearance::read_saved)
+            .is_none());
     }
 
     /// gate 的滑动 TTL：超窗设备拒绝、活跃设备过闸即刷新 last_seen
@@ -3399,7 +3483,7 @@ mod tests {
         let cwd = tmp.path().to_str().unwrap().to_string();
         std::fs::write(tmp.path().join("hello.txt"), "hello mam").unwrap();
         std::fs::write(tmp.path().join("pic.png"), [0x89u8, b'P', b'N', b'G']).unwrap();
-        std::fs::write(tmp.path().join("big.txt"), vec![b'a'; 500 * 1024 + 1]).unwrap();
+        std::fs::write(tmp.path().join("big.txt"), vec![b'a'; 20 * 1024 * 1024 + 1]).unwrap();
         let session = crate::session::Session {
             id: "sess_file".into(),
             agent_type: crate::session::AgentType::Claude,
@@ -16728,6 +16812,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_upload_uses_raw_20_mib_boundary_for_every_file_kind() {
+        let proj = attach_tempdir();
+        let state = attach_state(proj.path().to_path_buf(), false);
+        persist_named_device(&state, "mm", "测试设备");
+        for name in ["plain.txt", "image.png", "scan.tiff", "missing-mime.bin"] {
+            for size in [
+                crate::remote::attachments::MAX_ATTACHMENT_BYTES - 1,
+                crate::remote::attachments::MAX_ATTACHMENT_BYTES,
+            ] {
+                let uri =
+                    format!("/m/api/v1/session-attachment?session_id=sess_att&name={size}-{name}");
+                let response = router(state.clone())
+                    .oneshot(attach_req(
+                        &uri,
+                        Some("mam_device=mm"),
+                        Body::from(vec![0u8; size]),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{name} 的 {size} 字节必须接受");
+            }
+            let uri = format!("/m/api/v1/session-attachment?session_id=sess_att&name=over-{name}");
+            let response = router(state.clone())
+                .oneshot(attach_req(
+                    &uri,
+                    Some("mam_device=mm"),
+                    Body::from(vec![
+                        0u8;
+                        crate::remote::attachments::MAX_ATTACHMENT_BYTES + 1
+                    ]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 413, "{name} 超过一字节必须拒绝");
+        }
+    }
+
+    #[tokio::test]
     async fn attachment_gate_and_error_contracts() {
         // 403：无设备 cookie（门禁防御）
         let proj = attach_tempdir();
@@ -19744,21 +19866,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// ①d P1-2 canonicalize 真值复核（评审 2026-10-03）：junction 隐藏段名——
-    /// 用户路径本身无任何命中段（第一道 validate 放行），mkdir 后取真值路径命中
-    /// 系统目录表 → 400 blacklisted + reason 回显命中段。8.3 短名（C:\PROGRA~1）
-    /// 同为 canonicalize 解真值机制覆盖，junction 免管理员权限可在测试环境构造，
-    /// 故以 junction 为代表锚。仅 Windows（复核逻辑 cfg windows；mklink /J 亦然）
+    /// F4：junction 隐藏段名 + 尚不存在的子目录。实际落点必须在第一次 mkdir 前
+    /// 命中系统目录表并拒绝；不得留下子目录、任务、起窗或首句注入。8.3 短名
+    /// 与 junction 共用 canonical 解真值机制。仅 Windows（mklink /J 亦然）。
     #[cfg(windows)]
     #[tokio::test]
     async fn create_rejects_junction_into_blocked_target() {
-        let state = create_state(
-            std::sync::Arc::new(CreateTaskHub::stub()),
-            std::sync::Arc::new(crate::inject::engine::RealInjector),
+        let hub = std::sync::Arc::new(CreateTaskHub::stub());
+        let injector = FakeInjector::ok();
+        let injector_trait: std::sync::Arc<dyn crate::inject::engine::Injector> = injector.clone();
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count = spawned.clone();
+        let state = create_state_with_spawner(
+            hub.clone(),
+            injector_trait,
             vec![],
             create_host_default(),
             vec![],
             vec![],
+            std::sync::Arc::new(move |_: &crate::inject::resume::SpawnSpec| {
+                spawn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
         );
         persist_named_device(&state, "dev-p12", "手机P12");
         let app = router(state.clone());
@@ -19797,6 +19926,7 @@ mod tests {
             String::from_utf8_lossy(&mk.stderr)
         );
 
+        let requested = lnk.join("new-child-must-not-exist");
         let r = app
             .oneshot(req(
                 "POST",
@@ -19805,7 +19935,7 @@ mod tests {
                 Some(
                     &serde_json::json!({
                         "tool": "claude",
-                        "projectPath": lnk.display().to_string(),
+                        "projectPath": requested.display().to_string(),
                         "expectedHostId": "test-host-stable",
                         "requestId": "req-p12-junction"
                     })
@@ -19821,6 +19951,18 @@ mod tests {
             v["reason"].as_str().is_some_and(|r| r.contains("windows")),
             "复核命中段须回显（定位详情直达消费方，修复批 I1 同口径）：{v}"
         );
+        assert!(
+            !requested.exists(),
+            "第一次 mkdir 前就必须拒绝，目录副作用为零"
+        );
+        assert!(hub.snapshot(1).is_none(), "不得登记创建任务");
+        assert_eq!(
+            spawned.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "零起窗"
+        );
+        assert!(injector.recorded().is_empty(), "零首句文本注入");
+        assert!(injector.recorded_keys().is_empty(), "零按键注入");
 
         // 清场：先删联接点（remove_dir 只摘链接不递归目标），再删整树
         let _ = std::fs::remove_dir(&lnk);
