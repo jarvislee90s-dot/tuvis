@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
+import i18n from "@/i18n";
 import {
   ZCODE_ACTIONS_PATH,
   ZCODE_CONNECTION_PATH,
@@ -9,6 +10,7 @@ import {
   type CapabilityView,
   type ConnectionView,
   type ControlAction,
+  type PendingView,
   type SessionView,
 } from "@/lib/api/zcodeControl";
 import { pinZhNavigator } from "./pinZhNavigator";
@@ -65,20 +67,50 @@ const session = (): SessionView => ({
   },
   capabilities: caps(),
 });
+const pending = (): PendingView => ({
+  interactionId: "int_00000000000000000000000000000001",
+  kind: "userInput",
+  anchorRowId: 7,
+  toolCallId: "call_00000000000000000000000000000001",
+  createdAt: 1760000000000,
+  summary: null,
+  toolName: "AskUserQuestion",
+  schemaInteraction: "AskUserQuestion",
+  sensitive: false,
+  autoResolution: false,
+  autoResolutionState: null,
+  questions: [
+    {
+      header: "下一步",
+      questionText: "继续实现吗？",
+      options: [
+        { value: "continue", label: "继续", description: null, preview: null },
+        { value: "stop", label: "停止", description: null, preview: null },
+      ],
+      multiSelect: false,
+      freeTextAllowed: false,
+    },
+  ],
+  options: [],
+  detail: null,
+  answerable: true,
+  planApproval: false,
+  detailTruncated: false,
+});
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), {
     status: 200,
     headers: { "content-type": "application/json" },
   });
 
-function install() {
+function install(sessionView: () => SessionView = session) {
   const posts: { actionId: string; action: ControlAction }[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === ZCODE_CONNECTION_PATH) return json(connection());
-      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(session());
+      if (url.startsWith(`${ZCODE_SESSION_PATH}?`)) return json(sessionView());
       if (url.startsWith("/m/api/v1/zcode/local-queue?"))
         return json({
           sessionId: SID,
@@ -106,6 +138,39 @@ function install() {
 }
 
 describe("ZcodeModeControl", () => {
+  it("contemporary_pending_mounts_exactly_one_actionable_card_without_early_writes", async () => {
+    const posts = install(() => ({ ...session(), pending: [pending()] }));
+    render(<ZcodeControlPanel sessionId={SID} />);
+
+    expect((await screen.findAllByTestId("zcode-pending-card")).length).toBe(1);
+    expect(screen.getByTestId("zcode-answer-options")).toBeVisible();
+    expect(screen.getByTestId("zcode-pending-option-0")).toBeEnabled();
+    expect(posts).toHaveLength(0);
+  });
+
+  it("legacy_edit_current_can_switch_to_a_legal_target_without_targeting_edit", async () => {
+    const posts = install(() => {
+      const view = session();
+      view.selection.mode = { rawMode: "edit", planEnabled: true, effectiveMode: "edit" };
+      return view;
+    });
+    render(<ZcodeControlPanel sessionId={SID} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const select = within(sheet).getByTestId(
+      "session-option-select-zcode.collaboration"
+    ) as HTMLSelectElement;
+    expect(within(select).queryByRole("option", { name: "自动编辑" })).toBeNull();
+    fireEvent.change(select, { target: { value: "plan" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].action).toMatchObject({ kind: "mode", mode: "plan" });
+    expect(
+      posts.some((entry) => entry.action.kind === "mode" && entry.action.mode === "edit")
+    ).toBe(false);
+  });
+
   it("full_access_cancel_sends_nothing_and_confirm_sends_one_mode_action", async () => {
     const posts = install();
     render(<ZcodeControlPanel sessionId={SID} />);
@@ -151,7 +216,9 @@ describe("ZcodeModeControl", () => {
       target: { value: "plan" },
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
-    await waitFor(() => expect(screen.getByTestId("zcode-action-status")).toBeVisible());
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).not.toHaveTextContent(i18n.t("mobile.sessionOptions.writeConfirmed"));
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     // 回执 accepted ≠ 配置已生效：摘要仍取新鲜 mode 投影（旧值），不乐观改名。
     const after = screen.getByTestId("session-options-summary");
     expect(after.textContent).toContain("变更前确认");

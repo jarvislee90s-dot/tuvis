@@ -89,6 +89,12 @@ export interface SessionOption {
    *  `step`（shift+tab 单步，动作目标是「下一档」而不是某个指定档）。
    *  形态描述的是**真实写入语义**，不是外观偏好：step 不能伪装成目标档下拉。 */
   control?: "select" | "toggle" | "step";
+  /** C1：仅已登记的未知档动作可为 true。直达动作不依赖起始档；相对动作必须
+   *  已证不会扩权。其它字段不得借未知当前值获得写入口。 */
+  allowUnknownCurrent?: boolean;
+  /** C2：已证当前值是合法只读 legacy 值（如 ZCode edit），但不是可写目标；
+   *  仍允许用户显式选择 choices 中的合法目标。 */
+  allowLegacyCurrent?: boolean;
 }
 
 export interface SessionOptionChange {
@@ -196,6 +202,33 @@ function isWidenedCurrent(option: SessionOption): boolean {
   return /完全信任|永不询问|完全访问/.test(option.current ?? "");
 }
 
+/** C1 的未知档写资格必须按真实动作收窄，不能由 `step` 外观或工具相似性推导。 */
+function allowsUnknownTerminalAction(
+  view: SessionModeView,
+  group: ModeGroupView,
+  control: SessionOption["control"],
+  choices: readonly SessionOptionChoice[]
+): boolean {
+  if (group.id !== "mode" || group.current !== null) return false;
+  if (control === "step") {
+    // OpenCode 只有 Build/Plan 模式轴；Kimi 旧结构的一步动作也只在模式轴登记。
+    // 即使载荷漂移出权限词/完全信任档，也立即撤回未知态写资格。
+    return (
+      (view.tool === "opencode" || view.tool === "kimi") &&
+      choices.length > 0 &&
+      choices.every(
+        (choice) => choice.value !== "bypass" && !/完全信任|永不询问|完全访问/.test(choice.label)
+      )
+    );
+  }
+  // `/plan on` 是明确目标而非相对切换：当前未知不会改变其字面目标，也不打权限菜单。
+  return (
+    view.tool === "kimi" &&
+    control === "select" &&
+    choices.some((choice) => choice.value === "plan")
+  );
+}
+
 /** 终端模式/权限投影：只读 GET /session-mode 的 groups（含旧后端单轴回落）。 */
 export function projectTerminalModeOptions(
   view: SessionModeView | null,
@@ -226,11 +259,14 @@ export function projectTerminalModeOptions(
       : group.layout === "toggle"
         ? "toggle"
         : "select";
-    // step 组：动作是「向终端发一次 shift+tab」，落点由环序决定。当前档未知也
-    // 不阻止动作（ModeBar 既有语义：点一下必然动作，结果以屏读核验），故只有
-    // 明确阻断才降级；未知只作原因说明。
+    // step 组：已知当前值沿用一次相对切换。未知值只放开 C1 登记的安全模式轴；
+    // Claude 环含完全信任，绝不能仅凭 `step` 标签从未知态盲按。
     if (control === "step") {
-      if (blockedReason !== null && blockedReason !== undefined) {
+      const allowUnknown = allowsUnknownTerminalAction(view, group, control, choices);
+      if (
+        (blockedReason !== null && blockedReason !== undefined) ||
+        (current === null && !allowUnknown)
+      ) {
         return {
           key: group.id,
           label: group.label,
@@ -239,7 +275,7 @@ export function projectTerminalModeOptions(
           choices: [],
           source,
           control,
-          reason: blockedReason,
+          reason: blockedReason ?? i18n.t("mobile.mode.unknownHint"),
         };
       }
       return {
@@ -250,22 +286,23 @@ export function projectTerminalModeOptions(
         choices: [],
         source,
         control,
+        allowUnknownCurrent: allowUnknown,
         reason: current === null ? i18n.t("mobile.mode.unknownHint") : undefined,
       };
     }
-    // toggle 组：两态翻转。当前档未知时两档都可点（纵深防御；落点以屏读为准），
-    // 不能因为「不知道现在在哪」把整个 Sheet 判死。
+    // toggle 也是相对动作，不是确定目标。没有 C1 登记的未知态资格时保持只读/不可用，
+    // 不能用「两态」外观推断下一步不会扩权。
     if (control === "toggle") {
-      if (blockedReason !== null && blockedReason !== undefined) {
+      if ((blockedReason !== null && blockedReason !== undefined) || current === null) {
         return {
           key: group.id,
           label: group.label,
           current,
           availability: "unavailable",
-          choices,
+          choices: current === null ? [] : choices,
           source,
           control,
-          reason: blockedReason,
+          reason: blockedReason ?? i18n.t("mobile.mode.unknownHint"),
         };
       }
       if (choices.length === 0) {
@@ -292,15 +329,29 @@ export function projectTerminalModeOptions(
       };
     }
     if (group.current === null || current === null) {
+      const allowUnknown = allowsUnknownTerminalAction(view, group, control, choices);
+      if (allowUnknown && (blockedReason === null || blockedReason === undefined)) {
+        return {
+          key: group.id,
+          label: group.label,
+          current: null,
+          availability: "editable",
+          choices,
+          source,
+          control,
+          allowUnknownCurrent: true,
+          reason: i18n.t("mobile.mode.unknownHint"),
+        };
+      }
       return {
         key: group.id,
         label: group.label,
         current: null,
         availability: "unavailable",
-        choices,
+        choices: allowUnknown ? choices : [],
         source,
         control,
-        reason: i18n.t("mobile.mode.unknownHint"),
+        reason: blockedReason ?? i18n.t("mobile.mode.unknownHint"),
       };
     }
     if (blockedReason !== null && blockedReason !== undefined) {
@@ -535,15 +586,6 @@ export function projectZcodeOptions(
         choices,
         reason: context.modeReason ?? i18n.t("mobile.sessionOptions.unknownValue"),
       });
-    } else if (effectiveMode === "edit") {
-      options.push({
-        key: ZCODE_OPTION_KEYS.collaboration,
-        label: i18n.t("mobile.zcodeControl.modeAria"),
-        current,
-        availability: "readOnly",
-        choices,
-        reason: i18n.t("mobile.sessionOptions.editReadOnlyReason"),
-      });
     } else if (!context.modeEnabled || blockedReason !== null) {
       options.push({
         key: ZCODE_OPTION_KEYS.collaboration,
@@ -560,6 +602,7 @@ export function projectZcodeOptions(
         current,
         availability: "editable",
         choices,
+        allowLegacyCurrent: effectiveMode === "edit",
       });
     }
   }
@@ -694,7 +737,13 @@ function initialDraft(options: readonly SessionOption[]): Record<string, string>
   for (const option of options) {
     if (option.availability !== "editable") continue;
     const value = currentChoiceValue(option);
-    if (value !== null) draft[option.key] = value;
+    if (value !== null) {
+      draft[option.key] = value;
+    } else if (option.allowUnknownCurrent === true || option.allowLegacyCurrent === true) {
+      // 只有 C1/C2 明确登记的动作用首个合法目标初始化草案；普通未知字段仍无伪默认值。
+      const first = option.choices[0]?.value;
+      if (first !== undefined) draft[option.key] = first;
+    }
   }
   return draft;
 }
@@ -851,15 +900,16 @@ export default function SessionOptionsSlot({
     return map;
   }, [options]);
 
-  // 没有合法当前值的**目标档下拉**降级为只读：绝不渲染一个「打开就默认第一项」的
-  // 伪选择器。step/toggle 的动作语义不依赖「知道当前档」（step 只发下一档、
-  // toggle 翻转后由屏读核验），保持可用；未知原因在字段内如实说明。
+  // 没有合法当前值的目标档下拉默认降级；只有投影明确登记的 C1 未知动作或
+  // C2 legacy 当前值可以保留合法目标选择器。step/toggle 资格已在投影侧收窄。
   const normalized = useMemo(
     () =>
       options.map((option) =>
         option.availability === "editable" &&
         option.control !== "step" &&
         option.control !== "toggle" &&
+        option.allowUnknownCurrent !== true &&
+        option.allowLegacyCurrent !== true &&
         currentChoiceValue(option) === null
           ? {
               ...option,
@@ -1966,6 +2016,10 @@ export function TerminalSessionOptions({
     type FieldRecord = {
       key: string;
       submitted: string;
+      /** 相对动作的 submitted 只是旧 wire 占位，不是预测目标；确认只取回读实际值。 */
+      relative: boolean;
+      /** 写前权威档：未知起手允许读到任一实际档；已知起手必须观察到不同档。 */
+      relativeFrom: string | null;
       /** 是否真的发出过写请求（POST 可能已在途；网络失败也算）。未发出的字段
        *  不存在「可能已写」，显式核对不需要拿它比对目标。 */
       attempted: boolean;
@@ -1985,6 +2039,8 @@ export function TerminalSessionOptions({
       records.set(change.key, {
         key: change.key,
         submitted: change.value,
+        relative: false,
+        relativeFrom: null,
         attempted: false,
         write: "none",
         verified: false,
@@ -2058,11 +2114,19 @@ export function TerminalSessionOptions({
         // 步间回读已证实的字段：最终读没覆盖它时保留既有证据（不因缺组降格）。
         if (record.readConfirmed && !hasField) continue;
         const value = hasField ? (observed.get(change.key) ?? null) : null;
-        const state = settleField(target, settlementTarget(), record.submitted, {
-          status: record.write,
-          verified: record.verified,
-          observed: value,
-        });
+        // 相对动作没有可预测目标：未知起手读到实际档即可；已知起手仍读到原档
+        // 说明没有观察到切换，不得虚报 confirmed。直达动作继续逐字比较提交目标。
+        const relativeChanged =
+          value !== null && (record.relativeFrom === null || value !== record.relativeFrom);
+        const expected = record.relative && relativeChanged ? value : record.submitted;
+        const state =
+          record.relative && value !== null && !relativeChanged
+            ? "unknown"
+            : settleField(target, settlementTarget(), expected, {
+                status: record.write,
+                verified: record.verified,
+                observed: value,
+              });
         if (state === "confirmed") {
           record.readConfirmed = true;
           record.observed = value;
@@ -2159,11 +2223,18 @@ export function TerminalSessionOptions({
         return failed;
       }
       if (!targetStillCurrent()) return [];
+      const baselineOptions = projectTerminalModeOptions(baseline);
       const hasConflict = changes.some((change) => {
         const original = view?.groups?.find((group) => group.id === change.key);
         const current = baseline.groups?.find((group) => group.id === change.key);
-        return (
-          !original || !current || original.current === null || original.current !== current.current
+        if (!original || !current) return true;
+        if (original.current !== null && original.current === current.current) return false;
+        // 仅在首读与写前权威读都为未知、且动作本身有 C1 未知态资格时放行。
+        // 已知→未知、未知→已知或普通字段仍按冲突零写，避免用过期画面盲动。
+        return !(
+          original.current === null &&
+          current.current === null &&
+          baselineOptions.find((option) => option.key === change.key)?.allowUnknownCurrent === true
         );
       });
       if (hasConflict) {
@@ -2196,6 +2267,8 @@ export function TerminalSessionOptions({
           record.message = i18n.t("mobile.mode.noMechanism");
           break;
         }
+        record.relative = group.step;
+        record.relativeFrom = group.current;
         try {
           if (Date.now() >= applyDeadlineAt) throw new SessionOptionApplyTimeoutError();
           // POST 前最后一次复核：owner + 冻结目标（身份在请求里一并下发）。
@@ -2245,19 +2318,17 @@ export function TerminalSessionOptions({
             }
             if (!targetStillCurrent()) return [];
             const observed = next.groups?.find((candidate) => candidate.id === change.key);
-            // `memory`（上次切换）/`null`（未知）不是本次写的证据：即使值恰好等于
-            // 目标也不得确认，更不能清锁。旧载荷（undefined）按屏读兼容。
-            if (
-              !isAuthoritativeModeObservation(observed?.currentSource) ||
-              observed?.current !== change.value
-            ) {
-              // 非空旧值、记忆值或读不到都不是确认：本步结果未知，且不再继续后续写。
-              // 锁先登记，卸载/切会话后重挂仍须核对。
+            const authoritative = isAuthoritativeModeObservation(observed?.currentSource);
+            const actual = authoritative ? (observed?.current ?? null) : null;
+            // `memory`/`null` 不是本次写的证据。相对动作读取实际非空档；直达动作
+            // 必须等于提交目标，二者都不拿旧 wire 占位值冒充预期落点。
+            const matches = record.relative
+              ? actual !== null && (record.relativeFrom === null || actual !== record.relativeFrom)
+              : actual === change.value;
+            if (!matches) {
               lockRecheck();
               if (!aliveRef.current) return [];
-              record.observed = isAuthoritativeModeObservation(observed?.currentSource)
-                ? (observed?.current ?? null)
-                : null;
+              record.observed = actual;
               record.override = "unknown";
               record.message = i18n.t("mobile.sessionOptions.writeUnknown");
               record.preserveDraft = true;
@@ -2265,7 +2336,7 @@ export function TerminalSessionOptions({
             }
             if (!aliveRef.current) return [];
             record.readConfirmed = true;
-            record.observed = change.value;
+            record.observed = actual;
             record.message = i18n.t("mobile.sessionOptions.writeConfirmed");
             const remainingConflict = changes.slice(index + 1).some((remaining) => {
               const before = baseline.groups?.find((candidate) => candidate.id === remaining.key);
@@ -2350,11 +2421,9 @@ export function TerminalSessionOptions({
             lastSharedReadRevisionRef.current = operation.revision;
             return superseded;
           }
-          // **C08 降级回读**：回读载荷出现 step/toggle 结构（或 groups 缺失）时
-          // 说明这是通用终端的降级视图，不能作为设置已确认的权威证据；最多 accepted。
-          const degraded =
-            !next.groups ||
-            next.groups.some((group) => group.step === true || group.layout === "toggle");
+          // groups 缺失时没有字段级证据，最多 accepted。step/toggle 只是写入形态，
+          // 不再抹掉组内 currentSource=screen 的实际回读：相对动作尤其需要这份动态结果。
+          const degraded = !next.groups;
           if (degraded) {
             for (const record of records.values()) {
               if (

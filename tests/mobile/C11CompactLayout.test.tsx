@@ -178,17 +178,20 @@ describe("C11 App 对话顶栏", () => {
     // 运行态默认过程折叠
     expect(screen.queryByText("内部思考内容")).toBeNull();
     const collapsedLabel = toggle().getAttribute("aria-label");
+    expect(toggle().querySelector("svg")?.classList.contains("lucide-unfold-vertical")).toBe(true);
 
     fireEvent.click(toggle());
     expect(screen.getByText("内部思考内容")).toBeTruthy();
     // 状态回报到顶栏：可访问名从「展开」翻成「收起」
     expect(toggle().getAttribute("aria-label")).not.toBe(collapsedLabel);
+    expect(toggle().querySelector("svg")?.classList.contains("lucide-fold-vertical")).toBe(true);
     // 最终回复不在过程段内：全程可见
     expect(screen.getByText("最终结论")).toBeTruthy();
 
     fireEvent.click(toggle());
     expect(screen.queryByText("内部思考内容")).toBeNull();
     expect(toggle().getAttribute("aria-label")).toBe(collapsedLabel);
+    expect(toggle().querySelector("svg")?.classList.contains("lucide-unfold-vertical")).toBe(true);
     expect(screen.getByText("最终结论")).toBeTruthy();
   });
 

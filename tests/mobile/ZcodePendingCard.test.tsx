@@ -510,29 +510,16 @@ describe("ZCode 待处理卡：确认页与一次性提交", () => {
 });
 
 describe("ZCode 待处理卡：空题边界", () => {
-  it("zero_question_card_never_posts_an_empty_answer", () => {
-    // 旧合同的兜底：空答案列表 ≠ 用户同意继续。上游投影已经丢弃 0 题卡，
-    // 但安全边界不外包给上游——卡片自己必须零 POST。
+  it("zero_question_card_fails_closed_readonly_and_never_posts", () => {
     const { fn, calls } = makeSubmit();
     render(
       <ZcodePendingCard {...baseProps({ pending: pendingView({ questions: [] }), submit: fn })} />
     );
 
-    // 无条件断言（不写 `if (next !== null)` 之类的条件分支：那种写法在「下一题」
-    // 按钮不再渲染时会整段跳过，护栏静默消失且用例照样 PASS）。
-    // 0 题卡仍渲染导航与提交；提交按钮初始禁用（未进确认页）。
-    const next = screen.getByTestId("zcode-pending-next") as HTMLButtonElement;
-    expect(next).toBeEnabled();
-    expect(screen.getByTestId("zcode-pending-submit")).toBeDisabled();
-    // 题目页点提交：禁用 → 零 POST
-    fireEvent.click(screen.getByTestId("zcode-pending-submit"));
-    expect(calls).toHaveLength(0);
-    // 进确认页后提交按钮变可用——此时点它也必须零 POST（真正走到提交路径又被空题闸拦住）
-    fireEvent.click(next);
-    expect(screen.getByTestId("zcode-pending-confirm")).toBeVisible();
-    const confirmSubmit = screen.getByTestId("zcode-pending-submit") as HTMLButtonElement;
-    expect(confirmSubmit).toBeEnabled();
-    fireEvent.click(confirmSubmit);
+    expect(screen.getByTestId("zcode-pending-readonly-reason")).toBeVisible();
+    expect(screen.queryByTestId("zcode-pending-next")).toBeNull();
+    expect(screen.queryByTestId("zcode-pending-confirm")).toBeNull();
+    expect(screen.queryByTestId("zcode-pending-submit")).toBeNull();
     expect(calls).toHaveLength(0);
   });
 });
@@ -847,7 +834,7 @@ describe("ZCode 待处理卡：审批只放行一次性选项并展示命令正�
   });
 });
 
-describe("ZCode 待处理卡：answerable 三分语义（缺字段 ≠ 不可答）", () => {
+describe("ZCode 待处理卡：当代 answerable 证据（缺字段 = 只读）", () => {
   /**
    * 构造一张**没有 `answerable` 字段**的卡（字段缺失 = 服务端未声明）。
    *
@@ -860,23 +847,22 @@ describe("ZCode 待处理卡：answerable 三分语义（缺字段 ≠ 不可答
     return pending as PendingView;
   }
 
-  it("pending_without_answerable_field_keeps_legacy_answerable", async () => {
-    // 字段缺失 = 服务端**未声明**，不等于「不可答」：按旧口径（userInput ∧
-    // AskUserQuestion ∧ 合法 schemaInteraction）兼容回退 ⇒ 仍可作答。
-    // 这条正是 U7「同代 SSE 新卡无需刷新即可作答」被打破后的回归点。
+  it("pending_without_answerable_field_fails_closed_readonly", () => {
+    // C2：旧服务端/旧增量帧缺少当代可答证据时，即使形状像 AskUserQuestion 也不能写。
     const { fn, calls } = makeSubmit();
     const pending = pendingWithoutAnswerable({ questions: [questionView()] });
     expect("answerable" in pending).toBe(false);
 
     render(<ZcodePendingCard {...baseProps({ pending, submit: fn })} />);
 
-    expect(screen.queryByTestId("zcode-pending-readonly-reason")).toBeNull();
-    expect(screen.getByTestId("zcode-answer-options")).toBeVisible();
-    fireEvent.click(screen.getByTestId("zcode-pending-option-0"));
-    fireEvent.click(screen.getByTestId("zcode-pending-next"));
-    fireEvent.click(screen.getByTestId("zcode-pending-submit"));
-    await waitFor(() => expect(calls).toHaveLength(1));
-    expect(calls[0].kind).toBe("answer");
+    expect(screen.getByTestId("zcode-pending-readonly-reason")).toBeVisible();
+    expect(screen.getByTestId("zcode-pending-readonly-questions")).toHaveTextContent(
+      "这个任务接下来要做什么？"
+    );
+    expect(screen.queryByTestId("zcode-answer-options")).toBeNull();
+    expect(screen.queryByTestId("zcode-pending-next")).toBeNull();
+    expect(screen.queryByTestId("zcode-pending-submit")).toBeNull();
+    expect(calls).toHaveLength(0);
   });
 
   it("pending_without_answerable_field_and_unsupported_shape_stays_readonly", () => {
@@ -915,7 +901,7 @@ describe("ZCode 待处理卡：answerable 三分语义（缺字段 ≠ 不可答
   });
 
   it("explicit_true_is_answerable", async () => {
-    // 服务端**显式**说可答 ⇒ 可答（显式值优先于任何回退）。
+    // 当代服务端显式证据 + 精确白名单 + 可支持载荷 ⇒ 仅渲染一张可答卡。
     const { fn, calls } = makeSubmit();
     const pending = pendingView({
       answerable: true,
@@ -923,6 +909,7 @@ describe("ZCode 待处理卡：answerable 三分语义（缺字段 ≠ 不可答
     });
     render(<ZcodePendingCard {...baseProps({ pending, submit: fn })} />);
 
+    expect(screen.getAllByTestId("zcode-pending-card")).toHaveLength(1);
     expect(screen.queryByTestId("zcode-pending-readonly-reason")).toBeNull();
     expect(screen.getByTestId("zcode-answer-options")).toBeVisible();
     fireEvent.click(screen.getByTestId("zcode-pending-option-0"));
@@ -930,6 +917,67 @@ describe("ZCode 待处理卡：answerable 三分语义（缺字段 ≠ 不可答
     fireEvent.click(screen.getByTestId("zcode-pending-submit"));
     await waitFor(() => expect(calls).toHaveLength(1));
     expect(calls[0].kind).toBe("answer");
+  });
+
+  it("explicit_true_does_not_override_whitelist_or_supported_payload", () => {
+    const wrongTool = pendingView({
+      answerable: true,
+      toolName: "request_user_input_async",
+      questions: [questionView()],
+    });
+    const { unmount } = render(<ZcodePendingCard {...baseProps({ pending: wrongTool })} />);
+    expect(screen.getByTestId("zcode-pending-readonly-reason")).toBeVisible();
+    expect(screen.queryByTestId("zcode-answer-options")).toBeNull();
+    unmount();
+
+    const duplicate = questionView({ questionText: "重复题干" });
+    const ambiguous = pendingView({
+      answerable: true,
+      questions: [duplicate, questionView({ questionText: "重复题干" })],
+    });
+    render(<ZcodePendingCard {...baseProps({ pending: ambiguous })} />);
+    expect(screen.getByTestId("zcode-pending-readonly-reason")).toBeVisible();
+    expect(screen.queryByTestId("zcode-answer-options")).toBeNull();
+    expect(screen.queryByTestId("zcode-pending-submit")).toBeNull();
+  });
+
+  it("legacy_plan_approval_shape_without_answerable_evidence_has_no_action", () => {
+    const { fn, calls } = makeSubmit();
+    const pending = pendingWithoutAnswerable({
+      schemaInteraction: "plan_approval",
+      toolName: "ExitPlanMode",
+      planApproval: true,
+      questions: [
+        questionView({
+          questionText: "要批准这份计划吗？",
+          options: [{ value: "approve", label: "批准", description: null, preview: null }],
+          freeTextAllowed: true,
+        }),
+      ],
+    });
+    render(<ZcodePendingCard {...baseProps({ pending, submit: fn })} />);
+
+    expect(screen.getByTestId("zcode-pending-readonly-reason")).toBeVisible();
+    expect(screen.queryByTestId("zcode-plan-approval-approve")).toBeNull();
+    expect(screen.queryByTestId("zcode-plan-approval-feedback-submit")).toBeNull();
+    expect(screen.queryByTestId("zcode-plan-approval-feedback")).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("stale_ownership_gate_keeps_contemporary_card_non_actionable", async () => {
+    const { fn, calls } = makeSubmit();
+    const pending = pendingView({ answerable: true, questions: [questionView()] });
+    render(
+      <ZcodePendingCard {...baseProps({ pending, submit: fn, gateReason: "stale_generation" })} />
+    );
+
+    const choice = screen.getByTestId("zcode-pending-option-0") as HTMLButtonElement;
+    expect(choice).toBeDisabled();
+    fireEvent.click(choice);
+    fireEvent.click(screen.getByTestId("zcode-pending-next"));
+    expect(screen.getByTestId("zcode-pending-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("zcode-pending-submit"));
+    await waitFor(() => expect(calls).toHaveLength(0));
   });
 });
 

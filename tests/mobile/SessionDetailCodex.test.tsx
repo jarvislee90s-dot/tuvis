@@ -246,6 +246,54 @@ describe("UI-3：顶栏刷新按可见正文分派", () => {
   });
 });
 
+describe("SessionDetail × Codex IPC：W6 原生助手整条复制", () => {
+  it("每条原生助手消息各复制自己的原始 Markdown，用户消息不增加整条复制", async () => {
+    const fn = installFetch();
+    const first = "原生第一段 **加粗**\n\n原生第二段";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+      const es = await waitFor(() => MockEventSource.latest());
+      emit(
+        es,
+        "snapshot",
+        projection({
+          messages: [
+            { id: "u-1", role: "user", kind: "userMessage", text: "用户 **原文**", ts: 0 },
+            { id: "m-1", role: "assistant", kind: "agentMessage", text: first, ts: 1 },
+            { id: "m-2", role: "assistant", kind: "agentMessage", text: "另一条原生回复", ts: 2 },
+            { id: "p-1", role: "assistant", kind: "thinking", text: "过程正文", ts: 3 },
+          ],
+        })
+      );
+      const firstCopy = await screen.findByTestId("codex-assistant-copy-m-1");
+      expect(await screen.findByTestId("codex-assistant-copy-m-2")).toBeTruthy();
+      expect(screen.getAllByTestId(/codex-assistant-copy-/)).toHaveLength(2);
+      expect(within(firstCopy).getAllByTestId("copy-button")).toHaveLength(1);
+      expect(
+        within(screen.getByTestId("codex-msg-u-1")).queryByTestId(/codex-assistant-copy-/)
+      ).toBeNull();
+      expect(screen.queryByTestId("codex-assistant-copy-p-1")).toBeNull();
+      const postsBefore = fn.mock.calls.filter(
+        ([, init]) => (init as RequestInit | undefined)?.method === "POST"
+      ).length;
+
+      fireEvent.click(within(firstCopy).getByTestId("copy-button"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(first));
+      expect(within(firstCopy).getByTestId("copy-check")).toBeTruthy();
+      expect(
+        fn.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
+      ).toHaveLength(postsBefore);
+    } finally {
+      cleanup();
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+});
+
 describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
   it("A：legacy idle + Unknown 屏障 → 队列与「核对后继续」可见可操作", async () => {
     installFetch();

@@ -262,6 +262,23 @@ describe("C07 guarded 回执原因码", () => {
     expect(f.store.get(KEY).draft).toBe("原稿");
   });
 
+  it.each(["offline", "not_ready"] as const)(
+    "writer 确证零写 %s 按原 ID 结算并解锁，保留原稿",
+    async (reasonCode) => {
+      const f = await setup("send", (id) =>
+        json({ ...accepted("send", id), state: "send_failed", reasonCode })
+      );
+      await f.assertQuery();
+      await waitFor(() => expect(f.store.get(KEY).pendingSend).toBeNull());
+      expect(f.store.get(KEY).draft).toBe("原稿");
+      expect(f.store.get(KEY).attachments.map((item) => item.id)).toEqual(["submitted"]);
+      expect(screen.getByTestId("zcode-send")).toBeEnabled();
+      expect(f.requests.filter((request) => request.method !== "GET")).toHaveLength(
+        f.initialWrites
+      );
+    }
+  );
+
   it("send_failed 缺少原因码时保持锁", async () => {
     const read = deferred();
     const f = await setup("send", () => read.promise);

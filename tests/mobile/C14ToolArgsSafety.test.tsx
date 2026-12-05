@@ -214,7 +214,7 @@ describe("C14 实时工具参数", () => {
       expect(card.textContent).toContain("第一行");
       expect(card.textContent).not.toContain("extra");
       expect(card.textContent).not.toContain("\\u0062");
-      fireEvent.click(within(card).getByText("复制计划"));
+      fireEvent.click(within(card).getByRole("button", { name: /^复制计划/ }));
       await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(plan));
       fireEvent.click(
         within(within(card).getByTestId("tool-args-original-1")).getByTestId("copy-button")

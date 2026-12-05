@@ -261,11 +261,9 @@ export interface PendingView {
    * 用户不会「选完才被 `needs_evidence` 拒」。`kind=permission` 恒为 `false`：
    * 审批的可答性由 `approvalReply` 能力与选项白名单决定，不看本字段。
    *
-   * **可选字段（缺字段 = 未声明 ⇒ 按旧口径兼容；显式 false = 不可答）**：
-   * 服务端（Rust `services::zcode_control::types::PendingView`）**总是**下发本字段，
-   * 但旧服务端载荷 / 增量 merge 的帧可能不带它。缺字段时前端按**旧口径**
-   * （`kind=userInput` ∧ `toolName=AskUserQuestion` ∧ 合法 `schemaInteraction`）
-   * 兼容回退，**不是**第二套权威规则；只有服务端**显式** `false` 才降级为只读卡。
+   * **可选字段仅用于反序列化兼容；缺字段 = 无当代可答证据，必须只读。**
+   * 只有显式 `true`，且原 pending、精确白名单、会话归属与有效载荷同时成立，
+   * 前端才挂载一个可操作问答卡；旧服务端或增量 merge 缺字段不得回退推断可答。
    */
   answerable?: boolean;
   /**
@@ -646,15 +644,10 @@ export async function getZcodeSession(sessionId: string): Promise<SessionView> {
  * **C08 / T06：ZCode 会话配置 Apply 的写能力（未交付）。**
  *
  * 现有 `/zcode/actions` 信封**不携带**服务端可验证的冻结宿主身份：服务端能证明
- * 「设备与当前主机配对」（gate 的 host 本地 cookie 校验）和「会话代际未过期」，
- * 但无法证明「用户看到的正是原宿主上的原会话实例」——同地址换主机/同地址重配对
- * 后页面残留的旧视图与冻结 host 只能由客户端本地比较。按计划「若现有通道不能
- * 证明原宿主，相关写入保持不可用」：
- * - 契约：`optionApplyWritable=false` + `optionApplyBlockReason="host_unverifiable"`；
- * - 界面（T12）必须只读呈现 selection/mode 并给出原因，**不得调用**
- *   [`postZcodeAction`] 提交这两类动作；
- * - 可信读取（connection/session/SSE）不受影响。
- * 这是**能力未交付**，不是产品缺陷。
+ * 「设备与当前主机配对」和「会话代际未过期」，但无法证明「用户看到的正是原宿主
+ * 上的原会话实例」。这两个常量属于旧接口返回值，**当前 SessionOptions 并未消费它们
+ * 作为写入总闸**：生产 selection/mode 仍按宿主能力提交，不能据此声称该路径只读。
+ * 原宿主证明缺口仍是 T01/T02 的未决边界；可信读取（connection/session/SSE）不受影响。
  */
 export const ZCODE_OPTION_APPLY_WRITABLE = false;
 export const ZCODE_OPTION_APPLY_BLOCK_REASON = "host_unverifiable";

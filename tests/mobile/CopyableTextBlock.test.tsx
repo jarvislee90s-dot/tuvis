@@ -72,12 +72,16 @@ describe("CopyableTextBlock", () => {
 
     // 原文逐字进入 <pre>，复制输入完全等于 text
     expect(screen.getByTestId("copy-block-text").textContent).toBe(text);
+    expect(screen.getByTestId("copy-icon")).toBeTruthy();
+    expect(screen.queryByTestId("copy-check")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /^复制提示词/ }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(text));
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("status")).toHaveTextContent("已复制");
+    expect(screen.getByTestId("copy-check")).toBeTruthy();
+    expect(screen.queryByTestId("copy-icon")).toBeNull();
   });
 
   it("剪贴板拒绝写入：显示可见失败提示，原文仍保留可选中", async () => {
@@ -200,6 +204,7 @@ describe("Markdown 正文接入", () => {
     expect(blocks[0].querySelector(".hljs-keyword")).not.toBeNull();
     expect(codePre?.textContent).toBe("const answer = 42;\n");
     expect(codePre?.className).toContain("overflow-x-auto");
+    expect(codePre?.className).toContain("text-sm");
     expect(codePre?.style.fontFamily).toContain("var(--font-mono)");
 
     // 提示词块保持纯文本：不渲染任何高亮 span

@@ -9,6 +9,7 @@
 // - 视觉只消费 T01 的语义角色/共享类（surface-tint、ui-button、status-*），
 //   不新增皮肤或强调色入口。
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Check, Copy } from "lucide-react";
 import i18n from "@/i18n";
 
 export type CopyableTextKind = "code" | "prompt" | "plain";
@@ -29,7 +30,7 @@ type CopyState = "idle" | "copied" | "failed";
 /** 复制成功提示的停留时长；失败提示不自动消失，避免用户还没读到就丢失 */
 const COPY_SUCCESS_MS = 2000;
 
-/** kind 对应的默认标题与复制按钮文案（均为用户可见文案，走 i18n） */
+/** kind 对应的默认标题与复制按钮可访问名称（均走 i18n） */
 function labels(kind: CopyableTextKind): { title: string; action: string } {
   switch (kind) {
     case "prompt":
@@ -136,10 +137,14 @@ export function CopyButton({
           void copy();
         }}
       >
-        {label}
+        {state === "copied" ? (
+          <Check data-testid="copy-check" size={14} aria-hidden="true" />
+        ) : (
+          <Copy data-testid="copy-icon" size={14} aria-hidden="true" />
+        )}
       </button>
       {state === "copied" && (
-        <span role="status" data-testid="copy-status" className="status-good text-[11px]">
+        <span role="status" data-testid="copy-status" className="sr-only">
           {i18n.t("mobile.msgRender.copied")}
         </span>
       )}
@@ -186,7 +191,7 @@ export function CopyableTextBlock({
         data-testid="copy-block-text"
         // 代码：等宽 + 块内横向滚动，content 可携带高亮 span；提示词/纯文本：
         // 只渲染 text，保留换行并自动换行。两者都不依赖页面级横向滚动。
-        className={`m-0 max-w-full overflow-x-auto px-2.5 py-2 text-xs leading-relaxed text-[var(--tx)] ${
+        className={`m-0 max-w-full overflow-x-auto px-2.5 py-2 text-sm leading-relaxed text-[var(--tx)] ${
           isCode ? "whitespace-pre" : "break-words whitespace-pre-wrap"
         }`}
         style={{ fontFamily: isCode ? "var(--font-mono)" : "var(--font-ui)" }}

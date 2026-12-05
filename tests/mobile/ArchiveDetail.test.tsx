@@ -352,9 +352,22 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(screen.getByTestId("msg-5-toggle").textContent).toContain("工具结果");
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
     expect(screen.getByText("thinking 过程内容")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("expand-all"));
+    expect(screen.getByTestId("msg-2-toggle").className).toContain("text-sm");
+    const toggle = () => screen.getByTestId("archive-process-toggle");
+    expect(screen.queryByTestId("expand-all")).toBeNull();
+    expect(screen.queryByTestId("collapse-all")).toBeNull();
+    // W4：混合态的下一动作是全部收起，不是全部展开。
+    expect(toggle().getAttribute("aria-label")).toBe("收起");
+    expect(toggle().querySelector("svg")?.classList.contains("lucide-fold-vertical")).toBe(true);
+    fireEvent.click(toggle());
+    expect(screen.queryByText("thinking 过程内容")).toBeNull();
+    expect(screen.queryByText("tool-result 过程内容")).toBeNull();
+    expect(toggle().getAttribute("aria-label")).toBe("展开全部");
+    expect(toggle().querySelector("svg")?.classList.contains("lucide-unfold-vertical")).toBe(true);
+    fireEvent.click(toggle());
+    expect(screen.getByText("thinking 过程内容")).toBeTruthy();
     expect(screen.getByText("tool-result 过程内容")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("collapse-all"));
+    fireEvent.click(toggle());
     expect(screen.queryByText("thinking 过程内容")).toBeNull();
     expect(screen.queryByText("tool-result 过程内容")).toBeNull();
     // 助手正文从不在折叠集合里（没有「更早的回复」头）。
@@ -453,8 +466,9 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(urls.some((url) => url.includes("/session-open/guarded"))).toBe(false);
   });
 
-  it("归档代码块用共享复制块逐字复制", async () => {
+  it("归档助手整条复制保留原始 Markdown，代码块仍逐字独立复制", async () => {
     const code = "const a = 1;\nconsole.log(a);";
+    const raw = `\`\`\`js\n${code}\n\`\`\``;
     const writeText = vi.fn().mockResolvedValue(undefined);
     const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -465,7 +479,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
             {
               seq: 1,
               role: "assistant",
-              content: `\`\`\`js\n${code}\n\`\`\``,
+              content: raw,
               kind: "assistant",
               ts: 1,
             },
@@ -474,11 +488,16 @@ describe("ArchiveDetail：归档详情与恢复", () => {
         },
       });
       render(<ArchiveDetail session={card} hostId={HOST_ID} onBack={() => {}} />);
+      const wholeCopy = await screen.findByTestId("assistant-message-copy-1");
+      expect(within(wholeCopy).getAllByTestId("copy-button")).toHaveLength(1);
+      fireEvent.click(within(wholeCopy).getByTestId("copy-button"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledExactlyOnceWith(raw));
       const block = await screen.findByTestId("copy-block");
       expect(block.getAttribute("data-kind")).toBe("code");
       fireEvent.click(within(block).getByTestId("copy-button"));
       // 共享复制块按代码块原文复制（Markdown fenced code 的尾换行随块保留）。
-      await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${code}\n`));
+      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(`${code}\n`));
+      expect(writeText).toHaveBeenCalledTimes(2);
     } finally {
       if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
       else Reflect.deleteProperty(navigator, "clipboard");

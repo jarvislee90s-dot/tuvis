@@ -31,6 +31,7 @@ it("原生命令卡逐字复制已授权的命令和输出", async () => {
         }}
       />
     );
+    expect(screen.getByTestId("codex-command-exec").className).toContain("text-sm");
     const buttons = screen.getAllByTestId("copy-button");
     fireEvent.click(buttons[0]);
     fireEvent.click(buttons[1]);
@@ -93,7 +94,8 @@ function msg(
 
 function groupElement(
   messages: readonly FixtureMessage[],
-  durationByTurn?: Record<string, number>
+  durationByTurn?: Record<string, number>,
+  batchToggleSignal?: number
 ) {
   return (
     <TurnActivityGroup
@@ -101,6 +103,7 @@ function groupElement(
       source={{ kind: "synthetic", contentState: "ready", stale: false }}
       messages={messages}
       durationByTurn={durationByTurn}
+      batchToggleSignal={batchToggleSignal}
       renderBody={(m) => <span data-testid={`body-${m.seq}`}>{m.content}</span>}
     />
   );
@@ -651,7 +654,7 @@ describe("TurnActivityGroup：摘要与批量操作（SYNTHETIC）", () => {
     expect(screen.getByText("时长正文")).toBeTruthy();
   });
 
-  it("批量开关只作用于外层执行段，内层工具详情状态保持", () => {
+  it("批量开关只作用于外层执行段，混合态全部收起且内层工具详情状态保持", async () => {
     const twoTurns: FixtureMessage[] = [
       ...completedTurn.map((m) => ({ ...m, seq: m.seq })),
       msg({
@@ -679,28 +682,45 @@ describe("TurnActivityGroup：摘要与批量操作（SYNTHETIC）", () => {
       }),
     ];
 
-    render(groupElement(twoTurns));
+    const view = render(groupElement(twoTurns));
     const batch = screen.getByTestId("turn-activity-batch");
     expect(batch.textContent).toBe("展开全部执行段");
+    expect(batch.querySelector("svg")?.classList.contains("lucide-unfold-vertical")).toBe(true);
 
     // 手动打开第一段 + 一个内层条目。
     fireEvent.click(segmentToggle("turn-1", 1));
     fireEvent.click(screen.getByTestId("turn-activity-entry-toggle-turn-1-1-0"));
     expect(screen.getByText("时长思考")).toBeTruthy();
 
-    // 批量展开：两段都开，内层已有状态不被重置。
+    // W4：一段展开、一段收起是混合态，下一动作必须是全部收起。
+    expect(batch.textContent).toBe("收起全部执行段");
+    expect(batch.querySelector("svg")?.classList.contains("lucide-fold-vertical")).toBe(true);
+    fireEvent.click(batch);
+    expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+    expect(segmentToggle("turn-2", 1).getAttribute("aria-expanded")).toBe("false");
+    expect(batch.textContent).toBe("展开全部执行段");
+
+    // 全收起后批量展开：两段都开，内层手动覆盖不被批量动作重置。
     fireEvent.click(batch);
     expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("true");
     expect(segmentToggle("turn-2", 1).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("时长思考")).toBeTruthy();
     expect(batch.textContent).toBe("收起全部执行段");
 
-    // 批量收起：两段都关；内层覆盖仍保留（再次手开第一段时思考仍展开）。
+    // 再次批量收起后，单独 reopen 第一段仍保留之前的内层展开态。
     fireEvent.click(batch);
     expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
     expect(segmentToggle("turn-2", 1).getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(segmentToggle("turn-1", 1));
     expect(screen.getByText("时长思考")).toBeTruthy();
+    expect(segmentToggle("turn-1", 1).className).toContain("text-sm");
+
+    // 生产顶栏信号与本地按钮同口径：当前又是混合态，信号必须全部收起。
+    view.rerender(groupElement(twoTurns, undefined, 1));
+    await waitFor(() => {
+      expect(segmentToggle("turn-1", 1).getAttribute("aria-expanded")).toBe("false");
+      expect(segmentToggle("turn-2", 1).getAttribute("aria-expanded")).toBe("false");
+    });
   });
 
   it("失败状态在折叠之外可见，不被收起的执行段藏住", () => {

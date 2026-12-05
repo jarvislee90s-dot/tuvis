@@ -214,6 +214,18 @@ function opencodeSingleAxis(): SessionModeView {
   };
 }
 
+function withUnknownMode(view: SessionModeView): SessionModeView {
+  view.current = null;
+  view.currentLabel = null;
+  const mode = view.groups?.find((group) => group.id === "mode");
+  if (mode !== undefined) {
+    mode.current = null;
+    mode.currentLabel = null;
+    mode.currentSource = "null";
+  }
+  return view;
+}
+
 /** ZCode selection 目录夹具：provider A 有 m1(high/low)/m2(low)；provider B 有 m3(medium)/m4(high/low) */
 function zcodeSelection(): SelectionView {
   return {
@@ -348,6 +360,45 @@ describe("SessionOptions：字段投影与可用性", () => {
     expect(options[0].availability).toBe("editable");
   });
 
+  it("C1：OpenCode 当前未知仍保留已证安全的一步相对动作，且不发明权限轴", () => {
+    const options = projectTerminalModeOptions(withUnknownMode(opencodeSingleAxis()));
+    expect(options.map((item) => item.key)).toEqual(["mode"]);
+    expect(options[0].current).toBeNull();
+    expect(options[0].availability).toBe("editable");
+    expect(options[0].control).toBe("step");
+  });
+
+  it("C1：Claude 当前未知不得盲步进包含完全信任的循环", () => {
+    const view = withUnknownMode(opencodeSingleAxis());
+    view.tool = "claude";
+    view.groups![0].tiers = [
+      { mode: "acceptEdits", label: "接受编辑", selectable: true },
+      { mode: "plan", label: "计划", selectable: true },
+      { mode: "bypass", label: "完全信任", selectable: true },
+      { mode: "default", label: "默认", selectable: true },
+    ];
+    const options = projectTerminalModeOptions(view);
+    expect(options).toHaveLength(1);
+    expect(options[0].current).toBeNull();
+    expect(options[0].availability).toBe("unavailable");
+    expect(options[0].choices).toEqual([]);
+  });
+
+  it("C1：Kimi 当前未知仍可从确定目标直达 /plan on，权限未知不随之放开", () => {
+    const view = withUnknownMode(kimiTwoAxis());
+    const options = projectTerminalModeOptions(view);
+    const mode = options.find((item) => item.key === "mode")!;
+    expect(mode.current).toBeNull();
+    expect(mode.availability).toBe("editable");
+    expect(mode.choices.map((choice) => choice.value)).toEqual(["default", "plan"]);
+
+    view.groups![1].current = null;
+    view.groups![1].currentLabel = null;
+    view.groups![1].currentSource = "null";
+    const permission = projectTerminalModeOptions(view).find((item) => item.key === "permission")!;
+    expect(permission.availability).toBe("unavailable");
+  });
+
   it("Kimi 权限字段使用工具自己的标签，不被通用档名覆盖", () => {
     const options = projectTerminalModeOptions(kimiTwoAxis());
     expect(options.map((item) => item.key)).toEqual(["mode", "permission"]);
@@ -429,7 +480,7 @@ describe("SessionOptions：字段投影与可用性", () => {
     expect(summary).not.toHaveTextContent("m2");
   });
 
-  it("ZCode 当前协作模式为兼容读值 edit → readOnly，且 edit 不作为可选目标", () => {
+  it("C2：ZCode 当前 edit 可显示并切到合法目标，但 edit 自身不可作为目标", () => {
     const selection = zcodeSelection();
     selection.mode = { effectiveMode: "edit" };
     const options = projectZcodeOptions(selection, {
@@ -438,9 +489,23 @@ describe("SessionOptions：字段投影与可用性", () => {
     });
     const collaboration = options.find((item) => item.key === ZCODE_OPTION_KEYS.collaboration)!;
     expect(collaboration.current).toBe("自动编辑");
-    expect(collaboration.availability).toBe("readOnly");
+    expect(collaboration.availability).toBe("editable");
     expect(collaboration.choices.map((choice) => choice.value)).not.toContain("edit");
-    expect(collaboration.reason).toBeTruthy();
+    expect(collaboration.choices.map((choice) => choice.value)).toEqual([
+      "plan",
+      "build",
+      "guarded",
+      "yolo",
+    ]);
+
+    const blocked = projectZcodeOptions(selection, {
+      selectionEnabled: true,
+      modeEnabled: false,
+      modeReason: "模式写入未证实",
+    });
+    expect(blocked.find((item) => item.key === ZCODE_OPTION_KEYS.collaboration)!.availability).toBe(
+      "unavailable"
+    );
   });
 
   it("工具不支持模式切换 → 不产生任何字段（不占工具带）", () => {
@@ -1246,6 +1311,147 @@ describe("SessionOptions：终端适配器", () => {
     );
     expect(body.target).toBe("default");
     expect(body.group).toBe("mode");
+  });
+
+  it("C1：OpenCode 未知档只发一次相对动作，并以有界回读的实际档结算", async () => {
+    const view = withUnknownMode(opencodeSingleAxis());
+    let switched = false;
+    let switchCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          switched = true;
+          return json({ status: "key_sent", verified: false });
+        }
+        if (url.includes("/session-mode")) {
+          if (!switched) return json(view);
+          const observed = opencodeSingleAxis();
+          observed.current = "plan";
+          observed.currentLabel = "计划";
+          observed.groups![0].current = "plan";
+          observed.groups![0].currentLabel = "计划";
+          observed.groups![0].currentSource = "screen";
+          return json(observed);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    fireEvent.click(await screen.findByTestId("session-option-step-mode"));
+
+    await waitFor(() => expect(switchCalls).toBe(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划")
+    );
+    expect(screen.getByTestId("session-options-summary")).not.toHaveTextContent("结果未知");
+    expect(switchCalls).toBe(1);
+  });
+
+  it("C1：已知档相对动作回读仍是原档时不得虚报已生效", async () => {
+    const view = opencodeSingleAxis();
+    let switchCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          return json({ status: "key_sent", verified: false });
+        }
+        if (url.includes("/session-mode")) return json(view);
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
+
+    await waitFor(() => expect(switchCalls).toBe(1));
+    await waitFor(() =>
+      expect(
+        sheet
+          .querySelector('[data-option-key="mode"] [data-field-state]')
+          ?.getAttribute("data-field-state")
+      ).toBe("unknown")
+    );
+    expect(switchCalls).toBe(1);
+  });
+
+  it("C1：Kimi 未知档保留 /plan on 直达，一次写入后按实际目标回读", async () => {
+    const view = withUnknownMode(kimiTwoAxis());
+    let switched = false;
+    const switchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          switched = true;
+          return json({ status: "key_sent", verified: false });
+        }
+        if (url.includes("/session-mode")) {
+          if (!switched) return json(view);
+          const observed = kimiTwoAxis();
+          observed.current = "plan";
+          observed.currentLabel = "计划";
+          observed.groups![0].current = "plan";
+          observed.groups![0].currentLabel = "计划";
+          observed.groups![0].currentSource = "screen";
+          return json(observed);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "kimi" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "plan" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    await waitFor(() => expect(switchBodies).toHaveLength(1));
+    expect(switchBodies[0]).toMatchObject({ group: "mode", target: "plan" });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划")
+    );
+    expect(switchBodies).toHaveLength(1);
+  });
+
+  it("C1：Claude 未知档不渲染步进写入口，打开面板零写", async () => {
+    const view = withUnknownMode(opencodeSingleAxis());
+    view.tool = "claude";
+    view.groups![0].tiers = [
+      { mode: "acceptEdits", label: "接受编辑", selectable: true },
+      { mode: "plan", label: "计划", selectable: true },
+      { mode: "bypass", label: "完全信任", selectable: true },
+      { mode: "default", label: "默认", selectable: true },
+    ];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) {
+        throw new Error("Claude unknown current must not write");
+      }
+      if (url.includes("/session-mode")) return json(view);
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-option-unavailable-mode")).toBeVisible();
+    expect(within(sheet).queryByTestId("session-option-step-mode")).toBeNull();
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/switch"))).toBe(false);
   });
 
   it("UI-3：只读载荷仍由同一 Sheet 呈现（只读值不占常驻空间，未知不屏蔽其他字段）", async () => {

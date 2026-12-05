@@ -10,7 +10,7 @@
 // - `useCodexThread().turnActivity` 是生产接入口；本组件不再只供 Gallery。真实宿主
 //   不存在时只证明投影/组件契约，不宣称真机验收。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, FoldVertical, UnfoldVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { CopyButton } from "./CopyableTextBlock";
 import type { ProjectedCommandExecution } from "./codexIpcApi";
@@ -40,7 +40,7 @@ export function CommandExecutionCard({
   return (
     <div
       data-testid={`codex-command-${messageId}`}
-      className="mt-1 max-w-full rounded-lg border border-[var(--cb)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--tx)]"
+      className="mt-1 max-w-full rounded-lg border border-[var(--cb)] bg-[var(--cd)] px-3 py-2 text-sm text-[var(--tx)]"
     >
       {execution.command !== null && (
         <div>
@@ -233,10 +233,10 @@ export default function TurnActivityGroup<
     if (segmentRows.length === 0) return;
     setOpenState((prev) => {
       const base = prev.sessionId === sessionId ? prev : emptyOpenState(sessionId);
-      const allOpen = segmentRows.every((row) => base.segments.has(row.key));
+      const allCollapsed = segmentRows.every((row) => !base.segments.has(row.key));
       const segments = new Set(base.segments);
-      if (allOpen) segments.clear();
-      else for (const row of segmentRows) segments.add(row.key);
+      if (allCollapsed) for (const row of segmentRows) segments.add(row.key);
+      else segments.clear();
       return { ...base, segments };
     });
   }, [batchToggleSignal, segmentRows, sessionId]);
@@ -249,8 +249,8 @@ export default function TurnActivityGroup<
     onBatchStateChange({ available, allCollapsed });
   }, [onBatchStateChange, segmentRows, current.segments]);
 
-  const allSegmentsOpen =
-    segmentRows.length > 0 && segmentRows.every((row) => current.segments.has(row.key));
+  const allSegmentsCollapsed =
+    segmentRows.length > 0 && segmentRows.every((row) => !current.segments.has(row.key));
 
   const defaultEntryOpen = (message: M): boolean => message.collapsed === false;
 
@@ -280,9 +280,9 @@ export default function TurnActivityGroup<
   const toggleAllSegments = () => {
     setOpenState((prev) => {
       const base = prev.sessionId === sessionId ? prev : emptyOpenState(sessionId);
-      const allOpen =
-        segmentRows.length > 0 && segmentRows.every((row) => base.segments.has(row.key));
-      if (allOpen) return { ...base, segments: new Set() };
+      const allCollapsed =
+        segmentRows.length > 0 && segmentRows.every((row) => !base.segments.has(row.key));
+      if (!allCollapsed) return { ...base, segments: new Set() };
       const segments = new Set(base.segments);
       for (const row of segmentRows) segments.add(row.key);
       return { ...base, segments };
@@ -347,7 +347,7 @@ export default function TurnActivityGroup<
           data-testid={toggleTestId}
           aria-expanded={open}
           onClick={() => toggleEntry(entryKey, message)}
-          className="fold-toggle text-xs"
+          className="fold-toggle text-sm"
         >
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className="truncate">{collapsedLabel(message)}</span>
@@ -364,12 +364,18 @@ export default function TurnActivityGroup<
           <button
             type="button"
             data-testid="turn-activity-batch"
+            aria-label={
+              allSegmentsCollapsed
+                ? t("mobile.turnActivity.expandAll")
+                : t("mobile.turnActivity.collapseAll")
+            }
             onClick={toggleAllSegments}
-            className="fold-focus rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--tx)]"
+            className="fold-focus inline-flex items-center gap-1 rounded-full bg-[var(--cb)] px-3 py-1 text-xs text-[var(--tx)]"
           >
-            {allSegmentsOpen
-              ? t("mobile.turnActivity.collapseAll")
-              : t("mobile.turnActivity.expandAll")}
+            {allSegmentsCollapsed ? <UnfoldVertical size={13} /> : <FoldVertical size={13} />}
+            {allSegmentsCollapsed
+              ? t("mobile.turnActivity.expandAll")
+              : t("mobile.turnActivity.collapseAll")}
           </button>
         </div>
       )}
@@ -444,7 +450,7 @@ export default function TurnActivityGroup<
                 data-testid={`turn-activity-segment-toggle-${row.turnId}-${row.segmentIndex}`}
                 aria-expanded={open}
                 onClick={() => toggleSegment(row.key)}
-                className="fold-focus flex w-full items-center gap-1.5 rounded-xl border border-dashed border-[var(--cb)] bg-[var(--cbg)]/60 px-2 py-1.5 text-left text-xs text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
+                className="fold-focus flex w-full items-center gap-1.5 rounded-xl border border-dashed border-[var(--cb)] bg-[var(--cbg)]/60 px-2 py-1.5 text-left text-sm text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
               >
                 {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className="min-w-0 flex-1 truncate">{segmentSummary(row)}</span>

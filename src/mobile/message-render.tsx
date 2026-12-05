@@ -935,6 +935,19 @@ export function useMessageRenderers({
     (m: SessionMessage, messageId?: string) => {
       switch (m.kind) {
         case "assistant":
+          return (
+            <div className="w-full" data-testid={`assistant-message-${m.seq}`}>
+              <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>
+              {m.content !== "" && (
+                <div
+                  data-testid={`assistant-message-copy-${m.seq}`}
+                  className="mt-1 flex justify-end"
+                >
+                  <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copy")} />
+                </div>
+              )}
+            </div>
+          );
         case "user":
           // md-body：markdown 排版层（Bug 5——preflight 拍平标题/列表的修复锚点）
           return <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>;
@@ -1038,7 +1051,7 @@ export function useMessageRenderers({
           const argsView = rawArgs !== null ? formatToolArgs(rawArgs) : null;
           return (
             <div className="space-y-1">
-              <p className="text-xs font-medium text-[var(--tx)]">
+              <p className="text-sm font-medium text-[var(--tx)]">
                 {m.toolName
                   ? i18n.t("mobile.msgRender.toolCall", { name: m.toolName })
                   : i18n.t("mobile.msgRender.toolCallGeneric")}
@@ -1047,7 +1060,7 @@ export function useMessageRenderers({
                 <div
                   data-testid={`tool-args-${m.seq}`}
                   data-format={argsView.format}
-                  className="rounded-lg bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
+                  className="rounded-lg bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
@@ -1060,7 +1073,7 @@ export function useMessageRenderers({
                     />
                   </div>
                   {/* 长值局部换行（不撑宽会话）；JSON 由 formatToolArgs 两空格缩进。 */}
-                  <pre className="max-h-[40dvh] overflow-y-auto font-mono break-words whitespace-pre-wrap">
+                  <pre className="max-h-[40dvh] overflow-y-auto font-mono text-sm break-words whitespace-pre-wrap">
                     {argsView.display}
                   </pre>
                 </div>
@@ -1068,7 +1081,7 @@ export function useMessageRenderers({
               {planBody !== null && rawArgs !== null && (
                 <div
                   data-testid={`tool-args-${m.seq}`}
-                  className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
+                  className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">

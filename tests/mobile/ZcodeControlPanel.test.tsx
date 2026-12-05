@@ -174,7 +174,7 @@ function pendingView(overrides: Partial<PendingView> = {}): PendingView {
     createdAt: 1760000000000,
     summary: null,
     toolName: "AskUserQuestion",
-    schemaInteraction: "ask_user_question",
+    schemaInteraction: "AskUserQuestion",
     sensitive: false,
     autoResolution: false,
     autoResolutionState: null,

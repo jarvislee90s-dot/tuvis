@@ -64,6 +64,7 @@ import { deriveZcodePrimaryAction } from "./zcode-primary-action";
 import ComposerPrimaryAction, { type PrimaryActionResult } from "./ComposerPrimaryAction";
 import {
   attachmentMarkup,
+  attachmentMime,
   isImageFile,
   newAttachmentId,
   type PendingAttachment,
@@ -73,6 +74,7 @@ import type {
   WorkspacePendingSend,
   WorkspaceSendBinding,
   WorkspaceSendError,
+  SendSlotClaimResult,
 } from "./workspace-state";
 import {
   ApiError,
@@ -455,11 +457,7 @@ export default function ZcodeControlPanel({
   const [heldQueueChanged, setHeldQueueChanged] = useState(false);
   const heldQueueKeepRef = useRef<HTMLButtonElement | null>(null);
   const [receipt, setReceipt] = useState<ActionReceipt | null>(null);
-  /** **C08**：会话选项 Apply 的整批结算态。非 null 时覆盖单次回执的展示——
-   *  面板不得在同一字段上同时显示「已生效」（原始回执）与「待核对」（Sheet）。 */
-  const [applySettledState, setApplySettledState] = useState<
-    "confirmed" | "accepted" | "unknown" | null
-  >(null);
+  /** Apply 逐字段状态由 SessionOptions Sheet 自持，不在输入区另建展示状态。 */
   /** **C08**：共享未决存储的订阅（remount/新入口都能看到同一把锁）。 */
   useSyncExternalStore(
     subscribeSessionOptionOperations,
@@ -799,9 +797,13 @@ export default function ZcodeControlPanel({
           // C07：确证拒绝 / 确证零写才解锁。`send_failed` 在本账本里即「确证未写出」，
           // 但 `write_unknown` / `written_unconfirmed` 与 `unknown` 同属「可能已写出」——
           // 绝不当成零写放行重投。`noop` 不在此列（未证明零写），保持锁。
-          const zeroWrite = ["stale_generation", "no_session", "payload_too_large"].includes(
-            receipt.reasonCode ?? ""
-          );
+          const zeroWrite = [
+            "stale_generation",
+            "no_session",
+            "payload_too_large",
+            "offline",
+            "not_ready",
+          ].includes(receipt.reasonCode ?? "");
           if (zeroWrite && (receipt.state === "rejected" || receipt.state === "send_failed")) {
             finishRejected();
             return;
@@ -877,7 +879,9 @@ export default function ZcodeControlPanel({
   /** **C-5**：持久发送槽失败原因（存储不可用/配额/其它）——说明「为什么没发」。 */
   const [sendSlotError, setSendSlotError] = useState<WorkspaceSendError | null>(null);
   /** **C-5**：另一次动作占用写权（同目标未决原动作/另一标签在写/视图过期）。 */
-  const [sendSlotBlocked, setSendSlotBlocked] = useState(false);
+  const [sendSlotBlocked, setSendSlotBlocked] = useState<
+    Exclude<SendSlotClaimResult, { kind: "ok" | "rejected" }>["kind"] | null
+  >(null);
   /**
    * 插队确认弹框：打开时**一次性绑定**队列项与目标回合（`executionId` = 打开时唯一的
    * primaryTurn）。确认只认这同一个执行 ID——绝不在确认时重新挑「当前唯一 primaryTurn」，
@@ -1107,10 +1111,8 @@ export default function ZcodeControlPanel({
       if (inFlightRef.current) throw new Error("zcode_action_busy");
       inFlightRef.current = true;
       // 新提交开始即清旧回执（C2）：上一次的「已受理」绝不得贴到在途/失败/未知的
-      // 新动作上——accepted 越级正是本面板要防的失真。非 Apply 动作同时清整批
-      // 结算态，避免旧 Apply 的「待核对」长期盖住新回执。
-      if (options?.owner === undefined) setApplySettledState(null);
-      setReceipt(null);
+      // 新动作上——accepted 越级正是本面板要防的失真。配置 Apply 不占发送回执区。
+      if (options?.owner === undefined) setReceipt(null);
       try {
         const next = await submit(action, {
           owner: options?.owner,
@@ -1119,7 +1121,7 @@ export default function ZcodeControlPanel({
           actionId: options?.actionId,
           deadlineAt: options?.deadlineAt,
         });
-        setReceipt(next);
+        if (options?.owner === undefined) setReceipt(next);
         return next;
       } finally {
         inFlightRef.current = false;
@@ -1340,6 +1342,7 @@ export default function ZcodeControlPanel({
         {
           id,
           name: file.name || (isImage ? file.name : "file"),
+          mime: attachmentMime(file),
           isImage,
           status: "uploading",
           zcodeOwner: owner,
@@ -1486,8 +1489,8 @@ export default function ZcodeControlPanel({
       setLocalQueueError(null);
       return "blocked";
     }
-    // pending_original / slot_busy / stale_view：写手已被另一次动作占用。
-    setSendSlotBlocked(true);
+    // 三种原因分别呈现；只有原动作待核对提供原动作只读查询。
+    setSendSlotBlocked(claim.kind);
     setLocalQueueBusy(false);
     return "blocked";
   };
@@ -1516,7 +1519,7 @@ export default function ZcodeControlPanel({
     const submittedVersion = versionedDraft?.version;
     const pairingEpoch = currentPairingEpoch();
     setSendSlotError(null);
-    setSendSlotBlocked(false);
+    setSendSlotBlocked(null);
     const sendOwner = uploadOwnerRef.current;
     const sendSequence = heldQueueSequenceRef.current;
     const sendSnapshot = heldQueueSnapshotRef.current;
@@ -1770,7 +1773,7 @@ export default function ZcodeControlPanel({
       createdAt: Date.now(),
     };
     setSendSlotError(null);
-    setSendSlotBlocked(false);
+    setSendSlotBlocked(null);
     const dispatch = () => dispatchEnqueue();
     const dispatchEnqueue = () => {
       // **T05 第十修 / 入队主机复核**：认领是异步的，期间主机确认可能失效
@@ -2767,7 +2770,7 @@ export default function ZcodeControlPanel({
     /** 真正 POST 过的字段（逐字段；未发出的字段绝不算未决）。 */
     const attemptedKeys = new Set<string>();
     const hostBinding = { expectedHostId: applyHost, required: applyHostRequired };
-    setApplySettledState(null);
+    // Apply 状态由 Sheet 清理。
     try {
       const outcomes = await runOwnedZcodeApply(
         changes,
@@ -2776,13 +2779,6 @@ export default function ZcodeControlPanel({
         attemptedKeys,
         hostBinding
       );
-      if (attempted.current) {
-        // 面板状态必须与 Sheet 的逐字段结论一致：任一字段 unknown/accepted/failed
-        // 时面板不得仍显示「已生效」（同一字段不能同时「已生效」和「待核对」）。
-        setApplySettledState(settledApplyState(outcomes));
-      } else {
-        setApplySettledState(null);
-      }
       // 未决集合只收「真正发过且未确认」的字段；写入共享存储（remount/新入口可见，
       // 且按原实例分键——旧代未决不被新 Apply 覆盖）。
       const unresolved: Record<string, string> = {};
@@ -3173,9 +3169,8 @@ export default function ZcodeControlPanel({
     return outcomes;
   };
 
-  /** 回执状态行：Apply 有整批结论或存在未决原动作时以它为准（与 Sheet 一致）。 */
-  const statusState =
-    applySettledState ?? (zcodePending !== null ? ("unknown" as const) : (receipt?.state ?? null));
+  /** 输入区只显示发送回执；配置 Apply/待核对状态留在唯一 SessionOptions Sheet。 */
+  const statusState = receipt?.state ?? null;
 
   /** UI-3：输入区上方共享状态区。官方入口只在真实存在时占位；整批回执/待核对
    *  与既有一致——未知优先，同文本跨来源只呈现一次。 */
@@ -3232,15 +3227,7 @@ export default function ZcodeControlPanel({
           {zcodeReasonText(displayReason)}
         </p>
       )}
-      {staleZcodePending && (
-        <p
-          data-testid="zcode-stale-pending"
-          role="status"
-          className="mb-2 text-xs text-amber-700 dark:text-amber-400"
-        >
-          {i18n.t("mobile.sessionOptions.stalePending")}
-        </p>
-      )}
+      {/* 配置待核对只在 SessionOptions Sheet 内呈现，不在输入区重复闪现。 */}
       {/* T8 冲突态「断开并抢回」：只在 conflict 出现。确认文案常驻按钮旁（点击即
           执行一次），busy 禁用；仍 conflict 只提示先关官方页面，失败显示冻结码原因。 */}
       {connection?.state === "conflict" && (
@@ -3788,13 +3775,20 @@ export default function ZcodeControlPanel({
           )}
         </p>
       )}
-      {sendSlotBlocked && (
+      {sendSlotBlocked !== null && (
         <p
           role="status"
           data-testid="zcode-send-slot-busy"
+          data-block-reason={sendSlotBlocked}
           className="mb-2 text-xs text-[var(--mut)]"
         >
-          {i18n.t("mobile.zcodeControl.sendSlotBusy")}
+          {i18n.t(
+            sendSlotBlocked === "pending_original"
+              ? "mobile.zcodeControl.sendSlotPendingOriginal"
+              : sendSlotBlocked === "stale_view"
+                ? "mobile.zcodeControl.sendSlotStaleView"
+                : "mobile.zcodeControl.sendSlotBusy"
+          )}
         </p>
       )}
       {((pendingSend?.pairingEpoch === pairingEpoch && pendingSend.phase === "unknown") ||
@@ -3896,12 +3890,14 @@ export default function ZcodeControlPanel({
           options={zcodeOptionProjection}
           busy={submitting}
           onApply={applyZcodeOptions}
-          requiresRecheck={zcodePending !== null}
+          requiresRecheck={zcodePending !== null || staleZcodePending}
           onRecheck={async () => {
             // **C08 显式核对：只 GET，绑定原未决快照（共享存储，跨重挂）。**
             // 原宿主/桥代际/revision 下限/逐字段目标都必须成立；新代/旧值不清。
             const pending = zcodePending;
             if (pending === null) {
+              // 旧主机/旧代际孤儿不得借当前目标清除；只允许原目标的只读核对。
+              if (staleZcodePending) return false;
               // 没有未决原动作：普通权威读落地即可。
               const fresh = await refresh();
               return fresh !== null && fresh.ready;
@@ -3956,7 +3952,7 @@ export default function ZcodeControlPanel({
               return false;
             }
             // 核对已闭合：面板的整批未决状态同步撤下（Sheet 由 Slot 自行清空）。
-            setApplySettledState(null);
+            // Apply 状态由 Sheet 清理。
             return true;
           }}
           optionsForDraft={(draft) =>

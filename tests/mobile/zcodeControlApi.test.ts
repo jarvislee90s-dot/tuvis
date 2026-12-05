@@ -152,7 +152,7 @@ const goldenSession: SessionView = {
       createdAt: 1730000000000,
       summary: "合成卡片",
       toolName: "AskUserQuestion",
-      schemaInteraction: "ask_user_question",
+      schemaInteraction: "AskUserQuestion",
       sensitive: false,
       autoResolution: true,
       autoResolutionState: "snoozed",

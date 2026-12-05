@@ -7,7 +7,14 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronRight } from "lucide-react";
+import {
+  ArrowDownToLine,
+  ArrowUpToLine,
+  ChevronDown,
+  ChevronRight,
+  FoldVertical,
+  UnfoldVertical,
+} from "lucide-react";
 import i18n from "@/i18n";
 import {
   ApiError,
@@ -260,6 +267,7 @@ export default function ArchiveDetail({
   const collapsedCount = toggleableEntries.filter(({ key, message }) =>
     isCollapsed(key, message)
   ).length;
+  const allCollapsed = toggleableEntries.length > 0 && collapsedCount === toggleableEntries.length;
 
   const expandAll = useCallback(() => {
     setExpandedOverride((prev) => {
@@ -425,24 +433,18 @@ export default function ArchiveDetail({
           className="mt-2 flex shrink-0 items-center justify-between rounded-lg bg-[var(--cbg)] px-3 py-1.5 text-xs text-[var(--mut)]"
         >
           <span>{i18n.t("mobile.archive.foldedCount", { count: collapsedCount })}</span>
-          <span className="flex gap-2">
-            <button
-              type="button"
-              data-testid="expand-all"
-              className="underline"
-              onClick={expandAll}
-            >
-              {i18n.t("mobile.archive.expandAll")}
-            </button>
-            <button
-              type="button"
-              data-testid="collapse-all"
-              className="underline"
-              onClick={collapseAll}
-            >
-              {i18n.t("mobile.archive.collapse")}
-            </button>
-          </span>
+          <button
+            type="button"
+            data-testid="archive-process-toggle"
+            aria-label={i18n.t(
+              allCollapsed ? "mobile.archive.expandAll" : "mobile.archive.collapse"
+            )}
+            title={i18n.t(allCollapsed ? "mobile.archive.expandAll" : "mobile.archive.collapse")}
+            onClick={allCollapsed ? expandAll : collapseAll}
+            className="fold-focus inline-flex shrink-0 items-center gap-1 underline"
+          >
+            {allCollapsed ? <UnfoldVertical size={14} /> : <FoldVertical size={14} />}
+          </button>
         </div>
       )}
 
@@ -511,7 +513,7 @@ export default function ArchiveDetail({
                         data-testid={`msg-${m.seq}-toggle`}
                         aria-expanded={!collapsed}
                         onClick={() => toggleCollapsed(key, m)}
-                        className="fold-toggle text-xs"
+                        className="fold-toggle text-sm"
                       >
                         {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <span className="truncate">{collapsedLabel(m)}</span>

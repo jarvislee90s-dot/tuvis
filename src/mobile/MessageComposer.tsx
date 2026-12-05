@@ -101,6 +101,7 @@ import { ChannelBwNote } from "./FilePanel";
 import { currentPairingEpoch, isPairingEpochCurrent, subscribePairingEpoch } from "./pairing-epoch";
 import {
   attachmentMarkup,
+  attachmentMime,
   isImageFile,
   newAttachmentId,
   type PendingAttachment,
@@ -2751,6 +2752,7 @@ export default function MessageComposer({
           {
             id,
             name: f.name || (isImage ? i18n.t("mobile.composer.pastedImageName") : "file"),
+            mime: attachmentMime(f),
             isImage,
             status: "uploading",
           },

@@ -521,10 +521,8 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     expect(within(sheet).getByTestId("session-options-status")).not.toHaveTextContent(
       i18n.t("mobile.sessionOptions.writeConfirmed")
     );
-    // 面板与 Sheet 同步：不得显示「已生效」。
-    const panelStatus = await screen.findByTestId("zcode-action-status");
-    expect(panelStatus).toHaveAttribute("data-action-state", "unknown");
-    expect(panelStatus).not.toHaveTextContent(i18n.t("mobile.zcodeControl.statusConfirmed"));
+    // W7：配置 Apply 状态只在 Sheet，不在输入区再挂一份「已生效/待核对」。
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     expect(posts).toHaveLength(2);
   });
 
@@ -700,12 +698,7 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     await waitFor(() => expect(reads).toBeGreaterThanOrEqual(4));
     await within(sheet).findByTestId("session-options-status");
     expect(fieldState(sheet, "zcode.collaboration")).toBe("unknown");
-    await waitFor(() =>
-      expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
-        "data-action-state",
-        "unknown"
-      )
-    );
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     await waitFor(() =>
       expect(isSessionOptionOperationBusy(SID, ZCODE_OPERATION_CHANNEL)).toBe(false)
     );
@@ -717,10 +710,7 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     await act(async () => {});
     expect(within(sheet).getByTestId("session-options-recheck")).toBeInTheDocument();
     expect(fieldState(sheet, "zcode.collaboration")).toBe("unknown");
-    expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
-      "data-action-state",
-      "unknown"
-    );
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     expect(posts).toHaveLength(2);
 
     // 目标命中：核对读到 mode=plan → 解锁；核对过程零新增 POST。
@@ -728,10 +718,7 @@ describe("C08：真实 Sheet 同时修改模型与模式", () => {
     await waitFor(() => expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled());
     fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
     await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
-    expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
-      "data-action-state",
-      "confirmed"
-    );
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     expect(posts).toHaveLength(2);
   });
 
@@ -1151,9 +1138,7 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     await waitFor(() =>
       expect(posts.filter((action) => action.kind === "selection")).toHaveLength(1)
     );
-    const actionStatus = await screen.findByTestId("zcode-action-status");
-    await waitFor(() => expect(actionStatus).toHaveAttribute("data-action-state", "confirmed"));
-    expect(actionStatus).toHaveTextContent(i18n.t("mobile.zcodeControl.statusConfirmed"));
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     // 写后回读仍在途：队列面保持已知。
     await waitFor(() => expect(sessionGetCount).toBeGreaterThanOrEqual(3));
     expect(screen.getByTestId("zcode-queue")).toBeVisible();
@@ -1168,11 +1153,8 @@ describe("C08：真实 selection POST 以写前权威回读的新模型为基线
     // 因此这里断言队列根节点消失且不冒充空队列，而不是把未知塞进设置面。
     await waitFor(() => expect(screen.queryByTestId("zcode-queue")).toBeNull());
     expect(screen.queryByText(/空队列/)).toBeNull();
-    // 设置面：动作回执仍是 confirmed，不被队列未知清掉/降格。
-    expect(screen.getByTestId("zcode-action-status")).toHaveAttribute(
-      "data-action-state",
-      "confirmed"
-    );
+    // W7：配置回执只在 Sheet，不被队列未知清掉/降格，也不重复挂到输入区。
+    expect(screen.queryByTestId("zcode-action-status")).toBeNull();
     // 选项槽的回读结论同样必须是已生效：队列未知不是设置回读失败。
     const sheetStatus = within(sheet).getByTestId("session-options-status");
     expect(sheetStatus).toHaveTextContent(i18n.t("mobile.sessionOptions.writeConfirmed"));

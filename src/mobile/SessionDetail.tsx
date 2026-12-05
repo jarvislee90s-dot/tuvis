@@ -44,8 +44,8 @@ import ApproveCard from "./ApproveCard";
 import PlanFeedbackBar from "./PlanFeedbackBar";
 import { collapsedLabel, isProcessFoldable, stableMessageKeys } from "./message-fold";
 import TurnActivityGroup, { CommandExecutionCard } from "./TurnActivityGroup";
+import { CopyButton } from "./CopyableTextBlock";
 import { useMessageRenderers } from "./message-render";
-import ModeBar, { type ModeBarReceipt } from "./ModeBar";
 import SubagentChips from "./SubagentChips";
 import SubagentDetail from "./SubagentDetail";
 import SubagentList from "./SubagentList";
@@ -115,7 +115,6 @@ import {
 } from "./artifact-links";
 import { boundedCodexHistoryWindow } from "./codex-history";
 import BookmarkBar from "./BookmarkBar";
-import InputStatusArea, { type InputStatusEntry } from "./input-status";
 import FilePanel, { type FilePanelEntry } from "./FilePanel";
 import FilePreview from "./FilePreview";
 import MessageComposer, { type ComposerDraftRequest } from "./MessageComposer";
@@ -849,169 +848,10 @@ export default function SessionDetail({
     // 换会话即失效（等新 composer 的 send-info 重报；undefined = 不猜）
     setCodexSendGate(undefined);
   }, [session.id]);
-  // F09（修复轮 1）：会话选项工具带状态（可用性 + 最近一次非操作性提示），按
-  // sessionId 归属、换会话回默认。**初始 available=false**：先渲染旧 ModeBar，
-  // 只有工具带明确上报 true（且已证明能直接选目标档）才隐藏——覆盖 composer
-  // 因 send-info 失败不挂载工具带、或工具带首次 GET 挂起的情况，不留双空窗。
-  // notice 保留最近一次失败/未知/已提交待核对，手机收起 Sheet 后仍在 status-row 可见。
-  const [sessionOptionsReport, setSessionOptionsReport] = useState<{
-    sessionId: string;
-    available: boolean;
-    notice: string | null;
-  }>(() => ({ sessionId: session.id, available: false, notice: null }));
-  const currentSessionOptionsReport =
-    sessionOptionsReport.sessionId === session.id
-      ? sessionOptionsReport
-      : { sessionId: session.id, available: false, notice: null };
-  const sessionOptionsAvailable = currentSessionOptionsReport.available;
-  const sessionOptionsNotice = currentSessionOptionsReport.notice;
-  const handleSessionOptionsAvailabilityChange = useCallback(
-    (available: boolean) =>
-      setSessionOptionsReport((previous) => {
-        // 同会话同值不造新对象（避免仅因上报时机多一次整页重渲染）
-        if (previous.sessionId === session.id && previous.available === available) {
-          return previous;
-        }
-        return {
-          sessionId: session.id,
-          available,
-          notice: previous.sessionId === session.id ? previous.notice : null,
-        };
-      }),
-    [session.id]
-  );
-  const handleSessionOptionsNoticeChange = useCallback(
-    (notice: string | null) =>
-      setSessionOptionsReport((previous) => {
-        if (previous.sessionId === session.id && previous.notice === notice) {
-          return previous;
-        }
-        return {
-          sessionId: session.id,
-          available: previous.sessionId === session.id ? previous.available : false,
-          notice,
-        };
-      }),
-    [session.id]
-  );
-  // F09（修复轮 4）：旧 ModeBar 的最近一次切档回执/在途态，同样按 sessionId 归属
-  // 存会话级。ModeBar 被 composer 工具带接管而卸载后，POST 的迟到回执仍能落到
-  // status-row（纯文本、无操作入口）；换会话或新回执才更新。
-  const modeReportSessionRef = useRef(session.id);
-  const modeReportEpoch = useSyncExternalStore(
+  const sessionPairingEpoch = useSyncExternalStore(
     subscribePairingEpoch,
     currentPairingEpoch,
     currentPairingEpoch
-  );
-  useLayoutEffect(() => {
-    modeReportSessionRef.current = session.id;
-  }, [session.id]);
-  const [modeReceiptReport, setModeReceiptReport] = useState<{
-    sessionId: string;
-    identity: string;
-    epoch: number;
-    receipt: ModeBarReceipt | null;
-    busy: boolean;
-  }>(() => ({
-    sessionId: session.id,
-    identity,
-    epoch: modeReportEpoch,
-    receipt: null,
-    busy: false,
-  }));
-  /** 旧条成功回执 → 递增一次，通知已挂载的工具带重新 GET（写后读同步）。 */
-  const [modeSyncTick, setModeSyncTick] = useState(0);
-  /** 上一次回执身份（operationId 优先；旧载荷以 kind/text 兼容去重，StrictMode 双跑安全）。 */
-  const lastModeReceiptRef = useRef<{
-    identity: string;
-    kind: ModeBarReceipt["kind"];
-    text: string;
-    operationId?: number;
-  } | null>(null);
-  const currentModeReceiptReport =
-    modeReceiptReport.identity === identity && modeReceiptReport.epoch === modeReportEpoch
-      ? modeReceiptReport
-      : { sessionId: session.id, epoch: modeReportEpoch, receipt: null, busy: false };
-  const modeReceipt = currentModeReceiptReport.receipt;
-  const modeSwitchBusy = currentModeReceiptReport.busy;
-  const handleModeReceiptChange = useCallback(
-    (receipt: ModeBarReceipt | null) => {
-      // null 不清会话级回执（旧条卸载/开始新切换都不代表上一回执失效）
-      if (
-        receipt === null ||
-        currentIdentity.current !== identity ||
-        modeReportSessionRef.current !== session.id ||
-        !isPairingEpochCurrent(modeReportEpoch)
-      )
-        return;
-      const previousReceipt = lastModeReceiptRef.current;
-      const operationId = (receipt as ModeBarReceipt & { operationId?: number }).operationId;
-      const isNew =
-        previousReceipt === null ||
-        previousReceipt.identity !== identity ||
-        (operationId !== undefined
-          ? previousReceipt.operationId !== operationId
-          : previousReceipt.kind !== receipt.kind || previousReceipt.text !== receipt.text);
-      lastModeReceiptRef.current = {
-        identity,
-        kind: receipt.kind,
-        text: receipt.text,
-        operationId,
-      };
-      setModeReceiptReport((previous) => {
-        if (
-          previous.identity === identity &&
-          previous.epoch === modeReportEpoch &&
-          previous.receipt?.kind === receipt.kind &&
-          previous.receipt.text === receipt.text
-        ) {
-          return previous;
-        }
-        return {
-          sessionId: session.id,
-          identity,
-          epoch: modeReportEpoch,
-          receipt,
-          busy:
-            previous.identity === identity && previous.epoch === modeReportEpoch
-              ? previous.busy
-              : false,
-        };
-      });
-      // 修复轮 5：旧条成功切档后，已挂载的工具带必须重读权威值——否则摘要仍显示
-      // 旧权限/旧模式（写后读由会话级 tick 驱动，不新增第二套操作入口）。
-      if (isNew && receipt.kind === "ok") setModeSyncTick((tick) => tick + 1);
-    },
-    [session.id, modeReportEpoch, identity, currentIdentity]
-  );
-  const handleModeBusyChange = useCallback(
-    (busy: boolean) => {
-      if (
-        currentIdentity.current !== identity ||
-        modeReportSessionRef.current !== session.id ||
-        !isPairingEpochCurrent(modeReportEpoch)
-      )
-        return;
-      setModeReceiptReport((previous) => {
-        if (
-          previous.identity === identity &&
-          previous.epoch === modeReportEpoch &&
-          previous.busy === busy
-        )
-          return previous;
-        return {
-          sessionId: session.id,
-          identity,
-          epoch: modeReportEpoch,
-          receipt:
-            previous.identity === identity && previous.epoch === modeReportEpoch
-              ? previous.receipt
-              : null,
-          busy,
-        };
-      });
-    },
-    [session.id, modeReportEpoch, identity, currentIdentity]
   );
   // F8/R6：send-info 外部刷新信号——三类**后端真实状态变化**都推进此 tick，
   // composer 据此事件驱动重拉（不做时刻轮询、不引 Tauri channel）：
@@ -1705,6 +1545,16 @@ export default function SessionDetail({
   const beginReveal = useCallback((target: { seq?: number; messageId?: string }): number => {
     const token = revealTokenRef.current + 1;
     revealTokenRef.current = token;
+    if (target.messageId !== undefined) {
+      // 通用消息与原生 TurnActivityGroup 共用 reveal 起点：generic 的 messageId
+      // 就是 stableMessageKeys 键，先强制展开再等待正文节点；原生仍消费 revealTarget。
+      setExpandedOverride((previous) => {
+        if (previous.get(target.messageId as string) === false) return previous;
+        const next = new Map(previous);
+        next.set(target.messageId as string, false);
+        return next;
+      });
+    }
     setRevealTarget({ ...target, token });
     return token;
   }, []);
@@ -2620,14 +2470,8 @@ export default function SessionDetail({
     },
     onArtifactReference: handleArtifactReference,
   });
-  /** T09：通用正文的稳定消息身份（与反查合成 projection 使用同一映射）。
-   *  assistant/user 正文走 Markdown 渲染并携带该身份；其他 kind 保持既有正文。 */
-  const renderGenericBody = (m: SessionMessage, messageId: string) =>
-    m.kind === "assistant" || m.kind === "user" ? (
-      <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>
-    ) : (
-      renderBody(m, messageId)
-    );
+  /** T09：通用正文与整条复制共用共享渲染器；稳定消息身份同时供反查和 Markdown 链接使用。 */
+  const renderGenericBody = (m: SessionMessage, messageId: string) => renderBody(m, messageId);
 
   const retry = useCallback(() => {
     setError(null);
@@ -3132,8 +2976,7 @@ export default function SessionDetail({
   // 挂载语义原样保留（只挪位置不改门）：
   // - ApproveCard：waiting ∨ 计划预期态（`approveMounted`，丁T1/T2 双门）；刷新
   //   靠 App 的 selected 同步（SSE/轮询），status 翻转即挂/卸，不重进页面；
-  // - QuestionCard：**非结束态**挂载（丁T1 放宽），可用性由卡内 available 自隐兜底；
-  // - ModeBar：常驻信息，不依赖 waiting 态。
+  // - QuestionCard：**非结束态**挂载（丁T1 放宽），可用性由卡内 available 自隐兜底。
   //
   // 组件钥匙防线（T1 活状态流）：三卡与 composer 同层且都按会话强制重挂
   // （M9R P3），key 必须互异（approve-/question-/mode-/composer- 前缀）——同 key
@@ -3150,418 +2993,363 @@ export default function SessionDetail({
       : null;
 
   const cardDock = (
-    <QuestionDock pendingKey={questionSheetKey} testId="card-dock" controlPrefix="question-sheet">
-      {/* T09/T10：Desktop 会话的**原生卡优先**——投影里已有原生 pending（命令/文件/
+    <>
+      {session.agentType === "codex" && !appForm && !codexProjectionActive && (
+        <p
+          data-testid="codex-cli-readonly-hint"
+          role="note"
+          className="mb-1 px-1 text-[11px] text-[var(--mut)]"
+        >
+          {i18n.t("mobile.codex.readOnlyQuestionHint")}
+        </p>
+      )}
+      <QuestionDock pendingKey={questionSheetKey} testId="card-dock" controlPrefix="question-sheet">
+        {/* T09/T10：Desktop 会话的**原生卡优先**——投影里已有原生 pending（命令/文件/
           权限/问答）时不再挂旧 TUI 屏读卡，避免同一事件两张卡（一张永远读不到
           终端选项）。终端会话（codexState === null）保持原 ApproveCard 行为。 */}
-      {approveMounted &&
-        !appForm &&
-        !(
-          codexState !== null &&
-          codexProjectionActive &&
-          (codexState.pending.length > 0 || (codexState.asyncQuestions?.length ?? 0) > 0)
-        ) &&
-        (planFeedbackActive ? null : (
-          <ApproveCard
-            key={`approve-${session.id}`}
-            session={session}
-            onPlanFeedbackReady={() => setPlanFeedbackActive(true)}
+        {approveMounted &&
+          !appForm &&
+          !(
+            codexState !== null &&
+            codexProjectionActive &&
+            (codexState.pending.length > 0 || (codexState.asyncQuestions?.length ?? 0) > 0)
+          ) &&
+          (planFeedbackActive ? null : (
+            <ApproveCard
+              key={`approve-${session.id}`}
+              session={session}
+              onPlanFeedbackReady={() => setPlanFeedbackActive(true)}
+            />
+          ))}
+        {planFeedbackActive && (
+          <PlanFeedbackBar
+            key={`plan-fb-${session.id}`}
+            sessionId={session.id}
+            onDismiss={() => setPlanFeedbackActive(false)}
           />
-        ))}
-      {planFeedbackActive && (
-        <PlanFeedbackBar
-          key={`plan-fb-${session.id}`}
-          sessionId={session.id}
-          onDismiss={() => setPlanFeedbackActive(false)}
-        />
-      )}
-      {/* 2026-10-20 复审 P2：Codex 控件**不跟随**旧 `isSummary`（idle/finished 时
+        )}
+        {/* 2026-10-20 复审 P2：Codex 控件**不跟随**旧 `isSummary`（idle/finished 时
           QuestionCard 的总结态隐藏条件）；能力、pending、屏障与队列按投影真实状态
           展示。QuestionCard 仍保持原总结态门（终端卡行为不变）。 */}
-      {codexState !== null ? (
-        <>
-          {/* R16：App 会话不再挂"总能力徽标"（逐操作工具栏已承担解释职责）；
+        {codexState !== null ? (
+          <>
+            {/* R16：App 会话不再挂"总能力徽标"（逐操作工具栏已承担解释职责）；
               CLI/兼容会话仍保留横幅（它承载 stale/探测骨架语义）。 */}
-          {!appForm ? (
-            <CodexAvailabilityBanner
-              key={`codex-banner-${session.id}`}
-              availability={codexState.availability}
-              stale={codexState.stale}
-              probeStatus={codexState.probeStatus}
-              sendAttemptable={codexSendGate}
-            />
-          ) : (
-            // R16：App 会话去掉"总能力徽标"，但**stale（断链/换代）必须如实显示**。
-            codexState.stale && (
-              <p
-                data-testid="codex-stale-note"
-                className="text-xs text-amber-700 dark:text-amber-400"
+            {!appForm ? (
+              <CodexAvailabilityBanner
+                key={`codex-banner-${session.id}`}
+                availability={codexState.availability}
+                stale={codexState.stale}
+                probeStatus={codexState.probeStatus}
+                sendAttemptable={codexSendGate}
+              />
+            ) : (
+              // R16：App 会话去掉"总能力徽标"，但**stale（断链/换代）必须如实显示**。
+              codexState.stale && (
+                <p
+                  data-testid="codex-stale-note"
+                  className="text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.codex.staleBanner")}
+                </p>
+              )
+            )}
+            {appForm && adaptHintVisible && (
+              <div
+                data-testid="codex-adapt-hint-inline"
+                className="rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--mut)]"
               >
-                {i18n.t("mobile.codex.staleBanner")}
-              </p>
-            )
-          )}
-          {appForm && adaptHintVisible && (
-            <div
-              data-testid="codex-adapt-hint-inline"
-              className="rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--mut)]"
-            >
-              <p>{i18n.t("mobile.codex.adapt.hint")}</p>
-              <button
-                type="button"
-                data-testid="codex-adapt-hint-dismiss"
-                onClick={dismissAdaptHint}
-                className="mt-1 underline"
-              >
-                {i18n.t("mobile.codex.adapt.hintOk")}
-              </button>
-            </div>
-          )}
-          <CodexOperationToolbar
-            key={`codex-ops-${session.id}`}
-            operations={codexDisplay.operations}
-            reconnecting={codexDisplay.reconnecting}
-            identityPending={codexDisplay.identityPending}
-            onOpenDetails={() => setCodexAdaptOpen(true)}
-          />
-          {codexAdaptOpen && (
-            <CodexAdaptSheet
-              key={`codex-adapt-${session.id}`}
-              sessionId={session.id}
-              open={codexAdaptOpen}
-              onClose={() => setCodexAdaptOpen(false)}
-              // R07：能力表消费**页面同版**事实（含展示缓存补过的 support），
-              // 不读独立 GET 的旧快照。
-              effectiveOperations={codexDisplay.operations}
-            />
-          )}
-          {/* 2026-10-28 用户裁决：只展示当前有效交互卡——当前可答组，或本机
-              已发出过动作的待核对组；已答/无锚 unknown 不再有历史入口。 */}
-          {codexProjectionActive && (
-            <div
-              data-testid="codex-question-dock-cards"
-              data-question-sheet-branch
-              className="contents"
-            >
-              {/* 2026-11-04：已收纳组恢复入口——收纳只隐藏本机展示，误点可撤销。 */}
-              {inbox.archivedGroups.length > 0 && (
+                <p>{i18n.t("mobile.codex.adapt.hint")}</p>
                 <button
                   type="button"
-                  data-testid="codex-archived-groups"
-                  onClick={() => {
-                    for (const group of inbox.archivedGroups) {
-                      const first = group.members[0];
-                      if (!first) continue;
-                      window.sessionStorage.removeItem(
-                        `codex:group-archived:${session.id}:${first.sourceTurnId}:${first.sourceItemId}`
-                      );
-                    }
-                    setQueueTick((tick) => tick + 1);
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
+                  data-testid="codex-adapt-hint-dismiss"
+                  onClick={dismissAdaptHint}
+                  className="mt-1 underline"
                 >
-                  <span>
-                    {i18n.t("mobile.codex.async.archivedGroupsCount", {
-                      count: inbox.archivedGroups.length,
-                    })}
-                  </span>
-                  <span className="underline">{i18n.t("mobile.codex.async.restoreGroup")}</span>
+                  {i18n.t("mobile.codex.adapt.hintOk")}
                 </button>
-              )}
-              {pendingForDock.map((p) => {
-                const marker = pendingCollapseKey(p.requestKey, p.contextToken);
-                const collapsed = pendingIsCollapsed(p.requestKey, p.contextToken);
-                return (
-                  <div
-                    key={`codex-pending-${session.id}-${p.requestKey}`}
-                    ref={(el) => {
-                      if (el && justExpandedMarker.current === marker) {
-                        justExpandedMarker.current = null;
-                        el.focus();
-                      }
-                    }}
-                    tabIndex={-1}
-                  >
-                    <div hidden={collapsed}>
-                      <PendingRequestCard
-                        sessionId={session.id}
-                        request={p}
-                        writeLocked={codexState.stale}
-                        onLocalSkip={
-                          p.kind === "user_input"
-                            ? () => pendingSkip(p.requestKey, p.contextToken)
-                            : undefined
-                        }
-                      />
-                    </div>
-                    {collapsed && (
-                      <button
-                        type="button"
-                        data-testid="codex-pending-local-restore"
-                        ref={(el) => {
-                          if (el && justCollapsedMarker.current === marker) {
-                            justCollapsedMarker.current = null;
-                            el.focus();
-                          }
-                        }}
-                        onClick={() => {
-                          justExpandedMarker.current = marker;
-                          pendingRestore(p.requestKey, p.contextToken);
-                        }}
-                        className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
-                      >
-                        <span>{i18n.t("mobile.codex.pending.localRestore")}</span>
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-              {/* T04（spec §3.2）：其余有效组收进**唯一**「另有 N 组」入口（不常驻 N 行）；
-                  展开后可切任意组；已答组不计数（inbox 已过滤）。组卡片仍全部挂载
-                  （hidden 控制），切组/收起/展开不卸载组件——草稿与在途状态不丢。 */}
-              {otherGroups.length > 0 && (
-                <div>
+              </div>
+            )}
+            <CodexOperationToolbar
+              key={`codex-ops-${session.id}`}
+              operations={codexDisplay.operations}
+              reconnecting={codexDisplay.reconnecting}
+              identityPending={codexDisplay.identityPending}
+              onOpenDetails={() => setCodexAdaptOpen(true)}
+            />
+            {codexAdaptOpen && (
+              <CodexAdaptSheet
+                key={`codex-adapt-${session.id}`}
+                sessionId={session.id}
+                open={codexAdaptOpen}
+                onClose={() => setCodexAdaptOpen(false)}
+                // R07：能力表消费**页面同版**事实（含展示缓存补过的 support），
+                // 不读独立 GET 的旧快照。
+                effectiveOperations={codexDisplay.operations}
+              />
+            )}
+            {/* 2026-10-28 用户裁决：只展示当前有效交互卡——当前可答组，或本机
+              已发出过动作的待核对组；已答/无锚 unknown 不再有历史入口。 */}
+            {codexProjectionActive && (
+              <div
+                data-testid="codex-question-dock-cards"
+                data-question-sheet-branch
+                className="contents"
+              >
+                {/* 2026-11-04：已收纳组恢复入口——收纳只隐藏本机展示，误点可撤销。 */}
+                {inbox.archivedGroups.length > 0 && (
                   <button
                     type="button"
-                    data-testid="codex-other-groups"
-                    aria-expanded={otherGroupsOpen}
-                    onClick={() => setOtherGroupsOpen((open) => !open)}
+                    data-testid="codex-archived-groups"
+                    onClick={() => {
+                      for (const group of inbox.archivedGroups) {
+                        const first = group.members[0];
+                        if (!first) continue;
+                        window.sessionStorage.removeItem(
+                          `codex:group-archived:${session.id}:${first.sourceTurnId}:${first.sourceItemId}`
+                        );
+                      }
+                      setQueueTick((tick) => tick + 1);
+                    }}
                     className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
                   >
                     <span>
-                      {i18n.t("mobile.codex.async.otherGroupsCount", {
-                        count: otherGroups.length,
+                      {i18n.t("mobile.codex.async.archivedGroupsCount", {
+                        count: inbox.archivedGroups.length,
                       })}
                     </span>
-                    <span className="underline">
-                      {i18n.t(
-                        otherGroupsOpen
-                          ? "mobile.codex.async.dismiss"
-                          : "mobile.codex.async.historyExpand"
-                      )}
-                    </span>
+                    <span className="underline">{i18n.t("mobile.codex.async.restoreGroup")}</span>
                   </button>
-                  {otherGroupsOpen &&
-                    otherGroups.map((group) => (
-                      <button
-                        key={`codex-group-item-${session.id}-${group.key}`}
-                        type="button"
-                        data-testid="codex-group-item"
-                        data-group-key={group.key}
-                        onClick={() => {
-                          setActiveGroupKey(group.key);
-                          setOtherGroupsOpen(false);
-                        }}
-                        className="mt-1 flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
-                      >
-                        <span>
-                          {group.live.length > 0
-                            ? i18n.t("mobile.codex.async.otherGroup", {
-                                count: group.live.length,
-                              })
-                            : i18n.t("mobile.codex.async.verifyGroup", {
-                                count: group.members.length,
-                              })}
-                        </span>
-                        <span className="underline">{i18n.t("mobile.codex.async.openGroup")}</span>
-                      </button>
-                    ))}
-                </div>
-              )}
-              {inbox.panelGroups.map((group) => {
-                // 单题 skip 入口资格（与草稿归属分开判定）：唯一 canonical descriptor
-                // 的统一决策事实（merged view）+ 来源完整 + 来源单题 + 成员单题 +
-                // 题体一致 + display 账未失效（descriptor 属 display 账）。
-                const startFact = qsDerived?.startFactFor(group.key, group.members) ?? null;
-                const skipEligible =
-                  qsDerived !== null &&
-                  !qsDerived.displayInvalid &&
-                  startFact !== null &&
-                  startFact.view.decision === "active" &&
-                  startFact.sourceComplete &&
-                  startFact.sourceQuestionCount === 1 &&
-                  group.members.length === 1;
-                return (
-                  <div
-                    key={`codex-group-panel-${session.id}-${group.key}`}
-                    data-testid={`codex-group-panel-${group.key}`}
-                    data-question-sheet-branch
-                    hidden={group.isArchived || group.key !== activeGroup?.key}
-                  >
-                    <AsyncQuestionGroupCard
-                      sessionId={session.id}
-                      questions={group.members}
-                      fontScale={fontScale}
-                      questionDisplayGroup={startFact?.view}
-                      onChanged={() => setQueueTick((tick) => tick + 1)}
-                      onArchive={() => {
-                        // 本机收纳：写 sessionStorage 标记 → inbox 重新计算即隐藏。
-                        // 不向桌面发送任何动作（契约）。桌面若有新回合，题目换代后
-                        // sourceTurnId/sourceItemId 变化 → 新 key → 卡自然重现。
-                        const first = group.members[0];
-                        if (!first) return;
-                        window.sessionStorage.setItem(
-                          `codex:group-archived:${session.id}:${first.sourceTurnId}:${first.sourceItemId}`,
-                          "1"
-                        );
-                        setQueueTick((tick) => tick + 1);
+                )}
+                {pendingForDock.map((p) => {
+                  const marker = pendingCollapseKey(p.requestKey, p.contextToken);
+                  const collapsed = pendingIsCollapsed(p.requestKey, p.contextToken);
+                  return (
+                    <div
+                      key={`codex-pending-${session.id}-${p.requestKey}`}
+                      ref={(el) => {
+                        if (el && justExpandedMarker.current === marker) {
+                          justExpandedMarker.current = null;
+                          el.focus();
+                        }
                       }}
-                    />
-                    {skipEligible && startFact !== null && (
-                      <QuestionSkipControls
-                        sessionId={session.id}
-                        view={startFact.view}
-                        gateFact={startFact.gateFact}
-                        disabled={codexState.stale}
-                        onChanged={onSkipChanged}
-                      />
-                    )}
+                      tabIndex={-1}
+                    >
+                      <div hidden={collapsed}>
+                        <PendingRequestCard
+                          sessionId={session.id}
+                          request={p}
+                          writeLocked={codexState.stale}
+                          onLocalSkip={
+                            p.kind === "user_input"
+                              ? () => pendingSkip(p.requestKey, p.contextToken)
+                              : undefined
+                          }
+                        />
+                      </div>
+                      {collapsed && (
+                        <button
+                          type="button"
+                          data-testid="codex-pending-local-restore"
+                          ref={(el) => {
+                            if (el && justCollapsedMarker.current === marker) {
+                              justCollapsedMarker.current = null;
+                              el.focus();
+                            }
+                          }}
+                          onClick={() => {
+                            justExpandedMarker.current = marker;
+                            pendingRestore(p.requestKey, p.contextToken);
+                          }}
+                          className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
+                        >
+                          <span>{i18n.t("mobile.codex.pending.localRestore")}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {/* T04（spec §3.2）：其余有效组收进**唯一**「另有 N 组」入口（不常驻 N 行）；
+                  展开后可切任意组；已答组不计数（inbox 已过滤）。组卡片仍全部挂载
+                  （hidden 控制），切组/收起/展开不卸载组件——草稿与在途状态不丢。 */}
+                {otherGroups.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      data-testid="codex-other-groups"
+                      aria-expanded={otherGroupsOpen}
+                      onClick={() => setOtherGroupsOpen((open) => !open)}
+                      className="flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
+                    >
+                      <span>
+                        {i18n.t("mobile.codex.async.otherGroupsCount", {
+                          count: otherGroups.length,
+                        })}
+                      </span>
+                      <span className="underline">
+                        {i18n.t(
+                          otherGroupsOpen
+                            ? "mobile.codex.async.dismiss"
+                            : "mobile.codex.async.historyExpand"
+                        )}
+                      </span>
+                    </button>
+                    {otherGroupsOpen &&
+                      otherGroups.map((group) => (
+                        <button
+                          key={`codex-group-item-${session.id}-${group.key}`}
+                          type="button"
+                          data-testid="codex-group-item"
+                          data-group-key={group.key}
+                          onClick={() => {
+                            setActiveGroupKey(group.key);
+                            setOtherGroupsOpen(false);
+                          }}
+                          className="mt-1 flex w-full items-center justify-between rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-1.5 text-left text-xs text-[var(--mut)]"
+                        >
+                          <span>
+                            {group.live.length > 0
+                              ? i18n.t("mobile.codex.async.otherGroup", {
+                                  count: group.live.length,
+                                })
+                              : i18n.t("mobile.codex.async.verifyGroup", {
+                                  count: group.members.length,
+                                })}
+                          </span>
+                          <span className="underline">
+                            {i18n.t("mobile.codex.async.openGroup")}
+                          </span>
+                        </button>
+                      ))}
                   </div>
-                );
-              })}
-              {/* 跳过历史恢复区：每 gid 一条（ledger 真实承接）。skipped → 恢复入口 +
+                )}
+                {inbox.panelGroups.map((group) => {
+                  // 单题 skip 入口资格（与草稿归属分开判定）：唯一 canonical descriptor
+                  // 的统一决策事实（merged view）+ 来源完整 + 来源单题 + 成员单题 +
+                  // 题体一致 + display 账未失效（descriptor 属 display 账）。
+                  const startFact = qsDerived?.startFactFor(group.key, group.members) ?? null;
+                  const skipEligible =
+                    qsDerived !== null &&
+                    !qsDerived.displayInvalid &&
+                    startFact !== null &&
+                    startFact.view.decision === "active" &&
+                    startFact.sourceComplete &&
+                    startFact.sourceQuestionCount === 1 &&
+                    group.members.length === 1;
+                  return (
+                    <div
+                      key={`codex-group-panel-${session.id}-${group.key}`}
+                      data-testid={`codex-group-panel-${group.key}`}
+                      data-question-sheet-branch
+                      hidden={group.isArchived || group.key !== activeGroup?.key}
+                    >
+                      <AsyncQuestionGroupCard
+                        sessionId={session.id}
+                        questions={group.members}
+                        fontScale={fontScale}
+                        questionDisplayGroup={startFact?.view}
+                        onChanged={() => setQueueTick((tick) => tick + 1)}
+                        onArchive={() => {
+                          // 本机收纳：写 sessionStorage 标记 → inbox 重新计算即隐藏。
+                          // 不向桌面发送任何动作（契约）。桌面若有新回合，题目换代后
+                          // sourceTurnId/sourceItemId 变化 → 新 key → 卡自然重现。
+                          const first = group.members[0];
+                          if (!first) return;
+                          window.sessionStorage.setItem(
+                            `codex:group-archived:${session.id}:${first.sourceTurnId}:${first.sourceItemId}`,
+                            "1"
+                          );
+                          setQueueTick((tick) => tick + 1);
+                        }}
+                      />
+                      {skipEligible && startFact !== null && (
+                        <QuestionSkipControls
+                          sessionId={session.id}
+                          view={startFact.view}
+                          gateFact={startFact.gateFact}
+                          disabled={codexState.stale}
+                          onChanged={onSkipChanged}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                {/* 跳过历史恢复区：每 gid 一条（ledger 真实承接）。skipped → 恢复入口 +
                   原生效果如实展示；active → 只读记录（无伪可答、无新 skip）。题文 =
                   历史快照 / 已证唯一 current 借文 / 诚实 source 标识；role=group +
                   aria 区分多条目。 */}
-              {skipHistoryEntries.map(({ gid, view, gateFact, title, label }) => (
-                <QuestionSkipControls
-                  key={`question-skip-history-${session.id}-${gid}`}
-                  sessionId={session.id}
-                  view={view}
-                  gateFact={gateFact}
-                  readOnly={view.decision !== "skipped"}
-                  disabled={codexState.stale}
-                  onChanged={onSkipChanged}
-                  questionTitle={title}
-                  ariaLabel={label}
-                />
-              ))}
-              {qsDerived !== null && qsDerived.displayInvalid && (
-                <p
-                  data-testid="codex-question-skip-invalid"
-                  className="text-xs text-amber-700 dark:text-amber-400"
-                >
-                  {i18n.t("mobile.codex.skip.invalidFacts")}
-                </p>
-              )}
-            </div>
-          )}
-          <CodexQueuePanel
-            key={`codex-queue-${session.id}`}
-            sessionId={session.id}
-            refreshSignal={queueTick}
-            onQueueStateChanged={bumpSendInfo}
-            onEditDraft={enqueueEditDraft}
-            hasDraft={composerHasDraft}
-            readOnly={attachmentsReadOnly}
-            turnControl={appForm ? codexTurnControl : undefined}
-          />
-          {!codexProjectionActive && !isSummary && !appForm && (
+                {skipHistoryEntries.map(({ gid, view, gateFact, title, label }) => (
+                  <QuestionSkipControls
+                    key={`question-skip-history-${session.id}-${gid}`}
+                    sessionId={session.id}
+                    view={view}
+                    gateFact={gateFact}
+                    readOnly={view.decision !== "skipped"}
+                    disabled={codexState.stale}
+                    onChanged={onSkipChanged}
+                    questionTitle={title}
+                    ariaLabel={label}
+                  />
+                ))}
+                {qsDerived !== null && qsDerived.displayInvalid && (
+                  <p
+                    data-testid="codex-question-skip-invalid"
+                    className="text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    {i18n.t("mobile.codex.skip.invalidFacts")}
+                  </p>
+                )}
+              </div>
+            )}
+            <CodexQueuePanel
+              key={`codex-queue-${session.id}`}
+              sessionId={session.id}
+              refreshSignal={queueTick}
+              onQueueStateChanged={bumpSendInfo}
+              onEditDraft={enqueueEditDraft}
+              hasDraft={composerHasDraft}
+              readOnly={attachmentsReadOnly}
+              turnControl={appForm ? codexTurnControl : undefined}
+            />
+            {!codexProjectionActive && !isSummary && !appForm && (
+              <QuestionCard
+                key={`question-${session.id}`}
+                session={session}
+                fontScale={fontScale}
+                onAvailabilityChange={setTerminalQuestionAvailable}
+              />
+            )}
+          </>
+        ) : appForm ? (
+          // App 会话尚无投影：如实显示"连接中"，**不回退终端屏读卡**。
+          <p
+            data-testid="codex-connecting"
+            className="rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--mut)]"
+          >
+            {i18n.t("mobile.codex.ops.connecting")}
+          </p>
+        ) : (
+          // ZCode：原生 pending 只在 `ZcodeControlPanel` 里渲染（R1）；旧终端问答卡
+          // 一律不挂载——它不是原生降级卡，残留只会与官方卡并存。
+          !isSummary &&
+          !isZcodeSession && (
             <QuestionCard
               key={`question-${session.id}`}
               session={session}
               fontScale={fontScale}
               onAvailabilityChange={setTerminalQuestionAvailable}
             />
-          )}
-        </>
-      ) : appForm ? (
-        // App 会话尚无投影：如实显示"连接中"，**不回退终端屏读卡**。
-        <p
-          data-testid="codex-connecting"
-          className="rounded-xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-2 text-xs text-[var(--mut)]"
-        >
-          {i18n.t("mobile.codex.ops.connecting")}
-        </p>
-      ) : (
-        // ZCode：原生 pending 只在 `ZcodeControlPanel` 里渲染（R1）；旧终端问答卡
-        // 一律不挂载——它不是原生降级卡，残留只会与官方卡并存。
-        !isSummary &&
-        !isZcodeSession && (
-          <QuestionCard
-            key={`question-${session.id}`}
-            session={session}
-            fontScale={fontScale}
-            onAvailabilityChange={setTerminalQuestionAvailable}
-          />
-        )
-      )}
-    </QuestionDock>
+          )
+        )}
+      </QuestionDock>
+    </>
   );
 
-  // ===== F09 修复轮 3：状态行移出 card-dock 滚动容器 =====
-  // 360 真机复验：card-dock 是 max-h-[35dvh] + overflow-y-auto 的可滚区，问答卡
-  // 把状态行挤到可视区外（实测 status-row bottom 641.5 > dock bottom 631），
-  // 「模式未知」等提示下半截被裁。状态行是常驻信息（旧模式条 / 子 agent chip /
-  // 最近一次写入提示），不是可滚动的交互卡——改为 composer 上方独立常驻行；
-  // conversationContent 在正文 / split / split-h / 全屏预览的对话列都渲染它。
-  // UI-3：状态行 = 共享结构化状态区（可能已写未知/当前阻断优先，回执其次，
-  // 其余有界；同文本跨来源只显示一次）。状态行仍在 card-dock 之外、composer 上方。
-  const modeBarVisible = !appForm && (isZcodeSession || !sessionOptionsAvailable);
-  const statusEntries: (InputStatusEntry | null)[] = [
-    modeSwitchBusy
-      ? {
-          dedupeKey: "mode:switching",
-          tone: "info",
-          content: (
-            <span data-testid="mode-switch-busy" className="text-[11px] text-[var(--mut)]">
-              {i18n.t("mobile.mode.switching")}
-            </span>
-          ),
-        }
-      : null,
-    modeReceipt !== null
-      ? {
-          dedupeKey: `mode:receipt:${modeReceipt.kind}:${modeReceipt.text}`,
-          dedupeText: modeReceipt.text,
-          tone: modeReceipt.kind === "ok" ? "receipt" : "blocked",
-          content: (
-            <span
-              data-testid="mode-receipt-note"
-              data-kind={modeReceipt.kind}
-              className={
-                modeReceipt.kind === "ok"
-                  ? "text-[11px] text-emerald-600 dark:text-emerald-400"
-                  : "text-[11px] text-rose-600 dark:text-rose-400"
-              }
-            >
-              {modeReceipt.text}
-            </span>
-          ),
-        }
-      : null,
-    sessionOptionsNotice !== null
-      ? {
-          dedupeKey: `session-options:${sessionOptionsNotice}`,
-          dedupeText: sessionOptionsNotice,
-          tone: "blocked" as const,
-          content: (
-            <span
-              data-testid="session-options-notice"
-              className="text-[11px] text-amber-700 dark:text-amber-400"
-            >
-              {sessionOptionsNotice}
-            </span>
-          ),
-        }
-      : null,
-  ];
+  // W7：配置回执、忙碌与待核对只留在 SessionOptions Sheet；这里不再渲染旧 ModeBar
+  // 或把配置提示转发到发送区。子 agent 入口仍保留在 card-dock 外的常驻行。
   const statusRow = (
     <div data-testid="status-row" className="flex shrink-0 flex-wrap items-center gap-2 px-1">
-      {/* F09（修复轮 1）：初始先渲染 ModeBar；只有工具带证明「所有模式字段都能
-          直接选目标档」并上报 true 才隐藏（通用终端）。ZCode 无工具带、App 形态
-          走原生控件，两者行为不变。UI-3 起 step/toggle/只读/未知字段也由同一
-          Sheet 承接——只有 Sheet 没有选项（加载中/读取失败）时旧条才作为回退入口。 */}
-      {modeBarVisible && (
-        <ModeBar
-          key={`mode-${session.id}`}
-          session={session}
-          onReceiptChange={handleModeReceiptChange}
-          onBusyChange={handleModeBusyChange}
-        />
-      )}
-      <InputStatusArea entries={statusEntries} testId="input-status-detail" />
-      {/* 2026-10-08 子 agent chip：与 ModeBar 同一行（flex-wrap 兄弟），生命周期
+      {/* 2026-10-08 子 agent chip：生命周期
           解耦——mode 视图失败/unsupported 时 chip 仍活，反之亦然（spec §6）。
           finished 不挂载（idle 不拦：claude 后台 agent 可在主会话 idle 时仍在跑）；
           其余状态的空态裁决交给数据（list 为 null/无 running 项 → 不渲染）。
@@ -3638,9 +3426,6 @@ export default function SessionDetail({
         disableTerminalProbes={appForm}
         turnControl={appForm ? codexTurnControl : undefined}
         showSessionOptions
-        onSessionOptionsAvailabilityChange={handleSessionOptionsAvailabilityChange}
-        onSessionOptionsNoticeChange={handleSessionOptionsNoticeChange}
-        sessionOptionsSyncSignal={modeSyncTick}
       />
     );
 
@@ -3679,6 +3464,17 @@ export default function SessionDetail({
             )}
           </div>
         )}
+        {!hasStructuredCommand &&
+          m.role === "assistant" &&
+          !isProcessFoldable(m) &&
+          m.text !== "" && (
+            <div
+              data-testid={`codex-assistant-copy-${m.id}`}
+              className="mt-1 flex w-full justify-end"
+            >
+              <CopyButton text={m.text} label={i18n.t("mobile.msgRender.copy")} />
+            </div>
+          )}
         {hasStructuredCommand && m.commandExecution !== undefined && (
           <CommandExecutionCard execution={m.commandExecution} messageId={m.id} />
         )}
@@ -3815,28 +3611,20 @@ export default function SessionDetail({
           className="mb-2 flex items-center gap-2 rounded-lg bg-[var(--btnp)]/10 px-3 py-2 text-xs text-[var(--tx)]"
         >
           <span>{i18n.t("mobile.detail.summaryBanner", { count: collapsedCount })}</span>
-          <span className="ml-auto flex shrink-0 gap-1">
-            {collapsedCount > 0 && (
-              <button
-                type="button"
-                data-testid="expand-all"
-                onClick={expandAll}
-                className="rounded-full bg-[var(--btnp)]/20 px-2 py-0.5 text-xs text-[var(--tx)]"
-              >
-                {i18n.t("mobile.detail.expandAll")}
-              </button>
+          <button
+            type="button"
+            data-testid="summary-process-toggle"
+            aria-label={i18n.t(
+              allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
             )}
-            {collapsedCount < toggleableMessages.length && (
-              <button
-                type="button"
-                data-testid="collapse-all"
-                onClick={collapseAll}
-                className="rounded-full bg-[var(--cb)] px-2 py-0.5 text-xs text-[var(--mut)]"
-              >
-                {i18n.t("mobile.detail.collapseAll")}
-              </button>
+            title={i18n.t(
+              allProcessCollapsed ? "mobile.detail.expandAll" : "mobile.detail.collapseAll"
             )}
-          </span>
+            onClick={allProcessCollapsed ? expandAll : collapseAll}
+            className="fold-focus ml-auto inline-flex shrink-0 items-center rounded-full bg-[var(--cb)] p-1 text-[var(--mut)]"
+          >
+            {allProcessCollapsed ? <UnfoldVertical size={14} /> : <FoldVertical size={14} />}
+          </button>
         </div>
       )}
       {loading && messages === null && (
@@ -3958,7 +3746,7 @@ export default function SessionDetail({
                         data-testid={`msg-${m.seq}-toggle`}
                         aria-expanded={!collapsed}
                         onClick={() => toggleCollapsed(m, stableKey)}
-                        className="fold-toggle w-full text-left"
+                        className="fold-toggle w-full text-left text-sm"
                       >
                         {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <span className="truncate">{collapsedLabel(m)}</span>
@@ -4121,7 +3909,7 @@ export default function SessionDetail({
           // C13 / I8：去掉 `codexProjectionActive` 门——通用会话也必须有 Locate
           // （评审指出的「通用详情未挂载 Locate」）。闭包里用收窄后的 openFilePath。
           onLocate={
-            (preview.pairingEpoch === undefined || preview.pairingEpoch === modeReportEpoch) &&
+            (preview.pairingEpoch === undefined || preview.pairingEpoch === sessionPairingEpoch) &&
             (!expectedHostId || currentConfirmedHostId().trim() === expectedHostId.trim()) &&
             (!previewAddress ||
               (previewAddress.sessionId === session.id &&
