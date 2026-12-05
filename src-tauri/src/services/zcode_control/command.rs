@@ -1113,6 +1113,23 @@ impl CommandSender {
                 None,
             )
             .await
+            .inspect_err(|error| {
+                // 直发同样已在 reserve_with_kind 建立原动作行。确证零帧必须按原 ID
+                // 持久收口；可能已写则继续保留 reserved/unknown，绝不释放重投。
+                if let PreparedDispatchError::BeforeWrite(cause) = &error {
+                    let receipt = ActionReceipt {
+                        action_id: ctx.action_id.clone(),
+                        session_id: target.session_id.clone(),
+                        generation: target.generation,
+                        state: ActionState::SendFailed,
+                        reason_code: Some(cause.code.clone()),
+                        send_admission: None,
+                    };
+                    if let Err(record_error) = self.actions.record_result(&receipt) {
+                        log::error!("zcode_actions: 直发写前拒绝的结算落账失败: {record_error:?}");
+                    }
+                }
+            })
             .map_err(|error| match error {
                 // 普通发送不区分写前/写后阶段：沿用既有「端口错误」归类。
                 PreparedDispatchError::BeforeWrite(error)
@@ -3418,6 +3435,25 @@ mod tests {
                 }
                 let result = CommandPort::call(self, target, channel, method, args, timeout).await;
                 QueueGuardedCall::Written(result)
+            })
+        }
+
+        fn call_with_write_fact<'a>(
+            &'a self,
+            target: &'a BoundTarget,
+            channel: &'a str,
+            method: &'a str,
+            args: Vec<Value>,
+            timeout: Duration,
+        ) -> BoxFuture<'a, (WriteFact, ZResult<Value>)> {
+            Box::pin(async move {
+                if self.guarded_not_submitted.load(Ordering::SeqCst) {
+                    return (WriteFact::NotWritten, Err(ZcodeError::of(codes::NOT_READY)));
+                }
+                match self.call(target, channel, method, args, timeout).await {
+                    Ok(value) => (WriteFact::Written, Ok(value)),
+                    Err(error) => (WriteFact::Unknown, Err(error)),
+                }
             })
         }
 
@@ -7546,6 +7582,42 @@ mod tests {
                 .unwrap();
             assert_eq!(fake.frames().len(), 1);
             assert_eq!(sessions.calls(), 1, "重放不得重读宿主视图");
+        }
+
+        /// C3：普通 execute_send 的确证零写也必须按原 ID 落 send_failed，
+        /// 不得把 reserved 留成 unknown；重放零新增帧。
+        #[tokio::test]
+        async fn direct_send_not_submitted_settles_original_id_before_returning_error() {
+            let store = DeviceStore::memory();
+            let fake = FakeBridge::new(Reply::Body(accepted_body()));
+            fake.guarded_not_submitted.store(true, Ordering::SeqCst);
+            let sessions = FakeSessions::running();
+            let sender = sender(&fake, &store).with_stop(sessions);
+            let action_id = "direct-c3-zero-write";
+
+            let error = sender
+                .execute(&ctx(action_id), &target(), &send_action("确证未写"))
+                .await
+                .expect_err("writer 明确 NotSubmitted 应返回原错误");
+            assert_eq!(error.code, codes::NOT_READY);
+            let state = store.with(|conn| {
+                conn.query_row(
+                    "SELECT state, reason_code FROM zcode_actions WHERE action_id = ?1",
+                    [action_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap()
+            });
+            assert_eq!(state.0, "send_failed");
+            assert_eq!(state.1.as_deref(), Some(codes::NOT_READY));
+
+            let replay = sender
+                .execute(&ctx(action_id), &target(), &send_action("确证未写"))
+                .await
+                .expect("已持久化的确定零写回执可重放读取");
+            assert_eq!(replay.state, ActionState::SendFailed);
+            assert_eq!(replay.reason_code.as_deref(), Some(codes::NOT_READY));
+            assert_eq!(fake.frames().len(), 0, "原请求与重放都不得写出 send 帧");
         }
 
         /// 空闲（宿主已确认 `activeWorks=[]`）→ 不带投递意向，跟随宿主默认。

@@ -1404,6 +1404,34 @@ pub(crate) fn read_codex_generated_image_refs_with(
         .collect()
 }
 
+/// Codex CLI `request_user_input_async` 的只读题文。
+///
+/// 只认精确工具名和 rollout 实际的字符串 arguments；整组 questions 都必须含非空字符串
+/// question，否则保留原 tool-call，绝不把部分参数或选项 JSON 冒充助手正文。返回每条
+/// `kind=assistant` 的消息后，现有折叠层不会把它归入过程，也不会生成可答卡。
+fn codex_async_question_texts(payload: &serde_json::Value) -> Option<Vec<String>> {
+    if payload.get("name").and_then(|name| name.as_str()) != Some("request_user_input_async") {
+        return None;
+    }
+    let arguments = payload.get("arguments")?.as_str()?;
+    let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let questions = arguments.get("questions")?.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    questions
+        .iter()
+        .map(|question| {
+            question
+                .get("question")?
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(String::from)
+        })
+        .collect()
+}
+
 /// Codex rollout 行 → 统一条目（纯函数；codex_entry_kind 的内容版映射）。
 /// response_item 外壳：message(user/assistant)、function_call、function_call_output、
 /// reasoning(summary)；session_meta / event_msg / turn_context 记账跳过
@@ -1447,6 +1475,16 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                 }
             }
             "function_call" => {
+                if let Some(questions) = codex_async_question_texts(payload) {
+                    // 保持该工具调用在原始 assistant 阅读流中的位置与题序；不带 toolName/
+                    // toolArgs，也不构造 pending，因此只是直显题文而不是可答卡或过程行。
+                    out.extend(
+                        questions
+                            .into_iter()
+                            .map(|question| SessionMessage::text("assistant", question, ts)),
+                    );
+                    continue;
+                }
                 let name = payload.get("name").and_then(|t| t.as_str());
                 let args = payload
                     .get("arguments")
@@ -3508,6 +3546,116 @@ mod tests {
             Some(r#"{"cmd":"git status"}"#)
         );
         assert_eq!(msgs[4].content, "ok");
+    }
+
+    #[test]
+    fn codex_request_user_input_async_projects_readonly_questions_in_reading_order() {
+        let assistant = |text: &str| {
+            serde_json::json!({
+                "timestamp": "2026-12-04T10:00:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]
+                }
+            })
+            .to_string()
+        };
+        let arguments = serde_json::json!({
+            "questions": [
+                {"header": "第一题", "question": "先选择哪个目录？", "options": [{"label": "src"}]},
+                {"header": "第二题", "question": "是否继续？", "options": [{"label": "继续"}]}
+            ]
+        })
+        .to_string();
+        let call = serde_json::json!({
+            "timestamp": "2026-12-04T10:00:01.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "id": "fc_async",
+                "call_id": "call_async",
+                "name": "request_user_input_async",
+                "arguments": arguments
+            }
+        })
+        .to_string();
+        let messages = map_codex_lines(&[assistant("提问前"), call, assistant("提问后")]);
+
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages.iter().map(|m| m.kind.as_str()).collect::<Vec<_>>(),
+            vec!["assistant", "assistant", "assistant", "assistant"]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["提问前", "先选择哪个目录？", "是否继续？", "提问后"]
+        );
+        assert!(messages.iter().all(|message| !message.collapsed));
+        assert!(messages.iter().all(|message| message.tool_name.is_none()));
+        assert!(messages.iter().all(|message| message.tool_args.is_none()));
+    }
+
+    #[test]
+    fn codex_async_question_projection_is_exact_and_ordinary_request_is_unchanged() {
+        let arguments = serde_json::json!({
+            "questions": [{"question": "普通问题", "options": [{"label": "继续"}]}]
+        })
+        .to_string();
+        let call = |name: &str, arguments: serde_json::Value| {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": name,
+                    "arguments": arguments,
+                }
+            })
+            .to_string()
+        };
+
+        for line in [
+            call(
+                "request_user_input",
+                serde_json::Value::String(arguments.clone()),
+            ),
+            call(
+                "request_user_input_async_suffix",
+                serde_json::Value::String(arguments.clone()),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::Value::String("{}".into()),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::Value::String(
+                    serde_json::json!({"questions": [{"question": "可见"}, {"options": []}]})
+                        .to_string(),
+                ),
+            ),
+            call(
+                "request_user_input_async",
+                serde_json::json!({"questions": [{"question": "对象参数"}]}),
+            ),
+        ] {
+            let messages = map_codex_lines(&[line]);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].kind, "tool-call");
+            assert!(messages[0].collapsed);
+            assert_ne!(messages[0].content, "普通问题");
+            assert_ne!(messages[0].content, "可见");
+        }
+        let ordinary = map_codex_lines(&[call(
+            "request_user_input",
+            serde_json::Value::String(arguments),
+        )]);
+        assert_eq!(ordinary[0].tool_name.as_deref(), Some("request_user_input"));
+        assert!(ordinary[0].tool_args.is_some());
     }
 
     #[test]
