@@ -3132,6 +3132,17 @@ function pruneDeltaPinTombstones(state: IdbHostState, base: LegacyBaseView): voi
   );
   const excess = tombstones.length - MAX_TARGET_VERSIONS;
   if (excess <= 0) return;
+  // 推进全局墓碑淘汰水位前，先把当时已在 legacy base 中生效且带操作版本的合法置顶固化进
+  // deltaPinStates（无版本的初始快照置顶本来就不受水位影响），确保水位只压制裁剪之后才迟到冒出的
+  // 旧 legacy pin 日志，绝不误删裁剪前已生效的带版本置顶。
+  for (const [key, pinnedAt] of Object.entries(base.preferences.pinned)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(state.deltaPinStates, key) &&
+      base.versions[`pin:${key}`] !== undefined
+    ) {
+      state.deltaPinStates[key] = { pinned: true, at: pinnedAt };
+    }
+  }
   tombstones.sort((a, b) => a[1].at - b[1].at || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   for (const [key, value] of tombstones.slice(0, excess)) {
     if (value.at > state.deltaPinTombstoneFloorClock) {

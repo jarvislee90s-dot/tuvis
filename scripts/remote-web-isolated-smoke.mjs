@@ -45,7 +45,9 @@ function computeBuildArtifactDigest(rootDir) {
     sha256: hash.digest("hex"),
   };
 }
-const buildArtifact = computeBuildArtifactDigest(DIST_MOBILE_DIR);
+const buildSnapshotDir = path.join(OUT_DIR, "dist-mobile-snapshot");
+fs.cpSync(DIST_MOBILE_DIR, buildSnapshotDir, { recursive: true });
+const buildArtifact = computeBuildArtifactDigest(buildSnapshotDir);
 const require = createRequire(import.meta.url);
 const candidates = [process.env.PLAYWRIGHT_PATH, "playwright"].filter(Boolean);
 let playwright;
@@ -59,7 +61,7 @@ for (const candidate of candidates) {
 }
 if (!playwright) throw new Error("找不到本地 Playwright；请设置 PLAYWRIGHT_PATH");
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
-const server = await startIsolatedSmokeServer({ root: path.join(REPO, "dist-mobile") });
+const server = await startIsolatedSmokeServer({ root: buildSnapshotDir });
 const assertions = [];
 const screenshots = [];
 const startedAt = new Date().toISOString();

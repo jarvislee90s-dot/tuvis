@@ -12753,10 +12753,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
                 &st,
                 &run,
                 rej.code,
-                format!(
-                    "起窗前目标目录身份复核失败（未起窗、未注入）：{}",
-                    rej.message
-                ),
+                rej.message,
                 false,
                 None,
                 false,
@@ -12778,10 +12775,7 @@ fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
         &run.tool,
         Some(&launch_marker),
     );
-    let spawn_result = (st.resume_spawner)(&spec);
-    #[cfg(windows)]
-    drop(run.verified_target.take());
-    if let Err(e) = spawn_result {
+    if let Err(e) = (st.resume_spawner)(&spec) {
         fail_create_task(
             &st,
             &run,
@@ -12796,7 +12790,13 @@ fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
         return;
     }
     let anchor = match (hub.pid_finder)(&run.tool, std::path::Path::new(&run.dir), &launch_marker) {
-        Ok(anchor) => anchor,
+        Ok(anchor) => {
+            // Windows 目录句柄守卫持续持有至目标进程被 launch_marker 锚定后再释放，
+            // 覆盖 Windows Terminal 异步把 `-d` 派发给既有实例的窗期。
+            #[cfg(windows)]
+            drop(run.verified_target.take());
+            anchor
+        }
         Err(e) => {
             // 归属未证明 ≠ 起窗失败：窗口可能已在，但不注入任何键/正文。
             // 保留已起窗事实 + 原请求 + 待核对；不退回最新 PID 猜测。

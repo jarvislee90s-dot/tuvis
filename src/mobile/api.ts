@@ -227,28 +227,71 @@ import {
 
 export type RemoteUiConfigResponse = RemoteAppearanceSnapshot & { hostId?: string };
 
-/** 页面打开/主动核对时读取主机最后保存的完整远程外观。 */
-export async function fetchUiConfig(signal?: AbortSignal): Promise<RemoteUiConfigResponse | null> {
-  let r: Response;
-  try {
-    r = await fetch("/m/api/v1/ui-config", { signal });
-  } catch (e) {
-    throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ui-config 网络异常: ${String(e)}`);
-  }
-  if (r.status === 403) return null;
-  if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
-  const body = (await r.json()) as Record<string, unknown>;
-  const snapshot = parseRemoteAppearance(body);
-  if (snapshot === null) throw new ApiError(r.status, "ui-config invalid snapshot");
-  return {
-    ...snapshot,
-    ...(typeof body.hostId === "string" && body.hostId.trim() !== ""
-      ? { hostId: body.hostId }
-      : {}),
-  };
+const DEFAULT_UI_CONFIG_READ_TIMEOUT_MS = 8_000;
+const DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS = 10_000;
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
 }
 
-const DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS = 10_000;
+/** 页面打开/主动核对时读取主机最后保存的完整远程外观。 */
+export async function fetchUiConfig(
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_UI_CONFIG_READ_TIMEOUT_MS
+): Promise<RemoteUiConfigResponse | null> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer =
+    timeoutMs > 0 && typeof globalThis.setTimeout === "function"
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+  try {
+    let r: Response;
+    try {
+      r = await fetch("/m/api/v1/ui-config", { signal: controller.signal });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ui-config 网络异常: ${String(e)}`);
+    }
+    if (r.status === 403) return null;
+    if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
+    let body: Record<string, unknown>;
+    try {
+      body = (await raceWithAbort(r.json(), controller.signal)) as Record<string, unknown>;
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config: ${String(e)}`);
+    }
+    const snapshot = parseRemoteAppearance(body);
+    if (snapshot === null) throw new ApiError(r.status, "ui-config invalid snapshot");
+    return {
+      ...snapshot,
+      ...(typeof body.hostId === "string" && body.hostId.trim() !== ""
+        ? { hostId: body.hostId }
+        : {}),
+    };
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
 
 /** S5 写入口：初读前提交编辑字段来源，已知基线仍提交完整替换快照。 */
 export async function saveUiConfig(
@@ -278,34 +321,36 @@ export async function saveUiConfig(
     timeoutMs > 0 && typeof globalThis.setTimeout === "function"
       ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
       : null;
-  let r: Response;
   try {
-    r = await fetch("/m/api/v1/ui-config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...snapshot, ...provenanceBody, expectedHostId }),
-      signal: controller.signal,
-    });
-  } catch (e) {
-    throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config-save: ${String(e)}`);
+    let r: Response;
+    try {
+      r = await fetch("/m/api/v1/ui-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...snapshot, ...provenanceBody, expectedHostId }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config-save: ${String(e)}`);
+    }
+    if (!r.ok) throw new ApiError(r.status, `ui-config save ${r.status}`);
+    let body: Record<string, unknown>;
+    try {
+      body = (await raceWithAbort(r.json(), controller.signal)) as Record<string, unknown>;
+    } catch {
+      // 2xx 响应正文超时或无法解析时写操作结果未知，不得伪造成确定拒绝 409。
+      throw new ApiError(null, "ui-config save unverified response");
+    }
+    const saved = parseRemoteAppearance(body);
+    if (saved === null || body.hostId !== expectedHostId) {
+      // 2xx 但快照或主机身份不可验证时必须归为未知（status: null），禁止自动重投或误报 409。
+      throw new ApiError(null, "ui-config save unverified response");
+    }
+    return { ...saved, hostId: expectedHostId };
   } finally {
     if (timer !== null) globalThis.clearTimeout(timer);
     signal?.removeEventListener("abort", onExternalAbort);
   }
-  if (!r.ok) throw new ApiError(r.status, `ui-config save ${r.status}`);
-  let body: Record<string, unknown>;
-  try {
-    body = (await r.json()) as Record<string, unknown>;
-  } catch {
-    // 2xx 响应体无法解析时写操作结果未知，不得伪造成确定拒绝 409。
-    throw new ApiError(null, "ui-config save unverified response");
-  }
-  const saved = parseRemoteAppearance(body);
-  if (saved === null || body.hostId !== expectedHostId) {
-    // 2xx 但快照或主机身份不可验证时必须归为未知（status: null），禁止自动重投或误报 409。
-    throw new ApiError(null, "ui-config save unverified response");
-  }
-  return { ...saved, hostId: expectedHostId };
 }
 
 // ==== M3 Task 8：会话详情（ZCode 式对话视图）+ 文件预览 ====

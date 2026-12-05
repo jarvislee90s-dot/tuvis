@@ -259,15 +259,27 @@ export function receiveRemoteAppearance(
   return true;
 }
 
-/** 保存结果未知时，用户主动只读核对原主机：更新已存基线并保留当前草稿，不自动重投。 */
+/** 保存结果未知时，用户主动只读核对原主机：绑定当前 unknown 代际，更新基线且仅保留用户实际编辑字段，不自动重投。 */
 export function reconcileRemoteAppearanceFromHost(
   snapshot: RemoteAppearanceSnapshot,
-  expectedScope?: string
+  expectedScope?: string,
+  expectedMutationVersion?: number
 ): boolean {
   if (expectedScope !== undefined && expectedScope !== scope) return false;
-  if (saveInFlight) return false;
+  if (saveInFlight || saveState !== "unknown") return false;
+  if (expectedMutationVersion !== undefined && expectedMutationVersion !== mutationVersion) {
+    return false;
+  }
   const valid = parseRemoteAppearance(snapshot);
   if (valid === null) return false;
+  if (!hostSnapshotReady) {
+    // 初读前发生未知保存：以主机读回为底，仅叠加用户在本页实际编辑过的字段，避免默认值覆盖主机未改字段。
+    const mergedDraft = { ...valid };
+    for (const field of editedFields) {
+      Object.assign(mergedDraft, { [field]: draft[field] });
+    }
+    draft = mergedDraft;
+  }
   saved = { ...valid };
   hostSnapshotReady = true;
   editedFields = changedRemoteAppearanceFields(draft, saved);

@@ -7,6 +7,7 @@ import {
   REMOTE_TEXT_SIZES,
   REMOTE_UI_SCALES,
   beginRemoteAppearanceSave,
+  currentRemoteAppearanceMutationVersion,
   currentRemoteAppearanceScope,
   currentRemoteAppearanceState,
   finishRemoteAppearanceSave,
@@ -188,6 +189,14 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
   const hostId = currentConfirmedHostId();
   const saving = appearance.saveState === "saving";
   const [rechecking, setRechecking] = useState(false);
+  const recheckControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      recheckControllerRef.current?.abort();
+      recheckControllerRef.current = null;
+    };
+  }, []);
 
   const save = async () => {
     const ticket = beginRemoteAppearanceSave();
@@ -208,18 +217,25 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
   const recheckHost = async () => {
     if (rechecking || !hostId) return;
     const expectedScope = currentRemoteAppearanceScope();
+    const expectedMutationVersion = currentRemoteAppearanceMutationVersion();
     const expectedHost = hostId;
+    const controller = new AbortController();
+    recheckControllerRef.current?.abort();
+    recheckControllerRef.current = controller;
     setRechecking(true);
     try {
-      const response = await fetchUiConfig();
-      if (response && response.hostId === expectedHost) {
+      const response = await fetchUiConfig(controller.signal);
+      if (!controller.signal.aborted && response && response.hostId === expectedHost) {
         const { hostId: _hostId, ...snapshot } = response;
-        reconcileRemoteAppearanceFromHost(snapshot, expectedScope);
+        reconcileRemoteAppearanceFromHost(snapshot, expectedScope, expectedMutationVersion);
       }
     } catch {
       // 只读核对失败时保持 unknown 与当前草稿，不自动重投。
     } finally {
-      setRechecking(false);
+      if (recheckControllerRef.current === controller) {
+        recheckControllerRef.current = null;
+        setRechecking(false);
+      }
     }
   };
 
