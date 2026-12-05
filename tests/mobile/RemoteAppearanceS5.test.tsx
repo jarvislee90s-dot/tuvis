@@ -1,7 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import RemoteSettings from "@/mobile/RemoteSettings";
-import { rememberConfirmedHostId, resetConfirmedHostIdForTests } from "@/mobile/api";
+import {
+  ApiError,
+  rememberConfirmedHostId,
+  resetConfirmedHostIdForTests,
+  saveUiConfig,
+} from "@/mobile/api";
 import {
   DEFAULT_REMOTE_APPEARANCE,
   beginRemoteAppearanceSave,
@@ -273,6 +278,63 @@ describe("S5 本页内存草稿与主机已存基线", () => {
     setRemoteAppearanceScope(HOST_B);
     expect(finishRemoteAppearanceSave(stale, "saved")).toBe(false);
     expect(currentSavedRemoteAppearance()).toEqual(DEFAULT_REMOTE_APPEARANCE);
+  });
+
+  it.each([
+    ["主机不匹配", JSON.stringify({ ...DEFAULT_REMOTE_APPEARANCE, hostId: "host-b" })],
+    ["快照无效", JSON.stringify({ hostId: "host-a", theme: "invalid" })],
+    ["JSON 无效", "{"],
+  ])("200 回执%s时进入未知状态，只读核对保留草稿并更新基线", async (_label, body) => {
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(body, { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...HOST_CONFIG, hostId: "host-a" }), { status: 200 })
+      );
+    vi.stubGlobal("fetch", fetchSpy);
+    render(<RemoteSettings onBack={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("text-size-option-large"));
+    fireEvent.click(screen.getByTestId("appearance-save"));
+    await waitFor(() =>
+      expect(screen.getByTestId("appearance-save-bar")).toHaveAttribute("data-state", "unknown")
+    );
+    expect(screen.getByTestId("appearance-save")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("appearance-recheck"));
+    await waitFor(() => expect(currentSavedRemoteAppearance()).toEqual(HOST_CONFIG));
+    expect(currentRemoteAppearance().textSize).toBe("large");
+    expect(screen.getByTestId("appearance-save-bar")).not.toHaveAttribute("data-state", "unknown");
+    expect(screen.getByTestId("appearance-save")).toBeEnabled();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0][0]).toBe("/m/api/v1/ui-config");
+    expect(fetchSpy.mock.calls[0][1].method).toBe("PUT");
+    expect(fetchSpy.mock.calls[1][0]).toBe("/m/api/v1/ui-config");
+    expect(fetchSpy.mock.calls[1][1].method ?? "GET").toBe("GET");
+  });
+
+  it("保存请求超时中止 fetch 并以未知网络结果结束", async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        signal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true }
+          );
+        });
+      })
+    );
+    const result = saveUiConfig(DEFAULT_REMOTE_APPEARANCE, "host-a", undefined, {
+      baseKnown: true,
+      editedFields: [],
+      timeoutMs: 20,
+    }).catch((error: unknown) => error);
+    const error: unknown = await result;
+    expect(signal?.aborted).toBe(true);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBeNull();
   });
 
   it("主机返回与点击快照不一致时按结果未知，不冒充保存成功", async () => {

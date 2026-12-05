@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installUiConfigTestDom } from "./uiConfigTestDom";
-import { DEFAULT_REMOTE_APPEARANCE } from "@/mobile/remote-appearance";
+import {
+  DEFAULT_REMOTE_APPEARANCE,
+  refreshRemoteAppearanceEnvironment,
+} from "@/mobile/remote-appearance";
 import {
   REMOTE_PREFERENCES_PENDING_SCOPE,
   remotePreferencesHostScope,
@@ -64,6 +67,17 @@ describe("S5 UiConfig 主动核对：无后台换肤", () => {
     expect(await next).toBe(true);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(fetchConfig).toHaveBeenCalledTimes(2);
+    expect(currentUiConfig()?.daySkin).toBe("lmist");
+  });
+
+  it("初读在途时环境变化不阻止主机快照落地", async () => {
+    const pending = deferred<ReturnType<typeof config> & { hostId: string }>();
+    const fetchConfig = vi.fn(() => pending.promise);
+    handle = startRemoteUiConfigSync({ fetchConfig, immediate: true });
+    expect(fetchConfig).toHaveBeenCalledTimes(1);
+    refreshRemoteAppearanceEnvironment();
+    pending.resolve({ ...config("lmist"), hostId: "host-a" });
+    await vi.advanceTimersByTimeAsync(0);
     expect(currentUiConfig()?.daySkin).toBe("lmist");
   });
 

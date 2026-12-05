@@ -145,6 +145,8 @@ let hostSnapshotReady = false;
 let editedFields: RemoteAppearanceField[] = [];
 let saveState: RemoteAppearanceSaveState = "idle";
 let revision = 0;
+// 仅随作用域切换、草稿编辑、主机读回或保存状态机变更递增；系统明暗刷新不递增。
+let mutationVersion = 0;
 // 与 publish 的通用 revision 分开记录：保存/系统明暗刷新不算一次后改。
 let lastEditRevision = 0;
 let saveSequence = 0;
@@ -157,6 +159,10 @@ function publish(): void {
   revision += 1;
   stateSnapshot = { draft, saved, saveState, revision };
   for (const listener of [...listeners]) listener();
+}
+
+export function currentRemoteAppearanceMutationVersion(): number {
+  return mutationVersion;
 }
 
 export function subscribeRemoteAppearance(listener: () => void): () => void {
@@ -209,17 +215,19 @@ export function setRemoteAppearanceScope(nextScope: string): void {
   hostSnapshotReady = false;
   editedFields = [];
   saveState = "idle";
+  mutationVersion += 1;
   lastEditRevision = revision + 1;
   publish();
 }
 
-/** 本页编辑只改内存；revision 用于拒绝编辑前发起的迟到读回。 */
+/** 本页编辑只改内存；mutationVersion 用于拒绝编辑前发起的迟到读回。 */
 export function updateRemoteAppearance(patch: Partial<RemoteAppearanceSnapshot>): void {
   const merged = { ...draft, ...patch };
   const next = parseRemoteAppearance(merged);
   if (next === null || sameRemoteAppearance(next, draft)) return;
   draft = next;
   editedFields = changedRemoteAppearanceFields(draft, saved);
+  mutationVersion += 1;
   lastEditRevision = revision + 1;
   // 在途保存与草稿脏态是两个事实：编辑/回退不得提前解除 saving 或放行第二笔 PUT。
   if (!saveInFlight && saveState !== "unknown") {
@@ -228,12 +236,14 @@ export function updateRemoteAppearance(patch: Partial<RemoteAppearanceSnapshot>)
   publish();
 }
 
-/** 仅接收仍属于当前读取代际的宿主机快照；编辑后的迟到读回不覆盖草稿。 */
+/** 仅接收仍属于当前变更代际的宿主机快照；系统明暗刷新不阻断初读，编辑/保存后的迟到读回不覆盖草稿。 */
 export function receiveRemoteAppearance(
   snapshot: RemoteAppearanceSnapshot,
-  expectedRevision?: number
+  expectedMutationVersion?: number
 ): boolean {
-  if (expectedRevision !== undefined && expectedRevision !== revision) return false;
+  if (expectedMutationVersion !== undefined && expectedMutationVersion !== mutationVersion) {
+    return false;
+  }
   const valid = parseRemoteAppearance(snapshot);
   if (valid === null) return false;
   saved = { ...valid };
@@ -243,7 +253,26 @@ export function receiveRemoteAppearance(
   saveState = "saved";
   activeSave = ++saveSequence;
   saveInFlight = false;
+  mutationVersion += 1;
   lastEditRevision = revision + 1;
+  publish();
+  return true;
+}
+
+/** 保存结果未知时，用户主动只读核对原主机：更新已存基线并保留当前草稿，不自动重投。 */
+export function reconcileRemoteAppearanceFromHost(
+  snapshot: RemoteAppearanceSnapshot,
+  expectedScope?: string
+): boolean {
+  if (expectedScope !== undefined && expectedScope !== scope) return false;
+  if (saveInFlight) return false;
+  const valid = parseRemoteAppearance(snapshot);
+  if (valid === null) return false;
+  saved = { ...valid };
+  hostSnapshotReady = true;
+  editedFields = changedRemoteAppearanceFields(draft, saved);
+  saveState = remoteAppearanceIsDirty() ? "dirty" : "saved";
+  mutationVersion += 1;
   publish();
   return true;
 }
@@ -270,6 +299,7 @@ export function beginRemoteAppearanceSave(): RemoteAppearanceSaveTicket | null {
   activeSave = ticket.id;
   saveInFlight = true;
   saveState = "saving";
+  mutationVersion += 1;
   publish();
   return ticket;
 }
@@ -312,11 +342,12 @@ export function finishRemoteAppearanceSave(
     }
   }
   saveState = settled === "saved" ? (remoteAppearanceIsDirty() ? "dirty" : "saved") : settled;
+  mutationVersion += 1;
   publish();
   return true;
 }
 
-/** 系统明暗环境变化：不改主机草稿/已存值，只让本页订阅者重算生效模式。 */
+/** 系统明暗环境变化：不改主机草稿/已存值，也不递增 mutationVersion，只让本页订阅者重算生效模式。 */
 export function refreshRemoteAppearanceEnvironment(): void {
   publish();
 }
@@ -331,6 +362,7 @@ export function resetRemoteAppearanceForTests(): void {
   hostSnapshotReady = false;
   editedFields = [];
   saveState = "idle";
+  mutationVersion += 1;
   lastEditRevision = revision + 1;
   publish();
 }

@@ -3815,6 +3815,8 @@
       "saveSaved": "已保存到配对主机",
       "saveFailed": "保存失败，当前预览和未保存改动仍保留",
       "saveUnknown": "保存结果未知，请只读核对原主机；不会自动重试",
+      "recheck": "核对原主机",
+      "rechecking": "正在核对…",
       "saveHostNote": "刷新后读取主机最后保存的完整组合；其它已打开页面不会实时改变。",
       "saveHostUnavailable": "主机身份未确认，当前只能预览，不能保存。"
     }

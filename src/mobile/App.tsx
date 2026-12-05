@@ -377,6 +377,8 @@ export default function App() {
         tier: next,
         layout: resolved.layout,
         manual: resolved.manual,
+        // 真实外层宽度跨档时清除非仅详情阅读的临时返回记录（如 ab→bc），防止 2→3→2 往返后恢复失效旧布局。
+        readingReturn: prev.layout === "c" ? prev.readingReturn : null,
       };
     });
   }, []);

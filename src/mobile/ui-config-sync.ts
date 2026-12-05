@@ -1,7 +1,7 @@
 import { fetchUiConfig, type RemoteUiConfigResponse } from "./api";
 import {
+  currentRemoteAppearanceMutationVersion,
   currentRemoteAppearanceScope,
-  currentRemoteAppearanceState,
   receiveRemoteAppearance,
 } from "./remote-appearance";
 import {
@@ -30,7 +30,7 @@ function hasConfirmedHostScope(): boolean {
   return !isRemotePreferencesPending() && remotePreferencesKey().includes("|");
 }
 
-/** S5：启动与主机 scope 首次确认时读取一次；无定时器、focus 或跨页广播。 */
+/** S5：启动与主机 scope 首次确认时读取一次；无定时器、focus 或 visibilitychange 后台换肤。 */
 export function startRemoteUiConfigSync(options?: {
   fetchConfig?: FetchUiConfig;
   timeoutMs?: number;
@@ -61,7 +61,7 @@ export function startRemoteUiConfigSync(options?: {
     if (stopped || inFlight || !hasConfirmedHostScope()) return false;
     const seq = ++requestSeq;
     const requestScope = currentRemoteAppearanceScope();
-    const requestRevision = currentRemoteAppearanceState().revision;
+    const requestMutationVersion = currentRemoteAppearanceMutationVersion();
     const requestHostId = expectedHostId();
     const controller = new AbortController();
     inFlight = true;
@@ -74,7 +74,7 @@ export function startRemoteUiConfigSync(options?: {
       if (!isCurrent()) return false;
       if (response === null || response.hostId !== requestHostId) return false;
       const { hostId: _hostId, ...snapshot } = response;
-      return receiveRemoteAppearance(snapshot, requestRevision);
+      return receiveRemoteAppearance(snapshot, requestMutationVersion);
     } catch {
       return false;
     } finally {

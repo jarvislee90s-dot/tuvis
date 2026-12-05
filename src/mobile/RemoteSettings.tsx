@@ -1,15 +1,17 @@
 // S1–S5：基本设置、远程外观、唯一实时预览与显式主机保存。
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowLeft, Check, FileText, LayoutGrid, Send } from "lucide-react";
 import i18n from "@/i18n";
-import { ApiError, currentConfirmedHostId, saveUiConfig } from "./api";
+import { ApiError, currentConfirmedHostId, fetchUiConfig, saveUiConfig } from "./api";
 import {
   REMOTE_TEXT_SIZES,
   REMOTE_UI_SCALES,
   beginRemoteAppearanceSave,
+  currentRemoteAppearanceScope,
   currentRemoteAppearanceState,
   finishRemoteAppearanceSave,
   fontScaleFromTextSize,
+  reconcileRemoteAppearanceFromHost,
   remoteAppearanceIsDirty,
   subscribeRemoteAppearance,
   updateRemoteAppearance,
@@ -185,6 +187,7 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
   const dirty = remoteAppearanceIsDirty();
   const hostId = currentConfirmedHostId();
   const saving = appearance.saveState === "saving";
+  const [rechecking, setRechecking] = useState(false);
 
   const save = async () => {
     const ticket = beginRemoteAppearanceSave();
@@ -199,6 +202,24 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
       const rejected =
         error instanceof ApiError && [400, 403, 409, 413, 422].includes(error.status ?? 0);
       finishRemoteAppearanceSave(ticket, rejected ? "error" : "unknown");
+    }
+  };
+
+  const recheckHost = async () => {
+    if (rechecking || !hostId) return;
+    const expectedScope = currentRemoteAppearanceScope();
+    const expectedHost = hostId;
+    setRechecking(true);
+    try {
+      const response = await fetchUiConfig();
+      if (response && response.hostId === expectedHost) {
+        const { hostId: _hostId, ...snapshot } = response;
+        reconcileRemoteAppearanceFromHost(snapshot, expectedScope);
+      }
+    } catch {
+      // 只读核对失败时保持 unknown 与当前草稿，不自动重投。
+    } finally {
+      setRechecking(false);
     }
   };
 
@@ -405,15 +426,30 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
               )}
             </span>
           </div>
-          <button
-            type="button"
-            data-testid="appearance-save"
-            disabled={!dirty || saving || appearance.saveState === "unknown" || !hostId}
-            onClick={() => void save()}
-            className="ui-button ui-button--primary min-w-24"
-          >
-            {i18n.t("mobile.remoteSettings.save")}
-          </button>
+          <div className="flex items-center gap-2">
+            {appearance.saveState === "unknown" && (
+              <button
+                type="button"
+                data-testid="appearance-recheck"
+                disabled={rechecking || !hostId}
+                onClick={() => void recheckHost()}
+                className="ui-button min-w-24"
+              >
+                {i18n.t(
+                  rechecking ? "mobile.remoteSettings.rechecking" : "mobile.remoteSettings.recheck"
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="appearance-save"
+              disabled={!dirty || saving || appearance.saveState === "unknown" || !hostId}
+              onClick={() => void save()}
+              className="ui-button ui-button--primary min-w-24"
+            >
+              {i18n.t("mobile.remoteSettings.save")}
+            </button>
+          </div>
         </section>
       </div>
     </div>

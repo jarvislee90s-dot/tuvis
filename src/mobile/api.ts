@@ -248,6 +248,8 @@ export async function fetchUiConfig(signal?: AbortSignal): Promise<RemoteUiConfi
   };
 }
 
+const DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS = 10_000;
+
 /** S5 写入口：初读前提交编辑字段来源，已知基线仍提交完整替换快照。 */
 export async function saveUiConfig(
   snapshot: RemoteAppearanceSnapshot,
@@ -256,6 +258,7 @@ export async function saveUiConfig(
   provenance?: {
     baseKnown: boolean;
     editedFields: readonly RemoteAppearanceField[];
+    timeoutMs?: number;
   }
 ): Promise<RemoteUiConfigResponse> {
   if (expectedHostId.trim() === "") throw new ApiError(409, "host_unverified");
@@ -263,22 +266,44 @@ export async function saveUiConfig(
     provenance?.baseKnown === false
       ? { baseKnown: false, editedFields: [...provenance.editedFields] }
       : {};
+  const timeoutMs = provenance?.timeoutMs ?? DEFAULT_UI_CONFIG_SAVE_TIMEOUT_MS;
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer =
+    timeoutMs > 0 && typeof globalThis.setTimeout === "function"
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
   let r: Response;
   try {
     r = await fetch("/m/api/v1/ui-config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...snapshot, ...provenanceBody, expectedHostId }),
-      signal,
+      signal: controller.signal,
     });
   } catch (e) {
     throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config-save: ${String(e)}`);
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
   }
   if (!r.ok) throw new ApiError(r.status, `ui-config save ${r.status}`);
-  const body = (await r.json()) as Record<string, unknown>;
+  let body: Record<string, unknown>;
+  try {
+    body = (await r.json()) as Record<string, unknown>;
+  } catch {
+    // 2xx 响应体无法解析时写操作结果未知，不得伪造成确定拒绝 409。
+    throw new ApiError(null, "ui-config save unverified response");
+  }
   const saved = parseRemoteAppearance(body);
   if (saved === null || body.hostId !== expectedHostId) {
-    throw new ApiError(409, "ui-config save ownership mismatch");
+    // 2xx 但快照或主机身份不可验证时必须归为未知（status: null），禁止自动重投或误报 409。
+    throw new ApiError(null, "ui-config save unverified response");
   }
   return { ...saved, hostId: expectedHostId };
 }

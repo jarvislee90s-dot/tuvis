@@ -242,6 +242,15 @@ describe("文件预览关闭时的工作区布局", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
   });
 
+  it("预览期间跨三栏档再回双栏，关闭时不恢复失效的甲乙布局", async () => {
+    await openFile();
+    setViewportWidth(1400);
+    setViewportWidth(1000);
+    expect(screen.getByTestId("file-preview")).toBeVisible();
+    fireEvent.click(screen.getByTestId("preview-close"));
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
+  });
+
   it("打开文件后缩窄至单栏档，关闭时不恢复旧双栏组合", async () => {
     await openFile();
     setViewportWidth(500);

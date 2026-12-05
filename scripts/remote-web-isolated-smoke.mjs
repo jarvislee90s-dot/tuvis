@@ -10,10 +10,42 @@ import { startIsolatedSmokeServer } from "./remote-web-isolated-smoke-server.mjs
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
-const OUT_DIR = path.resolve(
-  process.env.OUT_DIR ?? path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke")
-);
+const DIST_MOBILE_DIR = path.join(REPO, "dist-mobile");
+const OUT_DIR = process.env.OUT_DIR
+  ? path.resolve(process.env.OUT_DIR)
+  : fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
 fs.mkdirSync(OUT_DIR, { recursive: true });
+
+function computeBuildArtifactDigest(rootDir) {
+  const entryHtml = path.join(rootDir, "mobile.html");
+  if (!fs.existsSync(entryHtml)) {
+    throw new Error(`缺少生产构建产物：${entryHtml}，请先执行 pnpm build:mobile`);
+  }
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) files.push(full);
+    }
+  };
+  walk(rootDir);
+  files.sort();
+  const hash = crypto.createHash("sha256");
+  for (const file of files) {
+    hash.update(path.relative(rootDir, file));
+    hash.update("\0");
+    hash.update(fs.readFileSync(file));
+    hash.update("\0");
+  }
+  return {
+    root: rootDir,
+    fileCount: files.length,
+    mobileHtmlMtimeIso: fs.statSync(entryHtml).mtime.toISOString(),
+    sha256: hash.digest("hex"),
+  };
+}
+const buildArtifact = computeBuildArtifactDigest(DIST_MOBILE_DIR);
 const require = createRequire(import.meta.url);
 const candidates = [process.env.PLAYWRIGHT_PATH, "playwright"].filter(Boolean);
 let playwright;
@@ -984,6 +1016,8 @@ const result = {
   startedAt,
   finishedAt: new Date().toISOString(),
   head,
+  outDir: OUT_DIR,
+  buildArtifact,
   browser: "系统 Google Chrome（Playwright chromium，headless）",
   entry: "生产 dist-mobile /m/，127.0.0.1 回环受控服务",
   viewports: ["1440x1000", "1600x1000", "1000x900", "1100x900", "800x900", "390x844"],

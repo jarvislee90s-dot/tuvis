@@ -15,6 +15,7 @@ const STORE = "protocol";
 interface IdbTestState {
   attempts: unknown[];
   deltaProjectOrder: string[] | null;
+  deltaPinTombstoneFloorClock: number;
   deltaPinStates: Record<string, { pinned: boolean; at: number }>;
   checkpoints: Record<string, unknown>;
 }
@@ -53,6 +54,41 @@ beforeEach(() => {
 });
 
 describe("N05 legacy base pin suppression across tombstone pruning", () => {
+  it("does not resurrect a stale legacy pin after tombstone pruning and retains the base pin", async () => {
+    const host = `host-stale-${Math.random().toString(36).slice(2)}`;
+    const base = { ...createDefaultBoardPreferences(host), pinned: { "claude:base": 7 } };
+    saveBoardPreferences(host, base, localStorage);
+    expect(publishBoardMilestone(host, base, localStorage, [], 0, null, []).kind).toBe("published");
+    expect(
+      await saveBoardPreferenceOperationWithReceipt(host, {
+        kind: "pin",
+        key: "codex:x",
+        pinned: false,
+        at: 100,
+      })
+    ).not.toBeNull();
+    for (let index = 0; index < 70; index += 1) {
+      expect(
+        await saveBoardPreferenceOperationWithReceipt(host, {
+          kind: "pin",
+          key: `codex:other-${index}`,
+          pinned: false,
+          at: 200 + index,
+        })
+      ).not.toBeNull();
+    }
+    const state = await readState(host);
+    expect(state.deltaPinTombstoneFloorClock).toBeGreaterThan(100);
+    expect(state.deltaPinStates["codex:x"]).toBeUndefined();
+    const id = "000000001e-000001-stale";
+    localStorage.setItem(
+      `${boardPreferencesStorageKey(host)}:operation:${encodeURIComponent(id)}`,
+      JSON.stringify({ id, operation: { kind: "pin", key: "codex:x", pinned: true, at: 50 } })
+    );
+    const authority = await loadBoardPreferencesFromAuthority(host);
+    expect(authority?.preferences.pinned).toEqual({ "claude:base": 7 });
+  });
+
   it("retains base suppression while bounding ordinary tombstones and preserving live state", async () => {
     const host = `host-n05-${Math.random().toString(36).slice(2, 10)}`;
     const base: BoardPreferences = {

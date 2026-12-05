@@ -2739,6 +2739,8 @@ interface IdbHostState {
   deltaProjectOrderId: string | null;
   /** 新版 pin 最终状态（按会话目标合并）；unpin 的 at 是 HLC 裁剪时刻。 */
   deltaPinStates: Record<string, { pinned: boolean; at: number }>;
+  /** 已被裁剪淘汰的 unpin 墓碑最大 HLC 水位（O(1) 持久化，防止裁剪后迟到旧 legacy pin 操作日志复活）。 */
+  deltaPinTombstoneFloorClock: number;
   /** 连续封口高度（IDB 事务内逐轮封口，无空洞）→ O(1) 存储。 */
   sealedThrough: number;
   /** 连续完成前缀高度 → O(1) 存储。 */
@@ -2822,6 +2824,13 @@ function normalizeIdbState(value: unknown, hostFingerprint: string): IdbHostStat
   ) {
     state.deltaPinStates = {};
   }
+  if (
+    typeof state.deltaPinTombstoneFloorClock !== "number" ||
+    !Number.isFinite(state.deltaPinTombstoneFloorClock) ||
+    state.deltaPinTombstoneFloorClock < 0
+  ) {
+    state.deltaPinTombstoneFloorClock = 0;
+  }
   delete state.deltaProjectIntroduced;
   return state as IdbHostState;
 }
@@ -2851,6 +2860,7 @@ function createEmptyDeltaState(fingerprint: string): IdbHostState {
     deltaProjectOrder: null,
     deltaProjectOrderId: null,
     deltaPinStates: {},
+    deltaPinTombstoneFloorClock: 0,
     sealedThrough: 0,
     doneThrough: 0,
     checkpoints: { "0": initial },
@@ -3114,7 +3124,7 @@ function mergeLegacyAndDeltaProjectOrder(base: LegacyBaseView, state: IdbHostSta
     : mergeProjectOrder(state.deltaProjectOrder, baseOrder);
 }
 
-/** 当前有效置顶永久保留；仅把不抑制 legacy base 置顶的 unpin 墓碑压到固定窗口。 */
+/** 当前有效置顶永久保留；仅把不抑制 legacy base 置顶的 unpin 墓碑压到固定窗口，并推进淘汰 HLC 水位防迟到复活。 */
 function pruneDeltaPinTombstones(state: IdbHostState, base: LegacyBaseView): void {
   const tombstones = Object.entries(state.deltaPinStates).filter(
     ([key, value]) =>
@@ -3123,7 +3133,12 @@ function pruneDeltaPinTombstones(state: IdbHostState, base: LegacyBaseView): voi
   const excess = tombstones.length - MAX_TARGET_VERSIONS;
   if (excess <= 0) return;
   tombstones.sort((a, b) => a[1].at - b[1].at || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  for (const [key] of tombstones.slice(0, excess)) delete state.deltaPinStates[key];
+  for (const [key, value] of tombstones.slice(0, excess)) {
+    if (value.at > state.deltaPinTombstoneFloorClock) {
+      state.deltaPinTombstoneFloorClock = value.at;
+    }
+    delete state.deltaPinStates[key];
+  }
 }
 
 /** 记录一条新版操作（delta）：view 每目标只留最新；move 只留最终组序；pin 只留最终状态。 */
@@ -3187,8 +3202,18 @@ function composeLegacyWithDelta(base: LegacyBaseView, state: IdbHostState): Prot
       projectOrder: mergeLegacyAndDeltaProjectOrder(base, state),
     };
   }
-  if (Object.keys(state.deltaPinStates).length > 0) {
+  if (Object.keys(state.deltaPinStates).length > 0 || state.deltaPinTombstoneFloorClock > 0) {
     const pinned = { ...preferences.pinned };
+    if (state.deltaPinTombstoneFloorClock > 0) {
+      for (const key of Object.keys(pinned)) {
+        if (Object.prototype.hasOwnProperty.call(state.deltaPinStates, key)) continue;
+        const baseOpId = base.versions[`pin:${key}`];
+        const baseTs = baseOpId !== undefined ? operationIdTimestamp(baseOpId) : null;
+        if (baseTs !== null && baseTs <= state.deltaPinTombstoneFloorClock) {
+          delete pinned[key];
+        }
+      }
+    }
     for (const [key, value] of Object.entries(state.deltaPinStates)) {
       if (value.pinned) pinned[key] = value.at;
       else delete pinned[key];

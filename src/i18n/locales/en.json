@@ -3815,6 +3815,8 @@
       "saveSaved": "Saved to the paired host",
       "saveFailed": "Save failed; this preview and your unsaved changes are still here",
       "saveUnknown": "Save result unknown; check the original host read-only. No automatic retry",
+      "recheck": "Check host",
+      "rechecking": "Checking…",
       "saveHostNote": "Refresh reads the last complete snapshot saved on the host; other open pages do not change live.",
       "saveHostUnavailable": "The host identity is unverified; preview is available but saving is disabled."
     }
