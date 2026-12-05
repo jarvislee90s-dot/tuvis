@@ -12128,8 +12128,12 @@ pub async fn session_create(
     // F4：Windows 以父目录句柄逐段创建，不使用「字符串预检 + create_dir_all」。
     // 创建链中的重解析点、实际落点不合格或回滚不完整都拒绝后续起窗/注入。
     #[cfg(windows)]
-    let dir = match crate::inject::create_path::create_actual_target(&dir) {
-        Ok(path) => path,
+    let (verified_target, dir) = match crate::inject::create_path::create_actual_target_guard(&dir)
+    {
+        Ok(guard) => {
+            let path = guard.path().to_owned();
+            (Some(guard), path)
+        }
         Err(rej) => {
             log::warn!(
                 "session-create 创建前实际落点拒绝（{dir}）: {}",
@@ -12300,6 +12304,8 @@ pub async fn session_create(
         device_name,
         request: request_record,
         launch_attribution: None,
+        #[cfg(windows)]
+        verified_target,
     };
     // 管线 detached 跑 + panic 兜底（C6 评审 M4）：spawn_blocking panic 会留下
     // 非终态任务 → 单飞额度被永久占用（后续 create 恒 409）。监视 JoinHandle，
@@ -12444,6 +12450,9 @@ struct CreateRun {
     /// （未证明的路径已在锚定后立即 fail-closed）；`done` 判定再复核一次，防止
     /// 将来有人把门挪走。
     launch_attribution: Option<String>,
+    /// Windows 起窗前持续持有的已验证目录句柄守卫（阻止异步窗口期被删除/重命名替换）。
+    #[cfg(windows)]
+    verified_target: Option<crate::inject::create_path::VerifiedTargetDir>,
 }
 
 /// create 审计行的 content 摘要（目标目录+tool；**不写首句原文**——首句走 send 行）
@@ -12737,6 +12746,26 @@ fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
         }
     };
     // ---- 1. opening_terminal ----
+    #[cfg(windows)]
+    if let Some(ref verified) = run.verified_target {
+        if let Err(rej) = verified.verify_before_launch(&run.dir) {
+            fail_create_task(
+                &st,
+                &run,
+                rej.code,
+                format!(
+                    "起窗前目标目录身份复核失败（未起窗、未注入）：{}",
+                    rej.message
+                ),
+                false,
+                None,
+                false,
+                CreatePersistPolicy::Allow,
+                CreateWriteProof::ProvenZeroWrite,
+            );
+            return;
+        }
+    }
     hub.update(task_id, |t| t.phase = "opening_terminal".to_string());
     // **C-8 首键前归属**：每次 launch 生成唯一标记，随 spawn 环境进入目标进程
     // 继承链（S2 实测的同一条 env 通道）；锚定阶段只在目标进程环境复核到同一
@@ -12749,7 +12778,10 @@ fn run_create_pipeline(st: Arc<RemoteState>, mut run: CreateRun) {
         &run.tool,
         Some(&launch_marker),
     );
-    if let Err(e) = (st.resume_spawner)(&spec) {
+    let spawn_result = (st.resume_spawner)(&spec);
+    #[cfg(windows)]
+    drop(run.verified_target.take());
+    if let Err(e) = spawn_result {
         fail_create_task(
             &st,
             &run,

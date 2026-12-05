@@ -532,7 +532,47 @@ mod windows_create {
         }
     }
 
-    pub fn create(path: &str) -> Result<String, PathReject> {
+    /// 已通过逐段句柄校验并持续持有目标目录句柄的守卫（打开时不含 `FILE_SHARE_DELETE`，
+    /// 阻止在创建到起窗的异步窗口期被删除或重命名替换）。
+    pub struct VerifiedTargetDir {
+        handle: Handle,
+        path: String,
+    }
+
+    // SAFETY: Windows 内核目录 HANDLE 无线程亲和性，仅在验证与 Drop 时使用且独占所有权。
+    unsafe impl Send for VerifiedTargetDir {}
+
+    impl VerifiedTargetDir {
+        pub fn path(&self) -> &str {
+            &self.path
+        }
+
+        /// 起窗前最后一次句柄级身份复核：确认句柄仍指向合规非 reparse 目录且规范路径与预期一致。
+        pub fn verify_before_launch(&self, expected_dir: &str) -> Result<(), PathReject> {
+            let current = validate_handle(self.handle)?;
+            if !current.eq_ignore_ascii_case(&self.path)
+                || !current.eq_ignore_ascii_case(expected_dir)
+            {
+                return Err(reject(
+                    "target directory identity changed before launch",
+                    format!("expected={expected_dir}, current={current}"),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for VerifiedTargetDir {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: VerifiedTargetDir 独占该句柄，仅在 Drop 时关闭一次。
+                unsafe { CloseHandle(self.handle) };
+                self.handle = 0;
+            }
+        }
+    }
+
+    pub fn create_guard(path: &str) -> Result<VerifiedTargetDir, PathReject> {
         let plan = plan_actual_target(Path::new(path), "windows")
             .map_err(|error| reject("actual target preflight failed", error))?;
         let mut guard = CreateGuard::default();
@@ -554,15 +594,17 @@ mod windows_create {
             }
             guard
                 .entries
-                .last()
-                .map(|entry| entry.path.clone())
+                .pop()
                 .ok_or_else(|| reject("created target is empty", "no opened target"))
         })();
         match result {
-            Ok(path) => {
+            Ok(target) => {
                 guard.disarmed = true;
                 guard.close_all(false)?;
-                Ok(path)
+                Ok(VerifiedTargetDir {
+                    handle: target.handle,
+                    path: target.path,
+                })
             }
             Err(error) => {
                 if let Err(cleanup) = guard.close_all(true) {
@@ -577,11 +619,20 @@ mod windows_create {
     }
 }
 
+#[cfg(windows)]
+pub use windows_create::VerifiedTargetDir;
+
+/// Windows 正式创建入口（带目录句柄守卫）：父目录句柄锚定 + 逐段创建 + 保留目标目录句柄直至起窗完成。
+#[cfg(windows)]
+pub fn create_actual_target_guard(path: &str) -> Result<VerifiedTargetDir, PathReject> {
+    validate(path, "windows")?;
+    windows_create::create_guard(path)
+}
+
 /// Windows 正式创建入口：父目录句柄锚定 + 逐段创建 + 失败按句柄回滚。
 #[cfg(windows)]
 pub fn create_actual_target(path: &str) -> Result<String, PathReject> {
-    validate(path, "windows")?;
-    windows_create::create(path)
+    Ok(create_actual_target_guard(path)?.path().to_owned())
 }
 
 /// 黑名单命中详情（评审修复③）：命中的段名 + 所属表（凭据表/系统目录表）——
@@ -819,6 +870,7 @@ mod tests {
         tempfile::tempdir_in(root).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn actual_target_preflight_is_side_effect_free_and_preserves_compliant_path() {
         let tmp = sandbox();
@@ -849,6 +901,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn actual_target_preflight_rejects_parent_components_in_missing_tail() {
         let tmp = sandbox();
