@@ -6,8 +6,10 @@
 //
 // 关键概念：
 // - 甲（a）= 会话看板，乙（b）= 当前会话对话，丙（c）= 当前会话文件/子代理详情；
-// - 档位（tier）由工作区容器可用 CSS 宽度决定（880 / 1200 为原型校准起点）；
-// - 手选（manual）只在同一档位内有效；跨档由新档位的默认组合接管；
+// - 档位（tier）由工作区容器可用 CSS 宽度与当前根字号下的实际栏位度量共同决定
+//   （880 / 1200 仅作无实测度量时的工程兜底）；
+// - 手选（manual）只在同一档位内有效；真正的外层宽度跨档由新档位默认组合接管，
+//   界面倍率造成的临时空间不足只降有效显示，不改写手选；
 // - 甲出现于多栏时，甲右缘分隔条用鼠标/触屏/键盘调整宽度，两侧各保最低可用
 //   宽度（UI-2，2026-12-02）；「仅详情」（丙）承接独立阅读与返回。
 
@@ -187,6 +189,17 @@ export function clampBoardPaneWidth(
   return Math.min(range.max, Math.max(range.min, desiredWidth));
 }
 
+/** 未手调时扣除全部分隔条后尽量均分；最小宽与甲栏既有限幅优先。 */
+export function defaultBoardPaneWidth(
+  layout: "ab" | "abc",
+  containerWidth: number,
+  metrics: WorkspacePaneMetrics = workspacePaneMetrics()
+): number {
+  const handles = metrics.boardHandle + (layout === "abc" ? metrics.detailHandle : 0);
+  const ideal = (containerWidth - handles) / layout.length;
+  return clampBoardPaneWidth(ideal, containerWidth, layout === "abc" ? 3 : 2, metrics);
+}
+
 /**
  * 按容器实际可用宽度做**呈现**降档（不写回手选状态）：
  * 甲乙丙 → 乙丙 → 乙；甲乙 → 乙；乙丙放不下 → 乙。容器恢复后手选组合自动回来。
@@ -222,17 +235,42 @@ export function layoutWithoutBoardWhenCramped(
   return layout;
 }
 
-/** 可用宽度 → 自动档位（临界值归入更高档） */
+/**
+ * 可用宽度 → 自动档位（临界值归入更高档）。
+ *
+ * 有当前栏位度量时按实际最小宽判定：三栏档必须放得下甲乙丙；自动双栏档必须
+ * 放得下阅读详情时的乙丙。甲乙的最小宽更小，它单独放得下只影响入场目标检查与
+ * 菜单手选可用性，不另设一个自动双栏门槛。没有度量时保留 880 / 1200 工程兜底。
+ */
 export function resolveWidthTier(
   width: number,
-  thresholds: LayoutThresholds = DEFAULT_LAYOUT_THRESHOLDS
+  thresholds: LayoutThresholds = DEFAULT_LAYOUT_THRESHOLDS,
+  metrics?: WorkspacePaneMetrics
 ): WidthTier {
+  if (metrics !== undefined) {
+    if (layoutFits("abc", width, metrics)) return 3;
+    if (layoutFits("bc", width, metrics)) return 2;
+    return 1;
+  }
   if (width >= thresholds.threePane) return 3;
   if (width >= thresholds.twoPane) return 2;
   return 1;
 }
 
-/** 档位 + 是否已选会话 → 自动默认组合（未选永远甲） */
+/**
+ * 从独立看板进入会话：两栏档必须是甲乙；与外层跨档的阅读优先规则分开。
+ * fit 用于复核当前目标组合，避免档位快照与最新界面倍率之间出现竞态时强行并排。
+ */
+export function resolveEntryLayout(tier: WidthTier, fit?: LayoutFitInput): WorkspaceLayout {
+  const requested = tier === 3 ? "abc" : tier === 2 ? "ab" : "b";
+  if (fit === undefined || layoutFits(requested, fit.containerWidth, fit.metrics)) {
+    return requested;
+  }
+  // 三栏目标临时放不下时仍走「入场」优先级，不误用跨档的乙丙。
+  return requested === "abc" ? resolveEntryLayout(2, fit) : "b";
+}
+
+/** 外层宽度跨档：未选会话永远甲；已选会话按乙 / 乙丙 / 甲乙丙阅读优先。 */
 export function resolveAutoLayout(tier: WidthTier, hasSelection: boolean): WorkspaceLayout {
   if (!hasSelection) return "a";
   if (tier === 3) return "abc";
@@ -251,10 +289,11 @@ export interface LayoutOption {
 }
 
 /**
- * 当前档位下六个组合的可用性。
+ * 当前档位与实测空间下六个组合的可用性。
  * 「需先选会话」优先于「空间不足」：未选会话时空间再宽也不能进入乙/丙。
- * 传 fit（当前容器实测宽 + 栏位度量）时，多栏组合还要满足甲乙丙各自最低宽 +
- * 实际分隔条——界面百分比放大后同档也可能放不下，菜单须如实禁用并给原因。
+ * 传 fit（当前容器实测宽 + 栏位度量）时，手选可用性直接由每个组合自己的最小宽
+ * 决定，不再被自动档位二次拒绝。因此甲乙单独放得下时，即使自动档仍是一档（乙丙
+ * 放不下），用户也可手选甲乙；三栏同理。未传 fit 时保留原纯档位语义。
  */
 export interface LayoutFitInput {
   containerWidth: number;
@@ -272,22 +311,21 @@ export function layoutOptions(
       return { layout, available: false, reason: "needs-session" };
     }
     const paneCount = layout.length;
+    if (fit !== undefined && paneCount >= 2) {
+      if (!layoutFits(layout, fit.containerWidth, fit.metrics ?? workspacePaneMetrics())) {
+        return {
+          layout,
+          available: false,
+          reason: paneCount === 3 ? "needs-three-pane" : "needs-two-pane",
+        };
+      }
+      return { layout, available: true, reason: null };
+    }
     if (paneCount === 2 && tier < 2) {
       return { layout, available: false, reason: "needs-two-pane" };
     }
     if (paneCount === 3 && tier < 3) {
       return { layout, available: false, reason: "needs-three-pane" };
-    }
-    if (
-      fit !== undefined &&
-      paneCount >= 2 &&
-      !layoutFits(layout, fit.containerWidth, fit.metrics ?? workspacePaneMetrics())
-    ) {
-      return {
-        layout,
-        available: false,
-        reason: paneCount === 3 ? "needs-three-pane" : "needs-two-pane",
-      };
     }
     return { layout, available: true, reason: null };
   });
@@ -310,8 +348,7 @@ export interface ResizedLayout {
  * - 未选会话 → 甲；
  * - 全屏阅读中（readingFullscreen）→ 丙（跨档保持阅读）；
  * - 同档 → 保留当前手选组合与 manual 标记；
- * - 手选甲 → 仍为甲（甲不参与自动接管）；
- * - 跨档 → 新档位默认组合，manual 清空。
+ * - 已选会话后跨档 → 新档位阅读优先组合，manual 清空（手选甲也不例外）。
  *
  * 全屏退出可复用本函数：以「进入全屏前记录的 {layout, tier, manual}」为 previous、
  * 当前档位为 nextTier、readingFullscreen=false 调用——同档即恢复进入前组合，跨档即
@@ -327,9 +364,6 @@ export function resolveResizeLayout(
   if (readingFullscreen) return { layout: "c", manual: false };
   if (nextTier === previous.tier) {
     return { layout: previous.layout, manual: previous.manual };
-  }
-  if (previous.layout === "a") {
-    return { layout: "a", manual: previous.manual };
   }
   return { layout: resolveAutoLayout(nextTier, true), manual: false };
 }

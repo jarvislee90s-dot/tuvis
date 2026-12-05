@@ -11,14 +11,17 @@ import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 import {
   DEFAULT_LAYOUT_THRESHOLDS,
+  defaultBoardPaneWidth,
   layoutIncludes,
   layoutOptions,
   layoutWithConversation,
   layoutWithDetail,
   layoutWithoutDetail,
   resolveAutoLayout,
+  resolveEntryLayout,
   resolveResizeLayout,
   resolveWidthTier,
+  workspacePaneMetrics,
   type LayoutOption,
   type WorkspaceLayout,
 } from "@/mobile/workspace-layout";
@@ -39,6 +42,18 @@ function option(layout: WorkspaceLayout, options: LayoutOption[]): LayoutOption 
   return found;
 }
 
+describe("defaultBoardPaneWidth：扣除分隔条后均分并守既有限幅", () => {
+  it("甲乙与甲乙丙在可用空间中取最接近均分的甲宽", () => {
+    expect(defaultBoardPaneWidth("ab", 1000)).toBe(496);
+    expect(defaultBoardPaneWidth("abc", 1400)).toBeCloseTo((1400 - 8 - 6) / 3, 5);
+  });
+
+  it("空间不足先守最低宽，既有甲栏上限仍生效", () => {
+    expect(defaultBoardPaneWidth("ab", 880)).toBe(436);
+    expect(defaultBoardPaneWidth("abc", 2400)).toBe(560);
+  });
+});
+
 describe("resolveWidthTier：880 / 1200 两侧临界值", () => {
   it("原型阈值默认 880 / 1200，临界值归入更高档", () => {
     expect(DEFAULT_LAYOUT_THRESHOLDS).toEqual({ twoPane: 880, threePane: 1200 });
@@ -55,9 +70,35 @@ describe("resolveWidthTier：880 / 1200 两侧临界值", () => {
     expect(resolveWidthTier(999, thresholds)).toBe(2);
     expect(resolveWidthTier(1000, thresholds)).toBe(3);
   });
+
+  it("有实测度量时按当前最小宽分档：90% 的 1100 为三栏、800 为双栏", () => {
+    const scaled = workspacePaneMetrics(14.4);
+    expect(resolveWidthTier(1100, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(3);
+    expect(resolveWidthTier(800, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(2);
+    // 甲乙在 684 起可手选，但自动双栏档仍须容纳读文件时的乙丙（783）。
+    expect(resolveWidthTier(700, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(1);
+    expect(resolveWidthTier(1078.2, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(3);
+    expect(resolveWidthTier(1078.19, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(2);
+    expect(resolveWidthTier(782.99, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(1);
+  });
 });
 
-describe("resolveAutoLayout：未选永远甲，已选按档位默认", () => {
+describe("resolveEntryLayout / resolveAutoLayout：入场与跨档分离", () => {
+  it("独立看板入场：1/2/3 档分别为乙 / 甲乙 / 甲乙丙", () => {
+    expect(resolveEntryLayout(1)).toBe("b");
+    expect(resolveEntryLayout(2)).toBe("ab");
+    expect(resolveEntryLayout(3)).toBe("abc");
+  });
+
+  it("入场复核目标组合实际空间，回退仍按入场优先级而非跨档乙丙", () => {
+    const metrics = workspacePaneMetrics(14.4);
+    expect(resolveEntryLayout(3, { containerWidth: 1100, metrics })).toBe("abc");
+    expect(resolveEntryLayout(2, { containerWidth: 800, metrics })).toBe("ab");
+    expect(resolveEntryLayout(3, { containerWidth: 1000, metrics })).toBe("ab");
+    expect(resolveEntryLayout(2, { containerWidth: 600, metrics })).toBe("b");
+    expect(resolveEntryLayout(1, { containerWidth: 700, metrics })).toBe("b");
+  });
+
   it("无选中会话：任何档位都是甲", () => {
     expect(resolveAutoLayout(1, false)).toBe("a");
     expect(resolveAutoLayout(2, false)).toBe("a");
@@ -111,6 +152,27 @@ describe("layoutOptions：每档可用组合与不可用原因", () => {
     expect(options.filter((item) => !item.available)).toEqual([]);
   });
 
+  it("实测空间直接决定手选项：90% 下 1100 全可用、800 两种双栏可用", () => {
+    const metrics = workspacePaneMetrics(14.4);
+    const wide = layoutOptions(2, true, { containerWidth: 1100, metrics });
+    expect(option("abc", wide)).toMatchObject({ available: true, reason: null });
+    const twoPane = layoutOptions(2, true, { containerWidth: 800, metrics });
+    expect(option("ab", twoPane)).toMatchObject({ available: true, reason: null });
+    expect(option("bc", twoPane)).toMatchObject({ available: true, reason: null });
+    expect(option("abc", twoPane)).toMatchObject({
+      available: false,
+      reason: "needs-three-pane",
+    });
+  });
+
+  it("只放得下甲乙时自动档仍是一档，但甲乙手选不被固定档位误禁", () => {
+    const metrics = workspacePaneMetrics(14.4);
+    const options = layoutOptions(1, true, { containerWidth: 700, metrics });
+    expect(option("ab", options)).toMatchObject({ available: true, reason: null });
+    expect(option("bc", options)).toMatchObject({ available: false, reason: "needs-two-pane" });
+    expect(option("abc", options)).toMatchObject({ available: false, reason: "needs-three-pane" });
+  });
+
   it("未选会话：除甲以外全部不可用，原因是先选会话（优先于空间不足）", () => {
     const options = layoutOptions(3, false);
     expect(option("a", options)).toMatchObject({ available: true, reason: null });
@@ -157,10 +219,10 @@ describe("resolveResizeLayout：同档保留、跨档接管、甲与全屏例外
     });
   });
 
-  it("手选甲跨档仍为甲（甲不参与自动接管）", () => {
+  it("已选会话后即使手选甲，跨档也按阅读优先组合接管", () => {
     expect(resolveResizeLayout({ layout: "a", tier: 3, manual: true }, 1, true, false)).toEqual({
-      layout: "a",
-      manual: true,
+      layout: "b",
+      manual: false,
     });
   });
 
@@ -557,8 +619,22 @@ describe("App 工作区外壳：布局菜单可读性与键盘焦点", () => {
   });
 });
 
+describe("App 工作区外壳：独立看板布局弹层键盘退出", () => {
+  it("打开聚焦当前项，Escape 关闭并归还布局按钮焦点", async () => {
+    installSse(sessionsPayload([SESSION_A]));
+    installFetch();
+    render(<App />);
+    expect(await screen.findByText("proj-a")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("board-layout-open"));
+    expect(document.activeElement).toBe(screen.getByTestId("board-layout-option-a"));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("board-layout-menu")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("board-layout-open"));
+  });
+});
+
 describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () => {
-  it("手动甲乙后按 contentRect 即时接管：1199→乙丙、1200→甲乙丙、880→乙丙、879→乙", async () => {
+  it("手动甲乙后按 contentRect 与实际最小宽即时接管：1197→乙丙、1198→甲乙丙、870→乙丙、869→乙", async () => {
     ControlledResizeObserver.instances = [];
     vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
     setViewportWidth(1440);
@@ -573,19 +649,19 @@ describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () 
     chooseLayout("ab");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
 
-    // 1199 = 双栏档：跨档接管为乙丙（不等 rAF / 旧 clientWidth）
-    triggerObservedWidth(1199);
+    // 1197 = 双栏档：跨档接管为乙丙（不等 rAF / 旧 clientWidth）
+    triggerObservedWidth(1197);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    // 1200 = 三栏档：重新跨档 → 新档默认甲乙丙
-    triggerObservedWidth(1200);
+    // 1198 恰好容纳三栏：重新跨档 → 新档默认甲乙丙
+    triggerObservedWidth(1198);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
-    // 880 仍是双栏档 → 乙丙；879 进入单栏档 → 乙
-    triggerObservedWidth(880);
+    // 870 恰好容纳乙丙；869 进入单栏档 → 乙
+    triggerObservedWidth(870);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    triggerObservedWidth(879);
+    triggerObservedWidth(869);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("1");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
   });
@@ -621,14 +697,14 @@ describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () 
 
     triggerObservedWidthFor(boardRoot, 900);
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
-    expect(screen.getByTestId("create-open").textContent).toContain("新建");
-    expect(screen.getByTestId("history-open").textContent).toContain("历史");
+    expect(screen.getByTestId("create-open").textContent).not.toContain("新建");
+    expect(screen.getByTestId("history-open").textContent).not.toContain("历史");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
   });
 });
 
 describe("App 工作区外壳：多栏恒为左右并排（UI-2 取消上下）", () => {
-  it("双栏档进入乙丙后排列恒为 side，菜单里没有上下/全屏入口", async () => {
+  it("双栏档首次进入为甲乙，菜单六项且缩略图按甲乙丙顺序", async () => {
     setViewportWidth(1000);
     installSse(sessionsPayload([SESSION_A]));
     installFetch();
@@ -636,7 +712,7 @@ describe("App 工作区外壳：多栏恒为左右并排（UI-2 取消上下）"
     expect(await screen.findByText("proj-a")).toBeTruthy();
     openSession("proj-a");
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
-    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
     expect(screen.getByTestId("workspace-panes").getAttribute("data-arrangement")).toBe("side");
 
     fireEvent.click(screen.getByTestId("layout-control"));
@@ -645,6 +721,9 @@ describe("App 工作区外壳：多栏恒为左右并排（UI-2 取消上下）"
     // 六种组合齐全，且「仅详情」承接独立阅读
     for (const layout of ["a", "b", "c", "ab", "bc", "abc"] as const) {
       expect(screen.getByTestId(`layout-option-${layout}`)).toBeTruthy();
+      expect(screen.getByTestId(`layout-thumbnail-${layout}`).getAttribute("data-panes")).toBe(
+        [...layout].join(",")
+      );
     }
   });
 });
@@ -903,7 +982,8 @@ describe("App 工作区外壳：仅详情跨档与返回恢复（UI-2 承接全�
     chooseLayout("c");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("c");
     expect(screen.getByTestId("pane-detail").className).not.toContain("fixed");
-    expect(screen.getByTestId("layout-control").textContent).toContain("仅详情");
+    expect(screen.getByTestId("layout-control").getAttribute("aria-label")).toBe("工作区布局");
+    expect(screen.getByTestId("layout-control").textContent).not.toContain("仅详情");
 
     // 同档返回：恢复进入前的甲乙丙
     fireEvent.click(screen.getByTestId("detail-back"));

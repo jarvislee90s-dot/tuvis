@@ -11,12 +11,12 @@ import { Toaster, toast } from "sonner";
 import {
   ArrowLeft,
   Check,
-  ChevronDown,
   FoldVertical,
   MessageSquare,
   PanelLeft,
   RotateCw,
   Settings,
+  UnfoldVertical,
 } from "lucide-react";
 import { ArchiveWorkspace } from "./ArchiveBoard";
 import Board from "./Board";
@@ -45,8 +45,10 @@ import { applyRemoteTheme } from "./theme";
 import { advancePairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 import { rememberConfirmedHostId } from "./api";
 import {
+  DEFAULT_LAYOUT_THRESHOLDS,
   boardPaneWidthRange,
   clampBoardPaneWidth,
+  defaultBoardPaneWidth,
   downgradeLayoutForSpace,
   layoutFits,
   layoutIncludes,
@@ -54,7 +56,7 @@ import {
   layoutWithConversation,
   layoutWithDetail,
   layoutWithoutDetail,
-  resolveAutoLayout,
+  resolveEntryLayout,
   resolveResizeLayout,
   resolveWidthTier,
   workspacePaneMetrics,
@@ -114,6 +116,26 @@ function layoutLabel(layout: WorkspaceLayout): string {
   return i18n.t(LAYOUT_LABEL_KEYS[layout]);
 }
 
+/** 布局菜单右侧缩略图：严格按生产页的甲（左）→乙→丙（右）顺序绘制。 */
+function LayoutThumbnail({ layout, board = false }: { layout: WorkspaceLayout; board?: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      data-testid={`${board ? "board-" : ""}layout-thumbnail-${layout}`}
+      data-panes={[...layout].join(",")}
+      className="flex h-6 w-11 shrink-0 gap-0.5 rounded border border-[var(--control-edge)] bg-[var(--pg)] p-0.5"
+    >
+      {[...layout].map((pane) => (
+        <span
+          key={pane}
+          data-pane={pane}
+          className="min-w-0 flex-1 rounded-[2px] bg-[var(--accent)] opacity-70"
+        />
+      ))}
+    </span>
+  );
+}
+
 /** 工作区布局状态机（T06；UI-2 2026-12-02 修订）：档位、当前组合、手选标记、
  *  甲栏宽度。六种组合全部水平并排；「乙丙上下」与「全屏阅读」已删除，
  *  独立阅读由「仅详情」（丙）承接。 */
@@ -130,7 +152,11 @@ interface WorkspaceLayoutState {
 
 function initialTier(): WidthTier {
   if (typeof window === "undefined") return 1;
-  return resolveWidthTier(window.innerWidth);
+  return resolveWidthTier(
+    window.innerWidth,
+    DEFAULT_LAYOUT_THRESHOLDS,
+    workspacePaneMetrics(readRootFontSizePx())
+  );
 }
 
 // 配对状态机（轮询全部由 Board 自持，App 只持状态标记）：
@@ -293,12 +319,11 @@ export default function App() {
     [activeWorkspaceKey, workspaceStore]
   );
 
-  // ===== T06：容器宽度 → 自动档位 =====
+  // ===== T06：容器宽度 + 当前栏位度量 → 自动档位 =====
   // 量**实际工作区内容宽度**：ResizeObserver 直接消费 entry.contentRect.width，
   // window.resize 回退 documentElement.clientWidth（不含滚动条），无布局环境再回退
-  // innerWidth。跨档才重算布局：同档缩放保留手选，跨档由新档默认接管。
-  // 全部用 CSS 可用宽度判定（不读 devicePixelRatio；浏览器页面缩放已直接改变布局宽度，
-  // 不再手动除一次倍率）。
+  // innerWidth。真实外层宽度跨档才按阅读优先接管；同宽通知只更新界面倍率造成的
+  // 档位变化，不改写 raw 手选。全部用 CSS 可用宽度（不读 devicePixelRatio）。
   const readWorkspaceWidth = useCallback((): number => {
     const el = workspaceGridRef.current;
     if (el !== null && el.clientWidth > 0) return el.clientWidth;
@@ -309,17 +334,37 @@ export default function App() {
     return typeof window === "undefined" ? 0 : window.innerWidth;
   }, []);
 
+  const readWorkspaceFit = useCallback(
+    () => ({
+      containerWidth: readWorkspaceWidth(),
+      metrics: workspacePaneMetrics(readRootFontSizePx()),
+    }),
+    [readWorkspaceWidth]
+  );
+  const readWorkspaceTier = useCallback(() => {
+    const fit = readWorkspaceFit();
+    return resolveWidthTier(fit.containerWidth, DEFAULT_LAYOUT_THRESHOLDS, fit.metrics);
+  }, [readWorkspaceFit]);
+
   /** 工作区实测宽度（甲栏拖动限幅要按容器当前宽现算） */
   const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const workspaceWidthRef = useRef(0);
 
   /** 应用一次实测宽度。0 / 非有限值（隐藏容器、旧内核）不参与判定，避免把 0
-   *  误读成单栏档导致布局抖动。 */
+   *  误读成单栏档导致布局抖动。重复的同宽通知可能来自界面倍率或高度变化：
+   *  此时只同步档位，raw 组合由 effectiveLayout 按实际空间临时降档。 */
   const applyWorkspaceWidth = useCallback((width: number) => {
     if (!Number.isFinite(width) || width <= 0) return;
+    const previousWidth = workspaceWidthRef.current;
+    const outerWidthChanged = previousWidth !== width;
+    workspaceWidthRef.current = width;
     setWorkspaceWidth(width);
-    const next = resolveWidthTier(width);
+    const nextFont = readRootFontSizePx();
+    setRootFontPx((prev) => (prev === nextFont ? prev : nextFont));
+    const next = resolveWidthTier(width, DEFAULT_LAYOUT_THRESHOLDS, workspacePaneMetrics(nextFont));
     setLayoutState((prev) => {
       if (prev.tier === next) return prev;
+      if (!outerWidthChanged && previousWidth > 0) return { ...prev, tier: next };
       const resolved = resolveResizeLayout(
         { layout: prev.layout, tier: prev.tier, manual: prev.manual },
         next,
@@ -336,10 +381,20 @@ export default function App() {
     });
   }, []);
 
+  // 界面倍率或系统大字改变实际栏位度量时，档位须反映当前可容纳栏数；但这不是
+  // 外层宽度跨档，所以只更新 tier，绝不用自动阅读组合覆盖 raw 手选。
+  useEffect(() => {
+    const fit = readWorkspaceFit();
+    if (!Number.isFinite(fit.containerWidth) || fit.containerWidth <= 0) return;
+    const next = resolveWidthTier(
+      fit.containerWidth,
+      DEFAULT_LAYOUT_THRESHOLDS,
+      workspacePaneMetrics(rootFontPx)
+    );
+    setLayoutState((prev) => (prev.tier === next ? prev : { ...prev, tier: next }));
+  }, [readWorkspaceFit, rootFontPx]);
+
   const measureTier = useCallback(() => {
-    // 系统大字/无缩放重排也可能改根字号：与工作区宽度一起重读。
-    const nextFont = readRootFontSizePx();
-    setRootFontPx((prev) => (prev === nextFont ? prev : nextFont));
     applyWorkspaceWidth(readWorkspaceWidth());
   }, [applyWorkspaceWidth, readWorkspaceWidth]);
 
@@ -430,6 +485,21 @@ export default function App() {
     };
   }, [closeLayoutMenu, layoutMenuOpen]);
 
+  // 独立看板的布局弹层同样支持 Escape 与焦点归还，避免键盘用户被遮罩困住。
+  useEffect(() => {
+    if (!boardLayoutMenuOpen) return;
+    document
+      .querySelector<HTMLElement>('[data-testid="board-layout-menu"] [aria-pressed="true"]')
+      ?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setBoardLayoutMenuOpen(false);
+      document.querySelector<HTMLElement>('[data-testid="board-layout-open"]')?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [boardLayoutMenuOpen]);
+
   // ===== T06：布局状态机动作 =====
   const hasSelection = selected !== null;
 
@@ -450,7 +520,7 @@ export default function App() {
       if (
         layout === "c" &&
         selectedRef.current !== null &&
-        resolveWidthTier(window.innerWidth) === 1 &&
+        readWorkspaceTier() === 1 &&
         window.history.state?.tuvisPane !== "detail"
       ) {
         window.history.pushState({ ...window.history.state, tuvisPane: "detail" }, "");
@@ -469,7 +539,7 @@ export default function App() {
       }));
       closeLayoutMenu(true);
     },
-    [closeLayoutMenu]
+    [closeLayoutMenu, readWorkspaceTier]
   );
 
   /** 乙隐藏时的待处理提示入口：确保对话（乙）可见 */
@@ -489,7 +559,7 @@ export default function App() {
     if (
       selectedRef.current !== null &&
       typeof window !== "undefined" &&
-      resolveWidthTier(window.innerWidth) === 1 &&
+      readWorkspaceTier() === 1 &&
       window.history.state?.tuvisPane !== "detail"
     ) {
       window.history.pushState({ ...window.history.state, tuvisPane: "detail" }, "");
@@ -520,50 +590,71 @@ export default function App() {
       }
       if (next === prev.layout) return prev;
       const readingReturn =
-        next === "c"
+        next === "c" || (prev.layout === "ab" && next === "bc")
           ? { layout: prev.layout, tier: prev.tier, manual: prev.manual }
           : prev.readingReturn;
       return { ...prev, layout: next, manual: true, readingReturn };
     });
-  }, []);
+  }, [readWorkspaceTier]);
 
-  /** SessionDetail 主动收起丙（关预览/文件面板）：abc→ab，bc/c→b */
+  /** SessionDetail 主动收起丙：甲乙临时开文件形成的乙丙，在同档且用户未另选时恢复甲乙。 */
   const hideDetail = useCallback(() => {
     setLayoutState((prev) => {
+      const returned = prev.readingReturn;
+      if (prev.layout === "bc" && returned?.layout === "ab" && returned.tier === prev.tier) {
+        return {
+          ...prev,
+          layout: "ab",
+          manual: returned.manual,
+          readingReturn: null,
+        };
+      }
       const next = layoutWithoutDetail(prev.layout);
       if (next === prev.layout) return prev;
-      return { ...prev, layout: next, manual: true };
+      return { ...prev, layout: next, manual: true, readingReturn: null };
     });
   }, []);
 
   /** 选中会话：从首页/手选甲进入 → 按当前档位给默认组合；工作区内换会话保留手选。
    *  F05：主机身份未确认前不得打开会话——工作区状态与偏好都还没有可归属的
    *  「已核实主机」scope，先保守停在看板（等 /host 载荷到达）。 */
-  const handleOpenSession = useCallback((session: Session) => {
-    if (hostIdentityRef.current === null) {
-      // 主机身份未确认：不打开、不发详情请求；给出可见原因（不静默死点）
-      toast.error(i18n.t("mobile.workspace.hostIdentityPending"));
-      return;
-    }
-    setSelected(session);
-    setConversationAttention(false);
-    // T09：窄屏工作区压入一条历史记录，系统 Back 走丙→乙→甲（不直接退出页面）。
-    if (typeof window !== "undefined" && resolveWidthTier(window.innerWidth) === 1) {
-      try {
-        window.history.pushState({ tuvisWorkspace: session.id }, "");
-      } catch {
-        /* 历史 API 不可用：保持既有页内返回 */
+  const handleOpenSession = useCallback(
+    (session: Session) => {
+      if (hostIdentityRef.current === null) {
+        // 主机身份未确认：不打开、不发详情请求；给出可见原因（不静默死点）
+        toast.error(i18n.t("mobile.workspace.hostIdentityPending"));
+        return;
       }
-    }
-    setLayoutState((prev) => {
-      if (prev.layout !== "a") return prev;
-      return {
-        ...prev,
-        layout: resolveAutoLayout(prev.tier, true),
-        manual: false,
-      };
-    });
-  }, []);
+      setSelected(session);
+      setConversationAttention(false);
+      // 入场按点击当下的实际容器与根字号复核，不能沿用固定 880/1200 或旧倍率快照。
+      const fit = readWorkspaceFit();
+      const entryTier = resolveWidthTier(
+        fit.containerWidth,
+        DEFAULT_LAYOUT_THRESHOLDS,
+        fit.metrics
+      );
+      // T09：窄屏工作区压入一条历史记录，系统 Back 走丙→乙→甲（不直接退出页面）。
+      if (typeof window !== "undefined" && entryTier === 1) {
+        try {
+          window.history.pushState({ tuvisWorkspace: session.id }, "");
+        } catch {
+          /* 历史 API 不可用：保持既有页内返回 */
+        }
+      }
+      setLayoutState((prev) => {
+        if (prev.layout !== "a")
+          return prev.tier === entryTier ? prev : { ...prev, tier: entryTier };
+        return {
+          ...prev,
+          tier: entryTier,
+          layout: resolveEntryLayout(entryTier, fit),
+          manual: false,
+        };
+      });
+    },
+    [readWorkspaceFit]
+  );
 
   // ===== F05：配对失效 / 主机身份切换时的上下文作废 =====
   /** 作废当前主机的全部工作区上下文：清选中（回看板/配对页）、关闭设置/历史/
@@ -749,7 +840,7 @@ export default function App() {
     if (!boardVisibleEffective) return 0;
     const preferred =
       layoutState.boardWidth ??
-      Math.max(paneMetrics.boardPaneMin, Math.round(workspaceWidth * 0.3));
+      defaultBoardPaneWidth(effectiveLayout === "abc" ? "abc" : "ab", workspaceWidth, paneMetrics);
     return clampBoardPaneWidth(preferred, workspaceWidth, boardTierForRange, paneMetrics);
   })();
   const boardHandleVisible =
@@ -765,8 +856,6 @@ export default function App() {
       detail: layoutIncludes(effectiveLayout, "c"),
     };
   }, [hasSelection, effectiveLayout]);
-
-  const currentLayoutLabel = layoutLabel(effectiveLayout);
 
   const backLabel =
     effectiveLayout === "c"
@@ -913,13 +1002,10 @@ export default function App() {
                   aria-expanded={layoutMenuOpen}
                   aria-label={i18n.t("mobile.workspace.layoutAria")}
                   onClick={() => setLayoutMenuOpen((open) => !open)}
-                  className="ui-button"
+                  title={i18n.t("mobile.workspace.layoutAria")}
+                  className="ui-button h-8 w-8 p-0"
                 >
                   <PanelLeft size={14} aria-hidden="true" />
-                  <span className="hidden max-w-[7.5rem] truncate sm:inline">
-                    {currentLayoutLabel}
-                  </span>
-                  <ChevronDown size={12} aria-hidden="true" />
                 </button>
                 {layoutMenuOpen && (
                   <div
@@ -961,6 +1047,7 @@ export default function App() {
                             </span>
                           )}
                           {pressed && <Check size={13} aria-hidden="true" />}
+                          <LayoutThumbnail layout={option.layout} />
                         </button>
                       );
                     })}
@@ -990,7 +1077,11 @@ export default function App() {
                   onClick={() => setProcessToggleSignal((n) => n + 1)}
                   className="ui-button shrink-0"
                 >
-                  <FoldVertical size={14} aria-hidden="true" />
+                  {processControl?.allCollapsed ? (
+                    <UnfoldVertical size={14} aria-hidden="true" />
+                  ) : (
+                    <FoldVertical size={14} aria-hidden="true" />
+                  )}
                 </button>
               )}
               {/* UI-3（设计 §9.1）：会话顶栏依次为「分栏、折叠／展开、只读刷新、设置」。
@@ -1175,6 +1266,7 @@ export default function App() {
                     </span>
                   )}
                   {pressed && <Check size={13} aria-hidden="true" />}
+                  <LayoutThumbnail layout={option.layout} board />
                 </button>
               );
             })}

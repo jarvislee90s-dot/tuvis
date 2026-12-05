@@ -352,6 +352,8 @@ export default function Board({
     createDefaultBoardPreferences()
   );
   const preferencesRef = useRef(preferences);
+  /** 已确认主机的读身份；首开存储失败时也保留，供 focus/pageshow 重试。 */
+  const preferenceFingerprintRef = useRef<string | null>(null);
   const persistFingerprintRef = useRef<string | null>(null);
   /** 权威视图 token：只有 `(height, clock)` 不低于当前值时才覆盖本页显示。 */
   const viewTokenRef = useRef<{ height: number; clock: number } | null>(null);
@@ -690,7 +692,7 @@ export default function Board({
           refreshDeferredRef.current = true;
           return;
         }
-        const fingerprint = persistFingerprintRef.current;
+        const fingerprint = preferenceFingerprintRef.current;
         if (fingerprint === null || hostConflictRef.current) return;
         const generationAtRead = saveGenerationRef.current;
         const seqAtRead = localPreferenceSeqRef.current;
@@ -700,7 +702,7 @@ export default function Board({
         if (
           !alive ||
           saveGenerationRef.current !== generationAtRead ||
-          persistFingerprintRef.current !== fingerprint ||
+          preferenceFingerprintRef.current !== fingerprint ||
           hostConflictRef.current
         ) {
           return;
@@ -711,7 +713,9 @@ export default function Board({
           return;
         }
         if (localPreferenceSeqRef.current !== seqAtRead) continue;
-        if (!loaded.canPersist) return; // 保留上次可信视图
+        if (!loaded.canPersist) return; // 保留上次可信视图与读身份，下个事件继续重试
+        // 首开失败只暂时关闭写门；权威读恢复后在同一已确认主机上重新启用发布。
+        persistFingerprintRef.current = fingerprint;
         if (loaded.height !== undefined && loaded.clock !== undefined) {
           applyAuthoritativePreferences(
             fingerprint,
@@ -741,7 +745,7 @@ export default function Board({
     };
     requestRefreshRef.current = schedule;
     const onStorage = (event: StorageEvent) => {
-      const prefix = boardPreferencesStorageKey(persistFingerprintRef.current ?? "__no-host__");
+      const prefix = boardPreferencesStorageKey(preferenceFingerprintRef.current ?? "__no-host__");
       if (event.key === null || event.key.startsWith(prefix)) schedule();
     };
     const onVisibility = () => {
@@ -1272,6 +1276,7 @@ export default function Board({
           if (fingerprint === "") {
             rememberConfirmedHostId(null);
             onHostIdentityRef.current?.(null);
+            preferenceFingerprintRef.current = null;
             persistFingerprintRef.current = null;
             // C04：/host 已 200（设备已配对）但宿主身份缺失——必须让看板外壳
             // 出现以显示 hostFailed 重试横幅；否则 App 停在 probing 转圈、PIN
@@ -1284,6 +1289,7 @@ export default function Board({
           // F05：主机身份到达 → App 切到「origin + 指纹」的隔离 scope；必须在
           // 装载偏好之前上报（App 据此决定远程偏好 scope 是否允许读旧槽位）
           onHostIdentityRef.current?.(fingerprint);
+          preferenceFingerprintRef.current = fingerprint;
           hostConflictRef.current = false;
           // C06：新主机确认即清旧主机的保存失败提示（失败按 host 归属）。
           setPrefsSaveError(false);
@@ -1378,13 +1384,19 @@ export default function Board({
                   pairingInvalidatedRef.current ||
                   !isPairingEpochCurrent(epochAtRequest) ||
                   saveGenerationRef.current !== generationAtLoad ||
-                  persistFingerprintRef.current !== fingerprint ||
+                  preferenceFingerprintRef.current !== fingerprint ||
+                  hostConflictRef.current ||
                   localPreferenceSeqRef.current !== seqAtLoad ||
                   pendingSaveCountRef.current > 0
                 ) {
                   return;
                 }
-                if (authority?.height !== undefined && authority.clock !== undefined) {
+                if (
+                  authority?.canPersist &&
+                  authority.height !== undefined &&
+                  authority.clock !== undefined
+                ) {
+                  persistFingerprintRef.current = fingerprint;
                   applyAuthoritativePreferences(
                     fingerprint,
                     authority.preferences,
@@ -1463,6 +1475,7 @@ export default function Board({
           stopEventsRef.current?.();
           onHostIdentityRef.current?.(null);
           rememberConfirmedHostId(null);
+          preferenceFingerprintRef.current = null;
           persistFingerprintRef.current = null;
           pendingHostDataRef.current = null;
           pendingArchivesRef.current.clear();
@@ -1502,6 +1515,7 @@ export default function Board({
         hostLoadedRef.current = false;
         earlyPreferenceFieldsRef.current.clear();
         earlyOpsRef.current = [];
+        preferenceFingerprintRef.current = null;
         persistFingerprintRef.current = null;
         setHost(null);
         setHostRetryNonce((nonce) => nonce + 1);
@@ -2262,27 +2276,21 @@ export default function Board({
             type="button"
             data-testid="create-open"
             onClick={() => setCreateOpen(true)}
-            className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
-              compactHeader ? "" : "flex items-center gap-1"
-            }`}
+            className="ui-button h-8 w-8 shrink-0 p-0"
             aria-label={i18n.t("mobile.board.createAria")}
             title={i18n.t("mobile.board.createAria")}
           >
             <Plus size={15} aria-hidden="true" />
-            {!compactHeader && <span>{i18n.t("mobile.board.create")}</span>}
           </button>
           <button
             type="button"
             data-testid="history-open"
             onClick={onOpenHistory}
-            className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
-              compactHeader ? "" : "flex items-center gap-1"
-            }`}
+            className="ui-button h-8 w-8 shrink-0 p-0"
             aria-label={i18n.t("mobile.board.historyAria")}
             title={i18n.t("mobile.board.historyAria")}
           >
             <Archive size={15} aria-hidden="true" />
-            {!compactHeader && <span>{i18n.t("mobile.board.history")}</span>}
           </button>
           {/* UI-3：分栏是独立入口（不塞进齿轮菜单）；按甲栏**实际宽度**决定是否
               显示文字，窄栏保留图标 + 可访问名称。 */}
@@ -2293,12 +2301,9 @@ export default function Board({
               onClick={onOpenLayout}
               aria-label={i18n.t("mobile.workspace.layoutAria")}
               title={i18n.t("mobile.workspace.layoutAria")}
-              className={`rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)] ${
-                compactHeader ? "" : "flex items-center gap-1"
-              }`}
+              className="ui-button h-8 w-8 shrink-0 p-0"
             >
               <PanelLeft size={15} aria-hidden="true" />
-              {!compactHeader && <span>{i18n.t("mobile.workspace.layoutEntry")}</span>}
             </button>
           )}
           {!compactHeader && (

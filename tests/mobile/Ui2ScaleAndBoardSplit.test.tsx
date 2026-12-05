@@ -100,30 +100,34 @@ describe("UI-2 存储：正文字号四档与界面大小", () => {
     expect(textSizeFromFontScale(0.75)).toBe("compact");
   });
 
-  it("旧记录只有 fontScale=0.75 → textSize=compact（较小），uiScale 仍 100", () => {
+  it("S5：旧浏览器阅读记录不再充当主机快照；辅助偏好仍可读", () => {
     setRemotePreferencesScope("https://legacy.example");
     localStorage.setItem(
       remotePreferencesKey("https://legacy.example"),
       JSON.stringify({ version: 1, theme: "light", fontScale: 0.75, sound: true })
     );
     const prefs = currentRemotePreferences();
-    expect(prefs.textSize).toBe("compact");
-    expect(prefs.fontScale).toBe(0.75);
+    expect(prefs.textSize).toBe("standard");
+    expect(prefs.fontScale).toBe(1);
     expect(prefs.uiScale).toBe(100);
-    // 旧阅读偏好永不迁入界面大小
-    expect(prefs.uiScale).not.toBe(prefs.fontScale * 100);
+    // 辅助声音偏好不受外观快照重置影响。
+    expect(prefs.sound).toBe(true);
   });
 
-  it("新记录写 textSize/uiScale 后重读保留；fontScale 由 textSize 派生", () => {
+  it("S5：textSize/uiScale 本页立即生效，刷新/换 scope 后未保存改动丢弃", () => {
     setRemotePreferencesScope("https://roundtrip.example");
     updateRemotePreferences({ textSize: "large", uiScale: 125 });
-    // 模拟刷新：换 scope 再切回（快照清空后从 localStorage 重建）
+    expect(currentRemotePreferences()).toMatchObject({
+      textSize: "large",
+      uiScale: 125,
+      fontScale: 1.25,
+    });
     setRemotePreferencesScope("test-reset");
     setRemotePreferencesScope("https://roundtrip.example");
     const prefs = currentRemotePreferences();
-    expect(prefs.textSize).toBe("large");
-    expect(prefs.uiScale).toBe(125);
-    expect(prefs.fontScale).toBe(1.25);
+    expect(prefs.textSize).toBe("standard");
+    expect(prefs.uiScale).toBe(100);
+    expect(prefs.fontScale).toBe(1);
   });
 
   it("只给旧 fontScale 写入时反推档位（旧调用方兼容）", () => {
@@ -133,7 +137,7 @@ describe("UI-2 存储：正文字号四档与界面大小", () => {
     expect(currentRemotePreferences().fontScale).toBe(0.5);
   });
 
-  it("两者冲突时以 textSize 为准（新界面里的显式选择）", () => {
+  it("S5：旧记录中的冲突外观字段均不恢复", () => {
     setRemotePreferencesScope("https://conflict.example");
     localStorage.setItem(
       remotePreferencesKey("https://conflict.example"),
@@ -146,8 +150,8 @@ describe("UI-2 存储：正文字号四档与界面大小", () => {
       })
     );
     const prefs = currentRemotePreferences();
-    expect(prefs.textSize).toBe("small");
-    expect(prefs.fontScale).toBe(0.5);
+    expect(prefs.textSize).toBe("standard");
+    expect(prefs.fontScale).toBe(1);
   });
 
   it("uiScale 白名单：90/100/110/125 之外一律回落 100，不整条作废", () => {
@@ -169,10 +173,10 @@ describe("UI-2 存储：正文字号四档与界面大小", () => {
       })
     );
     const prefs = currentRemotePreferences();
-    // 非法 uiScale 回落 100，但主题/字号等其余字段照常生效
+    // 非法 uiScale 与旧阅读值均不恢复；声音辅助偏好照常生效。
     expect(prefs.uiScale).toBe(100);
-    expect(prefs.textSize).toBe("large");
-    expect(prefs.theme).toBe("light");
+    expect(prefs.textSize).toBe("standard");
+    expect(prefs.theme).toBe("dark");
     expect(prefs.sound).toBe(false);
   });
 
@@ -941,6 +945,18 @@ function mockResizeObserver(): void {
   vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
 }
 
+/** 界面 90%：真实根字号 14.4px；渲染前预设时也同步 data 属性。 */
+function setUi90ForTest(): void {
+  document.documentElement.style.fontSize = "14.4px";
+  updateRemotePreferences({ uiScale: 90 });
+  applyRemoteUiScale(90);
+}
+
+async function applyUi90(): Promise<void> {
+  act(setUi90ForTest);
+  await waitFor(() => expect(document.documentElement.dataset.uiScale).toBe("90"));
+}
+
 /** 界面 125%：真实根字号 20px（jsdom 不加载样式表，直接给内联根字号等效）。 */
 async function applyUi125(): Promise<void> {
   act(() => {
@@ -981,26 +997,128 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     });
   }
 
-  it("桌面断点两侧：880 进入双栏档 / 879 回落单栏档（容器实际宽度）", async () => {
+  it("实际最小宽边界：870 进入双栏档 / 869 回落单栏档，1198 进入三栏档", async () => {
     setViewportWidth(1400);
     render(<App />);
     expect(await screen.findByText("proj-ui2")).toBeTruthy();
     openSession();
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
 
-    triggerGridWidth(880);
+    triggerGridWidth(870);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
 
-    triggerGridWidth(879);
+    triggerGridWidth(869);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("1");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
 
-    triggerGridWidth(1199);
+    triggerGridWidth(1197);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
-    triggerGridWidth(1200);
+    triggerGridWidth(1198);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+  });
+
+  it("1100 CSS px + 界面 90%：abc 最小宽 1078.2 可入场；125% 仅临时降乙丙，恢复后保留手选与栏宽", async () => {
+    setViewportWidth(1100);
+    act(setUi90ForTest);
+    render(<App />);
+    expect(await screen.findByText("proj-ui2")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("a");
+    openSession();
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    triggerGridWidth(1100);
+
+    expect(layoutMinWidth("abc", workspacePaneMetrics(14.4))).toBe(1078.2);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("abc");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // 先留下手调栏宽，验证倍率往返不会被默认均分覆盖。
+    fireEvent.keyDown(screen.getByTestId("board-split-handle"), { key: "ArrowRight" });
+    const dragged = Number(screen.getByTestId("board-split-handle").getAttribute("aria-valuenow"));
+
+    await applyUi125();
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    });
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("abc");
+    expect(screen.getByTestId("workspace-pane-a").hidden).toBe(true);
+    fireEvent.click(screen.getByTestId("layout-control"));
+    expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("layout-option-ab") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("layout-option-bc") as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId("layout-option-bc")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    await applyUi90();
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+    });
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("abc");
+    expect(Number(screen.getByTestId("board-split-handle").getAttribute("aria-valuenow"))).toBe(
+      dragged
+    );
+  });
+
+  it("800 CSS px + 界面 90%：两种双栏可手选、入场甲乙；外层跨档用乙丙，125% 临时仅乙且恢复甲乙", async () => {
+    setViewportWidth(800);
+    act(setUi90ForTest);
+    render(<App />);
+    expect(await screen.findByText("proj-ui2")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("a");
+    openSession();
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    triggerGridWidth(800);
+
+    expect(layoutMinWidth("ab", workspacePaneMetrics(14.4))).toBe(684);
+    expect(layoutMinWidth("bc", workspacePaneMetrics(14.4))).toBe(783);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    expect((screen.getByTestId("layout-option-ab") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("layout-option-bc") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("layout-option-abc") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // 真正的外层宽度跨档与入场不同：三档 abc，回到两档是阅读优先 bc。
+    triggerGridWidth(1100);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
+    triggerGridWidth(800);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+
+    // 同档手选甲乙后，外层宽度变化不重置；随后的倍率缩小也只改有效显示。
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-ab"));
+    triggerGridWidth(900);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+    triggerGridWidth(800);
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+
+    await applyUi125();
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("1");
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
+    });
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("ab");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    expect((screen.getByTestId("layout-option-ab") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("layout-option-bc") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    await applyUi90();
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
+      expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+    });
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("ab");
   });
 
   it("甲乙丙：甲栏分隔条存在且宽度落在 [320, 560]；方向键可调、End/Home 到边界", async () => {
@@ -1316,12 +1434,30 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(screen.queryByTestId("font-scale-select")).toBeNull();
   });
 
+  it("双栏入场甲乙，点正文文件临时乙丙，同档关闭恢复甲乙", async () => {
+    setViewportWidth(1080);
+    render(<App />);
+    expect(await screen.findByText("proj-ui2")).toBeTruthy();
+    openSession();
+    expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+
+    const link = await within(screen.getByTestId("message-area")).findByTestId("doc-link");
+    fireEvent.click(link);
+    expect(await screen.findByTestId("file-preview")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
+    fireEvent.click(screen.getByTestId("preview-close"));
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+  });
+
   it("1080 CSS px + 界面 125%：点正文文件链接按实际空间进入仅详情，返回恢复原组合与阅读锚点", async () => {
     setViewportWidth(1080);
     render(<App />);
     expect(await screen.findByText("proj-ui2")).toBeTruthy();
     openSession();
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     await applyUi125();
     triggerGridWidth(1080);
     // 乙丙需要 1087.5px，1080 只放得下乙
@@ -1357,6 +1493,8 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(await screen.findByText("proj-ui2")).toBeTruthy();
     openSession();
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     await applyUi125();
     triggerGridWidth(1080);
     await waitFor(() =>

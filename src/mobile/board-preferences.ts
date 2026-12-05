@@ -2735,7 +2735,9 @@ interface IdbHostState {
   deltaOps: IdbDeltaOperation[];
   /** 新版 move 的最终项目顺序（含 base 路径与首次引入的新路径）；null=未改组序。 */
   deltaProjectOrder: string[] | null;
-  /** 新版 pin 最终状态（按会话目标合并，含 unpin tombstone）；无需每条动作一条。 */
+  /** 最近一次新版 move 的 ID；用于识别迁移后更晚出现的 legacy 组序后写者。 */
+  deltaProjectOrderId: string | null;
+  /** 新版 pin 最终状态（按会话目标合并）；unpin 的 at 是 HLC 裁剪时刻。 */
   deltaPinStates: Record<string, { pinned: boolean; at: number }>;
   /** 连续封口高度（IDB 事务内逐轮封口，无空洞）→ O(1) 存储。 */
   sealedThrough: number;
@@ -2810,6 +2812,9 @@ function normalizeIdbState(value: unknown, hostFingerprint: string): IdbHostStat
   if (typeof state.doneThrough !== "number") state.doneThrough = 0;
   if (typeof state.sealedThrough !== "number") state.sealedThrough = state.doneThrough;
   if (!Array.isArray(state.deltaProjectOrder)) state.deltaProjectOrder = null;
+  if (typeof state.deltaProjectOrderId !== "string" || state.deltaProjectOrderId === "") {
+    state.deltaProjectOrderId = null;
+  }
   if (
     !state.deltaPinStates ||
     typeof state.deltaPinStates !== "object" ||
@@ -2844,6 +2849,7 @@ function createEmptyDeltaState(fingerprint: string): IdbHostState {
     attempts: [],
     deltaOps: [],
     deltaProjectOrder: null,
+    deltaProjectOrderId: null,
     deltaPinStates: {},
     sealedThrough: 0,
     doneThrough: 0,
@@ -3091,6 +3097,35 @@ function readIdbCache(fingerprint: string): BoardPreferenceSaveReceipt | null {
   }
 }
 
+/**
+ * 合成组序时比较同一目标的真实操作 ID。delta 通常后写优先；若 legacy base
+ * 在 delta 之后产生了更新的 move，则已存在路径采用 base 新顺序，同时保留
+ * delta 首次引入的路径，避免整份静态顺序把真实的迁移后重排永久盖住。
+ */
+function mergeLegacyAndDeltaProjectOrder(base: LegacyBaseView, state: IdbHostState): string[] {
+  const baseOrder = base.preferences.projectOrder;
+  if (state.deltaProjectOrder === null) return [...baseOrder];
+  const baseId = base.versions.projectOrder;
+  const deltaId = state.deltaProjectOrderId;
+  const baseIsNewer =
+    baseId !== undefined && deltaId !== null && compareOperationIds(baseId, deltaId) > 0;
+  return baseIsNewer
+    ? mergeProjectOrder(baseOrder, state.deltaProjectOrder)
+    : mergeProjectOrder(state.deltaProjectOrder, baseOrder);
+}
+
+/** 当前有效置顶永久保留；仅把不抑制 legacy base 置顶的 unpin 墓碑压到固定窗口。 */
+function pruneDeltaPinTombstones(state: IdbHostState, base: LegacyBaseView): void {
+  const tombstones = Object.entries(state.deltaPinStates).filter(
+    ([key, value]) =>
+      !value.pinned && !Object.prototype.hasOwnProperty.call(base.preferences.pinned, key)
+  );
+  const excess = tombstones.length - MAX_TARGET_VERSIONS;
+  if (excess <= 0) return;
+  tombstones.sort((a, b) => a[1].at - b[1].at || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (const [key] of tombstones.slice(0, excess)) delete state.deltaPinStates[key];
+}
+
 /** 记录一条新版操作（delta）：view 每目标只留最新；move 只留最终组序；pin 只留最终状态。 */
 function recordDeltaOperation(
   state: IdbHostState,
@@ -3098,16 +3133,13 @@ function recordDeltaOperation(
   round: number,
   clock: number,
   operation: BoardPreferenceOperation,
-  baseProjectOrder: readonly string[]
+  base: LegacyBaseView
 ): void {
   if (state.deltaOps.some((entry) => entry.id === id)) return;
   if (operation.kind === "moveProject") {
-    // 组序 delta 只保存「最终项目顺序」：每次移动在合成顺序上应用并覆盖上一条，
+    // 组序 delta 只保存「最终项目顺序 + 后写者 ID」：每次移动在合成顺序上应用，
     // 不保存每条 move 的 visibleProjectPaths，也不随动作数线性增长。
-    const currentOrder =
-      state.deltaProjectOrder === null
-        ? [...baseProjectOrder]
-        : mergeProjectOrder(state.deltaProjectOrder, baseProjectOrder);
+    const currentOrder = mergeLegacyAndDeltaProjectOrder(base, state);
     state.deltaProjectOrder = moveProjectGroupRelativeTo(
       currentOrder,
       operation.visibleProjectPaths,
@@ -3115,14 +3147,16 @@ function recordDeltaOperation(
       operation.targetPath,
       operation.before
     );
+    state.deltaProjectOrderId = id;
     return;
   }
   if (operation.kind === "pin") {
-    // pin/unpin 只保留每会话最终状态；unpin 即 tombstone，叠加在 base 之后。
+    // unpin 不消费用户可见的 at；改存 HLC 以按真实后写顺序裁掉最老墓碑。
     state.deltaPinStates[operation.key] = {
       pinned: operation.pinned,
-      at: operation.pinned ? operation.at : 0,
+      at: operation.pinned ? operation.at : clock,
     };
+    pruneDeltaPinTombstones(state, base);
     state.deltaOps = state.deltaOps.filter((entry) => entry.operation.kind !== "pin");
     return;
   }
@@ -3136,8 +3170,9 @@ function recordDeltaOperation(
 /**
  * base（旧 app 只读视图）+ delta（新版操作）合成。
  *
- * delta 永远叠加在 base 之后且不受 base 版本约束：旧 pin 后来才被枚举发现只会
- * 改变 base；新版 unpin/pin/view/move 仍按 delta 操作顺序最后生效。
+ * pin/view delta 永远叠加在 base 之后且不受 base 版本约束：旧 pin 后来才被枚举
+ * 发现只会改变 base；新版 unpin/pin/view 仍按 delta 操作顺序最后生效。move 按
+ * projectOrder 目标的真实操作 ID 选择后写者，迁移后更新的 legacy 重排不被静态 delta 吞掉。
  */
 function composeLegacyWithDelta(base: LegacyBaseView, state: IdbHostState): ProtocolView {
   const versionState: VersionState = {
@@ -3149,7 +3184,7 @@ function composeLegacyWithDelta(base: LegacyBaseView, state: IdbHostState): Prot
   if (state.deltaProjectOrder !== null) {
     preferences = {
       ...preferences,
-      projectOrder: mergeProjectOrder(state.deltaProjectOrder, base.preferences.projectOrder),
+      projectOrder: mergeLegacyAndDeltaProjectOrder(base, state),
     };
   }
   if (Object.keys(state.deltaPinStates).length > 0) {
@@ -3256,7 +3291,7 @@ async function saveBoardPreferenceOperationIdb(
         );
         if (target) target.state = "accepted";
         current.sealedThrough = Math.max(current.sealedThrough, round);
-        recordDeltaOperation(current, id, round, clock, operation, base.preferences.projectOrder);
+        recordDeltaOperation(current, id, round, clock, operation, base);
         accepted = true;
         break;
       }

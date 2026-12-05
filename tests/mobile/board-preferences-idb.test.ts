@@ -399,6 +399,46 @@ describe("IDB 格式边界与 delta 体积", () => {
     expect(bytes).toBeLessThan(16_000);
     expect((await loadBoardPreferencesFromAuthority(host))?.preferences.pinned).toEqual({});
   });
+
+  it("N05：唯一会话取消置顶历史只保留 64 个墓碑，有效置顶不被淘汰", async () => {
+    const host = freshHost("pin-tombstone-window");
+    const livePins = ["codex:live-a", "claude:live-b", "kimi:live-c"];
+    for (const [index, key] of livePins.entries()) {
+      await saveBoardPreferenceOperationWithReceipt(host, {
+        kind: "pin",
+        key,
+        pinned: true,
+        at: index + 1,
+      });
+    }
+    for (let i = 0; i < 70; i += 1) {
+      await saveBoardPreferenceOperationWithReceipt(host, {
+        kind: "pin",
+        key: `codex:history-${i}`,
+        pinned: true,
+        at: i + 10,
+      });
+      await saveBoardPreferenceOperationWithReceipt(host, {
+        kind: "pin",
+        key: `codex:history-${i}`,
+        pinned: false,
+        at: i + 100,
+      });
+    }
+
+    const state = await readState(host);
+    const pinStates = Object.entries(state!.deltaPinStates ?? {});
+    const tombstones = pinStates.filter(([, value]) => !value.pinned);
+    const active = pinStates.filter(([, value]) => value.pinned);
+    expect(tombstones).toHaveLength(64);
+    expect(active.map(([key]) => key).sort()).toEqual([...livePins].sort());
+    expect(pinStates).toHaveLength(67);
+    expect((await loadBoardPreferencesFromAuthority(host))?.preferences.pinned).toEqual({
+      "codex:live-a": 1,
+      "claude:live-b": 2,
+      "kimi:live-c": 3,
+    });
+  });
 });
 
 describe("base + delta 分层视图", () => {
@@ -490,6 +530,51 @@ describe("base + delta 分层视图", () => {
       at: 3,
     });
     expect((await loadBoardPreferencesFromAuthority(host))?.preferences.pinned["codex:x"]).toBe(3);
+  });
+
+  it("N05：迁移后真实 legacy 重排可推进已存在路径，后续 IDB 移组仍权威发布", async () => {
+    const host = freshHost("post-migration-reorder");
+    const paths = ["/a", "/b", "/c"];
+    seedOldProtocol(host, prefsWith(host, { projectOrder: paths }));
+    const migrated = await saveBoardPreferenceOperationWithReceipt(host, {
+      kind: "moveProject",
+      movedPath: "/c",
+      targetPath: "/a",
+      before: true,
+      visibleProjectPaths: paths,
+    });
+    expect(migrated?.preferences.projectOrder).toEqual(["/c", "/a", "/b"]);
+
+    // 旧页面在迁移之后真实重排，但其 accepted 记录较晚才被本页枚举到。
+    const lateId = nextBoardPreferenceOperationId(migrated!.clock + 1000);
+    const lateKey = writeOldAccepted(host, 2, lateId, migrated!.clock + 1000, {
+      kind: "moveProject",
+      movedPath: "/b",
+      targetPath: "/a",
+      before: true,
+      visibleProjectPaths: paths,
+    });
+    expect((await loadBoardPreferencesFromAuthority(host))?.preferences.projectOrder).toEqual([
+      "/b",
+      "/a",
+      "/c",
+    ]);
+    expect(localStorage.getItem(lateKey)).not.toBeNull();
+
+    // 再发生的新 delta 必须重新成为组序后写者，而不是永久让位给 legacy base。
+    const next = await saveBoardPreferenceOperationWithReceipt(host, {
+      kind: "moveProject",
+      movedPath: "/a",
+      targetPath: "/b",
+      before: true,
+      visibleProjectPaths: ["/b", "/a", "/c"],
+    });
+    expect(next?.preferences.projectOrder).toEqual(["/a", "/b", "/c"]);
+    expect((await loadBoardPreferencesFromAuthority(host))?.preferences.projectOrder).toEqual([
+      "/a",
+      "/b",
+      "/c",
+    ]);
   });
 
   it("旧键零写零删：IDB delta 保存前后旧 localStorage 内容完全一致", async () => {

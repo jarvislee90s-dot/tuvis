@@ -1403,7 +1403,7 @@ describe("Board 主题切换（P8f）", () => {
     document.documentElement.classList.remove("dark", "light");
   });
 
-  it("初始暗色：可达名描述切到浅色；点击后翻转浅色——移除 dark 类 + 持久化 tuvis-theme=light", async () => {
+  it("初始暗色：点击翻转浅色只改本页草稿，不写浏览器主题", async () => {
     installSse(okSessions(0));
     vi.stubGlobal(
       "fetch",
@@ -1417,19 +1417,19 @@ describe("Board 主题切换（P8f）", () => {
     fireEvent.click(toggle);
     // 翻转后：documentElement 去掉 dark 类（dark: 前缀类随之全部失效）
     expect(document.documentElement.classList.contains("dark")).toBe(false);
-    expect(localStorage.getItem("tuvis-theme")).toBe("light");
+    expect(localStorage.getItem("tuvis-theme")).toBeNull();
     // 图标/可达名同步为「切回深色」（键值断言，文案编辑不破测试）
     expect(screen.getByTestId("theme-toggle").getAttribute("aria-label")).toBe(
       i18n.t("mobile.board.themeToDark")
     );
 
-    // 再点一次回暗色：dark 类加回、持久化翻转
+    // 再点一次回暗色：仍不落浏览器主题。
     fireEvent.click(screen.getByTestId("theme-toggle"));
     expect(document.documentElement.classList.contains("dark")).toBe(true);
-    expect(localStorage.getItem("tuvis-theme")).toBe("dark");
+    expect(localStorage.getItem("tuvis-theme")).toBeNull();
   });
 
-  it("手动选择优先于系统：已存 tuvis-theme=light + 系统暗色 → 初始按钮为「切换到深色模式」", async () => {
+  it("S5：旧 tuvis-theme 不再覆盖系统；系统暗色 → 初始按钮为「切换到浅色模式」", async () => {
     localStorage.setItem("tuvis-theme", "light");
     installSse(okSessions(0));
     vi.stubGlobal(
@@ -1438,9 +1438,9 @@ describe("Board 主题切换（P8f）", () => {
     );
     render(<Board onPaired={vi.fn()} onUnpaired={vi.fn()} />);
     await advance(0);
-    // light 初始：可达名描述「切到深色」而非「切到浅色」（键值断言）
+    // 系统暗色：可达名描述「切到浅色」（键值断言）。
     expect(screen.getByTestId("theme-toggle").getAttribute("aria-label")).toBe(
-      i18n.t("mobile.board.themeToDark")
+      i18n.t("mobile.board.themeToLight")
     );
   });
 
@@ -2391,6 +2391,56 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
     expect(pinned.getByTestId("session-claude-a")).toBeTruthy();
     expect(pinned.getByTestId("session-codex-b")).toBeTruthy();
   });
+
+  it.each(["focus", "pageshow"] as const)(
+    "N05：首开偏好读失败后由 %s 恢复权威视图并重新启用 IDB 发布",
+    async (eventType) => {
+      const HOST = "board-test-host";
+      await saveBoardPreferenceOperationWithReceipt(HOST, {
+        kind: "pin",
+        key: "claude:a",
+        pinned: true,
+        at: 1999,
+      });
+      // 首开没有可用派生缓存；同步 base 与第一次后台权威读都暂时失败。
+      localStorage.removeItem(CACHE_KEY);
+      const originalGetItem = Storage.prototype.getItem;
+      const readSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+        this: Storage,
+        key: string
+      ) {
+        if (key.startsWith(PREFS_KEY)) throw new DOMException("denied", "SecurityError");
+        return originalGetItem.call(this, key);
+      });
+      try {
+        await renderT04([A]);
+        for (let attempt = 0; attempt < 10; attempt += 1) await advance(0);
+        expect(screen.queryByTestId("pinned-section")).toBeNull();
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      window.dispatchEvent(new Event(eventType));
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await advance(0);
+        if (screen.queryByTestId("pinned-section") !== null) break;
+      }
+      expect(
+        within(screen.getByTestId("pinned-section")).getByTestId("session-claude-a")
+      ).toBeTruthy();
+
+      // 恢复不只更新展示：后续取消置顶必须经真实权威写链提交到 IDB。
+      fireEvent.click(screen.getByTestId("pin-claude-a"));
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await advance(0);
+        const authority = await loadBoardPreferencesFromAuthority(HOST);
+        if (authority?.preferences.pinned["claude:a"] === undefined) break;
+      }
+      expect(
+        (await loadBoardPreferencesFromAuthority(HOST))?.preferences.pinned
+      ).not.toHaveProperty("claude:a");
+    }
+  );
 
   it("保存失败只保留失败动作：后续成功同步/刷新不吞该动作", async () => {
     const HOST = "board-test-host";
@@ -3537,7 +3587,7 @@ describe("Board 看板偏好（T04 置顶 / 项目顺序 / 持久化）", () => 
 // T06 修复：窄甲栏（ab/abc 或手机单栏）的紧凑页头——按看板自身栏宽触发，
 // 不按视口宽度；桌面窄栏保留入口短名称，窄视口图标化，声音/主题/语言仍可达。
 describe("Board 窄栏紧凑页头", () => {
-  it("栏宽 < 480 收为图标页头并保留 aria-label；变宽后恢复文字", async () => {
+  it("新建/历史/布局在宽窄栏均为同尺寸纯图标并保留可访问名称", async () => {
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
       writable: true,
@@ -3573,7 +3623,7 @@ describe("Board 窄栏紧凑页头", () => {
     expect(screen.getByTestId("history-open")).toBeTruthy();
     expect(screen.getByTestId("language-toggle")).toBeTruthy();
 
-    // 变宽（视口 1024）：恢复文字标签与计数
+    // 变宽（视口 1024）：三主按钮仍是纯图标；计数与低频声音/主题入口恢复
     await act(async () => {
       Object.defineProperty(window, "innerWidth", {
         configurable: true,
@@ -3583,7 +3633,8 @@ describe("Board 窄栏紧凑页头", () => {
       window.dispatchEvent(new Event("resize"));
     });
     expect(screen.getByTestId("board-root").getAttribute("data-compact-header")).toBe("false");
-    expect(screen.getByTestId("create-open").textContent).toContain("新建");
+    expect(screen.getByTestId("create-open").textContent).not.toContain("新建");
+    expect(screen.getByTestId("history-open").textContent).not.toContain("历史");
     expect(screen.getByText("1 个会话")).toBeTruthy();
     // 宽容器：音量/皮肤回到顶栏；字号入口只归远程设置（不在顶栏）。
     expect(screen.getByTestId("sound-toggle")).toBeTruthy();

@@ -18,9 +18,9 @@ import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import RemoteSettings from "@/mobile/RemoteSettings";
 import {
   applyInitialTheme,
-  applyInitialUiConfig,
   applyUiConfig,
-  currentUiConfigSource,
+  applyUserUiConfig,
+  currentUiConfig,
   resetUiConfigForTests,
 } from "@/mobile/theme";
 import {
@@ -29,9 +29,7 @@ import {
   setRemotePreferencesScope,
   updateRemotePreferences,
 } from "@/mobile/remote-preferences";
-import { SKIN_SWATCHES } from "@/mobile/skin-swatches";
 import type { Session, SessionsResponse } from "@/types/session";
-import { tauriInvokeMock } from "../msw/tauriMocks";
 import { MockEventSource } from "./eventSourceMock";
 import { pinZhNavigator } from "./pinZhNavigator";
 
@@ -82,154 +80,58 @@ afterEach(() => {
 });
 
 // ============================================================
-// 本地偏好记录：scope / 迁移 / 损坏与不可用存储
+// S5：本地辅助偏好与主机外观的边界
 // ============================================================
 
-describe("T07 远程本地偏好记录", () => {
-  it("已有 tuvis-theme / mam-mobile-sound 迁移为初值；首次写入后新记录为权威", () => {
+describe("S5 提示音/附件仍按主机本地保存，外观草稿不跨刷新", () => {
+  it("旧声音值可迁移；旧主题/字号不再冒充主机已存外观", () => {
     localStorage.setItem("tuvis-theme", "light");
     localStorage.setItem("mam-mobile-sound", "off");
-
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "light",
+    expect(currentRemotePreferences()).toMatchObject({
+      theme: "dark",
       textSize: "standard",
       uiScale: 100,
-      fontScale: 1,
       sound: false,
       attachmentEntry: true,
     });
-
-    // 首次写入落成完整记录（含迁移来的另外两项）
-    updateRemotePreferences({ fontScale: 1.25 });
-    expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toEqual({
-      version: 1,
-      theme: "light",
-      textSize: "large",
-      uiScale: 100,
-      fontScale: 1.25,
-      sound: false,
-      attachmentEntry: true,
-    });
-
-    // 新记录存在后，旧 key 的外部变化不再影响读取（权威性锁定）
-    localStorage.setItem("tuvis-theme", "dark");
-    localStorage.setItem("mam-mobile-sound", "on");
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "light",
-      textSize: "large",
-      uiScale: 100,
-      fontScale: 1.25,
-      sound: false,
+    updateRemotePreferences({ sound: true });
+    expect(currentRemotePreferences().sound).toBe(true);
+    expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toMatchObject({
+      sound: true,
       attachmentEntry: true,
     });
   });
 
-  it("首次写入任意字段即归属当前 scope：仅改字号也不让下一主机继承旧值", () => {
-    localStorage.setItem("tuvis-theme", "light");
-    localStorage.setItem("mam-mobile-sound", "off");
-    // 首次动作只改字号（不碰 theme/sound）
+  it("外观编辑不写本地记录；辅助偏好按 scope 隔离", () => {
     updateRemotePreferences({ fontScale: 1.25 });
-    expect(JSON.parse(localStorage.getItem(remotePreferencesKey()) ?? "null")).toEqual({
-      version: 1,
-      theme: "light",
-      textSize: "large",
-      uiScale: 100,
-      fontScale: 1.25,
-      sound: false,
-      attachmentEntry: true,
-    });
-
+    expect(localStorage.getItem(remotePreferencesKey())).toBeNull();
+    updateRemotePreferences({ sound: false, attachmentEntry: false });
     setRemotePreferencesScope("https://host-b.example");
-    // 另一主机：旧 key 已被 A 认领，不得把 light/off 迁移过来
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "dark",
+    expect(currentRemotePreferences()).toMatchObject({
       textSize: "standard",
       uiScale: 100,
-      fontScale: 1,
       sound: true,
       attachmentEntry: true,
     });
-
     setRemotePreferencesScope("https://scope-a.example");
     expect(currentRemotePreferences()).toMatchObject({
-      theme: "light",
-      fontScale: 1.25,
+      textSize: "standard",
       sound: false,
-      attachmentEntry: true,
+      attachmentEntry: false,
     });
   });
 
-  it("按配对 origin 隔离：不同 scope 永不共享值，切回原 scope 仍读原记录", () => {
-    setRemotePreferencesScope("https://host-a.example");
-    updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
-
-    setRemotePreferencesScope("https://host-b.example");
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "dark",
-      textSize: "standard",
-      uiScale: 100,
-      fontScale: 1,
-      sound: true,
-      attachmentEntry: true,
-    });
-    updateRemotePreferences({ theme: "dark", fontScale: 0.5, sound: true });
-
-    expect(remotePreferencesKey("https://host-a.example")).not.toBe(
-      remotePreferencesKey("https://host-b.example")
-    );
-    expect(localStorage.getItem(remotePreferencesKey("https://host-a.example"))).toContain(
-      '"fontScale":1.25'
-    );
-    expect(localStorage.getItem(remotePreferencesKey("https://host-b.example"))).toContain(
-      '"fontScale":0.5'
-    );
-
-    setRemotePreferencesScope("https://host-a.example");
-    expect(currentRemotePreferences().fontScale).toBe(1.25);
-    expect(currentRemotePreferences().sound).toBe(false);
-  });
-
-  it("损坏记录回退默认值；读取/写入抛错（隐私模式）不崩，本次会话内仍可更新", () => {
-    localStorage.setItem(remotePreferencesKey(), "{not-json");
-    expect(() => currentRemotePreferences()).not.toThrow();
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "dark",
-      textSize: "standard",
-      uiScale: 100,
-      fontScale: 1,
-      sound: true,
-      attachmentEntry: true,
-    });
-
-    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("SecurityError");
-    });
+  it("本地辅助偏好写失败仍保留本页内存，不崩页面", () => {
     const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("QuotaExceededError");
     });
-    try {
-      expect(() => currentRemotePreferences()).not.toThrow();
-      expect(currentRemotePreferences().sound).toBe(true);
-      expect(() => updateRemotePreferences({ fontScale: 1.25 })).not.toThrow();
-      // 写失败但内存态已更新：本次会话内设置页仍能显示并生效
-      expect(currentRemotePreferences().fontScale).toBe(1.25);
-    } finally {
-      getSpy.mockRestore();
-      setSpy.mockRestore();
-    }
+    expect(() => updateRemotePreferences({ sound: false })).not.toThrow();
+    expect(currentRemotePreferences().sound).toBe(false);
+    setSpy.mockRestore();
   });
 });
 
-// ============================================================
-// 设置页：本地卡片即时生效 + 桌面摘要只读 + 来源如实
-// ============================================================
-
-describe("T07 远程设置页：本地三项与远程端皮肤摘要", () => {
+describe("S5 设置分组、预览与显式保存", () => {
   const CONFIG = {
     daySkin: "lmist",
     nightSkin: "ndeep",
@@ -238,188 +140,56 @@ describe("T07 远程设置页：本地三项与远程端皮肤摘要", () => {
     accent: "top",
   };
 
-  it("桌面初始昼夜皮肤、字体/圆角/点缀与当前 UiConfig 一致；来源=使用主机下发", () => {
-    applyUiConfig(CONFIG);
-    updateRemotePreferences({ theme: "light" });
+  it("基本设置与外观分组只有已定控件，底部只有一份实时预览和保存", () => {
     render(<RemoteSettings onBack={vi.fn()} />);
-
-    // 两组标题与写入范围明示（UI-1：皮肤卡从只读摘要改为本页编辑入口）
-    expect(screen.getByText("外观与阅读")).toBeTruthy();
-    expect(screen.getByText("仅此浏览器")).toBeTruthy();
+    expect(screen.getByText("基本设置")).toBeTruthy();
+    expect(screen.getByText("外观设置")).toBeTruthy();
     expect(screen.getByText("远程端皮肤")).toBeTruthy();
-    expect(screen.getByText("本页设置")).toBeTruthy();
-
-    // 昼夜皮肤名与色样来自同一份 UiConfig / 共享色板
-    const day = screen.getByTestId("skin-sample-day");
-    const night = screen.getByTestId("skin-sample-night");
-    expect(day.getAttribute("data-skin-key")).toBe("lmist");
-    expect(day.getAttribute("data-pg")).toBe(SKIN_SWATCHES.lmist.pg);
-    expect(day.textContent).toContain("雾青");
-    expect(night.getAttribute("data-skin-key")).toBe("ndeep");
-    expect(night.getAttribute("data-pg")).toBe(SKIN_SWATCHES.ndeep.pg);
-    expect(night.textContent).toContain("深青");
-
-    // 摘要：字体/圆角/品牌点缀 + 来源行
-    const summary = screen.getByTestId("host-appearance-summary").textContent ?? "";
-    expect(summary).toContain("圆润");
-    expect(summary).toContain("18px");
-    expect(summary).toContain("顶部细线");
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用主机下发");
-    // 手机上不存在「保存并下发」入口（网页编辑只写本页用户层，不写宿主）
-    expect(screen.queryByText("保存并下发")).toBeNull();
+    expect(screen.getAllByTestId("remote-settings-preview")).toHaveLength(1);
+    expect(screen.getAllByTestId("appearance-save")).toHaveLength(1);
+    expect(screen.queryByText("模拟窄屏")).toBeNull();
   });
 
-  it("点日夜/字号/声音即时重渲染，且只写本地偏好（主机配置写调用 0）", () => {
-    applyUiConfig(CONFIG);
+  it("日夜/字号/界面倍率即时预览，未按保存时宿主写请求为零", () => {
     const fetchSpy = vi.fn(async () => {
-      throw new Error("设置页不得发起任何网络请求");
+      throw new Error("编辑不应发网络请求");
     });
     vi.stubGlobal("fetch", fetchSpy);
-    const invokeSpy = vi.mocked(tauriInvokeMock);
-    const invokeCallsBefore = invokeSpy.mock.calls.length;
-
     render(<RemoteSettings onBack={vi.fn()} />);
-
-    // 默认 dark（matchMedia=false）→ 点白天
-    expect(screen.getByTestId("theme-option-dark").getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByTestId("theme-option-light"));
-    expect(screen.getByTestId("theme-option-light").getAttribute("aria-pressed")).toBe("true");
-    expect(document.documentElement.classList.contains("dark")).toBe(false);
-
-    // 字号 125%
     fireEvent.click(screen.getByTestId("text-size-option-large"));
+    fireEvent.click(screen.getByTestId("ui-scale-option-125"));
+    expect(screen.getByTestId("theme-option-light").getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByTestId("text-size-option-large").getAttribute("aria-pressed")).toBe("true");
-
-    // 声音：开 → 关
-    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(screen.getByTestId("sound-pref-toggle"));
-    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("false");
-    expect(screen.getByTestId("sound-pref-toggle").textContent).toContain("关闭");
-
-    // 三项均已落到本地记录
-    expect(currentRemotePreferences()).toEqual({
-      version: 1,
-      theme: "light",
-      textSize: "large",
-      uiScale: 100,
-      fontScale: 1.25,
-      sound: false,
-      attachmentEntry: true,
-    });
-
-    // 主机写调用 / 网络请求均为 0：手机不改 desktop remote_ui_config
+    expect(screen.getByTestId("ui-scale-option-125").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("appearance-save-status").textContent).toContain("未保存");
     expect(fetchSpy).not.toHaveBeenCalled();
-    const hostWrites = invokeSpy.mock.calls
-      .slice(invokeCallsBefore)
-      .filter(([command]) => command === "set_setting");
-    expect(hostWrites).toHaveLength(0);
   });
 
-  it("本地三项偏好在重开设置（模块快照重建）后恢复", () => {
-    applyUiConfig(CONFIG);
+  it("未保存外观在重建设置状态时消失，声音/附件本地偏好保留", () => {
+    updateRemotePreferences({ sound: false, attachmentEntry: false });
     const first = render(<RemoteSettings onBack={vi.fn()} />);
     fireEvent.click(screen.getByTestId("theme-option-light"));
     fireEvent.click(screen.getByTestId("text-size-option-compact"));
-    fireEvent.click(screen.getByTestId("sound-pref-toggle"));
-    expect(currentRemotePreferences()).toMatchObject({
-      theme: "light",
-      fontScale: 0.75,
-      sound: false,
-      attachmentEntry: true,
-    });
     first.unmount();
-
-    // 模拟刷新：清空模块快照后仅凭 localStorage 记录重建
+    resetUiConfigForTests();
     setRemotePreferencesScope("https://scope-a.example");
     render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("theme-option-light").getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("text-size-option-compact").getAttribute("aria-pressed")).toBe(
+    expect(screen.getByTestId("text-size-option-standard").getAttribute("aria-pressed")).toBe(
       "true"
     );
     expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("断连来源如实：镜像 → 使用最近收到的设置；无配置 → 使用默认皮肤，不冒充已同步", () => {
-    // 镜像：localStorage 有最近收到的一份 UiConfig，但没有本次会话的主机下发
-    localStorage.setItem(
-      "mam-ui-config",
-      JSON.stringify({
-        daySkin: "lpure",
-        nightSkin: "npure",
-        font: "std",
-        radius: 12,
-        accent: "edge",
-      })
-    );
-    applyInitialUiConfig();
-    const { unmount } = render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain(
-      "使用最近收到的设置"
-    );
-    expect(screen.getByTestId("host-appearance-source").textContent).not.toContain("使用主机下发");
-    expect(screen.getByTestId("skin-sample-day").textContent).toContain("极简纯白");
-    unmount();
-
-    // 无配置（全新页面）：回退默认皮肤，来源必须写「使用默认皮肤」
-    localStorage.removeItem("mam-ui-config");
-    resetUiConfigForTests();
-    applyUiConfig(null);
-    render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用默认皮肤");
-    expect(screen.getByTestId("host-appearance-source").textContent).not.toContain("使用主机下发");
-    expect(screen.getByTestId("host-appearance-source").textContent).not.toContain(
-      "使用最近收到的设置"
-    );
-    expect(screen.getByTestId("skin-sample-day").textContent).toContain("暖白纸感");
-    expect(screen.getByTestId("skin-sample-night").textContent).toContain("暖黑纸感");
-  });
-
-  it("镜像已应用后 /ui-config 返回 null（403）：保留镜像皮肤并如实标为最近收到的设置", () => {
-    localStorage.setItem(
-      "mam-ui-config",
-      JSON.stringify({
-        daySkin: "lmist",
-        nightSkin: "ndeep",
-        font: "round",
-        radius: 18,
-        accent: "top",
-      })
-    );
-    applyInitialUiConfig();
-    expect(currentUiConfigSource()).toBe("mirror");
-
-    // main.tsx：fetchUiConfig 403 → applyUiConfig(null)。不得清空显示，也不得冒充「使用主机下发」
-    applyUiConfig(null);
-    expect(currentUiConfigSource()).toBe("mirror");
-
-    render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain(
-      "使用最近收到的设置"
-    );
-    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lmist");
-    expect(screen.getByTestId("skin-sample-night").getAttribute("data-skin-key")).toBe("ndeep");
-    expect(screen.getByTestId("host-appearance-summary").textContent).toContain("18px");
-  });
-
-  it("设置页打开后收到主机 UiConfig：摘要/来源即时更新，无需重开", () => {
-    render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用默认皮肤");
-    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lpaper");
-
-    act(() => {
-      applyUiConfig({
-        daySkin: "lpure",
-        nightSkin: "npure",
-        font: "serif",
-        radius: 22,
-        accent: "tint",
-      });
-    });
-
-    expect(screen.getByTestId("host-appearance-source").textContent).toContain("使用主机下发");
-    expect(screen.getByTestId("skin-sample-day").getAttribute("data-skin-key")).toBe("lpure");
-    expect(screen.getByTestId("skin-sample-night").getAttribute("data-skin-key")).toBe("npure");
-    expect(screen.getByTestId("host-appearance-summary").textContent).toContain("22px");
+  it("未编辑时可接收宿主初值；编辑后迟到旧读回不覆盖", () => {
+    applyUiConfig(CONFIG);
+    expect(currentUiConfig()).toMatchObject(CONFIG);
+    updateRemotePreferences({ textSize: "large" });
+    applyUserUiConfig({ daySkin: "lpure" });
+    applyUiConfig({ ...CONFIG, daySkin: "lpaper", radius: 12 });
+    expect(currentUiConfig()).toMatchObject({ daySkin: "lpure", radius: 18 });
+    expect(currentRemotePreferences().textSize).toBe("large");
   });
 });
 
@@ -686,7 +456,10 @@ describe("T07 App 集成：设置页面层", () => {
     expect(await screen.findByText("proj-a")).toBeTruthy();
     openSession();
     expect(await screen.findByText("A 消息")).toBeTruthy();
-    // 双栏档默认乙丙：文件面板打开后丙应可见
+    // 双栏档首次入场为甲乙；点文件后临时乙丙，返回设置前后保持该工作区。
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
     const detailHeader = screen.getByTestId("detail-back");
     const messageReadsBeforeSettings = counters.messageReads;
@@ -699,6 +472,7 @@ describe("T07 App 集成：设置页面层", () => {
     );
     fireEvent.click(await screen.findByTestId("file-row-0-open"));
     expect(await screen.findByTestId("file-preview")).toBeTruthy();
+    expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
 
     // 草稿 + 阅读位置
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
@@ -1005,10 +779,10 @@ describe("C11 附件入口偏好开关", () => {
     );
     expect(currentRemotePreferences()).toEqual({
       version: 1,
-      theme: "light",
-      textSize: "large",
+      theme: "dark",
+      textSize: "standard",
       uiScale: 100,
-      fontScale: 1.25,
+      fontScale: 1,
       sound: false,
       attachmentEntry: true,
     });
