@@ -60,6 +60,20 @@ function renderPreview(
   );
 }
 
+/** 完整 1×1 PNG；修改 IHDR 尺寸只用于负例（预算判定必须先于浏览器解码）。 */
+function pngWithDimensions(width = 1, height = 1): Uint8Array {
+  const bytes = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ),
+    (char) => char.charCodeAt(0)
+  );
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, width);
+  view.setUint32(20, height);
+  return bytes;
+}
+
 describe("FilePreview：文本 / markdown / 图片三态", () => {
   it("旧页面缺身份遭拒时提示刷新页面恢复", async () => {
     installFileFetch(
@@ -131,9 +145,7 @@ describe("FilePreview：文本 / markdown / 图片三态", () => {
     });
     installFileFetch(
       () =>
-        // 字符串体（不用 Blob）：CI 的 Node 22 undici 对 Blob 体 Response 的
-        // blob() 存在兼容性问题会抛错；分支判定只依赖 content-type 头
-        new Response("fake-png-bytes", {
+        new Response(pngWithDimensions(), {
           status: 200,
           headers: { "content-type": "image/png" },
         })
@@ -143,6 +155,28 @@ describe("FilePreview：文本 / markdown / 图片三态", () => {
     expect(img.getAttribute("src")).toBe("blob:mock-url");
     unmount();
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
+  });
+
+  it("压缩字节很小但像素超预算时在 object URL 与 <img> 前拒绝", async () => {
+    const createObjectURL = vi.fn(() => "blob:should-not-exist");
+    Object.defineProperty(URL, "createObjectURL", {
+      value: createObjectURL,
+      configurable: true,
+      writable: true,
+    });
+    installFileFetch(
+      () =>
+        new Response(pngWithDimensions(10_000, 10_000), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        })
+    );
+    renderPreview("/tmp/proj/pixel-bomb.png");
+    const error = await screen.findByTestId("preview-error");
+    expect(error.textContent).toContain("16,777,216");
+    expect(error.textContent).toContain("16,384");
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("preview-image")).toBeNull();
   });
 });
 
@@ -263,10 +297,9 @@ describe("FilePreview 403 原因分診（M5 P2-a）", () => {
     expect(text).toContain("无法预览");
   });
 
-  it("too_large → 上限文案（文本 500KB / 图片 5MB）", async () => {
+  it("too_large → 统一的每文件 20 MiB 上限文案", async () => {
     case403("too_large");
-    expect((await screen.findByTestId("preview-error")).textContent).toContain("500KB");
-    expect((await screen.findByTestId("preview-error")).textContent).toContain("5MB");
+    expect((await screen.findByTestId("preview-error")).textContent).toContain("20 MiB");
   });
 
   it("not_found → 不存在文案", async () => {
@@ -467,6 +500,81 @@ describe("FilePreview 当前内容刷新（任务 6）", () => {
     });
     expect(signals[0].aborted).toBe(true);
     expect(signals.length).toBe(2);
+  });
+});
+
+// ==== F2/F3：TIFF 原始身份与大文本有界继续阅读 ====
+
+describe("FilePreview TIFF 与大文本", () => {
+  it("TIFF 标 image/tiff 但不做内嵌解码或文本伪装", async () => {
+    installFileFetch(
+      () =>
+        new Response(new Uint8Array([0x49, 0x49, 0x2a, 0x00]), {
+          status: 200,
+          headers: { "content-type": "image/tiff" },
+        })
+    );
+    renderPreview("/tmp/proj/scan.tiff");
+    expect(await screen.findByTestId("preview-unsupported")).toBeTruthy();
+    expect(screen.queryByTestId("preview-image")).toBeNull();
+    expect(screen.queryByTestId("preview-code")).toBeNull();
+  });
+
+  it("大 Markdown 不整篇高亮/解析，可逐页读到末尾并返回上一页", async () => {
+    const content = `# 标题\n${"x".repeat(256 * 1024)}\nEND-MARKER`;
+    installFileFetch(
+      () =>
+        new Response(JSON.stringify({ content, mime: "text/markdown" }), {
+          status: 200,
+        })
+    );
+    renderPreview("/tmp/proj/README.md");
+    const paged = await screen.findByTestId("preview-large-text");
+    expect(screen.queryByTestId("preview-code")).toBeNull();
+    expect(screen.queryByTestId("preview-markdown")).toBeNull();
+    expect(paged.querySelector("h1")).toBeNull();
+    expect(screen.getByTestId("preview-large-text-prev")).toBeDisabled();
+    expect(screen.getByTestId("preview-large-text-chunk").textContent?.length).toBeLessThanOrEqual(
+      64 * 1024
+    );
+
+    const pageCount = Math.ceil(content.length / (64 * 1024));
+    for (let page = 1; page < pageCount; page += 1) {
+      fireEvent.click(screen.getByTestId("preview-large-text-next"));
+    }
+    expect(screen.getByTestId("preview-large-text-chunk").textContent).toContain("END-MARKER");
+    expect(screen.getByTestId("preview-large-text-next")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("preview-large-text-prev"));
+    expect(screen.getByTestId("preview-large-text-chunk").textContent).not.toContain("END-MARKER");
+  });
+
+  it("65,535 个 a 后接 😀 时不切代理对，继续阅读可精确还原全文", async () => {
+    // 😀 的高代理落在 code-unit offset 65,535：旧的 raw slice 会把它留在第一页、
+    // 把低代理切到第二页。安全实现应把完整 😀 移到第二页。
+    const content = `${"a".repeat(65_535)}😀${"b".repeat(256 * 1024)}END-NON-BMP`;
+    installFileFetch(
+      () =>
+        new Response(JSON.stringify({ content, mime: "text/plain" }), {
+          status: 200,
+        })
+    );
+    renderPreview("/tmp/proj/surrogate.txt");
+    await screen.findByTestId("preview-large-text");
+    const first = screen.getByTestId("preview-large-text-chunk").textContent ?? "";
+    expect(first).toHaveLength(65_535);
+    expect(first.endsWith("\ud83d")).toBe(false);
+
+    const chunks = [first];
+    for (;;) {
+      const next = screen.getByTestId("preview-large-text-next") as HTMLButtonElement;
+      if (next.disabled) break;
+      fireEvent.click(next);
+      const chunk = screen.getByTestId("preview-large-text-chunk").textContent ?? "";
+      if (chunks.length === 1) expect(chunk.startsWith("😀")).toBe(true);
+      chunks.push(chunk);
+    }
+    expect(chunks.join("")).toBe(content);
+    expect(chunks.join("")).toContain("😀");
   });
 });
 

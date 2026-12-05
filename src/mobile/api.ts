@@ -1,6 +1,7 @@
 // 移动端 API：纯 fetch，零 Tauri 依赖（PWA/浏览器同构）
 import i18n from "@/i18n";
 import type { SessionsResponse, TransitionEvent } from "@/types/session";
+import { MAX_ATTACHMENT_BYTES } from "./attachments";
 // Codex Desktop IPC：SendResult 的 desktop_ipc 分支引用 ActionReceipt（type-only，无运行时环）
 import type { ActionReceipt } from "./codexIpcApi";
 // A5：ZCode 官方远控链接的 wire DTO 与桌面端**同一个形状**（type-only import：
@@ -218,17 +219,16 @@ export async function fetchChannel(): Promise<ChannelInfo | null> {
   }
 }
 
-import type { UiConfig } from "./theme";
+import {
+  parseRemoteAppearance,
+  type RemoteAppearanceField,
+  type RemoteAppearanceSnapshot,
+} from "./remote-appearance";
 
-// ==== 2026-10-05 UI 改版：远程端外观配置（spec §6.2）====
-// 载荷结构 UiConfig 定义在 theme.ts（配置应用与镜像同域），此处仅消费
+export type RemoteUiConfigResponse = RemoteAppearanceSnapshot & { hostId?: string };
 
-/** 拉取远程端外观配置。403（设备失效）→ null（与 fetchHost 同口径）；
- *  其余非 2xx / 网络异常 → 抛 ApiError，调用方静默保留现有属性（外观是增强
- *  能力，任何失败都不阻塞看板——spec §6.2 回退口径） */
-export async function fetchUiConfig(
-  signal?: AbortSignal
-): Promise<(UiConfig & { hostId?: string }) | null> {
+/** 页面打开/主动核对时读取主机最后保存的完整远程外观。 */
+export async function fetchUiConfig(signal?: AbortSignal): Promise<RemoteUiConfigResponse | null> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/ui-config", { signal });
@@ -237,15 +237,50 @@ export async function fetchUiConfig(
   }
   if (r.status === 403) return null;
   if (!r.ok) throw new ApiError(r.status, `ui-config ${r.status}`);
-  const j = (await r.json()) as Partial<UiConfig> & { hostId?: unknown };
+  const body = (await r.json()) as Record<string, unknown>;
+  const snapshot = parseRemoteAppearance(body);
+  if (snapshot === null) throw new ApiError(r.status, "ui-config invalid snapshot");
   return {
-    daySkin: String(j.daySkin ?? "lpaper"),
-    nightSkin: String(j.nightSkin ?? "npaper"),
-    font: String(j.font ?? "std"),
-    radius: typeof j.radius === "number" ? j.radius : 12,
-    accent: String(j.accent ?? "edge"),
-    ...(typeof j.hostId === "string" && j.hostId.trim() !== "" ? { hostId: j.hostId } : {}),
+    ...snapshot,
+    ...(typeof body.hostId === "string" && body.hostId.trim() !== ""
+      ? { hostId: body.hostId }
+      : {}),
   };
+}
+
+/** S5 写入口：初读前提交编辑字段来源，已知基线仍提交完整替换快照。 */
+export async function saveUiConfig(
+  snapshot: RemoteAppearanceSnapshot,
+  expectedHostId: string,
+  signal?: AbortSignal,
+  provenance?: {
+    baseKnown: boolean;
+    editedFields: readonly RemoteAppearanceField[];
+  }
+): Promise<RemoteUiConfigResponse> {
+  if (expectedHostId.trim() === "") throw new ApiError(409, "host_unverified");
+  const provenanceBody =
+    provenance?.baseKnown === false
+      ? { baseKnown: false, editedFields: [...provenance.editedFields] }
+      : {};
+  let r: Response;
+  try {
+    r = await fetch("/m/api/v1/ui-config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...snapshot, ...provenanceBody, expectedHostId }),
+      signal,
+    });
+  } catch (e) {
+    throw new ApiError(null, `MOBILE_NETWORK_FAIL:ui-config-save: ${String(e)}`);
+  }
+  if (!r.ok) throw new ApiError(r.status, `ui-config save ${r.status}`);
+  const body = (await r.json()) as Record<string, unknown>;
+  const saved = parseRemoteAppearance(body);
+  if (saved === null || body.hostId !== expectedHostId) {
+    throw new ApiError(409, "ui-config save ownership mismatch");
+  }
+  return { ...saved, hostId: expectedHostId };
 }
 
 // ==== M3 Task 8：会话详情（ZCode 式对话视图）+ 文件预览 ====
@@ -383,7 +418,322 @@ export async function fetchSessionFiles(
 /** 文件预览载荷：图片 → 同源 fetch blob 后的 object URL（调用方负责 revoke）；
  *  其余 → 文本内容 + 后端判定的 mime */
 export type FilePayload =
-  { kind: "image"; url: string; mime: string } | { kind: "text"; content: string; mime: string };
+  | { kind: "image"; url: string; mime: string }
+  | { kind: "text"; content: string; mime: string }
+  | { kind: "unsupported"; mime: string };
+
+/** 图片在创建 object URL / 交给 <img> 前必须证明的解码尺寸预算。
+ *  16,777,216 像素的 RGBA 基础像素存储为 64 MiB；单边预算同时避免极端长条图。
+ *  这不是对浏览器所有内部解码缓冲区的总内存承诺，只是明确、可测试的像素上限。 */
+const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_DIMENSION = 16 * 1024;
+const MAX_PREVIEW_IMAGE_PIXELS = 16 * 1024 * 1024;
+const SVG_METADATA_PROBE_BYTES = 64 * 1024;
+
+interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, text: string): boolean {
+  if (offset < 0 || offset + text.length > bytes.byteLength) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function dataView(bytes: Uint8Array): DataView {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function positiveDimensions(width: number, height: number): ImageDimensions | null {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0
+    ? { width, height }
+    : null;
+}
+
+function pngDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.byteLength < 24 || !signature.every((value, index) => bytes[index] === value))
+    return null;
+  if (dataView(bytes).getUint32(8) !== 13 || !asciiAt(bytes, 12, "IHDR")) return null;
+  return positiveDimensions(dataView(bytes).getUint32(16), dataView(bytes).getUint32(20));
+}
+
+function jpegDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  const view = dataView(bytes);
+  const sofMarkers = new Set([
+    0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+  ]);
+  let offset = 2;
+  while (offset < bytes.byteLength) {
+    if (bytes[offset] !== 0xff) return null;
+    while (offset < bytes.byteLength && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.byteLength) return null;
+    const marker = bytes[offset++];
+    if (marker === 0x00) return null;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd9 || marker === 0xda || offset + 2 > bytes.byteLength) return null;
+    const segmentLength = view.getUint16(offset);
+    if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) return null;
+    if (sofMarkers.has(marker)) {
+      if (segmentLength < 7) return null;
+      return positiveDimensions(view.getUint16(offset + 5), view.getUint16(offset + 3));
+    }
+    offset += segmentLength;
+  }
+  return null;
+}
+
+function gifDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "GIF87a") && !asciiAt(bytes, 0, "GIF89a")) return null;
+  const view = dataView(bytes);
+  return positiveDimensions(view.getUint16(6, true), view.getUint16(8, true));
+}
+
+function uint24LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
+}
+
+function webpDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "RIFF") || !asciiAt(bytes, 8, "WEBP")) return null;
+  const view = dataView(bytes);
+  if (asciiAt(bytes, 12, "VP8X")) {
+    if (bytes.byteLength < 30) return null;
+    return positiveDimensions(1 + uint24LE(bytes, 24), 1 + uint24LE(bytes, 27));
+  }
+  if (asciiAt(bytes, 12, "VP8 ")) {
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
+    return positiveDimensions(view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff);
+  }
+  if (asciiAt(bytes, 12, "VP8L")) {
+    if (bytes[20] !== 0x2f) return null;
+    const bits = view.getUint32(21, true);
+    return positiveDimensions(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff));
+  }
+  return null;
+}
+
+/** BMP 与 ICO 内嵌 DIB 共用尺寸读取。ICO 的 DIB 高度包含 XOR + AND 两张掩码。 */
+function dibDimensions(
+  bytes: Uint8Array,
+  offset: number,
+  icoMaskIncluded: boolean
+): ImageDimensions | null {
+  const view = dataView(bytes);
+  const headerSize = view.getUint32(offset, true);
+  if (headerSize === 12) {
+    return positiveDimensions(view.getUint16(offset + 4, true), view.getUint16(offset + 6, true));
+  }
+  if (headerSize < 40) return null;
+  const width = view.getInt32(offset + 4, true);
+  const storedHeight = view.getInt32(offset + 8, true);
+  if (icoMaskIncluded && (storedHeight <= 0 || storedHeight % 2 !== 0)) return null;
+  const height = icoMaskIncluded ? storedHeight / 2 : Math.abs(storedHeight);
+  return positiveDimensions(width, height);
+}
+
+function bmpDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!asciiAt(bytes, 0, "BM")) return null;
+  return dibDimensions(bytes, 14, false);
+}
+
+function icoDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const view = dataView(bytes);
+  if (view.getUint16(0, true) !== 0 || view.getUint16(2, true) !== 1) return null;
+  const count = view.getUint16(4, true);
+  if (count === 0 || 6 + count * 16 > bytes.byteLength) return null;
+  let maxWidth = 0;
+  let maxHeight = 0;
+  for (let index = 0; index < count; index += 1) {
+    const entry = 6 + index * 16;
+    const directoryWidth = bytes[entry] || 256;
+    const directoryHeight = bytes[entry + 1] || 256;
+    const payloadSize = view.getUint32(entry + 8, true);
+    const payloadOffset = view.getUint32(entry + 12, true);
+    if (payloadSize === 0 || payloadOffset + payloadSize > bytes.byteLength) return null;
+    const payload = bytes.subarray(payloadOffset, payloadOffset + payloadSize);
+    // ICO 目录声明与真实 PNG/DIB 头都必须有界，避免伪造小目录藏入大位图。
+    const payloadDimensions = asciiAt(payload, 0, "\x89PNG")
+      ? pngDimensions(payload)
+      : dibDimensions(payload, 0, true);
+    if (payloadDimensions === null) return null;
+    maxWidth = Math.max(maxWidth, directoryWidth, payloadDimensions.width);
+    maxHeight = Math.max(maxHeight, directoryHeight, payloadDimensions.height);
+  }
+  return positiveDimensions(maxWidth, maxHeight);
+}
+
+/** 只扫描 SVG 根元素起始标签，不构建 XML DOM、不执行脚本或展开实体。 */
+function markupEnd(text: string, start: number, doctype: boolean): number {
+  let quote = "";
+  let subsetDepth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote !== "") {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (doctype && char === "[") subsetDepth += 1;
+    if (doctype && char === "]") subsetDepth = Math.max(0, subsetDepth - 1);
+    if (char === ">" && subsetDepth === 0) return i;
+  }
+  return -1;
+}
+
+function svgRootTag(text: string): string | null {
+  let offset = 0;
+  while (offset < text.length) {
+    const rest = text.slice(offset);
+    const leading = /^\s+/.exec(rest)?.[0].length ?? 0;
+    offset += leading;
+    if (text.startsWith("<?", offset)) {
+      const end = text.indexOf("?>", offset + 2);
+      if (end < 0) return null;
+      offset = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!--", offset)) {
+      const end = text.indexOf("-->", offset + 4);
+      if (end < 0) return null;
+      offset = end + 3;
+      continue;
+    }
+    if (text.slice(offset, offset + 9).toUpperCase() === "<!DOCTYPE") {
+      const end = markupEnd(text, offset + 9, true);
+      if (end < 0) return null;
+      offset = end + 1;
+      continue;
+    }
+    if (text.startsWith("<svg", offset) && /^[\s/>]$/.test(text[offset + 4] ?? "")) {
+      const end = markupEnd(text, offset + 4, false);
+      return end < 0 ? null : text.slice(offset, end + 1);
+    }
+    return null;
+  }
+  return null;
+}
+
+/** null = 未指定/百分比（由 viewBox 或浏览器默认尺寸补足）；NaN = 无法安全解释。 */
+function svgLength(raw: string | undefined): number | null {
+  const value = raw?.trim() ?? "";
+  if (value === "" || value.endsWith("%")) return null;
+  const match = /^((?:\d+(?:\.\d*)?)|(?:\.\d+))(px|pt|pc|mm|cm|in|q)?$/i.exec(value);
+  if (match === null) return Number.NaN;
+  const amount = Number(match[1]);
+  const scales: Record<string, number> = {
+    px: 1,
+    pt: 96 / 72,
+    pc: 16,
+    mm: 96 / 25.4,
+    cm: 96 / 2.54,
+    in: 96,
+    q: 96 / 101.6,
+  };
+  return amount * (scales[(match[2] ?? "px").toLowerCase()] ?? Number.NaN);
+}
+
+function svgViewBox(raw: string | undefined): ImageDimensions | null {
+  if (raw === undefined) return null;
+  const values = raw
+    .trim()
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map(Number);
+  if (values.length !== 4 || values.some((value) => !Number.isFinite(value))) return null;
+  return values[2] > 0 && values[3] > 0 ? { width: values[2], height: values[3] } : null;
+}
+
+function svgDimensions(bytes: Uint8Array): ImageDimensions | null {
+  const bomLE = bytes[0] === 0xff && bytes[1] === 0xfe;
+  const bomBE = bytes[0] === 0xfe && bytes[1] === 0xff;
+  const encoding = bomLE ? "utf-16le" : bomBE ? "utf-16be" : "utf-8";
+  const probe = bytes.subarray(0, Math.min(bytes.byteLength, SVG_METADATA_PROBE_BYTES));
+  const root = svgRootTag(new TextDecoder(encoding).decode(probe));
+  if (root === null) return null;
+  const attributes: Record<string, string> = {};
+  const pattern = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (let match = pattern.exec(root); match !== null; match = pattern.exec(root)) {
+    attributes[match[1]] = match[2] ?? match[3] ?? "";
+  }
+  const viewBox = svgViewBox(attributes.viewBox);
+  if (attributes.viewBox !== undefined && viewBox === null) return null;
+  const parsedWidth = svgLength(attributes.width);
+  const parsedHeight = svgLength(attributes.height);
+  if (
+    (typeof parsedWidth === "number" && !Number.isFinite(parsedWidth)) ||
+    (typeof parsedHeight === "number" && !Number.isFinite(parsedHeight))
+  )
+    return null;
+  if (parsedWidth === null && parsedHeight === null) {
+    return viewBox ?? { width: 300, height: 150 };
+  }
+  const width =
+    parsedWidth ??
+    (viewBox !== null && parsedHeight !== null
+      ? (parsedHeight * viewBox.width) / viewBox.height
+      : 300);
+  const height =
+    parsedHeight ??
+    (viewBox !== null && parsedWidth !== null
+      ? (parsedWidth * viewBox.height) / viewBox.width
+      : 150);
+  return positiveDimensions(Math.ceil(width), Math.ceil(height));
+}
+
+function probeImageDimensions(bytes: Uint8Array, mime: string): ImageDimensions | null {
+  try {
+    switch (mime) {
+      case "image/png":
+        return pngDimensions(bytes);
+      case "image/jpeg":
+      case "image/jpg":
+        return jpegDimensions(bytes);
+      case "image/gif":
+        return gifDimensions(bytes);
+      case "image/webp":
+        return webpDimensions(bytes);
+      case "image/bmp":
+        return bmpDimensions(bytes);
+      case "image/x-icon":
+      case "image/vnd.microsoft.icon":
+        return icoDimensions(bytes);
+      case "image/svg+xml":
+        return svgDimensions(bytes);
+      default:
+        return null;
+    }
+  } catch {
+    // 短头、越界偏移、畸形尺寸都走同一个明确拒绝，不回落到浏览器盲解码。
+    return null;
+  }
+}
+
+function imagePreviewError(code: "image_dimensions_unknown" | "image_pixel_budget"): ApiError {
+  return new ApiError(403, code, { error: code });
+}
+
+function assertImagePreviewBudget(bytes: Uint8Array, mime: string): void {
+  const dimensions = probeImageDimensions(bytes, mime);
+  if (dimensions === null) throw imagePreviewError("image_dimensions_unknown");
+  if (
+    dimensions.width > MAX_PREVIEW_IMAGE_DIMENSION ||
+    dimensions.height > MAX_PREVIEW_IMAGE_DIMENSION ||
+    dimensions.width * dimensions.height > MAX_PREVIEW_IMAGE_PIXELS
+  ) {
+    throw imagePreviewError("image_pixel_budget");
+  }
+}
+
+function previewTooLargeError(): ApiError {
+  return new ApiError(403, "too_large", { error: "too_large" });
+}
 
 /** 安全读取会话项目目录内的文件（/file）。越界 / 超限 / 不存在对外一律 403
  *  （后端探测面最小化，不可区分）；session_id 不在快照 → 404；网络异常 → status=null。
@@ -431,26 +781,62 @@ export async function fetchFile(
     throw new ApiError(r.status, `file ${r.status}`, data);
   }
   const mime = r.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+  // TIFF 只承诺原始文件身份；没有解码能力时不创建 object URL 或伪装成文本。
+  if (mime === "image/tiff") return { kind: "unsupported", mime };
   if (mime.startsWith("image/")) {
-    // 下行进度：分块读 + 累计字节。total 取 content-length（axum/hyper 隐式写入，
-    // 隧道是否透传待真机确认——拿不到就传 null，不编百分比，见函数注释）
+    // 下行进度：分块读 + 累计字节。无论调用方是否订阅进度都走同一有界读取，
+    // 恰 20 MiB 放行，实际字节或声明长度超过一字节即拒绝，不创建 object URL。
     const total = Number(r.headers.get("content-length") ?? "") || null;
+    if (total !== null && total > MAX_PREVIEW_BYTES) {
+      try {
+        await r.body?.cancel();
+      } catch {
+        /* 已确定超限；取消失败不改变拒绝结果 */
+      }
+      throw previewTooLargeError();
+    }
     let loaded = 0;
     const chunks: Uint8Array[] = [];
-    if (r.body && onProgress) {
+    let blob: Blob;
+    let bytes: Uint8Array;
+    if (r.body) {
       const reader = r.body.getReader();
       for (;;) {
-        if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+        // FilePreview（有进度订阅）保持主动取消；无进度旧调用仍让迟到响应落地，
+        // 由 useArtifactImages 按既有生命周期立即 revoke，不改变其资源契约。
+        if (onProgress !== undefined && signal?.aborted)
+          throw new DOMException("aborted", "AbortError");
         const { done, value } = await reader.read();
         if (done) break;
+        if (loaded + value.byteLength > MAX_PREVIEW_BYTES) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* 已确定超限；取消失败不改变拒绝结果 */
+          }
+          throw previewTooLargeError();
+        }
         chunks.push(value);
         loaded += value.byteLength;
-        onProgress(loaded, total);
+        onProgress?.(loaded, total);
       }
+      bytes = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      blob = new Blob([bytes as BlobPart], { type: r.headers.get("content-type") ?? "" });
+    } else {
+      blob = await r.blob();
+      if (blob.size > MAX_PREVIEW_BYTES) throw previewTooLargeError();
+      bytes = new Uint8Array(await blob.arrayBuffer());
     }
-    const blob = chunks.length
-      ? new Blob(chunks as BlobPart[], { type: r.headers.get("content-type") ?? "" })
-      : await r.blob();
+    if (onProgress !== undefined && signal?.aborted)
+      throw new DOMException("aborted", "AbortError");
+    // 仅解析有界压缩字节里的尺寸头；探不出可信尺寸或超过像素预算就明确拒绝，
+    // 绝不把 20 MiB 压缩炸弹直接交给 <img> 做无界完整解码。
+    assertImagePreviewBudget(bytes, mime);
     return { kind: "image", url: URL.createObjectURL(blob), mime };
   }
   const j = (await r.json()) as { content: string; mime: string };
@@ -1044,6 +1430,13 @@ export async function sessionSend(
   return (await r.json()) as SendResult;
 }
 
+function attachmentTooLargeError(): ApiError {
+  // 预检与服务器 413 共用同一份双语用户文案；机器码只留在结构化 data 中。
+  return new ApiError(413, i18n.t("mobile.composer.attachmentTooLarge"), {
+    error: "too_large",
+  });
+}
+
 /** 上传附件（2026-09-20）：原始字节 POST 到 /session-attachment——服务端落盘到
  *  **用户项目目录** .tuvis-attachments/<会话>/，返回绝对路径供消息内联标记
  *  （<image|file path>，文件池既有约定）引用。
@@ -1059,7 +1452,7 @@ export async function sessionSend(
  *  （同地址换主机时那会写进另一台主机的项目目录）。
  *  错误契约：403 → null（设备失效，与 fetchSendInfo 同口径）；404 →
  *  ApiError(404, "no_session"|"no_cwd")（composer 据后者禁用上传钮）；
- *  413 → ApiError(413, "too_large")；409 → ApiError(409, ...)（host_changed 等
+ *  413 → ApiError(413, 本地化 20 MiB 说明, {error:"too_large"})；409 → ApiError(409, ...)
  *  目标漂移，调用方不得按可重试处理）；其余非 2xx → ApiError(status) */
 export async function uploadAttachment(
   sessionId: string,
@@ -1074,6 +1467,8 @@ export async function uploadAttachment(
       `MOBILE_NETWORK_FAIL:session-attachment: session-attachment 网络异常: AbortError（上传已取消）`
     );
   }
+  // 与后端共享同一原始文件字节边界：恰上限放行，超过一字节即拒绝且零请求。
+  if (file.size > MAX_ATTACHMENT_BYTES) throw attachmentTooLargeError();
   // C04 / C-1：目标身份在发请求前解析；未知即拒绝，不发裸 session_id 请求。
   const target = resolveSessionTargetIdentity(identity, sessionId);
   const q = new URLSearchParams({
@@ -1098,6 +1493,7 @@ export async function uploadAttachment(
     xhr.onload = () => {
       finish();
       if (xhr.status === 403) return resolve(null); // 设备失效 → 回配对页
+      if (xhr.status === 413) return reject(attachmentTooLargeError());
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as { path: string; size: number });

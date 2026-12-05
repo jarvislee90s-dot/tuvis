@@ -75,6 +75,13 @@ let fetchMock: ReturnType<typeof vi.fn>;
 let revokeObjectURL: ReturnType<typeof vi.fn>;
 let urlSeq = 0;
 
+const PNG_1X1 = Uint8Array.from(
+  atob(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  ),
+  (char) => char.charCodeAt(0)
+);
+
 beforeEach(async () => {
   await i18n.changeLanguage("zh");
   MockIntersectionObserver.install();
@@ -91,7 +98,7 @@ beforeEach(async () => {
     writable: true,
   });
   fetchMock = vi.fn(
-    async () => new Response("png-bytes", { status: 200, headers: { "content-type": "image/png" } })
+    async () => new Response(PNG_1X1, { status: 200, headers: { "content-type": "image/png" } })
   );
   vi.stubGlobal("fetch", fetchMock);
 });

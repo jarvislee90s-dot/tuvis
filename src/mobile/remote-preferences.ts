@@ -32,37 +32,36 @@
 // 当前值，仅在字段真的变化时换引用；通知只由显式用户动作（updateRemotePreferences）
 // 或测试注入 scope 触发，不做轮询。
 
-export const REMOTE_FONT_SCALES = [0.5, 0.75, 1, 1.25] as const;
+import {
+  REMOTE_TEXT_SIZE_SCALE,
+  currentRemoteAppearance,
+  fontScaleFromTextSize,
+  textSizeFromFontScale,
+  isRemoteFontScale,
+  isRemoteTextSize,
+  isRemoteUiScale,
+  setRemoteAppearanceScope,
+  subscribeRemoteAppearance,
+  updateRemoteAppearance,
+  type RemoteFontScale,
+  type RemoteTextSize,
+  type RemoteUiScale,
+} from "./remote-appearance";
 
-export type RemoteFontScale = (typeof REMOTE_FONT_SCALES)[number];
+export {
+  REMOTE_FONT_SCALES,
+  REMOTE_TEXT_SIZES,
+  REMOTE_UI_SCALES,
+  REMOTE_TEXT_SIZE_SCALE,
+  fontScaleFromTextSize,
+  isRemoteFontScale,
+  isRemoteTextSize,
+  isRemoteUiScale,
+  textSizeFromFontScale,
+} from "./remote-appearance";
+export type { RemoteFontScale, RemoteTextSize, RemoteUiScale } from "./remote-appearance";
+
 export type RemoteTheme = "light" | "dark";
-
-/** UI-2：正文字号语义四档（小／较小／标准／大）——权威字段，顺序对应旧倍率 */
-export const REMOTE_TEXT_SIZES = ["small", "compact", "standard", "large"] as const;
-export type RemoteTextSize = (typeof REMOTE_TEXT_SIZES)[number];
-
-/** 语义档 → 阅读倍率（旧 fontScale 的派生来源） */
-export const REMOTE_TEXT_SIZE_SCALE: Record<RemoteTextSize, RemoteFontScale> = {
-  small: 0.5,
-  compact: 0.75,
-  standard: 1,
-  large: 1.25,
-};
-
-/** 阅读倍率 → 语义档（旧记录迁移的唯一映射，顺序对应四档） */
-export function textSizeFromFontScale(scale: RemoteFontScale): RemoteTextSize {
-  const index = REMOTE_FONT_SCALES.indexOf(scale);
-  return REMOTE_TEXT_SIZES[index] ?? "standard";
-}
-
-/** 语义档 → 阅读倍率（越界值按标准档兜底） */
-export function fontScaleFromTextSize(size: RemoteTextSize): RemoteFontScale {
-  return REMOTE_TEXT_SIZE_SCALE[size] ?? 1;
-}
-
-/** UI-2：界面大小百分比起测白名单（90 / 100 / 110 / 125） */
-export const REMOTE_UI_SCALES = [90, 100, 110, 125] as const;
-export type RemoteUiScale = (typeof REMOTE_UI_SCALES)[number];
 export const DEFAULT_UI_SCALE: RemoteUiScale = 100;
 
 export interface RemotePreferences {
@@ -239,6 +238,7 @@ function migrateLegacyIntoHost(origin: string, hostScope: string): void {
  */
 export function setRemotePreferencesScope(scope: string | null): void {
   scopeOverride = scope;
+  setRemoteAppearanceScope(scope ?? currentScope());
   snapshot = null;
   snapshotScope = null;
   memoryOverride = null;
@@ -282,21 +282,6 @@ function isRemoteTheme(value: unknown): value is RemoteTheme {
 }
 
 /** 字号白名单校验（方向键/旧数据都可能带来非档位值，不猜） */
-export function isRemoteFontScale(value: unknown): value is RemoteFontScale {
-  return typeof value === "number" && (REMOTE_FONT_SCALES as readonly number[]).includes(value);
-}
-
-/** UI-2：正文字号语义档白名单 */
-export function isRemoteTextSize(value: unknown): value is RemoteTextSize {
-  return typeof value === "string" && (REMOTE_TEXT_SIZES as readonly string[]).includes(value);
-}
-
-/** UI-2：界面大小白名单——任意数值（手改 localStorage / 截断）一律拒绝，
- *  避免 3% / 500% 这类不可控界面进入 CSS 变量。 */
-export function isRemoteUiScale(value: unknown): value is RemoteUiScale {
-  return typeof value === "number" && (REMOTE_UI_SCALES as readonly number[]).includes(value);
-}
-
 /**
  * 解析记录里的文字大小（UI-2 迁移）：
  * - 两者都在 → **以 textSize 为准**（新界面里的显式选择）；fontScale 只作派生校验。
@@ -414,7 +399,15 @@ function notify(): void {
 export function currentRemotePreferences(): RemotePreferences {
   const scope = currentScope();
   if (memoryOverride !== null && memoryOverrideScope === scope) return memoryOverride;
-  const next = loadPreferences();
+  const stored = loadPreferences();
+  const appearance = currentRemoteAppearance();
+  const next: RemotePreferences = {
+    ...stored,
+    theme: appearance.theme === "system" ? (prefersLight() ? "light" : "dark") : appearance.theme,
+    textSize: appearance.textSize,
+    uiScale: appearance.uiScale,
+    fontScale: REMOTE_TEXT_SIZE_SCALE[appearance.textSize],
+  };
   if (snapshot !== null && snapshotScope === scope && samePreferences(snapshot, next)) {
     return snapshot;
   }
@@ -426,8 +419,10 @@ export function currentRemotePreferences(): RemotePreferences {
 /** 订阅偏好变化（useSyncExternalStore 的 subscribe；只在显式写入时通知） */
 export function subscribeRemotePreferences(listener: () => void): () => void {
   listeners.add(listener);
+  const unsubscribeAppearance = subscribeRemoteAppearance(listener);
   return () => {
     listeners.delete(listener);
+    unsubscribeAppearance();
   };
 }
 
@@ -464,20 +459,22 @@ export function persistedRemotePreferences(): RemotePreferences {
 export function updateRemotePreferences(
   patch: Partial<Omit<RemotePreferences, "version">>
 ): RemotePreferences {
-  const current = currentRemotePreferences();
-  // UI-2：textSize 优先于兼容字段 fontScale；只给旧 fontScale 时反推档位
-  // （旧调用方/旧测试仍可按 fontScale 写入，语义不变）。
-  const textSize: RemoteTextSize = isRemoteTextSize(patch.textSize)
+  const textSize = isRemoteTextSize(patch.textSize)
     ? patch.textSize
     : isRemoteFontScale(patch.fontScale)
       ? textSizeFromFontScale(patch.fontScale)
-      : current.textSize;
+      : undefined;
+  if (patch.theme !== undefined || textSize !== undefined || patch.uiScale !== undefined) {
+    updateRemoteAppearance({
+      ...(isRemoteTheme(patch.theme) ? { theme: patch.theme } : {}),
+      ...(textSize !== undefined ? { textSize } : {}),
+      ...(isRemoteUiScale(patch.uiScale) ? { uiScale: patch.uiScale } : {}),
+    });
+  }
+  const current = currentRemotePreferences();
+  if (patch.sound === undefined && patch.attachmentEntry === undefined) return current;
   const next: RemotePreferences = {
-    version: VERSION,
-    theme: isRemoteTheme(patch.theme) ? patch.theme : current.theme,
-    textSize,
-    uiScale: isRemoteUiScale(patch.uiScale) ? patch.uiScale : current.uiScale,
-    fontScale: fontScaleFromTextSize(textSize),
+    ...current,
     sound: typeof patch.sound === "boolean" ? patch.sound : current.sound,
     attachmentEntry:
       typeof patch.attachmentEntry === "boolean" ? patch.attachmentEntry : current.attachmentEntry,
@@ -496,9 +493,17 @@ export function updateRemotePreferences(
   }
   snapshot = next;
   snapshotScope = scope;
+  // 辅助偏好写盘只保留**此前已存**的外观字段；不得把当前未保存草稿
+  // 顺带写进可跨刷新恢复的浏览器记录。next 仍供本页内存与调用方使用。
+  const stored = loadPreferences();
+  const storedRecord: RemotePreferences = {
+    ...stored,
+    sound: next.sound,
+    attachmentEntry: next.attachmentEntry,
+  };
   let persisted = false;
   try {
-    localStorage.setItem(remotePreferencesKey(scope), JSON.stringify(next));
+    localStorage.setItem(remotePreferencesKey(scope), JSON.stringify(storedRecord));
     persisted = true;
   } catch {
     // 写失败：内存态仍生效（本次会话可继续切换，刷新后回落旧值/默认）
@@ -511,7 +516,6 @@ export function updateRemotePreferences(
     memoryOverrideScope = scope;
   }
   try {
-    if (patch.theme !== undefined) localStorage.setItem(LEGACY_THEME_KEY, next.theme);
     if (patch.sound !== undefined) {
       localStorage.setItem(LEGACY_SOUND_KEY, next.sound ? "on" : "off");
     }

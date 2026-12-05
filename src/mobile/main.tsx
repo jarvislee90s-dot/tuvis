@@ -4,7 +4,7 @@ import ReactDOM from "react-dom/client";
 // 不 import 桌面全量样式 src/index.css，仅引入 tailwind 入口
 import "./mobile.css";
 import App from "./App";
-import { applyInitialTheme, applyInitialUiConfig } from "./theme";
+import { applyInitialTheme, applyInitialUiConfig, startRemoteSystemThemeSync } from "./theme";
 import { REMOTE_PREFERENCES_PENDING_SCOPE, setRemotePreferencesScope } from "./remote-preferences";
 import { startRemoteUiConfigSync } from "./ui-config-sync";
 import { initMobileLanguage, resolveFirstLanguage } from "./language";
@@ -16,6 +16,7 @@ setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
 // 防闪白已由 mobile.html 内联脚本在首帧前完成；此处是权威应用点，React 挂载前执行，
 // 保证首屏渲染与 html 类一致（内联脚本被 CSP 或旧 WebView 跳过时的兜底）
 applyInitialTheme();
+startRemoteSystemThemeSync();
 
 // 外观配置三级回退：当前主机镜像先行，服务器值有序覆写；桌面已保存的新配置
 // 在页面保持打开时也会到达，网络失败保留最后可信值，不重建工作区。

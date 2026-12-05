@@ -18,7 +18,9 @@ import {
   DAY_SKINS,
   NIGHT_SKINS,
   PRODUCTION_SKINS,
+  applyTheme,
   applyUiConfig,
+  resetUiConfigForTests,
   toggleTheme,
   type UiConfig,
 } from "@/mobile/theme";
@@ -158,6 +160,16 @@ function normalizeHex(value: string | undefined): string {
 
 beforeEach(() => {
   localStorage.clear();
+  resetUiConfigForTests();
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-color-scheme: light"),
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as unknown as typeof window.matchMedia;
   const el = document.documentElement;
   el.classList.remove("dark", "light");
   delete el.dataset.skin;
@@ -468,8 +480,7 @@ describe("T01 昼夜皮肤选择", () => {
     applyUiConfig(cfg);
     expect(document.documentElement.dataset.skin).toBe("lmist");
 
-    document.documentElement.classList.add("dark");
-    applyUiConfig(cfg);
+    applyTheme("dark");
     expect(document.documentElement.dataset.skin).toBe("ndeep");
   });
 

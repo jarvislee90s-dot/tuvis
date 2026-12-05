@@ -9,6 +9,7 @@ import {
   setRemotePreferencesScope,
 } from "@/mobile/remote-preferences";
 import {
+  DEFAULT_UI_CONFIG,
   applyInitialUiConfig,
   applyRemoteTheme,
   applyUiConfig,
@@ -37,8 +38,8 @@ function useHost(hostId: string): void {
 beforeEach(() => {
   installUiConfigTestDom();
   localStorage.clear();
-  setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
   resetUiConfigForTests();
+  setRemotePreferencesScope(REMOTE_PREFERENCES_PENDING_SCOPE);
   delete document.documentElement.dataset.skin;
   delete document.documentElement.dataset.fontTheme;
   delete document.documentElement.dataset.radius;
@@ -49,35 +50,30 @@ afterEach(() => {
   resetUiConfigForTests();
 });
 
-describe("UI-C：UiConfig 镜像按已核对主机隔离", () => {
+describe("S5：浏览器镜像不再充当主机外观权威", () => {
   it("pending 不读同地址上一主机的全局镜像", () => {
     localStorage.setItem("mam-ui-config", JSON.stringify(hostA));
     applyInitialUiConfig();
-    expect(currentUiConfig()).toBeNull();
+    expect(currentUiConfig()).toEqual(DEFAULT_UI_CONFIG);
     expect(currentUiConfigSource()).toBe("default");
-    expect(document.documentElement.dataset.skin).toBeUndefined();
+    expect(document.documentElement.dataset.skin).toBe("npaper");
   });
 
-  it("A→B 不复用 A；B→A 恢复 A 自己的镜像", () => {
+  it("A→B 不复用 A；B→A 也必须重新读取，不恢复内存/浏览器旧值", () => {
     useHost("host-a");
     applyUiConfig(hostA);
     expect(localStorage.getItem("mam-ui-config")).toBeNull();
 
     useHost("host-b");
     applyInitialUiConfig();
-    expect(currentUiConfig()).toBeNull();
+    expect(currentUiConfig()).toEqual(DEFAULT_UI_CONFIG);
     expect(currentUiConfigSource()).toBe("default");
-    expect(document.documentElement.dataset.skin).toBeUndefined();
 
     applyUiConfig(hostB);
     useHost("host-a");
     applyInitialUiConfig();
-    expect(currentUiConfig()).toEqual(hostA);
-    expect(currentUiConfigSource()).toBe("mirror");
-
-    useHost("host-b");
-    applyInitialUiConfig();
-    expect(currentUiConfig()).toEqual(hostB);
+    expect(currentUiConfig()).toEqual(DEFAULT_UI_CONFIG);
+    expect(currentUiConfigSource()).toBe("default");
   });
 
   it("mobile.html 首帧脚本也不读取未归属的全局镜像", () => {
@@ -89,12 +85,12 @@ describe("UI-C：UiConfig 镜像按已核对主机隔离", () => {
     expect(document.documentElement.dataset.skin).toBeUndefined();
   });
 
-  it("断连只降低当前主机来源，不把另一主机的配置标成最近收到", () => {
+  it("断连只降低当前来源，不把另一主机配置标成最近收到", () => {
     useHost("host-a");
     applyUiConfig(hostA);
     useHost("host-b");
     applyUiConfig(null);
-    expect(currentUiConfig()).toBeNull();
+    expect(currentUiConfig()).toEqual(DEFAULT_UI_CONFIG);
     expect(currentUiConfigSource()).toBe("default");
   });
 });

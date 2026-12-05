@@ -720,6 +720,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     await waitFor(() => expect(input.disabled).toBe(false));
     fireEvent.change(input, { target: { value: "A 的草稿" } });
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     fireEvent.click(await screen.findByTestId("file-row-0-open"));
     expect(await screen.findByTestId("file-preview")).toBeTruthy();
 
@@ -729,13 +731,9 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     const origin = window.location.origin;
     const scopeA = `${origin}|${HOST_A}`;
-    await waitFor(() => {
-      expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scopeA)) ?? "null")?.theme).toBe(
-        "light"
-      );
-    });
-    // 兼容镜像确实写成（T07 旧 key 仍作镜像；读取侧不再依赖它）
-    expect(localStorage.getItem("tuvis-theme")).toBe("light");
+    // S5：A 的主题只在本页内存，任何浏览器外观键都不写。
+    expect(localStorage.getItem(remotePreferencesKey(scopeA))).toBeNull();
+    expect(localStorage.getItem("tuvis-theme")).toBeNull();
 
     await invalidatePairing(sessionsStatus);
     const detailReadsAfterUnpair = counters.detailReads;
@@ -759,6 +757,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     await openCardAndWaitForDetail();
     const bInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     expect(bInput.value).toBe("");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     expect((await screen.findByTestId("preview-shell")).getAttribute("data-open")).toBe("none");
     expect(screen.queryByTestId("file-preview")).toBeNull();
   });
@@ -946,6 +946,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     await waitFor(() => expect(input.disabled).toBe(false));
     fireEvent.change(input, { target: { value: "A 重连前的草稿" } });
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     fireEvent.click(await screen.findByTestId("file-row-0-open"));
     expect(await screen.findByTestId("file-preview")).toBeTruthy();
 
@@ -961,6 +963,8 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
     // 旧 store 实例已作废：同 scope 同会话重新打开也不恢复草稿/预览
     await openCardAndWaitForDetail();
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(screen.getByTestId("layout-control"));
+    fireEvent.click(screen.getByTestId("layout-option-bc"));
     expect((await screen.findByTestId("preview-shell")).getAttribute("data-open")).toBe("none");
     expect(screen.queryByTestId("file-preview")).toBeNull();
   });
@@ -1460,10 +1464,9 @@ describe("F05：同一 origin 换绑不同主机不恢复旧上下文", () => {
       const aPrefsBefore = localStorage.getItem(aPrefsKey);
       expect(aPrefsBefore).not.toBeNull();
       expect(JSON.parse(aPrefsBefore!).pinned["claude:sess-A"]).toBeTypeOf("number");
-      expect(
-        JSON.parse(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_A}`)) ?? "null")
-          ?.theme
-      ).toBe("light");
+      // S5：主题只在本页内存生效，不写可跨刷新恢复的浏览器外观草稿。
+      expect(document.documentElement.classList.contains("dark")).toBe(false);
+      expect(localStorage.getItem(remotePreferencesKey(`${origin}|${HOST_A}`))).toBeNull();
 
       // 底层已换机：B 的 SSE 快照（host-host-b）先抵达，A 的 REST 对账挂起，
       // /host 身份尚未到达。

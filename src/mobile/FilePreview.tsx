@@ -85,6 +85,31 @@ type LoadState =
     }
   | { phase: "ok"; payload: FilePayload };
 
+/** 大文本只做有界纯文本分页，不把整篇交给高亮、Markdown 或 iframe。 */
+const LARGE_TEXT_THRESHOLD_CHARS = 256 * 1024;
+const LARGE_TEXT_PAGE_CHARS = 64 * 1024;
+
+/** 64 KiB 是 UTF-16 code-unit 渲染预算，不是可切断 surrogate pair 的授权。
+ *  若边界落在高/低代理之间，把完整码点移到下一页；范围连续且无重叠，
+ *  顺序拼接所有页可逐 code-unit 还原原文。 */
+function largeTextPageRanges(content: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let start = 0;
+  while (start < content.length) {
+    let end = Math.min(content.length, start + LARGE_TEXT_PAGE_CHARS);
+    if (end < content.length) {
+      const previous = content.charCodeAt(end - 1);
+      const next = content.charCodeAt(end);
+      const splitsPair =
+        previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+      if (splitsPair) end -= 1;
+    }
+    ranges.push([start, end]);
+    start = end;
+  }
+  return ranges;
+}
+
 /** 预览失败类别（C13 分诊对齐：400 / 403 / 409 / 503 / 404 各自可判定，不共用兜底）。
  *  身份类失败三分（评审 Major 1「缺证分诊」）：
  *  - `missing_host`：**客户端**还没有已确认主机（400 missing_expected_host_id）——
@@ -360,6 +385,8 @@ export default function FilePreview({
   const [view, setView] = useState<"source" | "render">(
     segKind === "markdown" ? "render" : "source"
   );
+  const [largeTextPage, setLargeTextPage] = useState(0);
+  useEffect(() => setLargeTextPage(0), [openActionKey]);
   // 换文件回到该扩展名的默认态，避免上一份文件的切换态串场
   useEffect(() => {
     setView(
@@ -486,16 +513,34 @@ export default function FilePreview({
         : null
       : null;
 
+  // 大文本每次只渲染一个纯文本页；完整内容仍保留在载荷中，可逐页继续阅读。
+  const largeTextContent =
+    state.phase === "ok" &&
+    state.payload.kind === "text" &&
+    state.payload.content.length > LARGE_TEXT_THRESHOLD_CHARS
+      ? state.payload.content
+      : null;
+  const largeTextPages = useMemo(
+    () => (largeTextContent === null ? [] : largeTextPageRanges(largeTextContent)),
+    [largeTextContent]
+  );
+  const largeTextPageCount = largeTextPages.length;
+  const largeTextPageIndex = Math.min(largeTextPage, Math.max(0, largeTextPageCount - 1));
+  const largeTextRange = largeTextPages[largeTextPageIndex];
+  const largeTextChunk = largeTextContent?.slice(largeTextRange?.[0], largeTextRange?.[1]);
+
   // 正文三分支（M5 B4）：markdown 渲染 / html 沙箱 iframe / 源码高亮。
   // md 在 seg 源码态回落 code 分支；html 渲染态 = 取文本 → 沙箱 iframe
   // （sandbox 仅 allow-scripts、**无** allow-same-origin——脚本可跑但与看板
   // 数据/cookie 完全隔离，线稿既定安全口径）
   const showMarkdown =
+    largeTextContent === null &&
     state.phase === "ok" &&
     state.payload.kind === "text" &&
     state.payload.mime === "text/markdown" &&
     !(segKind === "markdown" && view === "source");
   const showHtmlFrame =
+    largeTextContent === null &&
     state.phase === "ok" &&
     state.payload.kind === "text" &&
     segKind === "html" &&
@@ -510,6 +555,8 @@ export default function FilePreview({
     // D22（2026-11-12 note §三/§六）：sensitive 原因码已随预览目录准入取消退役，
     // 后端不再产生该分支（旧服务端残留值走 errUnpreviewable 兜底）
     if (errorReason === "too_large") return i18n.t("mobile.preview.errTooLarge");
+    if (errorReason === "image_dimensions_unknown" || errorReason === "image_pixel_budget")
+      return i18n.t("mobile.preview.errImageBudget");
     if (errorReason === "not_found") return i18n.t("mobile.preview.errNotFound");
     if (errorReason === "not_file") return i18n.t("mobile.preview.errNotFile");
     if (errorReason === "permission_denied") return i18n.t("mobile.preview.errPermission");
@@ -655,13 +702,14 @@ export default function FilePreview({
     }
   }, [state.phase, loadedActionKey, openActionKey, scrollAnchorKey]);
 
-  // 高亮 HTML 只在内容变化时重算（500KB 文本的高亮不是零成本，勿放渲染期）；
+  // 高亮 HTML 只在内容变化时重算；大文本走纯文本分页，绝不整篇高亮。
   // markdown 渲染态不需要高亮产物，跳过（既有优化，随分支条件同步）
   const highlighted = useMemo(() => {
+    if (largeTextContent !== null) return null;
     if (state.phase !== "ok" || state.payload.kind !== "text") return null;
     if (showMarkdown) return null;
     return highlightText(state.payload.content, filePath);
-  }, [state, filePath, showMarkdown]);
+  }, [state, filePath, showMarkdown, largeTextContent]);
 
   // 加载态派生量（渲染期纯计算，不碰时钟；各只算一次——百分比与剩余时间文案
   // 在文本行与进度条两处共用）。total 未知（隧道不透传 content-length）→
@@ -745,41 +793,44 @@ export default function FilePreview({
         )}
         {/* 源码/渲染 seg（M5 B4，线稿 .pv-head）：仅 .md 与 .html 出现（文本加载后）。
             渲染态（iframe）下保持在场——它是切回源码的唯一入口 */}
-        {segKind !== null && state.phase === "ok" && state.payload.kind === "text" && (
-          <span
-            role="group"
-            aria-label={i18n.t("mobile.preview.segAria")}
-            data-testid="preview-seg"
-            className="flex shrink-0 overflow-hidden rounded-lg border border-[var(--cb)]"
-          >
-            <button
-              type="button"
-              data-testid="preview-seg-source"
-              aria-pressed={view === "source"}
-              onClick={() => setView("source")}
-              className={`px-2.5 py-1 text-xs ${
-                view === "source"
-                  ? "bg-[var(--btnp)] text-[var(--btnpt)]"
-                  : "text-[var(--mut)] hover:bg-[var(--cbg)] dark:hover:bg-[var(--btnp)]"
-              }`}
+        {segKind !== null &&
+          largeTextContent === null &&
+          state.phase === "ok" &&
+          state.payload.kind === "text" && (
+            <span
+              role="group"
+              aria-label={i18n.t("mobile.preview.segAria")}
+              data-testid="preview-seg"
+              className="flex shrink-0 overflow-hidden rounded-lg border border-[var(--cb)]"
             >
-              {i18n.t("mobile.preview.source")}
-            </button>
-            <button
-              type="button"
-              data-testid="preview-seg-render"
-              aria-pressed={view === "render"}
-              onClick={() => setView("render")}
-              className={`px-2.5 py-1 text-xs ${
-                view === "render"
-                  ? "bg-[var(--btnp)] text-[var(--btnpt)]"
-                  : "text-[var(--mut)] hover:bg-[var(--cbg)] dark:hover:bg-[var(--btnp)]"
-              }`}
-            >
-              {i18n.t("mobile.preview.render")}
-            </button>
-          </span>
-        )}
+              <button
+                type="button"
+                data-testid="preview-seg-source"
+                aria-pressed={view === "source"}
+                onClick={() => setView("source")}
+                className={`px-2.5 py-1 text-xs ${
+                  view === "source"
+                    ? "bg-[var(--btnp)] text-[var(--btnpt)]"
+                    : "text-[var(--mut)] hover:bg-[var(--cbg)] dark:hover:bg-[var(--btnp)]"
+                }`}
+              >
+                {i18n.t("mobile.preview.source")}
+              </button>
+              <button
+                type="button"
+                data-testid="preview-seg-render"
+                aria-pressed={view === "render"}
+                onClick={() => setView("render")}
+                className={`px-2.5 py-1 text-xs ${
+                  view === "render"
+                    ? "bg-[var(--btnp)] text-[var(--btnpt)]"
+                    : "text-[var(--mut)] hover:bg-[var(--cbg)] dark:hover:bg-[var(--btnp)]"
+                }`}
+              >
+                {i18n.t("mobile.preview.render")}
+              </button>
+            </span>
+          )}
         {/* 缩放控件（M5 P2-b）：仅 HTML 渲染态出现——虚拟浏览器放缩 */}
         {showHtmlFrame && (
           <span
@@ -923,6 +974,58 @@ export default function FilePreview({
             className="max-w-full"
           />
         )}
+        {state.phase === "ok" && state.payload.kind === "unsupported" && (
+          <p data-testid="preview-unsupported" className="text-sm text-[var(--mut)]">
+            {i18n.t("mobile.preview.tiffUnsupported", {
+              defaultValue: "TIFF file identified; inline preview is not supported.",
+            })}
+          </p>
+        )}
+        {largeTextContent !== null && largeTextChunk !== undefined && (
+          <div data-testid="preview-large-text">
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--mut)]">
+              <span data-testid="preview-large-text-page">
+                {i18n.t("mobile.preview.largeTextPage", {
+                  current: largeTextPageIndex + 1,
+                  total: largeTextPageCount,
+                  defaultValue: "Page {{current}} / {{total}}",
+                })}
+              </span>
+              <button
+                type="button"
+                data-testid="preview-large-text-prev"
+                disabled={largeTextPageIndex === 0}
+                onClick={() => {
+                  setLargeTextPage(Math.max(0, largeTextPageIndex - 1));
+                  if (contentRef.current) contentRef.current.scrollTop = 0;
+                  scrollTopRef.current = 0;
+                }}
+                className="rounded border border-[var(--cb)] px-2 py-1 disabled:opacity-40"
+              >
+                {i18n.t("mobile.preview.largeTextPrevious", { defaultValue: "Previous" })}
+              </button>
+              <button
+                type="button"
+                data-testid="preview-large-text-next"
+                disabled={largeTextPageIndex + 1 >= largeTextPageCount}
+                onClick={() => {
+                  setLargeTextPage(Math.min(largeTextPageCount - 1, largeTextPageIndex + 1));
+                  if (contentRef.current) contentRef.current.scrollTop = 0;
+                  scrollTopRef.current = 0;
+                }}
+                className="rounded border border-[var(--cb)] px-2 py-1 disabled:opacity-40"
+              >
+                {i18n.t("mobile.preview.largeTextNext", { defaultValue: "Continue reading" })}
+              </button>
+            </div>
+            <pre
+              data-testid="preview-large-text-chunk"
+              className="overflow-auto rounded-lg bg-[var(--cbg)] p-3 text-xs break-words whitespace-pre-wrap"
+            >
+              <code>{largeTextChunk}</code>
+            </pre>
+          </div>
+        )}
         {showHtmlFrame && (
           <iframe
             data-testid="preview-html-frame"
@@ -945,7 +1048,8 @@ export default function FilePreview({
             </ReactMarkdown>
           </div>
         )}
-        {!showMarkdown &&
+        {largeTextContent === null &&
+          !showMarkdown &&
           !showHtmlFrame &&
           state.phase === "ok" &&
           state.payload.kind === "text" && (

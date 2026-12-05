@@ -24,7 +24,14 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function imageResponse(bytes = "png"): Response {
+const PNG_1X1 = Uint8Array.from(
+  atob(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  ),
+  (char) => char.charCodeAt(0)
+);
+
+function imageResponse(bytes = PNG_1X1): Response {
   return new Response(bytes, { status: 200, headers: { "content-type": "image/png" } });
 }
 

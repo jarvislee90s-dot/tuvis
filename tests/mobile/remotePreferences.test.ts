@@ -41,6 +41,14 @@ const LEGACY_RECORD_MIGRATED = {
   attachmentEntry: true,
 } as const;
 
+/** S5：迁移只保辅助偏好；外观以主机快照/默认为准。 */
+const LEGACY_RECORD_EFFECTIVE = {
+  ...LEGACY_RECORD_MIGRATED,
+  theme: "dark",
+  textSize: "standard",
+  fontScale: 1,
+} as const;
+
 /** 系统偏好 shim：非浅色 → 默认主题 dark（与 theme.ts 默认口径一致） */
 function installMatchMedia(prefersLight: boolean) {
   Object.defineProperty(window, "matchMedia", {
@@ -75,7 +83,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     expect(scope).toBe(`${ORIGIN}|${HOST_A}`);
     setRemotePreferencesScope(scope);
 
-    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_MIGRATED);
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_EFFECTIVE);
     expect(localStorage.getItem(remotePreferencesHostMapKey(ORIGIN))).toBe(HOST_A);
     expect(JSON.parse(localStorage.getItem(remotePreferencesKey(scope)) ?? "null")).toEqual(
       LEGACY_RECORD_MIGRATED
@@ -91,8 +99,8 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     const scope = remotePreferencesHostScope(ORIGIN, HOST_A);
     setRemotePreferencesScope(scope);
     const prefs = currentRemotePreferences();
-    expect(prefs.theme).toBe("light");
-    expect(prefs.fontScale).toBe(0.75);
+    expect(prefs.theme).toBe("dark");
+    expect(prefs.fontScale).toBe(1);
     expect(prefs.attachmentEntry).toBe(true);
   });
 
@@ -101,7 +109,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
 
     const scopeA = remotePreferencesHostScope(ORIGIN, HOST_A);
     setRemotePreferencesScope(scopeA);
-    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_MIGRATED);
+    expect(currentRemotePreferences()).toEqual(LEGACY_RECORD_EFFECTIVE);
     // A 首次写入会镜像旧 key 并认领 legacy-owner
     updateRemotePreferences({ theme: "light", fontScale: 1.25, sound: false });
 
@@ -208,7 +216,7 @@ describe("远程偏好：主机 scope 与 origin-only 记录迁移", () => {
     setRemotePreferencesScope(scopeA);
     expect(currentRemotePreferences()).toEqual({
       version: 1,
-      theme: "light",
+      theme: "dark",
       textSize: "standard",
       uiScale: 100,
       fontScale: 1,

@@ -2,7 +2,9 @@
 // fetch 全量 stub（盖过 setup.ts 的 msw）——transfer.test 与 api.test.ts 同款纪律。
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import { fetchFile, uploadAttachment } from "@/mobile/api";
+import { attachmentMime, isImageFile, MAX_ATTACHMENT_BYTES } from "@/mobile/attachments";
 import FilePanel from "@/mobile/FilePanel";
 import FilePreview from "@/mobile/FilePreview";
 import { etaRemainingText, formatBytes, transferRateBps } from "@/mobile/board-logic";
@@ -45,9 +47,31 @@ Object.defineProperty(URL, "revokeObjectURL", {
   writable: true,
 });
 
+function pngBytes(width = 1, height = 1, totalBytes?: number): Uint8Array {
+  const source = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ),
+    (char) => char.charCodeAt(0)
+  );
+  const bytes = new Uint8Array(totalBytes ?? source.byteLength);
+  bytes.set(source);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, width);
+  view.setUint32(20, height);
+  return bytes;
+}
+
+function putAscii(bytes: Uint8Array, offset: number, text: string): void {
+  for (let index = 0; index < text.length; index += 1) {
+    bytes[offset + index] = text.charCodeAt(index);
+  }
+}
+
 describe("下行进度：fetchFile 流式读（§C5）", () => {
   it("下行按累计字节回调进度（分块流）", async () => {
-    const chunks = [new Uint8Array(100), new Uint8Array(150)];
+    const image = pngBytes(1, 1, 250);
+    const chunks = [image.subarray(0, 100), image.subarray(100)];
     const fake = {
       ok: true,
       headers: new Headers({ "content-type": "image/png", "content-length": "250" }),
@@ -73,7 +97,7 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
       headers: new Headers({ "content-type": "image/png" }),
       body: new ReadableStream({
         start(c) {
-          c.enqueue(new Uint8Array(64));
+          c.enqueue(pngBytes());
           c.close();
         },
       }),
@@ -81,7 +105,7 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
     const seen: Array<[number, number | null]> = [];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fake));
     await fetchFile("s1", "/tmp/a.png", (loaded, total) => seen.push([loaded, total]));
-    expect(seen).toEqual([[64, null]]);
+    expect(seen).toEqual([[68, null]]);
   });
 
   /** FilePreview 渲染（makeSession 与 FilePreview.test.tsx 同款最小夹具） */
@@ -126,11 +150,11 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
         async pull(c) {
           if (sent === 0) {
             sent = 1;
-            c.enqueue(new Uint8Array(100));
+            c.enqueue(pngBytes(1, 1, 250).subarray(0, 100));
           } else if (sent === 1) {
             sent = 2;
             await gate;
-            c.enqueue(new Uint8Array(150));
+            c.enqueue(pngBytes(1, 1, 250).subarray(100));
           } else {
             c.close();
           }
@@ -147,6 +171,193 @@ describe("下行进度：fetchFile 流式读（§C5）", () => {
     // 放行 → 完成 → 进度让位图片
     release!();
     await screen.findByTestId("preview-image");
+  });
+});
+
+describe("图片压缩字节与解码尺寸双预算", () => {
+  function jpegBytes(): Uint8Array {
+    return Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00,
+      0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+    ]);
+  }
+
+  function gifBytes(): Uint8Array {
+    const bytes = new Uint8Array(10);
+    putAscii(bytes, 0, "GIF89a");
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, 1, true);
+    view.setUint16(8, 1, true);
+    return bytes;
+  }
+
+  function webpBytes(variant: "VP8X" | "VP8 " | "VP8L"): Uint8Array {
+    const bytes = new Uint8Array(30);
+    putAscii(bytes, 0, "RIFF");
+    putAscii(bytes, 8, "WEBP");
+    putAscii(bytes, 12, variant);
+    const view = new DataView(bytes.buffer);
+    if (variant === "VP8X") {
+      // width/height 均为 24-bit little-endian 的 dimension−1。
+      bytes[24] = 0;
+      bytes[27] = 0;
+    } else if (variant === "VP8 ") {
+      bytes.set([0x9d, 0x01, 0x2a], 23);
+      view.setUint16(26, 1, true);
+      view.setUint16(28, 1, true);
+    } else {
+      bytes[20] = 0x2f;
+      view.setUint32(21, 0, true); // 1×1：width−1 / height−1 都是 0。
+    }
+    return bytes;
+  }
+
+  function bmpBytes(): Uint8Array {
+    const bytes = new Uint8Array(54);
+    putAscii(bytes, 0, "BM");
+    const view = new DataView(bytes.buffer);
+    view.setUint32(14, 40, true);
+    view.setInt32(18, 1, true);
+    view.setInt32(22, 1, true);
+    return bytes;
+  }
+
+  function icoBytes(): Uint8Array {
+    const bytes = new Uint8Array(62);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(2, 1, true); // icon
+    view.setUint16(4, 1, true); // one directory entry
+    bytes[6] = 1;
+    bytes[7] = 1;
+    view.setUint32(14, 40, true); // payload bytes
+    view.setUint32(18, 22, true); // payload offset
+    view.setUint32(22, 40, true); // BITMAPINFOHEADER
+    view.setInt32(26, 1, true);
+    view.setInt32(30, 2, true); // ICO DIB includes XOR + AND mask height.
+    return bytes;
+  }
+
+  it("既有 PNG/JPEG/GIF/WebP/BMP/SVG/ICO 仍可从尺寸头安全预览", async () => {
+    const fixtures: Array<[string, Uint8Array]> = [
+      ["image/png", pngBytes()],
+      ["image/jpeg", jpegBytes()],
+      ["image/gif", gifBytes()],
+      ["image/webp", webpBytes("VP8X")],
+      ["image/webp", webpBytes("VP8 ")],
+      ["image/webp", webpBytes("VP8L")],
+      ["image/bmp", bmpBytes()],
+      ["image/svg+xml", new TextEncoder().encode('<svg width="1" height="1"></svg>')],
+      ["image/x-icon", icoBytes()],
+    ];
+    for (const [mime, bytes] of fixtures) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(bytes, { headers: { "content-type": mime } }))
+      );
+      await expect(fetchFile("s1", "/tmp/image")).resolves.toMatchObject({
+        kind: "image",
+        mime,
+        url: "blob:mock-url",
+      });
+    }
+  });
+
+  it("尺寸未知/畸形或像素超预算均拒绝，且恰 20 MiB 仍放行", async () => {
+    const createObjectURL = vi.fn(() => "blob:budget-test");
+    Object.defineProperty(URL, "createObjectURL", {
+      value: createObjectURL,
+      configurable: true,
+      writable: true,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("not a png", { headers: { "content-type": "image/png" } }))
+    );
+    await expect(fetchFile("s1", "/tmp/bad.png")).rejects.toMatchObject({
+      data: { error: "image_dimensions_unknown" },
+    });
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    for (const [width, height] of [
+      [16_385, 1],
+      [4_097, 4_096],
+    ]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(pngBytes(width, height), { headers: { "content-type": "image/png" } })
+        )
+      );
+      await expect(fetchFile("s1", "/tmp/bomb.png")).rejects.toMatchObject({
+        data: { error: "image_pixel_budget" },
+      });
+    }
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(pngBytes(1, 1, MAX_ATTACHMENT_BYTES), {
+            headers: { "content-type": "image/png" },
+          })
+      )
+    );
+    await expect(fetchFile("s1", "/tmp/exact.png")).resolves.toMatchObject({ kind: "image" });
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(pngBytes(), {
+            headers: {
+              "content-type": "image/png",
+              "content-length": String(MAX_ATTACHMENT_BYTES + 1),
+            },
+          })
+      )
+    );
+    await expect(fetchFile("s1", "/tmp/over.png")).rejects.toMatchObject({
+      data: { error: "too_large" },
+    });
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    // 无 Content-Length 时也在实际流越过上限的那一块拒绝，而非先完整聚合。
+    const firstMiB = pngBytes(1, 1, 1024 * 1024);
+    const repeatedMiB = new Uint8Array(1024 * 1024);
+    let sentMiB = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                if (sentMiB < 20) {
+                  controller.enqueue(sentMiB === 0 ? firstMiB : repeatedMiB);
+                  sentMiB += 1;
+                } else {
+                  controller.enqueue(new Uint8Array(1));
+                  controller.close();
+                }
+              },
+            }),
+            { headers: { "content-type": "image/png" } }
+          )
+      )
+    );
+    await expect(fetchFile("s1", "/tmp/growing.png")).rejects.toMatchObject({
+      data: { error: "too_large" },
+    });
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(URL, "createObjectURL", {
+      value: () => "blob:mock-url",
+      configurable: true,
+      writable: true,
+    });
   });
 });
 
@@ -302,5 +513,84 @@ describe("上行进度：uploadAttachment 换 XHR（§C5）", () => {
     //    事件触发时仍是 null，事件被丢弃、seen 为空（这是「注册早于 send」的硬证据）；
     // ② progress 在 send 之后入栈 —— 事件确实在 send 期间到达（而非事后补发）。
     expect(order.indexOf("progress")).toBeGreaterThan(order.indexOf("send"));
+  });
+});
+
+describe("附件原始字节边界与 TIFF 身份", () => {
+  it("limit−1 / limit 可上传，limit+1 在创建 XHR 前拒绝且不设合计限额", async () => {
+    class BoundaryXHR {
+      static sent: number[] = [];
+      upload = { onprogress: null as null | ((event: ProgressEvent) => void) };
+      onload: ((event: ProgressEvent) => void) | null = null;
+      status = 200;
+      responseText = JSON.stringify({ path: "/tmp/boundary", size: 1 });
+      open() {}
+      setRequestHeader() {}
+      send(file: File) {
+        BoundaryXHR.sent.push(file.size);
+        this.onload?.(new ProgressEvent("load"));
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", BoundaryXHR as unknown as typeof XMLHttpRequest);
+    for (const size of [MAX_ATTACHMENT_BYTES - 1, MAX_ATTACHMENT_BYTES]) {
+      await uploadAttachment("s1", new File([new Uint8Array(size)], `${size}.bin`));
+    }
+    expect(BoundaryXHR.sent).toEqual([MAX_ATTACHMENT_BYTES - 1, MAX_ATTACHMENT_BYTES]);
+    const expectedCopy = i18n.t("mobile.composer.attachmentTooLarge");
+    await expect(
+      uploadAttachment("s1", new File([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)], "over.bin"))
+    ).rejects.toMatchObject({
+      status: 413,
+      message: expectedCopy,
+      data: { error: "too_large" },
+    });
+    expect(expectedCopy).toContain("20 MiB");
+    expect(expectedCopy).toContain("20,971,520");
+    expect(expectedCopy).not.toContain("too_large");
+    expect(expectedCopy).not.toContain("session-attachment 413");
+    expect(BoundaryXHR.sent).toHaveLength(2);
+  });
+
+  it("服务器 413 与客户端预检显示同一份本地化 20 MiB 说明", async () => {
+    class Server413XHR {
+      static sent = 0;
+      upload = { onprogress: null as null | ((event: ProgressEvent) => void) };
+      onload: ((event: ProgressEvent) => void) | null = null;
+      status = 413;
+      responseText = JSON.stringify({ error: "too_large" });
+      open() {}
+      setRequestHeader() {}
+      send() {
+        Server413XHR.sent += 1;
+        this.onload?.(new ProgressEvent("load"));
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", Server413XHR as unknown as typeof XMLHttpRequest);
+    const error = await uploadAttachment("s1", new File(["small"], "small.bin")).catch(
+      (reason: unknown) => reason
+    );
+    expect(error).toMatchObject({
+      status: 413,
+      message: i18n.t("mobile.composer.attachmentTooLarge"),
+      data: { error: "too_large" },
+    });
+    const message = error instanceof Error ? error.message : String(error);
+    expect(message).toContain("20 MiB");
+    expect(message).toContain("20,971,520");
+    expect(message).not.toBe("too_large");
+    expect(message).not.toContain("session-attachment 413");
+    expect(Server413XHR.sent).toBe(1);
+  });
+
+  it("tif/tiff 扩展名在空或错误浏览器 MIME 下仍标 image/tiff，不新增容量档", () => {
+    for (const file of [
+      new File(["x"], "scan.tif", { type: "" }),
+      new File(["x"], "scan.TIFF", { type: "text/plain" }),
+    ]) {
+      expect(attachmentMime(file)).toBe("image/tiff");
+      expect(isImageFile(file)).toBe(true);
+    }
+    expect(attachmentMime(new File(["x"], "photo.png", { type: "image/png" }))).toBe("image/png");
+    expect(isImageFile(new File(["x"], "notes.txt", { type: "" }))).toBe(false);
   });
 });

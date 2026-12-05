@@ -245,7 +245,7 @@ describe("C13 FilePreview 失败态与重试能力", () => {
     render(<FilePreview session={makeSession()} filePath="/tmp/proj/a.txt" mode="fullscreen" />);
     const error = await screen.findByTestId("preview-error");
     expect(error.getAttribute("data-failure-kind")).toBe("forbidden");
-    expect(error.textContent).toContain("500KB");
+    expect(error.textContent).toContain("20 MiB");
     expect(screen.getByTestId("preview-retry")).toBeTruthy();
     expect(screen.queryByTestId("preview-reconfirm-host")).toBeNull();
   });
