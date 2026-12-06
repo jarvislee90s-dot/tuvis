@@ -149,7 +149,7 @@ fn harness(sessions: Vec<Session>) -> Harness {
             waiting_count: 0,
             sessions: src.clone(),
         }),
-        fresh_session_snapshot: Box::new(move || {
+        fresh_session_snapshot: Box::new(move |_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
                 data: SessionsResponse {
                     total_count: fresh.len(),

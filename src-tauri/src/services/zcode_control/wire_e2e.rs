@@ -2528,7 +2528,7 @@ mod tests {
                     sessions: display_sessions.clone(),
                     waiting_count: 0,
                 }),
-                fresh_session_snapshot: Box::new(move || {
+                fresh_session_snapshot: Box::new(move |_| {
                     crate::adapter::scan_bus::FreshSnapshot::from(SessionsResponse {
                         total_count: fresh_sessions.len(),
                         sessions: fresh_sessions.clone(),

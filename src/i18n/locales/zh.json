@@ -2652,7 +2652,12 @@
       "stepCompact": "第 {{current}}／{{total}} 题",
       "ariaSingle": "单选",
       "ariaMulti": "多选",
-      "answerFailedGeneric": "提交失败，请重试；若持续失败请到终端查看"
+      "answerFailedGeneric": "提交失败，请重试；若持续失败请到终端查看",
+      "batchFreshScanUnavailable": "强制刷新问卷失败，请稍后重试",
+      "batchClearPending": "检测到问卷已更新（清除事件待处理），请稍后重试或到终端作答",
+      "batchOpenCodeFreeText": "OpenCode 自由文本批量提交未交付，请在终端作答",
+      "batchFreeTextPlatform": "当前平台不支持无回车草稿注入，请在终端完成自由作答",
+      "batchTextPresentUnexpected": "终端已有自由作答/Other 内容，与草稿不一致，请到终端核对"
     },
     "pair": {
       "title": "兔维斯 远程接入",

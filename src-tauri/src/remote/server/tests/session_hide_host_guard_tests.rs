@@ -47,7 +47,7 @@ fn hide_side_effect_state() -> (Arc<RemoteState>, HideSideEffectProbe) {
         let s = Arc::get_mut(&mut state).expect("test_state 独占引用");
         let snapshot_sessions = sessions.clone();
         let snapshots = probe.snapshots.clone();
-        s.fresh_session_snapshot = Box::new(move || {
+        s.fresh_session_snapshot = Box::new(move |_| {
             snapshots.fetch_add(1, Ordering::SeqCst);
             crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                 total_count: snapshot_sessions.len(),

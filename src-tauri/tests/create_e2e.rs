@@ -939,7 +939,7 @@ async fn c9_http_harness(
                 .data
                 .clone()
         }),
-        fresh_session_snapshot: Box::new(|| {
+        fresh_session_snapshot: Box::new(|_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot::from_snapshot(
                 &multi_agents_manager_lib::adapter::scan_bus::scan_now_blocking(),
             )

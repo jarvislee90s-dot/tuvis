@@ -580,7 +580,7 @@ async fn new_id_reaches_remote_reading() {
             sessions,
         }
     });
-    let fresh_session_snapshot = Box::new(move || {
+    let fresh_session_snapshot = Box::new(move |_| {
         let sessions: Vec<Session> = build_sessions(
             &fresh_roots,
             &fresh_host,

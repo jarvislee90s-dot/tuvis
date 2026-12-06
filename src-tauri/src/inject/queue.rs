@@ -1143,7 +1143,7 @@ fn refresh_relay_barrier_only(
     session_id: &str,
     agent_type: &str,
 ) {
-    let snapshot = (st.fresh_session_snapshot)();
+    let snapshot = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
     if snapshot.degraded {
         return;
     }
@@ -1171,7 +1171,7 @@ fn second_auto_recheck(
     binding: &RelayDispatchBinding,
     dispatch_token: &str,
 ) -> bool {
-    let snapshot = (st.fresh_session_snapshot)();
+    let snapshot = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
     if snapshot.degraded {
         return false;
     }
@@ -1514,7 +1514,7 @@ pub(crate) fn try_flush_with(
         // **R03 修复轮 3（Blocker 1）：自动路径必须在写任何东西之前判健康度，
         // 且必须与后面判定自然终态**用同一份**快照。** 显式 send/jump 是用户意图，
         // 不受降级门约束（此处仅取数据）。
-        let snap = (st.fresh_session_snapshot)();
+        let snap = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
         if auto_relay && snap.degraded {
             // 任何认领/写入之前（零认领零写入）：降级产物不能证明「回合已结束」。
             log::warn!(
@@ -2227,7 +2227,7 @@ fn read_entry_snapshot(
     bool,
     Vec<crate::adapter::scan_bus::RelayObservation>,
 ) {
-    let snapshot = (st.fresh_session_snapshot)();
+    let snapshot = (st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
     let (epoch, degraded) = TEST_ENTRY_META
         .with(|c| c.take())
         .unwrap_or((entry_barrier.saturating_add(1), false));
@@ -3816,6 +3816,9 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+        fn supports_draft_injection(&self) -> bool {
+            true
+        }
         /// B2.3 复审：把假体已写入的正文序暴露给测试 `message_source` 假体——
         /// 模拟「注入成功后会话文件出现该 user 消息」，驱动基线确认链。
         fn injected_bodies_for_test(&self, pid: u32) -> Vec<String> {
@@ -4160,7 +4163,7 @@ mod tests {
             session_source: Box::new(move || snapshot_of(&session_src)),
             // R03 修复轮 3（Blocker 1）：动作路径一次给出完整快照读（健康/非降级）。
             // 降级门用例就地覆盖本字段注入 `degraded = true` 的假读。
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&fresh_src))
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
@@ -6526,7 +6529,7 @@ mod tests {
         let mut st = state_full_relay(sessions, injector);
         st.store = store;
         // 新进程的 fresh 快照也指向同一活体快照（状态不变；健康/非降级）
-        st.fresh_session_snapshot = Box::new(move || {
+        st.fresh_session_snapshot = Box::new(move |_| {
             crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&sessions_for_fresh))
         });
         st
@@ -10829,7 +10832,8 @@ mod tests {
         let binding = explicit_dispatch_binding(
             &b_item,
             &session,
-            &(st.fresh_session_snapshot)().relay_observations,
+            &(st.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached)
+                .relay_observations,
         );
         assert!(note_dispatch_started(
             &st,
@@ -12680,7 +12684,7 @@ mod tests {
         let degraded_live = live.clone();
         let degraded_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag_for_src = degraded_flag.clone();
-        st.fresh_session_snapshot = Box::new(move || {
+        st.fresh_session_snapshot = Box::new(move |_| {
             let mut snap =
                 crate::adapter::scan_bus::FreshSnapshot::from(snapshot_of(&degraded_live));
             snap.degraded = flag_for_src.load(std::sync::atomic::Ordering::SeqCst);
@@ -14320,7 +14324,7 @@ mod tests {
         let fresh_live = live.clone();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fresh_calls = calls.clone();
-        st.fresh_session_snapshot = Box::new(move || {
+        st.fresh_session_snapshot = Box::new(move |_| {
             let call = fresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call > 0 {
                 set_termination(&fresh_live, sid, crate::session::TurnTermination::Failed);
@@ -14423,7 +14427,7 @@ mod tests {
         let mut st = state_full_relay(live.clone(), fake.clone());
         let store = st.store.clone();
         let fresh_live = live.clone();
-        st.fresh_session_snapshot = Box::new(move || {
+        st.fresh_session_snapshot = Box::new(move |_| {
             store.with(|conn| {
                 // 第一次 fresh 在 reserve 之前；第二次 fresh 模拟他人已接管同一行。
                 static CALLS: std::sync::atomic::AtomicUsize =

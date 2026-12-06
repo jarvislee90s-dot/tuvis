@@ -2652,7 +2652,12 @@
       "stepCompact": "Question {{current}} of {{total}}",
       "ariaSingle": "Single choice",
       "ariaMulti": "Multiple choice",
-      "answerFailedGeneric": "Submission failed — retry; if it keeps failing, check the terminal"
+      "answerFailedGeneric": "Submission failed — retry; if it keeps failing, check the terminal",
+      "batchFreshScanUnavailable": "Failed to refresh the questionnaire. Please try again later.",
+      "batchClearPending": "The questionnaire changed (a clear event is pending). Please try again later or answer in the terminal.",
+      "batchOpenCodeFreeText": "OpenCode free-text batch submission is not available. Please answer in the terminal.",
+      "batchFreeTextPlatform": "This platform does not support draft injection without Enter. Please answer the free-text question in the terminal.",
+      "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal."
     },
     "pair": {
       "title": "Tuvis Remote Access",

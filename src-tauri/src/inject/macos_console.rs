@@ -164,152 +164,170 @@ pub(crate) struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
-        let slot = ActiveCommand::acquire()?;
         // **截止时间先于 spawn 建立**：spawn、读取、轮询、超时回收共用预算。
         let deadline = Instant::now() + COMMAND_TIMEOUT;
+        run_status_until(program, args, deadline)
+    }
+}
 
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("COMMAND_SPAWN_FAIL: {program}: {e}"))?;
+/// 带**调用方截止时间**的命令执行（`window::applescript::command_with_deadline`
+/// 复用本函数）：与 [`SystemRunner`] 完全同一条非阻塞读循环、输出上限、并发槽与
+/// 有界回收，只是预算由调用方给定。
+///
+/// 为什么必须复用：旧实现先 `wait_timeout` 等子进程退出、退出后才读管道——子进程
+/// 输出超过管道缓冲区（约 64KB）时会阻塞在 write 上永不退出，调用方只能超时 kill
+/// 并误报 DEADLINE。本实现边读边等，持续排空 stdout/stderr，不会因满管道误判。
+pub(crate) fn run_status_until(
+    program: &str,
+    args: &[String],
+    deadline: Instant,
+) -> Result<CommandStatus, String> {
+    if Instant::now() >= deadline {
+        return Err("COMMAND_DEADLINE_EXPIRED".to_string());
+    }
+    let slot = ActiveCommand::acquire()?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        if let Some(pipe) = stdout_pipe.as_ref() {
-            if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
-                let notes = terminate_and_note(child, slot);
-                return Err(format!(
-                    "COMMAND_SET_NONBLOCK_FAIL: {program}: STDOUT: {e}{notes}"
-                ));
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("COMMAND_SPAWN_FAIL: {program}: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    if let Some(pipe) = stdout_pipe.as_ref() {
+        if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
+            let notes = terminate_and_note(child, slot);
+            return Err(format!(
+                "COMMAND_SET_NONBLOCK_FAIL: {program}: STDOUT: {e}{notes}"
+            ));
+        }
+    }
+    if let Some(pipe) = stderr_pipe.as_ref() {
+        if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
+            let notes = terminate_and_note(child, slot);
+            return Err(format!(
+                "COMMAND_SET_NONBLOCK_FAIL: {program}: STDERR: {e}{notes}"
+            ));
+        }
+    }
+
+    let limit = MAX_COMMAND_OUTPUT_BYTES as usize;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut stdout_eof = stdout_pipe.is_none();
+    let mut stderr_eof = stderr_pipe.is_none();
+    let mut status: Option<ExitStatus> = None;
+    loop {
+        // 每轮先查截止：持续可读时也不让读取循环越过预算（EAGAIN 短睡后
+        // 下一轮同样先查）。
+        if Instant::now() >= deadline {
+            let notes = terminate_and_note(child, slot);
+            return Err(timeout_error(program, notes));
+        }
+        if !stdout_eof {
+            if let Some(pipe) = stdout_pipe.as_ref() {
+                let budget = limit.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
+                match read_available(
+                    pipe.as_raw_fd(),
+                    &mut stdout_bytes,
+                    budget,
+                    program,
+                    "STDOUT",
+                    deadline,
+                ) {
+                    Ok(ReadProgress::Eof) => stdout_eof = true,
+                    Ok(ReadProgress::Drained) => {}
+                    Ok(ReadProgress::Limit) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(output_limit_error(program, notes));
+                    }
+                    Ok(ReadProgress::TimedOut) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(timeout_error(program, notes));
+                    }
+                    Err(e) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(format!("{e}{notes}"));
+                    }
+                }
+            } else {
+                stdout_eof = true;
             }
         }
-        if let Some(pipe) = stderr_pipe.as_ref() {
-            if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
-                let notes = terminate_and_note(child, slot);
-                return Err(format!(
-                    "COMMAND_SET_NONBLOCK_FAIL: {program}: STDERR: {e}{notes}"
-                ));
+        if !stderr_eof {
+            if let Some(pipe) = stderr_pipe.as_ref() {
+                let budget = limit.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
+                match read_available(
+                    pipe.as_raw_fd(),
+                    &mut stderr_bytes,
+                    budget,
+                    program,
+                    "STDERR",
+                    deadline,
+                ) {
+                    Ok(ReadProgress::Eof) => stderr_eof = true,
+                    Ok(ReadProgress::Drained) => {}
+                    Ok(ReadProgress::Limit) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(output_limit_error(program, notes));
+                    }
+                    Ok(ReadProgress::TimedOut) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(timeout_error(program, notes));
+                    }
+                    Err(e) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(format!("{e}{notes}"));
+                    }
+                }
+            } else {
+                stderr_eof = true;
             }
         }
-
-        let limit = MAX_COMMAND_OUTPUT_BYTES as usize;
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_bytes = Vec::new();
-        let mut stdout_eof = stdout_pipe.is_none();
-        let mut stderr_eof = stderr_pipe.is_none();
-        let mut status: Option<ExitStatus> = None;
-        loop {
-            // 每轮先查截止：持续可读时也不让读取循环越过预算（EAGAIN 短睡后
-            // 下一轮同样先查）。
+        // 累计上限兜底（read_available 内已按剩余额度截断；这里再判一次防
+        // 边界漂移：达到 LIMIT 即失败，绝不继续读）。
+        if stdout_bytes.len() + stderr_bytes.len() >= limit {
+            let notes = terminate_and_note(child, slot);
+            return Err(output_limit_error(program, notes));
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(s)) => status = Some(s),
+                Ok(None) => {}
+                Err(e) => {
+                    let notes = terminate_and_note(child, slot);
+                    return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
+                }
+            }
+        }
+        if stdout_eof && stderr_eof && status.is_some() {
+            // 成功出口前再查一次截止：双流 EOF 也可能刚好耗完预算。
             if Instant::now() >= deadline {
                 let notes = terminate_and_note(child, slot);
                 return Err(timeout_error(program, notes));
             }
-            if !stdout_eof {
-                if let Some(pipe) = stdout_pipe.as_ref() {
-                    let budget = limit.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
-                    match read_available(
-                        pipe.as_raw_fd(),
-                        &mut stdout_bytes,
-                        budget,
-                        program,
-                        "STDOUT",
-                        deadline,
-                    ) {
-                        Ok(ReadProgress::Eof) => stdout_eof = true,
-                        Ok(ReadProgress::Drained) => {}
-                        Ok(ReadProgress::Limit) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(output_limit_error(program, notes));
-                        }
-                        Ok(ReadProgress::TimedOut) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(timeout_error(program, notes));
-                        }
-                        Err(e) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(format!("{e}{notes}"));
-                        }
-                    }
-                } else {
-                    stdout_eof = true;
-                }
-            }
-            if !stderr_eof {
-                if let Some(pipe) = stderr_pipe.as_ref() {
-                    let budget = limit.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
-                    match read_available(
-                        pipe.as_raw_fd(),
-                        &mut stderr_bytes,
-                        budget,
-                        program,
-                        "STDERR",
-                        deadline,
-                    ) {
-                        Ok(ReadProgress::Eof) => stderr_eof = true,
-                        Ok(ReadProgress::Drained) => {}
-                        Ok(ReadProgress::Limit) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(output_limit_error(program, notes));
-                        }
-                        Ok(ReadProgress::TimedOut) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(timeout_error(program, notes));
-                        }
-                        Err(e) => {
-                            let notes = terminate_and_note(child, slot);
-                            return Err(format!("{e}{notes}"));
-                        }
-                    }
-                } else {
-                    stderr_eof = true;
-                }
-            }
-            // 累计上限兜底（read_available 内已按剩余额度截断；这里再判一次防
-            // 边界漂移：达到 LIMIT 即失败，绝不继续读）。
-            if stdout_bytes.len() + stderr_bytes.len() >= limit {
-                let notes = terminate_and_note(child, slot);
-                return Err(output_limit_error(program, notes));
-            }
-            if status.is_none() {
-                match child.try_wait() {
-                    Ok(Some(s)) => status = Some(s),
-                    Ok(None) => {}
-                    Err(e) => {
-                        let notes = terminate_and_note(child, slot);
-                        return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
-                    }
-                }
-            }
-            if stdout_eof && stderr_eof && status.is_some() {
-                // 成功出口前再查一次截止：双流 EOF 也可能刚好耗完预算。
-                if Instant::now() >= deadline {
-                    let notes = terminate_and_note(child, slot);
-                    return Err(timeout_error(program, notes));
-                }
-                break;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                let notes = terminate_and_note(child, slot);
-                return Err(timeout_error(program, notes));
-            }
-            std::thread::sleep((deadline - now).min(POLL_INTERVAL));
+            break;
         }
-
-        let status = status.expect("循环出口保证 status 已取得");
-        let stdout = String::from_utf8(stdout_bytes)
-            .map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))?;
-        Ok(CommandStatus {
-            success: status.success(),
-            code: status.code(),
-            stdout,
-            stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
-        })
+        let now = Instant::now();
+        if now >= deadline {
+            let notes = terminate_and_note(child, slot);
+            return Err(timeout_error(program, notes));
+        }
+        std::thread::sleep((deadline - now).min(POLL_INTERVAL));
     }
+
+    let status = status.expect("循环出口保证 status 已取得");
+    let stdout = String::from_utf8(stdout_bytes)
+        .map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))?;
+    Ok(CommandStatus {
+        success: status.success(),
+        code: status.code(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+    })
 }
 
 /// fd 设为非阻塞（`O_NONBLOCK`）：读循环用 EAGAIN 判定「暂无数据」，绝不阻塞。
@@ -394,10 +412,7 @@ fn output_limit_error(program: &str, notes: String) -> String {
 
 /// 命令超时的统一错误文案。
 fn timeout_error(program: &str, notes: String) -> String {
-    format!(
-        "COMMAND_TIMEOUT: {program} 超过 {}ms，输出已丢弃{notes}",
-        COMMAND_TIMEOUT.as_millis()
-    )
+    format!("COMMAND_TIMEOUT: {program} 超过截止时间，输出已丢弃{notes}")
 }
 
 /// 超时/越界/读错误后的有界回收：kill → `wait_timeout(REAP_GRACE)`。

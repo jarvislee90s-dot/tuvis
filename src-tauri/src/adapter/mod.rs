@@ -2589,35 +2589,18 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     // PreToolUse∧AskUserQuestion（探测档案定案——问题 UI 期间 pending tool_use 不
     // 落盘，文件推导实时不可达）；清除族**同时清两类标记**（回合推进=问题已答/已取消）
     let hook_events = crate::monitor::hooks::read_hook_events();
-    // B4 收口：先消费 clear spool（清除事件独立文件，读后即删）——同一扫描间隔内
-    // 旧问卷 Clear 被新问卷同内容 Mark 覆盖时，Clear 仍在 spool 里不丢。此处先按
-    // spool 顺序删除 question_wait_marks 行，再由下方主事件分支写 Mark（生成新
-    // instance_id），严格 clear→mark 按序，旧 anchor 在端点锁内被拒。
-    // 只清 question_wait 行：审批标记无实例身份竞态，维持既有语义（spool 只承载
-    // 问答 Clear 面）。清在 q_marks 镜像加载**之前**，使内存快照亦不残留旧实例。
-    let clear_events = crate::monitor::hooks::consume_clear_events_from(
-        &crate::monitor::hook_listener::default_events_dir(),
-    );
-    if !clear_events.is_empty() {
+    // B4 收口：先消费 clear spool（清除事件独立文件）——同一扫描间隔内旧问卷 Clear
+    // 被新问卷同内容 Mark 覆盖时，Clear 仍在 spool 里不丢。**先按最新事件清
+    // question_wait_marks 行并确认落库成功，再删 spool 文件**：落库失败时文件必须
+    // 留下，否则「旧问卷已失效」的最后证据消失，同内容新 Mark 会复用旧 instance_id，
+    // 让旧 anchor 误验通过。清除只清 question_wait 行：审批标记无实例身份竞态，维持
+    // 既有语义（spool 只承载问答 Clear 面）。清在 q_marks 镜像加载**之前**，使内存
+    // 快照亦不残留旧实例。
+    {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for sid in clear_events.keys() {
-            // clear spool 不含 tool_id（只有 sid）——遍历有界工具集清掉该 sid 的
-            // question_wait 行。只在清除事件到达时走此路，代价可忽略。
-            for tool in [
-                "claude",
-                "codex",
-                "opencode",
-                "openclaw",
-                "kimi",
-                "workbuddy",
-                "zcode",
-                "dsh",
-            ] {
-                crate::database::dao::question_wait::clear(&conn, tool, sid);
-            }
-        }
+        consume_question_clear_spools(&conn, &crate::monitor::hook_listener::default_events_dir());
     }
     let now_ts = chrono::Utc::now().timestamp();
     let mut grace = STOP_GRACE.lock().unwrap();
@@ -2788,9 +2771,87 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     }
 }
 
+fn consume_question_clear_spools(conn: &rusqlite::Connection, events_dir: &std::path::Path) {
+    use crate::database::dao::question_wait;
+    const TOOLS: &[&str] = &[
+        "claude",
+        "codex",
+        "opencode",
+        "openclaw",
+        "kimi",
+        "workbuddy",
+        "zcode",
+        "dsh",
+    ];
+    for group in crate::monitor::hooks::read_clear_spool_groups(events_dir) {
+        let mut safe = true;
+        for tool in TOOLS {
+            match question_wait::mark_ts_of(conn, tool, &group.session_id) {
+                Ok(Some(ts)) if ts <= group.latest.ts => {
+                    if !question_wait::clear_checked(conn, tool, &group.session_id) {
+                        log::warn!("Clear spool 数据库清除失败，将重试: {}", group.session_id);
+                        safe = false;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(
+                        "Clear spool 数据库读取失败，将重试: {}: {error}",
+                        group.session_id
+                    );
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if safe {
+            crate::monitor::hooks::delete_clear_spool_files(&group.files);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_spool_survives_database_read_and_write_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let event = crate::monitor::hook_listener::parse_hook_stdin(
+            r#"{"session_id":"clear-failure","hook_event_name":"Stop"}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &event, now).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::dao::question_wait::mark(&conn, "claude", "clear-failure", now, "", None);
+        conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+        consume_question_clear_spools(&conn, temp.path());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            "clear-failure"
+        ));
+        conn.execute_batch("DROP TRIGGER reject_clear; ALTER TABLE question_wait_marks RENAME TO question_wait_hidden;").unwrap();
+        consume_question_clear_spools(&conn, temp.path());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            "clear-failure"
+        ));
+        conn.execute_batch("ALTER TABLE question_wait_hidden RENAME TO question_wait_marks;")
+            .unwrap();
+        consume_question_clear_spools(&conn, temp.path());
+        assert!(!crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            "clear-failure"
+        ));
+        assert!(!crate::database::dao::question_wait::has(
+            &conn,
+            "claude",
+            "clear-failure"
+        ));
+    }
 
     #[test]
     fn poisoned_shared_system_lock_discards_state_and_is_reusable() {

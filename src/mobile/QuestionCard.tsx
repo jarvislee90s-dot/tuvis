@@ -360,7 +360,8 @@ function BatchQuestionCard({
     const epoch = currentPairingEpoch();
     try {
       const anchor = info.questionnaireAnchor;
-      if (info.screenProbeAvailable !== true || !anchor?.trim()) return;
+      if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
+        return;
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -393,9 +394,15 @@ function BatchQuestionCard({
   const reasons: Record<string, string> = {
     anchor_mismatch: i18n.t("mobile.question.batchAnchorMismatch"),
     screen_probe_unavailable: i18n.t("mobile.question.batchNoScreen"),
+    fresh_scan_unavailable: i18n.t("mobile.question.batchFreshScanUnavailable"),
+    clear_pending: i18n.t("mobile.question.batchClearPending"),
     verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
     toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
     kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
+    opencode_free_text_unverified: i18n.t("mobile.question.batchOpenCodeFreeText"),
+    free_text_platform_unverified: i18n.t("mobile.question.batchFreeTextPlatform"),
+    draft_unsupported: i18n.t("mobile.question.batchFreeTextPlatform"),
+    text_present_unexpected: i18n.t("mobile.question.batchTextPresentUnexpected"),
     unsupported_tool: i18n.t("mobile.question.answerInTerminal"),
     question_mismatch: i18n.t("mobile.question.batchQuestionMismatch"),
     selection_unverified: i18n.t("mobile.question.batchSelectionUnverified"),
@@ -794,6 +801,7 @@ export default function QuestionCard({
         (!v.available ||
           !fingerprint ||
           !anchor ||
+          v.batchSupported !== true ||
           (anchor === identity.anchor && fingerprint !== identity.fingerprint) ||
           (anchor === identity.anchor && v.screenProbeAvailable !== true))
       ) {
@@ -848,6 +856,7 @@ export default function QuestionCard({
         v.available &&
         v.questions.length > 1 &&
         v.answerable !== false &&
+        v.batchSupported === true &&
         v.screenProbeAvailable === true &&
         !!v.questionnaireAnchor?.trim() &&
         (tool === "opencode" || tool === "claude" || tool === "kimi")
@@ -1356,13 +1365,60 @@ export default function QuestionCard({
   if (questions.length === 0) return null;
 
   const tool = session.agentType ?? session.tool_id ?? info.toolId ?? info.tool_id;
+  const batchTool = tool === "opencode" || tool === "claude" || tool === "kimi";
+  const multiQuestion = questions.length > 1;
+  // B4 终审：这三家**多题**整卷草稿只有在服务端给出可靠 anchor 时可用；无 anchor
+  // 一律只读/终端作答，禁止回落逐题即时 POST（screenProbeAvailable=true 也不例外）。
+  const batchAnchor =
+    info.batchSupported === true &&
+    info.screenProbeAvailable === true &&
+    !!info.questionnaireAnchor?.trim();
+  const retainedBatch =
+    batchStale && info.batchSupported === true && !!info.questionnaireAnchor?.trim();
+  if (multiQuestion && batchTool && !batchAnchor && !retainedBatch) {
+    return (
+      <InteractiveCard
+        tone="question"
+        testId="question-card"
+        mode="readonly"
+        pulsing={false}
+        title={i18n.t("mobile.question.countWaiting", { count: questions.length })}
+      >
+        <ol className="mt-1.5 space-y-1">
+          {questions.map((q, i) => (
+            <li key={`question-batch-unavailable-${i}`} className="text-xs text-[var(--tx)]">
+              {q.header && (
+                <span className="mr-1 rounded bg-[var(--btnp)]/10 px-1 py-0.5 text-[10px] font-medium text-[var(--tx)]">
+                  {q.header}
+                </span>
+              )}
+              {q.question}
+            </li>
+          ))}
+        </ol>
+        <QuestionStatus tone="history" testId="question-readonly-hint" className="mt-1.5">
+          {i18n.t("mobile.question.answerInTerminal")}
+        </QuestionStatus>
+      </InteractiveCard>
+    );
+  }
+  if (multiQuestion && (batchAnchor || retainedBatch) && info.answerable !== false && batchTool) {
+    return (
+      <BatchQuestionCard
+        key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
+        info={info}
+        sessionId={session.id}
+        fontScale={fontScale}
+        stale={batchStale}
+      />
+    );
+  }
+  // 单题 + 屏读不可用：维持既有只读批量卡（禁止无核验逐题即时 POST）。
   if (
-    (info.screenProbeAvailable === false ||
-      (questions.length > 1 &&
-        info.screenProbeAvailable === true &&
-        !!info.questionnaireAnchor?.trim())) &&
-    info.answerable !== false &&
-    (tool === "opencode" || tool === "claude" || tool === "kimi")
+    !multiQuestion &&
+    batchTool &&
+    info.screenProbeAvailable === false &&
+    info.answerable !== false
   ) {
     return (
       <BatchQuestionCard

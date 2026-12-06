@@ -675,14 +675,30 @@ pub type SubagentSourceFn =
 pub type SubagentMessageSourceFn =
     dyn Fn(&str, &str, usize) -> Result<crate::remote::content::MessagesPage, String> + Send + Sync;
 
+/// 动作路径快照读的取用模式。
+///
+/// - [`FreshSessionMode::Cached`]：既有动作路径语义——龄 ≤2s 的快照可直接复用，
+///   超龄补扫、超时降级（`ensure_fresh(2s, 3s)`）；
+/// - [`FreshSessionMode::Forced`]：**必须**等到一次「本次调用之后启动」的扫描
+///   （`ensure_fresh_after`），不接受 ≤2s 缓存快照，也不接受降级快照。批量问答
+///   提交用本模式：Clear spool 的消费发生在扫描线程内，只有强制新鲜扫描才能保证
+///   「发键前」看到 Clear 已落库；降级快照直接按 unavailable 零发键处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshSessionMode {
+    Cached,
+    Forced,
+}
+
 /// 动作路径快照读注入缝（R03 修复轮 3 / Blocker 1）：**一次调用**返回数据与全部
-/// 决策元数据（[`crate::adapter::scan_bus::FreshSnapshot`]）。生产实现 = 一次
-/// `scan_bus::ensure_fresh(2s, 3s)`；测试注入假源（零真实扫描）。
+/// 决策元数据（[`crate::adapter::scan_bus::FreshSnapshot`]）。生产实现按
+/// [`FreshSessionMode`] 选择 `scan_bus::ensure_fresh(2s, 3s)` 或
+/// `scan_bus::ensure_fresh_after(epoch, 3s)`；测试注入假源（零真实扫描）。
 ///
 /// 为什么不能拆成两个缝（数据一个、健康度一个）：那样两次读取可能拿到**不同**的
 /// 快照（超时降级 vs 已发布的健康快照），降级门就会被健康快照骗过——这正是修复轮 2
 /// 的缺陷形态。
-pub type FreshSessionSnapshotFn = dyn Fn() -> crate::adapter::scan_bus::FreshSnapshot + Send + Sync;
+pub type FreshSessionSnapshotFn =
+    dyn Fn(FreshSessionMode) -> crate::adapter::scan_bus::FreshSnapshot + Send + Sync;
 
 pub struct RemoteState {
     /// 会话数据源（P8 同源）：生产 = scan_bus::current_or_scan（读共享快照）；
@@ -847,7 +863,14 @@ impl RemoteState {
     /// 取数据后再去读 `scan_bus::snapshot()`——那是另一份快照，超时降级时会被健康
     /// 快照掩盖。
     pub fn fresh_session_source(&self) -> crate::session::SessionsResponse {
-        (self.fresh_session_snapshot)().data
+        (self.fresh_session_snapshot)(FreshSessionMode::Cached).data
+    }
+
+    /// **强制新鲜**动作路径快照：等到一次本次调用之后启动的扫描（不接受 ≤2s
+    /// 缓存快照）。超时返回 `degraded=true` 的降级快照——调用方必须按不可用处理，
+    /// 不得继续发键。
+    pub fn forced_session_snapshot(&self) -> crate::adapter::scan_bus::FreshSnapshot {
+        (self.fresh_session_snapshot)(FreshSessionMode::Forced)
     }
 }
 
@@ -1245,7 +1268,7 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 7,
@@ -2178,7 +2201,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from({
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     crate::session::SessionsResponse {
@@ -2752,7 +2775,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 0,
@@ -3195,7 +3218,7 @@ mod tests {
                 total_count: 0,
                 waiting_count: 0,
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 0,
@@ -3533,7 +3556,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -3905,7 +3928,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -4124,7 +4147,7 @@ mod tests {
                     total_count: 7,
                     waiting_count: 0,
                 }),
-                fresh_session_snapshot: Box::new(move || {
+                fresh_session_snapshot: Box::new(move |_| {
                     crate::adapter::scan_bus::FreshSnapshot::from(
                         crate::session::SessionsResponse {
                             sessions: vec![],
@@ -5365,7 +5388,7 @@ mod tests {
                         total_count: 0,
                         waiting_count: 0,
                     }),
-                    fresh_session_snapshot: Box::new(move || {
+                    fresh_session_snapshot: Box::new(move |_| {
                         crate::adapter::scan_bus::FreshSnapshot::from(
                             crate::session::SessionsResponse {
                                 sessions: vec![],
@@ -5559,6 +5582,11 @@ mod tests {
     impl crate::inject::engine::Injector for FakeInjector {
         fn name(&self) -> &'static str {
             "fake"
+        }
+        fn supports_draft_injection(&self) -> bool {
+            // 测试假体模拟具备无回车草稿通道的平台（Windows ConPTY 语义），
+            // 使批量自由文本状态机在门禁内可驱动。
+            true
         }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
@@ -6000,7 +6028,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
                     total_count: sessions.len(),
@@ -6331,7 +6359,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
                     total_count: sessions.len(),
@@ -6876,7 +6904,7 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        s.fresh_session_snapshot = Box::new(move || {
+        s.fresh_session_snapshot = Box::new(move |_| {
             crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                 sessions: sessions.clone(),
                 total_count: sessions.len(),
@@ -10903,7 +10931,7 @@ mod tests {
             },
             {
                 let mut s = inj_sess(
-                    "sess_ao",
+                    "sess_ao_oc",
                     crate::session::AgentType::OpenCode,
                     50,
                     crate::session::SessionStatus::Waiting,
@@ -11147,7 +11175,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
                     total_count: sessions.len(),
@@ -11285,7 +11313,7 @@ mod tests {
         let fake = FakeInjector::ok();
         let mut state = question_state(fake.clone());
         let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.fresh_session_snapshot = Box::new(|| {
+        state_mut.fresh_session_snapshot = Box::new(|_| {
             let s = inj_sess(
                 "batch-instance-unique",
                 crate::session::AgentType::Claude,
@@ -11411,7 +11439,7 @@ mod tests {
         let fake = FakeInjector::ok();
         let mut state = question_state(fake.clone());
         let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.fresh_session_snapshot = Box::new(|| {
+        state_mut.fresh_session_snapshot = Box::new(|_| {
             let s = inj_sess(
                 "b4-clear-spool",
                 crate::session::AgentType::Claude,
@@ -11560,6 +11588,187 @@ mod tests {
         assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
     }
 
+    #[tokio::test]
+    async fn batch_post_with_unconsumed_clear_sends_no_key() {
+        let sid = "b4-post-pending-clear-isolated";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let app = router(state.clone());
+        let get = app
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-post-pending-clear-isolated",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(
+            temp.path(),
+            &clear,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+        let events_dir = temp.path().to_path_buf();
+        let test_app = axum::Router::new().route(
+            "/m/api/v1/session-question/submit-batch",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::inject::question::BatchSubmitRequest,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_submit_batch_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        );
+        let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = test_app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["reasonCode"], "clear_pending");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            sid
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_post_forces_scan_and_rejects_degraded_snapshot() {
+        let sid = "b4-forced-scan-isolated";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        let modes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = modes.clone();
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |mode| {
+            seen.lock().unwrap().push(mode);
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            let mut snapshot =
+                crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                    sessions: vec![session],
+                    total_count: 1,
+                    waiting_count: 1,
+                });
+            snapshot.degraded = mode == FreshSessionMode::Forced;
+            snapshot
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-forced-scan-isolated",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["reasonCode"], "fresh_scan_unavailable");
+        assert_eq!(
+            *modes.lock().unwrap(),
+            vec![FreshSessionMode::Cached, FreshSessionMode::Forced]
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn batch_executor_pending_clear_preserves_spool_and_sends_no_key() {
+        let sid = "b4-pending-clear-isolated";
+        let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();
+        let (state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|c| crate::database::dao::question_wait::instance_payload_of(c, "claude", sid))
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(
+            temp.path(),
+            &clear,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":sid,"questionId":"test","questionnaireAnchor":"test","answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            357,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+            temp.path(),
+        );
+        assert_eq!(result.reason_code.as_deref(), Some("clear_pending"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            sid
+        ));
+    }
+
     #[test]
     fn session_question_batch_expired_deadline_sends_no_key() {
         let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();
@@ -11585,6 +11794,7 @@ mod tests {
                 std::time::Instant::now() - std::time::Duration::from_millis(1),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         assert_eq!(
             result.status,
@@ -11626,6 +11836,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(1),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         assert_eq!(
             result.status,
@@ -11638,7 +11849,7 @@ mod tests {
     async fn session_question_batch_codex_is_rejected_without_writes() {
         let fake = FakeInjector::ok();
         let mut state = question_state(fake.clone());
-        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|| {
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
             let session = inj_sess(
                 "batch-codex-unique",
                 crate::session::AgentType::Codex,
@@ -11706,6 +11917,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         assert_eq!(
             result.status,
@@ -11752,6 +11964,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         assert_eq!(
             result.status,
@@ -11796,6 +12009,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         assert_eq!(
             result.status,
@@ -11850,6 +12064,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(4),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
+            tempfile::tempdir().unwrap().path(),
         );
         let keys: Vec<_> = fake
             .recorded_keys()
@@ -11900,6 +12115,7 @@ mod tests {
                     std::time::Instant::now() + std::time::Duration::from_secs(3),
                     &std::sync::atomic::AtomicUsize::new(0),
                 ),
+                tempfile::tempdir().unwrap().path(),
             );
             assert_eq!(
                 result.status,
@@ -11936,6 +12152,16 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let review: Vec<String> = screen_fixtures::review()
+            .into_iter()
+            .map(|line| {
+                if line.contains("Banana, Apple") {
+                    " → Apple".to_string()
+                } else {
+                    line
+                }
+            })
+            .collect();
         let (mut state, fake, _) = stage_rig(
             vec![
                 initial,
@@ -11944,12 +12170,12 @@ mod tests {
                 focus(3),
                 focus(4),
                 screen_fixtures::submit_focused(),
-                screen_fixtures::review(),
+                review,
                 screen_fixtures::answered(),
             ],
             false,
         );
-        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|| {
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|_| {
             let session = inj_sess(
                 "batch-submit-unique",
                 crate::session::AgentType::Claude,
@@ -12408,6 +12634,9 @@ mod tests {
     impl crate::inject::engine::Injector for AdvancingInjector {
         fn name(&self) -> &'static str {
             self.inner.name()
+        }
+        fn supports_draft_injection(&self) -> bool {
+            self.inner.supports_draft_injection()
         }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             let r = self.inner.locate_and_inject(pid, text);
@@ -13133,7 +13362,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -16656,7 +16885,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
                     total_count: sessions.len(),
@@ -17371,7 +17600,7 @@ mod tests {
                 waiting_count: 0,
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_snapshot = Box::new(move || {
+            s.fresh_session_snapshot = Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![inj_sess(
                         "live-1",
@@ -17567,7 +17796,7 @@ mod tests {
                 }
             });
             // 动作路径同源（Task 4）：镜像 session_source 的数据
-            s.fresh_session_snapshot = Box::new(move || {
+            s.fresh_session_snapshot = Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     total_count: sessions.len(),
                     waiting_count: 0,
@@ -17677,7 +17906,7 @@ mod tests {
                     }
                 });
                 // 动作路径同源（Task 4）：镜像 session_source 的数据
-                s.fresh_session_snapshot = Box::new(move || {
+                s.fresh_session_snapshot = Box::new(move |_| {
                     crate::adapter::scan_bus::FreshSnapshot::from(
                         crate::session::SessionsResponse {
                             total_count: 1,
@@ -18185,7 +18414,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -18536,7 +18765,7 @@ mod tests {
             },
             fresh_session_snapshot: {
                 let s = codex_sess.clone();
-                Box::new(move || {
+                Box::new(move |_| {
                     crate::adapter::scan_bus::FreshSnapshot::from(
                         crate::session::SessionsResponse {
                             sessions: vec![s.clone()],
@@ -19103,7 +19332,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -19186,7 +19415,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -19298,7 +19527,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![session.clone()],
                     total_count: 1,
@@ -20728,7 +20957,7 @@ mod tests {
                     waiting_count: 0,
                 }
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: sessions.clone(),
                     total_count: sessions.len(),
@@ -21079,7 +21308,7 @@ mod tests {
         let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release_scan = release.clone();
         let state_mut = std::sync::Arc::get_mut(&mut state).expect("独占 state");
-        state_mut.fresh_session_snapshot = Box::new(move || {
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
             if entered_scan.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 while !release_scan.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -25926,7 +26155,7 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 7,
@@ -26100,7 +26329,7 @@ mod tests {
                 total_count: 7,
                 waiting_count: 0,
             }),
-            fresh_session_snapshot: Box::new(move || {
+            fresh_session_snapshot: Box::new(move |_| {
                 crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                     sessions: vec![],
                     total_count: 7,
@@ -26298,7 +26527,7 @@ mod tests {
             }
         });
         // 动作路径同源（Task 4）：镜像 session_source 的数据
-        st.fresh_session_snapshot = Box::new(move || {
+        st.fresh_session_snapshot = Box::new(move |_| {
             crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
                 total_count: sessions.len(),
                 waiting_count: 0,

@@ -356,6 +356,7 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       questionId: "q-anchor",
       questionnaireAnchor: "q-anchor",
       screenProbeAvailable,
+      batchSupported: true,
       questions: [
         {
           header: "A",
@@ -425,6 +426,7 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
               JSON.stringify({
                 ...batchInfo("claude"),
                 questionnaireAnchor: undefined,
+                batchSupported: undefined,
                 screenProbeAvailable: undefined,
               })
             )
@@ -438,10 +440,13 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     const { rerender } = render(
       <QuestionCard session={session} onAvailabilityChange={availability} />
     );
-    fireEvent.click(await screen.findByTestId("question-multi-advance"));
-    await flushAsync();
+    await screen.findByTestId("question-readonly-hint");
     rerender(
       <QuestionCard session={{ ...session, status: "b" }} onAvailabilityChange={availability} />
+    );
+    await flushAsync();
+    rerender(
+      <QuestionCard session={{ ...session, status: "c" }} onAvailabilityChange={availability} />
     );
     await flushAsync();
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
@@ -528,7 +533,7 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
       false
     );
-    info = { ...batchInfo("opencode", false), questionnaireAnchor: "" };
+    info = { ...batchInfo("opencode", false), questionnaireAnchor: "", batchSupported: false };
     rerender(<QuestionCard session={{ ...session, status: "b" }} />);
     expect(await screen.findByText("当前终端不支持屏读核验，请在终端中作答")).toBeTruthy();
     expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
@@ -593,15 +598,21 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/submit-batch"))).toBe(false);
   });
 
-  it.each(["probe", "anchor"])("旧载荷缺少 %s 回退逐题作答", async (missing) => {
-    const info: QuestionInfoView = batchInfo("claude");
+  it.each(
+    ["claude", "opencode", "kimi"].flatMap((tool) =>
+      ["probe", "anchor", "batch"].map((missing) => [tool, missing] as const)
+    )
+  )("%s 缺少 %s 能力时只读且不逐题发键", async (tool, missing) => {
+    const info: QuestionInfoView = batchInfo(tool);
     if (missing === "probe") delete info.screenProbeAvailable;
-    else delete info.questionnaireAnchor;
+    else if (missing === "anchor") delete info.questionnaireAnchor;
+    else delete info.batchSupported;
     question = info;
-    render(<QuestionCard session={{ id: "legacy", agentType: "claude" }} />);
-    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    render(<QuestionCard session={{ id: "legacy", agentType: tool }} />);
+    await screen.findByTestId("question-readonly-hint");
+    expect(screen.queryByTestId("question-multi-option-0")).toBeNull();
     await flushAsync();
-    expect(answerBodies).toMatchObject([{ action: "select" }]);
+    expect(answerBodies).toHaveLength(0);
   });
 
   it("单选和自由文本互斥，最终请求只包含最后选择", async () => {

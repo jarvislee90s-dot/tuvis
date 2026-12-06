@@ -133,7 +133,7 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
             sessions: Vec::new(),
         }),
         // lib 的 `From<SessionsResponse>` 只在 cfg(test) 下存在；集成测试按公开字段构造。
-        fresh_session_snapshot: Box::new(|| FreshSnapshot {
+        fresh_session_snapshot: Box::new(|_| FreshSnapshot {
             data: SessionsResponse {
                 total_count: 0,
                 waiting_count: 0,

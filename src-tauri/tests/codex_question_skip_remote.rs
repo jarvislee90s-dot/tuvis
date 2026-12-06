@@ -343,7 +343,7 @@ fn fixture() -> Fixture {
         },
         fresh_session_snapshot: {
             let sessions = sessions.clone();
-            Box::new(move || {
+            Box::new(move |_| {
                 let list = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
                     data: SessionsResponse {

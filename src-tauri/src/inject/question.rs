@@ -6167,6 +6167,61 @@ fn batch_editor_open(tool: &str, screen: &[String]) -> bool {
     }
 }
 
+/// 当前题屏已有自由作答内容（或已勾选 Other），与草稿不一致/草稿为空 → 不得
+/// 继续写入或最终提交（B4 终审：终端已有已选 Other/旧文字而草稿无文本时不得最终
+/// 提交；文本不同也不得覆盖——批量路径不提供覆盖写入）。
+fn batch_terminal_text_conflicts(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+    index: usize,
+    answer: &BatchAnswer,
+) -> bool {
+    let Some(snapshot) = batch_question_snapshot(tool, screen, questions, index) else {
+        return false;
+    };
+    let draft = answer.free_text.as_deref().unwrap_or("").trim();
+    if let Some(terminal_text) = snapshot.free_text.as_ref().filter(|t| !t.trim().is_empty()) {
+        return draft.is_empty()
+            || crate::inject::normalize::normalize_newlines(terminal_text)
+                != crate::inject::normalize::normalize_newlines(draft);
+    }
+    if draft.is_empty() {
+        // Other / 自由作答行已勾选但草稿无文本。
+        if tool == "claude"
+            && questions[index].multi_select
+            && parse_question_rows(screen)
+                .into_iter()
+                .find(|row| row.kind == QuestionRowKind::FreeText)
+                .is_some_and(|row| row.checked == Some(true))
+        {
+            return true;
+        }
+        if tool == "kimi" {
+            if let Some(page) = batch_kimi_page(screen) {
+                if locate_kimi_other_checked(page) == Some(true) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 草稿文本是否已经原样上屏（同题屏快照 `free_text` 完全一致）——是则跳过写入，
+/// 直接走离题/导航核验。
+fn batch_text_already_written(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+    index: usize,
+    text: &str,
+) -> bool {
+    batch_question_snapshot(tool, screen, questions, index)
+        .and_then(|snapshot| snapshot.free_text)
+        .is_some_and(|value| value == crate::inject::normalize::normalize_newlines(text))
+}
+
 fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
     match tool {
         "claude" if matches!(probe_review_screen(screen), ScreenStep::Ready(_)) => {
@@ -6219,28 +6274,151 @@ fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
     }
 }
 
+/// 评审文本归一：去空白 + 小写（确认屏换行/缩进不参与对账）。
+fn normalize_review_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// 确认屏答案行切分：`a, b` → ["a", "b"]（空段丢弃）。自由文本自身含逗号时
+/// 调用方必须保守拒绝（无法可靠切分），见 [`batch_review_matches_answers`]。
+fn split_review_answers(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 去掉确认屏自由文本的方言前缀（`Other:` / `Type something:`）——claude /
+/// opencode 的自由作答行回显可能带前缀，而草稿文本不带；只影响对账，不改写。
+fn strip_review_answer_prefix(text: &str) -> &str {
+    let text = text.trim();
+    for prefix in [
+        "other:",
+        "other：",
+        "type something:",
+        "type something：",
+        "other answer:",
+    ] {
+        if text
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        {
+            return text[prefix.len()..].trim();
+        }
+    }
+    text
+}
+
+/// 从确认屏提取**逐题答案**（按 questions 顺序）：
+/// - claude：`● <题干>` + `→ <答案, 答案>` 配对；
+/// - opencode：`<header 或题干>: <答案, 答案>`；
+/// - kimi：复用 Review 汇总解析（`Q 题干` + `→ 答案`）。
+///
+/// 任一题对不上/多义匹配/答案为空 → `None`（调用方必须停止最终提交，不猜）。
+fn batch_review_answer_rows(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+) -> Option<Vec<Vec<String>>> {
+    match tool {
+        "kimi" => {
+            let summary = crate::inject::question_screen_oc::kimi_review_summary(screen)?;
+            if summary.len() != questions.len() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(summary.len());
+            for ((heading, answer), question) in summary.iter().zip(questions) {
+                if normalize_review_text(heading) != normalize_review_text(&question.question) {
+                    return None;
+                }
+                let answers = split_review_answers(answer);
+                if answers.is_empty() {
+                    return None;
+                }
+                out.push(answers);
+            }
+            Some(out)
+        }
+        "claude" => {
+            let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+            let mut pending: Option<String> = None;
+            for line in screen {
+                let text = line.trim();
+                if let Some(heading) = text.strip_prefix('●').or_else(|| text.strip_prefix('•'))
+                {
+                    pending = Some(heading.trim().to_string());
+                } else if let Some(answer) = text.strip_prefix('→') {
+                    let Some(heading) = pending.take() else {
+                        continue;
+                    };
+                    let answers = split_review_answers(answer.trim());
+                    if answers.is_empty() {
+                        return None;
+                    }
+                    pairs.push((heading, answers));
+                }
+            }
+            if pairs.len() != questions.len() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pairs.len());
+            for question in questions {
+                let matches: Vec<&(String, Vec<String>)> = pairs
+                    .iter()
+                    .filter(|(heading, _)| {
+                        normalize_review_text(heading) == normalize_review_text(&question.question)
+                            || (!question.header.trim().is_empty()
+                                && normalize_review_text(heading)
+                                    == normalize_review_text(&question.header))
+                    })
+                    .collect();
+                if matches.len() != 1 {
+                    return None;
+                }
+                out.push(matches[0].1.clone());
+            }
+            Some(out)
+        }
+        "opencode" => {
+            let mut out = Vec::with_capacity(questions.len());
+            for question in questions {
+                let mut found: Option<Vec<String>> = None;
+                for line in screen {
+                    let text = line.trim().trim_start_matches(['┃', '│']).trim_start();
+                    let Some((label, rest)) = text.split_once(':') else {
+                        continue;
+                    };
+                    let label_match = normalize_review_text(label)
+                        == normalize_review_text(&question.question)
+                        || (!question.header.trim().is_empty()
+                            && normalize_review_text(label)
+                                == normalize_review_text(&question.header));
+                    if !label_match {
+                        continue;
+                    }
+                    let answers = split_review_answers(rest.trim());
+                    if answers.is_empty() {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None; // 多义匹配不猜
+                    }
+                    found = Some(answers);
+                }
+                out.push(found?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 fn batch_review_matches_questions(tool: &str, screen: &[String], questions: &[Question]) -> bool {
-    if tool != "kimi" {
-        return true;
-    }
-    let Some(summary) = crate::inject::question_screen_oc::kimi_review_summary(screen) else {
-        return false;
-    };
-    if summary.len() != questions.len() {
-        return false;
-    }
-    let normalize = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_lowercase()
-    };
-    summary
-        .iter()
-        .zip(questions)
-        .all(|((heading, answer), question)| {
-            !answer.trim().is_empty() && normalize(heading) == normalize(&question.question)
-        })
+    batch_review_answer_rows(tool, screen, questions).is_some()
 }
 
 fn batch_review_matches_answers(
@@ -6249,56 +6427,53 @@ fn batch_review_matches_answers(
     questions: &[Question],
     answers: &[BatchAnswer],
 ) -> bool {
-    if tool != "kimi" {
-        return true;
-    }
-    let Some(summary) = crate::inject::question_screen_oc::kimi_review_summary(screen) else {
+    let Some(rows) = batch_review_answer_rows(tool, screen, questions) else {
         return false;
     };
-    if summary.len() != questions.len() || answers.len() != questions.len() {
+    if rows.len() != questions.len() || answers.len() != questions.len() {
         return false;
     }
-    let normalize = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_lowercase()
-    };
-    summary
-        .iter()
-        .zip(questions)
-        .zip(answers)
-        .all(|(((_, displayed), question), answer)| {
-            let mut expected: Vec<String> = if question.multi_select {
-                answer
-                    .selected_indices
-                    .iter()
-                    .filter_map(|&index| {
-                        question
-                            .options
-                            .get(index)
-                            .map(|option| option.label.clone())
-                    })
-                    .collect()
-            } else {
-                answer
-                    .selected_index
-                    .and_then(|index| question.options.get(index))
-                    .map(|option| vec![option.label.clone()])
-                    .unwrap_or_default()
-            };
-            if let Some(text) = answer.free_text.as_ref().filter(|text| !text.is_empty()) {
-                expected.push(crate::inject::normalize::normalize_newlines(text));
-            }
-            if expected.is_empty() || expected.iter().any(|text| text.contains(',')) {
-                return false;
-            }
-            let mut actual: Vec<_> = displayed.split(',').map(normalize).collect();
-            let mut expected: Vec<_> = expected.iter().map(|text| normalize(text)).collect();
-            actual.sort();
-            expected.sort();
-            actual == expected
-        })
+    for ((question, answer), displayed) in questions.iter().zip(answers).zip(rows) {
+        let mut expected: Vec<String> = if question.multi_select {
+            answer
+                .selected_indices
+                .iter()
+                .filter_map(|&index| {
+                    question
+                        .options
+                        .get(index)
+                        .map(|option| option.label.clone())
+                })
+                .collect()
+        } else {
+            answer
+                .selected_index
+                .and_then(|index| question.options.get(index))
+                .map(|option| vec![option.label.clone()])
+                .unwrap_or_default()
+        };
+        if let Some(text) = answer.free_text.as_ref().filter(|text| !text.is_empty()) {
+            expected.push(crate::inject::normalize::normalize_newlines(text));
+        }
+        // 自由文本自身含逗号时无法与确认屏的逗号分隔答案可靠对账 → 保守拒绝。
+        if expected.is_empty() || expected.iter().any(|text| text.contains(',')) {
+            return false;
+        }
+        let mut actual: Vec<String> = displayed
+            .iter()
+            .map(|text| normalize_review_text(strip_review_answer_prefix(text)))
+            .collect();
+        let mut expected: Vec<String> = expected
+            .iter()
+            .map(|text| normalize_review_text(strip_review_answer_prefix(text)))
+            .collect();
+        actual.sort();
+        expected.sort();
+        if actual != expected {
+            return false;
+        }
+    }
+    true
 }
 
 fn batch_receipt_count(tool: &str, screen: &[String]) -> usize {
@@ -6338,6 +6513,7 @@ fn batch_snapshot_value(
 }
 
 /// 生产终端适配；调用方须在会话锁内调用。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_batch_submit(
     state: &crate::remote::server::RemoteState,
     tool: &str,
@@ -6346,6 +6522,7 @@ pub(crate) fn execute_batch_submit(
     anchor: &str,
     questions: &[Question],
     execution: (&str, std::time::Instant, &std::sync::atomic::AtomicUsize),
+    events_dir: &std::path::Path,
 ) -> BatchSubmitResponse {
     let (instance_id, deadline, progress) = execution;
     if std::time::Instant::now() >= deadline {
@@ -6382,6 +6559,12 @@ pub(crate) fn execute_batch_submit(
         send: |key: &str| {
             if std::time::Instant::now() >= deadline {
                 return Err("deadline_exceeded".into());
+            }
+            // B4 终审：每次发键前**非消费式**复查该会话是否仍有未处理的 Clear。
+            // 扫描线程可能尚未消费刚落入 spool 的清除事件；此时旧 anchor 已不可信，
+            // 必须零发键停住（Clear 文件由扫描线程按 DB 落库结果决定删除）。
+            if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
+                return Err("clear_pending".into());
             }
             let current = state.store.with(|conn| {
                 crate::database::dao::question_wait::instance_payload_of(
@@ -6467,6 +6650,8 @@ pub(crate) fn execute_batch_submit(
             }
             progress.store(index, std::sync::atomic::Ordering::Relaxed);
         },
+        Some(events_dir),
+        state.injector.supports_draft_injection(),
     )
 }
 
@@ -6479,9 +6664,20 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     questions: &[Question],
     terminal: &mut T,
 ) -> BatchSubmitResponse {
-    execute_batch_submit_inner(tool, request, anchor, questions, terminal, false, |_| {})
+    execute_batch_submit_inner(
+        tool,
+        request,
+        anchor,
+        questions,
+        terminal,
+        false,
+        |_| {},
+        None,
+        true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_batch_submit_inner<T: MenuTerminal>(
     tool: &str,
     request: &BatchSubmitRequest,
@@ -6490,6 +6686,8 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     terminal: &mut T,
     strict_screen: bool,
     mut set_index: impl FnMut(usize),
+    events_dir: Option<&std::path::Path>,
+    draft_supported: bool,
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -6555,8 +6753,34 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         });
         let numeric_domain_valid = !matches!(tool, "kimi" | "opencode")
             || (question.options.len() <= 9 && (!has_text || question.options.len() < 9));
+        // B4 终审：OpenCode 自由文本的编辑入口/对位未经验证——批量路径明确
+        // stopped（能力未交付），绝不在实机上碰运气；Kimi 自由文本仍走下方
+        // 「写完后停住交人工确认」的安全语义。
+        if has_text && tool == "opencode" {
+            stop!(
+                BatchSubmitStatus::Stopped,
+                Some(idx),
+                "opencode_free_text_unverified"
+            );
+        }
+        // 平台无「无回车草稿注入」通道（macOS 三通道文本/回车绑定）→ 提前明确
+        // 停住，绝不把 INJECT_DEADLINE_UNSUPPORTED 误报成 DEADLINE。
+        if has_text && !draft_supported {
+            stop!(
+                BatchSubmitStatus::Stopped,
+                Some(idx),
+                "free_text_platform_unverified"
+            );
+        }
         if !selected_valid || !multi_valid || !shape_valid || !text_valid || !numeric_domain_valid {
             stop!(BatchSubmitStatus::Rejected, Some(idx), "invalid_answer");
+        }
+    }
+    // B4 终审：发第一键前再非消费式复查 Clear spool（强制新鲜扫描可能刚好在
+    // Clear 落盘前完成）——有未处理 Clear 就零发键停住。
+    if let Some(dir) = events_dir {
+        if crate::monitor::hooks::has_pending_clear_for(dir, request.session_id.trim()) {
+            stop!(BatchSubmitStatus::Stopped, None, "clear_pending");
         }
     }
     let Some(mut screen) = terminal.read() else {
@@ -6582,7 +6806,14 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
             if let Err(error) = terminal.send($key) {
-                let reason = if error.contains("DEADLINE") || error == "deadline_exceeded" {
+                let reason = if error == "INJECT_DEADLINE_UNSUPPORTED"
+                    || error == "INJECT_WINDOWS_ONLY_DRAFT"
+                {
+                    // 平台无「无回车草稿注入」通道：能力未交付，不是预算耗尽。
+                    "draft_unsupported"
+                } else if error == "clear_pending" {
+                    "clear_pending"
+                } else if error.contains("DEADLINE") || error == "deadline_exceeded" {
                     "deadline_exceeded"
                 } else if error == "anchor_mismatch" {
                     "anchor_mismatch"
@@ -6614,6 +6845,15 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         set_index(idx);
         if !matches_question(&screen, question) {
             stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
+        }
+        // B4 终审：终端当前题屏已有自由作答/Other，而草稿没有对应文本（或文本
+        // 不同）→ 不得继续写入或最终提交（旧文字/已选 Other 不得被静默忽略）。
+        if strict_screen && batch_terminal_text_conflicts(tool, &screen, questions, idx, answer) {
+            stop!(
+                BatchSubmitStatus::Stopped,
+                Some(idx),
+                "text_present_unexpected"
+            );
         }
         let has_text = answer.free_text.as_ref().is_some_and(|s| !s.is_empty());
         if strict_screen && question.multi_select {
@@ -6819,114 +7059,179 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             if !matches_question(&screen, question) {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
-            if strict_screen && !batch_editor_open(tool, &screen) {
-                match tool {
-                    "kimi" => {
-                        let Some(page) = batch_kimi_page(&screen) else {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        };
-                        if locate_kimi_other_checked(page) == Some(true) {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        }
-                        let Some(digit) = locate_kimi_other_digit(page) else {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        };
-                        send!(&digit, idx);
-                        refresh!(idx);
-                        if !matches_question(&screen, question) || !batch_editor_open(tool, &screen)
-                        {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        }
-                    }
-                    "claude" => {
-                        let mut rows = parse_question_rows(&screen);
-                        let Some(mut focused) = unique_focused_row(&rows) else {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        };
-                        let free: Vec<usize> = rows
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, row)| {
-                                (row.kind == QuestionRowKind::FreeText).then_some(i)
-                            })
-                            .collect();
-                        let [target] = free.as_slice() else {
-                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
-                        };
-                        let target = *target;
-                        if !question.multi_select {
-                            let Some(number) = rows[target].number else {
+            // 终端已原样写入草稿文本 → 跳过重复写入（幂等）；文本不同/草稿为空
+            // 的情形已在题首 `batch_terminal_text_conflicts` 拦下。
+            let already_written =
+                strict_screen && batch_text_already_written(tool, &screen, questions, idx, text);
+            if !already_written {
+                if strict_screen && !batch_editor_open(tool, &screen) {
+                    match tool {
+                        "kimi" => {
+                            let Some(page) = batch_kimi_page(&screen) else {
                                 stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                             };
-                            send!(&number.to_string(), idx);
-                            refresh!(idx);
-                            if !matches_question(&screen, question)
-                                || !batch_editor_open(tool, &screen)
-                            {
+                            if locate_kimi_other_checked(page) == Some(true) {
                                 stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                             }
-                        } else {
-                            while focused != target {
-                                let down = focused < target;
-                                send!(if down { "down" } else { "up" }, idx);
+                            let Some(digit) = locate_kimi_other_digit(page) else {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                            };
+                            send!(&digit, idx);
+                            // D20：进入编辑态改为有界轮询——单次 settle+read 可能是
+                            // TUI 重绘前的瞬态，必须轮询到判据或超时才停。
+                            let mut entered = false;
+                            for _ in 0..8 {
                                 refresh!(idx);
-                                let next = parse_question_rows(&screen);
-                                let expected = if down { focused + 1 } else { focused - 1 };
-                                if !matches_question(&screen, question)
-                                    || next.len() != rows.len()
-                                    || unique_focused_row(&next) != Some(expected)
-                                    || rows.iter().zip(&next).any(|(a, b)| {
-                                        a.number != b.number
-                                            || a.label != b.label
-                                            || a.checked != b.checked
-                                    })
-                                {
+                                if !matches_question(&screen, question) {
                                     stop!(
                                         BatchSubmitStatus::Stopped,
                                         Some(idx),
                                         "editor_unverified"
                                     );
                                 }
-                                rows = next;
-                                focused = expected;
+                                if batch_editor_open(tool, &screen) {
+                                    entered = true;
+                                    break;
+                                }
+                            }
+                            if !entered {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                             }
                         }
+                        "claude" => {
+                            let mut rows = parse_question_rows(&screen);
+                            let Some(mut focused) = unique_focused_row(&rows) else {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                            };
+                            let free: Vec<usize> = rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, row)| {
+                                    (row.kind == QuestionRowKind::FreeText).then_some(i)
+                                })
+                                .collect();
+                            let [target] = free.as_slice() else {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                            };
+                            let target = *target;
+                            if !question.multi_select {
+                                let Some(number) = rows[target].number else {
+                                    stop!(
+                                        BatchSubmitStatus::Stopped,
+                                        Some(idx),
+                                        "editor_unverified"
+                                    );
+                                };
+                                send!(&number.to_string(), idx);
+                                // D20：进入编辑态有界轮询（同 kimi 分支理由）。
+                                let mut entered = false;
+                                for _ in 0..8 {
+                                    refresh!(idx);
+                                    if !matches_question(&screen, question) {
+                                        stop!(
+                                            BatchSubmitStatus::Stopped,
+                                            Some(idx),
+                                            "editor_unverified"
+                                        );
+                                    }
+                                    if batch_editor_open(tool, &screen) {
+                                        entered = true;
+                                        break;
+                                    }
+                                }
+                                if !entered {
+                                    stop!(
+                                        BatchSubmitStatus::Stopped,
+                                        Some(idx),
+                                        "editor_unverified"
+                                    );
+                                }
+                            } else {
+                                while focused != target {
+                                    let down = focused < target;
+                                    send!(if down { "down" } else { "up" }, idx);
+                                    // D20：Claude 方向键走位逐步核验——每次按键后轮询
+                                    // 到「焦点恰为预期行且其余行内容不变」；瞬态单读
+                                    // 不直接判死，出现错位焦点立即停。
+                                    let mut verified = false;
+                                    for _ in 0..8 {
+                                        refresh!(idx);
+                                        if !matches_question(&screen, question) {
+                                            stop!(
+                                                BatchSubmitStatus::Stopped,
+                                                Some(idx),
+                                                "editor_unverified"
+                                            );
+                                        }
+                                        let next = parse_question_rows(&screen);
+                                        let expected = if down { focused + 1 } else { focused - 1 };
+                                        if next.len() == rows.len()
+                                            && unique_focused_row(&next) == Some(expected)
+                                            && rows.iter().zip(&next).all(|(a, b)| {
+                                                a.number == b.number
+                                                    && a.label == b.label
+                                                    && a.checked == b.checked
+                                            })
+                                        {
+                                            rows = next;
+                                            focused = expected;
+                                            verified = true;
+                                            break;
+                                        }
+                                        if unique_focused_row(&next).is_some_and(|f| f != focused) {
+                                            stop!(
+                                                BatchSubmitStatus::Stopped,
+                                                Some(idx),
+                                                "editor_unverified"
+                                            );
+                                        }
+                                    }
+                                    if !verified {
+                                        stop!(
+                                            BatchSubmitStatus::Stopped,
+                                            Some(idx),
+                                            "editor_unverified"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified"),
                     }
-                    _ => stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified"),
+                    if !batch_editor_open(tool, &screen) {
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                    }
                 }
-                if !batch_editor_open(tool, &screen) {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                send!(&format!("\0text:{text}"), idx);
+                let mut written = false;
+                for _ in 0..32 {
+                    refresh!(idx);
+                    if !matches_question(&screen, question) {
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+                    }
+                    written = if strict_screen {
+                        let normalized = crate::inject::normalize::normalize_newlines(text);
+                        batch_question_snapshot(tool, &screen, questions, idx)
+                            .and_then(|snapshot| snapshot.free_text)
+                            .is_some_and(|value| value == normalized)
+                    } else {
+                        screen.join("\n").contains(text)
+                    };
+                    if written {
+                        break;
+                    }
                 }
-            }
-            send!(&format!("\0text:{text}"), idx);
-            let mut written = false;
-            for _ in 0..32 {
-                refresh!(idx);
-                if !matches_question(&screen, question) {
+                if !written {
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
                 }
-                written = if strict_screen {
-                    let normalized = crate::inject::normalize::normalize_newlines(text);
-                    batch_question_snapshot(tool, &screen, questions, idx)
-                        .and_then(|snapshot| snapshot.free_text)
-                        .is_some_and(|value| value == normalized)
-                } else {
-                    screen.join("\n").contains(text)
-                };
-                if written {
-                    break;
-                }
-            }
-            if !written {
-                stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
-            }
-            if strict_screen && tool == "claude" && question.multi_select {
-                let free: Vec<_> = parse_question_rows(&screen)
-                    .into_iter()
-                    .filter(|row| row.kind == QuestionRowKind::FreeText)
-                    .collect();
-                if free.len() != 1 || free[0].checked != Some(true) {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+                if strict_screen && tool == "claude" && question.multi_select {
+                    let free: Vec<_> = parse_question_rows(&screen)
+                        .into_iter()
+                        .filter(|row| row.kind == QuestionRowKind::FreeText)
+                        .collect();
+                    if free.len() != 1 || free[0].checked != Some(true) {
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+                    }
                 }
             }
             if tool == "kimi" && questions.len() > 1 {
@@ -6938,14 +7243,31 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             }
             if strict_screen && tool == "kimi" {
                 send!("down", idx);
-                refresh!(idx);
-                if batch_editor_open(tool, &screen) {
+                let mut left_editor = false;
+                for _ in 0..8 {
+                    refresh!(idx);
+                    if !matches_question(&screen, question) {
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
+                    }
+                    if !batch_editor_open(tool, &screen) {
+                        left_editor = true;
+                        break;
+                    }
+                }
+                if !left_editor {
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                 }
                 if matches_question(&screen, question) {
                     send!("right", idx);
-                    refresh!(idx);
-                    if matches_question(&screen, question) {
+                    let mut left_question = false;
+                    for _ in 0..8 {
+                        refresh!(idx);
+                        if !matches_question(&screen, question) {
+                            left_question = true;
+                            break;
+                        }
+                    }
+                    if !left_question {
                         stop!(
                             BatchSubmitStatus::Stopped,
                             Some(idx),
@@ -6955,8 +7277,15 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 }
             } else if strict_screen && tool == "claude" && !question.multi_select {
                 send!("enter", idx);
-                refresh!(idx);
-                if matches_question(&screen, question) {
+                let mut left_question = false;
+                for _ in 0..8 {
+                    refresh!(idx);
+                    if !matches_question(&screen, question) {
+                        left_question = true;
+                        break;
+                    }
+                }
+                if !left_question {
                     stop!(
                         BatchSubmitStatus::Stopped,
                         Some(idx),
@@ -6964,16 +7293,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     );
                 }
             } else if strict_screen && tool == "opencode" {
-                send!(if question.multi_select { "enter" } else { "up" }, idx);
-                refresh!(idx);
-                if !matches_question(&screen, question)
-                    || batch_editor_open(tool, &screen)
-                    || batch_question_snapshot(tool, &screen, questions, idx)
-                        .and_then(|s| s.free_text)
-                        != Some(crate::inject::normalize::normalize_newlines(text))
-                {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
-                }
+                // OpenCode 自由文本编辑入口/对位未验证——前置校验已明确 stopped；
+                // 这里保留纵深防御，绝不发任何导航/提交键。
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "opencode_free_text_unverified"
+                );
             }
         }
         if matches_question(&screen, question) {
@@ -7005,35 +7331,52 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 while focused != target {
                     let down = focused < target;
                     send!(if down { "down" } else { "up" }, idx);
-                    refresh!(idx);
-                    if !matches_question(&screen, question) {
+                    // D20：Claude 方向键走位逐步核验——每次按键后轮询到「焦点
+                    // 恰为预期行、其余行内容不变」；出现错位焦点立即停。
+                    let mut verified = false;
+                    for _ in 0..8 {
+                        refresh!(idx);
+                        if !matches_question(&screen, question) {
+                            stop!(
+                                BatchSubmitStatus::Stopped,
+                                Some(idx),
+                                "navigation_focus_unverified"
+                            );
+                        }
+                        let next_rows = parse_question_rows(&screen);
+                        let expected = if down { focused + 1 } else { focused - 1 };
+                        if next_rows.len() == rows.len()
+                            && unique_focused_row(&next_rows) == Some(expected)
+                            && next_rows.get(target).is_some_and(|row| {
+                                row.kind == QuestionRowKind::Advance
+                                    && row.label == rows[target].label
+                            })
+                            && rows.iter().zip(&next_rows).all(|(before, after)| {
+                                before.number == after.number
+                                    && before.label == after.label
+                                    && before.checked == after.checked
+                            })
+                        {
+                            rows = next_rows;
+                            focused = expected;
+                            verified = true;
+                            break;
+                        }
+                        if unique_focused_row(&next_rows).is_some_and(|f| f != focused) {
+                            stop!(
+                                BatchSubmitStatus::Stopped,
+                                Some(idx),
+                                "navigation_focus_unverified"
+                            );
+                        }
+                    }
+                    if !verified {
                         stop!(
                             BatchSubmitStatus::Stopped,
                             Some(idx),
                             "navigation_focus_unverified"
                         );
                     }
-                    let next_rows = parse_question_rows(&screen);
-                    let expected = if down { focused + 1 } else { focused - 1 };
-                    if next_rows.len() != rows.len()
-                        || unique_focused_row(&next_rows) != Some(expected)
-                        || next_rows.get(target).is_none_or(|row| {
-                            row.kind != QuestionRowKind::Advance || row.label != rows[target].label
-                        })
-                        || rows.iter().zip(&next_rows).any(|(before, after)| {
-                            before.number != after.number
-                                || before.label != after.label
-                                || before.checked != after.checked
-                        })
-                    {
-                        stop!(
-                            BatchSubmitStatus::Stopped,
-                            Some(idx),
-                            "navigation_focus_unverified"
-                        );
-                    }
-                    rows = next_rows;
-                    focused = expected;
                 }
             }
             send!(
@@ -7064,9 +7407,16 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
         } else if tool == "opencode" && idx + 1 < questions.len() && answer.selected_index.is_some()
         {
-            // 自动翻页后再次确认落点，避免对瞬态画面作答。
-            refresh!(idx);
-            if !matches_question(&screen, &questions[idx + 1]) {
+            // 自动翻页后再次确认落点，避免对瞬态画面作答（有界轮询）。
+            let mut landed = false;
+            for _ in 0..8 {
+                refresh!(idx);
+                if matches_question(&screen, &questions[idx + 1]) {
+                    landed = true;
+                    break;
+                }
+            }
+            if !landed {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
         }
@@ -7096,7 +7446,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     let mut submitted = false;
     for _ in 0..8 {
         refresh!(questions.len() - 1);
-        submitted = match tool {
+        let receipt_seen = match tool {
             "claude" => probe_answered_receipt(&screen),
             "opencode" => opencode_answered_present(&screen),
             "kimi" => screen
@@ -7104,6 +7454,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 .any(|line| line.to_lowercase().contains(kimi_answered_anchor())),
             _ => false,
         } && batch_receipt_count(tool, &screen) > previous_receipts;
+        // B4 终审：不能只看关键词计数增加——必须同时离开活动题屏/确认页（回执
+        // 行可能早已在滚动区里，只有确认屏消失才算真正提交）。
+        let left_active_screen = !batch_review_present(tool, &screen)
+            && (0..questions.len())
+                .all(|index| batch_question_snapshot(tool, &screen, questions, index).is_none());
+        submitted = receipt_seen && left_active_screen;
         if submitted {
             break;
         }
@@ -7140,6 +7496,12 @@ pub(crate) fn opencode_live_multi_fixture() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_prefix_accepts_multibyte_text() {
+        assert_eq!(strip_review_answer_prefix("中文自由回答"), "中文自由回答");
+        assert_eq!(strip_review_answer_prefix("Other: 中文"), "中文");
+    }
 
     // B4：测试入口约定接收请求、题目与脚本化终端；屏读序列最后一帧持续可见。
     fn batch_request(anchor: &str, answers: serde_json::Value) -> BatchSubmitRequest {
@@ -7525,8 +7887,10 @@ mod tests {
         assert!(!keys.iter().any(|k| k == "confirm_enter"));
     }
 
+    /// B4 终审：OpenCode 自由文本的编辑入口/对位未验证——批量路径必须**在发任何
+    /// 键之前**明确 stopped（能力未交付），绝不实机碰运气。
     #[test]
-    fn batch_submit_opencode_full_mixed_questionnaire_verifies_receipt() {
+    fn batch_submit_opencode_freetext_stops_as_unverified_capability() {
         let answers = serde_json::json!([
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":"custom"},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
@@ -7535,38 +7899,14 @@ mod tests {
             "First question?",
             &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"],
         );
-        let checked = batch_frame(
-            "First question?",
-            &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(first)]);
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(res.stopped_at_index, Some(0));
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("opencode_free_text_unverified")
         );
-        let written = batch_frame(
-            "First question?",
-            &["1. [v] Alpha", "2. [ ] Beta", "3. [v] custom"],
-        );
-        let next = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
-        let confirm: Vec<String> =
-            include_str!("../../../tests/fixtures/e-stage2/opencode-confirm-page.txt")
-                .lines()
-                .filter(|line| !line.starts_with("# "))
-                .map(str::to_string)
-                .collect();
-        let receipt = lines(&[opencode_answered_anchor()]);
-        let (res, keys) = batch_run(
-            "opencode",
-            batch_request("q1", answers),
-            vec![
-                Some(first),
-                Some(checked),
-                Some(written),
-                Some(next),
-                Some(confirm),
-                Some(receipt),
-            ],
-        );
-        assert_eq!(res.status, BatchSubmitStatus::Submitted);
-        assert_eq!(res.completed_count, res.total_count);
-        assert!(keys.iter().any(|k| k == "tab"));
-        assert!(keys.iter().any(|k| k == "enter"));
+        assert!(keys.is_empty(), "零发键：{keys:?}");
     }
 
     #[test]
@@ -7681,8 +8021,10 @@ mod tests {
         );
     }
 
+    /// B4 终审：OpenCode 长自由文本同样在发键前 stopped（能力未交付），不得先
+    /// 切题/提交再靠实机验证。
     #[test]
-    fn batch_submit_opencode_long_text_verified_before_tab_to_identified_target() {
+    fn batch_submit_opencode_long_freetext_stops_before_any_key() {
         let text = "long answer ".repeat(100);
         let answers = serde_json::json!([
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":text},
@@ -7692,55 +8034,15 @@ mod tests {
             "First question?",
             &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"],
         );
-        let checked = batch_frame(
-            "First question?",
-            &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(first)]);
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("opencode_free_text_unverified")
         );
-        let written = batch_frame(
-            "First question?",
-            &["1. [v] Alpha", "2. [ ] Beta", &format!("3. [v] {text}")],
-        );
-        let second = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
-        let confirm: Vec<String> =
-            include_str!("../../../tests/fixtures/e-stage2/opencode-confirm-page.txt")
-                .lines()
-                .filter(|line| !line.starts_with("# "))
-                .map(str::to_string)
-                .collect();
-        let receipt = lines(&[opencode_answered_anchor()]);
-        let (res, keys) = batch_run(
-            "opencode",
-            batch_request("q1", answers),
-            vec![
-                Some(first),
-                Some(checked),
-                Some(written),
-                Some(second),
-                Some(confirm),
-                Some(receipt),
-            ],
-        );
-        assert_eq!(res.status, BatchSubmitStatus::Submitted);
-        let typed = keys
-            .iter()
-            .position(|k| k.contains(&text))
-            .expect("长文本必须发出");
-        let tab = keys
-            .iter()
-            .position(|k| k == "tab")
-            .expect("留页后必须切题");
-        assert!(typed < tab);
-        assert_eq!(res.completed_count, res.total_count);
+        assert!(keys.is_empty(), "零发键：{keys:?}");
     }
 
-    /// **新增（评审 P2-3）RECEIPT 双词谓词收窄锁**：
-    /// - 摘要头 `• Questions 2/2 answered` → **true**（唯一真词形）；
-    /// - 题号头 `Question 1/2 (2 unanswered)` → **false（硬断言）**——题号头是
-    ///   单数 Question 且无 answered 词，裸词锚语义下这行不中但正文任意
-    ///   answered 单词会中；双词组合后题号头/裸单词面归零；
-    /// - 正文复述双词齐活（`I have answered your questions`）→ true（**已知残余**，
-    ///   注释登记：比裸单词锚收窄一个量级即可，不追求零误报）；
-    /// - 裸 answered 单词行（`esc to interrupt answered` 造形）→ false。
     #[test]
     fn codex_receipt_present_narrowed() {
         use live_fixtures as f;

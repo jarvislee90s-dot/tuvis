@@ -57,7 +57,7 @@ fn state(conn: &SharedConn) -> Arc<RemoteState> {
             total_count: 0,
             waiting_count: 0,
         }),
-        fresh_session_snapshot: Box::new(|| {
+        fresh_session_snapshot: Box::new(|_| {
             multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
                 data: SessionsResponse {
                     sessions: Vec::new(),

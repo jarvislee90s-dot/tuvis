@@ -763,11 +763,17 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         // scanned_at（`FreshSnapshot`）。自动接力的降级门从**这一份**判，不再去读
         // `scan_bus::snapshot()` 的第二份快照——超时降级时那份多半是健康的，门会
         // 形同虚设。
-        fresh_session_snapshot: Box::new(|| {
-            let snap = crate::adapter::scan_bus::ensure_fresh(
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(3),
-            );
+        fresh_session_snapshot: Box::new(|mode| {
+            let snap = match mode {
+                server::FreshSessionMode::Cached => crate::adapter::scan_bus::ensure_fresh(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(3),
+                ),
+                server::FreshSessionMode::Forced => crate::adapter::scan_bus::ensure_fresh_after(
+                    crate::adapter::scan_bus::scan_epoch(),
+                    std::time::Duration::from_secs(3),
+                ),
+            };
             if snap.scanned_at.elapsed() > std::time::Duration::from_secs(2) {
                 log::warn!(
                     "remote: 动作路径快照补扫超时（龄 {:?}，degraded={}），按降级继续",

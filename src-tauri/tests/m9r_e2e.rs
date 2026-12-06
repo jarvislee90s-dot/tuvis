@@ -1049,7 +1049,7 @@ async fn e2e_http_full_chain() {
         fresh_session_snapshot: {
             let sessions = sessions.clone();
             Box::new(
-                move || multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
+                move |_| multi_agents_manager_lib::adapter::scan_bus::FreshSnapshot {
                     data: multi_agents_manager_lib::session::SessionsResponse {
                         sessions: sessions.clone(),
                         total_count: total,

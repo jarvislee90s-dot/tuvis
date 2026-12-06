@@ -246,7 +246,7 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
         }),
         // `From<SessionsResponse>` 只在 lib 的 `cfg(test)` 下存在；集成测试直接按
         // 公开字段构造快照。默认健康（epoch=0 / degraded=false），降级用例显式翻标记。
-        fresh_session_snapshot: Box::new(move || FreshSnapshot {
+        fresh_session_snapshot: Box::new(move |_| FreshSnapshot {
             data: SessionsResponse {
                 total_count: fresh_sessions.len(),
                 waiting_count: 0,

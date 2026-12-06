@@ -5,7 +5,7 @@
 // 状态链接入（adapter/mod.rs）据此把会话状态强制 Waiting。payload 列存放事件携带的
 // tool_input 原文 JSON（questions 载荷随标记落库，问答端点 GET 据此出卡——避免二次
 // 回读 30s TTL 事件文件的竞态）。
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::database::connection::DB;
 
@@ -29,10 +29,31 @@ pub fn mark(
 
 /// 清除标记（清除事件 / 会话消失）。**只清本表**——与 approval_wait 分表互不相干
 pub fn clear(conn: &Connection, tool_id: &str, session_id: &str) {
-    let _ = conn.execute(
+    let _ = clear_checked(conn, tool_id, session_id);
+}
+
+/// 清除并**报告是否落库成功**（B4 Clear spool 消费：失败时不得删除 spool 证据）。
+pub fn clear_checked(conn: &Connection, tool_id: &str, session_id: &str) -> bool {
+    conn.execute(
         "DELETE FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2",
         params![tool_id, session_id],
-    );
+    )
+    .is_ok()
+}
+
+/// 标记时间戳（B4 Clear spool 消费：clear 与标记按 ts 定序——clear 早于标记
+/// 说明标记是更新实例，不得被过时 Clear 误清）。
+pub fn mark_ts_of(
+    conn: &Connection,
+    tool_id: &str,
+    session_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT ts FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2",
+        params![tool_id, session_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
 }
 
 /// 点查（问答端点 Waiting-or-mark 判定用；经 st.store.with 传入连接——

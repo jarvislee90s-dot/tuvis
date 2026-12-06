@@ -1945,6 +1945,9 @@ export interface QuestionInfoView {
   questionId?: string;
   questionnaireAnchor?: string;
   screenProbeAvailable?: boolean;
+  /** B4 批量整卷能力：仅当服务端有可靠问卷实例 anchor 时为 true；缺省/旧后端按
+   *  anchor 与屏读能力保守判定，无 anchor 时绝不回落逐题即时 POST。 */
+  batchSupported?: boolean;
   /** 可选：旧后端不带该字段时按 true 处理（前向兼容——只有明确 false 才降只读） */
   answerable?: boolean;
   /** 丁T5 §2.4：卡内自由作答输入框是否可用（**独立于 `answerable`**——

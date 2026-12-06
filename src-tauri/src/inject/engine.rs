@@ -505,6 +505,14 @@ pub trait Injector: Send + Sync {
             })
     }
 
+    /// **草稿注入能力**（B4 批量自由文本前置判据）：平台是否提供「打字入输入区但
+    /// 不带提交回车」的通道。默认 false（macOS 三通道文本/回车绑定，无此原语）；
+    /// Windows ConPTY 覆写 true。批量提交在**发任何键之前**据此明确停住，不得把
+    /// 「平台无此通道」误报成 DEADLINE。
+    fn supports_draft_injection(&self) -> bool {
+        false
+    }
+
     /// **草稿注入**（批次戊 E1② codex 插队键序第一步：打字入 composer 成草稿，
     /// **不带提交回车**——回车会把草稿直接提交，Tab 才是「入队」）。仅
     /// [`JumpSequence::DraftTabThenEsc`] 消费。默认实现报错（平台未提供无回车
@@ -664,10 +672,10 @@ impl Injector for RealInjector {
         let mut ps = std::process::Command::new("ps");
         ps.args(["-p", &pid.to_string(), "-o", "tty="]);
         let output = crate::window::applescript::command_with_deadline(&mut ps, deadline)?;
-        if !output.status.success() {
+        if !output.success {
             return Err("INJECT_TTY_LOCATE_FAIL".into());
         }
-        let tty = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let tty = output.stdout.trim().to_string();
         if tty.is_empty() || tty == "??" {
             return Err("INJECT_TTY_LOCATE_FAIL".into());
         }
@@ -680,8 +688,9 @@ impl Injector for RealInjector {
         ]);
         let panes = crate::window::applescript::command_with_deadline(&mut list, deadline);
         if let Ok(output) = panes {
-            if output.status.success() {
-                let lines = String::from_utf8_lossy(&output.stdout)
+            if output.success {
+                let lines = output
+                    .stdout
                     .lines()
                     .map(str::to_string)
                     .collect::<Vec<_>>();
@@ -692,7 +701,7 @@ impl Injector for RealInjector {
                     command.args(tmux_key_args(&target, key));
                     let output =
                         crate::window::applescript::command_with_deadline(&mut command, deadline)?;
-                    return if output.status.success() {
+                    return if output.success {
                         Ok(())
                     } else {
                         Err("INJECT_TMUX_KEY_FAIL".into())
@@ -821,6 +830,9 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_text_draft_spec(pid, text, spec).map(|_| ())
+    }
+    fn supports_draft_injection(&self) -> bool {
+        true
     }
     fn locate_and_inject_draft_spec_deadline(
         &self,

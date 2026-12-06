@@ -20,7 +20,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;
 
-use super::server::{CleanupStream, RemoteState, SseConnGuard};
+use super::server::{CleanupStream, FreshSessionMode, RemoteState, SseConnGuard};
 
 /// 看板隐藏过滤（APP 软归档=「叉」语义，2026-09-20 体验批二修订）：hidden →
 /// 一律从响应剔除（仅手机看板；桌面走 invoke 不经此端点）。**无自动回归**——
@@ -5570,7 +5570,8 @@ pub async fn session_close(
     let sid2 = sid.clone(); // 移动副本进闭包，原值保留给审计（session-open 同一写法）
                             // Err 携带 (工具串, 原因)：工具串供审计（活快照命中才有，no_session 为空串）
     let outcome: Result<(String, ()), (String, String)> = tokio::task::spawn_blocking(move || {
-        let snapshot = (st2.fresh_session_snapshot)();
+        let snapshot =
+            (st2.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
         if snapshot.degraded {
             return Err((String::new(), "not_ready".into()));
         }
@@ -5672,7 +5673,8 @@ pub async fn session_hide(
     }
     let st2 = st.clone();
     let outcome: Result<(), (String, String)> = tokio::task::spawn_blocking(move || {
-        let snapshot = (st2.fresh_session_snapshot)();
+        let snapshot =
+            (st2.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
         if snapshot.degraded {
             return Err((String::new(), "not_ready".into()));
         }
@@ -5738,7 +5740,8 @@ pub async fn session_unhide(
     }
     let st2 = st.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        let snapshot = (st2.fresh_session_snapshot)();
+        let snapshot =
+            (st2.fresh_session_snapshot)(crate::remote::server::FreshSessionMode::Cached);
         if snapshot.degraded
             || snapshot
                 .data
@@ -5827,20 +5830,38 @@ struct QuestionScanHit {
     source: &'static str,
 }
 
+/// 问答扫描结果（B4 终审：区分「问答不在场」与「强制新鲜扫描降级」——后者在
+/// 批量提交端点必须按 unavailable 零发键处理，不得当成普通无题拒绝）。
+#[allow(clippy::large_enum_variant)]
+enum QuestionScanOutcome {
+    Hit(crate::session::Session, QuestionScanHit),
+    NotPresent,
+    /// 强制新鲜扫描超时/降级（`degraded=true`）：快照不可作为发键依据。
+    Degraded,
+}
+
 /// 问答扫描内核（同步，spawn_blocking 内调用；返回 None = 问答不在场，不给存在性
 /// 预言机之外的信息）。双通道 + 隔离的完整口径见上方端点契约注释。
 fn question_scan_sync(
     st: &Arc<RemoteState>,
     session_id: &str,
-) -> Option<(crate::session::Session, QuestionScanHit)> {
-    let mut matching = st
-        .fresh_session_source()
+    mode: FreshSessionMode,
+) -> QuestionScanOutcome {
+    let snapshot = (st.fresh_session_snapshot)(mode);
+    // B4 终审：降级快照（补扫超时/上次超时产物）不得作为「问答在场」或「发键依据」。
+    if snapshot.degraded {
+        return QuestionScanOutcome::Degraded;
+    }
+    let mut matching = snapshot
+        .data
         .sessions
         .into_iter()
         .filter(|s| s.id == session_id);
-    let session = matching.next()?;
+    let Some(session) = matching.next() else {
+        return QuestionScanOutcome::NotPresent;
+    };
     if matching.next().is_some() {
-        return None;
+        return QuestionScanOutcome::NotPresent;
     }
     let tool = session.agent_type.tool_id().to_string();
     // 硬约束①：审批等待标记在场 → 问答卡不可用（审批会话的键位面只有审批端点承载）
@@ -5848,7 +5869,7 @@ fn question_scan_sync(
         .store
         .with(|conn| crate::database::dao::approval_wait::has(conn, &tool, session_id));
     if approval_marked {
-        return None;
+        return QuestionScanOutcome::NotPresent;
     }
     // ===== 丁T2 扩面：kimi 的审批/问答互斥（无标记分支）=====
     //
@@ -5873,7 +5894,7 @@ fn question_scan_sync(
                 log::debug!(
                     "问答端点：kimi 尾部存在计划待确认预期态（严判据）→ 问答卡不可用（审批优先）"
                 );
-                return None;
+                return QuestionScanOutcome::NotPresent;
             }
         }
     }
@@ -5890,13 +5911,13 @@ fn question_scan_sync(
             .as_deref()
             .and_then(crate::inject::question::parse_questions)
         {
-            return Some((
+            return QuestionScanOutcome::Hit(
                 session,
                 QuestionScanHit {
                     questions: qs,
                     source: "mark",
                 },
-            ));
+            );
         }
         // 标记在场但 payload 缺失/不可解析（helper 旧版 / 64KB 截断丢弃）→ 落通道 B
     }
@@ -5921,21 +5942,32 @@ fn question_scan_sync(
     // 丁T1 复评 F-2：判定抽为 [`pending_question_tail_index`]（审批端点**复用同一
     // 判据**做硬约束①的「无标记通道工具」分支——见
     // [`tool_lacks_question_mark_channel`]；claude 有标记通道，不叠加本判据）
-    let page = (st.message_source)(&tool, session_id, QUESTION_SCAN_TAIL_LIMIT).ok()?;
-    let last = pending_question_tail_index(&page.messages)?;
+    let page = match (st.message_source)(&tool, session_id, QUESTION_SCAN_TAIL_LIMIT) {
+        Ok(page) => page,
+        Err(_) => return QuestionScanOutcome::NotPresent,
+    };
+    let Some(last) = pending_question_tail_index(&page.messages) else {
+        return QuestionScanOutcome::NotPresent;
+    };
     // 形态判据（工具名只作日志线索——codex/openclaw 等改名不影响接住）
     log::debug!(
         "问答通道 B 形态命中: tool={:?}（工具名不参与判据）",
         page.messages[last].tool_name
     );
-    let qs = crate::inject::question::parse_questions(page.messages[last].tool_args.as_deref()?)?;
-    Some((
+    let Some(qs) = page.messages[last]
+        .tool_args
+        .as_deref()
+        .and_then(crate::inject::question::parse_questions)
+    else {
+        return QuestionScanOutcome::NotPresent;
+    };
+    QuestionScanOutcome::Hit(
         session,
         QuestionScanHit {
             questions: qs,
             source: "scan",
         },
-    ))
+    )
 }
 
 /// 会话消息尾部「**待决问答**」判定（丁T1 复评 F-2 抽出的可复用纯函数）：
@@ -6024,6 +6056,21 @@ pub async fn session_question_submit_batch(
     headers: axum::http::HeaderMap,
     Json(req): Json<crate::inject::question::BatchSubmitRequest>,
 ) -> Response {
+    session_question_submit_batch_in(
+        st,
+        headers,
+        req,
+        crate::monitor::hook_listener::default_events_dir(),
+    )
+    .await
+}
+
+pub(super) async fn session_question_submit_batch_in(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: crate::inject::question::BatchSubmitRequest,
+    events_dir: std::path::PathBuf,
+) -> Response {
     if req.session_id.trim().is_empty() || req.answers.is_empty() {
         return bad_request();
     }
@@ -6049,8 +6096,16 @@ pub async fn session_question_submit_batch(
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
             return rejected(BatchSubmitStatus::Stopped, "delivery_busy");
         };
-        let Some((session, hit)) = question_scan_sync(&worker, &sid) else {
-            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        // B4 终审：强制新鲜扫描（Forced 模式）——批量提交前的扫描必须由本次请求
+        // 之后启动，禁用 ≤2s 缓存快照；降级快照直接按 unavailable 零发键处理。
+        let (session, hit) = match question_scan_sync(&worker, &sid, FreshSessionMode::Forced) {
+            QuestionScanOutcome::Hit(session, hit) => (session, hit),
+            QuestionScanOutcome::Degraded => {
+                return rejected(BatchSubmitStatus::Unavailable, "fresh_scan_unavailable")
+            }
+            QuestionScanOutcome::NotPresent => {
+                return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable")
+            }
         };
         let tool = session.agent_type.tool_id();
         if !matches!(tool, "claude" | "opencode" | "kimi") {
@@ -6077,6 +6132,7 @@ pub async fn session_question_submit_batch(
             &anchor,
             &hit.questions,
             (&instance, deadline, &worker_progress),
+            &events_dir,
         );
         if matches!(
             response.status,
@@ -6158,25 +6214,30 @@ pub async fn session_question(
     };
     let probe_st = st.clone();
     let scan_sid = sid.clone();
-    let scan =
-        match tokio::task::spawn_blocking(move || question_scan_sync(&probe_st, &scan_sid)).await {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("session-question 会话扫描任务异常: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
-        };
+    let scan = match tokio::task::spawn_blocking(move || {
+        question_scan_sync(&probe_st, &scan_sid, FreshSessionMode::Cached)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!("session-question 会话扫描任务异常: {e}");
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            );
+        }
+    };
     let (questions, source, tool_id, session_pid) = match scan {
-        Some((session, hit)) => (
+        QuestionScanOutcome::Hit(session, hit) => (
             hit.questions,
             hit.source,
             session.agent_type.tool_id().to_string(),
             Some(session.pid),
         ),
-        None => (Vec::new(), "", String::new(), None),
+        QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
+            (Vec::new(), "", String::new(), None)
+        }
     };
     let anchor = st
         .store
@@ -6187,6 +6248,12 @@ pub async fn session_question(
                 .then(|| questionnaire_anchor(&questions, &tool_id, &sid, &instance))
                 .flatten()
         });
+    // B4 终审：没有可靠 marker/anchor 时 opencode/kimi 批量能力未交付；前端必须
+    // 只读/终端作答，不得因屏读可用而伪造 anchor 或回落逐题即时 POST。
+    let batch_supported = match tool_id.as_str() {
+        "claude" | "opencode" | "kimi" => anchor.is_some(),
+        _ => false,
+    };
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
     // codex 已于 2026-09-21 实机补测升格为可作答）
@@ -6428,6 +6495,7 @@ pub async fn session_question(
             // 或确认屏 {review:true}；null = 屏读不可用/非题屏（前端维持本地状态）
             "screen": screen_snapshot,
             "screenProbeAvailable": probe_available.load(std::sync::atomic::Ordering::Relaxed),
+            "batchSupported": batch_supported,
             "questionId": anchor,
             "questionnaireAnchor": anchor,
             "questions": questions
@@ -6628,9 +6696,13 @@ pub async fn session_question_answer(
     let probe_st = st.clone();
     let probe_sid = sid.clone();
     let lookup = match tokio::task::spawn_blocking(move || {
-        let Some((session, hit)) = question_scan_sync(&probe_st, &probe_sid) else {
-            return Err("no_question");
-        };
+        let (session, hit) =
+            match question_scan_sync(&probe_st, &probe_sid, FreshSessionMode::Cached) {
+                QuestionScanOutcome::Hit(session, hit) => (session, hit),
+                QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
+                    return Err("no_question")
+                }
+            };
         // codex APP 止血门（Task 3）：问答在场 ∧ codex APP 形态 → 零键序零屏读拒绝
         //（门在键序构造与阶段机之前）。错误码经 Err 串上行，审计 + 409 回执在
         // lookup 的拒绝分支。

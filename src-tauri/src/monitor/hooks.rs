@@ -958,58 +958,66 @@ fn read_hook_events_from(events_dir: &std::path::Path) -> HashMap<String, HookEv
     events
 }
 
-/// B4 收口：读取并**消费**本轮所有 clear spool（清除事件独立文件），返回按
-/// session_id 分组的清除事件序列（按 ts 升序，保证 clear→mark 按序）。
+/// clear spool 分组（同一会话的多条 Clear 合并读取；文件**不在读取阶段删除**）。
 ///
 /// 语义：clear spool 是「保留 Clear 事件」的载体——helper 写清除族事件时额外落
-/// `<sid>.clear.<ts>.<pid>.<seq>.json`，本函数读取后**立即删除**（消费一次即销账），
-/// 调用方先按返回的 clear 事件清 `question_wait_marks`，再处理主事件文件里的 Mark
-/// （生成新 instance_id）。同扫描间隔内 Clear+Mark 因此严格按序，旧 anchor 在端点
-/// 锁内被 instance_id 校验拒绝，不新增 Hook 类型/令牌/通道。
-///
-/// **TTL / 上限 / 清理**（防无限增长、防旧 spool 泄漏）：
-/// - 30s TTL：spool 的 ts 与事件文件共用，超龄视为已失效，直接删除（不返回）；
-/// - 单会话上限 [`hook_listener::CLEAR_SPOOL_MAX_PER_SESSION`]：同会话超量时只保留
-///   ts 最大的 N 条，其余删除（正常路径每会话 ≤ 数条，仅病态高频触发）；
-/// - 全局上限 [`hook_listener::CLEAR_SPOOL_MAX_TOTAL`]：所有会话合计超量时按 ts
-///   全局保序取最新 N 条，其余删除。
-///
-/// 读取/删除失败一律保守跳过（不返回、不误删别人的 spool）；文件名白名单与事件
-/// 文件同源（sid 合法 + `.clear.<ts>.<pid>.<seq>.json` 严格形态），并发 helper 写入
-/// 的临时 `*.tmp` 天然不匹配。
-pub fn consume_clear_events_from(events_dir: &std::path::Path) -> HashMap<String, Vec<HookEvent>> {
-    let mut out: HashMap<String, Vec<HookEvent>> = HashMap::new();
-    if !events_dir.exists() {
-        return out;
+/// `<sid>.clear.<ts>.<pid>.<seq>.json`。生产消费方必须**先按最新事件更新数据库，
+/// 再删除 [`ClearSpoolGroup::files`]**：落库失败时文件必须留下，否则「旧问卷已失效」
+/// 的唯一证据会随文件一起消失，后续同内容新问卷的 Mark 会复用旧 instance_id，
+/// 让旧 anchor 误验通过。
+#[derive(Debug)]
+pub struct ClearSpoolGroup {
+    pub session_id: String,
+    /// 30s TTL 内的清除事件（按 ts 升序）。同 SID 多条约保留最新
+    /// [`hook_listener::CLEAR_SPOOL_MAX_PER_SESSION`] 条；消费端只需最后一条
+    /// （清除幂等），保留序列用于诊断与既有回归断言。
+    pub events: Vec<HookEvent>,
+    /// 该 SID 最新一条清除事件（**可能已超 TTL**）。TTL 只决定它是否进入
+    /// `events`，不决定它能否作为失效证据：消费端用它与 DB 标记 ts 比对，
+    /// 决定「仍需清行」还是「已过期、可安全删除」。
+    pub latest: HookEvent,
+    /// 该 SID 的全部 spool 文件（消费成功/确认过时后统一删除）。
+    pub files: Vec<std::path::PathBuf>,
+    /// 最新一条已超 30s TTL（`events` 为空）。
+    pub expired: bool,
+}
+
+/// 解析一个 clear spool 文件名：`<sid>.clear.<ts>.<pid>.<seq>.json`（严格形态；
+/// 临时 `*.tmp` / 主事件文件 `<sid>.json` 天然不匹配）。
+fn parse_clear_spool_name(filename: &str) -> Option<(&str, i64)> {
+    let rest = filename.strip_suffix(".json")?;
+    let (sid, spool) = rest.rsplit_once(&format!(".{}.", hook_listener::CLEAR_SPOOL_SUFFIX))?;
+    if !hook_listener::session_id_allowed(sid) || spool.is_empty() {
+        return None;
     }
-    let valid_sid = hook_listener::session_id_allowed;
+    let ts = spool.split('.').next()?.parse::<i64>().ok()?;
+    Some((sid, ts))
+}
+
+/// 读取 clear spool 分组但**不删除任何文件**（生产消费方必须先更新 DB 再删除；
+/// POST 前的 pending 检查也走非消费式读取）。
+///
+/// **TTL / 上限语义**（B4 终审）：
+/// - 30s TTL 只把事件从 `events` 移出（`expired=true`），**不删文件**——超龄但
+///   从未成功消费的 spool 仍可能是「仍可写实例」的最后失效证据；
+/// - 单会话上限只裁剪 `events` 序列，文件仍全部保留在 `files`（成功消费后一并删）；
+/// - 全局上限只限制**本次返回的会话组数**（按最新 ts 保序取最新 N 组），超出的组
+///   原样留在磁盘，下一轮扫描继续处理——绝不静默删除。
+///
+/// 读取/解析失败一律保守跳过（不返回、不误删别人的 spool）。
+pub fn read_clear_spool_groups(events_dir: &std::path::Path) -> Vec<ClearSpoolGroup> {
+    let mut groups: HashMap<String, Vec<(i64, String, HookEvent)>> = HashMap::new();
+    if !events_dir.exists() {
+        return Vec::new();
+    }
     let now = chrono::Utc::now().timestamp();
-    // (文件名, sid, ts, HookEvent)；解析/TTL 通过后进候选池，再做两道上限裁剪
-    let mut candidates: Vec<(String, String, i64, HookEvent)> = Vec::new();
     if let Ok(entries) = fs::read_dir(events_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // 严格形态：<sid>.clear.<ts>.<pid>.<seq>.json（ts 可为负？helper 恒 >=0，
-            // 这里只接受数字）；不匹配的临时文件/主事件文件一律跳过
-            let Some(rest) = filename.strip_suffix(".json") else {
-                continue;
-            };
-            let Some((sid, spool)) =
-                rest.rsplit_once(&format!(".{}.", hook_listener::CLEAR_SPOOL_SUFFIX))
-            else {
-                continue;
-            };
-            if !valid_sid(sid) || spool.is_empty() {
-                continue;
-            }
-            // spool = <ts>.<pid>.<seq>，解析第一段 ts
-            let Some(ts_str) = spool.split('.').next() else {
-                continue;
-            };
-            let Ok(ts) = ts_str.parse::<i64>() else {
+            let Some((sid, ts)) = parse_clear_spool_name(filename) else {
                 continue;
             };
             let Ok(content) = fs::read_to_string(&path) else {
@@ -1018,11 +1026,6 @@ pub fn consume_clear_events_from(events_dir: &std::path::Path) -> HashMap<String
             let Ok(mut event) = serde_json::from_str::<HookEvent>(&content) else {
                 continue;
             };
-            // TTL：spool 与事件文件共用 30s TTL；超龄 spool 直接删（不返回）
-            if now - ts >= 30 || now - event.ts >= 30 {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
             // 正文 session_id 必须与文件名 sid 一致（防伪造/错配）
             if event.session_id != sid {
                 continue;
@@ -1032,39 +1035,121 @@ pub fn consume_clear_events_from(events_dir: &std::path::Path) -> HashMap<String
                 continue;
             }
             event.ts = ts; // spool 时间戳为准（与文件名同源，免受正文漂移影响）
-            candidates.push((filename.to_string(), sid.to_string(), ts, event));
+            groups
+                .entry(sid.to_string())
+                .or_default()
+                .push((ts, filename.to_string(), event));
         }
     }
-    // 全局上限：按 ts 降序（同 ts 以文件名字典序兜底）保最新，超限的删除
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
-    if candidates.len() > hook_listener::CLEAR_SPOOL_MAX_TOTAL {
-        for (filename, _, _, _) in candidates.drain(hook_listener::CLEAR_SPOOL_MAX_TOTAL..) {
-            let _ = fs::remove_file(events_dir.join(filename));
-        }
+    let mut out: Vec<ClearSpoolGroup> = groups
+        .into_iter()
+        .filter_map(|(sid, mut rows)| {
+            // 按 ts 升序，同 ts 用文件名字典序兜底（helper seq 单调，文件名可定序）
+            rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let latest = rows.last()?.2.clone();
+            let fresh: Vec<HookEvent> = rows
+                .iter()
+                .filter(|(ts, _, event)| {
+                    now.saturating_sub(*ts) < 30 && now.saturating_sub(event.ts) < 30
+                })
+                .map(|(_, _, event)| event.clone())
+                .collect();
+            let expired = fresh.is_empty();
+            let mut events = fresh;
+            if events.len() > hook_listener::CLEAR_SPOOL_MAX_PER_SESSION {
+                events.drain(..events.len() - hook_listener::CLEAR_SPOOL_MAX_PER_SESSION);
+            }
+            let files = rows
+                .into_iter()
+                .map(|(_, filename, _)| events_dir.join(filename))
+                .collect();
+            Some(ClearSpoolGroup {
+                session_id: sid,
+                events,
+                latest,
+                files,
+                expired,
+            })
+        })
+        .collect();
+    // 全局上限：只限制本次处理的组数（最新优先），其余留在磁盘下轮再处理。
+    out.sort_by(|a, b| {
+        b.latest
+            .ts
+            .cmp(&a.latest.ts)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    out.truncate(hook_listener::CLEAR_SPOOL_MAX_TOTAL);
+    out
+}
+
+/// 删除 clear spool 文件（消费成功 / 确认过时后才允许调用；失败静默跳过，
+/// 未删掉的文件下轮还会被读到，不会丢失效证据）。
+pub fn delete_clear_spool_files(files: &[std::path::PathBuf]) {
+    for path in files {
+        let _ = fs::remove_file(path);
     }
-    // 单会话上限：按 sid 计数，超限的（更旧的）删除
-    let mut per_sid: HashMap<String, usize> = HashMap::new();
-    let mut kept: Vec<(String, String, i64, HookEvent)> = Vec::new();
-    for (filename, sid, ts, event) in candidates {
-        let count = per_sid.entry(sid.clone()).or_insert(0);
-        if *count >= hook_listener::CLEAR_SPOOL_MAX_PER_SESSION {
-            let _ = fs::remove_file(events_dir.join(filename));
+}
+
+/// 该会话当前是否存在**未被成功消费**的 Clear 证据（非消费式读取，绝不删文件）。
+///
+/// POST 每次发键前调用：只要 spool 里还有该 SID 的清除事件（**不设 TTL 下限**，
+/// 超龄但没被成功消费的文件同样算数），就说明「旧问卷实例已失效」尚未落库，
+/// 必须零发键停住，交由终端作答 / 下一轮扫描消费后再重试。
+pub fn has_pending_clear_for(events_dir: &std::path::Path, session_id: &str) -> bool {
+    let entries = match fs::read_dir(events_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((sid, _)) = parse_clear_spool_name(filename) else {
+            continue;
+        };
+        if sid != session_id {
             continue;
         }
-        *count += 1;
-        kept.push((filename, sid, ts, event));
+        let Ok(content) = fs::read_to_string(&path) else {
+            return true;
+        };
+        let Ok(event) = serde_json::from_str::<HookEvent>(&content) else {
+            return true;
+        };
+        if event.session_id == sid && hook_listener::is_clear_family(&event.event) {
+            return true;
+        }
     }
-    // 返回按 ts 升序（clear→按序），消费后删除 spool
-    kept.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-    for (filename, sid, _, event) in kept {
-        let _ = fs::remove_file(events_dir.join(filename));
-        out.entry(sid).or_default().push(event);
+    false
+}
+
+/// **测试/兼容入口**：读取并立即删除全部 clear spool，返回 TTL 内的事件序列。
+///
+/// 生产路径**不得**使用本函数（它会在落库之前删文件）；生产消费方用
+/// [`read_clear_spool_groups`] + 落库结果 + [`delete_clear_spool_files`]。
+#[cfg(test)]
+pub(crate) fn consume_clear_events_from(
+    events_dir: &std::path::Path,
+) -> HashMap<String, Vec<HookEvent>> {
+    let groups = read_clear_spool_groups(events_dir);
+    let mut out: HashMap<String, Vec<HookEvent>> = HashMap::new();
+    for group in groups {
+        if !group.events.is_empty() {
+            out.insert(group.session_id.clone(), group.events);
+        }
+        delete_clear_spool_files(&group.files);
     }
     out
 }
 
 /// Hook 事件数据
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct HookEvent {
     pub event: String,
     pub ts: i64,
@@ -3702,7 +3787,10 @@ mod helper_event_roundtrip_tests {
 /// B4 收口：clear spool 消费（保留 Clear 事件，同间隔 clear→mark 按序）
 #[cfg(test)]
 mod clear_spool_consumption_tests {
-    use super::{consume_clear_events_from, read_hook_events_from};
+    use super::{
+        consume_clear_events_from, delete_clear_spool_files, has_pending_clear_for,
+        read_clear_spool_groups, read_hook_events_from,
+    };
     use crate::monitor::hook_listener::{event_body, parse_hook_stdin, write_event_file};
 
     fn write_spool(dir: &std::path::Path, sid: &str, event: &str, ts: i64) {
@@ -3768,16 +3856,17 @@ mod clear_spool_consumption_tests {
         assert!(spools.is_empty(), "TTL 超龄 + 已消费 spool 均被删除");
     }
 
-    /// 单会话上限：同会话高频 Clear 超过上限只保留最新 N，其余裁剪删除
+    /// 单会话上限：同会话高频 Clear 超过上限只保留**最新** N 条。
+    /// 用不同时间戳（取未来秒，仍落在 TTL 窗内）证明保留的是最新而非任意 N 条。
     #[test]
-    fn clear_spool_per_session_cap_keeps_newest() {
+    fn clear_spool_per_session_cap_keeps_newest_by_timestamp() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let now = chrono::Utc::now().timestamp();
         let n = crate::monitor::hook_listener::CLEAR_SPOOL_MAX_PER_SESSION + 10;
-        // 全部落在 30s TTL 窗内（ts 相同，靠 seq 后缀区分文件唯一性）
-        for _ in 0..n {
-            write_spool(dir, "s-cap", "Stop", now);
+        // ts 递增（未来秒：now - ts < 0 < 30，全部视为新鲜）
+        for i in 0..n {
+            write_spool(dir, "s-cap", "Stop", now + i as i64);
         }
         let clears = consume_clear_events_from(dir);
         let v = clears.get("s-cap").expect("spool 被消费");
@@ -3786,7 +3875,15 @@ mod clear_spool_consumption_tests {
             crate::monitor::hook_listener::CLEAR_SPOOL_MAX_PER_SESSION,
             "超上限只保留最新 N 条"
         );
-        assert!(v.iter().all(|e| e.ts == now), "保留的均为窗内事件");
+        // 保留的必须是 ts 最大的 N 条（最后一条 = 最大 ts）
+        let first_kept =
+            now + (n - crate::monitor::hook_listener::CLEAR_SPOOL_MAX_PER_SESSION) as i64;
+        assert_eq!(v.first().map(|e| e.ts), Some(first_kept), "裁掉的是更旧的");
+        assert_eq!(v.last().map(|e| e.ts), Some(now + n as i64 - 1));
+        assert!(
+            v.windows(2).all(|w| w[0].ts < w[1].ts),
+            "返回序列按 ts 升序"
+        );
     }
 
     /// 伪造防御：正文 session_id 与文件名 sid 不符的 spool 不被消费（错配跳过）
@@ -3803,6 +3900,171 @@ mod clear_spool_consumption_tests {
         std::fs::write(dir.join(&fname), body).unwrap();
         let clears = consume_clear_events_from(dir);
         assert!(clears.is_empty(), "错配 spool 不被消费");
+    }
+
+    fn spool_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// hook 目录精确断言：Clear+Mark 后目录只应有主事件文件 + 两个 clear spool，
+    /// 不得残留任何 `*.tmp`（helper 原子写中间态）。
+    #[test]
+    fn clear_and_mark_directory_has_exactly_main_file_and_spools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = chrono::Utc::now().timestamp();
+        write_spool(dir, "s-exact", "PostToolUse", now - 2);
+        write_spool(dir, "s-exact", "Stop", now - 1);
+        let mark = parse_hook_stdin(
+            r#"{"session_id":"s-exact","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"q","header":"h","options":[{"label":"a"}]}]}}"#,
+        )
+        .unwrap();
+        write_event_file(dir, &mark, now).unwrap();
+
+        let names = spool_names(dir);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "s-exact.json")
+                .count(),
+            1,
+            "主事件文件恰一个: {names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.starts_with("s-exact.clear.") && n.ends_with(".json"))
+                .count(),
+            2,
+            "两个 Clear 各一 spool: {names:?}"
+        );
+        assert_eq!(names.len(), 3, "目录只允许主文件+两 spool: {names:?}");
+        assert!(
+            !names.iter().any(|n| n.ends_with(".tmp")),
+            "不得残留临时文件: {names:?}"
+        );
+    }
+
+    /// 全局上限：跨 SID 超量时只返回最新 N 组，**旧组文件留在磁盘**（不静默删除
+    /// 最后失效证据），下一轮扫描仍可继续处理。
+    #[test]
+    fn clear_spool_global_cap_keeps_newest_groups_without_deleting_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = chrono::Utc::now().timestamp();
+        let cap = crate::monitor::hook_listener::CLEAR_SPOOL_MAX_TOTAL;
+        let total = cap + 3;
+        for i in 0..total {
+            let sid = format!("s-global-{i:04}");
+            write_spool(dir, &sid, "Stop", now + i as i64);
+        }
+        let groups = read_clear_spool_groups(dir);
+        assert_eq!(groups.len(), cap, "本次只处理最新 {cap} 组");
+        assert!(
+            groups.iter().all(|g| g.session_id != "s-global-0000"),
+            "最旧组不得进入本轮处理"
+        );
+        // 最旧组的文件必须还在（不删除失效证据）
+        assert!(
+            std::fs::read_dir(dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("s-global-0000.clear.")),
+            "超全局上限的旧 spool 必须保留"
+        );
+        // 最新组必须在返回集
+        assert!(groups
+            .iter()
+            .any(|g| g.session_id == format!("s-global-{:04}", total - 1)));
+    }
+
+    /// 同秒多条 Clear：按文件名字典序（helper pid+seq 单调）稳定排序，且同 SID
+    /// 只保留最后一条作为 `latest`。
+    #[test]
+    fn clear_spool_same_second_order_is_filename_deterministic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = chrono::Utc::now().timestamp();
+        // 手写同名秒不同 seq 的 spool（write_event_file 内部 seq 单调，但显式构造
+        // 可把「同秒」边界钉死）
+        let body = |event: &str| {
+            event_body(
+                &parse_hook_stdin(&format!(
+                    r#"{{"session_id":"s-same","hook_event_name":"{event}"}}"#
+                ))
+                .unwrap(),
+                now,
+            )
+        };
+        for (seq, event) in ["Stop", "PostToolUse", "Interrupt"].iter().enumerate() {
+            let fname = format!("s-same.clear.{now}.1.{seq}.json");
+            std::fs::write(dir.join(fname), body(event)).unwrap();
+        }
+        let groups = read_clear_spool_groups(dir);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        let names: Vec<&str> = g
+            .events
+            .iter()
+            .map(|e| e.event.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["Stop", "PostToolUse", "Interrupt"],
+            "按文件名 seq 升序"
+        );
+        assert_eq!(g.latest.event, "Interrupt", "latest = 文件名序最后一条");
+        assert!(!g.expired);
+    }
+
+    #[test]
+    fn pending_clear_is_conservative_when_matching_spool_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("s-unreadable.clear.100.1.1.json"),
+            "invalid json",
+        )
+        .unwrap();
+        assert!(has_pending_clear_for(tmp.path(), "s-unreadable"));
+        assert!(!has_pending_clear_for(tmp.path(), "s-other"));
+    }
+
+    /// 非消费式读取：连续读取两次文件仍在；`has_pending_clear_for` 只看该 SID
+    /// 且不删文件（含超 TTL 的残留证据）。
+    #[test]
+    fn clear_spool_read_is_non_consuming_and_pending_check_is_strict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = chrono::Utc::now().timestamp();
+        write_spool(dir, "s-pending", "Stop", now - 31); // 超 TTL 但从未消费
+        write_spool(dir, "s-other", "Stop", now);
+        assert!(has_pending_clear_for(dir, "s-pending"), "超龄残留仍是证据");
+        assert!(has_pending_clear_for(dir, "s-other"));
+        assert!(!has_pending_clear_for(dir, "s-absent"));
+        let first = read_clear_spool_groups(dir);
+        let second = read_clear_spool_groups(dir);
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            spool_names(dir)
+                .iter()
+                .filter(|n| n.contains(".clear."))
+                .count(),
+            2,
+            "读取不得删除文件"
+        );
+        let expired = first.iter().find(|g| g.session_id == "s-pending").unwrap();
+        assert!(expired.expired && expired.events.is_empty());
+        assert_eq!(expired.latest.event, "Stop");
+        // 显式删除后才消失
+        delete_clear_spool_files(&expired.files);
+        assert!(!has_pending_clear_for(dir, "s-pending"));
     }
 }
 

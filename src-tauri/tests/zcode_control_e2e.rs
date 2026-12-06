@@ -609,7 +609,7 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
             sessions,
         }
     });
-    let fresh_session_snapshot = Box::new(move || {
+    let fresh_session_snapshot = Box::new(move |_| {
         let sessions: Vec<Session> = build_sessions(
             &roots_for_fresh,
             &host_for_fresh,

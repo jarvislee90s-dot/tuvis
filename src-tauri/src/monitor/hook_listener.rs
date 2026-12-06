@@ -715,6 +715,16 @@ mod tests {
             .filter(|n| n.contains(&format!(".{CLEAR_SPOOL_SUFFIX}.")))
             .collect();
         assert_eq!(spools.len(), 2, "两次 Stop 落两个独立 spool: {residue:?}");
+        assert_eq!(residue.len(), 3, "只允许主文件和两条 spool: {residue:?}");
+        for ts in [1_789_171_200, second_ts] {
+            assert_eq!(
+                spools
+                    .iter()
+                    .filter(|name| name.starts_with(&format!("01a08083-5ca0.clear.{ts}.")))
+                    .count(),
+                1
+            );
+        }
         assert!(
             residue.iter().all(|n| !n.ends_with(".tmp")),
             "原子写临时文件零残留: {residue:?}"
