@@ -762,105 +762,111 @@ export default function QuestionCard({
     },
     [session.id]
   );
+  const requestGeneration = useRef(0);
+  const acceptQuestion = useCallback(
+    (v: QuestionInfoView, epochAtFetch: number) => {
+      updateConfirmedAvailability(v);
+      const identity = batchIdentityRef.current;
+      const anchor = v.questionnaireAnchor?.trim() ?? "";
+      const sameSession =
+        batchSessionRef.current === session.id && identity?.sessionId === session.id;
+      const fingerprint = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
+      // 只有有效的新锚点才能取代旧卷；不可信载荷不碰草稿或在途子卡。
+      if (
+        sameSession &&
+        (!v.available ||
+          !fingerprint ||
+          !anchor ||
+          (anchor === identity.anchor && fingerprint !== identity.fingerprint) ||
+          (anchor === identity.anchor && v.screenProbeAvailable !== true))
+      ) {
+        setBatchStale(true);
+        if (v.screenProbeAvailable === false) {
+          setInfo((previous) =>
+            previous ? { ...previous, screenProbeAvailable: false } : previous
+          );
+        }
+        return;
+      }
+      setBatchStale(false);
+      // **问题内容变化才重置终态/勾选态**（F2-1，2026-09-21 复评）：
+      // 同一会话内可连续多次提问（实测 rollout-2026-09-21T13-44-08：单会话连续
+      // 8 次 request_user_input，两两之间无 task_complete），而 key 是
+      // `question-${session.id}` → **不重挂** → `sent=true` 会残留到下一题，
+      // 用户看到一张写着「已发送按键」且无按钮的**伪终态**卡。
+      // 为什么不用「无条件清」：投递成功（key_sent）到状态回落之间有短暂窗口，
+      // 期间 `sent` 必须保留以**防连投**（同一次问答内重复按键会二次投递终端）。
+      // 故判据取「内容变了才是新问题」——指纹 = 题目结构摘要（题干 + 选项标签
+      // + 多选标记），对同一问题的重复拉取稳定不变。
+      //
+      // 边界：**不可用载荷不参与判据**（`available=false` → 指纹视为空串）——
+      // 「拉不到题」与「换了题」是两回事：opencode 的 pending 拍 input 未就绪
+      // （F2-3）就会短暂 available=false，若让它算「内容变化」，会把刚投递的
+      // sent 清掉 → 按钮复活 → 防连投语义被削弱。
+      const fp = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
+      // 只在「两次都是可用载荷且内容不同」时重置（空串一律不触发重置）
+      if (
+        lastFingerprint.current !== null &&
+        lastFingerprint.current !== "" &&
+        fp !== "" &&
+        lastFingerprint.current !== fp
+      ) {
+        setSent(false);
+        setChecked(new Set());
+        // 新问题的输入框清空（旧答案不该跟着新题走）；按题草稿表同批作废
+        // （题集换代后旧题号不再有意义——C09）
+        setFreeText("");
+        codexDraftsRef.current = {};
+        lastScreenIdxRef.current = null;
+        setMqSelected({});
+        setMqFreeText({});
+        setVerified(null);
+        setAbortedStage(null);
+        setMqIndex(0);
+        setMqChecked({});
+      }
+      if (fp !== "") lastFingerprint.current = fp;
+      const tool = session.agentType ?? session.tool_id ?? v.toolId ?? v.tool_id;
+      batchSessionRef.current =
+        v.available &&
+        v.questions.length > 1 &&
+        v.answerable !== false &&
+        v.screenProbeAvailable === true &&
+        !!v.questionnaireAnchor?.trim() &&
+        (tool === "opencode" || tool === "claude" || tool === "kimi")
+          ? session.id
+          : v.screenProbeAvailable === false && batchSessionRef.current === session.id
+            ? session.id
+            : null;
+      if (batchSessionRef.current === session.id && anchor) {
+        batchIdentityRef.current = { sessionId: session.id, anchor, fingerprint: fp };
+      }
+      setInfo(v);
+      // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
+      // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
+      // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
+      // **2026-10-07 归一到 applyScreenSync**：此前这里是旧内联逻辑，review 分支
+      // 只切确认卡不落 summary → 刷新后摘要丢失、四题全显「未作答」（后端已解析
+      // 回传，前端没收货）；归一后 Review 摘要经同一条入口落 confirmSummary。
+      if (v.available && v.screen && interactionEpoch.current === epochAtFetch) {
+        applyScreenSync(v);
+      }
+      setReady(true);
+    },
+    [session.id, session.agentType, session.tool_id, applyScreenSync, updateConfirmedAvailability]
+  );
   useEffect(() => {
     let alive = true;
+    const generation = ++requestGeneration.current;
     if (batchSessionRef.current !== session.id) setReady(false);
-    // 重拉时清掉上一轮的错误文案（陈旧「没有待回答的问题」会误导新一轮）
     setError(null);
     const epochAtFetch = interactionEpoch.current;
     fetchSessionQuestion(session.id)
       .then((v) => {
-        if (!alive) return;
-        updateConfirmedAvailability(v);
-        const identity = batchIdentityRef.current;
-        const anchor = v.questionnaireAnchor?.trim() ?? "";
-        const sameSession =
-          batchSessionRef.current === session.id && identity?.sessionId === session.id;
-        const fingerprint = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
-        // 只有有效的新锚点才能取代旧卷；不可信载荷不碰草稿或在途子卡。
-        if (
-          sameSession &&
-          (!v.available ||
-            !fingerprint ||
-            !anchor ||
-            (anchor === identity.anchor && fingerprint !== identity.fingerprint) ||
-            (anchor === identity.anchor && v.screenProbeAvailable !== true))
-        ) {
-          setBatchStale(true);
-          if (v.screenProbeAvailable === false) {
-            setInfo((previous) =>
-              previous ? { ...previous, screenProbeAvailable: false } : previous
-            );
-          }
-          return;
-        }
-        setBatchStale(false);
-        // **问题内容变化才重置终态/勾选态**（F2-1，2026-09-21 复评）：
-        // 同一会话内可连续多次提问（实测 rollout-2026-09-21T13-44-08：单会话连续
-        // 8 次 request_user_input，两两之间无 task_complete），而 key 是
-        // `question-${session.id}` → **不重挂** → `sent=true` 会残留到下一题，
-        // 用户看到一张写着「已发送按键」且无按钮的**伪终态**卡。
-        // 为什么不用「无条件清」：投递成功（key_sent）到状态回落之间有短暂窗口，
-        // 期间 `sent` 必须保留以**防连投**（同一次问答内重复按键会二次投递终端）。
-        // 故判据取「内容变了才是新问题」——指纹 = 题目结构摘要（题干 + 选项标签
-        // + 多选标记），对同一问题的重复拉取稳定不变。
-        //
-        // 边界：**不可用载荷不参与判据**（`available=false` → 指纹视为空串）——
-        // 「拉不到题」与「换了题」是两回事：opencode 的 pending 拍 input 未就绪
-        // （F2-3）就会短暂 available=false，若让它算「内容变化」，会把刚投递的
-        // sent 清掉 → 按钮复活 → 防连投语义被削弱。
-        const fp = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
-        // 只在「两次都是可用载荷且内容不同」时重置（空串一律不触发重置）
-        if (
-          lastFingerprint.current !== null &&
-          lastFingerprint.current !== "" &&
-          fp !== "" &&
-          lastFingerprint.current !== fp
-        ) {
-          setSent(false);
-          setChecked(new Set());
-          // 新问题的输入框清空（旧答案不该跟着新题走）；按题草稿表同批作废
-          // （题集换代后旧题号不再有意义——C09）
-          setFreeText("");
-          codexDraftsRef.current = {};
-          lastScreenIdxRef.current = null;
-          setMqSelected({});
-          setMqFreeText({});
-          setVerified(null);
-          setAbortedStage(null);
-          setMqIndex(0);
-          setMqChecked({});
-        }
-        if (fp !== "") lastFingerprint.current = fp;
-        const tool = session.agentType ?? session.tool_id ?? v.toolId ?? v.tool_id;
-        batchSessionRef.current =
-          v.available &&
-          v.questions.length > 1 &&
-          v.answerable !== false &&
-          v.screenProbeAvailable === true &&
-          !!v.questionnaireAnchor?.trim() &&
-          (tool === "opencode" || tool === "claude" || tool === "kimi")
-            ? session.id
-            : v.screenProbeAvailable === false && batchSessionRef.current === session.id
-              ? session.id
-              : null;
-        if (batchSessionRef.current === session.id && anchor) {
-          batchIdentityRef.current = { sessionId: session.id, anchor, fingerprint: fp };
-        }
-        setInfo(v);
-        // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
-        // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
-        // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
-        // **2026-10-07 归一到 applyScreenSync**：此前这里是旧内联逻辑，review 分支
-        // 只切确认卡不落 summary → 刷新后摘要丢失、四题全显「未作答」（后端已解析
-        // 回传，前端没收货）；归一后 Review 摘要经同一条入口落 confirmSummary。
-        if (v.available && v.screen && interactionEpoch.current === epochAtFetch) {
-          applyScreenSync(v);
-        }
-        setReady(true);
+        if (alive && generation === requestGeneration.current) acceptQuestion(v, epochAtFetch);
       })
       .catch(() => {
-        if (alive) {
+        if (alive && generation === requestGeneration.current) {
           setConfirmedAvailability({ sessionId: session.id, available: false });
           if (batchSessionRef.current === session.id) setBatchStale(true);
           else setReady(false);
@@ -869,31 +875,23 @@ export default function QuestionCard({
     return () => {
       alive = false;
     };
-  }, [
-    session.id,
-    session.agentType,
-    session.tool_id,
-    status,
-    reloadTick,
-    applyScreenSync,
-    updateConfirmedAvailability,
-  ]);
+  }, [session.id, status, reloadTick, acceptQuestion]);
 
   /** 动作后重拉 GET 并应用屏读同步（2026-10-10「每次操作后都读一次屏」）：freeText
    *  提交/清空、advance 翻页、freeText 中止四条路径共用——noteText/题号随新屏回来，
    *  卡面与输入框跟随终端真值。epoch 防旧回执覆盖新交互（评审 I4 同源）。 */
   const repullAndSync = useCallback(
     (epoch: number) => {
+      const generation = ++requestGeneration.current;
       void fetchSessionQuestion(session.id)
         .then((v2) => {
-          if (interactionEpoch.current !== epoch) return;
-          updateConfirmedAvailability(v2);
-          setInfo(v2);
-          applyScreenSync(v2);
+          if (generation !== requestGeneration.current || interactionEpoch.current !== epoch)
+            return;
+          acceptQuestion(v2, epoch);
         })
         .catch(() => {});
     },
-    [session.id, applyScreenSync, updateConfirmedAvailability]
+    [session.id, acceptQuestion]
   );
 
   const handleAnswer = useCallback(

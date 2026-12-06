@@ -358,6 +358,81 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     return fetchMock;
   }
 
+  it("旧逐题 GET 晚于整卷刷新时不丢草稿和在途回执", async () => {
+    let getCount = 0;
+    let resolveOld!: (response: Response) => void;
+    let resolveBatch!: (response: Response) => void;
+    const oldGet = new Promise<Response>((resolve) => {
+      resolveOld = resolve;
+    });
+    const batchPost = new Promise<Response>((resolve) => {
+      resolveBatch = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes("submit-batch")) return batchPost;
+        if (init?.method === "POST")
+          return Promise.resolve(
+            new Response(JSON.stringify({ status: "key_sent", advanced: true }))
+          );
+        getCount++;
+        if (getCount === 1)
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...batchInfo("claude"),
+                questionnaireAnchor: undefined,
+                screenProbeAvailable: undefined,
+              })
+            )
+          );
+        if (getCount === 2) return oldGet;
+        return Promise.resolve(new Response(JSON.stringify(batchInfo("claude"))));
+      })
+    );
+    const session = { id: "late-old", agentType: "claude", status: "a" };
+    const availability = vi.fn();
+    const { rerender } = render(
+      <QuestionCard session={session} onAvailabilityChange={availability} />
+    );
+    fireEvent.click(await screen.findByTestId("question-multi-advance"));
+    await flushAsync();
+    rerender(
+      <QuestionCard session={{ ...session, status: "b" }} onAvailabilityChange={availability} />
+    );
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await act(async () =>
+      resolveOld(new Response(JSON.stringify({ available: false, questions: [] })))
+    );
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(availability).toHaveBeenLastCalledWith(true);
+    await act(async () =>
+      resolveBatch(
+        new Response(
+          JSON.stringify({
+            status: "stopped",
+            completedCount: 1,
+            totalCount: 2,
+            stoppedAtIndex: 1,
+            reasonCode: "selection_unverified",
+            screen: { heading: "在途回执" },
+          })
+        )
+      )
+    );
+    expect(screen.getByTestId("question-batch-stopped").textContent).toContain("在途回执");
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+  });
+
   it.each(["opencode", "claude", "kimi"])(
     "B4.1 %s 本地填写期间零请求，提交一次整卷",
     async (toolId) => {
