@@ -4773,11 +4773,11 @@ mod tests {
         };
         let fake = FakeInjector::ok();
         let mut st = state_with(
-            vec![sess("s-winrec", SessionStatus::Waiting, 255)],
+            vec![sess_kimi("s-winrec", SessionStatus::Waiting, 255)],
             fake.clone(),
         );
         st.confirm_source = Box::new(|_, _, _| Err("CONTENT_READ_FAILED: 读失败".to_string()));
-        let s = sess("s-winrec", SessionStatus::Waiting, 255);
+        let s = sess_kimi("s-winrec", SessionStatus::Waiting, 255);
         let baseline = ConfirmBaseline {
             available: true,
             last_user_ts: Some(0),
@@ -5033,6 +5033,58 @@ mod tests {
         });
         st.store.with(|c| enq(c, "s-trunc", "new body"));
         let result = flush_one_with(&st, "s-trunc", false, Some(1));
+        assert!(
+            matches!(
+                result,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_then_unique_never_restores_confirmation_or_floor() {
+        let mut st = state_with(
+            vec![sess("s-ambiguous-then-unique", SessionStatus::Waiting, 260)],
+            FakeInjector::ok(),
+        );
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source_reads = reads.clone();
+        st.confirm_source = Box::new(move |_, _, _| {
+            let count = source_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let message = |content: &str, ts| crate::remote::content::SessionMessage {
+                seq: 0,
+                role: "user".into(),
+                kind: "user".into(),
+                content: content.into(),
+                ts: Some(ts),
+                tool_name: None,
+                tool_args: None,
+                collapsed: false,
+            };
+            let messages = if count == 0 {
+                vec![message("old", 100)]
+            } else if count == 1 {
+                vec![message("new body", 200), message("new body", 300)]
+            } else {
+                vec![message("new body", 300)]
+            };
+            Ok(crate::remote::content::MessagesPage {
+                messages,
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.store
+            .with(|c| enq(c, "s-ambiguous-then-unique", "new body"));
+        let result = flush_one_with(&st, "s-ambiguous-then-unique", false, Some(510));
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "必须读到歧义页与后续单条页"
+        );
         assert!(
             matches!(
                 result,

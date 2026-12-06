@@ -818,7 +818,11 @@ fn baseline_evidence(
                 CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
                 ConfirmEvidence::Unknown
             } else {
-                confirm_evidence(&pg, baseline, submitted_body)
+                let evidence = confirm_evidence(&pg, baseline, submitted_body);
+                if evidence == ConfirmEvidence::Unknown {
+                    CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
+                }
+                evidence
             }
         }
         Ok(_) => ConfirmEvidence::Unknown,
