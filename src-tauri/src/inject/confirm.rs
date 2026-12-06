@@ -173,7 +173,7 @@ pub enum ConfirmEvidence {
 /// 签名开关现值（只作回执附加信息；确认全等以 `confirm_body` 为准）。
 fn signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
     st.store
-        .with(|conn| super::normalize::message_signature_enabled_conn(conn))
+        .with(super::normalize::message_signature_enabled_conn)
 }
 
 /// 在注入动作之前捕获确认基线：走**严格确认源**（`RemoteState.confirm_source`），

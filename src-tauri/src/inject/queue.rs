@@ -1477,7 +1477,7 @@ pub(crate) fn try_flush_token(
 /// 签名开关现值（仅回执附加信息；确认全等以 confirm_body 为准）。
 fn confirm_signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
     st.store
-        .with(|conn| crate::inject::normalize::message_signature_enabled_conn(conn))
+        .with(crate::inject::normalize::message_signature_enabled_conn)
 }
 
 pub(crate) fn try_flush_with(
