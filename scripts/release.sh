@@ -19,6 +19,16 @@ pnpm tauri build
 DMG_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/dmg/Tuvis_${VERSION}_aarch64.dmg"
 APP_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/macos/Tuvis.app"
 TAR_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/macos/Tuvis.app.tar.gz"
+HELPER_BIN="$APP_SRC/Contents/MacOS/tuvis-hook-listener"
+
+# B2.2 发包阻断项：macOS 正式包必须随包分发 tuvis-hook-listener（Claude Hook
+# 直启 helper，保留 AskUserQuestion 富载荷）。缺失即非零退出——不许静默出包。
+if [ ! -x "$HELPER_BIN" ]; then
+  echo "❌ package blocked: $HELPER_BIN missing or not executable" >&2
+  echo "   expected via src-tauri/tauri.conf.json bundle.externalBin + scripts/prepare-hook-helper.mjs" >&2
+  exit 1
+fi
+echo "✅ hook helper bundled: Contents/MacOS/tuvis-hook-listener"
 
 RELEASE_DIR="$PROJECT_DIR/release"
 mkdir -p "$RELEASE_DIR"

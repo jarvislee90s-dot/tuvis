@@ -1,0 +1,13 @@
+# tauri.conf.json 的 bundle.externalBin 是**打包期**配置：tauri-build 的 build.rs
+# 会在任何 cargo 构建（cargo test / check / clippy / dev）时要求
+# `target/release/tuvis-hook-listener-<target-triple>` 已存在，否则 build script
+# 直接报 “resource path ... doesn't exist”。
+#
+# 正式打包由 tauri CLI 注入 TAURI_CONFIG（含平台/--config 合并结果），cargo 的
+# `[env]` 默认**不覆盖已存在的环境变量**，故 tauri build 仍读到真实 externalBin
+# 并随包分发 helper；裸 cargo 命令（CI backend job、fresh checkout 的 cargo test、
+# ci-backend-local.sh）则在 build script 侧看到空 externalBin，不会被尚未暂存的
+# 打包产物卡红。helper 的打包暂存由 scripts/prepare-hook-helper.mjs 在
+# beforeBuildCommand 完成。
+[env]
+TAURI_CONFIG = { value = "{\"bundle\":{\"externalBin\":[]}}", force = false }

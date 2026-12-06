@@ -5,9 +5,9 @@
   "version": "0.6.7",
   "identifier": "com.jarvis.tuvis",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "node scripts/prepare-hook-helper.mjs && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && pnpm build:mobile",
+    "beforeBuildCommand": "pnpm build && pnpm build:mobile && node scripts/prepare-hook-helper.mjs",
     "frontendDist": "../dist"
   },
   "plugins": {
@@ -54,6 +54,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["target/release/tuvis-hook-listener"],
     "createUpdaterArtifacts": true,
     "windows": {
       "nsis": {

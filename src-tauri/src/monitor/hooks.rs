@@ -270,8 +270,11 @@ fn hook_command_spec_for(
 
 /// 规格构造纯决策（`windows_semantics` 由生产入口传 `cfg!(windows)`，测试双平台
 /// 语义均可显式驱动）：
-/// - **claude + Windows + helper**：`command` 直启 helper（powershell 包装下正斜杠
-///   安全，helper_command_for）；helper 缺席回落 bash 形态（零回归）
+/// - **claude + helper（跨平台）**：`command` 直启 helper（正斜杠归一 +
+///   含空格引号，helper_command_for）。macOS 同走此形态（B2.1）：bash 兜底脚本
+///   丢弃 `tool_name` / `tool_input` 富字段，`AskUserQuestion` 会被误判成裸审批；
+///   helper 直启完整保留问答载荷。helper 缺席仍回落 bash 形态（开发态/异常缺包
+///   的最低状态上报兜底，零回归）
 /// - **codex + Windows + helper**：`command` 恒为 bash 形态（非 Windows 落地用，
 ///   unix 行为不变）；Windows 由官方 `commandWindows` 直启 helper
 /// - **kimi + helper**（T2）：`command` 直启 helper（config.toml `[[hooks]]` 无
@@ -291,7 +294,9 @@ fn hook_command_spec_for_impl(
     let bash_form = hook_command_for(script_path);
     let helper_str = helper_path.map(|p| p.to_string_lossy().to_string());
     match (tool_id, windows_semantics, helper_path) {
-        ("claude", true, Some(h)) => HookCommandSpec {
+        // claude：helper 在场即直启（macOS 亦同，B2.1）；windows_semantics 不再
+        // 参与决策，仅 codex 的 Windows 覆盖字段分支仍需要它
+        ("claude", _, Some(h)) => HookCommandSpec {
             command: helper_command_for(h),
             command_windows: None,
             helper_path: helper_str,
@@ -2933,6 +2938,31 @@ fn deployed_helper_writes_question_channel_payload() {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{helper_command_for, hook_command_for, hook_command_spec_for_impl};
+    use std::path::Path;
+
+    #[test]
+    fn claude_unix_uses_helper_when_present_and_falls_back_to_bash_when_absent() {
+        let script = Path::new("/Users/u/.tuvis/hooks/status-hook.sh");
+        let helper = Path::new("/Users/u/.tuvis/bin/tuvis-hook-listener");
+
+        let with_helper = hook_command_spec_for_impl("claude", script, Some(helper), false);
+        assert_eq!(with_helper.command, helper_command_for(helper));
+        assert_eq!(with_helper.command_windows, None);
+        assert!(with_helper.helper_path.is_some());
+
+        let without_helper = hook_command_spec_for_impl("claude", script, None, false);
+        assert_eq!(without_helper.command, hook_command_for(script));
+        assert_eq!(without_helper.helper_path, None);
+
+        let codex_unix = hook_command_spec_for_impl("codex", script, Some(helper), false);
+        assert_eq!(codex_unix.command, hook_command_for(script));
+        assert_eq!(codex_unix.command_windows, None);
+    }
+}
+
 /// T1 命令规格纯决策（windows_semantics 显式驱动，双平台语义任意平台可测）
 #[cfg(test)]
 mod helper_command_spec_tests {
@@ -3002,16 +3032,13 @@ mod helper_command_spec_tests {
 
     #[test]
     fn unix_semantics_keep_bash_form_without_windows_field() {
-        // windows_semantics=false：两工具 command 都回到 hook_command_for 产物
-        // （平台原生的 bash 形态——本断言以同一函数为期望，不拼平台路径），
-        // 且不得携带 commandWindows / helper 标记（unix 行为与 T1 前完全一致）
-        for tool in ["claude", "codex"] {
-            let spec = hook_command_spec_for_impl(
-                tool,
-                std::path::Path::new(SCRIPT),
-                Some(std::path::Path::new(HELPER)),
-                false,
-            );
+        // Claude 无 helper 时回退 bash；Codex 即使有 helper 也保持 bash。
+        for (tool, helper) in [
+            ("claude", None),
+            ("codex", Some(std::path::Path::new(HELPER))),
+        ] {
+            let spec =
+                hook_command_spec_for_impl(tool, std::path::Path::new(SCRIPT), helper, false);
             assert_eq!(
                 spec.command,
                 super::hook_command_for(std::path::Path::new(SCRIPT)),
@@ -3315,6 +3342,18 @@ mod helper_install_tests {
             std::fs::read(dst.path().join("tuvis-hook-listener.exe")).unwrap(),
             b"exe"
         );
+        // 2026-12-06 B2.2 发包链回归锁：helper 落盘必须带可执行位，否则 hook
+        // 直启会 EACCES（externalBin 随包的 helper 依赖本安装管道补 0755）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+            assert_ne!(
+                mode & 0o111,
+                0,
+                "安装后的 helper 必须可执行（实际 mode={mode:o}）"
+            );
+        }
     }
 
     /// **已有安装副本回退**（2026-10-03 事故修复回归锁）：源目录无候选 + dst 已有

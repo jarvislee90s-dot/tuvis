@@ -18,7 +18,7 @@
     "tauri:dev": "node scripts/dev-preflight.mjs && tauri dev --features hook-listener",
     "tauri:build": "tauri build --bundles nsis --features marker-helper",
     "release": "bash scripts/release.sh",
-    "release:macos": "tauri build --bundles dmg && bash scripts/release.sh",
+    "release:macos": "tauri build --bundles dmg --features hook-listener && bash scripts/release.sh",
     "format": "prettier --write \"src/**/*.{ts,tsx,css,json}\" \"tests/**/*.{ts,tsx}\" \"scripts/*.mjs\" \"scripts/zcode-bridge-probe/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css,json}\" \"tests/**/*.{ts,tsx}\" \"scripts/*.mjs\" \"scripts/zcode-bridge-probe/**/*.ts\"",
     "lint": "eslint \"src/**/*.{ts,tsx}\" \"tests/**/*.{ts,tsx}\" \"scripts/*.mjs\" \"scripts/zcode-bridge-probe/**/*.ts\" vite.config.ts vite.config.mobile.ts vite.config.gallery.ts",
