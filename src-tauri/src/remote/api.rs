@@ -2213,14 +2213,14 @@ pub async fn session_send(
             // 消息已被 TUI 收进内部队列（已投递未确认）——不冒充 delivered（未确认
             // 落盘）也不冒充 failed（防重警示会诱导重试 = 双发）；行已 mark_sent
             // 消费退出 pending（settle 落账 result=unconfirmed），队列无残留
-            crate::inject::queue::FlushOutcome::Submitted if !owns_result => {
+            crate::inject::queue::FlushOutcome::Submitted { .. } if !owns_result => {
                 log::info!(
                     "session-send：本次尝试的是更早的队首（item={:?}），新条目 {item_id} 正常排队（该次已投递未确认）",
                     dispatch.attempted_item_id
                 );
                 queued_receipt(&st, &sid, item_id)
             }
-            crate::inject::queue::FlushOutcome::Submitted => {
+            crate::inject::queue::FlushOutcome::Submitted { confirm_floor_ts } => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -2231,7 +2231,13 @@ pub async fn session_send(
                     audit_action_for(&req.text, "send"),
                     "unconfirmed",
                 );
-                json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
+                json_no_store(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "submitted",
+                        "confirmFloorTs": confirm_floor_ts,
+                    }),
+                )
             }
             // **R01 修复轮 6（Important 2）：正文已写出但 sent_at 落账失败也必须带
             // itemId 回执。**
@@ -2958,9 +2964,13 @@ pub async fn session_queue_jump(
         }
         // D7/T3：Submitted 仅直发确认分诊产出（插队以占用排空定论，本臂实际不可达，
         // 为穷尽性保留）——防御性回中性 submitted，不冒充 delivered 也不冒充 failed
-        crate::inject::queue::FlushOutcome::Submitted => {
-            json_no_store(StatusCode::OK, serde_json::json!({ "status": "submitted" }))
-        }
+        crate::inject::queue::FlushOutcome::Submitted { confirm_floor_ts } => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "submitted",
+                "confirmFloorTs": confirm_floor_ts,
+            }),
+        ),
         // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：
         // 运行中无 steer / 无停止判据 / 未确认打断 / Esc 失败 / 等停超时 / 停后
         // 快照不健康 / 目标变化 —— 正文**未注入**，settle 已把行置 held。回执必须

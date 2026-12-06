@@ -1247,8 +1247,11 @@ pub enum FlushOutcome {
     /// 收进内部队列 = **已投递未确认**（中性非失败）——mark_sent 消费（行退出
     /// pending：消息已在 TUI 手里，flush 循环重投即双发）+ 审计
     /// （action=flush, result=unconfirmed，与确认送达 ok / 确认失败 failed:e 三分，
-    /// 不冒充成功也不冒充失败）。**不提供重试**（TUI 那份无法撤回，重试 = 双发）
-    Submitted,
+    /// 不冒充成功也不冒充失败）。**不提供重试**（TUI 那份无法撤回，重试 = 双发）。
+    /// `confirm_floor_ts`（B2.3 修复轮 3）：发送前基线的最大 user ts——随 HTTP
+    /// `Submitted` 回执透出（`confirmFloorTs`），前端晚到对账以它为发送边界；
+    /// `None` = 无边界（非直发路径或基线不可用），前端不得自动清稿。
+    Submitted { confirm_floor_ts: Option<i64> },
     /// 注入失败或 A1 确认失败（滞留 + 补回车失败 / 补回车后 3s 仍未见戳——真失败，
     /// D7/T3 后「非滞留」不再归本态）：mark_failed + 审计（action=fail,
     /// result=failed:e）——防重警示文案保留，重试由用户判断
@@ -1980,7 +1983,9 @@ pub(crate) fn try_flush_with(
                     && is_running(&session.status)
                     && matches!(seq, crate::inject::mode::JumpSequence::QueueOnly)
                 {
-                    super::confirm::DirectReceipt::Submitted
+                    super::confirm::DirectReceipt::Submitted {
+                        confirm_floor_ts: None,
+                    }
                 } else if jump {
                     match super::confirm::await_jump_receipt(st, &session, &item.content) {
                         Ok(()) => match turn_stop {
@@ -1994,7 +1999,9 @@ pub(crate) fn try_flush_with(
                             // 路径漏接硬门，也绝不冒充 Sent（如实落「已投递未确认」）
                             crate::inject::confirm::TurnStopWait::StillRunning
                             | crate::inject::confirm::TurnStopWait::Unverifiable => {
-                                super::confirm::DirectReceipt::Submitted
+                                super::confirm::DirectReceipt::Submitted {
+                                    confirm_floor_ts: None,
+                                }
                             }
                         },
                         Err(e) => super::confirm::DirectReceipt::Failed(e),
@@ -2029,7 +2036,9 @@ pub(crate) fn try_flush_with(
     } else {
         match receipt {
             super::confirm::DirectReceipt::Confirmed => FlushOutcome::Sent,
-            super::confirm::DirectReceipt::Submitted => FlushOutcome::Submitted,
+            super::confirm::DirectReceipt::Submitted { confirm_floor_ts } => {
+                FlushOutcome::Submitted { confirm_floor_ts }
+            }
             super::confirm::DirectReceipt::Failed(e) => FlushOutcome::Failed(e),
         }
     };
@@ -2702,7 +2711,7 @@ pub(crate) fn settle(
                 Err(err_msg)
             }
         },
-        FlushOutcome::Submitted => {
+        FlushOutcome::Submitted { .. } => {
             // D7/T3：注入 Ok + 戳未中 + 屏读无滞留草稿 = 消息已被 TUI 收进内部
             // 队列（已投递未确认）。行必须消费退出 pending——消息已在 TUI 手里，
             // flush 循环再投即双发（TUI 那份无法撤回），故 mark_sent；但不得冒充
@@ -3267,7 +3276,7 @@ pub(crate) fn reconcile_once(state: &std::sync::Arc<crate::remote::server::Remot
             // 非失败静默；Deferred/Suspended：不消费不落账——静默；
             // NotDelivered（E1① 撤回防护中止）：settle 已按 aborted 落账——静默
             //（常规路径 jump=false 本不产出本态，穷尽性防御臂）
-            FlushOutcome::Submitted | FlushOutcome::Deferred | FlushOutcome::Suspended => {}
+            FlushOutcome::Submitted { .. } | FlushOutcome::Deferred | FlushOutcome::Suspended => {}
             // F03 Held 仅显式插队路径产出；自动对账穷尽性防御臂——不消费不重试
             FlushOutcome::Held(reason) => {
                 log::debug!("对账保留待发（会话 {sid}，原因 {reason}）")
@@ -3471,7 +3480,7 @@ async fn consume_event_batch(
         .await
         {
             Ok(FlushOutcome::Sent) => log::debug!("flush 已投递（会话 {sid}）"),
-            Ok(FlushOutcome::Submitted) => log::debug!(
+            Ok(FlushOutcome::Submitted { .. }) => log::debug!(
                 "flush 已投递未确认（会话 {sid}，消息在 TUI 内部队列，agent 空闲后处理）"
             ),
             Ok(FlushOutcome::Failed(e)) => {
@@ -4693,7 +4702,10 @@ mod tests {
         let s = sess("s-cf", SessionStatus::Waiting, 21);
         let outcome = super::super::confirm::await_direct_receipt(&st, &s, "直发确认消息", 60);
         assert!(
-            matches!(outcome, super::super::confirm::DirectReceipt::Submitted),
+            matches!(
+                outcome,
+                super::super::confirm::DirectReceipt::Submitted { .. }
+            ),
             "无新增 user 证据 → 中性 Submitted（跨平台）：{outcome:?}"
         );
     }
@@ -4712,7 +4724,10 @@ mod tests {
         let s = sess_kimi("s-cf2", SessionStatus::Waiting, 27);
         let outcome = super::super::confirm::await_direct_receipt(&st, &s, "工具感知确认消息", 60);
         assert!(
-            matches!(outcome, super::super::confirm::DirectReceipt::Submitted),
+            matches!(
+                outcome,
+                super::super::confirm::DirectReceipt::Submitted { .. }
+            ),
             "kimi 无新增 user 证据 → 中性 Submitted（跨平台）：{outcome:?}"
         );
     }
@@ -4791,8 +4806,10 @@ mod tests {
 
         assert_eq!(
             flush_one_with(&st, "s-before", false, Some(60)),
-            FlushOutcome::Submitted,
-            "恒空页 → 无新增 user 证据 → 中性 Submitted"
+            FlushOutcome::Submitted {
+                confirm_floor_ts: Some(0),
+            },
+            "恒空页基线 → 发送边界 0 + 无新增 user 证据 → 中性 Submitted"
         );
         let reads = reads.lock().unwrap();
         assert!(!reads.is_empty(), "确认链必须取页（基线 + 轮询）");
@@ -4836,8 +4853,45 @@ mod tests {
 
         assert_eq!(
             flush_one_with(&st, "s-cferr", false, Some(60)),
-            FlushOutcome::Submitted,
+            FlushOutcome::Submitted {
+                confirm_floor_ts: None,
+            },
             "基线不可用 → 中性 Submitted（不得确认、不得 Failed）"
+        );
+    }
+
+    /// 修复轮 3 Critical 2：Submitted 回执携带**基线最大 user ts**（发送边界）。
+    /// 基线页含历史 user ts=150 → floor=150，前端据此拒绝 `ts <= 150` 的落盘消息。
+    #[test]
+    fn confirm_floor_ts_is_carried_with_submitted_receipt() {
+        let fake = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-floor", SessionStatus::Waiting, 253)],
+            fake.clone(),
+        );
+        st.confirm_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "user".into(),
+                    kind: "user".into(),
+                    content: "terminal wrote before submit".into(),
+                    ts: Some(150),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.store.with(|c| enq(c, "s-floor", "new body"));
+        assert_eq!(
+            flush_one_with(&st, "s-floor", false, Some(60)),
+            FlushOutcome::Submitted {
+                confirm_floor_ts: Some(150),
+            },
+            "Submitted 必须携带基线最大 user ts（发送边界）"
         );
     }
 
@@ -4883,7 +4937,9 @@ mod tests {
         );
         assert_eq!(
             outcome,
-            FlushOutcome::Submitted,
+            FlushOutcome::Submitted {
+                confirm_floor_ts: Some(0),
+            },
             "无新增 user 证据 → 已投递未确认（中性非失败，跨平台一致）"
         );
         let (failed_reason, sent_at) = st.store.with(|c| {
@@ -4934,7 +4990,9 @@ mod tests {
                 &st,
                 &item,
                 false,
-                FlushOutcome::Submitted,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                },
                 Some(token.as_str()),
             )
             .is_ok(),
@@ -10894,9 +10952,6 @@ mod tests {
 
     /// **R02-轮4-I9：Held（零正文）且 abort promote 被阻断 → settle 后 committed=1，
     /// C 后续仍可派**（不永久停滞）。
-    /// `cfg(windows)`：Task 9 B3 复审把 macOS 的 Esc 写路径白名单收紧为空（真机
-    /// 未验证前不放开），macOS 上该用例前提「Esc 写入失败」不可达；Windows 仍覆盖。
-    #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r02_round4_held_zero_text_promotes_and_relays_after_abort_failure() {
@@ -11177,8 +11232,6 @@ mod tests {
 
     /// **R02-轮5-3（Important 2）：jump 非队首 + 未确认打断 Held；abort promote 被阻断
     /// → settle 后 committed=1（可推进），不永久停滞**。
-    /// `cfg(windows)`：同 R02-轮4（Task 9 B3 的 macOS Esc 白名单为空，前提不可达）。
-    #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r02_round5_held_non_head_promotes_even_when_abort_write_fails() {

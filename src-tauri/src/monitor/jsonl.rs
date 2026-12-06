@@ -93,6 +93,21 @@ pub(crate) fn read_first_lines(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
+/// **严格首行读取**（B2.3 修复轮 3 Critical 1）：I/O 错误返回 `Err`——确认链的
+/// codex rollout 定位不得把首行读失败折叠成「未找到」。展示路径继续用
+/// [`read_first_lines`] 的空集降级。
+pub(crate) fn read_first_lines_strict(
+    path: &Path,
+    max_lines: usize,
+) -> std::io::Result<Vec<String>> {
+    let file = File::open(path)?;
+    let mut out = Vec::new();
+    for line in BufReader::new(file).lines().take(max_lines) {
+        out.push(line?);
+    }
+    Ok(out)
+}
+
 /// 从 JSONL 文件头部提取首个有效 cwd（Claude 协议消息携带 cwd 字段）
 pub(crate) fn extract_cwd_from_jsonl(jsonl_path: &Path) -> Option<String> {
     let file = File::open(jsonl_path).ok()?;

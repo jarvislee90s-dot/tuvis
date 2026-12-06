@@ -147,14 +147,16 @@ pub(crate) const BASELINE_BODY_LIMIT: usize = 50;
 /// `line_budget(200)`=800 行、`byte_budget(200)`=512KB；SQLite 家 `LIMIT 200`。
 pub(crate) const PROBE_BASELINE_MESSAGE_LIMIT: usize = 200;
 
-/// 提交体规范化（前后端同口径，Important 3）：
-/// - 只剥**严格可识别的**服务端尾签名（[`super::normalize::strip_mobile_signature`]）；
-/// - 镜像 `compose_injection` 的 [`super::normalize::normalize_newlines`]：CRLF/LF
-///   真实换行 → **字面 `\n`**，并剥 C0/DEL/C1 控制字符（Tab 等）。
+/// 提交体规范化（前后端同口径，Important 3 / 修复轮 3）：
+/// - **不剥签名**：入参是**实际注入体**（队列 content 已按签名开关 compose 完毕，
+///   含或不含服务端尾签都由队列冻结），会话落盘正文应与它逐字同源；对用户正文
+///   调用 `strip_mobile_signature` 会把用户自己写的 `[mobile …]` 误剥；
+/// - 镜像 [`super::normalize::normalize_newlines`]：CRLF/LF 真实换行 → 字面 `\n`，
+///   并剥 C0/DEL/C1 控制字符（Tab 等）。
 ///
 /// 不 trim、不做模糊包含；归一后全等比较。
 pub(crate) fn normalize_submission_body(content: &str) -> String {
-    super::normalize::normalize_newlines(super::normalize::strip_mobile_signature(content))
+    super::normalize::normalize_newlines(content)
 }
 
 /// 确认证据三态（Important 2）：读不到/不可比 ≠ 明确未中。
@@ -287,6 +289,11 @@ pub fn confirm_evidence(
     }
     if untimed_match {
         // 正文匹配但 ts 缺失 → 无法定位，保持待核对
+        return ConfirmEvidence::Unknown;
+    }
+    // 修复轮 3 Important 2：截断页 = 目标区间不被窗口覆盖——命中可以有（新消息在
+    // 尾部），但「没找到」不能当明确未中（旧消息可能已被窗口丢弃）→ Unknown。
+    if pg.truncated {
         return ConfirmEvidence::Unknown;
     }
     if saw_new_ts {
@@ -818,7 +825,10 @@ pub(crate) enum DirectReceipt {
     /// 消息可能已被 TUI 收进内部队列（agent 空闲后处理），也可能基线不可用/
     /// 读页失败而无法确认——不失败、不提供重试（重试 = 双发，且 TUI 那份无法
     /// 撤回；验收问题 #5 的「假失败诱导重试」根因即此态被误判）。
-    Submitted,
+    /// `confirm_floor_ts`（B2.3 修复轮 3 Critical 2）：基线最大 user ts——
+    /// 前端晚到对账必须以 `message.ts > confirmFloorTs` 定「本轮新增」；
+    /// `None` = 无发送边界（不得自动清稿）。
+    Submitted { confirm_floor_ts: Option<i64> },
     /// 失败（载荷随路径而异）：直发确认 = 防重警示文案 ± 补按回车失败原因（真
     /// 失败，重试由用户判断）；注入失败 = 注入器错误原文（裸注入错误，短路确认）。
     Failed(String),
@@ -847,7 +857,9 @@ pub(crate) fn triage_screen_recovery(
     os: &str,
 ) -> DirectReceipt {
     match recovery {
-        ScreenRecovery::NotStuck | ScreenRecovery::Unavailable => DirectReceipt::Submitted,
+        ScreenRecovery::NotStuck | ScreenRecovery::Unavailable => DirectReceipt::Submitted {
+            confirm_floor_ts: None,
+        },
         ScreenRecovery::Recovered => DirectReceipt::Confirmed,
         ScreenRecovery::EnterFailed(e) => DirectReceipt::Failed(format!(
             "{}；补按回车失败：{e}",
@@ -909,7 +921,9 @@ pub(crate) fn await_direct_receipt_with_baseline(
             sleep(PROBE_INTERVAL_MS);
         }
         log::debug!("直发确认基线不可用（tool={tool} sid={sid}）→ Submitted（本轮无确认证据）");
-        return DirectReceipt::Submitted;
+        return DirectReceipt::Submitted {
+            confirm_floor_ts: None,
+        };
     }
     // ① 轮询严格源：首轮立即查。只有「ts > 基线 ts 且正文全等的唯一 user 消息」
     //    才算命中；读失败/不可比 = Unknown（本轮无证据，继续等）。
@@ -926,11 +940,19 @@ pub(crate) fn await_direct_receipt_with_baseline(
     //    屏读无滞留草稿 = 消息已被 TUI 收进内部队列（中性 Submitted，不重试）；
     //    滞留 + 补回车 + 命中 = 已送达；补回车失败 / 复查明确 Miss = 真失败。
     //    Unknown（读失败/窗口不可比）一律中性成 Submitted，不诬失败。
-    triage_screen_recovery(
+    let verdict = triage_screen_recovery(
         direct_recovery(st, session, content, baseline),
         tool,
         std::env::consts::OS,
-    )
+    );
+    // B2.3 修复轮 3：Submitted 必须携带发送边界（基线最大 user ts），前端据此
+    // 判定「晚到消息是否本轮新增」——不依赖点击时页面快照。
+    match verdict {
+        DirectReceipt::Submitted { .. } => DirectReceipt::Submitted {
+            confirm_floor_ts: baseline.last_user_ts,
+        },
+        other => other,
+    }
 }
 
 /// 屏读回查恢复动作（Windows）：滞留输入行判定 → 补按回车（跨平台缝经
@@ -967,21 +989,30 @@ fn direct_recovery(
     let sid = session.id.as_str();
     let recheck = Instant::now() + Duration::from_millis(RECHECK_MS);
     let mut saw_miss = false;
+    let mut saw_unknown = false;
     loop {
         match baseline_evidence(st, tool, sid, baseline, content) {
             ConfirmEvidence::Hit => return ScreenRecovery::Recovered,
             // 只有「页面可比且明确没有提交体」才算 miss；Unknown 不得升级成 miss
             ConfirmEvidence::Miss => saw_miss = true,
-            ConfirmEvidence::Unknown => {}
+            ConfirmEvidence::Unknown => saw_unknown = true,
         }
         if Instant::now() >= recheck {
-            return if saw_miss {
-                ScreenRecovery::RecheckMissed
-            } else {
-                ScreenRecovery::Unavailable
-            };
+            return recheck_verdict(saw_miss, saw_unknown);
         }
         sleep(PROBE_INTERVAL_MS);
+    }
+}
+
+/// 补回车复查窗结论（纯核，修复轮 3 Important 2）：出现任何 Unknown（读失败/
+/// 窗口不可比/截断）就没有「明确未中」——落 `Unavailable`（→ 中性 Submitted）；
+/// 只有全程可读且至少一次 Miss 才判 `RecheckMissed`（→ Failed）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recheck_verdict(saw_miss: bool, saw_unknown: bool) -> ScreenRecovery {
+    if saw_miss && !saw_unknown {
+        ScreenRecovery::RecheckMissed
+    } else {
+        ScreenRecovery::Unavailable
     }
 }
 
@@ -1338,10 +1369,7 @@ mod tests {
     #[test]
     fn baseline_normalizes_newlines_controls_and_tail_signature() {
         let baseline = baseline_with(&["old msg"], 100);
-        let page = baseline_test_page(vec![
-            user_at("old msg", 100),
-            user_at("line1\\nline2 [mobile iPhone]", 200),
-        ]);
+        let page = baseline_test_page(vec![user_at("old msg", 100), user_at("line1\\nline2", 200)]);
         assert_eq!(
             confirm_evidence(&page, &baseline, "line1\nline2"),
             ConfirmEvidence::Hit
@@ -1423,23 +1451,72 @@ mod tests {
         );
         assert_eq!(
             triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
-            DirectReceipt::Submitted,
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+            },
             "Windows 窗口丢失最终 Submitted（不诬 Failed）"
         );
     }
 
-    /// Important 3：附件标记 + 多行真实换行 + Tab 控制字符按实际注入变换归一
-    /// （normalize_newlines 语义），与服务端 compose 产物全等。
+    /// Important 3（修复轮 3）：附件标记 + 多行真实换行 + Tab 控制字符按实际
+    /// 注入变换归一；预期落盘体是**实际注入体**（按签名开关含或不含尾签），
+    /// 不对用户正文剥签。
     #[test]
     fn composed_attachment_multiline_body_matches_expected() {
-        let expected = "line1
-<file path=\"/tmp/a\">	";
-        let persisted = "line1\\n<file path=\"/tmp/a\"> [mobile iPhone]";
+        // 签名开启：实际注入体 = 正文 + 附件行 + 服务端尾签
+        let expected_signed = "line1\n<file path=\"/tmp/a\">\t [mobile iPhone]";
+        let persisted_signed = "line1\\n<file path=\"/tmp/a\"> [mobile iPhone]";
         assert_eq!(
-            normalize_submission_body(expected),
-            normalize_submission_body(persisted),
-            "真实换行→字面 \\n、Tab 剥除、尾签名严格剥离后应全等"
+            normalize_submission_body(expected_signed),
+            normalize_submission_body(persisted_signed),
+            "真实换行→字面 \\n、Tab 剥除后与落盘体全等"
         );
+        // 签名关闭：用户正文尾部 `[mobile note]` 属于正文，不得剥
+        assert_eq!(
+            normalize_submission_body("A [mobile note]"),
+            normalize_submission_body("A [mobile note]"),
+            "签名关闭时用户原文尾 [mobile ...] 不得被剥"
+        );
+    }
+
+    /// 修复轮 3 Important 2：截断页即使含其他新 user，也不得判 Miss（旧消息可能
+    /// 被窗口丢弃）——Unknown → 中性 Submitted。
+    #[test]
+    fn truncated_page_with_new_user_is_unknown_not_miss() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = crate::remote::content::MessagesPage {
+            messages: vec![user_at("other", 200)],
+            truncated: true,
+            cwd: None,
+        };
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "截断页不能证明「没送到」"
+        );
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None
+            }
+        );
+    }
+
+    /// 修复轮 3 Important 2：补回车复查只要出现 Unknown 且无明确失败，最终
+    /// Submitted（Unavailable）；只有全程可读且出现 Miss 才 Failed。
+    #[test]
+    fn recheck_verdict_unknown_wins_over_single_miss() {
+        assert_eq!(
+            recheck_verdict(true, true),
+            ScreenRecovery::Unavailable,
+            "一次 Miss + Unknown → 无明确失败，中性 Submitted"
+        );
+        assert_eq!(
+            recheck_verdict(true, false),
+            ScreenRecovery::RecheckMissed,
+            "全程可读且明确未中 → 真失败"
+        );
+        assert_eq!(recheck_verdict(false, false), ScreenRecovery::Unavailable);
     }
 
     // ==== Step 1 失败测试（纯核契约） ====
@@ -1716,7 +1793,9 @@ mod tests {
                 ScreenRecovery::NotStuck,
                 "claude",
                 "windows",
-                DirectReceipt::Submitted,
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                },
             ),
             // ② 滞留 + 补回车 + 命中 → Confirmed（= Sent）
             (
@@ -1745,7 +1824,9 @@ mod tests {
                 ScreenRecovery::Unavailable,
                 "claude",
                 "windows",
-                DirectReceipt::Submitted,
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                },
             ),
             // kimi × macos：仅「明确未中/补回车失败」两格走吞回车专用文案
             // （工具 × 平台感知保持；Unavailable 已归中性 Submitted）
@@ -1759,7 +1840,9 @@ mod tests {
                 ScreenRecovery::Unavailable,
                 "kimi",
                 "macos",
-                DirectReceipt::Submitted,
+                DirectReceipt::Submitted {
+                    confirm_floor_ts: None,
+                },
             ),
             (
                 ScreenRecovery::EnterFailed("no console".to_string()),

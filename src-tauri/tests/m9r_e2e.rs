@@ -61,7 +61,9 @@ use std::time::{Duration, Instant};
 use multi_agents_manager_lib::inject::confirm::{stamp_hit_in_page, stamp_of};
 use multi_agents_manager_lib::inject::e2e_support::{inject_key_spec, inject_text_spec};
 use multi_agents_manager_lib::inject::families::{family_for, FamilySpec};
-use multi_agents_manager_lib::remote::content::read_session_messages;
+use multi_agents_manager_lib::remote::content::{
+    read_session_messages, read_session_messages_strict,
+};
 
 /// 确认轮询取数上限：与生产 `confirm::PROBE_MESSAGE_LIMIT`(20) 同口径
 /// （该常量为 pub(crate)，集成测试侧以字面量对齐，注释锚定单一来源）。
@@ -1082,7 +1084,8 @@ async fn e2e_http_full_chain() {
         host_source: Box::new(
             || serde_json::json!({ "host": { "hostId": M9R_HOST_ID, "name": "m9r-e2e-host" } }),
         ),
-        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
+        // B2.3 修复轮 3：确认链接**真实严格源**（与展示源同库同解析，读失败=Err）
+        confirm_source: Box::new(read_session_messages_strict),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,

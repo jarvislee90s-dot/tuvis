@@ -1178,13 +1178,15 @@ fn read_codex_messages_with(
     limit: usize,
     strict: bool,
 ) -> Result<MessagesPage, String> {
+    // 严格确认链（修复轮 3 Critical 1）：**单源**——只读 rollout，定位/首行/尾读任一
+    // 失败都返回 Err（基线 Unknown），绝不回退 thread_history（展示回退源）。
+    if strict {
+        return read_codex_rollout_with(home, session_id, limit, true);
+    }
     // 路线 1：rollout JSONL（CLI 前端线路；两条线路共享同一会话 id 空间——
     // codex_thread_parser 以 rollout session id 排除 DB 侧重复出卡，即此结论）
-    match read_codex_rollout_with(home, session_id, limit, strict) {
-        Ok(msgs) => return Ok(msgs),
-        // 严格模式：rollout 存在但读失败是 I/O 错误，不得静默落到 Thread 线路
-        Err(e) if e.starts_with("CONTENT_READ_FAILED") => return Err(e),
-        Err(_) => {}
+    if let Ok(msgs) = read_codex_rollout_with(home, session_id, limit, false) {
+        return Ok(msgs);
     }
     // 路线 2：thread_history_*.sqlite 内容投影（APP 线路；remote_control 活跃对话
     // 投影滞后属上游限制，此处如实返回已投影内容）
@@ -1197,15 +1199,27 @@ fn read_codex_messages_with(
 }
 
 /// rollout 递归收集（sessions/<y>/<m>/<d>/rollout-*.jsonl；codex_parser
-/// is_rollout_file 判据的本地同款——原函数私有，判据三行不值得跨模块提权）
-fn collect_rollout_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// is_rollout_file 判据的本地同款——原函数私有，判据三行不值得跨模块提权）。
+/// `strict`（修复轮 3 Critical 1）：目录存在但读失败 → Err（确认链不得折叠成
+/// 「目录为空」）；展示模式保持静默跳过。
+fn collect_rollout_files(
+    dir: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+    strict: bool,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if strict && dir.exists() {
+                return Err(format!("CONTENT_READ_FAILED: rollout 目录读失败: {e}"));
+            }
+            return Ok(());
+        }
     };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
-            collect_rollout_files(&p, out);
+            collect_rollout_files(&p, out, strict)?;
         } else if p
             .file_name()
             .and_then(|n| n.to_str())
@@ -1215,17 +1229,31 @@ fn collect_rollout_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             out.push(p);
         }
     }
+    Ok(())
 }
 
-/// rollout 首行 session_meta → 会话 id（payload.id；缺失/损坏 None）
-fn rollout_session_id(path: &Path) -> Option<String> {
-    let first = crate::monitor::jsonl::read_first_lines(path, 1)
-        .into_iter()
-        .next()?;
-    let v: serde_json::Value = serde_json::from_str(&first).ok()?;
-    v.pointer("/payload/id")
+/// rollout 首行 session_meta → 会话 id（payload.id；缺失/损坏 None）。
+/// `strict`：首行 I/O 错误 → Err（不得折叠成「未找到」后换源）。
+fn rollout_session_id(path: &Path, strict: bool) -> Result<Option<String>, String> {
+    let first = if strict {
+        match crate::monitor::jsonl::read_first_lines_strict(path, 1) {
+            Ok(lines) => lines.into_iter().next(),
+            Err(e) => return Err(format!("CONTENT_READ_FAILED: rollout 首行读失败: {e}")),
+        }
+    } else {
+        crate::monitor::jsonl::read_first_lines(path, 1)
+            .into_iter()
+            .next()
+    };
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return Ok(None);
+    };
+    Ok(v.pointer("/payload/id")
         .and_then(|i| i.as_str())
-        .map(String::from)
+        .map(String::from))
 }
 
 /// rollout 首行 session_meta → 会话工作目录（payload.cwd；缺失/损坏 None）。
@@ -1251,9 +1279,10 @@ fn rollout_session_cwd(path: &Path) -> Option<String> {
 fn locate_codex_rollout(
     sessions_dir: &Path,
     session_id: &str,
+    strict: bool,
 ) -> Result<std::path::PathBuf, String> {
     let mut files = Vec::new();
-    collect_rollout_files(sessions_dir, &mut files);
+    collect_rollout_files(sessions_dir, &mut files, strict)?;
     if files.is_empty() {
         return Err("CONTENT_CODEX_ROLLOUT_EMPTY: codex rollout 目录为空".to_string());
     }
@@ -1267,13 +1296,13 @@ fn locate_codex_rollout(
             .map(|n| n.contains(session_id))
             .unwrap_or(false)
     }) {
-        if rollout_session_id(f).as_deref() == Some(session_id) {
+        if rollout_session_id(f, strict)?.as_deref() == Some(session_id) {
             hit = Some(f.clone());
         }
     }
     if hit.is_none() {
         for f in &files {
-            if rollout_session_id(f).as_deref() == Some(session_id) {
+            if rollout_session_id(f, strict)?.as_deref() == Some(session_id) {
                 hit = Some(f.clone());
                 break;
             }
@@ -1289,7 +1318,7 @@ fn read_codex_rollout_with(
     strict: bool,
 ) -> Result<MessagesPage, String> {
     let sessions_dir = home.join(".codex").join("sessions");
-    let f = locate_codex_rollout(&sessions_dir, session_id)?;
+    let f = locate_codex_rollout(&sessions_dir, session_id, strict)?;
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报
     let (lines, truncated) = read_jsonl_lines(&f, line_budget(limit), byte_budget(limit), strict)?;
     let mut pg = page(map_codex_lines(&lines), limit, truncated);
@@ -1320,7 +1349,7 @@ pub(crate) fn read_codex_local_images_refs_with(
     limit: usize,
 ) -> Vec<(i64, String, Option<i64>)> {
     let sessions_dir = home.join(".codex").join("sessions");
-    let Ok(f) = locate_codex_rollout(&sessions_dir, session_id) else {
+    let Ok(f) = locate_codex_rollout(&sessions_dir, session_id, false) else {
         return Vec::new();
     };
     let (lines, _truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
@@ -3974,14 +4003,14 @@ mod tests {
         // 两份都在 → 快路径胜（文件名内嵌 id 者命中，与 collect_rollout_files 的
         // readdir 序无关——「未排序取首个含 id」提取侧口径）
         assert_eq!(
-            locate_codex_rollout(&sessions, UUID).unwrap(),
+            locate_codex_rollout(&sessions, UUID, false).unwrap(),
             fast,
             "快路径确定性命中，不受 readdir 序影响"
         );
         // 快路径文件缺席（只剩旧形态）→ 全量首行兜底命中
         std::fs::remove_file(&fast).unwrap();
         assert_eq!(
-            locate_codex_rollout(&sessions, UUID).unwrap(),
+            locate_codex_rollout(&sessions, UUID, false).unwrap(),
             legacy,
             "文件名未含 id → 首行 payload.id 兜底"
         );
@@ -3994,7 +4023,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_MISSING"),
             "首行校验不符的文件名巧合不得命中"
@@ -4009,7 +4038,7 @@ mod tests {
         let sessions = tmp.path().join(".codex/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_EMPTY"),
             "目录存在但无 rollout 文件 → EMPTY"
@@ -4020,7 +4049,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            locate_codex_rollout(&sessions, UUID)
+            locate_codex_rollout(&sessions, UUID, false)
                 .unwrap_err()
                 .contains("CONTENT_CODEX_ROLLOUT_MISSING"),
             "有文件但 id 全不命中 → MISSING（EMPTY 与 MISSING 语义分立）"
