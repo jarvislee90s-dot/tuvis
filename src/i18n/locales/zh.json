@@ -3553,6 +3553,9 @@
     "split": {
       "handleAria": "拖动调整分屏比例"
     },
+    "zcode": {
+      "needsEvidenceHint": "当前 ZCode 版本尚未收录该能力，等待版本核验"
+    },
     "zcodeControl": {
       "recheckOriginal": "核对原动作",
       "sendSlotStorageUnavailable": "浏览器未开放本地存储，本次未发送（草稿已保留）。请允许本站存储后重试。",
@@ -3579,7 +3582,7 @@
       "attachBlockedUploading": "附件还在上传，等上传完成再发送",
       "attachBlockedFailed": "有附件上传失败，请先移除失败的附件再发送",
       "deviceInvalid": "设备已失效，请重新配对",
-      "reasonNeedsEvidence": "该操作还需终端侧确认，请在终端处理",
+      "reasonNeedsEvidence": "当前 ZCode 版本尚未收录该能力，等待版本核验",
       "reasonNoSession": "未找到可绑定的 ZCode 会话，请先在电脑端打开",
       "reasonTargetAmbiguous": "无法唯一确定要终止的当前回合，请在终端选择",
       "reasonStaleGeneration": "会话已换代，请刷新后重试",

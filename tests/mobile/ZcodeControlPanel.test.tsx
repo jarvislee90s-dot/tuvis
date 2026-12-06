@@ -2275,7 +2275,7 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const gatedSheet = await screen.findByTestId("session-options-sheet");
     const gatedRow = within(gatedSheet).getByTestId("session-option-unavailable-zcode.model");
-    expect(gatedRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    expect(gatedRow).toHaveTextContent("当前 ZCode 版本尚未收录该能力，等待版本核验");
     expect(gatedRow.textContent).not.toContain("needs_evidence");
     expect(within(gatedSheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
     expect(within(gatedSheet).queryByTestId("session-option-select-zcode.thought")).toBeNull();
@@ -2292,7 +2292,7 @@ describe("ZCode 控制面板：模型/档位按能力开放", () => {
     const thoughtSheet = await screen.findByTestId("session-options-sheet");
     expect(
       within(thoughtSheet).getByTestId("session-option-unavailable-zcode.thought")
-    ).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    ).toHaveTextContent("当前 ZCode 版本尚未收录该能力，等待版本核验");
     fireEvent.click(within(thoughtSheet).getByTestId("session-options-cancel"));
     await act(async () => {});
     expect(postedActions()).toHaveLength(1);
@@ -2590,14 +2590,14 @@ describe("ZCode 控制面板：原因码 zh/en 全覆盖", () => {
     const pendingReason = cardIn().getByTestId("zcode-pending-reason");
     expect(pendingReason.getAttribute("data-reason-code")).toBe("needs_evidence");
     expect(pendingReason.textContent).toBe(
-      "This action still needs confirmation in the terminal — continue there"
+      "This ZCode build has not been verified for this capability yet."
     );
     // UI-3：只读原因在同一个 Sheet 的字段行内如实显示。
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const optionsSheet = await screen.findByTestId("session-options-sheet");
     expect(
       within(optionsSheet).getByTestId("session-option-unavailable-zcode.model")
-    ).toHaveTextContent("This action still needs confirmation in the terminal — continue there");
+    ).toHaveTextContent("This ZCode build has not been verified for this capability yet.");
     fireEvent.click(within(optionsSheet).getByTestId("session-options-cancel"));
     // R5/U3：独立打断行删除后，多目标歧义的原因并到主按钮旁（不再有第二行原因）。
     const interruptReason = await screen.findByTestId("zcode-send-reason");
@@ -3216,8 +3216,8 @@ describe("ZCode 控制面板：单行紧凑工具栏（R4/U2）", () => {
     // 能力关闭：字段不渲染伪选择器，原因语义在行内（冻结码只进数据面）。
     const modelRow = within(sheet).getByTestId("session-option-unavailable-zcode.model");
     const thoughtRow = within(sheet).getByTestId("session-option-unavailable-zcode.thought");
-    expect(modelRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
-    expect(thoughtRow).toHaveTextContent("该操作还需终端侧确认，请在终端处理");
+    expect(modelRow).toHaveTextContent("当前 ZCode 版本尚未收录该能力，等待版本核验");
+    expect(thoughtRow).toHaveTextContent("当前 ZCode 版本尚未收录该能力，等待版本核验");
     expect(within(sheet).queryByTestId("session-option-select-zcode.model")).toBeNull();
     fireEvent.click(within(sheet).getByTestId("session-options-cancel"));
     await act(async () => {});

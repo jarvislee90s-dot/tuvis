@@ -138,6 +138,30 @@ function install(sessionView: () => SessionView = session) {
 }
 
 describe("ZcodeModeControl", () => {
+  it.each([
+    ["zh", /当前 ZCode 版本尚未收录该能力，等待版本核验/],
+    ["en", /This ZCode build has not been verified for this capability yet\./],
+  ])("shows the version verification hint for needs_evidence in %s", async (language, hint) => {
+    await i18n.changeLanguage(language);
+    try {
+      install(() => {
+        const view = session();
+        view.capabilities.mode = { enabled: false, reasonCode: "needs_evidence" };
+        return view;
+      });
+      render(<ZcodeControlPanel sessionId={SID} />);
+      fireEvent.click(await screen.findByTestId("session-options-summary"));
+      await screen.findByTestId("session-options-sheet");
+      expect(
+        screen.queryByText(/请在终端确认|confirmation in the terminal/i)
+      ).not.toBeInTheDocument();
+      expect(screen.getByText(hint)).toBeInTheDocument();
+    } finally {
+      cleanup();
+      await i18n.changeLanguage("zh");
+    }
+  });
+
   it("contemporary_pending_mounts_exactly_one_actionable_card_without_early_writes", async () => {
     const posts = install(() => ({ ...session(), pending: [pending()] }));
     render(<ZcodeControlPanel sessionId={SID} />);

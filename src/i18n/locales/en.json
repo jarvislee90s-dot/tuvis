@@ -3553,6 +3553,9 @@
     "split": {
       "handleAria": "Drag to adjust the split ratio"
     },
+    "zcode": {
+      "needsEvidenceHint": "This ZCode build has not been verified for this capability yet."
+    },
     "zcodeControl": {
       "recheckOriginal": "Check original action",
       "sendSlotStorageUnavailable": "Local storage is unavailable, so nothing was sent (draft kept). Allow storage for this site and retry.",
@@ -3579,7 +3582,7 @@
       "attachBlockedUploading": "Attachment still uploading — wait for it to finish",
       "attachBlockedFailed": "An attachment failed to upload — remove it before sending",
       "deviceInvalid": "Device expired, please pair again",
-      "reasonNeedsEvidence": "This action still needs confirmation in the terminal — continue there",
+      "reasonNeedsEvidence": "This ZCode build has not been verified for this capability yet.",
       "reasonNoSession": "No bindable ZCode session found — open it on your computer first",
       "reasonTargetAmbiguous": "The turn to stop cannot be identified uniquely — choose one in the terminal",
       "reasonStaleGeneration": "The session has changed generation — refresh and retry",

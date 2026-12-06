@@ -787,6 +787,46 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn resolver_mode_4_1_2_11125_enters_candidate_and_unknown_stays_closed() {
+        let key = CapabilityKey::new("macos", "4.1.2.11125", 3, "shape", 1);
+        let unknown = CapabilityKey::new("macos", "4.9.9.99999", 3, "shape", 1);
+        let evidence = ZcodeInterfaceEvidence {
+            method_mode_switch: true,
+            has_mode_config: true,
+            ..Default::default()
+        };
+        let ledger = MemoryLedger::default();
+        let unknown_view = resolve_capabilities(&unknown, &evidence, &ledger);
+        assert!(!unknown_view.mode.enabled);
+        assert_eq!(
+            unknown_view.mode.reason_code.as_deref(),
+            Some(codes::NEEDS_EVIDENCE)
+        );
+        let view = resolve_capabilities(&key, &evidence, &ledger);
+        assert!(
+            view.mode.enabled,
+            "4.1.2.11125 模式应进入接口候选: {:?}",
+            view.mode.reason_code
+        );
+        assert_eq!(
+            shipped_state(&key, Capability::Mode),
+            Some(CapabilityState::InterfaceMatched)
+        );
+        assert!(ledger.get(&key).is_empty(), "解析候选不得直接写入确认账本");
+        let degraded = MemoryLedger::with_degraded(key.clone(), Capability::Mode, "action_failed");
+        let blocked = resolve_capabilities(&key, &evidence, &degraded);
+        assert!(!blocked.mode.enabled, "首次动作失败的账本记录必须优先");
+        assert_eq!(blocked.mode.reason_code.as_deref(), Some("action_failed"));
+        let confirmed =
+            MemoryLedger::with_state(key.clone(), Capability::Mode, CapabilityState::Confirmed);
+        assert!(
+            resolve_capabilities(&key, &evidence, &confirmed)
+                .mode
+                .enabled
+        );
+    }
+
     /// R10：模式能力要求 switch 方法 + config.mode 形状；send 关不影响独立槽位。
     #[test]
     fn mode_capability_requires_switch_and_config_shape() {

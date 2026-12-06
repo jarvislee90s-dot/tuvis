@@ -65,7 +65,9 @@ export const ZCODE_REASON_KEYS: Record<ZcodeErrorCode, string> = {
   unsupported: "mobile.zcodeControl.reasonUnsupported",
   // 协议身份不一致（命令 clientId ≠ 握手身份）：确定性客户端缺陷，提示升级/反馈，不重试。
   client_mismatch: "mobile.zcodeControl.reasonClientMismatch",
-  needs_evidence: "mobile.zcodeControl.reasonNeedsEvidence",
+  // 版本未收录：静态能力知识缺位（未知 build / 白名单外）——提示等待版本核验，
+  // 不误导用户去终端「确认」一个尚未收录的能力。
+  needs_evidence: "mobile.zcode.needsEvidenceHint",
   no_session: "mobile.zcodeControl.reasonNoSession",
   target_ambiguous: "mobile.zcodeControl.reasonTargetAmbiguous",
   stale_generation: "mobile.zcodeControl.reasonStaleGeneration",
