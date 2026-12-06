@@ -90,14 +90,14 @@ pub(crate) fn read_recent_lines_from_handle(
 ) -> std::io::Result<(Vec<String>, bool)> {
     let file_size = file.metadata()?.len();
     let byte_cut = file_size > max_bytes;
-    if byte_cut {
-        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
-        let mut discard = Vec::new();
-        file.read_until(b'\n', &mut discard)?;
-    } else {
-        file.seek(SeekFrom::Start(0))?;
-    }
     let mut reader = BufReader::new(file);
+    if byte_cut {
+        reader.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        let mut discard = Vec::new();
+        reader.read_until(b'\n', &mut discard)?;
+    } else {
+        reader.seek(SeekFrom::Start(0))?;
+    }
     let mut lines = Vec::new();
     let mut buf = Vec::new();
     loop {

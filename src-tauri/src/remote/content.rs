@@ -1286,9 +1286,8 @@ fn read_codex_pinned(
     if pin.session_id != session_id {
         return Err("CONTENT_CODEX_PIN_MISMATCH: 确认周期 pinned 会话不一致".to_string());
     }
-    let meta = pin
-        .file
-        .metadata()
+    // 身份以**路径的当前 stat** 为准（句柄仍指向旧 inode 时也能发现替换）
+    let meta = std::fs::metadata(&pin.path)
         .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
     let len = meta.len();
     let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -1313,7 +1312,7 @@ fn read_codex_pinned(
     )
     .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 读取失败: {e}"))?;
     // 正常追加后刷新水位（下一轮以新 size/mtime 为基准）
-    if let Ok(latest) = pin.file.metadata() {
+    if let Ok(latest) = std::fs::metadata(&pin.path) {
         pin.size = latest.len();
         pin.mtime = latest.modified().unwrap_or(std::time::UNIX_EPOCH);
     }
@@ -2523,8 +2522,8 @@ fn read_opencode_messages_with(
             }
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    // 修复轮 5：原始 SQL 满 LIMIT（strict）→ 截断；展示模式仍为 false
+    Ok(page(out, limit, raw_truncated))
 }
 
 /// 2.x（`session_v2`/`session_message`）消息读取（D1 定案 §D0-1）。
@@ -2543,6 +2542,7 @@ fn read_opencode_messages_v2(
     conn: &rusqlite::Connection,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let sql = format!(
         "SELECT type, data, time_created FROM session_message WHERE session_id = ?1 \
@@ -4275,12 +4275,6 @@ mod tests {
         );
     }
 
-    /// #69 新函数主行为锁：payload 主判据（字符串 + 对象 path 双形态条目都收）、
-    /// 顶层 local_images 兜底（无 payload 层形态漂移行）、路径卫生（URI / 相对
-    /// 路径 / 绝对但不存在 / 对象无 path 字段全跳过）、非 event_msg 行不收
-    /// （type 闸门在字段探测之前——response_item 顶层同名字段是陷阱）、
-    /// seq=消息条目刻度、ts=行 timestamp
-    #[test]
     /// 修复轮 5 Critical 2：确认周期固定文件句柄；截短/替换 → Err（Unknown），
     /// 不重新枚举/换源。
     #[test]
@@ -4325,6 +4319,12 @@ mod tests {
         drop(guard);
     }
 
+    /// #69 新函数主行为锁：payload 主判据（字符串 + 对象 path 双形态条目都收）、
+    /// 顶层 local_images 兜底（无 payload 层形态漂移行）、路径卫生（URI / 相对
+    /// 路径 / 绝对但不存在 / 对象无 path 字段全跳过）、非 event_msg 行不收
+    /// （type 闸门在字段探测之前——response_item 顶层同名字段是陷阱）、
+    /// seq=消息条目刻度、ts=行 timestamp
+    #[test]
     fn codex_local_images_refs_collects_both_forms_and_filters_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".codex/sessions/2026/10/18");
