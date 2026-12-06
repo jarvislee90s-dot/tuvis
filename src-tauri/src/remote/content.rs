@@ -4112,6 +4112,34 @@ mod tests {
     }
 
     #[test]
+    fn codex_history_display_raw_limit_marks_short_mapped_page_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(".codex/thread_history_1.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '');").unwrap();
+        for i in 0..500 {
+            let (kind, data) = if i == 499 {
+                (
+                    "userMessage",
+                    r#"{"type":"userMessage","content":[{"type":"text","text":"late body"}]}"#,
+                )
+            } else {
+                ("unmapped", "{}")
+            };
+            conn.execute("INSERT INTO thread_items (thread_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", rusqlite::params![UUID, format!("i{i}"), i, 1000+i, data, kind]).unwrap();
+        }
+        drop(conn);
+        let page = read_session_messages_with(tmp.path(), "codex", UUID, 3).unwrap();
+        assert_eq!(page.messages.len(), 1, "仅一条原始记录映射出正文");
+        assert_eq!(page.messages[0].content, "late body");
+        assert!(
+            page.truncated,
+            "原始 SQL 行填满 500 行查询上限时必须标记截断"
+        );
+    }
+
+    #[test]
     fn codex_reads_rollout_by_id_and_falls_back_to_thread_db() {
         let tmp = tempfile::tempdir().unwrap();
         // (a) rollout 快路径：文件名内嵌 session id
