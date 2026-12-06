@@ -176,6 +176,23 @@ fn signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
         .with(super::normalize::message_signature_enabled_conn)
 }
 
+/// 可下发的发送边界（修复轮 5 Important 3）：基线已存在同文 → 即使证据链
+/// 只到 Unknown，也不得给可用 floor（前端不认领）。
+fn effective_confirm_floor(baseline: &ConfirmBaseline, content: &str) -> Option<i64> {
+    if !baseline.available {
+        return None;
+    }
+    let body = normalize_submission_body(content);
+    if baseline
+        .user_contents
+        .iter()
+        .any(|existing| existing == &body)
+    {
+        return None;
+    }
+    baseline.last_user_ts
+}
+
 /// 在注入动作之前捕获确认基线：走**严格确认源**（`RemoteState.confirm_source`），
 /// 读失败 → `available=false`（不冒充空页）。
 pub(crate) fn capture_confirm_baseline(
@@ -1006,7 +1023,7 @@ pub(crate) fn await_direct_receipt_with_baseline(
     // 判定「晚到消息是否本轮新增」——不依赖点击时页面快照。
     match verdict {
         DirectReceipt::Submitted { .. } => DirectReceipt::Submitted {
-            confirm_floor_ts: baseline.last_user_ts,
+            confirm_floor_ts: effective_confirm_floor(baseline, content),
             confirm_body: content.to_string(),
             confirm_signature_enabled: signature_enabled(st),
         },

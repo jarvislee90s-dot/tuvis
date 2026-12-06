@@ -81,6 +81,38 @@ fn read_tail_lines(
     Ok((lines[start..].to_vec(), truncated || line_truncated))
 }
 
+/// 从**已打开的文件句柄**读尾部（B2.3 修复轮 5）：确认周期复用同一句柄，
+/// 不做路径重开；返回 (行集, 是否发生字节/行窗裁剪)。
+pub(crate) fn read_recent_lines_from_handle(
+    file: &mut File,
+    max_lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, bool)> {
+    let file_size = file.metadata()?.len();
+    let byte_cut = file_size > max_bytes;
+    if byte_cut {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        let mut discard = Vec::new();
+        file.read_until(b'\n', &mut discard)?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut reader = BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        lines.push(text.trim_end_matches(['\n', '\r']).to_string());
+    }
+    let line_cut = lines.len() > max_lines;
+    let start = lines.len().saturating_sub(max_lines);
+    Ok((lines[start..].to_vec(), byte_cut || line_cut))
+}
+
 /// 读取 JSONL 文件头部最多 max_lines 行（按文件顺序返回）。
 /// 「取首条」场景专用（issue #35-6）：长会话的首条 user 消息不在尾部窗口内，
 /// 标题降级需从文件头读取；文件缺失/不可读 → 空集

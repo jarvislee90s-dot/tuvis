@@ -366,14 +366,14 @@ pub(crate) fn read_session_messages_impl(
     }
     let limit = limit.clamp(1, 1000);
     let mut pg = match agent_type {
-        "zcode" => read_zcode_messages_with(home, session_id, limit),
+        "zcode" => read_zcode_messages_with(home, session_id, limit, strict),
         "dsh" => read_dsh_messages_with(home, dsh_env_home, session_id, limit),
         "claude" => read_claude_messages_with(home, session_id, limit, strict),
         "codex" => read_codex_messages_with(home, session_id, limit, strict),
         "kimi" => read_kimi_messages_with(home, kimi_env_home, session_id, limit, strict),
         "workbuddy" => read_workbuddy_messages_with(home, session_id, limit, strict),
-        "opencode" => read_opencode_messages_with(home, session_id, limit),
-        "openclaw" => read_openclaw_messages_with(home, session_id, limit),
+        "opencode" => read_opencode_messages_with(home, session_id, limit, strict),
+        "openclaw" => read_openclaw_messages_with(home, session_id, limit, strict),
         _ => return Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
     }?;
     // 修复轮 4：严格模式下「页满 = 可能仍有更早消息」——已分页裁剪，不能证明
@@ -572,6 +572,7 @@ fn read_zcode_projection_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<(ZcodeProjection, ZcodeAttachmentRefs), String> {
     use crate::monitor::zcode_parser::ZcodeRoots;
     // limit 夹取 [1,1000] 在投影内自持（派发核同款幂等口径）：附件锚点路径
@@ -725,12 +726,15 @@ fn read_zcode_projection_with(
             _ => {} // 未知角色 → 跳过
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
+    // 修复轮 5：SQL 查询满 LIMIT（原始行数）也是「可能更早被裁」——严格确认链
+    // 必须据此不出可用 floor；展示模式保持既有 truncated=false 契约。
+    let raw_truncated = strict && messages.len() >= limit;
+    let mapped_overflow = out.len() > limit;
     let (messages, source_anchors) = finalize_with_sources(out, limit);
     let proj = ZcodeProjection {
         messages: MessagesPage {
             messages,
-            truncated: false,
+            truncated: raw_truncated || mapped_overflow,
             cwd: None,
         },
         source_anchors,
@@ -758,8 +762,9 @@ fn read_zcode_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
-    read_zcode_projection_with(home, session_id, limit).map(|(proj, _)| proj.messages)
+    read_zcode_projection_with(home, session_id, limit, strict).map(|(proj, _)| proj.messages)
 }
 
 /// M5 B2：zcode 用户附件第二抽取源——窗口内消息的 part 表 `type=file` 行
@@ -777,7 +782,7 @@ pub(crate) fn read_zcode_attachment_refs_with(
     session_id: &str,
     limit: usize,
 ) -> Vec<(i64, String, Option<i64>)> {
-    match read_zcode_projection_with(home, session_id, limit) {
+    match read_zcode_projection_with(home, session_id, limit, false) {
         Ok((_, refs)) => refs,
         Err(_) => Vec::new(),
     }
@@ -1180,16 +1185,20 @@ pub(crate) fn read_claude_subagent_messages_with(
 // Codex：rollout JSONL（CLI 线路）→ 未命中回退 thread_history SQLite（APP 线路）
 // ============================================================
 
-/// 确认周期内固定使用的 rollout 文件身份（修复轮 4 Critical 2）：
-/// 第一次严格定位后记录 path + (unix) dev/inode；基线与复查只读该文件，
-/// 身份变化/文件消失 → Err（Unknown），不重新枚举、不换源。
+/// 确认周期内固定使用的 rollout 文件身份（修复轮 5 Critical 2）：
+/// 周期开始打开一次文件句柄并记录 path + (unix) dev/inode + size/mtime；
+/// 基线与复查只读该句柄。每次复查校验 dev/inode、size 不得回退（截短）、
+/// 同 size 下 mtime 变化（原地替换）→ Err；正常追加允许并刷新 size/mtime。
 struct CodexPinFile {
     session_id: String,
     path: std::path::PathBuf,
+    file: std::fs::File,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    size: u64,
+    mtime: std::time::SystemTime,
 }
 
 thread_local! {
@@ -1197,7 +1206,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// 确认周期守卫：Drop 时清除线程内 pin（基线捕获与全部复查必须同一周期）。
+/// 确认周期守卫：Drop 时清除线程内 pin（关闭文件句柄）。
 pub(crate) struct ConfirmCycleGuard;
 
 impl Drop for ConfirmCycleGuard {
@@ -1206,11 +1215,17 @@ impl Drop for ConfirmCycleGuard {
     }
 }
 
-/// 开始一个确认周期：codex 先严格定位 rollout 并钉住文件身份；其余工具空操作。
+/// 开始一个确认周期：codex 先严格定位 rollout 并打开/钉住文件句柄；其余工具空操作。
 /// 必须在基线捕获**之前**调用，并在全部复查结束后 Drop。
 pub(crate) fn begin_confirm_cycle(tool: &str, session_id: &str) -> ConfirmCycleGuard {
     let state = if tool == "codex" {
-        Some(resolve_codex_pin(session_id))
+        let sessions_dir = dirs::home_dir()
+            .map(|home| home.join(".codex").join("sessions"))
+            .ok_or_else(|| "无法确定用户主目录".to_string());
+        Some(match sessions_dir {
+            Ok(dir) => resolve_codex_pin_in(&dir, session_id),
+            Err(e) => Err(e),
+        })
     } else {
         None
     };
@@ -1218,42 +1233,65 @@ pub(crate) fn begin_confirm_cycle(tool: &str, session_id: &str) -> ConfirmCycleG
     ConfirmCycleGuard
 }
 
-fn resolve_codex_pin(session_id: &str) -> Result<CodexPinFile, String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
-    let path = locate_codex_rollout(&home.join(".codex").join("sessions"), session_id, true)?;
-    let meta = std::fs::metadata(&path)
+#[cfg(test)]
+pub(crate) fn begin_confirm_cycle_at(home: &Path, session_id: &str) -> ConfirmCycleGuard {
+    let state = Some(resolve_codex_pin_in(
+        &home.join(".codex").join("sessions"),
+        session_id,
+    ));
+    CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = state);
+    ConfirmCycleGuard
+}
+
+fn resolve_codex_pin_in(sessions_dir: &Path, session_id: &str) -> Result<CodexPinFile, String> {
+    let path = locate_codex_rollout(sessions_dir, session_id, true)?;
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 打开失败: {e}"))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
+    let size = meta.len();
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         Ok(CodexPinFile {
             session_id: session_id.to_string(),
             path,
+            file,
             dev: meta.dev(),
             ino: meta.ino(),
+            size,
+            mtime,
         })
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
         Ok(CodexPinFile {
             session_id: session_id.to_string(),
             path,
+            file,
+            size,
+            mtime,
         })
     }
 }
 
-/// 读 pin 文件本体（不定位、不枚举）；身份变化/读取失败 → Err。
+/// 读 pin 文件（同一句柄；不定位、不枚举）。身份失效/截短/原地替换 → Err。
 fn read_codex_pinned(
-    pin: &CodexPinFile,
+    pin: &mut CodexPinFile,
     limit: usize,
     session_id: &str,
 ) -> Result<MessagesPage, String> {
     if pin.session_id != session_id {
         return Err("CONTENT_CODEX_PIN_MISMATCH: 确认周期 pinned 会话不一致".to_string());
     }
-    let meta = std::fs::metadata(&pin.path)
-        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 文件消失: {e}"))?;
+    let meta = pin
+        .file
+        .metadata()
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1261,12 +1299,24 @@ fn read_codex_pinned(
             return Err("CONTENT_CODEX_PIN_CHANGED: rollout 文件身份已变化".to_string());
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
+    // 截短 = 文件被重写/截断；同 size 但 mtime 变化 = 原地替换（追加会增大 size）。
+    if len < pin.size {
+        return Err("CONTENT_CODEX_PIN_TRUNCATED: rollout 文件被截短".to_string());
     }
-    let (lines, truncated) =
-        read_jsonl_lines(&pin.path, line_budget(limit), byte_budget(limit), true)?;
+    if len == pin.size && mtime != pin.mtime {
+        return Err("CONTENT_CODEX_PIN_CHANGED: rollout 内容被原地替换".to_string());
+    }
+    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_from_handle(
+        &mut pin.file,
+        line_budget(limit),
+        byte_budget(limit),
+    )
+    .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 读取失败: {e}"))?;
+    // 正常追加后刷新水位（下一轮以新 size/mtime 为基准）
+    if let Ok(latest) = pin.file.metadata() {
+        pin.size = latest.len();
+        pin.mtime = latest.modified().unwrap_or(std::time::UNIX_EPOCH);
+    }
     let mut pg = page(map_codex_lines(&lines), limit, truncated);
     pg.cwd = rollout_session_cwd(&pin.path);
     Ok(pg)
@@ -1283,8 +1333,8 @@ fn read_codex_messages_with(
     // 无 pin（异常调用序）才做一次严格定位，仍不回退 thread_history。
     if strict {
         let pinned = CODEX_CONFIRM_PIN.with(|cell| {
-            let borrowed = cell.borrow();
-            match borrowed.as_ref() {
+            let mut borrowed = cell.borrow_mut();
+            match borrowed.as_mut() {
                 None => None,
                 Some(Err(e)) => Some(Err(e.clone())),
                 Some(Ok(pin)) => Some(read_codex_pinned(pin, limit, session_id)),
@@ -1322,21 +1372,43 @@ fn collect_rollout_files(
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            if strict && dir.exists() {
+            // 严格确认链：任何目录枚举失败（含不存在）都 Err → Unknown；
+            // 不依赖 exists() 猜测、不静默空集（修复轮 5 Critical 2）。
+            if strict {
                 return Err(format!("CONTENT_READ_FAILED: rollout 目录读失败: {e}"));
             }
             return Ok(());
         }
     };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                if strict {
+                    return Err(format!("CONTENT_READ_FAILED: rollout 目录项读失败: {e}"));
+                }
+                continue;
+            }
+        };
+        let p = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                if strict {
+                    return Err(format!(
+                        "CONTENT_READ_FAILED: rollout 目录项类型读失败: {e}"
+                    ));
+                }
+                continue;
+            }
+        };
+        if file_type.is_dir() {
             collect_rollout_files(&p, out, strict)?;
-        } else if p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("rollout") && n.ends_with(".jsonl"))
-            .unwrap_or(false)
+        } else if file_type.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("rollout") && n.ends_with(".jsonl"))
+                .unwrap_or(false)
         {
             out.push(p);
         }
@@ -2315,6 +2387,7 @@ fn read_opencode_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let db = home
         .join(".local")
@@ -2330,7 +2403,7 @@ fn read_opencode_messages_with(
     // monitor::opencode_parser::Schema::detect（评审 P2 收口：parser/content 双实现
     // 漂移会让状态与内容走不同 schema）
     if crate::monitor::opencode_parser::schema_is_v2(&conn) {
-        return read_opencode_messages_v2(&conn, session_id, limit);
+        return read_opencode_messages_v2(&conn, session_id, limit, strict);
     }
     let sql = format!(
         "SELECT id, data, time_created FROM message WHERE session_id = ?1 \
@@ -2357,6 +2430,8 @@ fn read_opencode_messages_with(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
+    // 修复轮 5：原始 SQL 满 LIMIT → 严格确认链视为截断（floor 不可用）
+    let raw_truncated = strict && messages.len() >= limit;
     messages.reverse(); // 文件序
     let mut out = Vec::new();
     for (id, data, ts) in &messages {
@@ -2494,6 +2569,8 @@ fn read_opencode_messages_v2(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
+    // 修复轮 5：原始 SQL 满 LIMIT → 截断
+    let raw_truncated = strict && messages.len() >= limit;
     messages.reverse(); // seq 升序（文件序）
     let mut out = Vec::new();
     for (mtype, data, ts) in &messages {
@@ -2565,7 +2642,7 @@ fn read_opencode_messages_v2(
             }
         }
     }
-    Ok(page(out, limit, false))
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
@@ -2580,6 +2657,7 @@ fn read_openclaw_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let db = home.join(".openclaw").join("state").join("openclaw.sqlite");
     if !db.exists() {
@@ -2610,6 +2688,8 @@ fn read_openclaw_messages_with(
     if events.is_empty() {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     }
+    // 修复轮 5：原始事件行满查询 LIMIT → 严格确认链视为截断
+    let raw_truncated = strict && events.len() >= line_budget(limit);
     let mut out = Vec::new();
     for (_seq, at, update_json) in &events {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(update_json) else {
@@ -2671,7 +2751,7 @@ fn read_openclaw_messages_with(
         }
     }
     // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
@@ -2940,6 +3020,33 @@ mod tests {
         assert_eq!(contents, vec!["msg2", "msg3", "msg4"], "取尾部且保持文件序");
         assert_eq!(msgs[0].seq, 0, "seq 重排为 0..n");
         assert_eq!(msgs[2].seq, 2);
+    }
+
+    /// 修复轮 5 Critical 1：SQL 原始行数满 LIMIT → 严格确认链 truncated=true
+    /// （floor 不可用）；展示模式保持既有 truncated=false 契约。
+    #[test]
+    fn zcode_strict_raw_limit_marks_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = zcode_db(&tmp.path().join(".zcode/cli/db/db.sqlite"));
+        for i in 0..5 {
+            zcode_msg(&conn, &format!("m{i}"), i, 1000 + i, "user", "user_prompt");
+            zcode_part(
+                &conn,
+                &format!("p{i}"),
+                &format!("m{i}"),
+                1,
+                &format!(r#"{{"type":"text","text":"msg{i}"}}"#),
+            );
+        }
+        let strict_full =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 5, true).unwrap();
+        assert!(strict_full.truncated, "原始行数满 LIMIT → 严格模式截断");
+        let strict_room =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 6, true).unwrap();
+        assert!(!strict_room.truncated, "未满 LIMIT → 完整");
+        let display =
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 5, false).unwrap();
+        assert!(!display.truncated, "展示模式契约不变");
     }
 
     /// fix round 1 Minor②：limit 夹取边界——0（未传/坏参路径的 0 值）按 1 生效、
@@ -4174,6 +4281,50 @@ mod tests {
     /// （type 闸门在字段探测之前——response_item 顶层同名字段是陷阱）、
     /// seq=消息条目刻度、ts=行 timestamp
     #[test]
+    /// 修复轮 5 Critical 2：确认周期固定文件句柄；截短/替换 → Err（Unknown），
+    /// 不重新枚举/换源。
+    #[test]
+    fn codex_confirm_pin_detects_truncation_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".codex/sessions/2026/12/06");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-12-06T00-00-00-{UUID}.jsonl"));
+        let meta_line = format!(
+            r#"{{"timestamp":"2026-12-06T00:00:00.000Z","type":"session_meta","payload":{{"id":"{UUID}","cwd":"/w"}}}}"#
+        );
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+
+        let guard = begin_confirm_cycle_at(tmp.path(), UUID);
+        let ok = read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, true);
+        assert!(ok.is_ok(), "pin 首次读取成功: {ok:?}");
+        // 截短：同 inode 写短 → size 回退
+        std::fs::write(&rollout, "").unwrap();
+        let truncated = read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, true)
+            .unwrap_err();
+        assert!(
+            truncated.contains("PIN_TRUNCATED"),
+            "截短必须报 PIN_TRUNCATED：{truncated}"
+        );
+        drop(guard);
+
+        // 替换：新周期打开后 remove+重建（新 inode）
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+        let guard = begin_confirm_cycle_at(tmp.path(), UUID);
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, true).is_ok()
+        );
+        std::fs::remove_file(&rollout).unwrap();
+        std::fs::write(&rollout, format!("{meta_line}\n")).unwrap();
+        let replaced = read_session_messages_impl(tmp.path(), None, None, "codex", UUID, 50, true)
+            .unwrap_err();
+        #[cfg(unix)]
+        assert!(
+            replaced.contains("PIN_CHANGED"),
+            "替换必须报 PIN_CHANGED：{replaced}"
+        );
+        drop(guard);
+    }
+
     fn codex_local_images_refs_collects_both_forms_and_filters_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".codex/sessions/2026/10/18");

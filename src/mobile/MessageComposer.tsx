@@ -387,19 +387,37 @@ const PENDING_SUBMISSIONS_LIMIT = 10;
 /** 同文歧义正文集合独立容量上限（淘汰最旧）。 */
 const AMBIGUOUS_BODIES_LIMIT = 20;
 
-/** 追加歧义正文（独立容量上限；Set 插入序即「最旧」序）。 */
-function withAmbiguousBodies(
+/** 歧义正文集合更新结果：overflow=true = 曾因容量淘汰成员（无法安全遗忘，
+ *  此后一律保守不清稿）。 */
+export interface AmbiguousBodiesUpdate {
+  bodies: ReadonlySet<string>;
+  overflow: boolean;
+}
+
+/** 追加歧义正文（独立容量上限；Set 插入序即「最旧」序）。
+ *  修复轮 5：按**成员变化**判断是否更新（新增/淘汰都算变化），不能只看 size
+ *  （替换成员时 size 相同）；一旦淘汰过成员 → overflow 永久置位。 */
+export function withAmbiguousBodies(
   current: ReadonlySet<string>,
-  bodies: Iterable<string>
-): ReadonlySet<string> {
+  bodies: Iterable<string>,
+  overflow: boolean
+): AmbiguousBodiesUpdate {
   const next = new Set(current);
-  for (const body of bodies) next.add(body);
+  let changed = false;
+  let overflowed = overflow;
+  for (const body of bodies) {
+    if (next.has(body)) continue;
+    next.add(body);
+    changed = true;
+  }
   while (next.size > AMBIGUOUS_BODIES_LIMIT) {
     const oldest = next.values().next().value;
     if (oldest === undefined) break;
     next.delete(oldest);
+    changed = true;
+    overflowed = true;
   }
-  return next.size === current.size ? current : next;
+  return { bodies: changed ? next : current, overflow: overflowed };
 }
 
 /** B2.4 待核对提交（修复轮 4：只保留可证明值）：
@@ -411,6 +429,8 @@ function withAmbiguousBodies(
 interface PendingSubmittedDraft {
   submissionId: number;
   draftVersion: number;
+  /** 附件批次版本（修复轮 5）：晚到清稿必须正文与附件都未变。 */
+  attachmentVersion: number;
   confirmFloorTs: number | null;
   confirmBody: string | null;
   attachmentIds: readonly string[];
@@ -769,7 +789,8 @@ export default function MessageComposer({
   const [pendingState, setPendingState] = useState<{
     items: PendingSubmittedDraft[];
     ambiguous: ReadonlySet<string>;
-  }>({ items: [], ambiguous: new Set() });
+    ambiguousOverflow: boolean;
+  }>({ items: [], ambiguous: new Set(), ambiguousOverflow: false });
   const pendingSubmissions = pendingState.items;
   const ambiguousBodies = pendingState.ambiguous;
   /** B2.4（Important 4）：提交身份计数器——每次提交一个独立 submissionId，
@@ -1081,6 +1102,7 @@ export default function MessageComposer({
     for (const [body, entries] of groups) {
       const peerCount = pendingSubmissions.filter((pending) => pending.confirmBody === body).length;
       const isAmbiguous =
+        pendingState.ambiguousOverflow ||
         entries.some((entry) => entry.outcome === "ambiguous") ||
         ambiguousBodies.has(body) ||
         peerCount > 1;
@@ -1098,16 +1120,20 @@ export default function MessageComposer({
       confirmed.push(pending);
     }
     if (removeIds.size > 0 || ambiguousAdditions.length > 0) {
-      setPendingState((current) => ({
-        items:
-          removeIds.size > 0
-            ? current.items.filter((pending) => !removeIds.has(pending.submissionId))
-            : current.items,
-        ambiguous:
+      setPendingState((current) => {
+        const update =
           ambiguousAdditions.length > 0
-            ? withAmbiguousBodies(current.ambiguous, ambiguousAdditions)
-            : current.ambiguous,
-      }));
+            ? withAmbiguousBodies(current.ambiguous, ambiguousAdditions, current.ambiguousOverflow)
+            : { bodies: current.ambiguous, overflow: current.ambiguousOverflow };
+        return {
+          items:
+            removeIds.size > 0
+              ? current.items.filter((pending) => !removeIds.has(pending.submissionId))
+              : current.items,
+          ambiguous: update.bodies,
+          ambiguousOverflow: update.overflow,
+        };
+      });
     }
     if (ambiguousNewest.size > 0) {
       setReceipt((current) =>
@@ -1126,8 +1152,11 @@ export default function MessageComposer({
           ? { kind: "delivered" }
           : current
       );
-      if (currentVersion === pending.draftVersion) {
-        // 版本未前移 = 草稿仍是本次提交的那一份（所有编辑路径都递增版本）
+      if (
+        currentVersion === pending.draftVersion &&
+        attachmentVersion === pending.attachmentVersion
+      ) {
+        // 正文与附件批次都未变 = 草稿仍是本次提交的那一份
         clearSubmittedDraftText(pending.draftVersion);
         clearSubmittedAttachments(pending.attachmentIds);
       }
@@ -1138,6 +1167,7 @@ export default function MessageComposer({
     ambiguousBodies,
     draftVersion,
     renderDraftVersion,
+    attachmentVersion,
     clearSubmittedDraftText,
     clearSubmittedAttachments,
   ]);
@@ -2116,6 +2146,7 @@ export default function MessageComposer({
           const pendingRecord: PendingSubmittedDraft = {
             submissionId,
             draftVersion: submittedDraftVersion,
+            attachmentVersion,
             confirmFloorTs,
             confirmBody,
             attachmentIds: submittedAttachmentIds,
@@ -2131,17 +2162,20 @@ export default function MessageComposer({
               0,
               Math.max(0, nextItems.length - PENDING_SUBMISSIONS_LIMIT)
             );
-            let ambiguous = current.ambiguous;
-            if (duplicateBody) {
-              ambiguous = withAmbiguousBodies(ambiguous, [confirmBody]);
+            const additions: string[] = [];
+            if (duplicateBody && confirmBody !== null) additions.push(confirmBody);
+            for (const pending of evictedItems) {
+              if (pending.confirmBody !== null) additions.push(pending.confirmBody);
             }
-            const evictedBodies = evictedItems
-              .map((pending) => pending.confirmBody)
-              .filter((body): body is string => body !== null);
-            if (evictedBodies.length > 0) {
-              ambiguous = withAmbiguousBodies(ambiguous, evictedBodies);
-            }
-            return { items: keptItems, ambiguous };
+            const update =
+              additions.length > 0
+                ? withAmbiguousBodies(current.ambiguous, additions, current.ambiguousOverflow)
+                : { bodies: current.ambiguous, overflow: current.ambiguousOverflow };
+            return {
+              items: keptItems,
+              ambiguous: update.bodies,
+              ambiguousOverflow: update.overflow,
+            };
           });
           setReceipt({ kind: "submitted", submissionId });
         } else if (res.status === "queued") {
@@ -2388,6 +2422,7 @@ export default function MessageComposer({
       pendingSubmissions,
       ambiguousBodies,
       draftVersion,
+      attachmentVersion,
       clearSubmittedDraftText,
       clearSubmittedAttachments,
       workspaceSendBinding,
@@ -3241,6 +3276,7 @@ export default function MessageComposer({
           // 不可用时同样落此态）。配色与 gone 同族（中性 slate）。
           <span
             data-testid="send-receipt-submitted"
+            data-pending-count={pendingSubmissions.length}
             className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
           >
             {i18n.t("mobile.composer.submitted")}

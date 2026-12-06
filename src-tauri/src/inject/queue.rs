@@ -4966,6 +4966,43 @@ mod tests {
         );
     }
 
+    /// 修复轮 5 Important 3：基线已存在同文 → 即使证据只到 Unknown，也不得下发
+    /// 可用 floor（前端不认领）。
+    #[test]
+    fn confirm_floor_is_none_when_baseline_has_same_body() {
+        let fake = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-samefloor", SessionStatus::Waiting, 256)],
+            fake.clone(),
+        );
+        st.confirm_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "user".into(),
+                    kind: "user".into(),
+                    content: "same body".into(),
+                    ts: Some(150),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.store.with(|c| enq(c, "s-samefloor", "same body"));
+        assert_eq!(
+            flush_one_with(&st, "s-samefloor", false, Some(60)),
+            FlushOutcome::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: "same body".to_string(),
+                confirm_signature_enabled: false,
+            },
+            "基线已有同文 → floor 必须 null（前端不自动清稿）"
+        );
+    }
+
     /// 修复轮 4：floor 只在可证明时给数值——页里有消息但无 user（历史不可比）
     /// 或页截断 → floor None（前端永不清稿）。
     #[test]

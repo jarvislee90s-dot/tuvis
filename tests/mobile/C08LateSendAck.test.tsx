@@ -3,7 +3,7 @@ import { useCallback, useMemo, useSyncExternalStore, type ComponentProps } from 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
-import MessageComposer from "@/mobile/MessageComposer";
+import MessageComposer, { withAmbiguousBodies } from "@/mobile/MessageComposer";
 import {
   bindWorkspaceSend,
   createWorkspaceStore,
@@ -115,6 +115,7 @@ function composerWithMessages(
   options: {
     onRefreshMessages?: () => void;
     attachments?: ComponentProps<typeof MessageComposer>["attachments"];
+    attachmentVersion?: number;
   } = {}
 ) {
   const props: ComponentProps<typeof MessageComposer> & {
@@ -124,6 +125,9 @@ function composerWithMessages(
     recentUserMessages,
     ...(options.onRefreshMessages ? { onRefreshMessages: options.onRefreshMessages } : {}),
     ...(options.attachments ? { attachments: options.attachments } : {}),
+    ...(options.attachmentVersion !== undefined
+      ? { attachmentVersion: options.attachmentVersion }
+      : {}),
   };
   return <MessageComposer {...props} />;
 }
@@ -504,6 +508,75 @@ describe("B2.4 submitted late reconciliation", () => {
     );
     await waitFor(() => expect(input).toHaveValue(""));
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
+  });
+
+  it("附件批次变化（正文未变）→ 不清正文", async () => {
+    installSubmittedFetch();
+    const initialAttachments = [
+      { id: "a1", name: "a.txt", isImage: false, status: "ready" as const, path: "/tmp/a" },
+    ];
+    const view = render(
+      composerWithMessages([], { attachments: initialAttachments, attachmentVersion: 1 })
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 只新增附件（正文未改）→ 即使晚到消息匹配，也不得清正文
+    view.rerender(
+      composerWithMessages([{ seq: 1, ts: 1000, content: 'first msg\n<file path="/tmp/a">' }], {
+        attachments: [
+          ...initialAttachments,
+          { id: "a2", name: "b.txt", isImage: false, status: "ready", path: "/tmp/b" },
+        ],
+        attachmentVersion: 2,
+      })
+    );
+    await act(async () => {});
+    // 消息已落地（横幅可收敛 delivered），但正文与新增附件批次绝不能被代清
+    expect(input).toHaveValue("first msg");
+  });
+
+  it("已结算 A 不会重新进入未决（B 待核对计数保持 1）", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "A" }]));
+    await waitFor(() => expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument());
+    // B 提交后，旧 A 落盘再现不得把 A 加回未决
+    fireEvent.change(input, { target: { value: "B" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    const submitted = await screen.findByTestId("send-receipt-submitted");
+    expect(submitted).toHaveAttribute("data-pending-count", "1");
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "A" }]));
+    await act(async () => {});
+    expect(screen.getByTestId("send-receipt-submitted")).toHaveAttribute("data-pending-count", "1");
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
+  });
+
+  it("ambiguousBodies：成员替换必须产生新集合；容量淘汰置 overflow", () => {
+    const full = new Set(Array.from({ length: 20 }, (_, i) => `b${i}`));
+    const replaced = withAmbiguousBodies(full, ["new"], false);
+    expect(replaced.bodies).not.toBe(full);
+    expect(replaced.bodies.has("new")).toBe(true);
+    expect(replaced.bodies.has("b0")).toBe(false);
+    expect(replaced.bodies.has("b1")).toBe(true);
+    expect(replaced.bodies.size).toBe(20);
+    expect(replaced.overflow).toBe(true);
+
+    const original = new Set(["a"]);
+    const unchanged = withAmbiguousBodies(original, ["a"], false);
+    expect(unchanged.bodies).toBe(original);
+    expect(unchanged.overflow).toBe(false);
+
+    const added = withAmbiguousBodies(original, ["b"], false);
+    expect(added.bodies).not.toBe(original);
+    expect(added.bodies.has("a")).toBe(true);
+    expect(added.bodies.has("b")).toBe(true);
+    expect(added.overflow).toBe(false);
   });
 
   it("Important 5：submitted 后主动请求一次消息刷新（复用宿主读取链）", async () => {
