@@ -16,6 +16,12 @@ const OUT_DIR = process.env.OUT_DIR
   ? path.resolve(process.env.OUT_DIR)
   : fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
 fs.mkdirSync(OUT_DIR, { recursive: true });
+// 隔离纪律：OUT_DIR 必须在仓库外（含符号链接解析），避免截图/报告被 git 收走。
+const repoRealPath = fs.realpathSync(REPO);
+const outRealPath = fs.realpathSync(OUT_DIR);
+if (outRealPath === repoRealPath || outRealPath.startsWith(`${repoRealPath}${path.sep}`)) {
+  throw new Error(`OUT_DIR 不得位于仓库目录内：${OUT_DIR}（realpath ${outRealPath}）`);
+}
 
 function computeBuildArtifactDigest(rootDir) {
   const entryHtml = path.join(rootDir, "mobile.html");
@@ -47,6 +53,8 @@ function computeBuildArtifactDigest(rootDir) {
   };
 }
 const buildSnapshotDir = path.join(OUT_DIR, "dist-mobile-snapshot");
+// 每次运行都重建快照，避免上次残留文件进入内容 SHA。
+fs.rmSync(buildSnapshotDir, { recursive: true, force: true });
 fs.cpSync(DIST_MOBILE_DIR, buildSnapshotDir, { recursive: true });
 const buildArtifact = computeBuildArtifactDigest(buildSnapshotDir);
 const require = createRequire(import.meta.url);
@@ -62,7 +70,7 @@ for (const candidate of candidates) {
 }
 if (!playwright) throw new Error("找不到本地 Playwright；请设置 PLAYWRIGHT_PATH");
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
-const server = await startIsolatedSmokeServer({ root: buildSnapshotDir });
+let server = null;
 const assertions = [];
 const screenshots = [];
 const startedAt = new Date().toISOString();
@@ -243,7 +251,7 @@ async function runUiAudit(browser) {
     }
     audit.screenshots.push({
       name,
-      path: file,
+      path: path.relative(OUT_DIR, file),
       bytes: fs.statSync(file).size,
       sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
     });
@@ -298,23 +306,61 @@ async function runUiAudit(browser) {
         detail: [...thumb.querySelectorAll("[data-pane]")].map((pane) => ({
           pane: pane.getAttribute("data-pane"),
           cards: pane.querySelectorAll(".layout-thumb-card").length,
-          bubbles: pane.querySelectorAll(".layout-thumb-bubble").length,
           headings: pane.querySelectorAll(".layout-thumb-heading").length,
           lines: pane.querySelectorAll(".layout-thumb-line").length,
+          bubbles: [...pane.querySelectorAll(".layout-thumb-bubble")].map((bubble) => {
+            const box = bubble.getBoundingClientRect();
+            return {
+              left: Math.round(box.left * 100) / 100,
+              right: Math.round(box.right * 100) / 100,
+              width: Math.round(box.width * 100) / 100,
+            };
+          }),
         })),
       }))
     );
-  const thumbnailsMatchSchemeB = (thumbs) =>
-    JSON.stringify(thumbs.map((thumb) => thumb.panes)) ===
-      JSON.stringify(["a", "b", "c", "a,b", "b,c", "a,b,c"]) &&
-    thumbs.length === 6 &&
-    thumbs.every((thumb) =>
-      thumb.detail.every((pane) => {
-        if (pane.pane === "a") return pane.cards === 3;
-        if (pane.pane === "b") return pane.bubbles === 2;
-        return pane.pane === "c" && pane.headings === 1 && pane.lines === 2;
-      })
-    );
+  const thumbnailsMatchSchemeB = (thumbs) => {
+    const expected = ["a", "b", "c", "a,b", "b,c", "a,b,c"];
+    const paneMatches = (pane) => {
+      if (pane.pane === "a") {
+        return (
+          pane.cards === 3 && pane.bubbles.length === 0 && pane.headings === 0 && pane.lines === 0
+        );
+      }
+      if (pane.pane === "b") {
+        if (
+          pane.bubbles.length !== 2 ||
+          pane.cards !== 0 ||
+          pane.headings !== 0 ||
+          pane.lines !== 0
+        ) {
+          return false;
+        }
+        const [first, second] = pane.bubbles;
+        return (
+          second.left > first.left + 0.5 &&
+          second.width < first.width - 0.5 &&
+          second.right > first.right
+        );
+      }
+      return (
+        pane.pane === "c" &&
+        pane.headings === 1 &&
+        pane.lines === 2 &&
+        pane.cards === 0 &&
+        pane.bubbles.length === 0
+      );
+    };
+    if (thumbs.length !== expected.length) return false;
+    return thumbs.every((thumb, index) => {
+      if (thumb.panes !== expected[index]) return false;
+      const panes = thumb.panes.split(",");
+      if (thumb.detail.length !== panes.length) return false;
+      return thumb.detail.every(
+        (pane, paneIndex) => pane.pane === panes[paneIndex] && paneMatches(pane)
+      );
+    });
+  };
   const readSplits = (page) =>
     page.evaluate(() => {
       const read = (selector) => {
@@ -341,6 +387,24 @@ async function runUiAudit(browser) {
         paneABorderRight: paneA === null ? null : getComputedStyle(paneA).borderRightWidth,
         paneABorderRightColor: paneA === null ? null : getComputedStyle(paneA).borderRightColor,
       };
+    });
+  const readTokenColors = (page) =>
+    page.evaluate(() => {
+      const probe = document.createElement("span");
+      probe.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px";
+      document.body.appendChild(probe);
+      const read = (name) => {
+        probe.style.background = "";
+        probe.style.background = `var(${name})`;
+        return getComputedStyle(probe).backgroundColor;
+      };
+      const colors = {
+        stroke: read("--stroke"),
+        mut: read("--mut"),
+        accent: read("--accent"),
+      };
+      probe.remove();
+      return colors;
     });
   const readReading = (page) =>
     page.evaluate(() => {
@@ -381,12 +445,26 @@ async function runUiAudit(browser) {
       const knob = element.querySelector(".ui-switch-knob");
       const trackStyle = track === null ? null : getComputedStyle(track);
       const knobStyle = knob === null ? null : getComputedStyle(knob);
+      const inset = 2;
+      const cornerPoints = {
+        topLeft: [box.left + inset, box.top + inset],
+        topRight: [box.right - inset, box.top + inset],
+        bottomLeft: [box.left + inset, box.bottom - inset],
+        bottomRight: [box.right - inset, box.bottom - inset],
+      };
+      const cornerHits = Object.fromEntries(
+        Object.entries(cornerPoints).map(([key, [x, y]]) => {
+          const node = document.elementFromPoint(x, y);
+          return [key, node !== null && (node === element || element.contains(node))];
+        })
+      );
       return {
         role: element.getAttribute("role"),
         ariaChecked: element.getAttribute("aria-checked"),
         ariaPressed: element.hasAttribute("aria-pressed"),
         width: Math.round(box.width * 100) / 100,
         height: Math.round(box.height * 100) / 100,
+        cornerHits,
         trackBackground: trackStyle?.backgroundColor,
         trackBorder: trackStyle?.borderColor,
         knobLeft: knob === null ? null : Math.round(knob.getBoundingClientRect().left * 100) / 100,
@@ -415,9 +493,19 @@ async function runUiAudit(browser) {
     page.evaluate(() => {
       const file = document.querySelector(".remote-preview-file");
       const pageRoot = document.querySelector('[data-testid="remote-settings-page"]');
+      const content = document.querySelector('[data-testid="preview-file-content"]');
+      const probe = document.createElement("span");
+      probe.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px";
+      document.body.appendChild(probe);
+      probe.style.background = "var(--pg)";
+      const pageToken = getComputedStyle(probe).backgroundColor;
+      probe.remove();
       return {
         fileBackground: file === null ? null : getComputedStyle(file).backgroundColor,
         pageBackground: pageRoot === null ? null : getComputedStyle(pageRoot).backgroundColor,
+        pageToken,
+        contentHasMdBody: content === null ? false : content.classList.contains("md-body"),
+        contentClasses: content === null ? null : content.className,
       };
     });
   const readMarkdown = (page) =>
@@ -464,6 +552,34 @@ async function runUiAudit(browser) {
         };
       })
     );
+  const readNarrowOverflow = (page) =>
+    page.evaluate(() => {
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
+      const preview = document.querySelector('[data-testid="remote-settings-preview"]');
+      const content = document.querySelector('[data-testid="preview-file-content"]');
+      const settingsBox = settings.getBoundingClientRect();
+      const previewBox = preview.getBoundingClientRect();
+      const contentBox = content.getBoundingClientRect();
+      return {
+        scrollWidth: settings.scrollWidth,
+        clientWidth: settings.clientWidth,
+        settingsRight: Math.round(settingsBox.right * 100) / 100,
+        previewRight: Math.round(previewBox.right * 100) / 100,
+        contentRight: Math.round(contentBox.right * 100) / 100,
+      };
+    });
+  const readSaveBarViewport = (page) =>
+    page.evaluate(() => {
+      const bar = document.querySelector('[data-testid="appearance-save-bar"]');
+      const box = bar.getBoundingClientRect();
+      return {
+        position: getComputedStyle(bar).position,
+        top: Math.round(box.top * 100) / 100,
+        bottom: Math.round(box.bottom * 100) / 100,
+        viewportHeight: window.innerHeight,
+        visible: box.top >= 0 && box.bottom <= window.innerHeight + 1,
+      };
+    });
   const settingsFullPageShot = async (page, name) => {
     await page.evaluate(() => {
       const settings = document.querySelector('[data-testid="remote-settings-page"]');
@@ -516,6 +632,12 @@ async function runUiAudit(browser) {
     await page.click('[data-testid="board-settings-menu"]');
     await page.waitForSelector('[data-testid="remote-settings-page"]');
   };
+  const scrollSettings = (page, position) =>
+    page.evaluate((target) => {
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
+      if (settings === null) return;
+      settings.scrollTop = target === "bottom" ? settings.scrollHeight : 0;
+    }, position);
 
   try {
     // ---------- 1. 宽屏看板：A2 顶栏 7 按钮 × 四档界面倍率 + A1 布局菜单 ----------
@@ -523,6 +645,7 @@ async function runUiAudit(browser) {
       viewport: { width: 1440, height: 900 },
       colorScheme: "light",
       deviceScaleFactor: 1,
+      reducedMotion: "reduce",
     });
     const widePage = await openBoard(wideContext);
     let currentUiScale = 100;
@@ -549,7 +672,11 @@ async function runUiAudit(browser) {
         header.buttons
       );
     }
-    const languageBefore = (await readHeader(widePage)).buttons.find(
+    const headerBeforeLanguage = await readHeader(widePage);
+    const iconButton = headerBeforeLanguage.buttons.find(
+      (button) => button.testId === "create-open"
+    );
+    const languageBefore = headerBeforeLanguage.buttons.find(
       (button) => button.testId === "language-toggle"
     );
     await widePage.click('[data-testid="language-toggle"]');
@@ -559,12 +686,14 @@ async function runUiAudit(browser) {
     );
     audit.metrics.header.languageHeight = { zh: languageBefore, en: languageAfter };
     auditCheck(
-      "A2 语言按钮中英切换只加宽不加高",
+      "A2 语言按钮按文字横向加宽且中英切换不加高",
       languageBefore !== undefined &&
         languageAfter !== undefined &&
+        iconButton !== undefined &&
+        languageBefore.width > iconButton.width + 4 &&
         languageBefore.height === languageAfter.height &&
         languageBefore.top === languageAfter.top,
-      { zh: languageBefore, en: languageAfter }
+      { zh: languageBefore, en: languageAfter, iconButton }
     );
     await widePage.click('[data-testid="language-toggle"]');
     await widePage.waitForFunction(() => document.documentElement.lang === "zh");
@@ -609,56 +738,7 @@ async function runUiAudit(browser) {
         "abc"
     );
     await auditShot("three-pane-light", { page: widePage });
-    const splitBase = await readSplits(widePage);
-    audit.metrics.splitHandles.base = splitBase;
-    auditCheck(
-      "A3 两根分隔条占位同宽且同为中性细线",
-      splitBase.board !== null &&
-        splitBase.detail !== null &&
-        splitBase.board.width === splitBase.detail.width &&
-        splitBase.board.lineWidth === splitBase.detail.lineWidth &&
-        splitBase.board.lineWidth === "1px" &&
-        splitBase.board.lineColor === splitBase.detail.lineColor,
-      splitBase
-    );
-    auditCheck(
-      "A3 甲栏无冗余右边框",
-      splitBase.paneABorderRight === "0px",
-      splitBase.paneABorderRightColor
-    );
-    const boardHandle = widePage.locator('[data-testid="board-split-handle"]');
-    const detailHandle = widePage.locator('[data-testid="split-handle"]');
-    await boardHandle.hover();
-    await widePage.waitForTimeout(250);
-    const hoverBoard = await readSplits(widePage);
-    await detailHandle.hover();
-    await widePage.waitForTimeout(250);
-    const hoverDetail = await readSplits(widePage);
-    audit.metrics.splitHandles.hover = { board: hoverBoard.board, detail: hoverDetail.detail };
-    auditCheck(
-      "A3 悬停反馈同宽同色",
-      hoverBoard.board !== null &&
-        hoverDetail.detail !== null &&
-        hoverBoard.board.lineWidth === "2px" &&
-        hoverDetail.detail.lineWidth === "2px" &&
-        hoverBoard.board.lineColor === hoverDetail.detail.lineColor,
-      audit.metrics.splitHandles.hover
-    );
-    await boardHandle.focus();
-    await widePage.keyboard.press("End");
-    await widePage.waitForTimeout(150);
-    const limitState = await readSplits(widePage);
-    audit.metrics.splitHandles.atLimit = limitState.board;
-    auditCheck(
-      "A3 拖到上限不亮蓝色横杠",
-      limitState.board !== null &&
-        limitState.board.atMax === "true" &&
-        [splitBase.board.lineColor, hoverBoard.board.lineColor].includes(
-          limitState.board.lineColor
-        ),
-      limitState.board
-    );
-    await widePage.keyboard.press("Home");
+    // 昼夜截图都在甲栏同一默认宽度下拍摄；拖拽/键盘限幅测试放到两张截图之后。
     await widePage.click('[data-testid="settings-open"]');
     await widePage.waitForSelector('[data-testid="remote-settings-page"]');
     await widePage.click('[data-testid="theme-option-dark"]');
@@ -670,12 +750,147 @@ async function runUiAudit(browser) {
     await widePage.click('[data-testid="theme-option-light"]');
     await waitTheme(widePage, false);
     await closeSettings(widePage);
+
+    const tokenColors = await readTokenColors(widePage);
+    audit.metrics.splitHandles.tokens = tokenColors;
+    // 主题切换会触发 ::after 的背景过渡（0.15s）；等两条线都落到常态 --stroke。
+    await widePage.waitForFunction((stroke) => {
+      const board = document.querySelector('[data-testid="board-split-handle"]');
+      const detail = document.querySelector('[data-testid="split-handle"]');
+      if (board === null || detail === null) return false;
+      return (
+        getComputedStyle(board, "::after").backgroundColor === stroke &&
+        getComputedStyle(detail, "::after").backgroundColor === stroke
+      );
+    }, tokenColors.stroke);
+    const splitBase = await readSplits(widePage);
+    audit.metrics.splitHandles.base = splitBase;
+    auditCheck(
+      "A3 常态两条分隔线同为 --stroke 细线且非 accent",
+      tokenColors.stroke !== tokenColors.accent &&
+        splitBase.board !== null &&
+        splitBase.detail !== null &&
+        splitBase.board.width === splitBase.detail.width &&
+        splitBase.board.lineWidth === "1px" &&
+        splitBase.detail.lineWidth === "1px" &&
+        splitBase.board.lineColor === tokenColors.stroke &&
+        splitBase.detail.lineColor === tokenColors.stroke &&
+        splitBase.board.lineColor !== tokenColors.accent,
+      { tokens: tokenColors, splits: splitBase }
+    );
+    auditCheck(
+      "A3 甲栏无冗余右边框",
+      splitBase.paneABorderRight === "0px",
+      splitBase.paneABorderRightColor
+    );
+    const boardHandle = widePage.locator('[data-testid="board-split-handle"]');
+    const detailHandle = widePage.locator('[data-testid="split-handle"]');
+    await boardHandle.hover();
+    await widePage.waitForFunction((mut) => {
+      const element = document.querySelector('[data-testid="board-split-handle"]');
+      if (element === null) return false;
+      const line = getComputedStyle(element, "::after");
+      return line.width === "2px" && line.backgroundColor === mut;
+    }, tokenColors.mut);
+    const hoverBoard = await readSplits(widePage);
+    await detailHandle.hover();
+    await widePage.waitForFunction((mut) => {
+      const element = document.querySelector('[data-testid="split-handle"]');
+      if (element === null) return false;
+      const line = getComputedStyle(element, "::after");
+      return line.width === "2px" && line.backgroundColor === mut;
+    }, tokenColors.mut);
+    const hoverDetail = await readSplits(widePage);
+    audit.metrics.splitHandles.hover = { board: hoverBoard.board, detail: hoverDetail.detail };
+    auditCheck(
+      "A3 悬停两条分隔线同为 --mut 强调且非 accent",
+      hoverBoard.board !== null &&
+        hoverDetail.detail !== null &&
+        hoverBoard.board.lineWidth === "2px" &&
+        hoverDetail.detail.lineWidth === "2px" &&
+        hoverBoard.board.lineColor === tokenColors.mut &&
+        hoverDetail.detail.lineColor === tokenColors.mut &&
+        hoverBoard.board.lineColor !== tokenColors.accent,
+      { tokens: tokenColors, hover: audit.metrics.splitHandles.hover }
+    );
+    await boardHandle.focus();
+    await widePage.keyboard.press("ArrowRight");
+    await widePage.waitForFunction((mut) => {
+      const element = document.querySelector('[data-testid="board-split-handle"]');
+      if (element === null) return false;
+      const line = getComputedStyle(element, "::after");
+      return line.width === "2px" && line.backgroundColor === mut;
+    }, tokenColors.mut);
+    const focusState = await readSplits(widePage);
+    audit.metrics.splitHandles.focus = focusState.board;
+    auditCheck(
+      "A3 键盘聚焦同样为 --mut 强调且非 accent",
+      focusState.board !== null &&
+        focusState.board.lineWidth === "2px" &&
+        focusState.board.lineColor === tokenColors.mut &&
+        focusState.board.lineColor !== tokenColors.accent,
+      { tokens: tokenColors, focus: focusState.board }
+    );
+    const colorsAtLimit = [tokenColors.stroke, tokenColors.mut];
+    await widePage.keyboard.press("End");
+    await widePage.waitForFunction(
+      ({ stroke, mut }) => {
+        const element = document.querySelector('[data-testid="board-split-handle"]');
+        if (element === null) return false;
+        const line = getComputedStyle(element, "::after");
+        return (
+          element.getAttribute("data-at-max") === "true" &&
+          [stroke, mut].includes(line.backgroundColor)
+        );
+      },
+      { stroke: tokenColors.stroke, mut: tokenColors.mut }
+    );
+    const maxState = await readSplits(widePage);
+    audit.metrics.splitHandles.atMax = maxState;
+    auditCheck(
+      "A3 到上限两条分隔线均无 accent 绘制",
+      maxState.board !== null &&
+        maxState.detail !== null &&
+        maxState.board.atMax === "true" &&
+        colorsAtLimit.includes(maxState.board.lineColor) &&
+        colorsAtLimit.includes(maxState.detail.lineColor) &&
+        maxState.board.lineColor !== tokenColors.accent &&
+        maxState.detail.lineColor !== tokenColors.accent,
+      { tokens: tokenColors, atMax: maxState }
+    );
+    await widePage.keyboard.press("Home");
+    await widePage.waitForFunction(
+      ({ stroke, mut }) => {
+        const element = document.querySelector('[data-testid="board-split-handle"]');
+        if (element === null) return false;
+        const line = getComputedStyle(element, "::after");
+        return (
+          element.getAttribute("data-at-min") === "true" &&
+          [stroke, mut].includes(line.backgroundColor)
+        );
+      },
+      { stroke: tokenColors.stroke, mut: tokenColors.mut }
+    );
+    const minState = await readSplits(widePage);
+    audit.metrics.splitHandles.atMin = minState;
+    auditCheck(
+      "A3 到下限两条分隔线均无 accent 绘制",
+      minState.board !== null &&
+        minState.detail !== null &&
+        minState.board.atMin === "true" &&
+        colorsAtLimit.includes(minState.board.lineColor) &&
+        colorsAtLimit.includes(minState.detail.lineColor) &&
+        minState.board.lineColor !== tokenColors.accent &&
+        minState.detail.lineColor !== tokenColors.accent,
+      { tokens: tokenColors, atMin: minState }
+    );
     await wideContext.close();
 
     // ---------- 3. 对话区 A4：折叠/展开 + 内容字号 × 界面大小矩阵 ----------
     const readContext = await browser.newContext({
       viewport: { width: 1440, height: 1100 },
       colorScheme: "light",
+      reducedMotion: "reduce",
     });
     const readPage = await openBoard(readContext);
     await openSession(readPage);
@@ -696,13 +911,6 @@ async function runUiAudit(browser) {
       foldedState.thinking === "false" && foldedState.tool === "false",
       foldedState
     );
-    await readPage.evaluate(() => {
-      const area = document.querySelector('[data-testid="message-area"]');
-      if (area !== null) area.scrollTop = 0;
-    });
-    await auditShot("reading-folded-r100-ui100", {
-      locator: readPage.locator('[data-testid="pane-conversation"]'),
-    });
 
     const textSizes = [
       { key: "small", r: 0.5, fontScale: "0.5" },
@@ -718,11 +926,35 @@ async function runUiAudit(browser) {
         await closeSettings(readPage);
         await waitUiScale(readPage, uiScale);
         await waitFontScale(readPage, textSize.fontScale);
+        // 每个组合都先回到双折叠行收起态，再拍折叠态、再展开测量。
+        for (const seq of [1, 4]) {
+          const toggle = readPage.locator(`[data-testid="msg-${seq}-toggle"]`);
+          if ((await toggle.getAttribute("aria-expanded")) !== "false") await toggle.click();
+        }
+        await readPage.waitForFunction(
+          () =>
+            document
+              .querySelector('[data-testid="msg-1-toggle"]')
+              ?.getAttribute("aria-expanded") === "false" &&
+            document
+              .querySelector('[data-testid="msg-4-toggle"]')
+              ?.getAttribute("aria-expanded") === "false"
+        );
+        await readPage.evaluate(() => {
+          const area = document.querySelector('[data-testid="message-area"]');
+          if (area !== null) area.scrollTop = 0;
+        });
+        await auditShot(`reading-folded-r${Math.round(textSize.r * 100)}-ui${uiScale}`, {
+          locator: readPage.locator('[data-testid="pane-conversation"]'),
+        });
         for (const seq of [1, 4]) {
           const toggle = readPage.locator(`[data-testid="msg-${seq}-toggle"]`);
           if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
         }
         await readPage.waitForSelector('[data-testid="tool-args-4"]', { state: "visible" });
+        await readPage.waitForFunction(
+          () => document.querySelector('[data-testid="msg-1"] .fold-body-minimal') !== null
+        );
         await readPage.evaluate(() => {
           const area = document.querySelector('[data-testid="message-area"]');
           if (area !== null) area.scrollTop = 0;
@@ -842,9 +1074,15 @@ async function runUiAudit(browser) {
     const settingsContext = await browser.newContext({
       viewport: { width: 1280, height: 900 },
       colorScheme: "light",
+      reducedMotion: "reduce",
     });
     const settingsPage = await openBoard(settingsContext);
     await openBoardSettings(settingsPage);
+    const settingsReducedMotion = await settingsPage.evaluate(
+      () => matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+    audit.metrics.settings.wide.reducedMotion = settingsReducedMotion;
+    auditCheck("A5 设置页采样上下文启用 prefers-reduced-motion", settingsReducedMotion);
     const switchesBefore = await settingsPage.evaluate(readSwitches);
     auditCheck(
       "A5 两开关 role=switch + aria-checked 且无 aria-pressed",
@@ -933,9 +1171,10 @@ async function runUiAudit(browser) {
     const fileAreaLight = await readFileArea(settingsPage);
     audit.metrics.settings.wide.fileAreaLight = fileAreaLight;
     auditCheck(
-      "A6 文件预览底色 = --pg（白天）",
+      "A6 文件预览底色 = :root --pg（白天）且内容挂 .md-body",
       fileAreaLight.fileBackground !== null &&
-        fileAreaLight.fileBackground === fileAreaLight.pageBackground,
+        fileAreaLight.fileBackground === fileAreaLight.pageToken &&
+        fileAreaLight.contentHasMdBody,
       fileAreaLight
     );
     const markdownLight = await readMarkdown(settingsPage);
@@ -974,6 +1213,25 @@ async function runUiAudit(browser) {
     await settingsFullPageShot(settingsPage, "settings-wide-light-full");
     const widePreview = settingsPage.locator('[data-testid="remote-settings-preview"]');
     await auditShot("settings-wide-light-preview", { locator: widePreview });
+    // 真实视口证据：整页图只用于内容核对，sticky 保存条行为必须另测。
+    await scrollSettings(settingsPage, "top");
+    await auditShot("settings-wide-light-viewport-top", { page: settingsPage });
+    await scrollSettings(settingsPage, "bottom");
+    await settingsPage.waitForFunction(() => {
+      const bar = document.querySelector('[data-testid="appearance-save-bar"]');
+      if (bar === null) return false;
+      const box = bar.getBoundingClientRect();
+      return box.top >= 0 && box.bottom <= window.innerHeight + 1;
+    });
+    const saveBarSticky = await readSaveBarViewport(settingsPage);
+    audit.metrics.settings.wide.saveBarSticky = saveBarSticky;
+    auditCheck(
+      "A6 保存条真实 sticky 在滚到底时可见（真实视口证据）",
+      saveBarSticky.position === "sticky" && saveBarSticky.visible,
+      saveBarSticky
+    );
+    await auditShot("settings-wide-light-viewport-bottom", { page: settingsPage });
+    await scrollSettings(settingsPage, "top");
 
     const edgeClaudeBackground = cardsLight.claude?.backgroundColor ?? "";
     await settingsPage.click('[data-testid="skin-accent-option-tint"]');
@@ -990,8 +1248,11 @@ async function runUiAudit(browser) {
       cardsTint.claude !== null &&
         cardsTint.zcode !== null &&
         cardsTint.claude.borderInlineStartWidth === "1px" &&
+        cardsTint.zcode.borderInlineStartWidth === "1px" &&
         cardsTint.claude.backgroundColor !== cardsLight.claude?.backgroundColor &&
-        cardsTint.zcode.backgroundColor !== cardsLight.zcode?.backgroundColor,
+        cardsTint.zcode.backgroundColor !== cardsLight.zcode?.backgroundColor &&
+        cardsTint.claude.borderInlineStartColor !== cardsLight.claude?.borderInlineStartColor &&
+        cardsTint.zcode.borderInlineStartColor !== cardsLight.zcode?.borderInlineStartColor,
       { edge: cardsLight, tint: cardsTint }
     );
     await auditShot("settings-wide-light-accent-tint-preview", { locator: widePreview });
@@ -1019,9 +1280,10 @@ async function runUiAudit(browser) {
     const fileAreaDark = await readFileArea(settingsPage);
     audit.metrics.settings.wide.fileAreaDark = fileAreaDark;
     auditCheck(
-      "A6 文件预览底色 = --pg（夜间）",
+      "A6 文件预览底色 = :root --pg（夜间）且内容挂 .md-body",
       fileAreaDark.fileBackground !== null &&
-        fileAreaDark.fileBackground === fileAreaDark.pageBackground,
+        fileAreaDark.fileBackground === fileAreaDark.pageToken &&
+        fileAreaDark.contentHasMdBody,
       fileAreaDark
     );
     const markdownDark = await readMarkdown(settingsPage);
@@ -1068,6 +1330,7 @@ async function runUiAudit(browser) {
     const narrowContext = await browser.newContext({
       viewport: { width: 390, height: 844 },
       colorScheme: "light",
+      reducedMotion: "reduce",
     });
     const narrowPage = await openBoard(narrowContext);
     await openBoardSettings(narrowPage);
@@ -1080,9 +1343,14 @@ async function runUiAudit(browser) {
         narrowPanes[1].top < narrowPanes[2].top,
       narrowPanes
     );
+    const narrowOverflow = await readNarrowOverflow(narrowPage);
+    audit.metrics.settings.narrow.overflow = narrowOverflow;
     auditCheck(
-      "A6 390 CSS px 设置页无横向溢出",
-      await narrowPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+      "A6 390 CSS px 设置滚动容器与预览内容均无横向溢出",
+      narrowOverflow.scrollWidth <= narrowOverflow.clientWidth + 1 &&
+        narrowOverflow.previewRight <= narrowOverflow.settingsRight + 1 &&
+        narrowOverflow.contentRight <= narrowOverflow.previewRight + 1,
+      narrowOverflow
     );
     await settingsFullPageShot(narrowPage, "settings-narrow-light-full");
     const narrowPreview = narrowPage.locator('[data-testid="remote-settings-preview"]');
@@ -1099,45 +1367,59 @@ async function runUiAudit(browser) {
       viewport: { width: 800, height: 900 },
       colorScheme: "light",
       hasTouch: true,
+      reducedMotion: "reduce",
     });
     const touchPage = await openBoard(touchContext);
     const pointerCoarse = await touchPage.evaluate(() => matchMedia("(pointer: coarse)").matches);
-    const touchHeader = await touchPage.evaluate(() => {
+    const measureTouchButtons = () => {
       const measure = (button) => {
         const box = button.getBoundingClientRect();
         const after = getComputedStyle(button, "::after");
-        const probes = [
-          [box.left + box.width / 2, box.top - 6],
-          [box.left + box.width / 2, box.bottom + 6],
-          [box.left + 4, box.top + box.height / 2],
-          [box.right - 4, box.top + box.height / 2],
-        ].map(([x, y]) => {
-          const node = document.elementFromPoint(x, y);
-          return node !== null && (node === button || button.contains(node));
-        });
+        const effectiveWidth = Math.max(box.width, Number.parseFloat(after.width) || 0);
+        const effectiveHeight = Math.max(box.height, Number.parseFloat(after.height) || 0);
+        const left = box.left + box.width / 2 - effectiveWidth / 2;
+        const top = box.top + box.height / 2 - effectiveHeight / 2;
+        const right = left + effectiveWidth;
+        const bottom = top + effectiveHeight;
+        const inset = 2;
+        const points = {
+          left: [left + inset, (top + bottom) / 2],
+          right: [right - inset, (top + bottom) / 2],
+          top: [(left + right) / 2, top + inset],
+          bottom: [(left + right) / 2, bottom - inset],
+          topLeft: [left + inset, top + inset],
+          topRight: [right - inset, top + inset],
+          bottomLeft: [left + inset, bottom - inset],
+          bottomRight: [right - inset, bottom - inset],
+        };
+        const hits = Object.fromEntries(
+          Object.entries(points).map(([key, [x, y]]) => {
+            const node = document.elementFromPoint(x, y);
+            return [key, node !== null && (node === button || button.contains(node))];
+          })
+        );
         return {
           testId: button.getAttribute("data-testid"),
           width: Math.round(box.width * 100) / 100,
           height: Math.round(box.height * 100) / 100,
-          effectiveWidth: Math.max(box.width, Number.parseFloat(after.width) || 0),
-          effectiveHeight: Math.max(box.height, Number.parseFloat(after.height) || 0),
-          probes,
+          effectiveWidth,
+          effectiveHeight,
+          hits,
+          allHit: Object.values(hits).every(Boolean),
         };
       };
       return [...document.querySelectorAll('[data-testid="board-root"] .board-header-btn')].map(
         measure
       );
-    });
+    };
+    const touchHeader = await touchPage.evaluate(measureTouchButtons);
     audit.metrics.touch.header = { pointerCoarse, buttons: touchHeader };
     auditCheck(
-      "A2 粗指针 7 按钮有效命中区 ≥44×44",
+      "A2 粗指针 7 按钮有效命中区 ≥44×44 且四边/四角全命中",
       pointerCoarse &&
         touchHeader.length === 7 &&
         touchHeader.every(
-          (button) =>
-            button.effectiveWidth >= 44 &&
-            button.effectiveHeight >= 44 &&
-            button.probes.every(Boolean)
+          (button) => button.effectiveWidth >= 44 && button.effectiveHeight >= 44 && button.allHit
         ),
       touchHeader
     );
@@ -1149,31 +1431,26 @@ async function runUiAudit(browser) {
           ?.getAttribute("data-compact-header") === "true"
     );
     await auditShot("touch-board", { page: touchPage });
-    audit.metrics.touch.compactHeader = await touchPage.evaluate(() => {
-      const buttons = [
-        ...document.querySelectorAll('[data-testid="board-root"] .board-header-btn'),
-      ];
-      return buttons.map((button) => {
-        const box = button.getBoundingClientRect();
-        const after = getComputedStyle(button, "::after");
-        return {
-          testId: button.getAttribute("data-testid"),
-          width: Math.round(box.width * 100) / 100,
-          height: Math.round(box.height * 100) / 100,
-          effectiveWidth: Math.max(box.width, Number.parseFloat(after.width) || 0),
-          effectiveHeight: Math.max(box.height, Number.parseFloat(after.height) || 0),
-        };
-      });
-    });
+    const compactHeader = await touchPage.evaluate(measureTouchButtons);
+    audit.metrics.touch.compactHeader = compactHeader;
+    auditCheck(
+      "A2 390 CSS px compact 顶栏 5 按钮命中区 ≥44×44 且四边/四角全命中",
+      compactHeader.length === 5 &&
+        compactHeader.every(
+          (button) => button.effectiveWidth >= 44 && button.effectiveHeight >= 44 && button.allHit
+        ),
+      compactHeader
+    );
     await openBoardSettings(touchPage);
     const touchSwitches = await touchPage.evaluate(readSwitches);
     audit.metrics.touch.switches = touchSwitches;
     auditCheck(
-      "A5 粗指针两开关命中区 ≥44×44",
+      "A5 粗指针两开关按钮盒 ≥44×44 且四角全命中",
       touchSwitches.sound !== null &&
         touchSwitches.attachment !== null &&
         [touchSwitches.sound, touchSwitches.attachment].every(
-          (item) => item.width >= 44 && item.height >= 44
+          (item) =>
+            item.width >= 44 && item.height >= 44 && Object.values(item.cornerHits).every(Boolean)
         ),
       touchSwitches
     );
@@ -1269,41 +1546,34 @@ async function runUiAudit(browser) {
   return result;
 }
 
-const browser = await playwright.chromium.launch({
-  headless: true,
-  executablePath:
-    process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-});
-
-if (UI_AUDIT) {
-  let auditResult;
-  try {
-    auditResult = await runUiAudit(browser);
-  } finally {
-    await browser.close();
-    await server.close();
-  }
-  const summary = {
-    mode: "ui-audit",
-    head,
-    passed: auditResult.passed,
-    assertions: auditResult.assertions.length,
-    failedAssertions: auditResult.failedAssertions,
-    error: auditResult.error,
-    screenshots: auditResult.screenshots.length,
-    outDir: OUT_DIR,
-  };
-  if (!auditResult.passed) {
-    console.error(JSON.stringify(summary, null, 2));
-    process.exit(1);
-  }
-  console.log(JSON.stringify(summary, null, 2));
-  // 显式等待 stdout 冲刷后再退出，避免管道场景丢最后一行摘要。
-  await new Promise((resolve) => process.stdout.write("", resolve));
-  process.exit(0);
-}
-
+let browser = null;
+const AUDIT_DONE = Symbol("ui-audit-done");
 try {
+  server = await startIsolatedSmokeServer({ root: buildSnapshotDir });
+  browser = await playwright.chromium.launch({
+    headless: true,
+    executablePath:
+      process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  });
+
+  if (UI_AUDIT) {
+    const auditResult = await runUiAudit(browser);
+    process.exitCode = auditResult.passed ? 0 : 1;
+    const summary = {
+      mode: "ui-audit",
+      head,
+      passed: auditResult.passed,
+      assertions: auditResult.assertions.length,
+      failedAssertions: auditResult.failedAssertions,
+      error: auditResult.error,
+      screenshots: auditResult.screenshots.length,
+      outDir: OUT_DIR,
+    };
+    if (auditResult.passed) console.log(JSON.stringify(summary, null, 2));
+    else console.error(JSON.stringify(summary, null, 2));
+    throw AUDIT_DONE;
+  }
+
   const context = await browser.newContext({
     viewport: { width: 1440, height: 1000 },
     colorScheme: "light",
@@ -2105,62 +2375,64 @@ try {
   await narrowBoard.click('[data-testid="board-layout-open"]');
   await shot(narrowBoard, "V1-01-board-narrow-layout-menu");
   await narrowBoardContext.close();
-} finally {
-  await browser.close();
-  await server.close();
-}
 
-const result = {
-  startedAt,
-  finishedAt: new Date().toISOString(),
-  head,
-  outDir: OUT_DIR,
-  buildArtifact,
-  browser: "系统 Google Chrome（Playwright chromium，headless）",
-  entry: "生产 dist-mobile /m/，127.0.0.1 回环受控服务",
-  viewports: ["1440x1000", "1600x1000", "1000x900", "1100x900", "800x900", "390x844"],
-  groups: {
-    V1: ["narrow board", "two-pane entry", "three-to-two reading priority"],
-    V2: ["board split default/drag", "conversation-detail split keyboard"],
-    V3: ["settings wide/narrow", "skin/font/radius/accent", "host save and two-page reload"],
-    V4: ["standard+100%", "large+100%", "large+125% with expanded tool args"],
-    V5: ["process/copy", "Codex CLI read-only", "ZCode pending/log", "archive read-only"],
-    V6: [
-      "healthy",
-      "readonly/unknown options",
-      "two-page original action",
-      "zero-write retry",
-      "active pending",
-      "narrow long content",
-    ],
-    V7: ["upload/preview limits", "large text", "TIFF", "artifact fragments/reveal/host change"],
-  },
-  assertions,
-  screenshots,
-  controlledEvidence: {
-    appearanceWrites: server.state.appearanceWrites.length,
-    uploads: server.state.uploads,
-    sends: server.state.sends.length,
-    fileReads: server.state.fileReads.length,
-    zcodePosts: server.state.zcodeActions.map((entry) => ({
-      kind: entry.action.kind,
-      actionId: entry.actionId,
-      sessionId: entry.action.sessionId,
-    })),
-  },
-  boundaries:
-    "全部数据合成；未启动真实 Release/CLI；未触真实 ~/.tuvis；真实宿主、Windows junction、手机 PWA/系统 Back/软键盘未运行",
-};
-fs.writeFileSync(path.join(OUT_DIR, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
-console.log(
-  JSON.stringify(
-    {
-      head,
-      passed: assertions.length,
-      screenshots: screenshots.length,
-      controlledEvidence: result.controlledEvidence,
+  const result = {
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    head,
+    outDir: OUT_DIR,
+    buildArtifact,
+    browser: "系统 Google Chrome（Playwright chromium，headless）",
+    entry: "生产 dist-mobile /m/，127.0.0.1 回环受控服务",
+    viewports: ["1440x1000", "1600x1000", "1000x900", "1100x900", "800x900", "390x844"],
+    groups: {
+      V1: ["narrow board", "two-pane entry", "three-to-two reading priority"],
+      V2: ["board split default/drag", "conversation-detail split keyboard"],
+      V3: ["settings wide/narrow", "skin/font/radius/accent", "host save and two-page reload"],
+      V4: ["standard+100%", "large+100%", "large+125% with expanded tool args"],
+      V5: ["process/copy", "Codex CLI read-only", "ZCode pending/log", "archive read-only"],
+      V6: [
+        "healthy",
+        "readonly/unknown options",
+        "two-page original action",
+        "zero-write retry",
+        "active pending",
+        "narrow long content",
+      ],
+      V7: ["upload/preview limits", "large text", "TIFF", "artifact fragments/reveal/host change"],
     },
-    null,
-    2
-  )
-);
+    assertions,
+    screenshots,
+    controlledEvidence: {
+      appearanceWrites: server.state.appearanceWrites.length,
+      uploads: server.state.uploads,
+      sends: server.state.sends.length,
+      fileReads: server.state.fileReads.length,
+      zcodePosts: server.state.zcodeActions.map((entry) => ({
+        kind: entry.action.kind,
+        actionId: entry.actionId,
+        sessionId: entry.action.sessionId,
+      })),
+    },
+    boundaries:
+      "全部数据合成；未启动真实 Release/CLI；未触真实 ~/.tuvis；真实宿主、Windows junction、手机 PWA/系统 Back/软键盘未运行",
+  };
+  fs.writeFileSync(path.join(OUT_DIR, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+  console.log(
+    JSON.stringify(
+      {
+        head,
+        passed: assertions.length,
+        screenshots: screenshots.length,
+        controlledEvidence: result.controlledEvidence,
+      },
+      null,
+      2
+    )
+  );
+} catch (error) {
+  if (error !== AUDIT_DONE) throw error;
+} finally {
+  if (browser !== null) await browser.close().catch(() => {});
+  if (server !== null) await server.close().catch(() => {});
+}
