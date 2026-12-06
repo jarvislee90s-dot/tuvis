@@ -15145,10 +15145,22 @@ mod tests {
         assert!(!digest.contains("secret"), "不得外发屏幕原文：{digest}");
         assert!(!digest.contains("second"), "不得外发屏幕原文：{digest}");
         assert_eq!(digest, screen_digest(&lines), "同一屏摘要必须稳定");
+        // 抗「常量哈希」：**行数相同、总长度相同、仅一字不同**也必须变摘要
+        // （若实现返回固定串或只按长度/行数摘要，这里会失败）。
+        let same_shape = vec![
+            "secret command outpuX".to_string(),
+            String::new(),
+            "second user line".to_string(),
+        ];
+        assert_eq!(same_shape.len(), lines.len());
+        assert_eq!(
+            same_shape.iter().map(|l| l.len()).sum::<usize>(),
+            lines.iter().map(|l| l.len()).sum::<usize>()
+        );
         assert_ne!(
             digest,
-            screen_digest(&["secret command output".to_string()]),
-            "屏面变化必须改变摘要"
+            screen_digest(&same_shape),
+            "相同行数/同长度只换一字也必须改变摘要"
         );
         // 指纹本身同样只返回行数与哈希，不返回任何原文片段。
         let (non_empty, hash) = screen_fingerprint(&lines);

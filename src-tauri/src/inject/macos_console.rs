@@ -12,48 +12,63 @@
 //! # 严格降级红线（spec §2.3 B3.1）
 //!
 //! `None` 是唯一失败形态：无 Automation 权限、tty 无法映射、进程已退出、
-//! AppleScript / tmux 非零退出、输出为空、输出超界、子进程超时、并发超限——
-//! 一律 `None`，由上层走既有 `Unavailable` 降级。**绝不允许**把屏读失败伪装成
-//! 「无滞留」「Default 档」或「已切档」：本模块不返回任何默认值，空输出也按失败
-//! 处理。宿主是否在场由 **Apple Events 之外**的 `pgrep -x` 判定（未运行不向其
-//! 发 AppleScript——既不拉起未启动的终端 App，也不额外触发授权弹窗）。
+//! AppleScript / tmux 非零退出、输出为空、输出超界、子进程超时、并发超限、
+//! 宿主探测失败——一律 `None`，由上层走既有 `Unavailable` 降级。**绝不允许**把
+//! 屏读失败伪装成「无滞留」「Default 档」或「已切档」：本模块不返回任何默认值，
+//! 空输出也按失败处理。宿主是否在场由 **Apple Events 之外**的 `pgrep -x` 判定
+//! （未运行不向其发 AppleScript——既不拉起未启动的终端 App，也不额外触发授权
+//! 弹窗）；`pgrep` 的超时/spawn 错误是**探测失败**（整次 `None`），不是「未运行」。
 //!
-//! # 有界时延与有界资源（进程 + 管道 + 回收共用同一截止时间）
+//! # 有界时延、有界输出、有界回收
 //!
 //! 所有外部子进程（`ps` / `pgrep` / `tmux` / `osascript`）走 [`SystemRunner`]：
 //!
-//! - spawn 后 stdout/stderr 重定向到**每次唯一**的临时文件（不建管道读线程，
-//!   不存在「子进程退出后无期限 join 管道」的阻塞面）；
-//! - 5 ms 步长轮询 `try_wait`，硬超时 [`COMMAND_TIMEOUT`]（600 ms）；超时立即
-//!   `kill()` + `wait()` 回收（不留僵尸），检查并上报 kill/wait 错误，输出整体
-//!   丢弃；临时文件由 RAII 守卫在所有路径上删除；
-//! - 单命令输出有界读取（[`MAX_COMMAND_OUTPUT_BYTES`] = 256 KiB），超界按通道
-//!   失败处理（不截断解析半屏）；
-//! - 全局并发上限 [`MAX_CONCURRENT_COMMANDS`]（2）：超限直接 `Err` → 调用方
+//! - **截止时间在 `spawn` 之前建立**（spawn 本身也计入预算）：`try_wait` 轮询、
+//!   输出获取、超时 kill 后的回收共用同一 [`COMMAND_TIMEOUT`]（600 ms）口径；
+//!   回收窗口另有小常量 [`REAP_GRACE`] 上界，仍卡则把 `Child` 移交后台线程回收
+//!   并立即报错——调用线程**绝不**无限等待。
+//! - **不落盘**：stdout/stderr 用管道 + `take(MAX+1)` 有界读取（内存上限
+//!   [`MAX_COMMAND_OUTPUT_BYTES`] + 1 字节）；运行中每拍检查「读满上限」标志，
+//!   一旦越界立即 `kill()` + 回收 + `Err`。屏幕原文不会写入临时文件，不存在
+//!   文件权限/残留删除问题。
+//! - **全局并发上限** [`MAX_CONCURRENT_COMMANDS`]（2）：超限直接 `Err` → 调用方
 //!   `None`，屏读不得挤占主线程与系统资源。
 //!
 //! # 宿主分发顺序
 //!
 //! 1. **tmux**：`pgrep -x tmux` 在场才列 pane
-//!    （`tmux list-panes -a -F "#{pane_id} #{pane_tty}"`）；运行中但清单失败 =
-//!    通道失败 → `None`（不得当空清单继续）。按 pane_tty 全路径相等命中 →
-//!    `tmux capture-pane -p -t <pane_id>`。命中即终结：此时 tty 属于 pane，
+//!    （`tmux list-panes -a -F "#{pane_id} #{pane_tty}"`；exit 1 = 无 server/无 pane
+//!    → 空清单继续；其它非零/超时 = 通道失败 → `None`）。按 pane_tty 全路径相等
+//!    命中 → `tmux capture-pane -p -t <pane_id>`。命中即终结：此时 tty 属于 pane，
 //!    读宿主终端窗口只会读到 tmux 客户端 UI，语义不同。
 //! 2. **iTerm2 / Terminal.app**：各自 `pgrep -x` 在场才发 AppleScript；脚本遍历
 //!    window/tab/session，`tty of s/t` 全路径相等后 `contents of s/t` 读文本。
 //!    iTerm2 未命中（空输出 / `not found`）才尝试 Terminal.app；任一通道
 //!    `Err`（权限 / 超时 / 非零 / 超界）→ Fatal → 整体 `None`，不换通道重试。
+//!
+//! # 目标复核（pid 入口）
+//!
+//! 屏读结果**接受之前**再次 `ps` 复核目标进程仍是同一 tty（进程退出 / 换 tty
+//! → `None`）——屏读期间终端可能换窗/会话可能退出，只凭一次 tty 映射不足以
+//! 证明读到的是目标会话。
 
-use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 单个外部命令的硬超时（spec §2.3 B3.1 有界等待）。超时即 kill + wait。
+use wait_timeout::ChildExt;
+
+/// 单个外部命令的硬超时（spec §2.3 B3.1 有界等待）。截止时间在 spawn 之前建立。
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_millis(600);
 
-/// 单命令 stdout 读取上限（有界输出；超界 = 通道失败，不解析半屏）。
+/// 超时 kill 后的**有界**回收窗口；窗口内仍未退出 → 移交后台线程回收，调用方
+/// 立刻返回错误（绝不无限等）。
+const REAP_GRACE: Duration = Duration::from_millis(100);
+
+/// 单命令单路输出的内存上限（有界读取；超界 = 通道失败，不解析半屏）。
 pub(crate) const MAX_COMMAND_OUTPUT_BYTES: u64 = 256 * 1024;
 
 /// 全局并发上限：屏读是诊断/阶段机辅助能力，不得同时铺开挤占资源。
@@ -64,8 +79,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// 在跑命令数（生产全局共享；测试用 [`ActiveCommand::acquire`] 直接占位验证上限）。
 static ACTIVE_COMMANDS: AtomicUsize = AtomicUsize::new(0);
-/// 临时输出文件序号（与进程号/纳秒共同保证唯一）。
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 屏读宿主的精确分发结果（B3.1）。tmux 由 pane 清单直接解析；iTerm2 /
 /// Terminal.app 变体携带已归一的 `/dev/` 全路径 tty。
@@ -76,13 +89,38 @@ pub(crate) enum MacTerminalHost {
     TerminalApp { tty: String },
 }
 
+/// 命令结果（区分退出码）：`success/code` 供三态探测（如 `pgrep` exit 1 = 明确
+/// 未运行）；`stdout/stderr` 已做 UTF-8 归一（stdout 严格、stderr lossy）与
+/// 上限检查。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandStatus {
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
 /// 可注入的命令执行器（单测用 FakeRunner 隔离真实 `osascript` / `tmux`；
-/// 生产用 [`SystemRunner`]）。`Err` 表示通道级失败（spawn 失败 / 非零退出 /
-/// 超时 / 输出超界 / 并发超限 / 无效 UTF-8），调用方必须**停止**本次屏读并
-/// 返回 `None`，不得换通道重试（红线：权限被拒时换通道重读同样不可信，且会
-/// 放大时延）。
+/// 生产用 [`SystemRunner`]）。
+///
+/// [`CommandRunner::run_status`] 是原语：`Err` 表示**通道级失败**（spawn 失败 /
+/// 超时 / 输出超界 / 并发超限 / 无效 UTF-8），调用方必须停止本次屏读并返回
+/// `None`，不得换通道重试。[`CommandRunner::run`] 是「只认 exit 0」的薄壳，
+/// 非零退出转 `Err`（带 stderr）。
 pub(crate) trait CommandRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, String>;
+    fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String>;
+
+    fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
+        let status = self.run_status(program, args)?;
+        if status.success {
+            Ok(status.stdout)
+        } else {
+            Err(format!(
+                "COMMAND_NONZERO: {program}: {}",
+                status.stderr.trim()
+            ))
+        }
+    }
 }
 
 /// 并发槽守卫：持有期间占用 1 个全局槽位，Drop 归还（panic 也不泄漏）。
@@ -107,123 +145,138 @@ impl Drop for ActiveCommand {
     }
 }
 
-/// 临时输出文件对（stdout / stderr）：RAII 删除，任何返回路径都不留残片。
-struct TempOutputFiles {
-    stdout: PathBuf,
-    stderr: PathBuf,
-}
-
-impl TempOutputFiles {
-    fn create(program: &str) -> Result<(Self, File, File), String> {
-        let dir = std::env::temp_dir();
-        for _ in 0..8 {
-            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let base = format!("tuvis-screen-{}-{nanos}-{seq}", std::process::id());
-            let stdout = dir.join(format!("{base}.out"));
-            let stderr = dir.join(format!("{base}.err"));
-            let Ok(stdout_file) = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&stdout)
-            else {
-                continue;
-            };
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&stderr)
-            {
-                Ok(stderr_file) => {
-                    return Ok((Self { stdout, stderr }, stdout_file, stderr_file));
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&stdout);
-                }
-            }
-        }
-        Err(format!(
-            "COMMAND_TEMP_FILE_FAIL: {program}: 无法创建临时输出文件"
-        ))
-    }
-}
-
-impl Drop for TempOutputFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.stdout);
-        let _ = std::fs::remove_file(&self.stderr);
-    }
-}
-
-/// 生产执行器：临时文件承接输出 + 轮询 + 硬超时（进程/回收/输出共用截止时间）
-/// + 有界读取 + 全局并发上限。
+/// 生产执行器：管道有界读取 + 统一截止时间 + 有界回收 + 全局并发上限。
 pub(crate) struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
+    fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
         let _active = ActiveCommand::acquire()?;
-        let (files, stdout_file, stderr_file) = TempOutputFiles::create(program)?;
+        // **截止时间先于 spawn 建立**：spawn、轮询、输出获取、超时回收共用预算。
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("COMMAND_SPAWN_FAIL: {program}: {e}"))?;
 
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        // 管道读取线程：`take(MAX+1)` 有界（内存与线程寿命都有上界）；读满上限
+        // 置 overflow 标志，主线程在运行中即可发现并 kill（不等子进程退出）。
+        let overflow = Arc::new(AtomicBool::new(false));
+        let stdout_rx = spawn_bounded_reader(child.stdout.take(), Arc::clone(&overflow));
+        let stderr_rx = spawn_bounded_reader(child.stderr.take(), Arc::clone(&overflow));
+
         let status = loop {
+            if overflow.load(Ordering::Acquire) {
+                let notes = kill_and_reap_bounded(child);
+                return Err(format!(
+                    "COMMAND_OUTPUT_LIMIT: {program} 单路输出超过 {MAX_COMMAND_OUTPUT_BYTES} 字节，已终止{notes}"
+                ));
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
-                        // 超时：SIGKILL + wait 回收；kill/wait 错误不得静默吞掉
-                        // （回收失败意味着可能留下活进程/僵尸，必须进入错误文案）。
-                        let kill_error = child.kill().err().map(|e| format!("; kill={e}"));
-                        let wait_error = child.wait().err().map(|e| format!("; wait={e}"));
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let notes = kill_and_reap_bounded(child);
                         return Err(format!(
-                            "COMMAND_TIMEOUT: {program} 超过 {}ms，输出已丢弃{}{}",
-                            COMMAND_TIMEOUT.as_millis(),
-                            kill_error.unwrap_or_default(),
-                            wait_error.unwrap_or_default()
+                            "COMMAND_TIMEOUT: {program} 超过 {}ms，输出已丢弃{notes}",
+                            COMMAND_TIMEOUT.as_millis()
                         ));
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    // 轮询步长与剩余预算取小，保证不越过截止时间。
+                    std::thread::sleep((deadline - now).min(POLL_INTERVAL));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}"));
+                    let notes = kill_and_reap_bounded(child);
+                    return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
                 }
             }
         };
 
-        if !status.success() {
-            let stderr = read_bounded(&files.stderr, program).unwrap_or_default();
+        // 输出获取继续使用剩余预算（不额外给无限等待）。
+        let stdout_bytes = recv_bounded(&stdout_rx, deadline, program)?;
+        let stderr_bytes = recv_bounded(&stderr_rx, deadline, program).unwrap_or_default();
+        if overflow.load(Ordering::Acquire) || stdout_bytes.len() as u64 > MAX_COMMAND_OUTPUT_BYTES
+        {
             return Err(format!(
-                "COMMAND_NONZERO: {program}: {}",
-                String::from_utf8_lossy(&stderr).trim()
+                "COMMAND_OUTPUT_LIMIT: {program} 单路输出超过 {MAX_COMMAND_OUTPUT_BYTES} 字节"
             ));
         }
-        let stdout = read_bounded(&files.stdout, program)?;
-        String::from_utf8(stdout).map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))
+        let stdout = String::from_utf8(stdout_bytes)
+            .map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))?;
+        Ok(CommandStatus {
+            success: status.success(),
+            code: status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+        })
     }
 }
 
-/// 有界读取：先 `stat` 长度（超界直接失败，不读入内存），再整体读入。
-fn read_bounded(path: &Path, program: &str) -> Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("COMMAND_OUTPUT_READ_FAIL: {program}: {e}"))?
-        .len();
-    if len > MAX_COMMAND_OUTPUT_BYTES {
-        return Err(format!(
-            "COMMAND_OUTPUT_LIMIT: {program}: {len} 字节超过上限 {MAX_COMMAND_OUTPUT_BYTES}"
-        ));
+/// 管道有界读取线程：最多读 `MAX+1` 字节；越界置标志并停止（关闭读端 → 子进程
+/// 写端收到 SIGPIPE/EPIPE）。线程寿命因此有上界，不存在「无期限 join 管道」。
+fn spawn_bounded_reader(
+    pipe: Option<impl Read + Send + 'static>,
+    overflow: Arc<AtomicBool>,
+) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = pipe.take(MAX_COMMAND_OUTPUT_BYTES + 1);
+            let _ = limited.read_to_end(&mut buf);
+            if buf.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
+                overflow.store(true, Ordering::Release);
+            }
+            let _ = tx.send(buf);
+        });
     }
-    std::fs::read(path).map_err(|e| format!("COMMAND_OUTPUT_READ_FAIL: {program}: {e}"))
+    rx
+}
+
+/// 在**同一截止时间**内取回一路输出；超预算 → `Err`（严格降级，不用无界等待）。
+fn recv_bounded(
+    rx: &Receiver<Vec<u8>>,
+    deadline: Instant,
+    program: &str,
+) -> Result<Vec<u8>, String> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(budget) {
+        Ok(buf) => Ok(buf),
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "COMMAND_OUTPUT_READ_TIMEOUT: {program} 输出获取超出命令预算"
+        )),
+        // 读端线程已结束但未发送（管道未建立）——按空输出处理，由调用方判空。
+        Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    }
+}
+
+/// 超时/越界/等待错误后的有界回收：kill → `wait_timeout(REAP_GRACE)`；仍卡则把
+/// `Child` 移交后台线程回收（调用线程立刻返回，不无限等）。返回诊断后缀。
+fn kill_and_reap_bounded(mut child: Child) -> String {
+    let mut notes = String::new();
+    if let Err(e) = child.kill() {
+        notes.push_str(&format!("; kill={e}"));
+    }
+    match child.wait_timeout(REAP_GRACE) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            notes.push_str("; wait=回收窗口内未退出，已转后台回收");
+        }
+        Err(e) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            notes.push_str(&format!("; wait={e}，已转后台回收"));
+        }
+    }
+    notes
 }
 
 /// tty 归一 + 严格形态校验：非空、非 `??`、补 `/dev/` 前缀后必须是 macOS pty
@@ -284,6 +337,24 @@ enum HostRead {
     Fatal,
 }
 
+/// 宿主在场探测三态（B3 复审 round 2）：`pgrep -x` exit 0 = 运行、exit 1 =
+/// 明确未运行；**超时/spawn 失败/其它退出码 = 探测失败**——整次屏读必须
+/// `None`，不得把「不知道」当成「未运行」继续换通道。
+enum HostProbe {
+    Running,
+    NotRunning,
+    Failed,
+}
+
+fn probe_host(runner: &dyn CommandRunner, process: &str) -> HostProbe {
+    match runner.run_status("pgrep", &["-x".to_string(), process.to_string()]) {
+        Ok(status) if status.success => HostProbe::Running,
+        Ok(status) if status.code == Some(1) => HostProbe::NotRunning,
+        Ok(_) => HostProbe::Failed,
+        Err(_) => HostProbe::Failed,
+    }
+}
+
 /// 按顺序读取宿主清单：首个成功即返回；`Fatal` 立即整体 `None`。
 fn read_hosts_with_runner(
     runner: &dyn CommandRunner,
@@ -321,10 +392,10 @@ pub(crate) fn read_screen_with_runner(
     read_hosts_with_runner(runner, &hosts)
 }
 
-/// 生产编排（给定 tty，不依赖 pid）：严格校验 tty → `pgrep -x` 判定宿主在场
-/// （未运行跳过；**运行中但清单/读取失败 → None**，不得当空清单继续）→ 按
-/// tmux / iTerm2 / Terminal.app 精确分发。无效 tty 在任何子进程启动前返回
-/// `None`。
+/// 生产编排（给定 tty，不依赖 pid）：严格校验 tty → `pgrep -x` 三态判定宿主
+/// （未运行跳过；**探测失败 → 整次 `None`**；tmux 运行中 list 超时/非零 →
+/// `None`，只有 exit 1 = 无 pane 才继续）→ 按 tmux / iTerm2 / Terminal.app
+/// 精确分发。无效 tty 在任何子进程启动前返回 `None`。
 pub(crate) fn read_screen_lines_for_tty_with_runner(
     runner: &dyn CommandRunner,
     tty: &str,
@@ -332,14 +403,29 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
     // 校验先于一切探测：垃圾 tty 不得触发任何 spawn（含 pgrep）。
     let tty = normalize_and_validate_tty(tty)?;
 
-    let tmux_running = host_running(runner, "tmux");
-    let iterm_running = host_running(runner, "iTerm2");
-    let terminal_running = host_running(runner, "Terminal");
+    // 三态探测：探测失败（超时/spawn 错误）立即整体 None——不得把「不知道」
+    // 当成「未运行」继续换通道（那会把探测问题伪装成宿主不存在）。
+    let tmux_probe = probe_host(runner, "tmux");
+    if matches!(tmux_probe, HostProbe::Failed) {
+        log::debug!("macOS 屏读：tmux 在场探测失败（pgrep 超时/spawn 错误）→ 放弃屏读");
+        return None;
+    }
+    let iterm_probe = probe_host(runner, "iTerm2");
+    if matches!(iterm_probe, HostProbe::Failed) {
+        log::debug!("macOS 屏读：iTerm2 在场探测失败（pgrep 超时/spawn 错误）→ 放弃屏读");
+        return None;
+    }
+    let terminal_probe = probe_host(runner, "Terminal");
+    if matches!(terminal_probe, HostProbe::Failed) {
+        log::debug!("macOS 屏读：Terminal 在场探测失败（pgrep 超时/spawn 错误）→ 放弃屏读");
+        return None;
+    }
 
-    if tmux_running {
-        // 运行中但清单失败（超时/非零）是通道级失败：空清单会把「读不到」
-        // 伪装成「无 pane」，从而错误地落到宿主终端窗口读 tmux 客户端 UI。
-        let panes = match runner.run(
+    if matches!(tmux_probe, HostProbe::Running) {
+        // 运行中：exit 1 = 无 server/无 pane（空清单继续）；其它非零/超时 = 通道
+        // 失败 → None。空清单绝不能由「读不到」冒充（那会错误地落到宿主终端窗口
+        // 读 tmux 客户端 UI）。
+        let panes = match runner.run_status(
             "tmux",
             &[
                 "list-panes".to_string(),
@@ -348,7 +434,19 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
                 "#{pane_id} #{pane_tty}".to_string(),
             ],
         ) {
-            Ok(out) => out.lines().map(str::to_string).collect::<Vec<String>>(),
+            Ok(status) if status.success => status
+                .stdout
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<String>>(),
+            Ok(status) if status.code == Some(1) => Vec::new(),
+            Ok(status) => {
+                log::debug!(
+                    "macOS 屏读：tmux 运行中但 pane 清单非零退出（code={:?}）→ 放弃屏读",
+                    status.code
+                );
+                return None;
+            }
             Err(e) => {
                 log::debug!("macOS 屏读：tmux 运行中但 pane 清单失败（{e}）→ 放弃屏读");
                 return None;
@@ -360,22 +458,13 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
     }
 
     let mut hosts: Vec<MacTerminalHost> = Vec::new();
-    if iterm_running {
+    if matches!(iterm_probe, HostProbe::Running) {
         hosts.push(MacTerminalHost::ITerm2 { tty: tty.clone() });
     }
-    if terminal_running {
+    if matches!(terminal_probe, HostProbe::Running) {
         hosts.push(MacTerminalHost::TerminalApp { tty });
     }
     read_hosts_with_runner(runner, &hosts)
-}
-
-/// 宿主进程是否在运行（`pgrep -x`，Apple Events 之外）：找不到进程 = 未运行
-/// （跳过，不发 AppleScript）；pgrep 本身失败（spawn/超时）也按未运行处理——
-/// 宁可放弃该通道也不向未确认在跑的应用发 Apple Event。
-fn host_running(runner: &dyn CommandRunner, process: &str) -> bool {
-    runner
-        .run("pgrep", &["-x".to_string(), process.to_string()])
-        .is_ok()
 }
 
 /// 单宿主读取：构造命令 → 经 runner 执行 → 输出归一。
@@ -470,31 +559,42 @@ return "not found""#,
     )
 }
 
-/// pid 入口的可注入内核（单测用 FakeRunner 钉住 `ps` 链路）：`ps` 也走 runner
-/// 的 600 ms 硬超时 → tty 严格校验 → 生产编排。
-fn read_screen_lines_for_pid_with_runner(
-    runner: &dyn CommandRunner,
-    pid: u32,
-) -> Option<Vec<String>> {
-    let pid_arg = pid.to_string();
+/// 经 runner 取 pid 的 tty 并做严格形态校验（`ps` 也走 600 ms 硬超时）。
+fn tty_for_pid_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<String> {
     let raw = runner
         .run(
             "ps",
             &[
                 "-p".to_string(),
-                pid_arg,
+                pid.to_string(),
                 "-o".to_string(),
                 "tty=".to_string(),
             ],
         )
         .ok()?;
-    let tty = normalize_and_validate_tty(&raw)?;
-    read_screen_lines_for_tty_with_runner(runner, &tty)
+    normalize_and_validate_tty(&raw)
+}
+
+/// pid 入口的可注入内核：`ps` → tty 严格校验 → 屏读 → **接受前再次 `ps` 复核
+/// 同一 tty**（目标退出/换 tty → `None`）。
+fn read_screen_lines_for_pid_with_runner(
+    runner: &dyn CommandRunner,
+    pid: u32,
+) -> Option<Vec<String>> {
+    let tty = tty_for_pid_with_runner(runner, pid)?;
+    let lines = read_screen_lines_for_tty_with_runner(runner, &tty)?;
+    // 目标复核：屏读期间进程可能退出或换终端——只接受「读前读后同一 tty」的结果。
+    let tty_after = tty_for_pid_with_runner(runner, pid)?;
+    if tty_after != tty {
+        log::debug!("macOS 屏读目标复核失败（pid={pid}：读前 {tty} / 读后 {tty_after}）→ 丢弃结果");
+        return None;
+    }
+    Some(lines)
 }
 
 /// 生产入口：`pid → tty → 宿主` 屏读（B3.1）。进程退出 / 无 tty / tty 形态
-/// 非法 / 无权限 / 超时 / 输出超界 / 并发超限一律 `None`（调用方走
-/// `Unavailable` 降级）。
+/// 非法 / 目标复核不一致 / 无权限 / 超时 / 输出超界 / 并发超限一律 `None`
+/// （调用方走 `Unavailable` 降级）。
 pub(crate) fn read_screen_lines_for_pid(pid: u32) -> Option<Vec<String>> {
     read_screen_lines_for_pid_with_runner(&SystemRunner, pid)
 }
@@ -505,14 +605,38 @@ mod tests {
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
 
+    /// FakeRunner 的脚本化结果：`Success` = exit 0 + stdout；`Failure` = 通道级
+    /// 失败（spawn/超时等）；`Exit` = 指定退出码（三态探测用）。
+    enum FakeOutcome {
+        Success(String),
+        Failure(String),
+        Exit {
+            code: i32,
+            stdout: String,
+            stderr: String,
+        },
+    }
+
     struct FakeRunner {
-        results: RefCell<Vec<Result<String, String>>>,
+        results: RefCell<Vec<FakeOutcome>>,
         calls: RefCell<Vec<(String, Vec<String>)>>,
         panic_on_call: bool,
     }
 
     impl FakeRunner {
         fn new(results: Vec<Result<String, String>>) -> Self {
+            Self::from_outcomes(
+                results
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(out) => FakeOutcome::Success(out),
+                        Err(e) => FakeOutcome::Failure(e),
+                    })
+                    .collect(),
+            )
+        }
+
+        fn from_outcomes(results: Vec<FakeOutcome>) -> Self {
             Self {
                 results: RefCell::new(results.into_iter().rev().collect()),
                 calls: RefCell::new(Vec::new()),
@@ -520,32 +644,68 @@ mod tests {
             }
         }
 
+        fn exit(code: i32) -> Self {
+            Self::from_outcomes(vec![FakeOutcome::Exit {
+                code,
+                stdout: String::new(),
+                stderr: String::new(),
+            }])
+        }
+
+        fn exit_ok(stdout: &str) -> Self {
+            Self::from_outcomes(vec![FakeOutcome::Exit {
+                code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            }])
+        }
+
         fn err(message: &str) -> Self {
             Self::new(vec![Err(message.into())])
         }
 
         fn timeout() -> Self {
-            Self::err("timeout")
+            Self::err("COMMAND_TIMEOUT: fake")
         }
 
         fn panic_if_called() -> Self {
             Self {
                 panic_on_call: true,
-                ..Self::new(vec![])
+                ..Self::from_outcomes(vec![])
             }
         }
     }
 
     impl CommandRunner for FakeRunner {
-        fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
+        fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
             assert!(!self.panic_on_call, "invalid tty spawned a command");
             self.calls
                 .borrow_mut()
                 .push((program.into(), args.to_vec()));
-            self.results
+            match self
+                .results
                 .borrow_mut()
                 .pop()
                 .expect("unexpected extra command")
+            {
+                FakeOutcome::Success(stdout) => Ok(CommandStatus {
+                    success: true,
+                    code: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                }),
+                FakeOutcome::Failure(e) => Err(e),
+                FakeOutcome::Exit {
+                    code,
+                    stdout,
+                    stderr,
+                } => Ok(CommandStatus {
+                    success: code == 0,
+                    code: Some(code),
+                    stdout,
+                    stderr,
+                }),
+            }
         }
     }
 
@@ -554,6 +714,14 @@ mod tests {
     fn system_runner_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unique_marker(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("tuvis-{tag}-{}-{nanos}", std::process::id())
     }
 
     // ---- test-engineer 既有用例（约束 API 形状，勿改语义） ----
@@ -770,10 +938,23 @@ mod tests {
 
     #[test]
     fn non_running_hosts_never_trigger_applescript() {
-        let runner = FakeRunner::new(vec![
-            Err("pgrep: no tmux".into()),
-            Err("pgrep: no iTerm2".into()),
-            Err("pgrep: no Terminal".into()),
+        // pgrep exit 1 = 明确未运行 → 跳过；三个宿主都不在场 → 零 osascript。
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
         ]);
         assert_eq!(
             read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
@@ -785,13 +966,38 @@ mod tests {
     }
 
     #[test]
+    fn pgrep_timeout_is_probe_failure_and_returns_none() {
+        // 探测失败 ≠ 未运行：不得继续换通道，整次 None。
+        let runner = FakeRunner::timeout();
+        assert_eq!(
+            read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
+            None
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 1, "首个 pgrep 超时即收口");
+        assert_eq!(calls[0].0, "pgrep");
+    }
+
+    #[test]
     fn iterm_miss_then_terminal_hit_in_production_order() {
-        let runner = FakeRunner::new(vec![
-            Err("pgrep: no tmux".into()),
-            Ok("111".into()),
-            Ok("222".into()),
-            Ok("not found".into()),
-            Ok("screen line".into()),
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "111\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "222\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Success("not found".into()),
+            FakeOutcome::Success("screen line".into()),
         ]);
         assert_eq!(
             read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
@@ -811,11 +1017,27 @@ mod tests {
 
     #[test]
     fn tmux_running_but_listing_failure_is_none_without_applescript() {
-        let runner = FakeRunner::new(vec![
-            Ok("1".into()),
-            Err("pgrep: no iTerm2".into()),
-            Err("pgrep: no Terminal".into()),
-            Err("tmux: no server".into()),
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "1\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 2,
+                stdout: String::new(),
+                stderr: "tmux: bad usage".into(),
+            },
         ]);
         assert_eq!(
             read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
@@ -828,13 +1050,65 @@ mod tests {
     }
 
     #[test]
+    fn tmux_list_exit_1_means_empty_panes_and_continues() {
+        // tmux 运行中但 list exit 1（无 server/无 pane）→ 空清单，继续宿主通道。
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "1\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: "no server running".into(),
+            },
+            FakeOutcome::Success("terminal line".into()),
+        ]);
+        assert_eq!(
+            read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
+            Some(vec!["terminal line".into()])
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[3].0, "tmux");
+        assert_eq!(calls[4].0, "osascript");
+    }
+
+    #[test]
     fn tmux_running_and_matching_pane_reads_capture_pane() {
-        let runner = FakeRunner::new(vec![
-            Ok("1".into()),
-            Err("pgrep: no iTerm2".into()),
-            Err("pgrep: no Terminal".into()),
-            Ok("%7 /dev/ttys003".into()),
-            Ok("pane line".into()),
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "1\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "%7 /dev/ttys003\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Success("pane line".into()),
         ]);
         assert_eq!(
             read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
@@ -863,6 +1137,87 @@ mod tests {
     }
 
     #[test]
+    fn pid_entry_rechecks_same_tty_before_accepting_screen() {
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Success("ttys003 \n".into()),
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Success("screen line".into()),
+            FakeOutcome::Success("ttys003 \n".into()),
+        ]);
+        assert_eq!(
+            read_screen_lines_for_pid_with_runner(&runner, 4242),
+            Some(vec!["screen line".into()])
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[0].0, "ps");
+        assert_eq!(calls[5].0, "ps", "接受前必须再复核一次 tty");
+    }
+
+    #[test]
+    fn pid_entry_returns_none_when_target_disappears_or_tty_changes() {
+        // 目标在屏读后退出：复核 ps 失败 → None。
+        let gone = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Success("ttys003 \n".into()),
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Success("screen line".into()),
+            FakeOutcome::Failure("ps: no such process".into()),
+        ]);
+        assert_eq!(read_screen_lines_for_pid_with_runner(&gone, 4242), None);
+
+        // 目标换了 tty：复核不一致 → None。
+        let changed = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Success("ttys003 \n".into()),
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Success("screen line".into()),
+            FakeOutcome::Success("ttys004 \n".into()),
+        ]);
+        assert_eq!(read_screen_lines_for_pid_with_runner(&changed, 4242), None);
+    }
+
+    #[test]
     fn system_runner_reports_spawn_failure() {
         let _lock = system_runner_test_lock();
         let err = SystemRunner
@@ -874,16 +1229,10 @@ mod tests {
     #[test]
     fn system_runner_times_out_and_reaps_child() {
         let _lock = system_runner_test_lock();
-        // shell 先把自己的 pid 落到文件再 exec 成 sleep：超时 kill+wait 后
-        // `kill -0 <pid>` 必须失败（若只 kill 不回收，僵尸仍会通过 kill -0）。
-        let pid_file = std::env::temp_dir().join(format!(
-            "tuvis-screen-test-{}-{}.pid",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        // shell 先把自己的 pid 落到文件再 exec 成 sleep：超时 kill+回收后按
+        // `kill -0` 的**退出码**判定（0 = 仍存在；非 0 = 已不存在）。命令 spawn
+        // 失败必须 panic，不得当成「进程不存在」蒙混过关。
+        let pid_file = std::env::temp_dir().join(format!("{}.pid", unique_marker("screen-test")));
         let script = format!("echo $$ > '{}'; exec sleep 5", pid_file.display());
         let start = Instant::now();
         let err = SystemRunner
@@ -900,14 +1249,16 @@ mod tests {
             .trim()
             .to_string();
         let _ = std::fs::remove_file(&pid_file);
-        let alive = Command::new("kill")
+        let status = Command::new("kill")
             .args(["-0", &pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(!alive, "超时子进程未被回收（pid {pid} 仍可 kill -0）");
+            .expect("kill -0 必须可执行（spawn 失败不得当作进程不存在）");
+        assert!(
+            !status.success(),
+            "超时子进程未被回收（pid {pid} 的 kill -0 退出码为 success）"
+        );
     }
 
     #[test]
@@ -936,6 +1287,53 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("COMMAND_OUTPUT_LIMIT"), "{err}");
+    }
+
+    #[test]
+    fn system_runner_kills_child_when_output_exceeds_bound_while_running() {
+        let _lock = system_runner_test_lock();
+        // `yes` 无限输出：读取端到 256 KiB+1 即置超限标志 → 主线程在运行中 kill。
+        let marker = unique_marker("output-limit");
+        let start = Instant::now();
+        let err = SystemRunner
+            .run("sh", &["-c".to_string(), format!("exec yes {marker}")])
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.contains("COMMAND_OUTPUT_LIMIT"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "输出超限返回耗时 {elapsed:?}，超过 1.5s 预算"
+        );
+        let leftover = Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .expect("pgrep 必须可执行");
+        assert!(
+            leftover.stdout.is_empty(),
+            "输出超限后仍有残留进程：{:?}",
+            String::from_utf8_lossy(&leftover.stdout)
+        );
+    }
+
+    #[test]
+    fn system_runner_spills_no_screen_text_to_temp_files() {
+        // 优先不落盘：屏幕原文只经内存管道，临时目录不得出现任何 tuvis-screen-*。
+        let _lock = system_runner_test_lock();
+        let dir = std::env::temp_dir();
+        let count = |dir: &std::path::Path| -> usize {
+            std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("tuvis-screen-"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count(&dir);
+        SystemRunner
+            .run("sh", &["-c".to_string(), "printf hello".to_string()])
+            .unwrap();
+        assert_eq!(count(&dir), before, "不得落盘屏幕原文临时文件");
     }
 
     #[test]

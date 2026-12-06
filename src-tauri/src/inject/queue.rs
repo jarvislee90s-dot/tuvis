@@ -2082,9 +2082,21 @@ impl DispatchTarget {
     }
 }
 
+/// macOS 上「Claude 插队 Esc 写路径」的实机验证白名单（Task 9 B3 复审 round 2）。
+///
+/// **当前为空 = 一律不放行**：macOS 屏读底座（`inject::macos_console`）刚接入，
+/// 尚无独立实机验证证明「Esc → 等回合停判据」在 macOS + Terminal/iTerm2 上成立。
+/// 即使 `screen_probe` 已能返回 `Some`（屏读能力可用），也**不得**据此推断
+/// Esc 写路径安全——能力存在 ≠ 写后判据成立。Task 10 真机验证通过后，再按工具
+/// 逐项加白（而不是整体打开）。
+#[cfg(target_os = "macos")]
+const MACOS_ESC_INTERRUPT_VERIFIED_TOOLS: &[&str] = &[];
+
 /// F03 repair②：Esc 前置（claude）的回合停判据是否可用。
 /// - 生产：现场读一次屏（`screen_probe` 缝）；`None` = 非 Windows/读屏失败 →
 ///   **不得先按 Esc**（按了也无法证明停）；
+/// - **macOS 显式白名单（Task 9 B3 复审 round 2）**：白名单为空时直接 false——
+///   macOS 屏读刚接线，Claude 插队 Esc 写路径留待 Task 10 真机验证，本轮不放开；
 /// - 测试 `Scripted`：脚本化屏序列即「可读」，由帧内容驱动结论。
 fn stop_criterion_available(
     st: &crate::remote::server::RemoteState,
@@ -2093,6 +2105,16 @@ fn stop_criterion_available(
 ) -> bool {
     match mode {
         TurnStopMode::Production => {
+            #[cfg(target_os = "macos")]
+            {
+                if !MACOS_ESC_INTERRUPT_VERIFIED_TOOLS.contains(&session.agent_type.tool_id()) {
+                    log::debug!(
+                        "F03 插队硬门：macOS Esc 写路径未列入实机验证白名单（tool={}）——保持保守",
+                        session.agent_type.tool_id()
+                    );
+                    return false;
+                }
+            }
             (st.screen_probe)(session.agent_type.tool_id(), session.pid).is_some()
         }
         #[cfg(test)]
@@ -5344,6 +5366,38 @@ mod tests {
         );
         assert_eq!(
             held_reason_of(&st, "s-noscreen", "无屏读不得按 Esc").as_deref(),
+            Some(HELD_REASON_STOP_UNVERIFIABLE)
+        );
+    }
+
+    /// **Task 9 B3 复审 round 2（Important 3）**：macOS 屏读底座接入后
+    /// `screen_probe` 已能返回 `Some`，但 Claude 插队 Esc 写路径尚无独立实机
+    /// 验证（Task 10）——生产模式必须保持保守：**屏读能力可用 ≠ 可以发 Esc**。
+    /// 白名单为空时即使屏读成功也不得写任何键，行零按键 Held(stop_unverifiable)。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn running_claude_on_macos_holds_without_esc_even_when_screen_probe_succeeds() {
+        let inj = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-macos-screen", SessionStatus::Processing, 4266)],
+            inj.clone(),
+        );
+        // 屏读能力可用（生产 macos_console 接入后的形态）——旧实现会据此放行 Esc。
+        st.screen_probe = std::sync::Arc::new(|_, _| Some(vec!["  esc to interrupt".to_string()]));
+        st.store
+            .with(|c| enq(c, "s-macos-screen", "macOS 白名单未开不得按 Esc"));
+        assert_eq!(
+            flush_one(&st, "s-macos-screen", true),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+            "macOS 白名单为空时不得因屏读 Some 就发 Esc"
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "白名单未开必须零按键（实际 {:?}）",
+            inj.ops()
+        );
+        assert_eq!(
+            held_reason_of(&st, "s-macos-screen", "macOS 白名单未开不得按 Esc").as_deref(),
             Some(HELD_REASON_STOP_UNVERIFIABLE)
         );
     }
