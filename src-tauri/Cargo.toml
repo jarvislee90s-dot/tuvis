@@ -106,8 +106,6 @@ axum = "0.8"
 rust-embed = { version = "8", features = ["include-exclude"] }
 # 配对码 / deviceId 生成
 rand = "0.10"
-# Task 9 B3：macOS 屏读执行器的单线程非阻塞读（fcntl O_NONBLOCK）+ wait 回收
-libc = "0.2"
 # M3 Task 6（SSE 端点）：BroadcastStream 把 watcher 的 broadcast::Receiver 适配成
 # Stream（sync feature 即含此包装器）；futures 提供 stream::once / StreamExt::chain
 # 组合首帧快照与增量流
@@ -142,6 +140,8 @@ http = "1"
 # 版本精确锁定 =3.6.3（MSRV 1.75 < 项目 1.89）；default-features=false 避免其他平台后端。
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+# Task 9 B3：macOS 屏读执行器的单线程非阻塞读（fcntl O_NONBLOCK）+ 有界回收
+libc = "0.2"
 
 # Linux 用同步 Secret Service 后端：crypto-rust 为纯 Rust 加密，vendored 避免新增
 # 宿主 libdbus 开发包要求（运行时仍须有 Secret Service／会话 DBus 可用）。
