@@ -441,6 +441,17 @@ fn collect_sql_rows<T>(
     }
 }
 
+/// 原始 SQL 行数必须在丢弃无法解码的行或映射前记录。
+fn collect_sql_page<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    strict: bool,
+    limit: usize,
+) -> Result<(Vec<T>, bool), String> {
+    let mut raw_count = 0usize;
+    let values = collect_sql_rows(rows.inspect(|_| raw_count += 1), strict)?;
+    Ok((values, raw_count >= limit))
+}
+
 fn parse_sql_json(data: &str, strict: bool) -> Result<Option<serde_json::Value>, String> {
     match serde_json::from_str(data) {
         Ok(value) => Ok(Some(value)),
@@ -633,7 +644,8 @@ fn read_zcode_projection_with(
         })
         .map_err(|e| format!("CONTENT_ZCODE_QUERY_FAIL: ZCode 查询失败: {e}"))?;
     // 查询取「最新在前」，反转为文件序（旧 → 新）
-    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     messages.reverse();
     // 会话不存在（0 行）→ Err（404 语义），与「存在但无消息条目」区分
     if messages.is_empty() {
@@ -746,9 +758,7 @@ fn read_zcode_projection_with(
             _ => {} // 未知角色 → 跳过
         }
     }
-    // 修复轮 5：SQL 查询满 LIMIT（原始行数）也是「可能更早被裁」——严格确认链
-    // 必须据此不出可用 floor；展示模式保持既有 truncated=false 契约。
-    let raw_truncated = strict && messages.len() >= limit;
+    // SQL 原始查询满 LIMIT 时，展示与确认页都必须声明候选集可能不完整。
     let mapped_overflow = out.len() > limit;
     let (messages, source_anchors) = finalize_with_sources(out, limit);
     let proj = ZcodeProjection {
@@ -2444,14 +2454,14 @@ fn read_opencode_messages_with(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
-    // 修复轮 5：原始 SQL 满 LIMIT → 严格确认链视为截断（floor 不可用）
-    let raw_truncated = strict && messages.len() >= limit;
+    // 原始 SQL 满 LIMIT 时，展示与确认页都必须声明截断。
     messages.reverse(); // 文件序
     let mut out = Vec::new();
     for (id, data, ts) in &messages {
@@ -2543,7 +2553,7 @@ fn read_opencode_messages_with(
             }
         }
     }
-    // 修复轮 5：原始 SQL 满 LIMIT（strict）→ 截断；展示模式仍为 false
+    // 原始 SQL 满 LIMIT 时，展示与确认页均标记截断。
     Ok(page(out, limit, raw_truncated))
 }
 
@@ -2584,14 +2594,14 @@ fn read_opencode_messages_v2(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
+    let (mut messages, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, strict, limit)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
         ));
     }
-    // 修复轮 5：原始 SQL 满 LIMIT → 截断
-    let raw_truncated = strict && messages.len() >= limit;
+    // 原始 SQL 满 LIMIT → 截断
     messages.reverse(); // seq 升序（文件序）
     let mut out = Vec::new();
     for (mtype, data, ts) in &messages {
@@ -2705,12 +2715,12 @@ fn read_openclaw_messages_with(
     let Ok(rows) = rows else {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     };
-    let events: Vec<(i64, Option<i64>, String)> = collect_sql_rows(rows, strict)?;
+    let (events, raw_truncated): (Vec<(i64, Option<i64>, String)>, bool) =
+        collect_sql_page(rows, strict, line_budget(limit))?;
     if events.is_empty() {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     }
-    // 修复轮 5：原始事件行满查询 LIMIT → 严格确认链视为截断
-    let raw_truncated = strict && events.len() >= line_budget(limit);
+    // 原始事件行满查询 LIMIT → 截断
     let mut out = Vec::new();
     for (_seq, at, update_json) in &events {
         let Some(v) = parse_sql_json(update_json, strict)? else {
@@ -3098,7 +3108,7 @@ mod tests {
         assert!(!strict_room.truncated, "未满 LIMIT → 完整");
         let display =
             read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 5, false).unwrap();
-        assert!(!display.truncated, "展示模式契约不变");
+        assert!(display.truncated, "展示模式也必须暴露原始满页截断");
     }
 
     /// fix round 1 Minor②：limit 夹取边界——0（未传/坏参路径的 0 值）按 1 生效、
@@ -4909,6 +4919,34 @@ mod tests {
     }
 
     // ==== OpenCode（tmp sqlite）====
+
+    #[test]
+    fn opencode_display_raw_full_page_is_truncated_even_when_mapping_is_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(".local/share/opencode/opencode.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part (message_id TEXT, data TEXT, time_created INTEGER);").unwrap();
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![format!("m{i}"), SID, 100 + i, r#"{"role":"user"}"#],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO part VALUES ('m2', ?1, 1)",
+            [r#"{"type":"text","text":"late body"}"#],
+        )
+        .unwrap();
+        let page = read_session_messages_with(tmp.path(), "opencode", SID, 3).unwrap();
+        assert_eq!(page.messages.len(), 1, "仅一条原始记录映射出正文");
+        assert_eq!(page.messages[0].content, "late body");
+        assert!(
+            page.truncated,
+            "三条原始记录填满 LIMIT，截断必须传播到展示页"
+        );
+    }
 
     #[test]
     fn opencode_maps_message_parts() {
