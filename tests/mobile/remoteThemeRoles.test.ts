@@ -52,21 +52,40 @@ function cssValue(block: string, name: string): string {
   return match[1].trim();
 }
 
-/** 取 at-rule 条件块正文（按大括号配平，嵌套规则不会截断；空/缺块直接失败） */
-function cssAtRuleBlock(marker: string): string {
-  const start = css.indexOf(marker);
-  if (start < 0) throw new Error(`mobile.css 缺少条件块：${marker}`);
-  const open = css.indexOf("{", start);
-  if (open < 0) throw new Error(`条件块缺少左大括号：${marker}`);
-  let depth = 0;
-  for (let i = open; i < css.length; i += 1) {
-    if (css[i] === "{") depth += 1;
-    else if (css[i] === "}") {
-      depth -= 1;
-      if (depth === 0) return css.slice(open + 1, i);
+/** 取 at-rule 条件块正文（按大括号配平，嵌套规则不会截断；空/缺块直接失败）。
+ *  同名 at-rule 块可能有多个（如多个 `@media (pointer: coarse)`）：传入
+ *  `requiredText` 时循环扫描全部同名块，返回第一个包含该文本的块；不传时保持
+ *  原有行为（返回第一个同名块），不影响其他调用点。 */
+function cssAtRuleBlock(marker: string, requiredText?: string): string {
+  let from = 0;
+  while (true) {
+    const start = css.indexOf(marker, from);
+    if (start < 0) {
+      throw new Error(
+        requiredText === undefined
+          ? `mobile.css 缺少条件块：${marker}`
+          : `mobile.css 中不存在包含「${requiredText}」的条件块：${marker}`
+      );
     }
+    const open = css.indexOf("{", start);
+    if (open < 0) throw new Error(`条件块缺少左大括号：${marker}`);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < css.length; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (close < 0) throw new Error(`条件块未闭合：${marker}`);
+    const block = css.slice(open + 1, close);
+    if (requiredText === undefined || block.includes(requiredText)) return block;
+    from = close + 1;
   }
-  throw new Error(`条件块未闭合：${marker}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +472,9 @@ describe("T01 共享交互样式", () => {
   });
 
   it("触屏指针下按钮与页签至少 44px 高", () => {
-    const block = cssAtRuleBlock("@media (pointer: coarse)");
+    // mobile.css 有多个 (pointer: coarse) 块（顶栏按钮在前），按内容定位到
+    // 覆盖 .ui-button/.ui-tab 的那一块，不能依赖文件顺序。
+    const block = cssAtRuleBlock("@media (pointer: coarse)", ".ui-button");
     expect(block).toContain(".ui-button");
     expect(block).toContain(".ui-tab");
     // UI-2（2026-12-02）：界面大小可缩到 90%，此时 2.75rem = 39.6px。
