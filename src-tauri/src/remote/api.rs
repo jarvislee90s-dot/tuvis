@@ -5934,6 +5934,92 @@ fn tool_lacks_question_mark_channel(tool: &str) -> bool {
     tool != "claude"
 }
 
+pub async fn session_question_submit_batch(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<crate::inject::question::BatchSubmitRequest>,
+) -> Response {
+    if req.session_id.trim().is_empty() || req.answers.is_empty() {
+        return bad_request();
+    }
+    let Some((device_id, device_name)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let worker = st.clone();
+    let sid = req.session_id.trim().to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
+        let rejected = |status, reason: &str| BatchSubmitResponse {
+            status,
+            completed_count: 0,
+            total_count: req.answers.len(),
+            stopped_at_index: None,
+            reason_code: Some(reason.to_string()),
+            screen: None,
+        };
+        let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
+            return rejected(BatchSubmitStatus::Stopped, "delivery_busy");
+        };
+        let Some((session, hit)) = question_scan_sync(&worker, &sid) else {
+            return rejected(BatchSubmitStatus::Rejected, "no_question");
+        };
+        let tool = session.agent_type.tool_id();
+        let anchor = questionnaire_anchor(&hit.questions).unwrap_or_default();
+        let response = crate::inject::question::execute_batch_submit(
+            &worker,
+            tool,
+            session.pid,
+            &req,
+            &anchor,
+            &hit.questions,
+        );
+        if matches!(
+            response.status,
+            BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
+        ) {
+            endpoint_audit(
+                &worker,
+                &device_id,
+                &device_name,
+                tool,
+                &sid,
+                "batch-submit",
+                "answer",
+                "attempted",
+            );
+        }
+        response
+    })
+    .await;
+    match result {
+        Ok(response) => json_no_store(
+            StatusCode::OK,
+            serde_json::to_value(response).unwrap_or_default(),
+        ),
+        Err(_) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error":"internal"}),
+        ),
+    }
+}
+
+fn questionnaire_anchor(questions: &[crate::inject::question::Question]) -> Option<String> {
+    if questions.is_empty() {
+        return None;
+    }
+    let value: Vec<_> = questions.iter().map(|q| serde_json::json!({
+        "header": q.header, "question": q.question, "multiSelect": q.multi_select,
+        "options": q.options.iter().map(|o| serde_json::json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
+    })).collect();
+    let bytes = serde_json::to_vec(&value).ok()?;
+    Some(
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 /// GET /m/api/v1/session-question?session_id=（T8 问答卡数据源）：扫描在
 /// spawn_blocking（会话扫描/消息读取均为同步阻塞调用）。不可用（无会话/审批标记
 /// 隔离/双通道均未命中）→ available=false + questions 空（前端卡自隐，approve 同构）
@@ -6009,6 +6095,7 @@ pub async fn session_question(
     // 解析）必有；kimi 2026-10-05 屏读标准补齐批 4 加入；codex 加入（2026-10-09，
     // 0.160.0 活体取证——题号头 + footer 锚配对解析，题号直读对位）。屏读失败/
     // 非题屏 → null（前端维持本地状态）。
+    let probe_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let screen_snapshot = match session_pid {
         Some(pid) if !questions.is_empty() => {
             let snapshot_supported =
@@ -6018,8 +6105,10 @@ pub async fn session_question(
             } else {
                 let st2 = st.clone();
                 let tool2 = tool_id.clone();
+                let probe_available = probe_available.clone();
                 tokio::task::spawn_blocking(move || {
                     (st2.screen_probe)(&tool2, pid).and_then(|lines| {
+                        probe_available.store(true, std::sync::atomic::Ordering::Relaxed);
                         // opencode 方言解析（题页锚 `enter toggle`；Confirm 页 → review）
                         if tool2 == "opencode" {
                             // **闸门 2「证据自带失败」**（2026-10-06）：单选页同步断链
@@ -6206,6 +6295,9 @@ pub async fn session_question(
             // **屏读快照**（2026-10-03 卡面状态权威源）：题屏 {heading,checked,freeText}
             // 或确认屏 {review:true}；null = 屏读不可用/非题屏（前端维持本地状态）
             "screen": screen_snapshot,
+            "screenProbeAvailable": probe_available.load(std::sync::atomic::Ordering::Relaxed),
+            "questionId": questionnaire_anchor(&questions),
+            "questionnaireAnchor": questionnaire_anchor(&questions),
             "questions": questions
                 .iter()
                 .map(|q| serde_json::json!({

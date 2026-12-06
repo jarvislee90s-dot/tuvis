@@ -1083,6 +1083,10 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
         // 序列；PIN 门禁内层 gate 结构性覆盖，新端点不需要各自鉴权代码）
         .route("/session-question", get(api::session_question))
         .route(
+            "/session-question/submit-batch",
+            post(api::session_question_submit_batch),
+        )
+        .route(
             "/session-question/answer",
             post(api::session_question_answer),
         )
@@ -11157,6 +11161,151 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_question_batch_auth_and_empty_request() {
+        let state = question_state(FakeInjector::ok());
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let path = "/m/api/v1/session-question/submit-batch";
+        let body = r#"{"sessionId":"","questionId":"","questionnaireAnchor":"","answers":[]}"#;
+        let denied = app
+            .clone()
+            .oneshot(req("POST", path, None, Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+        let invalid = app
+            .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_anchor_and_screen_unavailable() {
+        let fake = FakeInjector::ok();
+        let state = question_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", "sess_u", Q_SINGLE_PAYLOAD);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=sess_u",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        assert_eq!(value["questionId"], anchor);
+        assert_eq!(value["screenProbeAvailable"], false);
+        assert_eq!(value["available"], true);
+        assert!(value["questions"].is_array());
+        let path = "/m/api/v1/session-question/submit-batch";
+        for (id, expected) in [("stale", "rejected"), (anchor, "unavailable")] {
+            let body = serde_json::json!({"sessionId":"sess_u", "questionId":id, "questionnaireAnchor":anchor,
+                "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = app
+                .clone()
+                .oneshot(req("POST", path, Some("mam_device=mm"), Some(&body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let value: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(value["status"], expected);
+            if expected == "rejected" {
+                assert_eq!(value["reasonCode"], "anchor_mismatch");
+            }
+        }
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_scripted_toggle_stops_without_replay() {
+        let payload = r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha"}]}]}"#;
+        let page = vec!["First question?".to_string(), "❯ 1. [ ] Alpha".to_string()];
+        let (state, fake, _) = stage_rig(vec![page.clone(), page], false);
+        mark_question(&state, "claude", "sess_v", payload);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=sess_v",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        assert_eq!(value["screenProbeAvailable"], true);
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"sess_v", "questionId":anchor, "questionnaireAnchor":anchor,
+            "answers":[{"questionIndex":0,"selectedIndices":[0]}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "stopped");
+        assert_eq!(value["reasonCode"], "toggle_unverified");
+        assert_eq!(
+            fake.recorded_keys()
+                .iter()
+                .filter(|(_, key)| key == "space")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_kimi_text_never_sends_enter() {
+        let payload = r#"{"questions":[{"header":"A","question":"First question?","options":[{"label":"Alpha"}]},{"header":"B","question":"Second question?","options":[{"label":"Beta"}]}]}"#;
+        let initial = vec!["First question?".to_string(), "❯ 1. Alpha".to_string()];
+        let written = vec!["First question?".to_string(), "custom answer".to_string()];
+        let (state, fake, _) = stage_rig(vec![initial, written], false);
+        mark_question(&state, "kimi", "sess_au", payload);
+        let app = router(state);
+        let get = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=sess_au",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+        let anchor = value["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"sess_au", "questionId":anchor, "questionnaireAnchor":anchor,
+            "answers":[{"questionIndex":0,"freeText":"custom answer"},{"questionIndex":1,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "stopped");
+        assert_eq!(value["reasonCode"], "kimi_manual_confirm_required");
+        assert_eq!(fake.recorded().len(), 1);
+        assert!(!fake.recorded_keys().iter().any(|(_, key)| key == "enter"));
+    }
+
     /// 问答应答（单选 select）：sess_v → 200 key_sent + FakeInjector 收到 (pid=32, "2")
     /// 恰一键（**无回车无 Esc**——探测 K1/K2：数字直接提交，后补 Esc 中断模型回合）+
     /// 审计 action=answer result=ok content=select#2。
@@ -11439,6 +11588,18 @@ mod tests {
                 self.script.advance();
             }
             r
+        }
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            let result = self.inner.locate_and_inject(pid, text);
+            if result.is_ok() && !self.failing {
+                self.script.advance();
+            }
+            result
         }
     }
 

@@ -5904,8 +5904,39 @@ pub fn multi_question_submit_supported(tool: &str) -> Result<(), ActionRefusal> 
     }
 }
 
+/// 生产终端适配；调用方须在会话锁内调用。
+pub(crate) fn execute_batch_submit(
+    state: &crate::remote::server::RemoteState,
+    tool: &str,
+    pid: u32,
+    request: &BatchSubmitRequest,
+    anchor: &str,
+    questions: &[Question],
+) -> BatchSubmitResponse {
+    let spec =
+        crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
+    let mut terminal = crate::inject::mode::Closures {
+        read: || (state.screen_probe)(tool, pid),
+        send: |key: &str| {
+            if let Some(text) = key.strip_prefix("\0text:") {
+                let text = crate::inject::normalize::normalize_newlines(text);
+                state
+                    .injector
+                    .locate_and_inject_draft_spec(pid, &text, &spec)
+            } else {
+                state.injector.locate_and_send_key_spec(pid, key, &spec)
+            }
+        },
+        settle: || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                crate::inject::timing::POLL_STEP_MS,
+            ))
+        },
+    };
+    execute_batch_submit_with_scripted_screen(tool, request, anchor, questions, &mut terminal)
+}
+
 /// 带屏读核验的串行批量作答内核；调用方负责会话互斥及终端适配。
-#[allow(dead_code)] // 待批量提交端点接线后移除。
 pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     tool: &str,
     request: &BatchSubmitRequest,
@@ -5932,11 +5963,18 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     if !matches!(tool, "claude" | "opencode" | "kimi") {
         stop!(BatchSubmitStatus::Rejected, None, "unsupported_tool");
     }
-    if request.questionnaire_anchor != anchor {
+    if request.questionnaire_anchor != anchor
+        || (!request.question_id.is_empty() && request.question_id != anchor)
+    {
         stop!(BatchSubmitStatus::Rejected, None, "anchor_mismatch");
     }
-    if questions.is_empty() || request.answers.len() != questions.len()
-        || request.answers.iter().enumerate().any(|(i, a)| a.question_index != i)
+    if questions.is_empty()
+        || request.answers.len() != questions.len()
+        || request
+            .answers
+            .iter()
+            .enumerate()
+            .any(|(i, a)| a.question_index != i)
     {
         stop!(BatchSubmitStatus::Rejected, None, "invalid_answers");
     }
@@ -5947,7 +5985,10 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         ($idx:expr) => {{
             terminal.settle();
             match terminal.read() {
-                Some(s) => { screen = s; result.screen = question_screen_snapshot(&screen); }
+                Some(s) => {
+                    screen = s;
+                    result.screen = question_screen_snapshot(&screen);
+                }
                 None => stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unavailable"),
             }
         }};
@@ -5959,9 +6000,8 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             }
         }};
     }
-    let matches_question = |s: &[String], q: &Question| {
-        s.iter().any(|line| line.trim() == q.question.trim())
-    };
+    let matches_question =
+        |s: &[String], q: &Question| s.iter().any(|line| line.trim() == q.question.trim());
     result.screen = question_screen_snapshot(&screen);
     for (idx, (question, answer)) in questions.iter().zip(&request.answers).enumerate() {
         if !matches_question(&screen, question) {
@@ -5978,19 +6018,31 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "option_mismatch");
                 };
                 if !row.contains('❯') {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "option_focus_unverified");
+                    stop!(
+                        BatchSubmitStatus::Stopped,
+                        Some(idx),
+                        "option_focus_unverified"
+                    );
                 }
-                if row.contains("[x]") || row.contains("[X]") || row.contains("[v]")
-                    || row.contains("[✓]") || row.contains("[✔]")
+                if row.contains("[x]")
+                    || row.contains("[X]")
+                    || row.contains("[v]")
+                    || row.contains("[✓]")
+                    || row.contains("[✔]")
                 {
                     continue;
                 }
                 send!("space", idx);
                 refresh!(idx);
-                let checked = matches_question(&screen, question) && screen.iter().any(|line| {
-                    line.contains(&option.label)
-                        && (line.contains("[x]") || line.contains("[v]") || line.contains("[X]") || line.contains("[✓]") || line.contains("[✔]"))
-                });
+                let checked = matches_question(&screen, question)
+                    && screen.iter().any(|line| {
+                        line.contains(&option.label)
+                            && (line.contains("[x]")
+                                || line.contains("[v]")
+                                || line.contains("[X]")
+                                || line.contains("[✓]")
+                                || line.contains("[✔]"))
+                    });
                 if !checked {
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "toggle_unverified");
                 }
@@ -6007,16 +6059,25 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     verified = true;
                     break;
                 }
-                if tool == "opencode" && screen.iter().any(|line| {
-                    line.contains(&question.options[selected].label)
-                        && (line.contains('✓') || line.contains('✔') || line.contains("[x]") || line.contains("[v]"))
-                }) {
+                if tool == "opencode"
+                    && screen.iter().any(|line| {
+                        line.contains(&question.options[selected].label)
+                            && (line.contains('✓')
+                                || line.contains('✔')
+                                || line.contains("[x]")
+                                || line.contains("[v]"))
+                    })
+                {
                     verified = true;
                     break;
                 }
             }
             if !verified {
-                stop!(BatchSubmitStatus::Stopped, Some(idx), "selection_unverified");
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "selection_unverified"
+                );
             }
         } else if !has_text {
             stop!(BatchSubmitStatus::Rejected, Some(idx), "invalid_answer");
@@ -6025,7 +6086,7 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             if !matches_question(&screen, question) {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
-            send!(text, idx);
+            send!(&format!("\0text:{text}"), idx);
             let mut written = false;
             for _ in 0..32 {
                 refresh!(idx);
@@ -6033,13 +6094,19 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
                 }
                 written = screen.join("\n").contains(text);
-                if written { break; }
+                if written {
+                    break;
+                }
             }
             if !written {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
             }
             if tool == "kimi" && questions.len() > 1 {
-                stop!(BatchSubmitStatus::Stopped, Some(idx), "kimi_manual_confirm_required");
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "kimi_manual_confirm_required"
+                );
             }
         }
         if matches_question(&screen, question) {
@@ -6050,25 +6117,46 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             if tool == "claude" {
                 let mut rows = parse_question_rows(&screen);
                 let Some(mut focused) = unique_focused_row(&rows) else {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "navigation_focus_unverified");
+                    stop!(
+                        BatchSubmitStatus::Stopped,
+                        Some(idx),
+                        "navigation_focus_unverified"
+                    );
                 };
-                let Some(target) = rows.iter().position(|row| row.kind == QuestionRowKind::Advance && row.label.eq_ignore_ascii_case("next")) else {
-                    stop!(BatchSubmitStatus::Stopped, Some(idx), "navigation_focus_unverified");
+                let Some(target) = rows.iter().position(|row| {
+                    row.kind == QuestionRowKind::Advance && row.label.eq_ignore_ascii_case("next")
+                }) else {
+                    stop!(
+                        BatchSubmitStatus::Stopped,
+                        Some(idx),
+                        "navigation_focus_unverified"
+                    );
                 };
                 while focused != target {
                     let down = focused < target;
                     send!(if down { "down" } else { "up" }, idx);
                     refresh!(idx);
                     if !matches_question(&screen, question) {
-                        stop!(BatchSubmitStatus::Stopped, Some(idx), "navigation_focus_unverified");
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "navigation_focus_unverified"
+                        );
                     }
                     let next_rows = parse_question_rows(&screen);
                     let expected = if down { focused + 1 } else { focused - 1 };
                     if next_rows.len() != rows.len()
                         || unique_focused_row(&next_rows) != Some(expected)
-                        || next_rows.get(target).is_none_or(|row| row.kind != QuestionRowKind::Advance || !row.label.eq_ignore_ascii_case("next"))
+                        || next_rows.get(target).is_none_or(|row| {
+                            row.kind != QuestionRowKind::Advance
+                                || !row.label.eq_ignore_ascii_case("next")
+                        })
                     {
-                        stop!(BatchSubmitStatus::Stopped, Some(idx), "navigation_focus_unverified");
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "navigation_focus_unverified"
+                        );
                     }
                     rows = next_rows;
                     focused = expected;
@@ -6077,17 +6165,24 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             send!(if tool == "opencode" { "tab" } else { "enter" }, idx);
             for _ in 0..8 {
                 refresh!(idx);
-                if !matches_question(&screen, question) { break; }
+                if !matches_question(&screen, question) {
+                    break;
+                }
             }
             if matches_question(&screen, question) {
-                stop!(BatchSubmitStatus::Stopped, Some(idx), "navigation_unverified");
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "navigation_unverified"
+                );
             }
             if idx + 1 < questions.len() && !matches_question(&screen, &questions[idx + 1]) {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
         } else if idx + 1 < questions.len() && !matches_question(&screen, &questions[idx + 1]) {
             stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
-        } else if tool == "opencode" && idx + 1 < questions.len() && answer.selected_index.is_some() {
+        } else if tool == "opencode" && idx + 1 < questions.len() && answer.selected_index.is_some()
+        {
             // 自动翻页后再次确认落点，避免对瞬态画面作答。
             refresh!(idx);
             if !matches_question(&screen, &questions[idx + 1]) {
@@ -6100,18 +6195,42 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         let line = line.to_ascii_lowercase();
         line.contains("review your answers") || line.trim() == "confirm"
     });
+    if tool == "claude"
+        && (!review
+            || !screen
+                .iter()
+                .any(|line| line.to_ascii_lowercase().contains("submit answers")))
+    {
+        stop!(
+            BatchSubmitStatus::Stopped,
+            Some(questions.len() - 1),
+            "verify_timeout"
+        );
+    }
     if !review {
-        stop!(BatchSubmitStatus::Stopped, Some(questions.len() - 1), "review_unverified");
+        stop!(
+            BatchSubmitStatus::Stopped,
+            Some(questions.len() - 1),
+            "review_unverified"
+        );
     }
     send!("enter", questions.len() - 1);
     let mut submitted = false;
     for _ in 0..8 {
         refresh!(questions.len() - 1);
-        submitted = screen.iter().any(|line| line.to_ascii_lowercase().contains("submitted"));
-        if submitted { break; }
+        submitted = screen
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("submitted"));
+        if submitted {
+            break;
+        }
     }
     if !submitted {
-        stop!(BatchSubmitStatus::Stopped, Some(questions.len() - 1), "verify_timeout");
+        stop!(
+            BatchSubmitStatus::Stopped,
+            Some(questions.len() - 1),
+            "verify_timeout"
+        );
     }
     result.status = BatchSubmitStatus::Submitted;
     result
@@ -6126,10 +6245,15 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "sessionId": "sess-1", "questionId": "q1",
             "questionnaireAnchor": anchor, "answers": answers
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
-    fn batch_run(tool: &str, request: BatchSubmitRequest, frames: Vec<Option<Vec<String>>>) -> (BatchSubmitResponse, Vec<String>) {
+    fn batch_run(
+        tool: &str,
+        request: BatchSubmitRequest,
+        frames: Vec<Option<Vec<String>>>,
+    ) -> (BatchSubmitResponse, Vec<String>) {
         use std::cell::Cell;
         let index = Cell::new(0usize);
         let mut sent = Vec::new();
@@ -6139,18 +6263,30 @@ mod tests {
                 index.set(i + 1);
                 frames.get(i).cloned().flatten()
             },
-            send: |key: &str| { sent.push(key.to_string()); Ok(()) },
+            send: |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            },
             settle: || {},
         };
         let request_json = serde_json::to_value(&request).unwrap();
         let first_is_multi = request_json["answers"][0]["selectedIndex"].is_null();
         let mut questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
         questions[0].multi_select = first_is_multi;
-        if request_json["answers"].as_array().is_some_and(|a| a.len() == 3) {
+        if request_json["answers"]
+            .as_array()
+            .is_some_and(|a| a.len() == 3)
+        {
             let third = parse_questions(r#"{"questions":[{"header":"C","question":"Third question?","multiSelect":false,"options":[{"label":"Epsilon","description":""},{"label":"Zeta","description":""}]}]}"#).unwrap();
             questions.extend(third);
         }
-        let response = execute_batch_submit_with_scripted_screen(tool, &request, "q1", &questions, &mut terminal);
+        let response = execute_batch_submit_with_scripted_screen(
+            tool,
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+        );
         (response, sent)
     }
 
@@ -6163,13 +6299,24 @@ mod tests {
 
     #[test]
     fn batch_submit_stops_immediately_without_replaying_multiselect_toggle() {
-        let page = lines(&["First question?", "❯ 1. [ ] Alpha", "  2. [ ] Beta", "  3. Submit"]);
-        let (res, keys) = batch_run("claude", batch_request("q1", batch_answers()), vec![Some(page)]);
+        let page = lines(&[
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. Submit",
+        ]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("q1", batch_answers()),
+            vec![Some(page)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
         assert_eq!(res.stopped_at_index, Some(0));
         assert_eq!(res.reason_code.as_deref(), Some("toggle_unverified"));
         assert_eq!(keys.iter().filter(|k| k.as_str() == "space").count(), 1);
-        assert!(!keys.iter().any(|k| k == "enter" || k == "confirm_enter" || k == "tab"));
+        assert!(!keys
+            .iter()
+            .any(|k| k == "enter" || k == "confirm_enter" || k == "tab"));
     }
 
     #[test]
@@ -6178,11 +6325,23 @@ mod tests {
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[],"freeText":"custom answer"},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let page = lines(&["First question?", "❯ 1. Alpha", "  2. Beta", "  3. Type something"]);
+        let page = lines(&[
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+        ]);
         let written = lines(&["First question?", "❯ custom answer"]);
-        let (res, keys) = batch_run("kimi", batch_request("q1", answers), vec![Some(page), Some(written)]);
+        let (res, keys) = batch_run(
+            "kimi",
+            batch_request("q1", answers),
+            vec![Some(page), Some(written)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
-        assert_eq!(res.reason_code.as_deref(), Some("kimi_manual_confirm_required"));
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("kimi_manual_confirm_required")
+        );
         assert!(!keys.iter().any(|k| k == "enter" || k == "confirm_enter"));
     }
 
@@ -6196,10 +6355,43 @@ mod tests {
     #[test]
     fn batch_submit_rejects_anchor_mismatch_without_keys() {
         let page = lines(&["First question?", "1. [ ] Alpha", "2. [ ] Beta"]);
-        let (res, keys) = batch_run("claude", batch_request("old-anchor", batch_answers()), vec![Some(page)]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("old-anchor", batch_answers()),
+            vec![Some(page)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Rejected);
         assert_eq!(res.reason_code.as_deref(), Some("anchor_mismatch"));
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn batch_submit_rejects_question_id_mismatch_without_keys() {
+        let mut request = batch_request("q1", batch_answers());
+        request.question_id = "stale".into();
+        let (res, keys) = batch_run("claude", request, vec![None]);
+        assert_eq!(res.status, BatchSubmitStatus::Rejected);
+        assert_eq!(res.reason_code.as_deref(), Some("anchor_mismatch"));
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn batch_submit_claude_incomplete_review_never_sends_final_enter() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0},
+            {"questionIndex":1,"selectedIndex":0}
+        ]);
+        let first = batch_frame("First question?", &["1. Alpha"]);
+        let second = batch_frame("Second question?", &["1. Gamma"]);
+        let review = lines(&["Review your answers"]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(first), Some(second), Some(review)],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(res.reason_code.as_deref(), Some("verify_timeout"));
+        assert!(!keys.iter().any(|key| key == "enter"));
     }
 
     #[test]
@@ -6212,7 +6404,9 @@ mod tests {
 
     // 脚本按屏读观察序列表达状态，连续重复的帧允许阶段机进行有界核验。
     fn batch_frame(heading: &str, rows: &[&str]) -> Vec<String> {
-        std::iter::once(heading.to_string()).chain(rows.iter().map(|s| s.to_string())).collect()
+        std::iter::once(heading.to_string())
+            .chain(rows.iter().map(|s| s.to_string()))
+            .collect()
     }
 
     #[test]
@@ -6225,10 +6419,23 @@ mod tests {
         let q1 = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
         let confirm = lines(&["Confirm", "Submit answers"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(q0), Some(q1.clone()), Some(q1), Some(confirm), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "opencode",
+            batch_request("q1", answers),
+            vec![
+                Some(q0),
+                Some(q1.clone()),
+                Some(q1),
+                Some(confirm),
+                Some(receipt),
+            ],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
         assert_eq!(res.completed_count, res.total_count);
-        assert!(!keys.iter().any(|k| k == "tab"), "自动翻页后不得再用 Tab 跳过目标题: {keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "tab"),
+            "自动翻页后不得再用 Tab 跳过目标题: {keys:?}"
+        );
     }
 
     #[test]
@@ -6239,7 +6446,11 @@ mod tests {
             {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(q0.clone()), Some(q0), Some(wrong)]);
+        let (res, keys) = batch_run(
+            "opencode",
+            batch_request("q1", answers),
+            vec![Some(q0.clone()), Some(q0), Some(wrong)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
         assert_eq!(res.stopped_at_index, Some(0));
         assert_eq!(keys.iter().filter(|k| k.as_str() == "tab").count(), 1);
@@ -6253,27 +6464,60 @@ mod tests {
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[],"freeText":text},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let page = batch_frame("First question?", &["1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"]);
+        let page = batch_frame(
+            "First question?",
+            &["1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        );
         let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(page)]);
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
         assert_eq!(res.stopped_at_index, Some(0));
-        assert!(!keys.iter().any(|k| k == "tab" || k == "confirm_enter"), "文本未上屏不得离题: {keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "tab" || k == "confirm_enter"),
+            "文本未上屏不得离题: {keys:?}"
+        );
     }
 
     #[test]
     fn batch_submit_claude_multiselect_stays_until_explicit_navigation() {
-        let unchecked = batch_frame("First question?", &["❯ 1. [ ] Alpha", "  2. [ ] Beta", "  Next"]);
-        let checked = batch_frame("First question?", &["❯ 1. [x] Alpha", "  2. [ ] Beta", "  Next"]);
-        let focused_beta = batch_frame("First question?", &["  1. [x] Alpha", "❯ 2. [ ] Beta", "  Next"]);
-        let focused_next = batch_frame("First question?", &["  1. [x] Alpha", "  2. [ ] Beta", "❯ Next"]);
+        let unchecked = batch_frame(
+            "First question?",
+            &["❯ 1. [ ] Alpha", "  2. [ ] Beta", "  Next"],
+        );
+        let checked = batch_frame(
+            "First question?",
+            &["❯ 1. [x] Alpha", "  2. [ ] Beta", "  Next"],
+        );
+        let focused_beta = batch_frame(
+            "First question?",
+            &["  1. [x] Alpha", "❯ 2. [ ] Beta", "  Next"],
+        );
+        let focused_next = batch_frame(
+            "First question?",
+            &["  1. [x] Alpha", "  2. [ ] Beta", "❯ Next"],
+        );
         let next = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
         let review = lines(&["Review your answers", "Submit answers"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("claude", batch_request("q1", batch_answers()), vec![Some(unchecked), Some(checked), Some(focused_beta), Some(focused_next), Some(next), Some(review), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("q1", batch_answers()),
+            vec![
+                Some(unchecked),
+                Some(checked),
+                Some(focused_beta),
+                Some(focused_next),
+                Some(next),
+                Some(review),
+                Some(receipt),
+            ],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
         assert_eq!(res.completed_count, res.total_count);
         assert_eq!(keys.iter().filter(|k| k.as_str() == "space").count(), 1);
-        let down = keys.iter().position(|k| k == "down").expect("先移动焦点到 Next");
+        let down = keys
+            .iter()
+            .position(|k| k == "down")
+            .expect("先移动焦点到 Next");
         let enter = keys.iter().position(|k| k == "enter").expect("再推进");
         assert!(down < enter);
     }
@@ -6282,7 +6526,11 @@ mod tests {
     fn batch_submit_kimi_skipped_question_uses_actual_screen_identity() {
         let first = batch_frame("First question?", &["❯ 1. Alpha", "  2. Beta"]);
         let unexpected = batch_frame("Unrelated question?", &["❯ 1. Other"]);
-        let (res, keys) = batch_run("kimi", batch_request("q1", batch_answers()), vec![Some(first), Some(unexpected)]);
+        let (res, keys) = batch_run(
+            "kimi",
+            batch_request("q1", batch_answers()),
+            vec![Some(first), Some(unexpected)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
         assert_ne!(res.status, BatchSubmitStatus::Submitted);
         assert!(!keys.iter().any(|k| k == "confirm_enter"));
@@ -6294,13 +6542,33 @@ mod tests {
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":"custom"},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let first = batch_frame("First question?", &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"]);
-        let checked = batch_frame("First question?", &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"]);
-        let written = batch_frame("First question?", &["1. [v] Alpha", "2. [ ] Beta", "3. [v] custom"]);
+        let first = batch_frame(
+            "First question?",
+            &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        );
+        let checked = batch_frame(
+            "First question?",
+            &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        );
+        let written = batch_frame(
+            "First question?",
+            &["1. [v] Alpha", "2. [ ] Beta", "3. [v] custom"],
+        );
         let next = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
         let confirm = lines(&["Confirm", "Submit answers"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(first), Some(checked), Some(written), Some(next), Some(confirm), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "opencode",
+            batch_request("q1", answers),
+            vec![
+                Some(first),
+                Some(checked),
+                Some(written),
+                Some(next),
+                Some(confirm),
+                Some(receipt),
+            ],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
         assert_eq!(res.completed_count, res.total_count);
         assert!(keys.iter().any(|k| k == "tab"));
@@ -6313,14 +6581,58 @@ mod tests {
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":"custom"},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let initial = batch_frame("First question?", &["❯ 1. [ ] Alpha", "  2. [ ] Beta", "  3. [ ] Type something", "  Next"]);
-        let checked = batch_frame("First question?", &["❯ 1. [x] Alpha", "  2. [ ] Beta", "  3. [ ] Type something", "  Next"]);
-        let written = batch_frame("First question?", &["  1. [x] Alpha", "  2. [ ] Beta", "❯ 3. [x] custom", "  Next"]);
-        let focused_next = batch_frame("First question?", &["  1. [x] Alpha", "  2. [ ] Beta", "  3. [x] custom", "❯ Next"]);
+        let initial = batch_frame(
+            "First question?",
+            &[
+                "❯ 1. [ ] Alpha",
+                "  2. [ ] Beta",
+                "  3. [ ] Type something",
+                "  Next",
+            ],
+        );
+        let checked = batch_frame(
+            "First question?",
+            &[
+                "❯ 1. [x] Alpha",
+                "  2. [ ] Beta",
+                "  3. [ ] Type something",
+                "  Next",
+            ],
+        );
+        let written = batch_frame(
+            "First question?",
+            &[
+                "  1. [x] Alpha",
+                "  2. [ ] Beta",
+                "❯ 3. [x] custom",
+                "  Next",
+            ],
+        );
+        let focused_next = batch_frame(
+            "First question?",
+            &[
+                "  1. [x] Alpha",
+                "  2. [ ] Beta",
+                "  3. [x] custom",
+                "❯ Next",
+            ],
+        );
         let second = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
         let review = lines(&["Review your answers", "1. Submit answers"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("claude", batch_request("q1", answers), vec![Some(initial), Some(checked), Some(written), Some(focused_next), Some(second), Some(review), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("q1", answers),
+            vec![
+                Some(initial),
+                Some(checked),
+                Some(written),
+                Some(focused_next),
+                Some(second),
+                Some(review),
+                Some(receipt),
+            ],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
         assert_eq!(res.completed_count, 2);
         assert_eq!(res.total_count, 2);
@@ -6338,7 +6650,11 @@ mod tests {
         let second = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
         let review = lines(&["Review your answers", "Submit"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("kimi", batch_request("q1", answers), vec![Some(first), Some(second), Some(review), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "kimi",
+            batch_request("q1", answers),
+            vec![Some(first), Some(second), Some(review), Some(receipt)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
         assert_eq!(res.completed_count, 2);
         assert_eq!(res.total_count, 2);
@@ -6354,9 +6670,16 @@ mod tests {
         ]);
         let first = batch_frame("First question?", &["❯ 1. Alpha", "  2. Beta"]);
         let third = batch_frame("Third question?", &["❯ 1. Epsilon", "  2. Zeta"]);
-        let (res, keys) = batch_run("kimi", batch_request("q1", answers), vec![Some(first), Some(third)]);
+        let (res, keys) = batch_run(
+            "kimi",
+            batch_request("q1", answers),
+            vec![Some(first), Some(third)],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Stopped);
-        assert!(!keys.iter().any(|k| k == "2" || k == "confirm_enter"), "不得把第二题答案发给第三题: {keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "2" || k == "confirm_enter"),
+            "不得把第二题答案发给第三题: {keys:?}"
+        );
     }
 
     #[test]
@@ -6366,16 +6689,42 @@ mod tests {
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":text},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let first = batch_frame("First question?", &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"]);
-        let checked = batch_frame("First question?", &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"]);
-        let written = batch_frame("First question?", &["1. [v] Alpha", "2. [ ] Beta", &format!("3. [v] {text}")]);
+        let first = batch_frame(
+            "First question?",
+            &["❯ 1. [ ] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        );
+        let checked = batch_frame(
+            "First question?",
+            &["1. [v] Alpha", "2. [ ] Beta", "3. Type your own answer"],
+        );
+        let written = batch_frame(
+            "First question?",
+            &["1. [v] Alpha", "2. [ ] Beta", &format!("3. [v] {text}")],
+        );
         let second = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
         let confirm = lines(&["Confirm", "Submit answers"]);
         let receipt = lines(&["Answers submitted"]);
-        let (res, keys) = batch_run("opencode", batch_request("q1", answers), vec![Some(first), Some(checked), Some(written), Some(second), Some(confirm), Some(receipt)]);
+        let (res, keys) = batch_run(
+            "opencode",
+            batch_request("q1", answers),
+            vec![
+                Some(first),
+                Some(checked),
+                Some(written),
+                Some(second),
+                Some(confirm),
+                Some(receipt),
+            ],
+        );
         assert_eq!(res.status, BatchSubmitStatus::Submitted);
-        let typed = keys.iter().position(|k| k.contains(&text)).expect("长文本必须发出");
-        let tab = keys.iter().position(|k| k == "tab").expect("留页后必须切题");
+        let typed = keys
+            .iter()
+            .position(|k| k.contains(&text))
+            .expect("长文本必须发出");
+        let tab = keys
+            .iter()
+            .position(|k| k == "tab")
+            .expect("留页后必须切题");
         assert!(typed < tab);
         assert_eq!(res.completed_count, res.total_count);
     }
