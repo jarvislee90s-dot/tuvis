@@ -31,15 +31,17 @@ RELEASE_DIR="$PROJECT_DIR/release"
 cleanup_bundle_artifacts() {
   rm -rf "$APP_SRC"
   rm -f "$TAR_SRC" "${TAR_SRC}.sig" "$DMG_SRC" "${DMG_SRC}.sig"
+  rm -f "$RELEASE_DIR/Tuvis_${VERSION}_aarch64.dmg" "$RELEASE_DIR/Tuvis_${VERSION}_aarch64.dmg.sig" \
+    "$RELEASE_DIR/Tuvis.app.tar.gz" "$RELEASE_DIR/Tuvis.app.tar.gz.sig"
 }
-trap cleanup_bundle_artifacts ERR
+release_success=false
+trap 'if [ "$release_success" != true ]; then cleanup_bundle_artifacts; fi' EXIT
 
 # 构建前先清掉可能残留的旧产物（本次 app/tar/dmg + bundle 目录内旧 dmg/tar +
 # release/ 中本版本旧 DMG），防止旧件冒充本次构建结果
 cleanup_bundle_artifacts
 rm -f "$BUNDLE_DMG"/*.dmg "$BUNDLE_DMG"/*.dmg.sig
 rm -f "$BUNDLE_MACOS"/*.tar.gz "$BUNDLE_MACOS"/*.tar.gz.sig
-rm -f "$RELEASE_DIR/Tuvis_${VERSION}_aarch64.dmg" "$RELEASE_DIR/Tuvis_${VERSION}_aarch64.dmg.sig"
 mkdir -p "$BUNDLE_MACOS" "$BUNDLE_DMG" "$RELEASE_DIR"
 
 # 一次构建出 app + DMG（2026-12-06 复审 R10）：断言用的 app 必须是**同一批**产物，
@@ -53,12 +55,9 @@ pnpm tauri build --bundles app,dmg --features hook-listener --config "$BUILD_CON
 if [ ! -x "$HELPER_BIN" ]; then
   echo "❌ package blocked: $HELPER_BIN missing or not executable" >&2
   echo "   expected via src-tauri/tauri.release.conf.json bundle.externalBin + scripts/prepare-hook-helper.mjs" >&2
-  cleanup_bundle_artifacts
   exit 1
 fi
 echo "✅ hook helper bundled: Contents/MacOS/tuvis-hook-listener"
-# 构建与断言均已通过：后续复制/说明生成失败不应再删掉已验证产物
-trap - ERR
 
 # 必需产物缺失即非零退出（不得只打警告）
 if [ ! -f "$DMG_SRC" ]; then
@@ -104,3 +103,4 @@ fi
 echo ""
 echo "✅ Release v$VERSION ready in $RELEASE_DIR/"
 ls -lh "$RELEASE_DIR/"
+release_success=true
