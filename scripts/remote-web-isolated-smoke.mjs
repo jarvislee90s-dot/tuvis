@@ -5,12 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startIsolatedSmokeServer } from "./remote-web-isolated-smoke-server.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
 const DIST_MOBILE_DIR = path.join(REPO, "dist-mobile");
+const UI_AUDIT = process.env.UI_AUDIT === "1";
 const OUT_DIR = process.env.OUT_DIR
   ? path.resolve(process.env.OUT_DIR)
   : fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
@@ -201,11 +202,1106 @@ async function upload(page, name, size, mimeType = "text/plain") {
   return before;
 }
 
+// ===== UI_AUDIT=1：批次 A 生产截图矩阵 + 度量断言 =====
+// 默认模式不进入本函数；本模式只读生产 dist-mobile 与受控合成数据，不触碰真实宿主。
+async function runUiAudit(browser) {
+  const audit = {
+    startedAt: new Date().toISOString(),
+    assertions: [],
+    metrics: {
+      header: { scales: [], languageHeight: null },
+      layoutThumbnails: {},
+      splitHandles: {},
+      reading: { folded: null, matrix: [], dark: null },
+      settings: { wide: {}, narrow: {}, english: null },
+      touch: {},
+      references: {},
+    },
+    screenshots: [],
+    failed: false,
+    error: null,
+  };
+  const auditCheck = (name, condition, details) => {
+    audit.assertions.push({
+      name,
+      passed: Boolean(condition),
+      ...(details === undefined ? {} : { details }),
+    });
+    if (!condition) audit.failed = true;
+  };
+  const auditShot = async (name, options = {}) => {
+    const file = path.join(OUT_DIR, `${name}.png`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (options.locator !== undefined) {
+      await options.locator.screenshot({ path: file, animations: "disabled" });
+    } else {
+      await options.page.screenshot({
+        path: file,
+        fullPage: options.fullPage === true,
+        animations: "disabled",
+      });
+    }
+    audit.screenshots.push({
+      name,
+      path: file,
+      bytes: fs.statSync(file).size,
+      sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+    });
+  };
+  const waitUiScale = (page, scale) =>
+    page.waitForFunction(
+      (expected) => document.documentElement.dataset.uiScale === String(expected),
+      scale
+    );
+  const waitFontScale = (page, fontScale) =>
+    page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="message-area"]')?.getAttribute("data-font-scale") ===
+        expected,
+      fontScale
+    );
+  const waitTheme = (page, dark) =>
+    page.waitForFunction(
+      (expected) => document.documentElement.classList.contains("dark") === expected,
+      dark
+    );
+  const readHeader = (page) =>
+    page.evaluate(() => {
+      const root = document.querySelector('[data-testid="board-root"]');
+      if (root === null) return { count: 0, compact: null, logo: null, buttons: [] };
+      const rect = (element) => {
+        const box = element.getBoundingClientRect();
+        return {
+          top: Math.round(box.top * 100) / 100,
+          width: Math.round(box.width * 100) / 100,
+          height: Math.round(box.height * 100) / 100,
+        };
+      };
+      const buttons = [...root.querySelectorAll(".board-header-btn")];
+      const logo = [...root.querySelectorAll("header img")].find(
+        (image) => getComputedStyle(image).display !== "none"
+      );
+      return {
+        count: buttons.length,
+        compact: root.getAttribute("data-compact-header"),
+        logo: logo ? rect(logo) : null,
+        buttons: buttons.map((button) => ({
+          testId: button.getAttribute("data-testid"),
+          ...rect(button),
+        })),
+      };
+    });
+  const readLayoutThumbnails = (page) =>
+    page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid^="board-layout-thumbnail-"]')].map((thumb) => ({
+        panes: thumb.getAttribute("data-panes"),
+        detail: [...thumb.querySelectorAll("[data-pane]")].map((pane) => ({
+          pane: pane.getAttribute("data-pane"),
+          cards: pane.querySelectorAll(".layout-thumb-card").length,
+          bubbles: pane.querySelectorAll(".layout-thumb-bubble").length,
+          headings: pane.querySelectorAll(".layout-thumb-heading").length,
+          lines: pane.querySelectorAll(".layout-thumb-line").length,
+        })),
+      }))
+    );
+  const thumbnailsMatchSchemeB = (thumbs) =>
+    JSON.stringify(thumbs.map((thumb) => thumb.panes)) ===
+      JSON.stringify(["a", "b", "c", "a,b", "b,c", "a,b,c"]) &&
+    thumbs.length === 6 &&
+    thumbs.every((thumb) =>
+      thumb.detail.every((pane) => {
+        if (pane.pane === "a") return pane.cards === 3;
+        if (pane.pane === "b") return pane.bubbles === 2;
+        return pane.pane === "c" && pane.headings === 1 && pane.lines === 2;
+      })
+    );
+  const readSplits = (page) =>
+    page.evaluate(() => {
+      const read = (selector) => {
+        const element = document.querySelector(selector);
+        if (element === null) return null;
+        const box = element.getBoundingClientRect();
+        const line = getComputedStyle(element, "::after");
+        return {
+          orientation: element.getAttribute("aria-orientation"),
+          ariaNow: element.getAttribute("aria-valuenow"),
+          atMin: element.getAttribute("data-at-min"),
+          atMax: element.getAttribute("data-at-max"),
+          width: Math.round(box.width * 100) / 100,
+          height: Math.round(box.height * 100) / 100,
+          lineWidth: line.width,
+          lineHeight: line.height,
+          lineColor: line.backgroundColor,
+        };
+      };
+      const paneA = document.querySelector('[data-testid="workspace-pane-a"]');
+      return {
+        board: read('[data-testid="board-split-handle"]'),
+        detail: read('[data-testid="split-handle"]'),
+        paneABorderRight: paneA === null ? null : getComputedStyle(paneA).borderRightWidth,
+        paneABorderRightColor: paneA === null ? null : getComputedStyle(paneA).borderRightColor,
+      };
+    });
+  const readReading = (page) =>
+    page.evaluate(() => {
+      const fontSize = (selector) => {
+        const element = document.querySelector(selector);
+        return element === null ? null : Number.parseFloat(getComputedStyle(element).fontSize);
+      };
+      const background = (selector) => {
+        const element = document.querySelector(selector);
+        return element === null ? null : getComputedStyle(element).backgroundColor;
+      };
+      const send = document.querySelector('[data-testid="composer-send"]');
+      const area = document.querySelector('[data-testid="message-area"]');
+      return {
+        readBody: fontSize('[data-testid="msg-2"] .md-body'),
+        userBubble: fontSize('[data-testid="msg-0"] > div'),
+        thinking: fontSize('[data-testid="msg-1"] .fold-body-minimal'),
+        toolArgs: fontSize('[data-testid="tool-args-4"] pre'),
+        meta: fontSize('[data-testid="tool-args-4"] p'),
+        inlineCode: fontSize('[data-testid="msg-2"] .md-body code:not(pre code)'),
+        inlineCodeBg: background('[data-testid="msg-2"] .md-body code:not(pre code)'),
+        userBubbleBg: background('[data-testid="msg-0"] > div'),
+        rootFontPx: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+        uiScale: document.documentElement.dataset.uiScale,
+        fontScale: area?.getAttribute("data-font-scale"),
+        sendHeight:
+          send === null ? null : Math.round(send.getBoundingClientRect().height * 100) / 100,
+        sendWidth:
+          send === null ? null : Math.round(send.getBoundingClientRect().width * 100) / 100,
+      };
+    });
+  const readSwitches = () => {
+    const read = (id) => {
+      const element = document.querySelector(`[data-testid="${id}"]`);
+      if (element === null) return null;
+      const box = element.getBoundingClientRect();
+      const track = element.querySelector(".ui-switch-track");
+      const knob = element.querySelector(".ui-switch-knob");
+      const trackStyle = track === null ? null : getComputedStyle(track);
+      const knobStyle = knob === null ? null : getComputedStyle(knob);
+      return {
+        role: element.getAttribute("role"),
+        ariaChecked: element.getAttribute("aria-checked"),
+        ariaPressed: element.hasAttribute("aria-pressed"),
+        width: Math.round(box.width * 100) / 100,
+        height: Math.round(box.height * 100) / 100,
+        trackBackground: trackStyle?.backgroundColor,
+        trackBorder: trackStyle?.borderColor,
+        knobLeft: knob === null ? null : Math.round(knob.getBoundingClientRect().left * 100) / 100,
+        knobBackground: knobStyle?.backgroundColor,
+      };
+    };
+    return { sound: read("sound-pref-toggle"), attachment: read("attachment-pref-toggle") };
+  };
+  const readCards = (page) =>
+    page.evaluate(() => {
+      const read = (tool) => {
+        const element = document.querySelector(`[data-testid="preview-card-${tool}"]`);
+        if (element === null) return null;
+        const style = getComputedStyle(element);
+        return {
+          tool: element.getAttribute("data-tool"),
+          borderInlineStartWidth: style.borderInlineStartWidth,
+          borderInlineStartColor: style.borderInlineStartColor,
+          borderTopWidth: style.borderTopWidth,
+          backgroundColor: style.backgroundColor,
+        };
+      };
+      return { claude: read("claude"), zcode: read("zcode") };
+    });
+  const readFileArea = (page) =>
+    page.evaluate(() => {
+      const file = document.querySelector(".remote-preview-file");
+      const pageRoot = document.querySelector('[data-testid="remote-settings-page"]');
+      return {
+        fileBackground: file === null ? null : getComputedStyle(file).backgroundColor,
+        pageBackground: pageRoot === null ? null : getComputedStyle(pageRoot).backgroundColor,
+      };
+    });
+  const readMarkdown = (page) =>
+    page.evaluate(() => {
+      const root = document.querySelector('[data-testid="preview-file-content"]');
+      if (root === null) return null;
+      const count = (selector) => root.querySelectorAll(selector).length;
+      const style = (selector) => {
+        const element = root.querySelector(selector);
+        return element === null ? null : getComputedStyle(element);
+      };
+      const h1 = style("h1");
+      const h2 = style("h2");
+      const h3 = style("h3");
+      const ul = style("ul");
+      const ol = style("ol");
+      const code = style("code:not(pre code)");
+      return {
+        counts: {
+          h1: count("h1"),
+          h2: count("h2"),
+          h3: count("h3"),
+          ul: count("ul"),
+          ol: count("ol"),
+          inlineCode: count("code:not(pre code)"),
+        },
+        listStyles: { ul: ul?.listStyleType ?? null, ol: ol?.listStyleType ?? null },
+        inlineCodeBackground: code?.backgroundColor ?? null,
+        headingPx: {
+          h1: h1 === null ? null : Number.parseFloat(h1.fontSize),
+          h2: h2 === null ? null : Number.parseFloat(h2.fontSize),
+          h3: h3 === null ? null : Number.parseFloat(h3.fontSize),
+        },
+        text: root.textContent?.slice(0, 240) ?? "",
+      };
+    });
+  const readPreviewPanes = (page) =>
+    page.evaluate(() =>
+      [...document.querySelectorAll(".remote-settings-preview-panes > article")].map((node) => {
+        const box = node.getBoundingClientRect();
+        return {
+          top: Math.round(box.top * 100) / 100,
+          left: Math.round(box.left * 100) / 100,
+        };
+      })
+    );
+  const settingsFullPageShot = async (page, name) => {
+    await page.evaluate(() => {
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
+      const shell = document.querySelector('[data-testid="workspace-shell"]');
+      if (settings === null) return;
+      settings.dataset.auditStyle = settings.getAttribute("style") ?? "";
+      if (shell !== null) {
+        shell.dataset.auditDisplay = shell.style.display;
+        shell.style.display = "none";
+      }
+      settings.style.position = "static";
+      settings.style.height = "auto";
+      settings.style.overflow = "visible";
+      // 保存条是 sticky；整页截图时改回文档流，避免它在拼接图中悬在正文中间。
+      const saveBar = settings.querySelector('[data-testid="appearance-save-bar"]');
+      if (saveBar !== null) {
+        saveBar.dataset.auditStyle = saveBar.getAttribute("style") ?? "";
+        saveBar.style.position = "static";
+      }
+      window.scrollTo(0, 0);
+    });
+    try {
+      await auditShot(name, { page, fullPage: true });
+    } finally {
+      await page.evaluate(() => {
+        const settings = document.querySelector('[data-testid="remote-settings-page"]');
+        const shell = document.querySelector('[data-testid="workspace-shell"]');
+        if (settings !== null) {
+          const original = settings.dataset.auditStyle ?? "";
+          if (original === "") settings.removeAttribute("style");
+          else settings.setAttribute("style", original);
+          delete settings.dataset.auditStyle;
+          const saveBar = settings.querySelector('[data-testid="appearance-save-bar"]');
+          if (saveBar !== null) {
+            const saveBarOriginal = saveBar.dataset.auditStyle ?? "";
+            if (saveBarOriginal === "") saveBar.removeAttribute("style");
+            else saveBar.setAttribute("style", saveBarOriginal);
+            delete saveBar.dataset.auditStyle;
+          }
+        }
+        if (shell !== null) {
+          shell.style.display = shell.dataset.auditDisplay ?? "";
+          delete shell.dataset.auditDisplay;
+        }
+        window.scrollTo(0, 0);
+      });
+    }
+  };
+  const openBoardSettings = async (page) => {
+    await page.click('[data-testid="board-settings-menu"]');
+    await page.waitForSelector('[data-testid="remote-settings-page"]');
+  };
+
+  try {
+    // ---------- 1. 宽屏看板：A2 顶栏 7 按钮 × 四档界面倍率 + A1 布局菜单 ----------
+    const wideContext = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "light",
+      deviceScaleFactor: 1,
+    });
+    const widePage = await openBoard(wideContext);
+    let currentUiScale = 100;
+    for (const scale of [90, 110, 125, 100]) {
+      if (scale !== currentUiScale) {
+        await openBoardSettings(widePage);
+        await widePage.click(`[data-testid="ui-scale-option-${scale}"]`);
+        await closeSettings(widePage);
+        await waitUiScale(widePage, scale);
+        currentUiScale = scale;
+      }
+      const header = await readHeader(widePage);
+      audit.metrics.header.scales.push({ scale, ...header });
+      auditCheck(
+        `A2 界面 ${scale}%：顶栏 7 按钮与徽标同高`,
+        header.count === 7 &&
+          header.logo !== null &&
+          header.buttons.every((button) => Math.abs(button.height - header.logo.height) <= 1),
+        header
+      );
+      auditCheck(
+        `A2 界面 ${scale}%：7 按钮单行水平中线对齐`,
+        new Set(header.buttons.map((button) => Math.round(button.top))).size === 1,
+        header.buttons
+      );
+    }
+    const languageBefore = (await readHeader(widePage)).buttons.find(
+      (button) => button.testId === "language-toggle"
+    );
+    await widePage.click('[data-testid="language-toggle"]');
+    await widePage.waitForFunction(() => document.documentElement.lang === "en");
+    const languageAfter = (await readHeader(widePage)).buttons.find(
+      (button) => button.testId === "language-toggle"
+    );
+    audit.metrics.header.languageHeight = { zh: languageBefore, en: languageAfter };
+    auditCheck(
+      "A2 语言按钮中英切换只加宽不加高",
+      languageBefore !== undefined &&
+        languageAfter !== undefined &&
+        languageBefore.height === languageAfter.height &&
+        languageBefore.top === languageAfter.top,
+      { zh: languageBefore, en: languageAfter }
+    );
+    await widePage.click('[data-testid="language-toggle"]');
+    await widePage.waitForFunction(() => document.documentElement.lang === "zh");
+    await widePage.evaluate(() => window.scrollTo(0, 0));
+    await auditShot("board-wide-light", { page: widePage });
+    await widePage.click('[data-testid="board-layout-open"]');
+    await widePage.waitForSelector('[data-testid="board-layout-menu"]');
+    const lightThumbnails = await readLayoutThumbnails(widePage);
+    audit.metrics.layoutThumbnails.light = lightThumbnails;
+    auditCheck(
+      "A1 白天布局菜单：6 组合顺序 + 甲3条/乙2气泡/丙1标题2正文",
+      thumbnailsMatchSchemeB(lightThumbnails),
+      lightThumbnails
+    );
+    await auditShot("layout-menu-light", { page: widePage });
+    await widePage.keyboard.press("Escape");
+    await widePage.waitForSelector('[data-testid="board-layout-menu"]', { state: "detached" });
+
+    await widePage.click('[data-testid="theme-toggle"]');
+    await waitTheme(widePage, true);
+    await auditShot("board-wide-dark", { page: widePage });
+    await widePage.click('[data-testid="board-layout-open"]');
+    await widePage.waitForSelector('[data-testid="board-layout-menu"]');
+    const darkThumbnails = await readLayoutThumbnails(widePage);
+    audit.metrics.layoutThumbnails.dark = darkThumbnails;
+    auditCheck(
+      "A1 夜间布局菜单缩略图结构一致",
+      thumbnailsMatchSchemeB(darkThumbnails),
+      darkThumbnails
+    );
+    await auditShot("layout-menu-dark", { page: widePage });
+    await widePage.keyboard.press("Escape");
+    await widePage.waitForSelector('[data-testid="board-layout-menu"]', { state: "detached" });
+    await widePage.click('[data-testid="theme-toggle"]');
+    await waitTheme(widePage, false);
+
+    // ---------- 2. 三栏宽屏 + A3 分隔线 ----------
+    await openSession(widePage);
+    await widePage.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="workspace-grid"]')?.getAttribute("data-layout") ===
+        "abc"
+    );
+    await auditShot("three-pane-light", { page: widePage });
+    const splitBase = await readSplits(widePage);
+    audit.metrics.splitHandles.base = splitBase;
+    auditCheck(
+      "A3 两根分隔条占位同宽且同为中性细线",
+      splitBase.board !== null &&
+        splitBase.detail !== null &&
+        splitBase.board.width === splitBase.detail.width &&
+        splitBase.board.lineWidth === splitBase.detail.lineWidth &&
+        splitBase.board.lineWidth === "1px" &&
+        splitBase.board.lineColor === splitBase.detail.lineColor,
+      splitBase
+    );
+    auditCheck(
+      "A3 甲栏无冗余右边框",
+      splitBase.paneABorderRight === "0px",
+      splitBase.paneABorderRightColor
+    );
+    const boardHandle = widePage.locator('[data-testid="board-split-handle"]');
+    const detailHandle = widePage.locator('[data-testid="split-handle"]');
+    await boardHandle.hover();
+    await widePage.waitForTimeout(250);
+    const hoverBoard = await readSplits(widePage);
+    await detailHandle.hover();
+    await widePage.waitForTimeout(250);
+    const hoverDetail = await readSplits(widePage);
+    audit.metrics.splitHandles.hover = { board: hoverBoard.board, detail: hoverDetail.detail };
+    auditCheck(
+      "A3 悬停反馈同宽同色",
+      hoverBoard.board !== null &&
+        hoverDetail.detail !== null &&
+        hoverBoard.board.lineWidth === "2px" &&
+        hoverDetail.detail.lineWidth === "2px" &&
+        hoverBoard.board.lineColor === hoverDetail.detail.lineColor,
+      audit.metrics.splitHandles.hover
+    );
+    await boardHandle.focus();
+    await widePage.keyboard.press("End");
+    await widePage.waitForTimeout(150);
+    const limitState = await readSplits(widePage);
+    audit.metrics.splitHandles.atLimit = limitState.board;
+    auditCheck(
+      "A3 拖到上限不亮蓝色横杠",
+      limitState.board !== null &&
+        limitState.board.atMax === "true" &&
+        [splitBase.board.lineColor, hoverBoard.board.lineColor].includes(
+          limitState.board.lineColor
+        ),
+      limitState.board
+    );
+    await widePage.keyboard.press("Home");
+    await widePage.click('[data-testid="settings-open"]');
+    await widePage.waitForSelector('[data-testid="remote-settings-page"]');
+    await widePage.click('[data-testid="theme-option-dark"]');
+    await waitTheme(widePage, true);
+    await closeSettings(widePage);
+    await auditShot("three-pane-dark", { page: widePage });
+    await widePage.click('[data-testid="settings-open"]');
+    await widePage.waitForSelector('[data-testid="remote-settings-page"]');
+    await widePage.click('[data-testid="theme-option-light"]');
+    await waitTheme(widePage, false);
+    await closeSettings(widePage);
+    await wideContext.close();
+
+    // ---------- 3. 对话区 A4：折叠/展开 + 内容字号 × 界面大小矩阵 ----------
+    const readContext = await browser.newContext({
+      viewport: { width: 1440, height: 1100 },
+      colorScheme: "light",
+    });
+    const readPage = await openBoard(readContext);
+    await openSession(readPage);
+    await readPage.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="workspace-grid"]')?.getAttribute("data-layout") ===
+        "abc"
+    );
+    const foldedState = await readPage.evaluate(() => ({
+      thinking: document
+        .querySelector('[data-testid="msg-1-toggle"]')
+        ?.getAttribute("aria-expanded"),
+      tool: document.querySelector('[data-testid="msg-4-toggle"]')?.getAttribute("aria-expanded"),
+    }));
+    audit.metrics.reading.folded = foldedState;
+    auditCheck(
+      "A4 折叠态 thinking 与 tool-call 默认收起",
+      foldedState.thinking === "false" && foldedState.tool === "false",
+      foldedState
+    );
+    await readPage.evaluate(() => {
+      const area = document.querySelector('[data-testid="message-area"]');
+      if (area !== null) area.scrollTop = 0;
+    });
+    await auditShot("reading-folded-r100-ui100", {
+      locator: readPage.locator('[data-testid="pane-conversation"]'),
+    });
+
+    const textSizes = [
+      { key: "small", r: 0.5, fontScale: "0.5" },
+      { key: "standard", r: 1, fontScale: "1" },
+      { key: "large", r: 1.25, fontScale: "1.25" },
+    ];
+    for (const textSize of textSizes) {
+      for (const uiScale of [100, 125]) {
+        await readPage.click('[data-testid="settings-open"]');
+        await readPage.waitForSelector('[data-testid="remote-settings-page"]');
+        await readPage.click(`[data-testid="text-size-option-${textSize.key}"]`);
+        await readPage.click(`[data-testid="ui-scale-option-${uiScale}"]`);
+        await closeSettings(readPage);
+        await waitUiScale(readPage, uiScale);
+        await waitFontScale(readPage, textSize.fontScale);
+        for (const seq of [1, 4]) {
+          const toggle = readPage.locator(`[data-testid="msg-${seq}-toggle"]`);
+          if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+        }
+        await readPage.waitForSelector('[data-testid="tool-args-4"]', { state: "visible" });
+        await readPage.evaluate(() => {
+          const area = document.querySelector('[data-testid="message-area"]');
+          if (area !== null) area.scrollTop = 0;
+        });
+        const reading = await readReading(readPage);
+        const measurement = {
+          ...reading,
+          textSize: textSize.key,
+          r: textSize.r,
+          uiScale,
+        };
+        audit.metrics.reading.matrix.push(measurement);
+        auditCheck(
+          `A4 正文/用户气泡 ${textSize.key}@UI${uiScale} = 14px×R`,
+          reading.readBody !== null &&
+            reading.userBubble !== null &&
+            Math.abs(reading.readBody - 14 * textSize.r) <= 0.01 &&
+            Math.abs(reading.userBubble - 14 * textSize.r) <= 0.01,
+          reading
+        );
+        auditCheck(
+          `A4 thinking/工具参数 ${textSize.key}@UI${uiScale} = 13px×R`,
+          reading.thinking !== null &&
+            reading.toolArgs !== null &&
+            Math.abs(reading.thinking - 13 * textSize.r) <= 0.01 &&
+            Math.abs(reading.toolArgs - 13 * textSize.r) <= 0.01,
+          reading
+        );
+        auditCheck(
+          `A4 元信息标签 ${textSize.key}@UI${uiScale} = 12px×R`,
+          reading.meta !== null && Math.abs(reading.meta - 12 * textSize.r) <= 0.01,
+          reading
+        );
+        auditCheck(
+          `A4 行内 code ${textSize.key}@UI${uiScale} 随 R 缩放且非透明底`,
+          reading.inlineCode !== null &&
+            Math.abs(reading.inlineCode - 12.25 * textSize.r) <= 0.01 &&
+            reading.inlineCodeBg !== null &&
+            reading.inlineCodeBg !== "rgba(0, 0, 0, 0)",
+          { fontSize: reading.inlineCode, background: reading.inlineCodeBg }
+        );
+        await auditShot(`reading-expanded-r${Math.round(textSize.r * 100)}-ui${uiScale}`, {
+          locator: readPage.locator('[data-testid="pane-conversation"]'),
+        });
+      }
+    }
+    for (const r of [0.5, 1, 1.25]) {
+      const at100 = audit.metrics.reading.matrix.find(
+        (entry) => entry.r === r && entry.uiScale === 100
+      );
+      const at125 = audit.metrics.reading.matrix.find(
+        (entry) => entry.r === r && entry.uiScale === 125
+      );
+      auditCheck(
+        `A4 R${r} 界面 100/125% 阅读字号不叠乘`,
+        at100 !== undefined &&
+          at125 !== undefined &&
+          at100.readBody === at125.readBody &&
+          at100.userBubble === at125.userBubble &&
+          at100.thinking === at125.thinking &&
+          at100.toolArgs === at125.toolArgs &&
+          at100.meta === at125.meta,
+        { at100, at125 }
+      );
+      auditCheck(
+        `A4 R${r} 界面 125% 只放大控件`,
+        at100 !== undefined &&
+          at125 !== undefined &&
+          at100.sendHeight !== null &&
+          at125.sendHeight !== null &&
+          at125.sendHeight > at100.sendHeight,
+        { at100: at100?.sendHeight, at125: at125?.sendHeight }
+      );
+    }
+
+    await readPage.click('[data-testid="settings-open"]');
+    await readPage.waitForSelector('[data-testid="remote-settings-page"]');
+    await readPage.click('[data-testid="text-size-option-standard"]');
+    await readPage.click('[data-testid="ui-scale-option-100"]');
+    await readPage.click('[data-testid="theme-option-dark"]');
+    await closeSettings(readPage);
+    await waitUiScale(readPage, 100);
+    await waitFontScale(readPage, "1");
+    await waitTheme(readPage, true);
+    await readPage.evaluate(() => {
+      const area = document.querySelector('[data-testid="message-area"]');
+      if (area !== null) area.scrollTop = 0;
+    });
+    const darkReading = await readReading(readPage);
+    audit.metrics.reading.dark = darkReading;
+    const lightBaseline = audit.metrics.reading.matrix.find(
+      (entry) => entry.r === 1 && entry.uiScale === 100
+    );
+    auditCheck(
+      "A4.2 夜间用户气泡/行内 code 独立底色生效",
+      lightBaseline !== undefined &&
+        darkReading.userBubbleBg !== lightBaseline.userBubbleBg &&
+        darkReading.inlineCodeBg !== lightBaseline.inlineCodeBg &&
+        darkReading.userBubbleBg !== null &&
+        darkReading.inlineCodeBg !== null &&
+        darkReading.userBubbleBg !== "rgba(0, 0, 0, 0)" &&
+        darkReading.inlineCodeBg !== "rgba(0, 0, 0, 0)",
+      {
+        light: {
+          userBubbleBg: lightBaseline?.userBubbleBg,
+          inlineCodeBg: lightBaseline?.inlineCodeBg,
+        },
+        dark: { userBubbleBg: darkReading.userBubbleBg, inlineCodeBg: darkReading.inlineCodeBg },
+      }
+    );
+    await auditShot("reading-night-r100-ui100", {
+      locator: readPage.locator('[data-testid="pane-conversation"]'),
+    });
+    await readContext.close();
+
+    // ---------- 4. 设置页：A5 开关/扁平选项 + A6 双卡/Markdown/--pg ----------
+    const settingsContext = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      colorScheme: "light",
+    });
+    const settingsPage = await openBoard(settingsContext);
+    await openBoardSettings(settingsPage);
+    const switchesBefore = await settingsPage.evaluate(readSwitches);
+    auditCheck(
+      "A5 两开关 role=switch + aria-checked 且无 aria-pressed",
+      switchesBefore.sound !== null &&
+        switchesBefore.attachment !== null &&
+        [switchesBefore.sound, switchesBefore.attachment].every(
+          (item) =>
+            item.role === "switch" &&
+            (item.ariaChecked === "true" || item.ariaChecked === "false") &&
+            !item.ariaPressed
+        ),
+      switchesBefore
+    );
+    await settingsPage.click('[data-testid="sound-pref-toggle"]');
+    await settingsPage.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="sound-pref-toggle"]')
+          ?.getAttribute("aria-checked") === "false"
+    );
+    const switchesAfter = await settingsPage.evaluate(readSwitches);
+    auditCheck(
+      "A5 开关切换有圆球位移与轨道色差",
+      switchesAfter.sound !== null &&
+        switchesBefore.sound !== null &&
+        switchesAfter.sound.knobLeft !== null &&
+        switchesBefore.sound.knobLeft !== null &&
+        switchesAfter.sound.knobLeft < switchesBefore.sound.knobLeft - 4 &&
+        switchesAfter.sound.trackBackground !== switchesBefore.sound.trackBackground,
+      { before: switchesBefore.sound, after: switchesAfter.sound }
+    );
+    const attachmentSwitch = settingsPage.locator('[data-testid="attachment-pref-toggle"]');
+    await attachmentSwitch.focus();
+    await settingsPage.keyboard.press("Space");
+    let keyboardToggleOk = true;
+    try {
+      await settingsPage.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="attachment-pref-toggle"]')
+            ?.getAttribute("aria-checked") === "false"
+      );
+      await settingsPage.keyboard.press("Enter");
+      await settingsPage.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="attachment-pref-toggle"]')
+            ?.getAttribute("aria-checked") === "true"
+      );
+    } catch {
+      keyboardToggleOk = false;
+    }
+    auditCheck("A5 键盘 Space/Enter 可翻转开关", keyboardToggleOk);
+
+    const flatChoices = await settingsPage.evaluate(() =>
+      [...document.querySelectorAll('.ui-choice-flat[aria-pressed="true"]')].map((element) => ({
+        text: element.textContent,
+        boxShadow: getComputedStyle(element).boxShadow,
+      }))
+    );
+    audit.metrics.settings.wide.flatChoices = flatChoices;
+    auditCheck(
+      "A5 扁平选项选中态无立体底线",
+      flatChoices.length > 0 && flatChoices.every((choice) => !choice.boxShadow.includes("inset")),
+      flatChoices
+    );
+
+    const cardsLight = await readCards(settingsPage);
+    audit.metrics.settings.wide.cardsLight = cardsLight;
+    auditCheck(
+      "A6 实时预览同时出现 Claude + ZCode 双卡",
+      cardsLight.claude !== null &&
+        cardsLight.zcode !== null &&
+        cardsLight.claude.tool === "claude" &&
+        cardsLight.zcode.tool === "zcode"
+    );
+    auditCheck(
+      "A6 双卡各自品牌点缀色可区分",
+      cardsLight.claude !== null &&
+        cardsLight.zcode !== null &&
+        cardsLight.claude.borderInlineStartWidth === "3px" &&
+        cardsLight.zcode.borderInlineStartWidth === "3px" &&
+        cardsLight.claude.borderInlineStartColor !== cardsLight.zcode.borderInlineStartColor,
+      cardsLight
+    );
+    const fileAreaLight = await readFileArea(settingsPage);
+    audit.metrics.settings.wide.fileAreaLight = fileAreaLight;
+    auditCheck(
+      "A6 文件预览底色 = --pg（白天）",
+      fileAreaLight.fileBackground !== null &&
+        fileAreaLight.fileBackground === fileAreaLight.pageBackground,
+      fileAreaLight
+    );
+    const markdownLight = await readMarkdown(settingsPage);
+    audit.metrics.settings.wide.markdownLight = markdownLight;
+    auditCheck(
+      "A6 文件预览复用 .md-body H1/H2/H3/ul/ol/行内 code",
+      markdownLight !== null &&
+        markdownLight.counts.h1 >= 1 &&
+        markdownLight.counts.h2 >= 1 &&
+        markdownLight.counts.h3 >= 1 &&
+        markdownLight.counts.ul >= 1 &&
+        markdownLight.counts.ol >= 1 &&
+        markdownLight.counts.inlineCode >= 1,
+      markdownLight?.counts
+    );
+    auditCheck(
+      "A6 Markdown 层级与列表样式实际生效",
+      markdownLight !== null &&
+        markdownLight.listStyles.ul === "disc" &&
+        markdownLight.listStyles.ol === "decimal" &&
+        markdownLight.headingPx.h1 > markdownLight.headingPx.h2 &&
+        markdownLight.headingPx.h2 > markdownLight.headingPx.h3 &&
+        markdownLight.inlineCodeBackground !== "rgba(0, 0, 0, 0)",
+      markdownLight
+    );
+    const widePanes = await readPreviewPanes(settingsPage);
+    audit.metrics.settings.wide.panes = widePanes;
+    auditCheck(
+      "A6 1280 宽容器预览三块横排",
+      widePanes.length === 3 &&
+        widePanes.every((pane) => pane.top === widePanes[0].top) &&
+        widePanes[0].left < widePanes[1].left &&
+        widePanes[1].left < widePanes[2].left,
+      widePanes
+    );
+    await settingsFullPageShot(settingsPage, "settings-wide-light-full");
+    const widePreview = settingsPage.locator('[data-testid="remote-settings-preview"]');
+    await auditShot("settings-wide-light-preview", { locator: widePreview });
+
+    const edgeClaudeBackground = cardsLight.claude?.backgroundColor ?? "";
+    await settingsPage.click('[data-testid="skin-accent-option-tint"]');
+    await settingsPage.waitForFunction(
+      (previous) =>
+        getComputedStyle(document.querySelector('[data-testid="preview-card-claude"]'))
+          .backgroundColor !== previous,
+      edgeClaudeBackground
+    );
+    const cardsTint = await readCards(settingsPage);
+    audit.metrics.settings.wide.cardsTint = cardsTint;
+    auditCheck(
+      "A6 品牌点缀 edge→tint 实时联动双卡",
+      cardsTint.claude !== null &&
+        cardsTint.zcode !== null &&
+        cardsTint.claude.borderInlineStartWidth === "1px" &&
+        cardsTint.claude.backgroundColor !== cardsLight.claude?.backgroundColor &&
+        cardsTint.zcode.backgroundColor !== cardsLight.zcode?.backgroundColor,
+      { edge: cardsLight, tint: cardsTint }
+    );
+    await auditShot("settings-wide-light-accent-tint-preview", { locator: widePreview });
+    await settingsPage.click('[data-testid="skin-accent-option-edge"]');
+    await settingsPage.waitForFunction(
+      (previous) =>
+        getComputedStyle(document.querySelector('[data-testid="preview-card-claude"]'))
+          .backgroundColor === previous,
+      edgeClaudeBackground
+    );
+
+    await settingsPage.click('[data-testid="theme-option-dark"]');
+    await waitTheme(settingsPage, true);
+    const cardsDark = await readCards(settingsPage);
+    audit.metrics.settings.wide.cardsDark = cardsDark;
+    auditCheck(
+      "A6 双卡夜间各自品牌色随主题联动",
+      cardsDark.claude !== null &&
+        cardsDark.zcode !== null &&
+        cardsDark.claude.borderInlineStartColor !== cardsLight.claude?.borderInlineStartColor &&
+        cardsDark.zcode.borderInlineStartColor !== cardsLight.zcode?.borderInlineStartColor &&
+        cardsDark.claude.borderInlineStartColor !== cardsDark.zcode.borderInlineStartColor,
+      { light: cardsLight, dark: cardsDark }
+    );
+    const fileAreaDark = await readFileArea(settingsPage);
+    audit.metrics.settings.wide.fileAreaDark = fileAreaDark;
+    auditCheck(
+      "A6 文件预览底色 = --pg（夜间）",
+      fileAreaDark.fileBackground !== null &&
+        fileAreaDark.fileBackground === fileAreaDark.pageBackground,
+      fileAreaDark
+    );
+    const markdownDark = await readMarkdown(settingsPage);
+    audit.metrics.settings.wide.markdownDark = markdownDark;
+    auditCheck(
+      "A6 夜间 Markdown 行内 code 仍有可辨底色",
+      markdownDark !== null &&
+        markdownDark.counts.inlineCode >= 1 &&
+        markdownDark.inlineCodeBackground !== "rgba(0, 0, 0, 0)",
+      markdownDark?.inlineCodeBackground
+    );
+    await settingsFullPageShot(settingsPage, "settings-wide-dark-full");
+    await auditShot("settings-wide-dark-preview", { locator: widePreview });
+
+    await settingsPage.click('[data-testid="theme-option-light"]');
+    await waitTheme(settingsPage, false);
+    await closeSettings(settingsPage);
+    await settingsPage.click('[data-testid="language-toggle"]');
+    await settingsPage.waitForFunction(() => document.documentElement.lang === "en");
+    await openBoardSettings(settingsPage);
+    await settingsPage.waitForFunction(() =>
+      document
+        .querySelector('[data-testid="preview-file-content"]')
+        ?.textContent?.includes("Remote file preview")
+    );
+    const englishSample = await settingsPage.evaluate(() => ({
+      text: document.querySelector('[data-testid="preview-file-content"]')?.textContent ?? "",
+      cards: [...document.querySelectorAll('[data-testid^="preview-card-"]')].map((element) =>
+        element.getAttribute("data-testid")
+      ),
+    }));
+    audit.metrics.settings.english = englishSample;
+    auditCheck(
+      "A6 切换英文后预览 Markdown 样例同步切换",
+      englishSample.text.includes("Remote file preview") &&
+        englishSample.cards.includes("preview-card-claude") &&
+        englishSample.cards.includes("preview-card-zcode"),
+      englishSample.text.slice(0, 160)
+    );
+    await settingsFullPageShot(settingsPage, "settings-wide-en-light-full");
+    await settingsContext.close();
+
+    // ---------- 5. 设置页窄屏：看板→对话→文件纵向堆叠 ----------
+    const narrowContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      colorScheme: "light",
+    });
+    const narrowPage = await openBoard(narrowContext);
+    await openBoardSettings(narrowPage);
+    const narrowPanes = await readPreviewPanes(narrowPage);
+    audit.metrics.settings.narrow.panes = narrowPanes;
+    auditCheck(
+      "A6 390 CSS px 预览按看板→对话→文件纵向堆叠",
+      narrowPanes.length === 3 &&
+        narrowPanes[0].top < narrowPanes[1].top &&
+        narrowPanes[1].top < narrowPanes[2].top,
+      narrowPanes
+    );
+    auditCheck(
+      "A6 390 CSS px 设置页无横向溢出",
+      await narrowPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+    );
+    await settingsFullPageShot(narrowPage, "settings-narrow-light-full");
+    const narrowPreview = narrowPage.locator('[data-testid="remote-settings-preview"]');
+    await auditShot("settings-narrow-light-preview", { locator: narrowPreview });
+    await narrowPage.click('[data-testid="theme-option-dark"]');
+    await waitTheme(narrowPage, true);
+    await settingsFullPageShot(narrowPage, "settings-narrow-dark-full");
+    await auditShot("settings-narrow-dark-preview", { locator: narrowPreview });
+    audit.metrics.settings.narrow.switches = await narrowPage.evaluate(readSwitches);
+    await narrowContext.close();
+
+    // ---------- 6. 粗指针：44×44 命中区 + 触屏看板截图 ----------
+    const touchContext = await browser.newContext({
+      viewport: { width: 800, height: 900 },
+      colorScheme: "light",
+      hasTouch: true,
+    });
+    const touchPage = await openBoard(touchContext);
+    const pointerCoarse = await touchPage.evaluate(() => matchMedia("(pointer: coarse)").matches);
+    const touchHeader = await touchPage.evaluate(() => {
+      const measure = (button) => {
+        const box = button.getBoundingClientRect();
+        const after = getComputedStyle(button, "::after");
+        const probes = [
+          [box.left + box.width / 2, box.top - 6],
+          [box.left + box.width / 2, box.bottom + 6],
+          [box.left + 4, box.top + box.height / 2],
+          [box.right - 4, box.top + box.height / 2],
+        ].map(([x, y]) => {
+          const node = document.elementFromPoint(x, y);
+          return node !== null && (node === button || button.contains(node));
+        });
+        return {
+          testId: button.getAttribute("data-testid"),
+          width: Math.round(box.width * 100) / 100,
+          height: Math.round(box.height * 100) / 100,
+          effectiveWidth: Math.max(box.width, Number.parseFloat(after.width) || 0),
+          effectiveHeight: Math.max(box.height, Number.parseFloat(after.height) || 0),
+          probes,
+        };
+      };
+      return [...document.querySelectorAll('[data-testid="board-root"] .board-header-btn')].map(
+        measure
+      );
+    });
+    audit.metrics.touch.header = { pointerCoarse, buttons: touchHeader };
+    auditCheck(
+      "A2 粗指针 7 按钮有效命中区 ≥44×44",
+      pointerCoarse &&
+        touchHeader.length === 7 &&
+        touchHeader.every(
+          (button) =>
+            button.effectiveWidth >= 44 &&
+            button.effectiveHeight >= 44 &&
+            button.probes.every(Boolean)
+        ),
+      touchHeader
+    );
+    await touchPage.setViewportSize({ width: 390, height: 844 });
+    await touchPage.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="board-root"]')
+          ?.getAttribute("data-compact-header") === "true"
+    );
+    await auditShot("touch-board", { page: touchPage });
+    audit.metrics.touch.compactHeader = await touchPage.evaluate(() => {
+      const buttons = [
+        ...document.querySelectorAll('[data-testid="board-root"] .board-header-btn'),
+      ];
+      return buttons.map((button) => {
+        const box = button.getBoundingClientRect();
+        const after = getComputedStyle(button, "::after");
+        return {
+          testId: button.getAttribute("data-testid"),
+          width: Math.round(box.width * 100) / 100,
+          height: Math.round(box.height * 100) / 100,
+          effectiveWidth: Math.max(box.width, Number.parseFloat(after.width) || 0),
+          effectiveHeight: Math.max(box.height, Number.parseFloat(after.height) || 0),
+        };
+      });
+    });
+    await openBoardSettings(touchPage);
+    const touchSwitches = await touchPage.evaluate(readSwitches);
+    audit.metrics.touch.switches = touchSwitches;
+    auditCheck(
+      "A5 粗指针两开关命中区 ≥44×44",
+      touchSwitches.sound !== null &&
+        touchSwitches.attachment !== null &&
+        [touchSwitches.sound, touchSwitches.attachment].every(
+          (item) => item.width >= 44 && item.height >= 44
+        ),
+      touchSwitches
+    );
+    await auditShot("touch-settings-switches", {
+      locator: touchPage.locator(".remote-settings-basic-grid"),
+    });
+    await touchContext.close();
+
+    // ---------- 7. 参照线稿截图（同一 Playwright 实例） ----------
+    const referenceSettings = path.join(
+      REPO,
+      "docs/engineering/specs/2026-12-04-remote-settings-preview.html"
+    );
+    const referenceWireframe = path.join(
+      REPO,
+      "docs/engineering/specs/2026-12-06-remote-web-ui-polish-wireframe.html"
+    );
+    auditCheck(
+      "参照线稿两份 HTML 均存在",
+      fs.existsSync(referenceSettings) && fs.existsSync(referenceWireframe),
+      { referenceSettings, referenceWireframe }
+    );
+    const referenceContext = await browser.newContext({
+      viewport: { width: 1400, height: 1000 },
+      colorScheme: "light",
+    });
+    const referencePage = await referenceContext.newPage();
+    await referencePage.goto(pathToFileURL(referenceSettings).href, {
+      waitUntil: "domcontentloaded",
+    });
+    await auditShot("reference/settings-preview-light", {
+      page: referencePage,
+      fullPage: true,
+    });
+    await auditShot("reference/settings-preview-controls", {
+      locator: referencePage.locator("section.section").first(),
+    });
+    await referencePage.click('[data-group="theme"] button[data-value="dark"]');
+    await referencePage.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    await auditShot("reference/settings-preview-dark", {
+      page: referencePage,
+      fullPage: true,
+    });
+    await referencePage.goto(pathToFileURL(referenceWireframe).href, {
+      waitUntil: "domcontentloaded",
+    });
+    await auditShot("reference/wireframe-light", {
+      page: referencePage,
+      fullPage: true,
+    });
+    await auditShot("reference/wireframe-scheme-b", {
+      locator: referencePage.locator(".scheme-b"),
+    });
+    const foldACard = referencePage.locator(".option-card").filter({
+      has: referencePage.locator(".fold-a-row"),
+    });
+    audit.metrics.references.foldACardCount = await foldACard.count();
+    await auditShot("reference/wireframe-fold-a-card", { locator: foldACard.first() });
+    await referencePage.click('#themeSeg button[data-theme="dark"]');
+    await referencePage.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    await auditShot("reference/wireframe-dark", {
+      page: referencePage,
+      fullPage: true,
+    });
+    audit.metrics.references.pages = {
+      settingsPreview: pathToFileURL(referenceSettings).href,
+      wireframe: pathToFileURL(referenceWireframe).href,
+    };
+    await referenceContext.close();
+  } catch (error) {
+    audit.error = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    audit.failed = true;
+  }
+
+  audit.finishedAt = new Date().toISOString();
+  const result = {
+    mode: "ui-audit",
+    head,
+    buildArtifact,
+    outDir: OUT_DIR,
+    browser: "系统 Google Chrome（Playwright chromium，headless）",
+    entry: "生产 dist-mobile /m/，127.0.0.1 回环受控服务",
+    startedAt: audit.startedAt,
+    finishedAt: audit.finishedAt,
+    passed: !audit.failed,
+    failedAssertions: audit.assertions.filter((entry) => !entry.passed).map((entry) => entry.name),
+    error: audit.error,
+    assertions: audit.assertions,
+    metrics: audit.metrics,
+    screenshots: audit.screenshots,
+  };
+  fs.writeFileSync(path.join(OUT_DIR, "ui-audit.json"), `${JSON.stringify(result, null, 2)}\n`);
+  return result;
+}
+
 const browser = await playwright.chromium.launch({
   headless: true,
   executablePath:
     process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 });
+
+if (UI_AUDIT) {
+  let auditResult;
+  try {
+    auditResult = await runUiAudit(browser);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+  const summary = {
+    mode: "ui-audit",
+    head,
+    passed: auditResult.passed,
+    assertions: auditResult.assertions.length,
+    failedAssertions: auditResult.failedAssertions,
+    error: auditResult.error,
+    screenshots: auditResult.screenshots.length,
+    outDir: OUT_DIR,
+  };
+  if (!auditResult.passed) {
+    console.error(JSON.stringify(summary, null, 2));
+    process.exit(1);
+  }
+  console.log(JSON.stringify(summary, null, 2));
+  // 显式等待 stdout 冲刷后再退出，避免管道场景丢最后一行摘要。
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(0);
+}
 
 try {
   const context = await browser.newContext({
@@ -370,8 +1466,8 @@ try {
   }
   const largeFonts = await page.evaluate(previewMetrics);
   check(
-    "S3 正文/工具摘要/参数同基线 1.25 倍",
-    largeFonts.assistant === 17.5 && largeFonts.summary === 17.5 && largeFonts.args === 17.5,
+    "S3 正文 14px×R、工具摘要/参数 13px×R（大档 17.5/16.25）",
+    largeFonts.assistant === 17.5 && largeFonts.summary === 16.25 && largeFonts.args === 16.25,
     largeFonts
   );
   await shot(page, "V4-02-large-ui100");
@@ -530,7 +1626,7 @@ try {
       parseFloat(getComputedStyle(document.querySelector(selector)).fontSize);
     return {
       assistant: size('[data-testid="msg-2"] .md-body'),
-      summary: size('[data-testid="msg-4"] .fold-toggle'),
+      summary: size('[data-testid="msg-4"] .fold-row-minimal'),
       args: size('[data-testid="tool-args-4"] pre'),
       sendHeight: document.querySelector('[data-testid="composer-send"]').getBoundingClientRect()
         .height,
@@ -538,8 +1634,8 @@ try {
   }
   const realStandard = await readingPage.evaluate(realReadingMetrics);
   check(
-    "V4 真实阅读流标准+100% 三处均为 14px",
-    realStandard.assistant === 14 && realStandard.summary === 14 && realStandard.args === 14,
+    "V4 真实阅读流标准+100% 正文 14px / 摘要与参数 13px",
+    realStandard.assistant === 14 && realStandard.summary === 13 && realStandard.args === 13,
     realStandard
   );
   await shot(readingPage, "V4-04-real-standard-ui100");
@@ -548,8 +1644,8 @@ try {
   await closeSettings(readingPage);
   const realLarge = await readingPage.evaluate(realReadingMetrics);
   check(
-    "V4 真实阅读流大+100% 三处均为 17.5px",
-    realLarge.assistant === 17.5 && realLarge.summary === 17.5 && realLarge.args === 17.5,
+    "V4 真实阅读流大+100% 正文 17.5px / 摘要与参数 16.25px",
+    realLarge.assistant === 17.5 && realLarge.summary === 16.25 && realLarge.args === 16.25,
     realLarge
   );
   await shot(readingPage, "V4-05-real-large-ui100");
@@ -559,9 +1655,9 @@ try {
   const realLargeUi125 = await readingPage.evaluate(realReadingMetrics);
   check(
     "V4 真实阅读流大+125% 字号不变且发送控件增大",
-    realLargeUi125.assistant === 17.5 &&
-      realLargeUi125.summary === 17.5 &&
-      realLargeUi125.args === 17.5 &&
+    realLargeUi125.assistant === realLarge.assistant &&
+      realLargeUi125.summary === realLarge.summary &&
+      realLargeUi125.args === realLarge.args &&
       realLargeUi125.sendHeight > realLarge.sendHeight,
     { before: realLarge, after: realLargeUi125 }
   );

@@ -75,7 +75,7 @@ const assistantMarkdown = [
   '{"path":"/work/isolated-smoke/README.md"}',
   "```",
   "",
-  `第二段 [打开 README](${FILES.readme}#proof)，与代码块复制互不影响。`,
+  `第二段 [打开 README](${FILES.readme}#proof)，行内命令 \`pnpm check\` 与代码块复制互不影响。`,
   "",
   "末尾仍属于同一条助手消息。",
 ].join("\n");
@@ -588,6 +588,11 @@ export async function startIsolatedSmokeServer(options = {}) {
       }
       if (pathname === "/m/api/v1/session-open/guarded") {
         return json(res, { status: "opening" });
+      }
+      if (pathname === "/m/api/v1/device-language" && method === "POST") {
+        const { body } = await rawBody(req);
+        const payload = JSON.parse(body.toString("utf8"));
+        return json(res, { manual: true, language: payload.language === "en" ? "en" : "zh" });
       }
       if (pathname === "/m/api/v1/device-language")
         return json(res, { manual: false, language: "zh" });
