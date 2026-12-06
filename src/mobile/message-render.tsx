@@ -937,7 +937,9 @@ export function useMessageRenderers({
         case "assistant":
           return (
             <div className="w-full" data-testid={`assistant-message-${m.seq}`}>
-              <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>
+              <div className="md-body text-[length:var(--read-body,14px)]">
+                {renderMarkdown(m.content, messageId)}
+              </div>
               {m.content !== "" && (
                 <div
                   data-testid={`assistant-message-copy-${m.seq}`}
@@ -950,16 +952,20 @@ export function useMessageRenderers({
           );
         case "user":
           // md-body：markdown 排版层（Bug 5——preflight 拍平标题/列表的修复锚点）
-          return <div className="md-body text-sm">{renderMarkdown(m.content, messageId)}</div>;
+          return (
+            <div className="md-body text-[length:var(--read-body,14px)]">
+              {renderMarkdown(m.content, messageId)}
+            </div>
+          );
         case "thinking":
           return (
-            <div className="text-xs break-words whitespace-pre-wrap text-[var(--mut)]">
+            <div className="text-[length:var(--read-secondary,13px)] break-words whitespace-pre-wrap text-[var(--mut)]">
               {renderLinkifiedText(m.content, messageId)}
             </div>
           );
         case "tool-result":
           return (
-            <pre className="overflow-x-auto rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs break-words whitespace-pre-wrap text-[var(--tx)]">
+            <pre className="overflow-x-auto rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-[length:var(--read-secondary,13px)] break-words whitespace-pre-wrap text-[var(--tx)]">
               {renderLinkifiedText(m.content, messageId)}
             </pre>
           );
@@ -971,7 +977,7 @@ export function useMessageRenderers({
           return (
             <div
               data-testid={`plan-${m.seq}`}
-              className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
+              className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
             >
               <div className="mb-1 flex items-center justify-between gap-2">
                 <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
@@ -1005,7 +1011,7 @@ export function useMessageRenderers({
           return (
             <div
               data-testid={`plan-file-${m.seq}`}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs"
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-2 text-[length:var(--read-secondary,13px)]"
             >
               <p className="mb-1 text-[length:var(--read-meta,12px)] font-medium tracking-wide text-emerald-700 uppercase dark:text-emerald-400">
                 {i18n.t("mobile.msgRender.planFileLabel")}
@@ -1051,7 +1057,7 @@ export function useMessageRenderers({
           const argsView = rawArgs !== null ? formatToolArgs(rawArgs) : null;
           return (
             <div className="space-y-1">
-              <p className="text-sm font-medium text-[var(--tx)]">
+              <p className="text-[length:var(--read-secondary,13px)] font-medium text-[var(--tx)]">
                 {m.toolName
                   ? i18n.t("mobile.msgRender.toolCall", { name: m.toolName })
                   : i18n.t("mobile.msgRender.toolCallGeneric")}
@@ -1060,7 +1066,7 @@ export function useMessageRenderers({
                 <div
                   data-testid={`tool-args-${m.seq}`}
                   data-format={argsView.format}
-                  className="rounded-lg bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
+                  className="rounded-lg bg-[var(--cbg)] p-2 text-[length:var(--read-secondary,13px)] text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
@@ -1073,7 +1079,7 @@ export function useMessageRenderers({
                     />
                   </div>
                   {/* 长值局部换行（不撑宽会话）；JSON 由 formatToolArgs 两空格缩进。 */}
-                  <pre className="max-h-[40dvh] overflow-y-auto font-mono text-sm break-words whitespace-pre-wrap">
+                  <pre className="max-h-[40dvh] overflow-y-auto font-mono text-[length:var(--read-secondary,13px)] break-words whitespace-pre-wrap">
                     {argsView.display}
                   </pre>
                 </div>
@@ -1081,7 +1087,7 @@ export function useMessageRenderers({
               {planBody !== null && rawArgs !== null && (
                 <div
                   data-testid={`tool-args-${m.seq}`}
-                  className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
+                  className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
@@ -1112,7 +1118,7 @@ export function useMessageRenderers({
           );
         }
         default:
-          return <div className="text-sm">{m.content}</div>;
+          return <div className="text-[length:var(--read-body,14px)]">{m.content}</div>;
       }
     },
     [

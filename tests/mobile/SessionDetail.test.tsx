@@ -383,7 +383,7 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
         within(screen.getByTestId("msg-0")).queryByTestId(/assistant-message-copy-/)
       ).toBeNull();
       expect(screen.queryByTestId("assistant-message-copy-3")).toBeNull();
-      expect(screen.getByText("加粗").closest(".md-body")?.className).toContain("text-sm");
+      expect(screen.getByText("加粗").closest(".md-body")?.className).toContain("--read-body");
       const requestsBefore = fetchMock.mock.calls.length;
 
       fireEvent.click(within(firstCopy).getByTestId("copy-button"));
@@ -429,8 +429,8 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
     // C14：合法 JSON 两空格缩进；原串只用于「复制原文」（不再直接上屏）
     const args2 = screen.getByTestId("tool-args-2");
-    expect(args2.className).toContain("text-sm");
-    expect(args2.querySelector("pre")?.className).toContain("text-sm");
+    expect(args2.className).toContain("--read-secondary");
+    expect(args2.querySelector("pre")?.className).toContain("--read-secondary");
     expect(screen.getByTestId("msg-2-toggle").className).toContain("fold-row-minimal");
     expect(args2.getAttribute("data-format")).toBe("json");
     expect(args2.querySelector("pre")?.textContent).toBe('{\n  "command": "ls"\n}');

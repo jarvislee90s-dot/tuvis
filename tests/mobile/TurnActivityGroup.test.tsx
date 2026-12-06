@@ -31,7 +31,7 @@ it("原生命令卡逐字复制已授权的命令和输出", async () => {
         }}
       />
     );
-    expect(screen.getByTestId("codex-command-exec").className).toContain("text-sm");
+    expect(screen.getByTestId("codex-command-exec").className).toContain("--read-secondary");
     const buttons = screen.getAllByTestId("copy-button");
     fireEvent.click(buttons[0]);
     fireEvent.click(buttons[1]);

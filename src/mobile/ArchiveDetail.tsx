@@ -531,7 +531,9 @@ export default function ArchiveDetail({
                       {renderBody(m)}
                     </div>
                   ) : (
-                    <div className="w-full px-0 py-0 text-sm text-[var(--tx)]">{renderBody(m)}</div>
+                    <div className="w-full px-0 py-0 text-[length:var(--read-body,14px)] text-[var(--tx)]">
+                      {renderBody(m)}
+                    </div>
                   )}
                 </li>
               );

@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import "@/i18n";
 import TurnActivityGroup from "@/mobile/TurnActivityGroup";
+import type { SessionMessage } from "@/mobile/api";
 import type { TurnActivityMessage } from "@/mobile/message-fold";
+import { useMessageRenderers } from "@/mobile/message-render";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
@@ -40,6 +42,12 @@ function blockFor(selector: string): string {
   const match = css.match(re);
   if (!match) throw new Error(`缺少 CSS 规则块：${selector}`);
   return match[1];
+}
+
+function blocksFor(selector: string): string[] {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|\\n)\\s*${escaped}[^{}]*\\{([\\s\\S]*?)\\}`, "g");
+  return [...css.matchAll(re)].map((match) => match[1]);
 }
 
 let unpinZh: () => void;
@@ -135,13 +143,90 @@ describe("S3 生产接线：正文/工具摘要/展开参数同在 message-area[
     expect(messageAreaChild).toBeGreaterThan(scrollAreaUsage);
   });
 
-  it("折叠工具摘要与正文使用阅读字号变量", () => {
+  it("折叠工具摘要与展开正文使用阅读字号变量", () => {
     // 折叠段摘要按钮（A4：极简单层行，字号由 .fold-row-minimal 的 --read-secondary 控制）
     expect(turnGroupSource).toMatch(/turn-activity-segment-toggle[\s\S]*?fold-row-minimal/);
-    // 展开的工具参数 <pre>
-    expect(messageRenderSource).toMatch(/<pre[\s\S]*?text-xs/);
-    // 平铺助手正文
-    expect(messageRenderSource).toContain("md-body text-sm");
+    // 展开的工具参数：直接断言实际参数节点，不用跨节点的源码正则（会误命中其他 pre）
+    const toolCall: SessionMessage = {
+      seq: 2,
+      role: "assistant",
+      kind: "tool-call",
+      content: "",
+      ts: null,
+      toolName: "Bash",
+      toolArgs: '{"command":"ls"}',
+      collapsed: true,
+    };
+    const { result } = renderHook(() =>
+      useMessageRenderers({ openFile: vi.fn(), files: new Set<string>() })
+    );
+    render(<div data-font-scale="1.25">{result.current.renderBody(toolCall)}</div>);
+    const args = screen.getByTestId("tool-args-2");
+    expect(args.className).toContain("--read-secondary");
+    expect(args.className).not.toContain("text-xs");
+    expect(args.className).not.toContain("text-sm");
+    const argsPre = args.querySelector("pre");
+    expect(argsPre?.className).toContain("--read-secondary");
+    expect(argsPre?.className).not.toContain("text-sm");
+    // 平铺助手/用户 Markdown 根部显式挂主阅读字号
+    expect(messageRenderSource).toContain("md-body text-[length:var(--read-body,14px)]");
+  });
+
+  it("计划正文用主阅读字号、计划标签仍用元信息字号", () => {
+    const plan: SessionMessage = {
+      seq: 1,
+      role: "assistant",
+      kind: "plan",
+      content: "# 计划\n\n- 第一步",
+      ts: null,
+      collapsed: false,
+    };
+    const { result } = renderHook(() =>
+      useMessageRenderers({ openFile: vi.fn(), files: new Set<string>() })
+    );
+    render(<div data-font-scale="1.25">{result.current.renderBody(plan)}</div>);
+    const card = screen.getByTestId("plan-1");
+    expect(card.className).toContain("--read-body");
+    expect(card.className).not.toContain("text-xs");
+    const label = card.querySelector("p");
+    expect(label?.className).toContain("--read-meta");
+  });
+});
+
+describe("A4 CSS 规则块：极简折叠与行内 code 的视觉契约", () => {
+  it("行内 code 使用独立极浅底色 token，不再复用边框基色", () => {
+    // 该选择器先出现在 overflow-wrap 分组末尾，取带背景声明的第二条规则块。
+    const block =
+      blocksFor(".md-body code:not(pre code)").find((rule) => rule.includes("--inline-code-bg")) ??
+      "";
+    expect(block).toContain("background: var(--inline-code-bg)");
+    expect(block).not.toContain("var(--cb)");
+    expect(block).toContain("border: 1px solid var(--stroke-subtle)");
+  });
+
+  it(".fold-row-minimal 是零边框、透明、次级阅读字号的单层行", () => {
+    const block = blockFor(".fold-row-minimal");
+    expect(block).toContain("border: 0");
+    expect(block).toContain("background: transparent");
+    expect(block).toContain("font-size: var(--read-secondary, 13px)");
+    // 旧重蓝框/悬停底色不得回流
+    expect(block).not.toContain("--control-edge");
+    expect(block).not.toContain("--control-hover");
+  });
+
+  it(".fold-body-minimal 只有左侧竖线、没有整框", () => {
+    const block = blockFor(".fold-body-minimal");
+    expect(block).toContain("border-left: 2px solid var(--stroke-subtle)");
+    expect(block).not.toMatch(/(^|[;\s])border\s*:/);
+    expect(block).not.toContain("border-top");
+    expect(block).not.toContain("border-right");
+    expect(block).not.toContain("border-bottom");
+    expect(block).toContain("font-size: var(--read-secondary, 13px)");
+  });
+
+  it("旧的 .fold-entry / .fold-toggle 规则已无定义", () => {
+    expect(css).not.toMatch(/(?:^|\n)\.fold-entry\s*\{/);
+    expect(css).not.toMatch(/(?:^|\n)\.fold-toggle\s*\{/);
   });
 });
 

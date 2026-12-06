@@ -279,6 +279,18 @@ html[data-radius="22"] {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+/* Minor 1：附件区/输入区带宽提示属外围控件，不随内容字号 R 缩放；
+ * 文件面板阅读区由 ChannelBwNote 的 reading 分支改用 --read-meta。 */
+.bw-note-peripheral {
+  font-size: 11px;
+}
+/* Minor 2：极简折叠行在粗指针下恢复绝对最小高度，保证 50% 字号档仍有
+ * 可点区（不引入边框/底色，形态不变）。 */
+@media (pointer: coarse) {
+  .fold-row-minimal {
+    min-height: 26px;
+  }
+}
 
 /* C10（设计 §6）：可输入区域的语义单点——独立实色表面 + 未聚焦也有可辨边界，
  * 覆盖生产 Composer / 问答自由输入 / ZCode 输入面。组件自带的工具类仍负责
