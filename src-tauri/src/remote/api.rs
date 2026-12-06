@@ -4440,6 +4440,18 @@ pub struct SessionApproveReq {
     pub option_id: String,
 }
 
+/// R12：macOS 审批与模式写只读，问答与计划反馈不受此门影响。
+fn macos_interaction_read_only() -> Response {
+    json_no_store(
+        StatusCode::CONFLICT,
+        serde_json::json!({
+            "status": "held",
+            "error": "macos_interaction_read_only",
+            "reason": "macOS 暂不支持远程审批或切换模式，请在终端处理并人工核对"
+        }),
+    )
+}
+
 /// POST /m/api/v1/session-approve（M8 红卡一键应答）：
 /// - 缺参 → 400；设备 cookie 缺失 → 403 防御（gate 已拦，理论不可达）；
 /// - 会话不在快照 → 404 no_session；非 Waiting → 409 not_waiting（映射解析在其后，
@@ -4506,6 +4518,9 @@ pub async fn session_approve(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if cfg!(target_os = "macos") {
+        return macos_interaction_read_only();
+    }
     // 会话查找 + Waiting 复核 + 映射/选项解析（一个 spawn_blocking：扫描与 KV 读取
     // 均为同步阻塞；session_source 与 store.with 顺序执行不嵌套——生产 session_source
     // 内部自取全局 DB 锁，嵌套即自锁死锁，M4 纪律）
@@ -9952,6 +9967,9 @@ pub async fn session_mode_menu(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if cfg!(target_os = "macos") {
+        return macos_interaction_read_only();
+    }
     // 会话查找（与 switch 端点同纪律：一个 spawn_blocking；动作路径取新鲜快照）
     let probe_st = st.clone();
     let probe_sid = sid.clone();
@@ -10614,6 +10632,9 @@ pub async fn session_mode_switch(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if cfg!(target_os = "macos") {
+        return macos_interaction_read_only();
+    }
     // 会话查找 + 组推断 + 序列构造（一个 spawn_blocking；锁纪律同 approve）；
     // 动作路径（写终端换模式）：取新鲜快照
     let probe_st = st.clone();

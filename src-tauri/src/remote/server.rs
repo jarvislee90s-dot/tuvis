@@ -13230,6 +13230,123 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r12_macos_approval_and_mode_writes_are_held_and_reads_remain() {
+        let (mut state, fake, _) =
+            stage_rig(vec![screen_fixtures::multi_option_focus_checked()], false);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads_probe = reads.clone();
+        let inner_probe = state.screen_probe.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |sid, pid| {
+            reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            inner_probe(sid, pid)
+        });
+        mark_question(&state, "claude", "sess_aa", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=sess_aa",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(snapshot["screen"].is_object(), "快照仍可读：{snapshot}");
+        assert_eq!(snapshot["answerable"], true);
+        assert_eq!(snapshot["freeText"], true);
+        assert_eq!(snapshot["advance"], true);
+        let reads_after_get = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 应读取快照");
+        for (path, body) in [
+            (
+                "/m/api/v1/session-approve",
+                r#"{"sessionId":"sess_aa","optionId":"dialog:1"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/switch",
+                r#"{"sessionId":"sess_aa","target":"plan"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/menu",
+                r#"{"sessionId":"sess_aa","action":"open"}"#,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409, "{path}");
+            let payload: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(payload["status"], "held", "{path}: {payload}");
+        }
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads_after_get,
+            "审批与切档写入口不得屏读或进入动作解析"
+        );
+        let feedback = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-plan-feedback",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_aa","action":"clear"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(feedback.status(), 200, "普通计划反馈不受 R12 门控");
+        let feedback_body: serde_json::Value =
+            serde_json::from_str(&body_string(feedback).await).unwrap();
+        assert_eq!(
+            feedback_body["status"], "failed",
+            "非 composer 屏正常降级：{feedback_body}"
+        );
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) > reads_after_get,
+            "反馈仍走自身屏读判据"
+        );
+        assert!(fake.recorded_keys().is_empty());
+        let mode_fake = FakeInjector::ok();
+        let probe = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec![
+                "────────────────".into(),
+                ">".into(),
+                "⏸ plan mode on (shift+tab to cycle)".into(),
+            ])
+        });
+        let (mode_state, sid) = mode_state_with_screen(
+            mode_fake.clone(),
+            "sess_r12_mode_get",
+            crate::session::AgentType::Claude,
+            2812,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&mode_state, "mm", "测试设备");
+        let response = router(mode_state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let mode: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(mode["current"], "plan", "模式回读应继续可用：{mode}");
+        assert!(mode_fake.recorded_keys().is_empty());
+    }
+
     /// **claude 多题接入**（2026-09-24）：GET 旗标（multiQuestion=true + advance=true）
     /// + 多题 toggle 走闭环切勾阶段机（脚本：焦点在首选项 → 空格后已勾）。
     /// 还原动作：把 GET 闸门里的 claude 摘掉 → 前两句断言先红。
