@@ -589,8 +589,11 @@ describe("B2.4 submitted late reconciliation", () => {
       })
     );
     await act(async () => {});
-    // 消息已落地（横幅可收敛 delivered），但正文与新增附件批次绝不能被代清
+    // 消息已落地，正文与旧、新附件都不能被代清。
+    expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
     expect(input).toHaveValue("first msg");
+    expect(screen.getByText("a.txt")).toBeInTheDocument();
+    expect(screen.getByText("b.txt")).toBeInTheDocument();
   });
 
   it("已结算 A 不会重新进入未决（B 待核对计数保持 1）", async () => {
