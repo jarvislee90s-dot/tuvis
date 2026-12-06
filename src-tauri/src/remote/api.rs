@@ -3693,18 +3693,79 @@ fn macos_approval_title(line: &str) -> bool {
 }
 
 #[cfg(any(test, target_os = "macos"))]
+fn macos_approval_confirmation(line: &str) -> bool {
+    let text = line.to_lowercase();
+    text.contains("enter to confirm")
+        || text.contains("esc to cancel")
+        || text.contains("enter to select")
+        || text.contains("shift+tab to approve with this feedback")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_input_prompt(line: &str) -> bool {
+    let line = line.trim();
+    matches!(line, ">" | "❯" | "›") || line.starts_with("› Ask Codex")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_has_active_approval(lines: &[String]) -> bool {
+    let after_prompt = lines
+        .iter()
+        .rposition(|line| macos_input_prompt(line))
+        .map_or(0, |i| i + 1);
+    let tail = &lines[after_prompt..];
+    macos_approval_dialog_options(lines).is_some()
+        || tail.iter().any(|line| macos_approval_confirmation(line))
+        || tail
+            .iter()
+            .rposition(|line| macos_approval_title(line))
+            .is_some_and(|title| {
+                crate::inject::dialog::parse_dialog_options(&tail[title + 1..]).is_some()
+            })
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn macos_approval_dialog_options(
     lines: &[String],
 ) -> Option<Vec<crate::inject::dialog::DialogOption>> {
-    let title = lines.iter().position(|line| macos_approval_title(line))?;
-    let tail = &lines[title + 1..];
-    let confirmation = tail.iter().position(|line| {
-        let text = line.to_lowercase();
-        text.contains("enter to confirm")
-            || text.contains("esc to cancel")
-            || text.contains("enter to select")
-    })?;
-    let options = crate::inject::dialog::parse_dialog_options(&tail[..confirmation])?;
+    let after_prompt = lines
+        .iter()
+        .rposition(|line| macos_input_prompt(line))
+        .map_or(0, |i| i + 1);
+    let active = &lines[after_prompt..];
+    let confirmation = active
+        .iter()
+        .rposition(|line| macos_approval_confirmation(line))?;
+    let title = active[..confirmation]
+        .iter()
+        .rposition(|line| macos_approval_title(line))?;
+    // 屏面底部的活动框才具备写资格；其后仅容许空白及工具自己的操作提示。
+    if active[confirmation + 1..].iter().any(|line| {
+        let text = line.trim().to_lowercase();
+        !text.is_empty()
+            && !text.starts_with("ctrl+g")
+            && !text.starts_with("context:")
+            && !text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+    }) {
+        return None;
+    }
+    let block = &active[title + 1..confirmation];
+    let first_option = block
+        .iter()
+        .position(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+    let last_option = block
+        .iter()
+        .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+    let boundary_only = |line: &String| {
+        let text = line.trim();
+        text.is_empty() || text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+    };
+    if !block[..first_option].iter().all(boundary_only)
+        || !block[last_option + 1..].iter().all(boundary_only)
+    {
+        return None;
+    }
+    let options = crate::inject::dialog::parse_dialog_options(&block[first_option..=last_option])?;
     (options.iter().filter(|option| option.highlighted).count() == 1).then_some(options)
 }
 
@@ -7344,13 +7405,30 @@ fn verify_macos_approval_after_write(
             Some(lines) if lines.iter().all(|line| line.trim().is_empty()) => {
                 return Err("INJECT_MANUAL_CHECK: 审批屏读为空，请人工核对终端".into())
             }
-            Some(lines)
-                if !lines.iter().any(|line| macos_approval_title(line))
-                    && crate::inject::dialog::parse_dialog_options(&lines).is_none() =>
-            {
-                return Ok(())
+            Some(lines) => {
+                let has_marker = lines.iter().any(|line| {
+                    macos_approval_title(line)
+                        || macos_approval_confirmation(line)
+                        || crate::inject::dialog::parse_option_line(line)
+                            .is_some_and(|(_, _, selected)| selected)
+                });
+                let prompt = lines.iter().rposition(|line| macos_input_prompt(line));
+                let settled_input = prompt.is_some_and(|i| {
+                    lines.len().saturating_sub(i) <= 6
+                        && lines[i + 1..].iter().all(|line| {
+                            let text = line.trim().to_lowercase();
+                            text.is_empty()
+                                || text.starts_with("context:")
+                                || text.starts_with("? for shortcuts")
+                                || text.starts_with("ctrl+")
+                                || text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+                        })
+                });
+                if !has_marker && settled_input {
+                    return Ok(());
+                }
+                // 残帧与不识别的非空屏都不是离框证据；不得回退发键。
             }
-            Some(_) => {}
         }
     }
     Err("INJECT_MANUAL_CHECK: 审批对话框仍在，请人工核对终端".into())
@@ -10659,15 +10737,26 @@ pub async fn session_mode_switch(
     let probe_st = st.clone();
     let probe_pid = session.pid;
     let probe_sid_for_log = sid.clone();
-    let dialog_options = match tokio::task::spawn_blocking(move || {
+    #[cfg(target_os = "macos")]
+    let probe_tool = tool.clone();
+    let (dialog_options, screen_interaction) = match tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         {
-            (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid)
-                .and_then(|lines| crate::inject::dialog::parse_dialog_options(&lines))
+            match (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid) {
+                Some(lines) => (
+                    macos_approval_dialog_options(&lines),
+                    macos_has_active_approval(&lines)
+                        || crate::inject::mode::screen_has_active_question(&probe_tool, &lines),
+                ),
+                None => (None, false),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid)
+            (
+                (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid),
+                false,
+            )
         }
     })
     .await
@@ -10677,11 +10766,12 @@ pub async fn session_mode_switch(
             // 探针任务本身 panic（join 失败）：按「无法判定」处理（放行 + 未检测标注），
             // 不把基础设施异常转成对用户的拒绝
             log::error!("session-mode 对话框在场探测任务异常: {e}");
-            None
+            (None, false)
         }
     };
-    let dialog_checked = dialog_options.is_some();
-    let dialog_blocked = crate::inject::dialog::blocks_control_injection(dialog_options.as_deref());
+    let dialog_checked = dialog_options.is_some() || screen_interaction;
+    let dialog_blocked = screen_interaction
+        || crate::inject::dialog::blocks_control_injection(dialog_options.as_deref());
     // kimi × 问答待决（消息尾部形态；只对 kimi 读页——判定表只消费 kimi 格）
     let question_pending = if tool == "kimi" {
         let ms = st.clone();
@@ -13759,13 +13849,56 @@ mod tests {
             "Esc to cancel".into(),
         ];
         assert!(super::macos_approval_dialog_options(&dialog).is_some());
+        assert!(!super::macos_has_active_approval(&body));
+        assert!(super::macos_has_active_approval(&dialog[..3]));
         assert!(super::verify_macos_approval_after_write(|| None, || {}, 1).is_err());
-        assert!(super::verify_macos_approval_after_write(
-            || Some(vec!["normal screen".into()]),
-            || {},
-            1
-        )
-        .is_ok());
+        for partial in [
+            vec![],
+            vec!["❯ 1. Yes".into()],
+            vec!["Esc to cancel".into()],
+            vec!["unrelated fragment".into()],
+            vec![">".into(), "unrelated fragment".into()],
+        ] {
+            assert!(
+                super::verify_macos_approval_after_write(|| Some(partial.clone()), || {}, 1)
+                    .is_err()
+            );
+        }
+        let mut historical = dialog.clone();
+        historical.push(">".into());
+        historical.extend(["1. ordinary".into(), "2. list".into()]);
+        assert!(super::macos_approval_dialog_options(&historical).is_none());
+        let mut newer = dialog.clone();
+        newer.push(">".into());
+        newer.extend([
+            "Would you like to proceed?".into(),
+            "❯ 1. New yes".into(),
+            "2. New no".into(),
+            "Esc to cancel".into(),
+        ]);
+        let active = super::macos_approval_dialog_options(&newer).expect("当前框应可读");
+        assert_eq!(active[0].label, "New yes");
+        let mut separated = dialog.clone();
+        separated.extend([
+            "ordinary prose after the old dialog".into(),
+            "Esc to cancel".into(),
+        ]);
+        assert!(super::macos_approval_dialog_options(&separated).is_none());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let captured: Vec<String> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("# "))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            super::macos_approval_dialog_options(&captured).map(|options| options.len()),
+            Some(3)
+        );
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(vec![">".into()]), || {}, 1).is_ok()
+        );
         assert!(
             super::verify_macos_approval_after_write(|| Some(dialog.clone()), || {}, 1).is_err()
         );

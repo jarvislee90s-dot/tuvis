@@ -949,6 +949,26 @@ pub fn parse_mode_from_screen(tool: &str, lines: &[String]) -> Option<MamMode> {
     }
 }
 
+/// 只用各工具已取证的问答屏判据，普通编号正文不得拦截模式切换。
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn screen_has_active_question(tool: &str, lines: &[String]) -> bool {
+    let after_prompt = lines
+        .iter()
+        .rposition(|line| matches!(line.trim(), ">" | "❯" | "›"))
+        .map_or(lines, |index| &lines[index + 1..]);
+    match tool {
+        "claude" => super::question::question_screen_snapshot(after_prompt).is_some(),
+        "kimi" => super::question_screen_oc::kimi_question_screen_snapshot(after_prompt).is_some(),
+        "codex" => {
+            super::question_screen_oc::codex_question_screen_snapshot(after_prompt).is_some()
+        }
+        "opencode" => {
+            super::question_screen_oc::opencode_question_screen_snapshot(after_prompt).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// claude 底栏（自底向上；四档词表 = 实测环序的四条原文）
 fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
     let footer = &lines[lines.len().saturating_sub(6)..];
@@ -1052,14 +1072,26 @@ fn kimi_footer_line(lines: &[String]) -> Option<&String> {
 /// - `DeepSeek…`（manual × plan OFF）→ Default。
 fn parse_kimi_footer(lines: &[String]) -> Option<MamMode> {
     let footer = kimi_footer_line(lines)?;
-    if footer
-        .to_lowercase()
-        .split_whitespace()
-        .any(|w| w == "plan")
-    {
+    let lower = footer.to_lowercase();
+    let mut rest = lower.trim_start();
+    for label in ["ask when needed", "never ask", "always ask"] {
+        if let Some(after) = rest.strip_prefix(label) {
+            if after.starts_with(char::is_whitespace) {
+                rest = after.trim_start();
+                break;
+            }
+        }
+    }
+    // 模式槽位于权限标签之后，并以至少两个空格与模型字段分隔。
+    let plan_slot = rest.strip_prefix("plan  ");
+    if plan_slot.is_some_and(|model| {
+        model
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| !word.starts_with("thinking"))
+    }) {
         Some(MamMode::Plan)
     } else {
-        // 缺席推断（§2.6 表末）：底栏在、没有独立词 plan → 默认档
         Some(MamMode::Default)
     }
 }
@@ -4289,6 +4321,59 @@ mod tests {
     fn kimi_footer_accepts_colonless_plan_thinking_bar() {
         let screen = lines(&["some output", ">", "plan  kimi-k2  thinking"]);
         assert_eq!(parse_mode_from_screen("kimi", &screen), Some(MamMode::Plan));
+    }
+
+    #[test]
+    fn kimi_mode_slot_ignores_plan_in_working_directory() {
+        for bar in [
+            "kimi-k2  thinking: high  plan",
+            "Ask When Needed  kimi-k2  thinking: high  plan",
+            "kimi-k2  thinking: high  /work/plan",
+        ] {
+            assert_eq!(
+                parse_mode_from_screen("kimi", &lines(&[">", bar])),
+                Some(MamMode::Default),
+                "{bar}"
+            );
+        }
+        assert_eq!(
+            parse_mode_from_screen(
+                "kimi",
+                &lines(&[">", "Never Ask plan  kimi-k2  thinking: high  /work"])
+            ),
+            Some(MamMode::Plan)
+        );
+    }
+
+    #[test]
+    fn active_question_guard_ignores_numbered_body_and_old_question() {
+        assert!(!screen_has_active_question(
+            "kimi",
+            &lines(&["1. first", "2. second"])
+        ));
+        let mut live = e_stage2_screen("kimi-question-multiselect.txt");
+        assert!(screen_has_active_question("kimi", &live));
+        live.push(">".into());
+        assert!(!screen_has_active_question("kimi", &live));
+    }
+
+    #[test]
+    fn truncated_real_kimi_bars_do_not_claim_mode() {
+        assert_eq!(
+            parse_mode_from_screen("claude", &lines(&["⏸ plan mode on (shift+tab to cycle)"])),
+            None
+        );
+        for name in [
+            "kimi-211-bar-manual-plan.txt",
+            "kimi-211-bar-yolo-plan.txt",
+            "kimi-211-bar-auto-plan.txt",
+        ] {
+            assert_eq!(
+                parse_mode_from_screen("kimi", &e_stage2_screen(name)),
+                None,
+                "{name}"
+            );
+        }
     }
 
     #[test]

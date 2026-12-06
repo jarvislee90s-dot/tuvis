@@ -6079,7 +6079,7 @@ mod tests {
         std::sync::Arc::new(move |sid, pid| {
             let options = dialog_probe(sid, pid)?;
             if options.is_empty() {
-                return Some(vec!["normal screen".into()]);
+                return Some(vec![">".into()]);
             }
             let mut lines = vec!["Would you like to proceed?".to_string()];
             lines.extend(options.iter().map(|option| {
@@ -10215,7 +10215,7 @@ mod tests {
             .unwrap();
         assert_eq!(list_denied.status(), 404);
         assert!(list_fake.recorded_keys().is_empty());
-        for outcome in ["unavailable", "gone", "present"] {
+        for outcome in ["unavailable", "empty", "partial", "hint", "gone", "present"] {
             let fake = FakeInjector::ok();
             let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
             let reads = std::sync::atomic::AtomicUsize::new(0);
@@ -10233,13 +10233,16 @@ mod tests {
                     return Some(dialog());
                 }
                 match outcome {
-                    "gone" => Some(vec!["normal screen".into()]),
+                    "gone" => Some(vec![">".into()]),
+                    "empty" => Some(Vec::new()),
+                    "partial" => Some(vec!["❯ 1. Yes".into()]),
+                    "hint" => Some(vec!["Esc to cancel".into()]),
                     "present" => Some(dialog()),
                     _ => None,
                 }
             });
             persist_named_device(&state, "mm", "测试设备");
-            let response = router(state)
+            let response = router(state.clone())
                 .oneshot(req(
                     "POST",
                     "/m/api/v1/session-approve",
@@ -10264,6 +10267,15 @@ mod tests {
                 vec![(2810u32, "1".to_string())],
                 "{outcome}"
             );
+            let audits = state
+                .store
+                .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+            let result = &audits.first().expect("审批动作必须有审计").result;
+            if outcome == "gone" {
+                assert_eq!(result, "ok");
+            } else {
+                assert!(result.starts_with("failed:"), "{outcome}: {result}");
+            }
         }
     }
 
@@ -10508,7 +10520,7 @@ mod tests {
                         "Esc to cancel".into(),
                     ])
                 } else {
-                    Some(vec!["normal screen".into()])
+                    Some(vec![">".into()])
                 }
             });
         }
@@ -14749,7 +14761,7 @@ mod tests {
                         "Esc to cancel".into(),
                     ])
                 } else {
-                    Some(vec!["normal screen".into()])
+                    Some(vec![">".into()])
                 }
             });
         }
@@ -17520,6 +17532,36 @@ mod tests {
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert!(audits.is_empty(), "零审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_guard_ignores_numbered_prose() {
+        let fake = FakeInjector::ok();
+        let probe = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec!["1. ordinary item".into(), "2. another item".into()])
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_t10r2_numbered_body",
+            crate::session::AgentType::Claude,
+            2811,
+            crate::session::SessionStatus::Waiting,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(fake.recorded_keys(), vec![(2811, "shift+tab".to_string())]);
     }
 
     /// **不在场正常投递**（回归锁：守卫不得把正常路径也拒掉）：假体返回 None →
@@ -25445,7 +25487,7 @@ mod tests {
                         "Esc to cancel".into(),
                     ])
                 } else {
-                    Some(vec!["normal screen".into()])
+                    Some(vec![">".into()])
                 }
             });
         }
