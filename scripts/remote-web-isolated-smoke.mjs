@@ -35,7 +35,10 @@ function prepareOutDir() {
   };
   const requested = process.env.OUT_DIR ? path.resolve(process.env.OUT_DIR) : null;
   if (requested === null) {
-    const created = fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
+    // 未显式给 OUT_DIR：先校验 TMPDIR 的规范目标也在仓库外，再创建临时目录。
+    const tmpRoot = fs.realpathSync(os.tmpdir());
+    assertOutsideRepo("os.tmpdir()", tmpRoot);
+    const created = fs.mkdtempSync(path.join(tmpRoot, "tuvis-remote-web-isolated-smoke-"));
     assertOutsideRepo("OUT_DIR", fs.realpathSync(created));
     return created;
   }
@@ -405,6 +408,7 @@ async function runUiAudit(browser) {
         const line = getComputedStyle(element, "::after");
         const layer = (style) => ({
           background: style.backgroundColor,
+          backgroundImage: style.backgroundImage,
           boxShadow: style.boxShadow,
           borderTopColor: style.borderTopColor,
           borderRightColor: style.borderRightColor,
@@ -462,21 +466,45 @@ async function runUiAudit(browser) {
     });
   // 到限判定：handle 自身/::before/::after 的 background、border、box-shadow 均不得出现
   // --accent（focus ring 属可访问性 affordance，不在绘制层断言内）。
-  const handleHasNoAccentDrawing = (handle, tokens) => {
+  const TRANSPARENT_COLORS = ["rgba(0, 0, 0, 0)", "transparent"];
+  const isTransparentColor = (color) => TRANSPARENT_COLORS.includes(color);
+  const ariaRangeValid = (handle) => {
     if (handle === null) return false;
-    const layers = [handle.layers.element, handle.layers.before, handle.layers.after];
-    const colors = layers.flatMap((layer) => [
-      layer.background,
-      layer.borderTopColor,
-      layer.borderRightColor,
-      layer.borderBottomColor,
-      layer.borderLeftColor,
-    ]);
-    const shadows = layers.map((layer) => layer.boxShadow);
+    if (handle.ariaNow === null || handle.ariaMin === null || handle.ariaMax === null) {
+      return false;
+    }
+    const now = Number(handle.ariaNow);
+    const min = Number(handle.ariaMin);
+    const max = Number(handle.ariaMax);
+    return Number.isFinite(now) && Number.isFinite(min) && Number.isFinite(max) && min < max;
+  };
+  const handleAtEndpoint = (handle, endpoint) => {
+    if (!ariaRangeValid(handle)) return false;
+    const now = Number(handle.ariaNow);
+    return endpoint === "max" ? now === Number(handle.ariaMax) : now === Number(handle.ariaMin);
+  };
+  // 绘制层允许列表（防「非精确 accent 的蓝色/渐变横杠」误报）：
+  // 自身底色必须透明；伪元素底色与线色只允许 --stroke / --mut / transparent；
+  // 三层 background-image 必须 none、box-shadow 必须 none；有宽度的边框色只允许中性色。
+  const handleLayersAllowed = (handle, tokens) => {
+    if (handle === null) return false;
+    const neutral = (color) =>
+      isTransparentColor(color) || color === tokens.stroke || color === tokens.mut;
+    const noPaint = (layer) => layer.backgroundImage === "none" && layer.boxShadow === "none";
+    const bordersNeutral = (layer) =>
+      ["Top", "Right", "Bottom", "Left"].every(
+        (side) =>
+          Number.parseFloat(layer[`border${side}Width`]) === 0 ||
+          neutral(layer[`border${side}Color`])
+      );
+    const { element, before, after } = handle.layers;
     return (
-      colors.every((color) => color !== tokens.accent) &&
-      shadows.every((shadow) => shadow === "none") &&
-      [tokens.stroke, tokens.mut].includes(handle.lineColor)
+      isTransparentColor(element.background) &&
+      neutral(before.background) &&
+      neutral(after.background) &&
+      [element, before, after].every(noPaint) &&
+      [element, before, after].every(bordersNeutral) &&
+      neutral(handle.lineColor)
     );
   };
   const readReading = (page) =>
@@ -823,6 +851,8 @@ async function runUiAudit(browser) {
     await widePage.click('[data-testid="theme-option-dark"]');
     await waitTheme(widePage, true);
     await closeSettings(widePage);
+    const screenshotBaselineBeforeNight = await readSplits(widePage);
+    audit.metrics.splitHandles.screenshotBaselineBeforeNight = screenshotBaselineBeforeNight;
     await auditShot("three-pane-dark", { page: widePage });
     await widePage.click('[data-testid="settings-open"]');
     await widePage.waitForSelector('[data-testid="remote-settings-page"]');
@@ -832,19 +862,35 @@ async function runUiAudit(browser) {
     const screenshotBaselineAfter = await readSplits(widePage);
     audit.metrics.splitHandles.screenshotBaselineAfter = screenshotBaselineAfter;
     auditCheck(
-      "A3 昼夜截图前后两条 handle 保持同一基准（板宽/ratio）",
+      "A3 昼/夜截图前两条 handle 均在基准（板宽/ratio，非极限）",
       screenshotBaselineBefore.board !== null &&
         screenshotBaselineBefore.detail !== null &&
+        screenshotBaselineBeforeNight.board !== null &&
+        screenshotBaselineBeforeNight.detail !== null &&
         screenshotBaselineAfter.board !== null &&
         screenshotBaselineAfter.detail !== null &&
+        ariaRangeValid(screenshotBaselineBefore.board) &&
+        ariaRangeValid(screenshotBaselineBeforeNight.board) &&
+        screenshotBaselineBefore.board.ariaNow !== screenshotBaselineBefore.board.ariaMin &&
+        screenshotBaselineBefore.board.ariaNow !== screenshotBaselineBefore.board.ariaMax &&
+        screenshotBaselineBeforeNight.board.ariaNow !==
+          screenshotBaselineBeforeNight.board.ariaMin &&
+        screenshotBaselineBeforeNight.board.ariaNow !==
+          screenshotBaselineBeforeNight.board.ariaMax &&
+        screenshotBaselineBefore.board.ariaNow === screenshotBaselineBeforeNight.board.ariaNow &&
+        screenshotBaselineBefore.detail.ariaNow === screenshotBaselineBeforeNight.detail.ariaNow &&
         screenshotBaselineBefore.board.ariaNow === screenshotBaselineAfter.board.ariaNow &&
         screenshotBaselineBefore.detail.ariaNow === screenshotBaselineAfter.detail.ariaNow &&
         screenshotBaselineBefore.board.atMin === "false" &&
         screenshotBaselineBefore.board.atMax === "false",
       {
-        before: {
+        beforeLight: {
           board: screenshotBaselineBefore.board?.ariaNow,
           detail: screenshotBaselineBefore.detail?.ariaNow,
+        },
+        beforeNight: {
+          board: screenshotBaselineBeforeNight.board?.ariaNow,
+          detail: screenshotBaselineBeforeNight.detail?.ariaNow,
         },
         after: {
           board: screenshotBaselineAfter.board?.ariaNow,
@@ -885,6 +931,28 @@ async function runUiAudit(browser) {
       splitBase.paneABorderRight === "0px",
       splitBase.paneABorderRightColor
     );
+    auditCheck(
+      "A3 常态绘制层允许列表（透明底/无背景图/无阴影/中性边）",
+      handleLayersAllowed(splitBase.board, tokenColors) &&
+        handleLayersAllowed(splitBase.detail, tokenColors),
+      { tokens: tokenColors, splits: splitBase }
+    );
+    auditCheck(
+      "A3 两条 handle aria 三元组有效（非 null 且 min<max）",
+      ariaRangeValid(splitBase.board) && ariaRangeValid(splitBase.detail),
+      {
+        board: {
+          now: splitBase.board?.ariaNow,
+          min: splitBase.board?.ariaMin,
+          max: splitBase.board?.ariaMax,
+        },
+        detail: {
+          now: splitBase.detail?.ariaNow,
+          min: splitBase.detail?.ariaMin,
+          max: splitBase.detail?.ariaMax,
+        },
+      }
+    );
     const boardHandle = widePage.locator('[data-testid="board-split-handle"]');
     const detailHandle = widePage.locator('[data-testid="split-handle"]');
     await boardHandle.hover();
@@ -915,6 +983,12 @@ async function runUiAudit(browser) {
         hoverBoard.board.lineColor !== tokenColors.accent,
       { tokens: tokenColors, hover: audit.metrics.splitHandles.hover }
     );
+    auditCheck(
+      "A3 hover 绘制层允许列表（透明底/无背景图/无阴影/中性边）",
+      handleLayersAllowed(hoverBoard.board, tokenColors) &&
+        handleLayersAllowed(hoverDetail.detail, tokenColors),
+      { tokens: tokenColors, hover: audit.metrics.splitHandles.hover }
+    );
     await boardHandle.focus();
     await widePage.keyboard.press("ArrowRight");
     await widePage.waitForFunction((mut) => {
@@ -933,15 +1007,23 @@ async function runUiAudit(browser) {
         focusState.board.lineColor !== tokenColors.accent,
       { tokens: tokenColors, focus: focusState.board }
     );
+    auditCheck(
+      "A3 focus 绘制层允许列表（透明底/无背景图/无阴影/中性边）",
+      handleLayersAllowed(focusState.board, tokenColors),
+      { tokens: tokenColors, focus: focusState.board }
+    );
 
     // 板栏 handle：End / Home 必须把 aria-valuenow 推到各自的 aria-valuemax/min。
     await widePage.keyboard.press("End");
     await widePage.waitForFunction(() => {
       const element = document.querySelector('[data-testid="board-split-handle"]');
-      return (
-        element !== null &&
-        element.getAttribute("aria-valuemax") === element.getAttribute("aria-valuenow")
-      );
+      if (element === null) return false;
+      const now = element.getAttribute("aria-valuenow");
+      const min = element.getAttribute("aria-valuemin");
+      const max = element.getAttribute("aria-valuemax");
+      if (now === null || min === null || max === null) return false;
+      const values = [Number(now), Number(min), Number(max)];
+      return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[2];
     });
     const boardMaxState = await readSplits(widePage);
     audit.metrics.splitHandles.boardAtMax = boardMaxState;
@@ -949,19 +1031,22 @@ async function runUiAudit(browser) {
       "A3 板栏 handle 实际到 aria-valuemax，两 handle 绘制层无 accent",
       boardMaxState.board !== null &&
         boardMaxState.detail !== null &&
-        boardMaxState.board.ariaNow === boardMaxState.board.ariaMax &&
+        handleAtEndpoint(boardMaxState.board, "max") &&
         boardMaxState.board.atMax === "true" &&
-        handleHasNoAccentDrawing(boardMaxState.board, tokenColors) &&
-        handleHasNoAccentDrawing(boardMaxState.detail, tokenColors),
+        handleLayersAllowed(boardMaxState.board, tokenColors) &&
+        handleLayersAllowed(boardMaxState.detail, tokenColors),
       { tokens: tokenColors, atMax: boardMaxState }
     );
     await widePage.keyboard.press("Home");
     await widePage.waitForFunction(() => {
       const element = document.querySelector('[data-testid="board-split-handle"]');
-      return (
-        element !== null &&
-        element.getAttribute("aria-valuemin") === element.getAttribute("aria-valuenow")
-      );
+      if (element === null) return false;
+      const now = element.getAttribute("aria-valuenow");
+      const min = element.getAttribute("aria-valuemin");
+      const max = element.getAttribute("aria-valuemax");
+      if (now === null || min === null || max === null) return false;
+      const values = [Number(now), Number(min), Number(max)];
+      return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[1];
     });
     const boardMinState = await readSplits(widePage);
     audit.metrics.splitHandles.boardAtMin = boardMinState;
@@ -969,10 +1054,10 @@ async function runUiAudit(browser) {
       "A3 板栏 handle 实际到 aria-valuemin，两 handle 绘制层无 accent",
       boardMinState.board !== null &&
         boardMinState.detail !== null &&
-        boardMinState.board.ariaNow === boardMinState.board.ariaMin &&
+        handleAtEndpoint(boardMinState.board, "min") &&
         boardMinState.board.atMin === "true" &&
-        handleHasNoAccentDrawing(boardMinState.board, tokenColors) &&
-        handleHasNoAccentDrawing(boardMinState.detail, tokenColors),
+        handleLayersAllowed(boardMinState.board, tokenColors) &&
+        handleLayersAllowed(boardMinState.detail, tokenColors),
       { tokens: tokenColors, atMin: boardMinState }
     );
 
@@ -989,10 +1074,13 @@ async function runUiAudit(browser) {
     for (let step = 0; step < 60; step += 1) await widePage.keyboard.press("ArrowRight");
     await widePage.waitForFunction(() => {
       const element = document.querySelector('[data-testid="split-handle"]');
-      return (
-        element !== null &&
-        element.getAttribute("aria-valuemax") === element.getAttribute("aria-valuenow")
-      );
+      if (element === null) return false;
+      const now = element.getAttribute("aria-valuenow");
+      const min = element.getAttribute("aria-valuemin");
+      const max = element.getAttribute("aria-valuemax");
+      if (now === null || min === null || max === null) return false;
+      const values = [Number(now), Number(min), Number(max)];
+      return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[2];
     });
     await widePage.waitForFunction(
       ({ boardStroke, detailMut }) => {
@@ -1016,18 +1104,21 @@ async function runUiAudit(browser) {
       "A3 乙丙 handle 实际到 aria-valuemax，两 handle 绘制层无 accent",
       detailMaxState.board !== null &&
         detailMaxState.detail !== null &&
-        detailMaxState.detail.ariaNow === detailMaxState.detail.ariaMax &&
-        handleHasNoAccentDrawing(detailMaxState.board, tokenColors) &&
-        handleHasNoAccentDrawing(detailMaxState.detail, tokenColors),
+        handleAtEndpoint(detailMaxState.detail, "max") &&
+        handleLayersAllowed(detailMaxState.board, tokenColors) &&
+        handleLayersAllowed(detailMaxState.detail, tokenColors),
       { tokens: tokenColors, atMax: detailMaxState }
     );
     for (let step = 0; step < 60; step += 1) await widePage.keyboard.press("ArrowLeft");
     await widePage.waitForFunction(() => {
       const element = document.querySelector('[data-testid="split-handle"]');
-      return (
-        element !== null &&
-        element.getAttribute("aria-valuemin") === element.getAttribute("aria-valuenow")
-      );
+      if (element === null) return false;
+      const now = element.getAttribute("aria-valuenow");
+      const min = element.getAttribute("aria-valuemin");
+      const max = element.getAttribute("aria-valuemax");
+      if (now === null || min === null || max === null) return false;
+      const values = [Number(now), Number(min), Number(max)];
+      return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[1];
     });
     await widePage.waitForFunction(
       ({ boardStroke, detailMut }) => {
@@ -1051,9 +1142,9 @@ async function runUiAudit(browser) {
       "A3 乙丙 handle 实际到 aria-valuemin，两 handle 绘制层无 accent",
       detailMinState.board !== null &&
         detailMinState.detail !== null &&
-        detailMinState.detail.ariaNow === detailMinState.detail.ariaMin &&
-        handleHasNoAccentDrawing(detailMinState.board, tokenColors) &&
-        handleHasNoAccentDrawing(detailMinState.detail, tokenColors),
+        handleAtEndpoint(detailMinState.detail, "min") &&
+        handleLayersAllowed(detailMinState.board, tokenColors) &&
+        handleLayersAllowed(detailMinState.detail, tokenColors),
       { tokens: tokenColors, atMin: detailMinState }
     );
     await wideContext.close();
