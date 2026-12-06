@@ -1167,66 +1167,84 @@ html[data-ui-scale="125"] {
 .workspace-pane-board .surface-board {
   min-height: 0;
 }
-.workspace-grid[data-layout="ab"] > .workspace-pane-board,
-.workspace-grid[data-layout="abc"] > .workspace-pane-board {
-  border-right: 1px solid var(--stroke);
-}
 
-/* UI-2 返修：甲右缘分隔条。布局占位仍是 8px（0.5rem）：
- * - ::after 常驻抓手（默认可见的短竖条），不改变栏宽/命中区；
- * - ::before 仅在粗指针下向两侧扩展命中区（1.25rem/20px 每侧）；
- * - 焦点/单向到限/无可调范围分别可见：
- *   · 焦点：外描边（:focus-visible）
- *   · 到 min 或 max：抓手变强调色并缩短
- *   · 无调节余量（data-range=none / aria-disabled）：虚线短条 + 默认光标。 */
-.board-split-handle {
+/* A3（2026-12-06）：甲｜乙与乙｜丙共用同一套分隔条视觉。
+ * - 分隔条自身透明（布局占位 w-1.5 / h-1.5），::after 画居中 1px 中性细线
+ *   var(--stroke)：垂直分隔条为竖线，横向分隔条为横线；
+ * - hover / 键盘聚焦时平滑加深到 var(--mut)（加粗到 2px），不使用强调色；
+ * - 到限（data-at-min/max）不再亮蓝色横杠——data 属性仍保留为行为钩子；
+ * - 无可调范围（data-range=none）：默认光标 + 淡虚线，与可调态可区分；
+ * - 粗指针用 ::before 扩展命中区：垂直分隔条左右各 1.25rem，横向分隔条上下
+ *   各 1.25rem，不改变布局占位。 */
+.pane-split-handle {
   position: relative;
-  /* 命中区向右扩到相邻栏时也要盖在其上，否则 elementFromPoint 会命中邻栏内容 */
+  /* 命中区扩到相邻栏时也要盖在其上，否则 elementFromPoint 会命中邻栏内容 */
   z-index: 1;
+  background: transparent;
+  border: 0;
 }
-.board-split-handle::after {
+.pane-split-handle::after {
   content: "";
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 0.1875rem;
-  height: 1.75rem;
   transform: translate(-50%, -50%);
-  border-radius: 999px;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--cbg);
-  opacity: 0.9;
+  background: var(--stroke);
   pointer-events: none;
+  transition:
+    background-color 0.15s ease,
+    width 0.15s ease,
+    height 0.15s ease;
 }
-.board-split-handle[data-at-min="true"]::after,
-.board-split-handle[data-at-max="true"]::after {
-  /* 到限改成横向短横（形状 + 强调色 + 底衬描边三重区分，不只靠焦点环） */
-  width: 1rem;
-  height: 0.25rem;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--cbg);
-  opacity: 1;
+.pane-split-handle[aria-orientation="vertical"]::after {
+  width: 1px;
+  height: 100%;
 }
-.board-split-handle[data-range="none"] {
+.pane-split-handle[aria-orientation="horizontal"]::after {
+  width: 100%;
+  height: 1px;
+}
+.pane-split-handle:hover::after,
+.pane-split-handle:focus-visible::after {
+  background: var(--mut);
+}
+.pane-split-handle[aria-orientation="vertical"]:hover::after,
+.pane-split-handle[aria-orientation="vertical"]:focus-visible::after {
+  width: 2px;
+}
+.pane-split-handle[aria-orientation="horizontal"]:hover::after,
+.pane-split-handle[aria-orientation="horizontal"]:focus-visible::after {
+  height: 2px;
+}
+.pane-split-handle[data-range="none"] {
   cursor: default;
 }
-.board-split-handle[data-range="none"]::after {
+.pane-split-handle[data-range="none"]::after,
+.pane-split-handle[data-range="none"]:hover::after,
+.pane-split-handle[data-range="none"]:focus-visible::after {
   width: 0.375rem;
   height: 0.875rem;
   background: transparent;
   border-inline: 1px dashed var(--mut);
   opacity: 0.55;
 }
-.board-split-handle:focus-visible {
+.pane-split-handle:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 @media (pointer: coarse) {
-  .board-split-handle::before {
+  .pane-split-handle[aria-orientation="vertical"]::before,
+  .pane-split-handle[aria-orientation="horizontal"]::before {
     content: "";
     position: absolute;
+  }
+  .pane-split-handle[aria-orientation="vertical"]::before {
     inset-block: 0;
     inset-inline: -1.25rem;
+  }
+  .pane-split-handle[aria-orientation="horizontal"]::before {
+    inset-inline: 0;
+    inset-block: -1.25rem;
   }
 }
 

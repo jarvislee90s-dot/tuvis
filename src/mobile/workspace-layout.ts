@@ -49,11 +49,12 @@ export function layoutIncludes(layout: WorkspaceLayout, pane: WorkspacePane): bo
 export const BOARD_PANE_MIN_WIDTH = 320;
 /** 标准界面下乙/丙**各自**的最低可用宽度 = 27rem（432px）：
  *  - 双栏乙丙 432 + 内部分隔条 6 + 432 = 870 ≤ 双栏阈值 880；
- *  - 三栏 320 + 甲分隔条 8 + 432 + 内部分隔条 6 + 432 = 1198 ≤ 三栏阈值 1200。
+ *  - 三栏 320 + 甲分隔条 6 + 432 + 内部分隔条 6 + 432 = 1196 ≤ 三栏阈值 1200。
  *  两栏同宽下限也让默认 50/50 的内部比例在阈值处同时满足各自最低宽。 */
 export const CONTENT_PANE_MIN_WIDTH = 432;
-/** 甲右缘分隔条占位（BoardSplitHandle 的 w-2 = 0.5rem；标准界面 8px） */
-export const BOARD_SPLIT_HANDLE_WIDTH = 8;
+/** 甲右缘分隔条占位（BoardSplitHandle 的 w-1.5 = 0.375rem；标准界面 6px，
+ *  与乙丙内部分隔条一致，见 A3 样式统一） */
+export const BOARD_SPLIT_HANDLE_WIDTH = 6;
 /** 乙丙之间内部分隔条占位（SplitHandle 的 w-1.5 = 0.375rem；标准界面 6px） */
 export const DETAIL_SPLIT_HANDLE_WIDTH = 6;
 /** 甲栏拖动上限（35rem；标准界面 560px）——不许看板在多栏里独占整屏 */

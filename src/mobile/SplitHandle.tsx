@@ -209,8 +209,8 @@ export default function SplitHandle({
       className={
         (className ? className + " " : "") +
         (orientation === "horizontal"
-          ? "w-1.5 shrink-0 cursor-col-resize bg-[var(--cb)] hover:bg-[var(--btnp)] dark:hover:bg-[var(--btnp)]/60"
-          : "h-1.5 shrink-0 cursor-row-resize bg-[var(--cb)] hover:bg-[var(--btnp)] dark:hover:bg-[var(--btnp)]/60")
+          ? "pane-split-handle w-1.5 shrink-0 cursor-col-resize"
+          : "pane-split-handle h-1.5 shrink-0 cursor-row-resize")
       }
     />
   );

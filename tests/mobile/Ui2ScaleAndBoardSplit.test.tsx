@@ -235,9 +235,20 @@ describe("UI-2 样式：两套倍率不叠乘", () => {
     // 发送键：仅向下扩命中区（所有指针类型），不改变 32px 视觉高度/布局
     expect(CSS_RULES).toContain(".composer-primary::after");
     expect(CSS_RULES).toContain("bottom: -0.75rem");
-    // 甲右缘：命中区向两侧扩 1.25rem，网格占位仍是 w-2（0.5rem）
-    expect(coarseBlocks.some((block) => block.includes(".board-split-handle::before"))).toBe(true);
+    // 甲右缘：命中区向两侧扩 1.25rem，网格占位仍是 w-1.5（0.375rem）
+    expect(
+      coarseBlocks.some((block) =>
+        block.includes('.pane-split-handle[aria-orientation="vertical"]::before')
+      )
+    ).toBe(true);
     expect(CSS_RULES).toContain("inset-inline: -1.25rem");
+    // 横向分隔条（乙丙上下预览/换位）命中区上下各扩 1.25rem
+    expect(
+      coarseBlocks.some((block) =>
+        block.includes('.pane-split-handle[aria-orientation="horizontal"]::before')
+      )
+    ).toBe(true);
+    expect(CSS_RULES).toContain("inset-block: -1.25rem");
   });
 
   it("控件外壳按 rem 随界面档增长：按钮/页签不用固定 px 卡住，顶栏高度有 48px 下限", () => {
@@ -369,7 +380,7 @@ describe("UI-2 看板：排序/密度独立、置顶优先、真实全路径分�
 // ============================================================
 
 describe("UI-2 甲栏分隔条：甲乙丙各自最低宽、实际分隔条与降档", () => {
-  it("标准界面：甲 20rem=320、乙/丙各 27rem=432；分隔条 0.5rem=8 / 0.375rem=6", () => {
+  it("标准界面：甲 20rem=320、乙/丙各 27rem=432；两根分隔条均 0.375rem=6", () => {
     const metrics = workspacePaneMetrics(16);
     expect(metrics).toMatchObject({
       rootFontPx: 16,
@@ -381,51 +392,54 @@ describe("UI-2 甲栏分隔条：甲乙丙各自最低宽、实际分隔条与�
       boardPaneMax: 560,
       keyStep: BOARD_PANE_KEY_STEP,
     });
+    // 两根分隔条统一为 6px（A3）
+    expect(BOARD_SPLIT_HANDLE_WIDTH).toBe(DETAIL_SPLIT_HANDLE_WIDTH);
+    expect(BOARD_SPLIT_HANDLE_WIDTH).toBe(6);
     // 各栏分别计入，不是只保乙丙合计
-    expect(layoutMinWidth("ab", metrics)).toBe(320 + 8 + 432);
+    expect(layoutMinWidth("ab", metrics)).toBe(320 + 6 + 432);
     expect(layoutMinWidth("bc", metrics)).toBe(432 + 6 + 432);
-    expect(layoutMinWidth("abc", metrics)).toBe(320 + 8 + 432 + 6 + 432);
-    // 与原型档位阈值同源：双栏 870 ≤ 880，三栏 1198 ≤ 1200
+    expect(layoutMinWidth("abc", metrics)).toBe(320 + 6 + 432 + 6 + 432);
+    // 与原型档位阈值同源：双栏 870 ≤ 880，三栏 1196 ≤ 1200
     expect(layoutMinWidth("bc", metrics)).toBeLessThanOrEqual(DEFAULT_LAYOUT_THRESHOLDS.twoPane);
     expect(layoutMinWidth("abc", metrics)).toBeLessThanOrEqual(DEFAULT_LAYOUT_THRESHOLDS.threePane);
   });
 
-  it("界面 125%（实际根字号 20px）：最低宽/分隔条/上限/步长随百分比增长，不用固定 8px", () => {
+  it("界面 125%（实际根字号 20px）：最低宽/分隔条/上限/步长随百分比增长，不用固定 6px", () => {
     const metrics = workspacePaneMetrics(20);
     expect(metrics).toMatchObject({
       rootFontPx: 20,
       boardPaneMin: 400,
       conversationPaneMin: 540,
       detailPaneMin: 540,
-      boardHandle: 10,
+      boardHandle: 7.5,
       detailHandle: 7.5,
       boardPaneMax: 700,
       keyStep: 30,
     });
-    // 固定 8px 的反例：若仍按 8 算会少算 1.5px 内部分隔条与 2px 甲分隔条
+    // 固定 6px 的反例：若仍按 6 算会少算 1.5px 甲分隔条与 1.5px 内部分隔条
     expect(metrics.boardHandle).not.toBe(BOARD_SPLIT_HANDLE_WIDTH);
     expect(metrics.detailHandle).not.toBe(DETAIL_SPLIT_HANDLE_WIDTH);
-    expect(layoutMinWidth("abc", metrics)).toBe(400 + 10 + 540 + 7.5 + 540);
+    expect(layoutMinWidth("abc", metrics)).toBe(400 + 7.5 + 540 + 7.5 + 540);
   });
 
   it("空间不足 → draggable=false（上层必须降档，不假装甲=最低宽）", () => {
-    // 三栏需 320 + 432 + 6 + 432 + 8 = 1198；1197 就放不下
-    expect(boardPaneWidthRange(1197, 3).draggable).toBe(false);
-    expect(clampBoardPaneWidth(320, 1197, 3)).toBe(0);
-    // 刚好 1198 可拖，且 max = 1198 − (432 + 6 + 432) − 8 = 320（乙丙各恰好保最低宽）
-    const exact = boardPaneWidthRange(1198, 3);
+    // 三栏需 320 + 6 + 432 + 6 + 432 = 1196；1195 就放不下
+    expect(boardPaneWidthRange(1195, 3).draggable).toBe(false);
+    expect(clampBoardPaneWidth(320, 1195, 3)).toBe(0);
+    // 刚好 1196 可拖，且 max = 1196 − (432 + 6 + 432) − 6 = 320（乙丙各恰好保最低宽）
+    const exact = boardPaneWidthRange(1196, 3);
     expect(exact.draggable).toBe(true);
     expect(exact).toMatchObject({ min: 320, max: 320 });
-    // 双栏（甲乙）只需甲 + 乙：760 起可拖
-    expect(boardPaneWidthRange(759, 2).draggable).toBe(false);
-    expect(boardPaneWidthRange(760, 2).draggable).toBe(true);
+    // 双栏（甲乙）只需甲 + 乙：758 起可拖
+    expect(boardPaneWidthRange(757, 2).draggable).toBe(false);
+    expect(boardPaneWidthRange(758, 2).draggable).toBe(true);
   });
 
   it("宽容器：甲上限不超过 35rem，乙与丙各自始终保留最低宽", () => {
     const metrics = workspacePaneMetrics(16);
     const wide = boardPaneWidthRange(1400, 3, metrics);
     expect(wide.draggable).toBe(true);
-    expect(wide.max).toBe(Math.min(560, 1400 - (432 + 6 + 432) - 8));
+    expect(wide.max).toBe(Math.min(560, 1400 - (432 + 6 + 432) - 6));
     expect(clampBoardPaneWidth(9999, 1400, 3, metrics)).toBe(wide.max);
     expect(clampBoardPaneWidth(-100, 1400, 3, metrics)).toBe(320);
     // 两端可用性：拖到 max 后乙/丙各自最低宽仍满足；拖到 min 甲自身最低宽仍满足
@@ -444,12 +458,12 @@ describe("UI-2 甲栏分隔条：甲乙丙各自最低宽、实际分隔条与�
 
   it("界面 125% 下三栏限幅按实际尺寸增长：1440 关节不可拖、1600 可拖", () => {
     const metrics = workspacePaneMetrics(20);
-    // 400 + 540 + 7.5 + 540 + 10 = 1497.5；1440 放不下
+    // 400 + 7.5 + 540 + 7.5 + 540 = 1495；1440 放不下
     expect(boardPaneWidthRange(1440, 3, metrics).draggable).toBe(false);
     expect(clampBoardPaneWidth(400, 1440, 3, metrics)).toBe(0);
     const wide = boardPaneWidthRange(1600, 3, metrics);
     expect(wide.draggable).toBe(true);
-    expect(wide.max).toBe(Math.min(700, 1600 - (540 + 7.5 + 540) - 10));
+    expect(wide.max).toBe(Math.min(700, 1600 - (540 + 7.5 + 540) - 7.5));
   });
 
   it("0 / 非有限宽度不产生可拖区间（隐藏容器不误判）", () => {
@@ -461,10 +475,10 @@ describe("UI-2 甲栏分隔条：甲乙丙各自最低宽、实际分隔条与�
   it("自动降档链：甲乙丙→乙丙→乙（含 125% 下同档降级），单栏组合原样", () => {
     const standard = workspacePaneMetrics(16);
     expect(downgradeLayoutForSpace("abc", 1400, standard)).toBe("abc");
-    expect(downgradeLayoutForSpace("abc", 1197, standard)).toBe("bc");
+    expect(downgradeLayoutForSpace("abc", 1195, standard)).toBe("bc");
     expect(downgradeLayoutForSpace("abc", 869, standard)).toBe("b");
-    expect(downgradeLayoutForSpace("ab", 759, standard)).toBe("b");
-    expect(downgradeLayoutForSpace("ab", 760, standard)).toBe("ab");
+    expect(downgradeLayoutForSpace("ab", 757, standard)).toBe("b");
+    expect(downgradeLayoutForSpace("ab", 758, standard)).toBe("ab");
     expect(downgradeLayoutForSpace("bc", 869, standard)).toBe("b");
     expect(downgradeLayoutForSpace("bc", 870, standard)).toBe("bc");
     for (const single of ["a", "b", "c"] as const) {
@@ -620,14 +634,14 @@ describe("UI-2 乙丙内部分隔条：各自最低宽修正", () => {
 });
 
 // ============================================================
-// 3c. 甲右缘抓手：默认可见、焦点/到限/无调节三态可区分
+// 3c. A3 分隔条统一视觉：中性细线、无常态蓝色抓手/到限横杠
 // ============================================================
 
-describe("UI-2 甲右缘抓手视觉状态", () => {
+describe("A3 分隔条统一视觉", () => {
   const noop = () => {};
   const ref = { current: null } as React.RefObject<HTMLElement | null>;
 
-  it("默认：常驻短抓手的 CSS 存在，data 状态为可调且未到限", () => {
+  it("默认：共享 pane-split-handle 类 + 居中中性细线，data 状态为可调且未到限", () => {
     render(
       <BoardSplitHandle width={400} min={320} max={520} onWidthChange={noop} containerRef={ref} />
     );
@@ -636,18 +650,24 @@ describe("UI-2 甲右缘抓手视觉状态", () => {
     expect(handle.getAttribute("data-at-min")).toBe("false");
     expect(handle.getAttribute("data-at-max")).toBe("false");
     expect(handle.hasAttribute("aria-disabled")).toBe(false);
-    // 常驻抓手 + 焦点 + 到限 + 无调节四组样式
-    expect(CSS_RULES).toContain(".board-split-handle::after");
-    expect(CSS_RULES).toContain(".board-split-handle:focus-visible");
-    expect(CSS_RULES).toContain('.board-split-handle[data-at-min="true"]::after');
-    expect(CSS_RULES).toContain('.board-split-handle[data-at-max="true"]::after');
-    expect(CSS_RULES).toContain('.board-split-handle[data-range="none"]::after');
-    // 抓手不改布局占位（仍是 w-2）与命中区（粗指针 ::before）
-    expect(handle.className).toContain("w-2");
+    // 共享中性细线 + 焦点 + 无调节三组样式存在；旧蓝抓手/到限蓝横杠规则不存在
+    expect(CSS_RULES).toContain(".pane-split-handle::after");
+    expect(CSS_RULES).toContain(".pane-split-handle:focus-visible");
+    expect(CSS_RULES).toContain('.pane-split-handle[data-range="none"]');
+    expect(CSS_RULES).toContain(".pane-split-handle:hover::after");
+    expect(CSS_RULES).toContain("background: var(--mut)");
+    expect(CSS_RULES).not.toContain(".board-split-handle");
+    expect(CSS_RULES).not.toContain('[data-at-min="true"]::after');
+    expect(CSS_RULES).not.toContain('[data-at-max="true"]::after');
+    // 分隔条不改布局占位（w-1.5 = 0.375rem，与内部分隔条同宽），命中区由粗指针 ::before 扩展
+    expect(handle.className).toContain("pane-split-handle");
+    expect(handle.className).toContain("w-1.5");
+    expect(handle.className).not.toContain("w-2");
+    expect(handle.className).not.toContain("bg-[var(--stroke)]");
     expect(CSS_RULES).toContain("inset-inline: -1.25rem");
   });
 
-  it("单向到限：data-at-min/max 分别标记，聚焦与到限不是同一信号", () => {
+  it("单向到限：data-at-min/max 仍作为行为钩子分别标记，聚焦与到限不是同一信号", () => {
     const first = render(
       <BoardSplitHandle width={320} min={320} max={520} onWidthChange={noop} containerRef={ref} />
     );
@@ -672,8 +692,9 @@ describe("UI-2 甲右缘抓手视觉状态", () => {
     const handle = screen.getByTestId("board-split-handle");
     expect(handle.getAttribute("data-range")).toBe("none");
     expect(handle.getAttribute("aria-disabled")).toBe("true");
-    // 无调节用虚线短条 + default 光标，不与「到限的强调色抓手」共用样式
-    expect(CSS_RULES).toContain('.board-split-handle[data-range="none"] {\n  cursor: default;');
+    // 无调节用淡虚线短条 + default 光标；到限态不再有独立强调色横杠
+    expect(CSS_RULES).toContain('.pane-split-handle[data-range="none"] {\n  cursor: default;');
+    expect(CSS_RULES).toContain("border-inline: 1px dashed var(--mut)");
   });
 });
 
@@ -997,7 +1018,7 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     });
   }
 
-  it("实际最小宽边界：870 进入双栏档 / 869 回落单栏档，1198 进入三栏档", async () => {
+  it("实际最小宽边界：870 进入双栏档 / 869 回落单栏档，1196 进入三栏档", async () => {
     setViewportWidth(1400);
     render(<App />);
     expect(await screen.findByText("proj-ui2")).toBeTruthy();
@@ -1012,14 +1033,14 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("1");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("b");
 
-    triggerGridWidth(1197);
+    triggerGridWidth(1195);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
-    triggerGridWidth(1198);
+    triggerGridWidth(1196);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
   });
 
-  it("1100 CSS px + 界面 90%：abc 最小宽 1078.2 可入场；125% 仅临时降乙丙，恢复后保留手选与栏宽", async () => {
+  it("1100 CSS px + 界面 90%：abc 最小宽 1076.4 可入场；125% 仅临时降乙丙，恢复后保留手选与栏宽", async () => {
     setViewportWidth(1100);
     act(setUi90ForTest);
     render(<App />);
@@ -1029,7 +1050,7 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     triggerGridWidth(1100);
 
-    expect(layoutMinWidth("abc", workspacePaneMetrics(14.4))).toBe(1078.2);
+    expect(layoutMinWidth("abc", workspacePaneMetrics(14.4))).toBe(1076.4);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout-requested")).toBe("abc");
@@ -1076,7 +1097,7 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     triggerGridWidth(800);
 
-    expect(layoutMinWidth("ab", workspacePaneMetrics(14.4))).toBe(684);
+    expect(layoutMinWidth("ab", workspacePaneMetrics(14.4))).toBe(682.2);
     expect(layoutMinWidth("bc", workspacePaneMetrics(14.4))).toBe(783);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
@@ -1320,7 +1341,7 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
     expect(screen.getByTestId("message-area").getAttribute("data-font-scale")).toBe("1");
 
-    // 界面 125%：各栏最低宽 + 实际分隔条 1497.5 > 1440 → 同档内自动降为乙丙
+    // 界面 125%：各栏最低宽 + 实际分隔条 1495 > 1440 → 同档内自动降为乙丙
     act(() => {
       document.documentElement.style.fontSize = "20px";
       updateRemotePreferences({ uiScale: 125 });
@@ -1524,7 +1545,7 @@ describe("UI-2 App 集成：手机宽度降档与甲栏分隔条", () => {
     openSession();
     expect(await screen.findByTestId("session-detail")).toBeTruthy();
     await applyUi125();
-    triggerGridWidth(1087.5 + 10 + 400);
+    triggerGridWidth(1087.5 + 7.5 + 400);
     await waitFor(() =>
       expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc")
     );

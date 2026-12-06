@@ -11,8 +11,9 @@
 // - 内部分隔条拖动不改外层档位：宽度变化只回写 boardWidth，档位仍由 App 的
 //   容器宽度测量决定。
 //
-// 命中区：可见/布局占位仍是 8px（0.5rem）；粗指针（触屏）用 ::before 向两侧扩展
-// 命中区，不改网格列宽。见 mobile.css 的 `.board-split-handle::before`。
+// 命中区：可见/布局占位是 6px（0.375rem，w-1.5，与乙丙内部分隔条一致）；粗指针
+// （触屏）用 ::before 向两侧扩展命中区，不改网格列宽。见 mobile.css 的
+// `.pane-split-handle` 共享规则（A3：两根分隔条统一样式）。
 import { useCallback, useEffect, useRef } from "react";
 import i18n from "@/i18n";
 import { BOARD_PANE_KEY_STEP } from "./workspace-layout";
@@ -122,7 +123,7 @@ export default function BoardSplitHandle({
       onPointerDown={onPointerDown}
       onKeyDown={onKeyDown}
       style={{ touchAction: "none" }}
-      className="board-split-handle w-2 shrink-0 cursor-col-resize border-0 bg-[var(--stroke)] hover:bg-[var(--btnp)] dark:hover:bg-[var(--btnp)]/60"
+      className="pane-split-handle w-1.5 shrink-0 cursor-col-resize"
     />
   );
 }

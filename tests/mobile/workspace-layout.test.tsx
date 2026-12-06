@@ -44,12 +44,12 @@ function option(layout: WorkspaceLayout, options: LayoutOption[]): LayoutOption 
 
 describe("defaultBoardPaneWidth：扣除分隔条后均分并守既有限幅", () => {
   it("甲乙与甲乙丙在可用空间中取最接近均分的甲宽", () => {
-    expect(defaultBoardPaneWidth("ab", 1000)).toBe(496);
-    expect(defaultBoardPaneWidth("abc", 1400)).toBeCloseTo((1400 - 8 - 6) / 3, 5);
+    expect(defaultBoardPaneWidth("ab", 1000)).toBe(497);
+    expect(defaultBoardPaneWidth("abc", 1400)).toBeCloseTo((1400 - 6 - 6) / 3, 5);
   });
 
   it("空间不足先守最低宽，既有甲栏上限仍生效", () => {
-    expect(defaultBoardPaneWidth("ab", 880)).toBe(436);
+    expect(defaultBoardPaneWidth("ab", 880)).toBe(437);
     expect(defaultBoardPaneWidth("abc", 2400)).toBe(560);
   });
 });
@@ -75,10 +75,10 @@ describe("resolveWidthTier：880 / 1200 两侧临界值", () => {
     const scaled = workspacePaneMetrics(14.4);
     expect(resolveWidthTier(1100, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(3);
     expect(resolveWidthTier(800, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(2);
-    // 甲乙在 684 起可手选，但自动双栏档仍须容纳读文件时的乙丙（783）。
+    // 甲乙在 682.2 起可手选，但自动双栏档仍须容纳读文件时的乙丙（783）。
     expect(resolveWidthTier(700, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(1);
-    expect(resolveWidthTier(1078.2, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(3);
-    expect(resolveWidthTier(1078.19, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(2);
+    expect(resolveWidthTier(1076.4, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(3);
+    expect(resolveWidthTier(1076.39, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(2);
     expect(resolveWidthTier(782.99, DEFAULT_LAYOUT_THRESHOLDS, scaled)).toBe(1);
   });
 });
@@ -634,7 +634,7 @@ describe("App 工作区外壳：独立看板布局弹层键盘退出", () => {
 });
 
 describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () => {
-  it("手动甲乙后按 contentRect 与实际最小宽即时接管：1197→乙丙、1198→甲乙丙、870→乙丙、869→乙", async () => {
+  it("手动甲乙后按 contentRect 与实际最小宽即时接管：1195→乙丙、1196→甲乙丙、870→乙丙、869→乙", async () => {
     ControlledResizeObserver.instances = [];
     vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
     setViewportWidth(1440);
@@ -649,12 +649,12 @@ describe("App 工作区外壳：ResizeObserver 实测宽度与跨档边界", () 
     chooseLayout("ab");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("ab");
 
-    // 1197 = 双栏档：跨档接管为乙丙（不等 rAF / 旧 clientWidth）
-    triggerObservedWidth(1197);
+    // 1195 = 双栏档：跨档接管为乙丙（不等 rAF / 旧 clientWidth）
+    triggerObservedWidth(1195);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("2");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("bc");
-    // 1198 恰好容纳三栏：重新跨档 → 新档默认甲乙丙
-    triggerObservedWidth(1198);
+    // 1196 恰好容纳三栏：重新跨档 → 新档默认甲乙丙
+    triggerObservedWidth(1196);
     expect(screen.getByTestId("workspace-grid").getAttribute("data-tier")).toBe("3");
     expect(screen.getByTestId("workspace-grid").getAttribute("data-layout")).toBe("abc");
     // 870 恰好容纳乙丙；869 进入单栏档 → 乙
