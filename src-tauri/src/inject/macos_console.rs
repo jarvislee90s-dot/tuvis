@@ -51,8 +51,10 @@
 //!    对引用返回对象描述，位置下标两次求值之间存在重排窗口）。
 //!    iTerm2 未命中（空输出 / `not found`）才尝试 Terminal.app；任一通道
 //!    `Err`（权限 / 超时 / 非零 / 超界）→ Fatal → 整体 `None`，不换通道重试。
-//!    脚本内 `try` **只吞「对象不存在/找不到 tty」的 -1728/-1719**（无匹配），
-//!    其它错误重抛、`contents` 读取在 try 之外——真实读取失败不得被吞成 miss。
+//!    脚本内**匹配查询不包 `try`**（`set hits to (… whose tty is …)` 抛错 →
+//!    osascript 非零 → Fatal/None，绝不当作 no-match 回退）；no-match 只由
+//!    `count of hits == 0` 判定；`contents` 读取包在只做重抛的 handler 里，
+//!    读取失败原样 `error errMsg number errNum` 传播。
 //!
 //! # 目标复核（pid 入口）
 //!
@@ -683,26 +685,26 @@ fn parse_screen_output(stdout: &str) -> Option<Vec<String>> {
     }
 }
 
-/// iTerm2 读取脚本：**单表达式对象绑定**——`contents of (first session of t
-/// whose tty is "<tty>")`：`whose` 过滤与 `contents` 读取作用在同一个对象
-/// specifier 上，不存在「先按位置匹配 tty、再按位置读 contents」的重排窗口。
+/// iTerm2 读取脚本：先取 **hits 列表**（`sessions of t whose tty is "<tty>"`），
+/// `count of hits > 0` 才读取 `contents of (first session of t whose tty is
+/// "<tty>")`；全部窗口/tab 无命中才返回 `"not found"`。
 ///
-/// **错误分诊**（Task 9 B3 复审 round 5）：`try` 只在**探测匹配数**这一步，
-/// 且只吞「对象不存在/找不到 tty」的 AppleScript 错误码（-1728 / -1719）；
-/// 其它错误一律 `error errMsg number errNum` 重新抛出 → osascript 非零 →
-/// runner `Err` → `Fatal`/`None`。**`contents` 读取在 try 之外**，其失败不会被
-/// 吞成 `not found`（真实读取错误必须传播，不得让编排继续试 Terminal.app）。
-/// 无匹配走 `matched=false`，最终返回明确的 `"not found"`。
+/// **错误分诊**（Task 9 B3 复审 round 5/6）：
+/// - **匹配查询不包 `try`**：`set hits to (…)` 本身抛错（对象解析失败/非法索引
+///   等）→ osascript 非零 → runner `Err` → `Fatal`/`None`，**不得**当成 no-match
+///   或回退 Terminal.app；`-1719/-1728` 也不再被特判吞掉。
+/// - 只有查询**成功**且 `count of hits == 0` 才是 no-match（继续下一窗口/tab）。
+/// - **`contents` 读取包在只做重抛的 handler 里**：`on error errMsg number
+///   errNum → error errMsg number errNum`——任何读取失败原样重抛 → osascript
+///   非零 → Fatal，绝不吞成 `not found`。
 ///
-/// **为什么不用变量中转/位置下标**（2026-12-06 实机取证，Terminal.app 同一
-/// AppleScript 语义）：
-/// - `contents` 是 AppleScript 的「对象自身」运算符；`repeat with t in …` 的
-///   循环变量或 `set targetTab to t` 存的是引用，`contents of t/targetTab`
-///   返回**对象描述**（22 字节，如 `tab 1 of window id 134`），不是屏幕文本；
-/// - 位置下标分别读 `tty of (tab i of w)` 与 `contents of (tab i of w)` 会在
-///   两次求值之间暴露 tab 重排窗口（可能把别的 tab 内容当目标）；
-/// - `contents of (first session of t whose tty is …)` 一次性解析「该 tab 下
-///   tty 匹配的 session」并读其 contents，tty 与 contents 绑定同一对象。
+/// **为什么 contents 用 `(first session of t whose tty is …)` 而不是
+/// `item 1 of hits`**（2026-12-06 Terminal.app 实机取证）：`contents` 是
+/// AppleScript 的「对象自身」运算符，`contents of item 1 of hits` / 变量中转
+/// 会返回**对象描述**（22 字节）而非屏幕文本；直接 `whose` 对象 specifier
+/// （`contents of (first … whose tty is …)`）才读到 1724 字节真实屏幕文本。
+/// hits 列表只用于 no-match 判定；contents 行仍按 tty 身份解析（非位置下标），
+/// 多窗口/多 tab 重排不会把 tty 匹配与内容读取拆开。
 ///
 /// **不含 `System Events` 探测**——宿主是否在跑由调用方 `pgrep -x` 在 Apple
 /// Events 之外判定，脚本只对已确认在跑的应用发事件，不额外触发授权弹窗、也
@@ -712,18 +714,13 @@ fn iterm_screen_script(tty: &str) -> String {
         r#"tell application "iTerm2"
     repeat with w in windows
         repeat with t in tabs of w
-            set matched to false
-            try
-                set matched to (count of (sessions of t whose tty is "{tty}")) > 0
-            on error errMsg number errNum
-                if errNum is -1728 or errNum is -1719 then
-                    set matched to false
-                else
+            set hits to (sessions of t whose tty is "{tty}")
+            if (count of hits) > 0 then
+                try
+                    return contents of (first session of t whose tty is "{tty}")
+                on error errMsg number errNum
                     error errMsg number errNum
-                end if
-            end try
-            if matched then
-                return contents of (first session of t whose tty is "{tty}")
+                end try
             end if
         end repeat
     end repeat
@@ -733,28 +730,24 @@ return "not found""#,
     )
 }
 
-/// Terminal.app 读取脚本：`contents of (first tab of w whose tty is "<tty>")`
-/// ——`whose` 过滤与 `contents` 读取是**同一个对象 specifier 求值**，多窗口 /
-/// 多 tab 重排也不会把 tty 匹配到的对象与读取到的 contents 拆开（理由与实机
-/// 取证见 [`iterm_screen_script`] 文档）。错误分诊同 iTerm2：`try` 只包匹配数
-/// 探测且只吞 -1728/-1719（无匹配），其它错误重抛；**`contents` 读取在 try
-/// 之外**，读取失败必须传播为 Fatal/None。同样不含 `System Events`。
+/// Terminal.app 读取脚本：`set hits to (tabs of w whose tty is "<tty>")` 判
+/// no-match（查询不包 `try`，查询错误直接让 osascript 非零 → Fatal）；命中才读
+/// `contents of (first tab of w whose tty is "<tty>")`（**同一 tty 身份对象
+/// specifier**，不用 `item 1 of hits`——理由与实机取证见
+/// [`iterm_screen_script`] 文档）。`contents` 读取包在只做重抛的 handler 里：
+/// 读取失败原样 `error errMsg number errNum` → osascript 非零 → Fatal。同样
+/// 不含 `System Events`。
 fn terminal_screen_script(tty: &str) -> String {
     format!(
         r#"tell application "Terminal"
     repeat with w in windows
-        set matched to false
-        try
-            set matched to (count of (tabs of w whose tty is "{tty}")) > 0
-        on error errMsg number errNum
-            if errNum is -1728 or errNum is -1719 then
-                set matched to false
-            else
+        set hits to (tabs of w whose tty is "{tty}")
+        if (count of hits) > 0 then
+            try
+                return contents of (first tab of w whose tty is "{tty}")
+            on error errMsg number errNum
                 error errMsg number errNum
-            end if
-        end try
-        if matched then
-            return contents of (first tab of w whose tty is "{tty}")
+            end try
         end if
     end repeat
 end tell
@@ -1126,50 +1119,77 @@ mod tests {
     }
 
     #[test]
-    fn applescript_try_swallows_only_no_match_codes_and_never_contents_errors() {
-        // **错误分诊回归锁**（Task 9 B3 复审 round 5）：try 只包「匹配数探测」且
-        // 只吞 -1728/-1719（无匹配）；其它错误 `error errMsg number errNum` 重抛；
-        // `contents` 读取必须在 try 之外（读取失败不得被吞成 not found）。
+    fn applescript_query_is_unwrapped_and_contents_errors_are_rethrown() {
+        // **错误分诊回归锁（Task 9 B3 复审 round 6）**：
+        // - 匹配查询 `set hits to (… whose tty is …)` **不包 try**（查询本身
+        //   抛错 → osascript 非零 → Fatal，不得当 no-match 回退 Terminal）；
+        // - no-match 只由 `count of hits` 判定；
+        // - `contents` 读取包在只做重抛的 handler 里：存在**独立整行**的
+        //   `error errMsg number errNum`（不是 `on error ...` 子串误命中），
+        //   且不存在 -1728/-1719 特判。
         for script in [
             iterm_screen_script("/dev/ttys003"),
             terminal_screen_script("/dev/ttys003"),
         ] {
-            assert!(script.contains("on error errMsg number errNum"), "{script}");
-            assert!(
-                script.contains("if errNum is -1728 or errNum is -1719 then"),
-                "{script}"
-            );
-            assert!(script.contains("error errMsg number errNum"), "{script}");
-            assert!(script.contains(r#"return "not found""#), "{script}");
-            // contents 读取在 `end try` 之后（不在 try 体内）。
             let lines: Vec<&str> = script.lines().collect();
-            let end_try = lines
+            let hits_idx = lines
                 .iter()
-                .position(|l| l.trim() == "end try")
-                .expect("脚本必须有 end try");
-            let contents = lines
+                .position(|l| l.trim_start().starts_with("set hits to ("))
+                .expect("脚本必须有 hits 查询");
+            // 查询前最近的非空行不得是 try（查询不包 try）。
+            let prev_nonempty = lines[..hits_idx]
                 .iter()
-                .position(|l| l.contains("return contents of (first"))
-                .expect("脚本必须有 contents 读取");
-            assert!(
-                contents > end_try,
-                "contents 读取必须在 try 之外（读取失败不得被吞）：{script}"
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .expect("hits 前必须有上下文");
+            assert_ne!(prev_nonempty.trim(), "try", "匹配查询不得包 try：{script}");
+            // try 只允许出现一次（contents 读取），且位于查询之后。
+            let try_idxs: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.trim() == "try")
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                try_idxs.len(),
+                1,
+                "只允许 contents 读取有一层 try：{script}"
             );
+            assert!(try_idxs[0] > hits_idx, "{script}");
+            // 独立的整行重抛（不是 contains("error errMsg...") 的子串误命中）。
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|l| l.trim() == "error errMsg number errNum")
+                    .count(),
+                1,
+                "必须有一行独立重抛语句：{script}"
+            );
+            assert!(script.contains("on error errMsg number errNum"), "{script}");
+            assert!(!script.contains("-1728"), "{script}");
+            assert!(!script.contains("-1719"), "{script}");
+            assert!(script.contains("if (count of hits) > 0 then"), "{script}");
+            assert!(script.contains(r#"return "not found""#), "{script}");
         }
     }
 
     #[test]
     fn channel_read_error_is_fatal_and_never_tries_next_host() {
-        // FakeRunner 返回非 not-found 的通道错误（如 contents 读取失败/非零退出）
-        // → 上层必须 None，且不得再试 Terminal.app（错误必须传播，不得当 miss）。
-        let runner = FakeRunner::err(
-            "COMMAND_NONZERO: osascript: execution error: iTerm2 got an error: \
-             can't get contents (-1700)",
-        );
-        assert_eq!(read_screen_with_runner(&runner, "/dev/ttys003", &[]), None);
-        let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 1, "Fatal 后不得再试 Terminal.app");
-        assert!(calls[0].1.join(" ").contains("iTerm"), "{:?}", calls[0]);
+        // FakeRunner 返回非 not-found 的通道错误（匹配查询失败 / contents 读取
+        // 失败 / 非零退出）→ 上层必须 None，且不得再试 Terminal.app（错误必须
+        // 传播，不得当 miss）。
+        for error in [
+            "execution error: iTerm2 got an error: can't get sessions (-1728)",
+            "execution error: iTerm2 got an error: can't get contents (-1700)",
+        ] {
+            let runner = FakeRunner::new(vec![Err(format!(
+                "COMMAND_NONZERO: osascript: {error}"
+            ))]);
+            assert_eq!(read_screen_with_runner(&runner, "/dev/ttys003", &[]), None);
+            let calls = runner.calls.borrow();
+            assert_eq!(calls.len(), 1, "Fatal 后不得再试 Terminal.app（{error}）");
+            assert!(calls[0].1.join(" ").contains("iTerm"), "{:?}", calls[0]);
+        }
     }
 
     #[test]
