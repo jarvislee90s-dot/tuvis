@@ -1779,7 +1779,9 @@ export async function queueRetract(
  *  旧分支（非 Waiting / 无映射 / 未命中）不给该键 → optional */
 export interface ApproveOptionsView {
   available: boolean;
-  options: { id: string; label: string }[];
+  /** 缺省兼容旧后端；false 表示可查看但不能远程审批。 */
+  writeSupported?: boolean;
+  options: { id: string; label: string; selectable?: boolean }[];
   verifiedWith: string;
   currentVersion: string | null;
   drift: boolean;
@@ -2171,6 +2173,12 @@ export type QuestionAnswerResult =
  *  `ModeBar` 的 409 分诊。此前只抽出了常量 `APP_FORM_PENDING_FALLBACK`（已随 M5 键化
  *  退役），而「取后端 `reason`、缺省兜底」这段**选择逻辑**仍被逐字抄了三份——正是抽
  *  常量要防的那种漂移（常量单点了、逻辑还在漂）。调用方**勿再另写三元表达式**。 */
+export function macosReadOnlyCopy(e: ApiError): string {
+  return typeof e.data?.reason === "string"
+    ? e.data.reason
+    : i18n.t("mobile.errors.macosInteractionReadOnly");
+}
+
 export function appFormPendingCopy(e: ApiError): string {
   return typeof e.data?.reason === "string"
     ? e.data.reason
@@ -2220,6 +2228,7 @@ export function questionAnswerErrorCopy(e: ApiError): string {
  *  「该工具暂不支持审批应答，请用普通发送」——严格优于原来的无意义串。 */
 export function approveErrorCopy(e: ApiError): string {
   const code = typeof e.data?.error === "string" ? e.data.error : null;
+  if (code === "macos_interaction_read_only") return macosReadOnlyCopy(e);
   if (code === "not_waiting") return i18n.t("mobile.approve.notWaiting");
   if (code === "no_mapping") return i18n.t("mobile.approve.noMapping");
   if (code === "no_session") return i18n.t("mobile.approve.noSession");
@@ -2345,6 +2354,8 @@ export interface SessionModeView {
   currentLabel: string | null;
   readback: boolean;
   switchKind: "shiftTab" | "slashCommand" | "unsupported";
+  /** 缺省兼容旧后端；false 表示仅显示当前档位。 */
+  writeSupported?: boolean;
   /** E3④：终端问答待决（消息尾部形态）——切档注入含回车会被问答框误消费
    *  （codex 交默认答案 / kimi 误选推进待决态）→ 前端置灰按钮 + 原因文案。
    *  旧后端无此字段（undefined = 未知，不置灰——与「无法判定放行」同一取向）。 */

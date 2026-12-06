@@ -32,6 +32,7 @@ import { getAgentLabel } from "@/lib/agentBadge";
 import {
   ApiError,
   appFormPendingCopy,
+  macosReadOnlyCopy,
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
@@ -241,6 +242,25 @@ export function projectTerminalModeOptions(
 ): SessionOption[] {
   if (view === null || view.switchKind === "unsupported" || view.structure === "none") return [];
   const groups = modeGroups(view);
+  if (view.writeSupported === false) {
+    return groups.map((group) => ({
+      key: group.id,
+      label: group.label,
+      current:
+        group.currentLabel ??
+        group.tiers.find((tier) => tier.mode === group.current)?.label ??
+        null,
+      availability: "readOnly" as const,
+      choices: [],
+      source: group.currentSource,
+      control: group.step
+        ? ("step" as const)
+        : group.layout === "toggle"
+          ? ("toggle" as const)
+          : ("select" as const),
+      reason: context.readOnlyReason ?? i18n.t("mobile.errors.macosInteractionReadOnly"),
+    }));
+  }
   const questionPending = context.questionPending ?? view.questionPending === true;
   const blockedReason =
     context.blockedReason ??
@@ -2538,6 +2558,7 @@ export function explicitZeroWriteCode(code: string | null | undefined): boolean 
     code === "blocked_by_dialog" ||
     code === "blocked_by_question" ||
     code === "app_form_pending" ||
+    code === "macos_interaction_read_only" ||
     code === "host_changed" ||
     code === "tool_mismatch" ||
     code === "target_changed" ||
@@ -2582,6 +2603,9 @@ function terminalModeErrorText(error: unknown): string {
     }
     if (error.status === 409 && error.data?.error === "app_form_pending") {
       return appFormPendingCopy(error);
+    }
+    if (error.status === 409 && error.data?.error === "macos_interaction_read_only") {
+      return macosReadOnlyCopy(error);
     }
     if (explicitZeroWriteCode(error.data?.error as string | undefined)) {
       // 身份/目标在注入前被拒：明确零写，不显示「结果未知」。

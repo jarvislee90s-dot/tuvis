@@ -319,6 +319,15 @@ async function flush() {
 }
 
 describe("SessionOptions：字段投影与可用性", () => {
+  it("只读模式字段保留当前值并禁止写入", () => {
+    const result = projectTerminalModeOptions({
+      ...codexView(),
+      writeSupported: false,
+    } as SessionModeView);
+    expect(result.length).toBeGreaterThan(0);
+    expect(result.every((item) => item.availability === "readOnly")).toBe(true);
+    expect(result[0].current).toBe("计划");
+  });
   it("Codex 模式与权限是两条独立字段，各自带当前值与选择集", () => {
     const options = projectTerminalModeOptions(codexView());
     expect(options.map((item) => item.key)).toEqual(["mode", "permission"]);
@@ -1660,6 +1669,11 @@ describe("SessionOptions：终端适配器", () => {
     expect(
       classifyTerminalModeWriteError(
         new ApiError(409, "blocked", { error: "blocked_by_dialog", reason: "终端有待决对话框" })
+      )
+    ).toBe("failed");
+    expect(
+      classifyTerminalModeWriteError(
+        new ApiError(409, "held", { error: "macos_interaction_read_only" })
       )
     ).toBe("failed");
     expect(classifyTerminalModeWriteError(new TypeError("unexpected"))).toBe("unknown");

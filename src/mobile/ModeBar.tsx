@@ -12,6 +12,7 @@ import { toneTokens } from "./InteractiveCard";
 import {
   ApiError,
   appFormPendingCopy,
+  macosReadOnlyCopy,
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
@@ -382,6 +383,8 @@ export default function ModeBar({
                 ? e.data.reason
                 : i18n.t("mobile.mode.blockedByQuestion")
             );
+          } else if (e.status === 409 && e.data?.error === "macos_interaction_read_only") {
+            reportError(macosReadOnlyCopy(e));
           } else if (e.status === 409 && e.data?.error === "app_form_pending") {
             // Task 15 止血门（2026-10-12）：codex APP 会话的模式/权限写动作走协议
             // 通道（开发中）——后端在屏读与注入之前整条拒绝。取值逻辑走单点
@@ -440,6 +443,32 @@ export default function ModeBar({
   // 走统一 token**（InteractiveCard 的 mode 档）——四套界面同一套设计语言
   const t = toneTokens("mode");
   const groups = modeGroups(view);
+  if (view.writeSupported === false) {
+    return (
+      <div
+        data-testid="mode-bar"
+        data-mode={view.current ?? "unknown"}
+        className={`flex flex-wrap items-center gap-2 px-2 py-1 ${t.box}`}
+      >
+        {groups.map((group) => (
+          <span
+            key={group.id}
+            data-testid={`mode-current-${group.id}`}
+            className="text-xs font-semibold text-[var(--tx)]"
+          >
+            {groups.length > 1 ? `${group.label}: ` : ""}
+            {group.currentLabel ?? i18n.t("mobile.mode.unknown")}
+          </span>
+        ))}
+        <span
+          data-testid="mode-readonly-hint"
+          className="text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.errors.macosInteractionReadOnly")}
+        </span>
+      </div>
+    );
+  }
   // E3④ 待决置灰：终端问答待决时切档注入（含回车）会被问答框误消费
   // （codex 交默认答案 / kimi 误选推进待决态）→ 全部按钮禁用 + 原因文案。
   // undefined（旧后端）= 未知，不置灰（与后端「无法判定放行」同一取向）

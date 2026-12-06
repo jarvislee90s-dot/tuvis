@@ -184,6 +184,26 @@ async function flushAsync() {
 }
 
 describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
+  it("旧快照触发只读拒绝时展示后端原因", async () => {
+    installFetch();
+    routes.mode = opencodeSingleAxis();
+    routes.switchStatus = 409;
+    routes.switchBody = { error: "macos_interaction_read_only", reason: "请在终端人工核对" };
+    render(<ModeBar session={{ id: "sess-old" }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-next-mode"));
+    expect((await screen.findByTestId("mode-error")).textContent).toContain("请在终端人工核对");
+  });
+  it("只读模式保留当前档但不发切档请求", async () => {
+    installFetch();
+    routes.mode = { ...opencodeSingleAxis(), writeSupported: false } as SessionModeView;
+    render(<ModeBar session={{ id: "sess-readonly" }} />);
+    expect((await screen.findByTestId("mode-readonly-hint")).textContent).toBeTruthy();
+    expect(screen.getByTestId("mode-current-mode").textContent).toContain("默认");
+    expect(screen.queryByTestId("mode-switch-next-mode")).toBeNull();
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/switch"))
+    ).toHaveLength(0);
+  });
   it("显示当前档（opencode 屏读回显成功）：档名可见 + 切换模式按钮", async () => {
     installFetch();
     render(<ModeBar session={{ id: "s1" }} />);

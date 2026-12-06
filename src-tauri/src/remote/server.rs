@@ -6132,6 +6132,43 @@ mod tests {
         })
     }
 
+    macro_rules! assert_r12_mode_held_on_macos {
+        () => {
+            if cfg!(target_os = "macos") {
+                assert_r12_macos_held(
+                    "/m/api/v1/session-mode/switch",
+                    r#"{"sessionId":"sess_a","target":"plan"}"#,
+                )
+                .await;
+                return;
+            }
+        };
+    }
+    macro_rules! assert_r12_menu_held_on_macos {
+        () => {
+            if cfg!(target_os = "macos") {
+                assert_r12_macos_held(
+                    "/m/api/v1/session-mode/menu",
+                    r#"{"sessionId":"sess_a","action":"pick","number":1}"#,
+                )
+                .await;
+                return;
+            }
+        };
+    }
+    macro_rules! assert_r12_approve_held_on_macos {
+        () => {
+            if cfg!(target_os = "macos") {
+                assert_r12_macos_held(
+                    "/m/api/v1/session-approve",
+                    r#"{"sessionId":"sess_a","optionId":"approve"}"#,
+                )
+                .await;
+                return;
+            }
+        };
+    }
+
     fn approve_state(
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         sess_a_last: Option<&str>,
@@ -10175,7 +10212,8 @@ mod tests {
             .await
             .unwrap();
         if cfg!(target_os = "macos") {
-            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
             assert!(fake.recorded_keys().is_empty());
             return;
         }
@@ -10221,7 +10259,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(denied.status(), 404);
+        assert_eq!(denied.status(), 409);
+        assert!(body_string(denied).await.contains("\"status\":\"held\""));
         assert!(no_screen_fake.recorded_keys().is_empty());
         let list_fake = FakeInjector::ok();
         let mut list_state = approve_state(list_fake.clone(), Some(APPROVE_HIT_MSG));
@@ -10252,14 +10291,18 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(list_denied.status(), 404);
+        assert_eq!(list_denied.status(), 409);
+        assert!(body_string(list_denied)
+            .await
+            .contains("\"status\":\"held\""));
         assert!(list_fake.recorded_keys().is_empty());
         for outcome in ["unavailable", "empty", "partial", "hint", "gone", "present"] {
             let fake = FakeInjector::ok();
             let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
-            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_reads = reads.clone();
             Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
-                let call = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let call = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let dialog = || {
                     vec![
                         "Would you like to proceed?".into(),
@@ -10290,31 +10333,20 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            assert_eq!(response.status(), 409, "{outcome}");
             let body: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(body["status"], "held", "{outcome}");
+            assert!(fake.recorded_keys().is_empty(), "{outcome}");
             assert_eq!(
-                body["status"],
-                if outcome == "gone" {
-                    "key_sent"
-                } else {
-                    "failed"
-                },
-                "{outcome}"
-            );
-            assert_eq!(
-                fake.recorded_keys(),
-                vec![(2810u32, "1".to_string())],
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
                 "{outcome}"
             );
             let audits = state
                 .store
                 .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-            let result = &audits.first().expect("审批动作必须有审计").result;
-            if outcome == "gone" {
-                assert_eq!(result, "ok");
-            } else {
-                assert!(result.starts_with("failed:"), "{outcome}: {result}");
-            }
+            assert!(audits.is_empty(), "没有投递不能记录成功：{outcome}");
         }
     }
 
@@ -10324,6 +10356,7 @@ mod tests {
     /// 本族（inject_state 侧 busy 测试已改用 sess_i，复检终修，立规见两夹具 doc）
     #[tokio::test]
     async fn approve_sends_key() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         persist_named_device(&state, "mm", "测试设备");
@@ -10339,7 +10372,8 @@ mod tests {
             .await
             .unwrap();
         if cfg!(target_os = "macos") {
-            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
             assert!(fake.recorded_keys().is_empty());
             return;
         }
@@ -10376,6 +10410,7 @@ mod tests {
     /// 与 approve_sends_key（sess_a，契约指定）错开，防并行测试互抢守卫（Task 6 夹具同规）
     #[tokio::test]
     async fn approve_reject_audits_reject() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         persist_named_device(&state, "mm", "测试设备");
@@ -10391,7 +10426,8 @@ mod tests {
             .await
             .unwrap();
         if cfg!(target_os = "macos") {
-            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
             assert!(fake.recorded_keys().is_empty());
             return;
         }
@@ -10433,8 +10469,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert!(body_string(r).await.contains("no_mapping"));
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 404 }
+        );
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "macos_interaction_read_only"
+        } else {
+            "no_mapping"
+        }));
         // 非 Waiting（sess_t5m Processing）→ 409 not_waiting
         let r = app
             .clone()
@@ -10447,7 +10490,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 409);
-        assert!(body_string(r).await.contains("not_waiting"));
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "macos_interaction_read_only"
+        } else {
+            "not_waiting"
+        }));
         // 不存在会话 → 404 no_session
         let r = app
             .clone()
@@ -10459,8 +10506,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert!(body_string(r).await.contains("no_session"));
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 404 }
+        );
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "macos_interaction_read_only"
+        } else {
+            "no_session"
+        }));
         // 缺参（空 sessionId / 空 optionId）→ 400 bad_request
         for payload in [
             r#"{"sessionId":"","optionId":"approve"}"#,
@@ -10490,6 +10544,7 @@ mod tests {
     /// 全测试集唯一 id 立规）
     #[tokio::test]
     async fn approve_busy_inflight_returns_failed_without_key() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         if cfg!(target_os = "macos") {
@@ -10519,6 +10574,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -10546,6 +10607,7 @@ mod tests {
     /// （默认表 codex 映射 verified 0.154.0 非严格档，approve="y"）
     #[tokio::test]
     async fn approve_passes_family_spec_to_injector() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         if cfg!(target_os = "macos") {
@@ -10579,6 +10641,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -13269,6 +13337,79 @@ mod tests {
         );
     }
 
+    async fn assert_r12_macos_held(path: &str, body: &str) {
+        let fake = FakeInjector::ok();
+        let mut state = inject_state(fake.clone());
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let payload: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(payload["status"], "held");
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r12_macos_approval_get_is_structured_read_only() {
+        for visible in [true, false] {
+            let fake = FakeInjector::ok();
+            let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                visible.then(|| {
+                    vec![
+                        "SECRET_SCREEN_BODY".into(),
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ]
+                })
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state)
+                .oneshot(req(
+                    "GET",
+                    "/m/api/v1/session-approve-options?session_id=sess_a",
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let body = body_string(response).await;
+            assert!(!body.contains("SECRET_SCREEN_BODY"));
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["writeSupported"], false);
+            assert_eq!(value["dialog"], visible);
+            assert_eq!(
+                value["options"].as_array().unwrap().len(),
+                if visible { 2 } else { 0 }
+            );
+            assert!(value["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|option| option["selectable"] == false));
+            assert!(fake.recorded_keys().is_empty());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn r12_macos_approval_and_mode_writes_are_held_and_reads_remain() {
@@ -13313,6 +13454,10 @@ mod tests {
             (
                 "/m/api/v1/session-mode/menu",
                 r#"{"sessionId":"sess_aa","action":"open"}"#,
+            ),
+            (
+                "/m/api/v1/session-mode/menu",
+                r#"{"sessionId":"sess_aa","action":"pick","number":1}"#,
             ),
         ] {
             let response = app
@@ -13383,6 +13528,13 @@ mod tests {
             .unwrap();
         let mode: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(mode["current"], "plan", "模式回读应继续可用：{mode}");
+        assert_eq!(mode["writeSupported"], false);
+        assert!(mode["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["tiers"].as_array().unwrap())
+            .all(|tier| tier["selectable"] == false));
         assert!(mode_fake.recorded_keys().is_empty());
     }
 
@@ -14003,7 +14155,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 409);
-        assert!(body_string(r).await.contains("not_waiting"));
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "macos_interaction_read_only"
+        } else {
+            "not_waiting"
+        }));
         assert!(fake.recorded_keys().is_empty(), "审批键零出手");
         // 问答 GET：available=true（问答行为零回归）
         let r = app
@@ -14755,6 +14911,8 @@ mod tests {
     /// `approve_sends_key`（Waiting 会话）与 `dialog:<n>` 用例覆盖。
     #[tokio::test]
     async fn codex_plan_pending_opens_approve_post_gate() {
+        assert_r12_approve_held_on_macos!();
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = question_state_with_msgs(
             fake.clone(),
@@ -14845,6 +15003,8 @@ mod tests {
     /// 因为它的默认表**有** `approve="y"`，正是插桩实测命中的键）。
     #[tokio::test]
     async fn plan_pending_post_rejects_mapped_option_ids() {
+        assert_r12_approve_held_on_macos!();
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = question_state_with_msgs(
             fake.clone(),
@@ -14894,6 +15054,8 @@ mod tests {
     /// `approve="1"` 是 M8R 实证键位，POST 必须 200 key_sent 且注入 `1`。
     #[tokio::test]
     async fn waiting_state_post_still_delivers_mapped_keys() {
+        assert_r12_approve_held_on_macos!();
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = question_state_with_msgs(
             fake.clone(),
@@ -14966,6 +15128,7 @@ mod tests {
     /// 把断言收敛到「读没读」这一个自由度；需要「尾部有计划」的两例才给真页。
     #[tokio::test]
     async fn post_plan_pending_read_page_only_when_needed() {
+        assert_r12_approve_held_on_macos!();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc as StdArc;
 
@@ -15362,6 +15525,7 @@ mod tests {
     /// id（守卫 id 立规）。前端 AuditLogSection「action 原样小写展示」契约不受影响。
     #[tokio::test]
     async fn audit_action_vocab() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         // 定制映射 seed 进本测试自己的内存库（其他测试的 memory 库互不可见，零互染）
@@ -15389,7 +15553,8 @@ mod tests {
             .await
             .unwrap();
         if cfg!(target_os = "macos") {
-            assert_eq!(r.status(), 404, "无屏读时拒绝自定义映射键");
+            assert_eq!(r.status(), 409, "macOS 审批写必须 Held");
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
             assert!(fake.recorded_keys().is_empty());
             return;
         }
@@ -15473,8 +15638,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 404);
-        assert!(body_string(r).await.contains("no_mapping"));
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 404 }
+        );
+        assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
+            "macos_interaction_read_only"
+        } else {
+            "no_mapping"
+        }));
         assert!(fake.recorded_keys().is_empty(), "严格档不得有任何按键投递");
     }
 
@@ -17514,6 +17686,8 @@ mod tests {
     /// **零审计**（账只记真发生过的事）。
     #[tokio::test]
     async fn mode_switch_key_path_blocked_when_dialog_present() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let state = inject_state_with_dialog(
@@ -17565,6 +17739,8 @@ mod tests {
     /// 这条是「两路都在投递之前」的锁——若守卫被误挪到 Key 分支内，本用例即变红。
     #[tokio::test]
     async fn mode_switch_slash_path_blocked_when_dialog_present() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let state = inject_state_with_dialog(
@@ -17693,6 +17869,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_mode_guard_ignores_numbered_prose() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let probe = std::sync::Arc::new(|_: &str, _: u32| {
             Some(vec!["1. ordinary item".into(), "2. another item".into()])
@@ -17726,6 +17904,8 @@ mod tests {
     /// 必须各占唯一 id，否则并行跑会互相挤成「投递进行中」假红）。
     #[tokio::test]
     async fn mode_switch_proceeds_when_dialog_absent() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_guard_state(
             fake.clone(),
@@ -17770,6 +17950,8 @@ mod tests {
     /// `sess_t3d`（守卫 id 立规，同上）。
     #[tokio::test]
     async fn mode_switch_reports_dialog_checked_when_probe_answered() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         // 假体返回**空表**（构造上不可达——解析器下界 ≥2——但恰好用来表达「探针给出了
         // 答案（Some）且判不在场」这一格：blocks_control_injection(Some(&[])) == false）
@@ -18483,13 +18665,14 @@ mod tests {
         let mode_tiers = groups[0]["tiers"].as_array().unwrap();
         assert_eq!(mode_tiers[0]["mode"], "default");
         assert_eq!(mode_tiers[0]["label"], "操作");
-        assert_eq!(mode_tiers[0]["selectable"], true);
-        assert!(
-            mode_tiers[0]["reason"].is_null(),
-            "可选档不带 reason（如实回执的反面是不乱贴标签）"
-        );
+        assert_eq!(mode_tiers[0]["selectable"], !cfg!(target_os = "macos"));
+        if !cfg!(target_os = "macos") {
+            assert!(mode_tiers[0]["reason"].is_null(), "可选档不带 reason");
+        } else {
+            assert!(mode_tiers[0]["reason"].is_string());
+        }
         assert_eq!(mode_tiers[1]["mode"], "plan");
-        assert_eq!(mode_tiers[1]["selectable"], true);
+        assert_eq!(mode_tiers[1]["selectable"], !cfg!(target_os = "macos"));
         let perm_tiers = groups[1]["tiers"].as_array().unwrap();
         assert_eq!(
             perm_tiers.len(),
@@ -18687,6 +18870,8 @@ mod tests {
     /// verified 判定里摘出来（失败也写）→ 本测试先红。
     #[tokio::test]
     async fn session_mode_switch_failed_permission_does_not_write_memory() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -18802,7 +18987,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|t| t["selectable"] == true));
+            .all(|t| t["selectable"] == !cfg!(target_os = "macos")));
         assert!(perm["legacy"].as_array().unwrap().is_empty());
     }
 
@@ -18882,6 +19067,8 @@ mod tests {
     /// `..._no_screen_refuses_zero_delivery` 单独锁）。
     #[tokio::test]
     async fn session_mode_switch_codex_mode_group_sends_shift_tab() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         // 屏脚本（槽序 = 读序）：① lookup 的 before 快照（既有纪律）→ ② toggle
         // 内核的 read_pre → ③ 核验拍。pre 屏 = Default 态（底 3 行 = 模型行+快捷键
         // 行+composer，` · ` 缺席推断 Default；事件行在 composer 区之上——真实
@@ -18977,6 +19164,8 @@ mod tests {
     /// 还原动作（变异）：把前读闸删掉（读不到屏也盲发 shift+tab）→ 本测试先红。
     #[tokio::test]
     async fn session_mode_switch_codex_mode_group_no_screen_refuses_zero_delivery() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -19079,6 +19268,8 @@ mod tests {
     /// 状态栏翻 Default（` · ` 形态）→ verified（本测关注组推断与投递本身）。
     #[tokio::test]
     async fn session_mode_switch_infers_group_for_legacy_client() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         // 前读屏 = Plan 态（底 3 行窗内模型行尾带 Plan mode 短语）；核验拍 = 状态栏
         // 翻 Default（` · ` 形态、无模式字样 → 缺席推断）。槽序：① before 快照
@@ -19177,6 +19368,8 @@ mod tests {
     /// POST：**组里没有的档** → 409 no_mechanism（kimi 模式组没有只读档）
     #[tokio::test]
     async fn session_mode_switch_rejects_tier_outside_group() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -19210,6 +19403,8 @@ mod tests {
     /// 还原动作：删掉 `codex_plan_busy` 那道门 → 本断言先红（会变成投递 `/plan`）。
     #[tokio::test]
     async fn session_mode_switch_reports_codex_plan_busy() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -19361,6 +19556,8 @@ mod tests {
     /// 而漂移）。用真机屏幕原文（codex `Implement this plan?`）作在场假体。
     #[tokio::test]
     async fn session_mode_switch_menu_blocked_when_foreign_dialog_present() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let (state, sid) = mode_state_with_injector(
@@ -19415,6 +19612,8 @@ mod tests {
     /// → 本测试先红（`verified` 会是 false、hint 会是「与预期不符」）。
     #[tokio::test]
     async fn session_mode_switch_readback_polls_until_target_mode_appears() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -19480,6 +19679,8 @@ mod tests {
     /// 合并成同一句 hint → 本测试的 `assert_ne!` 与两处关键词断言先红。
     #[tokio::test]
     async fn session_mode_switch_readback_window_end_keeps_three_states_distinct() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -19569,6 +19770,8 @@ mod tests {
     /// 轮询换回「睡满窗再读一次」，读数次数会退化到 1（且本断言先红）。
     #[tokio::test]
     async fn session_mode_switch_readback_stops_at_first_hit_within_window() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -19637,6 +19840,8 @@ mod tests {
     /// 还原动作：把 kimi 第一段改回纯文本（不带回车）→ 本测试先红（keys 变空）。
     #[tokio::test]
     async fn session_mode_switch_kimi_permission_bypass_is_menu_two_stage_not_blind_confirm() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reads_for_probe = reads.clone();
@@ -25344,6 +25549,8 @@ mod tests {
     /// reason 引导 + **零注入**（门在屏读与注入之前——键序对 APP 是错误通道）
     #[tokio::test]
     async fn mode_switch_rejects_codex_app_form_with_409() {
+        assert_r12_mode_held_on_macos!();
+        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = codex_form_state(
             fake.clone(),
@@ -25377,6 +25584,8 @@ mod tests {
     /// `app_form_pending` + 零注入（门先于靶向守卫探测——APP 无屏可读）
     #[tokio::test]
     async fn mode_menu_rejects_codex_app_form_with_409() {
+        assert_r12_menu_held_on_macos!();
+        assert_r12_menu_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = codex_form_state(
             fake.clone(),
@@ -25472,6 +25681,7 @@ mod tests {
     /// （门若被挪到 dialog 解析之后，本断言立刻红）。
     #[tokio::test]
     async fn approve_rejects_codex_app_form_with_409() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = codex_form_state(
             fake.clone(),
@@ -25506,11 +25716,15 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), 409, "{tag}");
             let body = body_string(r).await;
-            assert!(
-                body.contains("\"error\":\"app_form_pending\""),
-                "{tag}: {body}"
-            );
-            assert!(body.contains("请在 APP 内操作"), "{tag}: {body}");
+            if cfg!(target_os = "macos") {
+                assert!(body.contains("\"status\":\"held\""), "{tag}: {body}");
+            } else {
+                assert!(
+                    body.contains("\"error\":\"app_form_pending\""),
+                    "{tag}: {body}"
+                );
+                assert!(body.contains("请在 APP 内操作"), "{tag}: {body}");
+            }
         }
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -25564,8 +25778,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "CLI 直通（切档）：既有 CLI 面照常服务");
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 200 }
+        );
         let body = body_string(r).await;
+        if cfg!(target_os = "macos") {
+            assert!(body.contains("\"status\":\"held\""));
+        }
         assert!(
             !body.contains("app_form_pending"),
             "CLI 直通（切档）：{body}"
@@ -25583,10 +25803,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             r.status(),
-            200,
-            "CLI 直通（菜单 open）：既有 CLI 面照常服务"
+            if cfg!(target_os = "macos") { 409 } else { 200 }
         );
         let body = body_string(r).await;
+        if cfg!(target_os = "macos") {
+            assert!(body.contains("\"status\":\"held\""));
+        }
         assert!(
             !body.contains("app_form_pending"),
             "CLI 直通（菜单 open）：{body}"
@@ -25612,12 +25834,19 @@ mod tests {
         // 「路还通」（别的校验码把 CLI 也一并拦下时，上面三条照样绿：负向断言只证
         // 「不是这道门」，不证「门后还有路」）。此处钉「FakeInjector 真被投递过至少
         // 一次」＝门外的投递路径确实通着（三入口各自的完整行为仍由各自用例管辖）。
-        assert!(
-            !fake.recorded_keys().is_empty() || !fake.recorded().is_empty(),
-            "CLI 形态真投递（键序/文本至少一条落到注入器）：keys={:?} text={:?}",
-            fake.recorded_keys(),
-            fake.recorded()
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                "两条受限写路径零投递；问答仍返回自身结果：{body}"
+            );
+        } else {
+            assert!(
+                !fake.recorded_keys().is_empty() || !fake.recorded().is_empty(),
+                "CLI 形态真投递（键序/文本至少一条落到注入器）：keys={:?} text={:?}",
+                fake.recorded_keys(),
+                fake.recorded()
+            );
+        }
     }
 
     /// 兄弟路径（session-approve）的 CLI 形态直通：codex CLI 会话**零变化**——
@@ -25626,6 +25855,7 @@ mod tests {
     /// `approve_rejects_codex_app_form_with_409` 与本节各钉一侧（门只拦 APP）。
     #[tokio::test]
     async fn approve_cli_codex_passes_through_unchanged() {
+        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = codex_form_state(
             fake.clone(),
@@ -25661,6 +25891,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 409);
+            assert!(body_string(r).await.contains("\"status\":\"held\""));
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200, "CLI 直通（审批）：既有 CLI 面照常服务");
         let body = body_string(r).await;
         assert!(
@@ -25735,6 +25971,17 @@ mod tests {
         let audits = state
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                audits.len(),
+                1,
+                "审批与切档 Held 零写不落审计；问答仍走自身门"
+            );
+            assert_eq!(audits[0].action, "answer");
+            assert_eq!(audits[0].result, "refused:app_form_pending");
+            assert_eq!(audits[0].session_id, "sess_aud_qa");
+            return;
+        }
         assert_eq!(audits.len(), 4, "四个写入口各落一行审计");
         // recent_conn 最新在前：投递序 sw(mode)→mn(mode)→qa(answer)→ap(approve)
         assert_eq!(audits[3].action, "mode", "切档审计 action 沿用既有词");

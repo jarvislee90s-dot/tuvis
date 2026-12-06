@@ -111,6 +111,24 @@ async function flushAsync() {
 }
 
 describe("ApproveCard：红卡审批选项卡（M8 Task 12）", () => {
+  it("旧快照触发只读拒绝时展示后端原因", async () => {
+    installFetch();
+    routes.approveStatus = 409;
+    routes.approveBody = { error: "macos_interaction_read_only", reason: "请在终端人工核对" };
+    render(<ApproveCard session={{ id: "sess-old" }} />);
+    fireEvent.click(await screen.findByTestId("approve-option-approve"));
+    expect((await screen.findByTestId("approve-error")).textContent).toContain("请在终端人工核对");
+  });
+  it("只读审批显示选项但不允许发键", async () => {
+    installFetch();
+    routes.options = { ...approveOptions(), writeSupported: false } as ApproveOptionsView;
+    render(<ApproveCard session={{ id: "sess-readonly" }} />);
+    const option = await screen.findByTestId("approve-option-approve");
+    expect((option as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("approve-readonly-hint")).toBeTruthy();
+    fireEvent.click(option);
+    expect(approveCalls()).toHaveLength(0);
+  });
   it("available=true：「允许」「拒绝」按钮按 label 渲染（载荷无 key 字段，组件只消费 id/label）", async () => {
     installFetch();
     routes.options = approveOptions();

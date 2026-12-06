@@ -317,6 +317,14 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
           </>
         }
       >
+        {options.writeSupported === false && (
+          <p
+            data-testid="approve-readonly-hint"
+            className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+          >
+            {i18n.t("mobile.errors.macosInteractionReadOnly")}
+          </p>
+        )}
         {/* 计划待确认条：**检查未命中即清除**（任务书语义「预期态清除：下一个用户消息
             注入或检查未命中时清除」）——点过检查且屏读仍没读到选项时，本条不再显示
             （不再断言「终端正在等这个计划」——那是未经验证的声明，§2.8 不假装），
@@ -354,6 +362,14 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       }
       footer={
         <>
+          {options.writeSupported === false && (
+            <p
+              data-testid="approve-readonly-hint"
+              className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.errors.macosInteractionReadOnly")}
+            </p>
+          )}
           {error !== null && (
             <p
               data-testid="approve-error"
@@ -413,7 +429,13 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
                 key={o.id}
                 type="button"
                 data-testid={isFeedback ? "approve-option-feedback" : `approve-option-${o.id}`}
-                disabled={busy || sent || degraded}
+                disabled={
+                  busy ||
+                  sent ||
+                  degraded ||
+                  options.writeSupported === false ||
+                  o.selectable === false
+                }
                 onClick={() => (isFeedback ? handleFeedbackStart() : handleAnswer(o.id))}
                 className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm disabled:opacity-40 ${tone.action}`}
               >

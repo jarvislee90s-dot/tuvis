@@ -2371,7 +2371,8 @@
       "listSep": ", "
     },
     "errors": {
-      "appFormPending": "In APP sessions this action runs through the protocol channel (in development) — please do it in the APP"
+      "appFormPending": "In APP sessions this action runs through the protocol channel (in development) — please do it in the APP",
+      "macosInteractionReadOnly": "On macOS this view is read-only; use the terminal and verify the result there"
     },
     "fold": {
       "thinking": "Thinking",

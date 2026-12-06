@@ -2371,7 +2371,8 @@
       "listSep": "、"
     },
     "errors": {
-      "appFormPending": "APP 会话该操作走协议通道，开发中——请在 APP 内操作"
+      "appFormPending": "APP 会话该操作走协议通道，开发中——请在 APP 内操作",
+      "macosInteractionReadOnly": "macOS 仅支持查看，请在终端操作并人工核对"
     },
     "fold": {
       "thinking": "思考过程",

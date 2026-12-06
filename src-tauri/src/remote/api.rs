@@ -4342,9 +4342,10 @@ pub async fn session_approve_options(
         StatusCode::OK,
         serde_json::json!({
             "available": available,
+            "writeSupported": !cfg!(target_os = "macos"),
             "options": options
                 .iter()
-                .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+                .map(|(id, label)| serde_json::json!({ "id": id, "label": label, "selectable": !cfg!(target_os = "macos") }))
                 .collect::<Vec<_>>(),
             "verifiedWith": verified_with,
             "currentVersion": current_version,
@@ -9667,8 +9668,8 @@ pub async fn session_mode(
                 "tiers": g.tiers.iter().map(|t| serde_json::json!({
                     "mode": t.mode.wire(),
                     "label": t.label,
-                    "selectable": t.selectable,
-                    "reason": t.reason,
+                    "selectable": t.selectable && !cfg!(target_os = "macos"),
+                    "reason": if cfg!(target_os = "macos") { Some("macOS 暂不支持远程切换，请在终端操作并人工核对") } else { t.reason },
                 })).collect::<Vec<_>>(),
                 // 裁7：退役旧档**如实展示**（前端不渲染为可点按钮）
                 "legacy": g.legacy.iter().map(|l| serde_json::json!({
@@ -9710,6 +9711,7 @@ pub async fn session_mode(
             "currentLabel": top_current.map(|m| m.label()),
             "readback": mode_group.map(|g| g.readback).unwrap_or(hit.readback),
             "switchKind": kind,
+            "writeSupported": !cfg!(target_os = "macos"),
             "questionPending": question_pending,
             // 丁T4 增量：结构 + 两组（旧前端忽略未知字段，零破坏）
             "structure": hit.structure.wire(),
