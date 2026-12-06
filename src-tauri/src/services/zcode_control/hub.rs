@@ -11539,6 +11539,12 @@ mod tests {
         CapabilityKey::new("macos", "9.9.9.9999", 3, "shape", 1)
     }
 
+    /// Task 6 复审 I2：模式接口白名单 build 4.1.2.11125 的确认 key
+    /// （与 resolver 测试同一五元组：macos / 4.1.2.11125 / 3 / shape / 1）。
+    fn mode_4_1_2_key() -> CapabilityKey {
+        CapabilityKey::new("macos", "4.1.2.11125", 3, "shape", 1)
+    }
+
     /// send 确认测试的 baseline：revision 10、日志头指纹 "u0"（与纯判据用例同约定）。
     fn send_baseline() -> ConfirmationBaseline {
         ConfirmationBaseline {
@@ -12957,6 +12963,107 @@ mod tests {
         assert_eq!(rows[0].capability, Capability::Mode);
         assert_eq!(rows[0].state, CapabilityState::Confirmed);
         assert_eq!(rows[0].evidence.as_deref(), Some("mode_matched"));
+    }
+
+    /// Task 6 复审 I2：4.1.2.11125 只进模式候选 → 仍走既有首次确认路径。
+    ///
+    /// 三段证据链（同一五元组 key = macos / 4.1.2.11125 / 3 / shape / 1）：
+    /// 1. **仅 ACK**：结算后不落账，确认窗保持未决（ACK 不是能力证据）；
+    /// 2. **模式不匹配**：投影仍是 Build，保持空账本与候选；
+    /// 3. **新鲜投影回读 Plan + revision 前进**：既有 confirmation 路径才写
+    ///    `Mode / Confirmed`，判据词固定 `mode_matched`。
+    ///
+    /// 生产确认逻辑零改动：本测试只消费既有 `ConfirmationTracker`。
+    #[tokio::test]
+    async fn mode_confirmation_4_1_2_11125_ack_only_stays_candidate_and_match_confirms() {
+        let store = stored(URL);
+        let ledger: Arc<dyn CapabilityLedger> = Arc::new(DbCapabilityLedger::new(store));
+        let tracker = ConfirmationTracker::new(Some(ledger.clone()));
+        let key = mode_4_1_2_key();
+        let generation = 7;
+
+        // 白名单 build 的 Mode 是 InterfaceMatched 候选（非 shipped Confirmed）：
+        // 必须进入首次确认，不能因版本白名单跳过证据链。
+        assert!(
+            tracker.needs_confirmation(&key, Capability::Mode),
+            "4.1.2.11125 模式候选必须登记首次确认"
+        );
+        assert!(tracker.register(ConfirmationContext {
+            capability: Capability::Mode,
+            key: key.clone(),
+            session_id: "sess_synthetic0000".to_owned(),
+            generation,
+            baseline_revision: 10,
+            target: ConfirmationTarget::Mode {
+                mode: CollaborationMode::Plan,
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        }));
+
+        // 1. 仅 ACK：确认窗保持未决，账本零写。
+        tracker.settle_receipt(
+            "sess_synthetic0000",
+            &[Capability::Mode],
+            &ActionReceipt {
+                action_id: "mode-4-1-2-ack".to_owned(),
+                session_id: "sess_synthetic0000".to_owned(),
+                generation,
+                state: ActionState::Accepted,
+                reason_code: None,
+                send_admission: None,
+            },
+            generation,
+        );
+        assert!(
+            ledger.get(&key).is_empty(),
+            "ACK-only 不得落账（确认窗继续等投影）"
+        );
+        assert!(
+            tracker.has_pending("sess_synthetic0000"),
+            "ACK-only 后必须保持未决"
+        );
+
+        // 2. 投影回读仍是 Build：目标不匹配 → 保持候选、零写。
+        let mut view = changed_view("sess_synthetic0000", 11);
+        view.selection = Some(SelectionView {
+            provider: "provider-a".to_owned(),
+            model: "model-a".to_owned(),
+            thought: None,
+            models: Vec::new(),
+            providers: Vec::new(),
+            mode: Some(ModeView {
+                raw_mode: Some(CollaborationMode::Build),
+                plan_enabled: None,
+                effective_mode: Some(CollaborationMode::Build),
+            }),
+        });
+        tracker.observe_session(&view, generation, None, None);
+        assert!(
+            ledger.get(&key).is_empty(),
+            "模式不匹配不得确认（保持候选）"
+        );
+        assert!(
+            tracker.has_pending("sess_synthetic0000"),
+            "模式不匹配后确认窗仍在"
+        );
+
+        // 3. 新鲜配置投影回读 Plan + revision 前进：既有确认路径按同一 key 落账。
+        view.revision = Some(12);
+        view.selection.as_mut().unwrap().mode = Some(ModeView {
+            raw_mode: Some(CollaborationMode::Plan),
+            plan_enabled: Some(true),
+            effective_mode: Some(CollaborationMode::Plan),
+        });
+        tracker.observe_session(&view, generation, None, None);
+        let rows = ledger.get(&key);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].capability, Capability::Mode);
+        assert_eq!(rows[0].state, CapabilityState::Confirmed);
+        assert_eq!(rows[0].evidence.as_deref(), Some("mode_matched"));
+        assert!(
+            !tracker.has_pending("sess_synthetic0000"),
+            "确认后确认窗必须摘除"
+        );
     }
 
     /// R10：Mode 回执显式失败按能力槽位 degraded，不误伤 send/selection。

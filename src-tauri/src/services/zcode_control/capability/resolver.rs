@@ -275,18 +275,28 @@ mod tests {
 
     /// 测试账本（brief 指定的内存助手；仅测试用，不是生产接口）。
     struct MemoryLedger {
+        /// 预置读取记录（模拟既有账本行；`with*` 助手注入）。
         records: Mutex<Vec<(CapabilityKey, CapabilityRecord)>>,
+        /// `put` 调用观测记录：只记录写入尝试，不回灌 `records`。
+        /// 用于断言解析路径（候选）绝不写账本——空账本断言只能证明「读不到」，
+        /// 抓不到「已误写但 get 过滤掉了」或「写了又被覆盖」的缺陷。
+        writes: Mutex<Vec<(CapabilityKey, CapabilityRecord)>>,
     }
 
     impl Default for MemoryLedger {
         fn default() -> Self {
             Self {
                 records: Mutex::new(Vec::new()),
+                writes: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl MemoryLedger {
+        /// 已发生的 `put` 调用快照（解析候选零写断言用）。
+        fn writes(&self) -> Vec<(CapabilityKey, CapabilityRecord)> {
+            self.writes.lock().unwrap().clone()
+        }
         /// 注入一条无原因码的记录（brief degraded 用例不带原因码）。
         fn with(key: CapabilityKey, capability: Capability, state: CapabilityState) -> Self {
             let ledger = Self::default();
@@ -329,7 +339,13 @@ mod tests {
                 .collect()
         }
 
-        fn put(&self, _key: &CapabilityKey, _record: &CapabilityRecord) -> Result<(), String> {
+        fn put(&self, key: &CapabilityKey, record: &CapabilityRecord) -> Result<(), String> {
+            // 只观测写入，不修改 `records`：测试既能断言「写了什么」，也能保持
+            // 预置账本与运行时写入的语义分离（生产 DAO 才是真落库）。
+            self.writes
+                .lock()
+                .unwrap()
+                .push((key.clone(), record.clone()));
             Ok(())
         }
     }
@@ -796,6 +812,7 @@ mod tests {
             has_mode_config: true,
             ..Default::default()
         };
+        // 空账本 = 仅 ACK / 尚未确认：解析仍必须给出候选，且绝不回写确认账本。
         let ledger = MemoryLedger::default();
         let unknown_view = resolve_capabilities(&unknown, &evidence, &ledger);
         assert!(!unknown_view.mode.enabled);
@@ -814,6 +831,19 @@ mod tests {
             Some(CapabilityState::InterfaceMatched)
         );
         assert!(ledger.get(&key).is_empty(), "解析候选不得直接写入确认账本");
+        // 可观测写入：候选解析连 `put` 都不得调用（旧 MemoryLedger::put 丢弃写入，
+        // 空账本断言抓不到误写；这里直接钉住写入尝试为零）。
+        assert!(
+            ledger.writes().is_empty(),
+            "resolver 候选解析不得 put 任何账本行（含 Confirmed）"
+        );
+        assert!(
+            ledger
+                .get(&key)
+                .iter()
+                .all(|record| record.state != CapabilityState::Confirmed),
+            "候选解析后不得出现 Confirmed 行"
+        );
         let degraded = MemoryLedger::with_degraded(key.clone(), Capability::Mode, "action_failed");
         let blocked = resolve_capabilities(&key, &evidence, &degraded);
         assert!(!blocked.mode.enabled, "首次动作失败的账本记录必须优先");

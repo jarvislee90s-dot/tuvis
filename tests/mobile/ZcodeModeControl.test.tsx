@@ -139,28 +139,36 @@ function install(sessionView: () => SessionView = session) {
 
 describe("ZcodeModeControl", () => {
   it.each([
-    ["zh", /当前 ZCode 版本尚未收录该能力，等待版本核验/],
-    ["en", /This ZCode build has not been verified for this capability yet\./],
-  ])("shows the version verification hint for needs_evidence in %s", async (language, hint) => {
-    await i18n.changeLanguage(language);
-    try {
-      install(() => {
-        const view = session();
-        view.capabilities.mode = { enabled: false, reasonCode: "needs_evidence" };
-        return view;
-      });
-      render(<ZcodeControlPanel sessionId={SID} />);
-      fireEvent.click(await screen.findByTestId("session-options-summary"));
-      await screen.findByTestId("session-options-sheet");
-      expect(
-        screen.queryByText(/请在终端确认|confirmation in the terminal/i)
-      ).not.toBeInTheDocument();
-      expect(screen.getByText(hint)).toBeInTheDocument();
-    } finally {
-      cleanup();
-      await i18n.changeLanguage("zh");
+    ["zh", "当前 ZCode 版本尚未收录该能力，等待版本核验", "该操作还需终端侧确认，请在终端处理"],
+    [
+      "en",
+      "This ZCode build has not been verified for this capability yet.",
+      "This action still needs confirmation in the terminal — continue there",
+    ],
+  ])(
+    "shows the version verification hint for needs_evidence in %s",
+    async (language, hint, staleCopy) => {
+      await i18n.changeLanguage(language);
+      try {
+        install(() => {
+          const view = session();
+          view.capabilities.mode = { enabled: false, reasonCode: "needs_evidence" };
+          return view;
+        });
+        render(<ZcodeControlPanel sessionId={SID} />);
+        fireEvent.click(await screen.findByTestId("session-options-summary"));
+        const sheet = await screen.findByTestId("session-options-sheet");
+        // 只核对协作模式不可用行：同屏其他 reason（如 unsupported_protocol）可能
+        // 合法包含「请在终端处理」，全局反向断言会误伤。
+        const modeRow = within(sheet).getByTestId("session-option-unavailable-zcode.collaboration");
+        expect(modeRow).toHaveTextContent(hint);
+        expect(modeRow).not.toHaveTextContent(staleCopy);
+      } finally {
+        cleanup();
+        await i18n.changeLanguage("zh");
+      }
     }
-  });
+  );
 
   it("contemporary_pending_mounts_exactly_one_actionable_card_without_early_writes", async () => {
     const posts = install(() => ({ ...session(), pending: [pending()] }));
