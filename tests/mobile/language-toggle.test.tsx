@@ -187,11 +187,13 @@ describe("Board 语言切换按钮（M3 / M4）", () => {
     const langBtn = screen.getByTestId("language-toggle");
     expect(langBtn.parentElement).toBe(themeBtn.parentElement);
 
-    // 同构：与主题/声音按钮同一壳类（A2 起统一为 .board-header-btn 图标按钮族）；
-    // 语言按钮按文字宽度横向加宽，故额外带 --wide 修饰类。
-    expect(themeBtn.className).toContain("board-header-btn");
-    expect(langBtn.className).toContain("board-header-btn");
-    expect(langBtn.className).toContain("board-header-btn--wide");
+    // 同构：与主题/声音按钮共享完整基类 .board-header-btn（A2 统一图标按钮族）；
+    // 语言按钮按文字宽度横向加宽，故额外带完整 --wide 修饰类。按完整类名而非
+    // 子串校验——`board-header-btn--wide` 自身包含基类子串，`toContain` 无法
+    // 证明语言按钮确实带基类。
+    expect(themeBtn).toHaveClass("board-header-btn");
+    expect(langBtn).toHaveClass("board-header-btn");
+    expect(langBtn).toHaveClass("board-header-btn--wide");
 
     // 初始态：当前 zh（短码可见）+ 可达名描述动作（zh 键值，g4 等价描述）
     expect(langBtn.textContent).toContain("ZH");
