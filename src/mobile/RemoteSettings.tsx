@@ -1,8 +1,18 @@
 // S1–S5：基本设置、远程外观、唯一实时预览与显式主机保存。
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ArrowLeft, Check, FileText, LayoutGrid, Send } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
+import { ArrowLeft, ChevronDown, FileText, LayoutGrid, Send } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import i18n from "@/i18n";
 import { ApiError, currentConfirmedHostId, fetchUiConfig, saveUiConfig } from "./api";
+import { TOOL_BRAND_COLORS, TOOL_BRAND_COLORS_DARK } from "./board-logic";
 import {
   REMOTE_TEXT_SIZES,
   REMOTE_UI_SCALES,
@@ -35,9 +45,44 @@ import {
   UI_FONTS,
   UI_RADII,
   resolveRemoteTheme,
+  type UiAccent,
 } from "./theme";
 
 const THEMES: readonly RemoteAppearanceTheme[] = ["light", "dark", "system"];
+
+/** A6：预览看板固定展示 Claude 与 ZCode 两张静态卡（真实昼夜品牌色）。 */
+const PREVIEW_TOOLS = ["claude", "zcode"] as const;
+type PreviewTool = (typeof PREVIEW_TOOLS)[number];
+
+function previewCardLabel(tool: PreviewTool): string {
+  return i18n.t(
+    tool === "claude"
+      ? "mobile.remoteSettings.previewCardClaude"
+      : "mobile.remoteSettings.previewCardZcode"
+  );
+}
+
+function previewCardTitle(tool: PreviewTool): string {
+  return i18n.t(
+    tool === "claude"
+      ? "mobile.remoteSettings.previewCardClaudeTitle"
+      : "mobile.remoteSettings.previewCardZcodeTitle"
+  );
+}
+
+/** 品牌点缀四式（edge / top / tint / none）——与正式看板卡同规则，
+ *  颜色统一取注入的 --card-accent。 */
+function previewCardStyle(accent: UiAccent, brand: string): CSSProperties {
+  const style: CSSProperties & Record<string, string> = { "--card-accent": brand };
+  if (accent === "edge") {
+    style.borderInlineStart = "3px solid var(--card-accent)";
+  } else if (accent === "top") {
+    style.borderTop = "3px solid var(--card-accent)";
+  } else if (accent === "tint") {
+    style.background = "color-mix(in srgb, var(--card-accent) 13%, var(--cbg))";
+  }
+  return style;
+}
 
 function skinName(key: string): string {
   return i18n.t(`settings.remoteAppearance.skin_${key}`);
@@ -71,7 +116,7 @@ function ChoiceGroup<T extends string | number>(props: {
             data-testid={props.testId(value)}
             aria-pressed={props.selected === value}
             onClick={() => props.onSelect(value)}
-            className="ui-tab"
+            className="ui-choice-flat"
           >
             {props.labelFor(value)}
           </button>
@@ -82,15 +127,8 @@ function ChoiceGroup<T extends string | number>(props: {
 }
 
 function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
+  const mode = resolveRemoteTheme(draft);
   const readScale = fontScaleFromTextSize(draft.textSize);
-  const accentStyle =
-    draft.accent === "edge"
-      ? { borderInlineStart: "3px solid var(--accent)" }
-      : draft.accent === "top"
-        ? { borderTop: "3px solid var(--accent)" }
-        : draft.accent === "tint"
-          ? { background: "var(--selected)" }
-          : undefined;
   return (
     <section aria-labelledby="remote-preview-title" className="mt-5">
       <div className="mb-2 flex items-center justify-between gap-2">
@@ -112,11 +150,28 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
             className="remote-preview-board"
           >
             <h3>{i18n.t("mobile.remoteSettings.previewBoard")}</h3>
-            <div className="remote-preview-card" style={accentStyle}>
-              <span className="text-[10px] text-[var(--mut)]">ZCode</span>
-              <strong>{i18n.t("mobile.remoteSettings.previewTask")}</strong>
-              <span className="text-[10px] text-[var(--mut)]">Tuvis · synthetic</span>
-            </div>
+            {PREVIEW_TOOLS.map((tool) => {
+              const brand =
+                mode === "dark" ? TOOL_BRAND_COLORS_DARK[tool] : TOOL_BRAND_COLORS[tool];
+              return (
+                <div
+                  key={tool}
+                  data-testid={`preview-card-${tool}`}
+                  data-tool={tool}
+                  className="remote-preview-card"
+                  style={previewCardStyle(draft.accent, brand)}
+                >
+                  <span className="remote-preview-card-tool">
+                    <span aria-hidden="true" className="remote-preview-card-badge" />
+                    {previewCardLabel(tool)}
+                  </span>
+                  <strong>{previewCardTitle(tool)}</strong>
+                  <span className="text-[10px] text-[var(--mut)]">
+                    {i18n.t("mobile.remoteSettings.previewCardMeta")}
+                  </span>
+                </div>
+              );
+            })}
           </article>
           <article
             aria-label={i18n.t("mobile.remoteSettings.previewConversation")}
@@ -124,16 +179,22 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
           >
             <h3>{i18n.t("mobile.remoteSettings.previewConversation")}</h3>
             <div className="remote-preview-conversation-body" data-font-scale={readScale}>
-              <p data-testid="preview-user-message" className="remote-preview-user text-sm">
+              <p
+                data-testid="preview-user-message"
+                className="remote-preview-user bg-[var(--user-bubble-bg)] text-sm"
+              >
                 {i18n.t("mobile.remoteSettings.previewQuestion")}
               </p>
               <details data-testid="preview-tool" className="remote-preview-tool" open>
-                <summary data-testid="preview-tool-summary" className="text-sm">
-                  {i18n.t("mobile.remoteSettings.previewTool")}
+                <summary data-testid="preview-tool-summary" className="fold-row-minimal">
+                  <ChevronDown size={13} aria-hidden="true" />
+                  <span className="truncate">{i18n.t("mobile.remoteSettings.previewTool")}</span>
                 </summary>
-                <pre data-testid="preview-tool-args" className="text-sm">{`{
+                <div className="fold-body-minimal">
+                  <pre data-testid="preview-tool-args">{`{
   "path": "docs/workspace.md"
 }`}</pre>
+                </div>
               </details>
               <p data-testid="preview-assistant-text" className="text-sm">
                 {i18n.t("mobile.remoteSettings.previewAnswer")}
@@ -158,10 +219,11 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
             <div
               data-testid="preview-file-content"
               data-font-scale={readScale}
-              className="remote-preview-file-content text-sm"
+              className="remote-preview-file-content md-body text-sm"
             >
-              <strong>workspace.md</strong>
-              <p>{i18n.t("mobile.remoteSettings.previewFileText")}</p>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {i18n.t("mobile.remoteSettings.previewMarkdownSample")}
+              </ReactMarkdown>
             </div>
           </article>
         </div>
@@ -303,17 +365,9 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
                 aria-label={i18n.t("mobile.remoteSettings.sound")}
                 aria-checked={preferences.sound}
                 data-testid="sound-pref-toggle"
-                aria-pressed={preferences.sound}
                 onClick={() => updateRemotePreferences({ sound: !preferences.sound })}
-                className="ui-button"
-              >
-                {preferences.sound && <Check size={13} aria-hidden="true" />}
-                {i18n.t(
-                  preferences.sound
-                    ? "mobile.remoteSettings.soundOn"
-                    : "mobile.remoteSettings.soundOff"
-                )}
-              </button>
+                className="ui-switch"
+              />
             </div>
             <div className="remote-settings-toggle-row">
               <div>
@@ -330,19 +384,11 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
                 aria-label={i18n.t("mobile.remoteSettings.attachments")}
                 aria-checked={preferences.attachmentEntry}
                 data-testid="attachment-pref-toggle"
-                aria-pressed={preferences.attachmentEntry}
                 onClick={() =>
                   updateRemotePreferences({ attachmentEntry: !preferences.attachmentEntry })
                 }
-                className="ui-button"
-              >
-                {preferences.attachmentEntry && <Check size={13} aria-hidden="true" />}
-                {i18n.t(
-                  preferences.attachmentEntry
-                    ? "mobile.remoteSettings.attachmentsOn"
-                    : "mobile.remoteSettings.attachmentsOff"
-                )}
-              </button>
+                className="ui-switch"
+              />
             </div>
           </div>
         </Section>

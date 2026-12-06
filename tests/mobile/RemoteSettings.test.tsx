@@ -12,8 +12,10 @@
 // - 设置字号与详情页快捷字号共用同一偏好。
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import App from "@/mobile/App";
 import { resetConfirmedHostIdForTests } from "@/mobile/api";
+import { TOOL_BRAND_COLORS, TOOL_BRAND_COLORS_DARK } from "@/mobile/board-logic";
 import { resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import RemoteSettings from "@/mobile/RemoteSettings";
 import {
@@ -178,8 +180,10 @@ describe("S5 设置分组、预览与显式保存", () => {
     expect(screen.getByTestId("text-size-option-standard").getAttribute("aria-pressed")).toBe(
       "true"
     );
-    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("false");
-    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBeNull();
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBeNull();
   });
 
   it("未编辑时可接收宿主初值；编辑后迟到旧读回不覆盖", () => {
@@ -190,6 +194,126 @@ describe("S5 设置分组、预览与显式保存", () => {
     applyUiConfig({ ...CONFIG, daySkin: "lpaper", radius: 12 });
     expect(currentUiConfig()).toMatchObject({ daySkin: "lpure", radius: 18 });
     expect(currentRemotePreferences().textSize).toBe("large");
+  });
+});
+
+// ============================================================
+// A5/A6：设置页控件形态与实时预览对齐（2026-12-06 设计 §1.3）
+// ============================================================
+
+describe("A5 轨道开关与扁平选项", () => {
+  it("提示音/附件为 role=switch 轨道开关：只有 aria-checked，无 aria-pressed，点击翻转", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const sound = screen.getByTestId("sound-pref-toggle");
+    const attachment = screen.getByTestId("attachment-pref-toggle");
+    for (const toggle of [sound, attachment]) {
+      expect(toggle.getAttribute("role")).toBe("switch");
+      expect(toggle.className).toContain("ui-switch");
+      expect(toggle.hasAttribute("aria-pressed")).toBe(false);
+    }
+    expect(sound.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(sound);
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBeNull();
+    fireEvent.click(screen.getByTestId("attachment-pref-toggle"));
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBeNull();
+  });
+
+  it("ChoiceGroup 改挂扁平 .ui-choice-flat，不再使用带立体底线的 .ui-tab", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    for (const id of ["ui-scale-option-100", "theme-option-system", "skin-accent-option-edge"]) {
+      const button = screen.getByTestId(id);
+      expect(button.className).toContain("ui-choice-flat");
+      expect(button.className).not.toContain("ui-tab");
+    }
+    fireEvent.click(screen.getByTestId("text-size-option-large"));
+    expect(screen.getByTestId("text-size-option-large").getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+describe("A6 实时预览双品牌卡与 Markdown 文件预览", () => {
+  it("看板预览同时渲染 Claude/ZCode 双卡，品牌色随昼夜切换", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("preview-card-claude").style.getPropertyValue("--card-accent")).toBe(
+      TOOL_BRAND_COLORS_DARK.claude
+    );
+    expect(screen.getByTestId("preview-card-zcode").style.getPropertyValue("--card-accent")).toBe(
+      TOOL_BRAND_COLORS_DARK.zcode
+    );
+
+    fireEvent.click(screen.getByTestId("theme-option-light"));
+    expect(screen.getByTestId("preview-card-claude").style.getPropertyValue("--card-accent")).toBe(
+      TOOL_BRAND_COLORS.claude
+    );
+    expect(screen.getByTestId("preview-card-zcode").style.getPropertyValue("--card-accent")).toBe(
+      TOOL_BRAND_COLORS.zcode
+    );
+  });
+
+  it("品牌点缀 edge/top/tint/none 按草稿实时切换", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const card = () => screen.getByTestId("preview-card-claude");
+    // 默认 edge：左檐 3px，无顶线。
+    expect(card().style.borderInlineStart).toBe("3px solid var(--card-accent)");
+    expect(card().style.borderTop).toBe("");
+
+    fireEvent.click(screen.getByTestId("skin-accent-option-top"));
+    expect(card().style.borderTop).toBe("3px solid var(--card-accent)");
+    expect(card().style.borderInlineStart).toBe("");
+
+    fireEvent.click(screen.getByTestId("skin-accent-option-tint"));
+    expect(card().style.background).toContain("color-mix");
+    expect(card().style.background).toContain("var(--card-accent)");
+
+    fireEvent.click(screen.getByTestId("skin-accent-option-none"));
+    expect(card().style.borderInlineStart).toBe("");
+    expect(card().style.borderTop).toBe("");
+    expect(card().style.background).toBe("");
+  });
+
+  it("对话预览用户气泡与工具折叠行复用 A4 钩子，保留既有测试锚点", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("preview-user-message").className).toContain(
+      "bg-[var(--user-bubble-bg)]"
+    );
+    expect(screen.getByTestId("preview-tool-summary").className).toContain("fold-row-minimal");
+    expect(screen.getByTestId("preview-tool-args").parentElement?.className).toContain(
+      "fold-body-minimal"
+    );
+    expect(screen.getByTestId("preview-tool")).toBeTruthy();
+    expect(screen.getByTestId("preview-assistant-text")).toBeTruthy();
+  });
+
+  it("文件预览挂 .md-body，渲染 H1/H2/H3、无序/有序列表与行内代码", () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const content = screen.getByTestId("preview-file-content");
+    expect(content.className).toContain("md-body");
+    expect(content.querySelector("h1")?.textContent).toBe("远程文件预览");
+    expect(content.querySelector("h2")?.textContent).toBe("阅读层级");
+    expect(content.querySelector("h3")?.textContent).toBe("行内样式");
+    expect(content.querySelectorAll("ul li")).toHaveLength(2);
+    expect(content.querySelectorAll("ol li")).toHaveLength(2);
+    expect(content.querySelector("code")?.textContent).toBe("--pg");
+    expect(content.querySelectorAll("code")).toHaveLength(2);
+  });
+
+  it("文件预览 Markdown 样例跟随界面语言切换", async () => {
+    const zh = render(<RemoteSettings onBack={vi.fn()} />);
+    expect(screen.getByTestId("preview-file-content").querySelector("h1")?.textContent).toBe(
+      "远程文件预览"
+    );
+    zh.unmount();
+    await i18n.changeLanguage("en");
+    try {
+      render(<RemoteSettings onBack={vi.fn()} />);
+      expect(screen.getByTestId("preview-file-content").querySelector("h1")?.textContent).toBe(
+        "Remote file preview"
+      );
+      expect(screen.getByText("Check remote access regressions")).toBeTruthy();
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
   });
 });
 
@@ -530,7 +654,8 @@ describe("T07 App 集成：设置页面层", () => {
     // 设置页读到同一值
     await openSettings();
     expect(screen.getByTestId("theme-option-light").getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-pressed")).toBeNull();
 
     // 设置页改回深色/开 → 返回看板顶栏同步
     fireEvent.click(screen.getByTestId("theme-option-dark"));
@@ -742,25 +867,29 @@ describe("T07 App 集成：设置页面层", () => {
 // ============================================================
 
 describe("C11 附件入口偏好开关", () => {
-  it("attachment-pref-toggle 默认开启（aria-pressed=true），attachmentEntry 默认 true", () => {
+  it("attachment-pref-toggle 默认开启（aria-checked=true，无 aria-pressed），attachmentEntry 默认 true", () => {
     expect(currentRemotePreferences().attachmentEntry).toBe(true);
     render(<RemoteSettings onBack={vi.fn()} />);
-    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBe("true");
+    const toggle = screen.getByTestId("attachment-pref-toggle");
+    expect(toggle.getAttribute("role")).toBe("switch");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(toggle.getAttribute("aria-pressed")).toBeNull();
   });
 
-  it("点击关闭 → aria-pressed=false 并落到当前 host scope 的记录；再点回 true", () => {
+  it("点击关闭 → aria-checked=false 并落到当前 host scope 的记录；再点回 true", () => {
     render(<RemoteSettings onBack={vi.fn()} />);
     const toggle = () => screen.getByTestId("attachment-pref-toggle");
     const stored = () =>
       JSON.parse(localStorage.getItem(remotePreferencesKey("https://scope-a.example")) ?? "null");
 
     fireEvent.click(toggle());
-    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(toggle().getAttribute("aria-pressed")).toBeNull();
     expect(stored()).toMatchObject({ version: 1, attachmentEntry: false });
     expect(currentRemotePreferences().attachmentEntry).toBe(false);
 
     fireEvent.click(toggle());
-    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
     expect(stored()).toMatchObject({ attachmentEntry: true });
   });
 

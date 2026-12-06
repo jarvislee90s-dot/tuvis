@@ -382,6 +382,11 @@ describe("S4 唯一实时预览与 S1/S2 分组", () => {
     }
     expect(screen.getByTestId("preview-file-content").getAttribute("data-font-scale")).toBe("1.25");
     expect(screen.getByTestId("preview-composer").closest("[data-font-scale]")).toBeNull();
+    // A6：看板预览双品牌卡 + 文件预览复用 .md-body。
+    expect(screen.getByTestId("preview-card-claude")).toBeTruthy();
+    expect(screen.getByTestId("preview-card-zcode")).toBeTruthy();
+    expect(screen.getByTestId("preview-file-content").className).toContain("md-body");
+    expect(screen.getByTestId("preview-tool-summary").className).toContain("fold-row-minimal");
     const board = screen.getByLabelText("看板", { selector: "article" });
     const conversation = screen.getByLabelText("对话", { selector: "article" });
     const file = screen.getByLabelText("文件预览", { selector: "article" });
@@ -410,8 +415,19 @@ describe("S4 唯一实时预览与 S1/S2 分组", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     render(<RemoteSettings onBack={vi.fn()} />);
+    const sound = screen.getByTestId("sound-pref-toggle");
+    const attachment = screen.getByTestId("attachment-pref-toggle");
+    // A5：轨道开关只暴露 role="switch" + aria-checked，不保留 aria-pressed。
+    for (const toggle of [sound, attachment]) {
+      expect(toggle.getAttribute("role")).toBe("switch");
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(toggle.hasAttribute("aria-pressed")).toBe(false);
+      expect(toggle.className).toContain("ui-switch");
+    }
     fireEvent.click(screen.getByTestId("sound-pref-toggle"));
     fireEvent.click(screen.getByTestId("attachment-pref-toggle"));
+    expect(screen.getByTestId("sound-pref-toggle").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-checked")).toBe("false");
     expect(currentRemoteAppearance()).not.toHaveProperty("sound");
     expect(currentRemoteAppearance()).not.toHaveProperty("attachmentEntry");
     expect(fetchSpy).not.toHaveBeenCalled();
