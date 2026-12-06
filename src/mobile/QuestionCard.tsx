@@ -313,10 +313,12 @@ function BatchQuestionCard({
   info,
   sessionId,
   fontScale,
+  stale,
 }: {
   info: QuestionInfoView;
   sessionId: string;
   fontScale: number;
+  stale: boolean;
 }) {
   const [index, setIndex] = useState(0);
   const [selected, setSelected] = useState<Record<number, number>>({});
@@ -330,6 +332,7 @@ function BatchQuestionCard({
   const [unavailable, setUnavailable] = useState(false);
   const questions = info.questions;
   const readonly = info.screenProbeAvailable === false || unavailable;
+  const needsConfirmation = result?.status === "stopped" || error !== null;
   const filled = questions.filter(
     (q, i) =>
       (q.multiSelect ? (checked[i]?.length ?? 0) > 0 : selected[i] !== undefined) ||
@@ -344,9 +347,10 @@ function BatchQuestionCard({
     if (
       busyRef.current ||
       readonly ||
+      stale ||
       submitted ||
       !complete ||
-      (result?.status === "stopped" && !confirmed)
+      (needsConfirmation && !confirmed)
     )
       return;
     busyRef.current = true;
@@ -355,7 +359,8 @@ function BatchQuestionCard({
     setConfirmed(false);
     const epoch = currentPairingEpoch();
     try {
-      const anchor = info.questionnaireAnchor ?? info.questionId ?? "";
+      const anchor = info.questionnaireAnchor;
+      if (info.screenProbeAvailable !== true || !anchor?.trim()) return;
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -392,6 +397,9 @@ function BatchQuestionCard({
     toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
     kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
     unsupported_tool: i18n.t("mobile.question.answerInTerminal"),
+    question_mismatch: i18n.t("mobile.question.batchQuestionMismatch"),
+    selection_unverified: i18n.t("mobile.question.batchSelectionUnverified"),
+    screen_unavailable: i18n.t("mobile.question.batchScreenUnknown"),
   };
   return (
     <InteractiveCard
@@ -413,6 +421,11 @@ function BatchQuestionCard({
       {readonly && (
         <QuestionStatus tone="warning">{i18n.t("mobile.question.batchNoScreen")}</QuestionStatus>
       )}
+      {stale && (
+        <QuestionStatus tone="warning">
+          {i18n.t("mobile.question.batchRefreshUnavailable")}
+        </QuestionStatus>
+      )}
       {submitted && (
         <QuestionStatus tone="success" testId="question-sent">
           {i18n.t("mobile.question.batchSubmitted")}
@@ -425,7 +438,7 @@ function BatchQuestionCard({
             completed: result.completedCount,
             total: result.totalCount,
           })}{" "}
-          {reasons[result.reasonCode ?? ""] ?? result.reasonCode}{" "}
+          {reasons[result.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}{" "}
           {i18n.t("mobile.question.batchTerminalState")}{" "}
           {result.screen
             ? [
@@ -443,7 +456,7 @@ function BatchQuestionCard({
       {result?.status === "rejected" && (
         <QuestionStatus tone="error">
           {i18n.t("mobile.question.batchRejected")}{" "}
-          {reasons[result.reasonCode ?? ""] ?? result.reasonCode}
+          {reasons[result.reasonCode ?? ""] ?? i18n.t("mobile.question.batchReasonUnknown")}
         </QuestionStatus>
       )}
       {error && (
@@ -481,24 +494,37 @@ function BatchQuestionCard({
                         ? prev[index].filter((value) => value !== i)
                         : [...(prev[index] ?? []), i],
                     }));
-                  else setSelected((prev) => ({ ...prev, [index]: i }));
+                  else {
+                    setSelected((prev) => ({ ...prev, [index]: i }));
+                    setTexts((prev) => ({ ...prev, [index]: "" }));
+                  }
                 }}
               />
             ))}
           </div>
-          {info.freeText === true && (
-            <label className="mt-2 block text-xs">
-              {i18n.t("mobile.question.freeInputLabel")}
-              <input
-                data-testid="question-multi-freetext-input"
-                value={texts[index] ?? ""}
-                maxLength={MAX_FREE_TEXT_CHARS}
-                disabled={busy || readonly}
-                onChange={(event) => setTexts((prev) => ({ ...prev, [index]: event.target.value }))}
-                className="mt-1 w-full rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
-              />
-            </label>
-          )}
+          {info.freeText === true &&
+            (!q.multiSelect || info.navBoth === true || info.multiFreeText === true) && (
+              <label className="mt-2 block text-xs">
+                {i18n.t("mobile.question.freeInputLabel")}
+                <input
+                  data-testid="question-multi-freetext-input"
+                  value={texts[index] ?? ""}
+                  maxLength={MAX_FREE_TEXT_CHARS}
+                  disabled={busy || readonly}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setTexts((prev) => ({ ...prev, [index]: value }));
+                    if (!q.multiSelect && value !== "")
+                      setSelected((prev) => {
+                        const next = { ...prev };
+                        delete next[index];
+                        return next;
+                      });
+                  }}
+                  className="mt-1 w-full rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
+                />
+              </label>
+            )}
         </div>
       )}
       {confirmPage && !submitted && (
@@ -545,7 +571,7 @@ function BatchQuestionCard({
       )}
       {confirmPage && !submitted && (
         <div className="mt-2">
-          {result?.status === "stopped" && (
+          {needsConfirmation && (
             <label className="block text-xs">
               <input
                 type="checkbox"
@@ -559,7 +585,7 @@ function BatchQuestionCard({
           <button
             type="button"
             data-testid="question-confirm-submit"
-            disabled={busy || readonly || !complete || (result?.status === "stopped" && !confirmed)}
+            disabled={busy || readonly || stale || !complete || (needsConfirmation && !confirmed)}
             onClick={submit}
             className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"
           >
@@ -717,6 +743,7 @@ export default function QuestionCard({
    *  触发上面的载荷重拉 effect（等效补一个跃迁），Review summary 随载荷回来。 */
   const [reloadTick, setReloadTick] = useState(0);
   const batchSessionRef = useRef<string | null>(null);
+  const [batchStale, setBatchStale] = useState(false);
   useEffect(() => {
     let alive = true;
     if (batchSessionRef.current !== session.id) setReady(false);
@@ -726,6 +753,18 @@ export default function QuestionCard({
     fetchSessionQuestion(session.id)
       .then((v) => {
         if (!alive) return;
+        // 已打开的整卷不能因短暂不可用或能力字段缺失而丢失草稿。
+        if (
+          batchSessionRef.current === session.id &&
+          (!v.available ||
+            v.questions.length === 0 ||
+            (v.screenProbeAvailable !== false &&
+              (v.screenProbeAvailable !== true || !v.questionnaireAnchor?.trim())))
+        ) {
+          setBatchStale(true);
+          return;
+        }
+        setBatchStale(false);
         // **问题内容变化才重置终态/勾选态**（F2-1，2026-09-21 复评）：
         // 同一会话内可连续多次提问（实测 rollout-2026-09-21T13-44-08：单会话连续
         // 8 次 request_user_input，两两之间无 task_complete），而 key 是
@@ -768,10 +807,25 @@ export default function QuestionCard({
           v.available &&
           v.questions.length > 1 &&
           v.answerable !== false &&
+          v.screenProbeAvailable === true &&
+          !!v.questionnaireAnchor?.trim() &&
           (tool === "opencode" || tool === "claude" || tool === "kimi")
             ? session.id
-            : null;
-        setInfo(v);
+            : v.screenProbeAvailable === false && batchSessionRef.current === session.id
+              ? session.id
+              : null;
+        setInfo((previous) =>
+          v.screenProbeAvailable === false &&
+          !v.questionnaireAnchor &&
+          previous?.questionnaireAnchor &&
+          questionFingerprint(previous) === fp
+            ? {
+                ...v,
+                questionnaireAnchor: previous.questionnaireAnchor,
+                questionId: previous.questionId,
+              }
+            : v
+        );
         // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
         // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
         // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
@@ -784,7 +838,10 @@ export default function QuestionCard({
         setReady(true);
       })
       .catch(() => {
-        if (alive) setReady(false);
+        if (alive) {
+          if (batchSessionRef.current === session.id) setBatchStale(true);
+          else setReady(false);
+        }
       });
     return () => {
       alive = false;
@@ -1254,26 +1311,11 @@ export default function QuestionCard({
   if (questions.length === 0) return null;
 
   const tool = session.agentType ?? session.tool_id ?? info.toolId ?? info.tool_id;
-  if (questions.length > 1 && info.answerable !== false && tool === "codex") {
-    return (
-      <InteractiveCard
-        tone="question"
-        testId="question-card"
-        mode="readonly"
-        pulsing={false}
-        title={i18n.t("mobile.question.waiting")}
-      >
-        {questions.map((q, index) => (
-          <p key={index} className="mt-1 text-xs">
-            {q.question}
-          </p>
-        ))}
-        <QuestionStatus tone="history">{i18n.t("mobile.question.answerInTerminal")}</QuestionStatus>
-      </InteractiveCard>
-    );
-  }
   if (
-    (questions.length > 1 || info.screenProbeAvailable === false) &&
+    (info.screenProbeAvailable === false ||
+      (questions.length > 1 &&
+        info.screenProbeAvailable === true &&
+        !!info.questionnaireAnchor?.trim())) &&
     info.answerable !== false &&
     (tool === "opencode" || tool === "claude" || tool === "kimi")
   ) {
@@ -1283,6 +1325,7 @@ export default function QuestionCard({
         info={info}
         sessionId={session.id}
         fontScale={fontScale}
+        stale={batchStale}
       />
     );
   }

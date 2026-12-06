@@ -394,9 +394,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       totalCount: 2,
       stoppedAtIndex: 1,
       reasonCode: "toggle_unverified",
-      screen: { heading: "Second?", checked: [false, false], freeText: null },
+      screen: { heading: "终端独有状态", checked: [true, null, false], freeText: "终端独有文本" },
     });
-    render(<QuestionCard session={{ id: "stopped" }} />);
+    const { rerender } = render(<QuestionCard session={{ id: "stopped", status: "a" }} />);
     fireEvent.click(await screen.findByTestId("question-multi-option-0"));
     fireEvent.click(screen.getByTestId("question-multi-advance"));
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
@@ -406,21 +406,220 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       expect(screen.getByTestId("question-card").textContent).toMatch(/第\s*2\s*题/)
     );
     expect(screen.getByTestId("question-card").textContent).toMatch(/未核验|未翻转/);
-    expect(screen.getByTestId("question-card").textContent).toContain("Second?");
+    const stopped = screen.getByTestId("question-batch-stopped");
+    expect(stopped.textContent).toContain("1 / 2");
+    expect(stopped.textContent).toContain("终端独有状态");
+    expect(stopped.textContent).toContain("终端独有文本");
+    expect(stopped.textContent).toContain("✓ ? ○");
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    rerender(<QuestionCard session={{ id: "stopped", status: "b" }} />);
     await flushAsync();
+    expect(screen.getByTestId("question-batch-stopped").textContent).toContain("终端独有状态");
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).includes("/submit-batch"))
     ).toHaveLength(1);
   });
 
-  it("Codex CLI 不提供批量提交并引导终端作答", async () => {
+  it("Codex 真实会话仍走既有可作答路径而非批量提交", async () => {
     const fetchMock = installBatchFetch(batchInfo("codex"));
-    const session = { id: "codex-batch", tool_id: "codex" };
-    render(<QuestionCard session={session} />);
-    const card = await screen.findByTestId("question-card");
-    expect(card.textContent).toMatch(/终端.*作答/);
-    expect(screen.queryByTestId("question-confirm-submit")).toBeNull();
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    render(<QuestionCard session={{ id: "codex-batch", agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    await flushAsync();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("/session-question/answer"))
+    ).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/submit-batch"))).toBe(false);
+  });
+
+  it.each(["probe", "anchor"])("旧载荷缺少 %s 回退逐题作答", async (missing) => {
+    const info: QuestionInfoView = batchInfo("claude");
+    if (missing === "probe") delete info.screenProbeAvailable;
+    else delete info.questionnaireAnchor;
+    question = info;
+    render(<QuestionCard session={{ id: "legacy", agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    await flushAsync();
+    expect(answerBodies).toMatchObject([{ action: "select" }]);
+  });
+
+  it("单选和自由文本互斥，最终请求只包含最后选择", async () => {
+    const mock = installBatchFetch(batchInfo("claude"));
+    render(<QuestionCard session={{ id: "exclusive", agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    type(multiInput(), "自定义");
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await flushAsync();
+    const request = mock.mock.calls.find(([url]) => String(url).includes("submit-batch"));
+    expect(JSON.parse(String(request?.[1]?.body)).answers[0]).toMatchObject({
+      selectedIndex: null,
+      freeText: "自定义",
+    });
+  });
+
+  it("GET 暂时不可用和失败后恢复同卷草稿", async () => {
+    let next: QuestionInfoView | null = batchInfo("claude");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        if (next === null) throw new Error("offline");
+        return new Response(JSON.stringify(next));
+      })
+    );
+    const session = { id: "reload", agentType: "claude", status: "a" };
+    const { rerender } = render(<QuestionCard session={session} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    next = { available: false, questions: [] };
+    rerender(<QuestionCard session={{ ...session, status: "b" }} />);
+    await flushAsync();
+    next = null;
+    rerender(<QuestionCard session={{ ...session, status: "c" }} />);
+    await flushAsync();
+    next = batchInfo("claude");
+    rerender(<QuestionCard session={{ ...session, status: "d" }} />);
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+  });
+
+  it.each(["rejected", "unavailable"])("%s 回执保留草稿并正确限制提交", async (status) => {
+    installBatchFetch(batchInfo("claude"), {
+      status,
+      completedCount: 0,
+      totalCount: 2,
+      stoppedAtIndex: null,
+      reasonCode: "question_mismatch",
+      screen: null,
+    });
+    render(<QuestionCard session={{ id: status, agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await flushAsync();
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      status === "unavailable"
+    );
+    expect(screen.getByTestId("question-card").textContent).toContain(
+      status === "unavailable" ? "不支持屏读" : "题目与问卷不一致"
+    );
+  });
+
+  it("延迟回执期间锁住提交和导航，双击只发一次且刷新不丢在途状态", async () => {
+    let resolvePost!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      resolvePost = resolve;
+    });
+    const fetchMock = vi.fn((_: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST"
+        ? pending
+        : Promise.resolve(new Response(JSON.stringify(batchInfo("claude"))))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const session = { id: "pending", agentType: "claude", status: "a" };
+    const { rerender } = render(<QuestionCard session={session} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    const submit = screen.getByTestId("question-confirm-submit") as HTMLButtonElement;
+    fireEvent.doubleClick(submit);
+    fireEvent.click(submit);
+    expect(submit.disabled).toBe(true);
+    expect((screen.getByTestId("question-nav-prev") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("question-nav-prev"));
+    expect(screen.queryByTestId("question-multi-option-0")).toBeNull();
+    expect(screen.queryByTestId("question-multi-freetext-input")).toBeNull();
+    rerender(<QuestionCard session={{ ...session, status: "b" }} />);
+    await flushAsync();
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    await act(async () =>
+      resolvePost(
+        new Response(
+          JSON.stringify({
+            status: "stopped",
+            completedCount: 1,
+            totalCount: 2,
+            stoppedAtIndex: 1,
+            reasonCode: "selection_unverified",
+            screen: null,
+          })
+        )
+      )
+    );
+    expect(screen.getByTestId("question-batch-stopped").textContent).toContain("选项状态未核验");
+  });
+
+  it("请求超时后保留草稿并要求核对", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "POST")
+          return Promise.resolve(new Response(JSON.stringify(batchInfo("claude"))));
+        return new Promise<Response>((_resolve, reject) =>
+          init.signal?.addEventListener("abort", () => reject(new Error("timeout")))
+        );
+      })
+    );
+    render(<QuestionCard session={{ id: "timeout", agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByTestId("question-confirm-submit"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(180_000);
+      });
+      expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+        true
+      );
+      expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+      expect(screen.getByTestId("question-card").textContent).toContain("提交结果可能未知");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("网络异常后必须确认核对才能再次提交", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        if (init?.method === "POST") {
+          posts++;
+          throw new Error("offline");
+        }
+        return new Response(JSON.stringify(batchInfo("claude")));
+      })
+    );
+    render(<QuestionCard session={{ id: "unknown", agentType: "claude" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    expect(posts).toBe(1);
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
   });
 });
 
