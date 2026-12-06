@@ -3454,7 +3454,9 @@ export default function SessionDetail({
             className={
               isUser
                 ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
-                : "max-w-full px-0 py-0 text-[length:var(--read-body,14px)] text-[var(--tx)]"
+                : isProcessFoldable(m)
+                  ? "max-w-full px-0 py-0 text-[length:var(--read-secondary,13px)] text-[var(--tx)]"
+                  : "max-w-full px-0 py-0 text-[length:var(--read-body,14px)] text-[var(--tx)]"
             }
           >
             {m.role === "user" || m.role === "assistant" ? (

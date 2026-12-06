@@ -294,6 +294,37 @@ describe("SessionDetail × Codex IPC：W6 原生助手整条复制", () => {
   });
 });
 
+describe("SessionDetail × Codex IPC：原生投影阅读字号", () => {
+  it("原生 thinking 过程正文随次级阅读字号，普通助手正文随主阅读字号", async () => {
+    installFetch();
+    render(<SessionDetail session={makeSession()} onBack={() => {}} />);
+    const es = await waitFor(() => MockEventSource.latest());
+    emit(
+      es,
+      "snapshot",
+      projection({
+        messages: [
+          { id: "m-1", role: "assistant", kind: "agentMessage", text: "最终答复正文", ts: 1 },
+          { id: "p-1", role: "assistant", kind: "thinking", text: "过程正文", ts: 2 },
+        ],
+      })
+    );
+
+    // 过程文本默认折叠：展开逐工具行后断言字号（13×R 而非 14×R）。
+    fireEvent.click(await screen.findByTestId("turn-activity-message-toggle-p-1"));
+    const processMsg = await screen.findByTestId("codex-msg-p-1");
+    const processBox = processMsg.firstElementChild as HTMLElement;
+    expect(processBox.className).toContain("--read-secondary");
+    expect(processBox.className).not.toContain("--read-body");
+
+    // 普通助手正文仍用主阅读字号。
+    const assistantMsg = await screen.findByTestId("codex-msg-m-1");
+    const assistantBox = assistantMsg.firstElementChild as HTMLElement;
+    expect(assistantBox.className).toContain("--read-body");
+    expect(assistantBox.className).not.toContain("--read-secondary");
+  });
+});
+
 describe("SessionDetail × Codex IPC：恢复入口与队列刷新", () => {
   it("A：legacy idle + Unknown 屏障 → 队列与「核对后继续」可见可操作", async () => {
     installFetch();
