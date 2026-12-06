@@ -12,16 +12,49 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
 const DIST_MOBILE_DIR = path.join(REPO, "dist-mobile");
 const UI_AUDIT = process.env.UI_AUDIT === "1";
-const OUT_DIR = process.env.OUT_DIR
-  ? path.resolve(process.env.OUT_DIR)
-  : fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
-fs.mkdirSync(OUT_DIR, { recursive: true });
-// 隔离纪律：OUT_DIR 必须在仓库外（含符号链接解析），避免截图/报告被 git 收走。
-const repoRealPath = fs.realpathSync(REPO);
-const outRealPath = fs.realpathSync(OUT_DIR);
-if (outRealPath === repoRealPath || outRealPath.startsWith(`${repoRealPath}${path.sep}`)) {
-  throw new Error(`OUT_DIR 不得位于仓库目录内：${OUT_DIR}（realpath ${outRealPath}）`);
+// OUT_DIR 隔离纪律：任何写入（含 mkdir）之前先解析符号链接后的规范目标，拒绝仓库内路径；
+// 复用目录必须为空，确保 reference/、截图、快照都只属于本次运行。
+function canonicalTarget(target) {
+  let existing = target;
+  const suffix = [];
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    suffix.unshift(path.basename(existing));
+    existing = parent;
+  }
+  const real = fs.realpathSync(existing);
+  return suffix.length === 0 ? real : path.join(real, ...suffix);
 }
+function prepareOutDir() {
+  const repoRealPath = fs.realpathSync(REPO);
+  const assertOutsideRepo = (label, real) => {
+    if (real === repoRealPath || real.startsWith(`${repoRealPath}${path.sep}`)) {
+      throw new Error(`${label} 不得位于仓库目录内：${real}`);
+    }
+  };
+  const requested = process.env.OUT_DIR ? path.resolve(process.env.OUT_DIR) : null;
+  if (requested === null) {
+    const created = fs.mkdtempSync(path.join(os.tmpdir(), "tuvis-remote-web-isolated-smoke-"));
+    assertOutsideRepo("OUT_DIR", fs.realpathSync(created));
+    return created;
+  }
+  assertOutsideRepo("OUT_DIR 目标", canonicalTarget(requested));
+  if (fs.existsSync(requested)) {
+    if (!fs.statSync(requested).isDirectory()) {
+      throw new Error(`OUT_DIR 必须是目录：${requested}`);
+    }
+    const entries = fs.readdirSync(requested);
+    if (entries.length > 0) {
+      throw new Error(`OUT_DIR 必须不存在或为空目录（当前 ${entries.length} 项）：${requested}`);
+    }
+  } else {
+    fs.mkdirSync(requested, { recursive: true });
+  }
+  assertOutsideRepo("OUT_DIR realpath", fs.realpathSync(requested));
+  return requested;
+}
+const OUT_DIR = prepareOutDir();
 
 function computeBuildArtifactDigest(rootDir) {
   const entryHtml = path.join(rootDir, "mobile.html");
@@ -367,10 +400,26 @@ async function runUiAudit(browser) {
         const element = document.querySelector(selector);
         if (element === null) return null;
         const box = element.getBoundingClientRect();
+        const elementStyle = getComputedStyle(element);
+        const before = getComputedStyle(element, "::before");
         const line = getComputedStyle(element, "::after");
+        const layer = (style) => ({
+          background: style.backgroundColor,
+          boxShadow: style.boxShadow,
+          borderTopColor: style.borderTopColor,
+          borderRightColor: style.borderRightColor,
+          borderBottomColor: style.borderBottomColor,
+          borderLeftColor: style.borderLeftColor,
+          borderTopWidth: style.borderTopWidth,
+          borderRightWidth: style.borderRightWidth,
+          borderBottomWidth: style.borderBottomWidth,
+          borderLeftWidth: style.borderLeftWidth,
+        });
         return {
           orientation: element.getAttribute("aria-orientation"),
           ariaNow: element.getAttribute("aria-valuenow"),
+          ariaMin: element.getAttribute("aria-valuemin"),
+          ariaMax: element.getAttribute("aria-valuemax"),
           atMin: element.getAttribute("data-at-min"),
           atMax: element.getAttribute("data-at-max"),
           width: Math.round(box.width * 100) / 100,
@@ -378,6 +427,11 @@ async function runUiAudit(browser) {
           lineWidth: line.width,
           lineHeight: line.height,
           lineColor: line.backgroundColor,
+          layers: {
+            element: layer(elementStyle),
+            before: { content: before.content, ...layer(before) },
+            after: layer(line),
+          },
         };
       };
       const paneA = document.querySelector('[data-testid="workspace-pane-a"]');
@@ -406,6 +460,25 @@ async function runUiAudit(browser) {
       probe.remove();
       return colors;
     });
+  // 到限判定：handle 自身/::before/::after 的 background、border、box-shadow 均不得出现
+  // --accent（focus ring 属可访问性 affordance，不在绘制层断言内）。
+  const handleHasNoAccentDrawing = (handle, tokens) => {
+    if (handle === null) return false;
+    const layers = [handle.layers.element, handle.layers.before, handle.layers.after];
+    const colors = layers.flatMap((layer) => [
+      layer.background,
+      layer.borderTopColor,
+      layer.borderRightColor,
+      layer.borderBottomColor,
+      layer.borderLeftColor,
+    ]);
+    const shadows = layers.map((layer) => layer.boxShadow);
+    return (
+      colors.every((color) => color !== tokens.accent) &&
+      shadows.every((shadow) => shadow === "none") &&
+      [tokens.stroke, tokens.mut].includes(handle.lineColor)
+    );
+  };
   const readReading = (page) =>
     page.evaluate(() => {
       const fontSize = (selector) => {
@@ -571,6 +644,7 @@ async function runUiAudit(browser) {
   const readSaveBarViewport = (page) =>
     page.evaluate(() => {
       const bar = document.querySelector('[data-testid="appearance-save-bar"]');
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
       const box = bar.getBoundingClientRect();
       return {
         position: getComputedStyle(bar).position,
@@ -578,6 +652,9 @@ async function runUiAudit(browser) {
         bottom: Math.round(box.bottom * 100) / 100,
         viewportHeight: window.innerHeight,
         visible: box.top >= 0 && box.bottom <= window.innerHeight + 1,
+        scrollTop: Math.round(settings.scrollTop * 100) / 100,
+        scrollHeight: settings.scrollHeight,
+        clientHeight: settings.clientHeight,
       };
     });
   const settingsFullPageShot = async (page, name) => {
@@ -737,8 +814,10 @@ async function runUiAudit(browser) {
         document.querySelector('[data-testid="workspace-grid"]')?.getAttribute("data-layout") ===
         "abc"
     );
+    // 三栏入场即基准：板宽 476 / ratio 50。昼夜两张图都在这组基准上拍摄。
+    const screenshotBaselineBefore = await readSplits(widePage);
+    audit.metrics.splitHandles.screenshotBaselineBefore = screenshotBaselineBefore;
     await auditShot("three-pane-light", { page: widePage });
-    // 昼夜截图都在甲栏同一默认宽度下拍摄；拖拽/键盘限幅测试放到两张截图之后。
     await widePage.click('[data-testid="settings-open"]');
     await widePage.waitForSelector('[data-testid="remote-settings-page"]');
     await widePage.click('[data-testid="theme-option-dark"]');
@@ -750,6 +829,29 @@ async function runUiAudit(browser) {
     await widePage.click('[data-testid="theme-option-light"]');
     await waitTheme(widePage, false);
     await closeSettings(widePage);
+    const screenshotBaselineAfter = await readSplits(widePage);
+    audit.metrics.splitHandles.screenshotBaselineAfter = screenshotBaselineAfter;
+    auditCheck(
+      "A3 昼夜截图前后两条 handle 保持同一基准（板宽/ratio）",
+      screenshotBaselineBefore.board !== null &&
+        screenshotBaselineBefore.detail !== null &&
+        screenshotBaselineAfter.board !== null &&
+        screenshotBaselineAfter.detail !== null &&
+        screenshotBaselineBefore.board.ariaNow === screenshotBaselineAfter.board.ariaNow &&
+        screenshotBaselineBefore.detail.ariaNow === screenshotBaselineAfter.detail.ariaNow &&
+        screenshotBaselineBefore.board.atMin === "false" &&
+        screenshotBaselineBefore.board.atMax === "false",
+      {
+        before: {
+          board: screenshotBaselineBefore.board?.ariaNow,
+          detail: screenshotBaselineBefore.detail?.ariaNow,
+        },
+        after: {
+          board: screenshotBaselineAfter.board?.ariaNow,
+          detail: screenshotBaselineAfter.detail?.ariaNow,
+        },
+      }
+    );
 
     const tokenColors = await readTokenColors(widePage);
     audit.metrics.splitHandles.tokens = tokenColors;
@@ -831,58 +933,128 @@ async function runUiAudit(browser) {
         focusState.board.lineColor !== tokenColors.accent,
       { tokens: tokenColors, focus: focusState.board }
     );
-    const colorsAtLimit = [tokenColors.stroke, tokenColors.mut];
+
+    // 板栏 handle：End / Home 必须把 aria-valuenow 推到各自的 aria-valuemax/min。
     await widePage.keyboard.press("End");
-    await widePage.waitForFunction(
-      ({ stroke, mut }) => {
-        const element = document.querySelector('[data-testid="board-split-handle"]');
-        if (element === null) return false;
-        const line = getComputedStyle(element, "::after");
-        return (
-          element.getAttribute("data-at-max") === "true" &&
-          [stroke, mut].includes(line.backgroundColor)
-        );
-      },
-      { stroke: tokenColors.stroke, mut: tokenColors.mut }
-    );
-    const maxState = await readSplits(widePage);
-    audit.metrics.splitHandles.atMax = maxState;
+    await widePage.waitForFunction(() => {
+      const element = document.querySelector('[data-testid="board-split-handle"]');
+      return (
+        element !== null &&
+        element.getAttribute("aria-valuemax") === element.getAttribute("aria-valuenow")
+      );
+    });
+    const boardMaxState = await readSplits(widePage);
+    audit.metrics.splitHandles.boardAtMax = boardMaxState;
     auditCheck(
-      "A3 到上限两条分隔线均无 accent 绘制",
-      maxState.board !== null &&
-        maxState.detail !== null &&
-        maxState.board.atMax === "true" &&
-        colorsAtLimit.includes(maxState.board.lineColor) &&
-        colorsAtLimit.includes(maxState.detail.lineColor) &&
-        maxState.board.lineColor !== tokenColors.accent &&
-        maxState.detail.lineColor !== tokenColors.accent,
-      { tokens: tokenColors, atMax: maxState }
+      "A3 板栏 handle 实际到 aria-valuemax，两 handle 绘制层无 accent",
+      boardMaxState.board !== null &&
+        boardMaxState.detail !== null &&
+        boardMaxState.board.ariaNow === boardMaxState.board.ariaMax &&
+        boardMaxState.board.atMax === "true" &&
+        handleHasNoAccentDrawing(boardMaxState.board, tokenColors) &&
+        handleHasNoAccentDrawing(boardMaxState.detail, tokenColors),
+      { tokens: tokenColors, atMax: boardMaxState }
     );
     await widePage.keyboard.press("Home");
+    await widePage.waitForFunction(() => {
+      const element = document.querySelector('[data-testid="board-split-handle"]');
+      return (
+        element !== null &&
+        element.getAttribute("aria-valuemin") === element.getAttribute("aria-valuenow")
+      );
+    });
+    const boardMinState = await readSplits(widePage);
+    audit.metrics.splitHandles.boardAtMin = boardMinState;
+    auditCheck(
+      "A3 板栏 handle 实际到 aria-valuemin，两 handle 绘制层无 accent",
+      boardMinState.board !== null &&
+        boardMinState.detail !== null &&
+        boardMinState.board.ariaNow === boardMinState.board.ariaMin &&
+        boardMinState.board.atMin === "true" &&
+        handleHasNoAccentDrawing(boardMinState.board, tokenColors) &&
+        handleHasNoAccentDrawing(boardMinState.detail, tokenColors),
+      { tokens: tokenColors, atMin: boardMinState }
+    );
+
+    // 乙丙 ratio handle：工作区按两侧最低可用宽限幅，1440 宽时无法到 15/85；
+    // 临时放宽视口让容器足够大，再用方向键各走足 60 步（2%/步）抵达真实上下限。
+    await widePage.setViewportSize({ width: 3600, height: 1200 });
     await widePage.waitForFunction(
-      ({ stroke, mut }) => {
-        const element = document.querySelector('[data-testid="board-split-handle"]');
-        if (element === null) return false;
-        const line = getComputedStyle(element, "::after");
+      () =>
+        document.querySelector('[data-testid="workspace-grid"]')?.getAttribute("data-layout") ===
+        "abc"
+    );
+    await widePage.mouse.move(1800, 40);
+    await detailHandle.focus();
+    for (let step = 0; step < 60; step += 1) await widePage.keyboard.press("ArrowRight");
+    await widePage.waitForFunction(() => {
+      const element = document.querySelector('[data-testid="split-handle"]');
+      return (
+        element !== null &&
+        element.getAttribute("aria-valuemax") === element.getAttribute("aria-valuenow")
+      );
+    });
+    await widePage.waitForFunction(
+      ({ boardStroke, detailMut }) => {
+        const board = document.querySelector('[data-testid="board-split-handle"]');
+        const detail = document.querySelector('[data-testid="split-handle"]');
+        if (board === null || detail === null) return false;
+        const boardLine = getComputedStyle(board, "::after");
+        const detailLine = getComputedStyle(detail, "::after");
         return (
-          element.getAttribute("data-at-min") === "true" &&
-          [stroke, mut].includes(line.backgroundColor)
+          boardLine.width === "1px" &&
+          boardLine.backgroundColor === boardStroke &&
+          detailLine.width === "2px" &&
+          detailLine.backgroundColor === detailMut
         );
       },
-      { stroke: tokenColors.stroke, mut: tokenColors.mut }
+      { boardStroke: tokenColors.stroke, detailMut: tokenColors.mut }
     );
-    const minState = await readSplits(widePage);
-    audit.metrics.splitHandles.atMin = minState;
+    const detailMaxState = await readSplits(widePage);
+    audit.metrics.splitHandles.detailAtMax = detailMaxState;
     auditCheck(
-      "A3 到下限两条分隔线均无 accent 绘制",
-      minState.board !== null &&
-        minState.detail !== null &&
-        minState.board.atMin === "true" &&
-        colorsAtLimit.includes(minState.board.lineColor) &&
-        colorsAtLimit.includes(minState.detail.lineColor) &&
-        minState.board.lineColor !== tokenColors.accent &&
-        minState.detail.lineColor !== tokenColors.accent,
-      { tokens: tokenColors, atMin: minState }
+      "A3 乙丙 handle 实际到 aria-valuemax，两 handle 绘制层无 accent",
+      detailMaxState.board !== null &&
+        detailMaxState.detail !== null &&
+        detailMaxState.detail.ariaNow === detailMaxState.detail.ariaMax &&
+        handleHasNoAccentDrawing(detailMaxState.board, tokenColors) &&
+        handleHasNoAccentDrawing(detailMaxState.detail, tokenColors),
+      { tokens: tokenColors, atMax: detailMaxState }
+    );
+    for (let step = 0; step < 60; step += 1) await widePage.keyboard.press("ArrowLeft");
+    await widePage.waitForFunction(() => {
+      const element = document.querySelector('[data-testid="split-handle"]');
+      return (
+        element !== null &&
+        element.getAttribute("aria-valuemin") === element.getAttribute("aria-valuenow")
+      );
+    });
+    await widePage.waitForFunction(
+      ({ boardStroke, detailMut }) => {
+        const board = document.querySelector('[data-testid="board-split-handle"]');
+        const detail = document.querySelector('[data-testid="split-handle"]');
+        if (board === null || detail === null) return false;
+        const boardLine = getComputedStyle(board, "::after");
+        const detailLine = getComputedStyle(detail, "::after");
+        return (
+          boardLine.width === "1px" &&
+          boardLine.backgroundColor === boardStroke &&
+          detailLine.width === "2px" &&
+          detailLine.backgroundColor === detailMut
+        );
+      },
+      { boardStroke: tokenColors.stroke, detailMut: tokenColors.mut }
+    );
+    const detailMinState = await readSplits(widePage);
+    audit.metrics.splitHandles.detailAtMin = detailMinState;
+    auditCheck(
+      "A3 乙丙 handle 实际到 aria-valuemin，两 handle 绘制层无 accent",
+      detailMinState.board !== null &&
+        detailMinState.detail !== null &&
+        detailMinState.detail.ariaNow === detailMinState.detail.ariaMin &&
+        handleHasNoAccentDrawing(detailMinState.board, tokenColors) &&
+        handleHasNoAccentDrawing(detailMinState.detail, tokenColors),
+      { tokens: tokenColors, atMin: detailMinState }
     );
     await wideContext.close();
 
@@ -1216,6 +1388,33 @@ async function runUiAudit(browser) {
     // 真实视口证据：整页图只用于内容核对，sticky 保存条行为必须另测。
     await scrollSettings(settingsPage, "top");
     await auditShot("settings-wide-light-viewport-top", { page: settingsPage });
+    await settingsPage.evaluate(() => {
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
+      settings.scrollTop = Math.round((settings.scrollHeight - settings.clientHeight) * 0.5);
+    });
+    await settingsPage.waitForFunction(() => {
+      const bar = document.querySelector('[data-testid="appearance-save-bar"]');
+      const settings = document.querySelector('[data-testid="remote-settings-page"]');
+      if (bar === null || settings === null) return false;
+      const box = bar.getBoundingClientRect();
+      return (
+        settings.scrollTop > 0 &&
+        settings.scrollTop < settings.scrollHeight - settings.clientHeight - 1 &&
+        Math.abs(box.bottom - window.innerHeight) <= 1
+      );
+    });
+    const saveBarStickyMid = await readSaveBarViewport(settingsPage);
+    audit.metrics.settings.wide.saveBarStickyMid = saveBarStickyMid;
+    auditCheck(
+      "A6 中间滚动位置（非末尾）保存条仍贴住视口底部",
+      saveBarStickyMid.position === "sticky" &&
+        saveBarStickyMid.visible &&
+        saveBarStickyMid.scrollTop > 0 &&
+        saveBarStickyMid.scrollTop <
+          saveBarStickyMid.scrollHeight - saveBarStickyMid.clientHeight - 1 &&
+        Math.abs(saveBarStickyMid.bottom - saveBarStickyMid.viewportHeight) <= 1,
+      saveBarStickyMid
+    );
     await scrollSettings(settingsPage, "bottom");
     await settingsPage.waitForFunction(() => {
       const bar = document.querySelector('[data-testid="appearance-save-bar"]');
