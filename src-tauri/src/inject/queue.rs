@@ -1947,18 +1947,18 @@ pub(crate) fn try_flush_with(
             },
         }
     } else {
-        // B2.3：直发确认基线必须在**注入动作之前**捕获（消息页尾部游标）——
+        // B2.3：直发确认基线必须在**注入动作之前**捕获（消息 ts 位置快照）——
         // 注入后消息可能立即落盘，届时再取页会把本次命中算成「基线内旧消息」。
-        // 捕获失败 = `None`（不可用），确认链按中性 Submitted 收敛，绝不无基线报送达。
+        // 严格源读失败 = available=false，确认链按中性 Submitted 收敛，绝不无基线报送达。
         // 仅直发路径需要（插队走占用排空，不查戳），避免给插队/排队路径加读。
         let confirm_baseline = if jump {
             None
         } else {
-            super::confirm::capture_confirm_baseline(
+            Some(super::confirm::capture_confirm_baseline(
                 st,
                 session.agent_type.tool_id(),
                 session.id.as_str(),
-            )
+            ))
         };
         match st
             .injector
@@ -2011,7 +2011,9 @@ pub(crate) fn try_flush_with(
                         &session,
                         &item.content,
                         confirm_timeout,
-                        confirm_baseline.as_ref(),
+                        confirm_baseline
+                            .as_ref()
+                            .expect("直发路径必然已在注入前捕获确认基线"),
                     )
                 }
             }
@@ -2092,6 +2094,32 @@ impl DispatchTarget {
 #[cfg(target_os = "macos")]
 const MACOS_ESC_INTERRUPT_VERIFIED_TOOLS: &[&str] = &[];
 
+// 测试缝（Task 9 B3 复审 round 2）：模拟「Task 10 真机验证通过、该工具已加白」
+// 后的放行行为，用于保留「Esc 已写入但写入失败后的 Held/结算」等既有用例覆盖。
+// **生产代码不读本缝**；`None` = 不覆盖（按真实白名单判定）。
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static TEST_MACOS_ESC_VERIFIED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn set_macos_esc_verified_for_test(verified: Option<bool>) {
+    TEST_MACOS_ESC_VERIFIED.with(|cell| cell.set(verified));
+}
+
+/// macOS Esc 写路径是否已列入实机验证白名单（当前恒 false，Task 10 后按工具加白）。
+#[cfg(target_os = "macos")]
+fn macos_esc_interrupt_verified(tool: &str) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(forced) = TEST_MACOS_ESC_VERIFIED.with(|cell| cell.get()) {
+            return forced;
+        }
+    }
+    MACOS_ESC_INTERRUPT_VERIFIED_TOOLS.contains(&tool)
+}
+
 /// F03 repair②：Esc 前置（claude）的回合停判据是否可用。
 /// - 生产：现场读一次屏（`screen_probe` 缝）；`None` = 非 Windows/读屏失败 →
 ///   **不得先按 Esc**（按了也无法证明停）；
@@ -2107,7 +2135,7 @@ fn stop_criterion_available(
         TurnStopMode::Production => {
             #[cfg(target_os = "macos")]
             {
-                if !MACOS_ESC_INTERRUPT_VERIFIED_TOOLS.contains(&session.agent_type.tool_id()) {
+                if !macos_esc_interrupt_verified(session.agent_type.tool_id()) {
                     log::debug!(
                         "F03 插队硬门：macOS Esc 写路径未列入实机验证白名单（tool={}）——保持保守",
                         session.agent_type.tool_id()
@@ -4030,6 +4058,50 @@ mod tests {
         session.last_activity_at = activity.to_string();
     }
 
+    /// B2.3 复审夹具：消息页由假注入器的写入序派生——基线取页发生在注入前
+    /// （此时为空/仅历史），注入后同一页出现该 user 正文（ts = 序 + 1），
+    /// 确认链按 ts 判据可闭环。展示源与严格确认源共用本构造；
+    /// 需要「读页失败 / 恒空页」语义的用例就地覆盖对应字段。
+    fn fixture_page_source(
+        sessions: LiveSessions,
+        injector: std::sync::Arc<dyn Injector>,
+    ) -> Box<crate::remote::content::MessageSourceFn> {
+        Box::new(
+            move |_tool: &str,
+                  sid: &str,
+                  _limit: usize|
+                  -> Result<crate::remote::content::MessagesPage, String> {
+                let pid = sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|session| session.id == sid)
+                    .map(|session| session.pid);
+                let messages = pid
+                    .map(|pid| injector.injected_bodies_for_test(pid))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, content)| crate::remote::content::SessionMessage {
+                        seq: index as i64 + 1,
+                        role: "user".into(),
+                        kind: "user".into(),
+                        content,
+                        ts: Some(index as i64 + 1),
+                        tool_name: None,
+                        tool_args: None,
+                        collapsed: false,
+                    })
+                    .collect();
+                Ok(crate::remote::content::MessagesPage {
+                    messages,
+                    truncated: false,
+                    cwd: None,
+                })
+            },
+        )
+    }
+
     /// 完整测试态：会话快照**活体可变**（D23 状态边沿）且对话框探针可注入
     /// （D23「等待审批/问答不是自然终态」的屏读证据面）。其余字段与
     /// [`state_with_probe`] 同形。
@@ -4041,12 +4113,8 @@ mod tests {
     ) -> crate::remote::server::RemoteState {
         let session_src = sessions.clone();
         let fresh_src = sessions.clone();
-        // B2.3 复审夹具：message_source 由假注入器的写入序派生——基线取页发生在
-        // 注入前（此时为空/仅历史），注入后同一页出现该 user 正文，确认链可闭环。
-        // 需要「读页失败 / 恒空页」语义的用例就地覆盖本字段（见 session_stamp_hit
-        // 与 unconfirmed 分诊用例）。
-        let pages_sessions = sessions.clone();
-        let pages_injector = injector.clone();
+        let pages = fixture_page_source(sessions.clone(), injector.clone());
+        let confirm_pages = fixture_page_source(sessions.clone(), injector.clone());
         crate::remote::server::RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
@@ -4059,40 +4127,8 @@ mod tests {
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::Value::Null),
-            message_source: Box::new(
-                move |_tool: &str,
-                      sid: &str,
-                      _limit: usize|
-                      -> Result<crate::remote::content::MessagesPage, String> {
-                    let pid = pages_sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .find(|session| session.id == sid)
-                        .map(|session| session.pid);
-                    let messages = pid
-                        .map(|pid| pages_injector.injected_bodies_for_test(pid))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, content)| crate::remote::content::SessionMessage {
-                            seq: index as i64 + 1,
-                            role: "user".into(),
-                            kind: "user".into(),
-                            content,
-                            ts: None,
-                            tool_name: None,
-                            tool_args: None,
-                            collapsed: false,
-                        })
-                        .collect();
-                    Ok(crate::remote::content::MessagesPage {
-                        messages,
-                        truncated: false,
-                        cwd: None,
-                    })
-                },
-            ),
+            confirm_source: confirm_pages,
+            message_source: pages,
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             board_hidden_ids: Box::new(Vec::new),
@@ -4718,8 +4754,8 @@ mod tests {
     }
 
     /// B2.3 复审 Minor 2：**基线取页必须发生在注入动作之前**。
-    /// 记录每次 `message_source` 调用时的假注入器写入条数——首次读必须是 0
-    /// （注入前），随后轮询才出现 >0（注入后）；顺序反了本测即红。
+    /// 记录每次确认源调用时的假注入器写入条数——首次读必须是 0（注入前），
+    /// 随后轮询才出现 >0（注入后）；顺序反了本测即红。
     #[test]
     fn confirm_baseline_page_read_happens_before_injection() {
         let fake = FakeInjector::ok();
@@ -4729,19 +4765,28 @@ mod tests {
         );
         let reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let fake_for_reads = fake.clone();
-        let reads_for_source = reads.clone();
-        st.message_source = Box::new(move |_, _, _| {
-            reads_for_source
-                .lock()
-                .unwrap()
-                .push(fake_for_reads.recorded().len());
-            Ok(crate::remote::content::MessagesPage {
-                messages: Vec::new(),
-                truncated: false,
-                cwd: None,
-            })
-        });
+        let make_source = || {
+            let fake_for_reads = fake.clone();
+            let reads_for_source = reads.clone();
+            Box::new(
+                move |_: &str,
+                      _: &str,
+                      _: usize|
+                      -> Result<crate::remote::content::MessagesPage, String> {
+                    reads_for_source
+                        .lock()
+                        .unwrap()
+                        .push(fake_for_reads.recorded().len());
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: Vec::new(),
+                        truncated: false,
+                        cwd: None,
+                    })
+                },
+            ) as Box<crate::remote::content::MessageSourceFn>
+        };
+        st.message_source = make_source();
+        st.confirm_source = make_source();
         st.store.with(|c| enq(c, "s-before", "基线先于注入的消息"));
 
         assert_eq!(
@@ -4761,14 +4806,49 @@ mod tests {
         );
     }
 
+    /// Critical 1：严格确认源读失败（Err）≠ 空页——基线不可用 → 等待窗后
+    /// 中性 Submitted，即使展示源里能看到历史同文也不得确认/判失败。
+    #[test]
+    fn confirm_source_error_is_neutral_submitted_not_confirmed() {
+        let fake = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-cferr", SessionStatus::Waiting, 252)],
+            fake.clone(),
+        );
+        st.message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "user".into(),
+                    kind: "user".into(),
+                    content: "历史同文".into(),
+                    ts: Some(100),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.confirm_source = Box::new(|_, _, _| Err("CONTENT_READ_FAILED: 读失败".to_string()));
+        st.store.with(|c| enq(c, "s-cferr", "历史同文"));
+
+        assert_eq!(
+            flush_one_with(&st, "s-cferr", false, Some(60)),
+            FlushOutcome::Submitted,
+            "基线不可用 → 中性 Submitted（不得确认、不得 Failed）"
+        );
+    }
+
     /// flush_one 端到端确认分诊（A1 主回执闭环 + D7/T3 判据收紧 + B2.3）：
     /// 注入 Ok + 消息页恒空（小超时覆盖，无 5s 慢测）——**跨平台**：页面无新增
     /// user 正文 → 屏读分诊（Windows 无滞留 / macOS 无屏读 = 读不到证据）→
     /// `Submitted` 中性：行 mark_sent 消费退出 pending（消息已在 TUI 手里，重投
     /// 即双发）、审计 action=flush result=unconfirmed 与确认送达/确认失败三分、
     /// 不落 failed_reason。注入确实发生的前提自证。入队/断言全走 st.store 同一内存库。
-    /// **B2.3 复审后**：state_with 的 message_source 默认会随注入增长（会确认），
-    /// 本测就地覆盖为恒空页，保持「未确认分诊」的测试意图。
+    /// **B2.3 复审后**：state_with 的两个读源默认会随注入增长（会确认），
+    /// 本测就地覆盖展示源与严格确认源为恒空页，保持「未确认分诊」的测试意图。
     #[test]
     fn flush_one_end_to_end_unconfirmed_triage() {
         let fake = FakeInjector::ok();
@@ -4777,13 +4857,22 @@ mod tests {
             fake.clone(),
             std::sync::Arc::new(|_, _, _| false),
         );
-        st.message_source = Box::new(|_, _, _| {
-            Ok(crate::remote::content::MessagesPage {
-                messages: Vec::new(),
-                truncated: false,
-                cwd: None,
-            })
-        });
+        let empty_source = || {
+            Box::new(
+                |_: &str,
+                 _: &str,
+                 _: usize|
+                 -> Result<crate::remote::content::MessagesPage, String> {
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: Vec::new(),
+                        truncated: false,
+                        cwd: None,
+                    })
+                },
+            ) as Box<crate::remote::content::MessageSourceFn>
+        };
+        st.message_source = empty_source();
+        st.confirm_source = empty_source();
         let item_id = st.store.with(|c| enq(c, "s-e2f", "端到端确认消息"));
 
         let outcome = flush_one_with(&st, "s-e2f", false, Some(60));
@@ -5377,6 +5466,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn running_claude_on_macos_holds_without_esc_even_when_screen_probe_succeeds() {
+        set_macos_esc_verified_for_test(None);
         let inj = FakeInjector::ok();
         let mut st = state_with(
             vec![sess("s-macos-screen", SessionStatus::Processing, 4266)],
@@ -5400,6 +5490,23 @@ mod tests {
             held_reason_of(&st, "s-macos-screen", "macOS 白名单未开不得按 Esc").as_deref(),
             Some(HELD_REASON_STOP_UNVERIFIABLE)
         );
+    }
+
+    /// **Task 9 B3 复审 round 2**：白名单在 Task 10 真机验证前必须保持为空；
+    /// 测试缝只影响测试，不改变生产判定（本用例钉住两者边界）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_esc_interrupt_whitelist_is_empty_until_task10() {
+        assert!(
+            MACOS_ESC_INTERRUPT_VERIFIED_TOOLS.is_empty(),
+            "Task 10 真机验证前不得加白"
+        );
+        set_macos_esc_verified_for_test(None);
+        assert!(!macos_esc_interrupt_verified("claude"));
+        set_macos_esc_verified_for_test(Some(true));
+        assert!(macos_esc_interrupt_verified("claude"));
+        set_macos_esc_verified_for_test(None);
+        assert!(!macos_esc_interrupt_verified("claude"));
     }
 
     /// **F03 repair③：后端 running 但请求未确认打断 → 零按键 Held**
@@ -10755,9 +10862,17 @@ mod tests {
 
     /// **R02-轮4-I9：Held（零正文）且 abort promote 被阻断 → settle 后 committed=1，
     /// C 后续仍可派**（不永久停滞）。
+    /// `cfg(windows)`：Task 9 B3 复审把 macOS 的 Esc 写路径白名单收紧为空（真机
+    /// 未验证前不放开），macOS 上该用例前提「Esc 写入失败」不可达；Windows 仍覆盖。
+    #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r02_round4_held_zero_text_promotes_and_relays_after_abort_failure() {
+        // Task 9 B3 复审 round 2：macOS Esc 写路径默认白名单为空。本用例覆盖
+        // 「Esc 已写入后失败」的占位/结算逻辑，测试内显式模拟 Task 10 已验证通过
+        // （生产默认仍为保守 Held(stop_unverifiable)）。
+        #[cfg(target_os = "macos")]
+        set_macos_esc_verified_for_test(Some(true));
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         set_process_boot_for_test("boot-A");
         crate::adapter::scan_bus::set_scan_epoch_for_test(10);
@@ -11030,9 +11145,15 @@ mod tests {
 
     /// **R02-轮5-3（Important 2）：jump 非队首 + 未确认打断 Held；abort promote 被阻断
     /// → settle 后 committed=1（可推进），不永久停滞**。
+    /// `cfg(windows)`：同 R02-轮4（Task 9 B3 的 macOS Esc 白名单为空，前提不可达）。
+    #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn r02_round5_held_non_head_promotes_even_when_abort_write_fails() {
+        // Task 9 B3 复审 round 2：同 round4——测试内模拟 Task 10 白名单已验证，
+        // 保留「Esc 写入失败后仍提交/结算」的既有覆盖；生产默认白名单为空。
+        #[cfg(target_os = "macos")]
+        set_macos_esc_verified_for_test(Some(true));
         let _scan_guard = crate::adapter::scan_bus::test_guard();
         set_process_boot_for_test("boot-A");
         crate::adapter::scan_bus::set_scan_epoch_for_test(10);

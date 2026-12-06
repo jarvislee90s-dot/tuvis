@@ -746,17 +746,20 @@ export default function SessionDetail({
 
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   /** **B2.4**：透传给 MessageComposer 的最近用户消息稳定切片（晚到对账输入）。
-   *  只给 `seq` + `content`（协议零新增）；**不做尾部截断**——前端对账判据是
-   *  「条数增加 + 末条正文全等」（Critical 2），固定窗口在满窗时不增长会让晚到
-   *  永远判不出来；`messages` 本身已由分页 limit（200/1000）有界。useMemo 保持
-   *  引用稳定——消息页只在拉取落地时替换，避免每次渲染都造新数组让 effect 空转。 */
+   *  只给 `seq` + `ts` + `content`（协议零新增）；**首屏未加载（messages=null）时
+   *  返回 `undefined`**——composer 据此把提交快照标成 Unknown，绝不当空快照。
+   *  不做尾部截断（有界由分页 limit 保证）；useMemo 保持引用稳定。 */
   const recentUserMessages = useMemo(
     () =>
       messages === null
-        ? []
+        ? undefined
         : messages
             .filter((message) => message.role === "user")
-            .map((message) => ({ seq: message.seq, content: message.content })),
+            .map((message) => ({
+              seq: message.seq,
+              ts: message.ts,
+              content: message.content,
+            })),
     [messages]
   );
   // ===== Codex Desktop IPC 投影（A snapshot）=====

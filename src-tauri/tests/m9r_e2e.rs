@@ -1082,6 +1082,7 @@ async fn e2e_http_full_chain() {
         host_source: Box::new(
             || serde_json::json!({ "host": { "hostId": M9R_HOST_ID, "name": "m9r-e2e-host" } }),
         ),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,

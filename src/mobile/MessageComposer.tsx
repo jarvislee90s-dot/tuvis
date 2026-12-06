@@ -3,12 +3,12 @@
 //   拉取失败（网络异常等）静默不渲染——详情页正文照常（与 fetchSessionFiles
 //   静默降级同一惯例），403 设备失效同语境（上层会回配对页）；
 // - 发送：POST /session-send 回执 chip——delivered 绿「已送达终端」/ submitted 灰
-//   「已投递至终端输入，agent 空闲后处理（未确认落盘）」（D7/T3 中性回执，验收
+//   「已尝试投递，尚未确认送达」（D7/T3 中性回执，验收
 //   问题 #5：注入 Ok + 戳未中 + 屏读无滞留草稿 = 已被 TUI 收进内部队列，非失败
 //   **不提供重试**，重试 = 双发且 TUI 那份无法撤回）；**B2.4 起 submitted 保留
 //   草稿 + 待核对横幅**，由 `recentUserMessages` 晚到对账收敛：用户未再编辑 →
 //   自动清稿并转为已确认；已编辑 → 只消退旧横幅、绝不覆盖新输入（版本 + 指纹
-//   双重校验，见 `pendingSubmitted` 与对账 effect）；queued 黄
+//   双重校验，见 `pendingSubmissions` 与对账 effect）；queued 黄
 //   「排队中 第 N 位」+ [立即发送][撤回] / failed 红「发送失败：…」（重按发送即重试）
 //   / blocked 中性 slate（丁T3 接入②：分流拦截——无注入尝试、无重试语义，文案是指路）；
 //   await 全程另有「投递中…」chip（灰3：慢消费者长文投递可达分钟级，界面不空白，
@@ -260,9 +260,11 @@ type Receipt =
       /** D7/T3 中性回执（验收问题 #5）：已投递未确认——消息已被 TUI 收进内部
        *  队列，非失败、无重试入口（重试 = 双发且 TUI 那份无法撤回）。
        *  B2.4：`submissionId` 标识本次提交（晚到对账只允许同名记录收敛，旧记录
-       *  不得把新提交的横幅改成 delivered）；队列消费路径无提交身份，缺省。 */
+       *  不得把新提交的横幅改成 delivered）；`note="ambiguous"` = 同文多提交
+       *  归属歧义（保持待核对，不自动清稿）。队列消费路径无提交身份，缺省。 */
       kind: "submitted";
       submissionId?: number;
+      note?: "ambiguous";
     }
   | {
       kind: "queued";
@@ -370,58 +372,138 @@ const MAX_SEND_CHARS = 10000;
  *  不是轮询（只拉一次），10 秒既有轮询仍兜底。 */
 const SUBMITTED_REFRESH_DELAY_MS = 3000;
 
-/** B2.4 晚到对账的最近用户消息条目：`id`/`seq` 仅作渲染 key，**不参与
- *  「是否新消息」判定**（Critical 2：seq 不是跨刷新/跨工具稳定的消息身份）；
- *  `content` 参与正文全等比对。 */
+/** B2.4 晚到对账的最近用户消息条目：`ts` 是**稳定源位置**（修复轮 2 Critical 2）；
+ *  `id`/`seq` 仅作渲染 key，**不参与「是否新消息」判定**；`content` 参与正文全等。 */
 export interface RecentUserMessage {
   id?: string;
   seq?: number;
+  /** epoch 毫秒；缺失/null = 位置不可比（不自动清稿） */
+  ts?: number | null;
   content: string;
 }
 
-/** 剥**可识别的服务端尾签名**（与 Rust `normalize::strip_mobile_signature` 同判据：
- *  先去尾空白、必须以 `]` 收尾、`rfind("[mobile ")` 定位签名起点、签名前分隔空白
- *  一并剥）。仅识别这**一种**形态，不做其它模糊剥离。 */
+/** 剥**严格可识别的服务端尾签名**（与 Rust `normalize::strip_mobile_signature`
+ *  同判据）：去尾空白定位 → 必须以 `]` 收尾 → 最后一个 `[mobile ` 起是**单一
+ *  括号组**（设备名内不得有 `[`/`]`）→ `[` 前是空白或行首。无签名时原内容
+ *  返回（不做无条件 trim）。`A [mobile note] [x]` 不得被剥成 `A`。 */
 function stripRecognizedServerTailSignature(content: string): string {
-  const trimmedEnd = content.replace(/\s+$/u, "");
-  if (!trimmedEnd.endsWith("]")) return trimmedEnd;
-  const index = trimmedEnd.lastIndexOf("[mobile ");
-  if (index < 0) return trimmedEnd;
-  return trimmedEnd.slice(0, index).replace(/\s+$/u, "");
+  const trimmed = content.replace(/\s+$/u, "");
+  if (!trimmed.endsWith("]")) return content;
+  const index = trimmed.lastIndexOf("[mobile ");
+  if (index < 0) return content;
+  if (index > 0) {
+    const prev = trimmed[index - 1];
+    if (prev === undefined || !/\s/u.test(prev)) return content;
+  }
+  const suffix = trimmed.slice(index);
+  const inner = suffix.slice("[mobile ".length, -1);
+  if (inner === "" || inner.includes("[") || inner.includes("]")) return content;
+  return trimmed.slice(0, index).replace(/\s+$/u, "");
 }
 
-/** **B2.4 提交体规范化（前后端同口径）**：只剥可识别的服务端尾签名 → CRLF/CR
- *  归一为 LF → **字面 `\n`（反斜杠 + n）归一为真实换行**（服务端
- *  `compose_injection` 会把真实换行归一为字面 `\n`，不归一就永远匹配不上）。
- *
- *  **不做 trim + 模糊包含**：归一后必须全等，避免「新正文包含旧正文」被误吞。 */
+/** 镜像后端 `is_strippable_control`：C0（0x00–0x1F）/ DEL（0x7F）/ C1（0x80–0x9F）。
+ *  逐码点判定（不用控制字符正则——ESLint `no-control-regex`；语义相同）。 */
+function stripControlChars(content: string): string {
+  return Array.from(content)
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return !(code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f));
+    })
+    .join("");
+}
+
+/** **B2.4 提交体规范化（前后端同口径，修复轮 2 Important 3）**：
+ *  严格尾签名剥离 → CRLF/CR/LF 真实换行归一为**字面 `\n`**（镜像后端
+ *  `compose_injection` 的 `normalize_newlines`）→ 剥 C0/DEL/C1 控制字符（Tab 等）。
+ *  不 trim、不做模糊包含；归一后必须全等。 */
 function normalizeSubmissionBody(content: string): string {
-  return stripRecognizedServerTailSignature(content).replace(/\r\n?/g, "\n").replace(/\\n/g, "\n");
+  return stripControlChars(
+    stripRecognizedServerTailSignature(content).replace(/\r\n?/g, "\n").replace(/\n/g, "\\n")
+  );
 }
 
-/** 当前草稿的完整提交体（正文 + 就绪附件标记行）——与 handleSend 发送时的
- *  `fullText` 同构，用于晚到对账时判断「草稿是否仍是实际提交的那一份」。 */
+/** 当前草稿的完整提交体（正文 + 就绪附件标记行）——与 handleSend 发送时经
+ *  `compose_injection` 变换后的落盘体同构（真实换行由归一化转字面 `\n`）。 */
 function composeDraftBody(text: string, attachments: readonly PendingAttachment[]): string {
   const markup = attachmentMarkup([...attachments]);
   return markup ? `${text}\n${markup}` : text;
 }
 
-/** B2.4 待核对提交：提交返回 `submitted` 时登记，晚到用户消息命中后收敛。
- *  - `submissionId`：本次提交的独立身份（回执/对账按它归属，旧记录不得改新横幅）；
- *  - `draftVersion`：提交时冻结的草稿版本（用户编辑即前移 → 晚到对账不清新输入，
- *    并修复轮 1 起「编辑即消退旧横幅、允许再次发送」）；
- *  - `fingerprint`：提交体（正文 + 附件标记）的规范化指纹；
+/** B2.4 提交时的 user 位置快照（ts 为稳定位置；内容集合仅用于同文歧义排除）。
+ *  `null` = **Unknown**（首屏未加载 / 有消息但无 ts）——Unknown 快照永不自动
+ *  清稿或收敛，保持待核对。 */
+interface PendingBaselineSnapshot {
+  lastUserTs: number;
+  contents: ReadonlySet<string>;
+}
+
+/** 未决提交列表上限（有界；同文歧义归属只需保留最近若干条）。 */
+const PENDING_SUBMISSIONS_LIMIT = 10;
+
+/** B2.4 待核对提交：提交返回 `submitted` 时登记，晚到 user 消息按 **ts** 归属。
+ *  - `submissionId`：本次提交独立身份（回执/对账按它归属）；
+ *  - `draftVersion`：提交时冻结的草稿版本（编辑后允许新提交、旧横幅消退）；
+ *  - `fingerprint`：预期落盘体（正文 + 附件标记，按注入变换归一）全等指纹；
  *  - `attachmentIds`：本次提交携带的附件批次（确认后按 ID 条件清理）；
- *  - `baselineCount` / `baselineBodies`：提交时刻的 user 消息条数与正文快照——
- *    晚到确认只认「条数增加 + 最后一条正文全等 + 提交体不在快照中」
- *    （与后端 `body_hit_after_baseline` 同口径；seq 不参与判定）。 */
+ *  - `baseline`：提交时 user 消息 ts/正文快照；`null` = Unknown。 */
 interface PendingSubmittedDraft {
   submissionId: number;
   draftVersion: number;
   fingerprint: string;
   attachmentIds: readonly string[];
-  baselineCount: number;
-  baselineBodies: ReadonlySet<string>;
+  baseline: PendingBaselineSnapshot | null;
+}
+
+/** 提交时快照（与后端 `capture_confirm_baseline` 同口径）：
+ *  - 未加载（undefined）→ `null`（Unknown，不得当空快照）；
+ *  - 有消息但全部无 ts → `null`（位置不可比）；
+ *  - 空列表 → `lastUserTs = 0`（空会话位置下限）；
+ *  - 否则取最大 ts；正文集合有界（最近 50 条，与后端一致）。 */
+function snapshotUserBaseline(
+  messages: readonly RecentUserMessage[] | undefined
+): PendingBaselineSnapshot | null {
+  if (messages === undefined) return null;
+  const contents = new Set(
+    messages.slice(-50).map((message) => normalizeSubmissionBody(message.content))
+  );
+  if (messages.length === 0) return { lastUserTs: 0, contents };
+  const timestamps = messages
+    .map((message) =>
+      typeof message.ts === "number" && Number.isFinite(message.ts) ? message.ts : null
+    )
+    .filter((ts): ts is number => ts !== null);
+  if (timestamps.length === 0) return null;
+  return { lastUserTs: Math.max(...timestamps), contents };
+}
+
+/** 晚到匹配（修复轮 2 Critical 2）：只认 `ts > baseline.lastUserTs` 的 user 消息，
+ *  正文全等、提交体不在基线快照中、且该 ts 在页内唯一。返回：
+ *  - `"hit"`：唯一可归属的落盘消息；
+ *  - `"ambiguous"`：同文多条落盘候选（无法判定归属）；
+ *  - `null`：无证据（ts 缺失/同 ts 多条/窗口无新消息/基线 Unknown）。 */
+function matchLateSubmission(
+  pending: PendingSubmittedDraft,
+  messages: readonly RecentUserMessage[]
+): "hit" | "ambiguous" | null {
+  const baseline = pending.baseline;
+  if (baseline === null) return null;
+  if (baseline.contents.has(pending.fingerprint)) return null;
+  const tsCounts = new Map<number, number>();
+  for (const message of messages) {
+    if (typeof message.ts === "number" && Number.isFinite(message.ts)) {
+      tsCounts.set(message.ts, (tsCounts.get(message.ts) ?? 0) + 1);
+    }
+  }
+  let matches = 0;
+  for (const message of messages) {
+    if (typeof message.ts !== "number" || !Number.isFinite(message.ts)) continue;
+    if (message.ts <= baseline.lastUserTs) continue;
+    if (normalizeSubmissionBody(message.content) !== pending.fingerprint) continue;
+    if (tsCounts.get(message.ts) !== 1) continue;
+    matches += 1;
+  }
+  if (matches === 0) return null;
+  return matches === 1 ? "hit" : "ambiguous";
 }
 
 /** gone 收敛文案定稿（评审裁决，中性、不带「可重试」）：jump 条目可能已送达
@@ -742,9 +824,10 @@ export default function MessageComposer({
   /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
   const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
-  /** B2.4：待晚到对账的 submitted 提交（草稿保留 + 横幅在场的唯一记账点）。
-   *  null = 无待核对提交；晚到用户消息命中后收敛（见下方对账 effect）。 */
-  const [pendingSubmitted, setPendingSubmitted] = useState<PendingSubmittedDraft | null>(null);
+  /** B2.4（修复轮 2 Important 4）：**未决提交列表**（submissionId/body/版本/
+   *  基线快照）。同文多提交时归属歧义，不自动清稿；编辑不丢弃记录——A→B→A
+   *  的第二次提交不得认领第一次的落盘。 */
+  const [pendingSubmissions, setPendingSubmissions] = useState<PendingSubmittedDraft[]>([]);
   /** B2.4（Important 4）：提交身份计数器——每次提交一个独立 submissionId，
    *  回执/晚到对账都按它归属（旧记录不得收敛新提交的横幅）。 */
   const submissionIdRef = useRef(0);
@@ -1017,49 +1100,75 @@ export default function MessageComposer({
     [onClearSubmittedAttachments, setAttachments]
   );
 
-  /** **B2.4 晚到对账（修复轮 1）**：提交返回 `submitted` 时草稿保留 + 待核对
-   *  横幅在场；随后：
-   *  - **用户编辑**（草稿版本前移）→ 消退旧横幅、清待核对记录（允许再次发送；
-   *    Minor 2 的版本门：编辑后又改回原文也不会被旧晚到消息误清）；
-   *  - **会话流刷新**出「条数增加 + 最后一条 user 正文规范化全等 + 提交体不在
-   *    基线正文快照中」→ 旧 `submitted` 收敛为 `delivered` 并按版本门条件清稿。
-   *  回执收敛只认同一 `submissionId`（旧记录不得改新提交的横幅）。
-   *  `seq` 不参与「新消息」判定（Critical 2：它不是稳定消息身份）。 */
+  /** **B2.4 晚到对账（修复轮 2）**：提交返回 `submitted` 时草稿保留 + 未决
+   *  提交入列表；随后：
+   *  - **用户编辑**（草稿版本前移）→ 该提交的旧横幅消退、允许新提交，但
+   *    **记录保留**（A→B→A 的第二次提交不得认领第一次的落盘）；
+   *  - **会话流刷新**出 `ts > 基线 ts`、正文规范化全等的唯一 user 消息 → 该
+   *    submission 收敛 `delivered` 并按版本门条件清稿；
+   *  - **同一 body 有多个未决提交 / 同文多条落盘候选** → 归属歧义：不确认、
+   *    不清稿，横幅提示歧义（保持待核对）。
+   *  `seq` 不参与「新消息」判定（Critical 2：ts 才是稳定源位置）。 */
   useEffect(() => {
-    const pending = pendingSubmitted;
-    if (pending === null) return;
+    if (pendingSubmissions.length === 0) return;
     const currentVersion = draftVersion ?? draftVersionRef.current;
-    if (currentVersion !== pending.draftVersion) {
-      // 用户已编辑：旧提交横幅消退（该消息可能已送达，但不再占据新草稿的呈现位）
-      setReceipt((current) =>
-        current?.kind === "submitted" && current.submissionId === pending.submissionId
-          ? null
-          : current
+    // 编辑消退：只隐藏「属于已编辑草稿」的可见横幅；待核对记录保留
+    setReceipt((current) => {
+      if (current?.kind !== "submitted" || current.submissionId === undefined) return current;
+      const record = pendingSubmissions.find(
+        (pending) => pending.submissionId === current.submissionId
       );
-      setPendingSubmitted(null);
+      return record !== undefined && currentVersion !== record.draftVersion ? null : current;
+    });
+    if (recentUserMessages === undefined) return;
+    const outcomes = pendingSubmissions
+      .map((pending) => ({ pending, outcome: matchLateSubmission(pending, recentUserMessages) }))
+      .filter(
+        (entry): entry is { pending: PendingSubmittedDraft; outcome: "hit" | "ambiguous" } =>
+          entry.outcome !== null
+      );
+    if (outcomes.length === 0) return;
+    const bodyCounts = new Map<string, number>();
+    for (const { pending } of outcomes) {
+      bodyCounts.set(pending.fingerprint, (bodyCounts.get(pending.fingerprint) ?? 0) + 1);
+    }
+    const ambiguous =
+      outcomes.some((entry) => entry.outcome === "ambiguous") ||
+      Array.from(bodyCounts.values()).some((count) => count > 1);
+    if (ambiguous) {
+      const newest = outcomes.reduce((left, right) =>
+        right.pending.submissionId > left.pending.submissionId ? right : left
+      ).pending;
+      // 同文多提交归属不可分：不确认、不清稿，横幅标歧义
+      setReceipt((current) =>
+        current?.kind === "submitted" && current.submissionId === newest.submissionId
+          ? current.note === "ambiguous"
+            ? current
+            : { ...current, note: "ambiguous" }
+          : { kind: "submitted", submissionId: newest.submissionId, note: "ambiguous" }
+      );
       return;
     }
-    if (recentUserMessages === undefined) return;
-    // Critical 2：条数未增长 = 没有新增 user 消息（窗口丢失/页截断同样不确认）
-    if (recentUserMessages.length <= pending.baselineCount) return;
-    const last = recentUserMessages[recentUserMessages.length - 1];
-    if (normalizeSubmissionBody(last.content) !== pending.fingerprint) return;
-    if (pending.baselineBodies.has(pending.fingerprint)) return;
+    const [{ pending }] = outcomes;
+    setPendingSubmissions((current) =>
+      current.filter((entry) => entry.submissionId !== pending.submissionId)
+    );
     setReceipt((current) =>
       current?.kind === "submitted" && current.submissionId === pending.submissionId
         ? { kind: "delivered" }
         : current
     );
-    const currentFingerprint = normalizeSubmissionBody(composeDraftBody(text, attachments));
-    if (currentFingerprint === pending.fingerprint) {
+    if (
+      currentVersion === pending.draftVersion &&
+      normalizeSubmissionBody(composeDraftBody(text, attachments)) === pending.fingerprint
+    ) {
       // 草稿仍是本次提交的那一份 → 条件清稿（共享 store 走版本门，独立用法走本地门）
       clearSubmittedDraftText(pending.draftVersion);
       clearSubmittedAttachments(pending.attachmentIds);
     }
-    setPendingSubmitted(null);
   }, [
     recentUserMessages,
-    pendingSubmitted,
+    pendingSubmissions,
     draftVersion,
     text,
     attachments,
@@ -1067,17 +1176,25 @@ export default function MessageComposer({
     clearSubmittedAttachments,
   ]);
 
-  /** **B2.4 修复轮 1（Important 5）**：`submitted` 后主动触发会话消息刷新——
-   *  复用宿主既有读取链（SessionDetail `refreshTick`），不做新轮询协议：
-   *  立即拉一次（消息可能已落盘但确认窗未命中）+ 3 秒后一次性补拉
-   *  （覆盖 2–5 秒晚到）；10 秒轮询仍按原节奏兜底。 */
-  const pendingSubmissionId = pendingSubmitted?.submissionId ?? null;
+  /** **B2.4（Important 5）**：`submitted` 后主动触发会话消息刷新——复用宿主
+   *  既有读取链（SessionDetail `refreshTick`），不做新轮询协议：立即拉一次 +
+   *  3 秒后一次性补拉；**2–5 秒不保证**，超时后由既有 10 秒轮询兜底。 */
+  const newestPendingSubmissionId = pendingSubmissions.reduce(
+    (newest, pending) => Math.max(newest, pending.submissionId),
+    0
+  );
+  const refreshedSubmissionRef = useRef(0);
   useEffect(() => {
-    if (pendingSubmissionId === null || onRefreshMessages === undefined) return;
+    if (
+      newestPendingSubmissionId <= refreshedSubmissionRef.current ||
+      onRefreshMessages === undefined
+    )
+      return;
+    refreshedSubmissionRef.current = newestPendingSubmissionId;
     onRefreshMessages();
     const timer = setTimeout(onRefreshMessages, SUBMITTED_REFRESH_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [pendingSubmissionId, onRefreshMessages]);
+  }, [newestPendingSubmissionId, onRefreshMessages]);
 
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
   const pendingEdit = onEditDraftConsumed
@@ -1616,9 +1733,10 @@ export default function MessageComposer({
         attachmentsReadOnly ||
         claimOwnedRef.current ||
         // **B2.4 Important 4**：同一草稿的 submitted 尚未核对 → 禁止再次发送
-        // （防隐式重发；用户编辑后版本前移，编辑 effect 已消退旧横幅并放行）
-        (pendingSubmitted !== null &&
-          (draftVersion ?? draftVersionRef.current) === pendingSubmitted.draftVersion) ||
+        // （防隐式重发；用户编辑后版本前移，编辑已消退旧横幅并放行）
+        pendingSubmissions.some(
+          (pending) => (draftVersion ?? draftVersionRef.current) === pending.draftVersion
+        ) ||
         (untrackedScope.unknown?.pairingEpoch === currentPairingEpoch() &&
           untrackedScope.unknown.sessionId === session.id) ||
         sendInfo === null ||
@@ -2017,22 +2135,24 @@ export default function MessageComposer({
           clearSubmittedAttachments(submittedAttachmentIds);
           setReceipt({ kind: "delivered" });
         } else if (res.status === "submitted") {
-          // D7/T3 中性回执：注入 Ok + 未命中确认基线 = 已被 TUI 收进内部队列。
-          // **B2.4 起不再立即清稿**：登记待核对提交（独立 submissionId + 冻结
-          // 草稿版本 + 提交体规范化指纹 + 提交时 user 消息条数/正文快照），草稿与
-          // 附件保留、横幅展示待核对；随后按「条数增加 + 末条正文全等 + 不在快照」
-          // 自动清稿并收敛为已确认。用户编辑则只消退旧横幅、绝不动新输入。
-          // 不提供重试语义（重按发送 = 双发，TUI 那份无法撤回）。
-          const baselineBodies = new Set(
-            (recentUserMessages ?? []).map((message) => normalizeSubmissionBody(message.content))
-          );
-          setPendingSubmitted({
+          // D7/T3 中性回执：注入 Ok + 无确认证据 = 已尝试投递、尚未确认送达。
+          // **B2.4 起不再立即清稿**：登记未决提交（独立 submissionId + 冻结
+          // 草稿版本 + 预期落盘体指纹 + **ts/正文快照**），草稿与附件保留、
+          // 横幅展示待核对；随后按 ts 判据自动清稿/收敛；用户编辑只消退旧横幅、
+          // 绝不动新输入；同文多提交归属歧义时保持待核对。不提供重试语义
+          //（重按发送 = 双发，TUI 那份无法撤回）。
+          const pendingRecord: PendingSubmittedDraft = {
             submissionId,
             draftVersion: submittedDraftVersion,
             fingerprint: normalizeSubmissionBody(fullText),
             attachmentIds: submittedAttachmentIds,
-            baselineCount: recentUserMessages?.length ?? 0,
-            baselineBodies,
+            baseline: snapshotUserBaseline(recentUserMessages),
+          };
+          setPendingSubmissions((current) => {
+            const next = [...current, pendingRecord];
+            return next.length > PENDING_SUBMISSIONS_LIMIT
+              ? next.slice(-PENDING_SUBMISSIONS_LIMIT)
+              : next;
           });
           setReceipt({ kind: "submitted", submissionId });
         } else if (res.status === "queued") {
@@ -2276,7 +2396,7 @@ export default function MessageComposer({
       probeCardPresence,
       onQueueChanged,
       recentUserMessages,
-      pendingSubmitted,
+      pendingSubmissions,
       draftVersion,
       clearSubmittedDraftText,
       clearSubmittedAttachments,
@@ -3061,10 +3181,10 @@ export default function MessageComposer({
   }
 
   /** B2.4 Important 4：同一草稿的 submitted 待核对期间禁用发送（防隐式重发）；
-   *  用户编辑后版本前移（编辑 effect 已消退旧横幅）→ 自动放行。 */
-  const submittedSameDraft =
-    pendingSubmitted !== null &&
-    (draftVersion ?? renderDraftVersion) === pendingSubmitted.draftVersion;
+   *  用户编辑后版本前移（旧横幅已消退）→ 自动放行。 */
+  const submittedSameDraft = pendingSubmissions.some(
+    (pending) => (draftVersion ?? renderDraftVersion) === pending.draftVersion
+  );
   const canSend =
     injectable &&
     !untrackedSend &&
@@ -3126,14 +3246,19 @@ export default function MessageComposer({
           </span>
         )}
         {receipt.kind === "submitted" && (
-          // D7/T3 中性回执（非确认成功亦非失败）：已投递未确认——agent 空闲后
-          // 处理 TUI 内部队列里的消息；配色与 gone 同族（中性 slate），不带
-          // 「（可重试）」——该语义仅属于 failed 态，出现在此会诱导双发
+          // D7/T3 中性回执（非确认成功亦非失败）：**已尝试投递、尚未确认送达**
+          // （修复轮 2 Minor：不承诺 agent 空闲后处理——macOS 无屏读 / 基线
+          // 不可用时同样落此态）。配色与 gone 同族（中性 slate）。
           <span
             data-testid="send-receipt-submitted"
             className="rounded-full bg-[var(--cb)]/70 px-2 py-0.5 text-xs text-[var(--mut)]"
           >
             {i18n.t("mobile.composer.submitted")}
+            {receipt.note === "ambiguous" && (
+              <span data-testid="send-receipt-ambiguous" className="ml-1">
+                {i18n.t("mobile.composer.submittedAmbiguous")}
+              </span>
+            )}
           </span>
         )}
         {receipt.kind === "failed" && (

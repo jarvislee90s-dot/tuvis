@@ -725,6 +725,11 @@ pub struct RemoteState {
     /// 会话内容源注入缝（M3 Task 7）：生产 = content::read_session_messages（八工具
     /// 统一出口）；测试注入假源（零接触真实 ~/.zcode ~/.dsh 等数据目录）
     pub message_source: Box<super::content::MessageSourceFn>,
+    /// **确认链严格读源缝**（B2.3 复审 Critical 1）：与 `message_source` 同参数，
+    /// 但**读失败必须返回 Err**（生产 = `content::read_session_messages_strict`）——
+    /// 确认链不得复用展示层的「I/O 错误吞成空页」降级，否则读失败会被当成
+    /// 「没有新消息」甚至据此确认。展示层继续用 `message_source`。
+    pub confirm_source: Box<super::content::MessageSourceFn>,
     /// 文件路径源注入缝（M3 Task 8）：生产 = files::extract_file_paths（复用
     /// content 层读取的泛化提取）；测试注入假源（返回固定路径表）
     pub path_source: Box<super::files::PathSourceFn>,
@@ -1268,6 +1273,7 @@ mod tests {
                 })
             }),
             // M3 Task 7：本组测试不触 /session-messages，注入恒 Err 的桩
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -2209,6 +2215,7 @@ mod tests {
                     }
                 })
             }), // 本测试不触 /host
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -2772,6 +2779,7 @@ mod tests {
                     "enabledTools": ["claude", "zcode"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             // 本组测试不触 /session-files /file：注入恒空的路径源
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
@@ -3221,6 +3229,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(move |agent: &str, sid: &str, limit: usize| {
                 cap.lock()
                     .unwrap()
@@ -3558,6 +3567,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| {
                 (
@@ -3928,6 +3938,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -4149,6 +4160,7 @@ mod tests {
                         }
                     })
                 }),
+                confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
                 message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                 path_source: Box::new(|_, _, _| (Vec::new(), false)),
                 watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5390,6 +5402,7 @@ mod tests {
                             }
                         })
                     }),
+                    confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
                     message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
                     path_source: Box::new(|_, _, _| (Vec::new(), false)),
                     watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -5985,6 +5998,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -6248,6 +6262,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(move |_, _, _| match &tail_page {
                 Some(p) => Ok(crate::remote::content::MessagesPage {
                     messages: p.clone(),
@@ -10853,6 +10868,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source,
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -11916,6 +11932,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -14687,7 +14704,7 @@ mod tests {
             fake.clone(),
             Box::new(move |tool: &str, sid: &str, limit: usize| {
                 crate::remote::content::read_session_messages_impl(
-                    &home, None, None, tool, sid, limit,
+                    &home, None, None, tool, sid, limit, false,
                 )
             }),
         );
@@ -15171,6 +15188,7 @@ mod tests {
                     "enabledTools": ["claude", "codex", "workbuddy"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -16703,6 +16721,7 @@ mod tests {
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -17055,6 +17074,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -17565,6 +17585,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -17647,6 +17668,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -17759,6 +17781,7 @@ mod tests {
                     }
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             archive_source: Box::new(Vec::new),
@@ -19122,6 +19145,7 @@ mod tests {
             dialog_probe: std::sync::Arc::new(|_, _| None),
             screen_probe: std::sync::Arc::new(move |_, _| q.lock().unwrap().pop_front()),
             host_source: Box::new(move || host.clone()),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -24323,6 +24347,7 @@ mod tests {
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
@@ -24496,6 +24521,7 @@ mod tests {
                     "enabledTools": ["claude"]
                 })
             }),
+            confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
             message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,

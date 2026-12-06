@@ -336,6 +336,7 @@ pub(crate) fn extract_file_paths_with_env(
         agent_type,
         session_id,
         limit,
+        false,
     ) {
         Ok(pg) => {
             let mut merger = EntryMerger::new(cfg!(windows));

@@ -1785,7 +1785,7 @@ describe("直发确认分诊回执（D7/T3）", () => {
     fireEvent.change(input, { target: { value: "已被 TUI 收进队列的消息" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     const chip = await screen.findByTestId("send-receipt-submitted");
-    expect(chip.textContent).toBe("已投递至终端输入，agent 空闲后处理（未确认落盘）");
+    expect(chip.textContent).toBe("已尝试投递，尚未确认送达");
     // 中性态：不冒充失败——failed chip 不在场、无「可重试」语义（重试 = 双发，
     // TUI 那份无法撤回）
     expect(chip.textContent).not.toContain("可重试");

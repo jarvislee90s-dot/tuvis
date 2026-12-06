@@ -975,6 +975,7 @@ async fn c9_http_harness(
                 "enabledTools": ["claude"]
             })
         }),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(read_session_messages),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,

@@ -156,6 +156,7 @@ fn state_with_probe(fixture: GuardedMessagesFixture) -> (Arc<RemoteState>, ReadP
         dialog_probe: Arc::new(|_, _| None),
         screen_probe: Arc::new(|_, _| None),
         host_source: Box::new(move || host_payload.clone()),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(move |agent: &str, sid: &str, limit: usize| {
             recorded.lock().expect("测试单线程持锁").push((
                 agent.to_string(),

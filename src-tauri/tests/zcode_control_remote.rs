@@ -161,6 +161,7 @@ fn state_with_hidden(
                 "host": { "hostId": TEST_HOST_ID, "name": "test-host" }
             })
         }),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(|_, _, _| Err("测试桩：无内容".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,

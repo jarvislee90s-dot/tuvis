@@ -658,6 +658,7 @@ fn read_state(conn: &SharedConn, home: &std::path::Path) -> Arc<RemoteState> {
         host_source: Box::new(
             || serde_json::json!({ "host": { "name": "test-host", "hostId": "test-host-id" } }),
         ),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source,
         path_source,
         watcher_tx: tokio::sync::broadcast::channel(64).0,

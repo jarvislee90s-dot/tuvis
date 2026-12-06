@@ -293,6 +293,25 @@ pub fn read_session_messages(
     session_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
+    read_session_messages_prod(agent_type, session_id, limit, false)
+}
+
+/// **严格读入口**（B2.3 复审 Critical 1）：确认链专用——JSONL 读失败返回
+/// `Err`（不得吞成空页）。展示层继续走 [`read_session_messages`] 的空页降级。
+pub fn read_session_messages_strict(
+    agent_type: &str,
+    session_id: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    read_session_messages_prod(agent_type, session_id, limit, true)
+}
+
+fn read_session_messages_prod(
+    agent_type: &str,
+    session_id: &str,
+    limit: usize,
+    strict: bool,
+) -> Result<MessagesPage, String> {
     let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
     // env 只在生产薄壳读取（fix round 1 Important 1；读取归口 read_env_homes，
     // 终审 Important 1 起 files.rs 生产薄壳同源复用）
@@ -304,6 +323,7 @@ pub fn read_session_messages(
         agent_type,
         session_id,
         limit,
+        strict,
     )
 }
 
@@ -314,12 +334,15 @@ pub fn read_session_messages_with(
     session_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
-    read_session_messages_impl(home, None, None, agent_type, session_id, limit)
+    read_session_messages_impl(home, None, None, agent_type, session_id, limit, false)
 }
 
 /// 派发核（env 双参注入，dsh/kimi 消费；kimi 的 resolve_data_root 双参模式同款）。
 /// `pub(crate)`（终审 Important 1）：files.rs 的 env 注入核（extract_file_paths_with_env）
-/// 同源复用——文件面板提取与 /session-messages 走同一派发路径
+/// 同源复用——文件面板提取与 /session-messages 走同一派发路径。
+///
+/// `strict`（B2.3 复审）：JSONL 家经严格尾读（I/O 错误 → Err）；SQLite 家查询
+/// 失败本就返回 Err，无动态空页降级。
 pub(crate) fn read_session_messages_impl(
     home: &Path,
     dsh_env_home: Option<&str>,
@@ -327,6 +350,7 @@ pub(crate) fn read_session_messages_impl(
     agent_type: &str,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     // 防御：空 session_id 直接拒绝（各工具文件名/SQL 均以 id 拼 key，空串会形成
     // ".jsonl" 这类危险形态）；路径分隔符与 ".." 拒绝——claude/workbuddy 的文件
@@ -344,10 +368,10 @@ pub(crate) fn read_session_messages_impl(
     match agent_type {
         "zcode" => read_zcode_messages_with(home, session_id, limit),
         "dsh" => read_dsh_messages_with(home, dsh_env_home, session_id, limit),
-        "claude" => read_claude_messages_with(home, session_id, limit),
-        "codex" => read_codex_messages_with(home, session_id, limit),
-        "kimi" => read_kimi_messages_with(home, kimi_env_home, session_id, limit),
-        "workbuddy" => read_workbuddy_messages_with(home, session_id, limit),
+        "claude" => read_claude_messages_with(home, session_id, limit, strict),
+        "codex" => read_codex_messages_with(home, session_id, limit, strict),
+        "kimi" => read_kimi_messages_with(home, kimi_env_home, session_id, limit, strict),
+        "workbuddy" => read_workbuddy_messages_with(home, session_id, limit, strict),
         "opencode" => read_opencode_messages_with(home, session_id, limit),
         "openclaw" => read_openclaw_messages_with(home, session_id, limit),
         _ => Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
@@ -376,6 +400,24 @@ fn page(msgs: Vec<SessionMessage>, limit: usize, truncated: bool) -> MessagesPag
         messages: finalize(msgs, limit),
         truncated,
         cwd: None,
+    }
+}
+
+/// JSONL 尾读单点（B2.3 复审 Critical 1）：展示模式保持「读失败 = 空页」降级；
+/// 严格模式（确认链）把 I/O 错误上抛为 Err——绝不把读失败伪装成「没有新消息」。
+fn read_jsonl_lines(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: u64,
+    strict: bool,
+) -> Result<(Vec<String>, bool), String> {
+    if strict {
+        crate::monitor::jsonl::read_recent_lines_with_budget_strict(path, max_lines, max_bytes)
+            .map_err(|e| format!("CONTENT_READ_FAILED: {e}"))
+    } else {
+        Ok(crate::monitor::jsonl::read_recent_lines_with_budget(
+            path, max_lines, max_bytes,
+        ))
     }
 }
 
@@ -979,14 +1021,12 @@ fn read_claude_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let path = find_jsonl_in_projects(home, ".claude", session_id)?;
     // Bug 1：字节窗随 limit 放大（byte_budget），头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &path,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) =
+        read_jsonl_lines(&path, line_budget(limit), byte_budget(limit), strict)?;
     Ok(page(map_claude_lines(&lines), limit, truncated))
 }
 
@@ -1136,11 +1176,15 @@ fn read_codex_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     // 路线 1：rollout JSONL（CLI 前端线路；两条线路共享同一会话 id 空间——
     // codex_thread_parser 以 rollout session id 排除 DB 侧重复出卡，即此结论）
-    if let Ok(msgs) = read_codex_rollout_with(home, session_id, limit) {
-        return Ok(msgs);
+    match read_codex_rollout_with(home, session_id, limit, strict) {
+        Ok(msgs) => return Ok(msgs),
+        // 严格模式：rollout 存在但读失败是 I/O 错误，不得静默落到 Thread 线路
+        Err(e) if e.starts_with("CONTENT_READ_FAILED") => return Err(e),
+        Err(_) => {}
     }
     // 路线 2：thread_history_*.sqlite 内容投影（APP 线路；remote_control 活跃对话
     // 投影滞后属上游限制，此处如实返回已投影内容）
@@ -1242,15 +1286,12 @@ fn read_codex_rollout_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let sessions_dir = home.join(".codex").join("sessions");
     let f = locate_codex_rollout(&sessions_dir, session_id)?;
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &f,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) = read_jsonl_lines(&f, line_budget(limit), byte_budget(limit), strict)?;
     let mut pg = page(map_codex_lines(&lines), limit, truncated);
     // 会话产物批（2026-10-13）：cwd 作相对路径产物的解析基准。这里会**再读一次**
     // rollout 首行（rollout_session_id 已读过一次）——每请求 1 次、微秒级，代价可忽略
@@ -1714,6 +1755,7 @@ fn read_kimi_messages_with(
     env_home: Option<&str>,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     use crate::monitor::kimi_parser::{
         parse_session_index, resolve_data_root, resolve_session_dir,
@@ -1742,11 +1784,8 @@ fn read_kimi_messages_with(
     let wire = session_dir.join("agents").join("main").join("wire.jsonl");
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报（kimi 实测 854KB 胖
     // 会话头部 39.5% 被旧 512KB 恒定窗切掉）
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &wire,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) =
+        read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), strict)?;
     if lines.is_empty() {
         return Err(format!(
             "CONTENT_KIMI_WIRE_UNREADABLE: kimi wire.jsonl 不可读: {session_id}"
@@ -2010,14 +2049,12 @@ fn read_workbuddy_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
+    strict: bool,
 ) -> Result<MessagesPage, String> {
     let path = find_jsonl_in_projects(home, ".workbuddy", session_id)?;
     // Bug 1：字节窗随 limit 放大，头部截断经 truncated 上报
-    let (lines, truncated) = crate::monitor::jsonl::read_recent_lines_with_budget(
-        &path,
-        line_budget(limit),
-        byte_budget(limit),
-    );
+    let (lines, truncated) =
+        read_jsonl_lines(&path, line_budget(limit), byte_budget(limit), strict)?;
     Ok(page(map_workbuddy_lines(&lines), limit, truncated))
 }
 
@@ -2800,7 +2837,7 @@ mod tests {
                 &format!(r#"{{"type":"text","text":"big{i}"}}"#),
             );
         }
-        let r = read_session_messages_impl(big.path(), None, None, "zcode", SID, 999_999)
+        let r = read_session_messages_impl(big.path(), None, None, "zcode", SID, 999_999, false)
             .unwrap()
             .messages;
         assert_eq!(r.len(), 1000, "limit 上限截回 1000");
@@ -3068,16 +3105,72 @@ mod tests {
         .unwrap();
 
         // limit=200：字节窗 512KB → truncated=true，头部行缺席（旧实现的静默截断）
-        let page = read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200).unwrap();
+        let page =
+            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200, false).unwrap();
         assert!(page.truncated, "超窗文件必须报告头部截断");
         assert!(
             !page.messages.iter().any(|m| m.content == "首条指令"),
             "窗外的头部行本页不可见"
         );
         // limit=400：字节窗放大到 1MB → 全文件进窗，头部行回归
-        let page = read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 400).unwrap();
+        let page =
+            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 400, false).unwrap();
         assert!(!page.truncated, "放大窗后不得再报告截断");
         assert_eq!(page.messages[0].content, "首条指令", "头部行必须可见");
+    }
+
+    /// B2.3 复审 Important 2 / Critical 2：真实 JSONL 读取链——目标 user 消息在
+    /// 前、150 条大输出在后（总量 < 512KB 字节窗），严格读仍能拿到该 user 的 ts，
+    /// 确认证据按 ts 判据命中（不被工具输出挤出）。
+    #[test]
+    fn claude_large_tool_burst_keeps_target_user_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".claude/projects/-Users-x-demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = "please run tests [mobile Mac]";
+        let mut content = String::new();
+        content.push_str(&format!(
+            r#"{{"type":"user","timestamp":"2026-09-15T00:00:01.000Z","message":{{"role":"user","content":"{target}"}}}}"#
+        ));
+        content.push('\n');
+        for i in 0..150 {
+            let big = "tool-output-line ".repeat(110);
+            content.push_str(&format!(
+                r#"{{"type":"assistant","timestamp":"2026-09-15T00:00:02.000Z","message":{{"role":"assistant","content":[{{"type":"text","text":"{big} #{i}"}}]}}}}"#
+            ));
+            content.push('\n');
+        }
+        std::fs::write(dir.join(format!("{UUID}.jsonl")), content).unwrap();
+
+        let page =
+            read_session_messages_impl(tmp.path(), None, None, "claude", UUID, 200, true).unwrap();
+        let target_msg = page
+            .messages
+            .iter()
+            .find(|m| m.role == "user" && m.content == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "目标 user 消息必须仍在窗口内（count={}, truncated={}, first={:?}）",
+                    page.messages.len(),
+                    page.truncated,
+                    page.messages
+                        .first()
+                        .map(|m| m.content.chars().take(40).collect::<String>())
+                )
+            });
+        assert!(target_msg.ts.is_some(), "user 消息必须带 ts 才能做位置判定");
+
+        let baseline = crate::inject::confirm::ConfirmBaseline {
+            available: true,
+            last_user_ts: Some(0),
+            user_contents: Vec::new(),
+            captured_at_ms: 0,
+        };
+        assert_eq!(
+            crate::inject::confirm::confirm_evidence(&page, &baseline, target),
+            crate::inject::confirm::ConfirmEvidence::Hit,
+            "大输出不得把目标 user 挤出 ts 判据"
+        );
     }
 
     #[test]
@@ -4418,12 +4511,12 @@ mod tests {
         .unwrap();
         let env = env_dir.path().to_str().unwrap().to_string();
 
-        let msgs = read_kimi_messages_with(tmp.path(), Some(env.as_str()), UUID, 200)
+        let msgs = read_kimi_messages_with(tmp.path(), Some(env.as_str()), UUID, 200, false)
             .unwrap()
             .messages;
         assert_eq!(msgs[0].content, "kimi in env", "env 根指向必须生效");
         // env 未设（None）→ 回落 home/.kimi-code → 找不到
-        assert!(read_kimi_messages_with(tmp.path(), None, UUID, 200).is_err());
+        assert!(read_kimi_messages_with(tmp.path(), None, UUID, 200, false).is_err());
     }
 
     // ==== WorkBuddy（合成 JSONL 行 + tmp home projects 扫描）====

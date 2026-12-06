@@ -277,6 +277,7 @@ fn state_with_probes_and(fixture: C04Fixture) -> (Arc<RemoteState>, Probes) {
                 "enabledTools": ["codex"]
             })
         }),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,

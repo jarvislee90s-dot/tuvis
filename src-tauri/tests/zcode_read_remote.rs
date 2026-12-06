@@ -628,6 +628,7 @@ async fn new_id_reaches_remote_reading() {
         session_close: Arc::new(|_| Ok(())),
         store: DeviceStore::Owned(conn.clone()),
         host_source: Box::new(|| serde_json::json!({ "host": { "name": "test-host" } })),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source,
         path_source,
         watcher_tx: tokio::sync::broadcast::channel(64).0,

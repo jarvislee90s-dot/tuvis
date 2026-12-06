@@ -108,18 +108,22 @@ afterEach(() => {
   resetSessionOptionOperationsForTests();
 });
 
-type RecentUserMessage = { id?: string; seq?: number; content: string };
+type RecentUserMessage = { id?: string; seq?: number; ts?: number | null; content: string };
 
 function composerWithMessages(
-  recentUserMessages: readonly RecentUserMessage[],
-  onRefreshMessages?: () => void
+  recentUserMessages: readonly RecentUserMessage[] | undefined,
+  options: {
+    onRefreshMessages?: () => void;
+    attachments?: ComponentProps<typeof MessageComposer>["attachments"];
+  } = {}
 ) {
   const props: ComponentProps<typeof MessageComposer> & {
-    recentUserMessages: readonly RecentUserMessage[];
+    recentUserMessages?: readonly RecentUserMessage[];
   } = {
     session: { id: "sess-1" },
     recentUserMessages,
-    ...(onRefreshMessages ? { onRefreshMessages } : {}),
+    ...(options.onRefreshMessages ? { onRefreshMessages: options.onRefreshMessages } : {}),
+    ...(options.attachments ? { attachments: options.attachments } : {}),
   };
   return <MessageComposer {...props} />;
 }
@@ -148,7 +152,7 @@ function sendPosts(mock: ReturnType<typeof installSubmittedFetch>): number {
 }
 
 describe("B2.4 submitted late reconciliation", () => {
-  it("保留未编辑草稿直到匹配用户消息晚到后清稿并确认", async () => {
+  it("保留未编辑草稿直到 ts 匹配的用户消息晚到后清稿并确认", async () => {
     installSubmittedFetch();
     const view = render(composerWithMessages([]));
     const input = await screen.findByTestId("composer-input");
@@ -156,7 +160,7 @@ describe("B2.4 submitted late reconciliation", () => {
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
     expect(input).toHaveValue("first msg");
-    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "first msg" }]));
     await waitFor(() => expect(input).toHaveValue(""));
     expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument();
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
@@ -173,7 +177,7 @@ describe("B2.4 submitted late reconciliation", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument()
     );
-    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "first msg" }]));
     expect(input).toHaveValue("second draft");
   });
 
@@ -193,7 +197,7 @@ describe("B2.4 submitted late reconciliation", () => {
     await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
   });
 
-  it("Minor 2：编辑后又改回原文，旧晚到消息不得清稿（版本门）", async () => {
+  it("Minor：编辑后又改回原文，旧晚到消息不得清稿（版本门）", async () => {
     installSubmittedFetch();
     const view = render(composerWithMessages([]));
     const input = await screen.findByTestId("composer-input");
@@ -202,7 +206,7 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
     fireEvent.change(input, { target: { value: "second draft" } });
     fireEvent.change(input, { target: { value: "first msg" } });
-    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "first msg" }]));
     await act(async () => {});
     expect(input).toHaveValue("first msg");
     expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument();
@@ -211,26 +215,26 @@ describe("B2.4 submitted late reconciliation", () => {
 
   it("Critical 2：同文已在基线快照 / 末条正文不匹配 → 不误判已确认", async () => {
     installSubmittedFetch();
-    const view = render(composerWithMessages([{ seq: 0, content: "first msg" }]));
+    const view = render(composerWithMessages([{ seq: 0, ts: 500, content: "first msg" }]));
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // 条数增加 + 末条同文，但提交体已在基线快照中（同文重发无法区分新旧）
+    // ts 增长且同文，但提交体已在基线快照中（同文重发无法区分新旧）
     view.rerender(
       composerWithMessages([
-        { seq: 0, content: "first msg" },
-        { seq: 1, content: "first msg" },
+        { seq: 0, ts: 500, content: "first msg" },
+        { seq: 1, ts: 1000, content: "first msg" },
       ])
     );
     await act(async () => {});
     expect(input).toHaveValue("first msg");
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // 末条不是提交体（包含关系也不行）：仍不确认
+    // 正文包含关系不算命中
     view.rerender(
       composerWithMessages([
-        { seq: 0, content: "first msg" },
-        { seq: 1, content: "prefix first msg suffix" },
+        { seq: 0, ts: 500, content: "first msg" },
+        { seq: 1, ts: 1000, content: "prefix first msg suffix" },
       ])
     );
     await act(async () => {});
@@ -238,32 +242,126 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
   });
 
-  it("旧提交的晚到消息不得把新提交的横幅改判为 delivered", async () => {
+  it("基线未知（首屏未加载）+ ts 缺失 → 不清稿，保持待核对", async () => {
+    installSubmittedFetch();
+    // 基线未知（首屏未加载）：不得当空快照
+    const view = render(composerWithMessages(undefined));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "first msg" }]));
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("消息 ts 缺失 → 位置不可比，不清稿", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "second msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ seq: 1, content: "second msg" }]));
+    await act(async () => {});
+    expect(input).toHaveValue("second msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("同 ts 多条 → 歧义不确认", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(
+      composerWithMessages([
+        { seq: 1, ts: 1000, content: "first msg" },
+        { seq: 2, ts: 1000, content: "other" },
+      ])
+    );
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("编辑 A→B→A 同文二次提交：归属歧义，不自动清稿并提示", async () => {
     installSubmittedFetch();
     const view = render(composerWithMessages([]));
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "alpha" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // 编辑消退旧横幅并放行 → 第二次提交建立新的 submissionId
+    fireEvent.change(input, { target: { value: "beta" } });
+    fireEvent.change(input, { target: { value: "alpha" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 第一次 alpha 的落盘晚到：两个未决 alpha 提交 → 歧义
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "alpha" }]));
+    await waitFor(() => expect(screen.getByTestId("send-receipt-ambiguous")).toBeInTheDocument());
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
+    expect(input).toHaveValue("alpha");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("旧提交不得把新提交的横幅改判为 delivered", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "alpha" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
     fireEvent.change(input, { target: { value: "beta" } });
     await waitFor(() =>
       expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument()
     );
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // 旧消息 alpha 晚到：末条正文 != 新提交体 → 新横幅保持 submitted
-    view.rerender(composerWithMessages([{ seq: 1, content: "alpha" }]));
+    // alpha 落盘晚到：beta 新横幅保持 submitted
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "alpha" }]));
     await act(async () => {});
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
     expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
     expect(input).toHaveValue("beta");
   });
 
+  it("Important 3：多行 + Tab + 附件标记按实际注入变换匹配", async () => {
+    installSubmittedFetch();
+    const view = render(
+      composerWithMessages([], {
+        attachments: [{ id: "a1", name: "f.txt", isImage: false, status: "ready", path: "/tmp/a" }],
+      })
+    );
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "line1\nline2\t" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(
+      composerWithMessages(
+        [
+          {
+            seq: 1,
+            ts: 1000,
+            content: 'line1\\nline2\\n<file path="/tmp/a"> [mobile iPhone]',
+          },
+        ],
+        {
+          attachments: [
+            { id: "a1", name: "f.txt", isImage: false, status: "ready", path: "/tmp/a" },
+          ],
+        }
+      )
+    );
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
+  });
+
   it("Important 5：submitted 后主动请求一次消息刷新（复用宿主读取链）", async () => {
     installSubmittedFetch();
     const refresh = vi.fn();
-    render(composerWithMessages([], refresh));
+    render(composerWithMessages([], { onRefreshMessages: refresh }));
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));

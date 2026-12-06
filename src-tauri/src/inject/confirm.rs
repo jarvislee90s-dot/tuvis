@@ -76,7 +76,8 @@ const STAMP_CHARS: usize = 24;
 /// TUI/会话文件丢弃，戳含尾空格会系统性失配）；短于 24 字符取全串；char 边界安全
 /// 截取（多字节字符不可按字节切）。**斜杠命令裸注入**（裁2）本就无签名，剥签名恒等。
 pub fn stamp_of(content: &str) -> &str {
-    let trimmed = super::normalize::strip_mobile_signature(content);
+    // 严格签名剥除后不再自带 trim（无签名内容原样返回）；F8 尾空白修剪在此单点补
+    let trimmed = super::normalize::strip_mobile_signature(content).trim_end();
     let total = trimmed.chars().count();
     if total <= STAMP_CHARS {
         return trimmed;
@@ -115,140 +116,196 @@ pub fn stamp_hit_in_page(pg: &crate::remote::content::MessagesPage, stamp: &str)
     stamp_in_messages(&user_texts, stamp)
 }
 
-/// 直发确认基线（B2.3）：**发送动作开始之前**的消息页尾部游标。
+/// 直发确认基线（B2.3，修复轮 2 复审）：**发送动作开始之前**的消息页位置快照。
 ///
-/// 旧口径只查「最近 [`PROBE_MESSAGE_LIMIT`] 条无基线快照」——高产工具回合里
-/// 20 条几乎全是 assistant/tool-result，刚注入的用户消息被挤出窗口 → 确认超时
-/// → 误判「未确认」。基线把判据改成「**基线之后新增的 user 消息**」：
-/// - `user_count`：基线时页内 user 消息条数；
-/// - `recent_user_bodies`：基线时最近若干条（有界 [`BASELINE_BODY_LIMIT`]）user
-///   消息的**规范化正文**，用于识别「同文重发 / 多标签同文」——提交体已在基线
-///   集合中时无法区分新旧，一律不确认；
-/// - `captured_at_ms`：捕获时刻（仅诊断日志消费，不参与命中判定）。
+/// **源位置 = 消息 `ts`**（不计数、不存 `seq`、不用正文集合判新）：
+/// - `available`：严格读源是否成功（读失败 = Unknown，绝不冒充空页基线）；
+/// - `last_user_ts`：基线时 user 消息的最大 `ts`。页内**无 user 消息**时取 `Some(0)`
+///   （空会话的位置下限；任何带 ts 的未来消息都更新）；页内有 user 但全无 `ts`
+///   → `None`（位置不可比，永远不确认）；
+/// - `user_contents`：基线时最近若干条（有界 [`BASELINE_BODY_LIMIT`]）user 正文的
+///   **规范化指纹**——提交体已在基线集合中（同文重发/多标签同文）时归属不可分，
+///   不确认；
+/// - `captured_at_ms`：捕获时刻（仅诊断日志）。
 ///
-/// **不存 `seq`、不存尾戳、不做 `contains` 锚点匹配**：`seq` 不是跨刷新/跨工具
-/// 稳定的消息身份；尾戳会跨消息撞车；包含匹配会把「新消息正文包含旧正文」误吞。
-/// 判定只用计数 + 最后一条正文全等 + 基线正文集合排除。
-///
-/// **可失败**：捕获经 `Option` 表达——取页失败 = 无基线，不允许用零条基线冒充
-/// （零条基线会让任何旧消息都成为「新增」，正是误报 Delivered 的形态）。
+/// 分页重编号 / 计数窗口滑动都不再影响判定：`ts` 是稳定源位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmBaseline {
-    pub user_count: usize,
-    pub recent_user_bodies: Vec<String>,
+    pub available: bool,
+    pub last_user_ts: Option<i64>,
+    pub user_contents: Vec<String>,
     pub captured_at_ms: i64,
 }
 
-/// 基线保留的 user 正文条数上限（有界集合；足以覆盖一次提交窗口内的同文重发
-/// 识别，不做无界历史比较）。
+/// 基线保留的 user 正文条数上限（有界集合）。
 pub(crate) const BASELINE_BODY_LIMIT: usize = 50;
 
-/// 直发确认基线取数上限（条，B2.3）：**有界**放大用户侧查询窗口。
+/// 直发确认基线取数上限（条，B2.3）：**有界**放大查询窗口。
 ///
-/// 不改变 [`PROBE_MESSAGE_LIMIT`] 对其它路径（`session_stamp_hit` 契约面 /
-/// 生产 `confirm_probe` 闭包）的既有 20 条语义——基线判定单独走本上限。
-/// 200 条覆盖「高产工具回合把用户消息挤出 20 条窗」的复核场景：JSONL 家尾窗预算
-/// `line_budget(200)`=800 行、`byte_budget(200)`=512KB；SQLite 家是单条
-/// `LIMIT 200` 的便宜查询；仍是有界读，不做无界扫描。
+/// 不改变 [`PROBE_MESSAGE_LIMIT`]（20）对其它路径的既有语义——确认链单独走本上限。
+/// 200 条覆盖「高产工具回合把用户消息挤出 20 条窗」：JSONL 家尾窗
+/// `line_budget(200)`=800 行、`byte_budget(200)`=512KB；SQLite 家 `LIMIT 200`。
 pub(crate) const PROBE_BASELINE_MESSAGE_LIMIT: usize = 200;
 
-/// 提交体规范化（B2.3 全等比对口径，前后端同口径）：
-/// - 只剥**可识别的服务端尾签名**（`{正文} [mobile …]`；实现复用
-///   [`super::normalize::strip_mobile_signature`] 的唯一判据）；
-/// - CRLF / 单独 CR → LF；
-/// - **字面 `\n`（反斜杠 + n）→ 真实换行**——服务端 `compose_injection` 把真实
-///   换行归一成字面 `\n`，不归一则前端草稿（真实换行）永远匹配不上会话正文。
+/// 提交体规范化（前后端同口径，Important 3）：
+/// - 只剥**严格可识别的**服务端尾签名（[`super::normalize::strip_mobile_signature`]）；
+/// - 镜像 `compose_injection` 的 [`super::normalize::normalize_newlines`]：CRLF/LF
+///   真实换行 → **字面 `\n`**，并剥 C0/DEL/C1 控制字符（Tab 等）。
 ///
-/// **不做 trim + 模糊包含**：只做上述形态归一后全等比较，避免「新正文包含旧正文」
-/// 被误判为同一提交。
-fn normalize_submission_body(content: &str) -> String {
-    super::normalize::strip_mobile_signature(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("\\n", "\n")
+/// 不 trim、不做模糊包含；归一后全等比较。
+pub(crate) fn normalize_submission_body(content: &str) -> String {
+    super::normalize::normalize_newlines(super::normalize::strip_mobile_signature(content))
 }
 
-/// 在注入动作之前捕获确认基线（B2.3，纯执行侧）：**取页失败返回 `None`**。
-///
-/// 调用时机是硬约束：**必须在正文写入终端之前**读取，否则刚注入的消息可能
-/// 已落进基线页，被判成「基线内旧消息」而丢失本次命中的唯一样本。
+/// 确认证据三态（Important 2）：读不到/不可比 ≠ 明确未中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmEvidence {
+    /// 页面可见：存在 `ts > 基线 ts` 且正文全等的唯一 user 消息
+    Hit,
+    /// 页面可比：可见新的 user 活动但**没有**我们的提交体（补回车复查的明确未中）
+    Miss,
+    /// 无证据：读失败 / 基线不可用 / ts 缺失 / 同 ts 多条 / 同文歧义
+    Unknown,
+}
+
+/// 在注入动作之前捕获确认基线：走**严格确认源**（`RemoteState.confirm_source`），
+/// 读失败 → `available=false`（不冒充空页）。
 pub(crate) fn capture_confirm_baseline(
     st: &crate::remote::server::RemoteState,
     tool: &str,
     sid: &str,
-) -> Option<ConfirmBaseline> {
+) -> ConfirmBaseline {
     let captured_at_ms = chrono::Utc::now().timestamp_millis();
-    match crate::remote::api::read_session_messages_core(
-        st,
-        tool,
-        sid,
-        PROBE_BASELINE_MESSAGE_LIMIT,
-    ) {
+    match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
         Ok(pg) => {
-            let bodies: Vec<String> = pg
-                .messages
+            let users: Vec<&crate::remote::content::SessionMessage> =
+                pg.messages.iter().filter(|m| m.role == "user").collect();
+            let last_user_ts = if users.is_empty() {
+                Some(0)
+            } else {
+                users.iter().filter_map(|m| m.ts).max()
+            };
+            let mut contents: Vec<String> = users
                 .iter()
-                .filter(|m| m.role == "user")
                 .map(|m| normalize_submission_body(&m.content))
                 .collect();
-            let skip = bodies.len().saturating_sub(BASELINE_BODY_LIMIT);
-            let recent_user_bodies = bodies.into_iter().skip(skip).collect();
+            let skip = contents.len().saturating_sub(BASELINE_BODY_LIMIT);
+            contents.drain(..skip);
             let baseline = ConfirmBaseline {
-                user_count: pg.messages.iter().filter(|m| m.role == "user").count(),
-                recent_user_bodies,
+                available: true,
+                last_user_ts,
+                user_contents: contents,
                 captured_at_ms,
             };
             log::debug!(
-                "直发确认基线捕获：tool={tool} sid={sid} users={} captured_at_ms={captured_at_ms}",
-                baseline.user_count
+                "直发确认基线捕获：tool={tool} sid={sid} users={} last_user_ts={:?} captured_at_ms={captured_at_ms}",
+                baseline.user_contents.len(),
+                baseline.last_user_ts
             );
-            Some(baseline)
+            baseline
         }
         Err(e) => {
             log::debug!(
                 "直发确认基线不可用：tool={tool} sid={sid} captured_at_ms={captured_at_ms} err={e}"
             );
-            None
+            ConfirmBaseline {
+                available: false,
+                last_user_ts: None,
+                user_contents: Vec::new(),
+                captured_at_ms,
+            }
         }
     }
 }
 
-/// 基线之后的确认判定（纯核，B2.3）：**只认「基线之后新增的最后一条 user 正文
-/// 与本次提交体规范化后全等」**，且该正文不在基线正文集合中。
+/// 基线与消息页的确认证据（纯核，B2.3 修复轮 2）。
 ///
-/// 四条判定（按序）：
-/// 1. `当前 user 数 < 基线 user 数` → 窗口丢失/页截断，不确认；
-/// 2. `当前 user 数 == 基线 user 数` → 没有新增 user 消息，不确认；
-/// 3. 最后一条 user 正文规范化后 **!=** 本次提交体 → 不确认（新消息不是我们这条）；
-/// 4. 提交体已在基线正文集合中（同文重发 / 多标签同文 / 无法区分新旧）→ 不确认。
+/// 全部满足才 `Hit`：
+/// 1. 基线 `available` 且 `last_user_ts` 有值（严格读成功、位置可比）；
+/// 2. 页内存在 `role == "user"` 且 `ts > baseline.last_user_ts`（**严格大于**）的消息；
+/// 3. 该消息规范化正文 == 本次预期落盘体（全等，非包含）；
+/// 4. 该正文不在基线 `user_contents` 集合中（同文无法区分新旧）；
+/// 5. 该消息的 `ts` 在页内 **唯一**（同一 ts 多条 → 歧义）。
 ///
-/// assistant / tool-result / plan 回显一律不参与（角色过滤是第一条防线：
-/// 工具输出即使逐字包含提交体也不算送达证据）。`seq` / 时间戳不参与判定。
+/// `Miss`（补回车复查可判失败）仅在「页面明确可见新的 user 活动（存在
+/// `ts > 基线 ts` 的 user 消息）但没有任何一条是提交体」时成立；页内无新 user
+/// 活动（窗口丢失/读滞后）→ `Unknown`（保守 Submitted，不诬失败）。
+pub fn confirm_evidence(
+    pg: &crate::remote::content::MessagesPage,
+    baseline: &ConfirmBaseline,
+    expected_body: &str,
+) -> ConfirmEvidence {
+    if !baseline.available {
+        return ConfirmEvidence::Unknown;
+    }
+    let Some(baseline_ts) = baseline.last_user_ts else {
+        return ConfirmEvidence::Unknown;
+    };
+    let want = normalize_submission_body(expected_body);
+    if want.is_empty() {
+        return ConfirmEvidence::Unknown;
+    }
+    // 同文重发 / 多标签同文：归属不可分
+    if baseline.user_contents.iter().any(|body| body == &want) {
+        return ConfirmEvidence::Unknown;
+    }
+    let users: Vec<&crate::remote::content::SessionMessage> =
+        pg.messages.iter().filter(|m| m.role == "user").collect();
+    // ts 唯一性（页内 user 维度）
+    let mut ts_counts = std::collections::HashMap::<i64, usize>::new();
+    for message in &users {
+        if let Some(ts) = message.ts {
+            *ts_counts.entry(ts).or_insert(0) += 1;
+        }
+    }
+    let mut matching_new_ts: Vec<i64> = Vec::new();
+    let mut untimed_match = false;
+    let mut saw_new_ts = false;
+    for message in &users {
+        let is_match = normalize_submission_body(&message.content) == want;
+        match message.ts {
+            Some(ts) if ts > baseline_ts => {
+                saw_new_ts = true;
+                if is_match {
+                    matching_new_ts.push(ts);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if is_match {
+                    untimed_match = true;
+                }
+            }
+        }
+    }
+    if !matching_new_ts.is_empty() {
+        if matching_new_ts.len() == 1 && ts_counts.get(&matching_new_ts[0]) == Some(&1) {
+            return ConfirmEvidence::Hit;
+        }
+        // 同文多条 / 同 ts 多条 → 歧义
+        return ConfirmEvidence::Unknown;
+    }
+    if untimed_match {
+        // 正文匹配但 ts 缺失 → 无法定位，保持待核对
+        return ConfirmEvidence::Unknown;
+    }
+    if saw_new_ts {
+        ConfirmEvidence::Miss
+    } else {
+        ConfirmEvidence::Unknown
+    }
+}
+
+/// 布尔包装（任务书原接口名保留）：仅 `Hit` 为真。
 pub fn body_hit_after_baseline(
     pg: &crate::remote::content::MessagesPage,
     baseline: &ConfirmBaseline,
-    submitted_body: &str,
+    expected_body: &str,
 ) -> bool {
-    let want = normalize_submission_body(submitted_body);
-    if want.is_empty() {
-        return false;
-    }
-    let bodies: Vec<String> = pg
-        .messages
-        .iter()
-        .filter(|m| m.role == "user")
-        .map(|m| normalize_submission_body(&m.content))
-        .collect();
-    if bodies.len() <= baseline.user_count {
-        return false;
-    }
-    let Some(last) = bodies.last() else {
-        return false;
-    };
-    if *last != want {
-        return false;
-    }
-    !baseline.recent_user_bodies.iter().any(|body| body == &want)
+    matches!(
+        confirm_evidence(pg, baseline, expected_body),
+        ConfirmEvidence::Hit
+    )
 }
 
 /// 戳探测取数上限（条）：注入命中必然落在最近几条，20 条兼顾覆盖与读开销。
@@ -693,30 +750,19 @@ pub(crate) fn direct_confirm_fail_copy(tool: &str, os: &str) -> &'static str {
     }
 }
 
-/// 基线感知的命中查询（B2.3，生产直发确认轮询/复查共用）。
-///
-/// 经 `message_source` 缝取**基线放大窗口**的完整消息页，用
-/// [`body_hit_after_baseline`] 判定「基线之后新增的最后一条 user 正文是否等于
-/// 本次提交体」。
-///
-/// **返回值三态**（Critical 1）：`Some(true)` = 有页面级命中证据；
-/// `Some(false)` = 读到了页面但没有命中；`None` = **本轮无证据**（取页失败）——
-/// 绝不回退到无基线的 20 条尾页 `confirm_probe`（那会把旧消息误报 Delivered）。
-fn baseline_probe_hits(
+/// 基线感知的证据查询（B2.3 修复轮 2，生产直发确认轮询/复查共用）：
+/// 经**严格确认源** `RemoteState.confirm_source` 取页（读失败 = Err，绝不当空页）；
+/// 取页成功才交给 [`confirm_evidence`] 判 Hit/Miss/Unknown。
+fn baseline_evidence(
     st: &crate::remote::server::RemoteState,
     tool: &str,
     sid: &str,
     baseline: &ConfirmBaseline,
     submitted_body: &str,
-) -> Option<bool> {
-    match crate::remote::api::read_session_messages_core(
-        st,
-        tool,
-        sid,
-        PROBE_BASELINE_MESSAGE_LIMIT,
-    ) {
-        Ok(pg) => Some(body_hit_after_baseline(&pg, baseline, submitted_body)),
-        Err(_) => None,
+) -> ConfirmEvidence {
+    match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
+        Ok(pg) => confirm_evidence(&pg, baseline, submitted_body),
+        Err(_) => ConfirmEvidence::Unknown,
     }
 }
 
@@ -727,7 +773,7 @@ fn baseline_probe_hits(
 /// 仅 Windows 执行侧（direct_recovery 屏读分诊）调用。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn screen_probe(content: &str) -> String {
-    let trimmed = super::normalize::strip_mobile_signature(content);
+    let trimmed = super::normalize::strip_mobile_signature(content).trim_end();
     let skip = trimmed.chars().count().saturating_sub(SCREEN_PROBE_CHARS);
     trimmed.chars().skip(skip).collect()
 }
@@ -835,7 +881,7 @@ pub(crate) fn await_direct_receipt(
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
     let baseline = capture_confirm_baseline(st, tool, sid);
-    await_direct_receipt_with_baseline(st, session, content, timeout_ms, baseline.as_ref())
+    await_direct_receipt_with_baseline(st, session, content, timeout_ms, &baseline)
 }
 
 /// 带**发送前基线**的直发确认（B2.3 生产入口）：判定口径与
@@ -843,35 +889,32 @@ pub(crate) fn await_direct_receipt(
 /// 捕获并传入——彻底消除「消息已落盘后才捕获基线 → 本次命中被判成基线内
 /// 旧消息」的竞态。
 ///
-/// **基线不可用（`None`）= 本次确认没有可信证据来源**（Critical 1）：
-/// - 轮询期不读无基线尾页、不消费 `confirm_probe`（旧消息会被误判成新消息）；
-/// - 窗尽直接中性 `Submitted`——读不到证据不是失败证据，也绝不报 `Delivered`。
+/// **基线 `available=false` = 本次确认没有可信证据来源**（Critical 1）：
+/// - 轮询期不读无基线尾页、不消费 `confirm_probe`；
+/// - 窗尽中性 `Submitted`——读不到证据不是失败证据，也绝不报 `Delivered`。
 pub(crate) fn await_direct_receipt_with_baseline(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
     timeout_ms: u64,
-    baseline: Option<&ConfirmBaseline>,
+    baseline: &ConfirmBaseline,
 ) -> DirectReceipt {
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let Some(baseline) = baseline else {
+    if !baseline.available {
         // 基线不可用：把确认窗等满（TUI 仍可能在消费）后落中性未确认——不读
-        // 无基线尾页、不冒充送达、不诬失败
+        // 无基线页、不冒充送达、不诬失败
         while Instant::now() < deadline {
             sleep(PROBE_INTERVAL_MS);
         }
         log::debug!("直发确认基线不可用（tool={tool} sid={sid}）→ Submitted（本轮无确认证据）");
         return DirectReceipt::Submitted;
-    };
-    // ① 轮询会话页：首轮立即查（提交即时发生口径），不预睡。只有「基线之后
-    //    新增的最后一条 user 正文全等提交体」才算命中。
+    }
+    // ① 轮询严格源：首轮立即查。只有「ts > 基线 ts 且正文全等的唯一 user 消息」
+    //    才算命中；读失败/不可比 = Unknown（本轮无证据，继续等）。
     loop {
-        if matches!(
-            baseline_probe_hits(st, tool, sid, baseline, content),
-            Some(true)
-        ) {
+        if baseline_evidence(st, tool, sid, baseline, content) == ConfirmEvidence::Hit {
             return DirectReceipt::Confirmed;
         }
         if Instant::now() >= deadline {
@@ -879,11 +922,10 @@ pub(crate) fn await_direct_receipt_with_baseline(
         }
         sleep(PROBE_INTERVAL_MS);
     }
-    // ② 屏读回查（恢复动作）+ D7/T3 分诊：无页面命中**不是失败的充分证据**——
+    // ② 屏读回查（恢复动作）+ D7/T3 分诊：无命中**不是失败的充分证据**——
     //    屏读无滞留草稿 = 消息已被 TUI 收进内部队列（中性 Submitted，不重试）；
-    //    滞留 + 补回车 + 命中 = 已送达；滞留 + 补回车失败 / 3s 复查明确未中 =
-    //    真失败（防重警示保留）。macOS 无屏读 API → Unavailable → Submitted
-    //    （B2.3：读不到证据不诬失败）
+    //    滞留 + 补回车 + 命中 = 已送达；补回车失败 / 复查明确 Miss = 真失败。
+    //    Unknown（读失败/窗口不可比）一律中性成 Submitted，不诬失败。
     triage_screen_recovery(
         direct_recovery(st, session, content, baseline),
         tool,
@@ -896,8 +938,9 @@ pub(crate) fn await_direct_receipt_with_baseline(
 /// [`ScreenRecovery`] 四种结局（分诊结论交 [`triage_screen_recovery`] 纯核）：
 /// 无滞留 → `NotStuck`（**非滞留≠失败**——D7/T3 判据收紧的落点，此处只如实
 /// 上报观察，不定结论）；补键失败 → `EnterFailed`；复查命中 → `Recovered`；
-/// 复查窗内有成功读页但未中 → `RecheckMissed`；复查窗内**全部读失败** →
-/// `Unavailable`（无证据不是否定证据，B2.3 中性收敛）。
+/// 复查窗内**出现过明确 `Miss`**（页面可见新的 user 活动但无提交体）→
+/// `RecheckMissed`；其余（读失败 / 窗口不可比 / 无新 user 活动）→ `Unavailable`
+/// （无证据不是否定证据，B2.3 中性收敛）。
 ///
 /// **双投后果披露（质量评审 Minor 2）**：补按回车的窗口内（屏读判定+补键数十 ms
 /// 级）若用户焦点恰落在该会话的审批对话框/选择菜单上，这颗空回车会激活其默认
@@ -923,16 +966,16 @@ fn direct_recovery(
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
     let recheck = Instant::now() + Duration::from_millis(RECHECK_MS);
-    let mut saw_page = false;
+    let mut saw_miss = false;
     loop {
-        match baseline_probe_hits(st, tool, sid, baseline, content) {
-            Some(true) => return ScreenRecovery::Recovered,
-            Some(false) => saw_page = true,
-            None => {}
+        match baseline_evidence(st, tool, sid, baseline, content) {
+            ConfirmEvidence::Hit => return ScreenRecovery::Recovered,
+            // 只有「页面可比且明确没有提交体」才算 miss；Unknown 不得升级成 miss
+            ConfirmEvidence::Miss => saw_miss = true,
+            ConfirmEvidence::Unknown => {}
         }
         if Instant::now() >= recheck {
-            // 有过成功读页且明确未中 = 真失败；全部读失败 = 无证据（中性）
-            return if saw_page {
+            return if saw_miss {
                 ScreenRecovery::RecheckMissed
             } else {
                 ScreenRecovery::Unavailable
@@ -1106,11 +1149,12 @@ mod tests {
         }
     }
 
-    /// 基线夹具：正文集合按提交体同口径规范化（全等比对，Critical 2）。
-    fn baseline_with(user_bodies: &[&str]) -> ConfirmBaseline {
+    /// 基线夹具：正文集合按提交体同口径规范化；位置 = 基线最后 user 的 ts。
+    fn baseline_with(user_bodies: &[&str], last_user_ts: i64) -> ConfirmBaseline {
         ConfirmBaseline {
-            user_count: user_bodies.len(),
-            recent_user_bodies: user_bodies
+            available: true,
+            last_user_ts: Some(last_user_ts),
+            user_contents: user_bodies
                 .iter()
                 .map(|body| normalize_submission_body(body))
                 .collect(),
@@ -1118,146 +1162,284 @@ mod tests {
         }
     }
 
+    fn user_at(content: &str, ts: i64) -> crate::remote::content::SessionMessage {
+        let mut message = baseline_test_message("user", content);
+        message.ts = Some(ts);
+        message
+    }
+
     #[test]
     fn baseline_hits_new_user_message_even_after_heavy_tool_burst() {
-        let baseline = baseline_with(&["old msg"]);
+        let baseline = baseline_with(&["old msg"], 100);
         let submitted = "please run tests [mobile Mac]";
-        let mut messages = vec![
-            baseline_test_message("user", "old msg"),
-            baseline_test_message("user", submitted),
-        ];
+        let mut messages = vec![user_at("old msg", 100), user_at(submitted, 200)];
         for i in 0..25 {
             messages.push(baseline_test_message(
                 "assistant",
                 &format!("tool output {i}"),
             ));
         }
-        assert!(body_hit_after_baseline(
-            &baseline_test_page(messages),
-            &baseline,
-            submitted
-        ));
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, submitted),
+            ConfirmEvidence::Hit
+        );
     }
 
-    /// 旧 user 同文 + assistant 回显都不算命中（角色过滤 + 计数不变两道防线；
-    /// Minor 2：assistant 正文只是包含锚点/提交体也必须拒绝）。
+    /// 旧 user 同文 + assistant 回显都不算命中（角色过滤 + 无新 user ts 两道防线；
+    /// Minor：assistant 正文只是包含锚点/提交体也必须拒绝）。
     #[test]
     fn baseline_rejects_old_user_and_assistant_echo() {
-        let baseline = baseline_with(&["old msg"]);
+        let baseline = baseline_with(&["old msg"], 100);
         let page = baseline_test_page(vec![
-            baseline_test_message("user", "old msg"),
+            user_at("old msg", 100),
             baseline_test_message("assistant", "old msg"),
             baseline_test_message("assistant", "old msg + 提交体包含关系也无效"),
         ]);
-        assert!(!body_hit_after_baseline(&page, &baseline, "old msg"));
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "old msg"),
+            ConfirmEvidence::Unknown,
+            "无新 user 活动 → 不确认（也非明确未中）"
+        );
     }
 
     #[test]
     fn baseline_hits_new_user_after_twenty_tool_outputs() {
-        let baseline = baseline_with(&["old msg"]);
-        let mut messages = vec![baseline_test_message("user", "old msg")];
+        let baseline = baseline_with(&["old msg"], 100);
+        let mut messages = vec![user_at("old msg", 100)];
         for i in 0..20 {
             messages.push(baseline_test_message(
                 "assistant",
                 &format!("tool output {i}"),
             ));
         }
-        messages.push(baseline_test_message("user", "new message"));
-        assert!(body_hit_after_baseline(
-            &baseline_test_page(messages),
-            &baseline,
-            "new message"
-        ));
+        messages.push(user_at("new message", 200));
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, "new message"),
+            ConfirmEvidence::Hit
+        );
     }
 
-    /// Important 2：高产回合（150 条工具输出 + 大正文）后仍按「user 计数 + 末条」
-    /// 命中——用户侧候选不被工具输出挤出；窗口有界（200 条查询上限在读取侧）。
+    /// Important 2：高产回合（150 条工具输出 + 大正文）后仍按 ts 命中——
+    /// 用户消息在前、大输出在后，位置判据不被挤出。
     #[test]
     fn baseline_hits_new_user_after_150_large_tool_outputs() {
-        let baseline = baseline_with(&["old msg"]);
+        let baseline = baseline_with(&["old msg"], 100);
         let submitted = "please run the full mobile suite";
         let big = "tool output line ".repeat(400);
-        let mut messages = vec![baseline_test_message("user", "old msg")];
+        let mut messages = vec![user_at("old msg", 100), user_at(submitted, 200)];
         for i in 0..150 {
             messages.push(baseline_test_message("assistant", &format!("{big} #{i}")));
         }
-        messages.push(baseline_test_message("user", submitted));
-        assert!(body_hit_after_baseline(
-            &baseline_test_page(messages),
-            &baseline,
-            submitted
-        ));
+        assert_eq!(
+            confirm_evidence(&baseline_test_page(messages), &baseline, submitted),
+            ConfirmEvidence::Hit
+        );
     }
 
-    /// Critical 2：同文重发 / 多标签同文不可区分 → 不确认（提交体在基线集合中）；
-    /// 计数未增长（窗口丢失或没有新增）同样不确认。
+    /// Critical 2：同文重发 / 多标签同文不可区分 → Unknown；无新 ts（窗口丢失）
+    /// → Unknown；同 ts 多条 → Unknown；基线 ts 缺失 → Unknown。
     #[test]
-    fn baseline_rejects_same_text_and_unchanged_user_count() {
-        let baseline = baseline_with(&["same text"]);
-        let resend = baseline_test_page(vec![
-            baseline_test_message("user", "same text"),
-            baseline_test_message("user", "same text"),
-        ]);
-        assert!(
-            !body_hit_after_baseline(&resend, &baseline, "same text"),
+    fn baseline_rejects_same_text_window_loss_and_duplicate_ts() {
+        let baseline = baseline_with(&["same text"], 100);
+        let resend = baseline_test_page(vec![user_at("same text", 100), user_at("same text", 200)]);
+        assert_eq!(
+            confirm_evidence(&resend, &baseline, "same text"),
+            ConfirmEvidence::Unknown,
             "基线已有同文 → 无法区分新旧，不得确认"
         );
 
-        let unchanged = baseline_test_page(vec![baseline_test_message("user", "same text")]);
-        assert!(
-            !body_hit_after_baseline(&unchanged, &baseline, "same text"),
-            "user 计数未增长 → 无新增，不得确认"
+        let window_lost = baseline_test_page(vec![user_at("same text", 50)]);
+        assert_eq!(
+            confirm_evidence(&window_lost, &baseline, "same text"),
+            ConfirmEvidence::Unknown,
+            "页内无 ts > 基线 ts 的 user 消息（窗口丢失/读滞后）→ Submitted"
         );
 
-        let window_lost = baseline_test_page(vec![baseline_test_message("user", "newer text")]);
-        assert!(
-            !body_hit_after_baseline(&window_lost, &baseline, "newer text"),
-            "计数与基线同值（页截断/窗口丢失）→ 不确认"
+        let duplicate_ts = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("target", 200),
+            user_at("other", 200),
+        ]);
+        assert_eq!(
+            confirm_evidence(&duplicate_ts, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "同一 ts 多条 → 歧义不确认"
         );
 
-        let shorter = ConfirmBaseline {
-            user_count: 3,
-            recent_user_bodies: vec!["a".into(), "b".into(), "c".into()],
+        let no_ts_baseline = ConfirmBaseline {
+            available: true,
+            last_user_ts: None,
+            user_contents: vec![],
             captured_at_ms: 1000,
         };
-        let page = baseline_test_page(vec![
-            baseline_test_message("user", "a"),
-            baseline_test_message("user", "target"),
-        ]);
-        assert!(
-            !body_hit_after_baseline(&page, &shorter, "target"),
-            "当前 user 数 < 基线数 → 窗口丢失，不得确认"
+        let page = baseline_test_page(vec![user_at("target", 200)]);
+        assert_eq!(
+            confirm_evidence(&page, &no_ts_baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "基线位置不可比（ts 缺失）→ 不确认"
+        );
+
+        let unavailable = ConfirmBaseline {
+            available: false,
+            last_user_ts: Some(100),
+            user_contents: vec![],
+            captured_at_ms: 1000,
+        };
+        assert_eq!(
+            confirm_evidence(&page, &unavailable, "target"),
+            ConfirmEvidence::Unknown,
+            "严格读失败（available=false）→ Unknown，绝不当空页确认"
         );
     }
 
-    /// Important 1：只做规范化后全等比较——新消息「包含」提交体不算命中
-    /// （旧实现 contains(anchor) 会把这类新消息误吞）。
+    /// 严格大于：新消息 ts 必须 > 基线 ts（同 ts 不算新）。
+    #[test]
+    fn baseline_requires_strictly_greater_ts() {
+        let baseline = baseline_with(&["old msg"], 200);
+        let page = baseline_test_page(vec![user_at("old msg", 200), user_at("target", 200)]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// 正文匹配但 ts 缺失 → Unknown（不确认、不清稿）。
+    #[test]
+    fn baseline_untimed_match_is_unknown() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            baseline_test_message("user", "target"),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// Important 1：只做规范化后全等比较——新消息「包含」提交体不算命中；
+    /// 但页面可见新的 user 活动且无提交体 = 明确 Miss（补回车复查可判失败）。
     #[test]
     fn baseline_requires_exact_normalized_body_not_contains() {
-        let baseline = baseline_with(&["old msg"]);
+        let baseline = baseline_with(&["old msg"], 100);
         let page = baseline_test_page(vec![
-            baseline_test_message("user", "old msg"),
-            baseline_test_message("user", "prefix 目标正文 suffix"),
+            user_at("old msg", 100),
+            user_at("prefix 目标正文 suffix", 200),
         ]);
-        assert!(!body_hit_after_baseline(&page, &baseline, "目标正文"));
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "目标正文"),
+            ConfirmEvidence::Miss
+        );
     }
 
     /// Important 3：提交体与会话正文按实际注入形态归一比较——服务端把真实换行
-    /// 归一为字面 `\n` 并追加尾签名；CRLF 与 LF 等价；只剥可识别尾签名。
+    /// 归一为字面 `\n` 并追加尾签名；CRLF 与 LF 等价；只剥严格尾签名；
+    /// Tab 等 C0 控制字符随 normalize_newlines 剥除。
     #[test]
-    fn baseline_normalizes_newlines_and_tail_signature() {
-        let baseline = baseline_with(&["old msg"]);
+    fn baseline_normalizes_newlines_controls_and_tail_signature() {
+        let baseline = baseline_with(&["old msg"], 100);
         let page = baseline_test_page(vec![
-            baseline_test_message("user", "old msg"),
-            baseline_test_message("user", "line1\\nline2 [mobile iPhone]"),
+            user_at("old msg", 100),
+            user_at("line1\\nline2 [mobile iPhone]", 200),
         ]);
-        assert!(body_hit_after_baseline(&page, &baseline, "line1\nline2"));
-        assert!(body_hit_after_baseline(&page, &baseline, "line1\r\nline2"));
-        assert!(!body_hit_after_baseline(
-            &page,
-            &baseline,
-            "line1\nline2 extra"
-        ));
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2"),
+            ConfirmEvidence::Hit
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\r\nline2"),
+            ConfirmEvidence::Hit
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2\t"),
+            ConfirmEvidence::Hit,
+            "Tab 属 C0 控制字符，按 normalize_newlines 剥除后仍应命中"
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "line1\nline2\textra"),
+            ConfirmEvidence::Miss,
+            "多出的正文不得借控制字符归一蒙混"
+        );
+    }
+
+    /// 严格尾签名：`A [mobile note] [x]` 不得被剥成 `A`（B2.3 复审 Important 3）。
+    #[test]
+    fn baseline_strict_signature_does_not_swallow_trailing_bracket() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("A [mobile note] [x]", 200),
+        ]);
+        // 页面正文规范化后 = 原串（严格签名拒绝剥离）；提交体若为 `A` 不应命中
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "A"),
+            ConfirmEvidence::Miss
+        );
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "A [mobile note] [x]"),
+            ConfirmEvidence::Hit,
+            "原串全等才命中（签名不被误剥）"
+        );
+    }
+
+    /// Critical 1 语义回归：严格读失败（available=false）后，页面上只有历史
+    /// 同文 user 消息，也不得确认（更不得据此判 Miss/Failed）。
+    #[test]
+    fn read_failure_with_historical_same_text_stays_unknown() {
+        let baseline = ConfirmBaseline {
+            available: false,
+            last_user_ts: None,
+            user_contents: Vec::new(),
+            captured_at_ms: 1000,
+        };
+        let page = baseline_test_page(vec![user_at("historical same", 100)]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "historical same"),
+            ConfirmEvidence::Unknown
+        );
+    }
+
+    /// Critical 2 / Important 2：ts 是稳定源位置——分页 `seq` 重编号不影响判定；
+    /// 窗口丢失（页内无 ts > 基线）→ Unknown，配合分诊落中性 Submitted。
+    #[test]
+    fn ts_position_survives_seq_renumbering_and_window_loss_is_submitted() {
+        let baseline = baseline_with(&["old msg"], 100);
+        let mut target = user_at("target", 200);
+        target.seq = 0; // 分页重编号后的任意值
+        let mut old = user_at("old msg", 100);
+        old.seq = 999;
+        let page = baseline_test_page(vec![old, target]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Hit,
+            "seq 不参与判定"
+        );
+
+        let lost = baseline_test_page(vec![user_at("old msg", 90)]);
+        assert_eq!(
+            confirm_evidence(&lost, &baseline, "target"),
+            ConfirmEvidence::Unknown,
+            "窗口丢失 → 无证据"
+        );
+        assert_eq!(
+            triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
+            DirectReceipt::Submitted,
+            "Windows 窗口丢失最终 Submitted（不诬 Failed）"
+        );
+    }
+
+    /// Important 3：附件标记 + 多行真实换行 + Tab 控制字符按实际注入变换归一
+    /// （normalize_newlines 语义），与服务端 compose 产物全等。
+    #[test]
+    fn composed_attachment_multiline_body_matches_expected() {
+        let expected = "line1
+<file path=\"/tmp/a\">	";
+        let persisted = "line1\\n<file path=\"/tmp/a\"> [mobile iPhone]";
+        assert_eq!(
+            normalize_submission_body(expected),
+            normalize_submission_body(persisted),
+            "真实换行→字面 \\n、Tab 剥除、尾签名严格剥离后应全等"
+        );
     }
 
     // ==== Step 1 失败测试（纯核契约） ====

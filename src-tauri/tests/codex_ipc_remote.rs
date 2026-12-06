@@ -529,6 +529,7 @@ fn fixture_on(
         host_source: Box::new(
             || serde_json::json!({ "host": { "name": "t", "hostId": TEST_HOST_ID } }),
         ),
+        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
         message_source: Box::new(move |agent: &str, sid: &str, _limit: usize| {
             if agent == "codex" && has_question_page {
                 Ok(question_message_page(sid))

@@ -37,6 +37,17 @@ pub(crate) fn read_recent_lines_with_budget(
     read_tail_lines(path, max_lines, max_bytes).unwrap_or_default()
 }
 
+/// **严格变体**（B2.3 复审 Critical 1）：读失败返回 `Err`，调用方不得把 I/O
+/// 错误当成「空页」继续判定。确认链专用；展示层继续用
+/// [`read_recent_lines_with_budget`] 的既有空页降级。
+pub(crate) fn read_recent_lines_with_budget_strict(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, bool)> {
+    read_tail_lines(path, max_lines, max_bytes)
+}
+
 /// 字节级尾部读取：截断点可能落在多字节 UTF-8 字符中间，**不能用
 /// `read_line(&mut String)`**（会因无效 UTF-8 拒绝整个合法文件）。
 /// 先用 `read_until(b'\n')` 按字节丢弃截断残行，再把完整行做 lossy 解码。
@@ -203,6 +214,22 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.contains("完成")),
             "截断点落在 UTF-8 中间时仍应读出最后的完成行: {lines:?}"
+        );
+    }
+
+    /// B2.3 复审 Critical 1：严格变体必须把 I/O 错误上抛为 Err（确认链不得把
+    /// 读失败当空页）；展示变体保持既有空页降级。
+    #[test]
+    fn strict_tail_reader_propagates_io_errors() {
+        let missing = std::path::Path::new("/definitely/missing/tuvis-strict-test.jsonl");
+        assert!(
+            read_recent_lines_with_budget_strict(missing, 10, 1024).is_err(),
+            "严格读失败必须返回 Err"
+        );
+        assert_eq!(
+            read_recent_lines_with_budget(missing, 10, 1024),
+            (Vec::new(), false),
+            "展示变体保持空页降级"
         );
     }
 }

@@ -900,6 +900,8 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         host_source: Box::new(host_info),
         // M3 Task 7：会话内容同源直调（八工具统一出口 content::read_session_messages，
         // 注入缝供端点测试；生产签名 fn(&str,&str,usize) 与 trait 对象形态一致）
+        // B2.3 复审：确认链单独走**严格读源**（读失败返回 Err，不吞成空页）
+        confirm_source: Box::new(content::read_session_messages_strict),
         message_source: Box::new(content::read_session_messages),
         // M3 Task 8：文件路径源同源直调（files::extract_file_paths 内部复用 content
         // 层读取，注入缝供端点测试）
