@@ -862,9 +862,8 @@ pub(crate) fn set_recheck_ms_for_test(value: Option<u64>) {
 }
 
 /// 复查窗（Windows 执行侧；测试可缩短）。
-#[cfg(windows)]
 fn recheck_window_ms() -> u64 {
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     if let Some(value) = RECHECK_MS_FOR_TEST.with(|cell| cell.get()) {
         return value;
     }
@@ -1072,22 +1071,20 @@ pub(crate) fn await_direct_receipt_with_baseline(
 /// 级）若用户焦点恰落在该会话的审批对话框/选择菜单上，这颗空回车会激活其默认
 /// 项——概率低（要求屏读滞留判定成立且焦点恰好重叠），属既有注入面的边际扩大；
 /// 焦点行为实机验证归 Task 12 清单。
-#[cfg(windows)]
 pub(crate) fn direct_recovery(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
     baseline: &ConfirmBaseline,
 ) -> ScreenRecovery {
-    if !stuck_on_input_line(session.pid, content) {
-        // D7/T3：屏读未见滞留草稿（含屏读 Err——无滞留证据，保守不补键）。
-        // 字已被 TUI 收进内部队列属常态，非滞留≠失败；结论由纯核分诊
-        // （NotStuck → Submitted 中性回执），本函数只如实上报观察
-        return ScreenRecovery::NotStuck;
-    }
-    // 补按回车（提交滞留行）：失败即无法恢复，原始错误上抛（文案拼接在纯核）
-    if let Err(e) = st.injector.locate_and_send_key(session.pid, "enter") {
-        return ScreenRecovery::EnterFailed(e);
+    let tool = session.agent_type.tool_id();
+    if let Err(outcome) = send_stranded_enter(
+        tool,
+        content,
+        || (st.screen_probe)(session.id.as_str(), session.pid),
+        || st.injector.locate_and_send_key(session.pid, "enter"),
+    ) {
+        return outcome;
     }
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
@@ -1120,35 +1117,65 @@ pub(crate) fn recheck_verdict(saw_miss: bool, saw_unknown: bool) -> ScreenRecove
     }
 }
 
-/// 屏读回查降级（macOS 等非 Windows）：无屏读/占用 API——不回查、分诊不可达
-/// （`Unavailable` → 中性 `Submitted`，B2.3：读不到证据不诬失败、不诱导重试）。
-#[cfg(not(windows))]
-fn direct_recovery(
-    _st: &crate::remote::server::RemoteState,
-    _session: &crate::session::Session,
-    _content: &str,
-    _baseline: &ConfirmBaseline,
-) -> ScreenRecovery {
-    ScreenRecovery::Unavailable
+/// 仅对已经确认会吞回车的工具补键。
+pub(crate) fn allows_stranded_enter_recovery(tool_id: &str) -> bool {
+    matches!(tool_id, "kimi" | "codex")
 }
 
-/// 滞留输入行判定（屏读门槛，Windows）：`read_input_tail(pid, 64)` 返回串含
-/// 屏读探针 → 判「草稿在场」（启发式，性质见 [`SCREEN_PROBE_CHARS`] 注）；
-/// 屏读 Err 或不含 → 门槛不成立（保守：不动作、不补键）。
-#[cfg(windows)]
-fn stuck_on_input_line(pid: u32, content: &str) -> bool {
-    let probe = screen_probe(content);
-    if probe.is_empty() {
-        return false;
+fn send_stranded_enter(
+    tool: &str,
+    content: &str,
+    read: impl FnOnce() -> Option<Vec<String>>,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ScreenRecovery> {
+    if !allows_stranded_enter_recovery(tool) {
+        return Err(ScreenRecovery::Unavailable);
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     if let Some(forced) = FORCE_STUCK_FOR_TEST.with(|cell| cell.get()) {
-        return forced;
+        return if forced {
+            send().map_err(ScreenRecovery::EnterFailed)
+        } else {
+            Err(ScreenRecovery::NotStuck)
+        };
     }
-    match super::windows_console::read_input_tail(pid, 64) {
-        Ok(tail) => tail.contains(&probe),
-        Err(_) => false,
+    let screen = read();
+    match stranded_on_screen(tool, content, screen.as_deref()) {
+        Some(true) => send().map_err(ScreenRecovery::EnterFailed),
+        Some(false) => Err(ScreenRecovery::NotStuck),
+        None => Err(ScreenRecovery::Unavailable),
     }
+}
+
+/// 只在最后一个输入提示行中查找尾探针，避免将对话正文当作草稿。
+fn stranded_on_screen(tool: &str, content: &str, lines: Option<&[String]>) -> Option<bool> {
+    let lines = lines?;
+    let probe = screen_probe(content);
+    if probe.chars().count() != SCREEN_PROBE_CHARS {
+        return Some(false);
+    }
+    let marker = match tool {
+        "kimi" => '>',
+        "codex" => '›',
+        _ => return Some(false),
+    };
+    let mut candidates = lines
+        .iter()
+        .filter_map(|line| line.trim_start().strip_prefix(marker));
+    let Some(candidate) = candidates.next() else {
+        return Some(false);
+    };
+    if candidates.next().is_some() {
+        return Some(false);
+    }
+    Some(
+        lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| line.trim_start().strip_prefix(marker))
+            .is_some_and(|last| last == candidate && last.contains(&probe)),
+    )
 }
 
 /// **插队「等回合停」**（投递**前**的屏读轮询，宪法 D20(a)(b)；2026-09-22 R2 复评）。
@@ -1259,6 +1286,79 @@ fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stranded_enter_recovery_gate_only_allows_kimi_and_codex() {
+        for tool in ["kimi", "codex"] {
+            assert!(allows_stranded_enter_recovery(tool));
+        }
+        for tool in ["claude", "opencode", "unknown"] {
+            assert!(!allows_stranded_enter_recovery(tool));
+        }
+    }
+
+    #[test]
+    fn stranded_enter_sends_once_only_with_supported_tool_and_evidence() {
+        for (tool, screen, expected) in [
+            ("kimi", Some(vec!["> distinctive message tail".into()]), 1),
+            ("codex", Some(vec!["› distinctive message tail".into()]), 1),
+            ("kimi", None, 0),
+            (
+                "kimi",
+                Some(vec!["> distinctive message tail".into(), "footer".into()]),
+                0,
+            ),
+            ("kimi", Some(vec!["> message tail".into()]), 0),
+            (
+                "kimi",
+                Some(vec![
+                    "> previous".into(),
+                    "> distinctive message tail".into(),
+                ]),
+                0,
+            ),
+            ("claude", Some(vec!["> distinctive message tail".into()]), 0),
+            (
+                "opencode",
+                Some(vec!["> distinctive message tail".into()]),
+                0,
+            ),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let _ = send_stranded_enter(
+                tool,
+                "distinctive message tail",
+                || screen,
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(calls.get(), expected, "{tool}");
+        }
+    }
+
+    #[test]
+    fn stranded_probe_requires_last_input_prompt_and_screen() {
+        let body = "a distinctive message tail";
+        assert_eq!(stranded_on_screen("kimi", body, None), None);
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["> a distinctive message tail".into()])),
+            Some(true)
+        );
+        assert_eq!(
+            stranded_on_screen(
+                "codex",
+                body,
+                Some(&["› a distinctive message tail".into(), "› ".into()])
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["a distinctive message tail".into()])),
+            Some(false)
+        );
+    }
 
     fn baseline_test_message(role: &str, content: &str) -> crate::remote::content::SessionMessage {
         crate::remote::content::SessionMessage {

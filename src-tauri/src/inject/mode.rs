@@ -951,23 +951,40 @@ pub fn parse_mode_from_screen(tool: &str, lines: &[String]) -> Option<MamMode> {
 
 /// claude 底栏（自底向上；四档词表 = 实测环序的四条原文）
 fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
-    for line in lines.iter().rev() {
+    let footer = &lines[lines.len().saturating_sub(6)..];
+    for line in footer.iter().rev() {
         let lower = line.to_lowercase();
+        let structured = lower.contains("shift+tab to cycle")
+            || lower.contains("for agents")
+            || lower.contains("for shortuts");
+        if !structured {
+            continue;
+        }
         if lower.contains("accept edits on") {
             return Some(MamMode::AcceptEdits);
         }
         if lower.contains("plan mode on") {
             return Some(MamMode::Plan);
         }
-        if lower.contains("auto mode on") {
-            // happy 的 auto 归 兔维斯 的 Bypass（调研档案 §3 的收敛表）
+        if lower.contains("auto mode on") || lower.contains("bypass permissions on") {
             return Some(MamMode::Bypass);
         }
         if lower.contains("manual mode on") {
             return Some(MamMode::Default);
         }
     }
-    None
+    let separator = footer
+        .iter()
+        .any(|line| line.trim().chars().filter(|c| *c == '─').count() >= 4);
+    let prompt = footer.iter().any(|line| line.trim() == ">");
+    let shortcuts = footer
+        .iter()
+        .any(|line| line.to_lowercase().contains("? for shortcuts"));
+    if separator && prompt && shortcuts {
+        Some(MamMode::Default)
+    } else {
+        None
+    }
 }
 
 /// opencode 底栏（自底向上；`Build`=Default 是裁6 的术语来源，`Plan`=Plan）
@@ -987,10 +1004,12 @@ fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
 /// kimi 底栏行（**最后一条含 `thinking:` 的行**——2.1.1 活体仍稳定携带；认不出锚
 /// 返回 None，宁可「未知」不猜）
 fn kimi_footer_line(lines: &[String]) -> Option<&String> {
-    lines
-        .iter()
-        .rev()
-        .find(|l| l.to_lowercase().contains("thinking:"))
+    lines.iter().rev().find(|l| {
+        l.split_whitespace().any(|word| {
+            word.eq_ignore_ascii_case("thinking")
+                || word.to_ascii_lowercase().starts_with("thinking:")
+        })
+    })
 }
 
 /// kimi 底栏 → **模式轴**（分词含独立词 `plan` → Plan，否则 Default 缺席推断）。
@@ -4214,6 +4233,106 @@ mod tests {
     }
 
     // ==== 屏读解析（分族；夹具 = 真机屏幕原文）====
+
+    #[test]
+    fn kimi_footer_accepts_colonless_plan_thinking_bar() {
+        let screen = lines(&["some output", "plan  kimi-k2  thinking"]);
+        assert_eq!(parse_mode_from_screen("kimi", &screen), Some(MamMode::Plan));
+    }
+
+    #[test]
+    fn kimi_footer_accepts_colon_form() {
+        let screen = lines(&["some output", "plan  kimi-k2  thinking: high"]);
+        assert_eq!(parse_mode_from_screen("kimi", &screen), Some(MamMode::Plan));
+    }
+
+    #[test]
+    fn kimi_missing_or_empty_footer_is_unknown() {
+        assert_eq!(
+            parse_mode_from_screen("kimi", &lines(&["some output", ""])),
+            None
+        );
+        assert_eq!(parse_mode_from_screen("kimi", &[]), None);
+    }
+
+    #[test]
+    fn claude_mode_ignores_body_mentions_and_matches_footer_only() {
+        let polluted_body = lines(&[
+            "User asked: please switch to plan mode or auto",
+            "Assistant: discussing plan mode on in prose",
+            "",
+            "────────────────────────",
+            "> ",
+            "? for shortcuts",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("claude", &polluted_body),
+            Some(MamMode::Default)
+        );
+    }
+
+    #[test]
+    fn claude_plan_footer_with_separator_is_plan() {
+        let screen = lines(&[
+            "normal reply",
+            "────────────────────────",
+            "> ",
+            "⏸ plan mode on (shift+tab to cycle)",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("claude", &screen),
+            Some(MamMode::Plan)
+        );
+    }
+
+    #[test]
+    fn claude_accept_edits_footer_is_accept_edits() {
+        let screen = lines(&[
+            "────────────────────────",
+            "> ",
+            "⏵⏵ accept edits on (shift+tab to cycle)",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("claude", &screen),
+            Some(MamMode::AcceptEdits)
+        );
+    }
+
+    #[test]
+    fn claude_bypass_permissions_footer_is_bypass() {
+        let screen = lines(&[
+            "────────────────────────",
+            "> ",
+            "⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("claude", &screen),
+            Some(MamMode::Bypass)
+        );
+    }
+
+    #[test]
+    fn claude_mode_ignores_body_outside_last_six_lines() {
+        let screen = lines(&[
+            "Assistant: plan mode on is discussed here",
+            "ordinary content 1",
+            "ordinary content 2",
+            "ordinary content 3",
+            "ordinary content 4",
+            "ordinary content 5",
+            "ordinary content 6",
+        ]);
+        assert_eq!(parse_mode_from_screen("claude", &screen), None);
+    }
+
+    #[test]
+    fn claude_mode_ignores_unstructured_body_within_last_six_lines() {
+        let screen = lines(&[
+            "ordinary content",
+            "Assistant: plan mode on is discussed here",
+        ]);
+        assert_eq!(parse_mode_from_screen("claude", &screen), None);
+    }
 
     /// **codex 模式读反回归锁**（2026-10-10 用户实测：Plan 档被读成 Default）：
     /// 0.160.0+ 底栏拆两行——状态行（`… · 工作目录` + 行尾 `Plan mode`）之下还有

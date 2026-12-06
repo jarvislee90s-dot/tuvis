@@ -3679,6 +3679,10 @@ fn read_dialog_options(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
 ) -> Option<Vec<crate::inject::dialog::DialogOption>> {
+    #[cfg(target_os = "macos")]
+    let opts = (st.screen_probe)(session.id.as_str(), session.pid)
+        .and_then(|lines| crate::inject::dialog::parse_dialog_options(&lines));
+    #[cfg(not(target_os = "macos"))]
     let opts = (st.dialog_probe)(session.id.as_str(), session.pid);
     if opts.is_none() {
         log::debug!("T5 屏读无对话框选项（pid={}）→ 降级二元卡", session.pid);
@@ -10491,7 +10495,15 @@ pub async fn session_mode_switch(
     let probe_pid = session.pid;
     let probe_sid_for_log = sid.clone();
     let dialog_options = match tokio::task::spawn_blocking(move || {
-        (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid)
+        #[cfg(target_os = "macos")]
+        {
+            (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid)
+                .and_then(|lines| crate::inject::dialog::parse_dialog_options(&lines))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid)
+        }
     })
     .await
     {
