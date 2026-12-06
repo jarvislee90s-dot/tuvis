@@ -287,6 +287,143 @@ describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
   });
 });
 
+describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
+  function batchInfo(toolId: string, screenProbeAvailable = true) {
+    return {
+      ...codexInfo(0, null, null),
+      tool_id: toolId,
+      toolId,
+      questionId: "q-anchor",
+      questionnaireAnchor: "q-anchor",
+      screenProbeAvailable,
+      questions: [
+        {
+          header: "A",
+          question: "First?",
+          multiSelect: false,
+          options: [
+            { label: "a1", description: "" },
+            { label: "a2", description: "" },
+          ],
+        },
+        {
+          header: "B",
+          question: "Second?",
+          multiSelect: true,
+          options: [
+            { label: "b1", description: "" },
+            { label: "b2", description: "" },
+          ],
+        },
+      ],
+    };
+  }
+
+  function installBatchFetch(
+    info: ReturnType<typeof batchInfo>,
+    response: object = {
+      status: "submitted",
+      completedCount: 2,
+      totalCount: 2,
+      stoppedAtIndex: null,
+      reasonCode: null,
+      screen: null,
+    }
+  ) {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/submit-batch")) return new Response(JSON.stringify(response));
+      if (init?.method === "POST")
+        return new Response(JSON.stringify({ status: "key_sent", advanced: true }));
+      return new Response(JSON.stringify(info));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it.each(["opencode", "claude", "kimi"])(
+    "B4.1 %s 本地填写期间零请求，提交一次整卷",
+    async (toolId) => {
+      const fetchMock = installBatchFetch(batchInfo(toolId));
+      const session = { id: "batch-session", status: "waiting", tool_id: toolId };
+      render(<QuestionCard session={session} />);
+      await screen.findByTestId("question-multi-current");
+      fetchMock.mockClear();
+      fireEvent.click(screen.getByTestId("question-multi-option-1"));
+      await flushAsync();
+      if (screen.getByTestId("question-multi-current").textContent?.includes("First?")) {
+        fireEvent.click(screen.getByTestId("question-multi-advance"));
+        await flushAsync();
+      }
+      fireEvent.click(screen.getByTestId("question-multi-option-0"));
+      type(multiInput(), "补充内容");
+      fireEvent.click(screen.getByTestId("question-multi-advance"));
+      await flushAsync();
+      expect(fetchMock).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId("question-confirm-submit"));
+      await flushAsync();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe("/m/api/v1/session-question/submit-batch");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        sessionId: "batch-session",
+        questionId: "q-anchor",
+        questionnaireAnchor: "q-anchor",
+        answers: [
+          { questionIndex: 0, selectedIndex: 1, selectedIndices: [], freeText: null },
+          { questionIndex: 1, selectedIndex: null, selectedIndices: [0], freeText: "补充内容" },
+        ],
+      });
+    }
+  );
+
+  it("B4.7 屏读不可用时只读并禁用整卷提交", async () => {
+    const fetchMock = installBatchFetch(batchInfo("opencode", false));
+    render(<QuestionCard session={{ id: "no-screen" }} />);
+    expect(await screen.findByText("当前终端不支持屏读核验，请在终端中作答")).toBeTruthy();
+    const submit = screen.queryByTestId("question-confirm-submit") as HTMLButtonElement | null;
+    expect(submit === null || submit.disabled).toBe(true);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+  });
+
+  it("中途停住时显示进度、原因和终端快照且不自动重放", async () => {
+    const info = batchInfo("claude");
+    const fetchMock = installBatchFetch(info, {
+      status: "stopped",
+      completedCount: 1,
+      totalCount: 2,
+      stoppedAtIndex: 1,
+      reasonCode: "toggle_unverified",
+      screen: { heading: "Second?", checked: [false, false], freeText: null },
+    });
+    render(<QuestionCard session={{ id: "stopped" }} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await waitFor(() =>
+      expect(screen.getByTestId("question-card").textContent).toMatch(/第\s*2\s*题/)
+    );
+    expect(screen.getByTestId("question-card").textContent).toMatch(/未核验|未翻转/);
+    expect(screen.getByTestId("question-card").textContent).toContain("Second?");
+    await flushAsync();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/submit-batch"))
+    ).toHaveLength(1);
+  });
+
+  it("Codex CLI 不提供批量提交并引导终端作答", async () => {
+    const fetchMock = installBatchFetch(batchInfo("codex"));
+    const session = { id: "codex-batch", tool_id: "codex" };
+    render(<QuestionCard session={session} />);
+    const card = await screen.findByTestId("question-card");
+    expect(card.textContent).toMatch(/终端.*作答/);
+    expect(screen.queryByTestId("question-confirm-submit")).toBeNull();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+  });
+});
+
 // C09 · 非 codex 形态（无 questionIdx，走 heading 对位分支）的切题草稿纪律：
 // 无快照 / 异题快照不擦用户输入；只有同题可信明确空值才清。
 describe("QuestionCard：C09 heading 分支切题不擦未提交输入", () => {

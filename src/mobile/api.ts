@@ -1938,6 +1938,11 @@ export interface QuestionView {
  *  （"mark"=hook 标记〔通道 A〕/"scan"=会话消息兜底〔通道 B〕） */
 export interface QuestionInfoView {
   available: boolean;
+  toolId?: string;
+  tool_id?: string;
+  questionId?: string;
+  questionnaireAnchor?: string;
+  screenProbeAvailable?: boolean;
   /** 可选：旧后端不带该字段时按 true 处理（前向兼容——只有明确 false 才降只读） */
   answerable?: boolean;
   /** 丁T5 §2.4：卡内自由作答输入框是否可用（**独立于 `answerable`**——
@@ -2007,6 +2012,62 @@ export async function fetchSessionQuestion(sessionId: string): Promise<QuestionI
   }
   if (!r.ok) throw new ApiError(r.status, `session-question ${r.status}`);
   return (await r.json()) as QuestionInfoView;
+}
+
+export interface QuestionBatchAnswer {
+  questionIndex: number;
+  selectedIndex: number | null;
+  selectedIndices: number[];
+  freeText: string | null;
+}
+
+export interface QuestionBatchResult {
+  status: "submitted" | "stopped" | "unavailable" | "rejected";
+  completedCount: number;
+  totalCount: number;
+  stoppedAtIndex: number | null;
+  reasonCode: string | null;
+  screen: QuestionInfoView["screen"];
+}
+
+/** 整卷提交只发送一次；网络异常时结果未知，不自动重试。 */
+export async function sessionQuestionSubmitBatch(input: {
+  sessionId: string;
+  questionId: string;
+  questionnaireAnchor: string;
+  answers: QuestionBatchAnswer[];
+}): Promise<QuestionBatchResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 180_000);
+  try {
+    let response: Response;
+    try {
+      response = await fetch("/m/api/v1/session-question/submit-batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:session-question/submit-batch: ${String(e)}`);
+    }
+    if (!response.ok) {
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = (await response.json()) as Record<string, unknown>;
+      } catch {
+        // 非 JSON 错误体。
+      }
+      throw new ApiError(response.status, `session-question/submit-batch ${response.status}`, data);
+    }
+    try {
+      return (await raceWithAbort(response.json(), controller.signal)) as QuestionBatchResult;
+    } catch (e) {
+      throw new ApiError(null, `MOBILE_NETWORK_FAIL:session-question/submit-batch: ${String(e)}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 问答应答动作：select=单选点选项（数字直接提交）；toggle=多选勾选切换（**claude

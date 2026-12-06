@@ -71,6 +71,8 @@ import {
   fetchSessionQuestion,
   questionAnswerErrorCopy,
   sessionQuestionAnswer,
+  sessionQuestionSubmitBatch,
+  type QuestionBatchResult,
   type QuestionAnswerAction,
   type QuestionAnswerStage,
   type QuestionInfoView,
@@ -296,7 +298,7 @@ function questionFingerprint(info: QuestionInfoView): string {
 interface QuestionCardProps {
   /** 会话：只消费 id（请求键）与 status（重拉触发键，丁T1 复评 F-1）。
    *  结构化类型——完整 Session 可直接传入，测试可只给这两字段 */
-  session: { id: string; status?: string };
+  session: { id: string; status?: string; agentType?: string; tool_id?: string };
   /**
    * 字号档位（T04，spec §3.3）：题干/选项文字在 `[data-font-scale]` 作用域内跟随
    * 档位（与异步题卡同口径）；动作按钮与卡头不在作用域内，不整体缩放点击面积。
@@ -305,6 +307,268 @@ interface QuestionCardProps {
   fontScale?: number;
   /** C12：当前是否存在可作答的题（供外层「等待回答」入口/限高 Sheet 判断）。 */
   onAvailabilityChange?: (available: boolean) => void;
+}
+
+function BatchQuestionCard({
+  info,
+  sessionId,
+  fontScale,
+}: {
+  info: QuestionInfoView;
+  sessionId: string;
+  fontScale: number;
+}) {
+  const [index, setIndex] = useState(0);
+  const [selected, setSelected] = useState<Record<number, number>>({});
+  const [checked, setChecked] = useState<Record<number, number[]>>({});
+  const [texts, setTexts] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [result, setResult] = useState<QuestionBatchResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
+  const questions = info.questions;
+  const readonly = info.screenProbeAvailable === false || unavailable;
+  const filled = questions.filter(
+    (q, i) =>
+      (q.multiSelect ? (checked[i]?.length ?? 0) > 0 : selected[i] !== undefined) ||
+      (texts[i]?.trim().length ?? 0) > 0
+  ).length;
+  const complete = filled === questions.length;
+  const submitted = result?.status === "submitted";
+  const confirmPage = index >= questions.length;
+  const q = questions[Math.min(index, questions.length - 1)];
+
+  async function submit() {
+    if (
+      busyRef.current ||
+      readonly ||
+      submitted ||
+      !complete ||
+      (result?.status === "stopped" && !confirmed)
+    )
+      return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    setConfirmed(false);
+    const epoch = currentPairingEpoch();
+    try {
+      const anchor = info.questionnaireAnchor ?? info.questionId ?? "";
+      const response = await sessionQuestionSubmitBatch({
+        sessionId,
+        questionId: info.questionId ?? anchor,
+        questionnaireAnchor: anchor,
+        answers: questions.map((question, i) => ({
+          questionIndex: i,
+          selectedIndex: question.multiSelect ? null : (selected[i] ?? null),
+          selectedIndices: question.multiSelect
+            ? [...(checked[i] ?? [])].sort((a, b) => a - b)
+            : [],
+          freeText: texts[i] || null,
+        })),
+      });
+      if (!isPairingEpochCurrent(epoch)) return;
+      setResult(response);
+      if (response.status === "submitted") {
+        setSelected({});
+        setChecked({});
+        setTexts({});
+      } else if (response.status === "unavailable") setUnavailable(true);
+    } catch (e) {
+      if (isPairingEpochCurrent(epoch))
+        setError(e instanceof ApiError ? questionAnswerErrorCopy(e) : String(e));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  const reasons: Record<string, string> = {
+    anchor_mismatch: i18n.t("mobile.question.batchAnchorMismatch"),
+    screen_probe_unavailable: i18n.t("mobile.question.batchNoScreen"),
+    verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
+    toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
+    kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
+    unsupported_tool: i18n.t("mobile.question.answerInTerminal"),
+  };
+  return (
+    <InteractiveCard
+      tone="question"
+      testId="question-card"
+      mode="batch"
+      pulsing={false}
+      title={i18n.t("mobile.question.waiting")}
+    >
+      <QuestionProgress
+        current={Math.min(index + 1, questions.length)}
+        total={questions.length}
+        testId="question-step-progress"
+        className="mt-1"
+      />
+      <p className="mt-1 text-xs text-[var(--mut)]">
+        {i18n.t("mobile.question.batchFilled", { filled, total: questions.length })}
+      </p>
+      {readonly && (
+        <QuestionStatus tone="warning">{i18n.t("mobile.question.batchNoScreen")}</QuestionStatus>
+      )}
+      {submitted && (
+        <QuestionStatus tone="success" testId="question-sent">
+          {i18n.t("mobile.question.batchSubmitted")}
+        </QuestionStatus>
+      )}
+      {result?.status === "stopped" && (
+        <QuestionStatus tone="warning" testId="question-batch-stopped">
+          {i18n.t("mobile.question.batchStopped", {
+            index: (result.stoppedAtIndex ?? result.completedCount) + 1,
+            completed: result.completedCount,
+            total: result.totalCount,
+          })}{" "}
+          {reasons[result.reasonCode ?? ""] ?? result.reasonCode}{" "}
+          {i18n.t("mobile.question.batchTerminalState")}{" "}
+          {result.screen
+            ? [
+                result.screen.heading,
+                result.screen.checked
+                  ?.map((v) => (v === true ? "✓" : v === false ? "○" : "?"))
+                  .join(" "),
+                result.screen.freeText,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : i18n.t("mobile.question.batchScreenUnknown")}
+        </QuestionStatus>
+      )}
+      {result?.status === "rejected" && (
+        <QuestionStatus tone="error">
+          {i18n.t("mobile.question.batchRejected")}{" "}
+          {reasons[result.reasonCode ?? ""] ?? result.reasonCode}
+        </QuestionStatus>
+      )}
+      {error && (
+        <QuestionStatus tone="error">
+          {i18n.t("mobile.question.batchUnknownResult")} {error}
+        </QuestionStatus>
+      )}
+      {busy && (
+        <QuestionStatus tone="waiting">{i18n.t("mobile.question.batchSubmitting")}</QuestionStatus>
+      )}
+      {!confirmPage && !submitted && (
+        <div data-font-scale={fontScale}>
+          <p data-testid="question-multi-current" className="mt-1 text-xs">
+            {q.header} {q.question}
+          </p>
+          <div className="mt-1.5 space-y-1">
+            {q.options.map((option, i) => (
+              <QuestionChoiceRow
+                key={i}
+                index={i}
+                label={option.label}
+                description={option.description}
+                checked={
+                  q.multiSelect ? (checked[index]?.includes(i) ?? false) : selected[index] === i
+                }
+                multiSelect={q.multiSelect}
+                marker={q.multiSelect ? "checkbox" : "radio"}
+                disabled={busy || readonly}
+                testId={`question-multi-option-${i}`}
+                onClick={() => {
+                  if (q.multiSelect)
+                    setChecked((prev) => ({
+                      ...prev,
+                      [index]: prev[index]?.includes(i)
+                        ? prev[index].filter((value) => value !== i)
+                        : [...(prev[index] ?? []), i],
+                    }));
+                  else setSelected((prev) => ({ ...prev, [index]: i }));
+                }}
+              />
+            ))}
+          </div>
+          {info.freeText === true && (
+            <label className="mt-2 block text-xs">
+              {i18n.t("mobile.question.freeInputLabel")}
+              <input
+                data-testid="question-multi-freetext-input"
+                value={texts[index] ?? ""}
+                maxLength={MAX_FREE_TEXT_CHARS}
+                disabled={busy || readonly}
+                onChange={(event) => setTexts((prev) => ({ ...prev, [index]: event.target.value }))}
+                className="mt-1 w-full rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
+              />
+            </label>
+          )}
+        </div>
+      )}
+      {confirmPage && !submitted && (
+        <div className="mt-2 text-xs" data-testid="question-confirm-answers">
+          {questions.map((question, i) => (
+            <p key={i}>
+              {i + 1}. {question.question} —{" "}
+              {[
+                ...(checked[i] ?? []).map((n) => question.options[n]?.label),
+                selected[i] !== undefined ? question.options[selected[i]]?.label : "",
+                texts[i],
+              ]
+                .filter(Boolean)
+                .join(", ") || i18n.t("mobile.question.unanswered")}
+            </p>
+          ))}
+        </div>
+      )}
+      {!submitted && (
+        <div className="mt-2 flex gap-2">
+          {index > 0 && (
+            <button
+              type="button"
+              data-testid="question-nav-prev"
+              disabled={busy}
+              onClick={() => setIndex(index - 1)}
+              className="rounded-full bg-[var(--btnp)]/10 px-3 py-2 text-xs disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.prev")}
+            </button>
+          )}
+          {!confirmPage && (
+            <button
+              type="button"
+              data-testid="question-multi-advance"
+              disabled={busy}
+              onClick={() => setIndex(index + 1)}
+              className="rounded-full bg-[var(--btnp)]/10 px-3 py-2 text-xs disabled:opacity-40"
+            >
+              {i18n.t("mobile.question.next")}
+            </button>
+          )}
+        </div>
+      )}
+      {confirmPage && !submitted && (
+        <div className="mt-2">
+          {result?.status === "stopped" && (
+            <label className="block text-xs">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+                disabled={busy}
+              />{" "}
+              {i18n.t("mobile.question.batchConfirmRetry")}
+            </label>
+          )}
+          <button
+            type="button"
+            data-testid="question-confirm-submit"
+            disabled={busy || readonly || !complete || (result?.status === "stopped" && !confirmed)}
+            onClick={submit}
+            className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"
+          >
+            {i18n.t("mobile.question.submitAnswers")}
+          </button>
+        </div>
+      )}
+    </InteractiveCard>
+  );
 }
 
 export default function QuestionCard({
@@ -452,9 +716,10 @@ export default function QuestionCard({
    *  无跃迁 → GET 轮询不读屏 → 确认卡摘要不更新——回执 review_reached 时自增
    *  触发上面的载荷重拉 effect（等效补一个跃迁），Review summary 随载荷回来。 */
   const [reloadTick, setReloadTick] = useState(0);
+  const batchSessionRef = useRef<string | null>(null);
   useEffect(() => {
     let alive = true;
-    setReady(false);
+    if (batchSessionRef.current !== session.id) setReady(false);
     // 重拉时清掉上一轮的错误文案（陈旧「没有待回答的问题」会误导新一轮）
     setError(null);
     const epochAtFetch = interactionEpoch.current;
@@ -498,6 +763,14 @@ export default function QuestionCard({
           setMqChecked({});
         }
         if (fp !== "") lastFingerprint.current = fp;
+        const tool = session.agentType ?? session.tool_id ?? v.toolId ?? v.tool_id;
+        batchSessionRef.current =
+          v.available &&
+          v.questions.length > 1 &&
+          v.answerable !== false &&
+          (tool === "opencode" || tool === "claude" || tool === "kimi")
+            ? session.id
+            : null;
         setInfo(v);
         // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
         // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
@@ -516,7 +789,7 @@ export default function QuestionCard({
     return () => {
       alive = false;
     };
-  }, [session.id, status, reloadTick, applyScreenSync]);
+  }, [session.id, session.agentType, session.tool_id, status, reloadTick, applyScreenSync]);
 
   /** 动作后重拉 GET 并应用屏读同步（2026-10-10「每次操作后都读一次屏」）：freeText
    *  提交/清空、advance 翻页、freeText 中止四条路径共用——noteText/题号随新屏回来，
@@ -979,6 +1252,40 @@ export default function QuestionCard({
   if (!ready || info === null || !info.available) return null;
   const questions = info.questions;
   if (questions.length === 0) return null;
+
+  const tool = session.agentType ?? session.tool_id ?? info.toolId ?? info.tool_id;
+  if (questions.length > 1 && info.answerable !== false && tool === "codex") {
+    return (
+      <InteractiveCard
+        tone="question"
+        testId="question-card"
+        mode="readonly"
+        pulsing={false}
+        title={i18n.t("mobile.question.waiting")}
+      >
+        {questions.map((q, index) => (
+          <p key={index} className="mt-1 text-xs">
+            {q.question}
+          </p>
+        ))}
+        <QuestionStatus tone="history">{i18n.t("mobile.question.answerInTerminal")}</QuestionStatus>
+      </InteractiveCard>
+    );
+  }
+  if (
+    (questions.length > 1 || info.screenProbeAvailable === false) &&
+    info.answerable !== false &&
+    (tool === "opencode" || tool === "claude" || tool === "kimi")
+  ) {
+    return (
+      <BatchQuestionCard
+        key={`${session.id}:${info.questionnaireAnchor ?? questionFingerprint(info)}`}
+        info={info}
+        sessionId={session.id}
+        fontScale={fontScale}
+      />
+    );
+  }
 
   // T3：该工具的问答键序未实测（answerable 明确 false，如 codex——实机 0 样本，
   // 键位仅源码级）→ 只读卡 + 引导终端作答（「未验不出键」；渲染选项供阅读，
