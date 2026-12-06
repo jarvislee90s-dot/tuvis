@@ -52,6 +52,10 @@ pub mod routing;
 pub mod timing;
 #[cfg(windows)]
 pub mod windows_console;
+// macOS 只读屏读底座（批次 B3.1）：pid → tty → 宿主（tmux / iTerm2 /
+// Terminal.app）精确分发；失败/无权限/超时严格 None，绝不伪造屏面结论。
+#[cfg(target_os = "macos")]
+pub mod macos_console;
 
 /// 实机 E2E 专用测试支撑面（M9R–M9R 批次 Task 12 起，`tests/m9r_e2e.rs` 与
 /// C8 `tests/create_e2e.rs` 两个集成测试目标消费）。

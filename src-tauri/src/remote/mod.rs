@@ -873,9 +873,22 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
                     }
                 }
             }
-            #[cfg(not(windows))]
+            // B3.1：macOS 只读屏读（Terminal.app / iTerm2 / tmux，按 tty 精确分发）。
+            // 失败/无权限/超时恒 None → 阶段机如实中止并引到终端（严格降级红线：
+            // 绝不把失败伪装成「无滞留 / Default 档 / 已切档」）。
+            #[cfg(target_os = "macos")]
             {
-                // 非 Windows 无屏读 API → 恒 None（阶段机各段会如实中止并引到终端）
+                let lines = crate::inject::macos_console::read_screen_lines_for_pid(pid);
+                if lines.is_none() {
+                    log::debug!(
+                        "问答阶段机屏读失败（macOS sid={sid} pid={pid}）→ 无法核验（权限/宿主/tty/超时）"
+                    );
+                }
+                lines
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                // 无屏读 API → 恒 None（阶段机各段会如实中止并引到终端）
                 let _ = (sid, pid);
                 None
             }
