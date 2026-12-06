@@ -1,13 +1,14 @@
 // S1–S5：基本设置、远程外观、唯一实时预览与显式主机保存。
 import {
   useEffect,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { ArrowLeft, ChevronDown, FileText, LayoutGrid, Send } from "lucide-react";
+import { ArrowLeft, ChevronRight, FileText, LayoutGrid, Send } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import i18n from "@/i18n";
@@ -79,7 +80,9 @@ function previewCardStyle(accent: UiAccent, brand: string): CSSProperties {
   } else if (accent === "top") {
     style.borderTop = "3px solid var(--card-accent)";
   } else if (accent === "tint") {
-    style.background = "color-mix(in srgb, var(--card-accent) 13%, var(--cbg))";
+    // 与正式 Board 未选中 tint 卡精确一致：边框 28% 品牌色混 --cb，底色 7% 混 --cbg。
+    style.borderColor = "color-mix(in srgb, var(--card-accent) 28%, var(--cb))";
+    style.background = "color-mix(in srgb, var(--card-accent) 7%, var(--cbg))";
   }
   return style;
 }
@@ -187,7 +190,7 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
               </p>
               <details data-testid="preview-tool" className="remote-preview-tool" open>
                 <summary data-testid="preview-tool-summary" className="fold-row-minimal">
-                  <ChevronDown size={13} aria-hidden="true" />
+                  <ChevronRight size={13} aria-hidden="true" className="remote-preview-chevron" />
                   <span className="truncate">{i18n.t("mobile.remoteSettings.previewTool")}</span>
                 </summary>
                 <div className="fold-body-minimal">
@@ -235,6 +238,16 @@ function LivePreview({ draft }: { draft: RemoteAppearanceSnapshot }) {
 export default function RemoteSettings({ onBack }: { onBack: () => void }) {
   const backRef = useRef<HTMLButtonElement>(null);
   useEffect(() => backRef.current?.focus(), []);
+  // 已挂载时切换界面语言：本页文案全部走 i18n.t，但 i18n 换语言不会触发 React
+  // 重渲染，这里显式订阅 languageChanged，让预览样例与全部文案即时更新。
+  const [, bumpLanguage] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    const onChange = () => bumpLanguage();
+    i18n.on("languageChanged", onChange);
+    return () => {
+      i18n.off("languageChanged", onChange);
+    };
+  }, []);
   const appearance = useSyncExternalStore(
     subscribeRemoteAppearance,
     currentRemoteAppearanceState,
@@ -367,7 +380,11 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
                 data-testid="sound-pref-toggle"
                 onClick={() => updateRemotePreferences({ sound: !preferences.sound })}
                 className="ui-switch"
-              />
+              >
+                <span className="ui-switch-track" aria-hidden="true">
+                  <span className="ui-switch-knob" />
+                </span>
+              </button>
             </div>
             <div className="remote-settings-toggle-row">
               <div>
@@ -388,7 +405,11 @@ export default function RemoteSettings({ onBack }: { onBack: () => void }) {
                   updateRemotePreferences({ attachmentEntry: !preferences.attachmentEntry })
                 }
                 className="ui-switch"
-              />
+              >
+                <span className="ui-switch-track" aria-hidden="true">
+                  <span className="ui-switch-knob" />
+                </span>
+              </button>
             </div>
           </div>
         </Section>

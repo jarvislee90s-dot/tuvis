@@ -423,6 +423,10 @@ describe("S4 唯一实时预览与 S1/S2 分组", () => {
       expect(toggle.getAttribute("aria-checked")).toBe("true");
       expect(toggle.hasAttribute("aria-pressed")).toBe(false);
       expect(toggle.className).toContain("ui-switch");
+      const track = toggle.querySelector(".ui-switch-track");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-hidden")).toBe("true");
+      expect(track?.querySelector(".ui-switch-knob")).not.toBeNull();
     }
     fireEvent.click(screen.getByTestId("sound-pref-toggle"));
     fireEvent.click(screen.getByTestId("attachment-pref-toggle"));

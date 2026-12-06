@@ -210,6 +210,11 @@ describe("A5 轨道开关与扁平选项", () => {
       expect(toggle.getAttribute("role")).toBe("switch");
       expect(toggle.className).toContain("ui-switch");
       expect(toggle.hasAttribute("aria-pressed")).toBe(false);
+      // 命中容器与视觉层分离：内部 track/knob 为 aria-hidden 装饰层。
+      const track = toggle.querySelector(".ui-switch-track");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-hidden")).toBe("true");
+      expect(track?.querySelector(".ui-switch-knob")).not.toBeNull();
     }
     expect(sound.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(sound);
@@ -262,14 +267,24 @@ describe("A6 实时预览双品牌卡与 Markdown 文件预览", () => {
     expect(card().style.borderTop).toBe("3px solid var(--card-accent)");
     expect(card().style.borderInlineStart).toBe("");
 
+    // tint 与正式 Board 未选中卡精确一致：两卡都应用 28% 边框混色 + 7% 底色混色。
     fireEvent.click(screen.getByTestId("skin-accent-option-tint"));
-    expect(card().style.background).toContain("color-mix");
-    expect(card().style.background).toContain("var(--card-accent)");
+    for (const id of ["preview-card-claude", "preview-card-zcode"]) {
+      const tinted = screen.getByTestId(id);
+      expect(tinted.style.background).toBe("color-mix(in srgb, var(--card-accent) 7%, var(--cbg))");
+      expect(tinted.style.borderColor).toBe(
+        "color-mix(in srgb, var(--card-accent) 28%, var(--cb))"
+      );
+    }
 
     fireEvent.click(screen.getByTestId("skin-accent-option-none"));
-    expect(card().style.borderInlineStart).toBe("");
-    expect(card().style.borderTop).toBe("");
-    expect(card().style.background).toBe("");
+    for (const id of ["preview-card-claude", "preview-card-zcode"]) {
+      const plain = screen.getByTestId(id);
+      expect(plain.style.borderInlineStart).toBe("");
+      expect(plain.style.borderTop).toBe("");
+      expect(plain.style.background).toBe("");
+      expect(plain.style.borderColor).toBe("");
+    }
   });
 
   it("对话预览用户气泡与工具折叠行复用 A4 钩子，保留既有测试锚点", () => {
@@ -282,6 +297,9 @@ describe("A6 实时预览双品牌卡与 Markdown 文件预览", () => {
       "fold-body-minimal"
     );
     expect(screen.getByTestId("preview-tool")).toBeTruthy();
+    expect(
+      screen.getByTestId("preview-tool-summary").querySelector(".remote-preview-chevron")
+    ).not.toBeNull();
     expect(screen.getByTestId("preview-assistant-text")).toBeTruthy();
   });
 
@@ -312,7 +330,46 @@ describe("A6 实时预览双品牌卡与 Markdown 文件预览", () => {
       );
       expect(screen.getByText("Check remote access regressions")).toBeTruthy();
     } finally {
-      await i18n.changeLanguage("zh");
+      await act(async () => {
+        await i18n.changeLanguage("zh");
+      });
+    }
+  });
+
+  it("已挂载设置页切换界面语言时，双卡标题与 Markdown 样例即时更新", async () => {
+    render(<RemoteSettings onBack={vi.fn()} />);
+    const cardTitle = (tool: "claude" | "zcode") =>
+      screen.getByTestId(`preview-card-${tool}`).querySelector("strong")?.textContent;
+    const markdownTitle = () =>
+      screen.getByTestId("preview-file-content").querySelector("h1")?.textContent;
+
+    expect(cardTitle("claude")).toBe("核对远程接入回归");
+    expect(cardTitle("zcode")).toBe("整理设置页实时预览");
+    expect(markdownTitle()).toBe("远程文件预览");
+
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+      expect(cardTitle("claude")).toBe("Check remote access regressions");
+      expect(cardTitle("zcode")).toBe("Polish live settings preview");
+      expect(markdownTitle()).toBe("Remote file preview");
+      expect(screen.getByTestId("preview-file-content").textContent).toContain(
+        "Body text, lists, and inline code"
+      );
+
+      await act(async () => {
+        await i18n.changeLanguage("zh");
+      });
+      expect(cardTitle("claude")).toBe("核对远程接入回归");
+      expect(cardTitle("zcode")).toBe("整理设置页实时预览");
+      expect(markdownTitle()).toBe("远程文件预览");
+    } finally {
+      if (i18n.language !== "zh") {
+        await act(async () => {
+          await i18n.changeLanguage("zh");
+        });
+      }
     }
   });
 });
