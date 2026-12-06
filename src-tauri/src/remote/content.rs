@@ -1898,7 +1898,8 @@ fn read_codex_thread_with(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
         ));
     };
-    let mut items: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let (mut items, raw_truncated): (Vec<(String, String, Option<i64>)>, bool) =
+        collect_sql_page(rows, false, line_budget(limit))?;
     if items.is_empty() {
         return Err(format!(
             "CONTENT_CODEX_THREAD_MISSING: codex thread 未命中: {session_id}"
@@ -1985,8 +1986,8 @@ fn read_codex_thread_with(
             _ => {}
         }
     }
-    // SQLite 查询自带 LIMIT：无「头部截断」语义（truncated 恒 false，Bug 1 契约）
-    Ok(page(out, limit, false))
+    // 原始 SQL 行填满查询上限时，展示页亦须报告候选集可能不完整。
+    Ok(page(out, limit, raw_truncated))
 }
 
 // ============================================================
