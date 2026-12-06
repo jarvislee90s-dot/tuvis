@@ -230,9 +230,9 @@ describe("A4 CSS 规则块：极简折叠与行内 code 的视觉契约", () => 
   });
 
   it("深色不得再把行内 code 盖回边框基色", () => {
-    // 允许未来出现深色微调，但 `background: var(--cb)` 这条旧覆写不得回流。
+    // 允许未来出现深色微调，但 background / background-color 两种等效写法都不得回流。
     expect(css).not.toMatch(
-      /\.dark \.md-body code:not\(pre code\)\s*\{[^}]*background:\s*var\(--cb\)/
+      /\.dark \.md-body code:not\(pre code\)\s*\{[^}]*background(?:-color)?:\s*var\(--cb\)/
     );
   });
 });
