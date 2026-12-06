@@ -75,8 +75,10 @@ fn read_tail_lines(
         let text = String::from_utf8_lossy(&buf);
         lines.push(text.trim_end_matches(['\n', '\r']).to_string());
     }
+    // B2.3 修复轮 4：行窗裁剪也是「丢了消息」——与字节窗同置 truncated
+    let line_truncated = lines.len() > max_lines;
     let start = lines.len().saturating_sub(max_lines);
-    Ok((lines[start..].to_vec(), truncated))
+    Ok((lines[start..].to_vec(), truncated || line_truncated))
 }
 
 /// 读取 JSONL 文件头部最多 max_lines 行（按文件顺序返回）。

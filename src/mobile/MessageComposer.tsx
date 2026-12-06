@@ -382,97 +382,52 @@ export interface RecentUserMessage {
   content: string;
 }
 
-/** 剥**严格可识别的服务端尾签名**（与 Rust `normalize::strip_mobile_signature`
- *  同判据）：去尾空白定位 → 必须以 `]` 收尾 → 最后一个 `[mobile ` 起是**单一
- *  括号组**（设备名内不得有 `[`/`]`）→ `[` 前是空白或行首。无签名时原内容
- *  返回（不做无条件 trim）。`A [mobile note] [x]` 不得被剥成 `A`。 */
-function stripRecognizedServerTailSignature(content: string): string {
-  const trimmed = content.replace(/\s+$/u, "");
-  if (!trimmed.endsWith("]")) return content;
-  const index = trimmed.lastIndexOf("[mobile ");
-  if (index < 0) return content;
-  if (index > 0) {
-    const prev = trimmed[index - 1];
-    if (prev === undefined || !/\s/u.test(prev)) return content;
-  }
-  const suffix = trimmed.slice(index);
-  const inner = suffix.slice("[mobile ".length, -1);
-  if (inner === "" || inner.includes("[") || inner.includes("]")) return content;
-  return trimmed.slice(0, index).replace(/\s+$/u, "");
-}
-
-/** 镜像后端 `is_strippable_control`：C0（0x00–0x1F）/ DEL（0x7F）/ C1（0x80–0x9F）。
- *  逐码点判定（不用控制字符正则——ESLint `no-control-regex`；语义相同）。 */
-function stripControlChars(content: string): string {
-  return Array.from(content)
-    .filter((char) => {
-      const code = char.codePointAt(0) ?? 0;
-      return !(code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f));
-    })
-    .join("");
-}
-
-/** 镜像后端 `normalize_newlines`：CRLF/CR/LF 真实换行 → 字面 `\n` + 剥 C0/DEL/C1。
- *  **不剥签名**——用户正文尾部的 `[mobile …]` 属于正文（修复轮 3 Important 3）。 */
-function normalizeInjectionBody(content: string): string {
-  return stripControlChars(content.replace(/\r\n?/g, "\n").replace(/\n/g, "\\n"));
-}
-
-/** 晚到落盘正文是否匹配预期注入体：
- *  - 直接全等（签名关闭 / 无附加尾签）；
- *  - 或剥**严格可识别的服务端尾签**后全等（签名开启时服务端附加）。
- *  绝不对用户正文本身剥签：`A [mobile note]` 在签名关闭时按原样比较。 */
-function submissionBodyMatches(content: string, expected: string): boolean {
-  if (normalizeInjectionBody(content) === expected) return true;
-  return normalizeInjectionBody(stripRecognizedServerTailSignature(content)) === expected;
-}
-
-/** 当前草稿的完整提交体（正文 + 就绪附件标记行）——与 handleSend 发送时经
- *  `compose_injection` 变换后的落盘体同构（真实换行由归一化转字面 `\n`）。 */
-function composeDraftBody(text: string, attachments: readonly PendingAttachment[]): string {
-  const markup = attachmentMarkup([...attachments]);
-  return markup ? `${text}\n${markup}` : text;
-}
-
-/** 未决提交列表上限（有界；同文歧义归属只需保留最近若干条）。 */
+/** 未决提交列表上限（有界）。 */
 const PENDING_SUBMISSIONS_LIMIT = 10;
+/** 同文歧义正文集合独立容量上限（淘汰最旧）。 */
+const AMBIGUOUS_BODIES_LIMIT = 20;
 
-/** B2.4 待核对提交（修复轮 3）：
- *  - `submissionId` / `draftVersion` / `fingerprint` / `attachmentIds` 同前；
- *  - `confirmFloorTs`：**发送边界**（后端基线最大 user ts，随 submitted 回执下发）。
- *    晚到消息必须 `ts > confirmFloorTs` 才算「本轮新增」；`null` = 无边界 → 不清稿。
- *    点击时页面快照不再参与最终判据（页面可能旧）。
- *  - `baselineContents`：提交时页面正文快照，**仅辅助**同文排除；`null` = 未知。 */
+/** 追加歧义正文（独立容量上限；Set 插入序即「最旧」序）。 */
+function withAmbiguousBodies(
+  current: ReadonlySet<string>,
+  bodies: Iterable<string>
+): ReadonlySet<string> {
+  const next = new Set(current);
+  for (const body of bodies) next.add(body);
+  while (next.size > AMBIGUOUS_BODIES_LIMIT) {
+    const oldest = next.values().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  return next.size === current.size ? current : next;
+}
+
+/** B2.4 待核对提交（修复轮 4：只保留可证明值）：
+ *  - `submissionId` / `draftVersion` / `attachmentIds` 同前；
+ *  - `confirmFloorTs`：后端证明的发送边界（严格页未截断、无更早 user 被裁）。
+ *    `null` = 不可证明 → 永不清稿；
+ *  - `confirmBody`：本次**实际注入体**（签名开关已在入队时冻结）。晚到匹配只做
+ *    `message.content === confirmBody` 全等；前端不剥任何尾签、不做归一化。 */
 interface PendingSubmittedDraft {
   submissionId: number;
   draftVersion: number;
-  fingerprint: string;
-  attachmentIds: readonly string[];
   confirmFloorTs: number | null;
-  baselineContents: ReadonlySet<string> | null;
+  confirmBody: string | null;
+  attachmentIds: readonly string[];
 }
 
-/** 提交时页面正文快照（辅助同文排除）：未加载（undefined）→ `null`（未知）。
- *  不参与「是否本轮新增」的最终判定（以 confirmFloorTs 为准）。 */
-function snapshotUserContents(
-  messages: readonly RecentUserMessage[] | undefined
-): ReadonlySet<string> | null {
-  if (messages === undefined) return null;
-  return new Set(messages.slice(-50).map((message) => normalizeInjectionBody(message.content)));
-}
-
-/** 晚到匹配（修复轮 3 Critical 2）：只认 `ts > confirmFloorTs` 的 user 消息，
- *  正文按注入体匹配、且该 ts 在页内唯一。返回：
- *  - `"hit"`：唯一可归属的落盘消息；
- *  - `"ambiguous"`：同文多条落盘候选（无法判定归属）；
- *  - `null`：无证据（无 floor / ts 缺失或同 ts 多条 / 无新增 / 快照命中同文）。 */
+/** 晚到匹配（修复轮 4）：必须同时满足
+ *  - floor 与 body 都是可证明值（null → 不清稿）；
+ *  - `message.ts > confirmFloorTs`（严格）；
+ *  - `message.content === confirmBody`（**全等，不剥签不归一**）；
+ *  - 该 ts 在页内唯一。
+ *  返回 `"hit"` / `"ambiguous"`（同文多条落盘候选）/ `null`。 */
 function matchLateSubmission(
   pending: PendingSubmittedDraft,
   messages: readonly RecentUserMessage[]
 ): "hit" | "ambiguous" | null {
-  const floor = pending.confirmFloorTs;
-  if (floor === null) return null;
-  if (pending.baselineContents?.has(pending.fingerprint)) return null;
+  const { confirmFloorTs, confirmBody } = pending;
+  if (confirmFloorTs === null || confirmBody === null) return null;
   const tsCounts = new Map<number, number>();
   for (const message of messages) {
     if (typeof message.ts === "number" && Number.isFinite(message.ts)) {
@@ -482,8 +437,8 @@ function matchLateSubmission(
   let matches = 0;
   for (const message of messages) {
     if (typeof message.ts !== "number" || !Number.isFinite(message.ts)) continue;
-    if (message.ts <= floor) continue;
-    if (!submissionBodyMatches(message.content, pending.fingerprint)) continue;
+    if (message.ts <= confirmFloorTs) continue;
+    if (message.content !== confirmBody) continue;
     if (tsCounts.get(message.ts) !== 1) continue;
     matches += 1;
   }
@@ -809,13 +764,14 @@ export default function MessageComposer({
   /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
   const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
-  /** B2.4（修复轮 2 Important 4）：**未决提交列表**（submissionId/body/版本/
-   *  基线快照）。同文多提交时归属歧义，不自动清稿；编辑不丢弃记录——A→B→A
-   *  的第二次提交不得认领第一次的落盘。 */
-  const [pendingSubmissions, setPendingSubmissions] = useState<PendingSubmittedDraft[]>([]);
-  /** B2.4（修复轮 3 Important 4）：**同文歧义正文集合**——未决记录被淘汰/提交重复
-   *  正文后仍保留，保证「旧 A 未决 + 新 A 提交」的落盘永远不被自动认领。 */
-  const [ambiguousBodies, setAmbiguousBodies] = useState<ReadonlySet<string>>(new Set());
+  /** B2.4（修复轮 4 Important 4）：未决提交 + 同文歧义集合**单一原子状态**。
+   *  所有更新走函数式 setState，回执/清稿不得用闭包旧快照复活已结算记录。 */
+  const [pendingState, setPendingState] = useState<{
+    items: PendingSubmittedDraft[];
+    ambiguous: ReadonlySet<string>;
+  }>({ items: [], ambiguous: new Set() });
+  const pendingSubmissions = pendingState.items;
+  const ambiguousBodies = pendingState.ambiguous;
   /** B2.4（Important 4）：提交身份计数器——每次提交一个独立 submissionId，
    *  回执/晚到对账都按它归属（旧记录不得收敛新提交的横幅）。 */
   const submissionIdRef = useRef(0);
@@ -1088,19 +1044,16 @@ export default function MessageComposer({
     [onClearSubmittedAttachments, setAttachments]
   );
 
-  /** **B2.4 晚到对账（修复轮 2）**：提交返回 `submitted` 时草稿保留 + 未决
-   *  提交入列表；随后：
-   *  - **用户编辑**（草稿版本前移）→ 该提交的旧横幅消退、允许新提交，但
-   *    **记录保留**（A→B→A 的第二次提交不得认领第一次的落盘）；
-   *  - **会话流刷新**出 `ts > 基线 ts`、正文规范化全等的唯一 user 消息 → 该
-   *    submission 收敛 `delivered` 并按版本门条件清稿；
-   *  - **同一 body 有多个未决提交 / 同文多条落盘候选** → 归属歧义：不确认、
-   *    不清稿，横幅提示歧义（保持待核对）。
-   *  `seq` 不参与「新消息」判定（Critical 2：ts 才是稳定源位置）。 */
+  /** **B2.4 晚到对账（修复轮 4：按正文逐条判定，可证明值才动作）**：
+   *  - 编辑消退：只隐藏「属于已编辑草稿」的可见横幅；未决记录保留；
+   *  - 每个正文独立成组：`ts > confirmFloorTs` 且 `content === confirmBody` 的唯一
+   *    落盘消息 → 该提交收敛 delivered 并按版本门清稿；
+   *  - 同 body 多未决 / 同文多条 / ambiguousBodies 命中 → 只阻止该正文，**不阻塞
+   *    其他正文**（如 B 唯一仍可清 B）；
+   *  - 歧义提示只附加到当前 submitted 回执（绝不新建/覆盖/复活）。 */
   useEffect(() => {
     if (pendingSubmissions.length === 0) return;
-    const currentVersion = draftVersion ?? draftVersionRef.current;
-    // 编辑消退：只隐藏「属于已编辑草稿」的可见横幅；待核对记录保留
+    const currentVersion = draftVersion ?? renderDraftVersion;
     setReceipt((current) => {
       if (current?.kind !== "submitted" || current.submissionId === undefined) return current;
       const record = pendingSubmissions.find(
@@ -1109,65 +1062,82 @@ export default function MessageComposer({
       return record !== undefined && currentVersion !== record.draftVersion ? null : current;
     });
     if (recentUserMessages === undefined) return;
-    const outcomes = pendingSubmissions
-      .map((pending) => ({ pending, outcome: matchLateSubmission(pending, recentUserMessages) }))
-      .filter(
-        (entry): entry is { pending: PendingSubmittedDraft; outcome: "hit" | "ambiguous" } =>
-          entry.outcome !== null
-      );
-    if (outcomes.length === 0) return;
-    const hasPeerWithSameBody = (pending: PendingSubmittedDraft) =>
-      pendingSubmissions.some(
-        (other) =>
-          other.submissionId !== pending.submissionId && other.fingerprint === pending.fingerprint
-      );
-    // 修复轮 3 Important 4：歧义按**全部未决**同文判断（含基线未知的旧记录），
-    // 并保留淘汰记录留下的 ambiguousBodies。
-    const ambiguous =
-      outcomes.some((entry) => entry.outcome === "ambiguous") ||
-      outcomes.some(
-        (entry) =>
-          ambiguousBodies.has(entry.pending.fingerprint) || hasPeerWithSameBody(entry.pending)
-      );
-    if (ambiguous) {
-      const newest = outcomes.reduce((left, right) =>
-        right.pending.submissionId > left.pending.submissionId ? right : left
-      ).pending;
-      // 只把歧义提示附加到**当前提交 ID 的 submitted 回执**；绝不再造横幅、
-      // 不覆盖 delivered/failed/queued、不复活已消退横幅。
+    const groups = new Map<
+      string,
+      { pending: PendingSubmittedDraft; outcome: "hit" | "ambiguous" }[]
+    >();
+    for (const pending of pendingSubmissions) {
+      const outcome = matchLateSubmission(pending, recentUserMessages);
+      if (outcome === null || pending.confirmBody === null) continue;
+      const list = groups.get(pending.confirmBody) ?? [];
+      list.push({ pending, outcome });
+      groups.set(pending.confirmBody, list);
+    }
+    if (groups.size === 0) return;
+    const removeIds = new Set<number>();
+    const ambiguousAdditions: string[] = [];
+    const ambiguousNewest = new Set<number>();
+    const confirmed: PendingSubmittedDraft[] = [];
+    for (const [body, entries] of groups) {
+      const peerCount = pendingSubmissions.filter((pending) => pending.confirmBody === body).length;
+      const isAmbiguous =
+        entries.some((entry) => entry.outcome === "ambiguous") ||
+        ambiguousBodies.has(body) ||
+        peerCount > 1;
+      if (isAmbiguous) {
+        ambiguousAdditions.push(body);
+        ambiguousNewest.add(
+          entries.reduce((left, right) =>
+            right.pending.submissionId > left.pending.submissionId ? right : left
+          ).pending.submissionId
+        );
+        continue;
+      }
+      const pending = entries[0].pending;
+      removeIds.add(pending.submissionId);
+      confirmed.push(pending);
+    }
+    if (removeIds.size > 0 || ambiguousAdditions.length > 0) {
+      setPendingState((current) => ({
+        items:
+          removeIds.size > 0
+            ? current.items.filter((pending) => !removeIds.has(pending.submissionId))
+            : current.items,
+        ambiguous:
+          ambiguousAdditions.length > 0
+            ? withAmbiguousBodies(current.ambiguous, ambiguousAdditions)
+            : current.ambiguous,
+      }));
+    }
+    if (ambiguousNewest.size > 0) {
       setReceipt((current) =>
-        current?.kind === "submitted" && current.submissionId === newest.submissionId
+        current?.kind === "submitted" &&
+        current.submissionId !== undefined &&
+        ambiguousNewest.has(current.submissionId)
           ? current.note === "ambiguous"
             ? current
             : { ...current, note: "ambiguous" }
           : current
       );
-      return;
     }
-    const [{ pending }] = outcomes;
-    setPendingSubmissions((current) =>
-      current.filter((entry) => entry.submissionId !== pending.submissionId)
-    );
-    setReceipt((current) =>
-      current?.kind === "submitted" && current.submissionId === pending.submissionId
-        ? { kind: "delivered" }
-        : current
-    );
-    if (
-      currentVersion === pending.draftVersion &&
-      normalizeInjectionBody(composeDraftBody(text, attachments)) === pending.fingerprint
-    ) {
-      // 草稿仍是本次提交的那一份 → 条件清稿（共享 store 走版本门，独立用法走本地门）
-      clearSubmittedDraftText(pending.draftVersion);
-      clearSubmittedAttachments(pending.attachmentIds);
+    for (const pending of confirmed) {
+      setReceipt((current) =>
+        current?.kind === "submitted" && current.submissionId === pending.submissionId
+          ? { kind: "delivered" }
+          : current
+      );
+      if (currentVersion === pending.draftVersion) {
+        // 版本未前移 = 草稿仍是本次提交的那一份（所有编辑路径都递增版本）
+        clearSubmittedDraftText(pending.draftVersion);
+        clearSubmittedAttachments(pending.attachmentIds);
+      }
     }
   }, [
     recentUserMessages,
     pendingSubmissions,
     ambiguousBodies,
     draftVersion,
-    text,
-    attachments,
+    renderDraftVersion,
     clearSubmittedDraftText,
     clearSubmittedAttachments,
   ]);
@@ -2133,43 +2103,46 @@ export default function MessageComposer({
         } else if (res.status === "submitted") {
           // D7/T3 中性回执：注入 Ok + 无确认证据 = 已尝试投递、尚未确认送达。
           // **B2.4 起不再立即清稿**：登记未决提交（独立 submissionId + 冻结
-          // 草稿版本 + 预期落盘体指纹 + **后端下发的 confirmFloorTs 发送边界** +
-          // 页面正文快照辅助），草稿与附件保留、横幅展示待核对；随后按
-          // `message.ts > confirmFloorTs` 自动清稿/收敛；用户编辑只消退旧横幅、
-          // 绝不动新输入；同文多提交归属歧义时保持待核对。不提供重试语义
+          // 草稿版本 + **后端证明的 confirmFloorTs** + **实际注入体 confirmBody**），
+          // 草稿与附件保留；随后只按 `ts > floor && content === body` 自动清稿。
+          // floor/body 任一不可证明 → 永不清稿（保持待核对）。不提供重试语义
           //（重按发送 = 双发，TUI 那份无法撤回）。
-          const fingerprint = normalizeInjectionBody(fullText);
           const confirmFloorTs =
             typeof res.confirmFloorTs === "number" && Number.isFinite(res.confirmFloorTs)
               ? res.confirmFloorTs
               : null;
-          const duplicateBody =
-            pendingSubmissions.some((pending) => pending.fingerprint === fingerprint) ||
-            ambiguousBodies.has(fingerprint);
+          const confirmBody =
+            typeof res.confirmBody === "string" && res.confirmBody !== "" ? res.confirmBody : null;
           const pendingRecord: PendingSubmittedDraft = {
             submissionId,
             draftVersion: submittedDraftVersion,
-            fingerprint,
-            attachmentIds: submittedAttachmentIds,
             confirmFloorTs,
-            baselineContents: snapshotUserContents(recentUserMessages),
+            confirmBody,
+            attachmentIds: submittedAttachmentIds,
           };
-          const nextPending = [...pendingSubmissions, pendingRecord];
-          const keptPending = nextPending.slice(-PENDING_SUBMISSIONS_LIMIT);
-          const evictedPending = nextPending.slice(
-            0,
-            Math.max(0, nextPending.length - PENDING_SUBMISSIONS_LIMIT)
-          );
-          setPendingSubmissions(keptPending);
-          if (duplicateBody || evictedPending.length > 0) {
-            // 重复正文立即标记歧义；淘汰明细时把正文保留在集合里（Important 4）
-            setAmbiguousBodies((current) => {
-              const next = new Set(current);
-              if (duplicateBody) next.add(fingerprint);
-              for (const pending of evictedPending) next.add(pending.fingerprint);
-              return next.size === current.size ? current : next;
-            });
-          }
+          setPendingState((current) => {
+            const duplicateBody =
+              confirmBody !== null &&
+              (current.items.some((pending) => pending.confirmBody === confirmBody) ||
+                current.ambiguous.has(confirmBody));
+            const nextItems = [...current.items, pendingRecord];
+            const keptItems = nextItems.slice(-PENDING_SUBMISSIONS_LIMIT);
+            const evictedItems = nextItems.slice(
+              0,
+              Math.max(0, nextItems.length - PENDING_SUBMISSIONS_LIMIT)
+            );
+            let ambiguous = current.ambiguous;
+            if (duplicateBody) {
+              ambiguous = withAmbiguousBodies(ambiguous, [confirmBody]);
+            }
+            const evictedBodies = evictedItems
+              .map((pending) => pending.confirmBody)
+              .filter((body): body is string => body !== null);
+            if (evictedBodies.length > 0) {
+              ambiguous = withAmbiguousBodies(ambiguous, evictedBodies);
+            }
+            return { items: keptItems, ambiguous };
+          });
           setReceipt({ kind: "submitted", submissionId });
         } else if (res.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);

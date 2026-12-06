@@ -1251,7 +1251,11 @@ pub enum FlushOutcome {
     /// `confirm_floor_ts`（B2.3 修复轮 3）：发送前基线的最大 user ts——随 HTTP
     /// `Submitted` 回执透出（`confirmFloorTs`），前端晚到对账以它为发送边界；
     /// `None` = 无边界（非直发路径或基线不可用），前端不得自动清稿。
-    Submitted { confirm_floor_ts: Option<i64> },
+    Submitted {
+        confirm_floor_ts: Option<i64>,
+        confirm_body: String,
+        confirm_signature_enabled: bool,
+    },
     /// 注入失败或 A1 确认失败（滞留 + 补回车失败 / 补回车后 3s 仍未见戳——真失败，
     /// D7/T3 后「非滞留」不再归本态）：mark_failed + 审计（action=fail,
     /// result=failed:e）——防重警示文案保留，重试由用户判断
@@ -1470,6 +1474,12 @@ pub(crate) fn try_flush_token(
 /// 返回值第 2 项（R01 修复轮 1）：认领成功时的占位 token——调用方必须把它原样
 /// 交给 [`settle`]，让「清占位」只作用于本次认领（CAS 输家/未认领 = `None`，
 /// 结算对它零副作用）。
+/// 签名开关现值（仅回执附加信息；确认全等以 confirm_body 为准）。
+fn confirm_signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
+    st.store
+        .with(|conn| crate::inject::normalize::message_signature_enabled_conn(conn))
+}
+
 pub(crate) fn try_flush_with(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
@@ -1954,6 +1964,15 @@ pub(crate) fn try_flush_with(
         // 注入后消息可能立即落盘，届时再取页会把本次命中算成「基线内旧消息」。
         // 严格源读失败 = available=false，确认链按中性 Submitted 收敛，绝不无基线报送达。
         // 仅直发路径需要（插队走占用排空，不查戳），避免给插队/排队路径加读。
+        // 修复轮 4：确认周期从基线捕获开始（codex 在此钉住 rollout 文件身份）
+        let _confirm_cycle = if jump {
+            None
+        } else {
+            Some(crate::remote::content::begin_confirm_cycle(
+                session.agent_type.tool_id(),
+                session.id.as_str(),
+            ))
+        };
         let confirm_baseline = if jump {
             None
         } else {
@@ -1985,6 +2004,8 @@ pub(crate) fn try_flush_with(
                 {
                     super::confirm::DirectReceipt::Submitted {
                         confirm_floor_ts: None,
+                        confirm_body: item.content.clone(),
+                        confirm_signature_enabled: confirm_signature_enabled(st),
                     }
                 } else if jump {
                     match super::confirm::await_jump_receipt(st, &session, &item.content) {
@@ -2001,6 +2022,8 @@ pub(crate) fn try_flush_with(
                             | crate::inject::confirm::TurnStopWait::Unverifiable => {
                                 super::confirm::DirectReceipt::Submitted {
                                     confirm_floor_ts: None,
+                                    confirm_body: item.content.clone(),
+                                    confirm_signature_enabled: confirm_signature_enabled(st),
                                 }
                             }
                         },
@@ -2036,9 +2059,15 @@ pub(crate) fn try_flush_with(
     } else {
         match receipt {
             super::confirm::DirectReceipt::Confirmed => FlushOutcome::Sent,
-            super::confirm::DirectReceipt::Submitted { confirm_floor_ts } => {
-                FlushOutcome::Submitted { confirm_floor_ts }
-            }
+            super::confirm::DirectReceipt::Submitted {
+                confirm_floor_ts,
+                confirm_body,
+                confirm_signature_enabled,
+            } => FlushOutcome::Submitted {
+                confirm_floor_ts,
+                confirm_body,
+                confirm_signature_enabled,
+            },
             super::confirm::DirectReceipt::Failed(e) => FlushOutcome::Failed(e),
         }
     };
@@ -4732,6 +4761,42 @@ mod tests {
         );
     }
 
+    /// 修复轮 4 Important 2：**Windows 真实复查臂**——滞留 + 补回车成功 + 复查
+    /// 全程 Unknown（confirm_source Err）→ Unavailable（分诊后 Submitted），
+    /// 不得因「没读到」判 RecheckMissed。
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_recovery_unknown_window_is_unavailable() {
+        use super::super::confirm::{
+            direct_recovery, set_force_stuck_for_test, set_recheck_ms_for_test, ConfirmBaseline,
+            ScreenRecovery,
+        };
+        let fake = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-winrec", SessionStatus::Waiting, 255)],
+            fake.clone(),
+        );
+        st.confirm_source = Box::new(|_, _, _| Err("CONTENT_READ_FAILED: 读失败".to_string()));
+        let s = sess("s-winrec", SessionStatus::Waiting, 255);
+        let baseline = ConfirmBaseline {
+            available: true,
+            last_user_ts: Some(0),
+            user_contents: Vec::new(),
+            captured_at_ms: 0,
+        };
+        set_force_stuck_for_test(Some(true));
+        set_recheck_ms_for_test(Some(1));
+        let recovery = direct_recovery(&st, &s, "body", &baseline);
+        set_force_stuck_for_test(None);
+        set_recheck_ms_for_test(None);
+        assert_eq!(
+            recovery,
+            ScreenRecovery::Unavailable,
+            "Unknown 复查不得升级成 RecheckMissed（最终 Submitted）"
+        );
+        assert_eq!(fake.ops(), vec!["key:enter".to_string()], "补回车确实发生");
+    }
+
     /// 插队 best-effort：假 pid 下排空查询基础设施失败（wait_input_drained Err）→
     /// 以「写入成功」为准返回 Ok（诊断通道不可用不得误报投递超时）；macOS 无
     /// drain 可等 → 直接 Ok（同断言跨平台恒真）
@@ -4808,6 +4873,8 @@ mod tests {
             flush_one_with(&st, "s-before", false, Some(60)),
             FlushOutcome::Submitted {
                 confirm_floor_ts: Some(0),
+                confirm_body: "基线先于注入的消息".to_string(),
+                confirm_signature_enabled: false,
             },
             "恒空页基线 → 发送边界 0 + 无新增 user 证据 → 中性 Submitted"
         );
@@ -4855,6 +4922,8 @@ mod tests {
             flush_one_with(&st, "s-cferr", false, Some(60)),
             FlushOutcome::Submitted {
                 confirm_floor_ts: None,
+                confirm_body: "历史同文".to_string(),
+                confirm_signature_enabled: false,
             },
             "基线不可用 → 中性 Submitted（不得确认、不得 Failed）"
         );
@@ -4890,9 +4959,71 @@ mod tests {
             flush_one_with(&st, "s-floor", false, Some(60)),
             FlushOutcome::Submitted {
                 confirm_floor_ts: Some(150),
+                confirm_body: "new body".to_string(),
+                confirm_signature_enabled: false,
             },
             "Submitted 必须携带基线最大 user ts（发送边界）"
         );
+    }
+
+    /// 修复轮 4：floor 只在可证明时给数值——页里有消息但无 user（历史不可比）
+    /// 或页截断 → floor None（前端永不清稿）。
+    #[test]
+    fn confirm_floor_is_none_when_history_incomparable_or_truncated() {
+        let cases = [
+            // 有消息但无 user → 不可比
+            (
+                vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "assistant".into(),
+                    kind: "assistant".into(),
+                    content: "tool only".into(),
+                    ts: Some(100),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                false,
+            ),
+            // 有 user 但页截断 → 可能丢了更早 user
+            (
+                vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "user".into(),
+                    kind: "user".into(),
+                    content: "visible user".into(),
+                    ts: Some(100),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                true,
+            ),
+        ];
+        for (messages, truncated) in cases {
+            let fake = FakeInjector::ok();
+            let mut st = state_with(
+                vec![sess("s-floornone", SessionStatus::Waiting, 254)],
+                fake.clone(),
+            );
+            st.confirm_source = Box::new(move |_, _, _| {
+                Ok(crate::remote::content::MessagesPage {
+                    messages: messages.clone(),
+                    truncated,
+                    cwd: None,
+                })
+            });
+            st.store.with(|c| enq(c, "s-floornone", "body"));
+            assert_eq!(
+                flush_one_with(&st, "s-floornone", false, Some(60)),
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                    confirm_body: "body".to_string(),
+                    confirm_signature_enabled: false,
+                },
+                "不可证明的 floor 必须为 None（truncated={truncated}）"
+            );
+        }
     }
 
     /// flush_one 端到端确认分诊（A1 主回执闭环 + D7/T3 判据收紧 + B2.3）：
@@ -4939,6 +5070,8 @@ mod tests {
             outcome,
             FlushOutcome::Submitted {
                 confirm_floor_ts: Some(0),
+                confirm_body: "端到端确认消息".to_string(),
+                confirm_signature_enabled: false,
             },
             "无新增 user 证据 → 已投递未确认（中性非失败，跨平台一致）"
         );
@@ -4992,6 +5125,8 @@ mod tests {
                 false,
                 FlushOutcome::Submitted {
                     confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
                 },
                 Some(token.as_str()),
             )

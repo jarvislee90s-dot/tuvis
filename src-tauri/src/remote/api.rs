@@ -2220,7 +2220,11 @@ pub async fn session_send(
                 );
                 queued_receipt(&st, &sid, item_id)
             }
-            crate::inject::queue::FlushOutcome::Submitted { confirm_floor_ts } => {
+            crate::inject::queue::FlushOutcome::Submitted {
+                confirm_floor_ts,
+                confirm_body,
+                confirm_signature_enabled,
+            } => {
                 endpoint_audit(
                     &st,
                     &device_id,
@@ -2236,6 +2240,8 @@ pub async fn session_send(
                     serde_json::json!({
                         "status": "submitted",
                         "confirmFloorTs": confirm_floor_ts,
+                        "confirmBody": confirm_body,
+                        "confirmSignatureEnabled": confirm_signature_enabled,
                     }),
                 )
             }
@@ -2964,11 +2970,17 @@ pub async fn session_queue_jump(
         }
         // D7/T3：Submitted 仅直发确认分诊产出（插队以占用排空定论，本臂实际不可达，
         // 为穷尽性保留）——防御性回中性 submitted，不冒充 delivered 也不冒充 failed
-        crate::inject::queue::FlushOutcome::Submitted { confirm_floor_ts } => json_no_store(
+        crate::inject::queue::FlushOutcome::Submitted {
+            confirm_floor_ts,
+            confirm_body,
+            confirm_signature_enabled,
+        } => json_no_store(
             StatusCode::OK,
             serde_json::json!({
                 "status": "submitted",
                 "confirmFloorTs": confirm_floor_ts,
+                "confirmBody": confirm_body,
+                "confirmSignatureEnabled": confirm_signature_enabled,
             }),
         ),
         // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：

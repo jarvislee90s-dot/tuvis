@@ -170,6 +170,12 @@ pub enum ConfirmEvidence {
     Unknown,
 }
 
+/// 签名开关现值（只作回执附加信息；确认全等以 `confirm_body` 为准）。
+fn signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
+    st.store
+        .with(|conn| super::normalize::message_signature_enabled_conn(conn))
+}
+
 /// 在注入动作之前捕获确认基线：走**严格确认源**（`RemoteState.confirm_source`），
 /// 读失败 → `available=false`（不冒充空页）。
 pub(crate) fn capture_confirm_baseline(
@@ -182,8 +188,18 @@ pub(crate) fn capture_confirm_baseline(
         Ok(pg) => {
             let users: Vec<&crate::remote::content::SessionMessage> =
                 pg.messages.iter().filter(|m| m.role == "user").collect();
-            let last_user_ts = if users.is_empty() {
-                Some(0)
+            // 修复轮 4：floor 只在**可证明无更早 user 被裁掉**时给数值——
+            // 页截断 / 有消息但无 user（历史不可比）/ 任一 user 缺 ts → None。
+            let last_user_ts = if pg.truncated {
+                None
+            } else if users.is_empty() {
+                if pg.messages.is_empty() {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else if users.iter().any(|m| m.ts.is_none()) {
+                None
             } else {
                 users.iter().filter_map(|m| m.ts).max()
             };
@@ -785,6 +801,36 @@ fn screen_probe(content: &str) -> String {
     trimmed.chars().skip(skip).collect()
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    /// 测试缝：强制「输入行有滞留」判定（真实 Windows 复查臂用例）
+    static FORCE_STUCK_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// 测试缝：缩短复查窗（避免 3s 慢测）
+    static RECHECK_MS_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_force_stuck_for_test(value: Option<bool>) {
+    FORCE_STUCK_FOR_TEST.with(|cell| cell.set(value));
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_recheck_ms_for_test(value: Option<u64>) {
+    RECHECK_MS_FOR_TEST.with(|cell| cell.set(value));
+}
+
+/// 复查窗（Windows 执行侧；测试可缩短）。
+#[cfg(windows)]
+fn recheck_window_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(value) = RECHECK_MS_FOR_TEST.with(|cell| cell.get()) {
+        return value;
+    }
+    RECHECK_MS
+}
+
 /// 屏读回查结果（D7/T3 分诊输入，平台执行侧产出、纯核消费）：
 /// 「戳超时未中」之后屏读回查（滞留判定 → 补按回车 → 复查）观察到的四种结局，
 /// 外加非 Windows 平台「无屏读能力」的降级格。
@@ -828,7 +874,13 @@ pub(crate) enum DirectReceipt {
     /// `confirm_floor_ts`（B2.3 修复轮 3 Critical 2）：基线最大 user ts——
     /// 前端晚到对账必须以 `message.ts > confirmFloorTs` 定「本轮新增」；
     /// `None` = 无发送边界（不得自动清稿）。
-    Submitted { confirm_floor_ts: Option<i64> },
+    Submitted {
+        confirm_floor_ts: Option<i64>,
+        /// 本次实际注入体（队列 content：签名开关已在入队时冻结；前端只做全等）
+        confirm_body: String,
+        /// 签名开关现值（展示/诊断；全等判据以 confirm_body 为准）
+        confirm_signature_enabled: bool,
+    },
     /// 失败（载荷随路径而异）：直发确认 = 防重警示文案 ± 补按回车失败原因（真
     /// 失败，重试由用户判断）；注入失败 = 注入器错误原文（裸注入错误，短路确认）。
     Failed(String),
@@ -859,6 +911,8 @@ pub(crate) fn triage_screen_recovery(
     match recovery {
         ScreenRecovery::NotStuck | ScreenRecovery::Unavailable => DirectReceipt::Submitted {
             confirm_floor_ts: None,
+            confirm_body: String::new(),
+            confirm_signature_enabled: false,
         },
         ScreenRecovery::Recovered => DirectReceipt::Confirmed,
         ScreenRecovery::EnterFailed(e) => DirectReceipt::Failed(format!(
@@ -892,6 +946,7 @@ pub(crate) fn await_direct_receipt(
 ) -> DirectReceipt {
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
+    let _confirm_cycle = crate::remote::content::begin_confirm_cycle(tool, sid);
     let baseline = capture_confirm_baseline(st, tool, sid);
     await_direct_receipt_with_baseline(st, session, content, timeout_ms, &baseline)
 }
@@ -923,6 +978,8 @@ pub(crate) fn await_direct_receipt_with_baseline(
         log::debug!("直发确认基线不可用（tool={tool} sid={sid}）→ Submitted（本轮无确认证据）");
         return DirectReceipt::Submitted {
             confirm_floor_ts: None,
+            confirm_body: content.to_string(),
+            confirm_signature_enabled: signature_enabled(st),
         };
     }
     // ① 轮询严格源：首轮立即查。只有「ts > 基线 ts 且正文全等的唯一 user 消息」
@@ -950,6 +1007,8 @@ pub(crate) fn await_direct_receipt_with_baseline(
     match verdict {
         DirectReceipt::Submitted { .. } => DirectReceipt::Submitted {
             confirm_floor_ts: baseline.last_user_ts,
+            confirm_body: content.to_string(),
+            confirm_signature_enabled: signature_enabled(st),
         },
         other => other,
     }
@@ -969,7 +1028,7 @@ pub(crate) fn await_direct_receipt_with_baseline(
 /// 项——概率低（要求屏读滞留判定成立且焦点恰好重叠），属既有注入面的边际扩大；
 /// 焦点行为实机验证归 Task 12 清单。
 #[cfg(windows)]
-fn direct_recovery(
+pub(crate) fn direct_recovery(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
@@ -987,7 +1046,7 @@ fn direct_recovery(
     }
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
-    let recheck = Instant::now() + Duration::from_millis(RECHECK_MS);
+    let recheck = Instant::now() + Duration::from_millis(recheck_window_ms());
     let mut saw_miss = false;
     let mut saw_unknown = false;
     loop {
@@ -1036,6 +1095,10 @@ fn stuck_on_input_line(pid: u32, content: &str) -> bool {
     let probe = screen_probe(content);
     if probe.is_empty() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(forced) = FORCE_STUCK_FOR_TEST.with(|cell| cell.get()) {
+        return forced;
     }
     match super::windows_console::read_input_tail(pid, 64) {
         Ok(tail) => tail.contains(&probe),
@@ -1453,6 +1516,8 @@ mod tests {
             triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
             DirectReceipt::Submitted {
                 confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
             },
             "Windows 窗口丢失最终 Submitted（不诬 Failed）"
         );
@@ -1471,11 +1536,27 @@ mod tests {
             normalize_submission_body(persisted_signed),
             "真实换行→字面 \\n、Tab 剥除后与落盘体全等"
         );
-        // 签名关闭：用户正文尾部 `[mobile note]` 属于正文，不得剥
+        // 签名关闭：用户正文尾部 `[mobile note]` 属于正文，不得剥（显式期望值，
+        // 不用同一表达式自比）
         assert_eq!(
             normalize_submission_body("A [mobile note]"),
-            normalize_submission_body("A [mobile note]"),
+            "A [mobile note]",
             "签名关闭时用户原文尾 [mobile ...] 不得被剥"
+        );
+        let baseline = baseline_with(&["old msg"], 100);
+        let signed_off_page = baseline_test_page(vec![
+            user_at("old msg", 100),
+            user_at("A [mobile note]", 200),
+        ]);
+        assert_eq!(
+            confirm_evidence(&signed_off_page, &baseline, "A [mobile note]"),
+            ConfirmEvidence::Hit,
+            "签名关闭：用户原文全等才命中"
+        );
+        assert_eq!(
+            confirm_evidence(&signed_off_page, &baseline, "A"),
+            ConfirmEvidence::Miss,
+            "签名关闭：裸 A 不得认领 A [mobile note] 的落盘"
         );
     }
 
@@ -1497,7 +1578,9 @@ mod tests {
         assert_eq!(
             triage_screen_recovery(ScreenRecovery::Unavailable, "claude", "windows"),
             DirectReceipt::Submitted {
-                confirm_floor_ts: None
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
             }
         );
     }
@@ -1795,6 +1878,8 @@ mod tests {
                 "windows",
                 DirectReceipt::Submitted {
                     confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
                 },
             ),
             // ② 滞留 + 补回车 + 命中 → Confirmed（= Sent）
@@ -1826,6 +1911,8 @@ mod tests {
                 "windows",
                 DirectReceipt::Submitted {
                     confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
                 },
             ),
             // kimi × macos：仅「明确未中/补回车失败」两格走吞回车专用文案
@@ -1842,6 +1929,8 @@ mod tests {
                 "macos",
                 DirectReceipt::Submitted {
                     confirm_floor_ts: None,
+                    confirm_body: String::new(),
+                    confirm_signature_enabled: false,
                 },
             ),
             (

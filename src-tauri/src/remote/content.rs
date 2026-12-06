@@ -365,7 +365,7 @@ pub(crate) fn read_session_messages_impl(
         ));
     }
     let limit = limit.clamp(1, 1000);
-    match agent_type {
+    let mut pg = match agent_type {
         "zcode" => read_zcode_messages_with(home, session_id, limit),
         "dsh" => read_dsh_messages_with(home, dsh_env_home, session_id, limit),
         "claude" => read_claude_messages_with(home, session_id, limit, strict),
@@ -374,8 +374,14 @@ pub(crate) fn read_session_messages_impl(
         "workbuddy" => read_workbuddy_messages_with(home, session_id, limit, strict),
         "opencode" => read_opencode_messages_with(home, session_id, limit),
         "openclaw" => read_openclaw_messages_with(home, session_id, limit),
-        _ => Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
+        _ => return Err(format!("CONTENT_UNKNOWN_TOOL: 未知工具: {agent_type}")),
+    }?;
+    // 修复轮 4：严格模式下「页满 = 可能仍有更早消息」——已分页裁剪，不能证明
+    // 历史完整（SQLite 家没有字节窗标记），保守置 truncated（确认层据此 Unknown）。
+    if strict && pg.messages.len() >= limit {
+        pg.truncated = true;
     }
+    Ok(pg)
 }
 
 // ============================================================
@@ -394,11 +400,13 @@ fn finalize(mut msgs: Vec<SessionMessage>, limit: usize) -> Vec<SessionMessage> 
     msgs
 }
 
-/// 组页小件：finalize + 截断标记打包（各工具读取器统一出口）
+/// 组页小件：finalize + 截断标记打包（各工具读取器统一出口）。
+/// 修复轮 4：**最终 limit 裁剪也置 truncated**（丢头 = 页面不完整）。
 fn page(msgs: Vec<SessionMessage>, limit: usize, truncated: bool) -> MessagesPage {
+    let dropped_by_limit = msgs.len() > limit;
     MessagesPage {
         messages: finalize(msgs, limit),
-        truncated,
+        truncated: truncated || dropped_by_limit,
         cwd: None,
     }
 }
@@ -1172,15 +1180,119 @@ pub(crate) fn read_claude_subagent_messages_with(
 // Codex：rollout JSONL（CLI 线路）→ 未命中回退 thread_history SQLite（APP 线路）
 // ============================================================
 
+/// 确认周期内固定使用的 rollout 文件身份（修复轮 4 Critical 2）：
+/// 第一次严格定位后记录 path + (unix) dev/inode；基线与复查只读该文件，
+/// 身份变化/文件消失 → Err（Unknown），不重新枚举、不换源。
+struct CodexPinFile {
+    session_id: String,
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+thread_local! {
+    static CODEX_CONFIRM_PIN: std::cell::RefCell<Option<Result<CodexPinFile, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 确认周期守卫：Drop 时清除线程内 pin（基线捕获与全部复查必须同一周期）。
+pub(crate) struct ConfirmCycleGuard;
+
+impl Drop for ConfirmCycleGuard {
+    fn drop(&mut self) {
+        CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// 开始一个确认周期：codex 先严格定位 rollout 并钉住文件身份；其余工具空操作。
+/// 必须在基线捕获**之前**调用，并在全部复查结束后 Drop。
+pub(crate) fn begin_confirm_cycle(tool: &str, session_id: &str) -> ConfirmCycleGuard {
+    let state = if tool == "codex" {
+        Some(resolve_codex_pin(session_id))
+    } else {
+        None
+    };
+    CODEX_CONFIRM_PIN.with(|cell| *cell.borrow_mut() = state);
+    ConfirmCycleGuard
+}
+
+fn resolve_codex_pin(session_id: &str) -> Result<CodexPinFile, String> {
+    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
+    let path = locate_codex_rollout(&home.join(".codex").join("sessions"), session_id, true)?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin stat 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(CodexPinFile {
+            session_id: session_id.to_string(),
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(CodexPinFile {
+            session_id: session_id.to_string(),
+            path,
+        })
+    }
+}
+
+/// 读 pin 文件本体（不定位、不枚举）；身份变化/读取失败 → Err。
+fn read_codex_pinned(
+    pin: &CodexPinFile,
+    limit: usize,
+    session_id: &str,
+) -> Result<MessagesPage, String> {
+    if pin.session_id != session_id {
+        return Err("CONTENT_CODEX_PIN_MISMATCH: 确认周期 pinned 会话不一致".to_string());
+    }
+    let meta = std::fs::metadata(&pin.path)
+        .map_err(|e| format!("CONTENT_READ_FAILED: rollout pin 文件消失: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pin.dev || meta.ino() != pin.ino {
+            return Err("CONTENT_CODEX_PIN_CHANGED: rollout 文件身份已变化".to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+    }
+    let (lines, truncated) =
+        read_jsonl_lines(&pin.path, line_budget(limit), byte_budget(limit), true)?;
+    let mut pg = page(map_codex_lines(&lines), limit, truncated);
+    pg.cwd = rollout_session_cwd(&pin.path);
+    Ok(pg)
+}
+
 fn read_codex_messages_with(
     home: &Path,
     session_id: &str,
     limit: usize,
     strict: bool,
 ) -> Result<MessagesPage, String> {
-    // 严格确认链（修复轮 3 Critical 1）：**单源**——只读 rollout，定位/首行/尾读任一
-    // 失败都返回 Err（基线 Unknown），绝不回退 thread_history（展示回退源）。
+    // 严格确认链（修复轮 3/4 Critical）：**单源 + 固定文件身份**。
+    // 周期 pin 存在时只读 pin 文件（身份变化 → Err），绝不重新枚举/换源；
+    // 无 pin（异常调用序）才做一次严格定位，仍不回退 thread_history。
     if strict {
+        let pinned = CODEX_CONFIRM_PIN.with(|cell| {
+            let borrowed = cell.borrow();
+            match borrowed.as_ref() {
+                None => None,
+                Some(Err(e)) => Some(Err(e.clone())),
+                Some(Ok(pin)) => Some(read_codex_pinned(pin, limit, session_id)),
+            }
+        });
+        if let Some(result) = pinned {
+            return result;
+        }
         return read_codex_rollout_with(home, session_id, limit, true);
     }
     // 路线 1：rollout JSONL（CLI 前端线路；两条线路共享同一会话 id 空间——

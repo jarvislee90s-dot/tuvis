@@ -128,14 +128,24 @@ function composerWithMessages(
   return <MessageComposer {...props} />;
 }
 
-function installSubmittedFetch(options: { confirmFloorTs?: number | null } = {}) {
+function installSubmittedFetch(
+  options: { confirmFloorTs?: number | null; confirmBody?: string } = {}
+) {
   const confirmFloorTs = options.confirmFloorTs === undefined ? 0 : options.confirmFloorTs;
-  const mock = vi.fn(async (input: RequestInfo | URL) => {
+  const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input), "http://localhost").pathname;
     if (path.endsWith("/session-send-info"))
       return json({ injectable: true, channels: ["tmux"], visibility: "realtime" });
-    if (/\/session-send(?:\/guarded)?$/.test(path))
-      return json({ status: "submitted", confirmFloorTs });
+    if (/\/session-send(?:\/guarded)?$/.test(path)) {
+      const sent = init?.body ? (JSON.parse(String(init.body)) as { text?: string }) : {};
+      const confirmBody = options.confirmBody ?? sent.text ?? "";
+      return json({
+        status: "submitted",
+        confirmFloorTs,
+        confirmBody,
+        confirmSignatureEnabled: false,
+      });
+    }
     if (path.endsWith("/session-queue")) return json({ items: [] });
     if (path.endsWith("/session-question") || path.endsWith("/session-approve-options"))
       return json({ available: false, questions: [] });
@@ -215,20 +225,15 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("composer-send")).toBeEnabled();
   });
 
-  it("Critical 2：同文已在基线快照 / 末条正文不匹配 → 不误判已确认", async () => {
-    installSubmittedFetch();
+  it("Critical 2：floor 之前的同文不认领、包含关系不算命中", async () => {
+    installSubmittedFetch({ confirmFloorTs: 500 });
     const view = render(composerWithMessages([{ seq: 0, ts: 500, content: "first msg" }]));
     const input = await screen.findByTestId("composer-input");
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    // ts 增长且同文，但提交体已在基线快照中（同文重发无法区分新旧）
-    view.rerender(
-      composerWithMessages([
-        { seq: 0, ts: 500, content: "first msg" },
-        { seq: 1, ts: 1000, content: "first msg" },
-      ])
-    );
+    // ts=500 不在发送边界之后（终端提交前已有同文）→ 不认领
+    view.rerender(composerWithMessages([{ seq: 0, ts: 500, content: "first msg" }]));
     await act(async () => {});
     expect(input).toHaveValue("first msg");
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
@@ -330,7 +335,9 @@ describe("B2.4 submitted late reconciliation", () => {
   });
 
   it("Important 3：多行 + Tab + 附件标记按实际注入变换匹配", async () => {
-    installSubmittedFetch();
+    installSubmittedFetch({
+      confirmBody: 'line1\\nline2\\n<file path="/tmp/a"> [mobile iPhone]',
+    });
     const view = render(
       composerWithMessages([], {
         attachments: [{ id: "a1", name: "f.txt", isImage: false, status: "ready", path: "/tmp/a" }],
@@ -386,7 +393,12 @@ describe("B2.4 submitted late reconciliation", () => {
     fireEvent.change(input, { target: { value: "first msg" } });
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
-    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "first msg" }]));
+    view.rerender(
+      composerWithMessages([
+        { seq: 0, ts: 500, content: "first msg" },
+        { seq: 1, ts: 1000, content: "first msg" },
+      ])
+    );
     await act(async () => {});
     expect(input).toHaveValue("first msg");
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
@@ -406,6 +418,90 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
     // 原样落盘（签名关闭）才是本次提交
     view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "A [mobile note]" }]));
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
+  });
+
+  it("confirmBody 全等：输入 A 不认领 A [mobile note] 的落盘", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "A [mobile note]" }]));
+    await act(async () => {});
+    expect(input).toHaveValue("A");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("同页 A 歧义 + B 唯一：B 仍清稿，A 不阻塞", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    // A（p1）→ B 草稿 → A（p2，形成同文歧义）→ B（p3 当前草稿，唯一 B 未决）
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "B" } });
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "B" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(
+      composerWithMessages([
+        { seq: 1, ts: 1000, content: "A" },
+        { seq: 2, ts: 2000, content: "B" },
+      ])
+    );
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
+  });
+
+  it("B 在途时 A 结算：不回滚新提交（B 回执仍成立）", async () => {
+    const second = deferred();
+    let sendCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/session-send-info"))
+          return json({ injectable: true, channels: ["tmux"], visibility: "realtime" });
+        if (/\/session-send(?:\/guarded)?$/.test(path)) {
+          sendCount += 1;
+          const sent = init?.body ? (JSON.parse(String(init.body)) as { text?: string }) : {};
+          const body = sent.text ?? "";
+          if (sendCount >= 2) return second.promise;
+          return json({ status: "submitted", confirmFloorTs: 0, confirmBody: body });
+        }
+        if (path.endsWith("/session-queue")) return json({ items: [] });
+        if (path.endsWith("/session-question") || path.endsWith("/session-approve-options"))
+          return json({ available: false, questions: [] });
+        if (path.endsWith("/channel"))
+          return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
+        throw new Error(`unexpected ${path}`);
+      })
+    );
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "B" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    // A 落盘晚到（B 的提交仍在途）
+    view.rerender(composerWithMessages([{ seq: 1, ts: 1000, content: "A" }]));
+    await act(async () => {});
+    second.resolve(json({ status: "submitted", confirmFloorTs: 0, confirmBody: "B" }));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(
+      composerWithMessages([
+        { seq: 1, ts: 1000, content: "A" },
+        { seq: 2, ts: 2000, content: "B" },
+      ])
+    );
     await waitFor(() => expect(input).toHaveValue(""));
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
   });

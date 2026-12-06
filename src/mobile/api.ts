@@ -1406,7 +1406,13 @@ export interface HeadlessReceipt {
 
 export type SendResult =
   | { status: "delivered" }
-  | { status: "submitted"; confirmFloorTs?: number | null }
+  | {
+      status: "submitted";
+      confirmFloorTs?: number | null;
+      /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
+      confirmBody?: string;
+      confirmSignatureEnabled?: boolean;
+    }
   | { status: "queued"; itemId: number; position: number }
   | { status: "failed"; error: string }
   /** **R01 修复轮 1**：本次未发送，行已被服务端**保留**（held / reserved 语义）。
@@ -1670,7 +1676,13 @@ export async function fetchQueue(
  *  非 2xx（404 not_found 条目已不在队）→ 抛 ApiError */
 export type QueueJumpResult =
   | { status: "delivered" }
-  | { status: "submitted"; confirmFloorTs?: number | null }
+  | {
+      status: "submitted";
+      confirmFloorTs?: number | null;
+      /** 本次实际注入体（含/不含签名由开关决定）；前端只做全等 */
+      confirmBody?: string;
+      confirmSignatureEnabled?: boolean;
+    }
   | { status: "queued"; itemId: number; position: number }
   | { status: "unavailable"; itemId: number; position: number; reason: string }
   | { status: "failed"; error: string };
