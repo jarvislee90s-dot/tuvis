@@ -5588,6 +5588,43 @@ mod tests {
         }
     }
 
+    /// 仅为明确验证直发成功的用例提供严格消息源：注入前为空页，注入后读到
+    /// 假注入器记录的用户消息，从而经过生产确认判据获得 delivered。
+    fn install_delivered_confirm_source(
+        state: &mut Arc<RemoteState>,
+        injector: Arc<FakeInjector>,
+        expected_session_id: &'static str,
+    ) {
+        Arc::get_mut(state).expect("测试状态应独占").confirm_source =
+            Box::new(move |_tool, session_id, _limit| {
+                if session_id != expected_session_id {
+                    return Err("测试确认源会话不匹配".to_string());
+                }
+                let messages = injector
+                    .recorded()
+                    .into_iter()
+                    .enumerate()
+                    .map(
+                        |(index, (_, content))| crate::remote::content::SessionMessage {
+                            seq: index as i64,
+                            role: "user".to_string(),
+                            kind: "user".to_string(),
+                            content,
+                            ts: Some(index as i64 + 1),
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                        },
+                    )
+                    .collect();
+                Ok(crate::remote::content::MessagesPage {
+                    messages,
+                    truncated: false,
+                    cwd: None,
+                })
+            });
+    }
+
     /// 会话夹具（字段形状对齐 file_endpoints_* 既有构造）
     fn inj_sess(
         id: &str,
@@ -6716,7 +6753,8 @@ mod tests {
     )]
     async fn send_delivers_when_input_ready() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_send_ok");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // R01 修复轮 5：独占会话（INFLIGHT 按裸 session_id 进程级占用）
@@ -6945,6 +6983,7 @@ mod tests {
             ],
         );
         Arc::get_mut(&mut st).unwrap().injector = fake.clone();
+        install_delivered_confirm_source(&mut st, fake.clone(), "c7_send");
         persist_device(&st, "c7");
         let r = router(st)
             .oneshot(req(
@@ -6972,6 +7011,7 @@ mod tests {
             vec![("claude".into(), "proj".into())],
         );
         Arc::get_mut(&mut st2).unwrap().injector = fake2.clone();
+        install_delivered_confirm_source(&mut st2, fake2.clone(), "c7_send2");
         persist_device(&st2, "c7");
         let r = router(st2)
             .oneshot(req(
@@ -7126,7 +7166,8 @@ mod tests {
     )]
     async fn send_queue_only_false_keeps_direct_delivery() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_qonly_false");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -7166,7 +7207,8 @@ mod tests {
     )]
     async fn slash_message_bare_injects_and_audits_slash() {
         let fake = FakeInjector::ok();
-        let state = inject_state(fake.clone());
+        let mut state = inject_state(fake.clone());
+        install_delivered_confirm_source(&mut state, fake.clone(), "sess_slash_bare");
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -8906,12 +8948,9 @@ mod tests {
 
     /// **F03 repair③ 端点锁**：屏读可用（有停止判据）但请求未带
     /// `interruptConfirmed:true` → 200 unavailable{interrupt_not_confirmed}，
-    /// **零按键**。覆盖详情页状态漂移时后端不得偷偷打断。
+    /// **零按键**。macOS 的 Claude Esc 路径尚未验证，因此在 Windows 验证该分支。
+    #[cfg(windows)]
     #[tokio::test]
-    #[cfg_attr(
-        not(any(windows, target_os = "macos")),
-        ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
-    )]
     async fn queue_jump_running_requires_interrupt_confirmation() {
         let fake = FakeInjector::ok();
         // 有屏读能力（预检查通过），但不会走到等停（未确认先收口）
