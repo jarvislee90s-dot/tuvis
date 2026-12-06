@@ -417,6 +417,19 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
   });
 
+  it("截断页造成 floor=null 时即使同文出现也保留草稿", async () => {
+    installSubmittedFetch({ confirmFloorTs: null, confirmBody: "first msg" });
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ ts: 2000, content: "first msg" }]));
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
+  });
+
   it("回执无 confirmFloorTs（null）→ 不清稿", async () => {
     installSubmittedFetch({ confirmFloorTs: null });
     const view = render(composerWithMessages([]));

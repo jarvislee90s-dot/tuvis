@@ -807,7 +807,19 @@ fn baseline_evidence(
 ) -> ConfirmEvidence {
     match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
         Ok(pg) if !CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) => {
-            confirm_evidence(&pg, baseline, submitted_body)
+            let mut timestamps = std::collections::HashSet::new();
+            let incomparable = pg.truncated
+                || pg
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .any(|m| m.ts.is_none_or(|ts| !timestamps.insert(ts)));
+            if incomparable {
+                CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
+                ConfirmEvidence::Unknown
+            } else {
+                confirm_evidence(&pg, baseline, submitted_body)
+            }
         }
         Ok(_) => ConfirmEvidence::Unknown,
         Err(_) => {

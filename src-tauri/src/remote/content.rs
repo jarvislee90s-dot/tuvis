@@ -441,6 +441,14 @@ fn collect_sql_rows<T>(
     }
 }
 
+fn parse_sql_json(data: &str, strict: bool) -> Result<Option<serde_json::Value>, String> {
+    match serde_json::from_str(data) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if strict => Err(format!("CONTENT_READ_FAILED: SQL JSON 解码失败: {error}")),
+        Err(_) => Ok(None),
+    }
+}
+
 /// JSONL 行读取预算：映射后条数上限 limit 对应的行窗口（assistant 消息会展开为
 /// 多条目，按 4 倍预留；下限 500 对齐各 parser 的 RECENT_LINES 口径）
 fn line_budget(limit: usize) -> usize {
@@ -660,8 +668,8 @@ fn read_zcode_projection_with(
                 }
             }
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue; // data 损坏 → 跳过该消息（防御）
+        let Some(v) = parse_sql_json(data, strict)? else {
+            continue;
         };
         let role = v.get("role").and_then(|r| r.as_str()).unwrap_or_default();
         // 合成注入整条跳过（Z-P2 新口径，2026-10-18 适配追记③同步）：判据单点
@@ -835,7 +843,7 @@ fn zcode_parts_by_message(
         })
         .map_err(|e| format!("CONTENT_ZCODE_PARTS_QUERY_FAIL: ZCode parts 查询失败: {e}"))?;
     for row in collect_sql_rows(rows, strict)? {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.1) {
+        if let Some(v) = parse_sql_json(&row.1, strict)? {
             map.entry(row.0).or_default().push(v);
         }
     }
@@ -2447,7 +2455,7 @@ fn read_opencode_messages_with(
     messages.reverse(); // 文件序
     let mut out = Vec::new();
     for (id, data, ts) in &messages {
-        let Ok(mv) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Some(mv) = parse_sql_json(data, strict)? else {
             continue;
         };
         let role = mv.get("role").and_then(|r| r.as_str()).unwrap_or_default();
@@ -2463,7 +2471,7 @@ fn read_opencode_messages_with(
         let prows = pstmt.query_map([id], |row| sqlite_text(row, 0));
         let Ok(prows) = prows else { continue };
         for pdata in collect_sql_rows(prows, strict)? {
-            let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pdata) else {
+            let Some(pv) = parse_sql_json(&pdata, strict)? else {
                 continue;
             };
             match pv.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
@@ -2592,7 +2600,7 @@ fn read_opencode_messages_v2(
             "user" | "assistant" => mtype.as_str(),
             _ => continue,
         };
-        let Ok(mv) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Some(mv) = parse_sql_json(data, strict)? else {
             continue;
         };
         // user 消息：文本在 data.text（1.x 同）；assistant：内容在 data.content[]
@@ -2705,7 +2713,7 @@ fn read_openclaw_messages_with(
     let raw_truncated = strict && events.len() >= line_budget(limit);
     let mut out = Vec::new();
     for (_seq, at, update_json) in &events {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(update_json) else {
+        let Some(v) = parse_sql_json(update_json, strict)? else {
             continue;
         };
         let update = v
@@ -3041,6 +3049,29 @@ mod tests {
         assert_eq!(contents, vec!["msg2", "msg3", "msg4"], "取尾部且保持文件序");
         assert_eq!(msgs[0].seq, 0, "seq 重排为 0..n");
         assert_eq!(msgs[2].seq, 2);
+    }
+
+    #[test]
+    fn strict_zcode_reader_rejects_invalid_message_and_part_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = zcode_db(&tmp.path().join(".zcode/cli/db/db.sqlite"));
+        zcode_msg(&conn, "m1", 1, 1000, "user", "user_prompt");
+        zcode_part(&conn, "p1", "m1", 1, "{broken");
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, true).is_err()
+        );
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, false).is_ok()
+        );
+        conn.execute("UPDATE part SET data = '{}'", []).unwrap();
+        conn.execute("UPDATE message SET data = '{broken'", [])
+            .unwrap();
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, true).is_err()
+        );
+        assert!(
+            read_session_messages_impl(tmp.path(), None, None, "zcode", SID, 10, false).is_ok()
+        );
     }
 
     /// 修复轮 5 Critical 1：SQL 原始行数满 LIMIT → 严格确认链 truncated=true

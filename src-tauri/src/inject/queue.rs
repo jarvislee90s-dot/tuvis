@@ -5008,6 +5008,44 @@ mod tests {
     }
 
     #[test]
+    fn truncated_followup_revokes_final_floor() {
+        let mut st = state_with(
+            vec![sess("s-trunc", SessionStatus::Waiting, 259)],
+            FakeInjector::ok(),
+        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        st.confirm_source = Box::new(move |_, _, _| {
+            let count = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 0,
+                    role: "user".into(),
+                    kind: "user".into(),
+                    content: if count == 0 { "old" } else { "new body" }.into(),
+                    ts: Some(if count == 0 { 150 } else { 200 }),
+                    tool_name: None,
+                    tool_args: None,
+                    collapsed: false,
+                }],
+                truncated: count > 0,
+                cwd: None,
+            })
+        });
+        st.store.with(|c| enq(c, "s-trunc", "new body"));
+        let result = flush_one_with(&st, "s-trunc", false, Some(1));
+        assert!(
+            matches!(
+                result,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn baseline_keeps_older_than_fifty_user_bodies() {
         let mut st = state_with(
             vec![sess("s-51", SessionStatus::Waiting, 258)],
