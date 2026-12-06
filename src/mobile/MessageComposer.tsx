@@ -219,6 +219,8 @@ interface MessageComposerProps {
    *  自动清稿并收敛为已确认；用户已编辑 → 只消退旧横幅，绝不覆盖新输入。
    *  只消费 content（`id`/`seq` 仅作「是否为提交后新消息」的身份键）。 */
   recentUserMessages?: readonly RecentUserMessage[];
+  /** 会话页是否截断；截断时候选集不完整，不自动对账清稿。 */
+  recentUserMessagesTruncated?: boolean;
   /** **B2.4 修复轮 1（Important 5）**：`submitted` 后请求宿主**立即重读一次**
    *  会话消息（复用 SessionDetail 既有 `refreshTick` 读取链，不新增轮询协议）。
    *  composer 会触发一次立即刷新 + 一次 3 秒后补拉，让 2–5 秒晚到可见；
@@ -675,6 +677,7 @@ function isConfirmedSuccess(res: SendResult): boolean {
 export default function MessageComposer({
   session,
   recentUserMessages,
+  recentUserMessagesTruncated = false,
   onRefreshMessages,
   expectedHostId,
   onQueueChanged,
@@ -1082,7 +1085,7 @@ export default function MessageComposer({
       );
       return record !== undefined && currentVersion !== record.draftVersion ? null : current;
     });
-    if (recentUserMessages === undefined) return;
+    if (recentUserMessages === undefined || recentUserMessagesTruncated) return;
     const groups = new Map<
       string,
       { pending: PendingSubmittedDraft; outcome: "hit" | "ambiguous" }[]
@@ -1163,6 +1166,7 @@ export default function MessageComposer({
     }
   }, [
     recentUserMessages,
+    recentUserMessagesTruncated,
     pendingSubmissions,
     ambiguousBodies,
     draftVersion,

@@ -116,6 +116,7 @@ function composerWithMessages(
     onRefreshMessages?: () => void;
     attachments?: ComponentProps<typeof MessageComposer>["attachments"];
     attachmentVersion?: number;
+    truncated?: boolean;
   } = {}
 ) {
   const props: ComponentProps<typeof MessageComposer> & {
@@ -123,6 +124,7 @@ function composerWithMessages(
   } = {
     session: { id: "sess-1" },
     recentUserMessages,
+    recentUserMessagesTruncated: options.truncated,
     ...(options.onRefreshMessages ? { onRefreshMessages: options.onRefreshMessages } : {}),
     ...(options.attachments ? { attachments: options.attachments } : {}),
     ...(options.attachmentVersion !== undefined
@@ -415,6 +417,20 @@ describe("B2.4 submitted late reconciliation", () => {
     await act(async () => {});
     expect(input).toHaveValue("A");
     expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("晚到页截断时即使 floor 有效且同文也保留草稿", async () => {
+    installSubmittedFetch({ confirmFloorTs: 100, confirmBody: "first msg" });
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages([{ ts: 200, content: "first msg" }], { truncated: true }));
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
   });
 
   it("截断页造成 floor=null 时即使同文出现也保留草稿", async () => {

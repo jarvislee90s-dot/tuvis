@@ -3420,6 +3420,7 @@ export default function SessionDetail({
       <MessageComposer
         expectedHostId={expectedHostId}
         recentUserMessages={recentUserMessages}
+        recentUserMessagesTruncated={truncated}
         onRefreshMessages={refreshMessagesNow}
         editDraft={editDraft}
         onEditDraftConsumed={consumeEditDraft}
