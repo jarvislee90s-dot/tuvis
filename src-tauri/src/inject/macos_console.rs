@@ -52,11 +52,9 @@
 //! → `None`）——屏读期间终端可能换窗/会话可能退出，只凭一次 tty 映射不足以
 //! 证明读到的是目标会话。
 
-use std::io::Read;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::os::unix::io::AsRawFd;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt;
@@ -68,7 +66,8 @@ pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_millis(600);
 /// 立刻返回错误（绝不无限等）。
 const REAP_GRACE: Duration = Duration::from_millis(100);
 
-/// 单命令单路输出的内存上限（有界读取；超界 = 通道失败，不解析半屏）。
+/// 单命令**累计**输出上限（stdout+stderr；有界读取，超界 = 通道失败并立即
+/// kill，不解析半屏、不落盘）。
 pub(crate) const MAX_COMMAND_OUTPUT_BYTES: u64 = 256 * 1024;
 
 /// 全局并发上限：屏读是诊断/阶段机辅助能力，不得同时铺开挤占资源。
@@ -145,13 +144,17 @@ impl Drop for ActiveCommand {
     }
 }
 
-/// 生产执行器：管道有界读取 + 统一截止时间 + 有界回收 + 全局并发上限。
+/// 生产执行器：**单线程非阻塞读取** + 统一截止时间 + 有界输出/回收 + 全局并发上限。
+///
+/// 不创建任何读取线程：spawn 后把 stdout/stderr fd 设为 `O_NONBLOCK`，主线程循环
+/// `read`（EAGAIN 时 `try_wait` + 5ms 睡眠），直到双流 EOF + 子进程退出，或
+/// 截止/超限/读错误。因此不存在「子进程退出后无限 join 管道线程」的阻塞面。
 pub(crate) struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
-        let _active = ActiveCommand::acquire()?;
-        // **截止时间先于 spawn 建立**：spawn、轮询、输出获取、超时回收共用预算。
+        let slot = ActiveCommand::acquire()?;
+        // **截止时间先于 spawn 建立**：spawn、读取、轮询、超时回收共用预算。
         let deadline = Instant::now() + COMMAND_TIMEOUT;
 
         let mut child = Command::new(program)
@@ -162,49 +165,91 @@ impl CommandRunner for SystemRunner {
             .spawn()
             .map_err(|e| format!("COMMAND_SPAWN_FAIL: {program}: {e}"))?;
 
-        // 管道读取线程：`take(MAX+1)` 有界（内存与线程寿命都有上界）；读满上限
-        // 置 overflow 标志，主线程在运行中即可发现并 kill（不等子进程退出）。
-        let overflow = Arc::new(AtomicBool::new(false));
-        let stdout_rx = spawn_bounded_reader(child.stdout.take(), Arc::clone(&overflow));
-        let stderr_rx = spawn_bounded_reader(child.stderr.take(), Arc::clone(&overflow));
-
-        let status = loop {
-            if overflow.load(Ordering::Acquire) {
-                let notes = kill_and_reap_bounded(child);
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        if let Some(pipe) = stdout_pipe.as_ref() {
+            if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
+                let notes = terminate_and_note(child, slot);
                 return Err(format!(
-                    "COMMAND_OUTPUT_LIMIT: {program} 单路输出超过 {MAX_COMMAND_OUTPUT_BYTES} 字节，已终止{notes}"
+                    "COMMAND_SET_NONBLOCK_FAIL: {program}: STDOUT: {e}{notes}"
                 ));
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let notes = kill_and_reap_bounded(child);
-                        return Err(format!(
-                            "COMMAND_TIMEOUT: {program} 超过 {}ms，输出已丢弃{notes}",
-                            COMMAND_TIMEOUT.as_millis()
-                        ));
+        }
+        if let Some(pipe) = stderr_pipe.as_ref() {
+            if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
+                let notes = terminate_and_note(child, slot);
+                return Err(format!(
+                    "COMMAND_SET_NONBLOCK_FAIL: {program}: STDERR: {e}{notes}"
+                ));
+            }
+        }
+
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let mut stdout_eof = stdout_pipe.is_none();
+        let mut stderr_eof = stderr_pipe.is_none();
+        let mut status: Option<ExitStatus> = None;
+        loop {
+            if !stdout_eof {
+                if let Some(pipe) = stdout_pipe.as_ref() {
+                    match read_available(pipe.as_raw_fd(), &mut stdout_bytes, program, "STDOUT") {
+                        Ok(true) => stdout_eof = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            let notes = terminate_and_note(child, slot);
+                            return Err(format!("{e}{notes}"));
+                        }
                     }
-                    // 轮询步长与剩余预算取小，保证不越过截止时间。
-                    std::thread::sleep((deadline - now).min(POLL_INTERVAL));
-                }
-                Err(e) => {
-                    let notes = kill_and_reap_bounded(child);
-                    return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
+                } else {
+                    stdout_eof = true;
                 }
             }
-        };
-
-        // 输出获取继续使用剩余预算（不额外给无限等待）。
-        let stdout_bytes = recv_bounded(&stdout_rx, deadline, program)?;
-        let stderr_bytes = recv_bounded(&stderr_rx, deadline, program).unwrap_or_default();
-        if overflow.load(Ordering::Acquire) || stdout_bytes.len() as u64 > MAX_COMMAND_OUTPUT_BYTES
-        {
-            return Err(format!(
-                "COMMAND_OUTPUT_LIMIT: {program} 单路输出超过 {MAX_COMMAND_OUTPUT_BYTES} 字节"
-            ));
+            if !stderr_eof {
+                if let Some(pipe) = stderr_pipe.as_ref() {
+                    match read_available(pipe.as_raw_fd(), &mut stderr_bytes, program, "STDERR") {
+                        Ok(true) => stderr_eof = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            let notes = terminate_and_note(child, slot);
+                            return Err(format!("{e}{notes}"));
+                        }
+                    }
+                } else {
+                    stderr_eof = true;
+                }
+            }
+            // 累计字节上限（stdout+stderr 合计）：运行中即判，超限立刻 kill。
+            if stdout_bytes.len() + stderr_bytes.len() > MAX_COMMAND_OUTPUT_BYTES as usize {
+                let notes = terminate_and_note(child, slot);
+                return Err(format!(
+                    "COMMAND_OUTPUT_LIMIT: {program} 累计输出超过 {MAX_COMMAND_OUTPUT_BYTES} 字节，已终止{notes}"
+                ));
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(s)) => status = Some(s),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let notes = terminate_and_note(child, slot);
+                        return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
+                    }
+                }
+            }
+            if stdout_eof && stderr_eof && status.is_some() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let notes = terminate_and_note(child, slot);
+                return Err(format!(
+                    "COMMAND_TIMEOUT: {program} 超过 {}ms，输出已丢弃{notes}",
+                    COMMAND_TIMEOUT.as_millis()
+                ));
+            }
+            std::thread::sleep((deadline - now).min(POLL_INTERVAL));
         }
+
+        let status = status.expect("循环出口保证 status 已取得");
         let stdout = String::from_utf8(stdout_bytes)
             .map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))?;
         Ok(CommandStatus {
@@ -216,47 +261,55 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-/// 管道有界读取线程：最多读 `MAX+1` 字节；越界置标志并停止（关闭读端 → 子进程
-/// 写端收到 SIGPIPE/EPIPE）。线程寿命因此有上界，不存在「无期限 join 管道」。
-fn spawn_bounded_reader(
-    pipe: Option<impl Read + Send + 'static>,
-    overflow: Arc<AtomicBool>,
-) -> Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    if let Some(pipe) = pipe {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut limited = pipe.take(MAX_COMMAND_OUTPUT_BYTES + 1);
-            let _ = limited.read_to_end(&mut buf);
-            if buf.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
-                overflow.store(true, Ordering::Release);
-            }
-            let _ = tx.send(buf);
-        });
+/// fd 设为非阻塞（`O_NONBLOCK`）：读循环用 EAGAIN 判定「暂无数据」，绝不阻塞。
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!(
+            "fcntl(F_GETFL) 失败: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    rx
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(format!(
+            "fcntl(F_SETFL) 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
-/// 在**同一截止时间**内取回一路输出；超预算 → `Err`（严格降级，不用无界等待）。
-fn recv_bounded(
-    rx: &Receiver<Vec<u8>>,
-    deadline: Instant,
+/// 非阻塞读取当前可读字节：`Ok(true)` = EOF，`Ok(false)` = 暂无更多（EAGAIN），
+/// `Err` = 真实读错误（**必须传播，不得吞掉**）。
+fn read_available(
+    fd: std::os::unix::io::RawFd,
+    buf: &mut Vec<u8>,
     program: &str,
-) -> Result<Vec<u8>, String> {
-    let budget = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(budget) {
-        Ok(buf) => Ok(buf),
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "COMMAND_OUTPUT_READ_TIMEOUT: {program} 输出获取超出命令预算"
-        )),
-        // 读端线程已结束但未发送（管道未建立）——按空输出处理，由调用方判空。
-        Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    stream: &str,
+) -> Result<bool, String> {
+    loop {
+        let mut chunk = [0u8; 8192];
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            return Ok(true);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(format!("COMMAND_{stream}_READ_FAIL: {program}: {err}"));
+        }
     }
 }
 
-/// 超时/越界/等待错误后的有界回收：kill → `wait_timeout(REAP_GRACE)`；仍卡则把
-/// `Child` 移交后台线程回收（调用线程立刻返回，不无限等）。返回诊断后缀。
-fn kill_and_reap_bounded(mut child: Child) -> String {
+/// 超时/越界/读错误后的有界回收：kill → `wait_timeout(REAP_GRACE)`。
+/// - 已退出：槽位随 `slot` 在本函数返回时释放；
+/// - 仍未退出：**把 `Child` 与并发槽一起移交后台线程**（该线程 `wait()` 后才
+///   drop 槽位）——未真正回收的子进程继续占用并发上限，调用线程立即返回错误，
+///   绝不无限等待，也绝不把未回收资源排除在并发上限之外。
+fn terminate_and_note(mut child: Child, slot: ActiveCommand) -> String {
     let mut notes = String::new();
     if let Err(e) = child.kill() {
         notes.push_str(&format!("; kill={e}"));
@@ -266,14 +319,16 @@ fn kill_and_reap_bounded(mut child: Child) -> String {
         Ok(None) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
+                drop(slot);
             });
-            notes.push_str("; wait=回收窗口内未退出，已转后台回收");
+            notes.push_str("; wait=超出回收窗口，已转后台回收（并发槽保持占用）");
         }
         Err(e) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
+                drop(slot);
             });
-            notes.push_str(&format!("; wait={e}，已转后台回收"));
+            notes.push_str(&format!("; wait={e}，已转后台回收（并发槽保持占用）"));
         }
     }
     notes
@@ -422,9 +477,10 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
     }
 
     if matches!(tmux_probe, HostProbe::Running) {
-        // 运行中：exit 1 = 无 server/无 pane（空清单继续）；其它非零/超时 = 通道
-        // 失败 → None。空清单绝不能由「读不到」冒充（那会错误地落到宿主终端窗口
-        // 读 tmux 客户端 UI）。
+        // 运行中：exit 1 **不一律当无 pane**——只有 stderr 明确是「无 server /
+        // 连不上 server / 无当前 client」才视为无 tmux（空清单继续）；其它 exit 1
+        // 或错误（权限、参数、协议等）都是通道失败 → None。空清单绝不能由
+        // 「读不到」冒充（那会错误地落到宿主终端窗口读 tmux 客户端 UI）。
         let panes = match runner.run_status(
             "tmux",
             &[
@@ -439,7 +495,25 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
                 .lines()
                 .map(str::to_string)
                 .collect::<Vec<String>>(),
-            Ok(status) if status.code == Some(1) => Vec::new(),
+            Ok(status) if status.code == Some(1) => {
+                let stderr = status.stderr.to_ascii_lowercase();
+                let no_server = [
+                    "no server running",
+                    "failed to connect to server",
+                    "no current client",
+                ]
+                .iter()
+                .any(|marker| stderr.contains(marker));
+                if no_server {
+                    Vec::new()
+                } else {
+                    log::debug!(
+                        "macOS 屏读：tmux 运行中但 list-panes exit 1（stderr 非无 server：{}）→ 放弃屏读",
+                        status.stderr.trim()
+                    );
+                    return None;
+                }
+            }
             Ok(status) => {
                 log::debug!(
                     "macOS 屏读：tmux 运行中但 pane 清单非零退出（code={:?}）→ 放弃屏读",
@@ -516,18 +590,28 @@ fn parse_screen_output(stdout: &str) -> Option<Vec<String>> {
     }
 }
 
-/// iTerm2 读取脚本：遍历 window/tab/session，`tty of s` 全路径相等后
-/// `contents of s`。**不含 `System Events` 探测**——宿主是否在跑由调用方
-/// `pgrep -x` 在 Apple Events 之外判定，脚本只对已确认在跑的应用发事件，
-/// 不额外触发授权弹窗、也不会拉起未启动的 App。
+/// iTerm2 读取脚本：遍历 window/tab/session，`tty of (session j of …)` 全路径
+/// 相等后 `contents of (session j of …)`。
+///
+/// **为什么用下标对象引用而不是 `repeat with s in sessions of t`**（2026-12-06
+/// 实机取证）：`contents` 是 AppleScript 的「对象自身」运算符，`repeat with s
+/// in …` 的循环变量是引用，`contents of s` 会返回 **session 对象本身**（文本
+/// 形态如 `session id … of tab …`），不是屏幕文本；`contents of (session j of
+/// (tab i of w))` 这类**直接对象引用**才会取属性值（Terminal.app 上已实测：
+/// 循环变量 22 字节对象描述 vs 下标引用 1724 字节真实屏幕文本）。iTerm2 无运行
+/// 实例未实测，但同一 AppleScript 语义适用，故镜像下标结构。
+///
+/// **不含 `System Events` 探测**——宿主是否在跑由调用方 `pgrep -x` 在 Apple
+/// Events 之外判定，脚本只对已确认在跑的应用发事件，不额外触发授权弹窗、也
+/// 不会拉起未启动的 App。
 fn iterm_screen_script(tty: &str) -> String {
     format!(
         r#"tell application "iTerm2"
     repeat with w in windows
-        repeat with t in tabs of w
-            repeat with s in sessions of t
-                if tty of s is "{tty}" then
-                    return contents of s
+        repeat with i from 1 to (count of tabs of w)
+            repeat with j from 1 to (count of sessions of (tab i of w))
+                if tty of (session j of (tab i of w)) is "{tty}" then
+                    return contents of (session j of (tab i of w))
                 end if
             end repeat
         end repeat
@@ -538,17 +622,19 @@ return "not found""#,
     )
 }
 
-/// Terminal.app 读取脚本：遍历 window/tab，`tty of t` 全路径相等后
-/// `contents of t`。同样不含 `System Events`。`try` 包裹 tty 读取（个别 tab
-/// 在关闭竞态中取 tty 会抛错，单 tab 异常不得中断整轮遍历）。
+/// Terminal.app 读取脚本：遍历 window/tab，`tty of (tab i of w)` 全路径相等后
+/// `contents of (tab i of w)`（**下标对象引用**——理由见 [`iterm_screen_script`]
+/// 的实机取证说明；`repeat with t in tabs of w` + `contents of t` 只会拿到 tab
+/// 对象描述）。同样不含 `System Events`。`try` 包裹 tty 读取（个别 tab 在关闭
+/// 竞态中取 tty 会抛错，单 tab 异常不得中断整轮遍历）。
 fn terminal_screen_script(tty: &str) -> String {
     format!(
         r#"tell application "Terminal"
     repeat with w in windows
-        repeat with t in tabs of w
+        repeat with i from 1 to (count of tabs of w)
             try
-                if tty of t is "{tty}" then
-                    return contents of t
+                if tty of (tab i of w) is "{tty}" then
+                    return contents of (tab i of w)
                 end if
             end try
         end repeat
@@ -559,8 +645,17 @@ return "not found""#,
     )
 }
 
-/// 经 runner 取 pid 的 tty 并做严格形态校验（`ps` 也走 600 ms 硬超时）。
-fn tty_for_pid_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<String> {
+/// 目标进程身份：tty（严格形态校验后）+ 进程启动时间（`ps -o lstart=`）。
+/// 启动时间用于防 **PID 复用**：pid 相同、tty 相同但启动时间不同 = 不是同一进程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetIdentity {
+    tty: String,
+    start: String,
+}
+
+/// 经 runner 取 pid 身份（`ps` 也走 600 ms 硬超时）：`ps -p <pid> -o tty= -o lstart=`
+/// → 首个 token = tty（归一/形态校验），其余 = 启动时间。任一缺失 → `None`。
+fn target_identity_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<TargetIdentity> {
     let raw = runner
         .run(
             "ps",
@@ -569,24 +664,35 @@ fn tty_for_pid_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<Strin
                 pid.to_string(),
                 "-o".to_string(),
                 "tty=".to_string(),
+                "-o".to_string(),
+                "lstart=".to_string(),
             ],
         )
         .ok()?;
-    normalize_and_validate_tty(&raw)
+    let mut parts = raw.split_whitespace();
+    let tty = normalize_and_validate_tty(parts.next()?)?;
+    let start = parts.collect::<Vec<_>>().join(" ");
+    if start.is_empty() {
+        return None;
+    }
+    Some(TargetIdentity { tty, start })
 }
 
-/// pid 入口的可注入内核：`ps` → tty 严格校验 → 屏读 → **接受前再次 `ps` 复核
-/// 同一 tty**（目标退出/换 tty → `None`）。
+/// pid 入口的可注入内核：`ps`（tty + lstart）→ tty 严格校验 → 屏读 → **接受前
+/// 再次 `ps` 复核 tty 与启动时间都一致**（目标退出 / 换 tty / PID 复用 → `None`）。
 fn read_screen_lines_for_pid_with_runner(
     runner: &dyn CommandRunner,
     pid: u32,
 ) -> Option<Vec<String>> {
-    let tty = tty_for_pid_with_runner(runner, pid)?;
-    let lines = read_screen_lines_for_tty_with_runner(runner, &tty)?;
-    // 目标复核：屏读期间进程可能退出或换终端——只接受「读前读后同一 tty」的结果。
-    let tty_after = tty_for_pid_with_runner(runner, pid)?;
-    if tty_after != tty {
-        log::debug!("macOS 屏读目标复核失败（pid={pid}：读前 {tty} / 读后 {tty_after}）→ 丢弃结果");
+    let before = target_identity_with_runner(runner, pid)?;
+    let lines = read_screen_lines_for_tty_with_runner(runner, &before.tty)?;
+    // 目标复核：屏读期间进程可能退出、换终端或被复用——只接受「读前读后同一
+    // tty + 同一启动时间」的结果。
+    let after = target_identity_with_runner(runner, pid)?;
+    if after != before {
+        log::debug!(
+            "macOS 屏读目标复核失败（pid={pid}：读前 {before:?} / 读后 {after:?}）→ 丢弃结果"
+        );
         return None;
     }
     Some(lines)
@@ -642,22 +748,6 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 panic_on_call: false,
             }
-        }
-
-        fn exit(code: i32) -> Self {
-            Self::from_outcomes(vec![FakeOutcome::Exit {
-                code,
-                stdout: String::new(),
-                stderr: String::new(),
-            }])
-        }
-
-        fn exit_ok(stdout: &str) -> Self {
-            Self::from_outcomes(vec![FakeOutcome::Exit {
-                code: 0,
-                stdout: stdout.to_string(),
-                stderr: String::new(),
-            }])
         }
 
         fn err(message: &str) -> Self {
@@ -892,6 +982,23 @@ mod tests {
     }
 
     #[test]
+    fn applescript_scripts_use_indexed_refs_for_contents() {
+        // `contents` 是 AppleScript 的「对象自身」运算符：`repeat with t in …`
+        // 的循环变量是引用，`contents of t` 返回对象描述而非屏幕文本（实机
+        // 取证：22 字节 tab 描述 vs 下标引用 1724 字节真实屏幕文本）。必须用
+        // 下标对象引用 `contents of (tab i of w)` / `contents of (session j of …)`。
+        let iterm = iterm_screen_script("/dev/ttys003");
+        assert!(
+            iterm.contains("contents of (session j of (tab i of w))"),
+            "{iterm}"
+        );
+        assert!(!iterm.contains("contents of s"), "{iterm}");
+        let terminal = terminal_screen_script("/dev/ttys003");
+        assert!(terminal.contains("contents of (tab i of w)"), "{terminal}");
+        assert!(!terminal.contains("contents of t"), "{terminal}");
+    }
+
+    #[test]
     fn tty_validation_accepts_only_mac_pty_shapes() {
         assert_eq!(
             normalize_and_validate_tty("ttys003").as_deref(),
@@ -1086,6 +1193,41 @@ mod tests {
     }
 
     #[test]
+    fn tmux_list_exit_1_with_non_server_stderr_is_none() {
+        // exit 1 **不一律**当无 tmux：stderr 不是「无 server / 连不上 / 无 client」
+        // 这类明确文案（如权限/参数错误）→ 通道失败 → None，不回落 AppleScript。
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "1\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: "permission denied (socket)".into(),
+            },
+        ]);
+        assert_eq!(
+            read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
+            None
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|(program, _)| program != "osascript"));
+    }
+
+    #[test]
     fn tmux_running_and_matching_pane_reads_capture_pane() {
         let runner = FakeRunner::from_outcomes(vec![
             FakeOutcome::Exit {
@@ -1125,21 +1267,29 @@ mod tests {
 
     #[test]
     fn pid_entry_uses_runner_ps_and_stops_on_bad_tty() {
-        let runner = FakeRunner::new(vec![Ok("??".into())]);
+        let runner = FakeRunner::new(vec![Ok("??\n".into())]);
         assert_eq!(read_screen_lines_for_pid_with_runner(&runner, 4242), None);
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 1, "无效 tty 不得继续任何宿主探测");
         assert_eq!(calls[0].0, "ps");
         assert_eq!(
             calls[0].1,
-            vec!["-p".to_string(), "4242".into(), "-o".into(), "tty=".into()]
+            vec![
+                "-p".to_string(),
+                "4242".into(),
+                "-o".into(),
+                "tty=".into(),
+                "-o".into(),
+                "lstart=".into()
+            ]
         );
     }
 
     #[test]
-    fn pid_entry_rechecks_same_tty_before_accepting_screen() {
+    fn pid_entry_rechecks_same_tty_and_start_before_accepting_screen() {
+        let start = "Fri Dec  5 09:57:06 2026";
         let runner = FakeRunner::from_outcomes(vec![
-            FakeOutcome::Success("ttys003 \n".into()),
+            FakeOutcome::Success(format!("ttys003 {start}\n")),
             FakeOutcome::Exit {
                 code: 1,
                 stdout: String::new(),
@@ -1156,7 +1306,7 @@ mod tests {
                 stderr: String::new(),
             },
             FakeOutcome::Success("screen line".into()),
-            FakeOutcome::Success("ttys003 \n".into()),
+            FakeOutcome::Success(format!("ttys003 {start}\n")),
         ]);
         assert_eq!(
             read_screen_lines_for_pid_with_runner(&runner, 4242),
@@ -1165,56 +1315,48 @@ mod tests {
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[0].0, "ps");
-        assert_eq!(calls[5].0, "ps", "接受前必须再复核一次 tty");
+        assert_eq!(calls[5].0, "ps", "接受前必须再复核一次 tty 与启动时间");
     }
 
     #[test]
-    fn pid_entry_returns_none_when_target_disappears_or_tty_changes() {
+    fn pid_entry_returns_none_when_target_disappears_tty_changes_or_pid_reused() {
+        let start = "Fri Dec  5 09:57:06 2026";
+        let prefix = |last: FakeOutcome| -> FakeRunner {
+            FakeRunner::from_outcomes(vec![
+                FakeOutcome::Success(format!("ttys003 {start}\n")),
+                FakeOutcome::Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+                FakeOutcome::Exit {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+                FakeOutcome::Exit {
+                    code: 0,
+                    stdout: "2\n".into(),
+                    stderr: String::new(),
+                },
+                FakeOutcome::Success("screen line".into()),
+                last,
+            ])
+        };
+
         // 目标在屏读后退出：复核 ps 失败 → None。
-        let gone = FakeRunner::from_outcomes(vec![
-            FakeOutcome::Success("ttys003 \n".into()),
-            FakeOutcome::Exit {
-                code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Exit {
-                code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Exit {
-                code: 0,
-                stdout: "2\n".into(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Success("screen line".into()),
-            FakeOutcome::Failure("ps: no such process".into()),
-        ]);
+        let gone = prefix(FakeOutcome::Failure("ps: no such process".into()));
         assert_eq!(read_screen_lines_for_pid_with_runner(&gone, 4242), None);
 
         // 目标换了 tty：复核不一致 → None。
-        let changed = FakeRunner::from_outcomes(vec![
-            FakeOutcome::Success("ttys003 \n".into()),
-            FakeOutcome::Exit {
-                code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Exit {
-                code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Exit {
-                code: 0,
-                stdout: "2\n".into(),
-                stderr: String::new(),
-            },
-            FakeOutcome::Success("screen line".into()),
-            FakeOutcome::Success("ttys004 \n".into()),
-        ]);
+        let changed = prefix(FakeOutcome::Success(format!("ttys004 {start}\n")));
         assert_eq!(read_screen_lines_for_pid_with_runner(&changed, 4242), None);
+
+        // PID 复用：tty 相同但启动时间不同 → 不是同一进程 → None。
+        let reused = prefix(FakeOutcome::Success(
+            "ttys003 Sat Dec  6 10:00:00 2026\n".into(),
+        ));
+        assert_eq!(read_screen_lines_for_pid_with_runner(&reused, 4242), None);
     }
 
     #[test]
@@ -1290,9 +1432,46 @@ mod tests {
     }
 
     #[test]
+    fn channel_output_limit_collapses_to_none_in_orchestration() {
+        // 执行器 OutputLimit = 通道级失败：生产编排必须 None，绝不把半截屏当成功。
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Exit {
+                code: 0,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+            },
+            FakeOutcome::Failure(
+                "COMMAND_OUTPUT_LIMIT: osascript: 累计输出超过 262144 字节，已终止".into(),
+            ),
+        ]);
+        assert_eq!(
+            read_screen_lines_for_tty_with_runner(&runner, "/dev/ttys003"),
+            None
+        );
+    }
+
+    #[test]
+    fn read_available_propagates_read_errors_for_stderr() {
+        // stderr 读取错误必须传播（不得 unwrap_or_default 吞掉）。
+        let mut buf = Vec::new();
+        let err = read_available(-1, &mut buf, "test", "STDERR").unwrap_err();
+        assert!(err.contains("COMMAND_STDERR_READ_FAIL"), "{err}");
+    }
+
+    #[test]
     fn system_runner_kills_child_when_output_exceeds_bound_while_running() {
         let _lock = system_runner_test_lock();
-        // `yes` 无限输出：读取端到 256 KiB+1 即置超限标志 → 主线程在运行中 kill。
+        // `yes` 无限输出：累计字节超上限时主线程在运行中立即 kill（不等退出）。
         let marker = unique_marker("output-limit");
         let start = Instant::now();
         let err = SystemRunner

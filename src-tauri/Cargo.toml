@@ -106,6 +106,8 @@ axum = "0.8"
 rust-embed = { version = "8", features = ["include-exclude"] }
 # 配对码 / deviceId 生成
 rand = "0.10"
+# Task 9 B3：macOS 屏读执行器的单线程非阻塞读（fcntl O_NONBLOCK）+ wait 回收
+libc = "0.2"
 # M3 Task 6（SSE 端点）：BroadcastStream 把 watcher 的 broadcast::Receiver 适配成
 # Stream（sync feature 即含此包装器）；futures 提供 stream::once / StreamExt::chain
 # 组合首帧快照与增量流

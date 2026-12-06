@@ -5509,6 +5509,38 @@ mod tests {
         assert!(!macos_esc_interrupt_verified("claude"));
     }
 
+    /// **Task 9 B3 复审 round 3**：即使请求**显式** `interrupt_confirmed=true`，
+    /// macOS 白名单为空时也不得按 Esc——白名单是独立于「前端已确认打断」的闸
+    /// （不能拿旧的「未确认打断」分支冒充本用例）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn running_claude_on_macos_with_confirmed_interrupt_still_holds_without_esc() {
+        set_macos_esc_verified_for_test(None);
+        let inj = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-macos-confirmed", SessionStatus::Processing, 4267)],
+            inj.clone(),
+        );
+        st.screen_probe = std::sync::Arc::new(|_, _| Some(vec!["  esc to interrupt".to_string()]));
+        let id = st
+            .store
+            .with(|c| enq(c, "s-macos-confirmed", "确认打断也不得按 Esc"));
+        let item = st
+            .store
+            .with(|c| inject_queue::get_conn(c, id))
+            .expect("行必须可取");
+        assert_eq!(
+            flush_given_if_visible_confirmed(&st, &item, true, true),
+            FlushOutcome::Held(HELD_REASON_STOP_UNVERIFIABLE.to_string()),
+            "显式确认打断也不得绕过 macOS Esc 白名单"
+        );
+        assert!(
+            inj.ops().is_empty(),
+            "白名单未开即使确认打断也必须零按键（实际 {:?}）",
+            inj.ops()
+        );
+    }
+
     /// **F03 repair③：后端 running 但请求未确认打断 → 零按键 Held**
     /// （覆盖详情页状态漂移：前端以为 idle、后端已运行，不得偷偷打断）。
     #[test]
