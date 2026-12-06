@@ -82,7 +82,7 @@ jobs:
         shell: bash
         # app bundle 必须与 dmg 一起构建：macOS updater 产物（*.app.tar.gz + .sig）
         # 由 app bundle 派生，只打 dmg 不会生成（v0.1.0/v0.2.0 均因此缺 darwin 平台）
-        run: pnpm tauri build --bundles app,dmg --target universal-apple-darwin
+        run: pnpm tauri build --bundles app,dmg --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
       - name: Verify macOS hook helper
         if: runner.os == 'macOS'
@@ -117,7 +117,7 @@ jobs:
         shell: pwsh
         # --features marker-helper：tuvis-marker helper 仅 Windows 发布构建打包
         # （macOS universal 只对主二进制 lipo，额外 bin 会令打包失败，见 Cargo.toml 注释）
-        run: pnpm tauri build --bundles nsis --features marker-helper
+        run: pnpm tauri build --bundles nsis --features marker-helper --config src-tauri/tauri.release.conf.json
 
       - name: Prepare macOS Assets
         if: runner.os == 'macOS'

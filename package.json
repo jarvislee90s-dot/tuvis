@@ -16,7 +16,7 @@
     "release:version": "node scripts/release-version.mjs",
     "tauri": "tauri",
     "tauri:dev": "node scripts/dev-preflight.mjs && tauri dev --features hook-listener",
-    "tauri:build": "tauri build --bundles nsis --features marker-helper",
+    "tauri:build": "tauri build --bundles nsis --features marker-helper --config src-tauri/tauri.release.conf.json",
     "release": "bash scripts/release.sh",
     "release:macos": "bash scripts/release.sh",
     "format": "prettier --write \"src/**/*.{ts,tsx,css,json}\" \"tests/**/*.{ts,tsx}\" \"scripts/*.mjs\" \"scripts/zcode-bridge-probe/**/*.ts\"",

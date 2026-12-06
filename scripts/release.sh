@@ -13,29 +13,36 @@ cd "$PROJECT_DIR"
 # 获取版本号
 VERSION="${1:-$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")}"
 
+BUILD_CONFIG="src-tauri/tauri.release.conf.json"
 DMG_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/dmg/Tuvis_${VERSION}_aarch64.dmg"
 APP_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/macos/Tuvis.app"
 TAR_SRC="$PROJECT_DIR/src-tauri/target/release/bundle/macos/Tuvis.app.tar.gz"
 HELPER_BIN="$APP_SRC/Contents/MacOS/tuvis-hook-listener"
 
-# 顺序纪律（2026-12-06 复审 R9）：先出 app bundle 并校验 helper，再出 DMG。
-# 不允许先出 DMG 后检查——那样失败时会留下可被误发的 DMG。
-echo "🔨 Building app bundle v$VERSION..."
-pnpm tauri build --bundles app --features hook-listener
+# 失败/构建失败时清理**本次**产物：杜绝「旧包或未验包」留在 bundle 目录被误发
+cleanup_bundle_artifacts() {
+  rm -rf "$APP_SRC"
+  rm -f "$DMG_SRC" "${DMG_SRC}.sig" "$TAR_SRC" "${TAR_SRC}.sig"
+}
+trap cleanup_bundle_artifacts ERR
+
+# 一次构建出 app + DMG（2026-12-06 复审 R10）：断言用的 app 必须是**同一批**产物，
+# 不允许先 --bundles app 断言、再 --bundles dmg 重建。release overlay 只在正式
+# 打包时注入 externalBin（dev/裸 cargo 不要求 helper）。
+echo "🔨 Building app + DMG v$VERSION..."
+pnpm tauri build --bundles app,dmg --features hook-listener --config "$BUILD_CONFIG"
 
 # B2.2 发包阻断项：macOS 正式包必须随包分发 tuvis-hook-listener（Claude Hook
-# 直启 helper，保留 AskUserQuestion 富载荷）。缺失即删掉可能存在的旧 DMG 并非零
-# 退出——不许静默出包。
+# 直启 helper，保留 AskUserQuestion 富载荷）。缺失即清理本次产物并非零退出。
 if [ ! -x "$HELPER_BIN" ]; then
   echo "❌ package blocked: $HELPER_BIN missing or not executable" >&2
-  echo "   expected via src-tauri/tauri.conf.json bundle.externalBin + scripts/prepare-hook-helper.mjs" >&2
-  rm -f "$DMG_SRC"
+  echo "   expected via src-tauri/tauri.release.conf.json bundle.externalBin + scripts/prepare-hook-helper.mjs" >&2
+  cleanup_bundle_artifacts
   exit 1
 fi
 echo "✅ hook helper bundled: Contents/MacOS/tuvis-hook-listener"
-
-echo "🔨 Building DMG v$VERSION..."
-pnpm tauri build --bundles dmg --features hook-listener
+# 构建与断言均已通过：后续复制/说明生成失败不应再删掉已验证产物
+trap - ERR
 
 RELEASE_DIR="$PROJECT_DIR/release"
 mkdir -p "$RELEASE_DIR"

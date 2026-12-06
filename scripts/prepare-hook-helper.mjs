@@ -7,28 +7,27 @@
 // macOS 正式包必须随包分发 `tuvis-hook-listener`（Claude Hook 直启 helper，
 // 完整保留 AskUserQuestion 的 tool_name / tool_input 富载荷）。该 helper 是
 // Cargo `[[bin]]`，挂在 `required-features = ["hook-listener"]` 门上，默认构建
-// 不产出；而 Tauri 的 `bundle.externalBin` 要求构建前就存在按目标三元组命名的
-// 成品：`<tauri.conf 同目录>/target/release/tuvis-hook-listener-<triple>[.exe]`。
+// 不产出；而 release 配置 overlay（`src-tauri/tauri.release.conf.json`）声明的
+// `bundle.externalBin` 要求构建前就存在按目标三元组命名的成品：
+// `<tauri.conf 同目录>/target/release/tuvis-hook-listener-<triple>[.exe]`。
 //
 // 本脚本在 `beforeBuildCommand` 中运行：
 //   ① 解析目标三元组（Tauri 注入的 TAURI_ENV_TARGET_TRIPLE，缺省取 rustc host）；
 //   ② `cargo build --release --bin tuvis-hook-listener --features hook-listener
-//      --target <triple>`（cwd = src-tauri）；
-//   ③ 从**实际 cargo 输出目录**取件（尊重 CARGO_TARGET_DIR），复制为
+//      --target <triple> --message-format=json-render-diagnostics`（cwd = src-tauri）；
+//   ③ 从 cargo 的 compiler-artifact 消息里读**本次构建产出的**可执行文件绝对路径
+//      （不猜 target 目录：CARGO_TARGET_DIR / build.target-dir / .cargo 配置全部
+//      由 cargo 自己决定，避免旧件或找不到），复制为
 //      `src-tauri/target/release/tuvis-hook-listener-<triple>[.exe]`（unix 补 0755）。
 //      `target/` 已 gitignore，不入库任何二进制。
 //
-// ## 三个容易踩的点
+// ## 两个容易踩的点
 // - **引导自举**：helper 与主程序同属一个 Cargo package，编译 helper 也会执行
-//   主程序的 build.rs，而 build.rs 会因 externalBin 目标文件尚不存在而报错。
-//   故本脚本内部的 cargo 命令把调用者现有 TAURI_CONFIG 中的
-//   `bundle.externalBin` 单独置空（保留其他补丁）后再传入；真实文件在 cargo
-//   成功后立即暂存。
-// - **CARGO_TARGET_DIR**：打包/构建可能把 cargo 产物放到自定义目录；取件必须
-//   从实际输出根（`$CARGO_TARGET_DIR` 或 `src-tauri/target`）下的
-//   `<triple>/release/` 读取，不能写死 `src-tauri/target`（否则会拿到旧件或
-//   找不到）。externalBin 的暂存目标仍固定为 `src-tauri/target/release/`——
-//   那是 tauri.conf.json 里声明的路径，与 cargo 输出目录无关。
+//   主程序的 build.rs；若调用方 TAURI_CONFIG 里带 release overlay 的
+//   `bundle.externalBin`，build.rs 会因目标文件尚不存在而报错。故本脚本在自举
+//   cargo 时把现有 TAURI_CONFIG 解析后**只把 `bundle.externalBin` 置空**（保留其他
+//   补丁）再传入；真实文件在 cargo 成功后立即暂存。未设置 TAURI_CONFIG 时补一个
+//   仅含该空字段的 JSON；**设置为空字符串/空白或非法 JSON 时明确非零退出**。
 // - **macOS universal 包**：Tauri 以 `universal-apple-darwin` 为目标时，per-arch
 //   cargo 构建（build.rs）各需 `-aarch64-apple-darwin` / `-x86_64-apple-darwin`
 //   文件，最终打包又需要 lipo 合成的 `-universal-apple-darwin`。三者都产出，
@@ -42,18 +41,7 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 const TAURI_DIR = path.join(ROOT, "src-tauri");
 const BIN_NAME = "tuvis-hook-listener";
 const UNIVERSAL = "universal-apple-darwin";
-
-/**
- * cargo 实际输出根：CARGO_TARGET_DIR（相对路径按 cargo cwd=src-tauri 解析）优先，
- * 否则 src-tauri/target
- */
-function targetRoot() {
-  const configured = process.env.CARGO_TARGET_DIR?.trim();
-  return configured ? path.resolve(TAURI_DIR, configured) : path.join(TAURI_DIR, "target");
-}
-
-const TARGET_ROOT = targetRoot();
-/** externalBin 消费路径（tauri.conf.json 声明的 `target/release/...`，固定 src-tauri 下） */
+/** externalBin 消费路径（tauri.release.conf.json 声明的 `target/release/...`） */
 const STAGE_DIR = path.join(TAURI_DIR, "target", "release");
 
 const say = (msg) => console.log(`[prepare-hook-helper] ${msg}`);
@@ -77,24 +65,18 @@ function hostTriple() {
 
 const tripleSuffix = (triple) => (triple.includes("windows") ? ".exe" : "");
 
-/** cargo --target <triple> 的产物路径（实际输出根下） */
-function artifactPath(triple) {
-  return path.join(TARGET_ROOT, triple, "release", `${BIN_NAME}${tripleSuffix(triple)}`);
-}
-
-/** 供 Tauri externalBin 消费的暂存路径（按 triple 命名） */
-function stagedPath(triple) {
-  return path.join(STAGE_DIR, `${BIN_NAME}-${triple}${tripleSuffix(triple)}`);
-}
-
 /**
  * 自举用环境：保留调用者 TAURI_CONFIG 的其他补丁，仅把 bundle.externalBin 置空。
- * TAURI_CONFIG 无法解析为 JSON 对象时明确报错退出（不静默覆盖用户配置）。
+ * - 未设置 → 补一个仅含空 externalBin 的 JSON；
+ * - 设置为空/空白字符串、非法 JSON、或 bundle 不是对象 → 明确报错退出（不静默覆盖）。
  */
 function bootstrapEnv() {
   const current = process.env.TAURI_CONFIG;
-  if (current === undefined || current.trim() === "") {
+  if (current === undefined) {
     return { ...process.env, TAURI_CONFIG: JSON.stringify({ bundle: { externalBin: [] } }) };
+  }
+  if (current.trim() === "") {
+    fail("现有 TAURI_CONFIG 为空字符串；请 unset 该变量或提供合法 JSON");
   }
   let parsed;
   try {
@@ -116,7 +98,38 @@ function bootstrapEnv() {
   return { ...process.env, TAURI_CONFIG: JSON.stringify(parsed) };
 }
 
-/** 编译单个 triple 的 helper 并返回 per-target 产物路径 */
+/**
+ * 从 cargo `--message-format=json-render-diagnostics` 的 stdout 提取本 bin 产物路径。
+ * 只认 `reason=compiler-artifact` 且 `target.name=BIN_NAME` 的 `executable` 绝对路径；
+ * 找不到即失败（不猜 target 目录，避免旧件）。
+ */
+function artifactFromCargoJson(stdout) {
+  let executable = null;
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let message;
+    try {
+      message = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const target = message.target;
+    if (
+      message.reason === "compiler-artifact" &&
+      target &&
+      target.name === BIN_NAME &&
+      Array.isArray(target.kind) &&
+      target.kind.includes("bin") &&
+      typeof message.executable === "string"
+    ) {
+      executable = message.executable;
+    }
+  }
+  return executable;
+}
+
+/** 编译单个 triple 的 helper，返回 cargo 报出的本次可执行文件路径 */
 function buildHelper(triple) {
   const args = [
     "build",
@@ -127,12 +140,16 @@ function buildHelper(triple) {
     "hook-listener",
     "--target",
     triple,
+    "--message-format=json-render-diagnostics",
   ];
   const cmd = `cargo ${args.join(" ")}`;
-  say(`构建：${cmd}（cwd=src-tauri，target-root=${path.relative(ROOT, TARGET_ROOT)}）`);
+  say(`构建：${cmd}（cwd=src-tauri）`);
   const result = spawnSync("cargo", args, {
     cwd: TAURI_DIR,
-    stdio: "inherit",
+    // stderr 继承（Compiling/诊断照常可见），stdout 收 JSON 消息用于取件
+    stdio: ["ignore", "pipe", "inherit"],
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     env: bootstrapEnv(),
   });
   if (result.error) {
@@ -141,22 +158,22 @@ function buildHelper(triple) {
   if (result.status !== 0) {
     fail(`${cmd} 失败（exit ${result.status}）`);
   }
-  const bin = artifactPath(triple);
-  if (!existsSync(bin)) {
-    fail(`构建成功但产物缺失：${bin}`);
+  const executable = artifactFromCargoJson(result.stdout ?? "");
+  if (!executable || !existsSync(executable)) {
+    fail(`${cmd} 未在 cargo 消息中报告 ${BIN_NAME} 可执行文件（或文件不存在）`);
   }
-  return bin;
+  return executable;
 }
 
-/** 把产物复制为 externalBin 期望的 triple 命名文件（unix 补可执行位） */
+/** 把 cargo 报告的产物复制为 externalBin 期望的 triple 命名文件（unix 补可执行位） */
 function stageHelper(src, triple) {
   mkdirSync(STAGE_DIR, { recursive: true });
-  const dest = stagedPath(triple);
+  const dest = path.join(STAGE_DIR, `${BIN_NAME}-${triple}${tripleSuffix(triple)}`);
   copyFileSync(src, dest);
   if (!triple.includes("windows")) {
     chmodSync(dest, 0o755);
   }
-  say(`暂存：${path.relative(ROOT, dest)}`);
+  say(`暂存：${path.relative(ROOT, dest)}（源：${src}）`);
   return dest;
 }
 
@@ -165,7 +182,7 @@ function lipoUniversal(staged) {
   if (process.platform !== "darwin") {
     fail("universal-apple-darwin 目标只能在 macOS 上构建");
   }
-  const dest = stagedPath(UNIVERSAL);
+  const dest = path.join(STAGE_DIR, `${BIN_NAME}-${UNIVERSAL}`);
   const result = spawnSync("lipo", ["-create", ...staged, "-output", dest], {
     stdio: "inherit",
   });
