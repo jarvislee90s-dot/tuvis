@@ -14,6 +14,7 @@ use axum::{
 };
 use futures::stream::{Stream, StreamExt as _};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -5974,20 +5975,12 @@ pub async fn session_question(
                                     }
                                 ),
                                 None => {
-                                    let head = lines
-                                        .iter()
-                                        .find(|l| !l.trim().is_empty())
-                                        .map(|l| l.chars().take(40).collect::<String>())
-                                        .unwrap_or_default();
-                                    let tail = lines
-                                        .iter()
-                                        .rev()
-                                        .find(|l| !l.trim().is_empty())
-                                        .map(|l| l.chars().take(40).collect::<String>())
-                                        .unwrap_or_default();
+                                    // 屏幕原文（含用户终端全部可见内容）不得进日志：
+                                    // 只报行数/非空行数 + 内容哈希（不可逆摘要）。
+                                    let (non_empty, hash) = screen_fingerprint(&lines);
                                     log::info!(
-                                        "[question-screen] GET pid={pid} rows={} → 解析失败\
-                                         （多选锚/单选结构判据均未命中）head={head:?} tail={tail:?}",
+                                        "[question-screen] GET pid={pid} rows={} nonEmpty={non_empty} \
+                                         screen_sha256={hash} → 解析失败（多选锚/单选结构判据均未命中）",
                                         lines.len()
                                     );
                                 }
@@ -8678,24 +8671,37 @@ where
     }
 }
 
-/// **屏面摘要**（回执 `error` 字段用；证据自带失败——闸门 2）：取最后若干非空行
-/// 拼接截断，让用户在手机上直接看到「兔维斯 眼里的屏」，无需来回截图。
-fn screen_digest(lines: &[String]) -> String {
-    let tail: Vec<&str> = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .rev()
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let mut s = tail.join(" ⏎ ");
-    if s.chars().count() > 240 {
-        s = s.chars().take(240).collect::<String>() + "…";
+/// **屏面指纹**（日志/回执共用，无原文）：返回 `(非空行数, sha256 前 16 hex)`。
+/// 屏幕原文（尤其 macOS 屏读经 `contents of` 拿到的是整个终端标签页的可见文本，
+/// 可能含用户命令与输出）**不得**进入日志或配对端回执；只允许行数/长度/哈希这类
+/// 不可逆摘要。哈希对 `trim_end` 后的逐行内容加换行做 SHA-256，稳定可对比。
+fn screen_fingerprint(lines: &[String]) -> (usize, String) {
+    let mut hasher = Sha256::new();
+    let mut non_empty = 0usize;
+    for line in lines {
+        let trimmed = line.trim_end();
+        if !trimmed.trim().is_empty() {
+            non_empty += 1;
+        }
+        hasher.update(trimmed.as_bytes());
+        hasher.update(b"\n");
     }
-    s
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (non_empty, hash)
+}
+
+/// **屏面摘要**（回执 `error` 字段用；证据自带失败——闸门 2）：只报**行数 +
+/// 内容哈希**，绝不携带屏幕原文——回执会经配对端（手机）展示，原文只允许留在
+/// 本机终端。结构化屏面快照（成功回执的 `screen` 字段，挂载/交互后纠偏契约）
+/// 是另一条契约，不受本函数影响。
+fn screen_digest(lines: &[String]) -> String {
+    let (non_empty, hash) = screen_fingerprint(lines);
+    format!("rows={} nonEmpty={non_empty} sha256={hash}", lines.len())
 }
 
 /// **Review 屏轮询**：窗内等到**该屏形态可行动**（`inject::question::probe_review_screen`
@@ -15024,11 +15030,11 @@ mod tests {
                 QUESTION_STAGE_ADVANCE,
             ),
             (
-                "切题前屏读正常但无可行动形态（无推进行、非题屏、非 Review）——已中止，未发任何键；请人工核对终端。屏面摘要：题屏 ⏎ 摘要",
+                "切题前屏读正常但无可行动形态（无推进行、非题屏、非 Review）——已中止，未发任何键；请人工核对终端。屏面摘要：rows=2 nonEmpty=2 sha256=0123456789abcdef",
                 QUESTION_STAGE_ADVANCE,
             ),
             (
-                "屏读正常但解析不出问答选项块（屏面形态与已知题屏不符）——已中止，未发任何键；请人工核对终端。屏面摘要：题屏 ⏎ 摘要",
+                "屏读正常但解析不出问答选项块（屏面形态与已知题屏不符）——已中止，未发任何键；请人工核对终端。屏面摘要：rows=2 nonEmpty=2 sha256=0123456789abcdef",
                 QUESTION_STAGE_TOGGLE,
             ),
             (
@@ -15119,6 +15125,36 @@ mod tests {
                 "中止文案段名反推：{msg:?} 应归 {want} 段"
             );
         }
+    }
+
+    /// **屏面摘要无原文回归锁**（Task 9 复审 Important 3）：失败回执经配对端展示，
+    /// 屏幕原文（macOS `contents of` 是整个标签页可见文本，含用户命令/输出）绝不
+    /// 得外发。摘要只允许行数/非空行数/哈希；同一屏稳定同摘要，改一个字即变。
+    #[test]
+    fn screen_digest_carries_no_raw_screen_text() {
+        let lines = vec![
+            "secret command output".to_string(),
+            String::new(),
+            "second user line".to_string(),
+        ];
+        let digest = screen_digest(&lines);
+        assert!(
+            digest.starts_with("rows=3 nonEmpty=2 sha256="),
+            "摘要形态 = rows/nonEmpty/sha256：{digest}"
+        );
+        assert!(!digest.contains("secret"), "不得外发屏幕原文：{digest}");
+        assert!(!digest.contains("second"), "不得外发屏幕原文：{digest}");
+        assert_eq!(digest, screen_digest(&lines), "同一屏摘要必须稳定");
+        assert_ne!(
+            digest,
+            screen_digest(&["secret command output".to_string()]),
+            "屏面变化必须改变摘要"
+        );
+        // 指纹本身同样只返回行数与哈希，不返回任何原文片段。
+        let (non_empty, hash) = screen_fingerprint(&lines);
+        assert_eq!(non_empty, 2);
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
 
