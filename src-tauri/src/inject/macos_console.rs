@@ -1182,9 +1182,7 @@ mod tests {
             "execution error: iTerm2 got an error: can't get sessions (-1728)",
             "execution error: iTerm2 got an error: can't get contents (-1700)",
         ] {
-            let runner = FakeRunner::new(vec![Err(format!(
-                "COMMAND_NONZERO: osascript: {error}"
-            ))]);
+            let runner = FakeRunner::new(vec![Err(format!("COMMAND_NONZERO: osascript: {error}"))]);
             assert_eq!(read_screen_with_runner(&runner, "/dev/ttys003", &[]), None);
             let calls = runner.calls.borrow();
             assert_eq!(calls.len(), 1, "Fatal 后不得再试 Terminal.app（{error}）");
