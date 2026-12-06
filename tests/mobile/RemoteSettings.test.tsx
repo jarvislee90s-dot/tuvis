@@ -10,6 +10,8 @@
 // - 「远程端皮肤」（UI-1 起）是网页唯一编辑入口：四组控件写本页用户层，
 //   来源如实表达（使用主机下发 / 使用最近收到的设置 / 使用默认皮肤），断连不冒充已同步；
 // - 设置字号与详情页快捷字号共用同一偏好。
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -223,6 +225,35 @@ describe("A5 轨道开关与扁平选项", () => {
     fireEvent.click(screen.getByTestId("attachment-pref-toggle"));
     expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-checked")).toBe("false");
     expect(screen.getByTestId("attachment-pref-toggle").getAttribute("aria-pressed")).toBeNull();
+  });
+
+  it("轨道尺寸钉在 track 上且 flex:none；按钮粗指针命中 ≥44px 但不撑大轨道", () => {
+    const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
+
+    const switchRule = /(?:^|\n)\.ui-switch\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(switchRule).toMatch(/width:\s*2\.25rem/);
+    expect(switchRule).toMatch(/height:\s*1\.5rem/);
+
+    const trackRule = /\.ui-switch-track\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(trackRule).toMatch(/width:\s*2\.25rem/);
+    expect(trackRule).toMatch(/height:\s*1\.5rem/);
+    expect(trackRule).toMatch(/flex:\s*none/);
+    expect(trackRule).toMatch(/padding:\s*0?\.1875rem/);
+    // 禁止回到 100% 宽高：粗指针按钮撑到 44px 时轨道不应跟着变成 44×44。
+    expect(trackRule).not.toMatch(/width:\s*100%/);
+    expect(trackRule).not.toMatch(/height:\s*100%/);
+
+    const checkedTrackRule =
+      /\.ui-switch\[aria-checked="true"\]\s*\.ui-switch-track\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(checkedTrackRule).toMatch(/justify-content:\s*flex-end/);
+
+    const coarseBlocks = [...css.matchAll(/@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/g)]
+      .map((match) => match[1])
+      .filter((block) => block.includes(".ui-switch"));
+    expect(coarseBlocks.length).toBeGreaterThan(0);
+    const switchCoarseRule = /\.ui-switch\s*\{([^}]*)\}/.exec(coarseBlocks[0])?.[1] ?? "";
+    expect(switchCoarseRule).toMatch(/min-width:\s*44px/);
+    expect(switchCoarseRule).toMatch(/min-height:\s*44px/);
   });
 
   it("ChoiceGroup 改挂扁平 .ui-choice-flat，不再使用带立体底线的 .ui-tab", () => {

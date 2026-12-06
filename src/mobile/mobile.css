@@ -626,9 +626,10 @@ html[data-radius="22"] {
 
 /* A5（2026-12-06 设计 §1.3）：设置页专用轨道开关（Toggle Switch）。
  * 按钮本身是命中外壳（透明底、无边框，rem 尺寸随界面倍率缩放）；轨道与
- * 圆球是内部 aria-hidden 装饰层。36×24 轨道（2.25rem × 1.5rem）+ 16px 圆球
- * （1rem），关闭态 --control-fill/--mut，开启态 --accent/--accent-ink。
- * 独立类，不改 .ui-button/.ui-tab，避免误伤其他控件。 */
+ * 圆球是内部 aria-hidden 装饰层。轨道尺寸钉在 track 自身上（2.25rem ×
+ * 1.5rem，flex: none），粗指针只放大按钮命中容器、不撑大轨道；关闭态
+ * --control-fill/--mut，开启态 --accent/--accent-ink。独立类，不改
+ * .ui-button/.ui-tab，避免误伤其他控件。 */
 .ui-switch {
   display: inline-flex;
   flex: none;
@@ -647,9 +648,10 @@ html[data-radius="22"] {
 }
 .ui-switch-track {
   display: flex;
+  flex: none;
   align-items: center;
-  width: 100%;
-  height: 100%;
+  width: 2.25rem;
+  height: 1.5rem;
   padding: 0.1875rem;
   border: 1px solid var(--stroke);
   border-radius: 99px;
