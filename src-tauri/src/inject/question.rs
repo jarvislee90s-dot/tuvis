@@ -5905,6 +5905,7 @@ pub fn multi_question_submit_supported(tool: &str) -> Result<(), ActionRefusal> 
 }
 
 /// 带屏读核验的串行批量作答内核；调用方负责会话互斥及终端适配。
+#[allow(dead_code)] // 待批量提交端点接线后移除。
 pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     tool: &str,
     request: &BatchSubmitRequest,
