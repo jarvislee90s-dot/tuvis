@@ -2251,7 +2251,9 @@ export default function Board({
       <header className="flex items-center gap-1.5 pt-3 pb-2">
         <img src={logoLight} alt="" className="h-7 w-7 shrink-0 rounded-lg dark:hidden" />
         <img src={logoDark} alt="" className="hidden h-7 w-7 shrink-0 rounded-lg dark:block" />
-        <span className="shrink-0 text-lg font-bold">Tuvis</span>
+        {/* A2 复审：极端窄宽 + 粗指针下按钮组占 5×44px；品牌标题可收缩截断，
+            确保先截标题、绝不裁按钮。文字保留（仅在空间不足时省略号）。 */}
+        <span className="min-w-0 truncate text-lg font-bold">Tuvis</span>
         {!compactHeader && host && (
           <>
             <span className="hidden shrink-0 font-mono text-xs text-[var(--mut)] min-[560px]:inline">

@@ -3787,6 +3787,49 @@ describe("C11 Board 窄屏单一顶栏", () => {
   });
 });
 
+describe("Board 顶栏粗指针命中区规范（A2）", () => {
+  /** 取包含指定选择器的 `@media (pointer: coarse)` 块（花括号配对，避免被内层规则截断）。 */
+  function coarsePointerBlockContaining(css: string, selector: string): string {
+    let from = 0;
+    while (from < css.length) {
+      const start = css.indexOf("@media (pointer: coarse)", from);
+      if (start < 0) return "";
+      const open = css.indexOf("{", start);
+      let depth = 0;
+      let end = css.length;
+      for (let i = open; i < css.length; i += 1) {
+        if (css[i] === "{") depth += 1;
+        else if (css[i] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      const block = css.slice(start, end);
+      if (block.includes(selector)) return block;
+      from = end;
+    }
+    return "";
+  }
+
+  it("命中槽位用绝对 44px，不随根字号缩放回 rem", () => {
+    // A2 复审锁定：90/100/125% 界面倍率下命中区都必须是独立 44px 槽位。
+    // rem 会随根字号缩小（90% 时 2.75rem 仅 39.6px），与固定 44px 的 ::after
+    // 产生横向重叠、截走邻钮触点；因此这里禁止命中槽宽度再写 rem。
+    const css = readFileSync(resolve(__dirname, "../../src/mobile/mobile.css"), "utf8");
+    const block = coarsePointerBlockContaining(css, ".board-header-btn");
+    expect(block).not.toBe("");
+    expect(block).toMatch(/\.board-header-btn\s*\{[^}]*min-width:\s*44px/);
+    expect(block).toMatch(
+      /\.board-header-btn::after\s*\{[^}]*width:\s*max\(\s*44px\s*,\s*100%\s*\)/
+    );
+    expect(block).toMatch(/\.board-header-btn::after\s*\{[^}]*height:\s*44px/);
+    expect(block).not.toContain("2.75rem");
+  });
+});
+
 describe("Board accent-only 外观更新", () => {
   it("只更新 UiConfig.accent 就刷新既有卡片，不重挂 Board", async () => {
     resetUiConfigForTests();

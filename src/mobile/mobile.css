@@ -461,11 +461,12 @@ html[data-radius="22"] {
   padding-inline: 0.375rem;
 }
 @media (pointer: coarse) {
-  /* 每个按钮横向自己占满 44px 槽位（视觉高度仍 1.75rem，不加高）；命中区只在
-   * 纵向外扩到 44px、横向不超出按钮自身宽度（`--wide` 随文字宽度增长），
-   * 因此相邻按钮的命中盒不重叠，不会截走邻钮可见区内的触点。 */
+  /* 每个按钮横向自己占满绝对 44px 槽位（不随根字号缩放，视觉高度仍 1.75rem，
+   * 不加高）；命中区只在纵向外扩到 44px、横向不超出按钮自身宽度（`--wide`
+   * 随文字宽度增长），因此 90/100/125% 界面倍率下相邻命中盒都不重叠，也不会
+   * 截走邻钮可见区内的触点。 */
   .board-header-btn {
-    min-width: 2.75rem;
+    min-width: 44px;
   }
   .board-header-btn::after {
     content: "";
@@ -473,7 +474,7 @@ html[data-radius="22"] {
     top: 50%;
     left: 50%;
     width: max(44px, 100%);
-    height: max(44px, 2.75rem);
+    height: 44px;
     transform: translate(-50%, -50%);
   }
 }
