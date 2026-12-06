@@ -116,21 +116,44 @@ function layoutLabel(layout: WorkspaceLayout): string {
   return i18n.t(LAYOUT_LABEL_KEYS[layout]);
 }
 
-/** 布局菜单右侧缩略图：严格按生产页的甲（左）→乙→丙（右）顺序绘制。 */
+/** 布局菜单右侧缩略图（A1 方案 B，2026-12-06）：严格按生产页的甲（左）→乙→丙（右）
+ *  顺序绘制。甲 = 靛蓝轻色相 + 3 条卡片横条；乙 = 青绿轻色相 + 2 条左右错开气泡；
+ *  丙 = 琥珀轻色相 + 1 条标题横杠 + 2 条正文行。轻色相与微结构见 mobile.css 的
+ *  `.layout-thumb*`（昼夜双态）；`aria-hidden` 与 data-testid / data-panes /
+ *  data-pane 是既有测试钩子，不得改动。 */
 function LayoutThumbnail({ layout, board = false }: { layout: WorkspaceLayout; board?: boolean }) {
   return (
     <span
       aria-hidden="true"
       data-testid={`${board ? "board-" : ""}layout-thumbnail-${layout}`}
       data-panes={[...layout].join(",")}
-      className="flex h-6 w-11 shrink-0 gap-0.5 rounded border border-[var(--control-edge)] bg-[var(--pg)] p-0.5"
+      className="layout-thumbnail flex h-6 w-11 shrink-0 gap-0.5 rounded border border-[var(--control-edge)] bg-[var(--pg)] p-0.5"
     >
       {[...layout].map((pane) => (
         <span
           key={pane}
           data-pane={pane}
-          className="min-w-0 flex-1 rounded-[2px] bg-[var(--accent)] opacity-70"
-        />
+          className={`layout-thumb-pane layout-thumb-pane--${pane}`}
+        >
+          {pane === "a" ? (
+            <>
+              <span className="layout-thumb-card" />
+              <span className="layout-thumb-card" />
+              <span className="layout-thumb-card" />
+            </>
+          ) : pane === "b" ? (
+            <>
+              <span className="layout-thumb-bubble" />
+              <span className="layout-thumb-bubble layout-thumb-bubble--right" />
+            </>
+          ) : (
+            <>
+              <span className="layout-thumb-heading" />
+              <span className="layout-thumb-line" />
+              <span className="layout-thumb-line" />
+            </>
+          )}
+        </span>
       ))}
     </span>
   );

@@ -2276,7 +2276,7 @@ export default function Board({
             type="button"
             data-testid="create-open"
             onClick={() => setCreateOpen(true)}
-            className="ui-button h-8 w-8 shrink-0 p-0"
+            className="board-header-btn"
             aria-label={i18n.t("mobile.board.createAria")}
             title={i18n.t("mobile.board.createAria")}
           >
@@ -2286,7 +2286,7 @@ export default function Board({
             type="button"
             data-testid="history-open"
             onClick={onOpenHistory}
-            className="ui-button h-8 w-8 shrink-0 p-0"
+            className="board-header-btn"
             aria-label={i18n.t("mobile.board.historyAria")}
             title={i18n.t("mobile.board.historyAria")}
           >
@@ -2301,7 +2301,7 @@ export default function Board({
               onClick={onOpenLayout}
               aria-label={i18n.t("mobile.workspace.layoutAria")}
               title={i18n.t("mobile.workspace.layoutAria")}
-              className="ui-button h-8 w-8 shrink-0 p-0"
+              className="board-header-btn"
             >
               <PanelLeft size={15} aria-hidden="true" />
             </button>
@@ -2319,7 +2319,7 @@ export default function Board({
                 )}
                 aria-pressed={soundOn}
                 title={i18n.t(soundOn ? "mobile.board.soundOnTitle" : "mobile.board.soundOffTitle")}
-                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+                className="board-header-btn"
               >
                 {soundOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
               </button>
@@ -2332,7 +2332,7 @@ export default function Board({
                 aria-label={i18n.t(
                   theme === "dark" ? "mobile.board.themeToLight" : "mobile.board.themeToDark"
                 )}
-                className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+                className="board-header-btn"
               >
                 {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
               </button>
@@ -2345,7 +2345,7 @@ export default function Board({
             onClick={toggleLanguage}
             aria-label={langToggleLabel}
             title={langToggleLabel}
-            className="flex items-center gap-1 rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            className="board-header-btn board-header-btn--wide gap-1"
           >
             <Languages size={14} />
             <span
@@ -2367,7 +2367,7 @@ export default function Board({
             aria-label={i18n.t("mobile.remoteSettings.open")}
             title={i18n.t("mobile.remoteSettings.open")}
             onClick={(event) => onOpenSettings?.(event.currentTarget)}
-            className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-1.5 text-[var(--mut)]"
+            className="board-header-btn"
           >
             <Settings size={15} aria-hidden="true" />
           </button>

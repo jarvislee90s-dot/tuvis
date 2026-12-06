@@ -422,6 +422,139 @@ html[data-radius="22"] {
   border-color: var(--status-danger);
 }
 
+/* A2（2026-12-06 设计 §1.1）：看板顶栏右侧统一按钮规范。
+ * 视觉盒固定 1.75rem（标准根字号下 28px），与左侧 Tuvis 徽标同高；语言按钮经
+ * `--wide` 按文字横向加宽但高度不变。粗指针设备只在 ::after 透明伪元素上扩展
+ * 命中区到 max(44px, 2.75rem)，不改变视觉盒高、不撑破顶栏单行。 */
+.board-header-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 1.75rem;
+  min-width: 1.75rem;
+  padding: 0;
+  border: 1px solid var(--cb);
+  border-radius: 0.5rem;
+  background: var(--cbg);
+  color: var(--mut);
+  font-size: 0.75rem;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+}
+.board-header-btn:hover:not(:disabled) {
+  border-color: var(--control-edge);
+  color: var(--tx);
+}
+.board-header-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.board-header-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.board-header-btn--wide {
+  width: auto;
+  padding-inline: 0.375rem;
+}
+@media (pointer: coarse) {
+  /* 命中外扩不参与布局：::after 绝对定位居中，视觉盒仍为 1.75rem。 */
+  .board-header-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(44px, 2.75rem);
+    height: max(44px, 2.75rem);
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* A1（2026-12-06 设计 §1.1 方案 B）：布局缩略图——轻色相 + 微结构。
+ * 甲靛蓝 3 条卡片横条 / 乙青绿 2 条左右错开气泡 / 丙琥珀 1 条标题横杠 + 正文行。
+ * 每个 pane 只负责自身底色与内部线条；外层 44×24 尺寸与 data-* 钩子仍由
+ * App.tsx 的 Tailwind 类承载。深色主题提高亮度与不透明度，保证深纸面上可辨。 */
+.layout-thumb-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px;
+  border-radius: 2.5px;
+  overflow: hidden;
+}
+.layout-thumb-pane--a {
+  background: rgba(76, 110, 245, 0.14);
+  border: 1px solid rgba(76, 110, 245, 0.34);
+}
+.layout-thumb-pane--b {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+}
+.layout-thumb-pane--c {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+.layout-thumb-card {
+  flex: none;
+  height: 2.5px;
+  border-radius: 1px;
+  background: rgba(76, 110, 245, 0.68);
+}
+.layout-thumb-bubble {
+  flex: none;
+  width: 64%;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(16, 185, 129, 0.72);
+}
+.layout-thumb-bubble--right {
+  align-self: flex-end;
+  width: 52%;
+  opacity: 0.68;
+}
+.layout-thumb-heading {
+  flex: none;
+  width: 58%;
+  height: 2.5px;
+  border-radius: 1px;
+  background: rgba(217, 119, 6, 0.8);
+}
+.layout-thumb-line {
+  flex: none;
+  height: 1.5px;
+  border-radius: 1px;
+  background: rgba(217, 119, 6, 0.48);
+}
+.dark .layout-thumb-pane--a {
+  background: rgba(129, 150, 255, 0.18);
+  border-color: rgba(129, 150, 255, 0.46);
+}
+.dark .layout-thumb-pane--b {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.44);
+}
+.dark .layout-thumb-pane--c {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: rgba(251, 191, 36, 0.44);
+}
+.dark .layout-thumb-card {
+  background: rgba(170, 188, 255, 0.85);
+}
+.dark .layout-thumb-bubble {
+  background: rgba(94, 234, 188, 0.82);
+}
+.dark .layout-thumb-heading {
+  background: rgba(252, 211, 77, 0.88);
+}
+.dark .layout-thumb-line {
+  background: rgba(252, 211, 77, 0.52);
+}
+
 /* 页签：未选中无底；选中态同时有色底、实边、字重与内嵌标记，不只靠颜色区分 */
 .ui-tab {
   display: inline-flex;
