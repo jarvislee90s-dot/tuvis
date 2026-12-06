@@ -139,6 +139,24 @@ const singleInput = () => screen.getByTestId("question-freetext-input") as HTMLI
 const type = (el: HTMLInputElement, value: string) => fireEvent.change(el, { target: { value } });
 
 describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
+  it("逐题操作后的 GET 不可用时关闭外层等待回答入口", async () => {
+    question = codexInfo(0, null);
+    const availability = vi.fn();
+    render(
+      <QuestionCard
+        session={{ id: "repull-availability", agentType: "codex" }}
+        onAvailabilityChange={availability}
+      />
+    );
+    await screen.findByTestId("question-multi-current");
+    expect(availability).toHaveBeenLastCalledWith(true);
+    question = { available: false, questions: [] };
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    await flushAsync();
+    expect(availability).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByTestId("question-card")).toBeNull();
+  });
+
   it("切到另一题时输入框不被旧题草稿污染；切回原题恢复原草稿", async () => {
     question = codexInfo(0, null);
     const { rerender } = render(<QuestionCard session={{ id: "c09-a", status: "s0" }} />);

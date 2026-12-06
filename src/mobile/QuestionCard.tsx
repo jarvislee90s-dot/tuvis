@@ -753,6 +753,15 @@ export default function QuestionCard({
     available: boolean;
   } | null>(null);
   const [batchStale, setBatchStale] = useState(false);
+  const updateConfirmedAvailability = useCallback(
+    (value: QuestionInfoView) => {
+      setConfirmedAvailability({
+        sessionId: session.id,
+        available: value.available && value.questions.length > 0,
+      });
+    },
+    [session.id]
+  );
   useEffect(() => {
     let alive = true;
     if (batchSessionRef.current !== session.id) setReady(false);
@@ -762,10 +771,7 @@ export default function QuestionCard({
     fetchSessionQuestion(session.id)
       .then((v) => {
         if (!alive) return;
-        setConfirmedAvailability({
-          sessionId: session.id,
-          available: v.available && v.questions.length > 0,
-        });
+        updateConfirmedAvailability(v);
         const identity = batchIdentityRef.current;
         const anchor = v.questionnaireAnchor?.trim() ?? "";
         const sameSession =
@@ -863,7 +869,15 @@ export default function QuestionCard({
     return () => {
       alive = false;
     };
-  }, [session.id, session.agentType, session.tool_id, status, reloadTick, applyScreenSync]);
+  }, [
+    session.id,
+    session.agentType,
+    session.tool_id,
+    status,
+    reloadTick,
+    applyScreenSync,
+    updateConfirmedAvailability,
+  ]);
 
   /** 动作后重拉 GET 并应用屏读同步（2026-10-10「每次操作后都读一次屏」）：freeText
    *  提交/清空、advance 翻页、freeText 中止四条路径共用——noteText/题号随新屏回来，
@@ -873,12 +887,13 @@ export default function QuestionCard({
       void fetchSessionQuestion(session.id)
         .then((v2) => {
           if (interactionEpoch.current !== epoch) return;
+          updateConfirmedAvailability(v2);
           setInfo(v2);
           applyScreenSync(v2);
         })
         .catch(() => {});
     },
-    [session.id, applyScreenSync]
+    [session.id, applyScreenSync, updateConfirmedAvailability]
   );
 
   const handleAnswer = useCallback(
@@ -1250,13 +1265,7 @@ export default function QuestionCard({
               // 之后都做一次读屏」）——freeText 提交后 notes 行/摘要态变化，重拉
               // 把终端 noteText 顶到卡面（abort 路径既有同款重拉，评审 I6）
               if (action === "freeText") {
-                void fetchSessionQuestion(session.id)
-                  .then((v2) => {
-                    if (interactionEpoch.current !== epoch) return;
-                    setInfo(v2);
-                    applyScreenSync(v2);
-                  })
-                  .catch(() => {});
+                repullAndSync(epoch);
               }
             }
           }
@@ -1312,7 +1321,7 @@ export default function QuestionCard({
         setInProgress(null);
       }
     },
-    [busy, sent, session.id, info, mqIndex, applyScreenSync, repullAndSync]
+    [busy, sent, session.id, info, mqIndex, repullAndSync]
   );
 
   // 加载中 / 拉取失败 / info 未落地 / 不可用：不渲染（卡自隐）
