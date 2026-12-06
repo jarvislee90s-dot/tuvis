@@ -377,12 +377,34 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     }
   );
 
-  it("B4.7 屏读不可用时只读并禁用整卷提交", async () => {
-    const fetchMock = installBatchFetch(batchInfo("opencode", false));
-    render(<QuestionCard session={{ id: "no-screen" }} />);
+  it("B4.7 填完草稿后屏读不可用时禁用提交和编辑", async () => {
+    let info = batchInfo("opencode");
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify(info))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const session = { id: "no-screen", agentType: "opencode", status: "a" };
+    const { rerender } = render(<QuestionCard session={session} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    type(multiInput(), "草稿");
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      false
+    );
+    info = { ...batchInfo("opencode", false), questionnaireAnchor: "" };
+    rerender(<QuestionCard session={{ ...session, status: "b" }} />);
     expect(await screen.findByText("当前终端不支持屏读核验，请在终端中作答")).toBeTruthy();
-    const submit = screen.queryByTestId("question-confirm-submit") as HTMLButtonElement | null;
-    expect(submit === null || submit.disabled).toBe(true);
+    expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(screen.getByTestId("question-confirm-answers").textContent).toContain("草稿");
+    fireEvent.click(screen.getByTestId("question-nav-prev"));
+    expect((screen.getByTestId("question-multi-option-0") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(multiInput().disabled).toBe(true);
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
   });
 
@@ -491,6 +513,94 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
   });
 
+  it.each(["unavailable", "empty-anchor", "changed-fingerprint", "same-anchor-changed"])(
+    "%s 降级期间迟到回执和草稿保留，外层可用性按 GET 更新",
+    async (scenario) => {
+      let next: QuestionInfoView = batchInfo("claude");
+      let resolvePost!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        resolvePost = resolve;
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_url: RequestInfo | URL, init?: RequestInit) =>
+          init?.method === "POST" ? pending : Promise.resolve(new Response(JSON.stringify(next)))
+        )
+      );
+      const availability = vi.fn();
+      const session = { id: "late", agentType: "claude", status: "a" };
+      const { rerender } = render(
+        <QuestionCard session={session} onAvailabilityChange={availability} />
+      );
+      fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+      fireEvent.click(screen.getByTestId("question-multi-advance"));
+      fireEvent.click(screen.getByTestId("question-multi-option-0"));
+      fireEvent.click(screen.getByTestId("question-multi-advance"));
+      fireEvent.click(screen.getByTestId("question-confirm-submit"));
+      if (scenario === "unavailable") next = { available: false, questions: [] };
+      else if (scenario === "empty-anchor")
+        next = { ...batchInfo("claude", false), questionnaireAnchor: "" };
+      else
+        next = {
+          ...batchInfo("claude", scenario === "same-anchor-changed"),
+          questionnaireAnchor: scenario === "same-anchor-changed" ? "q-anchor" : "",
+          questions: [
+            { ...batchInfo("claude").questions[0], question: "临时漂移" },
+            batchInfo("claude").questions[1],
+          ],
+        };
+      rerender(
+        <QuestionCard session={{ ...session, status: "b" }} onAvailabilityChange={availability} />
+      );
+      await flushAsync();
+      expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
+        true
+      );
+      expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+      if (scenario === "unavailable") expect(availability).toHaveBeenLastCalledWith(false);
+      await act(async () =>
+        resolvePost(
+          new Response(
+            JSON.stringify({
+              status: "stopped",
+              completedCount: 1,
+              totalCount: 2,
+              stoppedAtIndex: 1,
+              reasonCode: "selection_unverified",
+              screen: { heading: "迟到回执" },
+            })
+          )
+        )
+      );
+      expect(screen.getByTestId("question-batch-stopped").textContent).toContain("迟到回执");
+      next = batchInfo("claude");
+      rerender(
+        <QuestionCard session={{ ...session, status: "c" }} onAvailabilityChange={availability} />
+      );
+      await flushAsync();
+      expect(availability).toHaveBeenLastCalledWith(true);
+      expect(screen.getByTestId("question-confirm-answers").textContent).toContain("a1");
+      expect(screen.getByTestId("question-batch-stopped").textContent).toContain("迟到回执");
+    }
+  );
+
+  it("仅有效不同锚点确认换卷并重置草稿", async () => {
+    let next = batchInfo("claude");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(next)))
+    );
+    const session = { id: "new-anchor", agentType: "claude", status: "a" };
+    const { rerender } = render(<QuestionCard session={session} />);
+    fireEvent.click(await screen.findByTestId("question-multi-option-0"));
+    next = { ...batchInfo("claude"), questionId: "new", questionnaireAnchor: "new" };
+    rerender(<QuestionCard session={{ ...session, status: "b" }} />);
+    await flushAsync();
+    expect(screen.getByTestId("question-multi-option-0").getAttribute("aria-pressed")).toBe(
+      "false"
+    );
+  });
+
   it.each(["rejected", "unavailable"])("%s 回执保留草稿并正确限制提交", async (status) => {
     installBatchFetch(batchInfo("claude"), {
       status,
@@ -534,7 +644,7 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     fireEvent.click(screen.getByTestId("question-multi-option-0"));
     fireEvent.click(screen.getByTestId("question-multi-advance"));
     const submit = screen.getByTestId("question-confirm-submit") as HTMLButtonElement;
-    fireEvent.doubleClick(submit);
+    fireEvent.click(submit);
     fireEvent.click(submit);
     expect(submit.disabled).toBe(true);
     expect((screen.getByTestId("question-nav-prev") as HTMLButtonElement).disabled).toBe(true);

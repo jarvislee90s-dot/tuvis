@@ -743,6 +743,15 @@ export default function QuestionCard({
    *  触发上面的载荷重拉 effect（等效补一个跃迁），Review summary 随载荷回来。 */
   const [reloadTick, setReloadTick] = useState(0);
   const batchSessionRef = useRef<string | null>(null);
+  const batchIdentityRef = useRef<{
+    sessionId: string;
+    anchor: string;
+    fingerprint: string;
+  } | null>(null);
+  const [confirmedAvailability, setConfirmedAvailability] = useState<{
+    sessionId: string;
+    available: boolean;
+  } | null>(null);
   const [batchStale, setBatchStale] = useState(false);
   useEffect(() => {
     let alive = true;
@@ -753,15 +762,30 @@ export default function QuestionCard({
     fetchSessionQuestion(session.id)
       .then((v) => {
         if (!alive) return;
-        // 已打开的整卷不能因短暂不可用或能力字段缺失而丢失草稿。
+        setConfirmedAvailability({
+          sessionId: session.id,
+          available: v.available && v.questions.length > 0,
+        });
+        const identity = batchIdentityRef.current;
+        const anchor = v.questionnaireAnchor?.trim() ?? "";
+        const sameSession =
+          batchSessionRef.current === session.id && identity?.sessionId === session.id;
+        const fingerprint = v.available && v.questions.length > 0 ? questionFingerprint(v) : "";
+        // 只有有效的新锚点才能取代旧卷；不可信载荷不碰草稿或在途子卡。
         if (
-          batchSessionRef.current === session.id &&
+          sameSession &&
           (!v.available ||
-            v.questions.length === 0 ||
-            (v.screenProbeAvailable !== false &&
-              (v.screenProbeAvailable !== true || !v.questionnaireAnchor?.trim())))
+            !fingerprint ||
+            !anchor ||
+            (anchor === identity.anchor && fingerprint !== identity.fingerprint) ||
+            (anchor === identity.anchor && v.screenProbeAvailable !== true))
         ) {
           setBatchStale(true);
+          if (v.screenProbeAvailable === false) {
+            setInfo((previous) =>
+              previous ? { ...previous, screenProbeAvailable: false } : previous
+            );
+          }
           return;
         }
         setBatchStale(false);
@@ -814,18 +838,10 @@ export default function QuestionCard({
             : v.screenProbeAvailable === false && batchSessionRef.current === session.id
               ? session.id
               : null;
-        setInfo((previous) =>
-          v.screenProbeAvailable === false &&
-          !v.questionnaireAnchor &&
-          previous?.questionnaireAnchor &&
-          questionFingerprint(previous) === fp
-            ? {
-                ...v,
-                questionnaireAnchor: previous.questionnaireAnchor,
-                questionId: previous.questionId,
-              }
-            : v
-        );
+        if (batchSessionRef.current === session.id && anchor) {
+          batchIdentityRef.current = { sessionId: session.id, anchor, fingerprint: fp };
+        }
+        setInfo(v);
         // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
         // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
         // 作答等漂移场景的统一解法）；停在 Review → 直接进确认卡。
@@ -839,6 +855,7 @@ export default function QuestionCard({
       })
       .catch(() => {
         if (alive) {
+          setConfirmedAvailability({ sessionId: session.id, available: false });
           if (batchSessionRef.current === session.id) setBatchStale(true);
           else setReady(false);
         }
@@ -1301,7 +1318,8 @@ export default function QuestionCard({
   // 加载中 / 拉取失败 / info 未落地 / 不可用：不渲染（卡自隐）
   // C12：向工作区报告「当前是否有可作答题」——外层据此显示「等待回答」入口与
   // 限高 Sheet 开关；无快照/无题时不显示入口（不凭外观伪造待办）。
-  const questionAvailable = ready && info !== null && info.available && info.questions.length > 0;
+  const questionAvailable =
+    ready && confirmedAvailability?.sessionId === session.id && confirmedAvailability.available;
   useEffect(() => {
     onAvailabilityChange?.(questionAvailable);
   }, [onAvailabilityChange, questionAvailable]);
