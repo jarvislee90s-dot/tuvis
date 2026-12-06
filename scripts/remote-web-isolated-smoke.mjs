@@ -27,16 +27,24 @@ function canonicalTarget(target) {
   return suffix.length === 0 ? real : path.join(real, ...suffix);
 }
 function prepareOutDir() {
-  const repoRealPath = fs.realpathSync(REPO);
-  const assertOutsideRepo = (label, real) => {
-    if (real === repoRealPath || real.startsWith(`${repoRealPath}${path.sep}`)) {
-      throw new Error(`${label} 不得位于仓库目录内：${real}`);
+  // macOS 大小写不敏感：字符串前缀可被大小写别名绕过，改用 dev/ino 对象身份判定。
+  const repoStat = fs.statSync(REPO);
+  const sameIdentity = (stat) => stat.dev === repoStat.dev && stat.ino === repoStat.ino;
+  const assertOutsideRepo = (label, target) => {
+    let current = target;
+    for (;;) {
+      if (fs.existsSync(current) && sameIdentity(fs.statSync(current))) {
+        throw new Error(`${label} 不得位于仓库目录内：${target}（命中 ${current}）`);
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
   };
   const requested = process.env.OUT_DIR ? path.resolve(process.env.OUT_DIR) : null;
   if (requested === null) {
     // 未显式给 OUT_DIR：先校验 TMPDIR 的规范目标也在仓库外，再创建临时目录。
-    const tmpRoot = fs.realpathSync(os.tmpdir());
+    const tmpRoot = canonicalTarget(os.tmpdir());
     assertOutsideRepo("os.tmpdir()", tmpRoot);
     const created = fs.mkdtempSync(path.join(tmpRoot, "tuvis-remote-web-isolated-smoke-"));
     assertOutsideRepo("OUT_DIR", fs.realpathSync(created));
@@ -249,6 +257,9 @@ async function upload(page, name, size, mimeType = "text/plain") {
 // ===== UI_AUDIT=1：批次 A 生产截图矩阵 + 度量断言 =====
 // 默认模式不进入本函数；本模式只读生产 dist-mobile 与受控合成数据，不触碰真实宿主。
 async function runUiAudit(browser) {
+  /** 1440×900 三栏入场基准（A3 昼夜截图必须停在这组值上，不允许漂移）。 */
+  const EXPECTED_BASELINE_BOARD_WIDTH = 476;
+  const EXPECTED_BASELINE_DETAIL_RATIO = 50;
   const audit = {
     startedAt: new Date().toISOString(),
     assertions: [],
@@ -468,20 +479,24 @@ async function runUiAudit(browser) {
   // --accent（focus ring 属可访问性 affordance，不在绘制层断言内）。
   const TRANSPARENT_COLORS = ["rgba(0, 0, 0, 0)", "transparent"];
   const isTransparentColor = (color) => TRANSPARENT_COLORS.includes(color);
+  const parseAriaNumber = (raw) => {
+    if (raw === null || raw.trim() === "") return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  };
   const ariaRangeValid = (handle) => {
     if (handle === null) return false;
-    if (handle.ariaNow === null || handle.ariaMin === null || handle.ariaMax === null) {
-      return false;
-    }
-    const now = Number(handle.ariaNow);
-    const min = Number(handle.ariaMin);
-    const max = Number(handle.ariaMax);
-    return Number.isFinite(now) && Number.isFinite(min) && Number.isFinite(max) && min < max;
+    const now = parseAriaNumber(handle.ariaNow);
+    const min = parseAriaNumber(handle.ariaMin);
+    const max = parseAriaNumber(handle.ariaMax);
+    return now !== null && min !== null && max !== null && min < max;
   };
   const handleAtEndpoint = (handle, endpoint) => {
     if (!ariaRangeValid(handle)) return false;
-    const now = Number(handle.ariaNow);
-    return endpoint === "max" ? now === Number(handle.ariaMax) : now === Number(handle.ariaMin);
+    const now = parseAriaNumber(handle.ariaNow);
+    const min = parseAriaNumber(handle.ariaMin);
+    const max = parseAriaNumber(handle.ariaMax);
+    return endpoint === "max" ? now === max : now === min;
   };
   // 绘制层允许列表（防「非精确 accent 的蓝色/渐变横杠」误报）：
   // 自身底色必须透明；伪元素底色与线色只允许 --stroke / --mut / transparent；
@@ -845,6 +860,10 @@ async function runUiAudit(browser) {
     // 三栏入场即基准：板宽 476 / ratio 50。昼夜两张图都在这组基准上拍摄。
     const screenshotBaselineBefore = await readSplits(widePage);
     audit.metrics.splitHandles.screenshotBaselineBefore = screenshotBaselineBefore;
+    audit.metrics.splitHandles.expectedBaseline = {
+      board: EXPECTED_BASELINE_BOARD_WIDTH,
+      detail: EXPECTED_BASELINE_DETAIL_RATIO,
+    };
     await auditShot("three-pane-light", { page: widePage });
     await widePage.click('[data-testid="settings-open"]');
     await widePage.waitForSelector('[data-testid="remote-settings-page"]');
@@ -862,7 +881,7 @@ async function runUiAudit(browser) {
     const screenshotBaselineAfter = await readSplits(widePage);
     audit.metrics.splitHandles.screenshotBaselineAfter = screenshotBaselineAfter;
     auditCheck(
-      "A3 昼/夜截图前两条 handle 均在基准（板宽/ratio，非极限）",
+      "A3 昼/夜截图前两条 handle 均在既定基准 476/50（非极限）",
       screenshotBaselineBefore.board !== null &&
         screenshotBaselineBefore.detail !== null &&
         screenshotBaselineBeforeNight.board !== null &&
@@ -871,6 +890,10 @@ async function runUiAudit(browser) {
         screenshotBaselineAfter.detail !== null &&
         ariaRangeValid(screenshotBaselineBefore.board) &&
         ariaRangeValid(screenshotBaselineBeforeNight.board) &&
+        Number(screenshotBaselineBefore.board.ariaNow) === EXPECTED_BASELINE_BOARD_WIDTH &&
+        Number(screenshotBaselineBefore.detail.ariaNow) === EXPECTED_BASELINE_DETAIL_RATIO &&
+        Number(screenshotBaselineBeforeNight.board.ariaNow) === EXPECTED_BASELINE_BOARD_WIDTH &&
+        Number(screenshotBaselineBeforeNight.detail.ariaNow) === EXPECTED_BASELINE_DETAIL_RATIO &&
         screenshotBaselineBefore.board.ariaNow !== screenshotBaselineBefore.board.ariaMin &&
         screenshotBaselineBefore.board.ariaNow !== screenshotBaselineBefore.board.ariaMax &&
         screenshotBaselineBeforeNight.board.ariaNow !==
@@ -1021,7 +1044,7 @@ async function runUiAudit(browser) {
       const now = element.getAttribute("aria-valuenow");
       const min = element.getAttribute("aria-valuemin");
       const max = element.getAttribute("aria-valuemax");
-      if (now === null || min === null || max === null) return false;
+      if ([now, min, max].some((raw) => raw === null || raw.trim() === "")) return false;
       const values = [Number(now), Number(min), Number(max)];
       return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[2];
     });
@@ -1044,7 +1067,7 @@ async function runUiAudit(browser) {
       const now = element.getAttribute("aria-valuenow");
       const min = element.getAttribute("aria-valuemin");
       const max = element.getAttribute("aria-valuemax");
-      if (now === null || min === null || max === null) return false;
+      if ([now, min, max].some((raw) => raw === null || raw.trim() === "")) return false;
       const values = [Number(now), Number(min), Number(max)];
       return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[1];
     });
@@ -1078,7 +1101,7 @@ async function runUiAudit(browser) {
       const now = element.getAttribute("aria-valuenow");
       const min = element.getAttribute("aria-valuemin");
       const max = element.getAttribute("aria-valuemax");
-      if (now === null || min === null || max === null) return false;
+      if ([now, min, max].some((raw) => raw === null || raw.trim() === "")) return false;
       const values = [Number(now), Number(min), Number(max)];
       return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[2];
     });
@@ -1116,7 +1139,7 @@ async function runUiAudit(browser) {
       const now = element.getAttribute("aria-valuenow");
       const min = element.getAttribute("aria-valuemin");
       const max = element.getAttribute("aria-valuemax");
-      if (now === null || min === null || max === null) return false;
+      if ([now, min, max].some((raw) => raw === null || raw.trim() === "")) return false;
       const values = [Number(now), Number(min), Number(max)];
       return values.every(Number.isFinite) && values[1] < values[2] && values[0] === values[1];
     });
