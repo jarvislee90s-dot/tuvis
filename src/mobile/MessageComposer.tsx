@@ -5,7 +5,10 @@
 // - 发送：POST /session-send 回执 chip——delivered 绿「已送达终端」/ submitted 灰
 //   「已投递至终端输入，agent 空闲后处理（未确认落盘）」（D7/T3 中性回执，验收
 //   问题 #5：注入 Ok + 戳未中 + 屏读无滞留草稿 = 已被 TUI 收进内部队列，非失败
-//   **不提供重试**，重试 = 双发且 TUI 那份无法撤回）/ queued 黄
+//   **不提供重试**，重试 = 双发且 TUI 那份无法撤回）；**B2.4 起 submitted 保留
+//   草稿 + 待核对横幅**，由 `recentUserMessages` 晚到对账收敛：用户未再编辑 →
+//   自动清稿并转为已确认；已编辑 → 只消退旧横幅、绝不覆盖新输入（版本 + 指纹
+//   双重校验，见 `pendingSubmitted` 与对账 effect）；queued 黄
 //   「排队中 第 N 位」+ [立即发送][撤回] / failed 红「发送失败：…」（重按发送即重试）
 //   / blocked 中性 slate（丁T3 接入②：分流拦截——无注入尝试、无重试语义，文案是指路）；
 //   await 全程另有「投递中…」chip（灰3：慢消费者长文投递可达分钟级，界面不空白，
@@ -210,6 +213,12 @@ interface MessageComposerProps {
      *  缺省 undefined = 未知 → 不显示打断确认（保持既有直达路径；后端硬门仍兜底） */
     status?: SessionStatus;
   };
+  /** **B2.4：会话流里最近的用户消息**（可选；由 SessionDetail 稳定切片传入）。
+   *  提交返回 `submitted`（已注入未确认）时草稿保留 + 待核对横幅；随后本列表
+   *  刷出与本次提交正文指纹匹配的**新**用户消息（晚到对账）后：用户未再编辑 →
+   *  自动清稿并收敛为已确认；用户已编辑 → 只消退旧横幅，绝不覆盖新输入。
+   *  只消费 content（`id`/`seq` 仅作「是否为提交后新消息」的身份键）。 */
+  recentUserMessages?: readonly RecentUserMessage[];
   /** T08：是否在输入区工具带挂载「会话选项」槽（生产入口由 SessionDetail 开启；
    *  缺省 false 保持旧嵌入方零新增请求/零布局变化）。 */
   showSessionOptions?: boolean;
@@ -348,6 +357,54 @@ const FRONT_DEADLINE_MS = 30_000;
 /** 正文长度上限：与后端 MAX_SEND_CHARS 对齐（服务端超限 400 拒收，前端
  *  maxLength 截断是第一道防线，onChange slice 为 jsdom/旧内核兜底的双保险） */
 const MAX_SEND_CHARS = 10000;
+
+/** B2.4 晚到对账的最近用户消息条目：`id`/`seq` 仅作身份键（判断是否提交后
+ *  新出现的消息），`content` 参与正文指纹比对。 */
+export interface RecentUserMessage {
+  id?: string;
+  seq?: number;
+  content: string;
+}
+
+/** **B2.4 正文归一化指纹**：剥尾部 `[mobile 设备名]` 签名（服务端 compose
+ *  injection 注入、不属于用户正文）→ 统一换行 → 去首尾空白。
+ *
+ *  为什么需要归一化而不是裸文本相等：会话文件里的 user 消息是**注入产物**
+ *  （带服务端尾签名），而输入框里是用户原文；不剥签名则「未编辑草稿」也会
+ *  永远匹配不上晚到消息，清稿路径全失效。指纹只服务晚到对账，不参与任何
+ *  发送载荷（上行正文仍由原 `sessionSend` 组装）。 */
+function normalizeDraftFingerprint(content: string): string {
+  // 先 trim 再剥签名：签名正则要求 `]` 收尾，尾部空白会挡住剥离
+  return stripMobileSignature(content.trim()).replace(/\r\n?/g, "\n").trim();
+}
+
+/** 最近用户消息的身份键（提交时快照 vs 提交后新增的判据）：优先稳定 id/seq，
+ *  缺省退回归一化正文（无身份键的嵌入方仍可对账；同文重复时保守不判新）。 */
+function recentUserMessageKey(message: RecentUserMessage): string {
+  if (message.id !== undefined) return `id:${message.id}`;
+  if (message.seq !== undefined) return `seq:${message.seq}`;
+  return `content:${normalizeDraftFingerprint(message.content)}`;
+}
+
+/** 当前草稿的完整提交体（正文 + 就绪附件标记行）——与 handleSend 发送时的
+ *  `fullText` 同构，用于晚到对账时判断「草稿是否仍是实际提交的那一份」。 */
+function composeDraftBody(text: string, attachments: readonly PendingAttachment[]): string {
+  const markup = attachmentMarkup([...attachments]);
+  return markup ? `${text}\n${markup}` : text;
+}
+
+/** B2.4 待核对提交：提交返回 `submitted` 时登记，晚到用户消息命中后收敛。
+ *  - `draftVersion`：提交时冻结的草稿版本（用户编辑即前移 → 晚到对账不清新输入）；
+ *  - `fingerprint`：提交体（正文 + 附件标记）的归一化指纹；
+ *  - `attachmentIds`：本次提交携带的附件批次（确认后按 ID 条件清理）；
+ *  - `knownMessageKeys`：提交时刻已存在的用户消息身份键快照——只有**提交之后
+ *    新出现**的匹配消息才算晚到确认（防同文旧消息造成假确认）。 */
+interface PendingSubmittedDraft {
+  draftVersion: number;
+  fingerprint: string;
+  attachmentIds: readonly string[];
+  knownMessageKeys: ReadonlySet<string>;
+}
 
 /** gone 收敛文案定稿（评审裁决，中性、不带「可重试」）：jump 条目可能已送达
  *  （守卫方 flush 循环刚把队首投出）；retract 只需告知不在队。M5 起存 i18n 键，
@@ -557,6 +614,7 @@ function isConfirmedSuccess(res: SendResult): boolean {
 
 export default function MessageComposer({
   session,
+  recentUserMessages,
   expectedHostId,
   onQueueChanged,
   onSendGate,
@@ -665,6 +723,9 @@ export default function MessageComposer({
   /** F03：会话是否运行中（仅此判定决定插队前是否弹打断确认） */
   const sessionRunning = isSessionRunning(session.status);
   const [receipt, setReceipt] = useState<Receipt>(null);
+  /** B2.4：待晚到对账的 submitted 提交（草稿保留 + 横幅在场的唯一记账点）。
+   *  null = 无待核对提交；晚到用户消息命中后收敛（见下方对账 effect）。 */
+  const [pendingSubmitted, setPendingSubmitted] = useState<PendingSubmittedDraft | null>(null);
   const pairingEpoch = useSyncExternalStore(
     subscribePairingEpoch,
     currentPairingEpoch,
@@ -925,6 +986,45 @@ export default function MessageComposer({
     },
     [onClearSubmittedAttachments, setAttachments]
   );
+
+  /** **B2.4 晚到对账**：提交返回 `submitted` 时草稿保留 + 待核对横幅在场；
+   *  会话流（`recentUserMessages`）随后刷出**提交之后新出现的**、正文指纹匹配的
+   *  user 消息 → 自动收敛：
+   *  - 横幅：旧 `submitted` 收敛为已确认（delivered）——消息确已落盘；
+   *  - 清稿：**仅当**草稿版本未前移（`draftVersion` 仍是提交时冻结值）且当前
+   *    正文指纹仍等于提交指纹；用户已编辑（版本前移/内容变化）→ 绝不清空或
+   *    覆盖新输入，只消退旧横幅。
+   *
+   *  身份键快照（`knownMessageKeys`）保证只有「晚到」的新消息才算确认：提交前
+   *  就存在的同文旧消息不触发对账（防假确认）。 */
+  useEffect(() => {
+    const pending = pendingSubmitted;
+    if (pending === null || recentUserMessages === undefined) return;
+    const matched = recentUserMessages.some(
+      (message) =>
+        !pending.knownMessageKeys.has(recentUserMessageKey(message)) &&
+        normalizeDraftFingerprint(message.content) === pending.fingerprint
+    );
+    if (!matched) return;
+    setReceipt((current) => (current?.kind === "submitted" ? { kind: "delivered" } : current));
+    const currentVersion = draftVersion ?? draftVersionRef.current;
+    const currentFingerprint = normalizeDraftFingerprint(composeDraftBody(text, attachments));
+    if (currentVersion === pending.draftVersion && currentFingerprint === pending.fingerprint) {
+      // 草稿仍是本次提交的那一份 → 条件清稿（共享 store 走版本门，独立用法走本地门）
+      clearSubmittedDraftText(pending.draftVersion);
+      clearSubmittedAttachments(pending.attachmentIds);
+    }
+    setPendingSubmitted(null);
+  }, [
+    recentUserMessages,
+    pendingSubmitted,
+    draftVersion,
+    text,
+    attachments,
+    clearSubmittedDraftText,
+    clearSubmittedAttachments,
+  ]);
+
   const [pendingEdits, setPendingEdits] = useState<ComposerDraftRequest[]>([]);
   const pendingEdit = onEditDraftConsumed
     ? editDraft?.sessionId === session.id && text.length > 0
@@ -1857,10 +1957,19 @@ export default function MessageComposer({
           setReceipt({ kind: "delivered" });
         } else if (res.status === "submitted") {
           // D7/T3 中性回执：注入 Ok + 戳未中 + 屏读无滞留草稿 = 已被 TUI 收进内部
-          // 队列。消息已离开前端 → 输入框/附件清空对齐 delivered 口径；不提供重试
-          // （TUI 那份无法撤回，重按发送 = 双发——可重试语义仅属于 failed 态）
-          clearSubmittedDraftText(submittedDraftVersion);
-          clearSubmittedAttachments(submittedAttachmentIds);
+          // 队列。**B2.4 起不再立即清稿**：登记待核对提交（冻结草稿版本 + 正文
+          // 指纹 + 已存在消息身份键快照），草稿与附件保留、横幅展示待核对——
+          // 随后晚到对账按「提交后新出现的匹配消息」自动清稿并收敛为已确认；
+          // 用户已编辑则绝不动新输入（详见对账 effect）。不提供重试语义
+          // （重按发送 = 双发，TUI 那份无法撤回）
+          setPendingSubmitted({
+            draftVersion: submittedDraftVersion,
+            fingerprint: normalizeDraftFingerprint(fullText),
+            attachmentIds: submittedAttachmentIds,
+            knownMessageKeys: new Set(
+              (recentUserMessages ?? []).map((message) => recentUserMessageKey(message))
+            ),
+          });
           setReceipt({ kind: "submitted" });
         } else if (res.status === "queued") {
           clearSubmittedDraftText(submittedDraftVersion);
@@ -2102,6 +2211,7 @@ export default function MessageComposer({
       queueOnlyNext,
       probeCardPresence,
       onQueueChanged,
+      recentUserMessages,
       draftVersion,
       clearSubmittedDraftText,
       clearSubmittedAttachments,

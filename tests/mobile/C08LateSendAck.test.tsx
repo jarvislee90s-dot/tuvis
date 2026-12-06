@@ -3,6 +3,7 @@ import { useCallback, useMemo, useSyncExternalStore, type ComponentProps } from 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installConfirmedTarget, resetConfirmedTarget } from "./support/confirmedTarget";
 import ZcodeControlPanel from "@/mobile/ZcodeControlPanel";
+import MessageComposer from "@/mobile/MessageComposer";
 import {
   bindWorkspaceSend,
   createWorkspaceStore,
@@ -89,7 +90,13 @@ function accepted(mode: Mode, id: string) {
 
 beforeEach(() => {
   vi.stubGlobal("EventSource", undefined);
-  installConfirmedTarget({ hostId: "host-c07-original", sessions: [[SID, "zcode"]] });
+  installConfirmedTarget({
+    hostId: "host-c07-original",
+    sessions: [
+      [SID, "zcode"],
+      ["sess-1", "claude"],
+    ],
+  });
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
 });
@@ -99,6 +106,67 @@ afterEach(() => {
   resetConfirmedTarget();
   resetPairingEpochForTests();
   resetSessionOptionOperationsForTests();
+});
+
+type RecentUserMessage = { id?: string; seq?: number; content: string };
+
+function composerWithMessages(recentUserMessages: readonly RecentUserMessage[]) {
+  const props: ComponentProps<typeof MessageComposer> & {
+    recentUserMessages: readonly RecentUserMessage[];
+  } = {
+    session: { id: "sess-1" },
+    recentUserMessages,
+  };
+  return <MessageComposer {...props} />;
+}
+
+function installSubmittedFetch() {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/session-send-info"))
+        return json({ injectable: true, channels: ["tmux"], visibility: "realtime" });
+      if (/\/session-send(?:\/guarded)?$/.test(path)) return json({ status: "submitted" });
+      if (path.endsWith("/session-queue")) return json({ items: [] });
+      if (path.endsWith("/session-question") || path.endsWith("/session-approve-options"))
+        return json({ available: false, questions: [] });
+      if (path.endsWith("/channel"))
+        return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
+      throw new Error(`unexpected ${path}`);
+    })
+  );
+}
+
+describe("B2.4 submitted late reconciliation", () => {
+  it("保留未编辑草稿直到匹配用户消息晚到后清稿并确认", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    expect(input).toHaveValue("first msg");
+    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument();
+    expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
+  });
+
+  it("用户编辑新草稿后晚到确认消退旧提示并保留新内容", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "second draft" } });
+    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    await waitFor(() =>
+      expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument()
+    );
+    expect(input).toHaveValue("second draft");
+  });
 });
 
 describe("C08 delayed send acknowledgement", () => {

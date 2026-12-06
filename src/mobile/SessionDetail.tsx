@@ -745,6 +745,21 @@ export default function SessionDetail({
   }, [workspaceState]);
 
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
+  /** **B2.4**：透传给 MessageComposer 的最近用户消息稳定切片（晚到对账输入）。
+   *  只给 `seq` + `content`（协议零新增，composer 只消费正文指纹与身份键）；
+   *  useMemo 保持引用稳定——消息页只在拉取落地时替换，避免每次渲染都造新数组
+   *  让 composer 的对账 effect 空转。条数有界（最近 20 条 user，够覆盖一次
+   *  submitted 晚到窗，不做无界扫描）。 */
+  const recentUserMessages = useMemo(
+    () =>
+      messages === null
+        ? []
+        : messages
+            .filter((message) => message.role === "user")
+            .slice(-20)
+            .map((message) => ({ seq: message.seq, content: message.content })),
+    [messages]
+  );
   // ===== Codex Desktop IPC 投影（A snapshot）=====
   // 仅 Codex 会话订阅（其余工具 enabled=false 零开销）。可用性按服务端数据渲染：
   // - controllable / send_only / read_only：投影**替换** Codex 会话实时内容源（不与
@@ -3399,6 +3414,7 @@ export default function SessionDetail({
     ) : (
       <MessageComposer
         expectedHostId={expectedHostId}
+        recentUserMessages={recentUserMessages}
         editDraft={editDraft}
         onEditDraftConsumed={consumeEditDraft}
         draftText={workspaceState.draft}

@@ -1776,7 +1776,7 @@ describe("排队条目他端消失（2026-09-20 调查修复）：轮询收敛�
 
 // ==== 直发确认分诊回执（D7/T3，验收问题 #5）：submitted 中性回执非失败 ====
 describe("直发确认分诊回执（D7/T3）", () => {
-  it("submitted 中性回执：中性文案、不带可重试、输入框已清空（对齐 delivered 口径）", async () => {
+  it("submitted 中性回执：中性文案、不带可重试、草稿保留待会话流晚到对账（B2.4）", async () => {
     installFetch();
     routes.info = sendInfo();
     routes.send = { status: "submitted" };
@@ -1790,8 +1790,11 @@ describe("直发确认分诊回执（D7/T3）", () => {
     // TUI 那份无法撤回）
     expect(chip.textContent).not.toContain("可重试");
     expect(screen.queryByTestId("send-receipt-failed")).toBeNull();
-    // 消息已离开前端 → 输入框清空（对齐 delivered 口径）
-    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    // B2.4：submitted 不再立即清稿——草稿保留 + 待核对横幅在场，等会话流刷出
+    // 匹配的已送达用户消息后再自动清稿并收敛（C08LateSendAck 覆盖清稿路径）
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe(
+      "已被 TUI 收进队列的消息"
+    );
   });
 
   it("failed 防重警示回执照旧（T3 回归）：红 chip 携带后端防重文案与（可重试）", async () =>

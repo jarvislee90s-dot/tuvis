@@ -2,6 +2,9 @@
 //!
 //! - **直发**（可输入态）：以**会话文件命中**定「已送达」（提交即时发生、秒级
 //!   命中）——轮询 `confirm_probe` 缝（500ms 步距、首轮立即查）查 24 字符尾戳；
+//!   **B2.3 起带发送前基线**（[`ConfirmBaseline`] + [`stamp_hit_after_baseline`]）：
+//!   命中只看「基线之后新增的 user 消息」，高产工具输出回合不再把新消息挤出
+//!   20 条窗口（基线在注入动作之前捕获，见 [`await_direct_receipt_with_baseline`]）；
 //!   超时未中走**屏读回查 + 三态分诊**（D7/T3 确认判据收紧，全程为恢复动作）：
 //!   滞留输入行判定 → 补按回车 → 复查 3s；**分诊口径**——非滞留（屏读无滞留
 //!   草稿）= 字已被 TUI 收进内部队列 → 中性「已投递未确认」（Submitted，不重试）；
@@ -109,6 +112,132 @@ pub fn stamp_hit_in_page(pg: &crate::remote::content::MessagesPage, stamp: &str)
         .map(|m| m.content.as_str())
         .collect();
     stamp_in_messages(&user_texts, stamp)
+}
+
+/// 直发确认基线（B2.3）：**发送动作开始之前**的消息页尾部游标。
+///
+/// 旧口径只查「最近 [`PROBE_MESSAGE_LIMIT`] 条无基线快照」——高产工具回合里
+/// 20 条几乎全是 assistant/tool-result，刚注入的用户消息被挤出窗口 → 确认超时
+/// → 误判「未确认」。基线把判据从「窗口里有没有戳」改成「**基线之后新增的
+/// user 消息里有没有戳**」：只要新用户消息还在有界查询窗内，夹多少条工具输出
+/// 都不影响判定。
+///
+/// 字段语义：
+/// - `user_count`：基线时页内 user 消息条数（锚点缺失时的保守回退；
+///   基线捕获失败时为 0 = 不排除任何 user 消息，退化为既有 `stamp_hit_in_page`）；
+/// - `last_user_stamp`：基线时最后一条 user 消息的**正文锚点**（存完整内容而非
+///   24 字符尾戳——尾戳可能跨消息撞车，完整内容才能唯一定位基线边界）；
+/// - `captured_at_ms`：捕获时刻（诊断/审计用；不参与命中判定——部分工具的
+///   user 消息没有可靠时间戳）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmBaseline {
+    pub user_count: usize,
+    pub last_user_stamp: Option<String>,
+    pub captured_at_ms: i64,
+}
+
+impl ConfirmBaseline {
+    /// 取页失败时的保守基线：不携带任何排除信息（扫描全部 user 消息），
+    /// 行为等价于升格前的 [`stamp_hit_in_page`]——确认不足时不假装成功，
+    /// 但也不因基线缺失制造额外假阴性。
+    fn conservative(captured_at_ms: i64) -> Self {
+        Self {
+            user_count: 0,
+            last_user_stamp: None,
+            captured_at_ms,
+        }
+    }
+}
+
+/// 直发确认基线取数上限（条，B2.3）：**有界**放大用户侧查询窗口。
+///
+/// 不改变 [`PROBE_MESSAGE_LIMIT`] 对其它路径（`session_stamp_hit` 契约面 /
+/// 生产 `confirm_probe` 闭包）的既有 20 条语义——基线判定单独走本上限。
+/// 100 条在「夹多少工具输出」与读开销之间取平：JSONL 家的尾窗预算按 limit
+/// 计算（`line_budget(100)`=500 行、`byte_budget(100)`=512KB，与 20 条同档），
+/// SQLite 家只是一条 `LIMIT 100` 的便宜查询；仍是有界读，不做无界扫描。
+pub(crate) const PROBE_BASELINE_MESSAGE_LIMIT: usize = 100;
+
+/// 在注入动作之前捕获确认基线（B2.3，纯执行侧；读失败 → 保守基线）。
+///
+/// 调用时机是硬约束：**必须在正文写入终端之前**读取，否则刚注入的消息可能
+/// 已落进基线页，被判成「基线内旧消息」而丢失本次命中的唯一样本。
+pub(crate) fn capture_confirm_baseline(
+    st: &crate::remote::server::RemoteState,
+    tool: &str,
+    sid: &str,
+) -> ConfirmBaseline {
+    let captured_at_ms = chrono::Utc::now().timestamp_millis();
+    match crate::remote::api::read_session_messages_core(
+        st,
+        tool,
+        sid,
+        PROBE_BASELINE_MESSAGE_LIMIT,
+    ) {
+        Ok(pg) => {
+            let user_texts: Vec<&str> = pg
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.as_str())
+                .collect();
+            ConfirmBaseline {
+                user_count: user_texts.len(),
+                last_user_stamp: user_texts
+                    .last()
+                    .filter(|content| !content.is_empty())
+                    .map(|content| (*content).to_string()),
+                captured_at_ms,
+            }
+        }
+        Err(_) => ConfirmBaseline::conservative(captured_at_ms),
+    }
+}
+
+/// 基线之后的命中判定（纯核，B2.3）：只扫 `role == "user"`，且**优先只看
+/// 基线之后新增的 user 消息**——基线之后夹多少条 assistant/tool-result 都不
+/// 影响判定（它们既不参与命中，也不把新用户消息挤出用户侧候选）。
+///
+/// 基线边界定位：
+/// 1. `last_user_stamp` 非空 → 在页内 user 消息里找**最后一次**出现的锚点，
+///    其后的所有 user 消息都是候选；
+/// 2. 锚点未被本页覆盖（页只保留最近窗口，基线锚点已被挤出）→ 页内 user
+///    消息**全部**是基线之后的新消息（消息页是时间序尾部截断），全量扫描；
+/// 3. 无锚点但 `user_count > 0`（异常/测试构造）→ 按基线计数跳过前
+///    `user_count` 条，保守防旧消息误命中；
+/// 4. 无锚点且 `user_count == 0`（捕获失败的保守基线）→ 全量扫描，等价于
+///    升格前的 [`stamp_hit_in_page`] 口径（不制造额外假阴性）。
+///
+/// assistant / tool-result / plan 回显一律不参与命中（与 [`stamp_hit_in_page`]
+/// 同一条防误判线：工具输出可能恰好引用注入原文）。
+pub fn stamp_hit_after_baseline(
+    pg: &crate::remote::content::MessagesPage,
+    baseline: &ConfirmBaseline,
+    stamp: &str,
+) -> bool {
+    if stamp.is_empty() {
+        return false;
+    }
+    let user_texts: Vec<&str> = pg
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .collect();
+    let start = match baseline
+        .last_user_stamp
+        .as_deref()
+        .filter(|anchor| !anchor.is_empty())
+    {
+        Some(anchor) => user_texts
+            .iter()
+            .rposition(|content| content.contains(anchor))
+            .map(|idx| idx + 1)
+            // 锚点已滚出本页 → 页内全是基线之后的新消息（尾部窗口语义）
+            .unwrap_or(0),
+        None => baseline.user_count.min(user_texts.len()),
+    };
+    stamp_in_messages(&user_texts[start..], stamp)
 }
 
 /// 戳探测取数上限（条）：注入命中必然落在最近几条，20 条兼顾覆盖与读开销。
@@ -558,6 +687,30 @@ fn probe_hits(st: &crate::remote::server::RemoteState, tool: &str, sid: &str, st
     (st.confirm_probe)(tool, sid, stamp)
 }
 
+/// 基线感知的命中查询（B2.3，生产直发确认轮询/复查共用）。
+///
+/// 优先经 `message_source` 缝取**基线放大窗口**的完整消息页，用
+/// [`stamp_hit_after_baseline`] 判定「基线之后新增的 user 消息」；取页失败
+/// （读路径异常 / 测试夹具未注入内容源）→ 回退既有 [`probe_hits`] 缝——
+/// 回退口径与升格前完全一致，确认不足仍判未命中，绝不伪装成功。
+fn baseline_probe_hits(
+    st: &crate::remote::server::RemoteState,
+    tool: &str,
+    sid: &str,
+    baseline: &ConfirmBaseline,
+    stamp: &str,
+) -> bool {
+    match crate::remote::api::read_session_messages_core(
+        st,
+        tool,
+        sid,
+        PROBE_BASELINE_MESSAGE_LIMIT,
+    ) {
+        Ok(pg) => stamp_hit_after_baseline(&pg, baseline, stamp),
+        Err(_) => probe_hits(st, tool, sid, stamp),
+    }
+}
+
 /// 屏读探针（**签名之前的**正文末尾至多 16 字符，char 边界安全）。
 /// 丁T3 裁2 适配：与 [`stamp_of`] 同源的尾部判据——探针若含尾部签名，则同一设备的
 /// 任意消息在输入行上都能判「滞留」（滞留判定退化成设备级），补回车的恢复动作会在
@@ -658,11 +811,32 @@ pub(crate) fn triage_screen_recovery(
 /// `queue::flush_one_with` 小超时覆盖，保持套件无 5s 级慢测）。失败文案按
 /// 「工具 × 平台」感知（[`direct_confirm_fail_copy`]），os 在本函数取
 /// `std::env::consts::OS`。
+/// 入口即捕获基线（自包含入口；生产 flush 路径为消除「注入完成 → 基线捕获」
+/// 之间的竞态，改用 [`await_direct_receipt_with_baseline`] 传入**注入动作之前**
+/// 捕获的基线，本路径仅剩测试直调——按先例条件化 allow）
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn await_direct_receipt(
     st: &crate::remote::server::RemoteState,
     session: &crate::session::Session,
     content: &str,
     timeout_ms: u64,
+) -> DirectReceipt {
+    let tool = session.agent_type.tool_id();
+    let sid = session.id.as_str();
+    let baseline = capture_confirm_baseline(st, tool, sid);
+    await_direct_receipt_with_baseline(st, session, content, timeout_ms, &baseline)
+}
+
+/// 带**发送前基线**的直发确认（B2.3 生产入口）：判定口径与
+/// [`await_direct_receipt`] 完全一致，唯一差异是基线由调用方在注入动作之前
+/// 捕获并传入——彻底消除「消息已落盘后才捕获基线 → 本次命中被判成基线内
+/// 旧消息」的竞态。
+pub(crate) fn await_direct_receipt_with_baseline(
+    st: &crate::remote::server::RemoteState,
+    session: &crate::session::Session,
+    content: &str,
+    timeout_ms: u64,
+    baseline: &ConfirmBaseline,
 ) -> DirectReceipt {
     let stamp = stamp_of(content);
     let tool = session.agent_type.tool_id();
@@ -670,7 +844,7 @@ pub(crate) fn await_direct_receipt(
     // ① 轮询会话文件戳：首轮立即查（提交即时发生口径），不预睡
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        if probe_hits(st, tool, sid, stamp) {
+        if baseline_probe_hits(st, tool, sid, baseline, stamp) {
             return DirectReceipt::Confirmed;
         }
         if Instant::now() >= deadline {
@@ -684,7 +858,7 @@ pub(crate) fn await_direct_receipt(
     //    （防重警示保留）。macOS 无屏读 API → Unavailable → Failed（分诊不可达，
     //    行为与 T3 前一致，吞回车专用文案路径保持）
     triage_screen_recovery(
-        direct_recovery(st, session, content, stamp),
+        direct_recovery(st, session, content, stamp, baseline),
         tool,
         std::env::consts::OS,
     )
@@ -707,6 +881,7 @@ fn direct_recovery(
     session: &crate::session::Session,
     content: &str,
     stamp: &str,
+    baseline: &ConfirmBaseline,
 ) -> ScreenRecovery {
     if !stuck_on_input_line(session.pid, content) {
         // D7/T3：屏读未见滞留草稿（含屏读 Err——无滞留证据，保守不补键）。
@@ -722,7 +897,7 @@ fn direct_recovery(
     let sid = session.id.as_str();
     let recheck = Instant::now() + Duration::from_millis(RECHECK_MS);
     loop {
-        if probe_hits(st, tool, sid, stamp) {
+        if baseline_probe_hits(st, tool, sid, baseline, stamp) {
             return ScreenRecovery::Recovered;
         }
         if Instant::now() >= recheck {
@@ -741,6 +916,7 @@ fn direct_recovery(
     _session: &crate::session::Session,
     _content: &str,
     _stamp: &str,
+    _baseline: &ConfirmBaseline,
 ) -> ScreenRecovery {
     ScreenRecovery::Unavailable
 }
@@ -868,6 +1044,99 @@ fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn baseline_test_message(role: &str, content: &str) -> crate::remote::content::SessionMessage {
+        crate::remote::content::SessionMessage {
+            seq: 0,
+            role: role.into(),
+            kind: if role == "user" {
+                "user"
+            } else {
+                "tool-result"
+            }
+            .into(),
+            content: content.into(),
+            ts: None,
+            tool_name: None,
+            tool_args: None,
+            collapsed: role != "user",
+        }
+    }
+
+    fn baseline_test_page(
+        messages: Vec<crate::remote::content::SessionMessage>,
+    ) -> crate::remote::content::MessagesPage {
+        crate::remote::content::MessagesPage {
+            messages,
+            truncated: false,
+            cwd: None,
+        }
+    }
+
+    #[test]
+    fn baseline_hits_new_user_message_even_after_heavy_tool_burst() {
+        let baseline = ConfirmBaseline {
+            user_count: 1,
+            last_user_stamp: Some("old msg".into()),
+            captured_at_ms: 1000,
+        };
+        let content = "please run tests [mobile Mac]";
+        let mut messages = vec![
+            baseline_test_message("user", "old msg"),
+            baseline_test_message("user", content),
+        ];
+        for i in 0..25 {
+            messages.push(baseline_test_message(
+                "assistant",
+                &format!("tool output {i}"),
+            ));
+        }
+        assert!(stamp_hit_after_baseline(
+            &baseline_test_page(messages),
+            &baseline,
+            stamp_of(content)
+        ));
+    }
+
+    #[test]
+    fn baseline_hits_rejects_old_user_and_assistant_echo() {
+        let baseline = ConfirmBaseline {
+            user_count: 1,
+            last_user_stamp: Some("old msg".into()),
+            captured_at_ms: 1000,
+        };
+        let page = baseline_test_page(vec![
+            baseline_test_message("user", "old msg"),
+            baseline_test_message("assistant", "old msg"),
+        ]);
+        assert!(!stamp_hit_after_baseline(
+            &page,
+            &baseline,
+            stamp_of("old msg")
+        ));
+    }
+
+    #[test]
+    fn baseline_hits_new_user_after_twenty_tool_outputs() {
+        let baseline = ConfirmBaseline {
+            user_count: 1,
+            last_user_stamp: Some("old msg".into()),
+            captured_at_ms: 1000,
+        };
+        let mut messages = vec![baseline_test_message("user", "old msg")];
+        for i in 0..20 {
+            messages.push(baseline_test_message(
+                "assistant",
+                &format!("tool output {i}"),
+            ));
+        }
+        messages.push(baseline_test_message("user", "new message"));
+        assert!(stamp_hit_after_baseline(
+            &baseline_test_page(messages),
+            &baseline,
+            stamp_of("new message")
+        ));
+    }
 
     // ==== Step 1 失败测试（纯核契约） ====
 

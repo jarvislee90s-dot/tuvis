@@ -1947,6 +1947,18 @@ pub(crate) fn try_flush_with(
             },
         }
     } else {
+        // B2.3：直发确认基线必须在**注入动作之前**捕获（消息页尾部游标）——
+        // 注入后消息可能立即落盘，届时再取页会把本次命中算成「基线内旧消息」。
+        // 仅直发路径需要（插队走占用排空，不查戳），避免给插队/排队路径加读。
+        let confirm_baseline = if jump {
+            None
+        } else {
+            Some(super::confirm::capture_confirm_baseline(
+                st,
+                session.agent_type.tool_id(),
+                session.id.as_str(),
+            ))
+        };
         match st
             .injector
             .locate_and_inject_spec(session.pid, &item.content, &spec)
@@ -1990,12 +2002,16 @@ pub(crate) fn try_flush_with(
                     // timeout 同源下发（spec）；确认结论为 D7/T3 三态分诊（非滞留 =
                     // Submitted 中性；滞留补回车后命中 = Confirmed；其余 = Failed），
                     // 失败文案按「工具 × 平台」感知（F2：families::macos_enter_swallowed
-                    // 投影表，mac-reverify §四-B）
-                    super::confirm::await_direct_receipt(
+                    // 投影表，mac-reverify §四-B）。B2.3：带**注入前**捕获的基线做
+                    // 「基线之后新增 user 消息」判定（高产工具回合不挤出确认窗）
+                    super::confirm::await_direct_receipt_with_baseline(
                         st,
                         &session,
                         &item.content,
                         confirm_timeout,
+                        confirm_baseline
+                            .as_ref()
+                            .expect("直发路径必然已在注入前捕获确认基线"),
                     )
                 }
             }
