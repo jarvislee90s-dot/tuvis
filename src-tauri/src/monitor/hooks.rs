@@ -3384,11 +3384,33 @@ mod helper_install_tests {
     fn falls_back_to_bare_name_when_exe_absent() {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
-        std::fs::write(src.path().join("tuvis-hook-listener"), b"bare").unwrap();
+        let src_bin = src.path().join("tuvis-hook-listener");
+        std::fs::write(&src_bin, b"bare").unwrap();
+        // 发行包内文件可能不带可执行位（拷贝/解包保留 0644）：安装侧必须补 0755
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let names = ["tuvis-hook-listener.exe", "tuvis-hook-listener"];
         let installed = install_helper_from_to(src.path(), dst.path(), &names)
             .expect("裸名候选在场必须安装成功");
         assert_eq!(installed, dst.path().join("tuvis-hook-listener"));
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            b"bare",
+            "安装必须是逐字节拷贝，不得改写内容"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o755,
+                "裸名落盘必须 0755（源 0644，实际 mode={mode:o}）"
+            );
+        }
     }
 
     #[test]

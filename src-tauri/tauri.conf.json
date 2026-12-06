@@ -5,7 +5,7 @@
   "version": "0.6.7",
   "identifier": "com.jarvis.tuvis",
   "build": {
-    "beforeDevCommand": "node scripts/prepare-hook-helper.mjs && pnpm dev",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build && pnpm build:mobile && node scripts/prepare-hook-helper.mjs",
     "frontendDist": "../dist"

@@ -1,13 +1,21 @@
-# tauri.conf.json 的 bundle.externalBin 是**打包期**配置：tauri-build 的 build.rs
-# 会在任何 cargo 构建（cargo test / check / clippy / dev）时要求
-# `target/release/tuvis-hook-listener-<target-triple>` 已存在，否则 build script
-# 直接报 “resource path ... doesn't exist”。
+# tauri.conf.json 的 bundle.externalBin 是**打包期**配置，但 `tauri-build` 的
+# build.rs 会在 cargo 构建时校验 `target/release/tuvis-hook-listener-<target-triple>`
+# 是否存在，缺失即报 “resource path ... doesn't exist”。
 #
-# 正式打包由 tauri CLI 注入 TAURI_CONFIG（含平台/--config 合并结果），cargo 的
-# `[env]` 默认**不覆盖已存在的环境变量**，故 tauri build 仍读到真实 externalBin
-# 并随包分发 helper；裸 cargo 命令（CI backend job、fresh checkout 的 cargo test、
-# ci-backend-local.sh）则在 build script 侧看到空 externalBin，不会被尚未暂存的
-# 打包产物卡红。helper 的打包暂存由 scripts/prepare-hook-helper.mjs 在
-# beforeBuildCommand 完成。
+# 本 `[env]` 只对 **cwd = src-tauri 的 cargo 命令**生效（Cargo 从 cwd 向上查找
+# .cargo/config.toml；在仓库根用 `--manifest-path src-tauri/Cargo.toml` 不会加载
+# 本文件）。它把 TAURI_CONFIG 的 bundle.externalBin 置空，使 CI backend job、
+# fresh checkout 的 `cargo test` / `cargo check` / `cargo clippy`、
+# `scripts/ci-backend-local.sh` 不被尚未暂存的打包产物卡红。
+#
+# 口径说明：
+# - tauri CLI（`tauri build` / `tauri dev`）在进程内从 tauri.conf.json 读取真实
+#   externalBin 并交给打包器；本环境变量只影响 build.rs 侧的资源复制，不影响
+#   bundler 随包分发。
+# - cargo 的 `[env]` 默认不覆盖已存在的环境变量（force = false）：若调用方显式
+#   设置了 TAURI_CONFIG（如 `tauri --config` 合并结果），以调用方为准，不会被
+#   本文件改写。
+# - helper 的打包暂存由 scripts/prepare-hook-helper.mjs 在 beforeBuildCommand
+#   完成（它自举 cargo 时也只清空现有 TAURI_CONFIG 的 externalBin，保留其他补丁）。
 [env]
 TAURI_CONFIG = { value = "{\"bundle\":{\"externalBin\":[]}}", force = false }

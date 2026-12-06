@@ -84,6 +84,34 @@ jobs:
         # 由 app bundle 派生，只打 dmg 不会生成（v0.1.0/v0.2.0 均因此缺 darwin 平台）
         run: pnpm tauri build --bundles app,dmg --target universal-apple-darwin
 
+      - name: Verify macOS hook helper
+        if: runner.os == 'macOS'
+        shell: bash
+        # B2.2 发包阻断项：universal 包里必须带 lipo 合成的 hook helper。
+        # helper 缺失/不可执行/不是双架构 → 非零退出，不进入产物收集。
+        run: |
+          set -euo pipefail
+          HELPER="src-tauri/target/universal-apple-darwin/release/bundle/macos/Tuvis.app/Contents/MacOS/tuvis-hook-listener"
+          if [ ! -f "$HELPER" ]; then
+            echo "::error::hook helper missing from app bundle: $HELPER" >&2
+            exit 1
+          fi
+          if [ ! -x "$HELPER" ]; then
+            echo "::error::hook helper is not executable: $HELPER" >&2
+            exit 1
+          fi
+          ARCHS="$(lipo -archs "$HELPER")"
+          echo "hook helper archs: $ARCHS"
+          for ARCH in arm64 x86_64; do
+            case " $ARCHS " in
+              *" $ARCH "*) ;;
+              *)
+                echo "::error::hook helper missing $ARCH architecture: $ARCHS" >&2
+                exit 1
+                ;;
+            esac
+          done
+
       - name: Build Tauri App (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
