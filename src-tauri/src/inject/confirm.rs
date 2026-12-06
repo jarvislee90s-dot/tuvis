@@ -1085,7 +1085,18 @@ pub(crate) fn direct_recovery(
     if let Err(outcome) = send_stranded_enter(
         tool,
         content,
-        || (st.screen_probe)(session.id.as_str(), session.pid),
+        || {
+            #[cfg(windows)]
+            {
+                super::windows_console::read_input_tail(session.pid, 64)
+                    .ok()
+                    .map(|tail| vec![format!("{} {tail}", if tool == "kimi" { '>' } else { '›' })])
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        },
         || st.injector.locate_and_send_key(session.pid, "enter"),
     ) {
         return outcome;
@@ -1123,7 +1134,7 @@ pub(crate) fn recheck_verdict(saw_miss: bool, saw_unknown: bool) -> ScreenRecove
 
 /// 仅对已经确认会吞回车的工具补键。
 pub(crate) fn allows_stranded_enter_recovery(tool_id: &str) -> bool {
-    matches!(tool_id, "kimi" | "codex")
+    cfg!(windows) && matches!(tool_id, "kimi" | "codex")
 }
 
 fn send_stranded_enter(
@@ -1155,7 +1166,7 @@ fn send_stranded_enter(
 fn stranded_on_screen(tool: &str, content: &str, lines: Option<&[String]>) -> Option<bool> {
     let lines = lines?;
     let probe = screen_probe(content);
-    if probe.chars().count() != SCREEN_PROBE_CHARS {
+    if probe.is_empty() {
         return Some(false);
     }
     let marker = match tool {
@@ -1292,9 +1303,34 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_never_sends_stranded_enter() {
+        for tool in ["kimi", "codex"] {
+            let calls = std::cell::Cell::new(0);
+            let result = send_stranded_enter(
+                tool,
+                "distinctive message tail",
+                || {
+                    Some(vec![
+                        "> distinctive message tail".into(),
+                        "› distinctive message tail".into(),
+                    ])
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(ScreenRecovery::Unavailable));
+            assert_eq!(calls.get(), 0);
+            assert!(!allows_stranded_enter_recovery(tool));
+        }
+    }
+
+    #[test]
     fn stranded_enter_recovery_gate_only_allows_kimi_and_codex() {
         for tool in ["kimi", "codex"] {
-            assert!(allows_stranded_enter_recovery(tool));
+            assert_eq!(allows_stranded_enter_recovery(tool), cfg!(windows));
         }
         for tool in ["claude", "opencode", "unknown"] {
             assert!(!allows_stranded_enter_recovery(tool));
@@ -1338,7 +1374,11 @@ mod tests {
                     Ok(())
                 },
             );
-            assert_eq!(calls.get(), expected, "{tool}");
+            assert_eq!(
+                calls.get(),
+                if cfg!(windows) { expected } else { 0 },
+                "{tool}"
+            );
         }
     }
 

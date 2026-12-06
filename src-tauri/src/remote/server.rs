@@ -5671,8 +5671,8 @@ mod tests {
         inject_state_full(
             injector,
             std::sync::Arc::new(|_, _, _| true),
-            dialog_probe,
-            std::sync::Arc::new(|_, _| None),
+            dialog_probe.clone(),
+            dialog_probe_as_synthetic_screen(dialog_probe),
             crate::remote::pairing::DeviceStore::memory(),
         )
     }
@@ -6069,6 +6069,28 @@ mod tests {
     /// **守卫 id 立规（复检裁决，全测试集适用）**：①守卫持到测尾的测试必须占**全测试集
     /// 唯一** id；②两个夹具不得共享同一 id 字符串——INFLIGHT 按裸 id 字符串全局占用，
     /// 跨夹具撞 id 即跨夹具串键（详见 inject_state doc）
+    fn dialog_probe_as_synthetic_screen(
+        dialog_probe: std::sync::Arc<crate::remote::server::DialogProbeFn>,
+    ) -> std::sync::Arc<crate::remote::server::ScreenProbeFn> {
+        std::sync::Arc::new(move |sid, pid| {
+            let options = dialog_probe(sid, pid)?;
+            if options.is_empty() {
+                return Some(vec!["normal screen".into()]);
+            }
+            let mut lines = vec!["Would you like to proceed?".to_string()];
+            lines.extend(options.iter().map(|option| {
+                format!(
+                    "{}{}. {}",
+                    if option.highlighted { "❯ " } else { "  " },
+                    option.number,
+                    option.label
+                )
+            }));
+            lines.push("Esc to cancel".to_string());
+            Some(lines)
+        })
+    }
+
     fn approve_state(
         injector: std::sync::Arc<dyn crate::inject::engine::Injector>,
         sess_a_last: Option<&str>,
@@ -6095,6 +6117,12 @@ mod tests {
         tail_page: Option<Vec<crate::remote::content::SessionMessage>>,
     ) -> Arc<RemoteState> {
         let sessions = vec![
+            inj_sess(
+                "sess_approve_macos_round1",
+                crate::session::AgentType::Claude,
+                2810,
+                crate::session::SessionStatus::Waiting,
+            ),
             {
                 let mut s = inj_sess(
                     "sess_a",
@@ -6247,8 +6275,8 @@ mod tests {
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
             // 丁T3 F4-2：对话框探针参数化（缺省「无法判定」；dialog 分支用例经
             // approve_state_with_dialog 注入**真机屏幕原文**假体）
-            dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
+            dialog_probe: dialog_probe.clone(),
+            screen_probe: dialog_probe_as_synthetic_screen(dialog_probe),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
             // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
             // `req()` 自动补齐夹具 hostId）。
@@ -9949,11 +9977,15 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["available"], true);
         let options = v["options"].as_array().expect("options 应为数组");
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0]["id"], "approve");
-        assert_eq!(options[0]["label"], "允许");
-        assert_eq!(options[1]["id"], "reject");
-        assert_eq!(options[1]["label"], "拒绝");
+        if cfg!(target_os = "macos") {
+            assert!(options.is_empty(), "无屏读时只读");
+        } else {
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0]["id"], "approve");
+            assert_eq!(options[0]["label"], "允许");
+            assert_eq!(options[1]["id"], "reject");
+            assert_eq!(options[1]["label"], "拒绝");
+        }
         for o in options {
             assert!(
                 o.get("key").is_none(),
@@ -10080,7 +10112,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
         assert_eq!(v["available"], true, "标记存在即 available（跳过 detect）");
         let options = v["options"].as_array().expect("标记路径应出全选项");
-        assert_eq!(options.len(), 2, "标记路径跳过 marker detect 直接出全选项");
+        assert_eq!(
+            options.len(),
+            if cfg!(target_os = "macos") { 0 } else { 2 },
+            "标记可显示审批；macOS 无屏读时保持只读"
+        );
         for o in options {
             assert!(o.get("key").is_none(), "键位不外泄");
         }
@@ -10095,6 +10131,11 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200, "标记路径越过 409 not_waiting");
         assert!(
             fake.recorded_keys().iter().any(|k| k.1 == "1"),
@@ -10122,6 +10163,106 @@ mod tests {
         assert_eq!(r.status(), 409, "无标记 Processing 仍 409 not_waiting");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_receipt_requires_readable_screen_and_no_fallback_keys() {
+        let no_screen_fake = FakeInjector::ok();
+        let no_screen_state = approve_state(no_screen_fake.clone(), Some(APPROVE_HIT_MSG));
+        persist_named_device(&no_screen_state, "mm", "测试设备");
+        let denied = router(no_screen_state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 404);
+        assert!(no_screen_fake.recorded_keys().is_empty());
+        let list_fake = FakeInjector::ok();
+        let mut list_state = approve_state(list_fake.clone(), Some(APPROVE_HIT_MSG));
+        Arc::get_mut(&mut list_state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec!["1. ordinary item".into(), "2. another item".into()])
+        });
+        persist_named_device(&list_state, "mm", "测试设备");
+        let list_app = router(list_state);
+        let list_response = list_app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_a",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let list_body: serde_json::Value =
+            serde_json::from_str(&body_string(list_response).await).unwrap();
+        assert!(list_body["options"].as_array().unwrap().is_empty());
+        let list_denied = list_app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_denied.status(), 404);
+        assert!(list_fake.recorded_keys().is_empty());
+        for outcome in ["unavailable", "gone", "present"] {
+            let fake = FakeInjector::ok();
+            let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                let call = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let dialog = || {
+                    vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "  2. No".into(),
+                        "Esc to cancel".into(),
+                    ]
+                };
+                if call == 0 {
+                    return Some(dialog());
+                }
+                match outcome {
+                    "gone" => Some(vec!["normal screen".into()]),
+                    "present" => Some(dialog()),
+                    _ => None,
+                }
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state)
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-approve",
+                    Some("mam_device=mm"),
+                    Some(r#"{"sessionId":"sess_approve_macos_round1","optionId":"dialog:1"}"#),
+                ))
+                .await
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(
+                body["status"],
+                if outcome == "gone" {
+                    "key_sent"
+                } else {
+                    "failed"
+                },
+                "{outcome}"
+            );
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(2810u32, "1".to_string())],
+                "{outcome}"
+            );
+        }
+    }
+
     /// 审批应答（批准）：sess_h optionId=approve → 200 key_sent + FakeInjector 收到
     /// (pid=18, "1")（**无 [mobile] 前缀**——按键非文本）+ 审计 action=approve result=ok。
     /// 独占会话 sess_h——契约行为不变（按键映射/无前缀/审计）；sess_h 全测试集唯一归
@@ -10142,6 +10283,11 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         assert_eq!(
             r.headers()
@@ -10189,6 +10335,11 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 404, "无屏读时拒绝映射键");
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -10285,7 +10436,17 @@ mod tests {
     #[tokio::test]
     async fn approve_busy_inflight_returns_failed_without_key() {
         let fake = FakeInjector::ok();
-        let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        if cfg!(target_os = "macos") {
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "2. No".into(),
+                    "Esc to cancel".into(),
+                ])
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let _busy = crate::inject::queue::try_acquire_inflight("sess_p").unwrap();
@@ -10295,7 +10456,11 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_p","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_p","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_p","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
@@ -10327,7 +10492,22 @@ mod tests {
     #[tokio::test]
     async fn approve_passes_family_spec_to_injector() {
         let fake = FakeInjector::ok();
-        let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        if cfg!(target_os = "macos") {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec!["normal screen".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -10336,7 +10516,11 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_q","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_q","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_q","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
@@ -10350,14 +10534,17 @@ mod tests {
             fake.recorded_key_specs(),
             vec![(
                 24u32,
-                "y".to_string(),
+                if cfg!(target_os = "macos") { "1" } else { "y" }.to_string(),
                 crate::inject::families::TuiFamily::Crossterm
             )],
             "审批按键必须携带 codex 的 B 族（Crossterm）规格送达注入器"
         );
         assert_eq!(
             fake.recorded_keys(),
-            vec![(24u32, "y".to_string())],
+            vec![(
+                24u32,
+                if cfg!(target_os = "macos") { "1" } else { "y" }.to_string()
+            )],
             "键位经 spec 覆写委托照旧记录（无 [mobile] 前缀）"
         );
         assert!(fake.recorded().is_empty(), "审批走按键通道，不走文本注入");
@@ -13666,7 +13853,7 @@ mod tests {
             truncated: false,
             cwd: None,
         };
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
                 if sid == "sess_an" {
@@ -13676,6 +13863,14 @@ mod tests {
                 }
             }),
         );
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         // sess_an：Waiting + last_message 命中 codex marker + 已答问答尾部 → 审批照常可用
@@ -13732,7 +13927,7 @@ mod tests {
             truncated: false,
             cwd: None,
         };
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(move |_, sid: &str, _| {
                 if sid == "sess_ar" {
@@ -13742,6 +13937,14 @@ mod tests {
                 }
             }),
         );
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
         let r = app
@@ -14363,7 +14566,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_state_post_still_delivers_mapped_keys() {
         let fake = FakeInjector::ok();
-        let state = question_state_with_msgs(
+        let mut state = question_state_with_msgs(
             fake.clone(),
             Box::new(|_, sid: &str, _| match sid {
                 "sess_bh" => Ok(crate::remote::content::MessagesPage {
@@ -14374,6 +14577,21 @@ mod tests {
                 _ => Err("无消息".to_string()),
             }),
         );
+        if cfg!(target_os = "macos") {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec!["normal screen".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         state.store.with(|conn| {
             crate::database::dao::approval_wait::mark(conn, "claude", "sess_bh", 1_000, "计划批准")
@@ -14384,7 +14602,11 @@ mod tests {
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_bh","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_bh","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_bh","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
@@ -14448,7 +14670,11 @@ mod tests {
             .await
             .unwrap();
         let s1 = r.status();
-        assert_ne!(s1, 404, "Waiting 态映射存在 → 不该 no_mapping");
+        if cfg!(target_os = "macos") {
+            assert_eq!(s1, 404, "无屏读时拒绝映射键");
+        } else {
+            assert_ne!(s1, 404, "Waiting 态映射存在 → 不该 no_mapping");
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -14833,6 +15059,11 @@ mod tests {
             ))
             .await
             .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.status(), 404, "无屏读时拒绝自定义映射键");
+            assert!(fake.recorded_keys().is_empty());
+            return;
+        }
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
         assert!(
@@ -17058,9 +17289,10 @@ mod tests {
                 let opts = real_dialog_fixture();
                 std::sync::Arc::new(move |_, _| Some(opts.clone()))
             },
-            // 本用例只验控制类注入守卫（对话框在场即拒）——问答阶段机的屏读缝
-            // 缺省「读不到屏」（该用例不走问答路径）
-            screen_probe: std::sync::Arc::new(|_, _| None),
+            // macOS 守卫以屏读帧为权威源。
+            screen_probe: dialog_probe_as_synthetic_screen(std::sync::Arc::new(|_, _| {
+                Some(real_dialog_fixture())
+            })),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
             // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
             // `req()` 自动补齐夹具 hostId）。
@@ -17202,7 +17434,14 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body = body_string(r).await;
-        assert!(body.contains("\"dialogChecked\":true"), "{body}");
+        assert!(
+            body.contains(if cfg!(target_os = "macos") {
+                "\"dialogChecked\":false"
+            } else {
+                "\"dialogChecked\":true"
+            }),
+            "{body}"
+        );
         assert_eq!(fake.recorded_keys(), vec![(73u32, "shift+tab".to_string())]);
     }
 
@@ -17333,7 +17572,7 @@ mod tests {
             crate::inject::dialog::DialogOption {
                 number: 1,
                 label: "允许".into(),
-                highlighted: false,
+                highlighted: true,
             },
             crate::inject::dialog::DialogOption {
                 number: 2,
@@ -17518,7 +17757,11 @@ mod tests {
         assert_eq!(v["available"], true, "命中审批（映射存在且 detect 命中）");
         assert_eq!(v["dialog"], false, "缝给 None ⇒ 降级二元卡");
         let options = v["options"].as_array().unwrap();
-        assert_eq!(options.len(), 2, "降级 = 映射表二元项（允许/拒绝）");
+        assert_eq!(
+            options.len(),
+            if cfg!(target_os = "macos") { 0 } else { 2 },
+            "macOS 无屏读时只读，其余平台沿用映射表"
+        );
         assert!(
             options
                 .iter()
@@ -17570,8 +17813,8 @@ mod tests {
             // session-create 用例就地覆盖
             create_hub: create_hub_stub(),
             confirm_probe: std::sync::Arc::new(|_, _, _| true),
-            dialog_probe,
-            screen_probe: std::sync::Arc::new(|_, _| None),
+            dialog_probe: dialog_probe.clone(),
+            screen_probe: dialog_probe_as_synthetic_screen(dialog_probe),
             // 测试夹具默认下发稳定 hostId：C04/R05 之后，确认类端点会拿它
             // 与请求携带的 `expectedHostId` 比对（缺字段/空串同样 409；测试请求经
             // `req()` 自动补齐夹具 hostId）。
@@ -17714,10 +17957,9 @@ mod tests {
             tool,
             pid,
             status,
-            dialog_probe,
-            // 缺省无屏读（CI/非 Windows 与既有用例的既有行为；D20 的屏读轮询窗需要
-            // 它的用例走 mode_state_with_screen 显式注入脚本化屏序列）
-            std::sync::Arc::new(|_, _| None),
+            dialog_probe.clone(),
+            // 对话框假体要同时提供屏读帧，以覆盖 macOS 守卫。
+            dialog_probe_as_synthetic_screen(dialog_probe),
         )
     }
 
@@ -18306,11 +18548,16 @@ mod tests {
         // 预期 = 前读翻转 Plan，不受 target 影响）。
         for target in ["plan", "default"] {
             let fake = FakeInjector::ok();
-            let probe = scripted_screen_probe(vec![
-                Some(pre.clone()),
-                Some(pre.clone()),
-                Some(after.clone()),
-            ]);
+            let probe = scripted_screen_probe(if cfg!(target_os = "macos") {
+                vec![
+                    Some(pre.clone()),
+                    Some(pre.clone()),
+                    Some(pre.clone()),
+                    Some(after.clone()),
+                ]
+            } else {
+                vec![Some(pre.clone()), Some(pre.clone()), Some(after.clone())]
+            });
             let (state, sid) = mode_state_with_screen(
                 fake.clone(),
                 "sess_mc_mode_toggle",
@@ -18810,11 +19057,28 @@ mod tests {
     #[tokio::test]
     async fn session_mode_switch_readback_polls_until_target_mode_appears() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
-        let fresh = screen_lines(&["  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let fresh = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
         // 屏序列：① 切档前的 before（注入前的单次快照，D20(c) 例外）读到默认档；
         // ② 投递后第一拍仍是旧档（重绘未及——观察① 的形态）；③ 第二拍拍到目标档
-        let probe = scripted_screen_probe(vec![Some(stale.clone()), Some(stale), Some(fresh)]);
+        let probe = scripted_screen_probe(if cfg!(target_os = "macos") {
+            vec![
+                Some(stale.clone()),
+                Some(stale.clone()),
+                Some(stale),
+                Some(fresh),
+            ]
+        } else {
+            vec![Some(stale.clone()), Some(stale), Some(fresh)]
+        });
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
             "sess_d20_readback_poll",
@@ -18858,7 +19122,11 @@ mod tests {
     #[tokio::test]
     async fn session_mode_switch_readback_window_end_keeps_three_states_distinct() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
 
         // ① 窗内一直是旧档 → 「不符」：必须报出预期/实际两边（预期 = 环序推算的 AcceptEdits）
         let probe = scripted_screen_probe(vec![Some(stale.clone())]); // 用尽后重复 = 屏不变
@@ -18943,8 +19211,16 @@ mod tests {
     #[tokio::test]
     async fn session_mode_switch_readback_stops_at_first_hit_within_window() {
         let fake = FakeInjector::ok();
-        let stale = screen_lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
-        let fresh = screen_lines(&["  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"]);
+        let stale = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let fresh = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reads_for_probe = reads.clone();
         let pos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -18954,7 +19230,7 @@ mod tests {
                 let i = pos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // 0 = before 快照（旧档）；1 = 回读首拍（仍是旧档，重绘未及）；
                 // 2 起 = 目标档（命中 → 停止轮询，不再读）
-                if i <= 1 {
+                if i <= if cfg!(target_os = "macos") { 2 } else { 1 } {
                     Some(stale.clone())
                 } else {
                     Some(fresh.clone())
@@ -18983,8 +19259,8 @@ mod tests {
         assert_eq!(v["verified"], true, "{v}");
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
-            3,
-            "① before 快照 + ② 回读两拍（第二拍命中即停）——窗共 15 拍，不许睡满"
+            if cfg!(target_os = "macos") { 4 } else { 3 },
+            "before 快照、macOS 对话框守卫及回读两拍（第二拍命中即停）"
         );
     }
 
@@ -19060,8 +19336,8 @@ mod tests {
         );
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "before 快照 1 次；投递未成功 → 回读段不启动（旧 Text 路径的 2 次不再适用）：{v}"
+            if cfg!(target_os = "macos") { 2 } else { 1 },
+            "before 快照与 macOS 对话框守卫；投递未成功则回读段不启动：{v}"
         );
     }
 
@@ -24992,18 +25268,37 @@ mod tests {
     #[tokio::test]
     async fn approve_cli_codex_passes_through_unchanged() {
         let fake = FakeInjector::ok();
-        let state = codex_form_state(
+        let mut state = codex_form_state(
             fake.clone(),
             crate::session::ProcessForm::Cli,
             &[("sess_cli_ap", 74)],
         );
+        if cfg!(target_os = "macos") {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Some(vec![
+                        "Would you like to proceed?".into(),
+                        "❯ 1. Yes".into(),
+                        "2. No".into(),
+                        "Esc to cancel".into(),
+                    ])
+                } else {
+                    Some(vec!["normal screen".into()])
+                }
+            });
+        }
         persist_named_device(&state, "mm", "测试设备");
         let r = router(state)
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_cli_ap","optionId":"approve"}"#),
+                Some(if cfg!(target_os = "macos") {
+                    r#"{"sessionId":"sess_cli_ap","optionId":"dialog:1"}"#
+                } else {
+                    r#"{"sessionId":"sess_cli_ap","optionId":"approve"}"#
+                }),
             ))
             .await
             .unwrap();
@@ -25015,8 +25310,10 @@ mod tests {
         );
         assert!(body.contains("\"status\":\"key_sent\""), "{body}");
         assert!(
-            fake.recorded_keys().iter().any(|(_, k)| k == "y"),
-            "codex 审批映射照发（approve→y）：{:?}",
+            fake.recorded_keys()
+                .iter()
+                .any(|(_, k)| k == if cfg!(target_os = "macos") { "1" } else { "y" }),
+            "codex 审批发出屏上选项或已验证映射键：{:?}",
             fake.recorded_keys()
         );
     }

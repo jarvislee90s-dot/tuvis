@@ -3675,13 +3675,46 @@ fn plan_pending_accepts_option_id(plan_pending: bool, option_id: &str) -> bool {
 /// DialogProbeFn`] 的缝理由）。
 ///
 /// 屏读只对**已命中审批等待**的会话调用（调用点已判 hit），故不会对空闲会话白读一屏。
+#[cfg(any(test, target_os = "macos"))]
+fn macos_approval_title(line: &str) -> bool {
+    let text = line.to_lowercase();
+    [
+        "claude has written up a plan",
+        "would you like to proceed",
+        "do you want to proceed",
+        "do you want to create",
+        "would you like to run the following",
+        "would you like to make the following",
+        "ready to build with this plan",
+        "implement this plan?",
+    ]
+    .iter()
+    .any(|anchor| text.contains(anchor))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_approval_dialog_options(
+    lines: &[String],
+) -> Option<Vec<crate::inject::dialog::DialogOption>> {
+    let title = lines.iter().position(|line| macos_approval_title(line))?;
+    let tail = &lines[title + 1..];
+    let confirmation = tail.iter().position(|line| {
+        let text = line.to_lowercase();
+        text.contains("enter to confirm")
+            || text.contains("esc to cancel")
+            || text.contains("enter to select")
+    })?;
+    let options = crate::inject::dialog::parse_dialog_options(&tail[..confirmation])?;
+    (options.iter().filter(|option| option.highlighted).count() == 1).then_some(options)
+}
+
 fn read_dialog_options(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
 ) -> Option<Vec<crate::inject::dialog::DialogOption>> {
     #[cfg(target_os = "macos")]
     let opts = (st.screen_probe)(session.id.as_str(), session.pid)
-        .and_then(|lines| crate::inject::dialog::parse_dialog_options(&lines));
+        .and_then(|lines| macos_approval_dialog_options(&lines));
     #[cfg(not(target_os = "macos"))]
     let opts = (st.dialog_probe)(session.id.as_str(), session.pid);
     if opts.is_none() {
@@ -4034,7 +4067,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
             true,
         ),
         None => (
-            if hit && !plan_pending_without_keys {
+            if hit && !plan_pending_without_keys && !cfg!(target_os = "macos") {
                 mapping
                     .options
                     .iter()
@@ -4559,6 +4592,8 @@ pub async fn session_approve(
                     };
                     let verify_plan = if digit_first {
                         ApproveVerifyPlan::DigitFirst(n)
+                    } else if cfg!(target_os = "macos") {
+                        ApproveVerifyPlan::NavFirst(n)
                     } else {
                         ApproveVerifyPlan::None
                     };
@@ -4601,6 +4636,9 @@ pub async fn session_approve(
         // 判据走纯函数 [`plan_pending_accepts_option_id`]（**判据即行为**，不是并行声明
         // ——端点两种拒绝都收敛成 `no_mapping`，从状态码无法区分，故把不变式抽出来
         // 让单测直接钉住）。`dialog:<n>` 在上方分支已 return，走到这里只可能是映射 id。
+        if cfg!(target_os = "macos") {
+            return Err("no_mapping");
+        }
         if !plan_pending_accepts_option_id(plan_pending, &probe_opt) {
             log::debug!(
                 "审批端点：计划预期态下不接受映射键位（{probe_opt}）→ no_mapping（N1 契约对齐）"
@@ -4656,6 +4694,8 @@ pub async fn session_approve(
     let injector = st.injector.clone();
     let pid = session.pid;
     let approve_sid = sid.clone();
+    #[cfg(target_os = "macos")]
+    let approve_probe_st = st.clone();
     // 投递后验证计划（E2① 数字档 / 2026-10-04 计划框导航档；来源=lookup 的 dialog
     // 分支，非对话框路径恒 None）——变量已在上方解携带出
     // 守卫与投递同生命周期于 spawn_blocking 闭包内（fff9c29 flush 循环事件臂同款，F1
@@ -4676,6 +4716,14 @@ pub async fn session_approve(
             // 导航键之间有间隔，给 TUI 重绘时间（实测 ↓ 后立即 Enter 偶有竞态）
             std::thread::sleep(std::time::Duration::from_millis(
                 crate::inject::families::SUBMIT_DELAY_MS,
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if result.is_ok() && !matches!(verify_plan, ApproveVerifyPlan::None) {
+            return Some(verify_macos_approval_after_write(
+                || (approve_probe_st.screen_probe)(&approve_sid, pid),
+                || std::thread::sleep(std::time::Duration::from_millis(crate::inject::timing::POLL_STEP_MS)),
+                crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS),
             ));
         }
         // ===== 投递后屏读验证（E2① 数字档 / 2026-10-04 计划框导航档；仅首段投递
@@ -7189,6 +7237,31 @@ enum QuestionDispatch {
     Failed(String),
     /// 内部任务异常（spawn_blocking panic 等）
     Internal(String),
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn verify_macos_approval_after_write(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+    mut settle: impl FnMut(),
+    rounds: u32,
+) -> Result<(), String> {
+    for _ in 0..rounds.max(1) {
+        settle();
+        match read() {
+            None => return Err("INJECT_MANUAL_CHECK: 审批屏读不可用，请人工核对终端".into()),
+            Some(lines) if lines.iter().all(|line| line.trim().is_empty()) => {
+                return Err("INJECT_MANUAL_CHECK: 审批屏读为空，请人工核对终端".into())
+            }
+            Some(lines)
+                if !lines.iter().any(|line| macos_approval_title(line))
+                    && crate::inject::dialog::parse_dialog_options(&lines).is_none() =>
+            {
+                return Ok(())
+            }
+            Some(_) => {}
+        }
+    }
+    Err("INJECT_MANUAL_CHECK: 审批对话框仍在，请人工核对终端".into())
 }
 
 /// E2① 数字直选「**屏读验证 + 导航回退**」的结论（审计/断言用）。
@@ -13583,6 +13656,29 @@ pub async fn create_projects(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macos_approval_requires_dialog_evidence_and_verifies_screen() {
+        let body = vec!["1. first".into(), "2. second".into()];
+        assert!(super::macos_approval_dialog_options(&body).is_none());
+        let dialog = vec![
+            "Would you like to proceed?".into(),
+            "❯ 1. Yes".into(),
+            "  2. No".into(),
+            "Esc to cancel".into(),
+        ];
+        assert!(super::macos_approval_dialog_options(&dialog).is_some());
+        assert!(super::verify_macos_approval_after_write(|| None, || {}, 1).is_err());
+        assert!(super::verify_macos_approval_after_write(
+            || Some(vec!["normal screen".into()]),
+            || {},
+            1
+        )
+        .is_ok());
+        assert!(
+            super::verify_macos_approval_after_write(|| Some(dialog.clone()), || {}, 1).is_err()
+        );
+    }
+
     /// 三轮 C：项目目录同一性——尾斜杠归一、macOS symlink（/tmp ↔ /private/tmp）、
     /// 真实不同目录（canonicalize 后仍不等）。
     #[test]

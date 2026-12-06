@@ -952,12 +952,23 @@ pub fn parse_mode_from_screen(tool: &str, lines: &[String]) -> Option<MamMode> {
 /// claude 底栏（自底向上；四档词表 = 实测环序的四条原文）
 fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
     let footer = &lines[lines.len().saturating_sub(6)..];
-    for line in footer.iter().rev() {
+    let visible: Vec<&str> = footer
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let index = visible.windows(3).rposition(|w| {
+        w[0].chars().filter(|c| *c == '─').count() >= 4 && (w[1] == ">" || w[1] == "❯")
+    })?;
+    if index + 3 != visible.len() {
+        return None;
+    }
+    for line in &visible[index + 2..] {
         let lower = line.to_lowercase();
         let structured = lower.contains("shift+tab to cycle")
             || lower.contains("for agents")
             || lower.contains("for shortuts");
-        if !structured {
+        if !structured || !line.starts_with(['⏸', '⏵']) {
             continue;
         }
         if lower.contains("accept edits on") {
@@ -1004,12 +1015,28 @@ fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
 /// kimi 底栏行（**最后一条含 `thinking:` 的行**——2.1.1 活体仍稳定携带；认不出锚
 /// 返回 None，宁可「未知」不猜）
 fn kimi_footer_line(lines: &[String]) -> Option<&String> {
-    lines.iter().rev().find(|l| {
-        l.split_whitespace().any(|word| {
-            word.eq_ignore_ascii_case("thinking")
-                || word.to_ascii_lowercase().starts_with("thinking:")
-        })
-    })
+    let mut last = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    if lines[last]
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("context:")
+    {
+        last = lines[..last]
+            .iter()
+            .rposition(|line| !line.trim().is_empty())?;
+    }
+    let footer = &lines[last];
+    let has_prompt = lines[..last]
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(3)
+        .any(|line| matches!(line.trim(), ">" | "❯"));
+    let has_thinking = footer.split_whitespace().any(|word| {
+        word.eq_ignore_ascii_case("thinking") || word.to_ascii_lowercase().starts_with("thinking:")
+    });
+    (has_prompt && has_thinking && footer.contains("  ") && footer.split_whitespace().count() >= 3)
+        .then_some(footer)
 }
 
 /// kimi 底栏 → **模式轴**（分词含独立词 `plan` → Plan，否则 Default 缺席推断）。
@@ -4096,8 +4123,16 @@ mod tests {
     /// （等价于旧实现）→ 本测试先红（verdict 会是 Mismatch{Plan, Default}）。
     #[test]
     fn readback_poll_covers_observation_one_stale_frame() {
-        let stale = lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
-        let fresh = lines(&["  ⏸ plan mode on (shift+tab to cycle) ·  for agents"]);
+        let stale = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let fresh = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle) ·  for agents",
+        ]);
         let (out, reads, settles) = run_readback_script(
             "claude",
             Some(MamMode::Plan),
@@ -4122,7 +4157,11 @@ mod tests {
     /// **一次都不 settle**（否则就是「固定睡眠」换了个位置）。
     #[test]
     fn readback_poll_stops_on_first_hit_without_sleeping() {
-        let fresh = lines(&["  ⏸ plan mode on (shift+tab to cycle)"]);
+        let fresh = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle)",
+        ]);
         let (out, reads, settles) =
             run_readback_script("claude", Some(MamMode::Plan), 15, &[Some(fresh.as_slice())]);
         assert_eq!(out.verdict, ModeVerify::Confirmed);
@@ -4139,7 +4178,11 @@ mod tests {
     /// （本测试同时钉住内核侧的两种产物确实不同）。
     #[test]
     fn readback_poll_distinguishes_mismatch_from_unverifiable_at_window_end() {
-        let stale = lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"]);
+        let stale = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
         // ① 窗内**一直**是旧档（真的没切成）→ Mismatch（如实报两边）
         let (m, reads, _) = run_readback_script(
             "claude",
@@ -4180,7 +4223,11 @@ mod tests {
         // ③ **命中即停**：中间拍到目标档的那一拍就是终点——后续屏读（这里故意给
         //    `None`）**不再发生**，结论固定为 Confirmed（D20(a)「命中即刻停止」，
         //    不浪费固定延迟，也不「回头」重判）
-        let fresh = lines(&["  ⏸ plan mode on (shift+tab to cycle)"]);
+        let fresh = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle)",
+        ]);
         let (f, reads_f, settles_f) = run_readback_script(
             "claude",
             Some(MamMode::Plan),
@@ -4205,7 +4252,11 @@ mod tests {
     /// `settles` 会从 0 变成 14 → 先红。
     #[test]
     fn readback_poll_does_not_spin_without_a_criterion() {
-        let fresh = lines(&["  ⏸ plan mode on (shift+tab to cycle)"]);
+        let fresh = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle)",
+        ]);
         let (out, reads, settles) =
             run_readback_script("claude", None, 15, &[Some(fresh.as_slice())]);
         assert_eq!(
@@ -4236,13 +4287,13 @@ mod tests {
 
     #[test]
     fn kimi_footer_accepts_colonless_plan_thinking_bar() {
-        let screen = lines(&["some output", "plan  kimi-k2  thinking"]);
+        let screen = lines(&["some output", ">", "plan  kimi-k2  thinking"]);
         assert_eq!(parse_mode_from_screen("kimi", &screen), Some(MamMode::Plan));
     }
 
     #[test]
     fn kimi_footer_accepts_colon_form() {
-        let screen = lines(&["some output", "plan  kimi-k2  thinking: high"]);
+        let screen = lines(&["some output", ">", "plan  kimi-k2  thinking: high"]);
         assert_eq!(parse_mode_from_screen("kimi", &screen), Some(MamMode::Plan));
     }
 
@@ -4268,6 +4319,24 @@ mod tests {
         assert_eq!(
             parse_mode_from_screen("claude", &polluted_body),
             Some(MamMode::Default)
+        );
+    }
+
+    #[test]
+    fn mode_body_mimicking_status_without_footer_is_unknown() {
+        assert_eq!(
+            parse_mode_from_screen(
+                "claude",
+                &lines(&["Assistant: ⏸ plan mode on (shift+tab to cycle)"])
+            ),
+            None
+        );
+        assert_eq!(
+            parse_mode_from_screen(
+                "kimi",
+                &lines(&["plan kimi-k2 thinking: high", "ordinary response"])
+            ),
+            None
         );
     }
 
@@ -4361,21 +4430,33 @@ mod tests {
         assert_eq!(
             parse_mode_from_screen(
                 "claude",
-                &lines(&["  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"])
+                &lines(&[
+                    "────────────────────────",
+                    ">",
+                    "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"
+                ])
             ),
             Some(MamMode::AcceptEdits)
         );
         assert_eq!(
             parse_mode_from_screen(
                 "claude",
-                &lines(&["  ⏸ plan mode on (shift+tab to cycle) ·  for agents"])
+                &lines(&[
+                    "────────────────────────",
+                    ">",
+                    "  ⏸ plan mode on (shift+tab to cycle) ·  for agents"
+                ])
             ),
             Some(MamMode::Plan)
         );
         assert_eq!(
             parse_mode_from_screen(
                 "claude",
-                &lines(&["  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"])
+                &lines(&[
+                    "────────────────────────",
+                    ">",
+                    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"
+                ])
             ),
             Some(MamMode::Bypass),
             "happy 的 auto 归 兔维斯 的 Bypass（调研档案 §3）"
@@ -4383,7 +4464,11 @@ mod tests {
         assert_eq!(
             parse_mode_from_screen(
                 "claude",
-                &lines(&["  ⏸ manual mode on · ? for shortuts ·←for agents"])
+                &lines(&[
+                    "────────────────────────",
+                    ">",
+                    "  ⏸ manual mode on · ? for shortuts ·←for agents"
+                ])
             ),
             Some(MamMode::Default)
         );
@@ -4394,6 +4479,8 @@ mod tests {
                 &lines(&[
                     "  ⏸ plan mode on (shift+tab to cycle)", // 正文引用的旧状态
                     "  some body text",
+                    "────────────────────────",
+                    ">",
                     "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
                 ])
             ),
@@ -4455,6 +4542,7 @@ mod tests {
             parse_mode_from_screen(
                 "kimi",
                 &lines(&[
+                    ">",
                     " plan  GLM-5.3-Flash thinking: high  C:\\Users\\u\\AppData\\Local\\Temp\\proj-kimi",
                 ])
             ),
@@ -4464,6 +4552,7 @@ mod tests {
             parse_mode_from_screen(
                 "kimi",
                 &lines(&[
+                    ">",
                     " GLM-5.3-Flash thinking: high  C:\\Users\\u\\AppData\\Local\\Temp\\proj-kimi   ctrl+o expand",
                 ])
             ),
@@ -4481,6 +4570,7 @@ mod tests {
                 "kimi",
                 &lines(&[
                     " C:/Users/u/.kimi-code/.../plans/ms-marvel.md",
+                    ">",
                     " GLM-5.3-Flash thinking: high  C:\\proj-kimi",
                 ])
             ),
@@ -5116,7 +5206,11 @@ mod tests {
     /// （claude 的底栏会被 codex 解析器读成 Plan）。
     #[test]
     fn family_parsers_do_not_bleed_into_each_other() {
-        let claude_plan_screen = lines(&["  ⏸ plan mode on (shift+tab to cycle) ·  for agents"]);
+        let claude_plan_screen = lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle) ·  for agents",
+        ]);
         assert_eq!(
             parse_mode_from_screen("claude", &claude_plan_screen),
             Some(MamMode::Plan)
@@ -5139,7 +5233,7 @@ mod tests {
         );
         // kimi 的底栏喂给 codex：`plan` 是首词（不是 `plan mode`），且 kimi 底栏无
         // ` · `（实测两态都没有）→ codex 族读不出结论
-        let kimi_screen = lines(&[" plan  GLM-5.3-Flash thinking: high  C:\\proj-kimi"]);
+        let kimi_screen = lines(&[">", " plan  GLM-5.3-Flash thinking: high  C:\\proj-kimi"]);
         assert_eq!(
             parse_mode_from_screen("kimi", &kimi_screen),
             Some(MamMode::Plan)
@@ -5163,11 +5257,17 @@ mod tests {
     /// （非 manual 档），`plan` 不再是首词——旧「首词==plan」判据在此恒误读 Default
     /// （用户实机「切计划报预期计划实际默认」的根因）。模式轴 = 分词找独立词 plan；
     /// 权限轴 = 行首标签前缀（manual 不渲染标签 → Default 缺席推断）。
+    fn kimi_bar_with_synthetic_prompt(name: &str) -> Vec<String> {
+        let mut lines = e_stage2_screen(name);
+        lines.insert(0, ">".into());
+        lines
+    }
+
     #[test]
     fn kimi_211_bar_dual_axis_parsing() {
-        let manual = e_stage2_screen("kimi-211-bar-manual-plan.txt");
-        let yolo = e_stage2_screen("kimi-211-bar-yolo-plan.txt");
-        let auto = e_stage2_screen("kimi-211-bar-auto-plan.txt");
+        let manual = kimi_bar_with_synthetic_prompt("kimi-211-bar-manual-plan.txt");
+        let yolo = kimi_bar_with_synthetic_prompt("kimi-211-bar-yolo-plan.txt");
+        let auto = kimi_bar_with_synthetic_prompt("kimi-211-bar-auto-plan.txt");
         // 模式轴：三态底栏都含独立词 plan → 全 Plan（旧判据对 yolo/auto 态会误读 Default）
         for (name, screen) in [("manual", &manual), ("yolo", &yolo), ("auto", &auto)] {
             assert_eq!(
@@ -5191,7 +5291,10 @@ mod tests {
             Some(MamMode::Bypass)
         );
         // 模式轴在无 plan 词的新版式下 → Default（2.1.1 × yolo × plan OFF 由分词判）
-        let plan_off = lines(&["Ask When Needed  DeepSeek V4.1 Flash thinking: high  C:\\p"]);
+        let plan_off = lines(&[
+            ">",
+            "Ask When Needed  DeepSeek V4.1 Flash thinking: high  C:\\p",
+        ]);
         assert_eq!(
             parse_mode_from_screen("kimi", &plan_off),
             Some(MamMode::Default)
@@ -5215,8 +5318,8 @@ mod tests {
     /// （旧版无回读源时此场景恒 Unverifiable、档位记忆永不写入）。
     #[test]
     fn kimi_211_permission_readback_poll_confirms() {
-        let stale = e_stage2_screen("kimi-211-bar-yolo-plan.txt");
-        let fresh = e_stage2_screen("kimi-211-bar-auto-plan.txt");
+        let stale = kimi_bar_with_synthetic_prompt("kimi-211-bar-yolo-plan.txt");
+        let fresh = kimi_bar_with_synthetic_prompt("kimi-211-bar-auto-plan.txt");
         let (out, reads, _) = run_readback_script_group(
             "kimi",
             ModeGroupId::Permission,
