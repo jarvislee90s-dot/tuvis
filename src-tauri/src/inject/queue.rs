@@ -4872,11 +4872,11 @@ mod tests {
         assert_eq!(
             flush_one_with(&st, "s-before", false, Some(60)),
             FlushOutcome::Submitted {
-                confirm_floor_ts: Some(0),
+                confirm_floor_ts: None,
                 confirm_body: "基线先于注入的消息".to_string(),
                 confirm_signature_enabled: false,
             },
-            "恒空页基线 → 发送边界 0 + 无新增 user 证据 → 中性 Submitted"
+            "恒空复查页为 Unknown，撤销发送边界并保持中性 Submitted"
         );
         let reads = reads.lock().unwrap();
         assert!(!reads.is_empty(), "确认链必须取页（基线 + 轮询）");
@@ -4938,14 +4938,16 @@ mod tests {
             vec![sess("s-floor", SessionStatus::Waiting, 253)],
             fake.clone(),
         );
-        st.confirm_source = Box::new(|_, _, _| {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        st.confirm_source = Box::new(move |_, _, _| {
+            let after_baseline = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
             Ok(crate::remote::content::MessagesPage {
                 messages: vec![crate::remote::content::SessionMessage {
                     seq: 0,
                     role: "user".into(),
                     kind: "user".into(),
                     content: "terminal wrote before submit".into(),
-                    ts: Some(150),
+                    ts: Some(if after_baseline { 200 } else { 150 }),
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
@@ -5275,7 +5277,7 @@ mod tests {
         assert_eq!(
             outcome,
             FlushOutcome::Submitted {
-                confirm_floor_ts: Some(0),
+                confirm_floor_ts: None,
                 confirm_body: "端到端确认消息".to_string(),
                 confirm_signature_enabled: false,
             },
