@@ -139,6 +139,48 @@ const singleInput = () => screen.getByTestId("question-freetext-input") as HTMLI
 const type = (el: HTMLInputElement, value: string) => fireEvent.change(el, { target: { value } });
 
 describe("QuestionCard：C09 codex 按题留存未发送草稿", () => {
+  it("状态刷新与动作后读取交错且最新读取失败时恢复题卡", async () => {
+    let resolveRefresh!: (response: Response) => void;
+    let resolveAnswer!: (response: Response) => void;
+    const refresh = new Promise<Response>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const answer = new Promise<Response>((resolve) => {
+      resolveAnswer = resolve;
+    });
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "POST") return answer;
+        gets++;
+        if (gets === 1) return Promise.resolve(new Response(JSON.stringify(codexInfo(0, null))));
+        if (gets === 2) return refresh;
+        return Promise.reject(new Error("offline"));
+      })
+    );
+    const session = { id: "failed-repull", agentType: "codex", status: "a" };
+    const availability = vi.fn();
+    const { rerender } = render(
+      <QuestionCard session={session} onAvailabilityChange={availability} />
+    );
+    fireEvent.click(await screen.findByTestId("question-multi-advance"));
+    rerender(
+      <QuestionCard session={{ ...session, status: "b" }} onAvailabilityChange={availability} />
+    );
+    await act(async () =>
+      resolveAnswer(new Response(JSON.stringify({ status: "key_sent", advanced: true })))
+    );
+    await flushAsync();
+    await act(async () => resolveRefresh(new Response(JSON.stringify(codexInfo(1, null)))));
+    await flushAsync();
+    expect(screen.getByTestId("question-card")).toBeTruthy();
+    expect(availability).toHaveBeenLastCalledWith(true);
+    expect((screen.getByTestId("question-multi-advance") as HTMLButtonElement).disabled).toBe(
+      false
+    );
+  });
+
   it("逐题操作后的 GET 不可用时关闭外层等待回答入口", async () => {
     question = codexInfo(0, null);
     const availability = vi.fn();

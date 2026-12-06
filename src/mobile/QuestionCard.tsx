@@ -763,6 +763,23 @@ export default function QuestionCard({
     [session.id]
   );
   const requestGeneration = useRef(0);
+  const lastAcceptedQuestion = useRef<{ sessionId: string; value: QuestionInfoView } | null>(null);
+  const handleQuestionReadFailure = useCallback(() => {
+    if (batchSessionRef.current === session.id) {
+      setConfirmedAvailability({ sessionId: session.id, available: false });
+      setBatchStale(true);
+      return;
+    }
+    const previous = lastAcceptedQuestion.current;
+    if (previous?.sessionId === session.id) {
+      setInfo(previous.value);
+      updateConfirmedAvailability(previous.value);
+      setReady(true);
+    } else {
+      setConfirmedAvailability({ sessionId: session.id, available: false });
+      setReady(false);
+    }
+  }, [session.id, updateConfirmedAvailability]);
   const acceptQuestion = useCallback(
     (v: QuestionInfoView, epochAtFetch: number) => {
       updateConfirmedAvailability(v);
@@ -841,6 +858,7 @@ export default function QuestionCard({
       if (batchSessionRef.current === session.id && anchor) {
         batchIdentityRef.current = { sessionId: session.id, anchor, fingerprint: fp };
       }
+      lastAcceptedQuestion.current = { sessionId: session.id, value: v };
       setInfo(v);
       // **屏读快照同步**（2026-10-03 卡面状态权威源）：GET 带回终端当前态——
       // 停在题屏 → 对位到载荷题并纠偏 mqIndex/勾选/输入框（兔维斯 重启、终端手动
@@ -867,15 +885,13 @@ export default function QuestionCard({
       })
       .catch(() => {
         if (alive && generation === requestGeneration.current) {
-          setConfirmedAvailability({ sessionId: session.id, available: false });
-          if (batchSessionRef.current === session.id) setBatchStale(true);
-          else setReady(false);
+          handleQuestionReadFailure();
         }
       });
     return () => {
       alive = false;
     };
-  }, [session.id, status, reloadTick, acceptQuestion]);
+  }, [session.id, status, reloadTick, acceptQuestion, handleQuestionReadFailure]);
 
   /** 动作后重拉 GET 并应用屏读同步（2026-10-10「每次操作后都读一次屏」）：freeText
    *  提交/清空、advance 翻页、freeText 中止四条路径共用——noteText/题号随新屏回来，
@@ -889,9 +905,13 @@ export default function QuestionCard({
             return;
           acceptQuestion(v2, epoch);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (generation === requestGeneration.current && interactionEpoch.current === epoch) {
+            handleQuestionReadFailure();
+          }
+        });
     },
-    [session.id, acceptQuestion]
+    [session.id, acceptQuestion, handleQuestionReadFailure]
   );
 
   const handleAnswer = useCallback(
