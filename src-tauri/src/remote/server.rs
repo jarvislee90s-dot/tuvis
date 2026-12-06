@@ -11401,6 +11401,165 @@ mod tests {
         assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
     }
 
+    /// B4 收口：Clear+同内容 Mark 落在同一扫描间隔——Clear 由独立 spool 保留、
+    /// 消费端先清行再落 Mark（生成新 instance_id），旧 anchor 在端点锁内被拒且
+    /// **零发键**。模拟主循环的 clear→mark 序列（spool 消费 + DAO，均内存库，
+    /// 零接触真实 ~/.tuvis）——若 Clear 被 Mark 覆盖丢失，instance_id 不变，
+    /// 旧 anchor 会被误验通过并发键，本用例即红。
+    #[tokio::test]
+    async fn session_question_batch_clear_spool_then_same_content_mark_rejects_old_anchor() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot = Box::new(|| {
+            let s = inj_sess(
+                "b4-clear-spool",
+                crate::session::AgentType::Claude,
+                352,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![s],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+
+        // ① 旧实例：落 Mark（带同内容载荷），GET 拿旧 anchor
+        let now = chrono::Utc::now().timestamp();
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "b4-clear-spool",
+                now - 2,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-clear-spool",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let before: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        let old_anchor = before["questionnaireAnchor"].as_str().unwrap().to_string();
+        let old_instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .unwrap()
+                .0
+        });
+
+        // ② 同扫描间隔：旧问卷 Clear + 新问卷同内容 Mark。Clear 落独立 spool；
+        // 主事件文件被 Mark 覆盖（helper 不写 Mark spool）。
+        let tmp = tempfile::tempdir().unwrap();
+        let events_dir = tmp.path();
+        {
+            let clear = crate::monitor::hook_listener::parse_hook_stdin(
+                r#"{"session_id":"b4-clear-spool","hook_event_name":"PostToolUse"}"#,
+            )
+            .unwrap();
+            crate::monitor::hook_listener::write_event_file(events_dir, &clear, now - 1).unwrap();
+            let mark = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+                r#"{{"session_id":"b4-clear-spool","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{Q_SINGLE_PAYLOAD}}}"#
+            ))
+            .unwrap();
+            crate::monitor::hook_listener::write_event_file(events_dir, &mark, now).unwrap();
+        }
+
+        // ③ 模拟主循环消费：clear spool 消费后删 question_wait 行 → 主事件 Mark
+        // 落新行（生成新 instance_id）。顺序与 adapter 主循环一致（clear→mark）。
+        let clears = crate::monitor::hooks::consume_clear_events_from(events_dir);
+        assert!(
+            clears.contains_key("b4-clear-spool"),
+            "Clear 不得被同内容 Mark 覆盖丢失"
+        );
+        state.store.with(|c| {
+            for sid in clears.keys() {
+                for tool in [
+                    "claude",
+                    "codex",
+                    "opencode",
+                    "openclaw",
+                    "kimi",
+                    "workbuddy",
+                    "zcode",
+                    "dsh",
+                ] {
+                    crate::database::dao::question_wait::clear(c, tool, sid);
+                }
+            }
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "b4-clear-spool",
+                now,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            );
+        });
+        let new_instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .unwrap()
+                .0
+        });
+        assert_ne!(
+            old_instance, new_instance,
+            "clear→mark 后 instance_id 必须变化"
+        );
+        // 仅 Mark 刷新（无 Clear）应保留 instance_id——DAO 既有测试已覆盖，
+        // 这里显式再验一次同内容：spool 无 Clear 时不重新生成
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(crate::monitor::hooks::consume_clear_events_from(empty_dir.path()).is_empty());
+
+        // ④ 旧 anchor 对同内容新实例 → 端点拒绝 + 零发键
+        let body = serde_json::json!({"sessionId":"b4-clear-spool", "questionId":old_anchor, "questionnaireAnchor":old_anchor, "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        // 端点既有语义：新实例在场但 anchor 不符 → anchor_mismatch；无有效标记 →
+        // anchor_unverifiable。两者都是「拒绝 + 零发键」，本用例锁安全属性（旧
+        // anchor 不得验过），reason code 按端点实际分支断言。
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "旧 anchor 对同内容新实例必须零发键"
+        );
+        // 无有效标记场景（Clear 后未落 Mark）→ anchor_unverifiable + 零键
+        state
+            .store
+            .with(|c| crate::database::dao::question_wait::clear(c, "claude", "b4-clear-spool"));
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
     #[test]
     fn session_question_batch_expired_deadline_sends_no_key() {
         let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();

@@ -2589,6 +2589,36 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     // PreToolUse∧AskUserQuestion（探测档案定案——问题 UI 期间 pending tool_use 不
     // 落盘，文件推导实时不可达）；清除族**同时清两类标记**（回合推进=问题已答/已取消）
     let hook_events = crate::monitor::hooks::read_hook_events();
+    // B4 收口：先消费 clear spool（清除事件独立文件，读后即删）——同一扫描间隔内
+    // 旧问卷 Clear 被新问卷同内容 Mark 覆盖时，Clear 仍在 spool 里不丢。此处先按
+    // spool 顺序删除 question_wait_marks 行，再由下方主事件分支写 Mark（生成新
+    // instance_id），严格 clear→mark 按序，旧 anchor 在端点锁内被拒。
+    // 只清 question_wait 行：审批标记无实例身份竞态，维持既有语义（spool 只承载
+    // 问答 Clear 面）。清在 q_marks 镜像加载**之前**，使内存快照亦不残留旧实例。
+    let clear_events = crate::monitor::hooks::consume_clear_events_from(
+        &crate::monitor::hook_listener::default_events_dir(),
+    );
+    if !clear_events.is_empty() {
+        let conn = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for sid in clear_events.keys() {
+            // clear spool 不含 tool_id（只有 sid）——遍历有界工具集清掉该 sid 的
+            // question_wait 行。只在清除事件到达时走此路，代价可忽略。
+            for tool in [
+                "claude",
+                "codex",
+                "opencode",
+                "openclaw",
+                "kimi",
+                "workbuddy",
+                "zcode",
+                "dsh",
+            ] {
+                crate::database::dao::question_wait::clear(&conn, tool, sid);
+            }
+        }
+    }
     let now_ts = chrono::Utc::now().timestamp();
     let mut grace = STOP_GRACE.lock().unwrap();
     let mut wait_marks: HashMap<(String, String), i64> =
@@ -2879,6 +2909,7 @@ mod tests {
             event: name.into(),
             ts,
             last_event_at: String::new(),
+            session_id: String::new(),
             tool_name: String::new(),
             tool_input: None,
             message: None,
@@ -2896,6 +2927,7 @@ mod tests {
             event: name.into(),
             ts,
             last_event_at: String::new(),
+            session_id: String::new(),
             tool_name: tool_name.into(),
             tool_input: tool_input.map(str::to_string),
             message: None,
@@ -2912,6 +2944,7 @@ mod tests {
             event: event.into(),
             ts,
             last_event_at: String::new(),
+            session_id: String::new(),
             tool_name: String::new(),
             tool_input: None,
             message: message.map(str::to_string),
