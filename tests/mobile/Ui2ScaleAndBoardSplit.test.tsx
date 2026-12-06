@@ -81,6 +81,26 @@ const CSS_TEXT = fs.readFileSync(CSS_PATH, "utf8");
 /** 去掉注释，避免注释里的示例干扰选择器断言 */
 const CSS_RULES = CSS_TEXT.replace(/\/\*[\s\S]*?\*\//g, "");
 
+/** 取规则块正文：按完整选择器精确匹配（选择器列表逐项相等），可限定在某段 CSS 内。
+ *  返回数组以覆盖同一选择器出现在多条规则里的情况（如 @media 内的分方向补丁）。 */
+function cssRuleBodies(selector: string, source: string = CSS_RULES): string[] {
+  const bodies: string[] = [];
+  for (const match of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = (match[1] ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (selectors.includes(selector)) bodies.push(match[2] ?? "");
+  }
+  if (bodies.length === 0) throw new Error(`mobile.css 缺少规则：${selector}`);
+  return bodies;
+}
+
+/** 取指定选择器的首条规则正文（选择器列表逐项精确匹配，不靠全表子串）。 */
+function cssRuleBody(selector: string): string {
+  return cssRuleBodies(selector)[0] ?? "";
+}
+
 // ============================================================
 // 1. 存储模型：四档迁移 + 界面大小白名单
 // ============================================================
@@ -641,7 +661,7 @@ describe("A3 分隔条统一视觉", () => {
   const noop = () => {};
   const ref = { current: null } as React.RefObject<HTMLElement | null>;
 
-  it("默认：共享 pane-split-handle 类 + 居中中性细线，data 状态为可调且未到限", () => {
+  it("默认：甲｜乙挂共享类 + 居中中性细线，data 状态为可调且未到限", () => {
     render(
       <BoardSplitHandle width={400} min={320} max={520} onWidthChange={noop} containerRef={ref} />
     );
@@ -650,21 +670,98 @@ describe("A3 分隔条统一视觉", () => {
     expect(handle.getAttribute("data-at-min")).toBe("false");
     expect(handle.getAttribute("data-at-max")).toBe("false");
     expect(handle.hasAttribute("aria-disabled")).toBe(false);
-    // 共享中性细线 + 焦点 + 无调节三组样式存在；旧蓝抓手/到限蓝横杠规则不存在
-    expect(CSS_RULES).toContain(".pane-split-handle::after");
-    expect(CSS_RULES).toContain(".pane-split-handle:focus-visible");
-    expect(CSS_RULES).toContain('.pane-split-handle[data-range="none"]');
-    expect(CSS_RULES).toContain(".pane-split-handle:hover::after");
-    expect(CSS_RULES).toContain("background: var(--mut)");
+    // 完整类名（不是子串）：共享类 + 竖向分隔占位 w-1.5，旧 w-2/旧底色类已移除
+    const classes = handle.className.split(/\s+/);
+    expect(classes).toContain("pane-split-handle");
+    expect(classes).toContain("w-1.5");
+    expect(classes).not.toContain("w-2");
+    expect(classes).not.toContain("bg-[var(--stroke)]");
+
+    // 根规则：透明承载面 + z-index 防命中区被邻栏盖住
+    const root = cssRuleBody(".pane-split-handle");
+    expect(root).toContain("position: relative");
+    expect(root).toContain("z-index: 1");
+    expect(root).toContain("background: transparent");
+    expect(root).toContain("border: 0");
+
+    // 细线：居中、1px 中性 --stroke（竖线/横线按方向各 1px），不用强调色
+    const line = cssRuleBody(".pane-split-handle::after");
+    expect(line).toContain("top: 50%");
+    expect(line).toContain("left: 50%");
+    expect(line).toContain("transform: translate(-50%, -50%)");
+    expect(line).toContain("background: var(--stroke)");
+    expect(line).not.toContain("var(--accent)");
+    expect(cssRuleBody('.pane-split-handle[aria-orientation="vertical"]::after')).toMatch(
+      /width:\s*1px/
+    );
+    expect(cssRuleBody('.pane-split-handle[aria-orientation="horizontal"]::after')).toMatch(
+      /height:\s*1px/
+    );
+
+    // hover / 键盘聚焦：平滑加深到中性 --mut，不得回退到强调色
+    for (const selector of [
+      ".pane-split-handle:hover::after",
+      ".pane-split-handle:focus-visible::after",
+    ]) {
+      const bodies = cssRuleBodies(selector);
+      expect(bodies.some((body) => body.includes("background: var(--mut)"))).toBe(true);
+      expect(bodies.every((body) => !body.includes("var(--accent)"))).toBe(true);
+    }
+    expect(cssRuleBody(".pane-split-handle:focus-visible")).toContain(
+      "outline: 2px solid var(--focus-ring)"
+    );
+
+    // 旧蓝抓手/到限蓝横杠规则不存在；data-at-min/max 只作行为钩子（属性断言见下一用例）
     expect(CSS_RULES).not.toContain(".board-split-handle");
     expect(CSS_RULES).not.toContain('[data-at-min="true"]::after');
     expect(CSS_RULES).not.toContain('[data-at-max="true"]::after');
-    // 分隔条不改布局占位（w-1.5 = 0.375rem，与内部分隔条同宽），命中区由粗指针 ::before 扩展
-    expect(handle.className).toContain("pane-split-handle");
-    expect(handle.className).toContain("w-1.5");
-    expect(handle.className).not.toContain("w-2");
-    expect(handle.className).not.toContain("bg-[var(--stroke)]");
-    expect(CSS_RULES).toContain("inset-inline: -1.25rem");
+  });
+
+  it("乙｜丙 SplitHandle 两个方向都挂共享类，方向占位类与 aria-orientation 一致", () => {
+    const first = render(
+      <SplitHandle orientation="horizontal" ratio={0.5} onRatioChange={noop} containerRef={ref} />
+    );
+    let handle = screen.getByTestId("split-handle");
+    let classes = handle.className.split(/\s+/);
+    // 横向分屏的乙｜丙是竖向分隔条 → aria-orientation=vertical + w-1.5
+    expect(handle.getAttribute("aria-orientation")).toBe("vertical");
+    expect(classes).toContain("pane-split-handle");
+    expect(classes).toContain("w-1.5");
+    expect(classes).not.toContain("h-1.5");
+    expect(classes).toContain("cursor-col-resize");
+    expect(classes).not.toContain("cursor-row-resize");
+    first.unmount();
+
+    render(
+      <SplitHandle orientation="vertical" ratio={0.5} onRatioChange={noop} containerRef={ref} />
+    );
+    handle = screen.getByTestId("split-handle");
+    classes = handle.className.split(/\s+/);
+    // 纵向分屏的乙｜丙是横向分隔条 → aria-orientation=horizontal + h-1.5
+    expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
+    expect(classes).toContain("pane-split-handle");
+    expect(classes).toContain("h-1.5");
+    expect(classes).not.toContain("w-1.5");
+    expect(classes).toContain("cursor-row-resize");
+    expect(classes).not.toContain("cursor-col-resize");
+  });
+
+  it("粗指针命中区按方向扩展：竖向分隔左右 1.25rem、横向分隔上下 1.25rem", () => {
+    const coarseBlocks = [
+      ...CSS_RULES.matchAll(/@media \(pointer: coarse\) \{([\s\S]*?)\n\}/g),
+    ].map((match) => match[1] ?? "");
+    const paneCoarse = coarseBlocks.find((block) => block.includes(".pane-split-handle"));
+    if (paneCoarse === undefined) throw new Error("mobile.css 缺少 pane-split-handle 粗指针块");
+
+    const verticalRule = '.pane-split-handle[aria-orientation="vertical"]::before';
+    const verticalBodies = cssRuleBodies(verticalRule, paneCoarse);
+    expect(verticalBodies.some((body) => body.includes("inset-inline: -1.25rem"))).toBe(true);
+    expect(verticalBodies.some((body) => body.includes("inset-block: -1.25rem"))).toBe(false);
+
+    const horizontalRule = '.pane-split-handle[aria-orientation="horizontal"]::before';
+    const horizontalBodies = cssRuleBodies(horizontalRule, paneCoarse);
+    expect(horizontalBodies.some((body) => body.includes("inset-block: -1.25rem"))).toBe(true);
+    expect(horizontalBodies.some((body) => body.includes("inset-inline: -1.25rem"))).toBe(false);
   });
 
   it("单向到限：data-at-min/max 仍作为行为钩子分别标记，聚焦与到限不是同一信号", () => {
@@ -685,16 +782,20 @@ describe("A3 分隔条统一视觉", () => {
     expect(handle.getAttribute("data-at-max")).toBe("true");
   });
 
-  it("无可调范围：data-range=none + aria-disabled，样式与到限态不同", () => {
+  it("无可调范围：data-range=none + aria-disabled，样式与可调态不同", () => {
     render(
       <BoardSplitHandle width={400} min={400} max={400} onWidthChange={noop} containerRef={ref} />
     );
     const handle = screen.getByTestId("board-split-handle");
     expect(handle.getAttribute("data-range")).toBe("none");
     expect(handle.getAttribute("aria-disabled")).toBe("true");
-    // 无调节用淡虚线短条 + default 光标；到限态不再有独立强调色横杠
-    expect(CSS_RULES).toContain('.pane-split-handle[data-range="none"] {\n  cursor: default;');
-    expect(CSS_RULES).toContain("border-inline: 1px dashed var(--mut)");
+    // 无调节用 default 光标 + 淡虚线短条；到限态不再有独立强调色横杠
+    expect(cssRuleBody('.pane-split-handle[data-range="none"]')).toContain("cursor: default");
+    const noneLine = cssRuleBody('.pane-split-handle[data-range="none"]::after');
+    expect(noneLine).toContain("border-inline: 1px dashed var(--mut)");
+    expect(noneLine).toContain("background: transparent");
+    expect(noneLine).toContain("opacity: 0.55");
+    expect(noneLine).not.toContain("var(--accent)");
   });
 });
 
