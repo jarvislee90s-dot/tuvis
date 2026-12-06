@@ -234,6 +234,10 @@ pub fn tmux_key_args(target: &str, key: &str) -> Vec<String> {
         "esc" => "Escape",
         "left" => "Left",
         "right" => "Right",
+        "up" => "Up",
+        "down" => "Down",
+        "space" => "Space",
+        "tab" => "Tab",
         "shift+tab" => "BTab",
         // 未知键名（含单字符）一律字面量，避免撞 tmux 键表
         _ => return tmux_send_args(target, key),
@@ -420,6 +424,10 @@ fn key_action_line(key: &str) -> String {
         "esc" => "key code 53".to_string(),
         "left" => "key code 123".to_string(),
         "right" => "key code 124".to_string(),
+        "up" => "key code 126".to_string(),
+        "down" => "key code 125".to_string(),
+        "space" => "keystroke \" \"".to_string(),
+        "tab" => "key code 48".to_string(),
         "shift+tab" => "key code 48 using shift down".to_string(),
         _ => format!("keystroke \"{}\"", applescript_escape(key)),
     }
@@ -527,6 +535,32 @@ pub trait Injector: Send + Sync {
     ) -> Result<(), String> {
         Err("INJECT_WINDOWS_ONLY_BACKSPACE: 批量退格仅 Windows ConPTY 通道支持".to_string())
     }
+    /// 带外层截止的按键；未实现的平台保守拒绝。
+    fn locate_and_send_key_spec_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        if deadline.is_some() {
+            return Err("INJECT_DEADLINE_UNSUPPORTED".into());
+        }
+        self.locate_and_send_key_spec(pid, key, spec)
+    }
+    /// 带外层截止的无回车文本；未实现的平台保守拒绝。
+    fn locate_and_inject_draft_spec_deadline(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        if deadline.is_some() {
+            return Err("INJECT_DEADLINE_UNSUPPORTED".into());
+        }
+        self.locate_and_inject_draft_spec(pid, text, spec)
+    }
     fn locate_and_send_key_spec(
         &self,
         pid: u32,
@@ -611,6 +645,76 @@ impl Injector for RealInjector {
                     fact: InjectWriteFact::MayHaveWritten,
                 })
             }
+        }
+    }
+
+    fn locate_and_send_key_spec_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        let Some(deadline) = deadline else {
+            return self.locate_and_send_key(pid, key);
+        };
+        if let Some(reason) = forbidden_key_reason(key) {
+            return Err(reason);
+        }
+        let mut ps = std::process::Command::new("ps");
+        ps.args(["-p", &pid.to_string(), "-o", "tty="]);
+        let output = crate::window::applescript::command_with_deadline(&mut ps, deadline)?;
+        if !output.status.success() {
+            return Err("INJECT_TTY_LOCATE_FAIL".into());
+        }
+        let tty = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if tty.is_empty() || tty == "??" {
+            return Err("INJECT_TTY_LOCATE_FAIL".into());
+        }
+        let mut list = std::process::Command::new("tmux");
+        list.args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
+        ]);
+        let panes = crate::window::applescript::command_with_deadline(&mut list, deadline);
+        if let Ok(output) = panes {
+            if output.status.success() {
+                let lines = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if let Some(target) =
+                    parse_panes_find(&lines, &crate::window::normalize_dev_tty(&tty))
+                {
+                    let mut command = std::process::Command::new("tmux");
+                    command.args(tmux_key_args(&target, key));
+                    let output =
+                        crate::window::applescript::command_with_deadline(&mut command, deadline)?;
+                    return if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err("INJECT_TMUX_KEY_FAIL".into())
+                    };
+                }
+            }
+        } else if std::time::Instant::now() >= deadline {
+            return Err("INJECT_DEADLINE_EXPIRED".into());
+        }
+        let suffix = tty.rsplit('/').next().unwrap_or(&tty);
+        match crate::window::applescript::execute_applescript_with_deadline(
+            &iterm_send_key_script(suffix, key),
+            deadline,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e == "Tab not found" => {
+                crate::window::applescript::execute_applescript_with_deadline(
+                    &terminal_send_key_script(suffix, key),
+                    deadline,
+                )
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -718,6 +822,25 @@ impl Injector for RealInjector {
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_text_draft_spec(pid, text, spec).map(|_| ())
     }
+    fn locate_and_inject_draft_spec_deadline(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::inject_text_draft_spec_deadline(pid, text, spec, deadline)
+            .map(|_| ())
+    }
+    fn locate_and_send_key_spec_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::inject_key_spec_deadline(pid, key, spec, deadline)
+    }
     fn locate_and_send_key_spec(
         &self,
         pid: u32,
@@ -794,6 +917,20 @@ mod tests {
             tmux_key_args("t", "bad!"),
             vec!["send-keys", "-t", "t", "-l", "--", "bad!"]
         );
+    }
+
+    #[test]
+    fn batch_control_keys_map_to_native_actions_on_macos() {
+        for (key, tmux, action) in [
+            ("space", "Space", "keystroke \" \""),
+            ("tab", "Tab", "key code 48"),
+            ("up", "Up", "key code 126"),
+            ("down", "Down", "key code 125"),
+        ] {
+            assert_eq!(tmux_key_args("t", key), vec!["send-keys", "-t", "t", tmux]);
+            assert!(iterm_send_key_script("ttys005", key).contains(action));
+            assert!(terminal_send_key_script("ttys005", key).contains(action));
+        }
     }
 
     #[test]

@@ -5833,7 +5833,15 @@ fn question_scan_sync(
     st: &Arc<RemoteState>,
     session_id: &str,
 ) -> Option<(crate::session::Session, QuestionScanHit)> {
-    let session = find_session_sync(st, session_id)?;
+    let mut matching = st
+        .fresh_session_source()
+        .sessions
+        .into_iter()
+        .filter(|s| s.id == session_id);
+    let session = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
     let tool = session.agent_type.tool_id().to_string();
     // 硬约束①：审批等待标记在场 → 问答卡不可用（审批会话的键位面只有审批端点承载）
     let approval_marked = st
@@ -6024,7 +6032,11 @@ pub async fn session_question_submit_batch(
     };
     let worker = st.clone();
     let sid = req.session_id.trim().to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let total = req.answers.len();
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_progress = progress.clone();
+    let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
         let rejected = |status, reason: &str| BatchSubmitResponse {
             status,
@@ -6038,10 +6050,25 @@ pub async fn session_question_submit_batch(
             return rejected(BatchSubmitStatus::Stopped, "delivery_busy");
         };
         let Some((session, hit)) = question_scan_sync(&worker, &sid) else {
-            return rejected(BatchSubmitStatus::Rejected, "no_question");
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
         };
         let tool = session.agent_type.tool_id();
-        let anchor = questionnaire_anchor(&hit.questions).unwrap_or_default();
+        if !matches!(tool, "claude" | "opencode" | "kimi") {
+            return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
+        }
+        let Some((instance, payload)) = worker.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, tool, &sid)
+        }) else {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        };
+        let Some(mark_questions) = crate::inject::question::parse_questions(&payload) else {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        };
+        if mark_questions != hit.questions {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        }
+        let anchor =
+            questionnaire_anchor(&hit.questions, tool, &sid, &instance).unwrap_or_default();
         let response = crate::inject::question::execute_batch_submit(
             &worker,
             tool,
@@ -6049,6 +6076,7 @@ pub async fn session_question_submit_batch(
             &req,
             &anchor,
             &hit.questions,
+            (&instance, deadline, &worker_progress),
         );
         if matches!(
             response.status,
@@ -6066,21 +6094,38 @@ pub async fn session_question_submit_batch(
             );
         }
         response
-    })
-    .await;
-    match result {
-        Ok(response) => json_no_store(
+    });
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await {
+        Ok(Ok(response)) => json_no_store(
             StatusCode::OK,
             serde_json::to_value(response).unwrap_or_default(),
         ),
-        Err(_) => json_no_store(
+        Ok(Err(_)) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":"internal"}),
         ),
+        Err(_) => {
+            let completed = progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(total);
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status":"stopped", "completedCount": completed, "totalCount": total,
+                    "stoppedAtIndex": Some(completed.min(total - 1)),
+                    "reasonCode":"deadline_exceeded", "screen": null
+                }),
+            )
+        }
     }
 }
 
-fn questionnaire_anchor(questions: &[crate::inject::question::Question]) -> Option<String> {
+fn questionnaire_anchor(
+    questions: &[crate::inject::question::Question],
+    tool: &str,
+    sid: &str,
+    instance: &str,
+) -> Option<String> {
     if questions.is_empty() {
         return None;
     }
@@ -6088,7 +6133,7 @@ fn questionnaire_anchor(questions: &[crate::inject::question::Question]) -> Opti
         "header": q.header, "question": q.question, "multiSelect": q.multi_select,
         "options": q.options.iter().map(|o| serde_json::json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
     })).collect();
-    let bytes = serde_json::to_vec(&value).ok()?;
+    let bytes = serde_json::to_vec(&(tool, sid, instance, value)).ok()?;
     Some(
         Sha256::digest(bytes)
             .iter()
@@ -6112,17 +6157,18 @@ pub async fn session_question(
         return bad_request();
     };
     let probe_st = st.clone();
-    let scan = match tokio::task::spawn_blocking(move || question_scan_sync(&probe_st, &sid)).await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!("session-question 会话扫描任务异常: {e}");
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "error": "internal" }),
-            );
-        }
-    };
+    let scan_sid = sid.clone();
+    let scan =
+        match tokio::task::spawn_blocking(move || question_scan_sync(&probe_st, &scan_sid)).await {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("session-question 会话扫描任务异常: {e}");
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "internal" }),
+                );
+            }
+        };
     let (questions, source, tool_id, session_pid) = match scan {
         Some((session, hit)) => (
             hit.questions,
@@ -6132,6 +6178,15 @@ pub async fn session_question(
         ),
         None => (Vec::new(), "", String::new(), None),
     };
+    let anchor = st
+        .store
+        .with(|conn| crate::database::dao::question_wait::instance_payload_of(conn, &tool_id, &sid))
+        .and_then(|(instance, payload)| {
+            let marked = crate::inject::question::parse_questions(&payload)?;
+            (marked == questions)
+                .then(|| questionnaire_anchor(&questions, &tool_id, &sid, &instance))
+                .flatten()
+        });
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
     // codex 已于 2026-09-21 实机补测升格为可作答）
@@ -6373,8 +6428,8 @@ pub async fn session_question(
             // 或确认屏 {review:true}；null = 屏读不可用/非题屏（前端维持本地状态）
             "screen": screen_snapshot,
             "screenProbeAvailable": probe_available.load(std::sync::atomic::Ordering::Relaxed),
-            "questionId": questionnaire_anchor(&questions),
-            "questionnaireAnchor": questionnaire_anchor(&questions),
+            "questionId": anchor,
+            "questionnaireAnchor": anchor,
             "questions": questions
                 .iter()
                 .map(|q| serde_json::json!({

@@ -11281,6 +11281,567 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_question_batch_rejects_previous_same_content_instance() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.fresh_session_snapshot = Box::new(|| {
+            let s = inj_sess(
+                "batch-instance-unique",
+                crate::session::AgentType::Claude,
+                351,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![s],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                1,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-question?session_id=batch-instance-unique",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let before: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        let anchor = before["questionnaireAnchor"].as_str().unwrap().to_string();
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                2,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let refreshed: serde_json::Value =
+            serde_json::from_str(&body_string(app.clone().oneshot(get()).await.unwrap()).await)
+                .unwrap();
+        assert_eq!(refreshed["questionnaireAnchor"], anchor);
+        state.store.with(|c| {
+            crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique");
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                3,
+                "",
+                Some(Q_SINGLE_PAYLOAD),
+            );
+        });
+        let body = serde_json::json!({"sessionId":"batch-instance-unique", "questionId":anchor, "questionnaireAnchor":anchor, "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        state.store.with(|c| {
+            crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique")
+        });
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        state.store.with(|c| {
+            crate::database::dao::question_wait::mark(
+                c,
+                "claude",
+                "batch-instance-unique",
+                4,
+                "",
+                None,
+            )
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_unverifiable");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_expired_deadline_sends_no_key() {
+        let questions = crate::inject::question::parse_questions(Q_SINGLE_PAYLOAD).unwrap();
+        let page = vec![questions[0].question.clone()];
+        let (state, fake, _) = stage_rig(vec![page], false);
+        mark_question(&state, "claude", "sess_v", Q_SINGLE_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "claude", "sess_v")
+            })
+            .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_v", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            32,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() - std::time::Duration::from_millis(1),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert_eq!(result.reason_code.as_deref(), Some("deadline_exceeded"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_ignores_historical_question_text() {
+        let payload = r#"{"questions":[{"header":"old","question":"Historical question?","options":[{"label":"Old option"}]}]}"#;
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let mut frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-question-single.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        frame.insert(0, "Historical question?".to_string());
+        let (state, fake, _) = stage_rig(vec![frame], false);
+        mark_question(&state, "kimi", "sess_au", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+            })
+            .unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndex":0}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "kimi",
+            56,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_codex_is_rejected_without_writes() {
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|| {
+            let session = inj_sess(
+                "batch-codex-unique",
+                crate::session::AgentType::Codex,
+                358,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "codex", "batch-codex-unique", Q_SINGLE_PAYLOAD);
+        let body = serde_json::json!({"sessionId":"batch-codex-unique", "questionId":"x", "questionnaireAnchor":"x", "answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "unsupported_tool");
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_multiselect_removes_extra_and_adds_missing() {
+        let checked = screen_fixtures::multi_option_focus_checked();
+        let unchecked = screen_fixtures::multi_option_focus();
+        let banana = unchecked
+            .iter()
+            .map(|s| {
+                s.replace("❯ 1.", "  1.")
+                    .replace(" 2. [ ] Banana", " ❯ 2. [ ] Banana")
+            })
+            .collect::<Vec<_>>();
+        let banana_checked = banana
+            .iter()
+            .map(|s| s.replace("[ ] Banana", "[✓] Banana"))
+            .collect::<Vec<_>>();
+        let (state, fake, _) = stage_rig(vec![checked, unchecked, banana, banana_checked], false);
+        mark_question(&state, "claude", "sess_w", Q_MULTI_PAYLOAD);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "claude", "sess_w")
+            })
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(Q_MULTI_PAYLOAD).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_w", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "claude",
+            33,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        let keys: Vec<_> = fake.recorded_keys().into_iter().map(|(_, k)| k).collect();
+        assert!(
+            keys.starts_with(&["space".into(), "down".into(), "space".into()]),
+            "keys: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn session_question_batch_opencode_multiselect_converges_without_toggle_replay() {
+        let payload = r#"{"questions":[{"header":"Colors","question":"Which colors do you like? (Select all that apply)","multiSelect":true,"options":[{"label":"Red"},{"label":"Green"},{"label":"Blue"}]}]}"#;
+        let fresh = crate::inject::question::opencode_live_multi_fixture();
+        let initial = fresh
+            .iter()
+            .map(|s| s.replace("[ ] Red", "[✓] Red"))
+            .collect::<Vec<_>>();
+        let desired = fresh
+            .iter()
+            .map(|s| s.replace("[ ] Green", "[✓] Green"))
+            .collect::<Vec<_>>();
+        let (state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
+        mark_question(&state, "opencode", "sess_am", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
+            })
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "opencode",
+            48,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(keys, ["1", "2", "tab"]);
+    }
+
+    #[test]
+    fn session_question_batch_opencode_legacy_screen_without_active_anchor_stops() {
+        let payload = r#"{"questions":[{"header":"E-A1 multi","question":"Which modules should the probe build include E-A1","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/opencode-checked.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let (state, fake, _) = stage_rig(vec![frame], false);
+        mark_question(&state, "opencode", "sess_am", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
+            })
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "opencode",
+            48,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Stopped
+        );
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[test]
+    fn session_question_batch_kimi_multiselect_converges_and_submits() {
+        let payload = r#"{"questions":[{"header":"Techs","question":"Which techs do you use?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let fixture: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multiselect.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let initial = fixture
+            .iter()
+            .map(|s| s.replace("[ ] alpha", "[?] alpha"))
+            .collect::<Vec<_>>();
+        let desired = fixture
+            .iter()
+            .map(|s| s.replace("[ ] bravo", "[?] bravo"))
+            .collect::<Vec<_>>();
+        let review: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multi-q.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(|s| s.replace("bravo, charlie, delta", "bravo"))
+                .collect();
+        let receipt = vec![crate::inject::question::kimi_answered_anchor().to_string()];
+        let (state, fake, _) = stage_rig(vec![initial, fixture, desired, review, receipt], false);
+        mark_question(&state, "kimi", "sess_au", payload);
+        let (instance, _) = state
+            .store
+            .with(|c| {
+                crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+            })
+            .unwrap();
+        let questions = crate::inject::question::parse_questions(payload).unwrap();
+        let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
+        let result = crate::inject::question::execute_batch_submit(
+            &state,
+            "kimi",
+            56,
+            &request,
+            "test",
+            &questions,
+            (
+                &instance,
+                std::time::Instant::now() + std::time::Duration::from_secs(4),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+        );
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            result.status,
+            crate::inject::question::BatchSubmitStatus::Submitted,
+            "{result:?} {keys:?}"
+        );
+        assert_eq!(keys, ["1", "2", "right", "1"]);
+    }
+
+    #[test]
+    fn session_question_batch_kimi_toggle_failure_never_replays() {
+        let payload = r#"{"questions":[{"header":"Techs","question":"Which techs do you use?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"},{"label":"delta"}]}]}"#;
+        let frame: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-multiselect.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let wrong = frame
+            .iter()
+            .map(|line| line.replace("[ ] bravo", "[?] bravo"))
+            .collect::<Vec<_>>();
+        for after in [frame.clone(), wrong] {
+            let (state, fake, _) = stage_rig(vec![frame.clone(), after], false);
+            mark_question(&state, "kimi", "sess_au", payload);
+            let (instance, _) = state
+                .store
+                .with(|c| {
+                    crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
+                })
+                .unwrap();
+            let questions = crate::inject::question::parse_questions(payload).unwrap();
+            let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
+            let result = crate::inject::question::execute_batch_submit(
+                &state,
+                "kimi",
+                56,
+                &request,
+                "test",
+                &questions,
+                (
+                    &instance,
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    &std::sync::atomic::AtomicUsize::new(0),
+                ),
+            );
+            assert_eq!(
+                result.status,
+                crate::inject::question::BatchSubmitStatus::Stopped
+            );
+            assert_eq!(result.reason_code.as_deref(), Some("toggle_unverified"));
+            assert_eq!(
+                fake.recorded_keys()
+                    .iter()
+                    .map(|(_, key)| key.clone())
+                    .collect::<Vec<_>>(),
+                vec!["1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_question_batch_submits_real_claude_multiselect() {
+        let initial = screen_fixtures::multi_option_focus();
+        let checked = screen_fixtures::multi_option_focus_checked();
+        let focus = |index: usize| {
+            checked
+                .iter()
+                .map(|line| {
+                    let unfocused = line.replace("❯ 1.", "  1.");
+                    match index {
+                        2 => unfocused.replace(" 2. [ ] Banana", " ❯ 2. [ ] Banana"),
+                        3 => unfocused.replace(" 3. [ ] Peach", " ❯ 3. [ ] Peach"),
+                        4 => {
+                            unfocused.replace(" 4. [ ] Type something", " ❯ 4. [ ] Type something")
+                        }
+                        _ => unfocused,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut state, fake, _) = stage_rig(
+            vec![
+                initial,
+                checked.clone(),
+                focus(2),
+                focus(3),
+                focus(4),
+                screen_fixtures::submit_focused(),
+                screen_fixtures::review(),
+                screen_fixtures::answered(),
+            ],
+            false,
+        );
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(|| {
+            let session = inj_sess(
+                "batch-submit-unique",
+                crate::session::AgentType::Claude,
+                357,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", "batch-submit-unique", Q_MULTI_PAYLOAD);
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=batch-submit-unique",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let anchor = info["questionnaireAnchor"].as_str().unwrap();
+        let body = serde_json::json!({"sessionId":"batch-submit-unique", "questionId":anchor, "questionnaireAnchor":anchor, "answers":[{"questionIndex":0,"selectedIndices":[0]}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["status"], "submitted", "{result}");
+        assert_eq!(result["completedCount"], 1);
+        let keys: Vec<_> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            keys,
+            ["space", "down", "down", "down", "down", "enter", "1"]
+        );
+    }
+
+    #[tokio::test]
     async fn session_question_batch_auth_and_empty_request() {
         let state = question_state(FakeInjector::ok());
         persist_named_device(&state, "mm", "测试设备");
@@ -11346,10 +11907,9 @@ mod tests {
 
     #[tokio::test]
     async fn session_question_batch_scripted_toggle_stops_without_replay() {
-        let payload = r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha"}]}]}"#;
-        let page = vec!["First question?".to_string(), "❯ 1. [ ] Alpha".to_string()];
+        let page = screen_fixtures::multi_option_focus();
         let (state, fake, _) = stage_rig(vec![page.clone(), page], false);
-        mark_question(&state, "claude", "sess_v", payload);
+        mark_question(&state, "claude", "sess_v", Q_MULTI_PAYLOAD);
         let app = router(state);
         let get = app
             .clone()
@@ -11389,10 +11949,24 @@ mod tests {
 
     #[tokio::test]
     async fn session_question_batch_kimi_text_never_sends_enter() {
-        let payload = r#"{"questions":[{"header":"A","question":"First question?","options":[{"label":"Alpha"}]},{"header":"B","question":"Second question?","options":[{"label":"Beta"}]}]}"#;
-        let initial = vec!["First question?".to_string(), "❯ 1. Alpha".to_string()];
-        let written = vec!["First question?".to_string(), "custom answer".to_string()];
-        let (state, fake, _) = stage_rig(vec![initial, written], false);
+        let payload = r#"{"questions":[{"header":"Intent","question":"What did you mean by \"plan off\"?","options":[{"label":"Exit plan mode"},{"label":"Start a task first"},{"label":"Nothing / accidental"}]},{"header":"B","question":"Second question?","options":[{"label":"Beta"}]}]}"#;
+        let initial: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-question-single.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let editor: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-other-editor.txt")
+                .lines()
+                .filter(|s| !s.starts_with('#'))
+                .map(|s| s.replace("probe-test-", ""))
+                .collect();
+        let written = editor
+            .iter()
+            .map(|s| s.replace("Other:", "Other: custom answer"))
+            .collect::<Vec<_>>();
+        let (state, fake, _) = stage_rig(vec![initial, editor, written], false);
         mark_question(&state, "kimi", "sess_au", payload);
         let app = router(state);
         let get = app
@@ -11422,7 +11996,13 @@ mod tests {
         assert_eq!(value["status"], "stopped");
         assert_eq!(value["reasonCode"], "kimi_manual_confirm_required");
         assert_eq!(fake.recorded().len(), 1);
-        assert!(!fake.recorded_keys().iter().any(|(_, key)| key == "enter"));
+        assert_eq!(
+            fake.recorded_keys()
+                .iter()
+                .map(|(_, key)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["4"]
+        );
     }
 
     /// 问答应答（单选 select）：sess_v → 200 key_sent + FakeInjector 收到 (pid=32, "2")
@@ -11719,6 +12299,30 @@ mod tests {
                 self.script.advance();
             }
             result
+        }
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_send_key_spec(pid, key, spec)
+        }
+        fn locate_and_inject_draft_spec_deadline(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_inject_draft_spec(pid, text, spec)
         }
     }
 

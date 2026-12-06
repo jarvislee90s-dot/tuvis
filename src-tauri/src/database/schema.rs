@@ -159,6 +159,7 @@ pub fn init(conn: &Connection) {
             ts            INTEGER NOT NULL,
             summary       TEXT,
             payload       TEXT,
+            instance_id   TEXT,
             PRIMARY KEY (tool_id, session_id)
         );
         CREATE TABLE IF NOT EXISTS inject_queue (

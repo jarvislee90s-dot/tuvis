@@ -575,10 +575,43 @@ pub fn inject_text_draft_spec(
     text: &str,
     spec: &FamilySpec,
 ) -> Result<InjectStats, String> {
-    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    inject_text_draft_spec_deadline(pid, text, spec, None)
+}
+
+fn console_lock_deadline(
+    deadline: Option<Instant>,
+) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    let Some(deadline) = deadline else {
+        return Ok(CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner()));
+    };
+    loop {
+        if Instant::now() >= deadline {
+            return Err("INJECT_DEADLINE_EXPIRED".into());
+        }
+        match CONSOLE_OP.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            ),
+        }
+    }
+}
+
+pub(crate) fn inject_text_draft_spec_deadline(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+) -> Result<InjectStats, String> {
+    let _lock = console_lock_deadline(outer_deadline)?;
     let chars = text.chars().count();
     let bp = families::use_backpressure(spec, chars);
-    let deadline = Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let local_deadline =
+        Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
     inject_via(pid, move |handle| {
@@ -630,6 +663,15 @@ fn key_records_for(key: &str, spec: &FamilySpec) -> Option<Vec<KeyRecordSpec>> {
 /// （P2-2 闭环）。域校验在取锁/附加之前（假 pid 也不触发任何控制台附加）。可见性
 /// `pub` 仅服务 `super::e2e_support` 测试支撑面（缘由同 [`InjectStats`] 注）。
 pub fn inject_key_spec(pid: u32, key: &str, spec: &FamilySpec) -> Result<(), String> {
+    inject_key_spec_deadline(pid, key, spec, None)
+}
+
+pub(crate) fn inject_key_spec_deadline(
+    pid: u32,
+    key: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+) -> Result<(), String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
     // （opencode 按下即退出应用；单点拒绝防日后域扩展回归）。
     // 【#79 上提后本处是**纵深第二道**】：第一道已在 Injector 引擎入口
@@ -644,9 +686,10 @@ pub fn inject_key_spec(pid: u32, key: &str, spec: &FamilySpec) -> Result<(), Str
             "INJECT_BAD_KEY: 不支持的按键：{key}（域：enter/esc/tab/backspace/space/shift+tab/单字符字母数字/方向键）"
         ));
     };
-    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
-    // 键事件 ≤ 8 条（方向键 VT 序列），无需放宽——固定基础预算（§8.1）
-    let deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    let _lock = console_lock_deadline(outer_deadline)?;
+    // 键事件 ≤ 8 条；外层截止早于本地预算时必须采用外层截止。
+    let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     inject_via(pid, move |handle| {
         paced_write(handle, &records, false, deadline)?;
         Ok(())

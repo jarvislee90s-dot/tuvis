@@ -157,6 +157,15 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // 已存在的表保持原样（缺列由下方 ALTER 迁移补齐），与生产启动顺序（schema::init → migrate）一致。
     // 上面 DROP 掉的预览版账本四表，由这次 init 按新 DDL 重建为空表。
     crate::database::schema::init(conn);
+    if !column_exists(conn, "question_wait_marks", "instance_id") {
+        conn.execute(
+            "ALTER TABLE question_wait_marks ADD COLUMN instance_id TEXT",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FAIL: {e}"))?;
+    }
+    conn.execute("UPDATE question_wait_marks SET instance_id = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))) WHERE instance_id IS NULL OR instance_id = ''", [])
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FILL_FAIL: {e}"))?;
     migrate_b1_hint_schema(conn)
         .map_err(|e| format!("MIGRATE_B1_HINT_SCHEMA_FAIL: 迁移 Codex 答题提示表失败: {e}"))?;
 
@@ -980,6 +989,31 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_instance_migration_backfills_legacy_row_and_is_idempotent() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c);
+        c.execute_batch("ALTER TABLE question_wait_marks DROP COLUMN instance_id; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload) VALUES ('claude','legacy-instance',1,'{}')").unwrap();
+        migrate(&c).unwrap();
+        let id: String = c
+            .query_row(
+                "SELECT instance_id FROM question_wait_marks WHERE session_id='legacy-instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id.len(), 36);
+        migrate(&c).unwrap();
+        let again: String = c
+            .query_row(
+                "SELECT instance_id FROM question_wait_marks WHERE session_id='legacy-instance'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, again);
+    }
 
     #[test]
     fn async_active_store_fresh_schema_has_one_nullable_route_column() {

@@ -109,7 +109,7 @@ pub struct BatchSubmitResponse {
     pub total_count: usize,
     pub stopped_at_index: Option<usize>,
     pub reason_code: Option<String>,
-    pub screen: Option<QuestionScreenSnapshot>,
+    pub screen: Option<serde_json::Value>,
 }
 
 /// 应答动作（POST /session-question/answer 的 action 域）
@@ -5904,6 +5904,439 @@ pub fn multi_question_submit_supported(tool: &str) -> Result<(), ActionRefusal> 
     }
 }
 
+/// Kimi 题页复用现有 `? ` 题干锚，避免把滚回区视作活动题页。
+fn batch_kimi_page(screen: &[String]) -> Option<&[String]> {
+    let headings: Vec<_> = screen
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.trim_start().starts_with("? ").then_some(index))
+        .collect();
+    let [index] = headings.as_slice() else {
+        return None;
+    };
+    Some(&screen[*index..])
+}
+
+/// 复用 GET 的各方言快照，并只接受能唯一对位到载荷的题屏。
+fn batch_question_snapshot(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+    index: usize,
+) -> Option<QuestionScreenSnapshot> {
+    let mut snapshot = match tool {
+        "claude" => {
+            let tabs = screen
+                .iter()
+                .filter(|line| is_question_tab_bar(line) || is_single_question_tab_line(line))
+                .count();
+            (tabs == 1)
+                .then(|| question_screen_snapshot(screen))
+                .flatten()
+        }
+        "opencode" => {
+            let page = opencode_question_page_slice(screen)?;
+            if questions[index].multi_select {
+                crate::inject::question_screen_oc::opencode_question_screen_snapshot(page)
+            } else {
+                crate::inject::question_screen_oc::opencode_question_screen_snapshot(screen)
+            }
+        }
+        "kimi" => batch_kimi_page(screen)
+            .and_then(crate::inject::question_screen_oc::kimi_question_screen_snapshot),
+        _ => None,
+    }?;
+    let normalize = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let heading = normalize(&snapshot.heading);
+    let matches: Vec<usize> = questions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| {
+            let text = normalize(&q.question);
+            (text.chars().count() >= 4 && heading.contains(&text)).then_some(i)
+        })
+        .collect();
+    if matches != [index] {
+        return None;
+    }
+    if tool == "opencode"
+        && questions[index].multi_select
+        && snapshot.free_text_present
+        && snapshot.checked.len() == questions[index].options.len() + 1
+    {
+        snapshot.checked.pop();
+    }
+    if questions[index].multi_select && snapshot.checked.len() != questions[index].options.len() {
+        return None;
+    }
+    Some(snapshot)
+}
+
+fn batch_single_options_verified(tool: &str, screen: &[String], question: &Question) -> bool {
+    let rows: Vec<(usize, String)> = match tool {
+        "claude" => parse_question_rows(screen)
+            .into_iter()
+            .filter(|row| row.kind == QuestionRowKind::Option)
+            .filter_map(|row| row.number.map(|number| (number as usize, row.label)))
+            .collect(),
+        "opencode" => {
+            let Some(page) = opencode_question_page_slice(screen) else {
+                return false;
+            };
+            page.iter()
+                .filter_map(|line| {
+                    let text = line
+                        .trim()
+                        .trim_start_matches(['┃', '│', '→', '❯'])
+                        .trim_start();
+                    crate::inject::dialog::parse_option_line(text).map(|(number, label, _)| {
+                        (number as usize, strip_trailing_selection_mark(label))
+                    })
+                })
+                .collect()
+        }
+        "kimi" => {
+            let Some(page) = batch_kimi_page(screen) else {
+                return false;
+            };
+            page.iter()
+                .filter_map(|line| parse_kimi_bracket_row(line))
+                .filter_map(|(number, label)| {
+                    number.parse::<usize>().ok().map(|n| (n, label.to_string()))
+                })
+                .collect()
+        }
+        _ => return false,
+    };
+    question.options.iter().enumerate().all(|(index, option)| {
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|(number, _)| *number == index + 1)
+            .collect();
+        matches.len() == 1
+            && matches[0].1.trim() == option.label.trim()
+            && question
+                .options
+                .iter()
+                .filter(|other| other.label.trim() == option.label.trim())
+                .count()
+                == 1
+    })
+}
+
+fn claude_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool>> {
+    let rows: Vec<_> = parse_question_rows(screen)
+        .into_iter()
+        .filter(|row| row.kind == QuestionRowKind::Option)
+        .collect();
+    if rows.len() != question.options.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(rows.len());
+    for (i, (row, option)) in rows.iter().zip(&question.options).enumerate() {
+        if row.number != Some((i + 1) as u32)
+            || row.label.trim() != option.label.trim()
+            || question
+                .options
+                .iter()
+                .filter(|other| other.label.trim() == option.label.trim())
+                .count()
+                != 1
+        {
+            return None;
+        }
+        values.push(row.checked?);
+    }
+    Some(values)
+}
+
+fn opencode_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool>> {
+    let page = opencode_question_page_slice(screen)?;
+    let dialect = crate::inject::dialect::own_answer_dialect("opencode")?;
+    let mut checked = Vec::with_capacity(question.options.len());
+    for (index, option) in question.options.iter().enumerate() {
+        let rows: Vec<_> = page
+            .iter()
+            .filter_map(|line| {
+                let text = line
+                    .trim()
+                    .trim_start_matches(['┃', '│', '→', '❯'])
+                    .trim_start();
+                crate::inject::dialog::parse_option_line(text)
+            })
+            .filter(|(number, _, _)| *number as usize == index + 1)
+            .collect();
+        if rows.len() != 1
+            || question
+                .options
+                .iter()
+                .filter(|candidate| candidate.label.trim() == option.label.trim())
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let (state, label) = split_checkbox(rows[0].1.trim_start());
+        if label.trim() != option.label.trim() {
+            return None;
+        }
+        let state = state?;
+        if opencode_option_checked_at(page, index + 1, &dialect) != Some(state) {
+            return None;
+        }
+        checked.push(state);
+    }
+    Some(checked)
+}
+
+fn kimi_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool>> {
+    let page = batch_kimi_page(screen)?;
+    let snapshot = crate::inject::question_screen_oc::kimi_question_screen_snapshot(page)?;
+    let mut rows = Vec::new();
+    for line in page {
+        let text = line.trim().trim_start_matches(['→', '❯']).trim_start();
+        let (state, label) = split_checkbox(text);
+        let Some(state) = state else {
+            continue;
+        };
+        if label.trim().eq_ignore_ascii_case(KIMI_OTHER_ROW_LABEL)
+            || label.trim().to_lowercase().starts_with("other:")
+        {
+            continue;
+        }
+        rows.push((label.trim(), state));
+    }
+    if rows.len() != question.options.len() || snapshot.checked.len() != rows.len() {
+        return None;
+    }
+    for (index, ((label, state), option)) in rows.iter().zip(&question.options).enumerate() {
+        if *label != option.label.trim()
+            || question
+                .options
+                .iter()
+                .filter(|other| other.label.trim() == option.label.trim())
+                .count()
+                != 1
+            || snapshot.checked[index] != Some(*state)
+        {
+            return None;
+        }
+    }
+    Some(rows.into_iter().map(|(_, state)| state).collect())
+}
+
+struct SingleToggleTerminal<'a, T> {
+    terminal: &'a mut T,
+    toggles: usize,
+}
+
+impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
+    fn read(&mut self) -> Option<Vec<String>> {
+        self.terminal.read()
+    }
+    fn send(&mut self, key: &str) -> Result<(), String> {
+        if key == "space" && self.toggles != 0 {
+            return Err("toggle_replay_forbidden".into());
+        }
+        self.terminal.send(key)?;
+        if key == "space" {
+            self.toggles += 1;
+        }
+        Ok(())
+    }
+    fn settle(&mut self) {
+        self.terminal.settle();
+    }
+}
+
+fn batch_editor_open(tool: &str, screen: &[String]) -> bool {
+    match tool {
+        "claude" => {
+            let rows = parse_question_rows(screen);
+            unique_focused_row(&rows).is_some_and(|i| rows[i].kind == QuestionRowKind::FreeText)
+        }
+        "opencode" => crate::inject::dialect::own_answer_dialect(tool)
+            .is_some_and(|d| opencode_own_answer_edit_open(screen, &d)),
+        "kimi" => batch_kimi_page(screen).is_some_and(kimi_editor_mode),
+        _ => false,
+    }
+}
+
+fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
+    match tool {
+        "claude" if matches!(probe_review_screen(screen), ScreenStep::Ready(_)) => {
+            let review = screen.iter().rposition(|line| {
+                let text = line.to_lowercase();
+                text.contains(review_title_anchor()) || text.contains(review_subtitle_anchor())
+            })?;
+            if screen
+                .iter()
+                .rposition(|line| is_question_tab_bar(line) || is_single_question_tab_line(line))
+                .is_some_and(|tab| tab > review)
+                || screen[review + 1..]
+                    .iter()
+                    .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
+            {
+                return None;
+            }
+            let items = review_confirm_items(screen);
+            (items.len() == 1).then(|| items[0].0.to_string())
+        }
+        "opencode"
+            if opencode_confirm_present(screen)
+                && crate::inject::question_screen_oc::opencode_question_screen_snapshot(screen)
+                    .is_none() =>
+        {
+            Some("enter".into())
+        }
+        "kimi" if kimi_review_present(screen) => {
+            let review = screen
+                .iter()
+                .rposition(|line| line.to_lowercase().contains(kimi_review_summary_anchor()))?;
+            if screen
+                .iter()
+                .rposition(|line| line.trim_start().starts_with("? "))
+                .is_some_and(|question| question > review)
+                || screen[review + 1..]
+                    .iter()
+                    .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
+            {
+                return None;
+            }
+            let items: Vec<_> = screen
+                .iter()
+                .filter_map(|line| parse_kimi_bracket_row(line))
+                .filter(|(_, text)| text.to_lowercase().contains("submit"))
+                .collect();
+            (items.len() == 1).then(|| items[0].0.clone())
+        }
+        _ => None,
+    }
+}
+
+fn batch_review_matches_questions(tool: &str, screen: &[String], questions: &[Question]) -> bool {
+    if tool != "kimi" {
+        return true;
+    }
+    let Some(summary) = crate::inject::question_screen_oc::kimi_review_summary(screen) else {
+        return false;
+    };
+    if summary.len() != questions.len() {
+        return false;
+    }
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    summary
+        .iter()
+        .zip(questions)
+        .all(|((heading, answer), question)| {
+            !answer.trim().is_empty() && normalize(heading) == normalize(&question.question)
+        })
+}
+
+fn batch_review_matches_answers(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+    answers: &[BatchAnswer],
+) -> bool {
+    if tool != "kimi" {
+        return true;
+    }
+    let Some(summary) = crate::inject::question_screen_oc::kimi_review_summary(screen) else {
+        return false;
+    };
+    if summary.len() != questions.len() || answers.len() != questions.len() {
+        return false;
+    }
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    summary
+        .iter()
+        .zip(questions)
+        .zip(answers)
+        .all(|(((_, displayed), question), answer)| {
+            let mut expected: Vec<String> = if question.multi_select {
+                answer
+                    .selected_indices
+                    .iter()
+                    .filter_map(|&index| {
+                        question
+                            .options
+                            .get(index)
+                            .map(|option| option.label.clone())
+                    })
+                    .collect()
+            } else {
+                answer
+                    .selected_index
+                    .and_then(|index| question.options.get(index))
+                    .map(|option| vec![option.label.clone()])
+                    .unwrap_or_default()
+            };
+            if let Some(text) = answer.free_text.as_ref().filter(|text| !text.is_empty()) {
+                expected.push(crate::inject::normalize::normalize_newlines(text));
+            }
+            if expected.is_empty() || expected.iter().any(|text| text.contains(',')) {
+                return false;
+            }
+            let mut actual: Vec<_> = displayed.split(',').map(normalize).collect();
+            let mut expected: Vec<_> = expected.iter().map(|text| normalize(text)).collect();
+            actual.sort();
+            expected.sort();
+            actual == expected
+        })
+}
+
+fn batch_receipt_count(tool: &str, screen: &[String]) -> usize {
+    let anchor = match tool {
+        "claude" => answered_receipt_anchor(),
+        "opencode" => opencode_answered_anchor(),
+        "kimi" => kimi_answered_anchor(),
+        _ => return 0,
+    };
+    screen
+        .iter()
+        .filter(|line| line.to_lowercase().contains(anchor))
+        .count()
+}
+
+fn batch_review_present(tool: &str, screen: &[String]) -> bool {
+    batch_review_key(tool, screen).is_some()
+}
+
+fn batch_snapshot_value(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+) -> Option<serde_json::Value> {
+    if batch_review_present(tool, screen) {
+        return (batch_review_matches_questions(tool, screen, questions)
+            && (tool != "opencode" || opencode_question_page_slice(screen).is_some()))
+        .then(|| serde_json::json!({ "review": true }));
+    }
+    let snapshots: Vec<_> = (0..questions.len())
+        .filter_map(|index| batch_question_snapshot(tool, screen, questions, index))
+        .collect();
+    if snapshots.len() != 1 {
+        return None;
+    }
+    serde_json::to_value(&snapshots[0]).ok()
+}
+
 /// 生产终端适配；调用方须在会话锁内调用。
 pub(crate) fn execute_batch_submit(
     state: &crate::remote::server::RemoteState,
@@ -5912,37 +6345,151 @@ pub(crate) fn execute_batch_submit(
     request: &BatchSubmitRequest,
     anchor: &str,
     questions: &[Question],
+    execution: (&str, std::time::Instant, &std::sync::atomic::AtomicUsize),
 ) -> BatchSubmitResponse {
+    let (instance_id, deadline, progress) = execution;
+    if std::time::Instant::now() >= deadline {
+        return BatchSubmitResponse {
+            status: BatchSubmitStatus::Stopped,
+            completed_count: 0,
+            total_count: questions.len(),
+            stopped_at_index: Some(0),
+            reason_code: Some("deadline_exceeded".into()),
+            screen: None,
+        };
+    }
     let spec =
         crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
+    let last_screen = std::cell::RefCell::new(None::<Vec<String>>);
+    let current_index = std::cell::Cell::new(0usize);
     let mut terminal = crate::inject::mode::Closures {
-        read: || (state.screen_probe)(tool, pid),
+        read: || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                *last_screen.borrow_mut() = None;
+                return None;
+            }
+            let probe = state.screen_probe.clone();
+            let tool = tool.to_string();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(probe(&tool, pid));
+            });
+            let screen = rx.recv_timeout(remaining).ok().flatten();
+            *last_screen.borrow_mut() = screen.clone();
+            screen
+        },
         send: |key: &str| {
+            if std::time::Instant::now() >= deadline {
+                return Err("deadline_exceeded".into());
+            }
+            let current = state.store.with(|conn| {
+                crate::database::dao::question_wait::instance_payload_of(
+                    conn,
+                    tool,
+                    request.session_id.trim(),
+                )
+            });
+            if !current.is_some_and(|(id, payload)| {
+                id == instance_id && parse_questions(&payload).is_some_and(|q| q == questions)
+            }) {
+                return Err("anchor_mismatch".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("deadline_exceeded".into());
+            }
+            let screen_guard = last_screen.borrow();
+            let Some(screen) = screen_guard.as_ref() else {
+                return Err("screen_unavailable".into());
+            };
+            let idx = current_index.get();
+            let question_ok = batch_question_snapshot(tool, screen, questions, idx).is_some();
+            let review_ok = idx + 1 == questions.len()
+                && batch_review_key(tool, screen).as_deref() == Some(key)
+                && batch_review_matches_questions(tool, screen, questions)
+                && batch_review_matches_answers(tool, screen, questions, &request.answers)
+                && (tool != "opencode" || opencode_question_page_slice(screen).is_some());
+            if !question_ok && !review_ok {
+                return Err("question_mismatch".into());
+            }
             if let Some(text) = key.strip_prefix("\0text:") {
+                if !batch_editor_open(tool, screen) {
+                    return Err("editor_unverified".into());
+                }
+                if batch_question_snapshot(tool, screen, questions, idx)
+                    .and_then(|s| s.free_text)
+                    .is_some_and(|text| !text.is_empty())
+                {
+                    return Err("editor_not_empty".into());
+                }
                 let text = crate::inject::normalize::normalize_newlines(text);
+                state.injector.locate_and_inject_draft_spec_deadline(
+                    pid,
+                    &text,
+                    &spec,
+                    Some(deadline),
+                )
+            } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
+                || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
+            {
+                if batch_editor_open(tool, screen)
+                    && (key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit()))
+                {
+                    return Err("editor_active".into());
+                }
                 state
                     .injector
-                    .locate_and_inject_draft_spec(pid, &text, &spec)
+                    .locate_and_send_key_spec_deadline(pid, key, &spec, Some(deadline))
             } else {
-                state.injector.locate_and_send_key_spec(pid, key, &spec)
+                Err("unsupported_batch_key".to_string())
             }
         },
         settle: || {
-            std::thread::sleep(std::time::Duration::from_millis(
-                crate::inject::timing::POLL_STEP_MS,
-            ))
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(
+                        crate::inject::timing::POLL_STEP_MS,
+                    )),
+            );
         },
     };
-    execute_batch_submit_with_scripted_screen(tool, request, anchor, questions, &mut terminal)
+    execute_batch_submit_inner(
+        tool,
+        request,
+        anchor,
+        questions,
+        &mut terminal,
+        true,
+        |index| {
+            if index < questions.len() {
+                current_index.set(index);
+            }
+            progress.store(index, std::sync::atomic::Ordering::Relaxed);
+        },
+    )
 }
 
-/// 带屏读核验的串行批量作答内核；调用方负责会话互斥及终端适配。
+/// 脚本屏测试入口，保留原有阶段机回归夹具。
+#[cfg(test)]
 pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     tool: &str,
     request: &BatchSubmitRequest,
     anchor: &str,
     questions: &[Question],
     terminal: &mut T,
+) -> BatchSubmitResponse {
+    execute_batch_submit_inner(tool, request, anchor, questions, terminal, false, |_| {})
+}
+
+fn execute_batch_submit_inner<T: MenuTerminal>(
+    tool: &str,
+    request: &BatchSubmitRequest,
+    anchor: &str,
+    questions: &[Question],
+    terminal: &mut T,
+    strict_screen: bool,
+    mut set_index: impl FnMut(usize),
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -5978,6 +6525,40 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     {
         stop!(BatchSubmitStatus::Rejected, None, "invalid_answers");
     }
+    for (idx, (question, answer)) in questions.iter().zip(&request.answers).enumerate() {
+        let has_text = answer
+            .free_text
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let selected_valid = answer
+            .selected_index
+            .is_none_or(|i| i < question.options.len() && i < 9);
+        let multi_valid = answer
+            .selected_indices
+            .iter()
+            .all(|&i| i < question.options.len())
+            && answer
+                .selected_indices
+                .iter()
+                .enumerate()
+                .all(|(i, n)| !answer.selected_indices[..i].contains(n));
+        let shape_valid = if question.multi_select {
+            answer.selected_index.is_none() && (!answer.selected_indices.is_empty() || has_text)
+        } else {
+            answer.selected_indices.is_empty() && (answer.selected_index.is_some() ^ has_text)
+        };
+        let text_valid = answer.free_text.as_ref().is_none_or(|text| {
+            text.is_empty()
+                || !crate::inject::normalize::normalize_newlines(text)
+                    .trim()
+                    .is_empty()
+        });
+        let numeric_domain_valid = !matches!(tool, "kimi" | "opencode")
+            || (question.options.len() <= 9 && (!has_text || question.options.len() < 9));
+        if !selected_valid || !multi_valid || !shape_valid || !text_valid || !numeric_domain_valid {
+            stop!(BatchSubmitStatus::Rejected, Some(idx), "invalid_answer");
+        }
+    }
     let Some(mut screen) = terminal.read() else {
         stop!(BatchSubmitStatus::Unavailable, None, "screen_unavailable");
     };
@@ -5987,28 +6568,168 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             match terminal.read() {
                 Some(s) => {
                     screen = s;
-                    result.screen = question_screen_snapshot(&screen);
+                    result.screen = batch_snapshot_value(tool, &screen, questions);
                 }
-                None => stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unavailable"),
+                None => {
+                    result.screen = terminal
+                        .read()
+                        .and_then(|s| batch_snapshot_value(tool, &s, questions));
+                    stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unavailable");
+                }
             }
         }};
     }
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
-            if terminal.send($key).is_err() {
-                stop!(BatchSubmitStatus::Stopped, Some($idx), "send_failed");
+            if let Err(error) = terminal.send($key) {
+                let reason = if error.contains("DEADLINE") || error == "deadline_exceeded" {
+                    "deadline_exceeded"
+                } else if error == "anchor_mismatch" {
+                    "anchor_mismatch"
+                } else {
+                    "send_failed"
+                };
+                let latest = terminal.read();
+                result.screen = if error == "anchor_mismatch" {
+                    None
+                } else {
+                    latest.and_then(|s| batch_snapshot_value(tool, &s, questions))
+                };
+                stop!(BatchSubmitStatus::Stopped, Some($idx), reason);
             }
         }};
     }
-    let matches_question =
-        |s: &[String], q: &Question| s.iter().any(|line| line.trim() == q.question.trim());
-    result.screen = question_screen_snapshot(&screen);
+    let matches_question = |s: &[String], q: &Question| {
+        if strict_screen {
+            questions
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, q))
+                .is_some_and(|index| batch_question_snapshot(tool, s, questions, index).is_some())
+        } else {
+            s.iter().any(|line| line.trim() == q.question.trim())
+        }
+    };
+    result.screen = batch_snapshot_value(tool, &screen, questions);
     for (idx, (question, answer)) in questions.iter().zip(&request.answers).enumerate() {
+        set_index(idx);
         if !matches_question(&screen, question) {
             stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
         }
         let has_text = answer.free_text.as_ref().is_some_and(|s| !s.is_empty());
-        if !answer.selected_indices.is_empty() {
+        if strict_screen && question.multi_select {
+            let checked = |s: &[String]| match tool {
+                "claude" => claude_batch_checked(s, question),
+                "opencode" => opencode_batch_checked(s, question),
+                "kimi" => kimi_batch_checked(s, question),
+                _ => None,
+            };
+            let Some(mut current) = checked(&screen) else {
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "option_identity_unverified"
+                );
+            };
+            for selected in 0..question.options.len() {
+                let desired = answer.selected_indices.contains(&selected);
+                if current[selected] == desired {
+                    continue;
+                }
+                if tool == "claude" {
+                    let initial = screen.clone();
+                    let (outcome, toggles) = {
+                        let mut guarded = SingleToggleTerminal {
+                            terminal: &mut *terminal,
+                            toggles: 0,
+                        };
+                        let outcome = run_toggle_stages(
+                            selected,
+                            &question.question,
+                            || Ok(Some(initial.clone())),
+                            &mut guarded,
+                            crate::inject::capability::DigitToggle::Unsupported,
+                        );
+                        (outcome, guarded.toggles)
+                    };
+                    if toggles != 1 {
+                        result.screen = terminal
+                            .read()
+                            .and_then(|s| batch_snapshot_value(tool, &s, questions));
+                        let reason = if outcome
+                            .as_ref()
+                            .err()
+                            .is_some_and(|e| e.message.to_lowercase().contains("deadline"))
+                        {
+                            "deadline_exceeded"
+                        } else {
+                            "toggle_unverified"
+                        };
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), reason);
+                    }
+                } else {
+                    let Ok(sequence) = answer_key_sequence_for(
+                        tool,
+                        AnswerAction::Toggle,
+                        Some(selected),
+                        question,
+                    ) else {
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "option_identity_unverified"
+                        );
+                    };
+                    if sequence.len() != 1 {
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "option_identity_unverified"
+                        );
+                    }
+                    send!(&sequence[0], idx);
+                }
+                let mut verified = None;
+                for attempt in 0..8 {
+                    if attempt != 0 || tool != "claude" {
+                        terminal.settle();
+                    }
+                    let Some(next) = terminal.read() else {
+                        result.screen = None;
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "screen_unavailable");
+                    };
+                    let Some(after) = checked(&next) else {
+                        result.screen = batch_snapshot_value(tool, &next, questions);
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "option_identity_unverified"
+                        );
+                    };
+                    if !matches_question(&next, question)
+                        || after
+                            .iter()
+                            .enumerate()
+                            .any(|(i, value)| i != selected && *value != current[i])
+                    {
+                        result.screen = batch_snapshot_value(tool, &next, questions);
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "toggle_unverified");
+                    }
+                    result.screen = batch_snapshot_value(tool, &next, questions);
+                    if after[selected] == desired {
+                        verified = Some((next, after));
+                        break;
+                    }
+                    if after != current {
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), "toggle_unverified");
+                    }
+                }
+                let Some((next, after)) = verified else {
+                    stop!(BatchSubmitStatus::Stopped, Some(idx), "toggle_unverified");
+                };
+                current = after;
+                screen = next;
+            }
+        } else if !answer.selected_indices.is_empty() {
             // 仅在目标行确认为焦点且未勾选时可切换，避免重放及误选。
             for &selected in &answer.selected_indices {
                 let Some(option) = question.options.get(selected) else {
@@ -6051,6 +6772,13 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             if selected >= question.options.len() {
                 stop!(BatchSubmitStatus::Rejected, Some(idx), "invalid_answer");
             }
+            if strict_screen && !batch_single_options_verified(tool, &screen, question) {
+                stop!(
+                    BatchSubmitStatus::Stopped,
+                    Some(idx),
+                    "option_identity_unverified"
+                );
+            }
             send!(&(selected + 1).to_string(), idx);
             let mut verified = false;
             for _ in 0..8 {
@@ -6059,15 +6787,20 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     verified = true;
                     break;
                 }
-                if tool == "opencode"
-                    && screen.iter().any(|line| {
+                let selected_visible = if strict_screen {
+                    batch_question_snapshot(tool, &screen, questions, idx)
+                        .and_then(|snapshot| snapshot.checked.get(selected).copied().flatten())
+                        == Some(true)
+                } else {
+                    screen.iter().any(|line| {
                         line.contains(&question.options[selected].label)
                             && (line.contains('✓')
                                 || line.contains('✔')
                                 || line.contains("[x]")
                                 || line.contains("[v]"))
                     })
-                {
+                };
+                if tool == "opencode" && selected_visible {
                     verified = true;
                     break;
                 }
@@ -6086,6 +6819,85 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             if !matches_question(&screen, question) {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
+            if strict_screen && !batch_editor_open(tool, &screen) {
+                match tool {
+                    "kimi" => {
+                        let Some(page) = batch_kimi_page(&screen) else {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        };
+                        if locate_kimi_other_checked(page) == Some(true) {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        }
+                        let Some(digit) = locate_kimi_other_digit(page) else {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        };
+                        send!(&digit, idx);
+                        refresh!(idx);
+                        if !matches_question(&screen, question) || !batch_editor_open(tool, &screen)
+                        {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        }
+                    }
+                    "claude" => {
+                        let mut rows = parse_question_rows(&screen);
+                        let Some(mut focused) = unique_focused_row(&rows) else {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        };
+                        let free: Vec<usize> = rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, row)| {
+                                (row.kind == QuestionRowKind::FreeText).then_some(i)
+                            })
+                            .collect();
+                        let [target] = free.as_slice() else {
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                        };
+                        let target = *target;
+                        if !question.multi_select {
+                            let Some(number) = rows[target].number else {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                            };
+                            send!(&number.to_string(), idx);
+                            refresh!(idx);
+                            if !matches_question(&screen, question)
+                                || !batch_editor_open(tool, &screen)
+                            {
+                                stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                            }
+                        } else {
+                            while focused != target {
+                                let down = focused < target;
+                                send!(if down { "down" } else { "up" }, idx);
+                                refresh!(idx);
+                                let next = parse_question_rows(&screen);
+                                let expected = if down { focused + 1 } else { focused - 1 };
+                                if !matches_question(&screen, question)
+                                    || next.len() != rows.len()
+                                    || unique_focused_row(&next) != Some(expected)
+                                    || rows.iter().zip(&next).any(|(a, b)| {
+                                        a.number != b.number
+                                            || a.label != b.label
+                                            || a.checked != b.checked
+                                    })
+                                {
+                                    stop!(
+                                        BatchSubmitStatus::Stopped,
+                                        Some(idx),
+                                        "editor_unverified"
+                                    );
+                                }
+                                rows = next;
+                                focused = expected;
+                            }
+                        }
+                    }
+                    _ => stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified"),
+                }
+                if !batch_editor_open(tool, &screen) {
+                    stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                }
+            }
             send!(&format!("\0text:{text}"), idx);
             let mut written = false;
             for _ in 0..32 {
@@ -6093,13 +6905,29 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                 if !matches_question(&screen, question) {
                     stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
                 }
-                written = screen.join("\n").contains(text);
+                written = if strict_screen {
+                    let normalized = crate::inject::normalize::normalize_newlines(text);
+                    batch_question_snapshot(tool, &screen, questions, idx)
+                        .and_then(|snapshot| snapshot.free_text)
+                        .is_some_and(|value| value == normalized)
+                } else {
+                    screen.join("\n").contains(text)
+                };
                 if written {
                     break;
                 }
             }
             if !written {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+            }
+            if strict_screen && tool == "claude" && question.multi_select {
+                let free: Vec<_> = parse_question_rows(&screen)
+                    .into_iter()
+                    .filter(|row| row.kind == QuestionRowKind::FreeText)
+                    .collect();
+                if free.len() != 1 || free[0].checked != Some(true) {
+                    stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+                }
             }
             if tool == "kimi" && questions.len() > 1 {
                 stop!(
@@ -6108,9 +6936,48 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     "kimi_manual_confirm_required"
                 );
             }
+            if strict_screen && tool == "kimi" {
+                send!("down", idx);
+                refresh!(idx);
+                if batch_editor_open(tool, &screen) {
+                    stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
+                }
+                if matches_question(&screen, question) {
+                    send!("right", idx);
+                    refresh!(idx);
+                    if matches_question(&screen, question) {
+                        stop!(
+                            BatchSubmitStatus::Stopped,
+                            Some(idx),
+                            "navigation_unverified"
+                        );
+                    }
+                }
+            } else if strict_screen && tool == "claude" && !question.multi_select {
+                send!("enter", idx);
+                refresh!(idx);
+                if matches_question(&screen, question) {
+                    stop!(
+                        BatchSubmitStatus::Stopped,
+                        Some(idx),
+                        "navigation_unverified"
+                    );
+                }
+            } else if strict_screen && tool == "opencode" {
+                send!(if question.multi_select { "enter" } else { "up" }, idx);
+                refresh!(idx);
+                if !matches_question(&screen, question)
+                    || batch_editor_open(tool, &screen)
+                    || batch_question_snapshot(tool, &screen, questions, idx)
+                        .and_then(|s| s.free_text)
+                        != Some(crate::inject::normalize::normalize_newlines(text))
+                {
+                    stop!(BatchSubmitStatus::Stopped, Some(idx), "text_unverified");
+                }
+            }
         }
         if matches_question(&screen, question) {
-            if tool == "kimi" {
+            if tool == "kimi" && (!strict_screen || batch_editor_open(tool, &screen)) {
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
             }
             // Claude 的 Enter 在选项行会切勾；方向键每步都须屏读核对焦点。
@@ -6124,7 +6991,10 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     );
                 };
                 let Some(target) = rows.iter().position(|row| {
-                    row.kind == QuestionRowKind::Advance && row.label.eq_ignore_ascii_case("next")
+                    row.kind == QuestionRowKind::Advance
+                        && (row.label.eq_ignore_ascii_case("next")
+                            || (idx + 1 == questions.len()
+                                && row.label.eq_ignore_ascii_case("submit")))
                 }) else {
                     stop!(
                         BatchSubmitStatus::Stopped,
@@ -6148,8 +7018,12 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     if next_rows.len() != rows.len()
                         || unique_focused_row(&next_rows) != Some(expected)
                         || next_rows.get(target).is_none_or(|row| {
-                            row.kind != QuestionRowKind::Advance
-                                || !row.label.eq_ignore_ascii_case("next")
+                            row.kind != QuestionRowKind::Advance || row.label != rows[target].label
+                        })
+                        || rows.iter().zip(&next_rows).any(|(before, after)| {
+                            before.number != after.number
+                                || before.label != after.label
+                                || before.checked != after.checked
                         })
                     {
                         stop!(
@@ -6162,7 +7036,14 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
                     focused = expected;
                 }
             }
-            send!(if tool == "opencode" { "tab" } else { "enter" }, idx);
+            send!(
+                match tool {
+                    "opencode" => "tab",
+                    "kimi" => "right",
+                    _ => "enter",
+                },
+                idx
+            );
             for _ in 0..8 {
                 refresh!(idx);
                 if !matches_question(&screen, question) {
@@ -6190,37 +7071,39 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
             }
         }
         result.completed_count += 1;
+        set_index(result.completed_count);
     }
-    let review = screen.iter().any(|line| {
-        let line = line.to_ascii_lowercase();
-        line.contains("review your answers") || line.trim() == "confirm"
-    });
-    if tool == "claude"
-        && (!review
-            || !screen
-                .iter()
-                .any(|line| line.to_ascii_lowercase().contains("submit answers")))
-    {
+    let Some(confirm_key) = batch_review_key(tool, &screen) else {
         stop!(
             BatchSubmitStatus::Stopped,
             Some(questions.len() - 1),
             "verify_timeout"
         );
-    }
-    if !review {
+    };
+    if strict_screen
+        && (!batch_review_matches_questions(tool, &screen, questions)
+            || !batch_review_matches_answers(tool, &screen, questions, &request.answers)
+            || (tool == "opencode" && opencode_question_page_slice(&screen).is_none()))
+    {
         stop!(
             BatchSubmitStatus::Stopped,
             Some(questions.len() - 1),
-            "review_unverified"
+            "question_mismatch"
         );
     }
-    send!("enter", questions.len() - 1);
+    let previous_receipts = batch_receipt_count(tool, &screen);
+    send!(&confirm_key, questions.len() - 1);
     let mut submitted = false;
     for _ in 0..8 {
         refresh!(questions.len() - 1);
-        submitted = screen
-            .iter()
-            .any(|line| line.to_ascii_lowercase().contains("submitted"));
+        submitted = match tool {
+            "claude" => probe_answered_receipt(&screen),
+            "opencode" => opencode_answered_present(&screen),
+            "kimi" => screen
+                .iter()
+                .any(|line| line.to_lowercase().contains(kimi_answered_anchor())),
+            _ => false,
+        } && batch_receipt_count(tool, &screen) > previous_receipts;
         if submitted {
             break;
         }
@@ -6234,6 +7117,24 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     }
     result.status = BatchSubmitStatus::Submitted;
     result
+}
+
+/// 2.0.22 活体题页原文，供问答编排与端点测试共用。
+#[cfg(test)]
+pub(crate) fn opencode_live_multi_fixture() -> Vec<String> {
+    [
+        "Questions",
+        "Colors  Fruits  Submit",
+        "Which colors do you like? (Select all that apply)",
+        "1. [ ] Red",
+        "2. [ ] Green",
+        "3. [ ] Blue",
+        "4. [ ] Type your own answer",
+        "⇆ tab  ↑ select  enter toggle  esc dismiss",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 #[cfg(test)]
@@ -6353,6 +7254,18 @@ mod tests {
     }
 
     #[test]
+    fn batch_submit_rejects_later_invalid_answer_before_any_keys() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0},
+            {"questionIndex":1,"selectedIndex":999}
+        ]);
+        let page = lines(&["First question?", "1. Alpha", "2. Beta"]);
+        let (res, keys) = batch_run("claude", batch_request("q1", answers), vec![Some(page)]);
+        assert_eq!(res.status, BatchSubmitStatus::Rejected);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
     fn batch_submit_rejects_anchor_mismatch_without_keys() {
         let page = lines(&["First question?", "1. [ ] Alpha", "2. [ ] Beta"]);
         let (res, keys) = batch_run(
@@ -6395,6 +7308,77 @@ mod tests {
     }
 
     #[test]
+    fn batch_submit_claude_review_requires_numbered_submit_option() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0},
+            {"questionIndex":1,"selectedIndex":0}
+        ]);
+        let first = batch_frame("First question?", &["1. Alpha"]);
+        let second = batch_frame("Second question?", &["1. Gamma"]);
+        let review = lines(&["Review your answers", "2. Cancel", "note: Submit answers"]);
+        let (res, keys) = batch_run(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(first), Some(second), Some(review)],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert!(!keys.iter().any(|key| key == "enter"));
+    }
+
+    #[test]
+    fn batch_submit_does_not_accept_historical_receipt() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0},
+            {"questionIndex":1,"selectedIndex":0}
+        ]);
+        let first = batch_frame("First question?", &["1. Alpha"]);
+        let second = batch_frame("Second question?", &["1. Gamma"]);
+        let review = lines(&[
+            "User answered Claude's questions:",
+            "Review your answers",
+            "1. Submit answers",
+        ]);
+        let (res, _) = batch_run(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(first), Some(second), Some(review)],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(res.reason_code.as_deref(), Some("verify_timeout"));
+    }
+
+    #[test]
+    fn batch_submit_non_claude_confirm_requires_tool_structure() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0},
+            {"questionIndex":1,"selectedIndex":0}
+        ]);
+        for (tool, frames) in [
+            (
+                "opencode",
+                vec![
+                    Some(batch_frame("First question?", &["1. Alpha"])),
+                    Some(batch_frame("Second question?", &["1. Gamma"])),
+                    Some(batch_frame("Second question?", &["1. Gamma"])),
+                    Some(lines(&["Confirm", "Submit answers"])),
+                ],
+            ),
+            (
+                "kimi",
+                vec![
+                    Some(batch_frame("First question?", &["1. Alpha"])),
+                    Some(batch_frame("Second question?", &["1. Gamma"])),
+                    Some(lines(&["Review your answers", "Submit"])),
+                ],
+            ),
+        ] {
+            let (res, keys) = batch_run(tool, batch_request("q1", answers.clone()), frames);
+            assert_eq!(res.status, BatchSubmitStatus::Stopped);
+            assert!(!keys.iter().any(|key| key == "enter"), "{tool}: {keys:?}");
+        }
+    }
+
+    #[test]
     fn batch_submit_rejects_codex_without_keys() {
         let (res, keys) = batch_run("codex", batch_request("q1", batch_answers()), vec![None]);
         assert_eq!(res.status, BatchSubmitStatus::Rejected);
@@ -6417,8 +7401,13 @@ mod tests {
         ]);
         let q0 = batch_frame("First question?", &["1. Alpha", "2. Beta"]);
         let q1 = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
-        let confirm = lines(&["Confirm", "Submit answers"]);
-        let receipt = lines(&["Answers submitted"]);
+        let confirm: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/opencode-confirm-page.txt")
+                .lines()
+                .filter(|line| !line.starts_with("# "))
+                .map(str::to_string)
+                .collect();
+        let receipt = lines(&[opencode_answered_anchor()]);
         let (res, keys) = batch_run(
             "opencode",
             batch_request("q1", answers),
@@ -6496,8 +7485,8 @@ mod tests {
             &["  1. [x] Alpha", "  2. [ ] Beta", "❯ Next"],
         );
         let next = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
-        let review = lines(&["Review your answers", "Submit answers"]);
-        let receipt = lines(&["Answers submitted"]);
+        let review = lines(&["Review your answers", "1. Submit answers"]);
+        let receipt = lines(&[answered_receipt_anchor()]);
         let (res, keys) = batch_run(
             "claude",
             batch_request("q1", batch_answers()),
@@ -6555,8 +7544,13 @@ mod tests {
             &["1. [v] Alpha", "2. [ ] Beta", "3. [v] custom"],
         );
         let next = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
-        let confirm = lines(&["Confirm", "Submit answers"]);
-        let receipt = lines(&["Answers submitted"]);
+        let confirm: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/opencode-confirm-page.txt")
+                .lines()
+                .filter(|line| !line.starts_with("# "))
+                .map(str::to_string)
+                .collect();
+        let receipt = lines(&[opencode_answered_anchor()]);
         let (res, keys) = batch_run(
             "opencode",
             batch_request("q1", answers),
@@ -6619,7 +7613,7 @@ mod tests {
         );
         let second = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
         let review = lines(&["Review your answers", "1. Submit answers"]);
-        let receipt = lines(&["Answers submitted"]);
+        let receipt = lines(&[answered_receipt_anchor()]);
         let (res, keys) = batch_run(
             "claude",
             batch_request("q1", answers),
@@ -6648,8 +7642,13 @@ mod tests {
         ]);
         let first = batch_frame("First question?", &["❯ 1. Alpha", "  2. Beta"]);
         let second = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
-        let review = lines(&["Review your answers", "Submit"]);
-        let receipt = lines(&["Answers submitted"]);
+        let review: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-question-review.txt")
+                .lines()
+                .filter(|line| !line.starts_with("# "))
+                .map(str::to_string)
+                .collect();
+        let receipt = lines(&[kimi_answered_anchor()]);
         let (res, keys) = batch_run(
             "kimi",
             batch_request("q1", answers),
@@ -6702,8 +7701,13 @@ mod tests {
             &["1. [v] Alpha", "2. [ ] Beta", &format!("3. [v] {text}")],
         );
         let second = batch_frame("Second question?", &["1. Gamma", "2. Delta"]);
-        let confirm = lines(&["Confirm", "Submit answers"]);
-        let receipt = lines(&["Answers submitted"]);
+        let confirm: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/opencode-confirm-page.txt")
+                .lines()
+                .filter(|line| !line.starts_with("# "))
+                .map(str::to_string)
+                .collect();
+        let receipt = lines(&[opencode_answered_anchor()]);
         let (res, keys) = batch_run(
             "opencode",
             batch_request("q1", answers),
@@ -7549,16 +8553,7 @@ mod tests {
         use std::sync::Mutex;
         // 2.0.22 真机形态（2026-10-05 自建会话 dump 逐字）：多题页签 + 勾选框 +
         // footer `enter toggle`；own 行在第 4 编号位。
-        let fresh = vec![
-            "Questions".to_string(),
-            "Colors  Fruits  Submit".to_string(),
-            "Which colors do you like? (Select all that apply)".to_string(),
-            "1. [ ] Red".to_string(),
-            "2. [ ] Green".to_string(),
-            "3. [ ] Blue".to_string(),
-            "4. [ ] Type your own answer".to_string(),
-            "⇆ tab  ↑ select  enter toggle  esc dismiss".to_string(),
-        ];
+        let fresh = opencode_live_multi_fixture();
         // enter 后（2.x）：own 行 [✓]、footer `enter done`——**没有占位行**
         let opened2x = vec![
             "Questions".to_string(),

@@ -20,8 +20,8 @@ pub fn mark(
     payload: Option<&str>,
 ) {
     let _ = conn.execute(
-        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
          ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload",
         params![tool_id, session_id, ts, summary, payload],
     );
@@ -55,6 +55,19 @@ pub fn payload_of(conn: &Connection, tool_id: &str, session_id: &str) -> Option<
     )
     .ok()
     .flatten()
+}
+
+/// 原子读取待答实例和载荷；缺失任一字段时不可用于批量写入。
+pub fn instance_payload_of(
+    conn: &Connection,
+    tool_id: &str,
+    session_id: &str,
+) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT instance_id, payload FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2 AND instance_id IS NOT NULL AND instance_id != '' AND payload IS NOT NULL",
+        params![tool_id, session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).ok()
 }
 
 /// 全量加载（状态链每轮扫描一次：表只含「正在等待回答」的会话，行数天然有界）
@@ -105,6 +118,26 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::database::schema::init(&conn);
         conn
+    }
+
+    #[test]
+    fn question_instance_lifecycle_keeps_refresh_and_changes_after_clear() {
+        let c = mem();
+        let has_column = c
+            .prepare("SELECT instance_id FROM question_wait_marks LIMIT 0")
+            .is_ok();
+        assert!(has_column, "问卷实例必须有持久身份列");
+        let instance = || {
+            c.query_row("SELECT instance_id FROM question_wait_marks WHERE tool_id='claude' AND session_id='instance-test'", [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        mark(&c, "claude", "instance-test", 1000, "x", Some("same"));
+        let first = instance();
+        assert!(!first.is_empty());
+        mark(&c, "claude", "instance-test", 2000, "x", Some("same"));
+        assert_eq!(first, instance());
+        clear(&c, "claude", "instance-test");
+        mark(&c, "claude", "instance-test", 3000, "x", Some("same"));
+        assert_ne!(first, instance());
     }
 
     #[test]
