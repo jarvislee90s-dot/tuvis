@@ -138,7 +138,7 @@ pub struct ConfirmBaseline {
 }
 
 /// 基线保留的 user 正文条数上限（有界集合）。
-pub(crate) const BASELINE_BODY_LIMIT: usize = 50;
+pub(crate) const BASELINE_BODY_LIMIT: usize = PROBE_BASELINE_MESSAGE_LIMIT;
 
 /// 直发确认基线取数上限（条，B2.3）：**有界**放大查询窗口。
 ///
@@ -312,6 +312,9 @@ pub fn confirm_evidence(
                 }
             }
         }
+    }
+    if untimed_match || pg.truncated {
+        return ConfirmEvidence::Unknown;
     }
     if !matching_new_ts.is_empty() {
         if matching_new_ts.len() == 1 && ts_counts.get(&matching_new_ts[0]) == Some(&1) {
@@ -790,9 +793,11 @@ pub(crate) fn direct_confirm_fail_copy(tool: &str, os: &str) -> &'static str {
     }
 }
 
-/// 基线感知的证据查询（B2.3 修复轮 2，生产直发确认轮询/复查共用）：
-/// 经**严格确认源** `RemoteState.confirm_source` 取页（读失败 = Err，绝不当空页）；
-/// 取页成功才交给 [`confirm_evidence`] 判 Hit/Miss/Unknown。
+thread_local! {
+    static CONFIRM_SOURCE_INVALID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 基线感知的证据查询：严格读失败时记住本周期源不可用。
 fn baseline_evidence(
     st: &crate::remote::server::RemoteState,
     tool: &str,
@@ -801,8 +806,14 @@ fn baseline_evidence(
     submitted_body: &str,
 ) -> ConfirmEvidence {
     match (st.confirm_source)(tool, sid, PROBE_BASELINE_MESSAGE_LIMIT) {
-        Ok(pg) => confirm_evidence(&pg, baseline, submitted_body),
-        Err(_) => ConfirmEvidence::Unknown,
+        Ok(pg) if !CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) => {
+            confirm_evidence(&pg, baseline, submitted_body)
+        }
+        Ok(_) => ConfirmEvidence::Unknown,
+        Err(_) => {
+            CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(true));
+            ConfirmEvidence::Unknown
+        }
     }
 }
 
@@ -985,6 +996,7 @@ pub(crate) fn await_direct_receipt_with_baseline(
 ) -> DirectReceipt {
     let tool = session.agent_type.tool_id();
     let sid = session.id.as_str();
+    CONFIRM_SOURCE_INVALID.with(|invalid| invalid.set(false));
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     if !baseline.available {
         // 基线不可用：把确认窗等满（TUI 仍可能在消费）后落中性未确认——不读
@@ -1023,7 +1035,11 @@ pub(crate) fn await_direct_receipt_with_baseline(
     // 判定「晚到消息是否本轮新增」——不依赖点击时页面快照。
     match verdict {
         DirectReceipt::Submitted { .. } => DirectReceipt::Submitted {
-            confirm_floor_ts: effective_confirm_floor(baseline, content),
+            confirm_floor_ts: if CONFIRM_SOURCE_INVALID.with(|invalid| invalid.get()) {
+                None
+            } else {
+                effective_confirm_floor(baseline, content)
+            },
             confirm_body: content.to_string(),
             confirm_signature_enabled: signature_enabled(st),
         },
@@ -1617,6 +1633,27 @@ mod tests {
             "全程可读且明确未中 → 真失败"
         );
         assert_eq!(recheck_verdict(false, false), ScreenRecovery::Unavailable);
+    }
+
+    #[test]
+    fn matching_candidate_with_missing_or_duplicate_timestamp_is_ambiguous() {
+        let baseline = baseline_with(&["old"], 100);
+        let mut untimed = baseline_test_message("user", "target");
+        untimed.ts = None;
+        let page = baseline_test_page(vec![user_at("target", 200), untimed]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
+        let page = baseline_test_page(vec![
+            user_at("target", 200),
+            user_at("target", 300),
+            user_at("other", 300),
+        ]);
+        assert_eq!(
+            confirm_evidence(&page, &baseline, "target"),
+            ConfirmEvidence::Unknown
+        );
     }
 
     // ==== Step 1 失败测试（纯核契约） ====

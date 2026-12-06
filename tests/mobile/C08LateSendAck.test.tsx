@@ -168,6 +168,33 @@ function sendPosts(mock: ReturnType<typeof installSubmittedFetch>): number {
 }
 
 describe("B2.4 submitted late reconciliation", () => {
+  it.each([
+    {
+      messages: [
+        { ts: 1000, content: "first msg" },
+        { ts: null, content: "first msg" },
+      ],
+    },
+    {
+      messages: [
+        { ts: 1000, content: "first msg" },
+        { ts: 2000, content: "first msg" },
+        { ts: 2000, content: "other" },
+      ],
+    },
+  ])("同文候选存在缺失或重复时间戳时不清稿", async ({ messages }) => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    view.rerender(composerWithMessages(messages));
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
+  });
+
   it("保留未编辑草稿直到 ts 匹配的用户消息晚到后清稿并确认", async () => {
     installSubmittedFetch();
     const view = render(composerWithMessages([]));

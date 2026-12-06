@@ -3428,9 +3428,7 @@ export default function SessionDetail({
         onDraftTextChange={changeDraftText}
         onClearSubmittedDraft={clearSubmittedDraft}
         attachments={attachmentsForComposer}
-        attachmentVersion={
-          attachmentBinding === "standalone" ? fallbackSnapshot.attachmentVersion : undefined
-        }
+        attachmentVersion={workspaceState.attachmentVersion}
         onAttachmentsChange={changeAttachmentsForComposer}
         onClearSubmittedAttachments={clearSubmittedAttachmentsForComposer}
         attachmentsReadOnly={attachmentsReadOnly}

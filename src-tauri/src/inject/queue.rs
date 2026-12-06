@@ -4966,6 +4966,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_failure_after_baseline_clears_final_receipt_floor() {
+        let mut st = state_with(
+            vec![sess("s-invalid", SessionStatus::Waiting, 257)],
+            FakeInjector::ok(),
+        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        st.confirm_source = Box::new(move |_, _, _| {
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(crate::remote::content::MessagesPage {
+                    messages: vec![crate::remote::content::SessionMessage {
+                        seq: 0,
+                        role: "user".into(),
+                        kind: "user".into(),
+                        content: "old".into(),
+                        ts: Some(150),
+                        tool_name: None,
+                        tool_args: None,
+                        collapsed: false,
+                    }],
+                    truncated: false,
+                    cwd: None,
+                })
+            } else {
+                Err("CONTENT_CODEX_PIN_CHANGED".into())
+            }
+        });
+        st.store.with(|c| enq(c, "s-invalid", "new body"));
+        let result = flush_one_with(&st, "s-invalid", false, Some(1));
+        assert!(
+            matches!(
+                result,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_keeps_older_than_fifty_user_bodies() {
+        let mut st = state_with(
+            vec![sess("s-51", SessionStatus::Waiting, 258)],
+            FakeInjector::ok(),
+        );
+        st.confirm_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: (0..60)
+                    .map(|i| crate::remote::content::SessionMessage {
+                        seq: i,
+                        role: "user".into(),
+                        kind: "user".into(),
+                        content: format!("body {i}"),
+                        ts: Some(i + 1),
+                        tool_name: None,
+                        tool_args: None,
+                        collapsed: false,
+                    })
+                    .collect(),
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.store.with(|c| enq(c, "s-51", "body 0"));
+        let result = flush_one_with(&st, "s-51", false, Some(1));
+        assert!(
+            matches!(
+                result,
+                FlushOutcome::Submitted {
+                    confirm_floor_ts: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+
     /// 修复轮 5 Important 3：基线已存在同文 → 即使证据只到 Unknown，也不得下发
     /// 可用 floor（前端不认领）。
     #[test]

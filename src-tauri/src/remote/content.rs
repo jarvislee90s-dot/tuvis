@@ -429,6 +429,18 @@ fn read_jsonl_lines(
     }
 }
 
+fn collect_sql_rows<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    strict: bool,
+) -> Result<Vec<T>, String> {
+    if strict {
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("CONTENT_READ_FAILED: SQL 行解码失败: {e}"))
+    } else {
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
 /// JSONL 行读取预算：映射后条数上限 limit 对应的行窗口（assistant 消息会展开为
 /// 多条目，按 4 倍预留；下限 500 对齐各 parser 的 RECENT_LINES 口径）
 fn line_budget(limit: usize) -> usize {
@@ -613,7 +625,7 @@ fn read_zcode_projection_with(
         })
         .map_err(|e| format!("CONTENT_ZCODE_QUERY_FAIL: ZCode 查询失败: {e}"))?;
     // 查询取「最新在前」，反转为文件序（旧 → 新）
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
     messages.reverse();
     // 会话不存在（0 行）→ Err（404 语义），与「存在但无消息条目」区分
     if messages.is_empty() {
@@ -623,7 +635,7 @@ fn read_zcode_projection_with(
     }
 
     // parts 按 message_id 分组（IN 子句单查询，保序同 load_parts_for_messages）
-    let parts = zcode_parts_by_message(&conn, &messages)?;
+    let parts = zcode_parts_by_message(&conn, &messages, strict)?;
 
     // (owner 数据库 message ID, 显示条目)——seq 由 finalize_with_sources 统一重排
     let mut out: Vec<(String, SessionMessage)> = Vec::new();
@@ -792,6 +804,7 @@ pub(crate) fn read_zcode_attachment_refs_with(
 fn zcode_parts_by_message(
     conn: &rusqlite::Connection,
     messages: &[(String, String, Option<i64>)],
+    strict: bool,
 ) -> Result<std::collections::HashMap<String, Vec<serde_json::Value>>, String> {
     let mut map: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
@@ -821,7 +834,7 @@ fn zcode_parts_by_message(
             Ok((sqlite_text(row, 0)?, sqlite_text(row, 1)?))
         })
         .map_err(|e| format!("CONTENT_ZCODE_PARTS_QUERY_FAIL: ZCode parts 查询失败: {e}"))?;
-    for row in rows.filter_map(|r| r.ok()) {
+    for row in collect_sql_rows(rows, strict)? {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.1) {
             map.entry(row.0).or_default().push(v);
         }
@@ -2423,7 +2436,7 @@ fn read_opencode_messages_with(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
@@ -2449,7 +2462,7 @@ fn read_opencode_messages_with(
         };
         let prows = pstmt.query_map([id], |row| sqlite_text(row, 0));
         let Ok(prows) = prows else { continue };
-        for pdata in prows.filter_map(|r| r.ok()) {
+        for pdata in collect_sql_rows(prows, strict)? {
             let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pdata) else {
                 continue;
             };
@@ -2563,7 +2576,7 @@ fn read_opencode_messages_v2(
             "CONTENT_OPENCODE_QUERY_FAIL: opencode 查询失败: {session_id}"
         ));
     };
-    let mut messages: Vec<(String, String, Option<i64>)> = rows.filter_map(|r| r.ok()).collect();
+    let mut messages: Vec<(String, String, Option<i64>)> = collect_sql_rows(rows, strict)?;
     if messages.is_empty() {
         return Err(format!(
             "CONTENT_OPENCODE_SESSION_MISSING: opencode 会话不存在: {session_id}"
@@ -2684,7 +2697,7 @@ fn read_openclaw_messages_with(
     let Ok(rows) = rows else {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     };
-    let events: Vec<(i64, Option<i64>, String)> = rows.filter_map(|r| r.ok()).collect();
+    let events: Vec<(i64, Option<i64>, String)> = collect_sql_rows(rows, strict)?;
     if events.is_empty() {
         return Err(OPENCLAW_NO_HISTORY.to_string());
     }
@@ -2839,6 +2852,14 @@ mod tests {
     }
 
     // ==== ZCode（tmp sqlite：message + part 表）====
+
+    #[test]
+    fn strict_sql_decode_errors_are_not_discarded() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT 'not an integer'").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+        assert!(collect_sql_rows(rows, true).is_err());
+    }
 
     fn zcode_db(path: &Path) -> Connection {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

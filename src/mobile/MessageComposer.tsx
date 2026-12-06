@@ -456,10 +456,10 @@ function matchLateSubmission(
   }
   let matches = 0;
   for (const message of messages) {
-    if (typeof message.ts !== "number" || !Number.isFinite(message.ts)) continue;
-    if (message.ts <= confirmFloorTs) continue;
     if (message.content !== confirmBody) continue;
-    if (tsCounts.get(message.ts) !== 1) continue;
+    if (typeof message.ts !== "number" || !Number.isFinite(message.ts)) return "ambiguous";
+    if (message.ts <= confirmFloorTs) continue;
+    if (tsCounts.get(message.ts) !== 1) return "ambiguous";
     matches += 1;
   }
   if (matches === 0) return null;
