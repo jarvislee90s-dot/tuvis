@@ -713,7 +713,7 @@ describe("TurnActivityGroup：摘要与批量操作（SYNTHETIC）", () => {
     expect(segmentToggle("turn-2", 1).getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(segmentToggle("turn-1", 1));
     expect(screen.getByText("时长思考")).toBeTruthy();
-    expect(segmentToggle("turn-1", 1).className).toContain("text-sm");
+    expect(segmentToggle("turn-1", 1).className).toContain("fold-row-minimal");
 
     // 生产顶栏信号与本地按钮同口径：当前又是混合态，信号必须全部收起。
     view.rerender(groupElement(twoTurns, undefined, 1));

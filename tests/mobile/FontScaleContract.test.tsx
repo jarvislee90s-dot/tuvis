@@ -20,6 +20,19 @@ const messageRenderSource = readFileSync(
   resolve(__dirname, "../../src/mobile/message-render.tsx"),
   "utf8"
 );
+const archiveDetailSource = readFileSync(
+  resolve(__dirname, "../../src/mobile/ArchiveDetail.tsx"),
+  "utf8"
+);
+const answerBubbleSource = readFileSync(
+  resolve(__dirname, "../../src/mobile/AnswerBubble.tsx"),
+  "utf8"
+);
+const copyableTextBlockSource = readFileSync(
+  resolve(__dirname, "../../src/mobile/CopyableTextBlock.tsx"),
+  "utf8"
+);
+const filePanelSource = readFileSync(resolve(__dirname, "../../src/mobile/FilePanel.tsx"), "utf8");
 
 function blockFor(selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -65,6 +78,39 @@ describe("S3 CSS：同一阅读倍率变量，界面倍率不二次乘", () => {
     const htmlBase = css.match(/(?:^|\n)html\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
     expect(htmlBase).toContain("font-size: calc(1rem * var(--cb-ui-scale, 1))");
   });
+
+  it("A4 阅读字号三级 token 均按 px × R 派生，四档不会叠乘界面倍率", () => {
+    const block = blockFor("[data-font-scale]");
+    expect(block).toContain("--read-body: calc(14px * var(--cb-font-scale, 1))");
+    expect(block).toContain("--read-secondary: calc(13px * var(--cb-font-scale, 1))");
+    expect(block).toContain("--read-meta: calc(12px * var(--cb-font-scale, 1))");
+    for (const scale of ["0.5", "0.75", "1", "1.25"]) {
+      // 四个档位块只给倍率；同一 calc 公式在基础块内派生三档字号。
+      expect(blockFor(`[data-font-scale="${scale}"]`)).toContain(`--cb-font-scale: ${scale}`);
+    }
+    for (const token of ["--read-body", "--read-secondary", "--read-meta"]) {
+      const value = block.match(new RegExp(`${token}:\\s*([^;]+);`))?.[1] ?? "";
+      expect(value, `${token} 必须是 px 基准的 calc`).toContain("px");
+      expect(value, `${token} 不得引用 rem（会与界面大小叠乘）`).not.toContain("rem");
+      expect(value, `${token} 不得引用 --cb-ui-scale`).not.toContain("--cb-ui-scale");
+      expect(value, `${token} 必须随 --cb-font-scale 缩放`).toContain("var(--cb-font-scale, 1)");
+    }
+  });
+
+  it("阅读区组件源码不再含写死的固定 11px", () => {
+    const sources: Array<[string, string]> = [
+      ["message-render.tsx", messageRenderSource],
+      ["SessionDetail.tsx", sessionDetailSource],
+      ["ArchiveDetail.tsx", archiveDetailSource],
+      ["TurnActivityGroup.tsx", turnGroupSource],
+      ["AnswerBubble.tsx", answerBubbleSource],
+      ["CopyableTextBlock.tsx", copyableTextBlockSource],
+      ["FilePanel.tsx", filePanelSource],
+    ];
+    for (const [name, source] of sources) {
+      expect(source, `${name} 仍含 text-[11px]`).not.toContain("text-[11px]");
+    }
+  });
 });
 
 describe("S3 生产接线：正文/工具摘要/展开参数同在 message-area[data-font-scale] 作用域", () => {
@@ -90,8 +136,8 @@ describe("S3 生产接线：正文/工具摘要/展开参数同在 message-area[
   });
 
   it("折叠工具摘要与正文使用阅读字号变量", () => {
-    // 折叠段摘要按钮
-    expect(turnGroupSource).toMatch(/turn-activity-segment-toggle[\s\S]*?text-sm/);
+    // 折叠段摘要按钮（A4：极简单层行，字号由 .fold-row-minimal 的 --read-secondary 控制）
+    expect(turnGroupSource).toMatch(/turn-activity-segment-toggle[\s\S]*?fold-row-minimal/);
     // 展开的工具参数 <pre>
     expect(messageRenderSource).toMatch(/<pre[\s\S]*?text-xs/);
     // 平铺助手正文
@@ -127,7 +173,7 @@ describe("S3 组件级属性：TurnActivityGroup 摘要与展开段体都在 [da
 
     const toggle = screen.queryByTestId("turn-activity-segment-toggle-turn-1-0");
     // 若合成夹具未形成外层段（投影门槛变化），退而求其次锁定任意工具折叠行仍在作用域内。
-    const summary = toggle ?? document.querySelector(".fold-toggle");
+    const summary = toggle ?? document.querySelector(".fold-row-minimal");
     expect(summary, "至少渲染一个可折叠工具摘要").toBeTruthy();
     expect(
       (summary as HTMLElement).closest("[data-font-scale]")?.getAttribute("data-font-scale")

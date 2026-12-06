@@ -431,7 +431,7 @@ describe("SessionDetail：消息渲染与折叠交互（P9）", () => {
     const args2 = screen.getByTestId("tool-args-2");
     expect(args2.className).toContain("text-sm");
     expect(args2.querySelector("pre")?.className).toContain("text-sm");
-    expect(screen.getByTestId("msg-2-toggle").className).toContain("text-sm");
+    expect(screen.getByTestId("msg-2-toggle").className).toContain("fold-row-minimal");
     expect(args2.getAttribute("data-format")).toBe("json");
     expect(args2.querySelector("pre")?.textContent).toBe('{\n  "command": "ls"\n}');
     expect(screen.getByTestId("msg-2-toggle").getAttribute("aria-expanded")).toBe("true");

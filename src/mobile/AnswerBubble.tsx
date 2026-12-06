@@ -21,10 +21,12 @@ export default function AnswerBubble({ answer, messageId }: AnswerBubbleProps) {
       data-correlated={answer.correlated ? "true" : "false"}
       className="max-w-[85%] rounded-2xl border border-[var(--bd)] bg-[var(--cd)] px-3 py-2 text-sm"
     >
-      <div className="text-xs text-[var(--mut)]">
+      <div className="text-[length:var(--read-meta,12px)] text-[var(--mut)]">
         {answer.question || i18n.t("mobile.codex.async.question")}
       </div>
-      <div className="mt-1 whitespace-pre-wrap text-[var(--tx)]">{answer.answer}</div>
+      <div className="mt-1 text-[length:var(--read-body,14px)] whitespace-pre-wrap text-[var(--tx)]">
+        {answer.answer}
+      </div>
       {!answer.correlated && (
         <div
           data-testid={`codex-answer-uncorrelated-${messageId}`}

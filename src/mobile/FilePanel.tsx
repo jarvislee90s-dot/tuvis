@@ -50,7 +50,7 @@ export function ChannelBwNote({
   return (
     <div
       data-testid={testId}
-      className={`rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[11px] leading-4 text-[var(--mut)] ${className}`}
+      className={`rounded-lg bg-[var(--cbg)] px-2 py-1.5 text-[length:var(--read-meta,12px)] leading-4 text-[var(--mut)] ${className}`}
     >
       {i18n.t("mobile.file.bwNote", {
         down: channel.estMbpsDown,

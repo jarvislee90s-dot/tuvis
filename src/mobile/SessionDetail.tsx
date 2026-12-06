@@ -2998,7 +2998,7 @@ export default function SessionDetail({
         <p
           data-testid="codex-cli-readonly-hint"
           role="note"
-          className="mb-1 px-1 text-[11px] text-[var(--mut)]"
+          className="mb-1 px-1 text-xs text-[var(--mut)]"
         >
           {i18n.t("mobile.codex.readOnlyQuestionHint")}
         </p>
@@ -3448,12 +3448,12 @@ export default function SessionDetail({
         ) : null}
         {!hasStructuredCommand && m.text !== "" && (
           <div
-            // UI-4（设计 §1「正文去掉单侧尖角」）：用户短消息用浅底四圆角气泡；
-            // 助手长正文与最终回复**平铺在阅读面**（不再套气泡），避免长文被
-            // 气泡内边距挤压、也避免与「可折叠过程」的四圆角容器混淆。
+            // UI-4/A4（设计 §1「正文去掉单侧尖角」）：用户短消息用独立浅中性底色的
+            // 四圆角气泡；助手长正文与最终回复**平铺在阅读面**（不再套气泡），避免
+            // 长文被气泡内边距挤压、也避免与极简过程折叠行混淆。
             className={
               isUser
-                ? "max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2 text-sm text-[var(--tx)]"
+                ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
                 : "max-w-full px-0 py-0 text-sm text-[var(--tx)]"
             }
           >
@@ -3708,7 +3708,6 @@ export default function SessionDetail({
             const collapsed = isCollapsed(m, stableKey);
             const toggleable = isToggleable(m);
             const isUser = m.kind === "user";
-            const isProcess = isProcessFoldable(m);
             const msgBookmark = bookmarkByAnchor.get(messageAnchor(m));
             return (
               <li
@@ -3733,10 +3732,8 @@ export default function SessionDetail({
                 <div
                   className={
                     isUser
-                      ? "max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2"
-                      : isProcess
-                        ? "fold-entry w-full px-3 py-2"
-                        : "w-full px-0 py-0"
+                      ? "max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]"
+                      : "w-full"
                   }
                 >
                   {toggleable ? (
@@ -3746,7 +3743,7 @@ export default function SessionDetail({
                         data-testid={`msg-${m.seq}-toggle`}
                         aria-expanded={!collapsed}
                         onClick={() => toggleCollapsed(m, stableKey)}
-                        className="fold-toggle w-full text-left text-sm"
+                        className="fold-row-minimal"
                       >
                         {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <span className="truncate">{collapsedLabel(m)}</span>
@@ -3754,7 +3751,7 @@ export default function SessionDetail({
                       {/* C09：正文宿主与折叠壳分开标记——书签/锚点定位必须落到
                           这份真实正文（data-msg-body），不能把 [data-seq] 壳当命中 */}
                       {!collapsed && (
-                        <div className="mt-1" data-msg-body={m.seq}>
+                        <div className="fold-body-minimal" data-msg-body={m.seq}>
                           {renderGenericBody(m, stableKey)}
                         </div>
                       )}

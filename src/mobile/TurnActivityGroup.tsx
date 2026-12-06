@@ -338,21 +338,21 @@ export default function TurnActivityGroup<
         data-kind={message.kind}
         data-seq={message.seq}
         data-message-id={message.id}
-        // UI-4：过程折叠保留四圆角容器；边界与焦点由共享 .fold-toggle 提供，
-        // 与普通详情/归档的逐工具折叠同一可点区样式（浅深两态一致）。
-        className="fold-entry"
+        // A4（方案 A 极简文档风）：外层不再挂边框/底色，只有透明单层折叠行；
+        // 展开正文以左侧细竖线表示从属关系。
+        className="w-full"
       >
         <button
           type="button"
           data-testid={toggleTestId}
           aria-expanded={open}
           onClick={() => toggleEntry(entryKey, message)}
-          className="fold-toggle text-sm"
+          className="fold-row-minimal"
         >
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className="truncate">{collapsedLabel(message)}</span>
         </button>
-        {open && <div className="mt-1">{renderBody(message)}</div>}
+        {open && <div className="fold-body-minimal">{renderBody(message)}</div>}
       </div>
     );
   };
@@ -450,7 +450,7 @@ export default function TurnActivityGroup<
                 data-testid={`turn-activity-segment-toggle-${row.turnId}-${row.segmentIndex}`}
                 aria-expanded={open}
                 onClick={() => toggleSegment(row.key)}
-                className="fold-focus flex w-full items-center gap-1.5 rounded-xl border border-dashed border-[var(--cb)] bg-[var(--cbg)]/60 px-2 py-1.5 text-left text-sm text-[var(--mut)] hover:bg-[var(--cb)]/60 dark:hover:bg-[var(--btnp)]"
+                className="fold-row-minimal"
               >
                 {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className="min-w-0 flex-1 truncate">{segmentSummary(row)}</span>

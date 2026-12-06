@@ -150,7 +150,11 @@ export function CopyButton({
       )}
       {state === "failed" && (
         <>
-          <span role="alert" data-testid="copy-failed" className="status-danger text-[11px]">
+          <span
+            role="alert"
+            data-testid="copy-failed"
+            className="status-danger text-[length:var(--read-meta,12px)]"
+          >
             {i18n.t("mobile.msgRender.copyFailed")}
           </span>
           {showOriginalOnFailure && (
@@ -180,7 +184,7 @@ export function CopyableTextBlock({
         className ?? ""
       }`}
     >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] px-2 py-[2px] text-[11px] text-[var(--mut)]">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] px-2 py-[2px] text-[length:var(--read-meta,12px)] text-[var(--mut)]">
         <span data-testid="copy-block-title" className="min-w-0 truncate">
           {title ?? copyLabels.title}
         </span>

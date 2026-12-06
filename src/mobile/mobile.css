@@ -81,6 +81,13 @@
   --glass-strong: color-mix(in srgb, var(--cbg) 86%, transparent);
   --glass-edge: rgb(255 255 255 / 0.9);
   --glass-shade: rgb(32 41 67 / 0.14);
+
+  /* A4（2026-12-06 方案 A）：对话阅读面的三枚独立底色 token——
+   * 用户气泡（取代 --btnp/15 的脏灰）、行内 code、折叠行悬停。
+   * 只引用基色 var / color-mix，六张皮肤换肤时自动跟随，不逐皮肤手抄。 */
+  --user-bubble-bg: color-mix(in srgb, var(--tx) 7%, var(--cbg));
+  --inline-code-bg: color-mix(in srgb, var(--tx) 6%, transparent);
+  --fold-hover: color-mix(in srgb, var(--tx) 4%, transparent);
 }
 
 .dark {
@@ -130,6 +137,12 @@
   --glass-strong: color-mix(in srgb, var(--cbg) 88%, transparent);
   --glass-edge: rgb(224 231 255 / 0.2);
   --glass-shade: rgb(5 8 18 / 0.42);
+
+  /* A4：深色下三枚阅读面底色改用白透明度混合（比向 --tx 混更清透），
+   * 六张夜间皮肤统一生效。 */
+  --user-bubble-bg: color-mix(in srgb, #ffffff 7.5%, transparent);
+  --inline-code-bg: color-mix(in srgb, #ffffff 8%, transparent);
+  --fold-hover: color-mix(in srgb, #ffffff 5%, transparent);
 }
 
 /* 白天备选皮肤（仅非 .dark 生效）
@@ -223,38 +236,46 @@ html[data-radius="22"] {
   background: var(--surface-tint);
 }
 
-/* C09/UI-4（T13）：逐工具折叠的可点区——普通详情、归档历史与原生执行段共用。
- * 过程折叠保留四圆角浅底；按钮有可辨边界，悬停/展开与键盘焦点取强调色，
- * 浅深两态只消费语义 token（--stroke-subtle / --control-edge / --focus-ring）。 */
-.fold-entry {
-  border: 1px solid var(--stroke-subtle);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-tint) 55%, transparent);
-  padding: 4px 8px;
-}
-.fold-toggle {
+/* A4（2026-12-06 方案 A）：思考过程与工具调用的折叠容器改为「极简文档风」——
+ * 去掉旧 .fold-entry 的四圆角浅底与 .fold-toggle 的重蓝框/嵌套双框，
+ * 只剩「展开箭头 + 轻量摘要」的单层透明行；悬停给微浅中性底，键盘聚焦
+ * 保留清晰焦点环。审批卡/问答卡/错误态仍使用各自独立卡片，视觉权重不在此收敛。 */
+.fold-row-minimal {
   display: flex;
   width: 100%;
   min-width: 0;
   align-items: center;
-  gap: 4px;
-  min-height: 26px;
-  padding: 1px 2px;
-  border: 1px solid var(--control-edge);
-  border-radius: 9px;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--mut);
+  font-size: var(--read-secondary, 13px);
   text-align: left;
+  cursor: pointer;
 }
-.fold-toggle:hover {
-  border-color: var(--control-edge);
-  background: var(--control-hover);
+.fold-row-minimal:hover {
+  background: var(--fold-hover);
   color: var(--tx);
 }
-.fold-toggle[aria-expanded="true"] {
+.fold-row-minimal[aria-expanded="true"] {
   color: var(--tx);
 }
-.fold-focus:focus-visible,
-.fold-toggle:focus-visible {
+.fold-row-minimal:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* 展开正文：左侧一根细竖线表示从属关系，无外框、无底色。 */
+.fold-body-minimal {
+  margin: 2px 0 4px 10px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--stroke-subtle);
+  color: var(--mut);
+  font-size: var(--read-secondary, 13px);
+  line-height: 1.55;
+}
+.fold-focus:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
@@ -791,6 +812,11 @@ html[data-radius="22"] {
   --text-base: calc(16px * var(--cb-font-scale, 1));
   --text-lg: calc(18px * var(--cb-font-scale, 1));
   --text-xl: calc(20px * var(--cb-font-scale, 1));
+  /* A4：阅读区专用三级字号（主阅读 / 次级阅读 / 元信息）。px 基准 × R，
+   * 绝不引用 rem / 界面倍率，保证与界面大小轴不叠乘。 */
+  --read-body: calc(14px * var(--cb-font-scale, 1));
+  --read-secondary: calc(13px * var(--cb-font-scale, 1));
+  --read-meta: calc(12px * var(--cb-font-scale, 1));
 }
 [data-font-scale="0.5"] {
   --cb-font-scale: 0.5;
@@ -929,9 +955,11 @@ html[data-ui-scale="125"] {
   word-break: break-word;
 }
 
-/* 行内 code（代码块 token 由 .hljs-* 主题着色，不得双层底色） */
+/* 行内 code（代码块 token 由 .hljs-* 主题着色，不得双层底色）：
+ * A4 起改用独立的极浅灰 token + 细边，不再复用边框基色 --cb（深灰显脏）。 */
 .md-body code:not(pre code) {
-  background: var(--cb, #e2e8f0);
+  background: var(--inline-code-bg);
+  border: 1px solid var(--stroke-subtle);
   border-radius: 4px;
   padding: 0.125em 0.375em;
   font-size: 0.875em;
@@ -958,9 +986,6 @@ html[data-ui-scale="125"] {
   border-color: var(--cb);
 }
 .dark .md-body th {
-  background: var(--cb);
-}
-.dark .md-body code:not(pre code) {
   background: var(--cb);
 }
 .dark .md-body hr {

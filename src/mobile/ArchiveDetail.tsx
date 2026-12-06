@@ -506,27 +506,28 @@ export default function ArchiveDetail({
                   }
                 >
                   {toggleable ? (
-                    // UI-4：过程折叠保留四圆角容器；边界/焦点与活会话逐工具折叠同源。
-                    <div data-testid={`archive-fold-entry-${m.seq}`} className="fold-entry w-full">
+                    // A4（方案 A 极简文档风）：过程折叠只有透明单层行，无外框；
+                    // 展开正文以左侧细竖线表示从属关系。
+                    <div data-testid={`archive-fold-entry-${m.seq}`} className="w-full">
                       <button
                         type="button"
                         data-testid={`msg-${m.seq}-toggle`}
                         aria-expanded={!collapsed}
                         onClick={() => toggleCollapsed(key, m)}
-                        className="fold-toggle text-sm"
+                        className="fold-row-minimal"
                       >
                         {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                         <span className="truncate">{collapsedLabel(m)}</span>
                       </button>
                       {!collapsed && (
-                        <div className="mt-1" data-msg-body={m.seq}>
+                        <div className="fold-body-minimal" data-msg-body={m.seq}>
                           {renderBody(m)}
                         </div>
                       )}
                     </div>
                   ) : isUser ? (
-                    // 用户短消息：浅底四圆角；助手/计划/未知正文平铺（透明、无描边）。
-                    <div className="max-w-[85%] rounded-2xl bg-[var(--btnp)]/15 px-3 py-2 text-sm text-[var(--tx)]">
+                    // 用户短消息：独立浅中性底色；助手/计划/未知正文平铺（透明、无描边）。
+                    <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble-bg)] px-3 py-2 text-[length:var(--read-body,14px)] text-[var(--tx)]">
                       {renderBody(m)}
                     </div>
                   ) : (

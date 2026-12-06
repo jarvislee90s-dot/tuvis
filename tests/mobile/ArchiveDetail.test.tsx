@@ -352,7 +352,7 @@ describe("ArchiveDetail：归档详情与恢复", () => {
     expect(screen.getByTestId("msg-5-toggle").textContent).toContain("工具结果");
     fireEvent.click(screen.getByTestId("msg-2-toggle"));
     expect(screen.getByText("thinking 过程内容")).toBeTruthy();
-    expect(screen.getByTestId("msg-2-toggle").className).toContain("text-sm");
+    expect(screen.getByTestId("msg-2-toggle").className).toContain("fold-row-minimal");
     const toggle = () => screen.getByTestId("archive-process-toggle");
     expect(screen.queryByTestId("expand-all")).toBeNull();
     expect(screen.queryByTestId("collapse-all")).toBeNull();

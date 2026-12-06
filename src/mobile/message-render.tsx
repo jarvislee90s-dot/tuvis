@@ -974,7 +974,7 @@ export function useMessageRenderers({
               className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-xs text-[var(--tx)]"
             >
               <div className="mb-1 flex items-center justify-between gap-2">
-                <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
                   {i18n.t("mobile.msgRender.planLabel")}
                 </p>
                 <CopyButton text={m.content} label={i18n.t("mobile.msgRender.copyPlan")} />
@@ -1007,7 +1007,7 @@ export function useMessageRenderers({
               data-testid={`plan-file-${m.seq}`}
               className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs"
             >
-              <p className="mb-1 text-[11px] font-medium tracking-wide text-emerald-700 uppercase dark:text-emerald-400">
+              <p className="mb-1 text-[length:var(--read-meta,12px)] font-medium tracking-wide text-emerald-700 uppercase dark:text-emerald-400">
                 {i18n.t("mobile.msgRender.planFileLabel")}
               </p>
               <div className="flex items-center gap-2">
@@ -1023,7 +1023,7 @@ export function useMessageRenderers({
                   <button
                     type="button"
                     data-testid={`plan-file-open-${m.seq}`}
-                    className="shrink-0 rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700"
+                    className="shrink-0 rounded-md bg-emerald-600 px-2 py-0.5 text-[length:var(--read-meta,12px)] font-medium text-white hover:bg-emerald-700"
                     data-file-path={full}
                     onClick={() => {
                       reportArtifactReference(
@@ -1063,7 +1063,7 @@ export function useMessageRenderers({
                   className="rounded-lg bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
-                    <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                    <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
                       {i18n.t("mobile.msgRender.toolArgsLabel")}
                     </p>
                     <CopyButton
@@ -1084,7 +1084,7 @@ export function useMessageRenderers({
                   className="rounded-lg border border-[var(--cb)] bg-[var(--cbg)] p-2 text-sm text-[var(--tx)]"
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
-                    <p className="min-w-0 truncate text-[11px] font-medium tracking-wide text-[var(--mut)] uppercase">
+                    <p className="min-w-0 truncate text-[length:var(--read-meta,12px)] font-medium tracking-wide text-[var(--mut)] uppercase">
                       {i18n.t("mobile.msgRender.planLabel")}
                     </p>
                     {/* UI-4/C14：计划正文与原始参数是两份事实——「复制计划」只取
