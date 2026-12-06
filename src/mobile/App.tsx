@@ -127,7 +127,7 @@ function LayoutThumbnail({ layout, board = false }: { layout: WorkspaceLayout; b
       aria-hidden="true"
       data-testid={`${board ? "board-" : ""}layout-thumbnail-${layout}`}
       data-panes={[...layout].join(",")}
-      className="layout-thumbnail flex h-6 w-11 shrink-0 gap-0.5 rounded border border-[var(--control-edge)] bg-[var(--pg)] p-0.5"
+      className="flex h-6 w-11 shrink-0 gap-0.5 rounded border border-[var(--control-edge)] bg-[var(--pg)] p-0.5"
     >
       {[...layout].map((pane) => (
         <span
