@@ -746,17 +746,16 @@ export default function SessionDetail({
 
   const [messages, setMessages] = useState<SessionMessage[] | null>(null);
   /** **B2.4**：透传给 MessageComposer 的最近用户消息稳定切片（晚到对账输入）。
-   *  只给 `seq` + `content`（协议零新增，composer 只消费正文指纹与身份键）；
-   *  useMemo 保持引用稳定——消息页只在拉取落地时替换，避免每次渲染都造新数组
-   *  让 composer 的对账 effect 空转。条数有界（最近 20 条 user，够覆盖一次
-   *  submitted 晚到窗，不做无界扫描）。 */
+   *  只给 `seq` + `content`（协议零新增）；**不做尾部截断**——前端对账判据是
+   *  「条数增加 + 末条正文全等」（Critical 2），固定窗口在满窗时不增长会让晚到
+   *  永远判不出来；`messages` 本身已由分页 limit（200/1000）有界。useMemo 保持
+   *  引用稳定——消息页只在拉取落地时替换，避免每次渲染都造新数组让 effect 空转。 */
   const recentUserMessages = useMemo(
     () =>
       messages === null
         ? []
         : messages
             .filter((message) => message.role === "user")
-            .slice(-20)
             .map((message) => ({ seq: message.seq, content: message.content })),
     [messages]
   );
@@ -1421,6 +1420,9 @@ export default function SessionDetail({
   const [limit, setLimit] = useState(PAGE_LIMIT);
   // 手动刷新信号（页头刷新按钮/错误重试）；F6 轮询同样 bump 此信号复用重拉链路
   const [refreshTick, setRefreshTick] = useState(0);
+  /** **B2.4 修复轮 1（Important 5）**：composer 在 `submitted` 后请求立即重读
+   *  消息（复用本页 `refreshTick` 既有读取链；不做新轮询协议）。 */
+  const refreshMessagesNow = useCallback(() => setRefreshTick((t) => t + 1), []);
   // 折叠覆盖表：seq → 强制折叠/展开；缺省走默认折叠语义（见 isCollapsed）
   /** 折叠覆盖表：键 = 跨页稳定消息身份（seq 会随 limit 重排，不能当身份）。 */
   const [expandedOverride, setExpandedOverride] = useState<Map<string, boolean>>(new Map());
@@ -3415,6 +3417,7 @@ export default function SessionDetail({
       <MessageComposer
         expectedHostId={expectedHostId}
         recentUserMessages={recentUserMessages}
+        onRefreshMessages={refreshMessagesNow}
         editDraft={editDraft}
         onEditDraftConsumed={consumeEditDraft}
         draftText={workspaceState.draft}

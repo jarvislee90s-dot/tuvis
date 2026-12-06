@@ -1949,15 +1949,16 @@ pub(crate) fn try_flush_with(
     } else {
         // B2.3：直发确认基线必须在**注入动作之前**捕获（消息页尾部游标）——
         // 注入后消息可能立即落盘，届时再取页会把本次命中算成「基线内旧消息」。
+        // 捕获失败 = `None`（不可用），确认链按中性 Submitted 收敛，绝不无基线报送达。
         // 仅直发路径需要（插队走占用排空，不查戳），避免给插队/排队路径加读。
         let confirm_baseline = if jump {
             None
         } else {
-            Some(super::confirm::capture_confirm_baseline(
+            super::confirm::capture_confirm_baseline(
                 st,
                 session.agent_type.tool_id(),
                 session.id.as_str(),
-            ))
+            )
         };
         match st
             .injector
@@ -2003,15 +2004,14 @@ pub(crate) fn try_flush_with(
                     // Submitted 中性；滞留补回车后命中 = Confirmed；其余 = Failed），
                     // 失败文案按「工具 × 平台」感知（F2：families::macos_enter_swallowed
                     // 投影表，mac-reverify §四-B）。B2.3：带**注入前**捕获的基线做
-                    // 「基线之后新增 user 消息」判定（高产工具回合不挤出确认窗）
+                    // 「基线之后新增 user 消息」判定（高产工具回合不挤出确认窗）；
+                    // 基线不可用（取页失败）→ 中性 Submitted，绝不无基线报送达
                     super::confirm::await_direct_receipt_with_baseline(
                         st,
                         &session,
                         &item.content,
                         confirm_timeout,
-                        confirm_baseline
-                            .as_ref()
-                            .expect("直发路径必然已在注入前捕获确认基线"),
+                        confirm_baseline.as_ref(),
                     )
                 }
             }
@@ -3728,6 +3728,17 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+        /// B2.3 复审：把假体已写入的正文序暴露给测试 `message_source` 假体——
+        /// 模拟「注入成功后会话文件出现该 user 消息」，驱动基线确认链。
+        fn injected_bodies_for_test(&self, pid: u32) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(call_pid, _)| *call_pid == pid)
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
             self.ops.lock().unwrap().push(format!("text:{text}"));
@@ -4008,6 +4019,12 @@ mod tests {
     ) -> crate::remote::server::RemoteState {
         let session_src = sessions.clone();
         let fresh_src = sessions.clone();
+        // B2.3 复审夹具：message_source 由假注入器的写入序派生——基线取页发生在
+        // 注入前（此时为空/仅历史），注入后同一页出现该 user 正文，确认链可闭环。
+        // 需要「读页失败 / 恒空页」语义的用例就地覆盖本字段（见 session_stamp_hit
+        // 与 unconfirmed 分诊用例）。
+        let pages_sessions = sessions.clone();
+        let pages_injector = injector.clone();
         crate::remote::server::RemoteState {
             ui_config_source: Box::new(|| None),
             subagent_source: std::collections::HashMap::new(),
@@ -4020,7 +4037,40 @@ mod tests {
             }),
             store: crate::remote::pairing::DeviceStore::memory(),
             host_source: Box::new(|| serde_json::Value::Null),
-            message_source: Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            message_source: Box::new(
+                move |_tool: &str,
+                      sid: &str,
+                      _limit: usize|
+                      -> Result<crate::remote::content::MessagesPage, String> {
+                    let pid = pages_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|session| session.id == sid)
+                        .map(|session| session.pid);
+                    let messages = pid
+                        .map(|pid| pages_injector.injected_bodies_for_test(pid))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, content)| crate::remote::content::SessionMessage {
+                            seq: index as i64 + 1,
+                            role: "user".into(),
+                            kind: "user".into(),
+                            content,
+                            ts: None,
+                            tool_name: None,
+                            tool_args: None,
+                            collapsed: false,
+                        })
+                        .collect();
+                    Ok(crate::remote::content::MessagesPage {
+                        messages,
+                        truncated: false,
+                        cwd: None,
+                    })
+                },
+            ),
             path_source: Box::new(|_, _, _| (Vec::new(), false)),
             watcher_tx: tokio::sync::broadcast::channel(64).0,
             board_hidden_ids: Box::new(Vec::new),
@@ -4571,14 +4621,12 @@ mod tests {
 
     // ==== A1 写入确认（M9R Task 5）：直呼确认函数 + 小超时（避免 5s 慢测） ====
 
-    /// 直发确认分诊行为锁（D7/T3，原 `direct_confirm_failure_returns_err` 按新
-    /// 语义更新）：confirm_probe 恒 false + 假 pid（屏读必败 → 无滞留草稿证据）→
-    /// 小超时轮询未中 + 屏读回查——**Windows**：分诊走 NotStuck → Submitted 中性
-    /// 「已投递未确认」（旧断言「恒 Err」正是验收问题 #5 假失败的根因：屏读无
-    /// 滞留 = 字已被 TUI 收进内部队列，非滞留≠失败）；**非 Windows**：分诊不可达
-    /// → Failed 原文案路径保持（macOS 行为不变的任务书约束）
+    /// 直发确认分诊行为锁（D7/T3 + B2.3）：消息页无新增 user 正文 + 假 pid
+    /// （屏读必败/无屏读）→ 小超时轮询未中 + 屏读回查——**跨平台**：Windows
+    /// NotStuck / 非 Windows Unavailable 都归中性 `Submitted`「已投递未确认」。
+    /// B2.3 复审明确：读不到证据不是失败证据，不得再落 Failed 诱导重试。
     #[test]
-    fn direct_confirm_without_stamp_triages_by_screen_read() {
+    fn direct_confirm_without_new_user_message_is_neutral_submitted() {
         let st = state_with_probe(
             vec![sess("s-cf", SessionStatus::Waiting, 21)],
             FakeInjector::ok(),
@@ -4586,30 +4634,18 @@ mod tests {
         );
         let s = sess("s-cf", SessionStatus::Waiting, 21);
         let outcome = super::super::confirm::await_direct_receipt(&st, &s, "直发确认消息", 60);
-        #[cfg(windows)]
         assert!(
             matches!(outcome, super::super::confirm::DirectReceipt::Submitted),
-            "Windows 假 pid 屏读必败 → 无滞留草稿 → 中性 Submitted：{outcome:?}"
+            "无新增 user 证据 → 中性 Submitted（跨平台）：{outcome:?}"
         );
-        #[cfg(not(windows))]
-        match outcome {
-            super::super::confirm::DirectReceipt::Failed(e) => assert!(
-                e.contains("已注入未确认"),
-                "非 Windows 分诊不可达，保持失败回执原文案：{e}"
-            ),
-            other => panic!("非 Windows 应保持 Failed，实际 {other:?}"),
-        }
     }
 
-    /// 工具感知行为断言（M3B 接线锁 + F2 更正，mac-reverify §四-B；T3 按 D7 分诊
-    /// 语义更新）：kimi 会话直发确认（probe 恒 false）——**macOS** 上分诊不可达 →
-    /// Failed，回执与纯函数选择器在本机 OS 下的产出逐字一致（证明 tool 参数真实
-    /// 参与选文案）；**Windows** 上假 pid 无滞留证据 → Submitted 中性（分诊态与
-    /// 工具无关；kimi 文案只在 Failed 态显现，工具 × 平台感知由 confirm.rs
-    /// 表驱动测试 `direct_confirm_fail_copy_is_tool_platform_aware` 与分诊纯核
-    /// `direct_triage_screen_recovery_table` 的 kimi × macos 格覆盖）
+    /// kimi 直发同样按 B2.3 中性收敛（分诊态与工具无关）：假 pid 无滞留证据 /
+    /// 无屏读 → Submitted；失败文案的工具 × 平台感知由 confirm.rs 纯核表驱动测试
+    /// （`direct_confirm_fail_copy_is_tool_platform_aware` /
+    /// `direct_triage_screen_recovery_table`）继续覆盖。
     #[test]
-    fn direct_confirm_failure_receipt_is_tool_consistent() {
+    fn direct_confirm_neutral_submitted_is_tool_agnostic() {
         let st = state_with_probe(
             vec![sess_kimi("s-cf2", SessionStatus::Waiting, 27)],
             FakeInjector::ok(),
@@ -4617,20 +4653,10 @@ mod tests {
         );
         let s = sess_kimi("s-cf2", SessionStatus::Waiting, 27);
         let outcome = super::super::confirm::await_direct_receipt(&st, &s, "工具感知确认消息", 60);
-        #[cfg(windows)]
         assert!(
             matches!(outcome, super::super::confirm::DirectReceipt::Submitted),
-            "Windows 假 pid 无滞留证据 → 中性 Submitted：{outcome:?}"
+            "kimi 无新增 user 证据 → 中性 Submitted（跨平台）：{outcome:?}"
         );
-        #[cfg(not(windows))]
-        match outcome {
-            super::super::confirm::DirectReceipt::Failed(err) => assert_eq!(
-                err,
-                super::super::confirm::direct_confirm_fail_copy("kimi", std::env::consts::OS,),
-                "回执必须与纯函数选文案一致（工具 × 本机 OS）：{err}"
-            ),
-            other => panic!("macOS 分诊不可达应保持 Failed，实际 {other:?}"),
-        }
     }
 
     /// 插队 best-effort：假 pid 下排空查询基础设施失败（wait_input_drained Err）→
@@ -4656,34 +4682,86 @@ mod tests {
     /// 不足不伪装成功）
     #[test]
     fn session_stamp_hit_misses_when_read_fails() {
-        // state_with 的 message_source 为恒 Err 桩：read_session_messages_core
-        // 经缝读失败 → false
-        let st = state_with(
+        // B2.3 复审后 state_with 的 message_source 默认由假注入器派生（成功页）；
+        // 本测要覆盖「读失败语义」，就地覆盖为恒 Err 桩。
+        let mut st = state_with(
             vec![sess("s-sh", SessionStatus::Waiting, 23)],
             FakeInjector::ok(),
         );
+        st.message_source = Box::new(|_, _, _| Err("测试桩：读失败".to_string()));
         assert!(
             !super::super::confirm::session_stamp_hit(&st, "claude", "s-sh", "任意戳"),
             "读失败必须判未命中"
         );
     }
 
-    /// flush_one 端到端确认分诊（A1 主回执闭环 + D7/T3 判据收紧，原
-    /// `flush_one_end_to_end_confirm_failure` 按新语义更新）：注入 Ok + probe 恒
-    /// false（小超时覆盖，无 5s 慢测）——**Windows**：屏读（假 pid）无滞留草稿 →
+    /// B2.3 复审 Minor 2：**基线取页必须发生在注入动作之前**。
+    /// 记录每次 `message_source` 调用时的假注入器写入条数——首次读必须是 0
+    /// （注入前），随后轮询才出现 >0（注入后）；顺序反了本测即红。
+    #[test]
+    fn confirm_baseline_page_read_happens_before_injection() {
+        let fake = FakeInjector::ok();
+        let mut st = state_with(
+            vec![sess("s-before", SessionStatus::Waiting, 251)],
+            fake.clone(),
+        );
+        let reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake_for_reads = fake.clone();
+        let reads_for_source = reads.clone();
+        st.message_source = Box::new(move |_, _, _| {
+            reads_for_source
+                .lock()
+                .unwrap()
+                .push(fake_for_reads.recorded().len());
+            Ok(crate::remote::content::MessagesPage {
+                messages: Vec::new(),
+                truncated: false,
+                cwd: None,
+            })
+        });
+        st.store.with(|c| enq(c, "s-before", "基线先于注入的消息"));
+
+        assert_eq!(
+            flush_one_with(&st, "s-before", false, Some(60)),
+            FlushOutcome::Submitted,
+            "恒空页 → 无新增 user 证据 → 中性 Submitted"
+        );
+        let reads = reads.lock().unwrap();
+        assert!(!reads.is_empty(), "确认链必须取页（基线 + 轮询）");
+        assert_eq!(
+            reads[0], 0,
+            "**首次取页（基线捕获）必须早于注入**：此时假注入器零写入"
+        );
+        assert!(
+            reads.iter().any(|&count| count > 0),
+            "注入后的轮询取页应看到假注入器的写入记录：{reads:?}"
+        );
+    }
+
+    /// flush_one 端到端确认分诊（A1 主回执闭环 + D7/T3 判据收紧 + B2.3）：
+    /// 注入 Ok + 消息页恒空（小超时覆盖，无 5s 慢测）——**跨平台**：页面无新增
+    /// user 正文 → 屏读分诊（Windows 无滞留 / macOS 无屏读 = 读不到证据）→
     /// `Submitted` 中性：行 mark_sent 消费退出 pending（消息已在 TUI 手里，重投
     /// 即双发）、审计 action=flush result=unconfirmed 与确认送达/确认失败三分、
-    /// 不落 failed_reason；**非 Windows**：分诊不可达 → `Failed` 既有口径不变
-    /// （mark_failed + failed:{e} + 防重警示文案全句）。注入确实发生的前提自证
-    /// 两臂共守（确认分诊而非注入失败）。入队/断言全走 st.store 同一内存库
+    /// 不落 failed_reason。注入确实发生的前提自证。入队/断言全走 st.store 同一内存库。
+    /// **B2.3 复审后**：state_with 的 message_source 默认会随注入增长（会确认），
+    /// 本测就地覆盖为恒空页，保持「未确认分诊」的测试意图。
     #[test]
     fn flush_one_end_to_end_unconfirmed_triage() {
         let fake = FakeInjector::ok();
-        let st = state_with_probe(
+        let mut st = state_with_probe(
             vec![sess("s-e2f", SessionStatus::Waiting, 24)],
             fake.clone(),
             std::sync::Arc::new(|_, _, _| false),
         );
+        st.message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: Vec::new(),
+                truncated: false,
+                cwd: None,
+            })
+        });
         let item_id = st.store.with(|c| enq(c, "s-e2f", "端到端确认消息"));
 
         let outcome = flush_one_with(&st, "s-e2f", false, Some(60));
@@ -4692,62 +4770,35 @@ mod tests {
             vec![(24, "端到端确认消息".to_string())],
             "前提自证：注入确实发生（分诊发生在注入成功之后）"
         );
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                outcome,
-                FlushOutcome::Submitted,
-                "Windows 无滞留草稿证据 → 已投递未确认（中性非失败）"
-            );
-            let (failed_reason, sent_at) = st.store.with(|c| {
-                let row = inject_queue::get_conn(c, item_id).unwrap();
-                (row.failed_reason, row.sent_at)
-            });
-            assert_eq!(
-                failed_reason, None,
-                "Submitted 非失败：不落 failed_reason（不诱导重试）"
-            );
-            assert!(
-                sent_at.is_some(),
-                "Submitted 行 mark_sent 消费（退出 pending，防 flush 循环重投 = 双发）"
-            );
-            let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
-            assert_eq!(audits.len(), 1);
-            assert_eq!(audits[0].action, "flush");
-            assert_eq!(
-                audits[0].result, "unconfirmed",
-                "审计单列 unconfirmed：不冒充确认成功（ok）也不冒充失败（failed:e）"
-            );
-        }
-        #[cfg(not(windows))]
-        {
-            let FlushOutcome::Failed(e) = outcome else {
-                panic!("非 Windows 分诊不可达应保持 Failed，实际 {outcome:?}")
-            };
-            assert!(
-                e.contains("已注入未确认（未见会话记录），请检查终端后重试"),
-                "非 Windows 保持失败回执文案全句：{e}"
-            );
-            let (failed_reason, sent_at) = st.store.with(|c| {
-                let row = inject_queue::get_conn(c, item_id).unwrap();
-                (row.failed_reason, row.sent_at)
-            });
-            assert_eq!(
-                failed_reason.as_deref(),
-                Some(e.as_str()),
-                "mark_failed 落 failed_reason 且与回执同源"
-            );
-            assert_eq!(sent_at, None, "确认失败不得落 sent_at");
-            let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
-            assert_eq!(audits.len(), 1);
-            assert_eq!(audits[0].action, "fail");
-            assert_eq!(audits[0].result, format!("failed:{e}"));
-        }
+        assert_eq!(
+            outcome,
+            FlushOutcome::Submitted,
+            "无新增 user 证据 → 已投递未确认（中性非失败，跨平台一致）"
+        );
+        let (failed_reason, sent_at) = st.store.with(|c| {
+            let row = inject_queue::get_conn(c, item_id).unwrap();
+            (row.failed_reason, row.sent_at)
+        });
+        assert_eq!(
+            failed_reason, None,
+            "Submitted 非失败：不落 failed_reason（不诱导重试）"
+        );
+        assert!(
+            sent_at.is_some(),
+            "Submitted 行 mark_sent 消费（退出 pending，防 flush 循环重投 = 双发）"
+        );
+        let audits = st.store.with(|c| write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "flush");
+        assert_eq!(
+            audits[0].result, "unconfirmed",
+            "审计单列 unconfirmed：不冒充确认成功（ok）也不冒充失败（failed:e）"
+        );
         assert!(
             st.store
                 .with(|c| inject_queue::next_pending_conn(c, "s-e2f"))
                 .is_none(),
-            "行退出 pending（Submitted 防重投 / Failed 不自动重发，均不残留）"
+            "行退出 pending（Submitted 防重投，不残留）"
         );
     }
 

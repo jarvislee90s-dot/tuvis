@@ -110,32 +110,41 @@ afterEach(() => {
 
 type RecentUserMessage = { id?: string; seq?: number; content: string };
 
-function composerWithMessages(recentUserMessages: readonly RecentUserMessage[]) {
+function composerWithMessages(
+  recentUserMessages: readonly RecentUserMessage[],
+  onRefreshMessages?: () => void
+) {
   const props: ComponentProps<typeof MessageComposer> & {
     recentUserMessages: readonly RecentUserMessage[];
   } = {
     session: { id: "sess-1" },
     recentUserMessages,
+    ...(onRefreshMessages ? { onRefreshMessages } : {}),
   };
   return <MessageComposer {...props} />;
 }
 
 function installSubmittedFetch() {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      const path = new URL(String(input), "http://localhost").pathname;
-      if (path.endsWith("/session-send-info"))
-        return json({ injectable: true, channels: ["tmux"], visibility: "realtime" });
-      if (/\/session-send(?:\/guarded)?$/.test(path)) return json({ status: "submitted" });
-      if (path.endsWith("/session-queue")) return json({ items: [] });
-      if (path.endsWith("/session-question") || path.endsWith("/session-approve-options"))
-        return json({ available: false, questions: [] });
-      if (path.endsWith("/channel"))
-        return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
-      throw new Error(`unexpected ${path}`);
-    })
-  );
+  const mock = vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/session-send-info"))
+      return json({ injectable: true, channels: ["tmux"], visibility: "realtime" });
+    if (/\/session-send(?:\/guarded)?$/.test(path)) return json({ status: "submitted" });
+    if (path.endsWith("/session-queue")) return json({ items: [] });
+    if (path.endsWith("/session-question") || path.endsWith("/session-approve-options"))
+      return json({ available: false, questions: [] });
+    if (path.endsWith("/channel"))
+      return json({ via: "lan", limited: false, est_mbps_down: 0, est_mbps_up: 0 });
+    throw new Error(`unexpected ${path}`);
+  });
+  vi.stubGlobal("fetch", mock);
+  return mock;
+}
+
+function sendPosts(mock: ReturnType<typeof installSubmittedFetch>): number {
+  return mock.mock.calls.filter(([input]) =>
+    /\/session-send(?:\/guarded)?$/.test(new URL(String(input), "http://localhost").pathname)
+  ).length;
 }
 
 describe("B2.4 submitted late reconciliation", () => {
@@ -153,7 +162,7 @@ describe("B2.4 submitted late reconciliation", () => {
     expect(screen.getByTestId("send-receipt-delivered")).toBeInTheDocument();
   });
 
-  it("用户编辑新草稿后晚到确认消退旧提示并保留新内容", async () => {
+  it("用户编辑新草稿后：旧横幅立即消退、新内容原样保留", async () => {
     installSubmittedFetch();
     const view = render(composerWithMessages([]));
     const input = await screen.findByTestId("composer-input");
@@ -161,11 +170,105 @@ describe("B2.4 submitted late reconciliation", () => {
     fireEvent.click(screen.getByTestId("composer-send"));
     expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
     fireEvent.change(input, { target: { value: "second draft" } });
-    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
     await waitFor(() =>
       expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument()
     );
+    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
     expect(input).toHaveValue("second draft");
+  });
+
+  it("Submitted 未决期间发送键禁用（防同一草稿隐式重发），编辑后才放行", async () => {
+    const mock = installSubmittedFetch();
+    render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    const send = screen.getByTestId("composer-send");
+    fireEvent.click(send);
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    expect(send).toBeDisabled();
+    const posted = sendPosts(mock);
+    fireEvent.click(send);
+    expect(sendPosts(mock)).toBe(posted);
+    fireEvent.change(input, { target: { value: "second draft" } });
+    await waitFor(() => expect(screen.getByTestId("composer-send")).toBeEnabled());
+  });
+
+  it("Minor 2：编辑后又改回原文，旧晚到消息不得清稿（版本门）", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "second draft" } });
+    fireEvent.change(input, { target: { value: "first msg" } });
+    view.rerender(composerWithMessages([{ seq: 1, content: "first msg" }]));
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-send")).toBeEnabled();
+  });
+
+  it("Critical 2：同文已在基线快照 / 末条正文不匹配 → 不误判已确认", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([{ seq: 0, content: "first msg" }]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 条数增加 + 末条同文，但提交体已在基线快照中（同文重发无法区分新旧）
+    view.rerender(
+      composerWithMessages([
+        { seq: 0, content: "first msg" },
+        { seq: 1, content: "first msg" },
+      ])
+    );
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 末条不是提交体（包含关系也不行）：仍不确认
+    view.rerender(
+      composerWithMessages([
+        { seq: 0, content: "first msg" },
+        { seq: 1, content: "prefix first msg suffix" },
+      ])
+    );
+    await act(async () => {});
+    expect(input).toHaveValue("first msg");
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+  });
+
+  it("旧提交的晚到消息不得把新提交的横幅改判为 delivered", async () => {
+    installSubmittedFetch();
+    const view = render(composerWithMessages([]));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "alpha" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 编辑消退旧横幅并放行 → 第二次提交建立新的 submissionId
+    fireEvent.change(input, { target: { value: "beta" } });
+    await waitFor(() =>
+      expect(screen.queryByTestId("send-receipt-submitted")).not.toBeInTheDocument()
+    );
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    // 旧消息 alpha 晚到：末条正文 != 新提交体 → 新横幅保持 submitted
+    view.rerender(composerWithMessages([{ seq: 1, content: "alpha" }]));
+    await act(async () => {});
+    expect(screen.getByTestId("send-receipt-submitted")).toBeInTheDocument();
+    expect(screen.queryByTestId("send-receipt-delivered")).not.toBeInTheDocument();
+    expect(input).toHaveValue("beta");
+  });
+
+  it("Important 5：submitted 后主动请求一次消息刷新（复用宿主读取链）", async () => {
+    installSubmittedFetch();
+    const refresh = vi.fn();
+    render(composerWithMessages([], refresh));
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "first msg" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
   });
 });
 

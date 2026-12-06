@@ -446,6 +446,13 @@ pub trait Injector: Send + Sync {
         "real"
     }
     fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String>;
+    /// **测试面缝**（B2.3 复审）：注入器已写入该 pid 的正文序（尝试序）。
+    /// queue 测试的 `message_source` 假体用它模拟「会话文件随注入增长」——
+    /// 使基线确认链在内存夹具里可驱动；生产实现不覆写（恒空，零行为）。
+    #[cfg(test)]
+    fn injected_bodies_for_test(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
     /// **原始通道派发**（不带黑名单）：macOS 三通道 / Windows ConPTY / 测试假体。
     /// 生产与测试一律经 [`Injector::locate_and_send_key`] 入口进入，不直接调本方法。
     fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String>;
