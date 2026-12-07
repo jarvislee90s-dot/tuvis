@@ -40,7 +40,9 @@ export default function PlanFeedbackBar({
     if (e instanceof ApiError) {
       const code = typeof e.data?.error === "string" ? e.data.error : null;
       // 错误码 → 文案走 i18n 键（M5 双语；其余 message 经 formatInvokeError 既有体系）
-      if (code === "not_waiting") setError(i18n.t("mobile.plan.notWaiting"));
+      if (code === "terminal_input_required")
+        setError(i18n.t("mobile.question.terminalInputRequired"));
+      else if (code === "not_waiting") setError(i18n.t("mobile.plan.notWaiting"));
       else if (code === "no_session") setError(i18n.t("mobile.plan.sessionEnded"));
       else setError(formatInvokeError(e.message, i18n.t));
     } else {

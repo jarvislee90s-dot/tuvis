@@ -31,11 +31,14 @@ import { formatInvokeError } from "@/lib/invokeError";
 import { getAgentLabel } from "@/lib/agentBadge";
 import {
   ApiError,
+  classifyTerminalModeWriteError,
+  explicitZeroWriteCode,
   appFormPendingCopy,
   macosReadOnlyCopy,
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
+  terminalDeliveryUncertain,
   subscribeIdentityRevision,
   currentIdentityRevision,
   type MamMode,
@@ -59,6 +62,7 @@ import {
   sessionOptionRecheckRevision,
   sessionOptionRecheckFields,
   sessionOptionRecheckTargets,
+  sessionOptionRecheckRelativeFrom,
   sessionOptionTargetKey,
   setSessionOptionNeedsRecheck,
   settleField,
@@ -272,6 +276,11 @@ export function projectTerminalModeOptions(
     const choices = group.tiers
       .filter((tier) => tier.selectable)
       .map((tier) => ({ value: tier.mode, label: tier.label }));
+    const terminalInputReason = group.tiers.some(
+      (tier) => tier.reason === "terminal_input_required"
+    )
+      ? i18n.t("mobile.question.terminalInputRequired")
+      : undefined;
     const source = group.currentSource;
     /** 真实写入语义：step = 下一档单步；toggle = 两态翻转；其余按目标档直达。 */
     const control: SessionOption["control"] = group.step
@@ -334,7 +343,10 @@ export function projectTerminalModeOptions(
           choices: [],
           source,
           control,
-          reason: context.readOnlyReason ?? i18n.t("mobile.sessionOptions.readOnlyReason"),
+          reason:
+            terminalInputReason ??
+            context.readOnlyReason ??
+            i18n.t("mobile.sessionOptions.readOnlyReason"),
         };
       }
       return {
@@ -371,7 +383,7 @@ export function projectTerminalModeOptions(
         choices: allowUnknown ? choices : [],
         source,
         control,
-        reason: blockedReason ?? i18n.t("mobile.mode.unknownHint"),
+        reason: blockedReason ?? terminalInputReason ?? i18n.t("mobile.mode.unknownHint"),
       };
     }
     if (blockedReason !== null && blockedReason !== undefined) {
@@ -398,7 +410,10 @@ export function projectTerminalModeOptions(
         choices: [],
         source,
         control,
-        reason: context.readOnlyReason ?? i18n.t("mobile.sessionOptions.readOnlyReason"),
+        reason:
+          terminalInputReason ??
+          context.readOnlyReason ??
+          i18n.t("mobile.sessionOptions.readOnlyReason"),
       };
     }
     return {
@@ -1775,6 +1790,11 @@ export function TerminalSessionOptions({
             TERMINAL_MODE_OPERATION_CHANNEL,
             pendingTargetKey()
           );
+          const relativeFrom = sessionOptionRecheckRelativeFrom(
+            session.id,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pendingTargetKey()
+          );
           // **C08 / I5**：显式核对的判据必须逐字段比对**本次未决目标**，且来源
           // 只能是屏读（`memory` = 上次切换、`null` = 未知都不是本次写的证据）。
           // 只判断「读到了某个非空值」会把旧值/记忆值当成功并错误解锁。
@@ -1782,6 +1802,15 @@ export function TerminalSessionOptions({
             projected.length > 0 &&
             projected.every((option) => option.current !== null) &&
             requiredFields.every((key) => {
+              if (Object.prototype.hasOwnProperty.call(relativeFrom, key)) {
+                const group = next.groups?.find((candidate) => candidate.id === key);
+                return (
+                  group !== undefined &&
+                  group.current !== null &&
+                  isAuthoritativeModeObservation(group.currentSource) &&
+                  (relativeFrom[key] === null || group.current !== relativeFrom[key])
+                );
+              }
               const option = projected.find((candidate) => candidate.key === key);
               if (
                 option === undefined ||
@@ -2078,37 +2107,56 @@ export function TerminalSessionOptions({
         if (record === undefined) continue;
         if (!record.attempted) continue;
         if (record.write === "failed" || record.readConfirmed) continue;
-        targets[change.key] = change.value;
+        if (!record.relative) targets[change.key] = change.value;
       }
       return targets;
+    };
+    const unresolvedRelative = (): Record<string, string | null> => {
+      const relative: Record<string, string | null> = {};
+      for (const record of records.values()) {
+        if (
+          record.relative &&
+          record.attempted &&
+          record.write !== "failed" &&
+          !record.readConfirmed
+        ) {
+          relative[record.key] = record.relativeFrom;
+        }
+      }
+      return relative;
     };
     /** 早期登记（POST 后、终态结算前卸载也能留下原目标）；最终集合由
      *  [`settlePendingLock`] 在整批收口时整体替换。 */
     const lockRecheck = (): void => {
       const targets = unresolvedTargets();
-      if (Object.keys(targets).length === 0) return;
+      const relative = unresolvedRelative();
+      const fields = [...Object.keys(targets), ...Object.keys(relative)];
+      if (fields.length === 0) return;
       setSessionOptionNeedsRecheck(
         requestSession,
         TERMINAL_MODE_OPERATION_CHANNEL,
         pairingEpochAtStart,
         true,
         undefined,
-        Object.keys(targets),
+        fields,
         targets,
-        applyTargetKey
+        applyTargetKey,
+        relative
       );
     };
     /** 整批收口：把该冻结目标的未决集合替换为「已尝试且未独立确认」的最终字段；
      *  空集合 = 没有任何可能已写未确认项，撤锁（含已确认/明确拒绝/未发送字段）。 */
     const settlePendingLock = (): void => {
       const targets = unresolvedTargets();
+      const relative = unresolvedRelative();
       replaceSessionOptionPending(
         requestSession,
         TERMINAL_MODE_OPERATION_CHANNEL,
         pairingEpochAtStart,
-        Object.keys(targets),
+        [...Object.keys(targets), ...Object.keys(relative)],
         targets,
-        applyTargetKey
+        applyTargetKey,
+        relative
       );
     };
     /** 最终回读不可用/来自旧代际：未证实字段一律 unknown（已独立核实的保住证据）。 */
@@ -2315,10 +2363,18 @@ export function TerminalSessionOptions({
             // 组件卸载/重挂不得让第二入口绕过核对直接再写。
             lockRecheck();
           } else {
-            record.write = "failed";
-            record.message = explicitZeroWriteCode(result.error)
-              ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
-              : formatInvokeError(result.error, i18n.t);
+            if (terminalDeliveryUncertain(result.error)) {
+              record.write = "none";
+              lockRecheck();
+              record.override = "unknown";
+              record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+              record.preserveDraft = true;
+            } else {
+              record.write = "failed";
+              record.message = explicitZeroWriteCode(result.error)
+                ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
+                : formatInvokeError(result.error, i18n.t);
+            }
             break;
           }
           if (index < changes.length - 1) {
@@ -2378,6 +2434,15 @@ export function TerminalSessionOptions({
           const zeroWrite = !record.attempted;
           const state = zeroWrite ? "failed" : classifyTerminalModeWriteError(error);
           record.override = state;
+          // 屏读不可用是后端保证的零投递：不进入「可能已写」未决集合（其他明确
+          // 业务拒绝仍保留既有重试/核对入口语义）。
+          if (
+            state === "failed" &&
+            error instanceof ApiError &&
+            error.data?.error === "screen_unavailable"
+          ) {
+            record.write = "failed";
+          }
           record.message = zeroWrite
             ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
             : error instanceof SessionOptionApplyTimeoutError
@@ -2551,36 +2616,7 @@ export function TerminalSessionOptions({
  * 只有明确拒绝才显示「修改失败」，未知态必须显示「结果未知」并提供重新核对。
  */
 /** 后端/T01 身份校验的**明确零写**错误码（请求在任何注入之前被拒绝）。 */
-export function explicitZeroWriteCode(code: string | null | undefined): boolean {
-  return (
-    code === "no_session" ||
-    code === "no_mechanism" ||
-    code === "blocked_by_dialog" ||
-    code === "blocked_by_question" ||
-    code === "app_form_pending" ||
-    code === "macos_interaction_read_only" ||
-    code === "host_changed" ||
-    code === "tool_mismatch" ||
-    code === "target_changed" ||
-    code === "tool_required" ||
-    code === "bad_request"
-  );
-}
-
-export function classifyTerminalModeWriteError(error: unknown): "failed" | "unknown" {
-  if (error instanceof ApiError) {
-    if (error.status === null || error.status >= 500) return "unknown";
-    if (error.status >= 400) {
-      const code = error.data?.error;
-      if (typeof code === "string" && explicitZeroWriteCode(code)) {
-        return "failed";
-      }
-      return "unknown";
-    }
-    return "unknown";
-  }
-  return "unknown";
-}
+export { classifyTerminalModeWriteError, explicitZeroWriteCode } from "./api";
 
 /** 终端模式写入失败的本地化文案（与 ModeBar 同一套冻结码语义）。 */
 function terminalModeErrorText(error: unknown): string {

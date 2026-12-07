@@ -36,9 +36,11 @@ import {
   finishSessionOptionOperation,
   resetSessionOptionOperationsForTests,
   sessionOptionNeedsRecheck,
+  sessionOptionTargetKey,
   shouldAcceptSessionOptionRead,
 } from "@/mobile/session-option-operations";
 import type { SelectionView } from "@/lib/api/zcodeControl";
+import i18n from "@/i18n";
 import { pinZhNavigator } from "./pinZhNavigator";
 
 let unpinZh: () => void;
@@ -2422,5 +2424,333 @@ describe("C08：会话选项写前重读", () => {
     for (const body of switchBodies) {
       expect(JSON.stringify(body)).not.toContain('"mode"');
     }
+  });
+});
+
+// ==== terminal_input_required：需人工终端输入的档位（不可单键直达）====
+// 后端对只能靠输入文本实现的档位返回 selectable:false + reason=terminal_input_required。
+// 契约：
+// - 该档不得伪装成可选目标；其所在轴没有足够的单键直达档时整组如实降级并显示
+//   现有 mobile.question.terminalInputRequired 人工终端提示（中英文同一键）；
+// - 同屏另一条安全单键档位（step = 一次 shift+tab）不受影响，仍可提交。
+describe("SessionOptions：terminal_input_required 档位提示", () => {
+  /** 模式轴：plan 单键直达；default 需人工终端输入（不可选）。权限轴：安全单键 step。 */
+  function terminalOnlyView(): SessionModeView {
+    return {
+      tool: "codex",
+      current: "plan",
+      currentLabel: "计划",
+      readback: true,
+      switchKind: "slashCommand",
+      structure: "twoAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: false,
+          readback: true,
+          layout: "tiers",
+          current: "plan",
+          currentLabel: "计划",
+          currentSource: "screen",
+          tiers: [
+            { mode: "plan", label: "计划", selectable: true },
+            {
+              mode: "default",
+              label: "操作",
+              selectable: false,
+              reason: "terminal_input_required",
+            },
+          ],
+          legacy: [],
+        },
+        {
+          id: "permission",
+          label: "权限",
+          step: true,
+          readback: true,
+          current: "default",
+          currentLabel: "默认",
+          currentSource: "screen",
+          tiers: [
+            { mode: "default", label: "默认", selectable: true },
+            { mode: "acceptEdits", label: "自动审批", selectable: true },
+          ],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  it("投影：terminal_input_required 档不进入可选目标，整组降级为只读并带人工终端提示", () => {
+    const options = projectTerminalModeOptions(terminalOnlyView());
+    const mode = options.find((item) => item.key === "mode")!;
+    // 只读且可选目标不足两个 → choices 为空（与既有的单档只读同口径），
+    // 不得把唯一可选档伪装成切换目标。
+    expect(mode.availability).toBe("readOnly");
+    expect(mode.choices).toEqual([]);
+    // 当前档仍如实回显，现有 i18n 人工终端提示作为只读原因可见。
+    expect(mode.current).toBe("计划");
+    expect(mode.reason).toBe("请到终端手动输入，当前操作未发送。");
+    // 同屏安全单键轴仍可编辑（step 不依赖目标档，不被另一轴的阻断传染）。
+    const permission = options.find((item) => item.key === "permission")!;
+    expect(permission.availability).toBe("editable");
+    expect(permission.control).toBe("step");
+    expect(permission.current).toBe("默认");
+  });
+
+  it("中文页面：Sheet 显示现有 terminalInputRequired 提示，同屏安全单键档位仍可提交", async () => {
+    const switchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) return json(terminalOnlyView());
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex", title: "修复登录" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+
+    // 阻断档不渲染成目标档下拉；整组以只读呈现，并显示现有 i18n 人工终端提示。
+    expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    expect(within(sheet).getByTestId("session-option-readonly-mode")).toHaveTextContent(
+      "请到终端手动输入，当前操作未发送。"
+    );
+
+    // 同屏安全单键档位（step）不被阻断：按钮在场且一次点击恰好发一次写请求。
+    const step = within(sheet).getByTestId("session-option-step-permission");
+    expect(step).toHaveTextContent("切换模式");
+    // 打开 Sheet 触发的权威重读在途时表单整体禁用；等它落地再操作。
+    await waitFor(() => expect(step).not.toBeDisabled());
+    fireEvent.click(step);
+    await waitFor(() => expect(switchBodies).toHaveLength(1));
+    expect(switchBodies[0]).toMatchObject({
+      sessionId: SID,
+      group: "permission",
+      target: "default",
+    });
+  });
+
+  it("英文页面：同一载荷显示现有英文 terminalInputRequired 提示，安全单键档位仍可用", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      render(
+        <SessionOptionsSlot
+          sessionId={SID}
+          toolLabel="Codex"
+          sessionLabel="fix login"
+          options={projectTerminalModeOptions(terminalOnlyView())}
+          onApply={vi.fn(async () => [])}
+        />
+      );
+      fireEvent.click(screen.getByTestId("session-options-summary"));
+      const sheet = await screen.findByTestId("session-options-sheet");
+
+      expect(within(sheet).getByTestId("session-option-readonly-mode")).toHaveTextContent(
+        "Please enter this manually in the terminal. Nothing was sent."
+      );
+      const step = within(sheet).getByTestId("session-option-step-permission");
+      expect(step).toHaveTextContent("Switch mode");
+      expect(step).not.toBeDisabled();
+
+      // 安全档位仍可操作：没有目标档下拉被误降级成选择器。
+      expect(within(sheet).queryByTestId("session-option-select-mode")).toBeNull();
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+});
+
+// ==== failed 回执的投递确定度（实际 SessionOptions 入口）====
+// 终端写入口返回 200 {status:"failed", error:"…"} 时，failed 不等于零写：
+// - INJECT_FOCUS_DRIFT_UNCERTAIN = 按键可能已送达 → 必须按「结果未知」呈现、
+//   登记现有待核对锁；未核对前再次 Apply 不得再发任何写请求；
+// - 明确未发送错误（INJECT_SEND_NOT_STARTED）→ 不登记锁、可立即重试，也不得
+//   显示成「结果未知」。
+describe("SessionOptions：failed 回执的投递确定度", () => {
+  const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+
+  function stubSwitchFailure(error: string) {
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return json({ status: "failed", error });
+        }
+        if (url.includes("/session-mode")) return json(codexView());
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    return posts;
+  }
+
+  async function openSheetAndApplyMode() {
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    // 打开 Sheet 触发的权威重读在途时表单禁用；等它落地再操作。
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-option-select-mode")).toBeEnabled()
+    );
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    return sheet;
+  }
+
+  it("INJECT_FOCUS_DRIFT_UNCERTAIN（可能已送达）→ 登记待核对锁，未核对前不得再次发送", async () => {
+    const posts = stubSwitchFailure("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端");
+    const sheet = await openSheetAndApplyMode();
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    // 可能已送达 ≠ 修改失败：按结果未知呈现，并给出重新核对入口。
+    expect(status).toHaveTextContent("结果未知");
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(true)
+    );
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeTruthy();
+    expect(posts).toHaveLength(1);
+
+    // 未核对前再次 Apply：锁只回执「未提交」，不得再发写请求。
+    const mode = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
+    if (mode.value !== "default") {
+      fireEvent.change(mode, { target: { value: "default" } });
+    }
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() =>
+      expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("未提交")
+    );
+    expect(posts).toHaveLength(1);
+  });
+
+  it("INJECT_SEND_NOT_STARTED（明确未发送）→ 不登记待核对锁，可立即重试", async () => {
+    const posts = stubSwitchFailure("INJECT_SEND_NOT_STARTED: 终端按键进程未启动，本次未发送");
+    const sheet = await openSheetAndApplyMode();
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("终端按键进程未启动，本次未发送");
+    // 不得把明确未发送错误标成「结果未知/可能已送达」。
+    expect(status).not.toHaveTextContent("结果未知");
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(false);
+    expect(posts).toHaveLength(1);
+
+    // 明确未发送 = 允许立即重试：重新选择并应用，第二次 POST 照常发出。
+    const mode = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
+    if (mode.value !== "default") {
+      fireEvent.change(mode, { target: { value: "default" } });
+    }
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts).toHaveLength(2));
+  });
+});
+
+// ==== 独立审查回归：相对动作的核对解锁 / 明确零投递不锁死 ====
+describe("SessionOptions：相对 step 的屏读核对与明确零投递", () => {
+  const opencodeTargetKey = sessionOptionTargetKey({ agentType: "opencode" });
+
+  /** OpenCode 单轴视图，current 由屏读现场决定。 */
+  function opencodeAt(current: "default" | "plan"): SessionModeView {
+    const view = opencodeSingleAxis();
+    const label = current === "plan" ? "计划" : "默认";
+    view.current = current;
+    view.currentLabel = label;
+    view.groups![0].current = current;
+    view.groups![0].currentLabel = label;
+    view.groups![0].currentSource = "screen";
+    return view;
+  }
+
+  it("可能已送达的 step：屏读看到实际档已改变时，重新核对可解锁", async () => {
+    let screenMode: "default" | "plan" = "default";
+    const switchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          // 可能已送达：step 的落点不是前端能预测的目标档。
+          return json({ status: "failed", error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达" });
+        }
+        if (url.includes("/session-mode")) return json(opencodeAt(screenMode));
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const step = within(sheet).getByTestId("session-option-step-mode");
+    await waitFor(() => expect(step).not.toBeDisabled());
+    fireEvent.click(step);
+    await waitFor(() => expect(switchBodies).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, opencodeTargetKey)
+      ).toBe(true)
+    );
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("结果未知");
+
+    // 相对动作的实际落点由屏读决定（"下一档"不是可预测的 default 字面目标）：
+    // 屏读显示已经切到另一档 = 本次 step 已发生，核对应把锁解开。
+    screenMode = "plan";
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, opencodeTargetKey)
+      ).toBe(false)
+    );
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划");
+    expect(switchBodies).toHaveLength(1);
+  });
+
+  it("明确 409 screen_unavailable 是零投递：显示未提交、不登记待核对锁，可立即重试", async () => {
+    const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+    let switchCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          // 屏读不可用发生在注入之前：后端明确拒绝，本次零投递。
+          return json({ error: "screen_unavailable" }, 409);
+        }
+        if (url.includes("/session-mode")) return json(codexView());
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const select = within(sheet).getByTestId("session-option-select-mode") as HTMLSelectElement;
+    await waitFor(() => expect(select).not.toBeDisabled());
+    fireEvent.change(select, { target: { value: "default" } });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent("未提交");
+    expect(status).not.toHaveTextContent("结果未知");
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(false);
+    expect(switchCalls).toBe(1);
+
+    // 不锁死：明确零投递允许立即重试，同一草案再次 Apply 照常发一次 POST。
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(switchCalls).toBe(2));
   });
 });

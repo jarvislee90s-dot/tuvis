@@ -45,6 +45,10 @@ interface Routes {
   approve?: Record<string, unknown>;
   approveStatus?: number;
   approveBody?: Record<string, unknown>;
+  /** 模拟 POST /session-approve 在请求离机后断网：fetch 拒答（是否已注入未知） */
+  approveNetworkError?: boolean;
+  /** 模拟 POST /session-approve 回 2xx 但响应体不可解析（是否已注入未知） */
+  approveUnparseable?: boolean;
   /** 2026-10-04 计划批准卡：/session-plan-feedback 回执（缺省 editor_ready） */
   planFeedback?: Record<string, unknown>;
   planFeedbackStatus?: number;
@@ -82,6 +86,12 @@ function installFetch() {
       });
     }
     if (url.includes("/session-approve")) {
+      // dialogToken 投递不确定夹具：调用已被记录（= 请求已发出）后才断网/回包损坏，
+      // 客户端无从判定按键是否已注入——区别于 409 的「确定零投递」。
+      if (routes.approveNetworkError) throw new TypeError("fetch failed");
+      if (routes.approveUnparseable) {
+        return new Response("<html>bad gateway</html>", { status: 200 });
+      }
       if (routes.approveStatus) {
         return new Response(JSON.stringify(routes.approveBody ?? { error: "internal" }), {
           status: routes.approveStatus,
@@ -293,6 +303,97 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     expect(await screen.findByTestId("approve-sent")).toBeTruthy();
   });
 
+  it("GET 返回 dialogToken 时，选项 POST 原样携带令牌", async () => {
+    installFetch();
+    routes.options = {
+      ...approveOptions({
+        dialog: true,
+        options: [{ id: "dialog:1", label: "Approve" }],
+      }),
+      dialogToken: "dialog-token-123",
+    } as ApproveOptionsView & { dialogToken: string };
+    render(<ApproveCard session={{ id: "sess-token" }} />);
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    await screen.findByTestId("approve-sent");
+    expect(approveCalls()).toHaveLength(1);
+    expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-token",
+      optionId: "dialog:1",
+      dialogToken: "dialog-token-123",
+    });
+  });
+
+  it("换框返回 409 时显示可读错误且不进入已发送状态", async () => {
+    installFetch();
+    routes.options = {
+      ...approveOptions({
+        dialog: true,
+        options: [{ id: "dialog:1", label: "Approve" }],
+      }),
+      dialogToken: "dialog-token-old",
+    } as ApproveOptionsView & { dialogToken: string };
+    routes.approveStatus = 409;
+    routes.approveBody = { error: "dialog_changed", reason: "终端对话框已变化，请重新核对" };
+    render(<ApproveCard session={{ id: "sess-changed" }} />);
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    expect((await screen.findByTestId("approve-error")).textContent).toContain(
+      "终端对话框已变化，请重新核对"
+    );
+    expect(screen.queryByTestId("approve-sent")).toBeNull();
+    expect(approveCalls()).toHaveLength(1);
+  });
+
+  it("macOS 对话框变化后禁止旧选项重提，手动重读后才可选择新选项", async () => {
+    installFetch();
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: "macos-old-token",
+      options: [{ id: "dialog:1", label: "旧选项" }],
+    });
+    routes.approveStatus = 409;
+    routes.approveBody = { error: "dialog_changed", reason: "终端对话框已变化，请重新核对" };
+    render(<ApproveCard session={{ id: "sess-macos-changed" }} />);
+
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    await screen.findByTestId("approve-error");
+    expect(approveCalls()).toHaveLength(1);
+    expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-macos-changed",
+      optionId: "dialog:1",
+      dialogToken: "macos-old-token",
+    });
+
+    const staleOption = screen.queryByTestId("approve-option-dialog:1");
+    if (staleOption) {
+      expect((staleOption as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(staleOption);
+    }
+    await flushAsync();
+    expect(approveCalls()).toHaveLength(1);
+
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: "macos-new-token",
+      options: [{ id: "dialog:2", label: "最新选项" }],
+    });
+    routes.approveStatus = undefined;
+    fireEvent.click(screen.getByRole("button", { name: /重新读取|重新核对|检查终端对话框/ }));
+    const newOption = await screen.findByTestId("approve-option-dialog:2");
+    expect(newOption.textContent).toContain("最新选项");
+    expect(screen.queryByTestId("approve-option-dialog:1")).toBeNull();
+    await flushAsync();
+    expect(approveCalls()).toHaveLength(1);
+
+    fireEvent.click(newOption);
+    await screen.findByTestId("approve-sent");
+    expect(approveCalls()).toHaveLength(2);
+    expect(JSON.parse(String((approveCalls()[1][1] as RequestInit).body))).toEqual({
+      sessionId: "sess-macos-changed",
+      optionId: "dialog:2",
+      dialogToken: "macos-new-token",
+    });
+  });
+
   it("dialog 缺省：维持二元渲染（前向兼容旧后端）", async () => {
     installFetch();
     routes.options = approveOptions(); // 无 dialog 字段
@@ -302,6 +403,137 @@ describe("ApproveCard：N 选项对话框模式（T5）", () => {
     expect(screen.queryByTestId("approve-dialog-label")).toBeNull();
     // 二元项照常可点
     expect(screen.getByTestId("approve-option-approve")).toBeTruthy();
+  });
+});
+
+// ==== dialogToken 投递不确定：请求已发出但回执丢失 ====
+// 服务端用 dialogToken 绑定「读到选项时的屏面身份」，校验发生在注入之前：
+// - 409（如 not_waiting、dialog_changed）是确定零投递——既有行为不变（dialog_changed
+//   锁旧选项 + 手动重读已由上一组既有用例锁定）；
+// - 网络断开 / 2xx 回包不可解析则「是否已注入」未知：旧选项的屏面身份不再可信，
+//   必须禁用并给出本地化核对入口，由用户重新读取终端后显式选择；不得自动重放
+//   （自动重投可能双投）。本组用 fake fetch 模拟回执丢失，不触真实服务。
+describe("ApproveCard：dialogToken 投递不确定（断网/回包不可解析）", () => {
+  const dialogTokenOptions = (token: string, id = "dialog:1", label = "Approve") =>
+    approveOptions({
+      dialog: true,
+      dialogToken: token,
+      options: [{ id, label }],
+    });
+
+  it("请求发出后断网：旧选项禁用、显示本地化核对入口，且不自动重放", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      installFetch();
+      routes.options = dialogTokenOptions("token-net-drop");
+      routes.approveNetworkError = true;
+      render(<ApproveCard session={{ id: "sess-net-drop" }} />);
+
+      fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+      // 请求已离机（恰一次）但回执丢失：不显示已发送，给出核对入口
+      expect(await screen.findByTestId("approve-error")).toBeTruthy();
+      expect(screen.queryByTestId("approve-sent")).toBeNull();
+      expect(screen.getByTestId("approve-degraded-check").textContent).toBe("检查终端对话框");
+      expect(screen.getByTestId("approve-degraded-state").textContent).toContain("核对");
+      const stale = screen.getByTestId("approve-option-dialog:1") as HTMLButtonElement;
+      expect(stale.disabled).toBe(true);
+
+      // 旧选项已锁定：点它不再投递；时间推进也不得自动重放（只允许 GET 重读）
+      fireEvent.click(stale);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(approveCalls()).toHaveLength(1);
+
+      // 本地化核对入口 = 手动重读：读到新屏面后旧选项消失、新选项可用，仍无自动投递
+      routes.options = dialogTokenOptions("token-after-reread", "dialog:2", "最新选项");
+      fireEvent.click(screen.getByTestId("approve-degraded-check"));
+      expect(await screen.findByTestId("approve-option-dialog:2")).toBeTruthy();
+      await flushAsync();
+      expect(screen.queryByTestId("approve-option-dialog:1")).toBeNull();
+      expect(screen.queryByTestId("approve-degraded-check")).toBeNull();
+      expect(approveCalls()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("2xx 回包不可解析：同样锁旧选项并给出核对入口，不自动重放", async () => {
+    installFetch();
+    routes.options = dialogTokenOptions("token-bad-body");
+    routes.approveUnparseable = true;
+    render(<ApproveCard session={{ id: "sess-bad-body" }} />);
+
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    expect(await screen.findByTestId("approve-degraded-check")).toBeTruthy();
+    expect(screen.getByTestId("approve-degraded-state").textContent).toContain("核对");
+    expect(screen.queryByTestId("approve-sent")).toBeNull();
+    expect((screen.getByTestId("approve-option-dialog:1") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    fireEvent.click(screen.getByTestId("approve-option-dialog:1"));
+    await flushAsync();
+    expect(approveCalls()).toHaveLength(1);
+  });
+
+  it("409 零投递保留已有行为：只展示本地化原因，不套用不确定投递锁定", async () => {
+    installFetch();
+    routes.options = dialogTokenOptions("token-zero-delivery");
+    routes.approveStatus = 409;
+    routes.approveBody = { error: "not_waiting" };
+    render(<ApproveCard session={{ id: "sess-zero-delivery" }} />);
+
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    expect(await screen.findByTestId("approve-error").then((el) => el.textContent)).toContain(
+      "会话不在等待状态"
+    );
+    expect(screen.queryByTestId("approve-sent")).toBeNull();
+    // 确定零投递 ≠ 结果待核对：既有 not_waiting 行为（文案 + 可重试）保持不变
+    expect(screen.queryByTestId("approve-degraded-check")).toBeNull();
+    expect(screen.queryByTestId("approve-degraded-state")).toBeNull();
+    expect((screen.getByTestId("approve-option-dialog:1") as HTMLButtonElement).disabled).toBe(
+      false
+    );
+    expect(approveCalls()).toHaveLength(1);
+  });
+
+  it("令牌消费后重查仍返回旧对话框且无新 token：保留核对入口，旧选项不得复活", async () => {
+    installFetch();
+    routes.options = dialogTokenOptions("token-consumed");
+    // 注入尝试已发出后回执不确定（令牌随之消费）：错误串带已发键，前端按待核对处理。
+    routes.approve = {
+      status: "failed",
+      error: "RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对 (sent keys: 1)",
+    };
+    render(<ApproveCard session={{ id: "sess-token-consumed" }} />);
+
+    fireEvent.click(await screen.findByTestId("approve-option-dialog:1"));
+    expect(await screen.findByTestId("approve-error")).toBeTruthy();
+    expect(screen.getByTestId("approve-degraded-check")).toBeTruthy();
+    expect((screen.getByTestId("approve-option-dialog:1") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+
+    // 重查仍读到同一个旧对话框，但令牌已被消费 → 后端不再下发新 token。
+    // 没有新屏面身份时旧选项不可重新投递，核对入口必须保留（不能回到可点态）。
+    routes.options = {
+      ...approveOptions({
+        dialog: true,
+        writeSupported: false,
+        options: [{ id: "dialog:1", label: "Approve", selectable: false }],
+      }),
+      dialogToken: null,
+    };
+    routes.approve = { status: "key_sent" };
+    fireEvent.click(screen.getByTestId("approve-degraded-check"));
+    await flushAsync();
+
+    expect(screen.getByTestId("approve-degraded-check")).toBeTruthy();
+    expect((screen.getByTestId("approve-option-dialog:1") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    fireEvent.click(screen.getByTestId("approve-option-dialog:1"));
+    await flushAsync();
+    expect(approveCalls()).toHaveLength(1);
+    expect(screen.queryByTestId("approve-sent")).toBeNull();
   });
 });
 

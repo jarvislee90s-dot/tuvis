@@ -1082,7 +1082,9 @@ pub(crate) fn direct_recovery(
     baseline: &ConfirmBaseline,
 ) -> ScreenRecovery {
     let tool = session.agent_type.tool_id();
-    if let Err(outcome) = send_stranded_enter(
+    #[cfg(target_os = "macos")]
+    let _target_scope = super::macos_console::ScopedScreenTarget::begin();
+    direct_recovery_with(
         tool,
         content,
         || {
@@ -1092,29 +1094,71 @@ pub(crate) fn direct_recovery(
                     .ok()
                     .map(|tail| vec![format!("{} {tail}", if tool == "kimi" { '>' } else { '›' })])
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                (st.screen_probe)(session.id.as_str(), session.pid)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 None
             }
         },
-        || st.injector.locate_and_send_key(session.pid, "enter"),
-    ) {
-        return outcome;
-    }
-    let tool = session.agent_type.tool_id();
-    let sid = session.id.as_str();
-    let recheck = Instant::now() + Duration::from_millis(recheck_window_ms());
+        || {
+            #[cfg(target_os = "macos")]
+            {
+                let spec =
+                    super::families::family_for(tool).unwrap_or(super::families::FALLBACK_SPEC);
+                st.injector.locate_and_send_key_bound_deadline(
+                    session.pid,
+                    "enter",
+                    &spec,
+                    None,
+                    super::macos_console::ScreenReadTarget::current(session.pid).as_ref(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                st.injector.locate_and_send_key(session.pid, "enter")
+            }
+        },
+        || baseline_evidence(st, tool, session.id.as_str(), baseline, content),
+        recheck_window_ms(),
+    )
+}
+
+fn direct_recovery_with(
+    tool: &str,
+    content: &str,
+    read: impl FnOnce() -> Option<Vec<String>>,
+    send: impl FnOnce() -> Result<(), String>,
+    mut evidence: impl FnMut() -> ConfirmEvidence,
+    recheck_ms: u64,
+) -> ScreenRecovery {
+    let uncertain = match send_stranded_enter(tool, content, read, send) {
+        Ok(()) => false,
+        Err(ScreenRecovery::EnterFailed(error))
+            if error.contains("INJECT_FOCUS_DRIFT_UNCERTAIN") =>
+        {
+            true
+        }
+        Err(outcome) => return outcome,
+    };
+    let recheck = Instant::now() + Duration::from_millis(recheck_ms);
     let mut saw_miss = false;
     let mut saw_unknown = false;
     loop {
-        match baseline_evidence(st, tool, sid, baseline, content) {
+        match evidence() {
             ConfirmEvidence::Hit => return ScreenRecovery::Recovered,
             // 只有「页面可比且明确没有提交体」才算 miss；Unknown 不得升级成 miss
             ConfirmEvidence::Miss => saw_miss = true,
             ConfirmEvidence::Unknown => saw_unknown = true,
         }
         if Instant::now() >= recheck {
-            return recheck_verdict(saw_miss, saw_unknown);
+            return if uncertain {
+                ScreenRecovery::Unavailable
+            } else {
+                recheck_verdict(saw_miss, saw_unknown)
+            };
         }
         sleep(PROBE_INTERVAL_MS);
     }
@@ -1134,7 +1178,8 @@ pub(crate) fn recheck_verdict(saw_miss: bool, saw_unknown: bool) -> ScreenRecove
 
 /// 仅对已经确认会吞回车的工具补键。
 pub(crate) fn allows_stranded_enter_recovery(tool_id: &str) -> bool {
-    cfg!(windows) && matches!(tool_id, "kimi" | "codex")
+    (cfg!(windows) && matches!(tool_id, "kimi" | "codex"))
+        || (cfg!(target_os = "macos") && tool_id == "kimi")
 }
 
 fn send_stranded_enter(
@@ -1168,6 +1213,49 @@ fn stranded_on_screen(tool: &str, content: &str, lines: Option<&[String]>) -> Op
     let probe = screen_probe(content);
     if probe.is_empty() {
         return Some(false);
+    }
+    #[cfg(target_os = "macos")]
+    if tool == "kimi" {
+        let footer = lines.iter().rposition(|line| {
+            line.split_whitespace().any(|word| {
+                word.eq_ignore_ascii_case("thinking")
+                    || word.to_ascii_lowercase().starts_with("thinking:")
+            })
+        })?;
+        if lines[footer + 1..].iter().any(|line| {
+            let text = line.trim().to_lowercase();
+            !text.is_empty() && !text.starts_with("context:")
+        }) {
+            return None;
+        }
+        let bottom = lines[..footer]
+            .iter()
+            .rposition(|line| !line.trim().is_empty())?;
+        let edge = lines[bottom].trim();
+        if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+            return None;
+        }
+        let top = lines[..bottom].iter().rposition(|line| {
+            let edge = line.trim();
+            edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+        })?;
+        let interior = &lines[top + 1..bottom];
+        if interior.len() != 1 {
+            return None;
+        }
+        let mut prompts = interior.iter().filter_map(|line| {
+            let line = line.trim().strip_prefix('│')?.strip_suffix('│')?.trim();
+            line.strip_prefix('>').map(str::trim)
+        });
+        let input = prompts.next()?;
+        if prompts.next().is_some() || probe.chars().count() != 16 {
+            return None;
+        }
+        let expected = content.trim_end();
+        if expected.trim() != expected {
+            return None;
+        }
+        return Some(input == expected && screen_probe(input) == probe);
     }
     let marker = match tool {
         "kimi" => '>',
@@ -1304,33 +1392,182 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn macos_never_sends_stranded_enter() {
-        for tool in ["kimi", "codex"] {
+    fn macos_kimi_active_input_tail_sends_enter_once() {
+        let calls = std::cell::Cell::new(0);
+        let result = send_stranded_enter(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_missing_screen_or_unsupported_tools_never_send_enter() {
+        for (tool, screen) in [
+            ("kimi", None),
+            ("claude", Some(vec!["> 1234567890abcdef".into()])),
+            ("opencode", Some(vec!["> 1234567890abcdef".into()])),
+        ] {
             let calls = std::cell::Cell::new(0);
             let result = send_stranded_enter(
                 tool,
-                "distinctive message tail",
-                || {
-                    Some(vec![
-                        "> distinctive message tail".into(),
-                        "› distinctive message tail".into(),
-                    ])
-                },
+                "prefix 1234567890abcdef",
+                || screen,
                 || {
                     calls.set(calls.get() + 1);
                     Ok(())
                 },
             );
-            assert_eq!(result, Err(ScreenRecovery::Unavailable));
-            assert_eq!(calls.get(), 0);
-            assert!(!allows_stranded_enter_recovery(tool));
+            assert_eq!(result, Err(ScreenRecovery::Unavailable), "{tool}");
+            assert_eq!(calls.get(), 0, "{tool}");
         }
+    }
+
+    #[test]
+    fn recovery_recheck_requires_miss_without_unknown() {
+        assert_eq!(recheck_verdict(true, false), ScreenRecovery::RecheckMissed);
+        assert_eq!(recheck_verdict(true, true), ScreenRecovery::Unavailable);
+        assert_eq!(recheck_verdict(false, true), ScreenRecovery::Unavailable);
+        assert_eq!(recheck_verdict(false, false), ScreenRecovery::Unavailable);
+    }
+
+    // 补 Enter 焦点漂移的复查边界：`INJECT_FOCUS_DRIFT_UNCERTAIN` 表示按键
+    // 「可能已送达」，不得像明确未发送那样短路成失败——必须继续走原确认源复查。
+    // 复查窗传 0ms：循环先查证据再判窗，零毫秒窗保证只查一轮就返回，零真实等待。
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_recovers_when_recheck_hits_body() {
+        let content = "test stranded input tail 123456";
+        let reads = std::cell::Cell::new(0usize);
+        let sends = std::cell::Cell::new(0usize);
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            content,
+            || {
+                reads.set(reads.get() + 1);
+                Some(sample_lines(KIMI_COMPOSER_SAMPLE))
+            },
+            || {
+                sends.set(sends.get() + 1);
+                Err(
+                    "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：focus drift"
+                        .into(),
+                )
+            },
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Hit
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Recovered);
+        assert_eq!(reads.get(), 1, "滞留判定只读一屏");
+        assert_eq!(sends.get(), 1, "补 Enter 只发一次");
+        assert_eq!(evidence_calls.get(), 1, "命中后立即返回，不再复查");
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Confirmed
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_miss_stays_neutral_unavailable() {
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达".into()),
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Miss
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Unavailable);
+        assert_eq!(evidence_calls.get(), 1, "0ms 复查窗只做一轮，不睡眠");
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            },
+            "焦点漂移路径的明确 Miss 也不得 Failed 提示重发"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn uncertain_stranded_enter_unknown_stays_neutral_unavailable() {
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达".into()),
+            || ConfirmEvidence::Unknown,
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::Unavailable);
+        assert_eq!(
+            triage_screen_recovery(recovery, "kimi", "macos"),
+            DirectReceipt::Submitted {
+                confirm_floor_ts: None,
+                confirm_body: String::new(),
+                confirm_signature_enabled: false,
+            },
+            "不可比/读失败是中性未确认，不是失败"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn explicit_not_sent_stranded_enter_keeps_enter_failed_without_recheck() {
+        let error = "INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送";
+        let evidence_calls = std::cell::Cell::new(0usize);
+        let recovery = direct_recovery_with(
+            "kimi",
+            "test stranded input tail 123456",
+            || Some(sample_lines(KIMI_COMPOSER_SAMPLE)),
+            || Err(error.to_string()),
+            || {
+                evidence_calls.set(evidence_calls.get() + 1);
+                ConfirmEvidence::Hit
+            },
+            0,
+        );
+
+        assert_eq!(recovery, ScreenRecovery::EnterFailed(error.to_string()));
+        assert_eq!(evidence_calls.get(), 0, "明确未发送不得进入确认源复查");
+        assert!(
+            matches!(
+                triage_screen_recovery(recovery, "kimi", "macos"),
+                DirectReceipt::Failed(_)
+            ),
+            "明确未发送保留既有失败分诊"
+        );
     }
 
     #[test]
     fn stranded_enter_recovery_gate_only_allows_kimi_and_codex() {
         for tool in ["kimi", "codex"] {
-            assert_eq!(allows_stranded_enter_recovery(tool), cfg!(windows));
+            assert_eq!(
+                allows_stranded_enter_recovery(tool),
+                cfg!(windows) || (cfg!(target_os = "macos") && tool == "kimi")
+            );
         }
         for tool in ["claude", "opencode", "unknown"] {
             assert!(!allows_stranded_enter_recovery(tool));
@@ -1339,8 +1576,21 @@ mod tests {
 
     #[test]
     fn stranded_enter_sends_once_only_with_supported_tool_and_evidence() {
+        #[cfg(target_os = "macos")]
+        let kimi_screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(
+            "test stranded input tail 123456",
+            "distinctive message tail",
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let kimi_screen = vec!["> distinctive message tail".into()];
+
         for (tool, screen, expected) in [
-            ("kimi", Some(vec!["> distinctive message tail".into()]), 1),
+            ("kimi", Some(kimi_screen), 1),
+            (
+                "kimi",
+                Some(vec!["> distinctive message tail".into()]),
+                usize::from(cfg!(windows)),
+            ),
             ("codex", Some(vec!["› distinctive message tail".into()]), 1),
             ("kimi", None, 0),
             (
@@ -1376,7 +1626,11 @@ mod tests {
             );
             assert_eq!(
                 calls.get(),
-                if cfg!(windows) { expected } else { 0 },
+                if cfg!(windows) || (cfg!(target_os = "macos") && tool == "kimi") {
+                    expected
+                } else {
+                    0
+                },
                 "{tool}"
             );
         }
@@ -1386,8 +1640,20 @@ mod tests {
     fn stranded_probe_requires_last_input_prompt_and_screen() {
         let body = "a distinctive message tail";
         assert_eq!(stranded_on_screen("kimi", body, None), None);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             stranded_on_screen("kimi", body, Some(&["> a distinctive message tail".into()])),
+            Some(true)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            stranded_on_screen(
+                "kimi",
+                body,
+                Some(&sample_lines(
+                    &KIMI_COMPOSER_SAMPLE.replace("test stranded input tail 123456", body,)
+                ))
+            ),
             Some(true)
         );
         assert_eq!(
@@ -1398,10 +1664,154 @@ mod tests {
             ),
             Some(false)
         );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             stranded_on_screen("kimi", body, Some(&["a distinctive message tail".into()])),
             Some(false)
         );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            stranded_on_screen("kimi", body, Some(&["a distinctive message tail".into()])),
+            None
+        );
+    }
+
+    // 根据 macOS 屏读样本保留布局，路径、会话和正文均使用虚构内容。
+    #[cfg(target_os = "macos")]
+    const KIMI_COMPOSER_SAMPLE: &str = "\
+ ❯ earlier message
+ ● Earlier response
+ ╭────────────────────────────────────────────────────╮
+ │ > test stranded input tail 123456                  │
+ ╰────────────────────────────────────────────────────╯
+ Model thinking                         @: mention files
+ context: 3%";
+
+    #[cfg(target_os = "macos")]
+    const KIMI_APPROVAL_SAMPLE: &str = "\
+ ❯ earlier message
+ ● Earlier response
+ ──────────────────────────────────────────────────────
+   ▶ Run this command?
+
+   cwd: /example/project
+   $ touch example.txt
+
+   ▶ 1. Approve once
+     2. Approve for this session
+     3. Reject
+     4. Reject with feedback
+
+   ↑/↓ select · 1/2/3/4 choose · ↵ confirm
+ ──────────────────────────────────────────────────────
+ Model thinking                         @: mention files
+ context: 3%";
+
+    #[cfg(target_os = "macos")]
+    fn sample_lines(sample: &str) -> Vec<String> {
+        sample.lines().map(str::to_owned).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample_enter_calls(tool: &str, screen: Option<Vec<String>>) -> usize {
+        let calls = std::cell::Cell::new(0);
+        let _ = send_stranded_enter(
+            tool,
+            "test stranded input tail 123456",
+            || screen,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        calls.get()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_rounded_active_composer_with_sixteen_character_tail_sends_once() {
+        assert_eq!(
+            screen_probe("test stranded input tail 123456")
+                .chars()
+                .count(),
+            16
+        );
+        assert_eq!(
+            sample_enter_calls("kimi", Some(sample_lines(KIMI_COMPOSER_SAMPLE))),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_different_draft_with_same_tail_does_not_send() {
+        let expected = "test stranded input tail 123456";
+        let other = "different draft input tail 123456";
+        assert_ne!(expected, other);
+        assert_eq!(screen_probe(expected), screen_probe(other));
+        assert_eq!(screen_probe(expected).chars().count(), 16);
+        let screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(expected, other));
+        assert_ne!(
+            stranded_on_screen("kimi", expected, Some(&screen)),
+            Some(true)
+        );
+        assert_eq!(sample_enter_calls("kimi", Some(screen)), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_truncated_draft_with_matching_tail_does_not_send() {
+        let expected = "test stranded input tail 123456";
+        let truncated = screen_probe(expected);
+        let screen = sample_lines(&KIMI_COMPOSER_SAMPLE.replace(expected, &truncated));
+        assert_ne!(
+            stranded_on_screen("kimi", expected, Some(&screen)),
+            Some(true)
+        );
+        assert_eq!(sample_enter_calls("kimi", Some(screen)), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_empty_rounded_composer_does_not_send() {
+        let sample = KIMI_COMPOSER_SAMPLE.replace("test stranded input tail 123456", "");
+        assert_eq!(sample_enter_calls("kimi", Some(sample_lines(&sample))), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_approval_menu_does_not_send() {
+        assert_eq!(
+            sample_enter_calls("kimi", Some(sample_lines(KIMI_APPROVAL_SAMPLE))),
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_history_with_matching_tail_outside_empty_composer_does_not_send() {
+        let sample = KIMI_COMPOSER_SAMPLE
+            .replace("❯ earlier message", "❯ test stranded input tail 123456")
+            .replace("│ > test stranded input tail 123456", "│ > ");
+        assert_eq!(sample_enter_calls("kimi", Some(sample_lines(&sample))), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn kimi_unavailable_screen_does_not_send() {
+        assert_eq!(sample_enter_calls("kimi", None), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn claude_and_opencode_do_not_send_for_kimi_composer_sample() {
+        for tool in ["claude", "opencode"] {
+            assert_eq!(
+                sample_enter_calls(tool, Some(sample_lines(KIMI_COMPOSER_SAMPLE))),
+                0,
+                "{tool}"
+            );
+        }
     }
 
     fn baseline_test_message(role: &str, content: &str) -> crate::remote::content::SessionMessage {
@@ -1419,6 +1829,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: role != "user",
+            event_id: None,
         }
     }
 
@@ -1951,6 +2362,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: kind != "user",
+            event_id: None,
         };
         // user 正文命中
         let pg = crate::remote::content::MessagesPage {
@@ -1994,6 +2406,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         };
         // plan 正文含戳 → 不命中（role=assistant 过滤）
         let pg = crate::remote::content::MessagesPage {

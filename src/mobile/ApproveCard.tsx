@@ -124,6 +124,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
   }, [sent, leftWaiting]);
   // 失败文案（failed{error} 回执 / ApiError 分診）——非 null 展示，按钮保持可点（可重试）
   const [error, setError] = useState<string | null>(null);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
   // 丁T2：「检查终端对话框」进行中（防连点）+ 检查后仍未读到选项的降级提示
   const [checking, setChecking] = useState(false);
   const [checkMissed, setCheckMissed] = useState(false);
@@ -166,6 +167,16 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     try {
       const v = await fetchApproveOptions(session.id);
       setOptions(v);
+      setNeedsRefresh(
+        (pending) =>
+          pending &&
+          !(
+            v.dialogToken &&
+            v.dialog === true &&
+            v.writeSupported !== false &&
+            v.options.some((option) => option.selectable !== false)
+          )
+      );
       // 仍未读到选项 → 明示未命中，不假装成功。两个形态：planPending 仍立且无
       // dialog（计划条）/ **降级态重拉后仍降级**（二元卡核对未命中——评审
       // Important 4 锁的行为面：用户点了检查得知道「没读到」而不是停在「核对中」）
@@ -187,14 +198,25 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
       const pairingEpochAtStart = currentPairingEpoch();
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
-        const res = await sessionApprove(session.id, optionId);
+        const res = await sessionApprove(session.id, optionId, options?.dialogToken);
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         if (res.status === "key_sent") {
           setSent(true);
         } else {
           setError(formatInvokeError(res.error, i18n.t));
+          if (options?.dialogToken) setNeedsRefresh(true);
         }
       } catch (e) {
+        if (
+          (options?.dialogToken &&
+            (!(e instanceof ApiError) || e.status === null || e.status >= 500 || !e.data)) ||
+          (e instanceof ApiError &&
+            ["dialog_changed", "dialog_context_required", "screen_unavailable"].includes(
+              String(e.data?.error)
+            ))
+        ) {
+          setNeedsRefresh(true);
+        }
         // 错误码 → 中文文案走**单点映射**（[`approveErrorCopy`]）：点选项与点反馈项
         // 两条入口用同一个函数，两处不再各写一套同义 if/else（复评 J1 抽出）
         setError(e instanceof ApiError ? approveErrorCopy(e) : String(e));
@@ -202,7 +224,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
         setBusy(false);
       }
     },
-    [busy, sent, session.id]
+    [busy, sent, session.id, options]
   );
 
   /** 2026-10-04 计划批准卡：反馈入口（feedbackOption 行）——**就是点选项 3 本身**
@@ -216,21 +238,36 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
     const pairingEpochAtStart = currentPairingEpoch();
     try {
       if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
-      const res = await sessionApprove(session.id, "dialog:3");
+      const res = await sessionApprove(
+        session.id,
+        options?.feedbackOption ?? "dialog:3",
+        options?.dialogToken
+      );
       if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
       if (res.status === "key_sent") {
         onPlanFeedbackReady?.();
       } else {
         setError(formatInvokeError(res.error, i18n.t));
+        if (options?.dialogToken) setNeedsRefresh(true);
       }
     } catch (e) {
+      if (
+        (options?.dialogToken &&
+          (!(e instanceof ApiError) || e.status === null || e.status >= 500 || !e.data)) ||
+        (e instanceof ApiError &&
+          ["dialog_changed", "dialog_context_required", "screen_unavailable"].includes(
+            String(e.data?.error)
+          ))
+      ) {
+        setNeedsRefresh(true);
+      }
       // 与点选项同一单点映射（[`approveErrorCopy`]）——反馈入口此前的无映射分支
       //（no_mapping 落到 e.message）由收敛一并补齐，见该函数 doc
       setError(e instanceof ApiError ? approveErrorCopy(e) : String(e));
     } finally {
       setBusy(false);
     }
-  }, [busy, sent, session.id, onPlanFeedbackReady]);
+  }, [busy, sent, session.id, onPlanFeedbackReady, options]);
 
   // 降级态自动重读 effect（handleCheckRef 提交后同步 + 每 2.5s 重拉）——置于全部
   // useCallback 之后（React Compiler：memoized 链中间插 ref 写入会跳过其记忆化）
@@ -389,7 +426,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
           {/* **降级态（读不到终端对话框）不给出键**（2026-10-10 用户裁决「读不到就
               别给钮」）：按钮已禁用，这里给「核对中/未读到」两种状态文案 + 手动检查
               钮；自动重读每 2.5s 一次，读到选项即整卡切换为可点形态 */}
-          {degraded && (
+          {(degraded || needsRefresh) && (
             <>
               <button
                 type="button"
@@ -433,6 +470,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
                   busy ||
                   sent ||
                   degraded ||
+                  needsRefresh ||
                   options.writeSupported === false ||
                   o.selectable === false
                 }

@@ -33,7 +33,9 @@ function installFetch() {
     const url = String(input);
     if (url.includes("/session-plan-feedback")) {
       if (routes.status) {
-        return new Response(JSON.stringify({ error: "internal" }), { status: routes.status });
+        return new Response(JSON.stringify(routes.body ?? { error: "internal" }), {
+          status: routes.status,
+        });
       }
       return new Response(JSON.stringify(routes.body ?? { status: "done" }), { status: 200 });
     }
@@ -116,6 +118,25 @@ describe("PlanFeedbackBar：计划反馈条（2026-10-04）", () => {
     fireEvent.click(screen.getByTestId("plan-feedback-clear"));
     await flushAsync();
     expect(callsTo("clear")).toHaveLength(1);
+  });
+
+  it("macOS 拒绝计划反馈时提示用户到终端手动输入", async () => {
+    installFetch();
+    routes = { status: 409, body: { status: "held", error: "terminal_input_required" } };
+    const onDismiss = vi.fn();
+    render(<PlanFeedbackBar sessionId="sess-fb-macos" onDismiss={onDismiss} />);
+    fireEvent.change(screen.getByTestId("plan-feedback-input"), { target: { value: "修改计划" } });
+    fireEvent.click(screen.getByTestId("plan-feedback-send"));
+
+    const error = await screen.findByTestId("plan-feedback-error");
+    expect(error.textContent).toMatch(/终端/);
+    expect(error.textContent).toMatch(/手动输入/);
+    expect((screen.getByTestId("plan-feedback-input") as HTMLTextAreaElement).value).toBe(
+      "修改计划"
+    );
+    expect(screen.queryByTestId("plan-feedback-sent")).toBeNull();
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(callsTo("type")).toHaveLength(1);
   });
 
   it("failed 回执：显示错误文案；输入框为空且无暂存 → 发送禁用", async () => {

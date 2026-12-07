@@ -1020,16 +1020,28 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
 
 /// opencode 底栏（自底向上；`Build`=Default 是裁6 的术语来源，`Plan`=Plan）
 fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
-    for line in lines.iter().rev() {
-        let lower = line.to_lowercase();
-        if contains_word(&lower, "plan") {
-            return Some(MamMode::Plan);
-        }
-        if contains_word(&lower, "build") || contains_word(&lower, "default") {
-            return Some(MamMode::Default);
-        }
+    let line = lines.iter().rev().find(|line| !line.trim().is_empty())?;
+    let line = line.trim();
+    let (slot, model) = line.split_once("  ")?;
+    let model = model.trim();
+    let has_footer_marker = model
+        .rsplit_once('·')
+        .or_else(|| model.rsplit_once("  "))
+        .is_some_and(|(name, effort)| {
+            !name.trim().is_empty()
+                && matches!(
+                    effort.trim().to_ascii_lowercase().as_str(),
+                    "low" | "medium" | "high" | "max"
+                )
+        });
+    if !has_footer_marker {
+        return None;
     }
-    None
+    match slot.to_ascii_lowercase().as_str() {
+        "plan" => Some(MamMode::Plan),
+        "build" | "default" => Some(MamMode::Default),
+        _ => None,
+    }
 }
 
 /// kimi 底栏行（**最后一条含 `thinking:` 的行**——2.1.1 活体仍稳定携带；认不出锚
@@ -1051,7 +1063,13 @@ fn kimi_footer_line(lines: &[String]) -> Option<&String> {
         .rev()
         .filter(|line| !line.trim().is_empty())
         .take(3)
-        .any(|line| matches!(line.trim(), ">" | "❯"));
+        .any(|line| {
+            let text = line.trim();
+            matches!(text, ">" | "❯")
+                || (text.starts_with('╰') && text.ends_with('╯') && text.contains('─'))
+                || (text.chars().filter(|c| *c == '─').count() >= 4
+                    && text.chars().all(|c| matches!(c, '─' | ' ')))
+        });
     let has_thinking = footer.split_whitespace().any(|word| {
         word.eq_ignore_ascii_case("thinking") || word.to_ascii_lowercase().starts_with("thinking:")
     });
@@ -1169,23 +1187,6 @@ fn parse_codex_footer(lines: &[String]) -> Option<MamMode> {
         }
     }
     None
-}
-
-/// 行内是否存在**独立词** `word`（前后非 ASCII 字母——`Planner` 不算 `plan`）
-fn contains_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(i) = haystack[from..].find(word) {
-        let start = from + i;
-        let end = start + word.len();
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
-        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphabetic();
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
 }
 
 /// codex **模式切换事件行**行形判据（2026-10-09 风险预测试批，底料 §1/§5）：
@@ -2263,7 +2264,7 @@ pub(crate) fn composer_residue(lines: &[String]) -> Option<usize> {
     let lower = text.to_lowercase();
     if CODEX_COMPOSER_PLACEHOLDERS
         .iter()
-        .any(|p| lower.contains(p))
+        .any(|p| lower.trim() == *p)
     {
         return None;
     }
@@ -2309,7 +2310,7 @@ pub(crate) fn codex_composer_present(lines: &[String]) -> bool {
         let lower = rest.to_lowercase();
         if CODEX_COMPOSER_PLACEHOLDERS
             .iter()
-            .any(|p| lower.contains(p))
+            .any(|p| lower.trim() == *p)
         {
             return true;
         }
@@ -2734,29 +2735,38 @@ pub fn navigate_until_highlighted<T: MenuTerminal>(
         sent.push(key.to_string());
         steps += 1;
         terminal.settle();
-        // 4. 每步复核：重读屏 → 重新定位 → 重新取高亮
-        let next = terminal.read().ok_or_else(|| {
-            format!(
-                "{stage}步进后读不到屏幕（已发 {steps} 个方向键）——已中止，未发回车（不盲提交）"
-            )
-        })?;
-        let (items2, target2) = plan.snapshot(&next)?;
-        if !target2.eq_ignore_ascii_case(&target_label) {
-            return Err(format!(
-                "{stage}的候选行在步进后变了（目标行由「{target_label}」变为「{target2}」）——已中止，未发回车"
-            ));
+        // 4. 方向键只发一次；重绘未到时在有界窗口内继续读屏。
+        let rounds = crate::inject::timing::poll_rounds(
+            crate::inject::timing::MODE_SWITCH_VERIFY_POLL_TOTAL_MS,
+        )
+        .max(1);
+        let mut observed = None;
+        for round in 0..rounds {
+            let next = terminal.read().ok_or_else(|| {
+                format!("{stage}步进后读不到屏幕（已发 {steps} 个方向键）——已中止，未发回车（不盲提交）")
+            })?;
+            let (items2, target2) = plan.snapshot(&next)?;
+            if !target2.eq_ignore_ascii_case(&target_label) {
+                return Err(format!("{stage}的候选行在步进后变了（目标行由「{target_label}」变为「{target2}」）——已中止，未发回车"));
+            }
+            let cur2 = unique_highlight(&items2, stage)?;
+            let new_label = items2[cur2].label.clone();
+            if !new_label.eq_ignore_ascii_case(&items[cur].label) {
+                observed = Some((items2, cur2, new_label));
+                break;
+            }
+            if round + 1 < rounds {
+                terminal.settle();
+            }
         }
-        let cur2 = unique_highlight(&items2, stage)?;
-        let new_label = items2[cur2].label.clone();
-        if new_label.eq_ignore_ascii_case(&items[cur].label) {
-            return Err(format!(
-                "{stage}按一次 {key} 后高亮仍停在「{new_label}」——终端可能未响应或吞键，已中止（不盲发回车）"
-            ));
-        }
+        let Some((items2, cur2, new_label)) = observed else {
+            return Err(format!("{stage}按一次 {key} 后高亮仍停在「{}」——终端可能未响应或吞键，已中止（不盲发回车）", items[cur].label));
+        };
         let moved = cur2 as i64 - cur as i64;
-        if moved != 1 && moved != -1 {
+        let expected = if key == "down" { 1 } else { -1 };
+        if moved != expected {
             return Err(format!(
-                "{stage}按一次 {key} 后高亮位移了 {moved} 行（应为 1 行）——屏幕行序与我们的档位表不一致，已中止（未发回车）"
+                "{stage}按一次 {key} 后高亮位移了 {moved} 行（应为 {expected} 行）——屏幕行序与我们的档位表不一致，已中止（未发回车）"
             ));
         }
         let lowered = new_label.to_lowercase();
@@ -3003,6 +3013,39 @@ where
     W: FnMut(),
     T: MenuTerminal,
 {
+    run_codex_permission_stages_with_policy(
+        target,
+        &mut open_menu,
+        &mut poll_digit,
+        &mut poll_confirm,
+        &mut poll_receipt,
+        &mut wait_floor,
+        terminal,
+        true,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_codex_permission_stages_with_policy<O, P, Q, R, W, T>(
+    target: MamMode,
+    mut open_menu: O,
+    mut poll_digit: P,
+    mut poll_confirm: Q,
+    mut poll_receipt: R,
+    mut wait_floor: W,
+    terminal: &mut T,
+    allow_tab_retry: bool,
+    verify_fresh: bool,
+) -> Result<MenuStagesOutcome, String>
+where
+    O: FnMut() -> Result<(), String>,
+    P: FnMut() -> Result<String, String>,
+    Q: FnMut() -> Result<Option<Vec<DialogOption>>, String>,
+    R: FnMut() -> Result<Option<Vec<String>>, String>,
+    W: FnMut(),
+    T: MenuTerminal,
+{
     // ===== 段 0（G1 composer 在场性）+ 段 0·续（残留 overlay 清场）+ 段 0.5
     // （输入行纯净）：公共前置，见 [`codex_preflight`] =====
     //
@@ -3039,7 +3082,7 @@ where
                 .as_ref()
                 .and_then(|l| codex_composer_text(l))
                 .is_some_and(|t| t.contains("/permissions"));
-            if !leftover {
+            if !allow_tab_retry || !leftover {
                 let msg = hijack_reconciled_error(why, last.as_ref());
                 return Err(format!("{}{}", msg, codex_screen_summary(last.as_ref())));
             }
@@ -3056,6 +3099,16 @@ where
             })?
         }
     };
+    if verify_fresh {
+        let valid = terminal.read().is_some_and(|lines| {
+            let lowered = lines.iter().map(|line| line.to_lowercase()).collect::<Vec<_>>();
+            matches!(codex_permission_digit_probe(&lines, target), PollStep::Ready(ref current) if current == &digit)
+                && !codex_approval_box_present(&lowered)
+        });
+        if !valid {
+            return Err("INJECT_MANUAL_CHECK: 权限菜单已变化，请核对终端".into());
+        }
+    }
     terminal.send(&digit)?;
     terminal.settle();
     let menu_keys = vec![digit];
@@ -3076,6 +3129,21 @@ where
                         .to_string(),
                 );
             };
+            if verify_fresh {
+                let valid = terminal.read().is_some_and(|lines| {
+                    let title = lines.iter().rposition(|line| line.to_lowercase().contains("enable full access?"));
+                    let Some(title) = title else { return false };
+                    let Some(last_option) = lines[title + 1..].iter().rposition(|line| crate::inject::dialog::parse_option_line(line).is_some()) else { return false };
+                    let end = title + 1 + last_option;
+                    !codex_composer_present(&lines[end + 1..])
+                        && matches!(confirm_box_probe(&lines[title + 1..=end], "codex", FULL_ACCESS_AFFIRMATIVE_KEYWORD),
+                            PollStep::Ready((ref options, _)) if options.iter().any(|option|
+                                option.number == o.number && option.label == o.label))
+                });
+                if !valid {
+                    return Err("INJECT_MANUAL_CHECK: 确认框已变化，请核对终端".into());
+                }
+            }
             terminal.send(&o.number.to_string())?;
             terminal.settle();
             confirm_done = true;
@@ -3107,6 +3175,12 @@ where
 /// 返回清场后最后读到的一屏（供调用方续用，省一次屏读）。
 fn codex_preflight<T: MenuTerminal>(terminal: &mut T) -> Result<Option<Vec<String>>, String> {
     let mut latest = terminal.read();
+    if latest.is_none() {
+        return Err(
+            "INJECT_NO_SCREEN: 读不到终端屏面——零投递（请人工核对终端；或点「重新读取」）"
+                .to_string(),
+        );
+    }
     // ===== 段 0（G1，2026-10-10 诊断批）：composer 在场性通用闸 =====
     //
     // 诊断定案（mpd 证据批）：「/permissions+回车」落在**审批框在场**的终端上 →
@@ -3127,6 +3201,9 @@ fn codex_preflight<T: MenuTerminal>(terminal: &mut T) -> Result<Option<Vec<Strin
                     "终端有待审批命令在场（命令审批框）——已中止，未发任何键；此时回车会误批准待审批命令、esc 会拒绝它——请先在终端处置，再重试权限切换"
                         .to_string(),
                 );
+            }
+            if cfg!(target_os = "macos") {
+                return Err("INJECT_MANUAL_CHECK: 终端有待处理交互，请在终端核对".to_string());
             }
             // 锚漂移自报（评审 Minor：G1 未知 overlay 附 miss_report）——「权限菜单/
             // 确认框的账本锚为何没命中」直接给出候选词形与本机版本，锚漂移时定位
@@ -3174,6 +3251,9 @@ fn codex_preflight<T: MenuTerminal>(terminal: &mut T) -> Result<Option<Vec<Strin
     }
     if let Some(lines) = latest.as_ref() {
         if residual_overlay_present(lines) {
+            if cfg!(target_os = "macos") {
+                return Err("INJECT_MANUAL_CHECK: 终端仍有交互，请先在终端处理".into());
+            }
             log::debug!("codex：屏上已有残留 overlay（菜单/确认框）→ esc 清场");
             terminal.send("esc")?;
             terminal.settle();
@@ -3201,6 +3281,9 @@ fn codex_preflight<T: MenuTerminal>(terminal: &mut T) -> Result<Option<Vec<Strin
         }
     }
     if let Some(residue) = latest.as_ref().and_then(|l| composer_residue(l)) {
+        if cfg!(target_os = "macos") {
+            return Err("INJECT_MANUAL_CHECK: 输入行有草稿，请在终端处理后重试".into());
+        }
         log::debug!("codex：输入行残留 {residue} 字符 → backspace 清理后再发命令");
         for _ in 0..residue.min(COMPOSER_CLEAR_MAX_KEYS) {
             terminal.send("backspace")?;
@@ -3217,6 +3300,22 @@ fn codex_preflight<T: MenuTerminal>(terminal: &mut T) -> Result<Option<Vec<Strin
                 )
             }
         }
+    }
+    if cfg!(target_os = "macos") {
+        let lines = terminal.read().ok_or("INJECT_NO_SCREEN: 读不到终端屏面")?;
+        let lowered = lines
+            .iter()
+            .map(|line| line.to_lowercase())
+            .collect::<Vec<_>>();
+        if !codex_composer_present(&lines)
+            || composer_residue(&lines).is_some()
+            || residual_overlay_present(&lines)
+            || codex_approval_box_present(&lowered)
+            || screen_has_active_question("codex", &lines)
+        {
+            return Err("INJECT_MANUAL_CHECK: 终端输入屏已变化，请核对终端".into());
+        }
+        latest = Some(lines);
     }
     Ok(latest)
 }
@@ -4589,6 +4688,83 @@ mod tests {
             parse_mode_from_screen("claude", &screen),
             None,
             "对话框在场 = 底栏不可见 → 档未知（不得把选项文本当当前档）"
+        );
+    }
+
+    #[test]
+    fn opencode_body_mode_words_without_footer_are_unknown() {
+        let screen = lines(&[
+            "Assistant: I will build the requested feature",
+            "User: please review the plan",
+            "────────────────────────",
+            ">",
+        ]);
+        assert_eq!(parse_mode_from_screen("opencode", &screen), None);
+    }
+
+    #[test]
+    fn opencode_truncated_body_ending_with_plan_like_line_is_unknown() {
+        // 结构取自 e-stage2/opencode-confirm-page.txt 的真实对话区；末行模拟正文截断。
+        let screen = lines(&[
+            "  ┃",
+            "  ┃  Use the question tool now with exactly one question and multiSelect enabled so several options can be toggled.",
+            "  ┃  header E-A1 multi. question Which modules should the probe build include E-A1. options exactly four alpha bravo",
+            "  ┃  charlie delta. Just ask and wait for my answers.",
+            "  ┃",
+            "     + Thought: 601ms              h",
+            "     →Asked 1 question            h",
+            "  Plan  investigate the issue before making changes",
+        ]);
+        assert_eq!(parse_mode_from_screen("opencode", &screen), None);
+    }
+
+    #[test]
+    fn opencode_body_ending_with_plan_and_path_is_unknown() {
+        let screen = lines(&["Assistant: inspect the code", "  Plan  see src/main.rs"]);
+        assert_eq!(parse_mode_from_screen("opencode", &screen), None);
+    }
+
+    #[test]
+    fn opencode_body_with_middle_dot_is_unknown() {
+        for body in [
+            "  Plan  investigate · then implement",
+            "  Build  compile · then verify",
+            "  Default  explain · then continue",
+        ] {
+            assert_eq!(
+                parse_mode_from_screen("opencode", &lines(&[body])),
+                None,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_footer_after_prompt_reports_mode() {
+        let screen = lines(&[
+            "Assistant: review the plan",
+            "────────────────────────",
+            ">",
+            "  Plan   DeepSeek V4.1 Flash Ollama Cloud   high",
+            "",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            Some(MamMode::Plan)
+        );
+    }
+
+    #[test]
+    fn opencode_footer_mode_slot_is_not_overridden_by_model_name() {
+        let screen = lines(&[
+            "Assistant: review the plan",
+            "────────────────────────",
+            ">",
+            "  Build   Plan Model ·high",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            Some(MamMode::Default)
         );
     }
 
@@ -6033,6 +6209,71 @@ mod tests {
         );
     }
 
+    /// **方向键后高亮反向移动（该 `↓` 却向上走）→ 立即中止，不再发送任何键（尤其 Enter）**。
+    ///
+    /// 有符号位移的隔离回归：旧判据只查 `moved != 1 && moved != -1`，反向移动
+    /// （`↓` 却位移 -1）能通过复核，闭环会**继续**按目标方向发键，直到高亮碰巧走到
+    /// 目标行再回车——把「按键未朝预期方向移动」这一屏序异常掩盖成一次成功切换。
+    /// 新判据要求 `moved == expected`（`↓` 必须 +1），反向当场中止。
+    ///
+    /// 脚本特意让**继续走**能在后续屏幕里逐步走到目标：若回归成「只校验位移绝对值」，
+    /// 本测试会先拿到 `Ok` 且末尾带 `enter`（而非仅多按几个方向键），从而同时守住
+    /// 「零续发」与「零盲提交」。
+    #[test]
+    fn closed_loop_aborts_when_down_moves_highlight_up() {
+        // 目标 = 第 3 项 Approve for me（高亮在第 2 项 → 应发 `down`）
+        let s1 = codex_menu_with_highlight(2); // Ask for approval
+        let s2 = codex_menu_with_highlight(1); // `↓` 后反而向上到 Read Only（反向 -1）
+        let s3 = codex_menu_with_highlight(2); // 若继续：回到 Ask for approval（+1）
+        let s4 = codex_menu_with_highlight(3); // 若继续：走到目标 Approve for me（+1）
+        let (r, sent) = run_scripted_nav(&s1, "codex", MamMode::AcceptEdits, &[&s2, &s3, &s4]);
+        let err = r.as_ref().unwrap_err();
+        assert!(
+            err.contains("位移了 -1 行") && err.contains("应为 1 行"),
+            "反向位移必须点名实测值与应有方向：{err}"
+        );
+        assert_eq!(
+            sent,
+            vec!["down"],
+            "只发了触发复核的那一个 ↓；检出反向移动后不得再发任何键"
+        );
+        assert!(
+            !sent.contains(&"enter".to_string()),
+            "**绝不盲提交**：反向移动后不得发回车（实际发出：{sent:?}）"
+        );
+    }
+
+    /// **方向键后高亮反向移动（该 `↑` 却向下走）→ 立即中止，不再发送任何键（尤其 Enter）**。
+    ///
+    /// 与 [`closed_loop_aborts_when_down_moves_highlight_up`] 互为镜像：`↑` 的合法位移是
+    /// -1，`+1`（向下）同样是反向。两个方向都钉住，防止有符号判据只落实了一半。
+    /// 脚本同样让「继续走」能到达目标（Full Access 之前逐项上移），回归时会以带 `enter`
+    /// 的 `Ok` 暴露。
+    #[test]
+    fn closed_loop_aborts_when_up_moves_highlight_down() {
+        // 目标 = 第 1 项 Read Only（高亮在第 3 项 → 应发 `up`）
+        let s1 = codex_menu_with_highlight(3); // Approve for me
+        let s2 = codex_menu_with_highlight(4); // `↑` 后反而向下到 Full Access（反向 +1）
+        let s3 = codex_menu_with_highlight(3); // 若继续：回到 Approve for me（-1）
+        let s4 = codex_menu_with_highlight(2); // 若继续：Ask for approval（-1）
+        let s5 = codex_menu_with_highlight(1); // 若继续：走到目标 Read Only（-1）
+        let (r, sent) = run_scripted_nav(&s1, "codex", MamMode::ReadOnly, &[&s2, &s3, &s4, &s5]);
+        let err = r.as_ref().unwrap_err();
+        assert!(
+            err.contains("位移了 1 行") && err.contains("应为 -1 行"),
+            "反向位移必须点名实测值与应有方向：{err}"
+        );
+        assert_eq!(
+            sent,
+            vec!["up"],
+            "只发了触发复核的那一个 ↑；检出反向移动后不得再发任何键"
+        );
+        assert!(
+            !sent.contains(&"enter".to_string()),
+            "**绝不盲提交**：反向移动后不得发回车（实际发出：{sent:?}）"
+        );
+    }
+
     /// **高亮不动 → 中止**（「终端可能未响应」）：脚本让 `↓` 后屏不变。
     #[test]
     fn closed_loop_aborts_when_highlight_does_not_move() {
@@ -6072,7 +6313,7 @@ mod tests {
     /// （用一份人为的、目标档标签出现在屏上但高亮永远走不到它的行表：目标在第 4 项，
     /// 脚本循环 1→2→3→2→3…）。
     #[test]
-    fn closed_loop_aborts_over_iteration_limit() {
+    fn closed_loop_aborts_on_oscillating_screen_without_enter() {
         // 一屏只有三档（Read Only / Ask for approval / Approve for me）+ 目标 Full Access
         // **不在**任何行上 → `snapshot` 的「目标行不在表里」会先中止。
         // 为覆盖「上限」这条路径，改用「目标在表里但高亮永远在它下面来回」：
@@ -6093,9 +6334,8 @@ mod tests {
         assert!(r.is_err(), "{r:?}");
         assert!(sent.is_empty(), "零按键：{sent:?}");
 
-        // 上限路径：目标 = Full Access（第 4 项），脚本让高亮只在 1↔2 之间挪（始终
-        // 朝目标方向下走一步后又「回退」——实际是模拟「屏上行序与我们表不一致到
-        // 每步都位移 -1/+1 交替」）。构造：s1 高亮 1 → ↓ 后 s2 高亮 2 → ↓ 后 s3 高亮 1 …
+        // 振荡屏（方向与发出的键不符）：有符号位移校验会在第一次反向时中止，
+        // 这是比「迭代上限」更早、更强的安全边界；上限仍保留为防御性兜底。
         let s1b = codex_menu_with_highlight(1);
         let s2b = codex_menu_with_highlight(2);
         let s3b = codex_menu_with_highlight(1);
@@ -6108,8 +6348,8 @@ mod tests {
         let (r2, sent2) = run_scripted_nav(&s1b, "codex", MamMode::Bypass, &script);
         let err = r2.as_ref().unwrap_err();
         assert!(
-            err.contains("超过上限"),
-            "1↔2 振荡永远到不了第 4 项 → 上限中止（菜单 4 项 ⇒ 上限 6）：{err}"
+            err.contains("位移了 -1 行") && err.contains("应为 1 行"),
+            "向下键后高亮反向移动 → 立即中止（不得继续盲推）：{err}"
         );
         assert!(
             sent2.len() <= 7,
@@ -7011,6 +7251,151 @@ mod tests {
         (outcome, sent.into_inner(), opens.get(), waits.get())
     }
 
+    // macOS 的读屏脚本按 read 次序推进，开菜单与发键只记录，不访问真实终端。
+    #[cfg(target_os = "macos")]
+    fn macos_policy_script(
+        screens: Vec<Vec<String>>,
+        target: MamMode,
+        digit: &str,
+        confirmation: Option<Vec<DialogOption>>,
+    ) -> (Result<MenuStagesOutcome, String>, Vec<String>, usize) {
+        use std::cell::{Cell, RefCell};
+        let next = Cell::new(0usize);
+        let sent = RefCell::new(Vec::new());
+        let opens = Cell::new(0usize);
+        let result = run_codex_permission_stages_with_policy(
+            target,
+            || {
+                opens.set(opens.get() + 1);
+                Ok(())
+            },
+            || Ok(digit.to_string()),
+            || Ok(confirmation.clone()),
+            || Ok(None),
+            || {},
+            &mut Closures {
+                read: || {
+                    let i = next.get();
+                    next.set(i + 1);
+                    screens.get(i).cloned()
+                },
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+            false,
+            true,
+        );
+        (result, sent.into_inner(), opens.get())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preflight_rejects_draft_and_residual_menu_without_keys() {
+        let draft = lines(&["› unfinished draft"]);
+        let menu = e_stage2_screen("codex-perm-menu-4tier.txt");
+        for screen in [draft, menu] {
+            let (result, sent, opens) =
+                macos_policy_script(vec![screen], MamMode::ReadOnly, "1", None);
+            assert!(result.is_err());
+            assert!(sent.is_empty());
+            assert_eq!(opens, 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preflight_rejects_changed_input_or_interaction_before_opening_menu() {
+        let approval = lines(&[
+            "Would you like to run the following command?",
+            "› 1. Yes",
+            "  2. No",
+        ]);
+        let question = lines(&["Which option do you prefer?", "› 1. First", "  2. Second"]);
+        let draft = lines(&["› changed draft"]);
+        for changed in [approval, question, draft] {
+            let (result, sent, opens) =
+                macos_policy_script(vec![clean_idle(), changed], MamMode::ReadOnly, "1", None);
+            assert!(result.is_err());
+            assert!(sent.is_empty());
+            assert_eq!(opens, 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_changed_menu_number_never_sends_stale_digit() {
+        let menu = e_stage2_screen("codex-perm-menu-4tier.txt");
+        let (result, sent, opens) = macos_policy_script(
+            vec![clean_idle(), clean_idle(), menu],
+            MamMode::ReadOnly,
+            "2",
+            None,
+        );
+        assert!(result.is_err());
+        assert!(sent.is_empty());
+        assert_eq!(opens, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_historical_confirmation_followed_by_composer_never_sends_yes() {
+        let confirm = e_stage2_screen("codex-full-access-confirm.txt");
+        let cluster = match confirm_box_probe(&confirm, "codex", FULL_ACCESS_AFFIRMATIVE_KEYWORD) {
+            PollStep::Ready((options, _)) => options,
+            _ => panic!("确认框夹具必须可解析"),
+        };
+        let mut historical = confirm;
+        historical.extend(clean_idle());
+        let (result, sent, opens) = macos_policy_script(
+            vec![
+                clean_idle(),
+                clean_idle(),
+                e_stage2_screen("codex-perm-menu-4tier.txt"),
+                historical,
+            ],
+            MamMode::Bypass,
+            "4",
+            Some(cluster),
+        );
+        assert!(result.is_err());
+        assert_eq!(sent, vec!["4"]);
+        assert_eq!(opens, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preflight_rejects_each_residual_screen_without_keys_or_menu_open() {
+        let menu = e_stage2_screen("codex-perm-menu-4tier.txt");
+        let confirm = e_stage2_screen("codex-full-access-confirm.txt");
+        let overlay = lines(&["  Confirm chunk?", "› 1. Yes", "  2. No"]);
+        let mut menu_with_composer = menu.clone();
+        menu_with_composer.push("› Ask Codex to do anything".to_string());
+        let mut draft = e_stage2_screen("codex-input-residue.txt");
+        let pos = draft
+            .iter()
+            .position(|line| line.contains("Ask Codex to do anything"))
+            .expect("夹具含占位 composer 行");
+        draft[pos] = "❯ /permissions/permissions".to_string();
+
+        for (name, screen) in [
+            ("未知交互", overlay),
+            ("残留菜单", menu),
+            ("残留确认框", confirm),
+            ("菜单与 composer 同屏", menu_with_composer),
+            ("输入行草稿", draft),
+        ] {
+            let (result, sent, opens, _) =
+                run_codex_stage_script(vec![screen, clean_idle()], MamMode::ReadOnly);
+            let err = result.expect_err(name);
+            assert!(err.contains("INJECT_MANUAL_CHECK"), "{name}: {err}");
+            assert!(sent.is_empty(), "{name}: 不得发键：{sent:?}");
+            assert_eq!(opens, 0, "{name}: 不得打开菜单");
+        }
+    }
+
     /// **场景①：1/2/3 档 —— 残留检查（无）→ 开菜单 → 数字直达 → 回执 → verified**
     ///
     /// 脚本（时间序）：① 干净屏（无残留菜单）→ ② 开菜单后菜单画出（目标=只读，
@@ -7137,6 +7522,7 @@ mod tests {
     /// **场景④：残留菜单防护**——首屏已有上次遗留的菜单（标题锚在屏）→ 先 `esc`
     /// 关闭再开菜单。2026-09-23 事故根因：残留菜单吞字符、回车误确认当前项
     /// （用户实测现场 `Permissions updated to Ask for approval` + 输入行堆积）。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn stage_flow_digit_clears_residual_menu_first() {
         let residual = e_stage2_screen("codex-perm-menu-4tier.txt"); // 遗留菜单在屏
@@ -7640,6 +8026,7 @@ mod tests {
 
     /// **段 0.5：输入行残留清理全链**——composer 有残留 → backspace×N → 屏读验证
     /// 纯净 → 才开菜单（通用准则「斜杠命令注入前输入行必须纯净」）。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn stage_flow_digit_clears_composer_residue() {
         let mut dirty = e_stage2_screen("codex-input-residue.txt");
@@ -7765,6 +8152,7 @@ mod tests {
 
     /// **段 0.5：清不净 → 如实中止**（backspace 后屏上仍是残留 = 删除键未生效/
     /// 有异常——不盲发斜杠命令，零 /permissions 投递）。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn stage_flow_digit_unclearable_composer_aborts() {
         let mut dirty = e_stage2_screen("codex-input-residue.txt");
@@ -8190,6 +8578,7 @@ mod tests {
     /// **确认框残留的清场（2026-09-23 二轮修复）**：屏上开着 `Enable full access?`
     /// （上一轮 Full Access 切换留下的确认框）→ esc 清场 → 等锚消失 → 才开菜单。
     /// 用户实测事故：确认框在场时判据漏判 → `/permissions` 被吞、enter 误确认。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn stage_flow_digit_clears_residual_confirm_box() {
         let residual = e_stage2_screen("codex-full-access-confirm.txt"); // 确认框在屏
@@ -8217,6 +8606,7 @@ mod tests {
     /// composer 行都被替换）→ 窗尽报「待处理交互」；段 0·续 的锚判据保留为纵深
     /// 防御，其自有失败文案由
     /// [`preflight_ledger_overlay_surviving_esc_aborts_with_anchor_message`] 锁定。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn stage_flow_digit_residue_wont_clear_aborts() {
         let residual = e_stage2_screen("codex-perm-menu-4tier.txt");
@@ -8234,6 +8624,7 @@ mod tests {
     /// **同屏**（真实屏两者互斥——overlay 在场时 composer 行被替换；此形态只在 TUI
     /// 渲染错序的间隙出现）→ G1 放行（composer 在场）、段 0·续 接管：esc 后锚
     /// 消不了 → 「仍未消失」如实中止。这条锁住「G1 先行不弱化残留清场守卫」。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn preflight_ledger_overlay_surviving_esc_aborts_with_anchor_message() {
         use std::cell::RefCell;
@@ -8344,6 +8735,7 @@ mod tests {
     /// **G1 × 未知 overlay：esc + 条件等待 composer 回归**——非审批框的 overlay
     /// （如 codex 问题框）在屏 → esc 一发、composer 回归后放行；esc 赶不走（单屏
     /// 脚本）→ 「待处理交互」如实中止（仍只发过那一发 esc）。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn preflight_escapes_unknown_overlay_then_waits_for_composer() {
         use std::cell::Cell;
@@ -8411,6 +8803,106 @@ mod tests {
             sent.iter()
                 .all(|k| k != "1" && k != "2" && k != "3" && k != "4"),
             "数字键零投递（菜单从未出现）：{sent:?}"
+        );
+    }
+
+    #[test]
+    fn menu_open_aborts_without_sending_when_initial_screen_is_unavailable() {
+        use std::cell::{Cell, RefCell};
+
+        let opened = Cell::new(false);
+        let sent: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let result = run_codex_menu_open(
+            || {
+                opened.set(true);
+                Ok(())
+            },
+            || Ok(None),
+            || {},
+            &mut Closures {
+                read: || None,
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+        );
+
+        assert!(result.is_err(), "首屏不可读时必须失败");
+        assert!(!opened.get(), "首屏不可读时不得调用开菜单闭包");
+        assert!(sent.borrow().is_empty(), "首屏不可读时不得发键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_codex_menu_open_rejects_draft_without_sending_keys() {
+        use std::cell::{Cell, RefCell};
+
+        let draft = lines(&[
+            "› unfinished draft",
+            "  glm-5.3-flash medium · ~\\proj-codex",
+        ]);
+        let opened = Cell::new(false);
+        let sent: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let result = run_codex_menu_open(
+            || {
+                opened.set(true);
+                Ok(())
+            },
+            || Ok(None),
+            || {},
+            &mut Closures {
+                read: || Some(draft.clone()),
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+        );
+
+        assert!(result.is_err(), "输入行有草稿时必须拒绝开菜单");
+        assert!(!opened.get(), "输入行有草稿时不得调用开菜单闭包");
+        assert!(
+            sent.borrow().is_empty(),
+            "输入行有草稿时不得发送任何键：{:?}",
+            sent.borrow()
+        );
+    }
+
+    /// 外层 API 已通过检查后，编排首屏仍可能出现新的问答交互。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_codex_menu_open_rejects_question_without_sending_keys() {
+        use std::cell::{Cell, RefCell};
+
+        let screen = crate::inject::question::live_fixtures::codex_s1_q1();
+        let opened = Cell::new(false);
+        let sent: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let result = run_codex_menu_open(
+            || {
+                opened.set(true);
+                Ok(())
+            },
+            || Ok(None),
+            || {},
+            &mut Closures {
+                read: || Some(screen.clone()),
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+        );
+
+        assert!(result.is_err(), "问答在场时必须中止");
+        assert!(!opened.get(), "问答在场时不得开菜单");
+        assert!(
+            sent.borrow().is_empty(),
+            "问答在场时不得发送任何键：{:?}",
+            sent.borrow()
         );
     }
 
@@ -8603,6 +9095,78 @@ mod tests {
         assert_eq!(sent, vec!["down", "down", "enter"]);
         assert_eq!(out.receipt_seen, Some(true));
     }
+    /// 方向键后的首拍仍是旧高亮，第二拍才重绘到目标；等待期间不得重发方向键。
+    #[test]
+    fn kimi_navigation_waits_for_delayed_highlight_before_confirming() {
+        use std::cell::{Cell, RefCell};
+
+        let old = kimi_menu_highlight(1);
+        let target = kimi_menu_highlight(2);
+        let reads = Cell::new(0usize);
+        let sent = RefCell::new(Vec::new());
+        let plan = MenuNavPlan::PermissionTier {
+            tool: "kimi",
+            target: MamMode::AcceptEdits,
+        };
+        let result = navigate_until_highlighted(
+            &mut Closures {
+                read: || {
+                    let n = reads.get();
+                    assert!(n < 10, "读屏必须有界");
+                    reads.set(n + 1);
+                    Some(if n < 2 { old.clone() } else { target.clone() })
+                },
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+            &plan,
+        );
+
+        assert_eq!(result.expect("慢重绘后应到达目标"), vec!["down", "enter"]);
+        assert_eq!(*sent.borrow(), vec!["down", "enter"]);
+        assert_eq!(reads.get(), 3, "必须读到第二拍目标高亮后才确认");
+    }
+
+    /// 高亮始终不动时必须有界失败，且不能重复方向键或盲发回车。
+    #[test]
+    fn kimi_navigation_stale_highlight_fails_without_confirming() {
+        use std::cell::{Cell, RefCell};
+
+        let old = kimi_menu_highlight(1);
+        let reads = Cell::new(0usize);
+        let max_reads = 1 + crate::inject::timing::poll_rounds(
+            crate::inject::timing::MODE_SWITCH_VERIFY_POLL_TOTAL_MS,
+        ) as usize;
+        let sent = RefCell::new(Vec::new());
+        let plan = MenuNavPlan::PermissionTier {
+            tool: "kimi",
+            target: MamMode::AcceptEdits,
+        };
+        let result = navigate_until_highlighted(
+            &mut Closures {
+                read: || {
+                    let n = reads.get();
+                    assert!(n < max_reads, "高亮不动时读屏不得超过首拍和轮询窗");
+                    reads.set(n + 1);
+                    Some(old.clone())
+                },
+                send: |key: &str| {
+                    sent.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                settle: || {},
+            },
+            &plan,
+        );
+
+        assert!(result.is_err(), "轮询窗尽且高亮未到目标时必须失败");
+        assert_eq!(*sent.borrow(), vec!["down"], "失败时不得重发方向键或确认");
+        assert_eq!(reads.get(), max_reads, "必须读完首拍和完整轮询窗");
+    }
+
     /// kimi 菜单的高亮**人为摆到第 n 档**（同 [`codex_menu_with_highlight`]；只用于
     /// 导航逻辑测试，不是真机原文的逐字复制）。
     fn kimi_menu_highlight(hl: usize) -> Vec<String> {

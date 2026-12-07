@@ -3474,6 +3474,8 @@ struct ApproveScanHit {
     /// T5：本次选项是否来自**对话框屏读**（true → options 的 id 形如 `dialog:<n>`，
     /// 提交时注入数字键 n；false → 映射表二元项，走既有 approve/reject 键）
     dialog: bool,
+    /// 屏面身份用于将点击绑定到 GET 时展示的审批上下文。
+    dialog_token: Option<String>,
     /// T8：审批点关联的计划内容（None = 无计划消息在场 → 前端只渲染选项）
     plan_body: Option<ApprovePlanBody>,
     /// R1-3：**降级警示**——命中审批但未读到对话框选项（终端可能正显示多选对话框，
@@ -3541,6 +3543,11 @@ fn plan_dialog_family(tool: &str) -> bool {
 /// 回归（F3-3），不改其形态。
 fn approve_plan_family(tool: &str) -> bool {
     matches!(tool, "claude" | "codex")
+}
+
+#[cfg(target_os = "macos")]
+fn approval_plan_binding_family(tool: &str) -> bool {
+    matches!(tool, "claude" | "codex" | "kimi")
 }
 
 /// 丁T2：**计划待确认预期态**判定（纯函数，从消息尾部派生，**无新存储**）。
@@ -3709,6 +3716,18 @@ fn macos_input_prompt(line: &str) -> bool {
 
 #[cfg(any(test, target_os = "macos"))]
 fn macos_has_active_approval(lines: &[String]) -> bool {
+    if macos_kimi_empty_composer(lines) {
+        let footer = lines
+            .iter()
+            .rposition(|line| line.to_lowercase().contains("thinking"));
+        let last_approval = lines.iter().rposition(|line| {
+            macos_approval_confirmation(line)
+                || (line.contains('↵') && line.to_lowercase().contains("confirm"))
+        });
+        if footer.is_some_and(|footer| last_approval.is_none_or(|last| last < footer)) {
+            return false;
+        }
+    }
     let after_prompt = lines
         .iter()
         .rposition(|line| macos_input_prompt(line))
@@ -3733,6 +3752,41 @@ fn macos_approval_dialog_options(
         .rposition(|line| macos_input_prompt(line))
         .map_or(0, |i| i + 1);
     let active = &lines[after_prompt..];
+    // Kimi 2.9：命令说明位于选项前，菜单以横线和确认提示限定活动区。
+    if let Some(confirmation) = active.iter().rposition(|line| {
+        let text = line.to_lowercase();
+        text.contains('↵') && text.contains("confirm") && text.contains("select")
+    }) {
+        let divider = |line: &String| {
+            let text = line.trim();
+            text.chars().filter(|c| *c == '─').count() >= 4
+                && text.chars().all(|c| matches!(c, '─' | ' '))
+        };
+        let top = active[..confirmation].iter().rposition(divider)?;
+        let bottom = active[confirmation + 1..].iter().position(divider)? + confirmation + 1;
+        if active[bottom + 1..].iter().any(|line| {
+            let text = line.trim().to_lowercase();
+            !text.is_empty() && !text.starts_with("context:") && !text.contains("thinking")
+        }) {
+            return None;
+        }
+        let menu = &active[top + 1..confirmation];
+        if !menu
+            .iter()
+            .any(|line| line.to_lowercase().contains("run this command?"))
+        {
+            return None;
+        }
+        let first = menu
+            .iter()
+            .position(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+        let last = menu
+            .iter()
+            .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?;
+        let options = crate::inject::dialog::parse_dialog_options(&menu[first..=last])?;
+        return (options.iter().filter(|option| option.highlighted).count() == 1)
+            .then_some(options);
+    }
     let confirmation = active
         .iter()
         .rposition(|line| macos_approval_confirmation(line))?;
@@ -3769,6 +3823,94 @@ fn macos_approval_dialog_options(
     (options.iter().filter(|option| option.highlighted).count() == 1).then_some(options)
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn macos_kimi_empty_composer(lines: &[String]) -> bool {
+    let Some(footer) = lines
+        .iter()
+        .rposition(|line| line.to_lowercase().contains("thinking"))
+    else {
+        return false;
+    };
+    if lines[footer + 1..].iter().any(|line| {
+        let text = line.trim().to_lowercase();
+        !text.is_empty() && !text.starts_with("context:")
+    }) {
+        return false;
+    }
+    let Some(bottom) = lines[..footer]
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+    else {
+        return false;
+    };
+    let edge = lines[bottom].trim();
+    if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+        return false;
+    }
+    let Some(top) = lines[..bottom].iter().rposition(|line| {
+        let edge = line.trim();
+        edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+    }) else {
+        return false;
+    };
+    let interior = &lines[top + 1..bottom];
+    interior.len() == 1
+        && interior[0]
+            .trim()
+            .strip_prefix('│')
+            .and_then(|line| line.strip_suffix('│'))
+            .is_some_and(|line| line.trim() == ">")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mode_screen_safe(tool: &str, lines: &[String]) -> bool {
+    let input_proven = if tool == "kimi" {
+        macos_kimi_empty_composer(lines)
+    } else if tool == "codex" {
+        crate::inject::mode::codex_composer_present(lines)
+            && crate::inject::mode::composer_residue(lines).is_none()
+            && !crate::inject::mode::residual_overlay_present(lines)
+    } else if tool == "opencode" {
+        let footer = lines.iter().rposition(|line| !line.trim().is_empty());
+        footer.is_some_and(|footer| {
+            let bottom = lines[..footer]
+                .iter()
+                .rposition(|line| !line.trim().is_empty());
+            bottom.is_some_and(|bottom| {
+                let edge = lines[bottom].trim();
+                if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+                    return false;
+                }
+                let top = lines[..bottom].iter().rposition(|line| {
+                    let edge = line.trim();
+                    edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+                });
+                top.is_some_and(|top| {
+                    let interior = &lines[top + 1..bottom];
+                    !interior.is_empty()
+                        && interior.iter().all(|line| {
+                            line.trim()
+                                .strip_prefix('│')
+                                .and_then(|line| line.strip_suffix('│'))
+                                .is_some_and(|line| line.trim().is_empty())
+                        })
+                })
+            })
+        }) && crate::inject::mode::parse_mode_from_screen(tool, lines).is_some()
+    } else {
+        crate::inject::mode::parse_mode_from_screen(tool, lines).is_some()
+            && lines
+                .iter()
+                .any(|line| matches!(line.trim(), ">" | "❯" | "›"))
+    };
+    input_proven
+        && !macos_has_active_approval(lines)
+        && !crate::inject::mode::screen_has_active_question(tool, lines)
+        && crate::inject::mode::locate_menu_items(lines, crate::inject::mode::menu_labels(tool))
+            .is_none()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_dialog_options(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
@@ -3793,6 +3935,7 @@ fn read_dialog_options(
 /// **仅 claude 数字路径消费**（渲染等待对数字档是正确性前提）；导航档不需要（不依赖
 /// 渲染时序），且端点对已知失败形态不该白等一窗——故不替换 [`read_dialog_options`]
 /// 的其他调用点。
+#[cfg(not(target_os = "macos"))]
 fn read_dialog_options_render_wait(
     st: &Arc<RemoteState>,
     session: &crate::session::Session,
@@ -3806,6 +3949,7 @@ fn read_dialog_options_render_wait(
 /// 渲染等待的**可注入内核**（评审修复抽出：`rounds` 参数化——门禁内小窗可测，
 /// 不用真等 1.5s）。`probe` 返回首个 `Some` 即命中（D20(a) 命中即停）；窗尽仍
 /// `None` → `None`（调用方照旧降级/拒绝——**不注入**，数字档的「未渲染不注入」面）。
+#[cfg(any(test, not(target_os = "macos")))]
 fn read_dialog_options_render_wait_with(
     mut probe: impl FnMut() -> Option<Vec<crate::inject::dialog::DialogOption>>,
     rounds: u32,
@@ -3995,6 +4139,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
             tool,
             reason: Some(crate::inject::approve::PROBE_PENDING_REASON.to_string()),
             dialog: false,
+            dialog_token: None,
             plan_body: None,
             // 严格档是「未取证不出键」，与「降级警示」不同轴——此处不给降级文案
             degraded_hint: None,
@@ -4044,11 +4189,27 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
     // ② 屏读成功但解析不出连续编号簇（<2 项或 >9 项）→ 同上回落；
     // ③ 解析成功且选项数 ≥ 2 → 下发对话框选项（**覆盖**映射表二元项——真实选项
     //    文本比「允许/拒绝」二元更准，这正是本任务的修复目标）。
-    let dialog_options = if hit {
-        read_dialog_options(st, &session)
+    #[cfg(target_os = "macos")]
+    let (dialog_options, dialog_identity) = if hit {
+        (st.screen_probe)(&session.id, session.pid)
+            .and_then(|lines| {
+                let options = macos_approval_dialog_options(&lines)?;
+                let identity = macos_approval_identity(&lines)?;
+                Some((Some(options), Some(identity)))
+            })
+            .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
+    #[cfg(not(target_os = "macos"))]
+    let (dialog_options, dialog_identity) = (
+        if hit {
+            read_dialog_options(st, &session)
+        } else {
+            None
+        },
+        None::<Vec<String>>,
+    );
     // ===== 丁T2：kimi 的「无键位可发」防线（R1-1 安全裁决）=====
     //
     // kimi 的映射表 options 恒空（见 DEFAULT_MAPPINGS_JSON 注释：R1-1 实机证伪数字
@@ -4076,6 +4237,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
             tool,
             reason: Some(KIMI_NO_DIALOG_REASON.to_string()),
             dialog: false,
+            dialog_token: None,
             plan_body: None,
             degraded_hint: None,
             // 无预期态的降级路径（上面条件已排除 plan_pending）
@@ -4159,9 +4321,59 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
     //
     // 丁T2 复评 F3-3：`approve_plan_family` 同时是**读页条件**的一半（见上方
     // `needs_plan_body`）——claude 因此重新拿到页（T8 聚合回归修复）。
-    let plan_body = if hit && approve_plan_family(&tool) {
-        tail_page.as_ref().and_then(|p| plan_from_page(&p.messages))
+    #[cfg(target_os = "macos")]
+    let screen_plan = dialog_identity
+        .as_ref()
+        .is_some_and(|identity| approval_identity_is_plan(identity));
+    #[cfg(not(target_os = "macos"))]
+    let screen_plan = false;
+    // 屏读命中计划框 ⇒ 计划审批；**没有读到任何对话框**时，消息尾部的计划预期态
+    // 仍应下发正文（前端「计划待确认」形态需要正文）；读到非计划对话框时不得
+    // 把消息尾的历史计划挂到该审批上。
+    #[cfg(target_os = "macos")]
+    let active_plan = feedback_number.is_some()
+        || screen_plan
+        || (dialog_identity.is_none() && plan_pending_effective);
+    #[cfg(not(target_os = "macos"))]
+    let active_plan = feedback_number.is_some() || plan_pending_effective || screen_plan;
+    let plan_body = if hit && approve_plan_family(&tool) && active_plan {
+        tail_page.as_ref().and_then(|p| {
+            plan_pending_tail_index(&p.messages).and_then(|_| plan_from_page(&p.messages))
+        })
     } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let binding_plan = if active_plan && approval_plan_binding_family(&tool) {
+        tail_page.as_ref().and_then(|page| {
+            let home = (st.home_source)();
+            resolve_plan_binding(
+                &tool,
+                &session.project_path,
+                home.as_deref(),
+                dialog_identity.as_deref()?,
+                &page.messages,
+            )
+        })
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let dialog_token = dialog_identity.as_ref().and_then(|identity| {
+        if active_plan && approval_plan_binding_family(&tool) && binding_plan.is_none() {
+            return None;
+        }
+        approval_identity_token(
+            &session.id,
+            session.pid,
+            identity,
+            binding_plan.as_ref(),
+            st.injector.requires_bound_target(),
+        )
+    });
+    #[cfg(not(target_os = "macos"))]
+    let dialog_token: Option<String> = {
+        let _ = dialog_identity;
         None
     };
     Some(ApproveScanHit {
@@ -4171,6 +4383,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
         tool,
         reason: None,
         dialog,
+        dialog_token,
         plan_body,
         degraded_hint: if degraded {
             Some(DEGRADED_DIALOG_HINT.to_string())
@@ -4236,6 +4449,125 @@ fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<App
     })
 }
 
+/// 计划审批绑定：屏面显式引用的计划文件（`ctrl+g` 行）为盘上文件的唯一权威，
+/// 消息侧路径必须与屏面规范化后严格一致；无屏面引用时绑定消息侧最近计划文件
+/// 与原生事件身份。任一环无法证明 → `None`（只读展示，不签发写令牌）。
+#[cfg(target_os = "macos")]
+struct PlanApprovalBinding {
+    body: ApprovePlanBody,
+    file_path: Option<String>,
+    file_hash: Option<[u8; 32]>,
+    /// 原生事件身份（tool-call id / request id / 时间戳兜底）——同文不同事件必须
+    /// 得到不同令牌。
+    event_key: String,
+}
+
+/// 屏面 `ctrl+g ... · <path>` 行 → 计划路径。`Ok(None)` = 屏面无该行；
+/// `Err(())` = 多行/无分隔符/空路径/截断省略号 → 歧义，调用方保守只读。
+#[cfg(target_os = "macos")]
+fn screen_ctrl_g_path(identity: &[String]) -> Result<Option<String>, ()> {
+    let mut found: Option<String> = None;
+    for line in identity {
+        let text = line.trim();
+        let Some(rest) = text.strip_prefix("ctrl+g") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(());
+        }
+        let path = rest
+            .split(['·', '•'])
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_default();
+        if path.is_empty() || path.contains('…') || path.contains("...") {
+            return Err(());
+        }
+        found = Some(path.to_string());
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_plan_binding(
+    tool: &str,
+    cwd: &str,
+    home: Option<&str>,
+    identity: &[String],
+    msgs: &[crate::remote::content::SessionMessage],
+) -> Option<PlanApprovalBinding> {
+    let last = msgs
+        .iter()
+        .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
+    let body_index = if msgs[last].kind == "plan-file" && last > 0 && msgs[last - 1].kind == "plan"
+    {
+        last - 1
+    } else {
+        last
+    };
+    let body = plan_from_page(msgs)?;
+    let event_key = msgs[body_index]
+        .event_id
+        .clone()
+        .or_else(|| msgs[body_index].ts.map(|ts| format!("ts:{ts}")))?;
+    let message_file = msgs
+        .iter()
+        .rposition(|m| m.kind == "plan-file")
+        .map(|index| msgs[index].content.clone());
+    match screen_ctrl_g_path(identity) {
+        Err(()) => None,
+        Ok(Some(screen_path)) => {
+            let screen_resolved =
+                crate::remote::files::resolve_plan_file_path(tool, cwd, &screen_path, home).ok()?;
+            // 屏面明确指向一个文件：消息侧必须拿出同一路径，不能只凭屏面文案放行。
+            let message_path = message_file.as_deref()?;
+            let message_resolved =
+                crate::remote::files::resolve_plan_file_path(tool, cwd, message_path, home).ok()?;
+            if screen_resolved != message_resolved {
+                return None;
+            }
+            let file_hash =
+                crate::remote::files::hash_plan_file_bounded(tool, cwd, &screen_path, home).ok()?;
+            Some(PlanApprovalBinding {
+                body,
+                file_path: Some(screen_path),
+                file_hash: Some(file_hash),
+                event_key,
+            })
+        }
+        Ok(None) => {
+            let (file_path, file_hash) = match message_file {
+                Some(path) => {
+                    let hash = crate::remote::files::hash_plan_file_bounded(tool, cwd, &path, home)
+                        .ok()?;
+                    (Some(path), Some(hash))
+                }
+                None => {
+                    if body.is_file {
+                        // 正文本身就是文件路径 → 必须能安全读到才签发。
+                        let hash = crate::remote::files::hash_plan_file_bounded(
+                            tool,
+                            cwd,
+                            &body.content,
+                            home,
+                        )
+                        .ok()?;
+                        (Some(body.content.clone()), Some(hash))
+                    } else {
+                        (None, None)
+                    }
+                }
+            };
+            Some(PlanApprovalBinding {
+                body,
+                file_path,
+                file_hash,
+                event_key,
+            })
+        }
+    }
+}
+
 /// GET /m/api/v1/session-approve-options?session_id=（M8 审批选项卡数据源）：
 /// 会话快照与映射解析在 spawn_blocking（扫描与 KV 读取均为同步阻塞调用）；
 /// currentVersion 的 CLI 探测（首调 spawn `<cli> --version`）带**双重超时保护**：
@@ -4254,17 +4586,52 @@ pub async fn session_approve_options(
         return bad_request();
     };
     let probe_st = st.clone();
-    let scan =
-        match tokio::task::spawn_blocking(move || approve_options_scan(&probe_st, &sid)).await {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("session-approve-options 会话扫描任务异常: {e}");
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "error": "internal" }),
-                );
-            }
+    let scan = match tokio::task::spawn_blocking(move || {
+        let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
+            return Err("busy");
         };
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        let mut hit = approve_options_scan(&probe_st, &sid);
+        #[cfg(target_os = "macos")]
+        {
+            let identity_key = format!("approval:{sid}");
+            if let Some(raw) = hit.as_ref().and_then(|value| value.dialog_token.as_deref()) {
+                let token = observe_menu_identity(
+                    &probe_st.capability_table,
+                    &identity_key,
+                    Some(("approval", raw)),
+                );
+                if let Some(value) = hit.as_mut() {
+                    value.dialog_token = token;
+                }
+            } else if let Some(session) = probe_st
+                .fresh_session_source()
+                .sessions
+                .into_iter()
+                .find(|session| session.id == sid)
+            {
+                if let Some(lines) = (probe_st.screen_probe)(&sid, session.pid) {
+                    observe_approval_screen(&probe_st, &session, &lines);
+                }
+            }
+        }
+        Ok(hit)
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => {
+            return json_no_store(StatusCode::CONFLICT, serde_json::json!({"error": "busy"}))
+        }
+        Err(e) => {
+            log::error!("session-approve-options 会话扫描任务异常: {e}");
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "internal" }),
+            );
+        }
+    };
     let (
         available,
         options,
@@ -4272,6 +4639,7 @@ pub async fn session_approve_options(
         tool,
         reason,
         dialog,
+        dialog_token,
         plan_body,
         degraded_hint,
         plan_pending,
@@ -4285,6 +4653,7 @@ pub async fn session_approve_options(
             Some(hit.tool),
             hit.reason,
             hit.dialog,
+            hit.dialog_token,
             hit.plan_body,
             hit.degraded_hint,
             hit.plan_pending,
@@ -4300,6 +4669,7 @@ pub async fn session_approve_options(
             None,
             None,
             false,
+            None,
             None,
             None,
             false,
@@ -4342,10 +4712,10 @@ pub async fn session_approve_options(
         StatusCode::OK,
         serde_json::json!({
             "available": available,
-            "writeSupported": !cfg!(target_os = "macos"),
+            "writeSupported": !cfg!(target_os = "macos") || (dialog && dialog_token.is_some()),
             "options": options
                 .iter()
-                .map(|(id, label)| serde_json::json!({ "id": id, "label": label, "selectable": !cfg!(target_os = "macos") }))
+                .map(|(id, label)| serde_json::json!({ "id": id, "label": label, "selectable": !cfg!(target_os = "macos") || (dialog && dialog_token.is_some()) }))
                 .collect::<Vec<_>>(),
             "verifiedWith": verified_with,
             "currentVersion": current_version,
@@ -4356,6 +4726,7 @@ pub async fn session_approve_options(
             // T5：选项来自对话框屏读（true → 前端渲染「对话框选项」风格 + 编号徽标；
             // id 形如 dialog:<n>，点按注入数字键 n）
             "dialog": dialog,
+            "dialogToken": dialog_token,
             // T8：审批点 plan 聚合（计划确认类审批卡主体聚合 plan 内容——happy 的
             // ExitPlanMode View 以 plan markdown 为卡片主体，用户不必再去消息流翻）
             // null = 无计划消息在场（前端只渲染选项，降级不阻塞审批）
@@ -4439,18 +4810,8 @@ pub struct SessionApproveReq {
     pub session_id: String,
     #[serde(default)]
     pub option_id: String,
-}
-
-/// R12：macOS 审批与模式写只读，问答与计划反馈不受此门影响。
-fn macos_interaction_read_only() -> Response {
-    json_no_store(
-        StatusCode::CONFLICT,
-        serde_json::json!({
-            "status": "held",
-            "error": "macos_interaction_read_only",
-            "reason": "macOS 暂不支持远程审批或切换模式，请在终端处理并人工核对"
-        }),
-    )
+    #[serde(default)]
+    pub dialog_token: Option<String>,
 }
 
 /// POST /m/api/v1/session-approve（M8 红卡一键应答）：
@@ -4506,6 +4867,303 @@ fn macos_interaction_read_only() -> Response {
 ///   channel=injector.name()，content=optionId（协议标识，stable 于展示文案定制）；
 ///   **止血门拒绝另落一行**：result=`refused:app_form_pending`（action 走同一函数、
 ///   content 仍为 optionId——与成功行同形，「开发中」状态对账本可查）。
+#[cfg(target_os = "macos")]
+fn approval_identity_is_plan(identity: &[String]) -> bool {
+    identity.iter().any(|line| {
+        let line = line.to_lowercase();
+        [
+            "claude has written up a plan",
+            "ready to build with this plan",
+            "implement this plan?",
+        ]
+        .iter()
+        .any(|anchor| line.contains(anchor))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn hash_screen_target(hasher: &mut Sha256, pid: u32) -> bool {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    if let Some(target) = ScreenReadTarget::current(pid) {
+        hasher.update([1]);
+        hasher.update(target.identity.tty.as_bytes());
+        hasher.update([0]);
+        hasher.update(target.identity.start.as_bytes());
+        match target.host {
+            MacTerminalHost::Tmux { pane_id } => {
+                hasher.update(b"tmux");
+                hasher.update(pane_id.as_bytes());
+            }
+            MacTerminalHost::ITerm2 { .. } => hasher.update(b"iterm"),
+            MacTerminalHost::TerminalApp { .. } => hasher.update(b"terminal"),
+        }
+        true
+    } else {
+        hasher.update([0]);
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn approval_identity_token(
+    session_id: &str,
+    pid: u32,
+    identity: &[String],
+    plan: Option<&PlanApprovalBinding>,
+    require_target: bool,
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tuvis-approval-v3\0");
+    hasher.update(session_id.as_bytes());
+    hasher.update(pid.to_be_bytes());
+    if !hash_screen_target(&mut hasher, pid) && require_target {
+        return None;
+    }
+    for line in identity {
+        hasher.update((line.len() as u64).to_be_bytes());
+        hasher.update(line.as_bytes());
+    }
+    if let Some(plan) = plan {
+        // 原生事件身份：同文不同事件不得复用令牌。
+        hasher.update([1]);
+        hasher.update((plan.event_key.len() as u64).to_be_bytes());
+        hasher.update(plan.event_key.as_bytes());
+        hasher.update([u8::from(plan.body.is_file)]);
+        hasher.update((plan.body.content.len() as u64).to_be_bytes());
+        hasher.update(plan.body.content.as_bytes());
+        if let Some(hash) = plan.file_hash {
+            hasher.update([1]);
+            hasher.update(hash);
+        } else {
+            hasher.update([0]);
+        }
+        if let Some(path) = plan.file_path.as_deref() {
+            hasher.update((path.len() as u64).to_be_bytes());
+            hasher.update(path.as_bytes());
+        }
+    } else {
+        hasher.update([0]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_approval_identity(lines: &[String]) -> Option<Vec<String>> {
+    let end = lines.iter().rposition(|line| {
+        macos_approval_confirmation(line)
+            || (line.contains('↵') && line.to_lowercase().contains("confirm"))
+    })?;
+    let title = lines[..end].iter().rposition(|line| {
+        macos_approval_title(line) || line.to_lowercase().contains("run this command?")
+    })?;
+    let start = lines[..title]
+        .iter()
+        .rposition(|line| {
+            let text = line.trim();
+            text.chars().filter(|c| matches!(c, '─' | '╌')).count() >= 4
+                && text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
+        })
+        .map_or(title.saturating_sub(12), |line| line + 1);
+    let mut identity: Vec<String> = lines[start..=end]
+        .iter()
+        .map(|line| {
+            if let Some((number, label, _)) = crate::inject::dialog::parse_option_line(line) {
+                format!("{number}:{label}")
+            } else {
+                line.trim().to_string()
+            }
+        })
+        .collect();
+    identity.extend(lines[end + 1..].iter().filter_map(|line| {
+        let text = line.trim();
+        text.to_lowercase()
+            .starts_with("ctrl+g")
+            .then(|| text.to_string())
+    }));
+    Some(identity)
+}
+
+#[cfg(target_os = "macos")]
+fn observe_approval_screen(st: &RemoteState, session: &crate::session::Session, lines: &[String]) {
+    let key = format!("approval:{}", session.id);
+    let tool = session.agent_type.tool_id();
+    if let Some((options, identity)) =
+        macos_approval_dialog_options(lines).zip(macos_approval_identity(lines))
+    {
+        let is_plan = crate::inject::dialog::plan_feedback_option_number(&options).is_some()
+            || approval_identity_is_plan(&identity);
+        let home = (st.home_source)();
+        let plan = if is_plan && approval_plan_binding_family(tool) {
+            let Some(page) = (st.message_source)(tool, &session.id, QUESTION_SCAN_TAIL_LIMIT).ok()
+            else {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            };
+            if plan_pending_tail_index(&page.messages).is_none() {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            }
+            let Some(binding) = resolve_plan_binding(
+                tool,
+                &session.project_path,
+                home.as_deref(),
+                &identity,
+                &page.messages,
+            ) else {
+                observe_menu_identity(&st.capability_table, &key, None);
+                return;
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        if let Some(digest) = approval_identity_token(
+            &session.id,
+            session.pid,
+            &identity,
+            plan.as_ref(),
+            st.injector.requires_bound_target(),
+        ) {
+            observe_menu_identity(&st.capability_table, &key, Some(("approval", &digest)));
+        } else {
+            observe_menu_identity(&st.capability_table, &key, None);
+        }
+    } else if macos_mode_screen_safe(tool, lines) {
+        observe_menu_identity(&st.capability_table, &key, None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_macos_approval(
+    expected: &[crate::inject::dialog::DialogOption],
+    expected_identity: &[String],
+    target: u32,
+    mut read: impl FnMut() -> Option<Vec<String>>,
+    mut send: impl FnMut(&str) -> Result<(), String>,
+    mut validate_context: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let same_dialog = |options: &[crate::inject::dialog::DialogOption]| {
+        options.len() == expected.len()
+            && options
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.number == b.number && a.label == b.label)
+    };
+    let snapshot = |lines: Vec<String>| {
+        (macos_approval_identity(&lines).as_deref() == Some(expected_identity))
+            .then(|| macos_approval_dialog_options(&lines))
+            .flatten()
+    };
+    let mut options = read()
+        .and_then(snapshot)
+        .ok_or("approval_held:screen_unavailable")?;
+    if !same_dialog(&options) {
+        return Err("approval_held:dialog_changed".into());
+    }
+    let mut index = options
+        .iter()
+        .position(|o| o.highlighted)
+        .ok_or("approval_held:focus_unavailable")?;
+    let target_index = options
+        .iter()
+        .position(|o| o.number == target)
+        .ok_or("approval_held:dialog_changed")?;
+    while index != target_index {
+        let next = if index < target_index {
+            index + 1
+        } else {
+            index - 1
+        };
+        send(if next > index { "down" } else { "up" })?;
+        let mut advanced = false;
+        let rounds =
+            crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS)
+                .max(1);
+        for round in 0..rounds {
+            let live = read()
+                .and_then(snapshot)
+                .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请在终端核对")?;
+            if !same_dialog(&live) {
+                return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+            }
+            let focus = live
+                .iter()
+                .position(|o| o.highlighted)
+                .ok_or("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对")?;
+            if focus == next {
+                options = live;
+                advanced = true;
+                break;
+            }
+            if focus != index {
+                return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+            }
+            if round + 1 < rounds {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::inject::timing::POLL_STEP_MS,
+                ));
+            }
+        }
+        if !advanced {
+            return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+        }
+        index = next;
+    }
+    let _ = options;
+    if !validate_context() {
+        return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+    }
+    let final_options = read()
+        .and_then(snapshot)
+        .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请在终端核对")?;
+    if !same_dialog(&final_options)
+        || final_options
+            .iter()
+            .filter(|option| option.highlighted)
+            .count()
+            != 1
+        || !final_options
+            .iter()
+            .any(|option| option.highlighted && option.number == target)
+    {
+        return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+    }
+    if !validate_context() {
+        return Err("RAPI_APPROVAL_CHANGED: 审批对话框已变化，请在终端核对".into());
+    }
+    let last_options = read()
+        .and_then(snapshot)
+        .ok_or("RAPI_APPROVAL_UNAVAILABLE: 审批屏读不可用，请人工核对")?;
+    if !same_dialog(&last_options)
+        || last_options
+            .iter()
+            .filter(|option| option.highlighted)
+            .count()
+            != 1
+        || !last_options
+            .iter()
+            .any(|option| option.highlighted && option.number == target)
+    {
+        return Err("RAPI_APPROVAL_FOCUS: 审批选项焦点未确认，请在终端核对".into());
+    }
+    send("enter")?;
+    verify_macos_approval_after_write(
+        &mut read,
+        || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                crate::inject::timing::POLL_STEP_MS,
+            ))
+        },
+        crate::inject::timing::poll_rounds(crate::inject::timing::DIGIT_VERIFY_POLL_TOTAL_MS),
+    )
+}
+
 pub async fn session_approve(
     State(st): State<Arc<RemoteState>>,
     headers: axum::http::HeaderMap,
@@ -4519,8 +5177,40 @@ pub async fn session_approve(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    if cfg!(target_os = "macos") {
-        return macos_interaction_read_only();
+    if cfg!(target_os = "macos")
+        && option_id.starts_with("dialog:")
+        && req
+            .dialog_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty())
+    {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "dialog_context_required" }),
+        );
+    }
+    if cfg!(target_os = "macos") && !option_id.starts_with("dialog:") {
+        // 旧映射键请求：APP 会话先走止血门（同样零写并留痕），其余按缺令牌拒绝。
+        let probe = st.clone();
+        let probe_sid = sid.clone();
+        let app_form = tokio::task::spawn_blocking(move || {
+            probe
+                .fresh_session_source()
+                .sessions
+                .into_iter()
+                .find(|session| session.id == probe_sid)
+                .is_some_and(|session| codex_app_form(&session))
+        })
+        .await
+        .unwrap_or(false);
+        if app_form {
+            audit_app_form_pending(&st, &device_id, &device_name, &sid, &option_id, "approve");
+            return app_form_pending_response();
+        }
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "dialog_required" }),
+        );
     }
     // 会话查找 + Waiting 复核 + 映射/选项解析（一个 spawn_blocking：扫描与 KV 读取
     // 均为同步阻塞；session_source 与 store.with 顺序执行不嵌套——生产 session_source
@@ -4628,12 +5318,28 @@ pub async fn session_approve(
                 approve_dialog_keys(&tool),
                 ApproveDialogKeys::DigitFirstWithVerify
             );
-            let opts = if digit_first {
-                read_dialog_options_render_wait(&probe_st, &session)
-            } else {
-                read_dialog_options(&probe_st, &session)
-            }
-            .ok_or("no_mapping")?;
+            #[cfg(target_os = "macos")]
+            let (opts, identity) = {
+                let _guard =
+                    crate::inject::queue::try_acquire_inflight(&session.id).ok_or("busy")?;
+                let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                let lines = (probe_st.screen_probe)(&session.id, session.pid)
+                    .ok_or("screen_unavailable")?;
+                observe_approval_screen(&probe_st, &session, &lines);
+                let opts = macos_approval_dialog_options(&lines).ok_or("dialog_changed")?;
+                let identity = macos_approval_identity(&lines).ok_or("dialog_changed")?;
+                (opts, identity)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (opts, identity) = (
+                if digit_first {
+                    read_dialog_options_render_wait(&probe_st, &session)
+                } else {
+                    read_dialog_options(&probe_st, &session)
+                }
+                .ok_or("no_mapping")?,
+                Vec::<String>::new(),
+            );
             if !opts.iter().any(|o| o.number == n) {
                 return Err("no_mapping");
             }
@@ -4688,6 +5394,7 @@ pub async fn session_approve(
                 },
                 keys,
                 verify_plan,
+                Some((opts, identity)),
             ));
         }
         let Some(option) =
@@ -4723,7 +5430,7 @@ pub async fn session_approve(
             return Err("no_mapping");
         }
         let keys = vec![option.key.clone()];
-        Ok((session, tool, option, keys, ApproveVerifyPlan::None))
+        Ok((session, tool, option, keys, ApproveVerifyPlan::None, None))
     })
     .await
     {
@@ -4736,7 +5443,7 @@ pub async fn session_approve(
             );
         }
     };
-    let (session, tool, option, keys, verify_plan) = match lookup {
+    let (session, tool, option, keys, verify_plan, pre_lock_options) = match lookup {
         Ok(v) => v,
         Err(code) => {
             // codex APP 止血门（I2）：409 + 审计（其余校验失败码维持下方「零注入零
@@ -4755,7 +5462,10 @@ pub async fn session_approve(
                 );
                 return app_form_pending_response();
             }
-            let status = if code == "not_waiting" {
+            let status = if matches!(
+                code,
+                "not_waiting" | "busy" | "screen_unavailable" | "dialog_changed"
+            ) {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::NOT_FOUND
@@ -4772,7 +5482,22 @@ pub async fn session_approve(
     let pid = session.pid;
     let approve_sid = sid.clone();
     #[cfg(target_os = "macos")]
+    let expected_dialog_token = req.dialog_token.clone();
+    #[cfg(target_os = "macos")]
+    let approval_tool = tool.clone();
+    #[cfg(target_os = "macos")]
+    let approval_cwd = session.project_path.clone();
+    #[cfg(target_os = "macos")]
+    let approval_session = session.clone();
+    #[cfg(target_os = "macos")]
     let approve_probe_st = st.clone();
+    #[cfg(target_os = "macos")]
+    let audit_context = (
+        device_id.clone(),
+        device_name.clone(),
+        option_id.clone(),
+        approve_audit_action(&option.id),
+    );
     // 投递后验证计划（E2① 数字档 / 2026-10-04 计划框导航档；来源=lookup 的 dialog
     // 分支，非对话框路径恒 None）——变量已在上方解携带出
     // 守卫与投递同生命周期于 spawn_blocking 闭包内（fff9c29 flush 循环事件臂同款，F1
@@ -4782,6 +5507,121 @@ pub async fn session_approve(
     let attempt = tokio::task::spawn_blocking(move || {
         // `?` = 守卫忙（try_acquire_inflight 得 None）→ 闭包哨兵返回 None：让位不投递
         let _guard = crate::inject::queue::try_acquire_inflight(&approve_sid)?;
+        #[cfg(target_os = "macos")]
+        if let Some((expected, identity)) = pre_lock_options.as_ref() {
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let plan_dialog = crate::inject::dialog::plan_feedback_option_number(expected).is_some()
+                || approval_identity_is_plan(identity);
+            let identity_key = format!("approval:{approve_sid}");
+            let approval_home = (approve_probe_st.home_source)();
+            let Some(current) = (approve_probe_st.screen_probe)(&approve_sid, pid) else {
+                return Some(Err("approval_held:dialog_unavailable".into()));
+            };
+            let current_identity = macos_approval_identity(&current);
+            if current_identity.as_deref() != Some(identity.as_slice()) || macos_approval_dialog_options(&current).is_none() {
+                observe_approval_screen(&approve_probe_st, &approval_session, &current);
+                return Some(Err("approval_held:dialog_changed".into()));
+            }
+            let page = if approval_plan_binding_family(&approval_tool) {
+                (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT).ok()
+            } else { None };
+            if plan_dialog && approval_plan_binding_family(&approval_tool)
+                && page.as_ref().is_none_or(|page| plan_pending_tail_index(&page.messages).is_none())
+            { return Some(Err("approval_held:dialog_unavailable".into())); }
+            let plan_expected = plan_dialog;
+            let plan = if plan_expected {
+                page.as_ref().and_then(|page| {
+                    resolve_plan_binding(
+                        &approval_tool,
+                        &approval_cwd,
+                        approval_home.as_deref(),
+                        identity,
+                        &page.messages,
+                    )
+                })
+            } else {
+                None
+            };
+            let Some(raw_identity) = approval_identity_token(&approve_sid, pid, identity, plan.as_ref(), injector.requires_bound_target()) else {
+                return Some(Err("approval_held:dialog_changed".into()));
+            };
+            let token = signed_screen_identity(&approve_probe_st.capability_table, &identity_key, "approval", &raw_identity);
+            if expected_dialog_token.as_deref() != token.as_deref() || token.is_none() {
+                return Some(Err("approval_held:dialog_changed".into()));
+            }
+            let target = match verify_plan {
+                ApproveVerifyPlan::DigitFirst(n) | ApproveVerifyPlan::NavFirst(n) => n,
+                ApproveVerifyPlan::None => return Some(Err("approval_held:dialog_unavailable".into())),
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let sent_keys = std::cell::RefCell::new(Vec::<String>::new());
+            let uncertain_delivery = std::cell::Cell::new(false);
+            let outcome = dispatch_macos_approval(
+                expected,
+                identity,
+                target,
+                || {
+                    if std::time::Instant::now() >= deadline { return None; }
+                    let lines = (approve_probe_st.screen_probe)(&approve_sid, pid)?;
+                    if macos_approval_dialog_options(&lines).is_some()
+                        && macos_approval_identity(&lines).as_deref() != Some(identity.as_slice())
+                    {
+                        observe_approval_screen(&approve_probe_st, &approval_session, &lines);
+                    } else if macos_mode_screen_safe(&approval_tool, &lines) {
+                        observe_menu_identity(&approve_probe_st.capability_table, &identity_key, None);
+                    }
+                    Some(lines)
+                },
+                |key| {
+                    let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+                    let result = injector.locate_and_send_key_bound_deadline(pid, key, &spec, Some(deadline), target.as_ref());
+                    if result.as_ref().err().is_some_and(|error| !key_definitely_unsent(error)) {
+                        uncertain_delivery.set(true);
+                    }
+                    if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) {
+                        let mut entries = approve_probe_st.capability_table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = entries.get_mut(&identity_key) { entry.consumed = true; }
+                    }
+                    result?;
+                    sent_keys.borrow_mut().push(key.to_string());
+                    Ok(())
+                },
+                || {
+                    if std::time::Instant::now() >= deadline { return false; }
+                    let page = if approval_plan_binding_family(&approval_tool) {
+                        (approve_probe_st.message_source)(&approval_tool, &approve_sid, QUESTION_SCAN_TAIL_LIMIT).ok()
+                    } else { None };
+                    if plan_expected && approval_plan_binding_family(&approval_tool) && page.as_ref().is_none_or(|page| plan_pending_tail_index(&page.messages).is_none()) { return false; }
+                    let current_plan = if plan_expected {
+                        page.as_ref().and_then(|page| {
+                            resolve_plan_binding(
+                                &approval_tool,
+                                &approval_cwd,
+                                approval_home.as_deref(),
+                                identity,
+                                &page.messages,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    approval_identity_token(&approve_sid, pid, identity, current_plan.as_ref(), injector.requires_bound_target()).as_deref() == Some(raw_identity.as_str())
+                },
+            );
+            let sent = sent_keys.into_inner();
+            let touched = !sent.is_empty() || uncertain_delivery.get();
+            let outcome = outcome.map_err(|error| {
+                if sent.is_empty() { error } else { format!("{error} (sent keys: {})", sent.join(",")) }
+            });
+            if touched {
+                let result = match &outcome { Ok(()) => "ok".to_string(), Err(error) => format!("failed:{error}") };
+                endpoint_audit(&approve_probe_st, &audit_context.0, &audit_context.1, &approval_tool,
+                    &approve_sid, &audit_context.2, audit_context.3, &result);
+            }
+            return Some(outcome);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = pre_lock_options;
         // 逐键投递（导航确认是多键序列：↓×k + Enter）；首错即停
         // （半途失败不可盲目重试全序列——已发键已生效，前端按 failed 提示核对终端）
         let mut result = Ok(());
@@ -4918,12 +5758,22 @@ pub async fn session_approve(
             Err("RAPI_INTERNAL_TASK: 内部任务异常".to_string())
         }
     };
+    if let Err(error) = &sent {
+        if let Some(reason) = error.strip_prefix("approval_held:") {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "status": "held", "error": reason }),
+            );
+        }
+    }
     // 审计 action 词表（W5 词表 send|queue|flush|jump|retract|approve|reject|fail|key|open；
     // open = Task 11 一键 resume（session-open 端点），Task 7 的预留标注已兑现）：
     // 判据单点见 [`approve_audit_action`]——成功臂与止血门拒绝臂共用（防两臂漂移）。
+    #[cfg(not(target_os = "macos"))]
     let action = approve_audit_action(&option.id);
     match sent {
         Ok(()) => {
+            #[cfg(not(target_os = "macos"))]
             endpoint_audit(
                 &st,
                 &device_id,
@@ -4937,6 +5787,7 @@ pub async fn session_approve(
             json_no_store(StatusCode::OK, serde_json::json!({ "status": "key_sent" }))
         }
         Err(e) => {
+            #[cfg(not(target_os = "macos"))]
             endpoint_audit(
                 &st,
                 &device_id,
@@ -5121,6 +5972,12 @@ pub async fn session_plan_feedback(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if cfg!(target_os = "macos") {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "terminal_input_required" }),
+        );
+    }
     // 动作解析（端点层判参，内核吃枚举）
     let op = match action.as_str() {
         "clear" => PlanFeedbackOp::Clear,
@@ -5828,6 +6685,9 @@ struct QuestionScanHit {
     questions: Vec<crate::inject::question::Question>,
     /// "mark" = 通道 A（hook 标记载荷）；"scan" = 通道 B（会话消息兜底）
     source: &'static str,
+    /// **原生待答实例身份**：Claude 标记的 `instance_id`；OpenCode/Kimi 的待决
+    /// tool part 原生 id（`event_id`）。None = 没有可靠实例证据（批量只读）。
+    instance: Option<String>,
 }
 
 /// 问答扫描结果（B4 终审：区分「问答不在场」与「强制新鲜扫描降级」——后者在
@@ -5900,26 +6760,20 @@ fn question_scan_sync(
     }
     // 通道 A（主）：hook 问题标记——载荷优先取标记 payload（30s TTL 事件文件已被
     // 覆盖写，payload 是标记写入时刻的定格，读它免竞态）
-    if st
-        .store
-        .with(|conn| crate::database::dao::question_wait::has(conn, &tool, session_id))
-    {
-        let payload = st
-            .store
-            .with(|conn| crate::database::dao::question_wait::payload_of(conn, &tool, session_id));
-        if let Some(qs) = payload
-            .as_deref()
-            .and_then(crate::inject::question::parse_questions)
-        {
+    if let Some((instance, payload)) = st.store.with(|conn| {
+        crate::database::dao::question_wait::instance_payload_of(conn, &tool, session_id)
+    }) {
+        if let Some(qs) = crate::inject::question::parse_questions(&payload) {
             return QuestionScanOutcome::Hit(
                 session,
                 QuestionScanHit {
                     questions: qs,
                     source: "mark",
+                    instance: Some(instance),
                 },
             );
         }
-        // 标记在场但 payload 缺失/不可解析（helper 旧版 / 64KB 截断丢弃）→ 落通道 B
+        // 标记在场但 payload 不可解析（helper 旧版 / 64KB 截断丢弃）→ 落通道 B
     }
     // 通道 B（兜底）：会话消息尾部找最后一条**问答形态** tool-call，且其后无结果。
     //
@@ -5961,11 +6815,15 @@ fn question_scan_sync(
     else {
         return QuestionScanOutcome::NotPresent;
     };
+    // 会话尾部事件的**原生身份**：Claude tool_use.id / OpenCode part id /
+    // Kimi toolCallId（content 映射层附着）。缺失 = 无实例证据，不下发 anchor。
+    let instance = page.messages[last].event_id.clone();
     QuestionScanOutcome::Hit(
         session,
         QuestionScanHit {
             questions: qs,
             source: "scan",
+            instance,
         },
     )
 }
@@ -6111,19 +6969,18 @@ pub(super) async fn session_question_submit_batch_in(
         if !matches!(tool, "claude" | "opencode" | "kimi") {
             return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
         }
-        let Some((instance, payload)) = worker.store.with(|conn| {
-            crate::database::dao::question_wait::instance_payload_of(conn, tool, &sid)
-        }) else {
+        // 实例身份来自本次强制新鲜扫描（通道 A 的标记 instance / 通道 B 的原生事件 id），
+        // 不再从旧标记表补读——扫描结果就是锁内唯一依据。
+        let Some(instance) = hit.instance.clone() else {
             return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
         };
-        let Some(mark_questions) = crate::inject::question::parse_questions(&payload) else {
+        let Some(anchor) = questionnaire_anchor(&hit.questions, tool, &sid, &instance) else {
             return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
         };
-        if mark_questions != hit.questions {
-            return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
+        // 客户端提交的锚点必须与锁内现算一致（防过期/换实例后旧锚点重放）。
+        if req.questionnaire_anchor.trim() != anchor || req.question_id.trim() != anchor {
+            return rejected(BatchSubmitStatus::Rejected, "anchor_mismatch");
         }
-        let anchor =
-            questionnaire_anchor(&hit.questions, tool, &sid, &instance).unwrap_or_default();
         let response = crate::inject::question::execute_batch_submit(
             &worker,
             tool,
@@ -6228,32 +7085,25 @@ pub async fn session_question(
             );
         }
     };
-    let (questions, source, tool_id, session_pid) = match scan {
+    let (questions, source, tool_id, session_pid, instance) = match scan {
         QuestionScanOutcome::Hit(session, hit) => (
             hit.questions,
             hit.source,
             session.agent_type.tool_id().to_string(),
             Some(session.pid),
+            hit.instance,
         ),
         QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
-            (Vec::new(), "", String::new(), None)
+            (Vec::new(), "", String::new(), None, None)
         }
     };
-    let anchor = st
-        .store
-        .with(|conn| crate::database::dao::question_wait::instance_payload_of(conn, &tool_id, &sid))
-        .and_then(|(instance, payload)| {
-            let marked = crate::inject::question::parse_questions(&payload)?;
-            (marked == questions)
-                .then(|| questionnaire_anchor(&questions, &tool_id, &sid, &instance))
-                .flatten()
-        });
-    // B4 终审：没有可靠 marker/anchor 时 opencode/kimi 批量能力未交付；前端必须
-    // 只读/终端作答，不得因屏读可用而伪造 anchor 或回落逐题即时 POST。
-    let batch_supported = match tool_id.as_str() {
-        "claude" | "opencode" | "kimi" => anchor.is_some(),
-        _ => false,
-    };
+    // **锚点统一**：`(tool, sid, 原生实例, questions_hash)`——GET 与批量 POST 共用
+    // 同一入口；没有原生实例（旧存储/无法取证）→ 不下发 anchor，前端只读。
+    let anchor = instance
+        .as_deref()
+        .and_then(|instance| questionnaire_anchor(&questions, &tool_id, &sid, instance));
+    let batch_supported =
+        matches!(tool_id.as_str(), "claude" | "opencode" | "kimi") && anchor.is_some();
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
     // codex 已于 2026-09-21 实机补测升格为可作答）
@@ -6264,7 +7114,8 @@ pub async fn session_question(
     // （§2.8 降级：序列未定案的工具**不假装能发**）。
     // 独立于 `answerable` 的理由：**点选**与**自由作答**是不同的能力面，
     // 不能用一个布尔表示。
-    let free_text_supported = crate::inject::question::free_text_supported(&tool_id);
+    let free_text_supported =
+        crate::inject::question::free_text_supported(&tool_id) && !cfg!(target_os = "macos");
     // **批次戊 E4-E6 + 2026-09-24**：多题交互能力（kimi K-5 / codex Tab 备注 /
     // opencode tab 切页 / claude Next+回车切题——用户实机取证 2.1.278）。
     let multi_question = matches!(tool_id.as_str(), "kimi" | "codex" | "opencode" | "claude");
@@ -6689,6 +7540,12 @@ pub async fn session_question_answer(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
+    if cfg!(target_os = "macos") && action == crate::inject::question::AnswerAction::FreeText {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "terminal_input_required" }),
+        );
+    }
     // 会话查找 + 双通道复核 + 序列构造（一个 spawn_blocking；锁纪律同 approve）
     // 止血门拒绝臂的审计摘要要 `req.index`（Copy），而 `req` 整体被 move 进闭包——
     // 闭包前备份一份
@@ -6716,6 +7573,11 @@ pub async fn session_question_answer(
         // 2.1.278）的多题形态定案 → **交互放行**；其余工具维持只读（本分支是直调
         // API 的兜底防线）
         let multi_question = hit.questions.len() > 1;
+        // 迁移后的三家多题形态一律走整卷批量；旧逐题端点不携带问卷实例身份，
+        // **无条件**拒绝（与批量门是否可用解耦），永久防旁路。Codex 与单题路径保留。
+        if multi_question && matches!(tool_id, "claude" | "opencode" | "kimi") {
+            return Err("tool_readonly");
+        }
         if multi_question && !matches!(tool_id, "kimi" | "codex" | "opencode" | "claude") {
             return Err("multi_questions");
         }
@@ -7567,7 +8429,7 @@ fn verify_macos_approval_after_write(
                                 || text.chars().all(|c| matches!(c, '─' | '╌' | ' '))
                         })
                 });
-                if !has_marker && settled_input {
+                if !has_marker && (settled_input || macos_kimi_empty_composer(&lines)) {
                     return Ok(());
                 }
                 // 残帧与不识别的非空屏都不是离框证据；不得回退发键。
@@ -9753,6 +10615,34 @@ pub async fn session_mode(
     // 屏读 None（滚出/形态漂移/无锚）回落「上次切换」记忆，屏读与记忆都无 = null
     let hit_session = hit.session.clone();
     let hit_tool = hit.tool.clone();
+    #[cfg(target_os = "macos")]
+    let (write_supported, text_supported) = {
+        let probe = st.clone();
+        let session = hit_session.clone();
+        let tool = hit_tool.clone();
+        tokio::task::spawn_blocking(move || {
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let safe = !codex_app_form(&session)
+                && (probe.screen_probe)(&session.id, session.pid)
+                    .is_some_and(|lines| macos_mode_screen_safe(&tool, &lines));
+            let target = crate::inject::macos_console::ScreenReadTarget::current(session.pid);
+            let evidence_available = target.is_some() || !probe.injector.requires_bound_target();
+            let text_supported = target.is_none_or(|target| {
+                !matches!(
+                    target.host,
+                    crate::inject::macos_console::MacTerminalHost::TerminalApp { .. }
+                )
+            });
+            (
+                safe && evidence_available,
+                text_supported && evidence_available,
+            )
+        })
+        .await
+        .unwrap_or((false, false))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (write_supported, text_supported) = (true, true);
     let groups: Vec<serde_json::Value> = hit
         .structure
         .groups()
@@ -9792,12 +10682,22 @@ pub async fn session_mode(
                 // 终审 P1-2：current 的来源——"screen"= 屏读 / "memory"= 上次切换
                 // 记忆回落 / "null"= 未知（前端据此决定是否标注「（上次切换）」）
                 "currentSource": current_source,
-                "tiers": g.tiers.iter().map(|t| serde_json::json!({
-                    "mode": t.mode.wire(),
-                    "label": t.label,
-                    "selectable": t.selectable && !cfg!(target_os = "macos"),
-                    "reason": if cfg!(target_os = "macos") { Some("macOS 暂不支持远程切换，请在终端操作并人工核对") } else { t.reason },
-                })).collect::<Vec<_>>(),
+                "tiers": g.tiers.iter().map(|t| {
+                    let plan = crate::inject::mode::mode_switch_plan(&hit_tool, g.id, t.mode);
+                    let terminal_only = !text_supported && matches!(&plan, Ok(crate::inject::mode::ModeSwitchPlan::Text(_) | crate::inject::mode::ModeSwitchPlan::Menu { .. }));
+                    serde_json::json!({
+                        "mode": t.mode.wire(),
+                        "label": t.label,
+                        "selectable": t.selectable && write_supported && !terminal_only && !(cfg!(target_os = "macos") && !matches!(hit_tool.as_str(), "kimi" | "codex") && matches!(plan, Ok(crate::inject::mode::ModeSwitchPlan::Menu { .. }))),
+                        "reason": if terminal_only {
+                            Some("terminal_input_required")
+                        } else if !write_supported {
+                            Some("screen_unavailable")
+                        } else {
+                            t.reason
+                        },
+                    })
+                }).collect::<Vec<_>>(),
                 // 裁7：退役旧档**如实展示**（前端不渲染为可点按钮）
                 "legacy": g.legacy.iter().map(|l| serde_json::json!({
                     "label": l.label,
@@ -9838,7 +10738,7 @@ pub async fn session_mode(
             "currentLabel": top_current.map(|m| m.label()),
             "readback": mode_group.map(|g| g.readback).unwrap_or(hit.readback),
             "switchKind": kind,
-            "writeSupported": !cfg!(target_os = "macos"),
+            "writeSupported": write_supported,
             "questionPending": question_pending,
             // 丁T4 增量：结构 + 两组（旧前端忽略未知字段，零破坏）
             "structure": hit.structure.wire(),
@@ -10043,6 +10943,249 @@ pub struct SessionModeMenuReq {
     /// `pick` 用：用户点选的**屏上编号**（1..=9）
     #[serde(default)]
     pub number: Option<u32>,
+    #[serde(default)]
+    pub screen_identity: Option<String>,
+}
+
+// 调用方持有同一会话的 inflight 锁；不可把读屏放进表锁。
+fn observe_menu_identity(
+    table: &crate::inject::capability::Table,
+    sid: &str,
+    snapshot: Option<(&str, &str)>,
+) -> Option<String> {
+    let mut entries = table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = entries.entry(sid.to_string()).or_default();
+    let Some((stage, digest)) = snapshot else {
+        entry.observed = None;
+        entry.consumed = false;
+        return None;
+    };
+    if entry.consumed
+        && entry
+            .observed
+            .as_ref()
+            .is_some_and(|(old_stage, old_digest)| {
+                old_stage == stage && (stage != "approval" || old_digest == digest)
+            })
+    {
+        return None;
+    }
+    if entry
+        .observed
+        .as_ref()
+        .is_none_or(|(old_stage, old_digest)| old_stage != stage || old_digest != digest)
+    {
+        entry.generation = table
+            .menu_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        entry.observed = Some((stage.to_string(), digest.to_string()));
+        entry.consumed = false;
+    }
+    if entry.consumed {
+        None
+    } else {
+        Some(format!(
+            "{}:{digest}:g{}",
+            table.instance_nonce, entry.generation
+        ))
+    }
+}
+
+fn key_definitely_unsent(error: &str) -> bool {
+    [
+        "INJECT_GUI_BUSY",
+        "INJECT_FOCUS_UNVERIFIED",
+        "INJECT_TTY_LOCATE_FAIL",
+        "INJECT_SEND_NOT_STARTED",
+        "INJECT_TARGET_DRIFT",
+        "INJECT_TERMINAL_INPUT_REQUIRED",
+    ]
+    .iter()
+    .any(|code| error.starts_with(code))
+        || error == "Tab not found"
+}
+
+fn signed_screen_identity(
+    table: &crate::inject::capability::Table,
+    key: &str,
+    stage: &str,
+    digest: &str,
+) -> Option<String> {
+    let entries = table.menu_screens.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = entries.get(key)?;
+    if entry.consumed
+        || !entry
+            .observed
+            .as_ref()
+            .is_some_and(|(old_stage, old_digest)| old_stage == stage && old_digest == digest)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}:{digest}:g{}",
+        table.instance_nonce, entry.generation
+    ))
+}
+
+fn observe_menu_screen(
+    table: &crate::inject::capability::Table,
+    sid: &str,
+    pid: u32,
+    lines: &[String],
+) -> Option<String> {
+    if let Some((stage, _, digest)) = codex_menu_screen_snapshot(sid, pid, lines) {
+        return observe_menu_identity(table, sid, Some((&stage, &digest)));
+    }
+    let lowered = lines
+        .iter()
+        .map(|line| line.to_lowercase())
+        .collect::<Vec<_>>();
+    let current_composer = if let Some(title) = lowered.iter().rposition(|line| {
+        line.contains("enable full access?") || line.contains("update model permissions")
+    }) {
+        lines[title + 1..]
+            .iter()
+            .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())
+            .is_some_and(|last| {
+                crate::inject::mode::codex_composer_present(&lines[title + last + 2..])
+            })
+    } else {
+        crate::inject::mode::codex_composer_present(lines)
+    };
+    if current_composer
+        && !crate::inject::mode::screen_has_active_question("codex", lines)
+        && !crate::inject::mode::codex_approval_box_present(&lowered)
+    {
+        observe_menu_identity(table, sid, None);
+    }
+    None
+}
+
+fn codex_menu_screen_snapshot(
+    sid: &str,
+    pid: u32,
+    lines: &[String],
+) -> Option<(String, Vec<crate::inject::dialog::DialogOption>, String)> {
+    let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+    let menu_title = lowered
+        .iter()
+        .rposition(|line| line.contains("update model permissions"));
+    let confirm_title = lowered
+        .iter()
+        .rposition(|line| line.contains("enable full access?"));
+    let active = match (menu_title, confirm_title) {
+        (Some(menu), Some(confirm)) if menu > confirm => {
+            crate::inject::mode::CodexOverlay::PermissionMenu
+        }
+        (_, Some(_)) => crate::inject::mode::CodexOverlay::FullAccessConfirm,
+        (Some(_), None) => crate::inject::mode::CodexOverlay::PermissionMenu,
+        (None, None) => return None,
+    };
+    let (stage, options) = match active {
+        crate::inject::mode::CodexOverlay::PermissionMenu => {
+            let title = lowered
+                .iter()
+                .rposition(|line| line.contains("update model permissions"))?;
+            let last_option = lines[title + 1..]
+                .iter()
+                .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?
+                + title
+                + 1;
+            if crate::inject::mode::codex_composer_present(&lines[last_option + 1..]) {
+                return None;
+            }
+            let footer = crate::inject::anchor_ledger::detect(
+                &lowered[title..],
+                "codex",
+                crate::inject::anchor_ledger::scenario::PERMISSION_MENU,
+                crate::inject::anchor_ledger::slot::FOOTER,
+            )?
+            .line_index
+                + title;
+            if lines[footer + 1..]
+                .iter()
+                .any(|line| !line.trim().is_empty())
+            {
+                return None;
+            }
+            (
+                "menu",
+                crate::inject::mode::codex_menu_options(&lines[title..], &lowered[title..])?,
+            )
+        }
+        crate::inject::mode::CodexOverlay::FullAccessConfirm => {
+            let title = lowered
+                .iter()
+                .rposition(|line| line.contains("enable full access?"))?;
+            let last_option = lines[title + 1..]
+                .iter()
+                .rposition(|line| crate::inject::dialog::parse_option_line(line).is_some())?
+                + title
+                + 1;
+            if crate::inject::mode::codex_composer_present(&lines[last_option + 1..]) {
+                return None;
+            }
+            let mut clusters =
+                crate::inject::dialog::parse_dialog_clusters(&lines[title + 1..]).into_iter();
+            let cluster = clusters.next()?;
+            if clusters.next().is_some()
+                || cluster.len() < 2
+                || !cluster.iter().any(|option| {
+                    option.number == 1
+                        && option
+                            .label
+                            .to_lowercase()
+                            .contains(crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
+                })
+                || !cluster.iter().any(|option| {
+                    option.number == 2 && option.label.to_lowercase().contains("cancel")
+                })
+                || lines[last_option + 1..].iter().any(|line| {
+                    let text = line.trim();
+                    !text.is_empty()
+                        && !text.eq_ignore_ascii_case("Press enter to confirm or esc to go back")
+                })
+            {
+                return None;
+            }
+            ("confirm", cluster)
+        }
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"tuvis-codex-menu-v1\0");
+    hash.update(sid.as_bytes());
+    hash.update(pid.to_be_bytes());
+    #[cfg(target_os = "macos")]
+    hash_screen_target(&mut hash, pid);
+    hash.update(stage.as_bytes());
+    let anchor = if stage == "confirm" {
+        "enable full access?"
+    } else {
+        "update model permissions"
+    };
+    let title = lowered.iter().rposition(|line| line.contains(anchor))?;
+    for line in &lines[title..] {
+        let (without_cursor, _) = crate::inject::dialog::strip_cursor_marker(line);
+        let normalized = without_cursor
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        hash.update((normalized.len() as u64).to_be_bytes());
+        hash.update(normalized.as_bytes());
+    }
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some((stage.to_string(), options, digest))
 }
 
 /// picker 端点的错误码（与 `session_mode_switch` 分诊口径一致）
@@ -10096,9 +11239,6 @@ pub async fn session_mode_menu(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    if cfg!(target_os = "macos") {
-        return macos_interaction_read_only();
-    }
     // 会话查找（与 switch 端点同纪律：一个 spawn_blocking；动作路径取新鲜快照）
     let probe_st = st.clone();
     let probe_sid = sid.clone();
@@ -10155,18 +11295,28 @@ pub async fn session_mode_menu(
     let guard_st = st.clone();
     let guard_sid = sid.clone();
     let guard = tokio::task::spawn_blocking(move || {
+        let _guard = crate::inject::queue::try_acquire_inflight(&guard_sid)?;
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         let dialog = (guard_st.dialog_probe)(guard_sid.as_str(), pid);
         let screen = (guard_st.screen_probe)(guard_sid.as_str(), pid);
-        (dialog, screen)
+        if let Some(lines) = &screen {
+            observe_menu_screen(&guard_st.capability_table, &guard_sid, pid, lines);
+        }
+        Some((dialog, screen))
     })
     .await;
     let (dialog_options, screen_lines) = match guard {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => return mode_menu_err(StatusCode::CONFLICT, "busy", None),
         Err(e) => {
             log::error!("session-mode/menu 守卫探测任务异常: {e}");
             (None, None)
         }
     };
+    if cfg!(target_os = "macos") && screen_lines.is_none() {
+        return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+    }
     // codex 自身 overlay 在场 → 从「对话框在场」判据豁免（见函数文档）
     let own_overlay = screen_lines
         .as_ref()
@@ -10196,22 +11346,58 @@ pub async fn session_mode_menu(
     if action == "open" {
         // ===== open：清场 → 开菜单 → 读回选项表 =====
         let do_sid = sid.clone();
+        let menu_guard_st = st.clone();
+        let open_audit = (
+            device_id.clone(),
+            device_name.clone(),
+            tool.clone(),
+            menu_audit_content("open", None),
+        );
         // 闭包返回 `Result<Result<Vec<..>, String>, String>`：外 Err = 忙让位（哨兵），
         // 内 Err = 真失败（与 `menu_stages` 的两层语义同源）
         let r = tokio::task::spawn_blocking(
-            move || -> Result<Result<Vec<crate::inject::dialog::DialogOption>, String>, String> {
+            move || -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
                 let Some(_guard) = crate::inject::queue::try_acquire_inflight(&do_sid) else {
                     return Ok(Err(String::new())); // 忙让位：空文案，外层据此给 busy 回执
                 };
+                #[cfg(target_os = "macos")]
+                let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                let touched = std::cell::Cell::new(false);
+                let outcome = (|| -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
+                #[cfg(target_os = "macos")]
+                match (menu_guard_st.screen_probe)(&do_sid, pid) {
+                    None => return Err("screen_unavailable".into()),
+                    Some(lines)
+                        if macos_has_active_approval(&lines)
+                            || crate::inject::mode::screen_has_active_question("codex", &lines) =>
+                    {
+                        return Err("blocked_by_dialog".into());
+                    }
+                    Some(lines) => { observe_menu_screen(&menu_guard_st.capability_table, &do_sid, pid, &lines); }
+                }
                 let key_delay = || {
                     std::thread::sleep(std::time::Duration::from_millis(
                         crate::inject::families::SUBMIT_DELAY_MS,
                     ))
                 };
                 let mut terminal = crate::inject::mode::Closures {
-                    read: || read_screen_lines(pid),
+                    read: || {
+                        #[cfg(target_os = "macos")]
+                        {
+                            (menu_guard_st.screen_probe)(&do_sid, pid)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = &menu_guard_st;
+                            read_screen_lines(pid)
+                        }
+                    },
                     send: |key: &str| {
+                        #[cfg(target_os = "macos")]
+                        let r = injector.locate_and_send_key_bound_deadline(pid, key, &spec, None, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
+                        #[cfg(not(target_os = "macos"))]
                         let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                        if !r.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
                         if r.is_ok() {
                             key_delay();
                         }
@@ -10221,16 +11407,27 @@ pub async fn session_mode_menu(
                 };
                 let out = crate::inject::mode::run_codex_menu_open(
                     || {
-                        injector
-                            .locate_and_inject_spec(pid, "/permissions", &spec)
-                            .and_then(|()| {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    crate::inject::families::SUBMIT_DELAY_MS,
-                                ));
-                                injector.locate_and_send_key_spec(pid, "tab", &spec)
-                            })
+                        #[cfg(target_os = "macos")]
+                        let result = injector.locate_and_inject_bound(pid, "/permissions", &spec, crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref());
+                        #[cfg(not(target_os = "macos"))]
+                        let result = injector.locate_and_inject_spec(pid, "/permissions", &spec);
+                        if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                        result.and_then(|()| {
+                            if cfg!(target_os = "macos") { return Ok(()); }
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                crate::inject::families::SUBMIT_DELAY_MS,
+                            ));
+                            let result = injector.locate_and_send_key_spec(pid, "tab", &spec);
+                            if !result.as_ref().err().is_some_and(|error| key_definitely_unsent(error)) { touched.set(true); }
+                            result
+                        })
                     },
-                    || poll_menu_options(pid),
+                    || {
+                        #[cfg(target_os = "macos")]
+                        { poll_menu_options_with(|| (menu_guard_st.screen_probe)(&do_sid, pid)) }
+                        #[cfg(not(target_os = "macos"))]
+                        { poll_menu_options(pid) }
+                    },
                     || {
                         std::thread::sleep(std::time::Duration::from_millis(
                             crate::inject::timing::MODE_STEP_MIN_GAP_MS,
@@ -10238,12 +11435,41 @@ pub async fn session_mode_menu(
                     },
                     &mut terminal,
                 );
-                Ok(out)
+                Ok(out.and_then(|opts| {
+                    let lines = (menu_guard_st.screen_probe)(&do_sid, pid)
+                        .ok_or("INJECT_MANUAL_CHECK: 权限菜单已操作但屏读不可用，请在终端核对")?;
+                    let (stage, current, identity) = codex_menu_screen_snapshot(&do_sid, pid, &lines)
+                        .ok_or("INJECT_MANUAL_CHECK: 权限菜单已操作但界面无法确认，请在终端核对")?;
+                    if stage != "menu" || current.iter().map(|item| (item.number, &item.label)).ne(opts.iter().map(|item| (item.number, &item.label))) {
+                        return Err("INJECT_MANUAL_CHECK: 权限菜单已操作后发生变化，请在终端核对".into());
+                    }
+                    let identity = observe_menu_identity(&menu_guard_st.capability_table, &do_sid, Some((&stage, &identity)))
+                        .ok_or("INJECT_MANUAL_CHECK: 菜单身份不可用，请核对终端")?;
+                    Ok((opts, identity))
+                }))
+                })();
+                if touched.get() {
+                    let result = match &outcome { Ok(Ok(_)) => "ok".to_string(), Ok(Err(error)) | Err(error) => format!("failed:{error}") };
+                    endpoint_audit(&menu_guard_st, &open_audit.0, &open_audit.1, &open_audit.2, &do_sid, &open_audit.3, "mode", &result);
+                }
+                outcome
             },
         )
         .await;
+        if matches!(&r, Ok(Err(error)) if error == "blocked_by_dialog") {
+            return mode_menu_err(
+                StatusCode::CONFLICT,
+                "blocked_by_dialog",
+                Some(DIALOG_BLOCKS_CONTROL_REASON),
+            );
+        }
+        if matches!(&r, Ok(Err(error)) if error == "screen_unavailable")
+            || matches!(&r, Ok(Ok(Err(error))) if error.starts_with("INJECT_NO_SCREEN:"))
+        {
+            return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+        }
         let (result_str, response) = match r {
-            Ok(Ok(Ok(opts))) => {
+            Ok(Ok(Ok((opts, identity)))) => {
                 let items: Vec<serde_json::Value> = opts
                     .iter()
                     .map(|o| {
@@ -10261,6 +11487,7 @@ pub async fn session_mode_menu(
                         serde_json::json!({
                             "status": "menu",
                             "options": items,
+                            "screenIdentity": identity,
                             "dialogChecked": dialog_checked,
                         }),
                     ),
@@ -10298,17 +11525,7 @@ pub async fn session_mode_menu(
                 )
             }
         };
-        endpoint_audit(
-            &st,
-            &device_id,
-            &device_name,
-            &tool,
-            &sid,
-            // M-a：摘要与止血门拒绝臂共用同一格式化（`open` 形态）
-            &menu_audit_content("open", None),
-            "mode",
-            &result_str,
-        );
+        let _ = result_str;
         return response;
     }
     // ===== pick：硬前置（overlay 在屏）→ 发数字键 → 确认框 / 回执 =====
@@ -10316,148 +11533,341 @@ pub async fn session_mode_menu(
         return bad_request();
     };
     let pick_sid = sid.clone();
-    let pick_tool = tool.clone();
+    let pick_st = st.clone();
+    let expected_screen_identity = req.screen_identity.clone();
+    let pick_audit = (
+        device_id.clone(),
+        device_name.clone(),
+        tool.clone(),
+        menu_audit_content("pick", Some(number)),
+    );
     let r = tokio::task::spawn_blocking(move || -> Result<PickOutcome, String> {
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&pick_sid) else {
             return Err("RAPI_DELIVERY_BUSY: 投递进行中，请稍后重试".to_string());
         };
-        let key_delay = || {
-            std::thread::sleep(std::time::Duration::from_millis(
-                crate::inject::families::SUBMIT_DELAY_MS,
-            ))
-        };
-        // **T4-F4 基线**（spec §3.2 pick 前读闸「记基线」）：发键前的屏 capture——
-        // Done 路的核验判据升级为内容集差分（`event_line_is_new`）：回执行必须
-        // **新于基线**才算本次成功的证据（旧行留存/重复选择不作证据——R1c）。
-        let baseline = crate::inject::mode::capture_mode_switch_baseline(
-            &read_screen_lines(pid).unwrap_or_default(),
-        );
-        let mut terminal = crate::inject::mode::Closures {
-            read: || read_screen_lines(pid),
-            send: |key: &str| {
-                let r = injector.locate_and_send_key_spec(pid, key, &spec);
-                if r.is_ok() {
-                    key_delay();
-                }
-                r
-            },
-            settle: key_delay,
-        };
-        let pick = crate::inject::mode::run_codex_menu_pick(
-            number,
-            || read_screen_lines(pid),
-            || poll_confirm_cluster(pid),
-            || {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    crate::inject::timing::MODE_STEP_MIN_GAP_MS,
-                ))
-            },
-            &mut terminal,
-        )?;
-        match pick {
-            crate::inject::mode::MenuPick::Confirm(cluster) => {
-                if cluster.is_empty() {
-                    // 确认框在屏但选项读不到 → 如实回执（前端提示重新读取）
-                    return Ok(PickOutcome::ConfirmUnreadable);
-                }
-                let opts: Vec<crate::inject::dialog::DialogOption> = cluster;
-                Ok(PickOutcome::Confirm(opts))
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        let touched = std::cell::Cell::new(false);
+        let outcome = (|| -> Result<PickOutcome, String> {
+            let screen = (pick_st.screen_probe)(&pick_sid, pid).ok_or("menu_screen_unavailable")?;
+            let Some((stage, options, digest)) =
+                codex_menu_screen_snapshot(&pick_sid, pid, &screen)
+            else {
+                observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &screen);
+                return Err("menu_stale_screen".into());
+            };
+            let Some(identity) =
+                signed_screen_identity(&pick_st.capability_table, &pick_sid, &stage, &digest)
+            else {
+                observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &screen);
+                return Err("menu_stale_screen".into());
+            };
+            if expected_screen_identity
+                .as_deref()
+                .is_none_or(str::is_empty)
+                || expected_screen_identity.as_deref() != Some(identity.as_str())
+                || !options.iter().any(|option| option.number == number)
+            {
+                return Err("menu_stale_screen".into());
             }
-            crate::inject::mode::MenuPick::Done {
-                screen,
-                from_confirm_box,
-            } => {
-                if from_confirm_box {
-                    // **确认框阶段**（T4-F4）：发的是确认框里的键。按 number 分判：
-                    // 1（Yes）→ 确认框已消失 = Full Access 生效，回执核验走
-                    // **基线差分**（重读一屏找新于基线的回执行——内核 Done 时 screen
-                    // 为空集，此处重读）；2（Cancel）→ 预期 = 回菜单 + 无新行，读屏
-                    // 分「回菜单」/「仍在确认框」/「读不到」三态如实回执
-                    // （confirm-cancelled 形态供前端重开菜单表）。
-                    if number == 1 {
-                        // **有界轮询**（2026-10-10 用户指令：单拍读屏升级为与模式
-                        // toggle 同款核验窗——100ms/拍 × `MODE_SWITCH_VERIFY_POLL_TOTAL_MS`
-                        // 换算拍数；T6 实测时延 ≤124ms，轮询只为重绘慢的拍兜住，
-                        // 命中即停不多等）：每拍找「新于基线的回执行」，队首拍可能
-                        // 还是旧态（确认框消失/回执行打印有延迟），命中即收。
+            let expected_mode = if stage == "confirm" {
+                (number == 1).then_some(crate::inject::mode::MamMode::Bypass)
+            } else {
+                options
+                    .iter()
+                    .find(|option| option.number == number)
+                    .and_then(|option| {
+                        crate::inject::mode::MamMode::ALL.into_iter().find(|mode| {
+                            crate::inject::mode::menu_target_label("codex", *mode).is_some_and(
+                                |label| {
+                                    option
+                                        .label
+                                        .to_lowercase()
+                                        .starts_with(&label.to_lowercase())
+                                },
+                            )
+                        })
+                    })
+            };
+            let key_delay = || {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::inject::families::SUBMIT_DELAY_MS,
+                ))
+            };
+            // **T4-F4 基线**（spec §3.2 pick 前读闸「记基线」）：发键前的屏 capture——
+            // Done 路的核验判据升级为内容集差分（`event_line_is_new`）：回执行必须
+            // **新于基线**才算本次成功的证据（旧行留存/重复选择不作证据——R1c）。
+            let baseline =
+                std::cell::RefCell::new(crate::inject::mode::capture_mode_switch_baseline(&screen));
+            let mut terminal = crate::inject::mode::Closures {
+                read: || {
+                    let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                    observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                    Some(lines)
+                },
+                send: |key: &str| {
+                    let current = (pick_st.screen_probe)(&pick_sid, pid)
+                        .ok_or("INJECT_NO_SCREEN: 发键前读不到终端屏面")?;
+                    let fresh = codex_menu_screen_snapshot(&pick_sid, pid, &current);
+                    if !fresh
+                        .as_ref()
+                        .is_some_and(|(fresh_stage, fresh_options, fresh_digest)| {
+                            fresh_stage == &stage
+                                && fresh_digest == &digest
+                                && fresh_options
+                                    .iter()
+                                    .any(|option| option.number.to_string() == key)
+                        })
+                    {
+                        observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &current);
+                        return Err("INJECT_MANUAL_CHECK: 菜单屏面已变化，请重新读取".into());
+                    }
+                    baseline.borrow_mut().event_lines.extend(
+                        crate::inject::mode::capture_mode_switch_baseline(&current).event_lines,
+                    );
+                    #[cfg(target_os = "macos")]
+                    let r = injector.locate_and_send_key_bound_deadline(
+                        pid,
+                        key,
+                        &spec,
+                        None,
+                        crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                    if !r
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| key_definitely_unsent(error))
+                    {
+                        touched.set(true);
+                    }
+                    if !r
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| key_definitely_unsent(error))
+                    {
+                        let mut entries = pick_st
+                            .capability_table
+                            .menu_screens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = entries.get_mut(&pick_sid) {
+                            entry.consumed = true;
+                        }
+                    }
+                    if r.is_ok() {
+                        key_delay();
+                    }
+                    r
+                },
+                settle: key_delay,
+            };
+            let mut initial_screen = Some(screen);
+            let pick = crate::inject::mode::run_codex_menu_pick(
+                number,
+                || {
+                    let lines = initial_screen
+                        .take()
+                        .or_else(|| (pick_st.screen_probe)(&pick_sid, pid))?;
+                    observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                    Some(lines)
+                },
+                || {
+                    #[cfg(target_os = "macos")]
+                    {
+                        poll_confirm_cluster_with(|| {
+                            let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                            observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &lines);
+                            Some(lines)
+                        })
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        poll_confirm_cluster(pid)
+                    }
+                },
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        crate::inject::timing::MODE_STEP_MIN_GAP_MS,
+                    ))
+                },
+                &mut terminal,
+            )?;
+            match pick {
+                crate::inject::mode::MenuPick::Confirm(cluster) => {
+                    if cluster.is_empty() {
+                        // 确认框在屏但选项读不到 → 如实回执（前端提示重新读取）
+                        return Ok(PickOutcome::ConfirmUnreadable);
+                    }
+                    let opts: Vec<crate::inject::dialog::DialogOption> = cluster;
+                    let identity = (pick_st.screen_probe)(&pick_sid, pid)
+                        .and_then(|lines| codex_menu_screen_snapshot(&pick_sid, pid, &lines))
+                        .filter(|(stage, options, _)| {
+                            stage == "confirm"
+                                && options
+                                    .iter()
+                                    .map(|item| (item.number, &item.label))
+                                    .eq(opts.iter().map(|item| (item.number, &item.label)))
+                        })
+                        .and_then(|(stage, _, digest)| {
+                            observe_menu_identity(
+                                &pick_st.capability_table,
+                                &pick_sid,
+                                Some((&stage, &digest)),
+                            )
+                        });
+                    Ok(PickOutcome::Confirm(opts, identity))
+                }
+                crate::inject::mode::MenuPick::Done {
+                    screen,
+                    from_confirm_box,
+                } => {
+                    if from_confirm_box {
+                        // **确认框阶段**（T4-F4）：发的是确认框里的键。按 number 分判：
+                        // 1（Yes）→ 确认框已消失 = Full Access 生效，回执核验走
+                        // **基线差分**（重读一屏找新于基线的回执行——内核 Done 时 screen
+                        // 为空集，此处重读）；2（Cancel）→ 预期 = 回菜单 + 无新行，读屏
+                        // 分「回菜单」/「仍在确认框」/「读不到」三态如实回执
+                        // （confirm-cancelled 形态供前端重开菜单表）。
+                        if number == 1 {
+                            // **有界轮询**（2026-10-10 用户指令：单拍读屏升级为与模式
+                            // toggle 同款核验窗——100ms/拍 × `MODE_SWITCH_VERIFY_POLL_TOTAL_MS`
+                            // 换算拍数；T6 实测时延 ≤124ms，轮询只为重绘慢的拍兜住，
+                            // 命中即停不多等）：每拍找「新于基线的回执行」，队首拍可能
+                            // 还是旧态（确认框消失/回执行打印有延迟），命中即收。
+                            let rounds = crate::inject::timing::poll_rounds(
+                                crate::inject::timing::MODE_SWITCH_VERIFY_POLL_TOTAL_MS,
+                            );
+                            let (new_receipt, after) = crate::inject::mode::poll_screen_until(
+                                rounds,
+                                || {
+                                    let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                                    observe_menu_screen(
+                                        &pick_st.capability_table,
+                                        &pick_sid,
+                                        pid,
+                                        &lines,
+                                    );
+                                    Some(lines)
+                                },
+                                || {
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        POLL_STEP_MS,
+                                    ))
+                                },
+                                |ls| {
+                                    crate::inject::mode::latest_new_permission_receipt(
+                                        ls,
+                                        &baseline.borrow(),
+                                    )
+                                    .filter(|line| {
+                                        crate::inject::mode::parse_codex_permission_event_line(line)
+                                            == expected_mode
+                                    })
+                                },
+                            );
+                            observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &after);
+                            return Ok(PickOutcome::Done {
+                                receipt: new_receipt,
+                            });
+                        }
+                        // Cancel（number == 2）：确认框消失后屏上是什么——同款有界轮询：
+                        // 每拍先判「异常新回执行」（Cancel 却打了行 → 如实上交），再判
+                        // 「菜单回到屏上」（预期形态 → 已取消）；窗尽（确认框仍在/读不到
+                        // 屏/无菜单）→ 不装「已取消」，按不确定态交回用户。
                         let rounds = crate::inject::timing::poll_rounds(
                             crate::inject::timing::MODE_SWITCH_VERIFY_POLL_TOTAL_MS,
                         );
-                        let (new_receipt, after) = crate::inject::mode::poll_screen_until(
-                            rounds,
-                            || read_screen_lines(pid),
-                            || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
-                            |ls| crate::inject::mode::latest_new_permission_receipt(ls, &baseline),
-                        );
-                        return Ok(PickOutcome::Done {
-                            receipt: new_receipt,
-                            screen_tail: after.iter().rev().take(6).cloned().collect(),
-                        });
-                    }
-                    // Cancel（number == 2）：确认框消失后屏上是什么——同款有界轮询：
-                    // 每拍先判「异常新回执行」（Cancel 却打了行 → 如实上交），再判
-                    // 「菜单回到屏上」（预期形态 → 已取消）；窗尽（确认框仍在/读不到
-                    // 屏/无菜单）→ 不装「已取消」，按不确定态交回用户。
-                    let rounds = crate::inject::timing::poll_rounds(
-                        crate::inject::timing::MODE_SWITCH_VERIFY_POLL_TOTAL_MS,
-                    );
-                    enum CancelPoll {
-                        Cancelled,
-                        NewReceipt(String),
-                    }
-                    let (poll, after) = crate::inject::mode::poll_screen_until(
-                        rounds,
-                        || read_screen_lines(pid),
-                        || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
-                        |ls| {
-                            if let Some(seen) =
-                                crate::inject::mode::latest_new_permission_receipt(ls, &baseline)
-                            {
-                                return Some(CancelPoll::NewReceipt(seen));
-                            }
-                            let low: Vec<String> = ls.iter().map(|l| l.to_lowercase()).collect();
-                            if crate::inject::mode::codex_overlay_kind(&low)
-                                == Some(crate::inject::mode::CodexOverlay::PermissionMenu)
-                            {
-                                return Some(CancelPoll::Cancelled);
-                            }
-                            None
-                        },
-                    );
-                    match poll {
-                        // 预期形态：确认框消失、菜单回到屏上、无新回执行 → 已取消
-                        Some(CancelPoll::Cancelled) => return Ok(PickOutcome::ConfirmCancelled),
-                        // 异常：Cancel 却打了新回执行——如实上交，不装「已取消」
-                        Some(CancelPoll::NewReceipt(seen)) => {
-                            return Ok(PickOutcome::Done {
-                                receipt: Some(seen),
-                                screen_tail: after.iter().rev().take(6).cloned().collect(),
-                            });
+                        enum CancelPoll {
+                            Cancelled,
+                            NewReceipt,
                         }
-                        // 窗尽：键被吞或状态不明——如实交回用户
-                        // （Confirm 空表 → 前端提示重新读取）
-                        None => return Ok(PickOutcome::ConfirmCancelledUncertain),
+                        let (poll, after) = crate::inject::mode::poll_screen_until(
+                            rounds,
+                            || {
+                                let lines = (pick_st.screen_probe)(&pick_sid, pid)?;
+                                observe_menu_screen(
+                                    &pick_st.capability_table,
+                                    &pick_sid,
+                                    pid,
+                                    &lines,
+                                );
+                                Some(lines)
+                            },
+                            || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+                            |ls| {
+                                if crate::inject::mode::latest_new_permission_receipt(
+                                    ls,
+                                    &baseline.borrow(),
+                                )
+                                .is_some()
+                                {
+                                    return Some(CancelPoll::NewReceipt);
+                                }
+                                if codex_menu_screen_snapshot(&pick_sid, pid, ls)
+                                    .is_some_and(|(stage, _, _)| stage == "menu")
+                                {
+                                    return Some(CancelPoll::Cancelled);
+                                }
+                                None
+                            },
+                        );
+                        observe_menu_screen(&pick_st.capability_table, &pick_sid, pid, &after);
+                        match poll {
+                            // 预期形态：确认框消失、菜单回到屏上、无新回执行 → 已取消
+                            Some(CancelPoll::Cancelled) => {
+                                return Ok(PickOutcome::ConfirmCancelled)
+                            }
+                            // 异常：Cancel 却打了新回执行——如实上交，不装「已取消」
+                            Some(CancelPoll::NewReceipt) => {
+                                return Ok(PickOutcome::ConfirmCancelledUncertain);
+                            }
+                            // 窗尽：键被吞或状态不明——如实交回用户
+                            // （Confirm 空表 → 前端提示重新读取）
+                            None => return Ok(PickOutcome::ConfirmCancelledUncertain),
+                        }
                     }
-                }
-                // 菜单阶段 Done：回执核验 = **新于基线**的回执行（内容集差分；
-                // 目标档未知——用户点的是屏上编号——故按「锚在屏」取最新，但旧行
-                // 不作本次证据）
-                let seen = crate::inject::mode::latest_new_permission_receipt(&screen, &baseline)
-                    .or_else(|| {
-                        // 差分判据全空时退回「锚在屏」（双代词形兼容通道：0.154 旧锚
-                        // `permissions updated to` 不进事件行解析、0.160.0 新词形
-                        // 行若因基线差分竞态漏判也在此兜回——见
-                        // `mode::permission_receipt_seen`）
-                        crate::inject::mode::permission_receipt_seen(&pick_tool, &screen)
+                    // 菜单阶段 Done：回执核验 = **新于基线**的回执行（内容集差分；
+                    // 目标档未知——用户点的是屏上编号——故按「锚在屏」取最新，但旧行
+                    // 不作本次证据）
+                    let seen = crate::inject::mode::latest_new_permission_receipt(
+                        &screen,
+                        &baseline.borrow(),
+                    )
+                    .filter(|line| {
+                        crate::inject::mode::parse_codex_permission_event_line(line)
+                            == expected_mode
                     });
-                Ok(PickOutcome::Done {
-                    receipt: seen,
-                    screen_tail: screen.iter().rev().take(6).cloned().collect::<Vec<_>>(),
-                })
+                    Ok(PickOutcome::Done { receipt: seen })
+                }
             }
+        })();
+        if touched.get() {
+            let result = match &outcome {
+                Ok(_) => "ok".to_string(),
+                Err(error) => format!("failed:{error}"),
+            };
+            endpoint_audit(
+                &pick_st,
+                &pick_audit.0,
+                &pick_audit.1,
+                &pick_audit.2,
+                &pick_sid,
+                &pick_audit.3,
+                "mode",
+                &result,
+            );
         }
+        outcome
     })
     .await;
+    if matches!(&r, Ok(Err(error)) if error == "menu_stale_screen") {
+        return mode_menu_err(StatusCode::CONFLICT, "stale_screen", None);
+    }
+    if matches!(&r, Ok(Err(error)) if error == "menu_screen_unavailable") {
+        return mode_menu_err(StatusCode::CONFLICT, "screen_unavailable", None);
+    }
     let (result_str, response) = match r {
         Ok(Ok(o)) => {
             // 权限档记忆回填（终审 P0-1）：Done = 权限切换成功的另一条主链——菜单
@@ -10465,11 +11875,19 @@ pub async fn session_mode_menu(
             // 携带「屏上最新回执行 + 底部 6 行窗」。屏面反查可解析档即写「上次切换」
             // （[`remember_permission_tier_from_screen`]：0.154 旧锚行不进解析不写、
             // 不猜档）；Confirm / confirm-cancelled / 不确定态走不到本臂（零写入）。
-            if let PickOutcome::Done { screen_tail, .. } = &o {
-                remember_permission_tier_from_screen(&st.store, &sid, screen_tail);
+            if let PickOutcome::Done {
+                receipt: Some(receipt),
+                ..
+            } = &o
+            {
+                remember_permission_tier_from_screen(
+                    &st.store,
+                    &sid,
+                    std::slice::from_ref(receipt),
+                );
             }
             let body = match &o {
-                PickOutcome::Confirm(opts) => {
+                PickOutcome::Confirm(opts, identity) => {
                     let items: Vec<serde_json::Value> = opts
                         .iter()
                         .map(|x| {
@@ -10483,6 +11901,7 @@ pub async fn session_mode_menu(
                     serde_json::json!({
                         "status": "confirm",
                         "options": items,
+                        "screenIdentity": identity,
                         "dialogChecked": dialog_checked,
                     })
                 }
@@ -10531,24 +11950,14 @@ pub async fn session_mode_menu(
             )
         }
     };
-    endpoint_audit(
-        &st,
-        &device_id,
-        &device_name,
-        &tool,
-        &sid,
-        // M-a：摘要与止血门拒绝臂共用同一格式化（`pick` + 编号形态）
-        &menu_audit_content("pick", Some(number)),
-        "mode",
-        &result_str,
-    );
+    let _ = result_str;
     response
 }
 
 /// pick 的走向（端点内部类型）
 enum PickOutcome {
     /// 屏上出现 Full Access 二次确认框——选项表交用户点
-    Confirm(Vec<crate::inject::dialog::DialogOption>),
+    Confirm(Vec<crate::inject::dialog::DialogOption>, Option<String>),
     /// 确认框在屏但选项读不到
     ConfirmUnreadable,
     /// 确认框阶段发 2（Cancel）→ 确认框消失、菜单回到屏上、无新回执行 = 已取消
@@ -10558,13 +11967,29 @@ enum PickOutcome {
     /// ——不装「已取消」，按 confirm 空表交回用户重新读取
     ConfirmCancelledUncertain,
     /// 无确认框：`receipt` = 屏上读到的成功回执行原文（None = 未读到）。
-    /// T4-F4 起判据 = **新于基线**的事件行（内容集差分）优先，旧锚兼容通道兜底。
-    /// `screen_tail` = Done 时屏面底部 6 行（终审 P0-1 起被记忆回填消费——
-    /// [`remember_permission_tier_from_screen`] 自底向上反查最新可解析回执行）。
-    Done {
-        receipt: Option<String>,
-        screen_tail: Vec<String>,
-    },
+    /// 仅匹配目标档且新于动作前基线的事件行可作为回执。
+    Done { receipt: Option<String> },
+}
+
+#[cfg(target_os = "macos")]
+fn poll_menu_options_with(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
+    let rounds =
+        crate::inject::timing::poll_rounds(crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS)
+            .max(1);
+    for i in 0..rounds {
+        if let Some(lines) = read() {
+            let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+            if let Some(options) = crate::inject::mode::codex_menu_options(&lines, &lowered) {
+                return Ok(Some(options));
+            }
+        }
+        if i + 1 < rounds {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+        }
+    }
+    Ok(None)
 }
 
 /// codex 菜单选项的生产轮询（picker 的 `open` 用）：窗内读回选项表。
@@ -10590,8 +12015,8 @@ fn poll_menu_options(pid: u32) -> Result<Option<Vec<crate::inject::dialog::Dialo
     Ok(None)
 }
 
-/// 非 Windows：无屏读 → 恒 None（如实降级，与其它屏读路径同口径）。
-#[cfg(not(windows))]
+/// 其余平台无屏读。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn poll_menu_options(
     _pid: u32,
 ) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
@@ -10650,57 +12075,64 @@ pub async fn session_mode_menu_read(
     let pid = session.pid;
     let read_sid = sid.clone();
     let read_st = st.clone();
-    let r = tokio::task::spawn_blocking(move || -> (String, Vec<serde_json::Value>) {
-        let Some(lines) = (read_st.screen_probe)(read_sid.as_str(), pid) else {
-            return ("none".to_string(), Vec::new());
-        };
-        let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
-        match crate::inject::mode::codex_overlay_kind(&lowered) {
-            Some(crate::inject::mode::CodexOverlay::PermissionMenu) => {
-                let items = crate::inject::mode::codex_menu_options(&lines, &lowered)
-                    .unwrap_or_default()
+    let r = tokio::task::spawn_blocking(
+        move || -> (String, Vec<serde_json::Value>, Option<String>) {
+            let Some(_guard) = crate::inject::queue::try_acquire_inflight(&read_sid) else {
+                return ("busy".to_string(), Vec::new(), None);
+            };
+            #[cfg(target_os = "macos")]
+            let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+            let Some(lines) = (read_st.screen_probe)(read_sid.as_str(), pid) else {
+                return ("screen_unavailable".to_string(), Vec::new(), None);
+            };
+            #[cfg(target_os = "macos")]
+            if read_st.injector.requires_bound_target()
+                && crate::inject::macos_console::ScreenReadTarget::current(pid).is_none()
+            {
+                return ("screen_unavailable".to_string(), Vec::new(), None);
+            }
+            let snapshot = codex_menu_screen_snapshot(&read_sid, pid, &lines);
+            let identity = observe_menu_screen(&read_st.capability_table, &read_sid, pid, &lines);
+            if let Some((stage, options, _)) = snapshot {
+                let items = options
                     .iter()
-                    .map(|o| {
+                    .map(|option| {
                         serde_json::json!({
-                            "number": o.number,
-                            "label": o.label,
-                            "highlighted": o.highlighted,
+                            "number": option.number,
+                            "label": option.label,
+                            "highlighted": option.highlighted,
                         })
                     })
                     .collect();
-                ("menu".to_string(), items)
-            }
-            Some(crate::inject::mode::CodexOverlay::FullAccessConfirm) => {
-                // 确认框：用簇解析（与 poll_confirm_cluster 同源）
-                let items = crate::inject::dialog::parse_dialog_clusters(&lines)
-                    .into_iter()
-                    .find(|c| {
-                        c.iter().any(|o| {
-                            o.label
-                                .to_lowercase()
-                                .contains(crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
-                        })
-                    })
-                    .unwrap_or_default()
+                (stage, items, identity)
+            } else {
+                let lowered = lines
                     .iter()
-                    .map(|o| {
-                        serde_json::json!({
-                            "number": o.number,
-                            "label": o.label,
-                            "highlighted": o.highlighted,
-                        })
-                    })
-                    .collect();
-                ("confirm".to_string(), items)
+                    .map(|line| line.to_lowercase())
+                    .collect::<Vec<_>>();
+                let uncertain = crate::inject::mode::codex_overlay_kind(&lowered).is_some()
+                    && !crate::inject::mode::codex_composer_present(&lines);
+                (
+                    if uncertain {
+                        "screen_unavailable"
+                    } else {
+                        "none"
+                    }
+                    .to_string(),
+                    Vec::new(),
+                    None,
+                )
             }
-            None => ("none".to_string(), Vec::new()),
-        }
-    })
+        },
+    )
     .await;
     match r {
-        Ok((status, items)) => json_no_store(
+        Ok((status, _, _)) if status == "busy" || status == "screen_unavailable" => {
+            mode_menu_err(StatusCode::CONFLICT, &status, None)
+        }
+        Ok((status, items, identity)) => json_no_store(
             StatusCode::OK,
-            serde_json::json!({ "status": status, "options": items }),
+            serde_json::json!({ "status": status, "options": items, "screenIdentity": identity }),
         ),
         Err(e) => {
             log::error!("session-mode/menu 读取任务异常: {e}");
@@ -10761,9 +12193,6 @@ pub async fn session_mode_switch(
     let Some((device_id, device_name)) = device_identity(&st, &headers) else {
         return forbidden_defense();
     };
-    if cfg!(target_os = "macos") {
-        return macos_interaction_read_only();
-    }
     // 会话查找 + 组推断 + 序列构造（一个 spawn_blocking；锁纪律同 approve）；
     // 动作路径（写终端换模式）：取新鲜快照
     let probe_st = st.clone();
@@ -10802,6 +12231,12 @@ pub async fn session_mode_switch(
             log::debug!("切档不可用（{tool}/{}）：{r:?}", group.wire());
             "no_mechanism".to_string()
         })?;
+        if cfg!(target_os = "macos")
+            && !matches!(tool.as_str(), "kimi" | "codex")
+            && matches!(plan, crate::inject::mode::ModeSwitchPlan::Menu { .. })
+        {
+            return Err("no_mechanism".to_string());
+        }
         // 组内目标档的**屏显标签**（回执与按钮标签同源）
         let label = spec
             .tiers
@@ -10884,41 +12319,82 @@ pub async fn session_mode_switch(
     // 待决时 kimi 的切档注入（恒含回车）会被问答框解释为「选中高亮项」污染待决态
     // （戊探D ×2）→ **含回车整条硬拒绝**（spec §4）。codex 的问答弹窗是编号对话框，
     // 落在对话框在场格，无需第二判据。判定表：busy 一律放行（裁17）。
+    // 运行中门与屏读无关：先判，避免「无屏读」把明确的忙拒绝伪装成屏不可用。
+    let is_running = crate::inject::queue::is_running(&session.status);
+    if crate::inject::mode::mode_switch_block(&tool, group, mode, is_running, false, false)
+        == Some(crate::inject::mode::SwitchBlock::CodexPlanBusy)
+    {
+        return json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "failed",
+                "error": "RAPI_MODE_BUSY: codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
+            }),
+        );
+    }
     let probe_st = st.clone();
     let probe_pid = session.pid;
     let probe_sid_for_log = sid.clone();
     #[cfg(target_os = "macos")]
     let probe_tool = tool.clone();
-    let (dialog_options, screen_interaction) = match tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        {
-            match (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid) {
-                Some(lines) => (
-                    macos_approval_dialog_options(&lines),
-                    macos_has_active_approval(&lines)
-                        || crate::inject::mode::screen_has_active_question(&probe_tool, &lines),
-                ),
-                None => (None, false),
+    let (dialog_options, screen_interaction, screen_unavailable) =
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            {
+                match (probe_st.screen_probe)(probe_sid_for_log.as_str(), probe_pid) {
+                    Some(lines) => {
+                        // Kimi 权限菜单同样是「活动交互面板」：即使不进审批选项
+                        // 解析器，也必须按对话框在场阻断控制类注入。
+                        let kimi_menu =
+                            probe_tool == "kimi" && macos_kimi_permission_window(&lines).is_some();
+                        let options = macos_approval_dialog_options(&lines)
+                            .or_else(|| kimi_menu.then(Vec::new));
+                        (
+                            options,
+                            kimi_menu || !macos_mode_screen_safe(&probe_tool, &lines),
+                            false,
+                        )
+                    }
+                    None => (None, false, true),
+                }
             }
-        }
-        #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_os = "macos"))]
+            {
+                (
+                    (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid),
+                    false,
+                    false,
+                )
+            }
+        })
+        .await
         {
-            (
-                (probe_st.dialog_probe)(probe_sid_for_log.as_str(), probe_pid),
-                false,
-            )
-        }
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // 探针任务本身 panic（join 失败）：按「无法判定」处理（放行 + 未检测标注），
-            // 不把基础设施异常转成对用户的拒绝
-            log::error!("session-mode 对话框在场探测任务异常: {e}");
-            (None, false)
-        }
-    };
+            Ok(v) => v,
+            Err(e) => {
+                // 探针任务本身 panic（join 失败）：按「无法判定」处理（放行 + 未检测标注），
+                // 不把基础设施异常转成对用户的拒绝
+                log::error!("session-mode 对话框在场探测任务异常: {e}");
+                (None, false, true)
+            }
+        };
+    if cfg!(target_os = "macos") && screen_unavailable {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "held", "error": "screen_unavailable" }),
+        );
+    }
+    // 屏读有内容但无法证明安全输入区（且没有可解析的编号对话框）：同样拒绝盲发，
+    // 但与「待决对话框」区分开——编号正文不是对话框，原因是输入区不可证。
+    if cfg!(target_os = "macos") && screen_interaction && dialog_options.is_none() {
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "status": "held",
+                "error": "screen_unavailable",
+                "reason": "INJECT_SCREEN_UNVERIFIED: 无法确认终端安全输入区（屏读未见空输入框），已拒绝盲发——请到终端操作",
+            }),
+        );
+    }
     let dialog_checked = dialog_options.is_some() || screen_interaction;
     let dialog_blocked = screen_interaction
         || crate::inject::dialog::blocks_control_injection(dialog_options.as_deref());
@@ -10985,7 +12461,7 @@ pub async fn session_mode_switch(
                 StatusCode::OK,
                 serde_json::json!({
                     "status": "failed",
-                    "error": "codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
+                    "error": "RAPI_MODE_BUSY: codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
                 }),
             );
         }
@@ -11005,6 +12481,13 @@ pub async fn session_mode_switch(
     // 屏读缝专用的 st 副本（spawn_blocking 是 move 闭包——闭包内再 clone 外层 st
     // 会把外层 st 一起 move 走，审计/回读段还要用它，故在闭包外备好）
     let screen_st = st.clone();
+    #[cfg(target_os = "macos")]
+    let switch_audit = (
+        device_id.clone(),
+        device_name.clone(),
+        tool.clone(),
+        mode_audit_content(group, label),
+    );
     // **C08 / T01 首副作用边界复核**：注入闭包内（已持 INFLIGHT）重新按冻结身份
     // 解析目标——探测与注入之间进程被 resume/替换或宿主换绑时，**零投递**。
     // 拒绝用独立前缀上报：外层据此返回 4xx 拒绝（与投递失败 200 failed 分开），
@@ -11025,6 +12508,8 @@ pub async fn session_mode_switch(
     // Some(inner) = 真投递（inner 是投递结果）
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&switch_sid)?;
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         if inject_identity {
             if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
                 return Some(Err(format!("{MODE_TARGET_REJECT}host_changed")));
@@ -11049,7 +12534,55 @@ pub async fn session_mode_switch(
                 return Some(Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")));
             }
         }
-        Some(match plan {
+        #[cfg(target_os = "macos")]
+        let initial_mode_screen = match (screen_st.screen_probe)(&switch_sid_for_screen, pid) {
+            None => return Some(Err(format!("{MODE_TARGET_REJECT}screen_unavailable"))),
+            Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
+                return Some(Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")));
+            }
+            Some(lines) => lines,
+        };
+        let touched = std::cell::Cell::new(false);
+        let send_key = |key: &str| {
+            #[cfg(target_os = "macos")]
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                &spec,
+                None,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let result = injector.locate_and_send_key_spec(pid, key, &spec);
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        };
+        let send_text = |text: &str| {
+            #[cfg(target_os = "macos")]
+            let result = injector.locate_and_inject_bound(
+                pid,
+                text,
+                &spec,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let result = injector.locate_and_inject_spec(pid, text, &spec);
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        };
+        let result = match plan {
             crate::inject::mode::ModeSwitchPlan::Key(key) => {
                 // **T4-F3 族隔离分派**（spec §3.1；claude/opencode 走 else 逐字保留）：
                 // codex 模式组 Key 路 = shift+tab toggle，目标档不参与按键构造但决定
@@ -11067,7 +12600,14 @@ pub async fn session_mode_switch(
                     // （闭包内用 move 副本，不动外层 `st`/`sid`——回读段还要用。）
                     let toggle_st = screen_st.clone();
                     let toggle_sid = switch_sid_for_screen.clone();
-                    let read_screen = move || (toggle_st.screen_probe)(toggle_sid.as_str(), pid);
+                    let read_screen = move || {
+                        let lines = (toggle_st.screen_probe)(toggle_sid.as_str(), pid)?;
+                        #[cfg(target_os = "macos")]
+                        if !macos_mode_screen_safe("codex", &lines) {
+                            return None;
+                        }
+                        Some(lines)
+                    };
                     let poll_st = screen_st.clone();
                     let poll_sid = switch_sid_for_screen.clone();
                     let key_delay = || {
@@ -11080,7 +12620,7 @@ pub async fn session_mode_switch(
                         send: |key: &str| {
                             // 生产 2 记录形态零改动（M-2）：发键仍走
                             // `locate_and_send_key_spec`，成功后 SUBMIT_DELAY_MS
-                            let r = injector.locate_and_send_key_spec(pid, key, &spec);
+                            let r = send_key(key);
                             if r.is_ok() {
                                 key_delay();
                             }
@@ -11103,21 +12643,21 @@ pub async fn session_mode_switch(
                     )
                     .map(InjectAttempt::CodexModeToggle)
                 } else {
-                    injector
-                        .locate_and_send_key_spec(pid, key, &spec)
-                        .map(|()| InjectAttempt::Plain)
+                    send_key(key).map(|()| InjectAttempt::Plain)
                 }
             }
             crate::inject::mode::ModeSwitchPlan::Text(cmd) => {
                 // 斜杠命令按**纯文本注入 + 提交回车**（不走 [mobile] 前缀——那是用户
                 // 消息的语义；斜杠命令是控制指令，加前缀会让命令失效）
-                injector
-                    .locate_and_inject_spec(pid, cmd, &spec)
+                send_text(cmd)
                     .and_then(|()| {
+                        if cfg!(target_os = "macos") {
+                            return Ok(());
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(
                             crate::inject::families::SUBMIT_DELAY_MS,
                         ));
-                        injector.locate_and_send_key_spec(pid, "enter", &spec)
+                        send_key("enter")
                     })
                     .map(|()| InjectAttempt::Plain)
             }
@@ -11127,15 +12667,31 @@ pub async fn session_mode_switch(
                     // 段 1 开菜单都在 [`run_codex_permission_stages`] 内（open_menu
                     // 闭包注入本命令）。此处**不得**再预注入一遍（同命令两次投递 =
                     // 菜单被 esc/回车错序搅乱——正是本批要消灭的事故形态）。
-                    menu_stages(
-                        &tool_for_inject,
-                        group_for_inject,
-                        target,
-                        open,
-                        pid,
-                        &spec,
-                        &injector,
-                    )
+                    #[cfg(target_os = "macos")]
+                    {
+                        macos_codex_menu_stages(
+                            &screen_st,
+                            &switch_sid_for_screen,
+                            pid,
+                            target,
+                            open,
+                            &spec,
+                            &*injector,
+                            &touched,
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        menu_stages(
+                            &tool_for_inject,
+                            group_for_inject,
+                            target,
+                            open,
+                            pid,
+                            &spec,
+                            &injector,
+                        )
+                    }
                 } else {
                     // kimi（2026-10-06 探针会话 2.1.1 定案）：第一段 = **文本 + 提交
                     // 回车①**——2.1.1 实测：键入斜杠文本只出现**行内自动补全**（完整
@@ -11144,28 +12700,78 @@ pub async fn session_mode_switch(
                     // 确认生效。曾短暂改为「纯文本不回车」（5744e45）——探针证实纯
                     // 文本态菜单永不出现、轮询必然扑空，已回退。菜单轮询窗 3s（见
                     // timing::MENU_POLL_TOTAL_MS 的实测依据）。
-                    match injector
-                        .locate_and_inject_spec(pid, open, &spec)
-                        .and_then(|()| {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                crate::inject::families::SUBMIT_DELAY_MS,
-                            ));
-                            injector.locate_and_send_key_spec(pid, "enter", &spec)
-                        }) {
-                        Ok(()) => menu_stages(
-                            &tool_for_inject,
-                            group_for_inject,
-                            target,
-                            open,
-                            pid,
-                            &spec,
-                            &injector,
-                        ),
+                    match send_text(open).and_then(|()| {
+                        if cfg!(target_os = "macos") {
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            crate::inject::families::SUBMIT_DELAY_MS,
+                        ));
+                        send_key("enter")
+                    }) {
+                        Ok(()) => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                macos_kimi_menu_stages(
+                                    &screen_st,
+                                    &switch_sid_for_screen,
+                                    pid,
+                                    group_for_inject,
+                                    target,
+                                    &spec,
+                                    &*injector,
+                                    &touched,
+                                    &initial_mode_screen,
+                                )
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                menu_stages(
+                                    &tool_for_inject,
+                                    group_for_inject,
+                                    target,
+                                    open,
+                                    pid,
+                                    &spec,
+                                    &injector,
+                                )
+                            }
+                        }
                         Err(e) => Err(e),
                     }
                 }
             }
-        })
+        };
+        #[cfg(target_os = "macos")]
+        let result = if touched.get() {
+            result.map_err(|error| {
+                if error.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN") {
+                    error
+                } else {
+                    format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端：{error}")
+                }
+            })
+        } else {
+            result
+        };
+        #[cfg(target_os = "macos")]
+        if touched.get() {
+            let audit_result = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(error) => format!("failed:{error}"),
+            };
+            endpoint_audit(
+                &screen_st,
+                &switch_audit.0,
+                &switch_audit.1,
+                &switch_audit.2,
+                &switch_sid,
+                &switch_audit.3,
+                "mode",
+                &audit_result,
+            );
+        }
+        Some(result)
     })
     .await;
     let result = match attempt {
@@ -11220,11 +12826,13 @@ pub async fn session_mode_switch(
     // 是模式组的默认还是权限组的默认）。2026-10-10 用户指令：零投递闸移除——
     // toggle 臂恒真发键，审计摘要不再有 zero-key 标注态。**判据单点**
     // [`mode_audit_content`]——成功行与止血门拒绝行共用（账本正是拿它对账）。
+    #[cfg(not(target_os = "macos"))]
     let audit_content = mode_audit_content(group, label);
-    let (result_str, status_line) = match &result {
+    let (_result_str, status_line) = match &result {
         Ok(_) => ("ok".to_string(), "key_sent"),
         Err(e) => (format!("failed:{e}"), "failed"),
     };
+    #[cfg(not(target_os = "macos"))]
     endpoint_audit(
         &st,
         &device_id,
@@ -11233,7 +12841,7 @@ pub async fn session_mode_switch(
         &sid,
         &audit_content,
         "mode",
-        &result_str,
+        &_result_str,
     );
     match result {
         Err(e) => json_no_store(
@@ -11312,6 +12920,15 @@ pub async fn session_mode_switch(
                     let (verified, hint) = match attempt {
                         InjectAttempt::Plain => (verified, hint),
                         InjectAttempt::Menu { receipt_seen } => {
+                            let receipt_seen = if tool == "kimi"
+                                && observed.is_some()
+                                && expected.is_some()
+                                && observed != expected
+                            {
+                                Some(false)
+                            } else {
+                                receipt_seen
+                            };
                             receipt_and_verdict(receipt_seen, verified, hint, label)
                         }
                         InjectAttempt::CodexModeToggle(_) => unreachable!(
@@ -11510,6 +13127,340 @@ impl From<InjectAttempt> for ModeToggleWait {
 /// 菜单轮询窗内读不到屏/读不到档位表；目标档标签多行（混入正文）；闭环导航的每一条
 /// 保守面（kimi，见该函数文档）；确认框形态异常（肯定项不唯一/多个簇）；键投递本身失败。
 /// 返回的 Err 文案即端点的失败回执。
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn macos_codex_menu_stages(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    target: crate::inject::mode::MamMode,
+    open: &str,
+    spec: &crate::inject::families::FamilySpec,
+    injector: &dyn crate::inject::engine::Injector,
+    touched: &std::cell::Cell<bool>,
+) -> Result<InjectAttempt, String> {
+    use crate::inject::mode::{self, PollStep};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let before = (st.screen_probe)(sid, pid).ok_or("INJECT_NO_SCREEN: 读不到终端屏面")?;
+    let baseline = std::cell::RefCell::new(mode::capture_mode_switch_baseline(&before));
+    let record_baseline = std::cell::Cell::new(true);
+    let read = || {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let lines = (st.screen_probe)(sid, pid)?;
+        if record_baseline.get() {
+            baseline
+                .borrow_mut()
+                .event_lines
+                .extend(mode::capture_mode_switch_baseline(&lines).event_lines);
+        }
+        Some(lines)
+    };
+    let sent_menu_choice = std::cell::Cell::new(false);
+    let mut terminal = mode::Closures {
+        read,
+        send: |key: &str| {
+            let current = read().ok_or("INJECT_NO_SCREEN: 发键前读不到终端屏面")?;
+            let Some((stage, options, _)) = codex_menu_screen_snapshot(sid, pid, &current) else {
+                return Err("INJECT_MANUAL_CHECK: 权限菜单已变化，请核对终端".into());
+            };
+            let expected_stage = if sent_menu_choice.get() {
+                "confirm"
+            } else {
+                "menu"
+            };
+            if stage != expected_stage
+                || !options
+                    .iter()
+                    .any(|option| option.number.to_string() == key)
+                || (stage == "menu"
+                    && !matches!(mode::codex_permission_digit_probe(&current, target), PollStep::Ready(ref digit) if digit == key))
+                || (stage == "confirm"
+                    && !options.iter().any(|option| {
+                        option.number.to_string() == key
+                            && option
+                                .label
+                                .to_lowercase()
+                                .contains(mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD)
+                    }))
+                || !matches!(stage.as_str(), "menu" | "confirm")
+            {
+                return Err("INJECT_MANUAL_CHECK: 权限选项已变化，请核对终端".into());
+            }
+            baseline
+                .borrow_mut()
+                .event_lines
+                .extend(mode::capture_mode_switch_baseline(&current).event_lines);
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                spec,
+                Some(deadline),
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result?;
+            sent_menu_choice.set(true);
+            Ok(())
+        },
+        settle: || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+    };
+    let outcome = mode::run_codex_permission_stages_with_policy(
+        target,
+        || {
+            let result = injector.locate_and_inject_bound(
+                pid,
+                open,
+                spec,
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            result
+        },
+        || {
+            let rounds = crate::inject::timing::poll_rounds(MENU_POLL_TOTAL_MS).max(1);
+            for index in 0..rounds {
+                if let Some(lines) = read() {
+                    match mode::codex_permission_digit_probe(&lines, target) {
+                        PollStep::Ready(digit) => return Ok(digit),
+                        PollStep::Fatal(why) => return Err(why),
+                        PollStep::NotYet(_) => {}
+                    }
+                }
+                if index + 1 < rounds && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+                }
+            }
+            Err("INJECT_MENU_TABLE_MISSING: 权限菜单未出现，请核对终端".into())
+        },
+        || poll_confirm_cluster_with(read),
+        || {
+            record_baseline.set(false);
+            let label = mode::menu_target_label("codex", target).unwrap_or("");
+            Ok(crate::inject::timing::bounded_poll(
+                crate::inject::timing::poll_rounds(RECEIPT_POLL_TOTAL_MS),
+                || {
+                    read().filter(|lines| {
+                        mode::latest_new_permission_receipt(lines, &baseline.borrow()).is_some_and(
+                            |line| mode::permission_receipt_verified("codex", &[line], label),
+                        )
+                    })
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+            ))
+        },
+        || {},
+        &mut terminal,
+        false,
+        true,
+    )?;
+    Ok(InjectAttempt::Menu {
+        receipt_seen: outcome.receipt_seen,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_kimi_permission_window(lines: &[String]) -> Option<usize> {
+    let title = lines
+        .iter()
+        .rposition(|line| line.to_lowercase().contains("select permission mode"))?;
+    let divider = |line: &String| {
+        let text = line.trim();
+        text.chars().filter(|c| *c == '─').count() >= 4
+            && text.chars().all(|c| matches!(c, '─' | ' '))
+    };
+    let bottom = lines[title + 1..].iter().position(divider)? + title + 1;
+    let window = &lines[title..=bottom];
+    if !window.iter().any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("navigate") && lower.contains("enter select") && lower.contains("esc cancel")
+    }) {
+        return None;
+    }
+    let options =
+        crate::inject::mode::locate_menu_items(window, crate::inject::mode::menu_labels("kimi"))?;
+    if !crate::inject::mode::menu_items_coherent(&options, "kimi")
+        || options.iter().filter(|option| option.highlighted).count() != 1
+    {
+        return None;
+    }
+    let tail = lines[bottom + 1..]
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if !tail.is_empty()
+        && (tail.len() > 2
+            || !tail[0].split_whitespace().any(|word| {
+                word.eq_ignore_ascii_case("thinking")
+                    || word.to_lowercase().starts_with("thinking:")
+            })
+            || (tail.len() == 2 && !tail[1].to_lowercase().starts_with("context:")))
+    {
+        return None;
+    }
+    Some(title)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn macos_kimi_menu_stages(
+    st: &RemoteState,
+    sid: &str,
+    pid: u32,
+    group: crate::inject::mode::ModeGroupId,
+    target: crate::inject::mode::MamMode,
+    spec: &crate::inject::families::FamilySpec,
+    injector: &dyn crate::inject::engine::Injector,
+    touched: &std::cell::Cell<bool>,
+    before: &[String],
+) -> Result<InjectAttempt, String> {
+    use crate::inject::mode::PollStep;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let baseline = std::cell::RefCell::new(
+        before
+            .iter()
+            .map(|line| line.trim().to_lowercase())
+            .collect::<std::collections::HashSet<_>>(),
+    );
+    let recording = std::cell::Cell::new(true);
+    let entered_menu = std::cell::Cell::new(false);
+    let blocked = std::cell::Cell::new(false);
+    let read = || {
+        if blocked.get() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let lines = (st.screen_probe)(sid, pid)?;
+        if recording.get() {
+            baseline
+                .borrow_mut()
+                .extend(lines.iter().map(|line| line.trim().to_lowercase()));
+            if macos_has_active_approval(&lines)
+                || crate::inject::mode::screen_has_active_question("kimi", &lines)
+            {
+                blocked.set(true);
+                return None;
+            }
+            if let Some(title) = macos_kimi_permission_window(&lines) {
+                entered_menu.set(true);
+                return Some(lines[title..].to_vec());
+            }
+            if entered_menu.get() {
+                blocked.set(true);
+                return None;
+            }
+            if lines
+                .iter()
+                .any(|line| line.to_lowercase().contains("select permission mode"))
+            {
+                return Some(Vec::new());
+            }
+        }
+        Some(lines)
+    };
+    let mut terminal = crate::inject::mode::Closures {
+        read,
+        send: |key: &str| {
+            let result = injector.locate_and_send_key_bound_deadline(
+                pid,
+                key,
+                spec,
+                Some(deadline),
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+            );
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| key_definitely_unsent(error))
+            {
+                touched.set(true);
+            }
+            if key == "enter" && result.is_ok() {
+                recording.set(false);
+            }
+            result
+        },
+        settle: || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+    };
+    let result = crate::inject::mode::run_menu_stages(
+        "kimi",
+        group,
+        target,
+        |plan, optional| {
+            let total = if optional {
+                CONFIRM_POLL_TOTAL_MS
+            } else {
+                MENU_POLL_TOTAL_MS
+            };
+            let rounds = crate::inject::timing::poll_rounds(total).max(1);
+            for index in 0..rounds {
+                if blocked.get() {
+                    return Err("RAPI_APPROVAL_CHANGED: 终端已进入其他交互，请在终端核对".into());
+                }
+                if let Some(lines) = read() {
+                    match plan.probe(&lines) {
+                        PollStep::Ready(_) => return Ok(Some(lines)),
+                        PollStep::Fatal(why) => {
+                            return Err(format!("RAPI_POLL_FATAL: {why}；轮询已中止，请核对终端"))
+                        }
+                        PollStep::NotYet(_) => {}
+                    }
+                }
+                if index + 1 < rounds {
+                    std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+                }
+            }
+            if optional {
+                Ok(None)
+            } else {
+                Err("RAPI_SCREEN_FATAL_RETRY: 权限菜单未确认，请在终端核对".into())
+            }
+        },
+        || {
+            let label = crate::inject::mode::menu_target_label("kimi", target).unwrap_or("");
+            Ok(crate::inject::timing::bounded_poll(
+                crate::inject::timing::poll_rounds(RECEIPT_POLL_TOTAL_MS),
+                || {
+                    read().filter(|lines| {
+                        if lines
+                            .iter()
+                            .any(|line| line.to_lowercase().contains("select permission mode"))
+                        {
+                            return false;
+                        }
+                        lines.iter().any(|line| {
+                            let normalized = line.trim().to_lowercase();
+                            !baseline.borrow().contains(&normalized)
+                                && normalized
+                                    .strip_prefix("permission mode:")
+                                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(label))
+                        })
+                    })
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS)),
+            ))
+        },
+        &mut terminal,
+    )?;
+    Ok(InjectAttempt::Menu {
+        receipt_seen: result.receipt_seen,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn menu_stages(
     tool: &str,
@@ -11698,6 +13649,35 @@ fn poll_menu_digit(pid: u32, target: crate::inject::mode::MamMode) -> Result<Str
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn poll_confirm_cluster_with(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
+    use crate::inject::mode::PollStep;
+    let rounds = crate::inject::timing::poll_rounds(CONFIRM_POLL_TOTAL_MS).max(1);
+    for i in 0..rounds {
+        if let Some(lines) = read() {
+            match crate::inject::mode::confirm_box_probe(
+                &lines,
+                "codex",
+                crate::inject::mode::FULL_ACCESS_AFFIRMATIVE_KEYWORD,
+            ) {
+                PollStep::Ready((cluster, _)) => return Ok(Some(cluster)),
+                PollStep::Fatal(why) => {
+                    return Err(format!(
+                        "INJECT_MANUAL_CHECK: {why}；请人工核对终端（Full Access 可能未生效）"
+                    ))
+                }
+                PollStep::NotYet(_) => {}
+            }
+        }
+        if i + 1 < rounds {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_STEP_MS));
+        }
+    }
+    Ok(None)
+}
+
 /// codex Full Access 二阶段确认框的**生产轮询**：产出确认框**簇**（供编排取肯定项
 /// 的屏上编号直达——与 [`poll_menu_stage`] 的 `optional=true` 同窗同「缺席不当作
 /// 失败」语义，但返回簇而不是屏幕行）。
@@ -11744,7 +13724,7 @@ fn poll_confirm_cluster(
 /// [`poll_confirm_cluster`] 的非 Windows 桩：屏读实现仅 Windows——macOS 等平台
 /// 走不到这里（codex 菜单拾取端点在非 Windows 拒绝注入），编译期兜底防 cfg 断链，
 /// Err 文案如实（不装作读到空屏）。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn poll_confirm_cluster(
     _pid: u32,
 ) -> Result<Option<Vec<crate::inject::dialog::DialogOption>>, String> {
@@ -11759,8 +13739,8 @@ fn read_screen_lines(pid: u32) -> Option<Vec<String>> {
     crate::inject::windows_console::read_screen_window(pid).ok()
 }
 
-/// [`read_screen_lines`] 的非 Windows 桩（见上）。
-#[cfg(not(windows))]
+/// [`read_screen_lines`] 的其余平台桩。
+#[cfg(not(any(windows, target_os = "macos")))]
 fn read_screen_lines(_pid: u32) -> Option<Vec<String>> {
     None
 }
@@ -14929,6 +16909,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         }
     }
 

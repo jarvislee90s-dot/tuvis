@@ -11,11 +11,13 @@ import i18n from "@/i18n";
 import { toneTokens } from "./InteractiveCard";
 import {
   ApiError,
+  classifyTerminalModeWriteError,
   appFormPendingCopy,
   macosReadOnlyCopy,
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
+  terminalDeliveryUncertain,
   type MamMode,
   type ModeGroupId,
   type ModeGroupView,
@@ -33,6 +35,7 @@ import {
   sessionOptionRecheckFields,
   sessionOptionRecheckRevision,
   sessionOptionRecheckTargets,
+  sessionOptionRecheckRelativeFrom,
   sessionOptionTargetKey,
   setSessionOptionNeedsRecheck,
   sessionOptionOperationRevision,
@@ -171,6 +174,7 @@ export default function ModeBar({
     const operationRevision = sessionOptionOperationRevision(session.id, channel);
     const fields = sessionOptionRecheckFields(session.id, channel, recheckTargetKey);
     const targets = sessionOptionRecheckTargets(session.id, channel, recheckTargetKey);
+    const relativeFrom = sessionOptionRecheckRelativeFrom(session.id, channel, recheckTargetKey);
     const ticket = beginSessionOptionRead(session.id, channel);
     setRechecking(true);
     try {
@@ -192,6 +196,9 @@ export default function ModeBar({
         const group = next.groups?.find((candidate) => candidate.id === key);
         if (group === undefined || group.current === null) return false;
         if (group.currentSource === "memory" || group.currentSource === "null") return false;
+        if (Object.prototype.hasOwnProperty.call(relativeFrom, key)) {
+          return relativeFrom[key] === null || group.current !== relativeFrom[key];
+        }
         const target = targets[key];
         return target === undefined || group.current === target;
       });
@@ -294,11 +301,17 @@ export default function ModeBar({
         setReceipt(text);
         onReceiptChange?.({ kind, text, operationId: operation.id });
       };
+      // 旧后端没有结构表时不发送合成的 group。
+      const g = hasServerGroups ? group : undefined;
+      const groupKey: ModeGroupId = g ?? "mode";
+      const activeGroup = view ? modeGroups(view).find((item) => item.id === groupKey) : undefined;
+      const relative = activeGroup?.step === true;
+      const lockTargets = relative ? {} : { [groupKey]: target };
+      const relativeFrom = relative
+        ? { [groupKey]: activeGroup?.currentSource === "screen" ? activeGroup.current : null }
+        : {};
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
-        // 旧后端（无 groups 字段）回落出来的那组是前端**合成的**——它的 id 不是
-        // 后端给的，故不带 `group` 发（后端按 target 自行归组，与旧调用逐字一致）
-        const g = hasServerGroups ? group : undefined;
         const res = await sessionModeSwitch(session.id, target, g, switchIdentity);
         if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
           return;
@@ -314,8 +327,9 @@ export default function ModeBar({
               true,
               undefined,
               [groupKey],
-              { [groupKey]: target },
-              switchTargetKey
+              lockTargets,
+              switchTargetKey,
+              relativeFrom
             );
           }
           if (res.verified) {
@@ -356,11 +370,39 @@ export default function ModeBar({
             reportReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"), "error");
           }
         } else {
+          if (terminalDeliveryUncertain(res.error)) {
+            const groupKey: ModeGroupId = g ?? "mode";
+            setSessionOptionNeedsRecheck(
+              session.id,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              pairingEpochAtStart,
+              true,
+              undefined,
+              [groupKey],
+              lockTargets,
+              switchTargetKey,
+              relativeFrom
+            );
+          }
           reportError(formatInvokeError(res.error, i18n.t));
         }
       } catch (e) {
         if (sessionRef.current !== session.id || !isPairingEpochCurrent(pairingEpochAtStart))
           return;
+        if (classifyTerminalModeWriteError(e) === "unknown") {
+          const groupKey: ModeGroupId = g ?? "mode";
+          setSessionOptionNeedsRecheck(
+            session.id,
+            TERMINAL_MODE_OPERATION_CHANNEL,
+            pairingEpochAtStart,
+            true,
+            undefined,
+            [groupKey],
+            lockTargets,
+            switchTargetKey,
+            relativeFrom
+          );
+        }
         if (e instanceof ApiError) {
           if (e.status === 404 && e.data?.error === "no_session") {
             reportError(i18n.t("mobile.mode.sessionEnded"));
@@ -415,6 +457,7 @@ export default function ModeBar({
       targetKey,
       viewIdentity,
       viewTargetKey,
+      view,
     ]
   );
 
@@ -490,6 +533,7 @@ export default function ModeBar({
           busy={
             (busyOwner?.epoch === pairingEpoch && busyOwner.sessionId === session.id) ||
             sharedBusy ||
+            needsRecheck ||
             questionPending
           }
           onSwitch={(target) => handleSwitch(target, g.id)}
@@ -778,13 +822,25 @@ function ModeGroupRow({
               <span
                 key={t.mode}
                 data-testid={`mode-tier-disabled-${group.id}-${t.mode}`}
-                title={t.reason ?? undefined}
+                title={
+                  t.reason === "terminal_input_required"
+                    ? i18n.t("mobile.question.terminalInputRequired")
+                    : (t.reason ?? undefined)
+                }
                 className="rounded-full border border-dashed border-[var(--cb)]/40 px-2 py-0.5 text-[11px] text-[var(--mut)]"
               >
                 {i18n.t("mobile.mode.tierUnavailable", { label: t.label })}
               </span>
             );
           })}
+        </span>
+      )}
+      {group.tiers.some((tier) => tier.reason === "terminal_input_required") && (
+        <span
+          data-testid={`mode-terminal-input-required-${group.id}`}
+          className="text-[11px] text-[var(--mut)]"
+        >
+          {i18n.t("mobile.question.terminalInputRequired")}
         </span>
       )}
       {/* 裁7 退役旧档说明行已删（2026-10-10 二版用户指令）：chips 高亮已承载全部

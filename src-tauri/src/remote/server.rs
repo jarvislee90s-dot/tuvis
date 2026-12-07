@@ -3273,6 +3273,7 @@ mod tests {
                                 tool_name: None,
                                 tool_args: None,
                                 collapsed: false,
+                                event_id: None,
                             },
                             crate::remote::content::SessionMessage {
                                 seq: 1,
@@ -3283,6 +3284,7 @@ mod tests {
                                 tool_name: Some("Bash".into()),
                                 tool_args: Some(r#"{"cmd":"ls"}"#.into()),
                                 collapsed: true,
+                                event_id: None,
                             },
                         ],
                         truncated: false,
@@ -5549,6 +5551,10 @@ mod tests {
         key_calls: std::sync::Mutex<Vec<(u32, String)>>,
         key_spec_calls: std::sync::Mutex<Vec<(u32, String, crate::inject::families::TuiFamily)>>,
         fail: Option<&'static str>,
+        /// true = 该平台通道要求**已绑定的真实屏读目标**（macOS 注入路径：
+        /// `ScreenReadTarget::current(pid)`）才构成写能力证据。缺省 false 维持
+        /// 既有用例的「有屏即证据」语义；需要锁目标绑定判据的用例用 `Self::bound()`。
+        requires_bound_target: bool,
     }
 
     impl FakeInjector {
@@ -5558,6 +5564,20 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: None,
+                requires_bound_target: false,
+            })
+        }
+        /// 要求绑定屏读目标的假体：屏文本可用但没有 `ScreenReadTarget` 时，
+        /// GET 的写能力/菜单/审批 token 都必须按「无目标证据」降级。
+        /// 仅 macOS 用例消费（其余平台的注入器默认不要求绑定目标）。
+        #[cfg(target_os = "macos")]
+        fn bound() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                key_calls: std::sync::Mutex::new(Vec::new()),
+                key_spec_calls: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                requires_bound_target: true,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -5566,6 +5586,7 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: Some(reason),
+                requires_bound_target: false,
             })
         }
         fn recorded(&self) -> Vec<(u32, String)> {
@@ -5587,6 +5608,9 @@ mod tests {
             // 测试假体模拟具备无回车草稿通道的平台（Windows ConPTY 语义），
             // 使批量自由文本状态机在门禁内可驱动。
             true
+        }
+        fn requires_bound_target(&self) -> bool {
+            self.requires_bound_target
         }
         fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push((pid, text.to_string()));
@@ -5613,6 +5637,18 @@ mod tests {
                 .unwrap()
                 .push((pid, key.to_string(), spec.family));
             self.locate_and_send_key(pid, key)
+        }
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("INJECT_DEADLINE_EXPIRED".into());
+            }
+            self.locate_and_send_key_spec(pid, key, spec)
         }
     }
 
@@ -5642,6 +5678,7 @@ mod tests {
                             tool_name: None,
                             tool_args: None,
                             collapsed: false,
+                            event_id: None,
                         },
                     )
                     .collect();
@@ -6158,43 +6195,6 @@ mod tests {
             lines.push("Esc to cancel".to_string());
             Some(lines)
         })
-    }
-
-    macro_rules! assert_r12_mode_held_on_macos {
-        () => {
-            if cfg!(target_os = "macos") {
-                assert_r12_macos_held(
-                    "/m/api/v1/session-mode/switch",
-                    r#"{"sessionId":"sess_a","target":"plan"}"#,
-                )
-                .await;
-                return;
-            }
-        };
-    }
-    macro_rules! assert_r12_menu_held_on_macos {
-        () => {
-            if cfg!(target_os = "macos") {
-                assert_r12_macos_held(
-                    "/m/api/v1/session-mode/menu",
-                    r#"{"sessionId":"sess_a","action":"pick","number":1}"#,
-                )
-                .await;
-                return;
-            }
-        };
-    }
-    macro_rules! assert_r12_approve_held_on_macos {
-        () => {
-            if cfg!(target_os = "macos") {
-                assert_r12_macos_held(
-                    "/m/api/v1/session-approve",
-                    r#"{"sessionId":"sess_a","optionId":"approve"}"#,
-                )
-                .await;
-                return;
-            }
-        };
     }
 
     fn approve_state(
@@ -10378,13 +10378,2105 @@ mod tests {
         }
     }
 
+    // 根据 Kimi 2.9 macOS 审批屏的结构缩录；目录和命令均为虚构值。
+    #[cfg(target_os = "macos")]
+    fn kimi_29_approval_screen(focus: usize, command: &str) -> Vec<String> {
+        let mut lines = vec![
+            " ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────".to_string(),
+            "  ▶ Run this command?".to_string(),
+            "".to_string(),
+            "  cwd: /example/workspace".to_string(),
+            format!("  $ {command}"),
+            "".to_string(),
+        ];
+        for (i, label) in [
+            "Approve once",
+            "Approve for this session",
+            "Reject",
+            "Reject with feedback",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(format!(
+                "  {} {}. {label}",
+                if i + 1 == focus { "▶" } else { " " },
+                i + 1
+            ));
+        }
+        lines.push("".to_string());
+        lines.push("  ↑/↓ select · 1/2/3/4 choose · ↵ confirm".to_string());
+        lines.push(" ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────".to_string());
+        lines
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kimi_29_approval_state(sid: &str) -> (Arc<RemoteState>, Arc<FakeInjector>) {
+        let (state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Kimi,
+            sid,
+            2910,
+            vec![kimi_29_approval_screen(1, "touch example.txt")],
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "kimi", sid, 1_000, "工具审批")
+        });
+        (state, fake)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_dispatch_final_read_of_other_approval_invalidates_old_token_on_reentry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let sid = "sess_kimi_dispatch_final_other_approval";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        Arc::get_mut(&mut state).unwrap().home_source = Box::new(|| None);
+        let posting = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let saw_b = Arc::new(AtomicBool::new(false));
+        let (probe_posting, probe_reads, probe_saw_b) =
+            (posting.clone(), locked_reads.clone(), saw_b.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let b = probe_posting.load(Ordering::SeqCst)
+                && locked
+                && probe_reads.fetch_add(1, Ordering::SeqCst) == 2;
+            if b {
+                probe_saw_b.store(true, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(
+                1,
+                if b {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        posting.store(true, Ordering::SeqCst);
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(first).await;
+        assert!(
+            saw_b.load(Ordering::SeqCst),
+            "dispatch 最终屏读必须观察到有效审批 B"
+        );
+        assert!(
+            fake.recorded().is_empty()
+                && fake.recorded_keys().is_empty()
+                && fake.recorded_key_specs().is_empty()
+        );
+        posting.store(false, Ordering::SeqCst);
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 409, "观察 B 后旧令牌不得批准同文 A");
+        assert!(
+            fake.recorded().is_empty()
+                && fake.recorded_keys().is_empty()
+                && fake.recorded_key_specs().is_empty()
+        );
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn approval_dialog_token(app: &axum::Router, sid: &str) -> String {
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        value["dialogToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .expect("GET 必须返回非空屏面身份")
+            .to_owned()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_duplicate_token_does_not_send_enter_twice_without_redraw() {
+        let sid = "sess_kimi_approval_duplicate_no_redraw";
+        let (state, fake) = kimi_29_approval_state(sid);
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let first_body = body_string(first).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "enter".to_string())],
+            "首次必须发送一次 Enter：{first_body}"
+        );
+        assert!(fake.recorded().is_empty());
+        let first_audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(first_audits.len(), 1, "首次发键必须记审计：{first_body}");
+        assert_eq!(first_audits[0].action, "approve");
+        assert_eq!(first_audits[0].session_id, sid);
+
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = second.status();
+        let second_body = body_string(second).await;
+        assert_eq!(status, 409, "重复提交必须拒绝：{second_body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "enter".to_string())],
+            "未重绘不得再次发键：{second_body}"
+        );
+        assert!(fake.recorded().is_empty());
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "重复提交不得新增审计：{audits:?}");
+        assert_eq!(audits[0].action, first_audits[0].action);
+        assert_eq!(audits[0].result, first_audits[0].result);
+        assert_eq!(audits[0].session_id, sid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_old_token_cannot_authorize_identical_dialog_after_composer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_kimi_approval_identical_after_composer";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let composer = Arc::new(AtomicBool::new(false));
+        let composer_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_composer, probe_reads) = (composer.clone(), composer_reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_composer.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst);
+                Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]))
+            } else {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            }
+        });
+        let app = router(state.clone());
+        let token_a = approval_dialog_token(&app, sid).await;
+        composer.store(true, Ordering::SeqCst);
+        let url = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let observed: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            composer_reads.load(Ordering::SeqCst) > 0,
+            "必须可靠观察输入屏：{observed}"
+        );
+        assert!(
+            observed["dialogToken"].is_null(),
+            "输入屏不得签发审批身份：{observed}"
+        );
+        composer.store(false, Ordering::SeqCst);
+        let token_b = approval_dialog_token(&app, sid).await;
+        assert_ne!(token_a, token_b, "同文新审批必须获得新身份");
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token_a})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "旧 token 不得批准新对话：{body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "未投递不得记审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_approval_old_token_cannot_authorize_identical_dialog_after_post_observes_composer(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_kimi_approval_post_observes_composer";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let composer = Arc::new(AtomicBool::new(false));
+        let composer_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_composer, probe_reads) = (composer.clone(), composer_reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_composer.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst);
+                Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]))
+            } else {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            }
+        });
+        let app = router(state.clone());
+        let token_a = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token_a})
+                .to_string();
+
+        composer.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "输入屏必须拒绝审批：{body}");
+        assert!(
+            composer_reads.load(Ordering::SeqCst) > 0,
+            "POST 必须读到输入屏：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "输入屏不得发送按键：{body}"
+        );
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "输入屏不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "输入屏不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "输入屏未投递不得记审计：{audits:?}");
+
+        composer.store(false, Ordering::SeqCst);
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 409, "旧 token 不得批准同文新对话：{body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送规格按键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "未投递不得记审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_approval_get_reads_all_numbered_menu_options() {
+        let (state, _) = kimi_29_approval_state("sess_kimi29_menu");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_menu",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["dialog"], true);
+        let options = value["options"].as_array().unwrap();
+        assert_eq!(options.len(), 4);
+        for (i, label) in [
+            "Approve once",
+            "Approve for this session",
+            "Reject",
+            "Reject with feedback",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(options[i]["id"], format!("dialog:{}", i + 1));
+            assert_eq!(options[i]["label"], *label);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_get_option_rejects_command_changed_before_post_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_stale_option");
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads) = (changed.clone(), reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_stale_option",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["dialog"], true);
+        let option_id = value["options"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(value["options"][0]["label"], "Approve once");
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取命令 A 的屏幕");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({
+            "sessionId": "sess_kimi29_stale_option",
+            "optionId": option_id,
+            "dialogToken": value["dialogToken"].as_str().filter(|token| !token.is_empty()).expect("GET 必须返回非空屏面身份"),
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须读取命令 B 的屏幕"
+        );
+        assert!(
+            (status == 409 && value["status"] == "held")
+                || (status == 200 && value["status"] == "failed"),
+            "旧选项不得批准新命令：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "不得投递按键：{body}"
+        );
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "不得写入审计：{body}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_token_rejects_same_option_on_different_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sid = "sess_kimi29_token_changed";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let changed = Arc::new(AtomicBool::new(false));
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_changed",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("GET 必须返回非空屏面身份");
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_dialog_token_rejects_changed_plan_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sid = "sess_claude_plan_token_changed";
+        // 与 inject::dialog 的 Claude 真机计划审批屏夹具同源。
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2920, vec![screen]);
+        let changed = Arc::new(AtomicBool::new(false));
+        let source_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: if source_changed.load(Ordering::SeqCst) {
+                        "# 计划：创建 b.txt"
+                    } else {
+                        "# 计划：创建 a.txt"
+                    }
+                    .into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_claude_plan_token_changed",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["plan"]["content"], "# 计划：创建 a.txt");
+        assert_eq!(value["dialog"], true);
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        assert_eq!(value["options"][0]["label"], "Yes, and use auto mode");
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .expect("GET 必须返回非空屏面身份");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "计划变化后旧令牌必须被拒绝");
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_file_approval_state(
+        sid: &str,
+        project: &std::path::Path,
+        home: &std::path::Path,
+        plan: &std::path::Path,
+    ) -> (Arc<RemoteState>, Arc<FakeInjector>) {
+        let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let fixture_path = r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md";
+        let plan_path = plan.to_str().unwrap();
+        let screen = fixture
+            .lines()
+            .skip(1)
+            .map(|line| line.replace(fixture_path, plan_path))
+            .collect();
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2927, vec![screen]);
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            2927,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.project_path = project.to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            })
+        });
+        let home = home.to_str().unwrap().to_owned();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        let plan = plan.to_str().unwrap().to_owned();
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![plan_file_msg(1, &plan)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "计划批准")
+        });
+        (state, fake)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn plan_file_content_change_rejects_old_token_without_keys_or_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let plan = project.join("plan.md");
+        std::fs::write(&plan, "first plan").unwrap();
+        let sid = "sess_plan_file_content_change";
+        let (state, fake) = plan_file_approval_state(sid, &project, temp.path(), &plan);
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        std::fs::write(&plan, "other plan").unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unsafe_plan_file_paths_disable_approval_without_keys_or_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let outside = temp.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        let link = project.join("link.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for (sid, plan) in [
+            ("sess_plan_outside_root", &outside),
+            ("sess_plan_symlink", &link),
+        ] {
+            let (state, fake) = plan_file_approval_state(sid, &project, temp.path(), plan);
+            let app = router(state.clone());
+            let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+            let response = app
+                .clone()
+                .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let value: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(value["plan"]["isFile"], true);
+            assert_eq!(value["writeSupported"], false);
+            assert!(value["dialogToken"].is_null());
+            let body = serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": "stale"}).to_string();
+            let response = app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-approve",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409);
+            assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+            assert!(state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+                .is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ordinary_command_approval_remains_writable_without_plan_file() {
+        let sid = "sess_command_without_plan_file";
+        let screen = vec![
+            "Would you like to run the following command: npm test?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. No".to_string(),
+            "Esc to cancel".to_string(),
+        ];
+        let (state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let app = router(state.clone());
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["writeSupported"], true);
+        assert!(value["plan"].is_null());
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!fake.recorded_keys().is_empty(), "普通命令审批应发送按键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ordinary_command_approval_remains_writable_after_historical_plan_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "sess_command_after_historical_plan_file";
+        let screen = vec![
+            "Would you like to run the following command: npm test?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. No".to_string(),
+            "Esc to cancel".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2928, vec![screen]);
+        let old_plan = temp
+            .path()
+            .join("missing-historical-plan.md")
+            .to_string_lossy()
+            .into_owned();
+        let home = temp.path().to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![plan_file_msg(1, &old_plan), user_msg(2)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "命令批准")
+        });
+        let app = router(state.clone());
+        let uri = format!("/m/api/v1/session-approve-options?session_id={sid}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &uri, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["writeSupported"], true);
+        assert!(value["plan"].is_null());
+        let token = value["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap();
+        let body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!fake.recorded_keys().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_dialog_token_rejects_changed_plan_path_without_keys_or_audit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_claude_plan_path_token_changed";
+        let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let original_plan = project.join("original.md");
+        let changed_plan = project.join("changed.md");
+        std::fs::write(&original_plan, "original plan").unwrap();
+        std::fs::write(&changed_plan, "changed plan").unwrap();
+        let fixture_path = r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md";
+        let original_path = original_plan.to_str().unwrap();
+        let changed_path = changed_plan.to_str().unwrap();
+        let screen: Vec<String> = fixture
+            .lines()
+            .skip(1)
+            .map(|line| line.replace(fixture_path, original_path))
+            .collect();
+        let mut changed_screen = screen.clone();
+        let path_line = changed_screen
+            .iter_mut()
+            .find(|line| line.contains("ctrl+g") && line.contains(original_path))
+            .expect("真实夹具必须包含确认提示后的计划路径");
+        *path_line = path_line.replace(original_path, changed_path);
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            sid,
+            2921,
+            vec![screen.clone()],
+        );
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            2921,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.project_path = project.to_str().unwrap().to_owned();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 0,
+            })
+        });
+        let home = temp.path().to_str().unwrap().to_owned();
+        state_mut.home_source = Box::new(move || Some(home.clone()));
+        let plan = original_path.to_owned();
+        state_mut.message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![plan_file_msg(1, &plan)],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads) = (changed.clone(), reads.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(if probe_changed.load(Ordering::SeqCst) {
+                changed_screen.clone()
+            } else {
+                screen.clone()
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", sid, 1_000, "计划批准")
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取原始屏幕");
+
+        changed.store(true, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "计划路径变化后旧令牌必须被拒绝");
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须重新屏读"
+        );
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_focus_drift_during_final_recheck_stops_before_enter_and_audits_arrow() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sid = "sess_claude_plan_final_focus_drift";
+        let screen = |focus: usize| {
+            vec![
+                " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                    .to_string(),
+                String::new(),
+                format!(
+                    " {} 1. Yes, and use auto mode",
+                    if focus == 1 { "❯" } else { " " }
+                ),
+                format!(
+                    " {} 2. Yes, manually approve edits",
+                    if focus == 2 { "❯" } else { " " }
+                ),
+                "   3. Tell Claude what to change".to_string(),
+                "      shift+tab to approve with this feedback".to_string(),
+                String::new(),
+            ]
+        };
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            sid,
+            2921,
+            vec![screen(1)],
+        );
+        let drifted = Arc::new(AtomicBool::new(false));
+        let target_reads = Arc::new(AtomicUsize::new(0));
+        let drift_reads = Arc::new(AtomicUsize::new(0));
+        let message_reads = Arc::new(AtomicUsize::new(0));
+        let rechecks_after_arrow = Arc::new(AtomicUsize::new(0));
+        let (probe_fake, probe_drifted, probe_target, probe_drift) = (
+            fake.clone(),
+            drifted.clone(),
+            target_reads.clone(),
+            drift_reads.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let after_arrow = probe_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down");
+            let focus = if after_arrow && !probe_drifted.load(Ordering::SeqCst) {
+                probe_target.fetch_add(1, Ordering::SeqCst);
+                2
+            } else {
+                if after_arrow && probe_drifted.load(Ordering::SeqCst) {
+                    probe_drift.fetch_add(1, Ordering::SeqCst);
+                }
+                1
+            };
+            Some(screen(focus))
+        });
+        let (source_fake, source_drifted, source_target, source_reads, source_rechecks) = (
+            fake.clone(),
+            drifted.clone(),
+            target_reads.clone(),
+            message_reads.clone(),
+            rechecks_after_arrow.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            source_reads.fetch_add(1, Ordering::SeqCst);
+            if source_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down")
+                && source_target.load(Ordering::SeqCst) > 0
+            {
+                source_rechecks.fetch_add(1, Ordering::SeqCst);
+                source_drifted.store(true, Ordering::SeqCst);
+            }
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: "# 计划：创建 a.txt".into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let reads_after_get = message_reads.load(Ordering::SeqCst);
+        assert!(reads_after_get > 0, "GET 必须读取计划以生成身份");
+        let request_body = serde_json::json!({
+            "sessionId": sid, "optionId": "dialog:2", "dialogToken": token
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            message_reads.load(Ordering::SeqCst) >= reads_after_get + 2,
+            "POST 须复核计划：{body}"
+        );
+        assert!(
+            target_reads.load(Ordering::SeqCst) > 0,
+            "方向键后必须读到目标焦点：{body}"
+        );
+        assert!(
+            rechecks_after_arrow.load(Ordering::SeqCst) > 0,
+            "必须在到达目标后复核相同计划：{body}"
+        );
+        assert!(
+            drift_reads.load(Ordering::SeqCst) > 0,
+            "计划复核后必须屏读发现焦点漂移：{body}"
+        );
+        assert_eq!(status, 200, "已投递方向键须返回失败回执：{body}");
+        assert_eq!(value["status"], "failed", "不得报告审批成功：{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2921, "down".into())],
+            "只能发送方向键，不得发送 Enter：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得发送文本：{body}");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "已发送方向键必须保留审计：{audits:?}");
+        assert_eq!(audits[0].session_id, sid);
+        assert!(
+            audits[0].result.starts_with("failed:"),
+            "审计不得报告成功：{:?}",
+            audits[0]
+        );
+        assert!(
+            audits[0].result.contains("down") || audits[0].result.contains("方向键"),
+            "审计必须如实记录已发方向键：{:?}",
+            audits[0]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_without_token_is_rejected_without_keys_or_audit() {
+        let sid = "sess_kimi29_token_missing";
+        let (state, fake) = kimi_29_approval_state(sid);
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_missing",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["options"][0]["id"], "dialog:1");
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1"}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded().is_empty());
+        assert!(state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+            .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_dialog_token_survives_focus_changes_and_allows_screen_by_screen_navigation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sid = "sess_kimi29_token_focus";
+        let (mut state, fake) = kimi_29_approval_state(sid);
+        let focus = Arc::new(AtomicUsize::new(1));
+        let (probe_focus, probe_fake) = (focus.clone(), fake.clone());
+        let seen_focus_two = Arc::new(AtomicUsize::new(0));
+        let probe_seen = seen_focus_two.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec![">".into()]);
+            }
+            let current = (probe_focus.load(Ordering::SeqCst)
+                + keys.iter().filter(|(_, key)| key == "down").count())
+            .min(4);
+            if current == 2 {
+                probe_seen.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(current, "touch example.txt"))
+        });
+        let app = router(state.clone());
+        let get = || {
+            req(
+                "GET",
+                "/m/api/v1/session-approve-options?session_id=sess_kimi29_token_focus",
+                Some("mam_device=mm"),
+                None,
+            )
+        };
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = first["dialogToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("GET 必须返回非空屏面身份")
+            .to_owned();
+        focus.store(2, Ordering::SeqCst);
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let second: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(second["dialogToken"], token, "焦点移动不得改变屏面身份");
+        focus.store(1, Ordering::SeqCst);
+        seen_focus_two.store(0, Ordering::SeqCst);
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:3", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![
+                (2910, "down".into()),
+                (2910, "down".into()),
+                (2910, "enter".into())
+            ]
+        );
+        assert!(
+            seen_focus_two.load(Ordering::SeqCst) > 0,
+            "须读取中间焦点屏：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_changed_command_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_changed");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (probe_reads, probe_changed) = (reads.clone(), changed.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(kimi_29_approval_screen(
+                1,
+                if probe_changed.load(Ordering::SeqCst) {
+                    "touch other.txt"
+                } else {
+                    "touch example.txt"
+                },
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_changed").await;
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_changed", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2 && changed.load(Ordering::SeqCst),
+            "须在锁内复读并观察到变化：{body}"
+        );
+        assert!(
+            (status == 409 && value["status"] == "held")
+                || (status == 200 && value["status"] == "failed"),
+            "变框须拒绝：{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "变框不得投递：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_arrow_focus_advances_one_screen_at_a_time_before_one_enter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_navigation");
+        let seen_first_move = Arc::new(AtomicUsize::new(0));
+        let seen_second_move = Arc::new(AtomicUsize::new(0));
+        let (first, second, probe_fake) = (
+            seen_first_move.clone(),
+            seen_second_move.clone(),
+            fake.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec![
+                    " ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮".into(),
+                    " │ >                                                                                                                  │".into(),
+                    " ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯".into(),
+                ]);
+            }
+            let down = keys.iter().filter(|(_, key)| key == "down").count();
+            if down == 1 {
+                first.fetch_add(1, Ordering::SeqCst);
+            }
+            if down == 2 {
+                second.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(kimi_29_approval_screen(
+                (down + 1).min(4),
+                "touch example.txt",
+            ))
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_navigation").await;
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_navigation", "optionId": "dialog:3", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![
+                (2910, "down".into()),
+                (2910, "down".into()),
+                (2910, "enter".into())
+            ],
+            "逐屏移动且只确认一次：{body}"
+        );
+        assert!(
+            seen_first_move.load(Ordering::SeqCst) > 0
+                && seen_second_move.load(Ordering::SeqCst) > 0,
+            "每次方向键后须读到焦点：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn kimi_29_unchanged_arrow_focus_never_confirms() {
+        let (mut state, fake) = kimi_29_approval_state("sess_kimi29_stuck");
+        Arc::get_mut(&mut state).unwrap().screen_probe =
+            Arc::new(|_, _| Some(kimi_29_approval_screen(1, "touch example.txt")));
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_kimi29_stuck").await;
+        let request_body = serde_json::json!({"sessionId": "sess_kimi29_stuck", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2910, "down".into())],
+            "焦点未变化不得 Enter 或重试方向键：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_changed_dialog_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_reads = reads.clone();
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(if probe_changed.load(Ordering::SeqCst) {
+                vec![
+                    "Would you like to run the following command?".into(),
+                    "❯ 1. Allow".into(),
+                    "  2. Deny".into(),
+                    "Esc to cancel".into(),
+                ]
+            } else {
+                vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ]
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_a").await;
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_a", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "锁前及锁内均须屏读：{body}"
+        );
+        assert!(
+            changed.load(Ordering::SeqCst),
+            "第二次读屏必须持有会话锁：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "对话框变化须返回拒绝：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "拒绝须说明原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "对话框变化时不得写入"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "未投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    struct CancelApprovalInjector {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        keys: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for CancelApprovalInjector {
+        fn name(&self) -> &'static str {
+            "cancel-approval-fake"
+        }
+
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected text injection".into())
+        }
+
+        fn locate_and_send_key_inner(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected key injection path".into())
+        }
+
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            _: u32,
+            key: &str,
+            _: &crate::inject::families::FamilySpec,
+            _: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| "test release timed out".to_string())?;
+            self.keys.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn isolated_approval_state(
+        injector: Arc<dyn crate::inject::engine::Injector>,
+        sid: &'static str,
+    ) -> Arc<RemoteState> {
+        let mut state = approve_state(injector, Some(APPROVE_HIT_MSG));
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Claude,
+            11,
+            crate::session::SessionStatus::Waiting,
+        );
+        session.last_message = Some(APPROVE_HIT_MSG.to_string());
+        let sessions = vec![session];
+        let fresh_sessions = sessions.clone();
+        state_mut.session_source = Box::new(move || crate::session::SessionsResponse {
+            sessions: sessions.clone(),
+            total_count: 1,
+            waiting_count: 1,
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: fresh_sessions.clone(),
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        state
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_cancelled_during_delivery_still_audits_sent_key() {
+        const SID: &str = "test_cancel_approval_audit_isolated";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fake = Arc::new(CancelApprovalInjector {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+            keys: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut state = isolated_approval_state(fake.clone(), SID);
+        let screen_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(if screen_fake.keys.lock().unwrap().is_empty() {
+                vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ]
+            } else {
+                vec!["Command finished".into()]
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, SID).await;
+        let body =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let task = tokio::spawn(app.oneshot(req(
+            "POST",
+            "/m/api/v1/session-approve",
+            Some("mam_device=mm"),
+            Some(&body),
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(guard) = crate::inject::queue::try_acquire_inflight(SID) {
+                    break guard;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("投递任务未释放会话锁");
+        assert_eq!(*fake.keys.lock().unwrap(), vec!["enter"]);
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(
+            audits.len(),
+            1,
+            "已投递的取消请求须恰好记一条审计：{audits:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_busy_sends_no_key_and_writes_no_audit() {
+        const SID: &str = "test_busy_approval_audit_isolated";
+        let fake = FakeInjector::ok();
+        let mut state = isolated_approval_state(fake.clone(), SID);
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, SID).await;
+        let _busy = crate::inject::queue::try_acquire_inflight(SID).unwrap();
+        let body =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:1", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "忙让位必须结构化拒绝");
+        assert!(body_string(response).await.contains("busy"));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded_key_specs().is_empty());
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "忙让位无投递时不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ApprovalDeadlineInjector {
+        keys: std::sync::Mutex<Vec<(String, Option<std::time::Instant>)>>,
+        timeout_first: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for ApprovalDeadlineInjector {
+        fn name(&self) -> &'static str {
+            "approval-deadline-fake"
+        }
+
+        fn locate_and_inject(&self, _: u32, _: &str) -> Result<(), String> {
+            Err("unexpected text injection".into())
+        }
+
+        fn locate_and_send_key_inner(&self, _: u32, key: &str) -> Result<(), String> {
+            self.keys.lock().unwrap().push((key.into(), None));
+            if self.timeout_first {
+                Err("deadline_exceeded".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn locate_and_send_key_spec_deadline(
+            &self,
+            _: u32,
+            key: &str,
+            _: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), String> {
+            self.keys.lock().unwrap().push((key.into(), deadline));
+            if self.timeout_first {
+                Err("deadline_exceeded".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exercise_approval_deadline(session_id: &str, timeout_first: bool) {
+        let fake = Arc::new(ApprovalDeadlineInjector {
+            keys: std::sync::Mutex::new(Vec::new()),
+            timeout_first,
+        });
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let screen_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let count = screen_fake.keys.lock().unwrap().len();
+            Some(match count {
+                0 => vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ],
+                1 => vec![
+                    "Would you like to proceed?".into(),
+                    "  1. Yes".into(),
+                    "❯ 2. No".into(),
+                    "Esc to cancel".into(),
+                ],
+                _ => vec!["Command finished".into()],
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        if timeout_first && session_id == "sess_e" {
+            state.store.with(|conn| {
+                crate::database::dao::approval_wait::mark(
+                    conn,
+                    "claude",
+                    "sess_e",
+                    1_000,
+                    "测试标记",
+                )
+            });
+        }
+        let app = router(state);
+        let token = approval_dialog_token(&app, session_id).await;
+        let body = serde_json::json!({"sessionId": session_id, "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let started = std::time::Instant::now();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let response_body = body_string(response).await;
+        let keys = fake.keys.lock().unwrap();
+        assert_eq!(
+            keys.len(),
+            if timeout_first { 1 } else { 2 },
+            "{response_body}: {keys:?}"
+        );
+        let deadline = keys[0].1.expect("审批按键必须携带截止时间");
+        assert!(
+            deadline > started && deadline <= started + std::time::Duration::from_secs(180),
+            "截止时间必须有界"
+        );
+        assert!(
+            keys.iter().all(|(_, value)| *value == Some(deadline)),
+            "所有按键必须使用同一截止时间: {keys:?}"
+        );
+        if !timeout_first {
+            assert_eq!(keys[0].0, "down");
+            assert_eq!(keys[1].0, "enter");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_navigation_shares_bounded_deadline() {
+        exercise_approval_deadline("sess_h", false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approval_timeout_stops_before_next_key() {
+        exercise_approval_deadline("sess_e", true).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_same_options_different_operation_is_refused_under_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_reads = reads.clone();
+        let probe_changed = changed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let title = if probe_changed.load(Ordering::SeqCst) {
+                "Would you like to make the following edits to config.toml?"
+            } else {
+                "Would you like to run the following command: npm test?"
+            };
+            Some(vec![
+                title.into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(
+                conn,
+                "claude",
+                "sess_approve_macos_round1",
+                1_000,
+                "测试标记",
+            )
+        });
+        let token = approval_dialog_token(&app, "sess_approve_macos_round1").await;
+        changed.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_approve_macos_round1", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "必须对两个活动审批框分别屏读：{body}"
+        );
+        assert!(
+            changed.load(Ordering::SeqCst),
+            "变化后的框必须被重新读取：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "操作上下文变化必须拒绝：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "拒绝须说明原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "上下文变化不得发送文本或按键：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "零投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_screen_unavailable_under_lock_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_lost = lost.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            if probe_lost.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    "❯ 1. Yes".into(),
+                    "  2. No".into(),
+                    "Esc to cancel".into(),
+                ])
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", "sess_j", 1_000, "测试标记")
+        });
+        let token = approval_dialog_token(&app, "sess_j").await;
+        lost.store(true, Ordering::SeqCst);
+        let request_body = serde_json::json!({"sessionId": "sess_j", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "须在锁内首键前重新屏读：{body}"
+        );
+        assert!(
+            lost.load(Ordering::SeqCst),
+            "屏读丢失必须发生在锁内复查：{body}"
+        );
+        assert_eq!(status, 409, "屏读丢失须拒绝：{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["error"], "screen_unavailable",
+            "屏读丢失须返回结构化零写原因：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "屏读丢失不得写入：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "未投递不得写审计：{audits:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_unchanged_focus_after_direction_does_not_enter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = approve_state_with_dialog(
+            fake.clone(),
+            Some(APPROVE_HIT_MSG),
+            std::sync::Arc::new(|_, _| None),
+            Some(vec![plan_msg(1, "# 计划")]),
+        );
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_after_down = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe_after_down = reads_after_down.clone();
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            if probe_fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "down")
+            {
+                probe_after_down.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes, and use auto mode".into(),
+                "  2. Yes, manually approve edits".into(),
+                "  3. Tell Claude what to change".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_h").await;
+        let request_body = serde_json::json!({"sessionId": "sess_h", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let keys = fake.recorded_keys();
+        assert_eq!(
+            keys,
+            vec![(18, "down".to_string())],
+            "必须仅向目标进程发送一次方向键：{body}"
+        );
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3,
+            "须在锁前、锁内及方向键后屏读：{body}"
+        );
+        assert!(
+            reads_after_down.load(Ordering::SeqCst) >= 1,
+            "方向键后必须轮询焦点：{body}"
+        );
+        assert!(
+            (status == 409 && json["status"] == "held")
+                || (status == 200 && json["status"] == "failed"),
+            "焦点未变化须返回失败：{body}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "失败须说明原因：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_approval_navigation_confirms_focus_then_returns_to_input() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = approve_state_with_dialog(
+            fake.clone(),
+            Some(APPROVE_HIT_MSG),
+            std::sync::Arc::new(|_, _| None),
+            Some(vec![plan_msg(1, "# 计划")]),
+        );
+        let focused_reads = Arc::new(AtomicUsize::new(0));
+        let input_reads = Arc::new(AtomicUsize::new(0));
+        let probe_focused = focused_reads.clone();
+        let probe_input = input_reads.clone();
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                probe_input.fetch_add(1, Ordering::SeqCst);
+                Some(vec!["❯".into()])
+            } else {
+                let focused = keys.iter().any(|(_, key)| key == "down");
+                if focused {
+                    probe_focused.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(vec![
+                    "Would you like to proceed?".into(),
+                    if focused {
+                        "  1. Yes, and use auto mode"
+                    } else {
+                        "❯ 1. Yes, and use auto mode"
+                    }
+                    .into(),
+                    if focused {
+                        "❯ 2. Yes, manually approve edits"
+                    } else {
+                        "  2. Yes, manually approve edits"
+                    }
+                    .into(),
+                    "  3. Tell Claude what to change".into(),
+                    "Esc to cancel".into(),
+                ])
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", "sess_e", 1_000, "测试标记")
+        });
+        let token = approval_dialog_token(&app, "sess_e").await;
+        let request_body = serde_json::json!({"sessionId": "sess_e", "optionId": "dialog:2", "dialogToken": token}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(15, "down".to_string()), (15, "enter".to_string())],
+            "必须先移动焦点再确认：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "审批不应发送文本：{body}");
+        assert!(
+            focused_reads.load(Ordering::SeqCst) > 0,
+            "Enter 前必须读到目标焦点：{body}"
+        );
+        assert!(
+            input_reads.load(Ordering::SeqCst) > 0,
+            "确认后必须读到输入区：{body}"
+        );
+        assert_eq!(status, 200, "成功回执：{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["status"], "key_sent", "成功回执：{body}");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "只记录一次成功投递：{audits:?}");
+        assert_eq!(audits[0].action, "approve");
+        assert_eq!(audits[0].result, "ok");
+        assert_eq!(audits[0].channel, "fake");
+        assert_eq!(audits[0].session_id, "sess_e");
+    }
+
     /// 审批应答（批准）：sess_h optionId=approve → 200 key_sent + FakeInjector 收到
     /// (pid=18, "1")（**无 [mobile] 前缀**——按键非文本）+ 审计 action=approve result=ok。
     /// 独占会话 sess_h——契约行为不变（按键映射/无前缀/审计）；sess_h 全测试集唯一归
     /// 本族（inject_state 侧 busy 测试已改用 sess_i，复检终修，立规见两夹具 doc）
     #[tokio::test]
     async fn approve_sends_key() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         persist_named_device(&state, "mm", "测试设备");
@@ -10438,7 +12530,6 @@ mod tests {
     /// 与 approve_sends_key（sess_a，契约指定）错开，防并行测试互抢守卫（Task 6 夹具同规）
     #[tokio::test]
     async fn approve_reject_audits_reject() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         persist_named_device(&state, "mm", "测试设备");
@@ -10502,7 +12593,7 @@ mod tests {
             if cfg!(target_os = "macos") { 409 } else { 404 }
         );
         assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "macos_interaction_read_only"
+            "dialog_required"
         } else {
             "no_mapping"
         }));
@@ -10519,7 +12610,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 409);
         assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "macos_interaction_read_only"
+            "dialog_required"
         } else {
             "not_waiting"
         }));
@@ -10539,7 +12630,7 @@ mod tests {
             if cfg!(target_os = "macos") { 409 } else { 404 }
         );
         assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "macos_interaction_read_only"
+            "dialog_required"
         } else {
             "no_session"
         }));
@@ -10572,7 +12663,6 @@ mod tests {
     /// 全测试集唯一 id 立规）
     #[tokio::test]
     async fn approve_busy_inflight_returns_failed_without_key() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         if cfg!(target_os = "macos") {
@@ -10635,13 +12725,12 @@ mod tests {
     /// （默认表 codex 映射 verified 0.154.0 非严格档，approve="y"）
     #[tokio::test]
     async fn approve_passes_family_spec_to_injector() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         if cfg!(target_os = "macos") {
-            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let probe_fake = fake.clone();
             Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
-                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if probe_fake.recorded_keys().is_empty() {
                     Some(vec![
                         "Would you like to proceed?".into(),
                         "❯ 1. Yes".into(),
@@ -10744,6 +12833,7 @@ mod tests {
             tool_name: Some("AskUserQuestion".into()),
             tool_args: Some(args.into()),
             collapsed: true,
+            event_id: None,
         }
     }
 
@@ -10758,6 +12848,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: true,
+            event_id: None,
         }
     }
 
@@ -10771,6 +12862,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         }
     }
 
@@ -11306,6 +13398,122 @@ mod tests {
             fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
             "查询端点不得触发任何注入"
         );
+    }
+
+    #[tokio::test]
+    async fn claude_mark_native_instance_advertises_batch() {
+        let sid = "b4-unproven-get";
+        let fake = FakeInjector::ok();
+        let mut state = question_state(fake.clone());
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                391,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        // Claude 标记通道的原生实例身份 = question_wait_marks.instance_id（Task 11
+        // 起视为可靠证据，GET 与批量 POST 共用同一入口）。
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=b4-unproven-get",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(result["available"], true);
+        assert_eq!(
+            result["batchSupported"], true,
+            "标记实例在场必须宣称批量可用"
+        );
+        assert!(result["questionnaireAnchor"]
+            .as_str()
+            .is_some_and(|anchor| !anchor.is_empty()));
+        assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_post_rejects_mismatched_anchor_without_keys() {
+        let sid = "b4-unproven-post";
+        let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+        Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+            let session = inj_sess(
+                sid,
+                crate::session::AgentType::Claude,
+                392,
+                crate::session::SessionStatus::Waiting,
+            );
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        // 模拟旧客户端缓存的 anchor：按旧实现以 DAO 实例 ID 和载荷计算。
+        let anchor = state.store.with(|conn| {
+            let (instance, payload) = crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid).unwrap();
+            let questions = crate::inject::question::parse_questions(&payload).unwrap();
+            let value: Vec<_> = questions.iter().map(|q| serde_json::json!({
+                "header": q.header, "question": q.question, "multiSelect": q.multi_select,
+                "options": q.options.iter().map(|o| serde_json::json!({"label": o.label, "description": o.description})).collect::<Vec<_>>()
+            })).collect();
+            use sha2::Digest;
+            let bytes = serde_json::to_vec(&("claude", sid, instance, value)).unwrap();
+            sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let events_dir = temp.path().to_path_buf();
+        let app = axum::Router::new().route(
+            "/m/api/v1/session-question/submit-batch",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::inject::question::BatchSubmitRequest,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_submit_batch_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        );
+        // 客户端持有过期锚点（与锁内现算不一致）→ 零发键拒绝。
+        let stale = format!("{anchor}0");
+        let body = serde_json::json!({"sessionId":sid,"questionId":stale,"questionnaireAnchor":stale,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/submit-batch",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "身份不可证明时必须零发键，实际响应 {result}"
+        );
+        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["reasonCode"], "anchor_mismatch");
     }
 
     #[tokio::test]
@@ -12226,6 +14434,127 @@ mod tests {
         );
     }
 
+    /// **OpenCode / Kimi 原生事件身份直连批量链路**（Task 11）：消息尾的
+    /// `event_id`（part id / toolCallId）直接充当问卷实例；GET 签发 anchor，POST
+    /// 同锚放行到执行层；扫描期间实例变化（同一内容新事件）→ `anchor_mismatch`
+    /// 零发键。
+    #[tokio::test]
+    async fn opencode_and_kimi_native_event_ids_anchor_batch_and_stale_is_rejected() {
+        const PAYLOAD: &str = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"},{"label":"B"}]}]}"#;
+        for (tool, agent, pid) in [
+            ("opencode", crate::session::AgentType::OpenCode, 271u32),
+            ("kimi", crate::session::AgentType::Kimi, 272u32),
+        ] {
+            let sid = format!("sess_native_event_{tool}");
+            let event_id = std::sync::Arc::new(std::sync::Mutex::new(format!("{tool}:native:1")));
+            let source_id = event_id.clone();
+            let payload = PAYLOAD.to_string();
+            let (mut state, _fake, _script) =
+                single_tool_scripted_state(agent.clone(), &sid, pid, vec![Vec::new()]);
+            Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+                Ok(crate::remote::content::MessagesPage {
+                    messages: vec![crate::remote::content::SessionMessage {
+                        seq: 1,
+                        role: "assistant".into(),
+                        kind: "tool-call".into(),
+                        content: "question".into(),
+                        ts: Some(1000),
+                        tool_name: Some("question".into()),
+                        tool_args: Some(payload.clone()),
+                        collapsed: true,
+                        event_id: Some(source_id.lock().unwrap().clone()),
+                    }],
+                    truncated: false,
+                    cwd: None,
+                })
+            });
+            persist_named_device(&state, "mm", "测试设备");
+            let app = router(state);
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "GET",
+                    &format!("/m/api/v1/session-question?session_id={sid}"),
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let info: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(info["available"], true, "{tool}: {info}");
+            assert_eq!(info["batchSupported"], true, "{tool}: {info}");
+            let anchor = info["questionnaireAnchor"]
+                .as_str()
+                .expect("原生事件 id 必须签发 anchor")
+                .to_owned();
+            let body = serde_json::json!({"sessionId":sid,"questionId":anchor,"questionnaireAnchor":anchor,"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/submit-batch",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_ne!(
+                result["reasonCode"], "anchor_unverifiable",
+                "{tool} 原生实例必须可锚定：{result}"
+            );
+            assert_ne!(
+                result["reasonCode"], "anchor_mismatch",
+                "{tool} 同锚必须放行到执行层：{result}"
+            );
+
+            // 同一正文、新原生事件 id（模拟 Clear/Mark 之后的新实例）→ 旧 anchor 拒。
+            let (stale_app, stale_fake) = {
+                let payload = PAYLOAD.to_string();
+                let (mut state, stale_fake, _script) =
+                    single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
+                Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+                    Ok(crate::remote::content::MessagesPage {
+                        messages: vec![crate::remote::content::SessionMessage {
+                            seq: 1,
+                            role: "assistant".into(),
+                            kind: "tool-call".into(),
+                            content: "question".into(),
+                            ts: Some(2000),
+                            tool_name: Some("question".into()),
+                            tool_args: Some(payload.clone()),
+                            collapsed: true,
+                            event_id: Some(format!("{tool}:native:2")),
+                        }],
+                        truncated: false,
+                        cwd: None,
+                    })
+                });
+                persist_named_device(&state, "mm", "测试设备");
+                (router(state), stale_fake)
+            };
+            let body = serde_json::json!({"sessionId":sid,"questionId":anchor.clone(),"questionnaireAnchor":anchor.clone(),"answers":[{"questionIndex":0,"selectedIndex":0}]}).to_string();
+            let response = stale_app
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/submit-batch",
+                    Some("mam_device=mm"),
+                    Some(&body),
+                ))
+                .await
+                .unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(result["status"], "rejected", "{tool}: {result}");
+            assert_eq!(result["reasonCode"], "anchor_mismatch", "{tool}: {result}");
+            assert!(
+                stale_fake.recorded_keys().is_empty() && stale_fake.recorded().is_empty(),
+                "{tool} 旧实例锚点必须零发键：{result}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn session_question_batch_auth_and_empty_request() {
         let state = question_state(FakeInjector::ok());
@@ -12729,6 +15058,7 @@ mod tests {
     /// 阶段机用例的真机屏幕夹具（探测档案 2026-09-21 原文，逐字；与
     /// `inject::question::tests` 的同名夹具同源——两处都是「一份原文两处引用」，
     /// 端点侧需要独立可用的副本，否则测试模块间要提权互引）。
+    #[allow(dead_code)] // 平台专用用例门控后，部分夹具在 macOS 构建中无消费者
     mod screen_fixtures {
         fn lines(v: &[&str]) -> Vec<String> {
             v.iter().map(|s| s.to_string()).collect()
@@ -13200,6 +15530,7 @@ mod tests {
     /// 内容 = 用户文本、**不带** `[mobile]` 签名；回执 `done:true` +
     /// `verified:true`；审计摘要 = `freeText::free-text`（**不含正文**）。
     /// 还原动作：把文本改走 `locate_and_send_key_spec`（键通道）→ 第二句断言先红。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_stage_happy_path_sends_text_via_text_channel() {
         let (state, fake, _script) = stage_rig(
@@ -13256,6 +15587,7 @@ mod tests {
     /// **丁T5 端到端⑦（自由作答文本归一）**：换行/控制字符经 `normalize_newlines`
     /// 后的形态进字符通道（**不含裸换行 / 控制字符**——注入通道安全面）。
     /// 还原动作：把归一那行删掉（直接投原文）→ 断言先红（文本里会出现裸换行）。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_text_is_normalized_before_injection() {
         let (state, fake, _script) = stage_rig(
@@ -13427,6 +15759,7 @@ mod tests {
     /// /codex（Tab 备注）/opencode（own answer）均已升格走各自阶段机。本用例改钉
     /// opencode freeText 的**阶段机中止**：喂无 opencode 锚的屏（claude free_row 形态）
     /// → 第 1 段定位不到 own answer 行 → 200 failed{aborted:true}（零投递）。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_refused_for_unverified_tools() {
         for (tool, tool_id, sid, pid) in [(
@@ -13468,131 +15801,7 @@ mod tests {
     ///（方向键，多选屏数字无效）→ 字符通道打字 → 屏读核验「文字入行 + 勾选保持」→
     /// **零后续键**（回车会取消勾选——活体取证）。
     /// 还原动作（变异）：编排补发 enter → 键序断言先红。
-    #[tokio::test]
-    async fn question_claude_multi_select_free_text_inline_edits() {
-        let (state, inner, _s) = single_tool_scripted_state(
-            crate::session::AgentType::Claude,
-            "sess_t5mft",
-            95u32,
-            vec![
-                crate::inject::question::live_fixtures::q1_multi(), // 首段 + 走位 read（焦点选项1）
-                crate::inject::question::live_fixtures::q1_focus_at(1),
-                crate::inject::question::live_fixtures::q1_focus_at(2),
-                crate::inject::question::live_fixtures::q1_focus_at(3),
-                crate::inject::question::live_fixtures::q1_focus_at(4), // 焦点到 FreeText 行
-                crate::inject::question::live_fixtures::q1_typed_at("hi", true, 37), // 打字后（注入推进一屏）
-            ],
-        );
-        mark_question(&state, "claude", "sess_t5mft", Q_MULTI_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_t5mft","action":"freeText","text":"hi","questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "claude 多选自由作答放行（2026-10-02）");
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"stage\":\"free-text\""),
-            "走完全链的回执：{body}"
-        );
-        // 键序 = down×4（走位）+ 文本（字符通道）；**无 enter**（回车会取消勾选）
-        assert_eq!(
-            inner.recorded_keys(),
-            vec![
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-            ],
-            "键序 = down×4（走位到 Type something 行）：{:?}",
-            inner.recorded_keys()
-        );
-        assert_eq!(
-            inner.recorded(),
-            vec![(95u32, "hi".to_string())],
-            "文本走字符通道"
-        );
-        let audits = state
-            .store
-            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-        // 多选自由作答不做终态回执核验（receipt_seen=None）→ 审计如实记不可验证
-        assert_eq!(audits[0].result, "ok:receipt-unverifiable");
-    }
-
-    /// **多选自由作答·编辑覆盖**（2026-10-02）：overwrite=true 时已有内容行先退格
-    /// 清空（按屏读长度迭代）再打新字 + 勾选兜底。断言键序 = down×4 + backspace×3 +
-    /// text + space（**无 enter**——回车会取消勾选）。
-    #[tokio::test]
-    async fn question_claude_multi_select_free_text_overwrite_edits() {
-        let (state, inner, _s) = single_tool_scripted_state(
-            crate::session::AgentType::Claude,
-            "sess_t5mfo",
-            95u32,
-            vec![
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 29),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 31),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 33),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 35),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                // right×3（推到行尾，屏不变）——2026-10-03 行首光标 bug 修复
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧内容", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("旧", true, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("Type something", false, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("新内容", false, 37),
-                crate::inject::question::live_fixtures::q1_typed_at("新内容", true, 37),
-            ],
-        );
-        mark_question(&state, "claude", "sess_t5mfo", Q_MULTI_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(
-                    r#"{"sessionId":"sess_t5mfo","action":"freeText","text":"新内容","questionIndex":0,"overwrite":true}"#,
-                ),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\""),
-            "编辑覆盖全链：{body}"
-        );
-        assert_eq!(
-            inner.recorded_keys(),
-            vec![
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "down".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "right".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "backspace".to_string()),
-                (95u32, "space".to_string()),
-            ],
-            "键序 = down×4 + right×3 + backspace×3 + space：{:?}",
-            inner.recorded_keys()
-        );
-        assert_eq!(inner.recorded(), vec![(95u32, "新内容".to_string())]);
-    }
-
-    /// **清空请求端到端**（2026-10-03 回归锁）：空文本 + overwrite=true → 走清空
-    /// 模式（right×3 + backspace×3 恢复占位，**零打字零数字**）→ 200 key_sent。
-    /// 还原动作（变异）：删掉 handler 的 overwrite 放行 → 400、本用例先红。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_clear_request_passes_handler() {
         let (state, inner, _s) = single_tool_scripted_state(
@@ -13654,6 +15863,7 @@ mod tests {
 
     /// **kimi 多选自由作答维持拒绝**（2026-10-02 放行面仅 claude——kimi 多选形态
     /// 未取证）：409 tool_readonly + 零投递。
+    #[cfg(not(target_os = "macos"))] // Windows 无回车文本通道；macOS 见下方拒绝用例
     #[tokio::test]
     async fn question_free_text_still_refused_on_kimi_multi_select() {
         let (state, inner, _s) = single_tool_scripted_state(
@@ -13939,15 +16149,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             r.status(),
-            200,
-            "kimi 多题 select：交互放行（DigitAdvance）"
+            409,
+            "kimi 多题旧逐题端点：迁移后整卷批量专属，必须拒绝"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(61u32, "1".to_string())],
-            "kimi 多题 select = 单个数字（无尾随 Enter——A3 禁令锁）：{:?}",
-            fake.recorded_keys()
-        );
+        let body = body_string(r).await;
+        assert!(body.contains("tool_readonly"), "{body}");
+        assert!(fake.recorded_keys().is_empty(), "旧端点拒绝必须零键");
         let r = app
             .oneshot(req(
                 "POST",
@@ -13970,10 +16177,9 @@ mod tests {
             body.contains("\"status\":\"failed\"") && body.contains("\"aborted\":true"),
             "codex select 零键中止 = failed+aborted（不出手纪律）：{body}"
         );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(61u32, "1".to_string())],
-            "kimi 多题 DigitAdvance 恰一键；codex 阶段机中止零注入"
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "旧 /answer 路径全部零注入（kimi 拒绝 + codex 阶段机中止）"
         );
     }
 
@@ -14024,6 +16230,137 @@ mod tests {
         assert_eq!(r.status(), 409);
         assert!(body_string(r).await.contains("multi_questions"));
         assert!(fake.recorded_keys().is_empty(), "多问题零注入");
+    }
+
+    /// **macOS 无回车自由文本：首键前安全停住**（用户拍板选项 A）——`freeText` /
+    /// `clear` 一律 409 `terminal_input_required`，零文本零按键，引导用户回终端。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_free_text_stops_before_first_key_and_points_to_terminal() {
+        let (state, fake, _script) = stage_rig(vec![screen_fixtures::free_row()], false);
+        mark_question(&state, "claude", "sess_macos_free_text", Q_SINGLE_PAYLOAD);
+        let app = router(state.clone());
+        for body in [
+            r#"{"sessionId":"sess_macos_free_text","action":"freeText","text":"hello"}"#,
+            r#"{"sessionId":"sess_macos_free_text","action":"freeText","text":"","questionIndex":0,"overwrite":true}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-question/answer",
+                    Some("mam_device=mm"),
+                    Some(body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 409, "{body}");
+            let payload = body_string(response).await;
+            assert!(payload.contains("terminal_input_required"), "{payload}");
+            assert!(
+                fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                "首键前必须零投递：{payload}"
+            );
+        }
+    }
+
+    /// **迁移后三家的旧逐题端点永久拒绝**（Task 11）：Claude / OpenCode / Kimi 的
+    /// 多题形态一律走整卷批量；`/session-question/answer` 在构造任何键序之前返回
+    /// 409 `tool_readonly`，与批量能力是否可用解耦（防旁路）。Codex 与单题路径不变。
+    #[tokio::test]
+    async fn legacy_answer_multi_question_rejected_for_migrated_tools() {
+        for (tool, agent, pid) in [
+            ("claude", crate::session::AgentType::Claude, 261u32),
+            ("opencode", crate::session::AgentType::OpenCode, 262u32),
+            ("kimi", crate::session::AgentType::Kimi, 263u32),
+        ] {
+            let sid = format!("sess_legacy_multi_{tool}");
+            let fake = FakeInjector::ok();
+            let (state, _fake, _script) =
+                single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
+            persist_named_device(&state, "mm", "测试设备");
+            state.store.with(|conn| {
+                crate::database::dao::question_wait::mark(
+                    conn,
+                    tool,
+                    &sid,
+                    1_000,
+                    "等待回答",
+                    Some(Q_TWO_Q_MULTI_FIRST_PAYLOAD),
+                )
+            });
+            let app = router(state.clone());
+            for action in [
+                r#""action":"select","index":0"#,
+                r#""action":"toggle","index":0,"questionIndex":0"#,
+                r#""action":"submit""#,
+                r#""action":"advance","direction":"next""#,
+                r#""action":"freeText","text":"x""#,
+                r#""action":"cancel""#,
+            ] {
+                let body = format!(r#"{{"sessionId":"{sid}",{action}}}"#);
+                let response = app
+                    .clone()
+                    .oneshot(req(
+                        "POST",
+                        "/m/api/v1/session-question/answer",
+                        Some("mam_device=mm"),
+                        Some(&body),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 409, "{tool} {action}");
+                let payload = body_string(response).await;
+                assert!(
+                    payload.contains("tool_readonly")
+                        || payload.contains("terminal_input_required"),
+                    "{tool} {action}: {payload}"
+                );
+                assert!(
+                    fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+                    "{tool} {action} 不得投递：{payload}"
+                );
+            }
+        }
+    }
+
+    /// Codex 单题旧路径保持可用：多题迁移不得波及 Codex（Issue #215 明确排除）。
+    #[tokio::test]
+    async fn legacy_answer_codex_single_cancel_remains_available() {
+        let sid = "sess_legacy_codex_single_cancel";
+        let (state, fake, _script) = single_tool_scripted_state(
+            crate::session::AgentType::Codex,
+            sid,
+            264,
+            vec![Vec::new()],
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::question_wait::mark(
+                conn,
+                "codex",
+                sid,
+                1_000,
+                "等待回答",
+                Some(Q_SINGLE_PAYLOAD),
+            )
+        });
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_legacy_codex_single_cancel","action":"cancel"}"#),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            fake.recorded_keys().iter().any(|(_, key)| key == "esc"),
+            "{body}"
+        );
     }
 
     /// **能力位契约逐工具断言**（2026-10-05 推广批 T8/F6）：GET 载荷的
@@ -14329,34 +16666,6 @@ mod tests {
         );
     }
 
-    async fn assert_r12_macos_held(path: &str, body: &str) {
-        let fake = FakeInjector::ok();
-        let mut state = inject_state(fake.clone());
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let probe_reads = reads.clone();
-        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
-            probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(vec![
-                "Would you like to proceed?".into(),
-                "❯ 1. Yes".into(),
-                "2. No".into(),
-                "Esc to cancel".into(),
-            ])
-        });
-        persist_named_device(&state, "mm", "测试设备");
-        let response = router(state)
-            .oneshot(req("POST", path, Some("mam_device=mm"), Some(body)))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 409);
-        let payload: serde_json::Value =
-            serde_json::from_str(&body_string(response).await).unwrap();
-        assert_eq!(payload["status"], "held");
-        assert!(fake.recorded_keys().is_empty());
-        assert!(fake.recorded().is_empty());
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn r12_macos_approval_get_is_structured_read_only() {
@@ -14387,7 +16696,8 @@ mod tests {
             let body = body_string(response).await;
             assert!(!body.contains("SECRET_SCREEN_BODY"));
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(value["writeSupported"], false);
+            // 动态能力：读到活动审批框且签发令牌 → 可写；读不到 → 结构化只读。
+            assert_eq!(value["writeSupported"], visible);
             assert_eq!(value["dialog"], visible);
             assert_eq!(
                 value["options"].as_array().unwrap().len(),
@@ -14397,7 +16707,13 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|option| option["selectable"] == false));
+                .all(|option| option["selectable"] == visible));
+            if visible {
+                assert!(
+                    value["dialogToken"].as_str().is_some_and(|t| !t.is_empty()),
+                    "活动审批框必须签发写令牌：{value}"
+                );
+            }
             assert!(fake.recorded_keys().is_empty());
         }
     }
@@ -14430,7 +16746,7 @@ mod tests {
             serde_json::from_str(&body_string(response).await).unwrap();
         assert!(snapshot["screen"].is_object(), "快照仍可读：{snapshot}");
         assert_eq!(snapshot["answerable"], true);
-        assert_eq!(snapshot["freeText"], true);
+        assert_eq!(snapshot["freeText"], false, "macOS 无回车自由文本未开放");
         assert_eq!(snapshot["advance"], true);
         let reads_after_get = reads.load(std::sync::atomic::Ordering::SeqCst);
         assert!(reads_after_get > 0, "GET 应读取快照");
@@ -14460,15 +16776,21 @@ mod tests {
             assert_eq!(response.status(), 409, "{path}");
             let payload: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
-            assert_eq!(payload["status"], "held", "{path}: {payload}");
+            let code = payload["error"].as_str().unwrap_or_default();
+            assert!(
+                matches!(
+                    code,
+                    "held"
+                        | "dialog_required"
+                        | "blocked_by_dialog"
+                        | "blocked_by_question"
+                        | "no_mechanism"
+                ) || payload["status"] == "held",
+                "{path}: 活动问答/审批在场必须结构化拒绝：{payload}"
+            );
         }
         assert!(fake.recorded_keys().is_empty());
         assert!(fake.recorded().is_empty());
-        assert_eq!(
-            reads.load(std::sync::atomic::Ordering::SeqCst),
-            reads_after_get,
-            "审批与切档写入口不得屏读或进入动作解析"
-        );
         let feedback = app
             .clone()
             .oneshot(req(
@@ -14479,16 +16801,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(feedback.status(), 200, "普通计划反馈不受 R12 门控");
+        assert_eq!(
+            feedback.status(),
+            409,
+            "macOS 无回车自由文本：计划反馈在首键前安全拒绝"
+        );
         let feedback_body: serde_json::Value =
             serde_json::from_str(&body_string(feedback).await).unwrap();
         assert_eq!(
-            feedback_body["status"], "failed",
-            "非 composer 屏正常降级：{feedback_body}"
-        );
-        assert!(
-            reads.load(std::sync::atomic::Ordering::SeqCst) > reads_after_get,
-            "反馈仍走自身屏读判据"
+            feedback_body["error"], "terminal_input_required",
+            "反馈必须给出终端手动输入原因：{feedback_body}"
         );
         assert!(fake.recorded_keys().is_empty());
         let mode_fake = FakeInjector::ok();
@@ -14520,308 +16842,20 @@ mod tests {
             .unwrap();
         let mode: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(mode["current"], "plan", "模式回读应继续可用：{mode}");
-        assert_eq!(mode["writeSupported"], false);
+        // 安全单键通道 + 无绑定目标要求的假体 → 动作级可写（非平台总锁）。
+        assert_eq!(mode["writeSupported"], true);
         assert!(mode["groups"]
             .as_array()
             .unwrap()
             .iter()
             .flat_map(|g| g["tiers"].as_array().unwrap())
-            .all(|tier| tier["selectable"] == false));
+            .all(|tier| tier["selectable"] == true));
         assert!(mode_fake.recorded_keys().is_empty());
     }
 
     /// **claude 多题接入**（2026-09-24）：GET 旗标（multiQuestion=true + advance=true）
     /// + 多题 toggle 走闭环切勾阶段机（脚本：焦点在首选项 → 空格后已勾）。
     /// 还原动作：把 GET 闸门里的 claude 摘掉 → 前两句断言先红。
-    #[tokio::test]
-    async fn question_claude_multi_question_flags_and_toggle() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                screen_fixtures::multi_option_focus(),
-                screen_fixtures::multi_option_focus_checked(),
-            ],
-            false,
-        );
-        // 两题载荷（第 1 题多选——Q_TWO_QUESTIONS_PAYLOAD 的形态）
-        mark_question(&state, "claude", "sess_aa", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        // Q_TWO_QUESTIONS_PAYLOAD 是 2 题；脚本屏是 3 选项多选屏——toggle#0 对得上
-        // 屏上编号 1 行（切勾机按屏上编号定位，与载荷题号无关）
-        let app = router(state.clone());
-        let r = app
-            .clone()
-            .oneshot(req(
-                "GET",
-                "/m/api/v1/session-question?session_id=sess_aa",
-                Some("mam_device=mm"),
-                None,
-            ))
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
-        assert_eq!(v["multiQuestion"], true, "claude 多题 GET 放行交互旗标");
-        assert_eq!(v["advance"], true, "claude 多题下发切题能力旗标");
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_aa","action":"toggle","index":0,"questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status(),
-            200,
-            "claude 多题 toggle 走切勾阶段机（不再 409）"
-        );
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"checked\":true"),
-            "切勾回执带屏读真值：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(37u32, "1".to_string())],
-            "键序 = [数字]（探测翻转成功 → Supported，2026-10-03）：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题（2026-10-02 ←/→ 双向导航，走位+回车退役）：多选子题发 `→`
-    /// → 下一题屏（题干区变化）。断言键序 = ["right"]、回执 `advanced:true` +
-    /// `direction:"next"` echo。
-    /// 还原动作（变异）：导航分支改回走位+回车 → 键序断言先红。
-    #[tokio::test]
-    async fn question_claude_advance_walks_to_next_row() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::q1_multi(),
-                crate::inject::question::live_fixtures::q2_single(),
-            ],
-            false,
-        );
-        mark_question(&state, "claude", "sess_ab", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ab","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"")
-                && body.contains("\"advanced\":true")
-                && body.contains("\"direction\":\"next\""),
-            "切题回执 advanced:true + direction echo：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(38u32, "right".to_string())],
-            "键序 = [→]（←/→ 通用导航，零走位）：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·**上一题**（2026-10-02）：Review 确认屏发 `←` 退回上一题页
-    ///（活体取证步骤 2 复刻）——「返回上一题修改」按钮的后端全链。
-    #[tokio::test]
-    async fn question_claude_advance_prev_from_review_returns() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::review_unanswered(),
-                crate::inject::question::live_fixtures::q2_single(),
-            ],
-            false,
-        );
-        mark_question(&state, "claude", "sess_af", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_af","action":"advance","direction":"prev"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"")
-                && body.contains("\"advanced\":true")
-                && body.contains("\"direction\":\"prev\""),
-            "prev 从 Review 退回：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(42u32, "left".to_string())],
-            "键序 = [←]：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·已在 Review 屏（2026-09-24）：零按键、`advanced:false`
-    /// （「返回题目」在 claude 上不可达——← 未实测，显式报告不发键乱试）。
-    #[tokio::test]
-    async fn question_claude_advance_on_review_is_zero_key() {
-        let (state, fake, _script) = stage_rig(vec![screen_fixtures::review()], false);
-        mark_question(&state, "claude", "sess_ac", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ac","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"advanced\":false"),
-            "已在 Review 屏 → 零按键 advanced:false：{body}"
-        );
-        assert!(
-            fake.recorded_keys().is_empty(),
-            "不发任何键：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题切题·**单选子题**（2026-10-02 活体批次）：单选子题没有独立
-    /// 推进行 → `→` 切题；末题 `→` 直达 Review 屏（活体取证步骤 1 的端点级复刻，
-    /// 屏面 = live_fixtures 逐字黄金夹具）。
-    /// 还原动作（变异）：单选分支改回「无推进行即中止」→ 本用例先红。
-    #[tokio::test]
-    async fn question_claude_advance_single_select_sends_right() {
-        let (state, fake, _script) = stage_rig(
-            vec![
-                crate::inject::question::live_fixtures::q2_single(),
-                crate::inject::question::live_fixtures::review_unanswered(),
-            ],
-            false,
-        );
-        // 守卫 id 立规：本用例独占 sess_qadv（原借 sess_ad 与 submit 用例并行串键）
-        mark_question(&state, "claude", "sess_qadv", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_qadv","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"advanced\":true"),
-            "单选子题 → 直达 Review → advanced:true：{body}"
-        );
-        let recorded = fake.recorded_keys();
-        let keys: Vec<&str> = recorded.iter().map(|(_, k)| k.as_str()).collect();
-        assert_eq!(keys, vec!["right"], "键序 = [→]：{keys:?}");
-    }
-
-    /// claude 多选切勾落在**单选子题屏**（卡片与终端脱钩的实机形态）→ 身份闸
-    /// 中止（stage=toggle-row、零键）——旧行块解析在这里恒 0 行，误报「读不到问答屏」。
-    #[tokio::test]
-    async fn question_claude_toggle_identity_abort_on_live_single_select() {
-        let (state, fake, _script) = stage_rig(
-            vec![crate::inject::question::live_fixtures::q2_single()],
-            false,
-        );
-        mark_question(&state, "claude", "sess_ae", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ae","action":"toggle","index":0,"questionIndex":0}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "中止走 200 failed 槽");
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"failed\"") && body.contains("\"aborted\":true"),
-            "身份闸中止：{body}"
-        );
-        assert!(
-            body.contains("手机卡片不一致"),
-            "中止文案点名身份核验：{body}"
-        );
-        assert!(
-            fake.recorded_keys().is_empty(),
-            "零按键：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// claude 多题提交·已在 Review 屏（2026-09-24 第 1.5 段）：直接取屏上编号确认
-    /// （零走位零回车）——多题流末题 Next 已把终端带到确认屏的形态。
-    #[tokio::test]
-    async fn question_claude_submit_already_on_review_confirms_directly() {
-        let (state, fake, _script) = stage_rig(
-            vec![screen_fixtures::review(), screen_fixtures::answered()],
-            false,
-        );
-        // 守卫 id 立规：本用例独占 sess_qsub（原借 sess_ad 与 advance 用例并行串键）
-        mark_question(&state, "claude", "sess_qsub", Q_TWO_Q_MULTI_FIRST_PAYLOAD);
-        let app = router(state.clone());
-        let r = app
-            .clone()
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_qsub","action":"submit"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let mut body = body_string(r).await;
-        // INFLIGHT 守卫按裸 id 全局占用（守卫 id 立规注）：并行测试偶尔让位 →
-        // 「投递进行中」是良性可重试态（2026-10-05 起连续全量命中的已知 flaky
-        // 根治——仅测试侧重试，生产语义零改动）
-        if body.contains("RAPI_DELIVERY_BUSY: 投递进行中") {
-            let r = app
-                .clone()
-                .oneshot(req(
-                    "POST",
-                    "/m/api/v1/session-question/answer",
-                    Some("mam_device=mm"),
-                    Some(r#"{"sessionId":"sess_qsub","action":"submit"}"#),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 200);
-            body = body_string(r).await;
-        }
-        assert!(
-            body.contains("\"status\":\"key_sent\"") && body.contains("\"verified\":true"),
-            "已在 Review 屏 → 直接确认并核验终态：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(27u32, "1".to_string())],
-            "键序 = ['1']（抄屏上编号；零走位零回车）：{:?}",
-            fake.recorded_keys()
-        );
-    }
-
-    /// **opencode toggle 后置翻转校验**（2026-10-05 屏读标准补齐）：数字发出后
-    /// 读屏核对目标行勾选翻转 → 回执 checked=Some(true)/verified=true。
-    /// 屏剧本：f0（目标行未勾）→ 守卫探针翻+还原 → 数字落（目标行勾上）。
-    /// 守卫 id 立规：sess_ocflip 独占。
     #[tokio::test]
     async fn opencode_toggle_flip_verified_by_screen() {
         let page = |mark: &str| {
@@ -14867,72 +16901,6 @@ mod tests {
     /// ① 屏变化 = 到达 → AdvanceDone（advanced:true + 到达后快照）；
     /// ② 屏相同 = tab 未生效 → Failed「tab 未生效」可重试。
     /// 守卫 id 立规：sess_ocadv / sess_ocadv2 独占。
-    #[tokio::test]
-    async fn opencode_advance_arrival_verified_by_screen() {
-        let q1_page = vec![
-            "优化重点".to_string(),
-            "你希望这次优化重点放在哪些方面？（可多选）".to_string(),
-            "1. [ ] 画面美感与细节".to_string(),
-            "2. [ ] 交互动效".to_string(),
-            "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
-        ];
-        let q2_page = vec![
-            "想加的动效".to_string(),
-            "如果加动效，你希望加哪些？".to_string(),
-            "1. [ ] 角色动态".to_string(),
-            "2. [ ] 海面与云动效".to_string(),
-            "⇆ tab  ↑↓ select  enter toggle  esc dismiss".to_string(),
-        ];
-        // ① tab 生效：pre=q1 页 → post=q2 页（屏变化）
-        let (state, _fake, _script) = stage_rig(vec![q1_page.clone(), q2_page.clone()], false);
-        mark_question(
-            &state,
-            "opencode",
-            "sess_ocadv",
-            r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"交互动效"}]},{"header":"想加的动效","multiSelect":true,"question":"如果加动效，你希望加哪些？","options":[{"label":"角色动态"},{"label":"海面与云动效"}]}]}"#,
-        );
-        let app = router(state.clone());
-        let r = app
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ocadv","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            body.contains("\"advanced\":true") && body.contains("想加的动效"),
-            "到达验证必须回传 advanced+到达后快照：{body}"
-        );
-
-        // ② tab 未生效：前后屏相同 → Failed
-        let (state2, _fake2, _script2) = stage_rig(vec![q1_page.clone(), q1_page], false);
-        mark_question(
-            &state2,
-            "opencode",
-            "sess_ocadv2",
-            r#"{"questions":[{"header":"优化重点","multiSelect":true,"question":"你希望这次优化重点放在哪些方面？","options":[{"label":"画面美感与细节"},{"label":"交互动效"}]}]}"#,
-        );
-        let app2 = router(state2.clone());
-        let r2 = app2
-            .oneshot(req(
-                "POST",
-                "/m/api/v1/session-question/answer",
-                Some("mam_device=mm"),
-                Some(r#"{"sessionId":"sess_ocadv2","action":"advance","direction":"next"}"#),
-            ))
-            .await
-            .unwrap();
-        let body2 = body_string(r2).await;
-        assert!(body2.contains("tab 未生效"), "{body2}");
-    }
-
-    /// guard 矩阵：缺 index / 域外 action / 空 sessionId → 400 bad_request；越界
-    /// index 与单选 submit → 400 bad_index；无标记会话与不存在会话 → 409 no_question；
-    /// 全程零注入。
     #[tokio::test]
     async fn question_answer_guards() {
         let fake = FakeInjector::ok();
@@ -15148,7 +17116,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 409);
         assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "macos_interaction_read_only"
+            "dialog_required"
         } else {
             "not_waiting"
         }));
@@ -15574,10 +17542,11 @@ mod tests {
             role: "assistant".into(),
             kind: "plan".into(),
             content: content.into(),
-            ts: None,
+            ts: Some(1000 + seq),
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         }
     }
 
@@ -15588,10 +17557,11 @@ mod tests {
             role: "assistant".into(),
             kind: "plan-file".into(),
             content: path.into(),
-            ts: None,
+            ts: Some(1000 + seq),
             tool_name: None,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         }
     }
 
@@ -15633,6 +17603,7 @@ mod tests {
                     tool_name: Some("ExitPlanMode".into()),
                     tool_args: Some("{}".into()),
                     collapsed: true,
+                    event_id: None,
                 },
                 tool_result_msg(4, "Exited plan mode."),
             ],
@@ -15839,6 +17810,7 @@ mod tests {
                             tool_name: Some("Write".into()),
                             tool_args: Some(r#"{"path":"hi.txt"}"#.into()),
                             collapsed: true,
+                            event_id: None,
                         },
                     ],
                     truncated: false,
@@ -15901,10 +17873,10 @@ mod tests {
     /// 断言的是 **POST 越过了 not_waiting 门**（错误码不再是 not_waiting，而是走到
     /// 映射/选项层），这才是 F3-2 的缺陷面。键序列投递的成功路径由既有
     /// `approve_sends_key`（Waiting 会话）与 `dialog:<n>` 用例覆盖。
+    // 计划门 POST 的映射拒绝路径在 macOS 由 dialogToken 门先短路；令牌/拒绝面见 task10 审批用例
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn codex_plan_pending_opens_approve_post_gate() {
-        assert_r12_approve_held_on_macos!();
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = question_state_with_msgs(
             fake.clone(),
@@ -15993,10 +17965,10 @@ mod tests {
     /// 对照面（kimi 同锁）：kimi 的计划审批同样在预期态下——其映射表 options 本就为空，
     /// 但 KV 定制可能给出非空表，故 N1 的收敛点在 kimi 上同样成立（本用例用 codex，
     /// 因为它的默认表**有** `approve="y"`，正是插桩实测命中的键）。
+    // 同上：macOS 无令牌的 POST 在映射层之前结构化拒绝
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn plan_pending_post_rejects_mapped_option_ids() {
-        assert_r12_approve_held_on_macos!();
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = question_state_with_msgs(
             fake.clone(),
@@ -16046,8 +18018,6 @@ mod tests {
     /// `approve="1"` 是 M8R 实证键位，POST 必须 200 key_sent 且注入 `1`。
     #[tokio::test]
     async fn waiting_state_post_still_delivers_mapped_keys() {
-        assert_r12_approve_held_on_macos!();
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = question_state_with_msgs(
             fake.clone(),
@@ -16061,9 +18031,9 @@ mod tests {
             }),
         );
         if cfg!(target_os = "macos") {
-            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let probe_fake = fake.clone();
             Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
-                if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if probe_fake.recorded_keys().is_empty() {
                     Some(vec![
                         "Would you like to proceed?".into(),
                         "❯ 1. Yes".into(),
@@ -16080,26 +18050,39 @@ mod tests {
             crate::database::dao::approval_wait::mark(conn, "claude", "sess_bh", 1_000, "计划批准")
         });
         let app = router(state.clone());
+        let body = if cfg!(target_os = "macos") {
+            let token = approval_dialog_token(&app, "sess_bh").await;
+            serde_json::json!({"sessionId":"sess_bh","optionId":"dialog:1","dialogToken":token})
+                .to_string()
+        } else {
+            r#"{"sessionId":"sess_bh","optionId":"approve"}"#.to_string()
+        };
         let r = app
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-approve",
                 Some("mam_device=mm"),
-                Some(if cfg!(target_os = "macos") {
-                    r#"{"sessionId":"sess_bh","optionId":"dialog:1"}"#
-                } else {
-                    r#"{"sessionId":"sess_bh","optionId":"approve"}"#
-                }),
+                Some(&body),
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("key_sent"));
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(69u32, "1".to_string())],
-            "N1 反向锁：非预期态（标记路径）的映射键位路径零回归"
-        );
+        let status = r.status();
+        let response_body = body_string(r).await;
+        assert_eq!(status, 200, "{response_body}");
+        assert!(response_body.contains("key_sent"), "{response_body}");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(69u32, "enter".to_string())],
+                "macOS 屏面选项按焦点确认（enter）：{response_body}"
+            );
+        } else {
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(69u32, "1".to_string())],
+                "N1 反向锁：非预期态（标记路径）的映射键位路径零回归：{response_body}"
+            );
+        }
     }
 
     /// **N3（复审 Minor）**：F3-2 的**短路序/零 IO 口径**必须有回归锁——复审实测
@@ -16118,9 +18101,10 @@ mod tests {
     /// **计数语义**：计数 `message_source` 的**调用次数**（不是成功次数）——桩返回 Err
     /// 也计数（`ok()` 的失败路径同样是一次调用尝试）。用 Err 桩让用例不依赖消息内容，
     /// 把断言收敛到「读没读」这一个自由度；需要「尾部有计划」的两例才给真页。
+    // 读页计数依赖 Windows 的计划门短路序；macOS 由屏读/令牌门先行
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn post_plan_pending_read_page_only_when_needed() {
-        assert_r12_approve_held_on_macos!();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc as StdArc;
 
@@ -16517,7 +18501,6 @@ mod tests {
     /// id（守卫 id 立规）。前端 AuditLogSection「action 原样小写展示」契约不受影响。
     #[tokio::test]
     async fn audit_action_vocab() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
         // 定制映射 seed 进本测试自己的内存库（其他测试的 memory 库互不可见，零互染）
@@ -16635,7 +18618,7 @@ mod tests {
             if cfg!(target_os = "macos") { 409 } else { 404 }
         );
         assert!(body_string(r).await.contains(if cfg!(target_os = "macos") {
-            "macos_interaction_read_only"
+            "dialog_required"
         } else {
             "no_mapping"
         }));
@@ -18678,8 +20661,6 @@ mod tests {
     /// **零审计**（账只记真发生过的事）。
     #[tokio::test]
     async fn mode_switch_key_path_blocked_when_dialog_present() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let state = inject_state_with_dialog(
@@ -18731,8 +20712,6 @@ mod tests {
     /// 这条是「两路都在投递之前」的锁——若守卫被误挪到 Key 分支内，本用例即变红。
     #[tokio::test]
     async fn mode_switch_slash_path_blocked_when_dialog_present() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let state = inject_state_with_dialog(
@@ -18861,8 +20840,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_mode_guard_ignores_numbered_prose() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let probe = std::sync::Arc::new(|_: &str, _: u32| {
             Some(vec!["1. ordinary item".into(), "2. another item".into()])
@@ -18886,8 +20863,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(fake.recorded_keys(), vec![(2811, "shift+tab".to_string())]);
+        // 编号正文不是对话框，但屏上没有可证的安全输入框 → 拒绝盲发（零键）。
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("screen_unavailable"), "{body}");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "不安全输入区不得投递：{body}"
+        );
     }
 
     /// **不在场正常投递**（回归锁：守卫不得把正常路径也拒掉）：假体返回 None →
@@ -18896,8 +20879,6 @@ mod tests {
     /// 必须各占唯一 id，否则并行跑会互相挤成「投递进行中」假红）。
     #[tokio::test]
     async fn mode_switch_proceeds_when_dialog_absent() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_guard_state(
             fake.clone(),
@@ -18917,42 +20898,66 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "无对话框 → 照常投递");
-        let body = body_string(r).await;
-        assert!(body.contains("\"status\":\"key_sent\""), "{body}");
-        // 丁T3：如实标注「本次是否真的检测过」——None ≠ 在场，回执不得暗示已检查
-        assert!(
-            body.contains("\"dialogChecked\":false"),
-            "探针不可用时须如实标注未检测：{body}"
-        );
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(72u32, "shift+tab".to_string())],
-            "shift+tab 键照常投递"
-        );
-        let audits = state
-            .store
-            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-        assert_eq!(audits[0].action, "mode", "正常路径审计不变");
-        assert_eq!(audits[0].result, "ok");
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 必须先读到安全输入区才允许投递；探针不可用 = 拒绝盲发。
+            assert_eq!(r.status(), 409, "无安全输入屏 → 零投递");
+            let body = body_string(r).await;
+            assert!(body.contains("screen_unavailable"), "{body}");
+            assert!(
+                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+                "不得盲发：{body}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(r.status(), 200, "无对话框 → 照常投递");
+            let body = body_string(r).await;
+            assert!(body.contains("\"status\":\"key_sent\""), "{body}");
+            // 丁T3：如实标注「本次是否真的检测过」——None ≠ 在场，回执不得暗示已检查
+            assert!(
+                body.contains("\"dialogChecked\":false"),
+                "探针不可用时须如实标注未检测：{body}"
+            );
+            assert_eq!(
+                fake.recorded_keys(),
+                vec![(72u32, "shift+tab".to_string())],
+                "shift+tab 键照常投递"
+            );
+            let audits = state
+                .store
+                .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+            assert_eq!(audits[0].action, "mode", "正常路径审计不变");
+            assert_eq!(audits[0].result, "ok");
+        }
     }
 
     /// **在场检测成功 → 回执标注 dialogChecked:true**（与上一用例的 false 成对锁：
     /// 该字段必须真实反映探针是否给出结论，而不是恒 true/false 的装饰）。独占会话
     /// `sess_t3d`（守卫 id 立规，同上）。
+    // macOS 的 dialogChecked 来自屏读：解析到对话框必然阻断切换，故「继续投递且
+    // dialogChecked=true」只在 Windows 的 dialog_probe 缝语义下成立。
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn mode_switch_reports_dialog_checked_when_probe_answered() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         // 假体返回**空表**（构造上不可达——解析器下界 ≥2——但恰好用来表达「探针给出了
         // 答案（Some）且判不在场」这一格：blocks_control_injection(Some(&[])) == false）
-        let (state, sid) = mode_guard_state(
+        let safe_screen = std::sync::Arc::new(|_: &str, _: u32| {
+            Some(vec![
+                "────────────────".into(),
+                ">".into(),
+                "⏸ default mode on · ? for shortcuts".into(),
+            ])
+        });
+        let (state, sid) = mode_state_with_screen(
             fake.clone(),
             "sess_t3d",
             crate::session::AgentType::Claude,
             73,
+            crate::session::SessionStatus::Waiting,
             std::sync::Arc::new(|_, _| Some(vec![])),
+            safe_screen,
         );
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
@@ -18965,16 +20970,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
+        let status = r.status();
         let body = body_string(r).await;
-        assert!(
-            body.contains(if cfg!(target_os = "macos") {
-                "\"dialogChecked\":false"
-            } else {
-                "\"dialogChecked\":true"
-            }),
-            "{body}"
-        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"dialogChecked\":true"), "{body}");
         assert_eq!(fake.recorded_keys(), vec![(73u32, "shift+tab".to_string())]);
     }
 
@@ -19014,8 +21013,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        let status = r.status();
+        let raw = body_string(r).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["available"], true);
         assert_eq!(v["dialog"], true, "缝给选项表 ⇒ dialog 分支必须成立");
         let options = v["options"].as_array().expect("options 应为数组");
@@ -19177,6 +21178,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 },
                 crate::remote::content::SessionMessage {
                     seq: 1,
@@ -19187,6 +21189,7 @@ mod tests {
                     tool_name: Some("ExitPlanMode".into()),
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 },
             ]),
         );
@@ -19234,6 +21237,7 @@ mod tests {
                 tool_name: Some("ExitPlanMode".into()),
                 tool_args: None,
                 collapsed: false,
+                event_id: None,
             }]),
         );
         persist_named_device(&state, "mm", "测试设备");
@@ -19657,14 +21661,20 @@ mod tests {
         let mode_tiers = groups[0]["tiers"].as_array().unwrap();
         assert_eq!(mode_tiers[0]["mode"], "default");
         assert_eq!(mode_tiers[0]["label"], "操作");
-        assert_eq!(mode_tiers[0]["selectable"], !cfg!(target_os = "macos"));
-        if !cfg!(target_os = "macos") {
-            assert!(mode_tiers[0]["reason"].is_null(), "可选档不带 reason");
-        } else {
-            assert!(mode_tiers[0]["reason"].is_string());
+        // 本夹具的屏读缝没有安全输入屏：macOS 的写能力按「读不到屏」如实降级
+        // （reason=screen_unavailable）；Windows 不要求前读，维持可选。
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mode_tiers[0]["selectable"], false);
+            assert_eq!(mode_tiers[0]["reason"], "screen_unavailable");
+            assert_eq!(mode_tiers[1]["selectable"], false);
         }
-        assert_eq!(mode_tiers[1]["mode"], "plan");
-        assert_eq!(mode_tiers[1]["selectable"], !cfg!(target_os = "macos"));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(mode_tiers[0]["selectable"], true);
+            assert!(mode_tiers[0]["reason"].is_null(), "可选档不带 reason");
+            assert_eq!(mode_tiers[1]["selectable"], true);
+        }
         let perm_tiers = groups[1]["tiers"].as_array().unwrap();
         assert_eq!(
             perm_tiers.len(),
@@ -19855,6 +21865,894 @@ mod tests {
         assert_eq!(v["groups"][1]["currentLabel"], "完全信任", "{v}");
     }
 
+    #[cfg(target_os = "macos")]
+    fn codex_empty_composer_screen() -> Vec<String> {
+        // 来源：tests/fixtures/mode-perm-20261009/codex-mp-baseline.txt。
+        screen_lines(&[
+            "› Ask Codex to do anything",
+            "",
+            "  deepseek-v4.1-flash high · ~\\AppData\\Local\\Temp\\probe-codex-mp20261009",
+            "  ← for agents · ? for shortcuts                                                            ⚠ 8 warnings · f2 to view",
+        ])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_get_is_selectable_on_empty_composer() {
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            "sess_macos_codex_permission_get_empty",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let tiers = body["groups"][1]["tiers"].as_array().unwrap();
+        assert!(!tiers.is_empty());
+        assert!(
+            tiers.iter().all(|tier| tier["selectable"] == true),
+            "{body}"
+        );
+    }
+
+    /// macOS Terminal.app 假屏目标：GET 的 `text_supported` 依赖
+    /// `ScreenReadTarget::current(pid)` 读回 `TerminalApp` 宿主——只有身份是
+    /// Terminal.app 才触发 `terminal_input_required` 分档。
+    #[cfg(target_os = "macos")]
+    fn terminal_app_target(pid: u32) -> crate::inject::macos_console::ScreenReadTarget {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        let tty = format!("/dev/ttys{pid:03}");
+        ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: tty.clone(),
+                start: format!("terminal-app-{pid}"),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp { tty },
+        }
+    }
+
+    /// Terminal.app 假屏探针：在 handler 的 `ScopedScreenTarget` 内用
+    /// [`ScreenReadTarget::record_synthetic`] 登记宿主目标，屏内容全部由调用方
+    /// 提供（纯内存行集），**绝不**走 osascript / 真终端读屏。成功登记次数用于
+    /// 证明 GET 的 `text_supported` 计算拍确实看到了 Terminal.app 宿主；scope 外
+    /// 的后续回读调用不计（`record_synthetic` 返回 false）。
+    #[cfg(target_os = "macos")]
+    fn terminal_app_screen_probe(
+        pid: u32,
+        screen: Vec<String>,
+    ) -> (Arc<ScreenProbeFn>, Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::inject::macos_console::ScreenReadTarget;
+        let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = recorded.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, pid, "假屏探针只服务本测试会话");
+            if ScreenReadTarget::record_synthetic(pid, terminal_app_target(pid)) {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(screen.clone())
+        });
+        (probe, recorded)
+    }
+
+    /// Kimi 空 composer 假屏（满足 `macos_kimi_empty_composer` 形态：单行输入框
+    /// + `thinking:` 底栏；屏安全 → `writeSupported=true`，排除「屏不安全」旁路）。
+    #[cfg(target_os = "macos")]
+    fn kimi_empty_composer_screen() -> Vec<String> {
+        screen_lines(&[
+            " ╭────────────────────────────────────────────────────╮",
+            " │ >                                                  │",
+            " ╰────────────────────────────────────────────────────╯",
+            " GLM-5.3-Flash thinking: high  C:\\proj-kimi",
+            " context: 3%",
+        ])
+    }
+
+    /// **macOS Terminal.app 能力 GET（Kimi）**：屏本身是安全空 composer
+    /// （`writeSupported=true`），但宿主是 Terminal.app → 文本通道不可用 →
+    /// 模式组 `/plan`（Text）与权限组两段式菜单（Menu）的**全部档位**不可选，
+    /// 且 reason 如实回执 `terminal_input_required`（不是静默禁用）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_terminal_app_kimi_tiers_require_terminal_input() {
+        let sid = "sess_macos_terminal_app_kimi_caps";
+        let pid = 2971;
+        let (probe, recorded) = terminal_app_screen_probe(pid, kimi_empty_composer_screen());
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            sid,
+            crate::session::AgentType::Kimi,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "kimi");
+        assert_eq!(body["writeSupported"], true, "安全空 composer：{body}");
+        assert!(
+            recorded.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "GET 必须在 synthetic scope 内登记 Terminal.app 目标：{body}"
+        );
+        let groups = body["groups"].as_array().expect("kimi 二维两组");
+        assert_eq!(groups.len(), 2, "{body}");
+        for (idx, id) in [(0usize, "mode"), (1, "permission")] {
+            assert_eq!(groups[idx]["id"], id, "{body}");
+            let tiers = groups[idx]["tiers"].as_array().expect("档位数组");
+            assert!(!tiers.is_empty(), "{id} 档位不得为空：{body}");
+            for tier in tiers {
+                assert_eq!(
+                    tier["selectable"], false,
+                    "{id} 的 Text/Menu 档在 Terminal.app 宿主必须不可选：{tier}"
+                );
+                assert_eq!(
+                    tier["reason"], "terminal_input_required",
+                    "{id} 不可选原因必须如实回执：{tier}"
+                );
+            }
+        }
+    }
+
+    /// **macOS Terminal.app 能力 GET（Codex）**：同一 Terminal.app 假屏目标下，
+    /// 模式组是 `shift+tab`（Key 安全通道）→ 仍可选且无 terminal reason；权限组
+    /// 是 `/permissions` 两段式菜单（Menu 文本/回车通道）→ 不可选并回执
+    /// `terminal_input_required`。锁住「按 plan 类型分档」而非整工具一刀切。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_terminal_app_codex_shift_tab_tiers_stay_selectable() {
+        let sid = "sess_macos_terminal_app_codex_caps";
+        let pid = 2972;
+        let (probe, recorded) = terminal_app_screen_probe(pid, codex_empty_composer_screen());
+        let (state, sid) = mode_state_with_screen(
+            FakeInjector::ok(),
+            sid,
+            crate::session::AgentType::Codex,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "codex");
+        assert_eq!(body["writeSupported"], true, "安全空 composer：{body}");
+        assert!(
+            recorded.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "GET 必须在 synthetic scope 内登记 Terminal.app 目标：{body}"
+        );
+        let groups = body["groups"].as_array().expect("codex 二维两组");
+        assert_eq!(groups.len(), 2, "{body}");
+        let mode_tiers = groups[0]["tiers"].as_array().expect("模式档位数组");
+        assert!(!mode_tiers.is_empty(), "{body}");
+        assert!(
+            mode_tiers
+                .iter()
+                .all(|tier| tier["selectable"] == true && tier["reason"].is_null()),
+            "codex 模式组 shift+tab 是安全 Key 通道，Terminal.app 下仍可选：{body}"
+        );
+        let permission_tiers = groups[1]["tiers"].as_array().expect("权限档位数组");
+        assert!(!permission_tiers.is_empty(), "{body}");
+        assert!(
+            permission_tiers
+                .iter()
+                .all(|tier| tier["selectable"] == false
+                    && tier["reason"] == "terminal_input_required"),
+            "codex 权限组 Menu 在 Terminal.app 宿主必须回执终端操作：{body}"
+        );
+    }
+
+    /// **目标绑定判据（GET session-mode）**：`requires_bound_target()=true` 的假注入器
+    /// 遇到**有效屏文本但无 synthetic 目标**（探针不调 `record_synthetic`）→ 无写能力
+    /// 证据 → `writeSupported=false`，所有档位不可选。零注入：GET 全程不触碰注入器。
+    /// 正例仍由既有 [`macos_terminal_app_codex_shift_tab_tiers_stay_selectable`]
+    /// （synthetic 有目标）锁定。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_get_bound_target_missing_disables_writes() {
+        let fake = FakeInjector::bound();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_bound_target_missing_get",
+            crate::session::AgentType::Codex,
+            2981,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["tool"], "codex");
+        assert_eq!(
+            body["writeSupported"], false,
+            "requires_bound_target=true 且无 synthetic 目标 → 无写能力证据：{body}"
+        );
+        let groups = body["groups"].as_array().expect("codex 二维两组");
+        for group in groups {
+            for tier in group["tiers"].as_array().expect("档位数组") {
+                assert_eq!(
+                    tier["selectable"], false,
+                    "无目标证据时档位必须不可选：{tier}"
+                );
+            }
+        }
+        assert!(
+            fake.recorded().is_empty(),
+            "GET 不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "GET 不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// **目标绑定判据（GET session-mode/menu）**：屏读假体返回有效文本，但注入器
+    /// 要求绑定目标且当前 `ScreenReadTarget` 缺席 → 读菜单守卫按 `screen_unavailable`
+    /// 拒绝（409），绝不把无目标证据的屏文本当成可操作菜单。零注入。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_menu_read_bound_target_missing_is_unavailable() {
+        let fake = FakeInjector::bound();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_bound_target_missing_menu",
+            crate::session::AgentType::Codex,
+            2982,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            body["error"], "screen_unavailable",
+            "有屏文本但无绑定目标 → 菜单不可用：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty(),
+            "读菜单不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "读菜单不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+    }
+
+    /// **目标绑定判据（审批 GET）**：屏读假体给出有效审批对话框（选项可解析），但
+    /// 注入器要求绑定目标且无 synthetic 目标 → 身份 token 不签（`dialogToken=null`），
+    /// 审批不可写（`writeSupported=false`）。零注入、零审计。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approve_get_bound_target_missing_does_not_sign_token() {
+        let sid = "sess_bound_target_missing_approve";
+        let screen = screen_lines(&[
+            "Would you like to run the following command: npm test?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+        ]);
+        let fake = FakeInjector::bound();
+        let probe = scripted_screen_probe(vec![Some(screen)]);
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            sid,
+            crate::session::AgentType::Claude,
+            2983,
+            crate::session::SessionStatus::Waiting,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        state.store.with(|conn| {
+            crate::database::dao::approval_wait::mark(conn, "claude", &sid, 1_000, "命令批准")
+        });
+        let response = router(state.clone())
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["available"], true, "标记命中 → 审批可用：{body}");
+        assert_eq!(body["dialog"], true, "屏文本已解析为对话框：{body}");
+        assert!(
+            body["dialogToken"].is_null(),
+            "无绑定目标不得签发审批 token：{body}"
+        );
+        assert_eq!(
+            body["writeSupported"], false,
+            "token 缺席 → 审批不可写：{body}"
+        );
+        for option in body["options"].as_array().expect("对话框选项") {
+            assert_eq!(
+                option["selectable"], false,
+                "无目标证据时审批选项不可选：{option}"
+            );
+        }
+        assert!(
+            fake.recorded().is_empty(),
+            "审批 GET 不得注入文本：{:?}",
+            fake.recorded()
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "审批 GET 不得注入按键：{:?}",
+            fake.recorded_keys()
+        );
+        assert!(
+            state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10))
+                .is_empty(),
+            "审批 GET 不得落审计"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_opens_menu_once_without_extra_keys() {
+        let fake = FakeInjector::ok();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| Some(codex_empty_composer_screen()));
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_codex_permission_open_once",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(
+            fake.recorded(),
+            vec![(98, "/permissions".to_string())],
+            "{body}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "未读到菜单不得发键: {body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_codex_permission_without_screen_delivers_nothing() {
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_codex_permission_no_screen",
+            crate::session::AgentType::Codex,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            Arc::new(|_, _| None),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+    }
+
+    /// macOS 的 Kimi 空输入屏上，权限目标应至少能投递开菜单命令。
+    /// 屏幕为已有脱敏实屏样本清空输入后的形态；不证明菜单导航或切换闭环。
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn session_mode_switch_macos_kimi_permission_reaches_menu_command() {
+        let fake = FakeInjector::ok();
+        let probe: Arc<ScreenProbeFn> = Arc::new(|_, _| {
+            Some(screen_lines(&[
+                " ❯ earlier message",
+                " ● Earlier response",
+                " ╭────────────────────────────────────────────────────╮",
+                " │ >                                                  │",
+                " ╰────────────────────────────────────────────────────╯",
+                " Model thinking                         @: mention files",
+                " context: 3%",
+            ]))
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_kimi_permission_entry",
+            crate::session::AgentType::Kimi,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_ne!(
+            body["error"], "no_mechanism",
+            "菜单动作不应被全局拒绝：{body}"
+        );
+        assert_eq!(
+            fake.recorded(),
+            vec![(98, "/auto".to_string())],
+            "应投递开菜单文本命令：{body}"
+        );
+    }
+
+    // 菜单只取已入库实屏夹具的菜单窗口，避免把样本中的路径带入假屏。
+    #[cfg(target_os = "macos")]
+    fn kimi_permission_fixture(focus: usize) -> Vec<String> {
+        let fixture =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-perm-menu-permission.txt");
+        let mut lines: Vec<String> = fixture
+            .lines()
+            .skip_while(|line| !line.contains("Select permission mode"))
+            .take(11)
+            .map(str::to_string)
+            .collect();
+        for (index, label) in ["Always Ask", "Ask When Needed", "Never Ask"]
+            .iter()
+            .enumerate()
+        {
+            let line = lines.iter_mut().find(|line| line.contains(label)).unwrap();
+            *line = line.replace('❯', " ");
+            if index == focus {
+                *line = line.replacen("   ", " ❯ ", 1);
+            }
+        }
+        lines
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn kimi_permission_fake_screen_case(target: &str, scenario: &str) {
+        let fake = FakeInjector::ok();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let probe_fake = fake.clone();
+        let probe_observed = observed.clone();
+        let session_id = format!("sess_macos_kimi_permission_{target}_{scenario}");
+        let scenario = scenario.to_string();
+        let probe_scenario = scenario.clone();
+        let target_label = if target == "bypass" {
+            "Never Ask"
+        } else {
+            "Always Ask"
+        };
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_, _| {
+            let sent = probe_fake.recorded();
+            let keys = probe_fake.recorded_keys();
+            if sent.is_empty() && probe_scenario == "stale_receipt" {
+                return Some(screen_lines(&[
+                    "Permission mode: Never Ask",
+                    " ❯ earlier message",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    "Model thinking: high  ctrl+o expand",
+                    "context: 3%",
+                ]));
+            }
+            if sent.is_empty() {
+                return Some(screen_lines(&[
+                    " ❯ earlier message",
+                    " ● Earlier response",
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " Model thinking                         @: mention files",
+                    " context: 3%",
+                ]));
+            }
+            if probe_scenario == "none" {
+                return None;
+            }
+            if probe_scenario == "absent" {
+                return Some(screen_lines(&["No permission menu"]));
+            }
+            let downs = keys.iter().filter(|(_, key)| key == "down").count();
+            let enters = keys.iter().filter(|(_, key)| key == "enter").count();
+            if enters > 0 && probe_scenario == "stale_receipt" {
+                let mut screen = vec!["Permission mode: Never Ask".to_string()];
+                screen.extend(kimi_permission_fixture(2));
+                screen.push("Model thinking: high  ctrl+o expand".to_string());
+                return Some(screen);
+            }
+            if enters > 0 {
+                return Some(vec![
+                    format!("Permission mode: {target_label}"),
+                    ">".to_string(),
+                    if target_label == "Never Ask" {
+                        "Never Ask  Model thinking: high  ctrl+o expand".to_string()
+                    } else {
+                        "Model thinking: high  ctrl+o expand".to_string()
+                    },
+                    "context: 4%".to_string(),
+                ]);
+            }
+            let focus = if probe_scenario == "stuck" {
+                0
+            } else {
+                downs.min(2)
+            };
+            probe_observed.lock().unwrap().push((downs, focus));
+            let mut screen = kimi_permission_fixture(focus);
+            if probe_scenario == "stale_receipt" {
+                screen.insert(0, "Permission mode: Never Ask".to_string());
+                screen.push("Model thinking: high  ctrl+o expand".to_string());
+            }
+            Some(screen)
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            &session_id,
+            crate::session::AgentType::Kimi,
+            98,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        crate::remote::api::remember_permission_tier(&state.store, &sid, "readOnly");
+        let previous_memory = crate::remote::api::recall_permission_tier(&state.store, &sid);
+        assert!(previous_memory.is_some());
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"{target}","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let command = if target == "bypass" {
+            "/auto"
+        } else {
+            "/permission"
+        };
+        assert_eq!(fake.recorded(), vec![(98, command.to_string())], "{body}");
+        let keys: Vec<String> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        if scenario == "success" {
+            let expected: Vec<&str> = if target == "bypass" {
+                vec!["down", "down", "enter"]
+            } else {
+                vec!["enter"]
+            };
+            assert_eq!(keys, expected, "{body}");
+            let reads = observed.lock().unwrap();
+            let target_focus = if target == "bypass" { 2 } else { 0 };
+            assert!(
+                reads.contains(&(target_focus, target_focus)),
+                "确认前必须屏读到目标焦点: {reads:?}"
+            );
+            assert_eq!(body["status"], "key_sent", "{body}");
+            assert_eq!(body["verified"], true, "{body}");
+            assert!(body["hint"].is_null(), "{body}");
+            if target == "bypass" {
+                assert_eq!(
+                    crate::remote::api::recall_permission_tier(&state.store, &sid),
+                    Some(crate::inject::mode::MamMode::Bypass),
+                    "新回执确认成功后应更新权限记忆: {body}"
+                );
+            }
+        } else if scenario == "stale_receipt" {
+            assert_eq!(keys, vec!["down", "down", "enter"], "{body}");
+            assert_ne!(body["verified"], true, "旧回执不得证明切档成功: {body}");
+            assert_eq!(
+                crate::remote::api::recall_permission_tier(&state.store, &sid),
+                previous_memory,
+                "Enter 未生效时不得覆盖既有权限记忆: {body}"
+            );
+        } else {
+            assert!(
+                !keys.iter().any(|key| key == "enter"),
+                "失败时不得确认: {keys:?} {body}"
+            );
+            assert_eq!(body["status"], "failed", "{body}");
+            if scenario == "stuck" {
+                assert!(!keys.is_empty(), "应尝试方向键: {body}");
+                assert!(keys.iter().all(|key| key == "down"), "{keys:?}");
+            } else {
+                assert!(keys.is_empty(), "菜单未确认不得发键: {keys:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_confirms_already_focused_target_once() {
+        kimi_permission_fake_screen_case("default", "success").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_reads_each_move_before_confirming_target() {
+        kimi_permission_fake_screen_case("bypass", "success").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_old_receipt_does_not_verify_ineffective_enter() {
+        kimi_permission_fake_screen_case("bypass", "stale_receipt").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_missing_menu() {
+        kimi_permission_fake_screen_case("bypass", "absent").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_when_screen_unavailable() {
+        kimi_permission_fake_screen_case("bypass", "none").await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_does_not_confirm_when_focus_stays_put() {
+        kimi_permission_fake_screen_case("bypass", "stuck").await;
+    }
+
+    /// 用户提供 sample3（已脱敏实屏）：Kimi 2.9 macOS 当前命令审批。
+    ///
+    /// 只嵌本测试需要的屏面原文；不落任何真实会话元数据。
+    #[cfg(target_os = "macos")]
+    fn kimi_29_sample3_approval_screen() -> Vec<String> {
+        const SAMPLE3: &str = r#"
+ ❯ hi
+
+ ● Hi! How can I help you today?
+
+ ❯ 用 shell 命令在当前目录创建 probe.txt」 请触发命令审批
+
+   Running commands
+
+ ● PermissionRequest hook
+
+   A PermissionRequest hook failed to execute: exited with exit code 127. Hooks always run on this local machine; check
+   that the hook command works locally. Later hook failures in this session are logged without another warning.
+
+  ⠴ Working for 35s · Press Ctrl+B to run in background
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   ▶ Run this command?
+
+   cwd: /Users/jarvis/Documents/test
+   $ touch probe.txt
+
+   ▶ 1. Approve once
+     2. Approve for this session
+     3. Reject
+     4. Reject with feedback
+
+   ↑/↓ select · 1/2/3/4 choose · ↵ confirm
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Agnes 3.0 Flash thinking  ~/Documents/test                                 @: mention files | ! to run a shell command
+                                                                                               context: 3% (14.9k/500k)
+"#;
+        SAMPLE3.lines().skip(1).map(str::to_string).collect()
+    }
+
+    /// 历史权限菜单（既有 Kimi 夹具）+ 当前 Kimi 2.9 命令审批（sample3）同屏。
+    ///
+    /// 历史菜单焦点直接放在目标档「Never Ask」：一旦解析器把历史菜单当成当前菜单，
+    /// 闭环会在**首个菜单读取**就发确认回车——而回车落在底部当前命令审批上就是批准。
+    #[cfg(target_os = "macos")]
+    fn kimi_history_menu_with_live_approval() -> Vec<String> {
+        let mut screen = kimi_permission_fixture(2);
+        screen.extend(kimi_29_sample3_approval_screen());
+        screen
+    }
+
+    /// **回归：历史权限菜单 + 当前 Kimi 2.9 命令审批同屏**。
+    ///
+    /// 构造：注入前屏面是安全空 composer；`/auto` 开菜单文本投递后，屏读切为
+    /// 「历史权限菜单（高亮 Never Ask）+ 底部当前命令审批（sample3）」。
+    ///
+    /// 期望（安全面）：异屏在**首个菜单读取**（尚未发任何方向键）即出现 →
+    /// 零方向键、零 Enter；权限记忆保持原值；审计按实际失败落账，不得报 ok。
+    /// 断言不按固定按键次数猜：若异屏在首读出现则要求零键；若方向键后才变屏，
+    /// 只允许已发生的方向键，绝不允许 Enter。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_kimi_permission_history_menu_with_live_approval_never_confirms() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sid = "sess_macos_kimi_history_menu_live_approval";
+        let pid = 2981;
+        let fake = FakeInjector::ok();
+        let foreign_seen = Arc::new(AtomicBool::new(false));
+        let foreign_before_any_key = Arc::new(AtomicBool::new(false));
+        let probe_fake = fake.clone();
+        let probe_seen = foreign_seen.clone();
+        let probe_foreign = foreign_before_any_key.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, actual_pid| {
+            assert_eq!(actual_pid, pid, "假屏探针只服务本测试会话");
+            if probe_fake.recorded().is_empty() {
+                return Some(kimi_empty_composer_screen());
+            }
+            probe_seen.store(true, Ordering::SeqCst);
+            if probe_fake.recorded_keys().is_empty() {
+                probe_foreign.store(true, Ordering::SeqCst);
+            }
+            Some(kimi_history_menu_with_live_approval())
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            sid,
+            crate::session::AgentType::Kimi,
+            pid,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        crate::remote::api::remember_permission_tier(&state.store, &sid, "readOnly");
+        let previous_memory = crate::remote::api::recall_permission_tier(&state.store, &sid);
+        assert_eq!(
+            previous_memory,
+            Some(crate::inject::mode::MamMode::ReadOnly)
+        );
+
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+
+        assert_eq!(
+            fake.recorded(),
+            vec![(pid, "/auto".to_string())],
+            "开菜单文本应已投递：{body}"
+        );
+        let keys: Vec<String> = fake
+            .recorded_keys()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert!(
+            foreign_seen.load(Ordering::SeqCst),
+            "构造必须实际读到「历史菜单 + 当前命令审批」同屏"
+        );
+        assert!(
+            !keys.iter().any(|key| key == "enter"),
+            "历史菜单后拼接当前命令审批时禁止确认回车：{keys:?} {body}"
+        );
+        if foreign_before_any_key.load(Ordering::SeqCst) {
+            assert!(
+                keys.is_empty(),
+                "异屏在首个菜单读取即出现时必须零方向键（不按固定次数猜）：{keys:?} {body}"
+            );
+        } else {
+            assert!(
+                keys.iter().all(|key| key == "down" || key == "up"),
+                "异屏在方向键后才出现时只允许已发生的方向键：{keys:?} {body}"
+            );
+        }
+        assert_eq!(body["status"], "failed", "必须如实失败：{body}");
+        assert_ne!(body["verified"], true, "不得宣称已验证：{body}");
+        assert_eq!(
+            crate::remote::api::recall_permission_tier(&state.store, &sid),
+            previous_memory,
+            "未确认的切换不得改写权限记忆：{body}"
+        );
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert_eq!(audits.len(), 1, "文本已投递，审计必须留痕：{audits:?}");
+        assert_eq!(audits[0].action, "mode");
+        assert_eq!(audits[0].channel, "fake");
+        assert_eq!(audits[0].session_id, sid);
+        assert_eq!(audits[0].summary, "切换权限至 永不询问");
+        assert!(
+            audits[0].result.starts_with("failed"),
+            "审计必须按实际失败落账（不得报 ok）：{audits:?}"
+        );
+    }
+
     /// 终审 P0-1 配套：switch 端点**失败路零记忆写入**（不假成功的负向面）——
     /// kimi 权限组 Bypass 两段式在假体（无真 conhost）必然失败（同
     /// `..._kimi_permission_bypass_is_menu_two_stage_not_blind_confirm` 的形态），
@@ -19862,8 +22760,6 @@ mod tests {
     /// verified 判定里摘出来（失败也写）→ 本测试先红。
     #[tokio::test]
     async fn session_mode_switch_failed_permission_does_not_write_memory() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -19886,10 +22782,16 @@ mod tests {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            v["status"], "held",
+            "无屏读时 macOS 必须零投递并如实拒绝：{v}"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(v["status"], "failed", "假体下菜单路必然如实失败：{v}");
         assert!(
             crate::remote::api::recall_permission_tier(&state.store, &sid).is_none(),
-            "failed 切换不得写权限档记忆：{v}"
+            "失败的切换不得写权限档记忆：{v}"
         );
     }
 
@@ -20057,10 +22959,9 @@ mod tests {
     /// 根因——本测改写后该分支不复存在）。CI 无屏读 → 前读**零投递**如实拒
     /// （spec §3.1「读不到屏 → 如实拒」分支，由
     /// `..._no_screen_refuses_zero_delivery` 单独锁）。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_codex_mode_group_sends_shift_tab() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         // 屏脚本（槽序 = 读序）：① lookup 的 before 快照（既有纪律）→ ② toggle
         // 内核的 read_pre → ③ 核验拍。pre 屏 = Default 态（底 3 行 = 模型行+快捷键
         // 行+composer，` · ` 缺席推断 Default；事件行在 composer 区之上——真实
@@ -20151,13 +23052,66 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn task10_kimi_permission_menu_prevents_mode_switch_after_screen_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let screen = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/e-stage2/kimi-211-perm-menu-auto.txt"
+        ))
+        .lines()
+        .skip(1)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let probe = Arc::new(move |_: &str, _: u32| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            Some(screen.clone())
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_task10_kimi_menu",
+            crate::session::AgentType::Kimi,
+            9921,
+            crate::session::SessionStatus::Waiting,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(
+                    r#"{{"sessionId":"{sid}","target":"bypass","group":"permission"}}"#
+                )),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "必须实际屏读，不能由平台门禁假阻断：{body}"
+        );
+        assert_eq!(status, 409, "活动菜单必须阻断：{body}");
+        assert!(body.contains("blocked_by_dialog"), "须识别活动菜单：{body}");
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "活动菜单不得写入：{body}"
+        );
+    }
+
     /// POST：codex 模式组 **CI 无屏读 → 前读闸零投递如实拒**（spec §3.1 第一分支）：
     /// 无屏读探针 → Err「读不到屏」→ status=failed、零键零文本、审计如实记录失败。
     /// 还原动作（变异）：把前读闸删掉（读不到屏也盲发 shift+tab）→ 本测试先红。
     #[tokio::test]
     async fn session_mode_switch_codex_mode_group_no_screen_refuses_zero_delivery() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -20179,16 +23133,29 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        let body = body_string(r).await;
-        assert!(
-            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
-            "读不到屏零投递（不盲发）：{body}"
-        );
-        assert!(
-            body.contains("\"status\":\"failed\"") && body.contains("读不到屏"),
-            "如实拒：{body}"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(r.status(), 409);
+            let body = body_string(r).await;
+            assert!(
+                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+                "读不到屏零投递（不盲发）：{body}"
+            );
+            assert!(body.contains("screen_unavailable"), "如实拒：{body}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(r.status(), 200);
+            let body = body_string(r).await;
+            assert!(
+                fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+                "读不到屏零投递（不盲发）：{body}"
+            );
+            assert!(
+                body.contains("\"status\":\"failed\"") && body.contains("读不到屏"),
+                "如实拒：{body}"
+            );
+        }
     }
 
     /// POST：**显式 group 路由**（丁T4 新增字段）——codex 权限组「完全信任」→ 走
@@ -20260,8 +23227,6 @@ mod tests {
     /// 状态栏翻 Default（` · ` 形态）→ verified（本测关注组推断与投递本身）。
     #[tokio::test]
     async fn session_mode_switch_infers_group_for_legacy_client() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         // 前读屏 = Plan 态（底 3 行窗内模型行尾带 Plan mode 短语）；核验拍 = 状态栏
         // 翻 Default（` · ` 形态、无模式字样 → 缺席推断）。槽序：① before 快照
@@ -20360,8 +23325,6 @@ mod tests {
     /// POST：**组里没有的档** → 409 no_mechanism（kimi 模式组没有只读档）
     #[tokio::test]
     async fn session_mode_switch_rejects_tier_outside_group() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -20395,8 +23358,6 @@ mod tests {
     /// 还原动作：删掉 `codex_plan_busy` 那道门 → 本断言先红（会变成投递 `/plan`）。
     #[tokio::test]
     async fn session_mode_switch_reports_codex_plan_busy() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let (state, sid) = mode_state_with_injector(
             fake.clone(),
@@ -20548,8 +23509,6 @@ mod tests {
     /// 而漂移）。用真机屏幕原文（codex `Implement this plan?`）作在场假体。
     #[tokio::test]
     async fn session_mode_switch_menu_blocked_when_foreign_dialog_present() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let opts = real_dialog_fixture();
         let (state, sid) = mode_state_with_injector(
@@ -20586,6 +23545,148 @@ mod tests {
         assert!(audits.is_empty(), "零审计：{audits:?}");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_switch_macos_unavailable_preflight_screen_refuses_without_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe = std::sync::Arc::new(move |_: &str, _: u32| {
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_mode_screen_unavailable",
+            crate::session::AgentType::OpenCode,
+            93,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+
+        assert!(fake.recorded_keys().is_empty(), "屏读不可用时不得盲切");
+        assert!(!response.status().is_success(), "屏读不可用必须拒绝切换");
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "必须抵达生产端点的前置屏读，不能由平台总闸造成假通过"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_get_opencode_requires_empty_composer_for_writes() {
+        for (input, writable) in [
+            ("  │ 草稿内容                    │", false),
+            ("  │                             │", true),
+        ] {
+            let screen = screen_lines(&[
+                "  ╭─────────────────────────────╮",
+                input,
+                "  ╰─────────────────────────────╯",
+                "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+            ]);
+            assert_eq!(
+                crate::inject::mode::parse_mode_from_screen("opencode", &screen),
+                Some(crate::inject::mode::MamMode::Default),
+                "底栏必须可识别"
+            );
+            let probe = std::sync::Arc::new(move |_: &str, _: u32| Some(screen.clone()));
+            let (state, sid) = mode_state_with_screen(
+                FakeInjector::ok(),
+                "sess_macos_opencode_composer_get",
+                crate::session::AgentType::OpenCode,
+                93,
+                crate::session::SessionStatus::Idle,
+                std::sync::Arc::new(|_, _| None),
+                probe,
+            );
+            persist_named_device(&state, "mm", "测试设备");
+            let response = router(state)
+                .oneshot(req(
+                    "GET",
+                    &format!("/m/api/v1/session-mode?session_id={sid}"),
+                    Some("mam_device=mm"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            let tiers = body["groups"][0]["tiers"].as_array().unwrap();
+            assert!(!tiers.is_empty());
+            assert!(
+                tiers.iter().all(|tier| tier["selectable"] == writable),
+                "{body}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn session_mode_switch_opencode_draft_after_preflight_refuses_inside_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let empty = screen_lines(&[
+            "  ╭─────────────────────────────╮",
+            "  │                             │",
+            "  ╰─────────────────────────────╯",
+            "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+        ]);
+        let draft = screen_lines(&[
+            "  ╭─────────────────────────────╮",
+            "  │ 草稿内容                    │",
+            "  ╰─────────────────────────────╯",
+            "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+        ]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe = std::sync::Arc::new(move |_: &str, _: u32| {
+            if probe_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(empty.clone())
+            } else {
+                Some(draft.clone())
+            }
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_macos_opencode_composer_lock",
+            crate::session::AgentType::OpenCode,
+            93,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        assert!(reads.load(Ordering::SeqCst) >= 2, "必须在预检后重新读屏");
+        assert!(!response.status().is_success(), "草稿出现后必须拒绝切换");
+        assert!(fake.recorded_keys().is_empty(), "草稿在场不得发送按键");
+        assert!(fake.recorded().is_empty(), "草稿在场不得发送文本");
+    }
+
     // ===== D20：模式回读的**动态轮询**（宪法 §5.(c) 第 8 条 / 计划 §2.9）=====
     //
     // 本组用例把**端点侧**的回读路径（含缝接线与回执合成）钉在门禁里：内核的轮询语义
@@ -20604,8 +23705,6 @@ mod tests {
     /// → 本测试先红（`verified` 会是 false、hint 会是「与预期不符」）。
     #[tokio::test]
     async fn session_mode_switch_readback_polls_until_target_mode_appears() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -20669,10 +23768,9 @@ mod tests {
     ///
     /// 还原动作（变异②）：把 `mode_verify_receipt` 的 `Mismatch` / `Unverifiable` 两支
     /// 合并成同一句 hint → 本测试的 `assert_ne!` 与两处关键词断言先红。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_readback_window_end_keeps_three_states_distinct() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -20713,8 +23811,9 @@ mod tests {
             "窗尽时的 current = 最后一拍读到的档（不是 null）：{v}"
         );
 
-        // ② 窗内始终读不到屏 → 「未及确认」：另一句话，且 current 必须是 null
-        let probe = scripted_screen_probe(vec![None]);
+        // ② 投递后的回读窗始终读不到屏 → 「未及确认」：另一句话，且 current 必须是
+        // null。macOS 的投递前守卫需要先读到安全输入屏，故先给一拍 stale 再断开。
+        let probe = scripted_screen_probe(vec![Some(stale.clone()), None]);
         let (state2, sid2) = mode_state_with_screen(
             fake.clone(),
             "sess_d20_unverifiable",
@@ -20762,8 +23861,6 @@ mod tests {
     /// 轮询换回「睡满窗再读一次」，读数次数会退化到 1（且本断言先红）。
     #[tokio::test]
     async fn session_mode_switch_readback_stops_at_first_hit_within_window() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let stale = screen_lines(&[
             "────────────────────────",
@@ -20830,18 +23927,23 @@ mod tests {
     /// = **1**（before 快照；投递未成功 → 回读段不启动）。
     ///
     /// 还原动作：把 kimi 第一段改回纯文本（不带回车）→ 本测试先红（keys 变空）。
+    #[cfg(not(target_os = "macos"))] // Windows 注入/回读槽序；macOS 对应能力见 macOS 专项用例
     #[tokio::test]
     async fn session_mode_switch_kimi_permission_bypass_is_menu_two_stage_not_blind_confirm() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reads_for_probe = reads.clone();
         let probe: std::sync::Arc<crate::remote::server::ScreenProbeFn> =
             std::sync::Arc::new(move |_sid: &str, _pid: u32| {
                 reads_for_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // 屏读可用，但该组没有任何东西构成回读判据
-                Some(screen_lines(&[" GLM-5.3-Flash thinking: high  C:\\proj"]))
+                // 屏读可用：安全空输入框（macOS 投递前守卫要求），但没有权限菜单
+                Some(screen_lines(&[
+                    " ╭────────────────────────────────────────────────────╮",
+                    " │ >                                                  │",
+                    " ╰────────────────────────────────────────────────────╯",
+                    " GLM-5.3-Flash thinking: high  C:\\proj",
+                    " context: 3%",
+                ]))
             });
         let (state, sid) = mode_state_with_screen(
             fake.clone(),
@@ -26397,6 +29499,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         collapsed: false,
+                        event_id: None,
                     }],
                     truncated: false,
                     cwd: None,
@@ -26537,12 +29640,1838 @@ mod tests {
         state
     }
 
+    #[cfg(target_os = "macos")]
+    fn codex_old_three_option_menu() -> Vec<String> {
+        [
+            "  Update Model Permissions",
+            "› 1. Read Only",
+            "  2. Auto",
+            "  3. Full Access",
+            "  enter select · esc back",
+            "  Previous menu closed.",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_current_four_option_menu_supersedes_historical_three_option_menu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SID: &str = "sess_codex_history_three_current_four";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let history = Arc::new(AtomicBool::new(false));
+        let probe_history = history.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines = if probe_history.load(Ordering::SeqCst) {
+                codex_old_three_option_menu()
+            } else {
+                Vec::new()
+            };
+            lines.extend(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned),
+            );
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let current: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = current["screenIdentity"]
+            .as_str()
+            .expect("当前菜单身份")
+            .to_owned();
+        history.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let mixed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(mixed["status"], "menu", "{mixed}");
+        assert_eq!(
+            mixed["options"], current["options"],
+            "选项必须来自当前菜单：{mixed}"
+        );
+        assert_eq!(
+            mixed["screenIdentity"], identity,
+            "身份必须来自当前菜单：{mixed}"
+        );
+        assert_eq!(mixed["options"].as_array().unwrap().len(), 4, "{mixed}");
+        assert!(
+            mixed["options"][2]["label"]
+                .as_str()
+                .unwrap()
+                .contains("Approve for me"),
+            "{mixed}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(u32::MAX, "3".to_string())],
+            "当前第 3 项应发数字 3：{body}"
+        );
+        assert!(fake.recorded().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_historical_menu_with_current_composer_cannot_authorize_pick() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SID: &str = "sess_codex_history_menu_composer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let departed = Arc::new(AtomicBool::new(false));
+        let probe_departed = departed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines: Vec<String> =
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+            if probe_departed.load(Ordering::SeqCst) {
+                lines.extend(codex_empty_composer_screen());
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = menu["screenIdentity"]
+            .as_str()
+            .expect("菜单身份")
+            .to_owned();
+        departed.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let composer: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            composer["screenIdentity"].is_null(),
+            "输入屏不得签发菜单身份：{composer}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn codex_final_send_screen_change_case(sid: &'static str, replacement: &'static str) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let post = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_post = post.clone();
+        let probe_reads = reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = if probe_post.load(Ordering::SeqCst) {
+                probe_reads.fetch_add(1, Ordering::SeqCst)
+            } else {
+                0
+            };
+            let screen = if n >= 3 {
+                replacement
+            } else {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = menu["screenIdentity"]
+            .as_str()
+            .expect("菜单身份")
+            .to_owned();
+        post.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({"sessionId": sid, "action": "pick", "number": 3, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3,
+            "必须到达确认框阶段读屏：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "{body}");
+        // 菜单阶段发出的编号键在发键前已复核过当前菜单；确认框阶段的第二键
+        //（1 / enter）在任何屏面变化后都不得发出。
+        assert!(
+            !fake
+                .recorded_keys()
+                .iter()
+                .any(|(_, key)| key == "1" || key == "enter"),
+            "屏面变化后不得发确认键：{:?} {body}",
+            fake.recorded_keys()
+        );
+        assert!(
+            !fake
+                .recorded_key_specs()
+                .iter()
+                .any(|(_, key, _)| key == "1" || key == "enter"),
+            "屏面变化后不得发带族确认键：{:?} {body}",
+            fake.recorded_key_specs()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_final_send_rejects_changed_confirmation() {
+        codex_final_send_screen_change_case(
+            "sess_codex_final_changed_confirm",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt"),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_final_send_rejects_changed_menu() {
+        codex_final_send_screen_change_case(
+            "sess_codex_final_changed_menu",
+            include_str!(
+                "../../tests/fixtures/mode-perm-20261009/codex-mp-menu-nonadmin-current.txt"
+            ),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_identity_rejects_identical_reentry_after_post_observes_composer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const SID: &str = "sess_codex_post_composer_identical_confirm";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let post = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_post = post.clone();
+        let probe_reads = reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_post.load(Ordering::SeqCst) && probe_reads.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                Some(codex_empty_composer_screen())
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let confirm: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(confirm["status"], "confirm", "{confirm}");
+        let identity = confirm["screenIdentity"]
+            .as_str()
+            .expect("确认 A 身份")
+            .to_owned();
+        post.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "必须观察 composer 和同文确认 B：{body}"
+        );
+        assert!(fake.recorded().is_empty());
+        assert!(fake.recorded_keys().is_empty());
+        assert!(fake.recorded_key_specs().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_get_ignores_historical_numbered_cluster_and_refuses_ambiguity() {
+        const SID: &str = "sess_codex_confirm_history";
+        let fake = FakeInjector::ok();
+        let mut state =
+            codex_form_state(fake, crate::session::ProcessForm::Cli, &[(SID, u32::MAX)]);
+        let ambiguous = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_ambiguous = ambiguous.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines = vec![
+                "  1. Yes, continue previous task".to_string(),
+                "  2. Cancel previous task".to_string(),
+                "  Earlier output ended.".to_string(),
+            ];
+            lines.extend(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned),
+            );
+            if probe_ambiguous.load(std::sync::atomic::Ordering::SeqCst) {
+                lines.push("  1. Yes, continue another choice".to_string());
+                lines.push("  2. Cancel another choice".to_string());
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "{body}");
+        let options = body["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2, "只返回活动确认框选项：{body}");
+        assert!(
+            options[0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("continue anyway"),
+            "{body}"
+        );
+        assert!(
+            options[1]["label"].as_str().unwrap().contains("Cancel"),
+            "{body}"
+        );
+        assert!(
+            body["screenIdentity"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{body}"
+        );
+        ambiguous.store(true, std::sync::atomic::Ordering::SeqCst);
+        let response = app
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            body["screenIdentity"].is_null(),
+            "歧义屏不得签发身份：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_historical_confirm_with_current_composer_cannot_authorize_pick() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_historical_confirm_composer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let historical = Arc::new(AtomicBool::new(false));
+        let probe_historical = historical.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut lines: Vec<String> =
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+            if probe_historical.load(Ordering::SeqCst) {
+                lines.extend(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-done.txt")
+                        .lines()
+                        .skip(25)
+                        .map(str::to_owned),
+                );
+            }
+            Some(lines)
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let active: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(active["status"], "confirm", "{active}");
+        let identity = active["screenIdentity"]
+            .as_str()
+            .expect("活动确认框身份")
+            .to_owned();
+
+        historical.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            body["status"] != "confirm" || body["screenIdentity"].is_null(),
+            "历史确认框不得签发活动身份：{body}"
+        );
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_swallowed_pick_cannot_verify_or_remember_old_receipt() {
+        const SID: &str = "sess_codex_swallowed_pick_old_receipt";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let old = include_str!(
+                "../../tests/fixtures/mode-perm-20261009/codex-mp-receipt-readonly.txt"
+            );
+            if probe_fake.recorded_key_specs().is_empty() && probe_fake.recorded_keys().is_empty() {
+                let mut lines: Vec<String> = old.lines().map(str::to_owned).collect();
+                lines.extend(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                        .lines()
+                        .map(str::to_owned),
+                );
+                Some(lines)
+            } else {
+                Some(old.lines().map(str::to_owned).collect())
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(menu["status"], "menu", "{menu}");
+        let identity = menu["screenIdentity"].as_str().expect("菜单身份");
+        let number = menu["options"][0]["number"].as_u64().expect("菜单编号");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": number, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            !fake.recorded_key_specs().is_empty() || !fake.recorded_keys().is_empty(),
+            "必须实际尝试发键：{body}"
+        );
+        assert_ne!(body["verified"], true, "旧回执不能证明本次选择：{body}");
+        assert!(
+            crate::remote::api::recall_permission_tier(&state.store, SID).is_none(),
+            "旧回执不得回填权限记忆：{body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_permission_menu_repeated_identity_sends_only_one_key_without_redraw() {
+        const SID: &str = "sess_codex_permission_menu_no_redraw";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(menu["status"], "menu", "{menu}");
+        let identity = menu["screenIdentity"].as_str().expect("菜单身份");
+        let number = menu["options"][0]["number"].as_u64().expect("菜单编号");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": number, "screenIdentity": identity}).to_string();
+        let first = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(first).await;
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert_eq!(
+            fake.recorded_keys().len(),
+            1,
+            "首次请求恰好发一次键：{:?}",
+            fake.recorded_keys()
+        );
+        assert_eq!(
+            fake.recorded_key_specs().len(),
+            1,
+            "首次请求恰好发一次带族键"
+        );
+
+        let second = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert_eq!(fake.recorded_keys().len(), 1, "重复请求不得再次发键");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_incomplete_frame_does_not_reissue_consumed_identity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_confirm_incomplete_frame";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let incomplete = Arc::new(AtomicBool::new(false));
+        let probe_incomplete = incomplete.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .filter(|line| {
+                        !probe_incomplete.load(Ordering::SeqCst) || !line.contains("2. Cancel")
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(first["status"], "confirm", "{first}");
+        let identity = first["screenIdentity"]
+            .as_str()
+            .expect("确认框身份")
+            .to_owned();
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let sent =
+            fake.recorded().len() + fake.recorded_keys().len() + fake.recorded_key_specs().len();
+        assert!(sent > 0, "首次请求必须实际注入");
+
+        incomplete.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let partial: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            partial["screenIdentity"].is_null(),
+            "不完整屏不得签发身份：{partial}"
+        );
+        incomplete.store(false, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert!(
+            restored["screenIdentity"].is_null()
+                || restored["screenIdentity"].as_str() == Some(identity.as_str()),
+            "不完整帧不得导致重新签发：{restored}"
+        );
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            fake.recorded().len() + fake.recorded_keys().len() + fake.recorded_key_specs().len(),
+            sent,
+            "恢复后不得重复注入"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_yes_repeated_identity_does_not_send_keys_again_without_redraw() {
+        const SID: &str = "sess_codex_confirm_yes_no_redraw";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "{body}");
+        let identity = body["screenIdentity"].as_str().expect("确认框身份");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity}).to_string();
+        let response = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let before = (
+            fake.recorded().len(),
+            fake.recorded_keys().len(),
+            fake.recorded_key_specs().len(),
+        );
+        assert!(
+            before.0 + before.1 + before.2 > 0,
+            "首次选择必须实际尝试注入"
+        );
+
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let _ = body_string(response).await;
+        let after = (
+            fake.recorded().len(),
+            fake.recorded_keys().len(),
+            fake.recorded_key_specs().len(),
+        );
+        assert_eq!(after, before, "确认屏未重绘时重复请求不得再次注入");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_identity_tracks_observed_departure_and_identical_reentry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SID: &str = "sess_codex_confirm_identity_reentry";
+        let fake = FakeInjector::ok();
+        let mut state =
+            codex_form_state(fake, crate::session::ProcessForm::Cli, &[(SID, u32::MAX)]);
+        let departed = Arc::new(AtomicBool::new(false));
+        let probe_departed = departed.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            if probe_departed.load(Ordering::SeqCst) {
+                Some(codex_empty_composer_screen())
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let url = format!("/m/api/v1/session-mode/menu?session_id={SID}");
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(first["status"], "confirm", "{first}");
+        let identity = first["screenIdentity"]
+            .as_str()
+            .expect("确认框身份")
+            .to_owned();
+
+        departed.store(true, Ordering::SeqCst);
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let composer: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_ne!(composer["status"], "confirm", "{composer}");
+        assert!(
+            composer["screenIdentity"].is_null(),
+            "输入屏不得签发菜单身份：{composer}"
+        );
+
+        departed.store(false, Ordering::SeqCst);
+        let response = app
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        let reentered: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(reentered["status"], "confirm", "{reentered}");
+        assert!(
+            reentered["screenIdentity"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty() && value != identity),
+            "观察到正常输入屏后再次进入确认框应获得新身份：{reentered}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_confirm_cancel_reads_menu_after_key_delivery() {
+        const SID: &str = "sess_codex_confirm_cancel_fresh_screen";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let probe_fake = fake.clone();
+        let new_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = new_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let screen = if probe_fake.recorded_keys().is_empty()
+                && probe_fake.recorded().is_empty()
+                && probe_fake.recorded_key_specs().is_empty()
+            {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+            } else {
+                probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let identity = body["screenIdentity"].as_str().expect("确认框身份");
+        let request = serde_json::json!({"sessionId": SID, "action": "pick", "number": 2, "screenIdentity": identity}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            new_reads.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "发键后必须消费新屏：{body}"
+        );
+        assert_eq!(body["status"], "confirm-cancelled", "{body}");
+    }
+
+    /// **e-stage2 真机夹具（含 `Press enter to confirm or esc to go back` footer）**：
+    /// 确认页必须被识别并签发屏面身份；pick 1 只发一次数字键——无文本、无回车、
+    /// 无第二键。防回归：尾部白名单必须接受实机 footer（只认「尾部空白」会把这条
+    /// 真机屏拒成不可用）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_full_access_real_fixture_with_footer_is_recognized_and_sends_one_key() {
+        const SID: &str = "sess_codex_full_access_fixture_footer";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../../tests/fixtures/e-stage2/codex-full-access-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "真机确认页必须被识别：{body}");
+        let options = body["options"].as_array().expect("确认页必须带选项表");
+        assert_eq!(options.len(), 2, "确认页只有 Yes/Cancel 两项：{body}");
+        assert!(
+            options[0]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("continue anyway")),
+            "第 1 项必须是肯定项：{body}"
+        );
+        assert!(
+            options[1]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("Cancel")),
+            "第 2 项必须是取消项：{body}"
+        );
+        let identity = body["screenIdentity"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .expect("真机确认页必须签发屏面身份");
+        let request = serde_json::json!({
+            "sessionId": SID,
+            "action": "pick",
+            "number": 1,
+            "screenIdentity": identity,
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, 200, "确认页肯定项应可投递：{body}");
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(u32::MAX, "1".to_string())],
+            "只允许发一次数字 1（不得追加回车/第二键）：{body}"
+        );
+        assert_eq!(
+            fake.recorded_key_specs(),
+            vec![(
+                u32::MAX,
+                "1".to_string(),
+                crate::inject::families::TuiFamily::Crossterm
+            )],
+            "只允许一次带族数字键：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "确认页不得注入文本：{body}");
+    }
+
+    /// **真机夹具尾部出现未知行**：确认页必须降级为不可操作（GET 不签身份），
+    /// pick 即使携带身份也必须在发键前拒绝——**零发键/零文本**。防回归：尾部
+    /// 白名单只允许空白或实机 footer，未知尾部不得被当作同一确认页投递。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_full_access_fixture_with_unknown_tail_sends_no_keys() {
+        const SID: &str = "sess_codex_full_access_fixture_unknown_tail";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let mut lines: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/codex-full-access-confirm.txt")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        lines.push("  Unexpected trailing instruction".to_string());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| Some(lines.clone()));
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let get_body = body_string(response).await;
+        assert_eq!(status, 409, "未知尾部不得识别为确认页：{get_body}");
+        assert!(
+            get_body.contains("screen_unavailable"),
+            "未知尾部必须按屏面不可确认降级：{get_body}"
+        );
+        assert!(
+            !get_body.contains("\"screenIdentity\":\""),
+            "未知尾部不得签发屏面身份：{get_body}"
+        );
+        // 即便客户端仍持有旧身份（或伪造身份），也必须在任何发键前拒绝。
+        let request = serde_json::json!({
+            "sessionId": SID,
+            "action": "pick",
+            "number": 1,
+            "screenIdentity": "stale-screen-identity",
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let post_body = body_string(response).await;
+        assert_eq!(status, 409, "未知尾部不得投递：{post_body}");
+        assert!(
+            post_body.contains("stale_screen"),
+            "未知尾部必须按屏面过期拒绝：{post_body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本：{post_body}");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键：{post_body}");
+        assert!(
+            fake.recorded_key_specs().is_empty(),
+            "不得发送带族按键：{post_body}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_plan_change_after_navigation_never_sends_enter() {
+        const SID: &str = "sess_claude_plan_changed_after_navigation";
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) = single_tool_scripted_state(
+            crate::session::AgentType::Claude,
+            SID,
+            2921,
+            vec![screen.clone()],
+        );
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let mut current = screen.clone();
+            if !probe_fake.recorded_keys().is_empty() {
+                current[2] = "   1. Yes, and use auto mode".into();
+                current[3] = " ❯ 2. Yes, manually approve edits".into();
+            }
+            Some(current)
+        });
+        let source_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "plan".into(),
+                    content: if source_fake.recorded_keys().is_empty() {
+                        "# 计划：创建 a.txt"
+                    } else {
+                        "# 计划：创建 b.txt"
+                    }
+                    .into(),
+                    ts: Some(2000),
+                    tool_name: Some("ExitPlanMode".into()),
+                    tool_args: None,
+                    collapsed: false,
+                    event_id: None,
+                }],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state);
+        let token = approval_dialog_token(&app, SID).await;
+        let request =
+            serde_json::json!({"sessionId": SID, "optionId": "dialog:2", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2921, "down".into())],
+            "必须保留已投递的导航键且不得确认：{body}"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本：{body}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    struct IdentityTestInjector {
+        writes: std::sync::Mutex<
+            Vec<(
+                u32,
+                String,
+                Option<crate::inject::macos_console::ScreenReadTarget>,
+            )>,
+        >,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl IdentityTestInjector {
+        fn record(
+            &self,
+            pid: u32,
+            value: String,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((pid, value, target.cloned()));
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::inject::engine::Injector for IdentityTestInjector {
+        fn name(&self) -> &'static str {
+            "identity-test"
+        }
+        fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
+            self.record(pid, format!("text:{text}"), None)
+        }
+        fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+            self.record(pid, format!("key:{key}"), None)
+        }
+        fn locate_and_send_key_bound_deadline(
+            &self,
+            pid: u32,
+            key: &str,
+            _spec: &crate::inject::families::FamilySpec,
+            _deadline: Option<std::time::Instant>,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            self.record(pid, format!("key:{key}"), target)
+        }
+        fn locate_and_inject_bound(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+            target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        ) -> Result<(), String> {
+            self.record(pid, format!("text:{text}"), target)
+        }
+        fn locate_and_inject_draft_spec(
+            &self,
+            pid: u32,
+            text: &str,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.record(pid, format!("draft:{text}"), None)
+        }
+        fn locate_and_send_backspaces_spec(
+            &self,
+            pid: u32,
+            count: usize,
+            _spec: &crate::inject::families::FamilySpec,
+        ) -> Result<(), String> {
+            self.record(pid, format!("backspaces:{count}"), None)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_identity_target(change: &str) -> crate::inject::macos_console::ScreenReadTarget {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: if change == "tty" {
+                    "/dev/ttys002"
+                } else {
+                    "/dev/ttys001"
+                }
+                .into(),
+                start: if change == "start" {
+                    "second-start"
+                } else {
+                    "first-start"
+                }
+                .into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::Tmux {
+                pane_id: if change == "pane" { "%2" } else { "%1" }.into(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_target_identity_transition(
+        sid: &'static str,
+        approval: bool,
+        change: &'static str,
+    ) {
+        use crate::inject::macos_console::ScreenReadTarget;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let injector = Arc::new(IdentityTestInjector::default());
+        let mut state = if approval {
+            kimi_29_approval_state(sid).0
+        } else {
+            let state = codex_form_state(
+                FakeInjector::ok(),
+                crate::session::ProcessForm::Cli,
+                &[(sid, u32::MAX)],
+            );
+            persist_named_device(&state, "mm", "测试设备");
+            state
+        };
+        Arc::get_mut(&mut state).unwrap().injector = injector.clone();
+        let changed = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let scoped_reads = Arc::new(AtomicUsize::new(0));
+        let (probe_changed, probe_reads, probe_scoped_reads, probe_injector) = (
+            changed.clone(),
+            reads.clone(),
+            scoped_reads.clone(),
+            injector.clone(),
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |actual_sid, pid| {
+            assert_eq!(actual_sid, sid);
+            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let target = synthetic_identity_target(if probe_changed.load(Ordering::SeqCst) {
+                change
+            } else {
+                "same"
+            });
+            if ScreenReadTarget::record_synthetic(pid, target) {
+                probe_scoped_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if !probe_injector.writes.lock().unwrap().is_empty() {
+                if approval {
+                    return Some(screen_lines(&[
+                        " ❯ earlier message",
+                        " ● Earlier response",
+                        " ╭────────────────────────────────────────────────────╮",
+                        " │ >                                                  │",
+                        " ╰────────────────────────────────────────────────────╯",
+                        " Model thinking                         @: mention files",
+                        " context: 3%",
+                    ]));
+                }
+                return Some(
+                    include_str!(
+                        "../../tests/fixtures/mode-perm-20261009/codex-mp-receipt-readonly.txt"
+                    )
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+                );
+            }
+            if approval {
+                Some(kimi_29_approval_screen(1, "touch example.txt"))
+            } else {
+                Some(
+                    include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        });
+        let app = router(state.clone());
+        let (url, post_url) = if approval {
+            (
+                format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                "/m/api/v1/session-approve",
+            )
+        } else {
+            (
+                format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                "/m/api/v1/session-mode/menu",
+            )
+        };
+        let response = app
+            .clone()
+            .oneshot(req("GET", &url, Some("mam_device=mm"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let token = body[if approval {
+            "dialogToken"
+        } else {
+            "screenIdentity"
+        }]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("GET 必须签发令牌");
+        let request = if approval {
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:1", "dialogToken": token})
+        } else {
+            let number = body["options"][0]["number"].as_u64().expect("菜单选项编号");
+            serde_json::json!({"sessionId": sid, "action": "pick", "number": number, "screenIdentity": token})
+        }.to_string();
+        let reads_after_get = reads.load(Ordering::SeqCst);
+        let scoped_after_get = scoped_reads.load(Ordering::SeqCst);
+        assert!(
+            reads_after_get > 0 && scoped_after_get > 0,
+            "GET 必须在 synthetic scope 读屏"
+        );
+        changed.store(true, Ordering::SeqCst);
+        let response = app
+            .oneshot(req("POST", post_url, Some("mam_device=mm"), Some(&request)))
+            .await
+            .unwrap();
+        let status = response.status();
+        let response_body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_after_get,
+            "POST 必须重新读屏"
+        );
+        assert!(
+            scoped_reads.load(Ordering::SeqCst) > scoped_after_get,
+            "POST 必须在 synthetic scope 读屏"
+        );
+        let writes = injector.writes.lock().unwrap();
+        if change == "same" {
+            assert_eq!(status, 200, "一致身份应接受：{response_body}");
+            let result: serde_json::Value = serde_json::from_str(&response_body).unwrap();
+            assert_eq!(
+                result["status"],
+                if approval { "key_sent" } else { "done" },
+                "一致身份必须成功：{response_body}"
+            );
+            if !approval {
+                assert_eq!(
+                    result["verified"], true,
+                    "菜单须读到新回执：{response_body}"
+                );
+            }
+            assert_eq!(writes.len(), 1, "一致身份必须实际写入一次：{response_body}");
+            assert_eq!(
+                writes[0].2.as_ref(),
+                Some(&synthetic_identity_target("same")),
+                "写入必须携带屏读目标"
+            );
+        } else {
+            assert_eq!(status, 409, "变化目标必须拒绝旧令牌：{response_body}");
+            assert!(writes.is_empty(), "变化目标不得调用任何写入口：{writes:?}");
+            let audits = state
+                .store
+                .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+            assert!(audits.is_empty(), "零写入不得产生审计：{audits:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    macro_rules! target_identity_test {
+        ($name:ident, $approval:expr, $change:expr) => {
+            #[tokio::test]
+            async fn $name() {
+                assert_target_identity_transition(stringify!($name), $approval, $change).await;
+            }
+        };
+    }
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_tty_rejects_old_token, true, "tty");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_start_rejects_old_token, true, "start");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_changed_pane_rejects_old_token, true, "pane");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(approval_same_target_accepts_token, true, "same");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_tty_rejects_old_token, false, "tty");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_start_rejects_old_token, false, "start");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_changed_pane_rejects_old_token, false, "pane");
+    #[cfg(target_os = "macos")]
+    target_identity_test!(menu_same_target_accepts_token, false, "same");
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_stale_identity_after_screen_changes_inside_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const SID: &str = "sess_codex_menu_stale_identity";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let post_started = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_post_started = post_started.clone();
+        let probe_locked_reads = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, _| {
+            assert_eq!(sid, SID);
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let screen = if probe_post_started.load(Ordering::SeqCst) && locked {
+                probe_locked_reads.fetch_add(1, Ordering::SeqCst);
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+            } else {
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt")
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "menu", "{body}");
+        let identity = body
+            .get("screenIdentity")
+            .filter(|v| !v.is_null())
+            .expect("菜单读取必须返回 screenIdentity")
+            .clone();
+        post_started.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({
+            "sessionId": SID, "action": "pick", "number": 1, "screenIdentity": identity
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "stale_screen", "{body}");
+        assert!(
+            locked_reads.load(Ordering::SeqCst) > 0,
+            "必须持锁读到确认框"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "过期屏面不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_codex_menu_description_change_is_stale(
+        sid: &'static str,
+        fixture: &'static str,
+        original: &'static str,
+        replacement: &'static str,
+        expected_status: &'static str,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        assert_eq!(fixture.matches(original).count(), 1);
+        let changed_screen = fixture.replacen(original, replacement, 1);
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let post_started = Arc::new(AtomicBool::new(false));
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_post_started = post_started.clone();
+        let probe_locked_reads = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |actual_sid, _| {
+            assert_eq!(actual_sid, sid);
+            let locked = match crate::inject::queue::try_acquire_inflight(sid) {
+                Some(guard) => {
+                    drop(guard);
+                    false
+                }
+                None => true,
+            };
+            let screen = if probe_post_started.load(Ordering::SeqCst) && locked {
+                probe_locked_reads.fetch_add(1, Ordering::SeqCst);
+                changed_screen.as_str()
+            } else {
+                fixture
+            };
+            Some(screen.lines().map(str::to_owned).collect())
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], expected_status, "{body}");
+        let identity = body["screenIdentity"]
+            .as_str()
+            .filter(|identity| !identity.is_empty())
+            .expect("菜单读取必须返回非空 screenIdentity")
+            .to_owned();
+        post_started.store(true, Ordering::SeqCst);
+        let request = serde_json::json!({
+            "sessionId": sid, "action": "pick", "number": 1, "screenIdentity": identity
+        })
+        .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["error"], "stale_screen", "{body}");
+        assert!(
+            locked_reads.load(Ordering::SeqCst) > 0,
+            "必须持锁读到更改后的说明"
+        );
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "过期屏面不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_identity_when_permission_description_changes() {
+        assert_codex_menu_description_change_is_stale(
+            "sess_codex_permission_description_stale",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-menu-open.txt"),
+            "Read workspace files, with approval required for edits or internet access",
+            "Read workspace files, without approval required for edits or internet access",
+            "menu",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_identity_when_confirmation_risk_changes() {
+        assert_codex_menu_description_change_is_stale(
+            "sess_codex_confirmation_risk_stale",
+            include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt"),
+            "unexpected behavior.",
+            "unexpected behavior and irreversible changes.",
+            "confirm",
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_pick_rejects_confirmation_without_screen_identity() {
+        const SID: &str = "sess_codex_confirm_without_identity";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(|_, _| {
+            Some(
+                include_str!("../../tests/fixtures/mode-perm-20261009/codex-mp-fa-confirm.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-mode/menu?session_id={SID}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["status"], "confirm", "确认屏必须被正确识别：{body}");
+        assert!(
+            body["options"].as_array().unwrap().iter().any(|option| {
+                option["number"] == 1
+                    && option["label"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("continue")
+            }),
+            "确认框的第 1 项必须是肯定项：{body}"
+        );
+        let request =
+            serde_json::json!({"sessionId": SID, "action": "pick", "number": 1}).to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "无身份确认不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_rejects_when_locked_screen_read_is_unavailable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const SID: &str = "sess_codex_menu_locked_screen_unavailable";
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(SID, u32::MAX)],
+        );
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_locked = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid, _| {
+            assert_eq!(sid, SID);
+            if let Some(guard) = crate::inject::queue::try_acquire_inflight(sid) {
+                drop(guard);
+                Some(vec![">".into()])
+            } else {
+                probe_locked.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(
+                    r#"{"sessionId":"sess_codex_menu_locked_screen_unavailable","action":"open"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("screen_unavailable"), "{body}");
+        assert!(locked_reads.load(Ordering::SeqCst) > 0, "必须在持锁时读屏");
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(fake.recorded_keys().is_empty(), "不得发送按键");
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "锁内屏读不可用不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_codex_menu_open_refuses_locked_dialog(
+        sid: &'static str,
+        locked_screen: Vec<String>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fake = FakeInjector::ok();
+        let mut state = codex_form_state(
+            fake.clone(),
+            crate::session::ProcessForm::Cli,
+            &[(sid, u32::MAX)],
+        );
+        let locked_reads = Arc::new(AtomicUsize::new(0));
+        let probe_locked = locked_reads.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |probe_sid, _| {
+            assert_eq!(probe_sid, sid);
+            if let Some(guard) = crate::inject::queue::try_acquire_inflight(probe_sid) {
+                drop(guard);
+                Some(vec![">".into()])
+            } else {
+                probe_locked.fetch_add(1, Ordering::SeqCst);
+                Some(locked_screen.clone())
+            }
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let request_body = serde_json::json!({"sessionId": sid, "action": "open"}).to_string();
+        let response = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/menu",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let body = body_string(response).await;
+        assert!(body.contains("blocked_by_dialog"), "{body}");
+        assert!(locked_reads.load(Ordering::SeqCst) > 0, "必须在持锁时读屏");
+        assert!(fake.recorded().is_empty(), "不得注入文本");
+        assert!(
+            fake.recorded_keys().is_empty(),
+            "不得发送任何按键，包括 Esc"
+        );
+        assert!(fake.recorded_key_specs().is_empty(), "不得发送带族按键");
+        let audits = state
+            .store
+            .with(|conn| crate::database::dao::write_audit::recent_conn(conn, 10));
+        assert!(audits.is_empty(), "拒绝注入不得写审计");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_sends_no_input_when_question_appears_inside_lock() {
+        assert_codex_menu_open_refuses_locked_dialog(
+            "sess_codex_menu_locked_question",
+            crate::inject::question::live_fixtures::codex_s1_q2(),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn codex_menu_open_sends_no_input_when_plan_dialog_appears_inside_lock() {
+        let screen = [
+            "  Implement this plan?",
+            "",
+            "› 1. Yes, implement this plan          Switch to Default and start coding.",
+            "  2. Yes, clear context and implement  Fresh thread. Context: 2% used.",
+            "  3. No, stay in Plan mode             Continue planning with the model.",
+            "",
+            "  Press enter to confirm or esc to go back",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        assert_codex_menu_open_refuses_locked_dialog("sess_codex_menu_locked_plan_dialog", screen)
+            .await;
+    }
+
     /// ① 切档入口（session-mode/switch）：codex APP 会话 → 409 `app_form_pending` +
     /// reason 引导 + **零注入**（门在屏读与注入之前——键序对 APP 是错误通道）
     #[tokio::test]
     async fn mode_switch_rejects_codex_app_form_with_409() {
-        assert_r12_mode_held_on_macos!();
-        assert_r12_mode_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = codex_form_state(
             fake.clone(),
@@ -26576,8 +31505,6 @@ mod tests {
     /// `app_form_pending` + 零注入（门先于靶向守卫探测——APP 无屏可读）
     #[tokio::test]
     async fn mode_menu_rejects_codex_app_form_with_409() {
-        assert_r12_menu_held_on_macos!();
-        assert_r12_menu_held_on_macos!();
         let fake = FakeInjector::ok();
         let state = codex_form_state(
             fake.clone(),
@@ -26673,7 +31600,6 @@ mod tests {
     /// （门若被挪到 dialog 解析之后，本断言立刻红）。
     #[tokio::test]
     async fn approve_rejects_codex_app_form_with_409() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = codex_form_state(
             fake.clone(),
@@ -26709,7 +31635,13 @@ mod tests {
             assert_eq!(r.status(), 409, "{tag}");
             let body = body_string(r).await;
             if cfg!(target_os = "macos") {
-                assert!(body.contains("\"status\":\"held\""), "{tag}: {body}");
+                // dialog:1 无令牌 → held；映射键在 APP 会话上先命中止血门（无 status
+                // 字段，但同样是零写拒绝）。
+                assert!(
+                    body.contains("\"status\":\"held\"")
+                        || body.contains("\"error\":\"app_form_pending\""),
+                    "{tag}: {body}"
+                );
             } else {
                 assert!(
                     body.contains("\"error\":\"app_form_pending\""),
@@ -26799,7 +31731,10 @@ mod tests {
         );
         let body = body_string(r).await;
         if cfg!(target_os = "macos") {
-            assert!(body.contains("\"status\":\"held\""));
+            assert!(
+                body.contains("\"status\":\"held\"") || body.contains("screen_unavailable"),
+                "{body}"
+            );
         }
         assert!(
             !body.contains("app_form_pending"),
@@ -26847,7 +31782,6 @@ mod tests {
     /// `approve_rejects_codex_app_form_with_409` 与本节各钉一侧（门只拦 APP）。
     #[tokio::test]
     async fn approve_cli_codex_passes_through_unchanged() {
-        assert_r12_approve_held_on_macos!();
         let fake = FakeInjector::ok();
         let mut state = codex_form_state(
             fake.clone(),
@@ -26963,17 +31897,7 @@ mod tests {
         let audits = state
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                audits.len(),
-                1,
-                "审批与切档 Held 零写不落审计；问答仍走自身门"
-            );
-            assert_eq!(audits[0].action, "answer");
-            assert_eq!(audits[0].result, "refused:app_form_pending");
-            assert_eq!(audits[0].session_id, "sess_aud_qa");
-            return;
-        }
+        // APP 止血门对所有写入口同效：四个入口都必须在投递前拒绝并留痕。
         assert_eq!(audits.len(), 4, "四个写入口各落一行审计");
         // recent_conn 最新在前：投递序 sw(mode)→mn(mode)→qa(answer)→ap(approve)
         assert_eq!(audits[3].action, "mode", "切档审计 action 沿用既有词");
@@ -27056,9 +31980,17 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200, "GET /session-mode/menu 读侧正常");
+        // 读侧不因 APP 门被拒；macOS 没有可读屏面时按结构化 409 如实申报。
+        assert_eq!(
+            r.status(),
+            if cfg!(target_os = "macos") { 409 } else { 200 },
+            "GET /session-mode/menu 读侧不被 app_form 门拦截"
+        );
         let body = body_string(r).await;
         assert!(!body.contains("app_form_pending"), "{body}");
+        if cfg!(target_os = "macos") {
+            assert!(body.contains("screen_unavailable"), "{body}");
+        }
         let r = app
             .clone()
             .oneshot(req(

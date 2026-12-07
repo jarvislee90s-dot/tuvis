@@ -474,6 +474,26 @@ describe("QuestionCard：问答卡渲染与应答（批次乙 T8）", () => {
     expect(screen.queryByTestId("question-freetext-input")).toBeNull();
   });
 
+  it("macOS 拒绝自由作答时提示用户到终端手动输入", async () => {
+    installFetch();
+    routes.question = singleQuestionInfo({ freeText: true });
+    routes.answerStatus = 409;
+    routes.answerBody = { status: "held", error: "terminal_input_required" };
+    render(<QuestionCard session={{ id: "sess-question-macos" }} />);
+    const input = (await screen.findByTestId("question-freetext-input")) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "我的回答" } });
+    fireEvent.click(screen.getByTestId("question-freetext-send"));
+
+    const error = await screen.findByTestId("question-error");
+    expect(error.textContent).toMatch(/终端/);
+    expect(error.textContent).toMatch(/手动输入/);
+    expect(input.value).toBe("我的回答");
+    expect(screen.queryByTestId("question-sent")).toBeNull();
+    expect(answerCalls().map((c) => JSON.parse(String((c[1] as RequestInit).body)))).toEqual([
+      { sessionId: "sess-question-macos", action: "freeText", text: "我的回答" },
+    ]);
+  });
+
   // 复评 F6-3：多选卡**不提供**自由文本入口——多选屏的自由作答行带勾选框
   // （`4. [ ] Type something`，实机截图 C-s8-cursor-submit-*.png 第 4 行），而定位判据
   // 是「剥编号后以 `Type something` 开头」→ 不匹配 → 定位恒失败 → 后端恒拒 409。

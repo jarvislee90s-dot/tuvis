@@ -47,6 +47,12 @@ pub struct SessionMessage {
     /// 计划正文已升格进 content，参数串不再透传）
     pub tool_args: Option<String>,
     pub collapsed: bool,
+    /// 原生事件身份（仅后端内部使用，不序列化）：工具调用/计划事件在各自原生存储
+    /// 里的稳定 id（Claude tool_use.id、OpenCode part.id/callID、Kimi toolCallId、
+    /// Codex call_id）。问答锚点与计划审批令牌用它区分「同文不同事件」；丢失时
+    /// 调用方必须保守降级，不得用行号/序号冒充。
+    #[serde(skip)]
+    pub event_id: Option<String>,
 }
 
 /// 计划标签（批次丙 T4）：codex 的「计划」是**含 `<proposed_plan>…</proposed_plan>`
@@ -160,6 +166,7 @@ impl SessionMessage {
             ts,
             tool_name: None,
             tool_args: None,
+            event_id: None,
         }
     }
 
@@ -176,6 +183,7 @@ impl SessionMessage {
             tool_name,
             tool_args: None,
             collapsed: false,
+            event_id: None,
         }
     }
 
@@ -206,10 +214,22 @@ impl SessionMessage {
     /// 卡片与 tool-result **并存**（不替换）：工具结果原文（"Wrote 4263 bytes to …"）
     /// 是操作事实，计划文件卡是「去读正文」的入口——两者对不同读者都有价值。
     fn tool_result_with_plan_ref(content: impl Into<String>, ts: Option<i64>) -> Vec<Self> {
+        Self::tool_result_with_plan_ref_event(content, ts, None)
+    }
+
+    /// 同 [`Self::tool_result_with_plan_ref`]，并给产出的每条消息附着原生事件身份
+    /// （Claude `tool_result.tool_use_id` / Kimi `toolCallId`）——计划文件卡与
+    /// 工具结果同属一个事件，身份必须一致。
+    fn tool_result_with_plan_ref_event(
+        content: impl Into<String>,
+        ts: Option<i64>,
+        event_id: Option<String>,
+    ) -> Vec<Self> {
         let text: String = content.into();
-        let mut out = vec![Self::text("tool-result", text.clone(), ts)];
+        let mut out =
+            vec![Self::text("tool-result", text.clone(), ts).with_event_id(event_id.clone())];
         if let Some(path) = extract_plan_file_ref(&text) {
-            out.push(Self::plan_card("plan-file", path, ts, None));
+            out.push(Self::plan_card("plan-file", path, ts, None).with_event_id(event_id));
         }
         out
     }
@@ -249,7 +269,14 @@ impl SessionMessage {
             tool_name: name,
             tool_args: args,
             collapsed: true,
+            event_id: None,
         }
+    }
+
+    /// 附着原生事件身份（仅后端内部；不改 JSON 契约）。
+    fn with_event_id(mut self, event_id: Option<String>) -> Self {
+        self.event_id = event_id;
+        self
     }
 }
 
@@ -993,12 +1020,20 @@ fn map_dsh_events(events: &[crate::monitor::dsh::log::DshEvent]) -> Vec<SessionM
                                 Some(id) if !seen_calls.insert(id.to_string()) => continue,
                                 _ => {}
                             }
-                            out.push(SessionMessage::tool_call(
-                                tool_summary(name),
-                                ts,
-                                name.map(String::from),
-                                args,
-                            ));
+                            let event_id = c
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| e.data.get("callId").and_then(|x| x.as_str()))
+                                .map(|id| format!("dsh:call:{id}"));
+                            out.push(
+                                SessionMessage::tool_call(
+                                    tool_summary(name),
+                                    ts,
+                                    name.map(String::from),
+                                    args,
+                                )
+                                .with_event_id(event_id),
+                            );
                         }
                         _ => {}
                     }
@@ -1117,8 +1152,14 @@ fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
                                     .get("content")
                                     .and_then(content_block_text)
                                     .unwrap_or_else(|| "工具结果".to_string());
+                                let event_id = b
+                                    .get("tool_use_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| format!("claude:tool_result:{id}"));
                                 // T7：含计划文件引用 → 追加计划文件卡（形态判据跨工具）
-                                out.extend(SessionMessage::tool_result_with_plan_ref(text, ts));
+                                out.extend(SessionMessage::tool_result_with_plan_ref_event(
+                                    text, ts, event_id,
+                                ));
                             }
                             _ => {}
                         }
@@ -1153,12 +1194,20 @@ fn map_claude_lines(lines: &[String]) -> Vec<SessionMessage> {
                                 .get("input")
                                 .filter(|v| !v.is_null())
                                 .and_then(|v| serde_json::to_string(v).ok());
-                            out.push(SessionMessage::tool_call(
-                                tool_summary(name),
-                                ts,
-                                name.map(String::from),
-                                args,
-                            ));
+                            let event_id = b
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| v.get("uuid").and_then(|x| x.as_str()))
+                                .map(|id| format!("claude:tool_use:{id}"));
+                            out.push(
+                                SessionMessage::tool_call(
+                                    tool_summary(name),
+                                    ts,
+                                    name.map(String::from),
+                                    args,
+                                )
+                                .with_event_id(event_id),
+                            );
                         }
                         _ => {}
                     }
@@ -1754,7 +1803,15 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                 // `<proposed_plan>` 标签时升格一等计划卡（剥标签 + 前导文本保留）
                 if matches!(role, "user" | "assistant") && !text.trim().is_empty() {
                     if role == "assistant" {
-                        out.extend(SessionMessage::assistant_text(text, ts));
+                        let event_id = payload
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("codex:msg:{id}"));
+                        out.extend(
+                            SessionMessage::assistant_text(text, ts)
+                                .into_iter()
+                                .map(|m| m.with_event_id(event_id.clone())),
+                        );
                     } else {
                         out.push(SessionMessage::text(role, text, ts));
                     }
@@ -1776,12 +1833,14 @@ fn map_codex_lines(lines: &[String]) -> Vec<SessionMessage> {
                     .get("arguments")
                     .and_then(|a| a.as_str())
                     .map(String::from);
-                out.push(SessionMessage::tool_call(
-                    tool_summary(name),
-                    ts,
-                    name.map(String::from),
-                    args,
-                ));
+                let event_id = payload
+                    .get("call_id")
+                    .and_then(|x| x.as_str())
+                    .map(|id| format!("codex:call:{id}"));
+                out.push(
+                    SessionMessage::tool_call(tool_summary(name), ts, name.map(String::from), args)
+                        .with_event_id(event_id),
+                );
             }
             "custom_tool_call" => {
                 // T5（手工验收修复批 D5）：apply_patch 补丁调用——从补丁**头行**提取
@@ -2142,12 +2201,19 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
                             Some(v) if !v.is_null() => serde_json::to_string(v).ok(),
                             _ => None,
                         };
-                        out.push(SessionMessage::tool_call(
-                            tool_summary(name),
-                            ts,
-                            name.map(String::from),
-                            args,
-                        ));
+                        let event_id = event
+                            .get("toolCallId")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("kimi:tool_call:{id}"));
+                        out.push(
+                            SessionMessage::tool_call(
+                                tool_summary(name),
+                                ts,
+                                name.map(String::from),
+                                args,
+                            )
+                            .with_event_id(event_id),
+                        );
                     }
                     "tool.result" => {
                         // 实测 result 是对象：{"output": "..."}
@@ -2165,7 +2231,13 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
                             .unwrap_or_else(|| "工具结果".to_string());
                         // T7：含计划文件引用 → 追加计划文件卡（kimi 计划是一等文件，
                         // 消息流只有 "Wrote N bytes to …/plans/x.md" 一行——图1 诉求）
-                        out.extend(SessionMessage::tool_result_with_plan_ref(text, ts));
+                        let event_id = event
+                            .get("toolCallId")
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("kimi:tool_result:{id}"));
+                        out.extend(SessionMessage::tool_result_with_plan_ref_event(
+                            text, ts, event_id,
+                        ));
                     }
                     _ => {} // step.begin/end 等边界 → 跳过
                 }
@@ -2196,7 +2268,17 @@ pub(crate) fn map_kimi_lines(lines: &[String]) -> Vec<SessionMessage> {
             // - 两者皆缺 → 零产出（不产空卡，§2.8 兜底）。
             "interaction.request" => {
                 if let Some((plan, path)) = kimi_plan_review_parts(&v) {
-                    out.extend(kimi_plan_cards(plan.as_deref(), path.as_deref(), ts));
+                    let event_id = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| v.pointer("/request/id").and_then(|x| x.as_str()))
+                        .map(|id| format!("kimi:req:{id}"));
+                    out.extend(kimi_plan_cards(
+                        plan.as_deref(),
+                        path.as_deref(),
+                        ts,
+                        event_id,
+                    ));
                 }
             }
             // metadata / config.update / usage.record / turn.ended / interaction.resolved
@@ -2242,23 +2324,24 @@ fn kimi_plan_review_parts(v: &serde_json::Value) -> Option<(Option<String>, Opti
 /// 与 claude/codex 的升格口径一致（content=计划原文、role=assistant、collapsed=false
 /// ——一等卡默认展开），故前端渲染分支零新增（`SessionDetail.tsx` 的 plan / plan-file
 /// 两个 case 直接接住）。
-fn kimi_plan_cards(plan: Option<&str>, path: Option<&str>, ts: Option<i64>) -> Vec<SessionMessage> {
+fn kimi_plan_cards(
+    plan: Option<&str>,
+    path: Option<&str>,
+    ts: Option<i64>,
+    event_id: Option<String>,
+) -> Vec<SessionMessage> {
     let mut out = Vec::with_capacity(2);
     if let Some(plan) = plan {
-        out.push(SessionMessage::plan_card(
-            "plan",
-            plan.to_string(),
-            ts,
-            None,
-        ));
+        out.push(
+            SessionMessage::plan_card("plan", plan.to_string(), ts, None)
+                .with_event_id(event_id.clone()),
+        );
     }
     if let Some(path) = path {
-        out.push(SessionMessage::plan_card(
-            "plan-file",
-            path.to_string(),
-            ts,
-            None,
-        ));
+        out.push(
+            SessionMessage::plan_card("plan-file", path.to_string(), ts, None)
+                .with_event_id(event_id),
+        );
     }
     out
 }
@@ -2514,12 +2597,20 @@ fn read_opencode_messages_with(
                         .pointer("/state/input")
                         .filter(|v| !v.is_null())
                         .and_then(|v| serde_json::to_string(v).ok());
-                    out.push(SessionMessage::tool_call(
-                        tool_summary(name),
-                        *ts,
-                        name.map(String::from),
-                        args,
-                    ));
+                    let event_id = pv
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| pv.get("callID").and_then(|x| x.as_str()))
+                        .map(|id| format!("opencode:part:{id}"));
+                    out.push(
+                        SessionMessage::tool_call(
+                            tool_summary(name),
+                            *ts,
+                            name.map(String::from),
+                            args,
+                        )
+                        .with_event_id(event_id),
+                    );
                     // ===== 丁T1 复评 F-3：问答类部件的**销卡信号** =====
                     //
                     // 根因：本 reader 的 tool 分支**只产 tool-call、不产 tool-result**
@@ -2652,12 +2743,20 @@ fn read_opencode_messages_v2(
                         .pointer("/state/input")
                         .filter(|v| !v.is_null())
                         .and_then(|v| serde_json::to_string(v).ok());
-                    out.push(SessionMessage::tool_call(
-                        tool_summary(name),
-                        *ts,
-                        name.map(String::from),
-                        args,
-                    ));
+                    let event_id = c
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| c.get("callID").and_then(|x| x.as_str()))
+                        .map(|id| format!("opencode:part:{id}"));
+                    out.push(
+                        SessionMessage::tool_call(
+                            tool_summary(name),
+                            *ts,
+                            name.map(String::from),
+                            args,
+                        )
+                        .with_event_id(event_id),
+                    );
                     // 问答类终态 → 补 tool-result 销卡（与 1.x 路径同判据、同形）
                     if is_answered_question_part(c) {
                         let text = c

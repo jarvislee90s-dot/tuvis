@@ -246,6 +246,7 @@ fn question_message_page(
                     .into(),
             ),
             collapsed: false,
+            event_id: None,
         }],
         truncated: false,
         cwd: None,

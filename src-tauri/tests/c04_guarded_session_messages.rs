@@ -91,6 +91,7 @@ impl Default for GuardedMessagesFixture {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 truncated: true,
                 cwd: None,

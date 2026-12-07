@@ -1781,6 +1781,7 @@ export interface ApproveOptionsView {
   available: boolean;
   /** 缺省兼容旧后端；false 表示可查看但不能远程审批。 */
   writeSupported?: boolean;
+  dialogToken?: string | null;
   options: { id: string; label: string; selectable?: boolean }[];
   verifiedWith: string;
   currentVersion: string | null;
@@ -1838,13 +1839,17 @@ export type ApproveResult = { status: "key_sent" } | { status: "failed"; error: 
  *  409 {error:"not_waiting"} | 404 {error:"no_mapping"|"no_session"} → 非 2xx 抛
  *  ApiError（错误码解析进 data.error，调用方分診中文文案——not_waiting 已不在
  *  等待、no_mapping 降级走普通发送） */
-export async function sessionApprove(sessionId: string, optionId: string): Promise<ApproveResult> {
+export async function sessionApprove(
+  sessionId: string,
+  optionId: string,
+  dialogToken?: string | null
+): Promise<ApproveResult> {
   let r: Response;
   try {
     r = await fetch("/m/api/v1/session-approve", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, optionId }),
+      body: JSON.stringify({ sessionId, optionId, ...(dialogToken ? { dialogToken } : {}) }),
     });
   } catch (e) {
     throw new ApiError(
@@ -2202,6 +2207,7 @@ export function appFormPendingCopy(e: ApiError): string {
  *  （不编文案）。 */
 export function questionAnswerErrorCopy(e: ApiError): string {
   const code = typeof e.data?.error === "string" ? e.data.error : null;
+  if (code === "terminal_input_required") return i18n.t("mobile.question.terminalInputRequired");
   if (code === "no_question") return i18n.t("mobile.question.answerNoQuestion");
   if (code === "multi_questions") return i18n.t("mobile.question.answerMultiQuestions");
   if (code === "tool_readonly") return i18n.t("mobile.question.answerToolReadonly");
@@ -2211,6 +2217,16 @@ export function questionAnswerErrorCopy(e: ApiError): string {
   // 存在理由同上）。取值逻辑单点见 [`appFormPendingCopy`]（reason 优先、缺省键兜底）
   if (code === "app_form_pending") return appFormPendingCopy(e);
   return e.message;
+}
+
+/** 投递可能已经发生，必须先核对终端再重试。 */
+export function terminalDeliveryUncertain(error: string | null | undefined): boolean {
+  return (
+    typeof error === "string" &&
+    (error.includes("INJECT_FOCUS_DRIFT_UNCERTAIN") ||
+      error.includes("INJECT_TMUX_KEY_FAIL") ||
+      error.includes("(sent keys:"))
+  );
 }
 
 /** 审批应答**错误码 → 用户可读文案**（第二轮复评 J1 抽出：ApproveCard 的
@@ -2232,6 +2248,8 @@ export function questionAnswerErrorCopy(e: ApiError): string {
 export function approveErrorCopy(e: ApiError): string {
   const code = typeof e.data?.error === "string" ? e.data.error : null;
   if (code === "macos_interaction_read_only") return macosReadOnlyCopy(e);
+  if (code === "dialog_changed") return i18n.t("mobile.approve.dialogChanged");
+  if (code === "dialog_context_required") return i18n.t("mobile.approve.dialogContextRequired");
   if (code === "not_waiting") return i18n.t("mobile.approve.notWaiting");
   if (code === "no_mapping") return i18n.t("mobile.approve.noMapping");
   if (code === "no_session") return i18n.t("mobile.approve.noSession");
@@ -2506,7 +2524,54 @@ export async function sessionModeSwitch(
     }
     throw new ApiError(r.status, `session-mode/switch ${r.status}`, data);
   }
-  return (await r.json()) as SessionModeSwitchResult;
+  const result: unknown = await r.json();
+  if (
+    typeof result !== "object" ||
+    result === null ||
+    !(
+      ("status" in result &&
+        result.status === "key_sent" &&
+        "verified" in result &&
+        typeof result.verified === "boolean") ||
+      ("status" in result &&
+        result.status === "failed" &&
+        "error" in result &&
+        typeof result.error === "string")
+    )
+  ) {
+    throw new ApiError(null, "session-mode/switch: invalid response");
+  }
+  return result as SessionModeSwitchResult;
+}
+
+export function explicitZeroWriteCode(code: string | null | undefined): boolean {
+  return [
+    "no_session",
+    "no_mechanism",
+    "blocked_by_dialog",
+    "blocked_by_question",
+    "screen_unavailable",
+    "app_form_pending",
+    "macos_interaction_read_only",
+    "host_changed",
+    "tool_mismatch",
+    "target_changed",
+    "tool_required",
+    "bad_request",
+  ].includes(code ?? "");
+}
+
+export function classifyTerminalModeWriteError(error: unknown): "failed" | "unknown" {
+  if (
+    error instanceof ApiError &&
+    error.status !== null &&
+    error.status >= 400 &&
+    error.status < 500
+  ) {
+    const code = error.data?.error;
+    if (typeof code === "string" && explicitZeroWriteCode(code)) return "failed";
+  }
+  return "unknown";
 }
 
 // ==== 2026-09-23：codex 权限组的「终端菜单单选题」（用户方案）====
@@ -2538,12 +2603,18 @@ export interface ModeMenuOption {
  *  - `none`：屏上无菜单/确认框（仅 GET 重读会给）；
  *  - `failed`：如实失败文案。 */
 export type ModeMenuResult =
-  | { status: "menu"; options: ModeMenuOption[]; dialogChecked?: boolean }
+  | {
+      status: "menu";
+      options: ModeMenuOption[];
+      dialogChecked?: boolean;
+      screenIdentity?: string | null;
+    }
   | {
       status: "confirm";
       options: ModeMenuOption[];
       hint?: string | null;
       dialogChecked?: boolean;
+      screenIdentity?: string | null;
     }
   | {
       status: "done";
@@ -2600,13 +2671,19 @@ export async function sessionModeMenuOpen(sessionId: string): Promise<ModeMenuRe
  *  零投递并如实报错（`failed` 或抛 ApiError）。 */
 export async function sessionModeMenuPick(
   sessionId: string,
-  number: number
+  number: number,
+  screenIdentity?: string | null
 ): Promise<ModeMenuResult> {
   return modeMenuFetch(
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId, action: "pick", number }),
+      body: JSON.stringify({
+        sessionId,
+        action: "pick",
+        number,
+        ...(screenIdentity ? { screenIdentity } : {}),
+      }),
     },
     "/m/api/v1/session-mode/menu"
   );

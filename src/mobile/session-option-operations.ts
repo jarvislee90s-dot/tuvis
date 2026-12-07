@@ -30,7 +30,12 @@ const states = new Map<string, OperationState>();
  *  「读到了某个非空值」——宿主返回的旧值/记忆值不得解除未决写。 */
 const pendingRechecks = new Map<
   string,
-  { revision: number; fields: string[]; targets: Record<string, string> }
+  {
+    revision: number;
+    fields: string[];
+    targets: Record<string, string>;
+    relativeFrom: Record<string, string | null>;
+  }
 >();
 let nextRecheckRevision = 0;
 const listeners = new Set<() => void>();
@@ -73,7 +78,12 @@ function findPending(
   targetKey: string
 ): {
   key: string;
-  record: { revision: number; fields: string[]; targets: Record<string, string> };
+  record: {
+    revision: number;
+    fields: string[];
+    targets: Record<string, string>;
+    relativeFrom: Record<string, string | null>;
+  };
 } | null {
   if (targetKey !== "") {
     const exactKey = pendingKey(sessionId, channel, targetKey);
@@ -142,6 +152,14 @@ export function sessionOptionRecheckTargets(
   return findPending(sessionId, channel, targetKey)?.record.targets ?? {};
 }
 
+export function sessionOptionRecheckRelativeFrom(
+  sessionId: string,
+  channel: string,
+  targetKey = ""
+): Readonly<Record<string, string | null>> {
+  return findPending(sessionId, channel, targetKey)?.record.relativeFrom ?? {};
+}
+
 /** 当前代际下该会话/通道所有未决目标键（含旧目标；用于提示「原实例不可核对」）。 */
 export function sessionOptionPendingTargetKeys(sessionId: string, channel: string): string[] {
   const prefix = `${operationKey(sessionId, channel)}|`;
@@ -158,7 +176,8 @@ export function setSessionOptionNeedsRecheck(
   expectedRevision?: number,
   fields: readonly string[] = [],
   targets: Readonly<Record<string, string>> = {},
-  targetKey = ""
+  targetKey = "",
+  relativeFrom: Readonly<Record<string, string | null>> = {}
 ): void {
   if (epoch !== currentPairingEpoch()) return;
   if (required) {
@@ -169,6 +188,7 @@ export function setSessionOptionNeedsRecheck(
       revision: ++nextRecheckRevision,
       fields: [...new Set([...(previous?.fields ?? []), ...fields])],
       targets: { ...(previous?.targets ?? {}), ...targets },
+      relativeFrom: { ...(previous?.relativeFrom ?? {}), ...relativeFrom },
     });
   } else {
     const found = findPending(sessionId, channel, targetKey);
@@ -190,7 +210,8 @@ export function replaceSessionOptionPending(
   epoch: number,
   fields: readonly string[],
   targets: Readonly<Record<string, string>> = {},
-  targetKey = ""
+  targetKey = "",
+  relativeFrom: Readonly<Record<string, string | null>> = {}
 ): void {
   if (epoch !== currentPairingEpoch()) return;
   const found = findPending(sessionId, channel, targetKey);
@@ -205,6 +226,7 @@ export function replaceSessionOptionPending(
     revision: ++nextRecheckRevision,
     fields: [...new Set(fields)],
     targets: { ...targets },
+    relativeFrom: { ...relativeFrom },
   });
   notify();
 }

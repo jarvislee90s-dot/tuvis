@@ -6459,17 +6459,38 @@ fn batch_review_matches_answers(
         if expected.is_empty() || expected.iter().any(|text| text.contains(',')) {
             return false;
         }
-        let mut actual: Vec<String> = displayed
-            .iter()
-            .map(|text| normalize_review_text(strip_review_answer_prefix(text)))
+        // 保留答案类型及文本中的大小写、空白；无法区分选项和自由文本时停止。
+        let free_text = answer.free_text.as_deref().filter(|text| !text.is_empty());
+        let mut remaining = displayed;
+        if let Some(text) = free_text {
+            let normalized = crate::inject::normalize::normalize_newlines(text);
+            let matches: Vec<usize> = remaining
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    let stripped = strip_review_answer_prefix(value);
+                    (stripped != value.trim() && stripped == normalized).then_some(index)
+                })
+                .collect();
+            if matches.len() != 1 {
+                return false;
+            }
+            remaining.remove(matches[0]);
+        }
+        if free_text.is_some() {
+            expected.pop();
+        }
+        let mut actual: Vec<String> = remaining
+            .into_iter()
+            .map(|value| value.trim().to_string())
             .collect();
-        let mut expected: Vec<String> = expected
-            .iter()
-            .map(|text| normalize_review_text(strip_review_answer_prefix(text)))
+        let mut selected: Vec<String> = expected
+            .into_iter()
+            .map(|value| value.trim().to_string())
             .collect();
         actual.sort();
-        expected.sort();
-        if actual != expected {
+        selected.sort();
+        if actual != selected {
             return false;
         }
     }
@@ -6489,8 +6510,45 @@ fn batch_receipt_count(tool: &str, screen: &[String]) -> usize {
         .count()
 }
 
+/// **活动视口尾部**（Task 11 Review 离页判据）：历史滚屏里可能残留旧的
+/// `Review your answers` 标题。只把最后一个活动题页标记（Claude 题签/输入行；
+/// Kimi `? ` 题干或圆角输入框）之后的内容视为当前活动面——标题若在该标记之前，
+/// 属于历史文本，不得据此判定「仍在 Review 页」。
+fn review_active_tail<'a>(tool: &str, screen: &'a [String]) -> &'a [String] {
+    let marker = screen.iter().rposition(|line| match tool {
+        "claude" => {
+            is_question_tab_bar(line)
+                || is_single_question_tab_line(line)
+                || matches!(line.trim(), ">" | "❯" | "›")
+        }
+        "kimi" => {
+            line.trim_start().starts_with("? ")
+                || line.trim().starts_with('╭')
+                || line.trim().starts_with('╰')
+        }
+        _ => false,
+    });
+    marker.map_or(screen, |index| &screen[index..])
+}
+
 fn batch_review_present(tool: &str, screen: &[String]) -> bool {
     batch_review_key(tool, screen).is_some()
+        || match tool {
+            "claude" => {
+                let tail = review_active_tail("claude", screen);
+                tail.iter().any(|line| {
+                    let text = line.to_lowercase();
+                    text.contains(review_title_anchor()) || text.contains(review_subtitle_anchor())
+                })
+            }
+            "kimi" => {
+                let tail = review_active_tail("kimi", screen);
+                tail.iter()
+                    .any(|line| line.to_lowercase().contains(kimi_review_summary_anchor()))
+            }
+            "opencode" => opencode_confirm_present(screen),
+            _ => false,
+        }
 }
 
 fn batch_snapshot_value(
@@ -7501,6 +7559,104 @@ mod tests {
     fn review_prefix_accepts_multibyte_text() {
         assert_eq!(strip_review_answer_prefix("中文自由回答"), "中文自由回答");
         assert_eq!(strip_review_answer_prefix("Other: 中文"), "中文");
+    }
+
+    #[test]
+    fn b4_review_distinguishes_option_from_other_prefixed_answer() {
+        let questions = parse_questions(r#"{"questions":[{"header":"Environment","question":"Which environment?","multiSelect":false,"options":[{"label":"Production","description":""}]}]}"#).unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex": 0, "selectedIndex": 0, "selectedIndices": [], "freeText": null}
+        ]))
+        .unwrap();
+        let screen = lines(&[
+            "Review your answers",
+            "● Which environment?",
+            "→ Other: Production",
+            "1. Submit answers",
+        ]);
+        assert!(batch_review_matches_questions(
+            "claude", &screen, &questions
+        ));
+        assert!(!batch_review_matches_answers(
+            "claude", &screen, &questions, &answers
+        ));
+    }
+
+    #[test]
+    fn b4_review_distinguishes_free_text_whitespace_and_case() {
+        let questions = parse_questions(r#"{"questions":[{"header":"Environment","question":"Which environment?","multiSelect":false,"options":[{"label":"Production","description":""}]}]}"#).unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex": 0, "selectedIndex": null, "selectedIndices": [], "freeText": "A B"}
+        ]))
+        .unwrap();
+        let screen = lines(&[
+            "Review your answers",
+            "● Which environment?",
+            "→ Other: ab",
+            "1. Submit answers",
+        ]);
+        assert!(batch_review_matches_questions(
+            "claude", &screen, &questions
+        ));
+        assert!(!batch_review_matches_answers(
+            "claude", &screen, &questions, &answers
+        ));
+    }
+
+    #[test]
+    fn b4_review_title_remains_present_without_confirm_number() {
+        let screen = lines(&[
+            "Review your answers",
+            "● Which environment?",
+            "→ Production",
+        ]);
+        assert!(batch_review_key("claude", &screen).is_none());
+        assert!(batch_review_present("claude", &screen));
+    }
+
+    #[test]
+    fn historical_review_title_above_active_question_is_not_current_review() {
+        // 历史滚屏里的旧 Review 标题 + 已提交记录，其下是当前活动题页（题签与
+        // 输入行都在标题之后）→ 不得判「仍在 Review 页」（Task 11 离页判据）。
+        let claude = lines(&[
+            " Review your answers",
+            " 1. Submit answers",
+            " User answered Claude's questions:",
+            " ? Pick one",
+            " ❯ 1. A",
+            "   2. B",
+            " ────────────────────────────────",
+            " > ",
+        ]);
+        assert!(!batch_review_present("claude", &claude));
+        let kimi = lines(&[
+            " Review your answers",
+            " Q: old → A",
+            " ? Which environment?",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │",
+            "   ╰──────────────────────────────╯",
+        ]);
+        assert!(!batch_review_present("kimi", &kimi));
+    }
+
+    #[test]
+    fn active_review_tail_after_question_marks_is_current_review() {
+        // 当前题页之后出现 Review 标题 = 已进入 Review（即使确认编号暂时未绘制）。
+        let claude = lines(&[
+            " ? Pick one",
+            " 1. A",
+            " 2. B",
+            " Review your answers",
+            " Ready to submit your answers?",
+        ]);
+        assert!(batch_review_present("claude", &claude));
+        let kimi = lines(&[
+            " ? Which environment?",
+            " Review your answers",
+            " Ready to submit your answers?",
+        ]);
+        assert!(batch_review_present("kimi", &kimi));
     }
 
     // B4：测试入口约定接收请求、题目与脚本化终端；屏读序列最后一帧持续可见。

@@ -26,20 +26,52 @@ pub(crate) fn command_with_deadline(
     })
 }
 
-pub(crate) fn execute_applescript_with_deadline(
+pub(crate) fn execute_key_applescript_with_deadline(
     script: &str,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
-    let mut command = Command::new("osascript");
-    command.args(["-e", script]);
-    let output = command_with_deadline(&mut command, deadline)?;
+    let args = vec!["-e".to_string(), script.to_string()];
+    let output = crate::inject::macos_console::run_status_until("osascript", &args, deadline)
+        .map_err(|error| {
+            if [
+                "COMMAND_DEADLINE_EXPIRED",
+                "COMMAND_CONCURRENCY_LIMIT",
+                "COMMAND_SPAWN_FAIL",
+            ]
+            .iter()
+            .any(|code| error.starts_with(code))
+            {
+                format!("INJECT_SEND_NOT_STARTED: 按键进程未启动，本次未发送：{error}")
+            } else {
+                format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}")
+            }
+        })?;
     if !output.success {
-        return Err(format!("AppleScript error: {}", output.stderr));
+        return Err(format!(
+            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{}",
+            output.stderr
+        ));
     }
-    if output.stdout.trim() == "not found" {
-        return Err("Tab not found".into());
+    parse_key_result(output.stdout.trim())
+}
+
+fn parse_key_result(result: &str) -> Result<(), String> {
+    match result {
+        "found" => Ok(()),
+        "not found" => Err("Tab not found".into()),
+        "focus mismatch" => {
+            Err("INJECT_FOCUS_UNVERIFIED: 无法确认目标终端焦点，本次按键未发送".into())
+        }
+        "focus drift" => Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端".into()),
+        _ => Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键结果不明，请先核对终端".into()),
     }
-    Ok(())
+}
+
+pub(crate) fn execute_key_applescript(script: &str) -> Result<(), String> {
+    execute_key_applescript_with_deadline(
+        script,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
 }
 
 /// 执行 AppleScript，成功返回 Ok
@@ -52,10 +84,10 @@ pub(crate) fn execute_applescript(script: &str) -> Result<(), String> {
 
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if stdout == "not found" {
-            Err("Tab not found".to_string())
-        } else {
-            Ok(())
+        match stdout.as_str() {
+            "not found" => Err("Tab not found".to_string()),
+            "focus mismatch" => Err("INJECT_FOCUS_UNVERIFIED".to_string()),
+            _ => Ok(()),
         }
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);

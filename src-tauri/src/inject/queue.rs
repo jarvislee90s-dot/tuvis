@@ -4132,6 +4132,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         collapsed: false,
+                        event_id: None,
                     })
                     .collect();
                 Ok(crate::remote::content::MessagesPage {
@@ -4913,6 +4914,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 truncated: false,
                 cwd: None,
@@ -4954,6 +4956,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 truncated: false,
                 cwd: None,
@@ -4990,6 +4993,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         collapsed: false,
+                        event_id: None,
                     }],
                     truncated: false,
                     cwd: None,
@@ -5031,6 +5035,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 truncated: count > 0,
                 cwd: None,
@@ -5069,6 +5074,7 @@ mod tests {
                 tool_name: None,
                 tool_args: None,
                 collapsed: false,
+                event_id: None,
             };
             let messages = if count == 0 {
                 vec![message("old", 100)]
@@ -5120,6 +5126,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         collapsed: false,
+                        event_id: None,
                     })
                     .collect(),
                 truncated: false,
@@ -5160,6 +5167,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 truncated: false,
                 cwd: None,
@@ -5193,6 +5201,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 false,
             ),
@@ -5207,6 +5216,7 @@ mod tests {
                     tool_name: None,
                     tool_args: None,
                     collapsed: false,
+                    event_id: None,
                 }],
                 true,
             ),

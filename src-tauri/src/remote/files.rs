@@ -28,6 +28,169 @@ use std::path::{Path, PathBuf};
 
 use super::content::SessionMessage;
 
+/// 计划审批只绑定受信目录中的普通文件，逐级拒绝符号链接。
+/// 计划文件路径的**词法规范化与允许域校验**（哈希与屏面/消息路径对齐共用同一口径）。
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_plan_file_path(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    fn clean(path: &Path) -> bool {
+        path.components().all(|part| match part {
+            Component::RootDir | Component::CurDir => true,
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                name != ".tuvis" && !name.starts_with("tuvis.db")
+            }
+            _ => false,
+        })
+    }
+    fn collapse_system_alias(path: &Path) -> PathBuf {
+        if let Ok(rest) = path.strip_prefix("/var") {
+            Path::new("/private/var").join(rest)
+        } else if let Ok(rest) = path.strip_prefix("/tmp") {
+            Path::new("/private/tmp").join(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    let raw = Path::new(path);
+    let project = collapse_system_alias(Path::new(cwd));
+    if path.is_empty()
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || !project.is_absolute()
+        || !clean(&project)
+        || !clean(raw)
+    {
+        return Err("invalid plan path".into());
+    }
+    let expanded = if let Ok(relative) = raw.strip_prefix("~") {
+        Path::new(home.ok_or("home unavailable")?).join(relative)
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project.join(raw)
+    };
+    let expanded = collapse_system_alias(&expanded);
+    if !expanded.is_absolute() || !clean(&expanded) {
+        return Err("invalid plan path".into());
+    }
+    let tool_root = home.and_then(|home| match tool {
+        "claude" => Some(collapse_system_alias(
+            &Path::new(home).join(".claude/plans"),
+        )),
+        "codex" => Some(collapse_system_alias(&Path::new(home).join(".codex/plans"))),
+        _ => None,
+    });
+    if !expanded.starts_with(&project)
+        && !tool_root
+            .as_ref()
+            .is_some_and(|root| clean(root) && expanded.starts_with(root))
+    {
+        return Err("plan outside allowed roots".into());
+    }
+    if !expanded
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+    {
+        return Err("invalid plan extension".into());
+    }
+    Ok(expanded)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn hash_plan_file_bounded(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let expanded = resolve_plan_file_path(tool, cwd, path, home)?;
+    let root = std::ffi::CString::new("/").map_err(|_| "invalid root")?;
+    // SAFETY: CString 以 NUL 结尾；成功的描述符立即交由 OwnedFd 管理。
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err("cannot open root".into());
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(fd) };
+    let parts = expanded
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Err("empty plan path".into());
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(part.as_bytes()).map_err(|_| "invalid path")?;
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if index + 1 == parts.len() {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: 当前目录描述符有效，name 在调用期间有效；新描述符被 OwnedFd 接管。
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("cannot safely open plan".into());
+        }
+        current = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let file = std::fs::File::from(current);
+    let metadata = file.metadata().map_err(|_| "cannot inspect plan")?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > LIMIT {
+        return Err("invalid plan file".into());
+    }
+    let mut reader = (&file).take(LIMIT + 1);
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buffer).map_err(|_| "cannot read plan")?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > LIMIT {
+            return Err("plan too large".into());
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let after = file.metadata().map_err(|_| "cannot inspect plan")?;
+    if metadata.len() != after.len()
+        || metadata.mtime() != after.mtime()
+        || metadata.mtime_nsec() != after.mtime_nsec()
+        || metadata.ctime() != after.ctime()
+        || metadata.ctime_nsec() != after.ctime_nsec()
+        || after.nlink() != 1
+    {
+        return Err("plan changed during read".into());
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// 文件路径源函数形态（RemoteState 注入缝的类型别名，生产 = extract_file_paths）
 pub type PathSourceFn = dyn Fn(&str, &str, usize) -> (Vec<FileEntry>, bool) + Send + Sync;
 
@@ -977,6 +1140,7 @@ mod tests {
             tool_name: Some("Write".into()),
             tool_args: Some(args.into()),
             collapsed: true,
+            event_id: None,
         }
     }
 
@@ -990,7 +1154,238 @@ mod tests {
             tool_name: None,
             tool_args: None,
             collapsed: kind == "thinking",
+            event_id: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_hash_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        let plans = tmp.path().join(".claude/plans");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&plans).unwrap();
+        (tmp, cwd, plans)
+    }
+
+    #[test]
+    fn plan_hash_changes_when_same_path_content_changes() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("plan.md");
+        std::fs::write(&path, "first").unwrap();
+        let first = hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(&path, "other").unwrap();
+        let second = hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_parent_components_even_when_they_resolve_inside_domain() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        std::fs::create_dir(plans.join("nested")).unwrap();
+        std::fs::write(plans.join("plan.md"), "plan").unwrap();
+        let path = plans.join("nested/../plan.md");
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_tuvis_path_inside_allowed_domain() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join(".tuvis/plan.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "plan").unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_outside_domain_file() {
+        let (tmp, cwd, _) = plan_hash_fixture();
+        let path = tmp.path().join("other/plan.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "plan").unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_final_symlink() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("target.md");
+        std::fs::write(&target, "plan").unwrap();
+        let link = plans.join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_intermediate_symlink() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("real");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("plan.md"), "plan").unwrap();
+        let link = plans.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.join("plan.md").to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_hard_link() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let target = plans.join("target.md");
+        let link = plans.join("link.md");
+        std::fs::write(&target, "plan").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            link.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_directory() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("dir.md");
+        std::fs::create_dir(&path).unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_accepts_exactly_two_mib() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("limit.md");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_two_mib_plus_one_byte() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("over-limit.md");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_oversized_file() {
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let path = plans.join("large.md");
+        // 稀疏文件避免分配大块内存；具体上限尚未提供。
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
+            .unwrap();
+        assert!(hash_plan_file_bounded(
+            "claude",
+            cwd.to_str().unwrap(),
+            path.to_str().unwrap(),
+            Some(tmp.path().to_str().unwrap())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plan_hash_rejects_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tmp, cwd, plans) = plan_hash_fixture();
+        let fifo = plans.join("fifo.md");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rejected = hash_plan_file_bounded(
+                "claude",
+                cwd.to_str().unwrap(),
+                fifo.to_str().unwrap(),
+                Some(tmp.path().to_str().unwrap()),
+            )
+            .is_err();
+            let _ = tx.send(rejected);
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO 摘要调用发生阻塞"));
     }
 
     // ==== read_file_safe ====
@@ -1535,6 +1930,7 @@ mod tests {
             tool_name: Some("ExitPlanMode".into()),
             tool_args: None,
             collapsed: false,
+            event_id: None,
         };
         // 纯 plan 流：无条目、不 panic
         assert!(extract_paths_from_messages(std::slice::from_ref(&plan)).is_empty());

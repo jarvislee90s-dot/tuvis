@@ -529,18 +529,26 @@ fn probe_host(runner: &dyn CommandRunner, process: &str) -> HostProbe {
 }
 
 /// 按顺序读取宿主清单：首个成功即返回；`Fatal` 立即整体 `None`。
-fn read_hosts_with_runner(
+fn read_hosts_with_target(
     runner: &dyn CommandRunner,
     hosts: &[MacTerminalHost],
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, MacTerminalHost)> {
     for host in hosts {
         match read_host_with_runner(runner, host) {
-            HostRead::Lines(lines) => return Some(lines),
+            HostRead::Lines(lines) => return Some((lines, host.clone())),
             HostRead::Miss => continue,
             HostRead::Fatal => return None,
         }
     }
     None
+}
+
+#[cfg(test)]
+fn read_hosts_with_runner(
+    runner: &dyn CommandRunner,
+    hosts: &[MacTerminalHost],
+) -> Option<Vec<String>> {
+    read_hosts_with_target(runner, hosts).map(|(lines, _)| lines)
 }
 
 /// 单测专用宿主分发缝：给定 tmux 清单，按「tmux → iTerm2 → Terminal.app」
@@ -569,10 +577,18 @@ pub(crate) fn read_screen_with_runner(
 /// （未运行跳过；**探测失败 → 整次 `None`**；tmux 运行中 list 超时/非零 →
 /// `None`，只有 exit 1 = 无 pane 才继续）→ 按 tmux / iTerm2 / Terminal.app
 /// 精确分发。无效 tty 在任何子进程启动前返回 `None`。
+#[cfg(test)]
 pub(crate) fn read_screen_lines_for_tty_with_runner(
     runner: &dyn CommandRunner,
     tty: &str,
 ) -> Option<Vec<String>> {
+    read_screen_and_host_with_runner(runner, tty).map(|(lines, _)| lines)
+}
+
+fn read_screen_and_host_with_runner(
+    runner: &dyn CommandRunner,
+    tty: &str,
+) -> Option<(Vec<String>, MacTerminalHost)> {
     // 校验先于一切探测：垃圾 tty 不得触发任何 spawn（含 pgrep）。
     let tty = normalize_and_validate_tty(tty)?;
 
@@ -644,7 +660,7 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
             }
         };
         if let Some(host) = resolve_host_with_tmux_panes(&tty, &panes) {
-            return read_hosts_with_runner(runner, std::slice::from_ref(&host));
+            return read_hosts_with_target(runner, std::slice::from_ref(&host));
         }
     }
 
@@ -655,7 +671,7 @@ pub(crate) fn read_screen_lines_for_tty_with_runner(
     if matches!(terminal_probe, HostProbe::Running) {
         hosts.push(MacTerminalHost::TerminalApp { tty });
     }
-    read_hosts_with_runner(runner, &hosts)
+    read_hosts_with_target(runner, &hosts)
 }
 
 /// 单宿主读取：构造命令 → 经 runner 执行 → 输出归一。
@@ -781,9 +797,145 @@ return "not found""#,
 /// 目标进程身份：tty（严格形态校验后）+ 进程启动时间（`ps -o lstart=`）。
 /// 启动时间用于防 **PID 复用**：pid 相同、tty 相同但启动时间不同 = 不是同一进程。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TargetIdentity {
-    tty: String,
-    start: String,
+pub(crate) struct TargetIdentity {
+    pub(crate) tty: String,
+    pub(crate) start: String,
+    /// 前台进程组校验：CLI 被挂起/退出后 shell 接管同一 tty 时，tpgid 会变；
+    /// 只有 pgid == tpgid 且 stat 带 `+`（前台组成员）且不含 T/Z 才允许写入。
+    pub(crate) foreground: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenReadTarget {
+    pub(crate) identity: TargetIdentity,
+    pub(crate) host: MacTerminalHost,
+}
+
+#[derive(Default)]
+struct ScreenTargetState {
+    pinned: Option<(u32, ScreenReadTarget)>,
+    invalid: bool,
+    #[cfg(test)]
+    synthetic: bool,
+}
+
+thread_local! {
+    static SCREEN_TARGET: std::cell::RefCell<Option<ScreenTargetState>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct ScopedScreenTarget;
+impl ScopedScreenTarget {
+    pub(crate) fn begin() -> Self {
+        SCREEN_TARGET.with(|slot| *slot.borrow_mut() = Some(ScreenTargetState::default()));
+        Self
+    }
+    #[cfg(test)]
+    fn begin_with_runner() -> Self {
+        Self::begin()
+    }
+}
+impl Drop for ScopedScreenTarget {
+    fn drop(&mut self) {
+        SCREEN_TARGET.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+impl ScreenReadTarget {
+    fn read_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<Vec<String>> {
+        let lines = read_screen_lines_for_pid_with_runner(runner, pid);
+        if lines.is_none() {
+            SCREEN_TARGET.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.invalid = true;
+                }
+            });
+        }
+        lines
+    }
+    #[cfg(test)]
+    pub(crate) fn record_synthetic(pid: u32, target: Self) -> bool {
+        SCREEN_TARGET.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(state) = slot.as_mut() else {
+                return false;
+            };
+            state.synthetic = true;
+            match &state.pinned {
+                None => {
+                    state.pinned = Some((pid, target));
+                    true
+                }
+                Some((old_pid, old)) if *old_pid == pid && *old == target => !state.invalid,
+                _ => {
+                    state.invalid = true;
+                    false
+                }
+            }
+        })
+    }
+    pub(crate) fn current(pid: u32) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(result) = SCREEN_TARGET.with(|slot| {
+            let slot = slot.borrow();
+            let state = slot.as_ref()?;
+            state.synthetic.then(|| {
+                state.pinned.as_ref().and_then(|(bound_pid, target)| {
+                    (!state.invalid && *bound_pid == pid).then(|| target.clone())
+                })
+            })
+        }) {
+            return result;
+        }
+        Self::current_with_runner(&SystemRunner, pid)
+    }
+    fn current_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<Self> {
+        let pinned = SCREEN_TARGET.with(|slot| {
+            let slot = slot.borrow();
+            let state = slot.as_ref()?;
+            if state.invalid {
+                return None;
+            }
+            let (bound_pid, target) = state.pinned.as_ref()?;
+            (*bound_pid == pid).then(|| target.clone())
+        })?;
+        let valid = target_identity_with_runner(runner, pid)
+            .is_some_and(|identity| identity == pinned.identity)
+            && match &pinned.host {
+                MacTerminalHost::Tmux { pane_id } => runner
+                    .run(
+                        "tmux",
+                        &[
+                            "list-panes".into(),
+                            "-a".into(),
+                            "-F".into(),
+                            "#{pane_id} #{pane_tty} #{pane_in_mode} #{pane_dead}".into(),
+                        ],
+                    )
+                    .ok()
+                    .is_some_and(|output| {
+                        output.lines().any(|line| {
+                            let fields = line.split_whitespace().collect::<Vec<_>>();
+                            fields.len() >= 4
+                                && fields[0] == pane_id.as_str()
+                                && normalize_and_validate_tty(fields[1])
+                                    == Some(pinned.identity.tty.clone())
+                                && fields[2] == "0"
+                                && fields[3] == "0"
+                        })
+                    }),
+                _ => true,
+            };
+        if valid {
+            Some(pinned)
+        } else {
+            SCREEN_TARGET.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.invalid = true;
+                }
+            });
+            None
+        }
+    }
 }
 
 /// 经 runner 取 pid 身份（`ps` 也走 600 ms 硬超时）：`ps -p <pid> -o tty= -o lstart=`
@@ -799,16 +951,42 @@ fn target_identity_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<T
                 "tty=".to_string(),
                 "-o".to_string(),
                 "lstart=".to_string(),
+                "-o".to_string(),
+                "pgid=".to_string(),
+                "-o".to_string(),
+                "tpgid=".to_string(),
+                "-o".to_string(),
+                "stat=".to_string(),
             ],
         )
         .ok()?;
-    let mut parts = raw.split_whitespace();
-    let tty = normalize_and_validate_tty(parts.next()?)?;
-    let start = parts.collect::<Vec<_>>().join(" ");
+    // 尾部三列无空格（pgid / tpgid / stat），lstart 是中间 5 段，从右侧解析最稳。
+    let tokens = raw.split_whitespace().collect::<Vec<_>>();
+    if tokens.len() < 1 + 5 + 3 {
+        return None;
+    }
+    let tty = normalize_and_validate_tty(tokens[0])?;
+    let stat = tokens[tokens.len() - 1];
+    let tpgid = tokens[tokens.len() - 2].parse::<i64>().ok()?;
+    let pgid = tokens[tokens.len() - 3].parse::<i64>().ok()?;
+    let start = tokens[1..tokens.len() - 3].join(" ");
     if start.is_empty() {
         return None;
     }
-    Some(TargetIdentity { tty, start })
+    // 前台进程组：pgid == tpgid 且 stat 含 `+`（前台组成员）、不含 T（停止）/Z（僵尸）。
+    let foreground = pgid > 0
+        && pgid == tpgid
+        && stat.contains('+')
+        && !stat.contains('T')
+        && !stat.contains('Z');
+    if !foreground {
+        return None;
+    }
+    Some(TargetIdentity {
+        tty,
+        start,
+        foreground,
+    })
 }
 
 /// pid 入口的可注入内核：`ps`（tty + lstart）→ tty 严格校验 → 屏读 → **接受前
@@ -818,7 +996,7 @@ fn read_screen_lines_for_pid_with_runner(
     pid: u32,
 ) -> Option<Vec<String>> {
     let before = target_identity_with_runner(runner, pid)?;
-    let lines = read_screen_lines_for_tty_with_runner(runner, &before.tty)?;
+    let (lines, host) = read_screen_and_host_with_runner(runner, &before.tty)?;
     // 目标复核：屏读期间进程可能退出、换终端或被复用——只接受「读前读后同一
     // tty + 同一启动时间」的结果。
     let after = target_identity_with_runner(runner, pid)?;
@@ -828,14 +1006,38 @@ fn read_screen_lines_for_pid_with_runner(
         );
         return None;
     }
-    Some(lines)
+    let target = ScreenReadTarget {
+        identity: before,
+        host,
+    };
+    let accepted = SCREEN_TARGET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(state) = slot.as_mut() else {
+            return true;
+        };
+        if state.invalid {
+            return false;
+        }
+        match &state.pinned {
+            None => {
+                state.pinned = Some((pid, target));
+                true
+            }
+            Some((old_pid, old)) if *old_pid == pid && *old == target => true,
+            _ => {
+                state.invalid = true;
+                false
+            }
+        }
+    });
+    accepted.then_some(lines)
 }
 
 /// 生产入口：`pid → tty → 宿主` 屏读（B3.1）。进程退出 / 无 tty / tty 形态
 /// 非法 / 目标复核不一致 / 无权限 / 超时 / 输出超界 / 并发超限一律 `None`
 /// （调用方走 `Unavailable` 降级）。
 pub(crate) fn read_screen_lines_for_pid(pid: u32) -> Option<Vec<String>> {
-    read_screen_lines_for_pid_with_runner(&SystemRunner, pid)
+    ScreenReadTarget::read_with_runner(&SystemRunner, pid)
 }
 
 #[cfg(test)]
@@ -945,6 +1147,125 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         format!("tuvis-{tag}-{}-{nanos}", std::process::id())
+    }
+
+    // 待实现接口契约：begin_with_runner 在当前线程建立空作用域；
+    // read_with_runner 成功时固定屏读目标；current_with_runner 在动作前复核
+    // 并返回 Option<ScreenReadTarget>，失败时清除绑定。Drop 清除作用域。
+    const SCOPED_START: &str = "Fri Dec  5 09:57:06 2026";
+
+    fn scoped_exit(code: i32) -> FakeOutcome {
+        FakeOutcome::Exit {
+            code,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    fn scoped_terminal_read() -> Vec<FakeOutcome> {
+        vec![
+            FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
+            scoped_exit(1),
+            scoped_exit(1),
+            scoped_exit(0),
+            FakeOutcome::Success("screen line".into()),
+            FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
+        ]
+    }
+
+    #[test]
+    fn scoped_screen_target_retains_binding_for_same_tty_and_start() {
+        let mut outcomes = scoped_terminal_read();
+        outcomes.push(FakeOutcome::Success(format!(
+            "ttys003 {SCOPED_START} 1234 1234 S+\n"
+        )));
+        let runner = FakeRunner::from_outcomes(outcomes);
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert_eq!(
+            ScreenReadTarget::read_with_runner(&runner, 4242),
+            Some(vec!["screen line".into()])
+        );
+        assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_some());
+    }
+
+    #[test]
+    fn scoped_screen_target_rejects_tty_drift_before_action() {
+        let mut outcomes = scoped_terminal_read();
+        outcomes.push(FakeOutcome::Success(format!(
+            "ttys004 {SCOPED_START} 1234 1234 S+\n"
+        )));
+        let runner = FakeRunner::from_outcomes(outcomes);
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::read_with_runner(&runner, 4242).is_some());
+        assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    #[test]
+    fn scoped_screen_target_rejects_process_start_drift_before_action() {
+        let mut outcomes = scoped_terminal_read();
+        outcomes.push(FakeOutcome::Success(
+            "ttys003 Sat Dec  6 10:00:00 2026 1234 1234 S+\n".into(),
+        ));
+        let runner = FakeRunner::from_outcomes(outcomes);
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::read_with_runner(&runner, 4242).is_some());
+        assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    #[test]
+    fn scoped_screen_target_missing_read_leaves_no_binding() {
+        let runner = FakeRunner::new(vec![Err("ps unavailable".into())]);
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::read_with_runner(&runner, 4242).is_none());
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    #[test]
+    fn scoped_screen_target_drop_clears_thread_local_binding() {
+        let runner = FakeRunner::from_outcomes(scoped_terminal_read());
+        {
+            let _scope = ScopedScreenTarget::begin_with_runner();
+            assert!(ScreenReadTarget::read_with_runner(&runner, 4242).is_some());
+        }
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+        let _next_scope = ScopedScreenTarget::begin_with_runner();
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    #[test]
+    fn scoped_screen_target_rejects_tmux_pane_drift_before_action() {
+        let runner = FakeRunner::from_outcomes(vec![
+            FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
+            scoped_exit(0),
+            scoped_exit(1),
+            scoped_exit(1),
+            FakeOutcome::Success("%7 /dev/ttys003\n".into()),
+            FakeOutcome::Success("pane line".into()),
+            FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
+            FakeOutcome::Success(format!("ttys003 {SCOPED_START} 1234 1234 S+\n")),
+            FakeOutcome::Success("%8 /dev/ttys003\n".into()),
+        ]);
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert_eq!(
+            ScreenReadTarget::read_with_runner(&runner, 4242),
+            Some(vec!["pane line".into()])
+        );
+        assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
     }
 
     // ---- test-engineer 既有用例（约束 API 形状，勿改语义） ----
@@ -1537,7 +1858,13 @@ mod tests {
                 "-o".into(),
                 "tty=".into(),
                 "-o".into(),
-                "lstart=".into()
+                "lstart=".into(),
+                "-o".into(),
+                "pgid=".into(),
+                "-o".into(),
+                "tpgid=".into(),
+                "-o".into(),
+                "stat=".into()
             ]
         );
     }
@@ -1546,7 +1873,7 @@ mod tests {
     fn pid_entry_rechecks_same_tty_and_start_before_accepting_screen() {
         let start = "Fri Dec  5 09:57:06 2026";
         let runner = FakeRunner::from_outcomes(vec![
-            FakeOutcome::Success(format!("ttys003 {start}\n")),
+            FakeOutcome::Success(format!("ttys003 {start} 1234 1234 S+\n")),
             FakeOutcome::Exit {
                 code: 1,
                 stdout: String::new(),
@@ -1563,7 +1890,7 @@ mod tests {
                 stderr: String::new(),
             },
             FakeOutcome::Success("screen line".into()),
-            FakeOutcome::Success(format!("ttys003 {start}\n")),
+            FakeOutcome::Success(format!("ttys003 {start} 1234 1234 S+\n")),
         ]);
         assert_eq!(
             read_screen_lines_for_pid_with_runner(&runner, 4242),
@@ -1580,7 +1907,7 @@ mod tests {
         let start = "Fri Dec  5 09:57:06 2026";
         let prefix = |last: FakeOutcome| -> FakeRunner {
             FakeRunner::from_outcomes(vec![
-                FakeOutcome::Success(format!("ttys003 {start}\n")),
+                FakeOutcome::Success(format!("ttys003 {start} 1234 1234 S+\n")),
                 FakeOutcome::Exit {
                     code: 1,
                     stdout: String::new(),
@@ -1611,7 +1938,7 @@ mod tests {
 
         // PID 复用：tty 相同但启动时间不同 → 不是同一进程 → None。
         let reused = prefix(FakeOutcome::Success(
-            "ttys003 Sat Dec  6 10:00:00 2026\n".into(),
+            "ttys003 Sat Dec  6 10:00:00 2026 1234 1234 S+\n".into(),
         ));
         assert_eq!(read_screen_lines_for_pid_with_runner(&reused, 4242), None);
     }

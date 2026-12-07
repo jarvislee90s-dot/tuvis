@@ -147,6 +147,119 @@ pub fn forbidden_key_reason(key: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn codex_notes_after_draft(lines: &[String], text: &str) -> bool {
+    lines
+        .iter()
+        .rposition(|line| {
+            let (draft, marked) = crate::inject::dialog::strip_cursor_marker(line);
+            marked && draft.trim() == text
+        })
+        .is_some_and(|draft| {
+            lines[draft + 1..].iter().any(|line| {
+                line.to_lowercase()
+                    .contains(crate::inject::question::CODEX_NOTES_OPEN_FOOTER)
+            })
+        })
+}
+
+/// 确认命令位于当前输入区，而非历史输出或待处理交互。
+#[cfg(any(test, target_os = "macos"))]
+fn command_draft_matches(
+    lines: &[String],
+    text: &str,
+    family: crate::inject::families::TuiFamily,
+) -> bool {
+    use crate::inject::families::TuiFamily;
+    match family {
+        TuiFamily::Crossterm => {
+            let lowered = lines
+                .iter()
+                .map(|line| line.to_lowercase())
+                .collect::<Vec<_>>();
+            !codex_notes_after_draft(lines, text)
+                && !crate::inject::mode::codex_approval_box_present(&lowered)
+                && !crate::inject::mode::residual_overlay_present(lines)
+                && !crate::inject::mode::screen_has_active_question("codex", lines)
+                && crate::inject::mode::codex_composer_text(lines).as_deref() == Some(text)
+        }
+        TuiFamily::RawVt => {
+            let Some(footer) = lines
+                .iter()
+                .rposition(|line| line.to_lowercase().contains("thinking"))
+            else {
+                return false;
+            };
+            if lines[footer + 1..].iter().any(|line| {
+                let line = line.trim().to_lowercase();
+                !line.is_empty() && !line.starts_with("context:")
+            }) || crate::inject::mode::screen_has_active_question("kimi", lines)
+            {
+                return false;
+            }
+            let Some(bottom) = lines[..footer]
+                .iter()
+                .rposition(|line| !line.trim().is_empty())
+            else {
+                return false;
+            };
+            let edge = lines[bottom].trim();
+            if !(edge.starts_with('╰') && edge.ends_with('╯') && edge.contains('─')) {
+                return false;
+            }
+            let Some(top) = lines[..bottom].iter().rposition(|line| {
+                let edge = line.trim();
+                edge.starts_with('╭') && edge.ends_with('╮') && edge.contains('─')
+            }) else {
+                return false;
+            };
+            let interior = &lines[top + 1..bottom];
+            interior.len() == 1
+                && interior[0]
+                    .trim()
+                    .strip_prefix('│')
+                    .and_then(|line| line.strip_suffix('│'))
+                    .and_then(|line| line.trim().strip_prefix('>'))
+                    .is_some_and(|draft| draft.trim() == text)
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn wait_command_draft(
+    mut read: impl FnMut() -> Option<Vec<String>>,
+    mut settle: impl FnMut(),
+    text: &str,
+    family: crate::inject::families::TuiFamily,
+    rounds: u32,
+) -> bool {
+    for index in 0..rounds.max(1) {
+        let Some(lines) = read() else { return false };
+        if command_draft_matches(&lines, text, family) {
+            return true;
+        }
+        let lowered = lines
+            .iter()
+            .map(|line| line.to_lowercase())
+            .collect::<Vec<_>>();
+        if codex_notes_after_draft(&lines, text)
+            || crate::inject::mode::codex_approval_box_present(&lowered)
+            || crate::inject::mode::residual_overlay_present(&lines)
+            || crate::inject::mode::screen_has_active_question("codex", &lines)
+            || crate::inject::mode::screen_has_active_question("kimi", &lines)
+            || lowered
+                .iter()
+                .any(|line| line.contains("run this command?"))
+        {
+            return false;
+        }
+        if index + 1 < rounds {
+            settle();
+        }
+    }
+    false
+}
+
 /// 控制键 → VK 形态事件对；**键域校验（P2-2）**：键域 = `"enter"`/`"esc"`/
 /// `"tab"` + 单字符 ASCII 字母数字（审批键位 "y"/"1" 走这里）；域外（空串/
 /// 多字符/非 ASCII）→ `None`。构造：enter/esc/tab/backspace → VK_RETURN/
@@ -318,13 +431,35 @@ pub fn iterm_write_script(tty_suffix: &str, text: &str) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn iterm_text_only_script(tty_suffix: &str, text: &str) -> String {
+    format!(
+        r#"{guard}
+        tell application "iTerm2"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        if tty of s is "/dev/{suffix}" then
+                            write s text "{text}" newline NO
+                            return "found"
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        end tell
+        return "not found""#,
+        guard = app_running_guard("iTerm2"),
+        suffix = tty_suffix,
+        text = applescript_escape(text)
+    )
+}
+
 /// 构造 iTerm2 单键脚本：已知控制键走按键动作，其余发送字面量（内部完成转义）。
 /// tty 匹配为**全路径相等**（P2-3，同 [`iterm_write_script`]）。
 pub fn iterm_send_key_script(tty_suffix: &str, key: &str) -> String {
     format!(
         r#"{guard}
         tell application "iTerm2"
-            activate
             repeat with w in windows
                 repeat with t in tabs of w
                     repeat with s in sessions of t
@@ -332,9 +467,26 @@ pub fn iterm_send_key_script(tty_suffix: &str, key: &str) -> String {
                             select s
                             select t
                             set index of w to 1
+                            activate
+                            set ready to false
+                            repeat 20 times
+                                set selectedTTY to tty of current session of current tab of current window
+                                tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                                if selectedTTY is "/dev/{suffix}" and isFront then
+                                    set ready to true
+                                    exit repeat
+                                end if
+                                delay 0.02
+                            end repeat
+                            if not ready then return "focus mismatch"
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
                             tell application "System Events"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch"
                                 {action}
                             end tell
+                            tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                            if not isFront then return "focus drift"
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus drift"
                             return "found"
                         end if
                     end repeat
@@ -403,9 +555,30 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
             end if
         end tell
         if found then
+            set ready to false
+            repeat 20 times
+                tell application "Terminal" to set selectedTTY to tty of selected tab of front window
+                tell application "System Events" to set isFront to frontmost of process "Terminal"
+                if selectedTTY is "/dev/{suffix}" and isFront then
+                    set ready to true
+                    exit repeat
+                end if
+                delay 0.02
+            end repeat
+            if not ready then return "focus mismatch"
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+            end tell
             tell application "System Events"
+                if frontmost of process "Terminal" is false then return "focus mismatch"
                 {action}
             end tell
+            tell application "System Events" to set isFront to frontmost of process "Terminal"
+            if not isFront then return "focus drift"
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus drift"
+            end tell
+            return "found"
         else
             return "not found"
         end if
@@ -454,6 +627,10 @@ pub trait Injector: Send + Sync {
         "real"
     }
     fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String>;
+    #[cfg(target_os = "macos")]
+    fn requires_bound_target(&self) -> bool {
+        false
+    }
     /// **测试面缝**（B2.3 复审）：注入器已写入该 pid 的正文序（尝试序）。
     /// queue 测试的 `message_source` 假体用它模拟「会话文件随注入增长」——
     /// 使基线确认链在内存夹具里可驱动；生产实现不覆写（恒空，零行为）。
@@ -556,6 +733,31 @@ pub trait Injector: Send + Sync {
         }
         self.locate_and_send_key_spec(pid, key, spec)
     }
+    #[cfg(target_os = "macos")]
+    fn locate_and_send_key_bound_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    ) -> Result<(), String> {
+        let _ = target;
+        self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn locate_and_inject_bound(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    ) -> Result<(), String> {
+        let _ = target;
+        self.locate_and_inject_spec(pid, text, spec)
+    }
+
     /// 带外层截止的无回车文本；未实现的平台保守拒绝。
     fn locate_and_inject_draft_spec_deadline(
         &self,
@@ -582,10 +784,32 @@ pub trait Injector: Send + Sync {
 
 pub struct RealInjector;
 
+// System Events 发键依赖全局焦点，仅串行化 GUI 按键；tmux 不经过此锁。
+#[cfg(target_os = "macos")]
+fn gui_key_lock(
+    deadline: Option<std::time::Instant>,
+) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err("INJECT_SEND_NOT_STARTED: 按键进程未启动，本次未发送".into());
+    }
+    match LOCK.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("INJECT_GUI_BUSY: 终端操作正忙，本次按键未发送".into())
+        }
+    }
+}
+
 /// macOS 执行层：tmux → iTerm2 → Terminal.app 三通道链式降级，任一成功即 Ok，
 /// 全败合并中文错误。
 #[cfg(target_os = "macos")]
 impl Injector for RealInjector {
+    fn requires_bound_target(&self) -> bool {
+        true
+    }
+
     fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
         self.locate_and_inject_spec_with_evidence(
             pid,
@@ -627,21 +851,35 @@ impl Injector for RealInjector {
                         }),
                     };
                 }
-                Err(e) => errs.push(format!("INJECT_TMUX_TEXT_FAIL: tmux 文本注入失败：{}", e)),
+                Err(e) => {
+                    return Err(InjectFailure {
+                        message: format!("INJECT_TMUX_TEXT_FAIL: tmux 文本注入失败：{}", e),
+                        fact: InjectWriteFact::MayHaveWritten,
+                    })
+                }
             }
         }
 
-        // ② iTerm2：先文本（newline NO）后回车两步（脚本构造内部完成转义）
-        if let Err(e) =
-            crate::window::applescript::execute_applescript(&iterm_write_script(suffix, text))
+        // 图形终端文本操作也可能切换焦点，必须与 GUI 发键互斥。
+        let _guard = gui_key_lock(None).map_err(|message| InjectFailure {
+            message,
+            fact: InjectWriteFact::NotWritten,
+        })?;
+        match crate::window::applescript::execute_key_applescript(&iterm_write_script(suffix, text))
         {
-            errs.push(format!("iTerm2 注入失败：{}", e));
-        } else {
-            return Ok(());
+            Ok(()) => return Ok(()),
+            Err(e) if e == "Tab not found" => errs.push(format!("iTerm2 注入失败：{}", e)),
+            Err(message) => {
+                return Err(InjectFailure {
+                    message,
+                    fact: InjectWriteFact::MayHaveWritten,
+                })
+            }
         }
 
         // ③ Terminal.app：do script（自带回车，脚本构造内部完成转义）
-        match crate::window::applescript::execute_applescript(&terminal_do_script(suffix, text)) {
+        match crate::window::applescript::execute_key_applescript(&terminal_do_script(suffix, text))
+        {
             Ok(()) => Ok(()),
             Err(e) => {
                 errs.push(format!("Terminal.app 注入失败：{}", e));
@@ -680,12 +918,7 @@ impl Injector for RealInjector {
             return Err("INJECT_TTY_LOCATE_FAIL".into());
         }
         let mut list = std::process::Command::new("tmux");
-        list.args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
-        ]);
+        list.args(["list-panes", "-a", "-F", "#{pane_tty} #{pane_id}"]);
         let panes = crate::window::applescript::command_with_deadline(&mut list, deadline);
         if let Ok(output) = panes {
             if output.success {
@@ -712,18 +945,176 @@ impl Injector for RealInjector {
             return Err("INJECT_DEADLINE_EXPIRED".into());
         }
         let suffix = tty.rsplit('/').next().unwrap_or(&tty);
-        match crate::window::applescript::execute_applescript_with_deadline(
+        let _guard = gui_key_lock(Some(deadline))?;
+        match crate::window::applescript::execute_key_applescript_with_deadline(
             &iterm_send_key_script(suffix, key),
             deadline,
         ) {
             Ok(()) => Ok(()),
             Err(e) if e == "Tab not found" => {
-                crate::window::applescript::execute_applescript_with_deadline(
+                crate::window::applescript::execute_key_applescript_with_deadline(
                     &terminal_send_key_script(suffix, key),
                     deadline,
                 )
             }
             Err(e) => Err(e),
+        }
+    }
+
+    fn locate_and_send_key_bound_deadline(
+        &self,
+        pid: u32,
+        key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    ) -> Result<(), String> {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+        if let Some(reason) = forbidden_key_reason(key) {
+            return Err(reason);
+        }
+        let deadline = deadline
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
+        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+            return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+        }
+        match &target.host {
+            MacTerminalHost::Tmux { pane_id } => {
+                let mut command = std::process::Command::new("tmux");
+                command.args(tmux_key_args(pane_id, key));
+                let output = crate::window::applescript::command_with_deadline(
+                    &mut command,
+                    deadline,
+                )
+                .map_err(|error| {
+                    format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}")
+                })?;
+                if output.success {
+                    Ok(())
+                } else {
+                    Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
+                }
+            }
+            host => {
+                let _guard = gui_key_lock(Some(deadline))?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+                }
+                let suffix = target
+                    .identity
+                    .tty
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&target.identity.tty);
+                let script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
+                    MacTerminalHost::TerminalApp { .. } => terminal_send_key_script(suffix, key),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                crate::window::applescript::execute_key_applescript_with_deadline(&script, deadline)
+            }
+        }
+    }
+
+    fn locate_and_inject_bound(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    ) -> Result<(), String> {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+        let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次未发送")?;
+        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+            return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送".into());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let draft_ready = || {
+            wait_command_draft(
+                || {
+                    if std::time::Instant::now() >= deadline {
+                        None
+                    } else {
+                        crate::inject::macos_console::read_screen_lines_for_pid(pid)
+                    }
+                },
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        crate::inject::timing::POLL_STEP_MS,
+                    ))
+                },
+                text,
+                spec.family,
+                crate::inject::timing::poll_rounds(crate::inject::timing::MENU_POLL_TOTAL_MS),
+            )
+        };
+        match &target.host {
+            MacTerminalHost::Tmux { pane_id } => {
+                let run = |args: &[String]| {
+                    let mut command = std::process::Command::new("tmux");
+                    command.args(args);
+                    let output =
+                        crate::window::applescript::command_with_deadline(&mut command, deadline)?;
+                    if output.success {
+                        Ok(())
+                    } else {
+                        Err("tmux send failed".to_string())
+                    }
+                };
+                run(&tmux_send_args(pane_id, text)).map_err(|error| {
+                    format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 文本可能已送达，请核对终端：{error}")
+                })?;
+                if !draft_ready() {
+                    return Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 文本可能已输入，未确认输入区，未提交，请核对终端".into());
+                }
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err(
+                        "INJECT_FOCUS_DRIFT_UNCERTAIN: 文本已发送但目标变化，请核对终端".into(),
+                    );
+                }
+                run(&tmux_enter_args(pane_id)).map_err(|error| {
+                    format!(
+                        "INJECT_FOCUS_DRIFT_UNCERTAIN: 文本已发送但提交不确定，请核对终端：{error}"
+                    )
+                })
+            }
+            host => {
+                let _guard = gui_key_lock(None)?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送".into());
+                }
+                let suffix = target
+                    .identity
+                    .tty
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&target.identity.tty);
+                match host {
+                    MacTerminalHost::ITerm2 { .. } => {
+                        crate::window::applescript::execute_key_applescript_with_deadline(
+                            &iterm_text_only_script(suffix, text),
+                            deadline,
+                        )?;
+                        if !draft_ready() {
+                            return Err("INJECT_FOCUS_DRIFT_UNCERTAIN: 文本可能已输入，未确认输入区，未提交，请核对终端".into());
+                        }
+                        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                            return Err(
+                                "INJECT_FOCUS_DRIFT_UNCERTAIN: 文本已发送但目标变化，请核对终端"
+                                    .into(),
+                            );
+                        }
+                        crate::window::applescript::execute_key_applescript_with_deadline(&iterm_write_script(suffix, ""), deadline)
+                            .map_err(|error| format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 文本已发送但提交不确定，请核对终端：{error}"))
+                    }
+                    MacTerminalHost::TerminalApp { .. } => Err(
+                        "INJECT_TERMINAL_INPUT_REQUIRED: 请在终端手动输入并提交命令，本次未发送"
+                            .into(),
+                    ),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                }
+            }
         }
     }
 
@@ -735,30 +1126,30 @@ impl Injector for RealInjector {
 
         // ① tmux：单键参数派发（enter/esc 键名，其余字面）
         if let Some(target) = find_tmux_pane(&tty) {
-            match run_tmux(&tmux_key_args(&target, key)) {
-                Ok(()) => return Ok(()),
-                Err(e) => errs.push(format!("INJECT_TMUX_KEY_FAIL: tmux 按键失败：{}", e)),
-            }
+            return run_tmux(&tmux_key_args(&target, key))
+                .map_err(|e| format!("INJECT_TMUX_KEY_FAIL: tmux 按键失败：{}", e));
         }
 
-        // ② iTerm2：keystroke / key code
-        if let Err(e) =
-            crate::window::applescript::execute_applescript(&iterm_send_key_script(suffix, key))
-        {
-            errs.push(format!("iTerm2 按键失败：{}", e));
-        } else {
-            return Ok(());
+        // ② iTerm2：只有确定未命中标签才尝试下一个宿主。
+        let _guard = gui_key_lock(None)?;
+        match crate::window::applescript::execute_key_applescript(&iterm_send_key_script(
+            suffix, key,
+        )) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == "Tab not found" => errs.push(format!("iTerm2 按键失败：{}", e)),
+            Err(e) => return Err(e),
         }
 
         // ③ Terminal.app：activate + keystroke 变体（按键形态归回传清单实测复核）
-        match crate::window::applescript::execute_applescript(&terminal_send_key_script(
+        match crate::window::applescript::execute_key_applescript(&terminal_send_key_script(
             suffix, key,
         )) {
             Ok(()) => Ok(()),
+            Err(e) if e != "Tab not found" => Err(e),
             Err(e) => {
                 errs.push(format!("Terminal.app 按键失败：{}", e));
                 Err(format!(
-                    "INJECT_ALL_CHANNELS_FAIL: 全部注入通道失败：{}",
+                    "INJECT_TTY_LOCATE_FAIL: 未找到目标终端，本次按键未发送：{}",
                     errs.join("；")
                 ))
             }
@@ -896,6 +1287,935 @@ impl Injector for RealInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_test_screens(
+        screens: Vec<Option<Vec<String>>>,
+        family: crate::inject::families::TuiFamily,
+        rounds: u32,
+    ) -> (bool, usize, usize) {
+        let mut screens = std::collections::VecDeque::from(screens);
+        let reads = std::cell::Cell::new(0);
+        let settles = std::cell::Cell::new(0);
+        let ready = wait_command_draft(
+            || {
+                reads.set(reads.get() + 1);
+                screens.pop_front().expect("不应读取额外画面")
+            },
+            || settles.set(settles.get() + 1),
+            "/status",
+            family,
+            rounds,
+        );
+        (ready, reads.get(), settles.get())
+    }
+
+    fn codex_status_draft() -> Vec<String> {
+        draft_screen(&["› /status", "  gpt-5.3-codex medium · ~/project"])
+    }
+
+    #[test]
+    fn wait_command_draft_stops_at_approval_before_later_matching_screen() {
+        let approval = draft_screen(&[
+            "   ▶ Run this command?",
+            "   $ /status",
+            "   ▶ 1. Approve once",
+            "     2. Reject",
+            "   ↑/↓ select · ↵ confirm",
+            " Model thinking                         @: mention files",
+        ]);
+        assert_eq!(
+            wait_test_screens(
+                vec![Some(approval), Some(codex_status_draft())],
+                crate::inject::families::TuiFamily::RawVt,
+                2,
+            ),
+            (false, 1, 0)
+        );
+    }
+
+    #[test]
+    fn wait_command_draft_stops_at_active_question_before_later_matching_screen() {
+        let question = crate::inject::question::live_fixtures::codex_s1_q1();
+        assert_eq!(
+            wait_test_screens(
+                vec![Some(question), Some(codex_status_draft())],
+                crate::inject::families::TuiFamily::Crossterm,
+                2,
+            ),
+            (false, 1, 0)
+        );
+    }
+
+    #[test]
+    fn wait_command_draft_stops_when_screen_is_unavailable() {
+        assert_eq!(
+            wait_test_screens(
+                vec![None, Some(codex_status_draft())],
+                crate::inject::families::TuiFamily::Crossterm,
+                2,
+            ),
+            (false, 1, 0)
+        );
+    }
+
+    #[test]
+    fn wait_command_draft_allows_submission_only_after_exact_redraw() {
+        let old = draft_screen(&[
+            "› /status",
+            "• Earlier response",
+            "› Ask Codex to do anything",
+            "  gpt-5.3-codex medium · ~/project",
+        ]);
+        let partial = draft_screen(&["› /stat", "  gpt-5.3-codex medium · ~/project"]);
+        assert_eq!(
+            wait_test_screens(
+                vec![Some(old), Some(partial), Some(codex_status_draft())],
+                crate::inject::families::TuiFamily::Crossterm,
+                3,
+            ),
+            (true, 3, 2)
+        );
+    }
+
+    #[test]
+    fn wait_command_draft_rejects_when_redraw_never_contains_exact_command() {
+        let partial = draft_screen(&["› /stat", "  gpt-5.3-codex medium · ~/project"]);
+        let different =
+            draft_screen(&["› /status --verbose", "  gpt-5.3-codex medium · ~/project"]);
+        assert_eq!(
+            wait_test_screens(
+                vec![Some(partial), Some(different)],
+                crate::inject::families::TuiFamily::Crossterm,
+                2,
+            ),
+            (false, 2, 1)
+        );
+    }
+
+    // 画面布局参考现有 macOS 屏读样本；正文和路径均为虚构内容。
+    fn draft_screen(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    #[test]
+    fn codex_composer_with_exact_command_matches() {
+        let screen = draft_screen(&[
+            "• Earlier response",
+            "› /status",
+            "  gpt-5.3-codex medium · ~/project",
+        ]);
+        assert!(command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn codex_command_in_history_does_not_match_empty_composer() {
+        let screen = draft_screen(&[
+            "› /status",
+            "• Earlier response",
+            "› Ask Codex to do anything",
+            "  gpt-5.3-codex medium · ~/project",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn codex_approval_screen_rejects_command_even_with_composer_visible() {
+        let screen = draft_screen(&[
+            "› /status",
+            "Would you like to run the following command?",
+            "  $ /status",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "  gpt-5.3-codex medium · ~/project",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn codex_question_screen_rejects_command_in_note() {
+        let screen = draft_screen(&[
+            "  1/1  Which option do you prefer?",
+            "  › 1. First option",
+            "    2. Second option",
+            "  › /status",
+            "  Enter to select · Tab to add notes",
+            "  gpt-5.3-codex medium · ~/project",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn codex_composer_with_different_text_does_not_match() {
+        let screen = draft_screen(&["› /status --verbose", "  gpt-5.3-codex medium · ~/project"]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn codex_missing_screen_does_not_match() {
+        assert!(!command_draft_matches(
+            &[],
+            "/status",
+            crate::inject::families::TuiFamily::Crossterm
+        ));
+    }
+
+    #[test]
+    fn kimi_composer_with_exact_command_matches() {
+        let screen = draft_screen(&[
+            " ❯ earlier message",
+            " ● Earlier response",
+            " ╭────────────────────────────────────────────────────╮",
+            " │ > /status                                          │",
+            " ╰────────────────────────────────────────────────────╯",
+            " Model thinking                         @: mention files",
+            " context: 3%",
+        ]);
+        assert!(command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::RawVt
+        ));
+    }
+
+    #[test]
+    fn kimi_command_in_history_does_not_match_empty_composer() {
+        let screen = draft_screen(&[
+            " ❯ /status",
+            " ● Earlier response",
+            " ╭────────────────────────────────────────────────────╮",
+            " │ >                                                  │",
+            " ╰────────────────────────────────────────────────────╯",
+            " Model thinking                         @: mention files",
+            " context: 3%",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::RawVt
+        ));
+    }
+
+    #[test]
+    fn kimi_approval_screen_does_not_match_command() {
+        let screen = draft_screen(&[
+            " ❯ earlier message",
+            " ──────────────────────────────────────────────────────",
+            "   ▶ Run this command?",
+            "   cwd: /example/project",
+            "   $ /status",
+            "   ▶ 1. Approve once",
+            "     2. Approve for this session",
+            "     3. Reject",
+            "   ↑/↓ select · 1/2/3 choose · ↵ confirm",
+            " ──────────────────────────────────────────────────────",
+            " Model thinking                         @: mention files",
+            " context: 3%",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::RawVt
+        ));
+    }
+
+    #[test]
+    fn kimi_composer_with_different_text_does_not_match() {
+        let screen = draft_screen(&[
+            " ╭────────────────────────────────────────────────────╮",
+            " │ > /status --verbose                                │",
+            " ╰────────────────────────────────────────────────────╯",
+            " Model thinking                         @: mention files",
+            " context: 3%",
+        ]);
+        assert!(!command_draft_matches(
+            &screen,
+            "/status",
+            crate::inject::families::TuiFamily::RawVt
+        ));
+    }
+
+    // 假 tmux 在文本投递后切屏；屏读仍走生产只读路径。
+    #[cfg(target_os = "macos")]
+    fn bound_text_screen_child(case: &str, test_name: &str) {
+        use crate::inject::macos_console::{
+            read_screen_lines_for_pid, ScopedScreenTarget, ScreenReadTarget,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var("TUVIS_BOUND_TEXT_CASE").as_deref() == Ok(case) {
+            let _scope = ScopedScreenTarget::begin();
+            assert!(read_screen_lines_for_pid(12345).is_some());
+            let target = ScreenReadTarget::current(12345).expect("屏读应绑定目标");
+            let spec = crate::inject::families::family_for("codex").unwrap();
+            let result =
+                RealInjector.locate_and_inject_bound(12345, "/status", &spec, Some(&target));
+            if case == "composer" {
+                assert!(result.is_ok(), "精确输入区应提交：{result:?}");
+            } else {
+                assert!(result.is_err(), "切屏后不得提交：{case}");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let screen = match case {
+            "approval" => draft_screen(&[
+                "› /status",
+                "Would you like to run the following command?",
+                "  $ /status",
+                "› 1. Yes, proceed (y)",
+                "  2. No, and tell Codex what to do differently (esc)",
+                "  gpt-5.3-codex medium · ~/project",
+            ]),
+            "question" => crate::inject::question::live_fixtures::codex_s1_q1(),
+            "composer" => codex_status_draft(),
+            "missing" => Vec::new(),
+            _ => panic!("未知场景"),
+        };
+        std::fs::write(
+            dir.path().join("screen"),
+            format!("{}\n", screen.join("\n")),
+        )
+        .unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
+            ("pgrep", "#!/bin/sh\n[ \"$2\" = tmux ]\n"),
+            ("tmux", "#!/bin/sh\ncase \"$1\" in\n list-panes) printf '%%42 /dev/ttys987 0 0\\n' ;;\n capture-pane)\n  printf '%s\\n' \"$4\" >> \"$TUVIS_BOUND_TEXT_DIR/captures\"\n  if [ ! -e \"$TUVIS_BOUND_TEXT_DIR/text\" ]; then printf 'initial screen\\n'; exit 0; fi\n  if [ \"$TUVIS_BOUND_TEXT_CASE\" = missing ]; then exit 1; fi\n  while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$TUVIS_BOUND_TEXT_DIR/screen\" ;;\n send-keys)\n  if [ \"$4\" = -l ]; then printf '%s %s\\n' \"$3\" \"$6\" >> \"$TUVIS_BOUND_TEXT_DIR/text\"; else printf '%s %s\\n' \"$3\" \"$4\" >> \"$TUVIS_BOUND_TEXT_DIR/keys\"; fi ;;\n *) exit 2 ;;\nesac\n"),
+            ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_BOUND_TEXT_DIR/osascript-called\"\nexit 1\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", dir.path())
+            .env("HOME", dir.path())
+            .env("TUVIS_HOME", dir.path())
+            .env("TUVIS_BOUND_TEXT_CASE", case)
+            .env("TUVIS_BOUND_TEXT_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case} 子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(dir.path().join("text")).unwrap_or_default();
+        assert_eq!(text.lines().collect::<Vec<_>>(), vec!["%42 /status"]);
+        let keys = std::fs::read_to_string(dir.path().join("keys")).unwrap_or_default();
+        let expected = if case == "composer" {
+            vec!["%42 Enter"]
+        } else {
+            vec![]
+        };
+        assert_eq!(keys.lines().collect::<Vec<_>>(), expected);
+        let captures = std::fs::read_to_string(dir.path().join("captures")).unwrap();
+        assert!(captures.lines().count() >= 2, "必须在投递前后屏读");
+        assert!(captures.lines().all(|target| target == "%42"));
+        assert!(
+            !dir.path().join("osascript-called").exists(),
+            "不得切换宿主"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bound_text_does_not_submit_on_approval() {
+        bound_text_screen_child(
+            "approval",
+            "inject::engine::tests::bound_text_does_not_submit_on_approval",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bound_text_does_not_submit_on_question() {
+        bound_text_screen_child(
+            "question",
+            "inject::engine::tests::bound_text_does_not_submit_on_question",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bound_text_does_not_submit_when_screen_disappears() {
+        bound_text_screen_child(
+            "missing",
+            "inject::engine::tests::bound_text_does_not_submit_when_screen_disappears",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bound_text_submits_once_when_composer_matches() {
+        bound_text_screen_child(
+            "composer",
+            "inject::engine::tests::bound_text_submits_once_when_composer_matches",
+        );
+    }
+
+    // 绑定屏读与发键在同一子进程和线程内完成，PATH/HOME 不污染并行测试。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bound_key_rejects_identity_and_pane_drift_without_host_fallback() {
+        use crate::inject::macos_console::{
+            read_screen_lines_for_pid, ScopedScreenTarget, ScreenReadTarget,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        if let Ok(case) = std::env::var("TUVIS_BOUND_KEY_CASE") {
+            let dir = std::path::PathBuf::from(std::env::var_os("TUVIS_BOUND_KEY_DIR").unwrap());
+            let _scope = ScopedScreenTarget::begin();
+            assert!(
+                read_screen_lines_for_pid(12345).is_some(),
+                "屏读应先绑定目标"
+            );
+            let target = ScreenReadTarget::current(12345).expect("绑定目标应可复核");
+            std::fs::write(dir.join("dispatch"), "").unwrap();
+            let result = RealInjector.locate_and_send_key_bound_deadline(
+                12345,
+                "enter",
+                &crate::inject::families::FALLBACK_SPEC,
+                Some(Instant::now() + Duration::from_secs(10)),
+                Some(&target),
+            );
+            if case == "consistent" {
+                assert!(result.is_ok(), "一致目标应发键成功：{result:?}");
+            } else {
+                assert!(result.is_err(), "漂移目标必须拒绝发键：{case}");
+            }
+            return;
+        }
+
+        for case in ["tty", "lstart", "pane_id", "pane_tty", "consistent"] {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("ps", "#!/bin/sh\nif [ -e \"$TUVIS_BOUND_KEY_DIR/dispatch\" ]; then\n case \"$TUVIS_BOUND_KEY_CASE\" in\n  tty) printf 'ttys988 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'; exit 0 ;;\n  lstart) printf 'ttys987 Tue Jan  2 00:00:00 2024 1234 1234 S+\\n'; exit 0 ;;\n esac\nfi\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
+                ("pgrep", "#!/bin/sh\n[ \"$2\" = tmux ]\n"),
+                ("tmux", "#!/bin/sh\ncase \"$1\" in\n list-panes)\n  if [ -e \"$TUVIS_BOUND_KEY_DIR/dispatch\" ]; then\n   case \"$TUVIS_BOUND_KEY_CASE\" in\n    pane_id) printf '%%43 /dev/ttys987 0 0\\n'; exit 0 ;;\n    pane_tty) printf '%%42 /dev/ttys988 0 0\\n'; exit 0 ;;\n   esac\n  fi\n  printf '%%42 /dev/ttys987 0 0\\n' ;;\n capture-pane) printf 'screen\\n' ;;\n send-keys) printf '%s\\n' \"$3\" >> \"$TUVIS_BOUND_KEY_DIR/sent\" ;;\n *) exit 2 ;;\nesac\n"),
+                ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_BOUND_KEY_DIR/osascript-called\"\nexit 0\n"),
+            ] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "inject::engine::tests::bound_key_rejects_identity_and_pane_drift_without_host_fallback", "--nocapture"])
+                .env("PATH", dir.path())
+                .env("HOME", dir.path())
+                .env("TUVIS_HOME", dir.path())
+                .env("TUVIS_BOUND_KEY_CASE", case)
+                .env("TUVIS_BOUND_KEY_DIR", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case} 子进程失败：{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let sent = std::fs::read_to_string(dir.path().join("sent")).unwrap_or_default();
+            if case == "consistent" {
+                assert_eq!(sent.lines().collect::<Vec<_>>(), vec!["%42"]);
+            } else {
+                assert!(sent.is_empty(), "{case} 不得投递按键：{sent}");
+            }
+            assert!(
+                !dir.path().join("osascript-called").exists(),
+                "{case} 不得回退图形宿主"
+            );
+        }
+    }
+
+    // Terminal.app 的绑定文本没有已验证的「无回车写入 + 读屏」通道：斜杠命令
+    // 必须在文本和 Enter 任何投递之前返回明确的终端手动处理错误，不得改走
+    // iTerm2 / tmux 或退回 do script；同一目标的审批单键仍走既有按键通道
+    // （文本受限不得升级成平台总锁）。子进程独占假命令和 HOME，避免并行测试、
+    // 真实终端与真实 ~/.tuvis 数据参与。
+    #[cfg(target_os = "macos")]
+    fn terminal_app_bound_child(case: &str, test_name: &str) {
+        use crate::inject::macos_console::{
+            read_screen_lines_for_pid, MacTerminalHost, ScopedScreenTarget, ScreenReadTarget,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var("TUVIS_TERMINAL_APP_BOUND_CASE").as_deref() == Ok(case) {
+            let dir =
+                std::path::PathBuf::from(std::env::var_os("TUVIS_TERMINAL_APP_BOUND_DIR").unwrap());
+            let _scope = ScopedScreenTarget::begin();
+            assert!(
+                read_screen_lines_for_pid(12345).is_some(),
+                "fake 屏读应先绑定 Terminal.app 目标"
+            );
+            let target = ScreenReadTarget::current(12345).expect("目标应可复核");
+            assert!(
+                matches!(&target.host, MacTerminalHost::TerminalApp { .. }),
+                "用例必须绑定 Terminal.app 宿主"
+            );
+            // 标记之后 fake osascript 只记录投递脚本；目标复核本身只走 fake ps。
+            std::fs::write(dir.join("dispatch"), "").unwrap();
+            let spec = crate::inject::families::family_for("codex").unwrap();
+            if case == "text" {
+                let result = RealInjector.locate_and_inject_bound(
+                    12345,
+                    "/permissions",
+                    &spec,
+                    Some(&target),
+                );
+                let error = result.expect_err("Terminal.app 绑定文本必须在投递前拒绝");
+                assert!(
+                    error.starts_with("INJECT_TERMINAL_INPUT_REQUIRED"),
+                    "必须返回明确的终端手动处理错误：{error}"
+                );
+                assert!(error.contains("终端"), "错误须指向终端手动处理：{error}");
+            } else {
+                let result = RealInjector.locate_and_send_key_bound_deadline(
+                    12345,
+                    "enter",
+                    &crate::inject::families::FALLBACK_SPEC,
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+                    Some(&target),
+                );
+                assert!(result.is_ok(), "Terminal.app 审批单键仍应允许：{result:?}");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
+            ("pgrep", "#!/bin/sh\n[ \"$2\" = Terminal ]\n"),
+            (
+                "tmux",
+                "#!/bin/sh\nif [ -e \"$TUVIS_TERMINAL_APP_BOUND_DIR/dispatch\" ]; then printf '%s\\n' \"$*\" >> \"$TUVIS_TERMINAL_APP_BOUND_DIR/tmux-called\"; exit 0; fi\nexit 1\n",
+            ),
+            (
+                "osascript",
+                "#!/bin/sh\nif [ -e \"$TUVIS_TERMINAL_APP_BOUND_DIR/dispatch\" ]; then printf 'call\\n' >> \"$TUVIS_TERMINAL_APP_BOUND_DIR/calls\"; printf '%s\\n' \"$2\" >> \"$TUVIS_TERMINAL_APP_BOUND_DIR/scripts\"; printf 'found\\n'; exit 0; fi\nprintf 'stub screen\\n'\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", dir.path())
+            .env("HOME", dir.path())
+            .env("TUVIS_HOME", dir.path())
+            .env("TUVIS_TERMINAL_APP_BOUND_CASE", case)
+            .env("TUVIS_TERMINAL_APP_BOUND_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case} 子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !dir.path().join("tmux-called").exists(),
+            "{case} 不得降级 tmux 宿主"
+        );
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        let scripts = std::fs::read_to_string(dir.path().join("scripts")).unwrap_or_default();
+        match case {
+            "text" => {
+                assert!(
+                    calls.is_empty(),
+                    "Terminal.app 绑定文本不得调用任何投递脚本：{calls}"
+                );
+                assert!(
+                    scripts.is_empty(),
+                    "拒绝必须发生在文本/回车/宿主降级之前：{scripts}"
+                );
+            }
+            "key" => {
+                assert_eq!(calls.lines().count(), 1, "审批单键应恰好派发一次");
+                assert!(
+                    scripts.contains("tell application \"Terminal\""),
+                    "审批单键必须留在 Terminal.app：{scripts}"
+                );
+                assert!(
+                    scripts.contains("keystroke return"),
+                    "审批确认键应为回车：{scripts}"
+                );
+                assert!(
+                    !scripts.contains("tell application \"iTerm2\""),
+                    "不得回退 iTerm2：{scripts}"
+                );
+                assert!(
+                    !scripts.contains("do script"),
+                    "按键不得走文本脚本：{scripts}"
+                );
+            }
+            _ => panic!("未知测试场景"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_app_bound_text_requires_manual_terminal_input_before_delivery() {
+        terminal_app_bound_child(
+            "text",
+            "inject::engine::tests::terminal_app_bound_text_requires_manual_terminal_input_before_delivery",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_app_bound_approval_key_remains_allowed() {
+        terminal_app_bound_child(
+            "key",
+            "inject::engine::tests::terminal_app_bound_approval_key_remains_allowed",
+        );
+    }
+
+    // 在独立测试进程设置 PATH，避免并行测试看到假的系统命令。
+    #[cfg(target_os = "macos")]
+    fn deadline_tmux_child(case: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        if std::env::var("TUVIS_ENGINE_DEADLINE_CHILD").as_deref() == Ok(case) {
+            let result = RealInjector.locate_and_send_key_spec_deadline(
+                12345,
+                "enter",
+                &crate::inject::families::FALLBACK_SPEC,
+                Some(Instant::now() + Duration::from_secs(10)),
+            );
+            if case == "reordered" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(result.is_err(), "不确定的发键结果不能报告成功");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys987\\n'\n"),
+            ("tmux", "#!/bin/sh\ncase \"$1\" in\n  list-panes)\n    case \"$4\" in\n      *'#{pane_id}'*) printf '/dev/ttys987 %%42\\n' ;;\n      *) printf '/dev/ttys987 work:0.0\\n' ;;\n    esac ;;\n  send-keys)\n    printf '%s\\n' \"$3\" >> \"$TUVIS_ENGINE_TEST_DIR/targets\"\n    if [ \"$TUVIS_ENGINE_DEADLINE_CHILD\" = uncertain ]; then exit 1; fi ;;\n  *) exit 2 ;;\nesac\n"),
+            ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_ENGINE_TEST_DIR/osascript-called\"\nexit 0\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let test_name = if case == "reordered" {
+            "inject::engine::tests::deadline_tmux_uses_stable_pane_after_reorder"
+        } else {
+            "inject::engine::tests::deadline_tmux_uncertain_send_does_not_retry_another_host"
+        };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", dir.path())
+            .env("TUVIS_ENGINE_DEADLINE_CHILD", case)
+            .env("TUVIS_ENGINE_TEST_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let targets = std::fs::read_to_string(dir.path().join("targets")).unwrap();
+        if case == "reordered" {
+            // 列表返回后 work:0.0 已指向别的 pane；只有 %42 仍指向原 pane。
+            assert_eq!(targets.lines().collect::<Vec<_>>(), vec!["%42"]);
+        } else {
+            assert_eq!(targets.lines().count(), 1);
+        }
+        assert!(!dir.path().join("osascript-called").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deadline_tmux_uses_stable_pane_after_reorder() {
+        deadline_tmux_child("reordered");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deadline_tmux_uncertain_send_does_not_retry_another_host() {
+        deadline_tmux_child("uncertain");
+    }
+
+    // 子进程独享 PATH 和数据目录，避免并行测试及真实终端受到影响。
+    #[cfg(target_os = "macos")]
+    fn ordinary_key_child(case: &str, test_name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var("TUVIS_ENGINE_ORDINARY_CHILD").as_deref() == Ok(case) {
+            let result = RealInjector.locate_and_send_key(12345, "enter");
+            match case {
+                "reordered" => assert!(result.is_ok(), "{result:?}"),
+                "send_failure" => assert!(
+                    result.unwrap_err().contains("INJECT_TMUX_KEY_FAIL"),
+                    "tmux 发键失败必须原样报错"
+                ),
+                "focus_mismatch" => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error == "INJECT_FOCUS_UNVERIFIED"
+                            || error.starts_with("INJECT_FOCUS_UNVERIFIED:"),
+                        "{error}"
+                    );
+                }
+                _ => panic!("未知测试场景"),
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys987\\n'\n"),
+            ("tmux", "#!/bin/sh\ncase \"$1\" in\n  list-panes)\n    if [ \"$TUVIS_ENGINE_ORDINARY_CHILD\" = focus_mismatch ]; then exit 0; fi\n    case \"$4\" in\n      *'#{pane_id}'*) printf '/dev/ttys987 %%42\\n' ;;\n      *) printf '/dev/ttys987 work:0.0\\n' ;;\n    esac ;;\n  send-keys)\n    printf '%s\\n' \"$3\" >> \"$TUVIS_ENGINE_TEST_DIR/targets\"\n    if [ \"$TUVIS_ENGINE_ORDINARY_CHILD\" = send_failure ]; then exit 1; fi\n    if [ \"$3\" != '%42' ]; then exit 1; fi ;;\n  *) exit 2 ;;\nesac\n"),
+            ("osascript", "#!/bin/sh\nprintf '%s\\n' \"$2\" >> \"$TUVIS_ENGINE_TEST_DIR/scripts\"\ncase \"$2\" in\n  *'iTerm'*) printf 'focus mismatch\\n' ;;\n  *) printf 'unexpected Terminal fallback\\n' ;;\nesac\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", dir.path())
+            .env("HOME", dir.path())
+            .env("TUVIS_HOME", dir.path())
+            .env("TUVIS_ENGINE_ORDINARY_CHILD", case)
+            .env("TUVIS_ENGINE_TEST_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if case == "focus_mismatch" {
+            assert!(!dir.path().join("targets").exists());
+            let scripts = std::fs::read_to_string(dir.path().join("scripts")).unwrap();
+            assert_eq!(scripts.matches("tell application \"iTerm2\"").count(), 1);
+            assert!(!scripts.contains("tell application \"Terminal\""));
+        } else {
+            let targets = std::fs::read_to_string(dir.path().join("targets")).unwrap();
+            // 重排后 work:0.0 指向其他 pane，只有 %42 仍指向原 pane。
+            assert_eq!(targets.lines().collect::<Vec<_>>(), vec!["%42"]);
+            assert!(!dir.path().join("scripts").exists());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_tmux_uses_stable_pane_after_reorder() {
+        ordinary_key_child(
+            "reordered",
+            "inject::engine::tests::ordinary_tmux_uses_stable_pane_after_reorder",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_tmux_send_failure_does_not_try_another_host() {
+        ordinary_key_child(
+            "send_failure",
+            "inject::engine::tests::ordinary_tmux_send_failure_does_not_try_another_host",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_iterm_focus_mismatch_does_not_try_terminal() {
+        ordinary_key_child(
+            "focus_mismatch",
+            "inject::engine::tests::ordinary_iterm_focus_mismatch_does_not_try_terminal",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deadline_focus_drift_does_not_retry_or_switch_host() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("TUVIS_FOCUS_DRIFT_CHILD").is_some() {
+            let result = RealInjector.locate_and_send_key_spec_deadline(
+                12345,
+                "enter",
+                &crate::inject::families::FALLBACK_SPEC,
+                Some(Instant::now() + Duration::from_secs(10)),
+            );
+            let error = result.unwrap_err();
+            assert!(error.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN"), "{error}");
+            assert!(error.contains("按键可能已送达"), "{error}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys987\\n'\n"),
+            ("tmux", "#!/bin/sh\nexit 0\n"),
+            ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_ENGINE_TEST_DIR/calls\"\nprintf '%s\\n' \"$2\" >> \"$TUVIS_ENGINE_TEST_DIR/scripts\"\nprintf 'focus drift\\n'\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "inject::engine::tests::deadline_focus_drift_does_not_retry_or_switch_host",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env("HOME", dir.path())
+            .env("TUVIS_HOME", dir.path())
+            .env("TUVIS_FOCUS_DRIFT_CHILD", "1")
+            .env("TUVIS_ENGINE_TEST_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        let scripts = std::fs::read_to_string(dir.path().join("scripts")).unwrap();
+        assert_eq!(scripts.matches("tell application \"iTerm2\"").count(), 1);
+        assert!(!scripts.contains("tell application \"Terminal\""));
+    }
+
+    // 子进程独占假命令和 HOME；文件握手让第一个 GUI 脚本保持执行中。
+    #[cfg(target_os = "macos")]
+    fn gui_concurrency_child(case: &str, test_name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        fn wait_for(path: &std::path::Path) {
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !path.exists() {
+                assert!(Instant::now() < limit, "等待握手超时: {}", path.display());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        if std::env::var("TUVIS_GUI_TEST_CHILD").as_deref() == Ok(case) {
+            let dir = std::path::PathBuf::from(std::env::var_os("TUVIS_ENGINE_TEST_DIR").unwrap());
+            let first = std::thread::spawn(|| {
+                RealInjector.locate_and_send_key_spec_deadline(
+                    111,
+                    "enter",
+                    &crate::inject::families::FALLBACK_SPEC,
+                    Some(Instant::now() + Duration::from_secs(10)),
+                )
+            });
+            wait_for(&dir.join("first-started"));
+            let is_tmux = case == "tmux";
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let second = std::thread::spawn(move || {
+                let result = RealInjector.locate_and_send_key_spec_deadline(
+                    if is_tmux { 333 } else { 222 },
+                    "enter",
+                    &crate::inject::families::FALLBACK_SPEC,
+                    Some(Instant::now() + Duration::from_secs(8)),
+                );
+                sender.send(result).unwrap();
+            });
+            // 第一个脚本仍在执行时，第二个请求必须在远早于 deadline 的期限内返回。
+            let result = receiver.recv_timeout(Duration::from_secs(2));
+            let delivered = dir.join("second-started").exists();
+            let tmux_sent = dir.join("tmux-sent").exists();
+            std::fs::write(dir.join("release"), "").unwrap();
+            assert!(first.join().unwrap().is_ok());
+            let result = result.expect("第二个请求不得等待 GUI 锁或 deadline");
+            second.join().unwrap();
+            if is_tmux {
+                assert!(result.is_ok(), "tmux 不应等待 GUI 锁: {result:?}");
+                assert!(tmux_sent);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error == "INJECT_GUI_BUSY" || error.starts_with("INJECT_GUI_BUSY:"),
+                    "{error}"
+                );
+                assert!(!delivered, "锁争用时不得投递 GUI 按键");
+                assert!(
+                    !dir.join("second-started").exists(),
+                    "返回 busy 后不得延迟投递"
+                );
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("ps", "#!/bin/sh\nprintf 'ttys%s\\n' \"$2\"\n"),
+            ("tmux", "#!/bin/sh\ncase \"$1\" in\n list-panes)\n  case \"$TUVIS_GUI_TEST_CHILD\" in tmux) printf '/dev/ttys333 %%42\\n';; esac\n  if [ -e \"$TUVIS_ENGINE_TEST_DIR/first-started\" ]; then : > \"$TUVIS_ENGINE_TEST_DIR/second-listed\"; fi ;;\n send-keys) : > \"$TUVIS_ENGINE_TEST_DIR/tmux-sent\" ;;\n *) exit 1 ;;\nesac\n"),
+            ("osascript", "#!/bin/sh\ncase \"$2\" in\n *ttys111*) : > \"$TUVIS_ENGINE_TEST_DIR/first-started\"; while [ ! -e \"$TUVIS_ENGINE_TEST_DIR/release\" ]; do /bin/sleep 0.01; done ;;\n *ttys222*) : > \"$TUVIS_ENGINE_TEST_DIR/second-started\" ;;\n *) exit 1 ;;\nesac\nprintf 'found\\n'\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", dir.path())
+            .env("HOME", dir.path())
+            .env("TUVIS_HOME", dir.path())
+            .env("TUVIS_GUI_TEST_CHILD", case)
+            .env("TUVIS_ENGINE_TEST_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "子进程失败：{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn competing_gui_key_returns_busy_without_delivery() {
+        gui_concurrency_child(
+            "busy",
+            "inject::engine::tests::competing_gui_key_returns_busy_without_delivery",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tmux_key_proceeds_while_gui_script_is_running() {
+        gui_concurrency_child(
+            "tmux",
+            "inject::engine::tests::tmux_key_proceeds_while_gui_script_is_running",
+        );
+    }
 
     #[test]
     fn tmux_literal_and_enter() {
@@ -1035,6 +2355,43 @@ mod tests {
         assert!(s.contains(r#"keystroke "1""#));
         assert!(terminal_send_key_script("ttys005", "enter").contains("keystroke return"));
         assert!(terminal_send_key_script("ttys005", "esc").contains("key code 53"));
+    }
+
+    // 这里只检查生成的脚本，不执行 AppleScript，不能证明焦点检查与发键的原子性。
+    fn assert_key_guards_precede_action(script: &str, tty_guard: &str, process: &str) {
+        let normalized = script.split_whitespace().collect::<Vec<_>>().join(" ");
+        let action = normalized.find("keystroke return").expect("缺少按键动作");
+        let before_action = &normalized[..action];
+        let tty = before_action
+            .rfind(tty_guard)
+            .expect("缺少发键前最终 TTY 失配终止守卫");
+        let focus_guard = format!(
+            "if frontmost of process \"{process}\" is false then return \"focus mismatch\""
+        );
+        let focus = before_action
+            .rfind(&focus_guard)
+            .expect("缺少发键前前台失配终止守卫");
+        assert!(tty < focus, "最终 TTY 守卫必须先于前台守卫和发键：{script}");
+    }
+
+    #[test]
+    fn iterm_key_script_stops_on_focus_mismatch_before_key() {
+        let script = iterm_send_key_script("ttys005", "enter");
+        assert_key_guards_precede_action(
+            &script,
+            r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch""#,
+            "iTerm2",
+        );
+    }
+
+    #[test]
+    fn terminal_key_script_stops_on_focus_mismatch_before_key() {
+        let script = terminal_send_key_script("ttys005", "enter");
+        assert_key_guards_precede_action(
+            &script,
+            r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch""#,
+            "Terminal",
+        );
     }
 
     #[test]
