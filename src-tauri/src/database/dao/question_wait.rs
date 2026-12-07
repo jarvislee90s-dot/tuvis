@@ -27,6 +27,25 @@ pub fn mark(
     );
 }
 
+/// 写入/覆盖标记，并**强制生成新实例**（B4 Clear/Mark 竞态修复：旧实例的 Clear
+/// 尚未落库时，同内容新 Mark 不得续用旧 instance_id——否则 Clear 重试删不掉旧行
+/// 后，旧 anchor 可再次通过）。除 instance_id 外的覆盖语义与 [`mark`] 相同。
+pub fn mark_new_instance(
+    conn: &Connection,
+    tool_id: &str,
+    session_id: &str,
+    ts: i64,
+    summary: &str,
+    payload: Option<&str>,
+) {
+    let _ = conn.execute(
+        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
+         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload, instance_id = excluded.instance_id",
+        params![tool_id, session_id, ts, summary, payload],
+    );
+}
+
 /// 清除标记（清除事件 / 会话消失）。**只清本表**——与 approval_wait 分表互不相干
 pub fn clear(conn: &Connection, tool_id: &str, session_id: &str) {
     let _ = clear_checked(conn, tool_id, session_id);

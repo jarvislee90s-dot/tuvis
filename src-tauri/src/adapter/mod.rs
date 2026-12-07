@@ -397,19 +397,44 @@ fn is_plain_notification(event: &crate::monitor::hooks::HookEvent) -> bool {
 ///
 /// 本内核取显式连接（可测缝：测试传内存库，零接触真实 `~/.tuvis`）；生产入口
 /// [`apply_question_entry_mark`] 自取全局锁后调本函数——两处写只锁一次。
+#[allow(clippy::too_many_arguments)] // 测试缝：显式传连接与两个内存镜像
 fn apply_question_entry_mark_with(
     conn: &rusqlite::Connection,
     tool: &str,
     session_id: &str,
     now_ts: i64,
     payload: Option<&str>,
+    pending_clear: bool,
     wait_marks: &mut HashMap<(String, String), i64>,
     q_marks: &mut HashMap<(String, String), i64>,
 ) {
     // T8：questions 载荷随标记落库（问答端点 GET 据此出卡）；载荷上限 64KB 已在
     // helper 写侧截断丢弃，此处透传。无载荷（None）→ 端点回落通道 B（会话消息
     // 扫描），见 remote/api.rs
-    crate::database::dao::question_wait::mark(conn, tool, session_id, now_ts, "等待回答", payload);
+    //
+    // B4 Clear/Mark 竞态：同一次扫描里先消费 Clear、再处理 Mark，但 Clear 删库可能
+    // 失败并把 spool 留待重试。此时同内容 Mark 若只刷新 ts，会续用旧 instance_id；
+    // 重试 Clear 时因 ts 已新于 Clear 而跳过删除 → 旧 anchor 仍可通过。故有未消费
+    // Clear 时强制换新实例：旧实例即刻失效，新 Mark 也不被旧 Clear 误删。
+    if pending_clear {
+        crate::database::dao::question_wait::mark_new_instance(
+            conn,
+            tool,
+            session_id,
+            now_ts,
+            "等待回答",
+            payload,
+        );
+    } else {
+        crate::database::dao::question_wait::mark(
+            conn,
+            tool,
+            session_id,
+            now_ts,
+            "等待回答",
+            payload,
+        );
+    }
     q_marks.insert((tool.to_string(), session_id.to_string()), now_ts);
     // 问题等待**不得**写审批标记（硬约束①的写侧隔离）
     // T1 双保险（互斥裁决）：问答标记写入时同步清除本会话审批标记——防其他未知
@@ -434,8 +459,19 @@ fn apply_question_entry_mark(
     let conn = crate::database::connection::DB
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let pending_clear = crate::monitor::hooks::has_pending_clear_for(
+        &crate::monitor::hook_listener::default_events_dir(),
+        session_id,
+    );
     apply_question_entry_mark_with(
-        &conn, tool, session_id, now_ts, payload, wait_marks, q_marks,
+        &conn,
+        tool,
+        session_id,
+        now_ts,
+        payload,
+        pending_clear,
+        wait_marks,
+        q_marks,
     );
 }
 
@@ -2854,6 +2890,58 @@ mod tests {
     }
 
     #[test]
+    fn clear_delete_failure_followed_by_mark_must_not_discard_clear_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "b4-clear-failed-before-mark";
+        let now = chrono::Utc::now().timestamp();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        let payload = Some(r#"{"questions":[{"question":"same"}]}"#);
+        crate::database::dao::question_wait::mark(&conn, "claude", sid, now - 1, "", payload);
+        let old_instance =
+            crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
+                .unwrap()
+                .0;
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+
+        // 与扫描顺序一致：先尝试消费 Clear，再处理同一扫描的 Mark。
+        consume_question_clear_spools(&conn, temp.path());
+        assert!(crate::monitor::hooks::has_pending_clear_for(
+            temp.path(),
+            sid
+        ));
+        let mut wait_marks = HashMap::new();
+        let mut q_marks = HashMap::new();
+        apply_question_entry_mark_with(
+            &conn,
+            "claude",
+            sid,
+            now + 1,
+            payload,
+            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+            &mut wait_marks,
+            &mut q_marks,
+        );
+        conn.execute_batch("DROP TRIGGER reject_clear;").unwrap();
+        consume_question_clear_spools(&conn, temp.path());
+
+        let current =
+            crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid);
+        assert!(
+            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid)
+                || current
+                    .as_ref()
+                    .is_none_or(|(instance, _)| instance != &old_instance),
+            "重试不得丢弃 Clear 并保留旧实例，否则旧 anchor 可再次通过"
+        );
+    }
+
+    #[test]
     fn poisoned_shared_system_lock_discards_state_and_is_reusable() {
         let _bus_guard = crate::adapter::scan_bus::test_guard();
         crate::adapter::scan_bus::reset_for_test();
@@ -3795,6 +3883,7 @@ mod tests {
                 &s.id,
                 now,
                 event_payload(Some(&ev)),
+                false,
                 &mut wait_marks,
                 &mut q_marks,
             );
@@ -3878,6 +3967,7 @@ mod tests {
             &s.id,
             now,
             event_payload(Some(&qev)),
+            false,
             &mut wait_marks,
             &mut q_marks,
         );
