@@ -6670,7 +6670,7 @@ pub async fn session_unhide(
 
 /// 通道 B 的消息尾部扫描窗口（条）：问答 tool-call 是回合尾部事件，40 条足够覆盖
 /// 回答前的往返且远小于 read_recent_lines 的 512KB 预算
-const QUESTION_SCAN_TAIL_LIMIT: usize = 40;
+pub(crate) const QUESTION_SCAN_TAIL_LIMIT: usize = 40;
 
 /// 该工具的问答键序是否未验（只读档，批次丙 T3）：未验工具的任何应答动作都拒绝，
 /// 端点据此回 409 `tool_readonly`（前端渲染只读卡 + 引导终端作答），与参数错误

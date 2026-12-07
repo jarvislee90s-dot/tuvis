@@ -14150,7 +14150,7 @@ mod tests {
             .iter()
             .map(|s| s.replace("[ ] Green", "[✓] Green"))
             .collect::<Vec<_>>();
-        let (state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
+        let (mut state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
         mark_question(&state, "opencode", "sess_am", payload);
         let (instance, _) = state
             .store
@@ -14158,6 +14158,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
             })
             .unwrap();
+        attach_native_question_event(&mut state, "sess_am", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14250,7 +14251,8 @@ mod tests {
                 .map(|s| s.replace("bravo, charlie, delta", "bravo"))
                 .collect();
         let receipt = vec![crate::inject::question::kimi_answered_anchor().to_string()];
-        let (state, fake, _) = stage_rig(vec![initial, fixture, desired, review, receipt], false);
+        let (mut state, fake, _) =
+            stage_rig(vec![initial, fixture, desired, review, receipt], false);
         mark_question(&state, "kimi", "sess_au", payload);
         let (instance, _) = state
             .store
@@ -14258,6 +14260,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
             })
             .unwrap();
+        attach_native_question_event(&mut state, "sess_au", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14301,7 +14304,7 @@ mod tests {
             .map(|line| line.replace("[ ] bravo", "[?] bravo"))
             .collect::<Vec<_>>();
         for after in [frame.clone(), wrong] {
-            let (state, fake, _) = stage_rig(vec![frame.clone(), after], false);
+            let (mut state, fake, _) = stage_rig(vec![frame.clone(), after], false);
             mark_question(&state, "kimi", "sess_au", payload);
             let (instance, _) = state
                 .store
@@ -14309,6 +14312,7 @@ mod tests {
                     crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
                 })
                 .unwrap();
+            attach_native_question_event(&mut state, "sess_au", payload, &instance);
             let questions = crate::inject::question::parse_questions(payload).unwrap();
             let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
             let result = crate::inject::question::execute_batch_submit(
@@ -15225,6 +15229,39 @@ mod tests {
                 "等待回答",
                 Some(payload),
             )
+        });
+    }
+
+    /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），
+    /// 供首键前的原生来源复核。
+    fn attach_native_question_event(
+        state: &mut Arc<RemoteState>,
+        sid: &str,
+        payload: &str,
+        instance: &str,
+    ) {
+        let payload = payload.to_string();
+        let sid = sid.to_string();
+        let instance = instance.to_string();
+        Arc::get_mut(state).unwrap().message_source = Box::new(move |_, query_sid, _| {
+            if query_sid != sid {
+                return Err("unexpected sid".to_string());
+            }
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![crate::remote::content::SessionMessage {
+                    seq: 1,
+                    role: "assistant".into(),
+                    kind: "tool-call".into(),
+                    content: "question".into(),
+                    ts: Some(1_000),
+                    tool_name: Some("question".into()),
+                    tool_args: Some(payload.clone()),
+                    collapsed: true,
+                    event_id: Some(instance.clone()),
+                }],
+                truncated: false,
+                cwd: None,
+            })
         });
     }
 

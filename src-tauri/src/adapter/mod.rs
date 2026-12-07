@@ -2708,7 +2708,11 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
                 // 该快照里的 Mark 可能早于 Clear。若把它重新写回，会生成一个新实例，
                 // 让「旧问卷的锚点」在下一份同内容问卷上复活。跳过本轮缓存 Mark，
                 // 等症状出现后的事件（新扫描）再入账。
-                if cleared_this_scan.contains(&session.id) {
+                let event_ts = hook_events.get(&session.id).map_or(0, |event| event.ts);
+                let stale_cached_mark = cleared_this_scan
+                    .get(&session.id)
+                    .is_some_and(|clear_ts| event_ts <= *clear_ts);
+                if stale_cached_mark {
                     log::debug!("本轮已消费 Clear，忽略同轮缓存 Mark（sid={}）", session.id);
                 } else {
                     apply_question_entry_mark(
@@ -2818,7 +2822,7 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
 fn consume_question_clear_spools(
     conn: &rusqlite::Connection,
     events_dir: &std::path::Path,
-) -> std::collections::HashSet<String> {
+) -> std::collections::HashMap<String, i64> {
     use crate::database::dao::question_wait;
     const TOOLS: &[&str] = &[
         "claude",
@@ -2830,7 +2834,7 @@ fn consume_question_clear_spools(
         "zcode",
         "dsh",
     ];
-    let mut cleared = std::collections::HashSet::new();
+    let mut cleared = std::collections::HashMap::new();
     for group in crate::monitor::hooks::read_clear_spool_groups(events_dir) {
         let mut safe = true;
         for tool in TOOLS {
@@ -2841,7 +2845,10 @@ fn consume_question_clear_spools(
                         safe = false;
                         break;
                     }
-                    cleared.insert(group.session_id.clone());
+                    cleared
+                        .entry(group.session_id.clone())
+                        .and_modify(|ts: &mut i64| *ts = (*ts).max(group.latest.ts))
+                        .or_insert(group.latest.ts);
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -2888,7 +2895,7 @@ mod tests {
         .unwrap();
         crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
         let cleared = consume_question_clear_spools(&conn, temp.path());
-        assert!(cleared.contains(sid), "已消费的 Clear 必须上报会话 id");
+        assert!(cleared.contains_key(sid), "已消费的 Clear 必须上报会话 id");
         assert!(!crate::database::dao::question_wait::has(
             &conn, "claude", sid
         ));

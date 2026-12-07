@@ -399,6 +399,7 @@ function BatchQuestionCard({
     verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
     toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
     kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
+    terminal_input_required: i18n.t("mobile.question.terminalInputRequired"),
     opencode_free_text_unverified: i18n.t("mobile.question.batchOpenCodeFreeText"),
     free_text_platform_unverified: i18n.t("mobile.question.batchFreeTextPlatform"),
     draft_unsupported: i18n.t("mobile.question.batchFreeTextPlatform"),

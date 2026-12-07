@@ -992,6 +992,7 @@ impl Injector for RealInjector {
                                 "COMMAND_SPAWN_FAIL",
                                 "COMMAND_CONCURRENCY_LIMIT",
                                 "COMMAND_DEADLINE_EXPIRED",
+                                "INJECT_DEADLINE_EXPIRED",
                             ]
                             .iter()
                             .any(|prefix| error.starts_with(prefix));

@@ -6253,6 +6253,7 @@ fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
             Some("enter".into())
         }
         "kimi" if kimi_review_present(screen) => {
+            let screen = review_active_tail("kimi", screen);
             let review = screen
                 .iter()
                 .rposition(|line| line.to_lowercase().contains(kimi_review_summary_anchor()))?;
@@ -6327,6 +6328,8 @@ fn batch_review_answer_rows(
     screen: &[String],
     questions: &[Question],
 ) -> Option<Vec<Vec<String>>> {
+    // 只对当前活动 Review 切片对账；历史题答不得与当前确认键拼在一起。
+    let screen = review_active_tail(tool, screen);
     match tool {
         "kimi" => {
             let summary = crate::inject::question_screen_oc::kimi_review_summary(screen)?;
@@ -6643,6 +6646,33 @@ pub(crate) fn execute_batch_submit(
                 }) {
                     return Err("anchor_mismatch".into());
                 }
+            } else {
+                // OpenCode/Kimi：按**原生来源**复核待答事件实例；同内容换卷
+                // （取消 A 后立即出现 B）不得让 A 的草稿写进 B。
+                let page = (state.message_source)(
+                    tool,
+                    request.session_id.trim(),
+                    crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
+                )
+                .ok();
+                let current = page.and_then(|page| {
+                    let last = page.messages.iter().rposition(|message| {
+                        message.kind == "tool-call"
+                            && message.tool_args.as_deref().is_some_and(|args| {
+                                parse_questions(args).is_some_and(|q| q == questions)
+                            })
+                    })?;
+                    if page.messages[last + 1..]
+                        .iter()
+                        .any(|message| message.kind == "tool-result")
+                    {
+                        return None;
+                    }
+                    page.messages[last].event_id.clone()
+                });
+                if current.as_deref() != Some(instance_id) {
+                    return Err("anchor_mismatch".into());
+                }
             }
             if std::time::Instant::now() >= deadline {
                 return Err("deadline_exceeded".into());
@@ -6653,10 +6683,13 @@ pub(crate) fn execute_batch_submit(
             };
             let idx = current_index.get();
             let question_ok = batch_question_snapshot(tool, screen, questions, idx).is_some();
+            // 标题、确认编号、逐题答案必须来自**同一活动 Review 切片**，历史
+            // 滚屏里的旧题答不得与当前确认键拼在一起。
+            let review_screen = review_active_tail(tool, screen);
             let review_ok = idx + 1 == questions.len()
                 && batch_review_key(tool, screen).as_deref() == Some(key)
-                && batch_review_matches_questions(tool, screen, questions)
-                && batch_review_matches_answers(tool, screen, questions, &request.answers)
+                && batch_review_matches_questions(tool, review_screen, questions)
+                && batch_review_matches_answers(tool, review_screen, questions, &request.answers)
                 && (tool != "opencode" || opencode_question_page_slice(screen).is_some());
             if !question_ok && !review_ok {
                 return Err("question_mismatch".into());
@@ -6693,12 +6726,18 @@ pub(crate) fn execute_batch_submit(
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    // 执行器的屏读在独立线程里做，线程局部目标作用域不跨线程；
+                    // 发键前在**本线程**重新起作用域并读一屏，把 tty/启动时间/
+                    // 宿主目标钉住，随后由 RealInjector 复核前台进程组再写。
+                    let _send_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                    let _ = (state.screen_probe)(request.session_id.trim(), pid);
+                    let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
                     state.injector.locate_and_send_key_bound_deadline(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
-                        crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+                        target.as_ref(),
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
