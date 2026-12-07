@@ -942,7 +942,7 @@ impl Injector for RealInjector {
                 }
             }
         } else if std::time::Instant::now() >= deadline {
-            return Err("INJECT_DEADLINE_EXPIRED".into());
+            return Err("INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into());
         }
         let suffix = tty.rsplit('/').next().unwrap_or(&tty);
         let _guard = gui_key_lock(Some(deadline))?;

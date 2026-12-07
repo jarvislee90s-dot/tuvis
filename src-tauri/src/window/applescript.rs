@@ -17,9 +17,9 @@ pub(crate) fn command_with_deadline(
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     crate::inject::macos_console::run_status_until(&program, &args, deadline).map_err(|error| {
-        // 统一成注入链既有错误词：engine 的 deadline 分支按它识别预算耗尽。
-        if error.contains("COMMAND_TIMEOUT") || error.contains("COMMAND_DEADLINE_EXPIRED") {
-            "INJECT_DEADLINE_EXPIRED".to_string()
+        // 保留阶段语义：截止先于 spawn = 确定未发送；spawn 后超时 = 可能已送达。
+        if error.contains("COMMAND_DEADLINE_EXPIRED") {
+            format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
         } else {
             error
         }

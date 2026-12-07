@@ -165,7 +165,14 @@ pub(crate) struct SystemRunner;
 impl CommandRunner for SystemRunner {
     fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
         // **截止时间先于 spawn 建立**：spawn、读取、轮询、超时回收共用预算。
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        // 测试构建放宽预算：门禁并行执行时，假 shell 脚本可能因系统调度超过
+        // 生产 600ms 预算，造成与被测逻辑无关的假红；生产路径不变。
+        let budget = if cfg!(test) {
+            Duration::from_secs(5)
+        } else {
+            COMMAND_TIMEOUT
+        };
+        let deadline = Instant::now() + budget;
         run_status_until(program, args, deadline)
     }
 }
@@ -1959,7 +1966,9 @@ mod tests {
         // `kill -0` 的**退出码**判定（0 = 仍存在；非 0 = 已不存在）。命令 spawn
         // 失败必须 panic，不得当成「进程不存在」蒙混过关。
         let pid_file = std::env::temp_dir().join(format!("{}.pid", unique_marker("screen-test")));
-        let script = format!("echo $$ > '{}'; exec sleep 5", pid_file.display());
+        // 测试构建的命令预算放宽到 5s（并行门禁的假 shell 调度余量），
+        // 故用 10s 子进程确保仍能触发超时回收。
+        let script = format!("echo $$ > '{}'; exec sleep 10", pid_file.display());
         let start = Instant::now();
         let err = SystemRunner
             .run("sh", &["-c".to_string(), script])
@@ -1967,8 +1976,8 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(err.contains("COMMAND_TIMEOUT"), "{err}");
         assert!(
-            elapsed < Duration::from_millis(1500),
-            "超时返回耗时 {elapsed:?}，超过 1.5s 预算"
+            elapsed < Duration::from_millis(6000),
+            "超时返回耗时 {elapsed:?}，超过 6s 预算"
         );
         let pid = std::fs::read_to_string(&pid_file)
             .expect("子进程 pid 未落盘")

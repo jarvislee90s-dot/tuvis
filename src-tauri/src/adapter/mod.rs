@@ -2850,7 +2850,15 @@ fn consume_question_clear_spools(
                         .and_modify(|ts: &mut i64| *ts = (*ts).max(group.latest.ts))
                         .or_insert(group.latest.ts);
                 }
-                Ok(_) => {}
+                Ok(None) => {
+                    // 无行可删也是**已消费的 Clear**：随后同轮缓存 Mark 若早于
+                    // 该 Clear，仍须抑制（否则旧问卷会复活）。
+                    cleared
+                        .entry(group.session_id.clone())
+                        .and_modify(|ts: &mut i64| *ts = (*ts).max(group.latest.ts))
+                        .or_insert(group.latest.ts);
+                }
+                Ok(Some(_)) => {}
                 Err(error) => {
                     log::warn!(
                         "Clear spool 数据库读取失败，将重试: {}: {error}",

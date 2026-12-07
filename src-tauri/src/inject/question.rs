@@ -6390,6 +6390,7 @@ fn batch_review_answer_rows(
             Some(out)
         }
         "opencode" => {
+            let screen = opencode_question_page_slice(screen).unwrap_or(screen);
             let mut out = Vec::with_capacity(questions.len());
             for question in questions {
                 let mut found: Option<Vec<String>> = None;
@@ -6656,11 +6657,14 @@ pub(crate) fn execute_batch_submit(
                 )
                 .ok();
                 let current = page.and_then(|page| {
+                    // 先确定**最新**的待答调用（不按旧载荷筛选——否则同内容换卷
+                    // 且新调用改了任一题时，会回找旧调用并误发它的草稿）。
                     let last = page.messages.iter().rposition(|message| {
                         message.kind == "tool-call"
-                            && message.tool_args.as_deref().is_some_and(|args| {
-                                parse_questions(args).is_some_and(|q| q == questions)
-                            })
+                            && message
+                                .tool_args
+                                .as_deref()
+                                .is_some_and(|args| parse_questions(args).is_some())
                     })?;
                     if page.messages[last + 1..]
                         .iter()
@@ -6678,20 +6682,44 @@ pub(crate) fn execute_batch_submit(
                 return Err("deadline_exceeded".into());
             }
             let screen_guard = last_screen.borrow();
-            let Some(screen) = screen_guard.as_ref() else {
+            let Some(cached_screen) = screen_guard.as_ref() else {
                 return Err("screen_unavailable".into());
             };
+            // macOS：在**本线程**重新读屏并把目标钉住。发键判据必须用这次
+            // 与目标绑定同源的屏幕，不能拿缓存屏（焦点/题面可能已变）。
+            #[cfg(target_os = "macos")]
+            let mac_binding = state.injector.requires_bound_target().then(|| {
+                let scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+                let lines = (state.screen_probe)(request.session_id.trim(), pid);
+                let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
+                (scope, lines, target)
+            });
+            #[cfg(target_os = "macos")]
+            let screen: &[String] = mac_binding
+                .as_ref()
+                .and_then(|binding| binding.1.as_deref())
+                .unwrap_or(cached_screen);
+            #[cfg(not(target_os = "macos"))]
+            let screen: &[String] = cached_screen;
             let idx = current_index.get();
-            let question_ok = batch_question_snapshot(tool, screen, questions, idx).is_some();
-            // 标题、确认编号、逐题答案必须来自**同一活动 Review 切片**，历史
-            // 滚屏里的旧题答不得与当前确认键拼在一起。
-            let review_screen = review_active_tail(tool, screen);
-            let review_ok = idx + 1 == questions.len()
-                && batch_review_key(tool, screen).as_deref() == Some(key)
-                && batch_review_matches_questions(tool, review_screen, questions)
-                && batch_review_matches_answers(tool, review_screen, questions, &request.answers)
-                && (tool != "opencode" || opencode_question_page_slice(screen).is_some());
-            if !question_ok && !review_ok {
+            let accepts = |candidate: &[String]| {
+                let question_ok =
+                    batch_question_snapshot(tool, candidate, questions, idx).is_some();
+                // 标题、确认编号、逐题答案必须来自**同一活动 Review 切片**。
+                let review_screen = review_active_tail(tool, candidate);
+                let review_ok = idx + 1 == questions.len()
+                    && batch_review_key(tool, candidate).as_deref() == Some(key)
+                    && batch_review_matches_questions(tool, review_screen, questions)
+                    && batch_review_matches_answers(
+                        tool,
+                        review_screen,
+                        questions,
+                        &request.answers,
+                    )
+                    && (tool != "opencode" || opencode_question_page_slice(candidate).is_some());
+                question_ok || review_ok
+            };
+            if !accepts(screen) {
                 return Err("question_mismatch".into());
             }
             if let Some(text) = key.strip_prefix("\0text:") {
@@ -6726,18 +6754,12 @@ pub(crate) fn execute_batch_submit(
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    // 执行器的屏读在独立线程里做，线程局部目标作用域不跨线程；
-                    // 发键前在**本线程**重新起作用域并读一屏，把 tty/启动时间/
-                    // 宿主目标钉住，随后由 RealInjector 复核前台进程组再写。
-                    let _send_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
-                    let _ = (state.screen_probe)(request.session_id.trim(), pid);
-                    let target = crate::inject::macos_console::ScreenReadTarget::current(pid);
                     state.injector.locate_and_send_key_bound_deadline(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
-                        target.as_ref(),
+                        mac_binding.as_ref().and_then(|binding| binding.2.as_ref()),
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
