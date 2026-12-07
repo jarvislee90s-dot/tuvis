@@ -193,7 +193,7 @@ pub(crate) fn run_status_until(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("COMMAND_SPAWN_FAIL: {program}: {e}"))?;
+        .map_err(|e| format!("COMMAND_SPAWN_FAIL: 启动命令失败: {program}: {e}"))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -319,9 +319,9 @@ pub(crate) fn run_status_until(
         std::thread::sleep((deadline - now).min(POLL_INTERVAL));
     }
 
-    let status = status.expect("循环出口保证 status 已取得");
+    let status = status.expect("loop exit requires a child status");
     let stdout = String::from_utf8(stdout_bytes)
-        .map_err(|e| format!("COMMAND_INVALID_UTF8: {program}: {e}"))?;
+        .map_err(|e| format!("COMMAND_INVALID_UTF8: 命令输出不是有效 UTF-8: {program}: {e}"))?;
     Ok(CommandStatus {
         success: status.success(),
         code: status.code(),
@@ -335,13 +335,13 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Result<(), String> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(format!(
-            "fcntl(F_GETFL) 失败: {}",
+            "fcntl(F_GETFL) failed: {}",
             std::io::Error::last_os_error()
         ));
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(format!(
-            "fcntl(F_SETFL) 失败: {}",
+            "fcntl(F_SETFL) failed: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -398,7 +398,10 @@ fn read_available(
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 return Ok(ReadProgress::Drained);
             }
-            return Err(format!("COMMAND_{stream}_READ_FAIL: {program}: {err}"));
+            return Err(match stream {
+                "STDOUT" => format!("COMMAND_STDOUT_READ_FAIL: 读取标准输出失败: {program}: {err}"),
+                _ => format!("COMMAND_STDERR_READ_FAIL: 读取标准错误输出失败: {program}: {err}"),
+            });
         }
     }
 }
@@ -432,14 +435,18 @@ fn terminate_and_note(mut child: Child, slot: ActiveCommand) -> String {
                 let _ = child.wait();
                 drop(slot);
             });
-            notes.push_str("; wait=超出回收窗口，已转后台回收（并发槽保持占用）");
+            notes.push_str(
+                "; wait=reap deadline exceeded, cleanup continues in background (slot retained)",
+            );
         }
         Err(e) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
                 drop(slot);
             });
-            notes.push_str(&format!("; wait={e}，已转后台回收（并发槽保持占用）"));
+            notes.push_str(&format!(
+                "; wait={e}, cleanup continues in background (slot retained)"
+            ));
         }
     }
     notes

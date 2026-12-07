@@ -162,10 +162,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "ALTER TABLE question_wait_marks ADD COLUMN instance_id TEXT",
             [],
         )
-        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FAIL: {e}"))?;
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FAIL: 添加问答实例标识失败: {e}"))?;
     }
     conn.execute("UPDATE question_wait_marks SET instance_id = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))) WHERE instance_id IS NULL OR instance_id = ''", [])
-        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FILL_FAIL: {e}"))?;
+        .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FILL_FAIL: 回填问答实例标识失败: {e}"))?;
     migrate_b1_hint_schema(conn)
         .map_err(|e| format!("MIGRATE_B1_HINT_SCHEMA_FAIL: 迁移 Codex 答题提示表失败: {e}"))?;
 

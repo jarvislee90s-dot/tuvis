@@ -312,7 +312,8 @@ fn read_session_messages_prod(
     limit: usize,
     strict: bool,
 ) -> Result<MessagesPage, String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string())?;
     // env 只在生产薄壳读取（fix round 1 Important 1；读取归口 read_env_homes，
     // 终审 Important 1 起 files.rs 生产薄壳同源复用）
     let (dsh_env, kimi_env) = read_env_homes();
@@ -421,7 +422,7 @@ fn read_jsonl_lines(
 ) -> Result<(Vec<String>, bool), String> {
     if strict {
         crate::monitor::jsonl::read_recent_lines_with_budget_strict(path, max_lines, max_bytes)
-            .map_err(|e| format!("CONTENT_READ_FAILED: {e}"))
+            .map_err(|e| format!("CONTENT_READ_FAILED: 读取内容失败: {e}"))
     } else {
         Ok(crate::monitor::jsonl::read_recent_lines_with_budget(
             path, max_lines, max_bytes,
@@ -1178,7 +1179,8 @@ pub fn read_claude_subagent_messages(
     subagent_id: &str,
     limit: usize,
 ) -> Result<MessagesPage, String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法确定用户主目录".to_string())?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string())?;
     read_claude_subagent_messages_with(&home, session_id, subagent_id, limit)
 }
 
@@ -1252,7 +1254,7 @@ pub(crate) fn begin_confirm_cycle(tool: &str, session_id: &str) -> ConfirmCycleG
     let state = if tool == "codex" {
         let sessions_dir = dirs::home_dir()
             .map(|home| home.join(".codex").join("sessions"))
-            .ok_or_else(|| "无法确定用户主目录".to_string());
+            .ok_or_else(|| "CONTENT_HOME_UNAVAILABLE: 无法确定用户主目录".to_string());
         Some(match sessions_dir {
             Ok(dir) => resolve_codex_pin_in(&dir, session_id),
             Err(e) => Err(e),
