@@ -950,7 +950,6 @@ pub fn parse_mode_from_screen(tool: &str, lines: &[String]) -> Option<MamMode> {
 }
 
 /// 只用各工具已取证的问答屏判据，普通编号正文不得拦截模式切换。
-#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn screen_has_active_question(tool: &str, lines: &[String]) -> bool {
     let after_prompt = lines
         .iter()

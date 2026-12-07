@@ -4592,6 +4592,7 @@ pub async fn session_approve_options(
         };
         #[cfg(target_os = "macos")]
         let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut hit = approve_options_scan(&probe_st, &sid);
         #[cfg(target_os = "macos")]
         {
