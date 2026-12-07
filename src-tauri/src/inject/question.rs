@@ -3887,6 +3887,8 @@ pub(crate) fn review_confirm_lines(lines: &[String]) -> Vec<String> {
 /// - 确认项**多项**命中（`Submit answers` 与别的含该词的编号行并存）→ `Fatal`（不猜）；
 /// - 全都未见 → `NotYet`（可能还没切屏）。
 pub(crate) fn probe_review_screen(lines: &[String]) -> ScreenStep {
+    // 只认当前活动视口尾部：历史滚屏里的旧 Review 标题/确认项不得参与本次判定。
+    let lines = review_active_tail("claude", lines);
     let has_title = lines.iter().any(|l| {
         let low = l.to_lowercase();
         low.contains(review_title_anchor()) || low.contains(review_subtitle_anchor())
@@ -6225,6 +6227,7 @@ fn batch_text_already_written(
 fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
     match tool {
         "claude" if matches!(probe_review_screen(screen), ScreenStep::Ready(_)) => {
+            let screen = review_active_tail("claude", screen);
             let review = screen.iter().rposition(|line| {
                 let text = line.to_lowercase();
                 text.contains(review_title_anchor()) || text.contains(review_subtitle_anchor())
@@ -6624,17 +6627,22 @@ pub(crate) fn execute_batch_submit(
             if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
                 return Err("clear_pending".into());
             }
-            let current = state.store.with(|conn| {
-                crate::database::dao::question_wait::instance_payload_of(
-                    conn,
-                    tool,
-                    request.session_id.trim(),
-                )
-            });
-            if !current.is_some_and(|(id, payload)| {
-                id == instance_id && parse_questions(&payload).is_some_and(|q| q == questions)
-            }) {
-                return Err("anchor_mismatch".into());
+            // Claude 的实例身份落在 question_wait_marks；OpenCode/Kimi 没有该表行，
+            // 其身份来自调用方在会话锁内完成的新鲜扫描（anchor 已比对），执行器
+            // 不得跨来源回退或伪造 DAO 行。
+            if tool == "claude" {
+                let current = state.store.with(|conn| {
+                    crate::database::dao::question_wait::instance_payload_of(
+                        conn,
+                        tool,
+                        request.session_id.trim(),
+                    )
+                });
+                if !current.is_some_and(|(id, payload)| {
+                    id == instance_id && parse_questions(&payload).is_some_and(|q| q == questions)
+                }) {
+                    return Err("anchor_mismatch".into());
+                }
             }
             if std::time::Instant::now() >= deadline {
                 return Err("deadline_exceeded".into());
@@ -6663,6 +6671,11 @@ pub(crate) fn execute_batch_submit(
                 {
                     return Err("editor_not_empty".into());
                 }
+                // macOS 无回车文本通道未交付：即使调用方漏了前置拦，也必须在
+                // 任何文本/按键之前停住（选项 A）。
+                if cfg!(target_os = "macos") {
+                    return Err("terminal_input_required".into());
+                }
                 let text = crate::inject::normalize::normalize_newlines(text);
                 state.injector.locate_and_inject_draft_spec_deadline(
                     pid,
@@ -6678,9 +6691,25 @@ pub(crate) fn execute_batch_submit(
                 {
                     return Err("editor_active".into());
                 }
-                state
-                    .injector
-                    .locate_and_send_key_spec_deadline(pid, key, &spec, Some(deadline))
+                #[cfg(target_os = "macos")]
+                {
+                    state.injector.locate_and_send_key_bound_deadline(
+                        pid,
+                        key,
+                        &spec,
+                        Some(deadline),
+                        crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    state.injector.locate_and_send_key_spec_deadline(
+                        pid,
+                        key,
+                        &spec,
+                        Some(deadline),
+                    )
+                }
             } else {
                 Err("unsupported_batch_key".to_string())
             }

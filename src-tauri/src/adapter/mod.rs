@@ -2632,12 +2632,12 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     // 让旧 anchor 误验通过。清除只清 question_wait 行：审批标记无实例身份竞态，维持
     // 既有语义（spool 只承载问答 Clear 面）。清在 q_marks 镜像加载**之前**，使内存
     // 快照亦不残留旧实例。
-    {
+    let cleared_this_scan = {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        consume_question_clear_spools(&conn, &crate::monitor::hook_listener::default_events_dir());
-    }
+        consume_question_clear_spools(&conn, &crate::monitor::hook_listener::default_events_dir())
+    };
     let now_ts = chrono::Utc::now().timestamp();
     let mut grace = STOP_GRACE.lock().unwrap();
     let mut wait_marks: HashMap<(String, String), i64> =
@@ -2704,14 +2704,22 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
                 }
             }
             HookMarkAction::QuestionEntry => {
-                apply_question_entry_mark(
-                    &tool,
-                    &session.id,
-                    now_ts,
-                    event_payload(hook_events.get(&session.id)),
-                    &mut wait_marks,
-                    &mut q_marks,
-                );
+                // 本轮已消费该会话的 Clear：hook_events 是本轮开始时的缓存快照，
+                // 该快照里的 Mark 可能早于 Clear。若把它重新写回，会生成一个新实例，
+                // 让「旧问卷的锚点」在下一份同内容问卷上复活。跳过本轮缓存 Mark，
+                // 等症状出现后的事件（新扫描）再入账。
+                if cleared_this_scan.contains(&session.id) {
+                    log::debug!("本轮已消费 Clear，忽略同轮缓存 Mark（sid={}）", session.id);
+                } else {
+                    apply_question_entry_mark(
+                        &tool,
+                        &session.id,
+                        now_ts,
+                        event_payload(hook_events.get(&session.id)),
+                        &mut wait_marks,
+                        &mut q_marks,
+                    );
+                }
             }
             HookMarkAction::Clear => {
                 // 清除族对两类标记都生效（硬约束①的清除面：审批/问题等待都随回合
@@ -2807,7 +2815,10 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     }
 }
 
-fn consume_question_clear_spools(conn: &rusqlite::Connection, events_dir: &std::path::Path) {
+fn consume_question_clear_spools(
+    conn: &rusqlite::Connection,
+    events_dir: &std::path::Path,
+) -> std::collections::HashSet<String> {
     use crate::database::dao::question_wait;
     const TOOLS: &[&str] = &[
         "claude",
@@ -2819,6 +2830,7 @@ fn consume_question_clear_spools(conn: &rusqlite::Connection, events_dir: &std::
         "zcode",
         "dsh",
     ];
+    let mut cleared = std::collections::HashSet::new();
     for group in crate::monitor::hooks::read_clear_spool_groups(events_dir) {
         let mut safe = true;
         for tool in TOOLS {
@@ -2829,6 +2841,7 @@ fn consume_question_clear_spools(conn: &rusqlite::Connection, events_dir: &std::
                         safe = false;
                         break;
                     }
+                    cleared.insert(group.session_id.clone());
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -2845,11 +2858,41 @@ fn consume_question_clear_spools(conn: &rusqlite::Connection, events_dir: &std::
             crate::monitor::hooks::delete_clear_spool_files(&group.files);
         }
     }
+    cleared
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本轮消费 Clear 必须报告会话 id：扫描循环据此丢弃**同轮缓存**的旧 Mark。
+    /// （缓存快照里的 Mark 可能早于 Clear；重写会生成新实例，让旧锚点复活。）
+    #[test]
+    fn clear_consumption_reports_session_for_cached_mark_suppression() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "b4-clear-reported";
+        let now = chrono::Utc::now().timestamp();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        crate::database::dao::question_wait::mark(
+            &conn,
+            "claude",
+            sid,
+            now - 1,
+            "等待回答",
+            Some(r#"{"questions":[{"question":"same"}]}"#),
+        );
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
+        let cleared = consume_question_clear_spools(&conn, temp.path());
+        assert!(cleared.contains(sid), "已消费的 Clear 必须上报会话 id");
+        assert!(!crate::database::dao::question_wait::has(
+            &conn, "claude", sid
+        ));
+    }
 
     #[test]
     fn clear_spool_survives_database_read_and_write_errors() {
@@ -2864,20 +2907,20 @@ mod tests {
         crate::database::schema::init(&conn);
         crate::database::dao::question_wait::mark(&conn, "claude", "clear-failure", now, "", None);
         conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
-        consume_question_clear_spools(&conn, temp.path());
+        let _ = consume_question_clear_spools(&conn, temp.path());
         assert!(crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
             "clear-failure"
         ));
         conn.execute_batch("DROP TRIGGER reject_clear; ALTER TABLE question_wait_marks RENAME TO question_wait_hidden;").unwrap();
-        consume_question_clear_spools(&conn, temp.path());
+        let _ = consume_question_clear_spools(&conn, temp.path());
         assert!(crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
             "clear-failure"
         ));
         conn.execute_batch("ALTER TABLE question_wait_hidden RENAME TO question_wait_marks;")
             .unwrap();
-        consume_question_clear_spools(&conn, temp.path());
+        let _ = consume_question_clear_spools(&conn, temp.path());
         assert!(!crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
             "clear-failure"
@@ -2910,7 +2953,7 @@ mod tests {
         conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
 
         // 与扫描顺序一致：先尝试消费 Clear，再处理同一扫描的 Mark。
-        consume_question_clear_spools(&conn, temp.path());
+        let _ = consume_question_clear_spools(&conn, temp.path());
         assert!(crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
             sid
@@ -2928,7 +2971,7 @@ mod tests {
             &mut q_marks,
         );
         conn.execute_batch("DROP TRIGGER reject_clear;").unwrap();
-        consume_question_clear_spools(&conn, temp.path());
+        let _ = consume_question_clear_spools(&conn, temp.path());
 
         let current =
             crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid);

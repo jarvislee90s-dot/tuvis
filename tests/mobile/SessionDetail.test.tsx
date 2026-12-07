@@ -3929,8 +3929,7 @@ describe("F09 会话选项单入口", () => {
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
     routes.sessionMode = kimiDirectView();
     routes.modeSwitch = {
-      status: 409,
-      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+      body: { status: "failed", error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达" },
     };
     const session = makeSession({ agentType: "kimi" });
     const view = render(<SessionDetail session={session} onBack={() => {}} refreshSignal={0} />);
@@ -3946,7 +3945,7 @@ describe("F09 会话选项单入口", () => {
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     expect(await within(sheet).findByTestId("session-options-status")).toHaveTextContent(
-      "终端有待决对话框"
+      "结果未知"
     );
     expect(postCount()).toBe(1);
 
@@ -3968,9 +3967,7 @@ describe("F09 会话选项单入口", () => {
     );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const reopened = await screen.findByTestId("session-options-sheet");
-    expect(within(reopened).getByTestId("session-options-status")).toHaveTextContent(
-      "终端有待决对话框"
-    );
+    expect(within(reopened).getByTestId("session-options-status")).toHaveTextContent("结果未知");
     expect(screen.queryByTestId("session-options-notice")).toBeNull();
     expect(postCount()).toBe(1);
   });
@@ -4010,8 +4007,7 @@ describe("F09 会话选项单入口", () => {
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
     routes.sessionMode = kimiDirectView();
     routes.modeSwitch = {
-      status: 409,
-      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+      body: { status: "failed", error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达" },
     };
     render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
@@ -4022,7 +4018,7 @@ describe("F09 会话选项单入口", () => {
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     expect(await within(sheet).findByTestId("session-options-status")).toHaveTextContent(
-      "终端有待决对话框"
+      "结果未知"
     );
 
     // 之后的核对 GET 全部失败：核对未成功，提示不得被清空
@@ -4038,9 +4034,7 @@ describe("F09 会话选项单入口", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(recheck).toHaveTextContent("重新核对"));
-    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent(
-      "终端有待决对话框"
-    );
+    expect(within(sheet).getByTestId("session-options-status")).toHaveTextContent("结果未知");
     expect(screen.queryByTestId("session-options-notice")).toBeNull();
   });
 
@@ -4049,8 +4043,7 @@ describe("F09 会话选项单入口", () => {
     routes.messages = [msg({ seq: 0, kind: "assistant", content: "好了" })];
     routes.sessionMode = kimiDirectView();
     routes.modeSwitch = {
-      status: 409,
-      body: { error: "blocked_by_dialog", reason: "终端有待决对话框" },
+      body: { status: "failed", error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达" },
     };
     render(<SessionDetail session={makeSession({ agentType: "kimi" })} onBack={() => {}} />);
 
@@ -4061,7 +4054,7 @@ describe("F09 会话选项单入口", () => {
     });
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     expect(await within(sheet).findByTestId("session-options-status")).toHaveTextContent(
-      "终端有待决对话框"
+      "结果未知"
     );
 
     // 核对 GET 返回 200，但载荷 current 仍 null（模式未知）——不是「已核对成功」

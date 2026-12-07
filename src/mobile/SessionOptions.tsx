@@ -2434,15 +2434,9 @@ export function TerminalSessionOptions({
           const zeroWrite = !record.attempted;
           const state = zeroWrite ? "failed" : classifyTerminalModeWriteError(error);
           record.override = state;
-          // 屏读不可用是后端保证的零投递：不进入「可能已写」未决集合（其他明确
-          // 业务拒绝仍保留既有重试/核对入口语义）。
-          if (
-            state === "failed" &&
-            error instanceof ApiError &&
-            error.data?.error === "screen_unavailable"
-          ) {
-            record.write = "failed";
-          }
+          // 明确零投递（业务拒绝 / 屏读不可用 / 会话结束等）不进入「可能已写」
+          // 未决集合；只有未知结果才上核对锁。
+          if (state === "failed") record.write = "failed";
           record.message = zeroWrite
             ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
             : error instanceof SessionOptionApplyTimeoutError

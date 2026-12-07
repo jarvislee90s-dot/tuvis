@@ -983,13 +983,26 @@ impl Injector for RealInjector {
             MacTerminalHost::Tmux { pane_id } => {
                 let mut command = std::process::Command::new("tmux");
                 command.args(tmux_key_args(pane_id, key));
-                let output = crate::window::applescript::command_with_deadline(
-                    &mut command,
-                    deadline,
-                )
-                .map_err(|error| {
-                    format!("INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}")
-                })?;
+                let output =
+                    crate::window::applescript::command_with_deadline(&mut command, deadline)
+                        .map_err(|error| {
+                            // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
+                            // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
+                            let definite_zero = [
+                                "COMMAND_SPAWN_FAIL",
+                                "COMMAND_CONCURRENCY_LIMIT",
+                                "COMMAND_DEADLINE_EXPIRED",
+                            ]
+                            .iter()
+                            .any(|prefix| error.starts_with(prefix));
+                            if definite_zero {
+                                format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
+                            } else {
+                                format!(
+                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
+                        )
+                            }
+                        })?;
                 if output.success {
                     Ok(())
                 } else {

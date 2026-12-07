@@ -14708,15 +14708,21 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(value["status"], "stopped");
-        assert_eq!(value["reasonCode"], "kimi_manual_confirm_required");
-        assert_eq!(fake.recorded().len(), 1);
-        assert_eq!(
-            fake.recorded_keys()
-                .iter()
-                .map(|(_, key)| key.as_str())
-                .collect::<Vec<_>>(),
-            vec!["4"]
-        );
+        if cfg!(target_os = "macos") {
+            // 选项 A：macOS 无回车自由文本未交付 → 首键前停住。
+            assert_eq!(value["reasonCode"], "terminal_input_required");
+            assert!(fake.recorded().is_empty() && fake.recorded_keys().is_empty());
+        } else {
+            assert_eq!(value["reasonCode"], "kimi_manual_confirm_required");
+            assert_eq!(fake.recorded().len(), 1);
+            assert_eq!(
+                fake.recorded_keys()
+                    .iter()
+                    .map(|(_, key)| key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["4"]
+            );
+        }
     }
 
     /// 问答应答（单选 select）：sess_v → 200 key_sent + FakeInjector 收到 (pid=32, "2")

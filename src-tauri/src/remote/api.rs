@@ -6944,6 +6944,8 @@ pub(super) async fn session_question_submit_batch_in(
     let worker_progress = progress.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
+        #[cfg(target_os = "macos")]
+        let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         let rejected = |status, reason: &str| BatchSubmitResponse {
             status,
             completed_count: 0,
@@ -6981,6 +6983,19 @@ pub(super) async fn session_question_submit_batch_in(
         // 客户端提交的锚点必须与锁内现算一致（防过期/换实例后旧锚点重放）。
         if req.questionnaire_anchor.trim() != anchor || req.question_id.trim() != anchor {
             return rejected(BatchSubmitStatus::Rejected, "anchor_mismatch");
+        }
+        // 选项 A：macOS 无回车自由文本未交付；OpenCode 批量自由文本也后置。二者
+        // 必须在任何文本/按键之前停住并明确指向终端。
+        let free_text_requested = req.answers.iter().any(|answer| {
+            answer
+                .free_text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        });
+        if free_text_requested && (cfg!(target_os = "macos") || tool == "opencode") {
+            // 「停住」而非「拒绝整卷」：这是能力面未交付，用户在终端补文本后仍可
+            // 重新提交，故按 stopped 回执并指明原因。
+            return rejected(BatchSubmitStatus::Stopped, "terminal_input_required");
         }
         let response = crate::inject::question::execute_batch_submit(
             &worker,
