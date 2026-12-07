@@ -560,7 +560,7 @@ fn remote_state_with_holder(
         // 身份（`expected_host_id` ↔ `host.hostId`）与工具身份（`agent_type`）。
         // 夹具提供稳定的 hostId，用例请求侧带上匹配的 expected_host_id + agent_type。
         host_source: Box::new(|| json!({ "host": { "name": "t", "hostId": TEST_HOST_ID } })),
-        confirm_source: Box::new(|_, _, _| Err("测试桩：未注入严格确认源".to_string())),
+        confirm_source: Box::new(|_, _, _| Err("test stub: no confirm source".to_string())),
         message_source: Box::new(|_, _, _| Err("test stub: no content".to_string())),
         path_source: Box::new(|_, _, _| (Vec::new(), false)),
         watcher_tx: tokio::sync::broadcast::channel(64).0,
