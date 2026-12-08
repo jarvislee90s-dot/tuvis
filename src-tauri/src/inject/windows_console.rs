@@ -553,7 +553,9 @@ pub(crate) fn classify_gated_write(
     err: Option<u32>,
 ) -> GatedWriteOutcome {
     if let Some(code) = err {
-        if code == ERROR_INSUFFICIENT_BUFFER.0 {
+        // 【复审第二轮 Important 1】windows-rs 的 `e.code().0` 是 HRESULT（0x8007007A），
+        // 必须用与 `is_insufficient_buffer` 同源的 HRESULT 判据，不能比较裸 122。
+        if code == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0).0 as u32 {
             return GatedWriteOutcome::NotWritten;
         }
         return GatedWriteOutcome::MayHaveWritten;
@@ -581,6 +583,19 @@ where
     Ok(write())
 }
 
+/// 【复审第二轮 Important 1】实际写键前的绝对截止判定（纯函数，单测可驱动）。
+pub(crate) fn gated_write_before_deadline(
+    now: Instant,
+    deadline: Instant,
+    write: impl FnOnce() -> GatedWriteOutcome,
+) -> GatedWriteOutcome {
+    if now >= deadline {
+        GatedWriteOutcome::NotWritten
+    } else {
+        write()
+    }
+}
+
 fn read_verify_send_op(
     conout: HANDLE,
     records: &[KeyRecordSpec],
@@ -591,23 +606,28 @@ fn read_verify_send_op(
         || read_window_lines(conout),
         verify,
         || {
-            // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
-            // 打开失败 = 确定未写入（无键可发），不基于旧屏重试。
-            let conin = match unsafe { open_conin() } {
-                Ok(h) => h,
-                Err(_) => return GatedWriteOutcome::NotWritten,
-            };
-            let flat: Vec<FlatKeyRecord> = records.iter().map(FlatKeyRecord::from).collect();
-            let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) } {
-                Ok(n) => (n, None),
-                Err(e) => (0, Some(e.code().0 as u32)),
-            };
-            // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
-            unsafe {
-                let _ = CloseHandle(conin);
-            }
-            let _ = deadline; // 单批无等待；deadline 由外层取锁时把守
-            classify_gated_write(written, flat.len(), err)
+            // 【复审第二轮 Important 1】实际写键前检查**绝对截止**：取锁/读屏/校验
+            // 可能已跨过 deadline，此时必须零写入（不晚于 HTTP 回执）。
+            let write_allowed = gated_write_before_deadline(Instant::now(), deadline, || {
+                // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+                // 打开失败 = 确定未写入（无键可发），不基于旧屏重试。
+                let conin = match unsafe { open_conin() } {
+                    Ok(h) => h,
+                    Err(_) => return GatedWriteOutcome::NotWritten,
+                };
+                let flat: Vec<FlatKeyRecord> = records.iter().map(FlatKeyRecord::from).collect();
+                let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) }
+                {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.code().0 as u32)),
+                };
+                // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+                unsafe {
+                    let _ = CloseHandle(conin);
+                }
+                classify_gated_write(written, flat.len(), err)
+            });
+            write_allowed
         },
     )?;
     match outcome {
@@ -1150,6 +1170,39 @@ mod tests {
         );
         assert_eq!(result.unwrap(), GatedWriteOutcome::NotWritten);
         assert_eq!(writes.get(), 1, "零写不自动重试（仅一次尝试）");
+    }
+
+    /// 【复审第二轮 Important 1】真实 FFI 的 122 是 HRESULT 0x8007007A，
+    /// 必须归为 NotWritten（确定未写），不是裸 122 也不是 MayHaveWritten。
+    #[test]
+    fn classify_gated_write_real_hresult_122_is_not_written() {
+        let hresult = HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0).0 as u32;
+        assert_eq!(hresult, 0x8007_007A, "windows-rs 的真实 HRESULT 形态");
+        assert_eq!(
+            classify_gated_write(0, 2, Some(hresult)),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(ERROR_INSUFFICIENT_BUFFER.0)),
+            GatedWriteOutcome::MayHaveWritten,
+            "裸 122 不是 windows-rs FFI 形态——不得据此放行重试语义"
+        );
+    }
+
+    /// 【复审第二轮 Important 1 / 用户要求】实际写前绝对截止检查：
+    /// 暴露为纯函数判定，deadline 已过 → 零写入（write 闭包永不调用）。
+    #[test]
+    fn deadline_expired_before_write_never_writes() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let now = std::time::Instant::now();
+        let expired = now - std::time::Duration::from_secs(1);
+        let outcome = gated_write_before_deadline(now, expired, || {
+            writes.set(writes.get() + 1);
+            GatedWriteOutcome::Written
+        });
+        assert_eq!(outcome, GatedWriteOutcome::NotWritten);
+        assert_eq!(writes.get(), 0, "超时零写");
     }
 
     /// NotWritten → 重读+重验后第二次写（稳定屏）：恰好两次写，第二次 Written。

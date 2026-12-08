@@ -6313,6 +6313,26 @@ pub(crate) fn dialect_option_view(
             for line in page {
                 let t = line.trim();
                 let lower = t.to_lowercase();
+                // 【复审第二轮 Important 2】Kimi 单选实机是 `[N] label`（N 为编号，
+                // 无勾选框）；多选是无编号 `[ ] label`。两形态分开解析，不能只认复选框。
+                if let Some((digit, label)) = parse_kimi_bracket_row(line) {
+                    let n = digit.parse::<usize>().ok()?;
+                    let label = label.trim().to_string();
+                    let is_payload_option = question
+                        .options
+                        .iter()
+                        .any(|o| o.label.trim().eq_ignore_ascii_case(label.trim()));
+                    if !is_payload_option && label.to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL)
+                    {
+                        own_number = Some(n);
+                        continue;
+                    }
+                    if options.iter().any(|(x, _, _)| *x == n) {
+                        continue;
+                    }
+                    options.push((n, label, None)); // 单选：无勾选框
+                    continue;
+                }
                 let Some(mark) = ["[ ]", "[?]", "[✓]", "[√]", "[x]", "[X]"]
                     .iter()
                     .find(|m| lower.contains(**m))
@@ -6501,6 +6521,175 @@ fn batch_text_already_written(
     batch_question_snapshot(tool, screen, questions, index)
         .and_then(|snapshot| snapshot.free_text)
         .is_some_and(|value| value == crate::inject::normalize::normalize_newlines(text))
+}
+
+/// 【复审第二轮 Critical 1/2/3】统一的发键闸门状态。
+///
+/// 生产 `execute_batch_submit` 与脚本严格路径共用同一状态机：
+/// - `bind(action, target_option, screen)` 在**决定按键那一刻**绑定目标选项
+///   （含真实编号/标签/原勾态/焦点）或 Review 确认（编号 + 逐题答案）；
+/// - `verify(action, candidate)` 在**锁内最终新屏**上先复核题干/活动题页唯一对位，
+///   再复核目标选项与状态；Review 独立重验确认编号与答案；
+/// - 任一项失败记录 `(reason, reason_screen)`（同一最终屏），零发键停住。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchBind {
+    /// 选项切勾/数字直选：已绑定目标选项
+    Option {
+        index: usize,
+        bound: BoundOption,
+        heading: String,
+    },
+    /// 最终 Review：已绑定确认键与逐题答案（锁内同屏重验）
+    Review {
+        index: usize,
+        key: String,
+        heading: String,
+    },
+    /// 导航：只记录活动题页对位所需题干（不套选项闸门）
+    Navigate { index: usize, heading: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BatchGate {
+    pub bind: Option<BatchBind>,
+    /// 写前拒绝的具体原因与触发拒绝的同一帧（供 BatchSubmitResponse 消费）
+    pub reject: Option<(String, Vec<String>)>,
+}
+
+impl BatchGate {
+    /// 活动题页对位：题屏快照必须与绑定 index 唯一对应；Review 用独立判据。
+    /// 锁内对**候选屏**执行，不能拿缓存屏代替（复审 Critical 2）。
+    fn heading_ok(&self, tool: &str, candidate: &[String], questions: &[Question]) -> bool {
+        match &self.bind {
+            Some(BatchBind::Option { index, heading, .. })
+            | Some(BatchBind::Navigate { index, heading }) => {
+                let Some(snap) = batch_question_snapshot(tool, candidate, questions, *index) else {
+                    return false;
+                };
+                *index + 1 == questions.len()
+                    || snap.heading == *heading
+                    || normalize_review_text(&snap.heading) == normalize_review_text(heading)
+            }
+            Some(BatchBind::Review { index, key, .. }) => {
+                *index + 1 == questions.len()
+                    && batch_review_key(tool, candidate).as_deref() == Some(key.as_str())
+            }
+            None => false,
+        }
+    }
+
+    /// 决定动作时绑定目标；`target_option` 仅对选项动作有意义。
+    pub(crate) fn bind_action(
+        &mut self,
+        action: BatchSendAction,
+        tool: &str,
+        screen: &[String],
+        questions: &[Question],
+        index: usize,
+        key: &str,
+        target_option: Option<usize>,
+    ) -> bool {
+        self.reject = None;
+        match action {
+            BatchSendAction::Toggle | BatchSendAction::DigitSelect => {
+                let Some(target) =
+                    target_option.and_then(|t| bind_option(tool, screen, &questions[index], t))
+                else {
+                    self.record("screen_unreadable", screen);
+                    return false;
+                };
+                let Some(snap) = batch_question_snapshot(tool, screen, questions, index) else {
+                    // OpenCode 无页锚时 batch_question_snapshot 可能失败：用方言视图的
+                    // heading 兜底（页锚缺席时视图回落全窗，与既有 helper 同源）。
+                    if tool == "opencode" {
+                        self.bind = Some(BatchBind::Option {
+                            index,
+                            bound: target,
+                            heading: String::new(),
+                        });
+                        return true;
+                    }
+                    self.record("screen_unreadable", screen);
+                    return false;
+                };
+                self.bind = Some(BatchBind::Option {
+                    index,
+                    bound: target,
+                    heading: snap.heading,
+                });
+                true
+            }
+            BatchSendAction::Review => {
+                let head = review_active_tail(tool, screen)
+                    .iter()
+                    .find(|l| l.to_lowercase().contains("review"))
+                    .map(|l| l.clone())
+                    .unwrap_or_default();
+                self.bind = Some(BatchBind::Review {
+                    index,
+                    key: key.to_string(),
+                    heading: head,
+                });
+                true
+            }
+            BatchSendAction::Navigate => {
+                let head = batch_question_snapshot(tool, screen, questions, index)
+                    .map(|s| s.heading)
+                    .unwrap_or_default();
+                self.bind = Some(BatchBind::Navigate {
+                    index,
+                    heading: head,
+                });
+                true
+            }
+        }
+    }
+
+    fn record(&mut self, reason: &str, screen: &[String]) {
+        self.reject = Some((reason.to_string(), screen.to_vec()));
+    }
+
+    /// 锁内最终新屏重验。返回 `Err(具体原因)` 表示零发键；原因帧已存入 `reject`。
+    pub(crate) fn verify(
+        &mut self,
+        action: BatchSendAction,
+        candidate: &[String],
+        tool: &str,
+        questions: &[Question],
+        answers: &[BatchAnswer],
+    ) -> Result<(), String> {
+        self.reject = None;
+        if !self.heading_ok(tool, candidate, questions) {
+            self.record("question_mismatch", candidate);
+            return Err("question_mismatch".into());
+        }
+        match self.bind.clone() {
+            Some(BatchBind::Option { index, bound, .. }) => {
+                batch_action_verify(action, &bound, candidate, tool, &questions[index]).map_err(
+                    |r| {
+                        self.record(r, candidate);
+                        r.to_string()
+                    },
+                )
+            }
+            Some(BatchBind::Review { index, key, .. }) => {
+                // Review 独立动作：确认编号 + 逐题答案在**同一最终屏**重验（不看选项闸门）。
+                let ok = batch_review_ready(tool, candidate, questions, answers, &key)
+                    && index + 1 == questions.len();
+                if ok {
+                    Ok(())
+                } else {
+                    self.record("review_drift", candidate);
+                    Err("review_drift".into())
+                }
+            }
+            Some(BatchBind::Navigate { .. }) => Ok(()),
+            None => {
+                self.record("screen_unreadable", candidate);
+                Err("screen_unreadable".into())
+            }
+        }
+    }
 }
 
 /// 【复审 Critical 3】发键动作分类单点（生产 send 闭包与测试共用）。
@@ -6896,44 +7085,13 @@ pub(crate) fn execute_batch_submit(
         crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let last_screen = std::cell::RefCell::new(None::<Vec<String>>);
     let current_index = std::cell::Cell::new(0usize);
-    // 【复审 Important 3】写前拒绝的具体原因 + 触发拒绝的同一张最终屏，结构化传到
-    // BatchSubmitResponse（不再被 send_failed/toggle_unverified 折叠，也不重读换屏）。
-    let preflight_reject = std::cell::RefCell::new(None::<(String, Vec<String>)>);
-    // 【复审 Critical 1】目标选项在**决定按键那一刻**绑定（编号/标签/原勾态）。
-    // 走位期间只读焦点，不更新 expected_checked；由 `set_index` 在题切换时重建。
-    let bound_target = std::cell::RefCell::new(None::<(usize, BoundOption)>);
-    // 发键语义（Toggle / DigitSelect / Navigate / Review）——仅前两者走选项闸门。
+    // 【复审第二轮】统一发键闸门：决定动作时绑定目标，锁内最终屏重验，
+    // 拒绝原因与触发拒绝的同一帧结构化捕获，接入 BatchSubmitResponse。
+    let gate = std::cell::RefCell::new(BatchGate::default());
     let send_action = std::cell::Cell::new(BatchSendAction::Navigate);
+    // 编排层当前正在处理的目标选项下标（由 set_target 在决定动作时设置）
+    let target_index = std::cell::Cell::new(None::<usize>);
 
-    let reject = |reason: &str, screen: &[String]| -> String {
-        *preflight_reject.borrow_mut() = Some((reason.to_string(), screen.to_vec()));
-        format!("INJECT_SCREEN_ABORT: 发键前最终新屏与绑定目标不符（{reason}）——已中止，未发任何键；请在终端核对焦点与勾选态")
-    };
-
-    // 绑定目标选项：仅在「决定按键」那一刻调用一次（走位期间不重绑）。
-    let bind = |target_option: usize, s: &[String]| {
-        let question = &questions[current_index.get()];
-        *bound_target.borrow_mut() =
-            bind_option(tool, s, question, target_option).map(|b| (current_index.get(), b));
-    };
-
-    // 发键前按动作语义重验同一最终新屏；返回 Err 文案带具体漂移项。
-    let verify_target = |action: BatchSendAction, candidate: &[String]| -> Result<(), String> {
-        if action == BatchSendAction::Navigate || action == BatchSendAction::Review {
-            return Ok(()); // 导航走阶段机判据；Review 走同屏确认编号 + 逐题答案判据
-        }
-        let Some((bound_idx, expected)) = bound_target.borrow().clone() else {
-            return Err(reject("screen_unreadable", candidate));
-        };
-        if bound_idx != current_index.get() {
-            return Err(reject("screen_drift", candidate));
-        }
-        let question = &questions[bound_idx];
-        match batch_action_verify(action, &expected, candidate, tool, question) {
-            Ok(()) => Ok(()),
-            Err(drift) => Err(reject(drift, candidate)),
-        }
-    };
     let mut terminal = crate::inject::mode::Closures {
         read: || {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -7034,22 +7192,36 @@ pub(crate) fn execute_batch_submit(
             #[cfg(not(target_os = "macos"))]
             let screen: &[String] = cached_screen;
             let idx = current_index.get();
-            // 【复审 Critical 3】按动作语义分流：Review 用自己的同屏确认编号 +
-            // 逐题答案判据，题屏排除规则不得挡住合法最终提交；导航键也不套题屏闸门。
+            // 【复审 Critical 3】按动作语义分流；Review 独立动作，导航不套闸门。
             let is_review_key = idx + 1 == questions.len()
                 && batch_review_key(tool, screen).as_deref() == Some(key);
             let action = batch_send_action(is_review_key, key);
             send_action.set(action);
-            let question_ok = batch_question_snapshot(tool, screen, questions, idx).is_some();
-            let review_ok =
-                is_review_key && batch_review_ready(tool, screen, questions, &request.answers, key);
-            if action == BatchSendAction::Toggle || action == BatchSendAction::DigitSelect {
-                if !question_ok && !review_ok {
-                    return Err(reject("screen_unreadable", screen));
-                }
-            } else if !question_ok && !review_ok {
-                // 导航/文本键：保留既有题屏/Review 二选一接受面（不重验选项身份）。
-                return Err("question_mismatch".into());
+            // 【复审第二轮 Critical 1】决定动作时由阶段机绑定目标：
+            // target_option 来自编排层 current_index 对应的待选项（下方 set_target）。
+            let target = target_index.get();
+            if !gate.borrow_mut().bind_action(
+                action,
+                tool,
+                screen,
+                questions,
+                idx,
+                key,
+                if action == BatchSendAction::Toggle || action == BatchSendAction::DigitSelect {
+                    target
+                } else {
+                    None
+                },
+            ) {
+                let reason = gate
+                    .borrow()
+                    .reject
+                    .as_ref()
+                    .map(|r| r.0.clone())
+                    .unwrap_or_else(|| "screen_unreadable".into());
+                return Err(format!(
+                    "INJECT_SCREEN_ABORT: 绑定失败（{reason}）——未发任何键"
+                ));
             }
             if let Some(text) = key.strip_prefix("\0text:") {
                 if !batch_editor_open(tool, screen) {
@@ -7088,12 +7260,18 @@ pub(crate) fn execute_batch_submit(
                     action == BatchSendAction::Toggle || action == BatchSendAction::DigitSelect;
                 #[cfg(target_os = "macos")]
                 {
-                    if gated {
+                    if gated || action == BatchSendAction::Review {
                         let final_screen = mac_binding
                             .as_ref()
                             .and_then(|binding| binding.1.as_deref())
                             .unwrap_or(cached_screen);
-                        verify_target(action, final_screen)?;
+                        gate.borrow_mut().verify(
+                            action,
+                            final_screen,
+                            tool,
+                            questions,
+                            &request.answers,
+                        )?;
                     }
                     state.injector.locate_and_send_key_bound_deadline(
                         pid,
@@ -7105,14 +7283,23 @@ pub(crate) fn execute_batch_submit(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if gated {
-                        // 单锁单附加原语内读→验→发；验不过零键 + 明确漂移原因。
+                    if gated || action == BatchSendAction::Review {
+                        // Review 也走单锁原语（复审 Critical 3）：锁内最终屏重验确认编号
+                        // 与逐题答案，不降级为选项键/普通导航。
                         state.injector.locate_and_send_key_verified_read(
                             pid,
                             key,
                             &spec,
                             Some(deadline),
-                            &|candidate| verify_target(action, candidate),
+                            &|candidate| {
+                                gate.borrow_mut().verify(
+                                    action,
+                                    candidate,
+                                    tool,
+                                    questions,
+                                    &request.answers,
+                                )
+                            },
                         )
                     } else {
                         state.injector.locate_and_send_key_spec_deadline(
@@ -7152,9 +7339,11 @@ pub(crate) fn execute_batch_submit(
         },
         Some(events_dir),
         state.injector.supports_draft_injection(),
-        false, // 生产闸门在 Injector 单锁原语内（verify_target），不在此处二次读屏
-        |target_option, s| bind(target_option, s),
-        |reason, s| reject(reason, s),
+        true, // 【复审第二轮 Critical 1】严格路径：阶段机决定动作时绑定目标
+        |target| {
+            target_index.set(target);
+        },
+        Some(&gate),
     )
 }
 
@@ -7178,9 +7367,38 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         None,
         true,
         false,
-        |_, _| {},
-        |reason, _| format!("screen_drift:{reason}"),
+        |_| {},
+        None,
     )
+}
+
+/// 【复审第二轮 Important 4】**生产严格路径等价**的脚本入口：与
+/// `execute_batch_submit` 一样传 `strict_screen=true, final_screen_gate=true`，
+/// 并共享同一个 `BatchGate`（绑定/拒绝原因/触发屏），只是终端 IO 脚本化。
+#[cfg(test)]
+pub(crate) fn execute_batch_submit_production_strict<T: MenuTerminal>(
+    tool: &str,
+    request: &BatchSubmitRequest,
+    anchor: &str,
+    questions: &[Question],
+    terminal: &mut T,
+) -> (BatchSubmitResponse, std::cell::RefCell<BatchGate>) {
+    let gate = std::cell::RefCell::new(BatchGate::default());
+    let response = execute_batch_submit_inner(
+        tool,
+        request,
+        anchor,
+        questions,
+        terminal,
+        true,
+        |_| {},
+        None,
+        true,
+        true,
+        |_| {},
+        Some(&gate),
+    );
+    (response, gate)
 }
 
 /// 【复审】带**发键前最终新屏闸门 + 生产同源绑定**的脚本测试入口。
@@ -7210,8 +7428,8 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
         None,
         true,
         true,
-        |_, _| {},
-        |reason, _| format!("screen_drift:{reason}"),
+        |_| {},
+        None,
     )
 }
 
@@ -7227,8 +7445,8 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     events_dir: Option<&std::path::Path>,
     draft_supported: bool,
     final_screen_gate: bool,
-    mut bind: impl FnMut(usize, &[String]),
-    mut reject: impl FnMut(&str, &[String]) -> String,
+    mut set_target: impl FnMut(Option<usize>),
+    gate: Option<&std::cell::RefCell<BatchGate>>,
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -7348,17 +7566,30 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     // 就把该屏的目标前置条件绑定起来；发键前重读一屏逐项重验，漂移即零发键停住。
     // 生产执行器（execute_batch_submit）用同一内核在 Injector 的单锁读→验→发里
     // 完成，此处给脚本化终端测试入口同一判据（不依赖平台）。
-    // 【复审 Critical 1】发键动作绑定的目标（在决定按键那一刻由调用方 `bind`）。
-    let bound: std::cell::RefCell<Option<(usize, BoundOption)>> = std::cell::RefCell::new(None);
+    // 【复审第二轮】生产与脚本严格路径共用 BatchGate：决定动作时绑定目标，
+    // 锁内最终屏重验；拒绝原因与同一帧由 gate.reject 带到 BatchSubmitResponse。
+    let local_gate = std::cell::RefCell::new(BatchGate::default());
+    macro_rules! gate_ref {
+        () => {
+            gate.unwrap_or(&local_gate)
+        };
+    }
     macro_rules! gated_send {
         ($key:expr, $idx:expr, $action:expr, $target:expr) => {{
-            if final_screen_gate && ($action == BatchSendAction::Toggle
-                || $action == BatchSendAction::DigitSelect) {
-                if $action == BatchSendAction::Toggle {
-                    // 决定按键那一刻绑定真实目标编号/标签/原勾态（走位期间不重绑）。
-                    bind($target, &screen);
-                    let build = bind_option(tool, &screen, &questions[$idx], $target);
-                    *bound.borrow_mut() = build.map(|b| ($idx, b));
+            if final_screen_gate {
+                set_target(Some($target));
+                let bind_ok = {
+                    let mut g = gate_ref!().borrow_mut();
+                    g.bind_action($action, tool, &screen, questions, $idx, $key, Some($target))
+                };
+                if !bind_ok {
+                    let (reason, snap) = gate_ref!()
+                        .borrow()
+                        .reject
+                        .clone()
+                        .unwrap_or_else(|| ("screen_unreadable".into(), screen.clone()));
+                    result.screen = batch_snapshot_value(tool, &snap, questions);
+                    stop!(BatchSubmitStatus::Stopped, Some($idx), reason.as_str());
                 }
                 terminal.settle();
                 let final_screen = match terminal.read() {
@@ -7368,15 +7599,17 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unavailable");
                     }
                 };
-                let Some((bound_idx, expected)) = bound.borrow().clone() else {
-                    result.screen = batch_snapshot_value(tool, &final_screen, questions);
-                    stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unreadable");
+                let verify_result = {
+                    let mut g = gate_ref!().borrow_mut();
+                    g.verify($action, &final_screen, tool, questions, &request.answers)
                 };
-                if let Err(drift) = batch_action_verify(
-                    $action, &expected, &final_screen, tool, &questions[bound_idx],
-                ) {
-                    result.screen = batch_snapshot_value(tool, &final_screen, questions);
-                    let reason = reject(drift, &final_screen);
+                if let Err(drift) = verify_result {
+                    let (reason, snap) = gate_ref!()
+                        .borrow()
+                        .reject
+                        .clone()
+                        .unwrap_or_else(|| (drift, final_screen.clone()));
+                    result.screen = batch_snapshot_value(tool, &snap, questions);
                     stop!(BatchSubmitStatus::Stopped, Some($idx), reason.as_str());
                 }
                 screen = final_screen;
@@ -7402,6 +7635,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 } else {
                     "send_failed"
                 };
+                // 【复审第二轮 Important 3】写前拒绝（INJECT_SCREEN_ABORT:）的原因
+                // 与触发拒绝的同一帧直接进响应，不折叠成 send_failed、不重读换屏。
+                if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
+                    result.screen = batch_snapshot_value(tool, &snap, questions);
+                    stop!(BatchSubmitStatus::Stopped, Some($idx), preflight.as_str());
+                }
                 let latest = terminal.read();
                 result.screen = if error == "anchor_mismatch" {
                     None
@@ -7463,6 +7702,29 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     continue;
                 }
                 if tool == "claude" {
+                    // 【复审第二轮 Critical 1】Claude 走位前绑定真实目标（编号/标签/原勾态）。
+                    set_target(Some(selected));
+                    let bind_ok = !final_screen_gate || {
+                        let mut g = gate_ref!().borrow_mut();
+                        g.bind_action(
+                            BatchSendAction::Toggle,
+                            tool,
+                            &screen,
+                            questions,
+                            idx,
+                            "space",
+                            Some(selected),
+                        )
+                    };
+                    if !bind_ok {
+                        let (reason, snap) = gate_ref!()
+                            .borrow()
+                            .reject
+                            .clone()
+                            .unwrap_or_else(|| ("screen_unreadable".into(), screen.clone()));
+                        result.screen = batch_snapshot_value(tool, &snap, questions);
+                        stop!(BatchSubmitStatus::Stopped, Some(idx), reason.as_str());
+                    }
                     let initial = screen.clone();
                     let (outcome, toggles) = {
                         let mut guarded = SingleToggleTerminal {
@@ -7479,6 +7741,10 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         (outcome, guarded.toggles)
                     };
                     if toggles != 1 {
+                        if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
+                            result.screen = batch_snapshot_value(tool, &snap, questions);
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), preflight.as_str());
+                        }
                         result.screen = terminal
                             .read()
                             .and_then(|s| batch_snapshot_value(tool, &s, questions));
@@ -7532,6 +7798,29 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             "option_identity_unverified"
                         );
                     };
+                    // 【复审第二轮 Critical 2】同锁最终新屏先做题干/活动题页对位：
+                    // 由 BatchGate.verify 统一验证（含 heading），拒绝原因与触发屏进回执。
+                    if final_screen_gate {
+                        let vr = {
+                            let mut g = gate_ref!().borrow_mut();
+                            g.verify(
+                                BatchSendAction::Toggle,
+                                &next,
+                                tool,
+                                questions,
+                                &request.answers,
+                            )
+                        };
+                        if let Err(drift) = vr {
+                            let (reason, snap) = gate_ref!()
+                                .borrow()
+                                .reject
+                                .clone()
+                                .unwrap_or_else(|| (drift, next.clone()));
+                            result.screen = batch_snapshot_value(tool, &snap, questions);
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), reason.as_str());
+                        }
+                    }
                     if !matches_question(&next, question)
                         || after
                             .iter()
@@ -8033,6 +8322,58 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             "question_mismatch"
         );
     }
+    // 【复审第二轮 Critical 3】最终 Review 确认键：在同一最终屏上重验确认编号
+    // 与逐题答案（经 BatchGate），漂移即零发键并回传触发帧，不降级为普通导航键。
+    if final_screen_gate {
+        set_target(None);
+        let last = questions.len() - 1;
+        if !gate_ref!().borrow_mut().bind_action(
+            BatchSendAction::Review,
+            tool,
+            &screen,
+            questions,
+            last,
+            &confirm_key,
+            None,
+        ) {
+            let (reason, snap) = gate_ref!()
+                .borrow()
+                .reject
+                .clone()
+                .unwrap_or_else(|| ("screen_unreadable".into(), screen.clone()));
+            result.screen = batch_snapshot_value(tool, &snap, questions);
+            stop!(BatchSubmitStatus::Stopped, Some(last), reason.as_str());
+        }
+        terminal.settle();
+        let final_screen = match terminal.read() {
+            Some(s) => s,
+            None => {
+                result.screen = None;
+                stop!(BatchSubmitStatus::Stopped, Some(last), "screen_unavailable");
+            }
+        };
+        let vr = {
+            let mut g = gate_ref!().borrow_mut();
+            g.verify(
+                BatchSendAction::Review,
+                &final_screen,
+                tool,
+                questions,
+                &request.answers,
+            )
+        };
+        if let Err(drift) = vr {
+            let (reason, snap) = gate_ref!()
+                .borrow()
+                .reject
+                .clone()
+                .unwrap_or_else(|| (drift, final_screen.clone()));
+            result.screen = batch_snapshot_value(tool, &snap, questions);
+            stop!(BatchSubmitStatus::Stopped, Some(last), reason.as_str());
+        }
+        screen = final_screen;
+        result.screen = batch_snapshot_value(tool, &screen, questions);
+    }
     let previous_receipts = batch_receipt_count(tool, &screen);
     send!(&confirm_key, questions.len() - 1);
     let mut submitted = false;
@@ -8275,6 +8616,66 @@ mod tests {
         (response, sent)
     }
 
+    /// 生产严格路径（strict=true + gate=true）的脚本夹具（共享 BatchGate 状态）。
+    fn batch_run_production_strict(
+        tool: &str,
+        request: BatchSubmitRequest,
+        frames: Vec<Option<Vec<String>>>,
+    ) -> (BatchSubmitResponse, Vec<String>) {
+        use std::cell::Cell;
+        let index = Cell::new(0usize);
+        let mut sent = Vec::new();
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            },
+            settle: || {},
+        };
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let (response, _) =
+            execute_batch_submit_production_strict(tool, &request, "q1", &questions, &mut terminal);
+        (response, sent)
+    }
+
+    /// 与生产 gate 同源、但走 `gated_send!`（发键前重读最终屏）的脚本夹具：
+    /// 专门用于验证「发键前最终屏漂移 → 零写」。
+    fn batch_run_production_strict_gated(
+        tool: &str,
+        request: BatchSubmitRequest,
+        frames: Vec<Option<Vec<String>>>,
+    ) -> (BatchSubmitResponse, Vec<String>) {
+        use std::cell::Cell;
+        let index = Cell::new(0usize);
+        let mut sent = Vec::new();
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            },
+            settle: || {},
+        };
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let response = execute_batch_submit_with_final_screen_gate(
+            tool,
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+        );
+        (response, sent)
+    }
+
     /// 生产严格路径（strict_screen=true）的脚本夹具：合法 Review 提交用例。
     fn batch_run_strict(
         tool: &str,
@@ -8297,13 +8698,8 @@ mod tests {
             settle: || {},
         };
         let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
-        let response = execute_batch_submit_with_scripted_screen(
-            tool,
-            &request,
-            "q1",
-            &questions,
-            &mut terminal,
-        );
+        let (response, _) =
+            execute_batch_submit_production_strict(tool, &request, "q1", &questions, &mut terminal);
         (response, sent)
     }
 
@@ -8642,7 +9038,14 @@ mod tests {
             &["  1. [x] Alpha", "  2. [ ] Beta", "❯ Next"],
         );
         let next = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
-        let review = lines(&["Review your answers", "1. Submit answers"]);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
         let receipt = lines(&[answered_receipt_anchor()]);
         let (res, keys) = batch_run(
             "claude",
@@ -8747,7 +9150,14 @@ mod tests {
             ],
         );
         let second = batch_frame("Second question?", &["❯ 1. Gamma", "  2. Delta"]);
-        let review = lines(&["Review your answers", "1. Submit answers"]);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
         let receipt = lines(&[answered_receipt_anchor()]);
         let (res, keys) = batch_run(
             "claude",
@@ -8830,7 +9240,7 @@ mod tests {
         assert_eq!(res.stopped_at_index, Some(0));
         assert_eq!(
             res.reason_code.as_deref(),
-            Some("screen_drift:focus_drift"),
+            Some("focus_drift"),
             "停止原因须明确指出焦点漂移: {:?}",
             res.reason_code
         );
@@ -8873,7 +9283,7 @@ mod tests {
         assert_eq!(res.stopped_at_index, Some(0));
         assert_eq!(
             res.reason_code.as_deref(),
-            Some("screen_drift:option_identity_drift"),
+            Some("option_identity_drift"),
             "停止原因须明确指出勾选态漂移: {:?}",
             res.reason_code
         );
@@ -8953,6 +9363,235 @@ mod tests {
         assert_eq!(v.own_number, Some(5));
     }
 
+    /// 【复审第二轮 Critical 1】生产严格路径稳定屏：空格/数字键必须恰好写一次，
+    /// 绑定在阶段机决定动作时完成，不因 `final_screen_gate` 之外的配置被跳过。
+    #[test]
+    fn production_strict_stable_screen_sends_once() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let page = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let checked = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [x] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let (res, keys) = batch_run_production_strict(
+            "claude",
+            batch_request("q1", answers),
+            vec![
+                Some(page.clone()),
+                Some(page.clone()),
+                Some(checked.clone()),
+                Some(page),
+                Some(checked),
+            ],
+        );
+        assert_eq!(
+            keys.iter().filter(|k| k.as_str() == "space").count(),
+            1,
+            "稳定屏恰好一次: {keys:?}"
+        );
+        assert_ne!(res.status, BatchSubmitStatus::Rejected);
+    }
+
+    /// 【复审第二轮 Critical 2】锁内最终屏题干/活动题页唯一对位：
+    /// 选项/勾态/焦点相同但题干不同 → 零写 + question_mismatch。
+    #[test]
+    fn production_strict_question_heading_drift_zero_write() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let ok = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        // 同选项、同勾态、同焦点，但题干变成另一道题
+        let wrong = lines(&[
+            " ☐ Second question  ✔Submit  →",
+            "Second question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        // 确定性脚本：首屏用于题身份对位；第二屏（wrong）是发键前最终读屏，
+        // 因此 gate.verify 在 space 之前就拒绝（Zero 写）。
+        let (res, keys) = batch_run_production_strict_gated(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(ok.clone()), Some(wrong.clone())],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("question_mismatch"),
+            "{:?}",
+            res.reason_code
+        );
+        assert!(!keys.iter().any(|k| k == "space"), "零写: {keys:?}");
+    }
+
+    /// 【复审第二轮 Critical 3】Review 同锁重验：缓存屏是 Review、最终屏回到题页
+    /// 时确认键必须零发（不降级为题页数字键）。
+    #[test]
+    fn production_strict_review_drift_zero_write() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let q1 = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let q2 = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let review = lines(&[
+            "Review your answers",
+            "● First question?",
+            "→ Alpha",
+            "● Second question?",
+            "→ Gamma",
+            "1. Submit answers",
+        ]);
+        // q2 作答后用户从 Review 退回题页（最终屏 = 题页）
+        let back_to_question = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let (res, keys) = batch_run_production_strict(
+            "claude",
+            batch_request("q1", answers),
+            vec![
+                Some(q1.clone()),
+                Some(q1),
+                Some(q2.clone()),
+                Some(q2),
+                Some(review.clone()),
+                Some(review),
+                Some(back_to_question),
+            ],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert!(
+            !keys.iter().any(|k| k == "1"),
+            "Review 漂移不得发数字确认键: {keys:?}"
+        );
+    }
+
+    /// 【复审第二轮 Critical 3】Review 同锁重验的**答案**维度：确认编号与标题
+    /// 都仍在，但逐题答案在最终屏被改成另一项 → 必须零发键（不靠 heading 兜底）。
+    #[test]
+    fn batch_gate_review_answer_drift_detected() {
+        let answers = vec![BatchAnswer {
+            question_index: 0,
+            selected_index: Some(0),
+            selected_indices: vec![],
+            free_text: None,
+        }];
+        let questions = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
+        let review_ok = lines(&[
+            "Review your answers",
+            "● Pick?",
+            "→ Alpha",
+            "1. Submit answers",
+        ]);
+        let review_drift = lines(&[
+            "Review your answers",
+            "● Pick?",
+            "→ Beta",
+            "1. Submit answers",
+        ]);
+        let mut gate = BatchGate::default();
+        assert!(gate.bind_action(
+            BatchSendAction::Review,
+            "claude",
+            &review_ok,
+            &questions,
+            0,
+            "1",
+            None
+        ));
+        assert!(gate
+            .verify(
+                BatchSendAction::Review,
+                &review_ok,
+                "claude",
+                &questions,
+                &answers
+            )
+            .is_ok());
+        let err = gate
+            .verify(
+                BatchSendAction::Review,
+                &review_drift,
+                "claude",
+                &questions,
+                &answers,
+            )
+            .unwrap_err();
+        assert_eq!(err, "review_drift");
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.0.as_str()),
+            Some("review_drift")
+        );
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.1.clone()),
+            Some(review_drift),
+            "拒绝帧=触发屏"
+        );
+    }
+
+    /// 【复审第二轮 Important 2】真实夹具：Kimi 单选 `[N] label` 可绑定，
+    /// 切题后索引重建绑定（下一题数字键可发）。
+    #[test]
+    fn kimi_single_select_real_fixture_binds() {
+        let lines: Vec<String> =
+            include_str!("../../../tests/fixtures/e-stage2/kimi-211-question-single.txt")
+                .lines()
+                .map(str::to_string)
+                .collect();
+        let q = parse_questions(r#"{"questions":[{"question":"What did you mean by \"plan off\"?","multiSelect":false,"options":[{"label":"Exit plan mode"},{"label":"Start a task first"},{"label":"Nothing / accidental"},{"label":"Other"}]}]}"#).unwrap();
+        let page = batch_kimi_page(&lines).unwrap();
+        let v = dialect_option_view("kimi", page, &q[0]).expect("Kimi 单选视图");
+        assert_eq!(v.options.len(), 4);
+        assert_eq!(v.options[0].0, 1, "单选编号来自 [N] label");
+        assert_eq!(v.options[0].2, None, "单选无勾选框");
+        let bound = bind_option("kimi", page, &q[0], 0).unwrap();
+        assert_eq!(bound.number, 1);
+        assert_eq!(bound.focused_number, Some(1), "→ [1] 高亮可读");
+    }
+
     /// 【复审 Critical 3】动作分类单点：Review 数字键 → Review（不套题屏闸门）；
     /// space → Toggle；普通数字 → DigitSelect；导航键 → Navigate。
     #[test]
@@ -8977,8 +9616,22 @@ mod tests {
             {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
             {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
         ]);
-        let first = batch_frame("First question?", &["❯ 1. Alpha"]);
-        let second = batch_frame("Second question?", &["❯ 1. Gamma"]);
+        let first = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let second = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
         let review = lines(&[
             " Review your answers",
             " ● First question?",
@@ -8991,7 +9644,15 @@ mod tests {
         let (res, keys) = batch_run_strict(
             "claude",
             batch_request("q1", answers),
-            vec![Some(first), Some(second), Some(review), Some(receipt)],
+            vec![
+                Some(first.clone()),
+                Some(first),
+                Some(second.clone()),
+                Some(second),
+                Some(review.clone()),
+                Some(review),
+                Some(receipt),
+            ],
         );
         assert_eq!(
             res.status,

@@ -2183,6 +2183,8 @@
     "focusToolWindowMissing": "No focusable window found for this tool",
     "injectDeliveryFail": "A key delivery step failed — see logs for the step name",
     "injectScreenAbort": "Screen shape unreadable — aborted without sending keys; please verify the terminal",
+    "injectZeroWrite": "No keys were written — re-read the screen and retry (no blind re-send)",
+    "injectPartialWrite": "Write outcome unknown — some keys may have been sent; stopped, please verify",
     "qIndexOutOfRange": "Option index out of range",
     "qSubmitMultiOnly": "submit is for multi-select questions only",
     "qStageMachineRequired": "This action must go through the stage machine (internal guard)",
