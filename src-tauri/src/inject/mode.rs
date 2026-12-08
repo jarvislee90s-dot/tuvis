@@ -918,7 +918,7 @@ pub fn codex_plan_busy(tool: &str, group: ModeGroupId, target: MamMode, is_runni
 /// | 工具 | 判据 | 实录 |
 /// |---|---|---|
 /// | claude | `accept edits on`→AcceptEdits；`plan mode on`→Plan；`auto mode on`→Bypass；`manual mode on`→Default | `⏵⏵ accept edits on (shift+tab to cycle) · ← for agents` / `⏸ plan mode on …` / `⏵⏵ auto mode on …` / `⏸ manual mode on · ? for shortuts ·←for agents` |
-/// | opencode | 独立词 `build`→Default；独立词 `plan`→Plan | `Build   DeepSeek V4.1 Flash Ollama Cloud ·high` / `Plan   …   high` |
+/// | opencode | 末行槽位 `Build`/`Plan` + 模型段 + `·effort`/`  effort` 后缀，**且**该行须紧邻输入区边界或为屏幕唯一非空行（Important 6 防正文截断行误判） | `Build   DeepSeek V4.1 Flash Ollama Cloud ·high` / `Plan   …   high` |
 /// | kimi | 底栏（最后一条含 `thinking:` 的行）首词 `plan`→Plan；**认出底栏但无前缀→Default** | `plan  GLM-5.3-Flash thinking: high  C:\…\proj-kimi` / 默认态 `GLM-5.3-Flash thinking: high  C:\…` |
 /// | codex | 行含独立短语 `plan mode`→Plan；行含 ` · `（状态栏分隔符）且无 `plan mode`→**Default（缺席推断）** | `glm-5.3-flash medium · ~\…\proj-codex  Plan mode (shift+tab to cycle)` / 默认档 `glm-5.3-flash medium · ~\…\proj-codex` |
 ///
@@ -1017,10 +1017,32 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
     }
 }
 
+/// 输入区/底栏边界行判据（`>` / `❯` 输入提示、`╰─…─╯` 圆角框底边、`─`≥4 纯分隔线）。
+///
+/// 供 opencode 底栏（Important 6 的同帧边界）与 kimi 底栏共用——两家的底部
+/// chrome 形态同源，判据保持一份，避免漂移。
+fn input_area_boundary_line(text: &str) -> bool {
+    matches!(text, ">" | "❯")
+        || (text.starts_with('╰') && text.ends_with('╯') && text.contains('─'))
+        || (text.chars().filter(|c| *c == '─').count() >= 4
+            && text.chars().all(|c| matches!(c, '─' | ' ')))
+}
+
 /// opencode 底栏（自底向上；`Build`=Default 是裁6 的术语来源，`Plan`=Plan）
+///
+/// **Important 6（2026-12-08 review）**：只校验「槽位 + 模型 + effort 后缀」的
+/// 形状不够——流式正文把底栏挤出屏幕/尚未重绘时，末条非空行是**被截断的对话
+/// 正文**（如表格行/摘要行），它也可能恰好凑出底栏形状，从而被误读成当前档位。
+/// 故形状之外再要求该行落在**同帧活动输入区/底栏带**：
+/// - 其上方小窗内最近一条非空行是输入区边界（`>` / `❯` / `╰─…─╯` / 分隔线）；
+///   或
+/// - 该行是**屏幕唯一非空行**（真机 5/5 校准的「只截到底栏」形态，见
+///   `parse_opencode_real_footers`，R10 裁定不得退化为「必须有独立 `>` 行」）。
+///
+/// 正文流截断行（上方是成段正文、无边界相邻）→ `None`（未知，不猜）。
 fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
-    let line = lines.iter().rev().find(|line| !line.trim().is_empty())?;
-    let line = line.trim();
+    let index = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    let line = lines[index].trim();
     let (slot, model) = line.split_once("  ")?;
     let model = model.trim();
     let has_footer_marker = model
@@ -1036,10 +1058,35 @@ fn parse_opencode_footer(lines: &[String]) -> Option<MamMode> {
     if !has_footer_marker {
         return None;
     }
-    match slot.to_ascii_lowercase().as_str() {
-        "plan" => Some(MamMode::Plan),
-        "build" | "default" => Some(MamMode::Default),
-        _ => None,
+    let mode = match slot.to_ascii_lowercase().as_str() {
+        "plan" => MamMode::Plan,
+        "build" | "default" => MamMode::Default,
+        _ => return None,
+    };
+    if !opencode_footer_in_input_area(lines, index) {
+        return None;
+    }
+    Some(mode)
+}
+
+/// opencode 档位行是否落在同帧底部活动区（Important 6 的边界判据）。
+///
+/// 只看**上方最近的少量原始行**（同帧窗口）：窗内最近一条非空行必须是输入区
+/// 边界；窗口及以上全部为空 = 该行是屏幕唯一非空行（校准豁免，R10）。窗口外
+/// 的旧行不属于当前底部 chrome，不参与判定。
+fn opencode_footer_in_input_area(lines: &[String], index: usize) -> bool {
+    const WINDOW: usize = 4;
+    let window_start = index.saturating_sub(WINDOW);
+    match lines[window_start..index]
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+    {
+        Some(line) => input_area_boundary_line(line.trim()),
+        // 窗口内全空：仅当整屏上方也没有非空行（唯一非空行形态）才认。
+        None => lines[..window_start]
+            .iter()
+            .all(|line| line.trim().is_empty()),
     }
 }
 
@@ -1064,10 +1111,7 @@ fn kimi_footer_line(lines: &[String]) -> Option<&String> {
         .take(3)
         .any(|line| {
             let text = line.trim();
-            matches!(text, ">" | "❯")
-                || (text.starts_with('╰') && text.ends_with('╯') && text.contains('─'))
-                || (text.chars().filter(|c| *c == '─').count() >= 4
-                    && text.chars().all(|c| matches!(c, '─' | ' ')))
+            input_area_boundary_line(text)
         });
     let has_thinking = footer.split_whitespace().any(|word| {
         word.eq_ignore_ascii_case("thinking") || word.to_ascii_lowercase().starts_with("thinking:")
@@ -4736,6 +4780,59 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// **Important 6 反例（2026-12-08 review）**：流式输出把底栏挤出屏幕时，末条
+    /// 非空行是**被截断的对话正文**——它恰好凑出「前导双空格槽位 + 模型段 +
+    /// effort 后缀」的底栏形状（如表格行/摘要行），但上方只有成段正文，没有活动
+    /// 输入区边界。旧实现会把它读成当前档位；收紧后必须返回 None（未知）。
+    #[test]
+    fn opencode_truncated_body_footer_like_line_without_input_boundary_is_unknown() {
+        let screen = lines(&[
+            "  ┃  Updating the priority table for the remote batch.",
+            "  ┃  | module | priority | notes |",
+            "  ┃  | remote | high | tighten footer parse |",
+            "  Build   remote matrix ·high",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            None,
+            "正文流截断行不得冒充底栏（无输入区边界相邻）"
+        );
+    }
+
+    /// 同上，但后缀是双空格形态 `  high` 的截断正文（上方有 `>` 引用行，间隔
+    /// 成段正文——单纯「屏幕里出现过 `>`」不是判据，边界必须紧邻底栏）。
+    #[test]
+    fn opencode_body_line_with_effort_suffix_after_prompt_is_not_footer() {
+        let screen = lines(&[
+            ">",
+            "  I will summarize the changes.",
+            "",
+            "  The matrix rows are listed below.",
+            "  Plan   deploy checklist   high",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            None,
+            "上方有 `>` 但被正文隔开 → 末行仍是正文，不认"
+        );
+    }
+
+    /// 正例配对：底栏紧贴圆角输入框底边（`╰─…─╯`）→ 仍认 Default。
+    #[test]
+    fn opencode_footer_below_input_box_reports_mode() {
+        let screen = lines(&[
+            "Assistant: review the plan",
+            "  ╭─────────────────────────────╮",
+            "  │                             │",
+            "  ╰─────────────────────────────╯",
+            "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+        ]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            Some(MamMode::Default)
+        );
     }
 
     #[test]
