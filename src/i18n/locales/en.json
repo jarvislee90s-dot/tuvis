@@ -2514,7 +2514,8 @@
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent",
         "selected": "tier selected (not yet confirmed)",
-        "cleanup": "cleanup key already sent (no tier selected)"
+        "cleanup": "cleanup key already sent (no tier selected)",
+        "final_uncertain": "final confirm key may have been sent (result unknown)"
       },
       "submittedAmbiguous": "(same-text submissions pending; draft kept)",
       "queuedNoPosition": "Queued",
@@ -3526,7 +3527,8 @@
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent",
         "selected": "tier selected (not yet confirmed)",
-        "cleanup": "cleanup key already sent (no tier selected)"
+        "cleanup": "cleanup key already sent (no tier selected)",
+        "final_uncertain": "final confirm key may have been sent (result unknown)"
       },
       "noMechanism": "Mode switching is unverified for this tool",
       "unsupportedHint": "The host does not support mode switching for this tool (no verified mechanism) — re-check the host/tool state to recover",
@@ -3538,6 +3540,7 @@
       "unknown": "Mode unknown",
       "memorySuffix": " (last switch)",
       "unknownHint": "Verify the current terminal mode manually",
+      "unknownCurrentNoBaseline": "Current mode unknown; no switch was sent — confirm the mode in the terminal, then re-check",
       "plan": "Plan",
       "action": "Action",
       "shiftTabTitle": "Sends one shift+tab to the terminal; the resulting mode is read back from the screen (the card follows the highlight)",

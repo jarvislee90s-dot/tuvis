@@ -2270,13 +2270,17 @@ export function modeRecheckPolicy(result: {
   if ("deliveryFact" in result && result.deliveryFact != null) {
     if (result.deliveryFact === "definitely_unsent") return null;
     if (result.deliveryFact === "verified") return "committed";
+    // final_uncertain = 最终确认键可能已写入但结果未知：按提交未知核对，
+    // 绝不落 uncommitted（那会让旧档解锁并误判「没提交」）。
     if (stage === "final_key") return "committed";
+    if (stage === "final_uncertain") return "unknown";
     // cleanup/draft/menu_open/selected = 明确未提交：核对读到权威原档即可恢复。
     if (stage !== null) return "uncommitted";
     return "unknown";
   }
   if ("writtenStage" in result || "releaseWarning" in result) {
     if (stage === "final_key") return "committed";
+    if (stage === "final_uncertain") return "unknown";
     if (stage !== null || result.releaseWarning) return "uncommitted";
     // 全 null：macOS 不确定支路（可能已写但无阶段记录）
     return terminalDeliveryUncertain(result.error) ? "unknown" : null;

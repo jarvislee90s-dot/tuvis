@@ -2514,7 +2514,8 @@
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出",
         "selected": "档位已选（尚未确认提交）",
-        "cleanup": "已发送关闭/清理按键（尚未选档）"
+        "cleanup": "已发送关闭/清理按键（尚未选档）",
+        "final_uncertain": "最终确认键可能已发出（结果未知）"
       },
       "submittedAmbiguous": "（同文提交待核对，未自动清稿）",
       "queuedNoPosition": "排队中",
@@ -3526,7 +3527,8 @@
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出",
         "selected": "档位已选（尚未确认提交）",
-        "cleanup": "已发送关闭/清理按键（尚未选档）"
+        "cleanup": "已发送关闭/清理按键（尚未选档）",
+        "final_uncertain": "最终确认键可能已发出（结果未知）"
       },
       "noMechanism": "该工具的模式切换未实测",
       "unsupportedHint": "宿主不支持该工具的模式切换（无实测机制）——可重新核对宿主/工具状态",
@@ -3538,6 +3540,7 @@
       "unknown": "模式未知",
       "memorySuffix": "（上次切换）",
       "unknownHint": "请人工核对终端当前模式",
+      "unknownCurrentNoBaseline": "当前模式未知，未发送切换——请先到终端确认当前模式，再点重新核对",
       "plan": "计划",
       "action": "操作",
       "shiftTabTitle": "向终端发送一次 shift+tab，切档结果以终端屏读为准（卡面跟随高亮）",

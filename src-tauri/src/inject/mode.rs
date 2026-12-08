@@ -2962,6 +2962,24 @@ pub fn menu_key_write_stage(
     }
 }
 
+/// **写入失败时的阶段事实**（P1 复审）：底层写入口可能在输入事件已写入后、
+/// 随后查询输入缓冲失败时返回 `Err`。若本次写入的角色是最终确认（`final_role`），
+/// 失败必须保留「可能已写」事实并按 [`WriteStage::FinalUncertain`] 上报——
+/// 不能留 `selected`（两个入口会按 uncommitted 用旧档解锁），也不能谎报零写。
+///
+/// 返回 `None` = 明确零写（`definitely_unsent` 错误码）或非最终确认失败——
+/// 调用方保持既有语义（可重试 / 不再追加写入事实）。
+pub fn failed_key_write_stage(
+    final_role: bool,
+    definitely_unsent: bool,
+) -> Option<crate::inject::queue::WriteStage> {
+    if final_role && !definitely_unsent {
+        Some(crate::inject::queue::WriteStage::FinalUncertain)
+    } else {
+        None
+    }
+}
+
 /// 菜单路径的**终端 IO 三件套**（读屏 / 发键 / 步进等待）——[`run_menu_stages`] 与
 /// [`navigate_until_highlighted`] 共用的能力包。
 ///
@@ -7815,6 +7833,16 @@ mod tests {
         // 编排角色标记：初选同为数字也必须是 FinalKey（角色优先于键名）
         assert_eq!(menu_key_write_stage("4", true, false), WriteStage::FinalKey);
         assert_eq!(menu_key_write_stage("1", true, false), WriteStage::FinalKey);
+        // 最终确认键底层部分写：保留可能写事实，阶段 = final_uncertain（提交未知）
+        assert_eq!(
+            failed_key_write_stage(true, false),
+            Some(WriteStage::FinalUncertain)
+        );
+        // 明确零写（definitely_unsent）= 不追加写入事实，保持可重试
+        assert_eq!(failed_key_write_stage(true, true), None);
+        // 非最终确认失败：不升级成最终键事实
+        assert_eq!(failed_key_write_stage(false, false), None);
+
         // kimi 闭环：方向/空格 = 导航（未提交）；enter = 最终确认
         assert_eq!(
             menu_key_write_stage("down", false, true),

@@ -13951,7 +13951,29 @@ fn menu_stages(
                             key_delay();
                             Ok(())
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            // **P1 复审（最终确认键的底层部分写）**：Windows 写键可能
+                            // 在输入事件已写入后、随后查询输入缓冲失败时返回 `Err`。
+                            // 编排角色已标记本次是最终确认（final_role），所以既不能
+                            // 当作零写（`definitely_unsent`），也不能沿用初选的
+                            // `selected`（会让两个入口按 uncommitted 用旧档解锁）。
+                            // 保留「可能已写」事实 + `FinalUncertain` 阶段：前端按提交
+                            // 未知核对（命中目标档或离开基线才解锁）。明确零写错误码
+                            // 仍不置位（key_definitely_unsent），保持可重试语义。
+                            if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                                final_role,
+                                key_definitely_unsent(&e),
+                            ) {
+                                any_write.set(true);
+                                // 已有更确定的 final_key 证据不被降级覆盖
+                                if written_stage.get()
+                                    != Some(crate::inject::queue::WriteStage::FinalKey)
+                                {
+                                    written_stage.set(Some(stage));
+                                }
+                            }
+                            Err(e)
+                        }
                     }
                 },
                 settle: key_delay,
@@ -14093,7 +14115,23 @@ fn menu_stages(
                         key_delay();
                         Ok(())
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        // 与 codex 臂同款（P1 复审）：kimi 的 `enter` 最终确认键也可能
+                        // 在事件已写入后因缓冲查询失败而 Err；角色标记已知又是最终确认
+                        // → 保留可能写事实 + FinalUncertain，按提交未知核对。
+                        if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                            final_role,
+                            key_definitely_unsent(&e),
+                        ) {
+                            any_write.set(true);
+                            if written_stage.get()
+                                != Some(crate::inject::queue::WriteStage::FinalKey)
+                            {
+                                written_stage.set(Some(stage));
+                            }
+                        }
+                        Err(e)
+                    }
                 }
             },
             settle,

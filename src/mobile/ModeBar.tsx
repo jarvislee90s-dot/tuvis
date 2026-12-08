@@ -320,6 +320,19 @@ export default function ModeBar({
                 : null,
           }
         : {};
+      // **P1 复审（无基线不发键）**：step 是相对动作，落点由「操作前是哪一档」决定。
+      // 当前档未知（无权威基线）时若 POST 响应丢失，锁既无目标档也无基线——
+      // 之后任何屏读都无法证明本次动作的落点，用户只能永久困在锁里，或被迫
+      // 接受「读到任意档就放行」的误重发口径。因此在发键**之前**拒绝：
+      // 不发键、不留锁，并给出明确的终端人工路径（当前档读回后即可正常操作）。
+      // 注：`setBusyOwner(null)` 用函数式条件清理，避免误清新 owner。
+      if (relative && relativeFrom[groupKey] === null) {
+        finishSessionOptionOperation(operation);
+        setBusyOwner((current) => (current?.id === operation.id ? null : current));
+        if (sessionRef.current === session.id) onBusyChange?.(false);
+        reportError(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+        return;
+      }
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
         const res = await sessionModeSwitch(session.id, target, g, switchIdentity);

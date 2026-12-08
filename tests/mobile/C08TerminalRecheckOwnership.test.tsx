@@ -583,6 +583,99 @@ describe("C08 终端 Sheet 核对所有权", () => {
     expect(posts).toBe(1);
   });
 
+  it("P1 反例（Sheet · 最终确认键底层部分写）：final_uncertain 按提交未知核对，旧档不解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 最终确认键已写入但随后缓冲查询失败：编排保持可能写事实与
+          // final_uncertain 阶段（不能沿用 selected 让旧档解锁）。
+          return json({
+            status: "failed",
+            error: "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试",
+            writtenStage: "final_uncertain",
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    // 阶段文案必须如实说明最终确认键可能已发出
+    expect(status).toHaveTextContent("最终确认键可能已发出");
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeTruthy();
+    // 第一次核对只读到旧档：不得解锁（提交未知，不能当未提交）
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // 读到目标档 = 提交确实落地 → 解锁
+    screenLevel = "default";
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
+  it("P1 反例（ModeBar · 最终确认键底层部分写）：final_uncertain 旧档不解锁，目标档才解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试",
+            writtenStage: "final_uncertain",
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    const first = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(first);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    screenLevel = "default";
+    const second = await screen.findByRole("button", { name: /重新核对/ });
+    await vi.waitFor(() => expect(second).toBeEnabled());
+    fireEvent.click(second);
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
   it("Sheet 旧后端（无 deliveryFact，仅 INJECT_ATTACH_RELEASE_FAILED）→ 保守保锁", async () => {
     let posts = 0;
     vi.stubGlobal(

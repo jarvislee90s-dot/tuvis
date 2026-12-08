@@ -2997,6 +2997,11 @@ pub enum WriteStage {
     Cleanup,
     /// 最终键（Esc / 提交回车 / 确认框肯定项）已写入
     FinalKey,
+    /// **最终确认键可能已写入但结果未知**（P1 复审）：底层写入口可能在输入事件
+    /// 已写入后、随后查询输入缓冲失败时返回 `Err`。编排角色已知本次是最终确认，
+    /// 因此不能沿用 `selected`（未提交）让旧档解锁；也不能断言 `final_key`
+    /// （写入未确认）。前端按提交未知（unknown）核对：命中目标档或离开基线才解锁。
+    FinalUncertain,
 }
 
 impl WriteStage {
@@ -3008,6 +3013,7 @@ impl WriteStage {
             WriteStage::Selected => "selected",
             WriteStage::Cleanup => "cleanup",
             WriteStage::FinalKey => "final_key",
+            WriteStage::FinalUncertain => "final_uncertain",
         }
     }
 }

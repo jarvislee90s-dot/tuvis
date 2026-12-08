@@ -254,13 +254,8 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
 
   it("切档 verified=false：回执为人工核对提示，不声称已切到目标档", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    // 已知当前档（step 相对动作需要权威基线；无基线不发键，见下方专门用例）
+    routes.mode = opencodeSingleAxis();
     routes.switchBody = {
       status: "key_sent",
       verified: false,
@@ -322,13 +317,8 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
 describe("乙T3 对话框在场拒绝对接（blocked_by_dialog）", () => {
   it("409 blocked_by_dialog：显示后端 reason 原文「终端有待决对话框，请先处理」", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    // 已知当前档：本用例只验 409 语义映射（无基线拒发由专门用例覆盖）
+    routes.mode = opencodeSingleAxis();
     routes.switchStatus = 409;
     routes.switchBody = {
       error: "blocked_by_dialog",
@@ -344,13 +334,7 @@ describe("乙T3 对话框在场拒绝对接（blocked_by_dialog）", () => {
 
   it("blocked_by_dialog 无 reason 字段（旧后端/异体）→ 前端兜底同义文案，不显示空串", async () => {
     installFetch();
-    routes.mode = {
-      tool: "claude",
-      current: null,
-      currentLabel: null,
-      readback: false,
-      switchKind: "shiftTab",
-    };
+    routes.mode = opencodeSingleAxis();
     routes.switchStatus = 409;
     routes.switchBody = { error: "blocked_by_dialog" };
     render(<ModeBar session={{ id: "s9" }} />);
@@ -634,6 +618,53 @@ describe("ModeBar：codex toggle chips 与完全信任二次确认（2026-09-23 
     );
     const body = JSON.parse(String((call![1] as RequestInit).body));
     expect(body.target).toBe("plan");
+  });
+
+  it("P1：step 当前档未知（无权威基线）→ 不发键、不留锁，给出终端人工路径", async () => {
+    installFetch();
+    routes.mode = {
+      tool: "opencode",
+      current: null,
+      currentLabel: null,
+      readback: true,
+      switchKind: "shiftTab",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: true,
+          readback: true,
+          current: null,
+          currentLabel: null,
+          currentSource: "null",
+          tiers: [],
+          legacy: [],
+        },
+      ],
+    };
+    render(<ModeBar session={{ id: "mode-unknown-step" }} />);
+    const button = await screen.findByTestId("mode-switch-next-mode");
+    fireEvent.click(button);
+    // 无基线不发键：POST 从未发出，也不登记任何核对锁（不会形成无解死锁）。
+    await flushAsync();
+    expect(
+      fetchMock.mock.calls.filter((call: unknown[]) =>
+        String(call[0]).includes("/session-mode/switch")
+      )
+    ).toHaveLength(0);
+    expect(sessionOptionNeedsRecheck("mode-unknown-step", TERMINAL_MODE_OPERATION_CHANNEL)).toBe(
+      false
+    );
+    // 明确终端人工路径。
+    const err = await screen.findByTestId("mode-error");
+    expect(err.textContent).toBe(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+    // 按钮恢复可用：屏读恢复（用户终端确认）后可正常再操作。
+    await vi.waitFor(() =>
+      expect((screen.getByTestId("mode-switch-next-mode") as HTMLButtonElement).disabled).toBe(
+        false
+      )
+    );
   });
 
   it("当前档未知（纵深防御）：两档 chip 都可点、都不高亮，点击照发（target 仅作核验预期兜底）", async () => {
