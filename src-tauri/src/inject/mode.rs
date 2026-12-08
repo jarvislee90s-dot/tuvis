@@ -2932,6 +2932,12 @@ thread_local! {
     /// 之前置位；生产 send 闭包消费该标记以区分「初选 selected」与「最终提交
     /// final_key」——不能只按键名推断（初选与确认同为数字）。
     static FINAL_CONFIRM_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// **可能提交角色标记**（P1 复审轮 2）：Full Access 初选数字的角色取决于
+    /// 「二次确认框是否出现」——而该警告可被用户关闭，初选数字在那种前提下
+    /// **就是生效提交**。写入成功时它按 `selected` 记（后续成功检查确认框），
+    /// 但一旦写入以 `MayHaveWritten` 失败，编排已无法再检查确认框，失败回执
+    /// 必须按提交未知（`final_uncertain`）核对，不能按 `selected` 让旧档解锁。
+    static MAYBE_FINAL_ROLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// 由编排在**最终提交键**发出前调用；随后的第一次 send 消费该标记。
@@ -2942,6 +2948,16 @@ pub fn mark_final_confirm() {
 /// 生产 send 闭包在每次写入成功后调用：返回本次写入是否为最终提交角色。
 pub fn take_final_confirm_role() -> bool {
     FINAL_CONFIRM_PENDING.with(|c| c.replace(false))
+}
+
+/// 由编排在**可能即为最终提交**的初选键（Full Access 数字）发出前调用。
+pub fn mark_maybe_final() {
+    MAYBE_FINAL_ROLE.with(|c| c.set(true));
+}
+
+/// 生产 send 闭包在每次写入失败后调用：返回本次失败是否属于「可能已成最终提交」。
+pub fn take_maybe_final_role() -> bool {
+    MAYBE_FINAL_ROLE.with(|c| c.replace(false))
 }
 
 /// **菜单键 → 写入阶段**（P1 复审，判据单点）：生产 send 闭包在写入成功后
@@ -2979,20 +2995,23 @@ pub fn menu_key_write_stage(
 }
 
 /// **写入失败时的阶段事实**（P1 复审）：底层写入口可能在输入事件已写入后、
-/// 随后查询输入缓冲失败时返回 `Err`。若本次写入的角色是最终确认（`final_role`），
-/// 失败必须保留「可能已写」事实并按 [`WriteStage::FinalUncertain`] 上报——
-/// 不能留 `selected`（两个入口会按 uncommitted 用旧档解锁），也不能谎报零写。
+/// 随后查询输入缓冲失败时返回 `Err`。若本次写入的角色是最终确认（`final_role`）
+/// **或可能即为最终提交**（`maybe_final_role`，Full Access 初选数字——二次确认
+/// 警告可被用户关闭，初选数字在那种前提下本身就是生效提交），失败必须保留
+/// 「可能已写」事实并按 [`WriteStage::FinalUncertain`] 上报——不能留 `selected`
+/// （两个入口会按 uncommitted 用旧档解锁），也不能谎报零写。
 ///
 /// 是否已写**只信平台层结构化事实**（[`InjectWriteFact`]），不按错误码/文案
 /// 白名单推断：写键之前的探测复位失败 = `NotWritten`（明确零写，可重试）。
 ///
-/// 返回 `None` = 平台明确零写或非最终确认失败——调用方保持既有语义。
+/// 返回 `None` = 平台明确零写，或两个角色都未置位——调用方保持既有语义。
 pub fn failed_key_write_stage(
     final_role: bool,
+    maybe_final_role: bool,
     fact: crate::inject::engine::InjectWriteFact,
 ) -> Option<crate::inject::queue::WriteStage> {
     use crate::inject::engine::InjectWriteFact;
-    if final_role && fact == InjectWriteFact::MayHaveWritten {
+    if (final_role || maybe_final_role) && fact == InjectWriteFact::MayHaveWritten {
         Some(crate::inject::queue::WriteStage::FinalUncertain)
     } else {
         None
@@ -3250,6 +3269,18 @@ where
     W: FnMut(),
     T: MenuTerminal,
 {
+    // **角色标记哨兵**（P1 复审轮 2）：本函数在任意早退路径都可能带着未消费的
+    // final/maybe-final 标记离开（例如初选数字 `?` 早退）。标记是线程局部状态，
+    // 泄漏会污染同线程下一个请求的写入角色。这里在退出时统一清残留；本次正常
+    // 消费的标记已被 take 成 false，重复清空无副作用。
+    struct RoleMarkerGuard;
+    impl Drop for RoleMarkerGuard {
+        fn drop(&mut self) {
+            let _ = take_final_confirm_role();
+            let _ = take_maybe_final_role();
+        }
+    }
+    let _role_marker_guard = RoleMarkerGuard;
     // ===== 段 0（G1 composer 在场性）+ 段 0·续（残留 overlay 清场）+ 段 0.5
     // （输入行纯净）：公共前置，见 [`codex_preflight`] =====
     //
@@ -3315,23 +3346,30 @@ where
     }
     // **提交角色标记**（P1 复审）：本数字键的语义取决于是否有二次确认——
     // - 无二次确认（1/2/3 档）：数字直达即生效提交 → 显式标 final_role；
-    // - Full Access（4 档）：数字只是**初选**（尚未确认），角色保持 selected，
-    //   最终肯定项由段 3 在发送前单独标记。
-    let digit_is_final = !needs_full_access_confirm("codex", ModeGroupId::Permission, target);
+    // - Full Access（4 档）：数字是**初选**（通常后面还有确认框），但该二次确认
+    //   警告可被用户关闭——那时数字本身就是生效提交。成功路径仍按 selected 记
+    //   （随后检查确认框），但写入以 MayHaveWritten 失败时它可能已成最终提交
+    //   → 标 maybe-final，让失败回执落 final_uncertain（不能按未提交用旧档解锁）。
+    let confirm_expected = needs_full_access_confirm("codex", ModeGroupId::Permission, target);
+    let digit_is_final = !confirm_expected;
     if digit_is_final {
         mark_final_confirm();
+    } else {
+        mark_maybe_final();
     }
     let sent_digit = terminal.send(&digit);
     if digit_is_final {
         // 与 enter 同纪律：标记只对这一次 send 有效，未消费即清除。
         let _ = take_final_confirm_role();
+    } else {
+        let _ = take_maybe_final_role();
     }
     sent_digit?;
     terminal.settle();
     let menu_keys = vec![digit];
     // ===== 段 3：Full Access 二阶段确认 =====
     let mut confirm_done = false;
-    if needs_full_access_confirm("codex", ModeGroupId::Permission, target) {
+    if confirm_expected {
         // 步骤②→③ 同样硬性 ≥0.5s（用户指令）
         wait_floor();
         if let Some(cluster) = poll_confirm()? {
@@ -7870,17 +7908,23 @@ mod tests {
         // 最终确认键底层部分写：保留可能写事实，阶段 = final_uncertain（提交未知）
         use crate::inject::engine::InjectWriteFact;
         assert_eq!(
-            failed_key_write_stage(true, InjectWriteFact::MayHaveWritten),
+            failed_key_write_stage(true, false, InjectWriteFact::MayHaveWritten),
+            Some(WriteStage::FinalUncertain)
+        );
+        // Full Access 初选数字（maybe-final）：MayHaveWritten 同样必须落
+        // final_uncertain——二次确认警告可被关闭，该数字可能已是最终提交
+        assert_eq!(
+            failed_key_write_stage(false, true, InjectWriteFact::MayHaveWritten),
             Some(WriteStage::FinalUncertain)
         );
         // 平台明确零写（写键前探测复位失败/未开始）= 不追加写入事实，保持可重试
         assert_eq!(
-            failed_key_write_stage(true, InjectWriteFact::NotWritten),
+            failed_key_write_stage(true, true, InjectWriteFact::NotWritten),
             None
         );
-        // 非最终确认失败：不升级成最终键事实
+        // 两个角色都未置位：不升级成最终键事实
         assert_eq!(
-            failed_key_write_stage(false, InjectWriteFact::MayHaveWritten),
+            failed_key_write_stage(false, false, InjectWriteFact::MayHaveWritten),
             None
         );
 
@@ -7969,9 +8013,17 @@ mod tests {
                 read: || Some(cur()),
                 send: |key: &str| {
                     // 与生产 send 闭包同款：角色标记优先，阶段映射走共享判据。
+                    // maybe-final 只在**失败**时参与（成功路径仍按 selected 记）。
                     let final_role = take_final_confirm_role();
+                    let maybe_final_role = take_maybe_final_role();
                     sent.borrow_mut().push((key.to_string(), final_role));
-                    stage.set(Some(menu_key_write_stage(key, final_role, false)));
+                    let next = menu_key_write_stage(key, final_role, false);
+                    stage.set(Some(next));
+                    // 初选数字（4）成功时必须仍是 selected（随后由确认框 true 分离）
+                    if key == "4" {
+                        assert!(!final_role && maybe_final_role, "初选 4 = maybe-final 角色");
+                        assert_eq!(next, WriteStage::Selected, "初选 4 成功路径阶段 = selected");
+                    }
                     // 发键本身不推进脚本（重绘窗口由 settle 推进，与
                     // `run_codex_stage_script` 语义一致）。
                     Ok(())
@@ -8077,9 +8129,107 @@ mod tests {
         );
         // 失败路径：同一角色下 MayHaveWritten 必须能落 final_uncertain
         assert_eq!(
-            failed_key_write_stage(true, crate::inject::engine::InjectWriteFact::MayHaveWritten),
+            failed_key_write_stage(
+                true,
+                false,
+                crate::inject::engine::InjectWriteFact::MayHaveWritten
+            ),
             Some(WriteStage::FinalUncertain)
         );
+    }
+
+    /// **场景②之六：Full Access 初选数字的失败角色**（P1 复审轮 2）。
+    ///
+    /// 二次确认警告可被用户关闭；此时初选数字本身即生效提交。写入成功时编排
+    /// 仍按 selected 记（随后检查确认框拿 true 分离），但一旦该数字以
+    /// `MayHaveWritten` 失败，编排已无法再证明确认框必然出现 → 必须落
+    /// `final_uncertain`（提交未知），不能按 selected/uncommitted 用旧档解锁。
+    /// `NotWritten` 保持明确零写可重试。
+    #[test]
+    fn full_access_initial_digit_failure_marks_maybe_final_role() {
+        use crate::inject::engine::InjectWriteFact;
+        use crate::inject::queue::WriteStage;
+        use std::cell::{Cell, RefCell};
+        let screens = [clean_idle(), e_stage2_screen("codex-perm-menu-4tier.txt")];
+        let cursor = Cell::new(0usize);
+        let cur = || screens[cursor.get().min(screens.len() - 1)].clone();
+        let advance = |cursor: &Cell<usize>| {
+            if cursor.get() + 1 < screens.len() {
+                cursor.set(cursor.get() + 1);
+            }
+        };
+        // (key, final_role, maybe_final_role) 三态记录，失败时按事实落阶段。
+        let sent: RefCell<Vec<(String, bool, bool)>> = RefCell::new(Vec::new());
+        let stage = Cell::new(None::<WriteStage>);
+        let outcome = run_codex_permission_stages_with_policy(
+            MamMode::Bypass,
+            || {
+                advance(&cursor);
+                Ok(())
+            },
+            || loop {
+                match codex_permission_digit_probe(&cur(), MamMode::Bypass) {
+                    PollStep::Ready(d) => return Ok(d),
+                    PollStep::Fatal(why) => return Err(why),
+                    PollStep::NotYet(_) => {
+                        if cursor.get() + 1 >= screens.len() {
+                            return Err("窗尽".into());
+                        }
+                        advance(&cursor);
+                    }
+                }
+            },
+            || Ok(None),
+            || Ok(None),
+            || {},
+            &mut Closures {
+                read: || Some(cur()),
+                send: |key: &str| {
+                    // 与生产闭包同款：先消费两个角色，再按事实决定阶段。
+                    let final_role = take_final_confirm_role();
+                    let maybe_final_role = take_maybe_final_role();
+                    sent.borrow_mut()
+                        .push((key.to_string(), final_role, maybe_final_role));
+                    // 模拟「事件已写入但缓冲查询失败」：数字键失败，事实= MayHaveWritten。
+                    let failure = crate::inject::engine::InjectFailure {
+                        message: "INJECT_TIMEOUT: 注入超时".to_string(),
+                        fact: InjectWriteFact::MayHaveWritten,
+                    };
+                    if let Some(stage_after) =
+                        failed_key_write_stage(final_role, maybe_final_role, failure.fact)
+                    {
+                        stage.set(Some(stage_after));
+                    }
+                    Err(failure.message)
+                },
+                settle: || {},
+            },
+            true,
+            false,
+        );
+        // 初选数字失败 → 编排整体 Err（无法证明确认框）
+        let err = outcome.expect_err("初选数字写入失败必须中止");
+        assert!(err.starts_with("INJECT_TIMEOUT"), "{err}");
+        let sent = sent.into_inner();
+        assert_eq!(
+            sent,
+            vec![("4".to_string(), false, true)],
+            "Full Access 初选数字：final_role=false（成功路径仍是初选），\
+             maybe_final_role=true（失败后可能已是最终提交）"
+        );
+        assert_eq!(
+            stage.get(),
+            Some(WriteStage::FinalUncertain),
+            "初选数字 MayHaveWritten 失败必须落 final_uncertain（不得停在 selected）"
+        );
+        // 明确定义：NotWritten 不算提交未知（可重试）
+        assert_eq!(
+            failed_key_write_stage(false, true, InjectWriteFact::NotWritten),
+            None
+        );
+        // 会话线程不残留标记（guard + 闭包均已消费）
+        assert!(!take_final_confirm_role());
+        assert!(!take_maybe_final_role());
     }
 
     /// **场景②之五：Kimi 的 Enter = 最终提交点，编排必须标角色**（P1 复审）。
