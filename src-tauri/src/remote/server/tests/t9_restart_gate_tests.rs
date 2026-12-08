@@ -318,6 +318,7 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
     // 终态后再次 POST：零发键（generation_unproven / anchor_unverifiable）
     let keys_before = fake.recorded_keys().len();
     let post2 = app
+        .clone()
         .oneshot(req(
             "POST",
             "/m/api/v1/session-question/submit-batch",
@@ -329,6 +330,53 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
     let result2: serde_json::Value = serde_json::from_str(&body_string(post2).await).unwrap();
     assert_eq!(result2["status"], "rejected", "{result2}");
     assert_eq!(fake.recorded_keys().len(), keys_before, "终态后零发键");
+
+    // ---- **T16 P1：新卷已待答时旧锚不得复用** ----
+    // 同一真实 SQLite 会话里再插入一条**新的待答实例**（同内容同选项，仅 id 不同）；
+    // 新 GET 必须签出不同锚，旧锚 POST 必须 anchor_mismatch 且零新增键/文本。
+    db.execute(
+        "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, 2, 'assistant', ?2, 2)",
+        rusqlite::params![SID, assistant("pending").replace("prt_flow", "prt_flow_v2")],
+    )
+    .unwrap();
+    let get2 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/m/api/v1/session-question?session_id=oc-real-flow",
+            Some("mam_device=mm"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let info2: serde_json::Value = serde_json::from_str(&body_string(get2).await).unwrap();
+    let new_anchor = info2["questionnaireAnchor"]
+        .as_str()
+        .expect("新待答卷必须签锚")
+        .to_string();
+    assert_ne!(
+        new_anchor, anchor,
+        "换卷后锚点必须不同（新旧实例内容相同也要区分）"
+    );
+    let keys_before_stale = fake.recorded_keys().len();
+    let texts_before_stale = fake.recorded().len();
+    let post_stale = app
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let stale: serde_json::Value = serde_json::from_str(&body_string(post_stale).await).unwrap();
+    assert_eq!(stale["status"], "rejected", "{stale}");
+    assert_eq!(
+        stale["reasonCode"], "anchor_mismatch",
+        "新卷待答时旧锚必须 anchor_mismatch：{stale}"
+    );
+    assert_eq!(fake.recorded_keys().len(), keys_before_stale, "旧锚零发键");
+    assert_eq!(fake.recorded().len(), texts_before_stale, "旧锚零文本");
 }
 
 /// **真实 SQLite 多行**：旧已答 → 新待答（事件正序）→ 命中新待答；

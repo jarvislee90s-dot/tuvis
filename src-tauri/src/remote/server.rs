@@ -12205,7 +12205,12 @@ mod tests {
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (probe_reads, probe_changed) = (reads.clone(), changed.clone());
         Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
-            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            // 时序收紧（T16）：GET 读 #1、POST 初检 #2 仍见原命令；#3 起（锁内）
+            // 才切命令——证明「初检通过后持投递锁切屏」同样零写。
+            if n >= 3 {
+                probe_changed.store(true, Ordering::SeqCst);
+            }
             Some(kimi_29_approval_screen(
                 1,
                 if probe_changed.load(Ordering::SeqCst) {
@@ -12217,7 +12222,6 @@ mod tests {
         });
         let app = router(state.clone());
         let token = approval_dialog_token(&app, "sess_kimi29_changed").await;
-        changed.store(true, Ordering::SeqCst);
         let request_body = serde_json::json!({"sessionId": "sess_kimi29_changed", "optionId": "dialog:2", "dialogToken": token}).to_string();
         let response = app
             .oneshot(req(
@@ -12232,8 +12236,8 @@ mod tests {
         let body = body_string(response).await;
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(
-            reads.load(Ordering::SeqCst) >= 2 && changed.load(Ordering::SeqCst),
-            "须在锁内复读并观察到变化：{body}"
+            reads.load(Ordering::SeqCst) >= 3 && changed.load(Ordering::SeqCst),
+            "须在锁内（第 3 次读）复读并观察到变化：{body}"
         );
         assert!(
             (status == 409 && value["status"] == "held")
@@ -12348,7 +12352,13 @@ mod tests {
         let probe_reads = reads.clone();
         let probe_changed = changed.clone();
         Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
-            probe_reads.fetch_add(1, Ordering::SeqCst);
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            // **时序收紧（T16）**：第 1 次读 = GET 签发 token；第 2 次 = POST
+            // 初检（仍读到 A，允许通过）；**第 3 次起**才切 B/C——即漂移只发生在
+            // 投递锁内的后续读屏，证明「初检通过后持锁切屏」也被拦住。
+            if n >= 3 {
+                probe_changed.store(true, Ordering::SeqCst);
+            }
             Some(if probe_changed.load(Ordering::SeqCst) {
                 vec![
                     "Would you like to run the following command?".into(),
@@ -12367,8 +12377,8 @@ mod tests {
         });
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
+        // token 期读 #1（A）
         let token = approval_dialog_token(&app, "sess_a").await;
-        changed.store(true, Ordering::SeqCst);
         let request_body = serde_json::json!({"sessionId": "sess_a", "optionId": "dialog:2", "dialogToken": token}).to_string();
         let response = app
             .oneshot(req(
@@ -12383,8 +12393,8 @@ mod tests {
         let body = body_string(response).await;
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(
-            reads.load(Ordering::SeqCst) >= 2,
-            "锁前及锁内均须屏读：{body}"
+            reads.load(Ordering::SeqCst) >= 3,
+            "GET + POST 初检 + 锁内读均须发生（漂移发生在第 3 次读即锁内）：{body}"
         );
         assert!(
             changed.load(Ordering::SeqCst),
@@ -17131,8 +17141,10 @@ mod tests {
             ("kimi", crate::session::AgentType::Kimi, 263u32),
         ] {
             let sid = format!("sess_legacy_multi_{tool}");
-            let fake = FakeInjector::ok();
-            let (state, _fake, _script) =
+            // **断言夹具实际挂载的记录器**（此前另建 fake 与 state.injector 脱钩，
+            // 断言恒真）。夹具返回的 Arc<FakeInjector> 正是 AdvancingInjector 的
+            // 内层记录器，端点投递会落到它上面。
+            let (state, fake, _script) =
                 single_tool_scripted_state(agent, &sid, pid, vec![Vec::new()]);
             persist_named_device(&state, "mm", "测试设备");
             state.store.with(|conn| {
@@ -22527,6 +22539,8 @@ mod tests {
         let mode_tiers = groups[0]["tiers"].as_array().unwrap();
         assert_eq!(mode_tiers[0]["mode"], "default");
         assert_eq!(mode_tiers[0]["label"], "操作");
+        // T16 恢复：第二档生产表恒为 Plan（跨平台断言，不随 macOS 屏读降级分支）。
+        assert_eq!(mode_tiers[1]["mode"], "plan");
         // 本夹具的屏读缝没有安全输入屏：macOS 的写能力按「读不到屏」如实降级
         // （reason=screen_unavailable）；Windows 不要求前读，维持可选。
         #[cfg(target_os = "macos")]
