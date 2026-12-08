@@ -1870,6 +1870,13 @@ export function TerminalSessionOptions({
       const key = readIdentityKey(identity);
       const seq = (readSeqByTarget.current.get(key) ?? 0) + 1;
       readSeqByTarget.current.set(key, seq);
+      // 复审轮 7：同一目标的新读一旦发出就推进读序，此前同目标的在途门按响应
+      // 受理判据（seq 必须等于最新）已不可能落地。同步标记 stale，让「已有有效
+      // GET 在途」的去重与响应受理共用同一有效性口径——否则已失效的旧门会挡住
+      // 后续必要的身份补读。
+      for (const previous of readGates.current) {
+        if (previous.key === key) previous.stale = true;
+      }
       const gate = { key, seq, stale: false };
       readGates.current.add(gate);
       const targetKey = frozen?.targetKey ?? pendingTargetKey();

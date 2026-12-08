@@ -3624,6 +3624,68 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     resetConfirmedHostIdForTests();
   });
 
+  it("①挂起→②失败处理完成→身份通知：③可发且落地（旧门不得挡补读）", async () => {
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const firstGet = deferred<Response>();
+    const thirdGet = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          if (gets === 1) return firstGet.promise; // ① 挂载首读挂起
+          if (gets === 2) return new Response("gateway error", { status: 500 }); // ② 开窗读失败
+          if (gets === 3) return thirdGet.promise; // ③ 身份通知后的必要补读
+          return json(codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round7");
+    });
+    const { rerender } = render(
+      <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} refreshSignal={0} />
+    );
+    await waitFor(() => expect(gets).toBe(1));
+
+    // 同步刷新 GET ②：同目标、较新读序，① 已被它作废；② 返回 500，view 仍空。
+    await act(async () => {
+      rerender(
+        <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} refreshSignal={1} />
+      );
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    await flush(); // 等 ② 的失败处理完成
+
+    // 身份版本变化（无关登记即可）：必须发出 ③，不能被已失效的 ① 门挡住。
+    await act(async () => {
+      rememberSessionTool({
+        hostId: "host-t13-round7",
+        sessionId: "some-other-session",
+        agentType: "claude",
+      });
+    });
+    await waitFor(() => expect(gets).toBe(3));
+
+    await act(async () => {
+      thirdGet.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    // ① 的迟到响应也不得改写 ③ 的结果。
+    await act(async () => {
+      firstGet.resolve(json(codexView({ modeCurrent: "plan" })));
+    });
+    await flush();
+    expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作");
+    expect(gets).toBe(3);
+    resetConfirmedHostIdForTests();
+  });
+
   it("等待重读期间用户 Tab 到取消：成功移除重读按钮后不抢焦", async () => {
     let gets = 0;
     vi.stubGlobal(
