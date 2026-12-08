@@ -396,14 +396,26 @@ function BatchQuestionCard({
       //   无法在重开后继续防止重放，属「存储未知」→ fail-closed。
       // 【T7 P1】跨标签原子排他：先抢 session+anchor 命名的 Web Lock；抢不到
       // （另有标签在途/浏览器不支持）→ 不发。锁覆盖「登记 hold → POST → 结算」。
+      // 【LAN/跨标签 P1】**先重读持久 hold**：本卡片渲染时读到的状态可能早于
+      // 另一标签写入的 possibly hold。获锁后（或无 Web Locks 的降级路径）
+      // 仍存在 hold / 读不明 → 零 POST，绝不覆盖。
+      if (isDeliveryHeld(sessionId, anchor)) {
+        setError(i18n.t("mobile.question.batchReConfirmTerminal"));
+        return;
+      }
+      // 排他：优先 Web Locks；局域网 HTTP 非安全上下文没有 navigator.locks →
+      // 退化为「持久 attempt 认领 + 宿主会话 inflight」双闸：登记后回读校验
+      // 所有权（后写者胜、先写者放弃零 POST），宿主 inflight 再保证单请求在途。
       releaseLock = await acquireSubmissionLock(sessionId, anchor);
-      if (!releaseLock) {
-        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+      // 持锁后再读一次（A 可能在本标签渲染后写入 hold 并释放锁）。
+      if (isDeliveryHeld(sessionId, anchor)) {
+        releaseLock?.();
+        setError(i18n.t("mobile.question.batchReConfirmTerminal"));
         return;
       }
       const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
       if (!hold.registered || !hold.durable) {
-        releaseLock();
+        releaseLock?.();
         setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
         return;
       }

@@ -3295,6 +3295,8 @@ fn verify_locked_screen(
         return Ok(());
     };
     let Some(lines) = crate::inject::macos_console::read_screen_lines_for_pid(pid) else {
+        // **实际写入前**的明确零写：question.rs 的 batch_send_reason 把该前缀
+        // 映射为 definitely_unsent（不发、不升 possibly），账本据此回落。
         return Err("INJECT_SCREEN_ABORT: 锁内屏读不可用——未发任何键".into());
     };
     verify(&lines)

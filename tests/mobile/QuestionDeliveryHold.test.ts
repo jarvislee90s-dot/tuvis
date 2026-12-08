@@ -14,6 +14,8 @@ const ANCHOR = "anchor-1";
 describe("questionDeliveryHold（第十四轮 C2）", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    // 内存锁不随 localStorage.clear 清空（同页跨重挂保持语义）；用例间需显式清。
+    __resetDeliveryHoldMemoryForTests();
   });
 
   it("POST 前登记 → hold 生效并持久（跨重挂）", () => {
@@ -114,7 +116,18 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
         value: undefined,
         configurable: true,
       });
-      await expect(acquireSubmissionLock(SID, ANCHOR)).resolves.toBeNull();
+      // 局域网 HTTP（非安全上下文）没有 Web Locks：**不得 fail-closed 到不可提交**，
+      // 返回 no-op 释放函数；排他由持久 attempt 认领（后写者胜 + 回读校验）与
+      // 宿主会话 inflight 承担。
+      const release = await acquireSubmissionLock(SID, ANCHOR);
+      expect(release).not.toBeNull();
+      (release as () => void)();
+      // 认领排他：A 先登记并持有；B（旧快照）再登记必须被拒且不得覆盖 A。
+      const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+      expect(a.registered && a.durable).toBe(true);
+      const b = markDeliveryHoldBeforeSend(SID, ANCHOR);
+      expect(b.registered).toBe(false);
+      expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
     } finally {
       Object.defineProperty(globalThis.navigator, "locks", {
         value: saved,
@@ -136,5 +149,48 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
     const third = await acquireSubmissionLock(SID, ANCHOR);
     expect(third).not.toBeNull();
     (third as () => void)();
+  });
+
+  it("P1：A 不确定留 hold 并释放锁后，B 获锁重读持久层 → 零 POST（不覆盖）", async () => {
+    // A：登记 → 持锁 → 模拟 POST 未知（保留 hold）→ 释放锁。
+    const lockA = await acquireSubmissionLock(SID, ANCHOR);
+    expect(lockA).not.toBeNull();
+    const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(a.registered).toBe(true);
+    (lockA as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    // B（同一浏览器、另一标签语义，共享持久层）：渲染态旧快照为 clear。
+    __resetDeliveryHoldMemoryForTests();
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true); // 持久层 hold 仍在
+    // B 获锁后必须重读 → 存在 hold → 调用方零 POST；登记也不得覆盖。
+    const lockB = await acquireSubmissionLock(SID, ANCHOR);
+    expect(lockB).not.toBeNull();
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    const b = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(b.registered).toBe(false);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+    (lockB as () => void)();
+  });
+
+  it("P1：旧 busy/zero 回执（attemptId 不匹配）不能清掉在途 A 的 hold", () => {
+    const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(a.registered).toBe(true);
+    // B 的旧响应（含 delivery_busy + definitely_unsent 语义）用别人的 attemptId。
+    clearDeliveryHoldSettled(SID, ANCHOR, "stale-other-attempt");
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+  });
+
+  it("P1：存储读异常 → 认领 fail-closed（registered=false，零覆盖）", () => {
+    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    try {
+      const r = markDeliveryHoldBeforeSend(SID, ANCHOR);
+      expect(r.registered).toBe(false);
+      expect(r.durable).toBe(false);
+    } finally {
+      getSpy.mockRestore();
+    }
   });
 });

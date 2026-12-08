@@ -38,17 +38,14 @@ if (!(globalThis.navigator as Navigator | undefined)?.locks) {
   const queues = new Map<string, Promise<unknown>>();
   const held = new Set<string>();
   const locks = {
-    request(
-      name: string,
-      optionsOrCallback: unknown,
-      maybeCallback?: unknown
-    ): Promise<unknown> {
-      const callback = (typeof optionsOrCallback === "function"
-        ? optionsOrCallback
-        : maybeCallback) as (lock: unknown) => Promise<unknown> | unknown;
-      const options = (typeof optionsOrCallback === "function"
-        ? {}
-        : (optionsOrCallback as { ifAvailable?: boolean })) ?? {};
+    request(name: string, optionsOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> {
+      const callback = (
+        typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback
+      ) as (lock: unknown) => Promise<unknown> | unknown;
+      const options =
+        (typeof optionsOrCallback === "function"
+          ? {}
+          : (optionsOrCallback as { ifAvailable?: boolean })) ?? {};
       if (held.has(name)) {
         // 与浏览器 `ifAvailable` 语义一致：持锁者存在 → 回调收到 null。
         return options.ifAvailable

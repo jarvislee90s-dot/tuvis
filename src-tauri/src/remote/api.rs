@@ -7949,6 +7949,7 @@ pub async fn session_question_answer(
             payload_questions,
             expected_idx,
             q_idx,
+            hit.instance,
         ))
     })
     .await
@@ -7972,6 +7973,7 @@ pub async fn session_question_answer(
         payload_questions,
         expected_idx,
         q_idx,
+        hit_instance,
     ) = match lookup {
         Ok(v) => v,
         Err(code) => {
@@ -8031,8 +8033,54 @@ pub async fn session_question_answer(
     // 让位，不投递亦不落审计（无投递发生，approve/retract/jump 忙让位同口径）
     // 闭包外回执 JSON 也要用（StageDone 的 text 字段）——闭包 move 前克隆一份
     let free_text_for_json = free_text.clone();
+    // 【T12 Important 3】锁外扫描只给"初步实例标识"；迁移三家（claude/opencode/kimi）
+    // 在**拿到 inflight 之后、分派之前**必须 Forced 复扫同一实例、同目标、且当前
+    // 仍是真单题——否则旧动作可能写到两步之间换成的新卷（cancel 也是 Esc 写）。
+    // Codex 与稳定单题保留原路径（零新增扫描）。
+    let rescan_sid = answer_sid.clone();
+    let rescan_tool = tool_for_dispatch.clone();
+    let rescan_state = probe_st2.clone();
+    let lock_scan_needed = matches!(rescan_tool.as_str(), "claude" | "opencode" | "kimi");
+    let expected_question_for_check = expected_question.clone();
+    let expected_payload = payload_questions_for_dispatch.clone();
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&answer_sid)?;
+        if lock_scan_needed {
+            let (locked_session, locked_hit) =
+                match question_scan_sync(&rescan_state, &rescan_sid, FreshSessionMode::Forced) {
+                    QuestionScanOutcome::Hit(session, hit) => (session, hit),
+                    // 复扫失败/不在场 → 首键前拒绝（含 cancel：不得向未知卷写 Esc）。
+                    QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
+                        return Some(QuestionDispatch::AnyRefused(
+                            "question_mismatch".to_string(),
+                        ));
+                    }
+                };
+            if locked_session.pid != pid
+                || locked_session.agent_type.tool_id() != rescan_tool.as_str()
+            {
+                return Some(QuestionDispatch::AnyRefused("target_changed".to_string()));
+            }
+            // 当前必须仍是**同一内容、同一实例、真单题**（迁移三家多题一律走批量）。
+            let same_payload = locked_hit.questions.len() == expected_payload.len()
+                && locked_hit
+                    .questions
+                    .iter()
+                    .zip(expected_payload.iter())
+                    .all(|(q, expected)| q.question == *expected);
+            let same_instance = locked_hit.instance.as_deref() == hit_instance.as_deref();
+            if !same_payload || !same_instance || locked_hit.questions.len() != 1 {
+                return Some(QuestionDispatch::AnyRefused(
+                    "question_mismatch".to_string(),
+                ));
+            }
+            // 当前题在锁内是否仍是我们构造序列时的那一题（题干相同）。
+            if locked_hit.questions[q_idx_for_dispatch].question != expected_question_for_check {
+                return Some(QuestionDispatch::AnyRefused(
+                    "question_mismatch".to_string(),
+                ));
+            }
+        }
         Some(dispatch_question_action(
             &probe_st2,
             &tool_for_dispatch,
@@ -8370,6 +8418,13 @@ pub async fn session_question_answer(
             StatusCode::OK,
             serde_json::json!({ "status": "failed", "error": error }),
         ),
+        QuestionDispatch::AnyRefused(code) => {
+            // 锁内复扫在**首键之前**拒绝：零写、零审计（无投递），409 明确原因。
+            json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "status": "failed", "error": code }),
+            )
+        }
     }
 }
 
@@ -8646,6 +8701,9 @@ enum QuestionDispatch {
     Failed(String),
     /// 内部任务异常（spawn_blocking panic 等）
     Internal(String),
+    /// 【T12】锁内复扫拒绝：首键前发现问卷实例/题数/目标已变。回 409 + 原因码，
+    /// 不落「answered」审计（无投递发生）。
+    AnyRefused(String),
 }
 
 #[cfg(any(test, target_os = "macos"))]

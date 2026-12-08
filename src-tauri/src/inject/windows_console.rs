@@ -690,7 +690,7 @@ fn paced_write_tracked(
     records: &[KeyRecordSpec],
     backpressure: bool,
     deadline: Instant,
-    attempted: &std::cell::Cell<bool>,
+    written_or_unknown: &std::cell::Cell<bool>,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
@@ -711,9 +711,11 @@ fn paced_write_tracked(
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();
-        attempted.set(true);
+        // **不在此处置位写入事实**：调用过 FFI ≠ 已写。Ok(0)/122 是明确零写；
+        // 只有真写（>0）或未知的非 122 直接错误才推进「可能已写」。
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
+                written_or_unknown.set(true);
                 sent = end;
                 if backpressure {
                     // 背压：每块后排空目标输入缓冲至阈值再继续（含末块，§8.1）——
@@ -741,6 +743,7 @@ fn paced_write_tracked(
                         .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     // M6R 纪律：实写 < 分片长，从偏移续写（续写不睡眠）
+                    written_or_unknown.set(true);
                     sent += written as usize;
                 }
             }
@@ -754,6 +757,8 @@ fn paced_write_tracked(
                     .map_err(|e| classify_write_error(sent, e))?;
             }
             Err(e) => {
+                // 非 122 的直接错误无法证明未写入 → 保守推进「可能已写」。
+                written_or_unknown.set(true);
                 let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
                 return Err(classify_direct_write_error(sent, false, msg));
             }
@@ -1424,21 +1429,27 @@ pub(crate) fn inject_key_spec_deadline_checked(
 ///
 /// **结构化写入事实**（P1 复审）：错误路径不靠调用方按错误码白名单猜，而是由本层
 /// 直接给出 [`super::engine::InjectWriteFact`]——
-/// - `NotWritten`：写键之前就失败（域校验/黑名单/取锁超时/目标解析/附加/起始
-///   释放/探测复位），或写键函数在被调用前已是零事件（`paced_write_tracked`
-///   的 `attempted` 从未置位）；
-/// - `MayHaveWritten`：已实际写入过至少一个输入事件（含部分写后失败）。
+/// - `NotWritten`：写键之前失败（域校验/黑名单/取锁超时/目标解析/附加/起始
+///   释放/探测复位），或全程只观察到明确零写（`Ok(0)` / 122 缓冲满，含其后的
+///   超时/采样失败——`written_or_unknown` 始终未置位）；
+/// - `MayHaveWritten`：**实际写入过至少一个事件**（含部分写后失败），或出现
+///   无法证明未写的非 122 直接错误（`written_or_unknown` 被置位）。
+///
+/// 注意：**调用过 FFI ≠ 可能已写**——`Ok(0)`/122 是明确零写，不得仅因
+/// `attempted=true` 就把最终键误标成 `FinalUncertain`。
 pub(crate) fn inject_key_spec_release(
     pid: u32,
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<Option<u32>, super::engine::InjectFailure> {
-    let attempted = std::cell::Cell::new(false);
-    let result = inject_key_spec_core(pid, key, spec, outer_deadline, &attempted, &|| Ok(()));
+    let written_or_unknown = std::cell::Cell::new(false);
+    let result = inject_key_spec_core(pid, key, spec, outer_deadline, &written_or_unknown, &|| {
+        Ok(())
+    });
     result.map_err(|message| super::engine::InjectFailure {
         message,
-        fact: if attempted.get() {
+        fact: if written_or_unknown.get() {
             super::engine::InjectWriteFact::MayHaveWritten
         } else {
             super::engine::InjectWriteFact::NotWritten
@@ -1451,7 +1462,7 @@ fn inject_key_spec_core(
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
-    attempted: &std::cell::Cell<bool>,
+    written_or_unknown: &std::cell::Cell<bool>,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<u32>, String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
@@ -1473,7 +1484,14 @@ fn inject_key_spec_core(
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     inject_via_checked(pid, pre_write, move |handle| {
-        paced_write_tracked(handle, &records, false, deadline, attempted, pre_write)?;
+        paced_write_tracked(
+            handle,
+            &records,
+            false,
+            deadline,
+            written_or_unknown,
+            pre_write,
+        )?;
         Ok(())
     })
     .map(|(_, release)| release)

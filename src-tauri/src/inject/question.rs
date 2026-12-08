@@ -8617,6 +8617,11 @@ pub(crate) fn batch_send_reason(error: &str) -> &'static str {
         "clear_pending"
     } else if error == "clear_gate_unavailable" {
         "clear_gate_unavailable"
+    } else if error.starts_with("INJECT_SCREEN_ABORT") {
+        // 锁内最终屏不可用/漂移是**实际写入前**的结构化中止（引擎专用 sentinel，
+        // 只在 verify→pre_write 阶段产生）→ 确定零写，可安全重试。不靠泛化
+        // 原因白名单猜测：该前缀只有这一处产生。
+        "definitely_unsent"
     } else if error.starts_with("INJECT_PARTIAL_WRITE")
         // 【第十三轮 C1 / T9 合流】T9 底层事实接口以 `POSSIBLY_DELIVERED` 文案上报
         // 已写/未决（Windows drain/watch 失败、Claude 首次 space 部分写等）——必须

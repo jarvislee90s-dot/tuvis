@@ -49,6 +49,22 @@ export function markDeliveryHoldBeforeSend(
     return { durable: false, registered: false, attemptId };
   }
   const k = key(sessionId, anchor);
+  // **不覆盖既有 hold**（跨标签竞态的最小修）：渲染快照可能早于另一标签写入
+  // 的 hold；获锁（或降级路径）后若仍存在任何 hold 或读不明，一律拒绝登记，
+  // 调用方必须零 POST。避免「B 用旧快照覆盖 A 的 possibly hold」后重放。
+  const existing = deliveryHoldPresence(sessionId, anchor);
+  if (existing !== "clear") {
+    return { durable: false, registered: false, attemptId };
+  }
+  // 记录覆盖前的原值：认领失败时**原样恢复**，保证先写者（在途请求）的
+  // 所有权不因本标签的竞争写入而丢失。
+  let previousRaw: string | null;
+  try {
+    previousRaw = window.localStorage.getItem(k);
+  } catch {
+    return { durable: false, registered: false, attemptId };
+  }
+
   const record: HoldRecord = {
     fact: "possibly_delivered",
     at: Date.now(),
@@ -58,11 +74,26 @@ export function markDeliveryHoldBeforeSend(
   memoryLocks.set(k, record);
   try {
     window.localStorage.setItem(k, JSON.stringify(record));
-    return { durable: true, registered: true, attemptId };
   } catch {
     // 持久失败：内存已登记（同页仍拦），但不 durable → 由调用方按保守策略处理。
     return { durable: false, registered: true, attemptId };
   }
+  // **认领校验（无 Web Locks 的 LAN 场景排他兜底）**：两个标签几乎同时登记时
+  // 后写者胜；先写者回读会看到别人的 attemptId → 放弃（零 POST）并恢复原值。
+  const owner = deliveryHoldOwner(sessionId, anchor);
+  if (owner !== attemptId) {
+    try {
+      if (previousRaw === null) window.localStorage.removeItem(k);
+      else window.localStorage.setItem(k, previousRaw);
+    } catch {
+      /* 恢复失败：保守保持「有 hold」语义（不删除） */
+    }
+    const restored = previousRaw ? (JSON.parse(previousRaw) as HoldRecord) : null;
+    if (restored) memoryLocks.set(k, restored);
+    else memoryLocks.delete(k);
+    return { durable: true, registered: false, attemptId };
+  }
+  return { durable: true, registered: true, attemptId };
 }
 
 /** 生成一次提交的唯一归属 ID（crypto.randomUUID 缺失时退化为时间+随机）。 */
@@ -89,7 +120,14 @@ export async function acquireSubmissionLock(
   anchor: string
 ): Promise<(() => void) | null> {
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
-  if (!locks || typeof locks.request !== "function") return null;
+  if (!locks || typeof locks.request !== "function") {
+    // **局域网 HTTP 非安全上下文**（http://IP:port/m）没有 Web Locks。不能
+    // 直接 fail-closed（那会让所有 LAN 批量问答不可提交），也不能无闸放行：
+    // 排他改由「持久 attempt 认领（后写者胜 + 回读校验）」+「宿主会话
+    // inflight/delivery_busy」共同承担。此处返回 no-op 释放函数，表示
+    // 「本环境没有 Web Locks 层，后续闸门由调用方 claim 与宿主保证」。
+    return () => {};
+  }
   let release: (() => void) | null = null;
   // `ifAvailable`：持锁者存在时**立即**返回 null（不排队、不等待），调用方
   // fail-closed 零 POST。全部为微任务，不依赖定时器（fake timers 下亦确定）。
@@ -132,6 +170,23 @@ export function deliveryHoldOwner(sessionId: string, anchor: string): string | n
     return parsed?.fact === "possibly_delivered" ? (parsed.attemptId ?? null) : null;
   } catch {
     return null;
+  }
+}
+
+/** 持久层 hold 的三态探针：存在 / 明确无 / 读不明（不得当成无）。 */
+export type HoldPresence = "held" | "clear" | "unknown";
+
+export function deliveryHoldPresence(sessionId: string, anchor: string): HoldPresence {
+  if (!sessionId || !anchor) return "unknown";
+  const k = key(sessionId, anchor);
+  if (memoryLocks.has(k)) return "held";
+  try {
+    const raw = window.localStorage.getItem(k);
+    if (raw === null) return "clear";
+    const parsed = JSON.parse(raw) as HoldRecord;
+    return parsed?.fact === "possibly_delivered" ? "held" : "clear";
+  } catch {
+    return "unknown";
   }
 }
 
