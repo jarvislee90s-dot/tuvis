@@ -3014,6 +3014,11 @@ pub async fn session_queue_jump(
                 "confirmFloorTs": confirm_floor_ts,
                 "confirmBody": confirm_body,
                 "confirmSignatureEnabled": confirm_signature_enabled,
+                // kimi 运行中插队确实走此臂：已写入但未确认，复位故障独立透出
+                "writtenStage": written_stage.map(|s| s.wire()),
+                "releaseWarning": release_warning.map(|code| {
+                    format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但尚未确认送达，且终端控制台复位失败（0x{code:08X}）——请人工核对终端（请勿重复发送）")
+                }),
             }),
         ),
         // **F03 硬门：未证实原回合已停止 → 200 unavailable**（非消费、非失败）：
@@ -11467,7 +11472,7 @@ pub async fn session_mode_menu(
                 #[cfg(target_os = "macos")]
                 let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
                 let touched = std::cell::Cell::new(false);
-                let outcome = (|| -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
+                let run_guard = || -> Result<Result<(Vec<crate::inject::dialog::DialogOption>, String), String>, String> {
                 #[cfg(target_os = "macos")]
                 match (menu_guard_st.screen_probe)(&do_sid, pid) {
                     None => return Err("screen_unavailable".into()),
@@ -11571,7 +11576,8 @@ pub async fn session_mode_menu(
                         .ok_or("INJECT_MANUAL_CHECK: 菜单身份不可用，请核对终端")?;
                     Ok((opts, identity))
                 }))
-                })();
+                };
+                let outcome = run_guard();
                 if touched.get() {
                     let result = match &outcome { Ok(Ok(_)) => "ok".to_string(), Ok(Err(error)) | Err(error) => format!("failed:{error}") };
                     endpoint_audit(&menu_guard_st, &open_audit.0, &open_audit.1, &open_audit.2, &do_sid, &open_audit.3, "mode", &result);
@@ -12865,7 +12871,9 @@ pub async fn session_mode_switch(
                     if let Some(code) = release {
                         release_fault.set(Some(code));
                     }
-                    written_stage.set(Some(crate::inject::queue::WriteStage::Draft));
+                    // 文本注入内嵌提交回车 → 命令已提交（Text 路 = FinalKey；
+                    // kimi 开菜单调用点随后覆盖为 MenuOpen）
+                    written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -12998,6 +13006,9 @@ pub async fn session_mode_switch(
                     // 屏读确认高亮落在目标档后发出，语义不变。
                     match send_text(open) {
                         Ok(()) => {
+                            // kimi：开菜单命令已提交（回车①）→ MenuOpen（尚未选档）
+                            #[cfg(not(target_os = "macos"))]
+                            written_stage.set(Some(crate::inject::queue::WriteStage::MenuOpen));
                             #[cfg(target_os = "macos")]
                             {
                                 macos_kimi_menu_stages(
@@ -13092,7 +13103,7 @@ pub async fn session_mode_switch(
                                 readback_for_inject,
                             )
                         },
-                        |wait| std::thread::sleep(wait),
+                        std::thread::sleep,
                     );
                     let observed = outcome.observed;
                     let (mut verified, mut hint) = mode_verify_receipt_with_timeout(
@@ -13908,17 +13919,18 @@ fn menu_stages(
                         }
                     };
                     let mut ready = || read_screen_lines(pid);
-                    let mut send = |key: &str| match injector
-                        .locate_and_send_key_spec_release(pid, key, spec)
-                    {
-                        Ok(release) => {
-                            if let Some(code) = release {
-                                release_fault.set(Some(code));
+                    let mut send = |key: &str| {
+                        match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                            Ok(release) => {
+                                if let Some(code) = release {
+                                    release_fault.set(Some(code));
+                                }
+                                // 此闸门只发开菜单的 Tab → 菜单已打开（尚未选档）
+                                written_stage.set(Some(crate::inject::queue::WriteStage::MenuOpen));
+                                Ok(())
                             }
-                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
-                            Ok(())
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     };
                     draft_then_gated_submit(
                         &mut write,

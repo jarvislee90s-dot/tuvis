@@ -112,6 +112,39 @@ function editAndApply(sheet: HTMLElement) {
 }
 
 describe("C08 终端 Sheet 核对所有权", () => {
+  it("Sheet 写失败带 writtenStage（已写阶段）→ 登记核对锁并展示阶段 + 防重", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 结构化失败回执：已写阶段 enqueued + 独立复位警告
+          return json({
+            status: "failed",
+            error: "QUEUE_ESC_FAIL: Esc 直插失败",
+            writtenStage: "enqueued",
+            releaseWarning: "INJECT_ATTACH_RELEASE_FAILED: 附加态不确定",
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    // 已写事实必须可见：阶段文案 + 「结果未知」防重，不得按普通零写失败结算
+    expect(status).toHaveTextContent("已进入终端队列");
+    expect(status).toHaveTextContent("结果未知");
+    // 核对锁已登记（第二入口不得绕过核对直接再写）
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeTruthy();
+  });
+
   it("写前回读耗尽预算后不发 POST", async () => {
     let gets = 0;
     let posts = 0;

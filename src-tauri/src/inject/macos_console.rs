@@ -1191,13 +1191,9 @@ fn read_screen_lines_for_pid_with_runner(
     }
     // 宿主身份已确认或读到屏内容都算有身份证据；两者皆无 = 纯通道失败（瞬态，
     // 不更新绑定、不采信任何帧）。
-    let Some(host) = confirmed_host.or(read_host) else {
-        return None;
-    };
-    let Some(lines) = lines else {
-        // pane 已确认但 capture 失败：身份证据已处理，屏内容本拍丢弃（瞬态）。
-        return None;
-    };
+    let host = confirmed_host.or(read_host)?;
+    // pane 已确认但 capture 失败：身份证据已处理，屏内容本拍丢弃（瞬态）。
+    let lines = lines?;
     let target = ScreenReadTarget {
         identity: before,
         host,

@@ -592,6 +592,7 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
 /// 高影响按键（审批 Enter、模式/菜单确认键 enter/tab/1-9）：绑定路径上必须
 /// 走「聚焦就绪 → Rust 侧复核 → 发键」两段式，杜绝单脚本 400ms ready 窗内
 /// 接收者切换（CLI 退出、shell 接管同 tty）对发键不可见。
+#[cfg(target_os = "macos")]
 pub(crate) fn is_high_impact_key(key: &str) -> bool {
     matches!(key, "enter" | "tab")
         || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
@@ -2829,6 +2830,7 @@ esac
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn high_impact_keys_use_split_ready_then_key_scripts() {
         // 设计 A 结构锁：高影响键必须拆成 ready 脚本 + final 脚本——ready 段

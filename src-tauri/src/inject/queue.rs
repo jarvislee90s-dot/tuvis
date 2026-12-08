@@ -1517,6 +1517,7 @@ fn confirm_signature_enabled(st: &crate::remote::server::RemoteState) -> bool {
         .with(crate::inject::normalize::message_signature_enabled_conn)
 }
 
+#[cfg(test)]
 pub(crate) fn try_flush_with(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
@@ -2128,7 +2129,8 @@ pub(crate) fn try_flush_with_warning(
                     )
                 }
                 Ok(release) => {
-                    write_stage = Some(WriteStage::Draft);
+                    // inject_text_spec 已内嵌提交回车 → 正文已提交 = FinalKey
+                    write_stage = Some(WriteStage::FinalKey);
                     release
                 }
             };
@@ -2981,11 +2983,13 @@ pub struct DispatchResult {
 /// 队列）→ `FinalKey`（Esc 直插已发出）。Claude 单段正文 = `Draft`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteStage {
-    /// 正文已写入（codex 草稿 / claude 正文）
+    /// 正文已写入但**尚未提交**（codex 草稿；普通正文含提交回车 = FinalKey）
     Draft,
+    /// 开菜单命令已提交（kimi 的 `/permissions` + 回车①）
+    MenuOpen,
     /// Tab 已入宿主队列（消息已进 codex 队列，尚未直插）
     Enqueued,
-    /// 最终键（Esc / 提交回车）已写入
+    /// 最终键（Esc / 提交回车 / 数字选择）已写入
     FinalKey,
 }
 
@@ -2993,6 +2997,7 @@ impl WriteStage {
     pub fn wire(self) -> &'static str {
         match self {
             WriteStage::Draft => "draft",
+            WriteStage::MenuOpen => "menu_open",
             WriteStage::Enqueued => "enqueued",
             WriteStage::FinalKey => "final_key",
         }
@@ -3315,6 +3320,7 @@ pub fn flush_one_detailed_scoped(
 /// 写入），返回语义同 [`flush_one`]。
 ///
 /// [`flush_given_if_visible_confirmed`]: fn@flush_given_if_visible_confirmed
+#[cfg(test)]
 pub(crate) fn flush_given_with(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
@@ -3409,6 +3415,7 @@ pub(crate) fn flush_given_if_pending(
 
 /// [`flush_given_if_pending`] 的完整形态：`interrupt_confirmed` 透传（jump 端点从
 /// 请求体取；旧入口保持 false 兼容直发/测试）。
+#[cfg(test)]
 pub(crate) fn flush_given_if_visible_confirmed(
     st: &crate::remote::server::RemoteState,
     item: &QueueRow,
@@ -3618,14 +3625,15 @@ pub(crate) fn try_acquire_inflight(session_id: &str) -> Option<InflightGuard> {
 /// 测试专用：观察同一会话的 INFLIGHT 取锁尝试（acquired=false = busy 让位）。
 /// 进程级 Mutex（端点跑在 tokio worker 线程，thread_local 观察不到）。
 #[cfg(test)]
-static INFLIGHT_OBSERVER: std::sync::Mutex<Option<Box<dyn Fn(String, bool) + Send>>> =
-    std::sync::Mutex::new(None);
+type InflightObserver = Box<dyn Fn(String, bool) + Send>;
+#[cfg(test)]
+static INFLIGHT_OBSERVER: std::sync::Mutex<Option<InflightObserver>> = std::sync::Mutex::new(None);
 
 /// 安装/清除 INFLIGHT 观察器（测试串行执行，避免串台）。
 #[cfg(test)]
 pub(crate) fn observe_inflight_attempts<F: Fn(String, bool) + Send + 'static>(callback: Option<F>) {
     *INFLIGHT_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) =
-        callback.map(|f| Box::new(f) as Box<dyn Fn(String, bool) + Send>);
+        callback.map(|f| Box::new(f) as InflightObserver);
 }
 
 /// 幂等护栏（对齐 watcher::LOOP_HANDLE 模式）：serve() 可重入（开关切换/热重启），
@@ -4097,20 +4105,6 @@ mod tests {
             })
         }
         /// 写入成功但复位失败的假体（模拟 Windows「已写入 + 复位失败」）。
-        fn ok_with_release_fault(code: u32) -> std::sync::Arc<Self> {
-            std::sync::Arc::new(Self {
-                calls: std::sync::Mutex::new(Vec::new()),
-                ops: std::sync::Mutex::new(Vec::new()),
-                fail: None,
-                key_fail: None,
-                key_fail_on: None,
-                inject_hook: None,
-                key_hook: None,
-                release_fault: Some(code),
-                release_fault_text: None,
-                release_fault_key: None,
-            })
-        }
         /// 仅正文/草稿注入复位故障（第十轮：证明警告来自正文写入）。
         fn text_release_fault(code: u32) -> std::sync::Arc<Self> {
             let mut inj = Self::ok();
@@ -8068,7 +8062,8 @@ mod tests {
     /// 绝不落成普通未发送失败（否则诱导重发 = 双发）。
     #[test]
     fn release_fault_after_write_keeps_dispatch_and_never_reports_plain_unsent() {
-        let inj = FakeInjector::ok_with_release_fault(0x1234);
+        // 故障只打在**正文**写入（Claude 单段）——精确证明来源。
+        let inj = FakeInjector::text_release_fault(0x1234);
         let st = state_with(vec![sess("s-relf", SessionStatus::Idle, 4281)], inj.clone());
         st.store.with(|c| {
             inject_queue::enqueue_conn(c, "s-relf", "claude", "dev-1", "测试设备", "已写入", 1000)
@@ -8175,7 +8170,7 @@ mod tests {
     /// 写入已发生，不得报零写；回执按已写事实收口并带独立警告。
     #[test]
     fn release_fault_on_final_write_never_reports_zero_write() {
-        let inj = FakeInjector::ok_with_release_fault(0x2345);
+        let inj = FakeInjector::text_release_fault(0x2345);
         let st = state_with(
             vec![sess("s-relf-fin", SessionStatus::Idle, 4283)],
             inj.clone(),

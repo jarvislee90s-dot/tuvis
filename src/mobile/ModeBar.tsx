@@ -17,7 +17,7 @@ import {
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
-  terminalDeliveryUncertain,
+  modeSwitchWroteSomething,
   type MamMode,
   type ModeGroupId,
   type ModeGroupView,
@@ -370,7 +370,7 @@ export default function ModeBar({
             reportReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"), "error");
           }
         } else {
-          if (terminalDeliveryUncertain(res.error)) {
+          if (modeSwitchWroteSomething(res)) {
             const groupKey: ModeGroupId = g ?? "mode";
             setSessionOptionNeedsRecheck(
               session.id,

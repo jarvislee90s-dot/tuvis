@@ -38,7 +38,7 @@ import {
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
-  terminalDeliveryUncertain,
+  modeSwitchWroteSomething,
   subscribeIdentityRevision,
   currentIdentityRevision,
   type MamMode,
@@ -857,10 +857,12 @@ function FieldStatus({ outcome }: { outcome: SessionOptionWriteOutcome | undefin
     );
   }
   if (outcome.state === "unknown") {
-    // 未知不是失败：用中性说明，与权威状态行的「结果未知 + 重新核对」同口径。
+    // 未知不是失败：中性说明 +「重新核对」。**优先展示 outcome.message**——
+    // 第十一轮复审 Important 2：已写阶段（草稿已写/菜单已开/最终键已发）与
+    // 复位警告必须对该字段可见，不能被通用文案吞掉。
     return (
       <span data-field-state="unknown" className="text-[11px] text-[var(--mut)]">
-        {i18n.t("mobile.sessionOptions.writeUnknown")}
+        {outcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown")}
       </span>
     );
   }
@@ -1575,7 +1577,7 @@ export default function SessionOptionsSlot({
                 <>
                   <span className="session-options-warning">
                     {badOutcome.state === "unknown"
-                      ? i18n.t("mobile.sessionOptions.writeUnknown")
+                      ? (badOutcome.message ?? i18n.t("mobile.sessionOptions.writeUnknown"))
                       : i18n.t("mobile.sessionOptions.writeFailed", {
                           message: badOutcome.message ?? "",
                         })}
@@ -2584,11 +2586,18 @@ export function TerminalSessionOptions({
             // 组件卸载/重挂不得让第二入口绕过核对直接再写。
             lockRecheck();
           } else {
-            if (terminalDeliveryUncertain(result.error)) {
+            if (modeSwitchWroteSomething(result)) {
+              // 已有写入发生（结构化阶段/释放警告/旧不确定文案）：先登记核对锁，
+              // 展示已写阶段与防重提示，不允许第二入口绕过核对再写。
               record.write = "none";
               lockRecheck();
               record.override = "unknown";
-              record.message = i18n.t("mobile.sessionOptions.writeUnknown");
+              const stage = result.writtenStage
+                ? i18n.t(`mobile.mode.writtenStage.${result.writtenStage}`)
+                : "";
+              record.message = [stage, i18n.t("mobile.sessionOptions.writeUnknown")]
+                .filter(Boolean)
+                .join("；");
               record.preserveDraft = true;
             } else {
               record.write = "failed";

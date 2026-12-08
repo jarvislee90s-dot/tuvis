@@ -8566,12 +8566,8 @@ mod tests {
         ignore = "注入平台门（inject/routing.rs）：仅 Windows/macOS 可注入，本测走注入链"
     )]
     async fn session_queue_jump_delivered_carries_release_warning() {
-        let fake = FakeInjector::ok();
-        // 写入成功 + 复位故障（Windows 通道语义；macOS 无此分支，走默认 None）。
-        let mut with_fault = FakeInjector::ok();
-        std::sync::Arc::get_mut(&mut with_fault)
-            .unwrap()
-            .release_fault = Some(0x1234);
+        // **故障只打在正文写入**（Claude 单段）——精确证明警告来源。
+        let with_fault = FakeInjector::with_text_release_fault(0x1234);
         let state = inject_state(with_fault.clone());
         persist_named_device(&state, "mm", "测试设备");
         let app = router(state.clone());
@@ -8600,8 +8596,29 @@ mod tests {
         let body = body_string(r).await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "delivered", "终态必须仍是 delivered：{body}");
-        // 未配置 release 故障的对照（本用例默认通道无故障时为 null）：
-        let _ = fake.recorded();
+        assert!(
+            v["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "delivered 必须携带独立复位警告：{body}"
+        );
+        assert!(!body.contains("可重试"), "不得出现重发提示：{body}");
+        // 屏障/落账/队列消费的精确事实
+        let (visible, sent_at) = state.store.with(|c| {
+            let vis = crate::database::dao::inject_queue::visible_for_session_tool_conn(
+                c, "sess_e", "claude",
+            )
+            .len();
+            let sent = c
+                .query_row("SELECT sent_at FROM inject_queue WHERE id=?1", [id], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .unwrap_or(None);
+            (vis, sent)
+        });
+        assert_eq!(visible, 0, "已送达的行必须被消费（重投即双发）");
+        assert!(sent_at.is_some(), "sent_at 必须落库");
+        assert_eq!(with_fault.recorded().len(), 1, "正文只写一次");
     }
 
     /// **第十轮复审 Important 3（jump 失败阶段）**：写入已发生后 Esc 失败 → HTTP
@@ -8669,11 +8686,7 @@ mod tests {
 
         // **场景 B**：三步全成功、但**终键 Esc** 复位失败 → delivered +
         // 仅由 Esc 触发的独立警告（正文/Tab 均无故障）。
-        let mut esc_release = FakeInjector::ok();
-        {
-            let m = std::sync::Arc::get_mut(&mut esc_release).unwrap();
-            m.release_fault_key = Some(("esc", 0x3456));
-        }
+        let esc_release = FakeInjector::with_key_release_fault("esc", 0x3456);
         let state_b = codex_form_state(
             esc_release.clone(),
             crate::session::ProcessForm::Cli,
@@ -8719,6 +8732,63 @@ mod tests {
             "终键复位故障必须透出独立警告：{body_b}"
         );
         assert!(!body_b.contains("可重试"), "不得出现重发提示：{body_b}");
+
+        // **场景 C**：草稿**复位失败**（已写）+ 随后 Tab **写入失败** → 同一失败
+        // 响应必须同时保留「已写阶段 draft」与「复位警告」两项事实。
+        let mut draft_release_tab_fail = FakeInjector::ok();
+        {
+            let m = std::sync::Arc::get_mut(&mut draft_release_tab_fail).unwrap();
+            m.release_fault_text = Some(0x7788); // 草稿写入成功但复位失败
+            m.key_fail_on = Some("tab"); // 下一步写失败
+        }
+        let state_c = codex_form_state(
+            draft_release_tab_fail.clone(),
+            crate::session::ProcessForm::Cli,
+            &[("sess_r10_stage_c", 993)],
+        );
+        persist_named_device(&state_c, "mm", "测试设备");
+        let id_c = state_c.store.with(|c| {
+            crate::database::dao::inject_queue::enqueue_conn(
+                c,
+                "sess_r10_stage_c",
+                "codex",
+                "d",
+                "dev",
+                "阶段C",
+                1000,
+            )
+        });
+        let body_c = body_string(
+            router(state_c.clone())
+                .oneshot(req(
+                    "POST",
+                    "/m/api/v1/session-queue/jump",
+                    Some("mam_device=mm"),
+                    Some(
+                        &serde_json::json!({
+                            "sessionId": "sess_r10_stage_c",
+                            "itemId": id_c,
+                            "agentType": "codex",
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let vc: serde_json::Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(vc["status"], "failed", "{body_c}");
+        assert_eq!(
+            vc["writtenStage"], "draft",
+            "草稿已写、Tab 失败 → 阶段必须是 draft：{body_c}"
+        );
+        assert!(
+            vc["releaseWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "前步复位失败必须在同一响应保留警告：{body_c}"
+        );
     }
 
     /// **R01 端点投影：reserved 行普通 jump 让位（零正文，unavailable + reason）。**

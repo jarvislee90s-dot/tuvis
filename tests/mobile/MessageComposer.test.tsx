@@ -1863,6 +1863,27 @@ describe("直发确认分诊回执（D7/T3）", () => {
     );
   });
 
+  it("submitted 带 releaseWarning：出现未确认警告 chip，文案称尚未确认，不含「可重试」", async () => {
+    installFetch();
+    routes.info = sendInfo();
+    routes.send = {
+      status: "submitted",
+      releaseWarning:
+        "INJECT_ATTACH_RELEASE_FAILED: 已写入但尚未确认送达，且终端控制台复位失败（0x00001234）",
+    };
+    render(<MessageComposer session={{ id: "sess-1" }} />);
+    const input = await screen.findByTestId("composer-input");
+    fireEvent.change(input, { target: { value: "未确认带警告" } });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(await screen.findByTestId("send-receipt-submitted")).toBeTruthy();
+    const warn = await screen.findByTestId("send-receipt-release-warning-unconfirmed");
+    // 未确认态文案：明确「尚未确认送达」，绝不能说「已送达」
+    expect(warn.textContent).toContain("尚未确认送达");
+    expect(warn.textContent).toContain("请勿重复发送");
+    expect(warn.textContent).not.toContain("已送达终端");
+    expect(document.body.textContent ?? "").not.toContain("可重试");
+  });
+
   it("failed 防重警示回执照旧（T3 回归）：红 chip 携带后端防重文案与（可重试）", async () =>
     withEn(async () => {
       installFetch();

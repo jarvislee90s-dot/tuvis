@@ -4508,6 +4508,9 @@ mod tests {
             replaced.contains("PIN_CHANGED"),
             "替换必须报 PIN_CHANGED：{replaced}"
         );
+        // 非 unix：只验证确实报错（保持变量在两平台都被消费，避免 dead_code）。
+        #[cfg(not(unix))]
+        assert!(!replaced.is_empty());
         drop(guard);
     }
 

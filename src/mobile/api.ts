@@ -2245,7 +2245,23 @@ export function terminalDeliveryUncertain(error: string | null | undefined): boo
     typeof error === "string" &&
     (error.includes("INJECT_FOCUS_DRIFT_UNCERTAIN") ||
       error.includes("INJECT_TMUX_KEY_FAIL") ||
+      error.includes("INJECT_ATTACH_RELEASE_FAILED") ||
       error.includes("(sent keys:"))
+  );
+}
+
+/** 模式切换失败回执是否**已有写入发生**（第十一轮复审 Important 2）：
+ *  结构化 `writtenStage` 存在即视为已写（不再只靠错误文案判据）；
+ *  同时兼容旧的「投递不确定」文案。ModeBar 与 SessionOptions 共用本判据。 */
+export function modeSwitchWroteSomething(result: {
+  error?: string | null;
+  writtenStage?: string | null;
+  releaseWarning?: string | null;
+}): boolean {
+  return (
+    Boolean(result.writtenStage) ||
+    Boolean(result.releaseWarning) ||
+    terminalDeliveryUncertain(result.error)
   );
 }
 

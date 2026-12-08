@@ -775,7 +775,7 @@ pub(crate) fn read_screen_window_until(pid: u32, deadline: Instant) -> Result<Ve
     )
 }
 
-/// 当前线程的模式回读绝对截止（端点通过 RAII 作用域设置，整条读屏链共用）。
+// 当前线程的模式回读绝对截止（端点通过 RAII 作用域设置，整条读屏链共用）。
 thread_local! {
     static READBACK_DEADLINE: std::cell::RefCell<Option<Instant>> =
         const { std::cell::RefCell::new(None) };
@@ -1323,18 +1323,14 @@ fn drain_pending_until(
     mut query: impl FnMut() -> Result<u32, String>,
 ) -> Result<bool, String> {
     loop {
-        match query() {
-            Ok(pending) => {
-                if pending <= families::DRAIN_TO {
-                    return Ok(true);
-                }
-                if io.now() >= deadline {
-                    return Ok(false);
-                }
-                sleep(DRAIN_POLL_GAP);
-            }
-            Err(e) => return Err(e),
+        let pending = query()?;
+        if pending <= families::DRAIN_TO {
+            return Ok(true);
         }
+        if io.now() >= deadline {
+            return Ok(false);
+        }
+        sleep(DRAIN_POLL_GAP);
     }
 }
 
@@ -1597,14 +1593,15 @@ mod tests {
         }
         fn screen_info(&self, _handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32> {
             self.call("screen_info");
-            let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-            info.srWindow = windows::Win32::System::Console::SMALL_RECT {
-                Left: 0,
-                Top: 0,
-                Right: 3,
-                Bottom: 2, // 3 行，便于验证行间截止
-            };
-            Ok(info)
+            Ok(CONSOLE_SCREEN_BUFFER_INFO {
+                srWindow: windows::Win32::System::Console::SMALL_RECT {
+                    Left: 0,
+                    Top: 0,
+                    Right: 3,
+                    Bottom: 2, // 3 行，便于验证行间截止
+                },
+                ..Default::default()
+            })
         }
         fn record_release_failure(&self) {
             self.release_failures.set(self.release_failures.get() + 1);
