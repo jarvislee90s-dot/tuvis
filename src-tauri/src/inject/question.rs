@@ -8351,17 +8351,21 @@ pub(crate) fn opencode_active_confirm_slice<'a>(screen: &'a [String]) -> Option<
     // - 或 `Questions` 页锚。
     let title_or_anchor = |l: &str| {
         let t = l.trim().trim_start_matches(['┃', '│', '→', '❯']).trim();
-        let lower = t.to_lowercase();
         if t == "Questions" {
             return true;
         }
-        // 精确标题：整行就是 Review / Confirm（允许尾随标点）
-        let bare = lower.trim_end_matches([':', '：', '.', '。']);
-        if bare == "review" || bare == "confirm" {
-            return true;
+        // 【第十八轮 C2】标题必须是**独立结构标题**：整行恰为 Review / Confirm
+        // （允许尾随标点），或固定标题句式——**明确排除逐题摘要行**（含 `label: answer`）。
+        if t.contains(':') || t.contains('：') {
+            return false;
         }
-        // 标题式句：`Review your answers` / `Review your answer before submit`
-        bare.starts_with("review your answer") || bare.starts_with("confirm your answer")
+        let lower = t.to_lowercase();
+        let bare = lower.trim_end_matches(['.', '。']);
+        bare == "review"
+            || bare == "confirm"
+            || bare == "review your answers"
+            || bare == "review your answer before submit"
+            || bare == "review your answer"
     };
     let start_boundary = (0..footer_idx).rev().find(|&i| title_or_anchor(&screen[i]));
     // 上一页脚：start_boundary 之后、footer 之前的最后一个页脚（若有）即真边界
@@ -8952,7 +8956,8 @@ pub(crate) fn execute_batch_submit(
                         }
                     }
                 }
-                gate.borrow_mut().prewrite_rejected = false;
+                // 注意：`prewrite_rejected` 由外侧 `send!` 消费后统一清理（一次发送
+                // 只结算一次）；此处不重置，避免外层再按 reason 二次分类。
                 send_result
             } else {
                 Err("unsupported_batch_key".to_string())
@@ -9336,39 +9341,42 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             ledger.mark_inflight();
             if let Err(error) = terminal.send($key) {
                 let reason = batch_send_reason(&error);
-                // 【第十七轮 C3】结构化事实优先：发送层/锁内 verify 已标记
-                // prewrite_rejected（实际写入前拒绝）→ 确证零写，不按文本猜。
+                // 【第十八轮 C1】**一次发送只结算一次**：生产发送层（含测试适配器）
+                // 已按结构化事实推进 ledger（verify 明确零写会回落为 DefinitelyUnsent /
+                // 写成功会为 Written）。此处**只在 ledger 仍为 InFlight**（下层未结算）
+                // 时才按 reason 兜底分类，绝不用局部 reason 再次升级已结算事实。
                 let prewrite = gate_ref!().borrow().prewrite_rejected;
-                match reason {
-                    "possibly_delivered" if !prewrite => ledger.mark_possibly_written(),
-                    "definitely_unsent" | "clear_pending" | "deadline_exceeded"
-                    | "editor_active" | "draft_unsupported" => {
-                        ledger.mark_definitely_unsent_from_inflight()
+                if ledger.fact() == BatchWriteFact::InFlight {
+                    let definite = prewrite
+                        || matches!(
+                            reason,
+                            "definitely_unsent"
+                                | "clear_pending"
+                                | "deadline_exceeded"
+                                | "editor_active"
+                                | "draft_unsupported"
+                        );
+                    if definite {
+                        ledger.mark_definitely_unsent_from_inflight();
+                    } else {
+                        ledger.mark_possibly_written();
                     }
-                    _ if prewrite => ledger.mark_definitely_unsent_from_inflight(),
-                    _ => ledger.mark_possibly_written(),
                 }
+                gate_ref!().borrow_mut().prewrite_rejected = false;
                 // 【复审第二轮 Important 3】写前拒绝（INJECT_SCREEN_ABORT:）的原因
                 // 与触发拒绝的同一帧直接进响应，不折叠成 send_failed、不重读换屏。
                 if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
                     result.screen = batch_snapshot_value(tool, &snap, questions);
                     stop!(BatchSubmitStatus::Stopped, Some($idx), preflight.as_str());
                 }
-                // 【第十轮 I2】结构化投递阶段：与停止原因解耦地标记写入事实。
-                // 【第十一轮 C1】已累计 PossiblyDelivered（此前有真实写）时，任何错误
-                // 都不得降级；只有此前从未写过才可记 DefinitelyUnsent。
-                let already_written =
-                    result.delivery_status == Some(BatchDeliveryStatus::PossiblyDelivered);
-                result.delivery_status = match reason {
-                    "possibly_delivered" => Some(BatchDeliveryStatus::PossiblyDelivered),
-                    "definitely_unsent" | "deadline_exceeded" | "draft_unsupported"
-                    | "clear_pending" | "send_failed"
-                        if !already_written =>
-                    {
-                        Some(BatchDeliveryStatus::DefinitelyUnsent)
-                    }
-                    _ => result.delivery_status,
-                };
+                // 【第十八轮 C1】投递阶段**只读 ledger**（结构化事实），不按 reason
+                // 二次推演；`stop!` 也会据此再写一次，语义一致。
+                result.delivery_status = Some(match ledger.fact() {
+                    BatchWriteFact::DefinitelyUnsent => BatchDeliveryStatus::DefinitelyUnsent,
+                    BatchWriteFact::InFlight
+                    | BatchWriteFact::Written
+                    | BatchWriteFact::PossiblyWritten => BatchDeliveryStatus::PossiblyDelivered,
+                });
                 // 【第九轮 I1】possibly_delivered / anchor_mismatch：写入事实未知，
                 // 不提供任何「成功帧」证据（screen=None），并提示人工核对。
                 result.screen = if reason == "possibly_delivered" || error == "anchor_mismatch" {
@@ -12185,6 +12193,62 @@ mod tests {
         );
     }
 
+    /// 【第十八轮 C1】普通**首个数字键**在最终屏 verify 明确零写（题干/选项漂移）→
+    /// 零键 + deliveryStatus=definitely_unsent（账本经一次结算回落，不被外层
+    /// send! 按 reason 再升级为 possibly）。
+    #[test]
+    fn first_digit_key_final_screen_drift_definitely_unsent() {
+        // 第一题单选 → 发数字 "1"；最终屏选项身份漂移 → verify 拒绝
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":false,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let page = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        // 数字键最终屏：选项标签被换成别的（身份漂移）
+        let drifted = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. Zeta",
+            "  2. Omega",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let frames = vec![
+            Some(page),
+            Some(drifted.clone()),
+            Some(drifted.clone()),
+            Some(drifted),
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert!(
+            !keys.iter().any(|k| k == "1"),
+            "最终屏漂移时数字键必须零写: {keys:?}"
+        );
+        assert_eq!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::DefinitelyUnsent),
+            "首数字键明确零写 → definitely_unsent（不得被 reason 再升 possibly）: reject={:?}",
+            gate.borrow().reject
+        );
+        assert_ne!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::PossiblyDelivered)
+        );
+    }
+
     /// 【第十七轮 C3】首步锁内 verify 拒绝（实际写入前）→ 响应 deliveryStatus 为
     /// definitely_unsent（hold 可安全解除）；若此前已有真实写 → 保持 possibly。
     #[test]
@@ -12228,6 +12292,38 @@ mod tests {
             Some(BatchDeliveryStatus::DefinitelyUnsent),
             "首步实际写入前被 verify 拒绝 → 确证零写（reason={:?}）",
             res.reason_code
+        );
+    }
+
+    /// 【第十八轮 C2】摘要行 `Confirm your answer for region?: US`（题干以
+    /// `Confirm your answer` 开头且带冒号）**不得**被当成标题把合法块截断。
+    #[test]
+    fn opencode_confirm_summary_line_confirm_your_answer_not_title() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Confirm your answer for region?","multiSelect":true,"options":[{"label":"US"},{"label":"EU"}]}]}"#).unwrap();
+        let screen = lines(&[
+            "  ▣ Build · running",
+            "  Review",
+            "  Confirm your answer for region?: US",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+        ]))
+        .unwrap();
+        let block = opencode_active_confirm_slice(&screen).expect("合法 Confirm 块");
+        assert!(
+            block
+                .iter()
+                .any(|l| l.contains("Confirm your answer for region?: US")),
+            "摘要行（题干 Confirm your answer…+冒号）必须在块内: {block:?}"
+        );
+        assert!(
+            block.iter().any(|l| l.trim() == "Review"),
+            "独立标题 Review 应在块内"
+        );
+        assert!(
+            batch_review_matches_answers("opencode", &screen, &questions, &answers),
+            "该摘要仍需正确对账"
         );
     }
 
