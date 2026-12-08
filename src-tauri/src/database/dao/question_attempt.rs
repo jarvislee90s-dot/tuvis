@@ -167,43 +167,60 @@ pub fn settle_attempt(
     Ok(updated > 0)
 }
 
-/// **证据式解除**（唯一允许跳过 owner 结算的路径，专供恢复入口）：
-/// 必须同时命中同一 (session, anchor) 与**原 attempt_id**，且提供明确证据：
-/// - `submitted = true`：已确认问卷已提交 → `verified`；
-/// - `confirmed_zero_write = true`：人工核对确认零写 → `definite_unsent`。
-/// 两者都为 false（客户端「应该没事」自证）→ 拒绝。
-pub fn resolve_attempt(
+/// **宿主证据式解除**（专供恢复端点；**不接受任何客户端布尔声明**）。
+///
+/// 只有调用方（服务端自己）用**同实例重扫**证实「该问卷实例已不再待答」时，
+/// 才把 inflight/possibly 收敛为 `verified`。客户端无从证明自己写过还是没写过，
+/// 因此**不存在**「客户端说零写就放行」的路径；无法证明时保持阻断。
+pub fn resolve_attempt_submitted(
     conn: &Connection,
     session_id: &str,
     anchor: &str,
     attempt_id: &str,
-    submitted: bool,
-    confirmed_zero_write: bool,
     ts: i64,
 ) -> Result<AttemptState, String> {
-    let state = if submitted {
-        AttemptState::Verified
-    } else if confirmed_zero_write {
-        AttemptState::DefiniteUnsent
-    } else {
-        return Err(
-            "QUESTION_ATTEMPT_UNKNOWN: 未提供可核验的结算证据，保持阻断（不自动解除）".into(),
-        );
-    };
     let updated = conn
         .execute(
-            "UPDATE question_submit_attempts SET state=?4, ts=?5
+            "UPDATE question_submit_attempts SET state='verified', ts=?4
              WHERE session_id=?1 AND anchor=?2 AND attempt_id=?3
                AND state IN ('inflight','possibly')",
-            params![session_id, anchor, attempt_id, state.as_str(), ts],
+            params![session_id, anchor, attempt_id, ts],
         )
         .map_err(|e| format!("QUESTION_ATTEMPT_SETTLE_FAIL: 恢复结算失败: {e}"))?;
     if updated == 0 {
+        // CAS 失败：状态已被他人推进（或 attempt 不匹配）——不覆盖，读回真实状态。
         return Err(
-            "QUESTION_ATTEMPT_UNKNOWN: 无匹配的未结算认领（attempt 不属本实例），保持阻断".into(),
+            "QUESTION_ATTEMPT_UNKNOWN: 恢复未命中在途/可能态（attempt 不属本实例或已结算），保持现状"
+                .into(),
         );
     }
-    Ok(state)
+    Ok(AttemptState::Verified)
+}
+
+/// 按**原 attempt** 只读查询权威结算状态（供丢失回执的客户端安全恢复）：
+/// 返回 None = 该实例无记录；Some(state) = 宿主记录的状态。
+/// **只读**：不结算、不放行；客户端只能据此决定「可安全重试（definite_unsent）
+/// 还是必须继续等待/人工核对」。
+pub fn attempt_state_by_id(
+    conn: &Connection,
+    session_id: &str,
+    anchor: &str,
+    attempt_id: &str,
+) -> Result<Option<AttemptState>, String> {
+    conn.query_row(
+        "SELECT state FROM question_submit_attempts
+         WHERE session_id=?1 AND anchor=?2 AND attempt_id=?3",
+        params![session_id, anchor, attempt_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| format!("QUESTION_ATTEMPT_READ_FAIL: 读取投递认领失败: {e}"))
+    .and_then(|raw| match raw {
+        None => Ok(None),
+        Some(raw) => AttemptState::parse(&raw)
+            .map(Some)
+            .ok_or_else(|| "QUESTION_ATTEMPT_UNKNOWN: 未认领状态无法识别，保守阻止".into()),
+    })
 }
 
 #[cfg(test)]
@@ -253,12 +270,10 @@ mod tests {
                 ..
             }
         ));
-        // 无证据的恢复被拒（客户端自证不算）。
-        assert!(resolve_attempt(&conn, "s1", "a1", "A", false, false, 4).is_err());
+        // 宿主同实例终态证据 → verified → 放行。
         assert!(blocking_attempt(&conn, "s1", "a1").unwrap().is_some());
-        // 同实例终态证据 → verified → 放行。
         assert_eq!(
-            resolve_attempt(&conn, "s1", "a1", "A", true, false, 5).unwrap(),
+            resolve_attempt_submitted(&conn, "s1", "a1", "A", 5).unwrap(),
             AttemptState::Verified
         );
         assert_eq!(
@@ -267,29 +282,46 @@ mod tests {
         );
     }
 
-    /// 人工确认零写（带明确 confirmed 标志）→ definite_unsent → 可重试。
+    /// 客户端布尔声明**不能**解除：DAO 层根本没有该入口；无宿主证据时阻断保持。
     #[test]
-    fn manual_confirmed_zero_write_releases() {
+    fn client_declared_resolution_is_impossible_and_block_persists() {
         let conn = db();
         claim_attempt(&conn, "s1", "a1", "A", 1).unwrap();
         settle_attempt(&conn, "s1", "a1", "A", AttemptState::Possibly, 2).unwrap();
+        // 只有宿主证据入口存在；且不存在的 attempt 也拒绝。
+        assert!(resolve_attempt_submitted(&conn, "s1", "a1", "B", 3).is_err());
+        assert!(blocking_attempt(&conn, "s1", "a1").unwrap().is_some());
+        // 只读查询按原 attempt 返回权威状态（不结算）。
         assert_eq!(
-            resolve_attempt(&conn, "s1", "a1", "A", false, true, 3).unwrap(),
-            AttemptState::DefiniteUnsent
+            attempt_state_by_id(&conn, "s1", "a1", "A").unwrap(),
+            Some(AttemptState::Possibly)
         );
+        assert_eq!(attempt_state_by_id(&conn, "s1", "a1", "B").unwrap(), None);
+        assert!(blocking_attempt(&conn, "s1", "a1").unwrap().is_some());
+    }
+
+    /// 在途写持续期间，resolve 命中会把 inflight 推进为 verified；随后正在执行
+    /// 的写结算 CAS 必须失败（不覆盖已收敛状态）——调用方据此告警而非重放。
+    #[test]
+    fn late_settlement_after_resolve_loses_cas() {
+        let conn = db();
+        claim_attempt(&conn, "s1", "a1", "A", 1).unwrap();
+        resolve_attempt_submitted(&conn, "s1", "a1", "A", 2).unwrap();
+        // 正在执行的写回来结算（仍持 attempt A）→ CAS 失败。
+        assert!(!settle_attempt(&conn, "s1", "a1", "A", AttemptState::Possibly, 3).unwrap());
         assert_eq!(
-            claim_attempt(&conn, "s1", "a1", "B", 4).unwrap(),
-            AttemptClaim::Claimed
+            attempt_state_by_id(&conn, "s1", "a1", "A").unwrap(),
+            Some(AttemptState::Verified)
         );
     }
 
-    /// 恢复必须命中**原 attempt_id**——别的 attempt 不能借证据清场。
+    /// 恢复必须命中**原 attempt_id**——别的 attempt 不能清场。
     #[test]
     fn resolve_requires_matching_attempt_id() {
         let conn = db();
         claim_attempt(&conn, "s1", "a1", "A", 1).unwrap();
         settle_attempt(&conn, "s1", "a1", "A", AttemptState::Possibly, 2).unwrap();
-        assert!(resolve_attempt(&conn, "s1", "a1", "B", true, false, 3).is_err());
+        assert!(resolve_attempt_submitted(&conn, "s1", "a1", "B", 3).is_err());
         assert!(blocking_attempt(&conn, "s1", "a1").unwrap().is_some());
     }
 

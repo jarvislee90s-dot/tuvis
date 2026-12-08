@@ -16881,6 +16881,70 @@ mod tests {
         assert_eq!(audits[0].summary, "cancel");
     }
 
+    /// **P1**：cancel 也必须受「首键前待处理 Clear」门约束——spool 有未消费
+    /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
+    #[tokio::test]
+    async fn question_answer_cancel_blocked_by_pending_clear_spool() {
+        let fake = FakeInjector::ok();
+        let state = question_state(fake.clone());
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", "sess_y", Q_SINGLE_PAYLOAD);
+        // 在默认 events dir 落一条该会话的 Clear spool（生产判据同源）。
+        let dir = crate::monitor::hook_listener::default_events_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let clear = crate::monitor::hooks::HookEvent {
+            event: "Stop".into(),
+            ts: chrono::Utc::now().timestamp(),
+            last_event_at: String::new(),
+            session_id: "sess_y".into(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        crate::monitor::hooks::write_clear_spool_from_event(&dir, &clear).unwrap();
+        let app = router(state.clone());
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(r#"{"sessionId":"sess_y","action":"cancel"}"#),
+            ))
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = body_string(r).await;
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "待处理 Clear 下 cancel 必须零键：{body}"
+        );
+        assert!(
+            status == axum::http::StatusCode::CONFLICT
+                || body.contains("clear_pending")
+                || body.contains("question_mismatch"),
+            "必须明确拒绝：{body}"
+        );
+        // 清理：删除本用例 spool，避免污染其它用例（全局目录）。
+        let _ = std::fs::remove_file(
+            dir.join(
+                std::fs::read_dir(&dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("sess_y.clear"))
+                    })
+                    .unwrap_or_default(),
+            ),
+        );
+        crate::monitor::hooks::reset_pending_clear_blocks_for_test();
+        crate::monitor::hooks::reset_pending_clear_events_for_test();
+    }
+
     /// 问答应答（取消，codex）：sess_cli_qcx（form=Cli——APP 形态会被止血门
     /// `app_form_pending` 拦，见 `question_answer_rejects_codex_app_form_with_409`）
     /// → 200 key_sent + (pid=75, "esc") 恰一键 + 审计 answer/cancel/ok。
