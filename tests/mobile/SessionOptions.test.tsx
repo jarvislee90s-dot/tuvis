@@ -3150,3 +3150,149 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     ).toHaveLength(0);
   });
 });
+
+// ==== T13 scoped 复审轮 3：所有 GET 冻结身份 / 按钮点击 / 真实 Tab 焦点 ====
+describe("TerminalSessionOptions：开窗 GET 身份冻结与 Sheet 键盘契约（T13 复审轮 3）", () => {
+  const SID_T13C = "session_000000000000000000000000000000e";
+  const keyFor = (pid?: number) => sessionOptionTargetKey({ agentType: "codex", pid });
+  function missingView(): SessionModeView {
+    const base = codexView();
+    return {
+      ...base,
+      current: null,
+      currentLabel: null,
+      groups: base.groups?.map((g) => ({
+        ...g,
+        current: null,
+        currentLabel: null,
+        currentSource: "null" as const,
+      })),
+    };
+  }
+
+  it("开窗自动 GET 延迟返回时换 PID：旧响应不得落到新实例视图，也不得解锁", async () => {
+    let gets = 0;
+    const openGet = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          if (gets === 1) return json(missingView());
+          if (gets === 2) return openGet.promise; // 开窗自动 GET，held
+          return json(codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    const oldKey = keyFor(111);
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13C,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        oldKey
+      )
+    );
+    const { rerender } = render(
+      <TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex", pid: 111 }} />
+    );
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    await waitFor(() => expect(gets).toBe(2));
+
+    // 开窗 GET 在途，同 SID 换实例 111 → 222
+    rerender(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex", pid: 222 }} />);
+    await act(async () => {
+      openGet.resolve(json(codexView({ modeCurrent: "default" })));
+      await Promise.resolve();
+    });
+
+    // 旧响应迟到不得落视图（新实例的字段不该出现旧 GET 内容），旧锁保守保留。
+    expect(screen.queryByTestId("session-option-select-mode")).toBeNull();
+    expect(sessionOptionNeedsRecheck(SID_T13C, TERMINAL_MODE_OPERATION_CHANNEL, oldKey)).toBe(true);
+  });
+
+  it("按钮本体点击（非外层 span）：deferred HTTP 500 完成后锁/提示保留、零 POST、按钮恢复可用", async () => {
+    let gets = 0;
+    const failedGet = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+      if (url.includes("/session-mode")) {
+        gets += 1;
+        if (gets <= 2) return json(missingView());
+        return failedGet.promise;
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const targetKey = keyFor();
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13C,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        targetKey
+      )
+    );
+    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const button = within(sheet).getByTestId("session-options-recheck") as HTMLButtonElement;
+    fireEvent.click(button);
+    expect(button.disabled).toBe(true); // 请求在途
+    await act(async () => {
+      failedGet.resolve(new Response("gateway error", { status: 500 }));
+    });
+    await waitFor(() => expect(button.disabled).toBe(false)); // 失败处理完成
+    expect(sessionOptionNeedsRecheck(SID_T13C, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(
+      true
+    );
+    expect(within(sheet).getByTestId("session-options-mode-degraded-hint")).toBeTruthy();
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/session-mode/switch"))
+    ).toHaveLength(0);
+  });
+
+  it("Tab 在 Sheet 内首尾循环；成功重读移除当前按钮后焦点仍在 Sheet 内", async () => {
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode")) {
+          gets += 1;
+          return json(gets <= 2 ? missingView() : codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${String(input)}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID_T13C, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const focusables = Array.from(
+      sheet.querySelectorAll<HTMLElement>("button:not(:disabled), select")
+    );
+    expect(focusables.length).toBeGreaterThan(1);
+    focusables[0].focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(focusables[focusables.length - 1]);
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(focusables[0]);
+
+    const button = within(sheet).getByTestId("session-options-recheck") as HTMLButtonElement;
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.queryByTestId("session-options-recheck")).toBeNull());
+    expect(sheet.contains(document.activeElement)).toBe(true);
+  });
+});

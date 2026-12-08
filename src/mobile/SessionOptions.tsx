@@ -1074,6 +1074,17 @@ export default function SessionOptionsSlot({
     sheet.focus();
   }, [open, focusKey]);
 
+  // 成功核对后当前重读按钮会被移除（降级态让位给可编辑字段）；浏览器会把焦点
+  // 丢到 body。保持在打开的 Sheet 内，避免键盘用户丢失上下文。
+  useEffect(() => {
+    if (!open) return;
+    const sheet = sheetRef.current;
+    if (sheet === null) return;
+    const active = document.activeElement;
+    // 只在焦点真的掉到 body（按钮被移除）时收回；关闭回焦到摘要后不要抢焦点。
+    if (active === document.body) sheet.focus();
+  }, [open, sheetOptions.length, modeDegraded]);
+
   // 二次确认出现时把焦点移进确认块，键盘用户立即知道需要再次确认。
   useEffect(() => {
     if (pendingWiden !== null) widenRef.current?.focus();
@@ -1815,19 +1826,26 @@ export function TerminalSessionOptions({
     async (keepOnError = false, frozen?: RecheckFrozen): Promise<boolean> => {
       const seq = ++readSeqRef.current;
       const epochAtStart = currentPairingEpoch();
-      // 核对请求冻结同一份身份（工具/PID/宿主）与目标键：响应验收必须确认当前元数据
-      // 仍是这份身份，迟到响应不得落到换实例后的视图，更不得解锁旧实例的锁。
-      const identity = frozen?.identity ?? requestIdentity();
+      // **所有 GET（挂载/开窗/写后回读/手动核对）都在发起时冻结身份**。
+      // 手动核对额外冻结目标键/字段/锁版本；其余 GET 只冻结身份用于响应验收。
+      // 同 SID 换工具/PID/宿主后迟到的旧响应不得落到新实例视图，也不得解锁。
+      const identityAtRequest = requestIdentity();
+      const identity = frozen?.identity ?? identityAtRequest;
       const targetKey = frozen?.targetKey ?? pendingTargetKey();
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
       try {
         const next = await fetchSessionMode(session.id, identity);
         const identityStillCurrent =
-          frozen === undefined ||
-          (sessionMetaRef.current.agentType === frozen.identity.agentType &&
-            sessionMetaRef.current.pid === frozen.identity.expectedPid &&
-            currentConfirmedHostId() === frozen.identity.expectedHostId);
+          sessionMetaRef.current.agentType === identity.agentType &&
+          sessionMetaRef.current.pid === identity.expectedPid &&
+          currentConfirmedHostId() === identity.expectedHostId;
+        if (!identityStillCurrent) {
+          // 身份漂移：作废旧视图与在途读票，绝不让旧实例的响应落进新实例。
+          readSeqRef.current += 1;
+          if (aliveRef.current && sessionRef.current === session.id) setView(null);
+          return false;
+        }
         if (
           aliveRef.current &&
           sessionRef.current === session.id &&
