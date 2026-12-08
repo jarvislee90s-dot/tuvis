@@ -6857,6 +6857,10 @@ fn question_scan_sync(
     else {
         return QuestionScanOutcome::NotPresent;
     };
+    // round 4 Critical 1：通道 B 的**新鲜消息扫描**本身就是当前代际证据（opencode/
+    // kimi 没有 hook 标记行，无法从 DB 证明；此处由本次扫描的实时 wire 证据证明）。
+    // 通道 A 的 mark 行由 adapter 扫描落库时已 record_generation_proof，不重复。
+    crate::monitor::hooks::record_generation_proof(session_id);
     // 会话尾部事件的**原生身份**：Claude tool_use.id / OpenCode part id /
     // Kimi toolCallId（content 映射层附着）。缺失 = 无实例证据，不下发 anchor。
     let instance = page.messages[last].event_id.clone();
@@ -7013,6 +7017,13 @@ pub(super) async fn session_question_submit_batch_in(
         if !matches!(tool, "claude" | "opencode" | "kimi") {
             return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
         }
+        // round 4 Critical 1：**重启后仅由旧数据库行支撑的问答保持只读**。
+        // 没有本进程新鲜事件成功提交的代际证明时，绝不签发/接受可写锚点——
+        // 旧 instance_id 不含启动世代，刷新页面仍可能从旧行领到新锚，故必须在
+        // 发键闸门层拒绝（扫描线程成功提交当前代际后 record_generation_proof）。
+        if !crate::monitor::hooks::has_generation_proof(&sid) {
+            return rejected(BatchSubmitStatus::Rejected, "generation_unproven");
+        }
         // 实例身份来自本次强制新鲜扫描（通道 A 的标记 instance / 通道 B 的原生事件 id），
         // 不再从旧标记表补读——扫描结果就是锁内唯一依据。
         let Some(instance) = hit.instance.clone() else {
@@ -7156,9 +7167,17 @@ pub async fn session_question(
     };
     // **锚点统一**：`(tool, sid, 原生实例, questions_hash)`——GET 与批量 POST 共用
     // 同一入口；没有原生实例（旧存储/无法取证）→ 不下发 anchor，前端只读。
-    let anchor = instance
-        .as_deref()
-        .and_then(|instance| questionnaire_anchor(&questions, &tool_id, &sid, instance));
+    // round 4 Critical 1：重启后旧 DB 行本身**不是**当前代际证明——若本进程尚未
+    // 用新鲜事件提交过该会话的问卷代际，则不签发可写锚点（前端渲染只读卡）；
+    // 扫描线程成功落库当前代际后由 record_generation_proof 解锁。
+    let generation_proven = crate::monitor::hooks::has_generation_proof(&sid);
+    let anchor = if generation_proven {
+        instance
+            .as_deref()
+            .and_then(|instance| questionnaire_anchor(&questions, &tool_id, &sid, instance))
+    } else {
+        None
+    };
     let batch_supported =
         matches!(tool_id.as_str(), "claude" | "opencode" | "kimi") && anchor.is_some();
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——

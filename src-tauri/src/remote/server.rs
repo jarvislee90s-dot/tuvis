@@ -1243,6 +1243,10 @@ mod tests {
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
     use futures::StreamExt as _;
 
+    // T9 round 4：重启后旧 DB 行的端点级只读闸回归（独立文件，零真实 ~/.tuvis）。
+    #[path = "t9_restart_gate_tests.rs"]
+    mod t9_restart_gate;
+
     // C04 / R05：`/session-hide` 的 expectedHostId 主机门隔离用例（独立文件，
     // 与既有 hide/unhide 用例解耦；只读父模块的测试夹具，零生产路径改动）。
     #[path = "session_hide_host_guard_tests.rs"]
@@ -13671,6 +13675,7 @@ mod tests {
             })
         });
         persist_named_device(&state, "mm", "测试设备");
+        crate::monitor::hooks::record_generation_proof("batch-instance-unique");
         state.store.with(|c| {
             crate::database::dao::question_wait::mark(
                 c,
@@ -13800,6 +13805,7 @@ mod tests {
 
         // ① 旧实例：落 Mark（带同内容载荷），GET 拿旧 anchor
         let now = chrono::Utc::now().timestamp();
+        crate::monitor::hooks::record_generation_proof("b4-clear-spool");
         state.store.with(|c| {
             crate::database::dao::question_wait::mark(
                 c,
@@ -15366,6 +15372,7 @@ mod tests {
                 Some(payload),
             )
         });
+        crate::monitor::hooks::record_generation_proof(sid);
     }
 
     /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），

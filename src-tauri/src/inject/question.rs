@@ -6626,11 +6626,20 @@ pub(crate) fn execute_batch_submit(
                 return Err("deadline_exceeded".into());
             }
             // B4 终审：每次发键前**非消费式**复查该会话是否仍有未处理的 Clear。
-            // 扫描线程可能尚未消费刚落入 spool 的清除事件；此时旧 anchor 已不可信，
-            // 必须零发键停住（Clear 文件由扫描线程按 DB 落库结果决定删除）。
-            if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
+            // round 4 Critical 2：与扫描线程「观察即阻写」使用**同一会话读写锁**——
+            // 读守卫持有期间扫描线程无法切换 blocked/proven 状态，彻底消除
+            // 「查 pending → 扫描回滚 → block 未登记 → 发键读到旧实例」的窗口。
+            let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
+                .ok_or_else(|| "clear_gate_unavailable".to_string())?;
+            if !gate_guard.writable()
+                || crate::monitor::hooks::has_pending_clear_for(
+                    events_dir,
+                    request.session_id.trim(),
+                )
+            {
                 return Err("clear_pending".into());
             }
+            // 守卫必须覆盖到真正按键那一刻：此处不显式 drop，随闭包作用域末尾释放。
             // Claude 的实例身份落在 question_wait_marks；OpenCode/Kimi 没有该表行，
             // 其身份来自调用方在会话锁内完成的新鲜扫描（anchor 已比对），执行器
             // 不得跨来源回退或伪造 DAO 行。
