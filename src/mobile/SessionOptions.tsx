@@ -69,6 +69,7 @@ import {
   shouldAcceptSessionOptionRead,
   subscribeSessionOptionOperations,
   type SessionOptionFieldSettlement,
+  type SessionOptionReadTicket,
   type SessionOptionSettlementTarget,
 } from "./session-option-operations";
 import type { CollaborationMode, SelectionView } from "@/lib/api/zcodeControl";
@@ -1782,8 +1783,19 @@ export function TerminalSessionOptions({
    *  自己的序列，旧目标的迟到回调绝不能递增/作废新目标的读序。 */
   const readSeqByTarget = useRef(new Map<string, number>());
   /** 在途读门：每次 GET 独立持有一个门；身份切换只把「旧目标」的门标记作废，
-   *  迟到回调据此只丢弃自身，不触碰当前目标的视图或读序。 */
-  const readGates = useRef(new Set<{ key: string; seq: number; stale: boolean }>());
+   *  迟到回调据此只丢弃自身，不触碰当前目标的视图或读序。复审轮 8：门同时
+   *  保存响应受理所需的全部判据（目标键/读序/配对代际/身份/读票），让「已有
+   *  有效 GET 在途」的去重与响应落地共用同一口径。 */
+  const readGates = useRef(
+    new Set<{
+      key: string;
+      seq: number;
+      stale: boolean;
+      epoch: number;
+      identity: SessionModeTargetIdentity;
+      ticket: SessionOptionReadTicket;
+    }>()
+  );
   const readIdentityKey = useCallback(
     (identity: SessionModeTargetIdentity): string =>
       `${identity.expectedHostId}|${identity.agentType}|${identity.expectedPid ?? ""}`,
@@ -1859,6 +1871,28 @@ export function TerminalSessionOptions({
     currentIdentityRevision,
     currentIdentityRevision
   );
+  /** 复审轮 8：一条在途读是否仍可落地——响应受理与补读去重共用这一判据：
+   *  目标读序最新、配对代际未变、身份未漂移、会话/组件仍在、读票仍可受理。 */
+  const gateCanLand = useCallback(
+    (gate: {
+      key: string;
+      seq: number;
+      stale: boolean;
+      epoch: number;
+      identity: SessionModeTargetIdentity;
+      ticket: SessionOptionReadTicket;
+    }): boolean =>
+      !gate.stale &&
+      aliveRef.current &&
+      sessionRef.current === session.id &&
+      isPairingEpochCurrent(gate.epoch) &&
+      gate.seq === (readSeqByTarget.current.get(gate.key) ?? 0) &&
+      sessionMetaRef.current.agentType === gate.identity.agentType &&
+      sessionMetaRef.current.pid === gate.identity.expectedPid &&
+      currentConfirmedHostId() === gate.identity.expectedHostId &&
+      shouldAcceptSessionOptionRead(gate.ticket),
+    [session.id]
+  );
   const load = useCallback(
     async (keepOnError = false, frozen?: RecheckFrozen): Promise<boolean> => {
       const epochAtStart = currentPairingEpoch();
@@ -1877,22 +1911,14 @@ export function TerminalSessionOptions({
       for (const previous of readGates.current) {
         if (previous.key === key) previous.stale = true;
       }
-      const gate = { key, seq, stale: false };
-      readGates.current.add(gate);
       const targetKey = frozen?.targetKey ?? pendingTargetKey();
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
+      const gate = { key, seq, stale: false, epoch: epochAtStart, identity, ticket };
+      readGates.current.add(gate);
       let applied = false;
-      /** 本轮结果是否仍可落地：会话/配对代际/目标读序/身份/票均未漂移。
-       *  `gate.stale` 由身份切换主动置位——旧回调只丢弃自身，不碰当前视图/读序。 */
-      const current = () =>
-        aliveRef.current &&
-        sessionRef.current === session.id &&
-        isPairingEpochCurrent(epochAtStart) &&
-        !gate.stale &&
-        seq === (readSeqByTarget.current.get(key) ?? 0) &&
-        sessionMetaRef.current.agentType === identity.agentType &&
-        sessionMetaRef.current.pid === identity.expectedPid &&
-        currentConfirmedHostId() === identity.expectedHostId;
+      /** 本轮结果是否仍可落地：与补读去重共用 gateCanLand（会话/配对代际/
+       *  目标读序/身份/读票/未 stale 全量判据）。 */
+      const current = () => gateCanLand(gate);
       try {
         const next = await fetchSessionMode(session.id, identity);
         // 复审轮 4：过期回调只丢弃自身结果——不递增读序、不清当前视图、
@@ -1964,7 +1990,7 @@ export function TerminalSessionOptions({
       }
       return applied;
     },
-    [session.id, requestIdentity, pendingTargetKey, readIdentityKey]
+    [session.id, requestIdentity, pendingTargetKey, readIdentityKey, gateCanLand]
   );
 
   /** 复审轮 5：合并「身份切换主动失效」与「宿主/工具登记晚到补读」为同一条路径——
@@ -1992,10 +2018,11 @@ export function TerminalSessionOptions({
     if (lastIdentityRevisionRef.current === identityRevision) return;
     lastIdentityRevisionRef.current = identityRevision;
     if (disabled || view !== null) return;
-    // 复审轮 6：目标键未变时，无关会话的登记也会递增全局 identityRevision。
-    // 当前目标已有有效 GET 在途（宿主晚到刚发起、view 仍空）时不得再发第二次——
-    // 那会推进同一目标的读序，让首读的有效结果被丢弃。已有的在途读本身就是补读。
-    if ([...readGates.current].some((gate) => gate.key === nextKey && !gate.stale)) {
+    // 复审轮 6/8：目标键未变时，无关会话的登记也会递增全局 identityRevision。
+    // 当前目标已有**仍可落地**的 GET 在途时不得再发第二次——那会推进读序，让
+    // 首读的有效结果被丢弃。去重与响应受理共用 gateCanLand（读序/配对代际/
+    // 身份/读票/未 stale），被 owner 或换代作废的在途读不再挡必要补读。
+    if ([...readGates.current].some((gate) => gate.key === nextKey && gateCanLand(gate))) {
       return;
     }
     void load(true);
@@ -2009,6 +2036,7 @@ export function TerminalSessionOptions({
     load,
     identityRevision,
     view,
+    gateCanLand,
   ]);
 
   /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。

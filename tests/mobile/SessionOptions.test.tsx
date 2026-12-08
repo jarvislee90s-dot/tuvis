@@ -35,6 +35,7 @@ import {
   type SessionModeView,
 } from "@/mobile/api";
 import ModeBar from "@/mobile/ModeBar";
+import { advancePairingEpoch, resetPairingEpochForTests } from "@/mobile/pairing-epoch";
 import {
   TERMINAL_MODE_OPERATION_CHANNEL,
   beginSessionOptionOperation,
@@ -3684,6 +3685,101 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作");
     expect(gets).toBe(3);
     resetConfirmedHostIdForTests();
+  });
+
+  it("owner 在途首读票被阻挡：owner 结束后身份通知的必要补读可发并落地", async () => {
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const blockedFirst = deferred<Response>();
+    const refetch = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          if (gets === 1) return blockedFirst.promise; // 挂载首读，票被 owner 阻挡且一直挂起
+          if (gets === 2) return refetch.promise; // owner 结束 + 身份通知后的必要补读
+          return json(codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round8-owner");
+    });
+    // 另一个写 owner 在途：首读票被阻挡；首读保持挂起，view 仍为空。
+    const owner = beginSessionOptionOperation(SID_T13D, TERMINAL_MODE_OPERATION_CHANNEL);
+    expect(owner).not.toBeNull();
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    await waitFor(() => expect(gets).toBe(1));
+    if (owner === null) throw new Error("owner 必须取得写锁");
+
+    // owner 结束不增加写版本：首读票此时已不可受理，但门未 stale、读序仍最新。
+    finishSessionOptionOperation(owner);
+    await act(async () => {
+      rememberSessionTool({
+        hostId: "host-t13-round8-owner",
+        sessionId: "some-other-session",
+        agentType: "claude",
+      });
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    await act(async () => {
+      refetch.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    blockedFirst.resolve(json(codexView({ modeCurrent: "plan" })));
+    resetConfirmedHostIdForTests();
+  });
+
+  it("同目标旧 pairing epoch 的挂起 GET 不挡新 epoch 的必要补读", async () => {
+    resetPairingEpochForTests();
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const staleEpochGet = deferred<Response>();
+    const freshGet = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          if (gets === 1) return staleEpochGet.promise; // 旧 epoch 首读挂起
+          if (gets === 2) return freshGet.promise; // 新 epoch 补读
+          return json(codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round8-epoch");
+    });
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    await waitFor(() => expect(gets).toBe(1));
+
+    await act(async () => {
+      advancePairingEpoch(); // 进入新配对代际，旧 epoch 的首读票已不能受理
+    });
+    await act(async () => {
+      rememberSessionTool({
+        hostId: "host-t13-round8-epoch",
+        sessionId: "some-other-session",
+        agentType: "claude",
+      });
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    await act(async () => {
+      freshGet.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    staleEpochGet.resolve(json(codexView({ modeCurrent: "plan" })));
+    resetConfirmedHostIdForTests();
+    resetPairingEpochForTests();
   });
 
   it("等待重读期间用户 Tab 到取消：成功移除重读按钮后不抢焦", async () => {
