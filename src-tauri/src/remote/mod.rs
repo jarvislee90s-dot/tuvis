@@ -871,7 +871,14 @@ static STATE: Lazy<std::sync::Arc<server::RemoteState>> = Lazy::new(|| {
         screen_probe: std::sync::Arc::new(|sid: &str, pid: u32| -> Option<Vec<String>> {
             #[cfg(windows)]
             {
-                match crate::inject::windows_console::read_screen_window(pid) {
+                // scoped review Important 2：模式回读作用域里取同一个绝对截止，
+                // 锁等待 / attach / 逐行读取 / 接受帧前检查都用它（不重新计算）。
+                let deadline = crate::inject::windows_console::readback_deadline();
+                let read = match deadline {
+                    Some(d) => crate::inject::windows_console::read_screen_window_until(pid, d),
+                    None => crate::inject::windows_console::read_screen_window(pid),
+                };
+                match read {
                     Ok(lines) => Some(lines),
                     Err(e) => {
                         log::debug!("问答阶段机屏读失败（sid={sid} pid={pid}: {e}）→ 无法核验");

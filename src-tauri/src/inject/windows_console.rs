@@ -495,19 +495,76 @@ fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> R
 /// [`read_input_tail`] 与 [`read_screen_window`] 共用——读侧同样独占附加态
 /// （Task 4），两处各写一遍即锁纪律漂移面。
 fn read_via<T>(pid: u32, read: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
-    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    read_via_until(pid, read, None)
+}
+
+/// 带调用方绝对截止的读侧临界区（scoped review Important 2）：锁等待复用
+/// [`console_lock_deadline`]，目标解析 / 附加 / 逐行读取全部共用同一个
+/// `deadline`；接受帧前再检查一次，超窗帧保守 Err（端点如实降级未核验），
+/// 不后台继续读或写。
+fn read_via_until<T>(
+    pid: u32,
+    read: impl FnOnce(HANDLE) -> Result<T, String>,
+    deadline: Option<Instant>,
+) -> Result<T, String> {
+    let _lock = console_lock_deadline(deadline)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     let target = resolve_target(pid)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
     let _guard = AttachGuard;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conout() }?;
     let result = read(handle);
+    // 接受帧前再检查同一个绝对截止：超窗读到的行不得成为有效判据。
+    let result = match deadline {
+        Some(d) if Instant::now() >= d => Err("INJECT_DEADLINE_EXPIRED".into()),
+        _ => result,
+    };
     // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
     unsafe {
         let _ = CloseHandle(handle);
     }
     result
     // _guard 在此 Drop → FreeConsole 复位；_lock 在此释放
+}
+
+/// 模式回读专用：端点传入的绝对截止经线程局部传到本函数，锁 / attach /
+/// 逐行读取与接受帧前检查共用同一个 Instant（不重新计算）。
+pub(crate) fn read_screen_window_until(pid: u32, deadline: Instant) -> Result<Vec<String>, String> {
+    read_via_until(pid, read_window_lines, Some(deadline))
+}
+
+/// 当前线程的模式回读绝对截止（端点通过 RAII 作用域设置，整条读屏链共用）。
+thread_local! {
+    static READBACK_DEADLINE: std::cell::RefCell<Option<Instant>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn readback_deadline() -> Option<Instant> {
+    READBACK_DEADLINE.with(|slot| *slot.borrow())
+}
+
+/// RAII：在作用域内把端点传入的**原始** Instant 暴露给生产屏读缝；
+/// 不重新计算、不缩短也不延长（macOS 同形态）。
+pub(crate) struct ScopedReadbackDeadline(Option<Instant>);
+impl ScopedReadbackDeadline {
+    pub(crate) fn begin(deadline: Instant) -> Self {
+        let previous = READBACK_DEADLINE.with(|slot| slot.replace(Some(deadline)));
+        Self(previous)
+    }
+}
+impl Drop for ScopedReadbackDeadline {
+    fn drop(&mut self) {
+        READBACK_DEADLINE.with(|slot| slot.replace(self.0));
+    }
 }
 
 /// 文本注入（「打字 + 回车」铁则，M9R spec 感知版）：正文按 [`text_records`]

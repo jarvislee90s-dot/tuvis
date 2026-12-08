@@ -12959,23 +12959,22 @@ pub async fn session_mode_switch(
                         + std::time::Duration::from_millis(
                             crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
                         );
+                    // scoped review Important 2：两端共用**同一个**原始 Instant。
+                    // 不再每拍用 now()+remaining 重建（那会延长总窗）。RAII 作用域
+                    // 让生产 screen_probe 取到同一个值；测试脚本探针不受影响。
+                    #[cfg(target_os = "macos")]
+                    let _deadline_scope =
+                        crate::inject::macos_console::ScopedReadbackDeadline::begin(deadline);
+                    #[cfg(windows)]
+                    let _deadline_scope =
+                        crate::inject::windows_console::ScopedReadbackDeadline::begin(deadline);
                     let (outcome, timed_out) = crate::inject::mode::poll_mode_readback_until(
                         tool_for_inject.as_str(),
                         group_for_inject,
                         expected,
                         rounds,
                         deadline,
-                        |remaining| {
-                            if remaining.is_zero() {
-                                return None;
-                            }
-                            // 走同一条 screen_probe 缝（测试脚本屏序列可见）；macOS 生产
-                            // 用 RAII 作用域把剩余预算注入整条屏读命令链。
-                            #[cfg(target_os = "macos")]
-                            let _deadline_scope =
-                                crate::inject::macos_console::ScopedReadbackDeadline::begin(
-                                    std::time::Instant::now() + remaining,
-                                );
+                        |_remaining| {
                             read_screen_for_readback(
                                 &screen_st,
                                 switch_sid_for_screen.as_str(),

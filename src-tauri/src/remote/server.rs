@@ -24632,6 +24632,221 @@ mod tests {
         assert!(audits_b.is_empty(), "B busy 必须零审计：{audits_b:?}");
     }
 
+    /// scoped review Important 3（macOS 端点夹具）：在每一处屏读（lookup 前读、
+    /// 投递前安全守卫、锁内回读）用 `record_synthetic` 登记同一个 synthetic
+    /// 目标；同绑定回读必须命中。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_synthetic_binding_same_target_verified() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1981;
+        let target = || ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys981".into(),
+                start: "Fri Dec  5 09:57:06 2026".into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys981".into(),
+            },
+        };
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            assert_eq!(pid, PID);
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // lookup/对话框探测在 scope 外（登记返回 false），持锁闭包内才登记；
+            // 同绑定登记必须成功，否则说明 ScopedScreenTarget 未生效。
+            let registered = ScreenReadTarget::record_synthetic(pid, target());
+            if i >= 2 {
+                assert!(registered, "持锁基线/回读必须在同一 synthetic 绑定域");
+            }
+            // 前三拍基线 Default；回读拍目标档 AcceptEdits。
+            Some(if i >= 3 {
+                accept.clone()
+            } else {
+                manual.clone()
+            })
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_macos_synthetic_ok",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["verified"], true, "同 synthetic 绑定回读必须命中：{body}");
+        assert_eq!(v["current"], "acceptEdits", "{body}");
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+            "基线 / 守卫 / 重读 / 回读都发生在同一 synthetic 绑定域"
+        );
+    }
+
+    /// scoped review Important 3（漂移负例）：回读拍登记不同 start 的目标
+    /// （并给出目标档屏），该帧不得采信：verified=false、current=null。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_synthetic_drift_frame_rejected() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1982;
+        let target = |start: &'static str| ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys982".into(),
+                start: start.into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys982".into(),
+            },
+        };
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let accepted = if i >= 3 {
+                ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"))
+            } else {
+                ScreenReadTarget::record_synthetic(pid, target("Fri Dec  5 09:57:06 2026"))
+            };
+            // 模拟真实屏读链的契约：漂移登记失败（invalid）→ 本拍不采信该帧。
+            if i >= 3 && !accepted {
+                return None;
+            }
+            Some(if i >= 3 {
+                accept.clone()
+            } else {
+                manual.clone()
+            })
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_macos_synthetic_drift",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["verified"], false, "漂移帧不得 verified：{body}");
+        assert!(v["current"].is_null(), "漂移帧不得作为当前档：{body}");
+    }
+
+    /// scoped review 测试缺口：投递后回读 panic → 单发键、未核验回执、审计照写。
+    #[tokio::test]
+    async fn session_mode_switch_readback_panic_keeps_delivery_receipt_and_audit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PID: u32 = 1983;
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, _pid| {
+            let i = probe_reads.fetch_add(1, Ordering::SeqCst);
+            if i >= if cfg!(target_os = "macos") { 3 } else { 2 } {
+                panic!("scripted screen read panic after delivery");
+            }
+            Some(manual.clone())
+        });
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_readback_panic",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "key_sent",
+            "已投递回执不得被回读 panic 吞掉：{body}"
+        );
+        assert_eq!(v["verified"], false, "未核验如实回执：{body}");
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|s| s.contains("请人工核对终端")),
+            "未核验提示必须存在：{body}"
+        );
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(PID, "shift+tab".to_string())],
+            "只发一次键"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(
+            audits.len(),
+            1,
+            "已投递必须留一条审计（不被回读 panic 跳过）：{audits:?}"
+        );
+    }
+
     // ============================================================
     // C6 远程新建会话端点（spec §3/§5）：POST /session-create 三校验链 + 全局单飞
     // + 黄字信号 + status 快照 + create-projects 聚合 + 审计三类行。

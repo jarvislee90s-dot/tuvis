@@ -243,7 +243,7 @@ pub(crate) fn run_status_until(
     let stderr_pipe = child.stderr.take();
     if let Some(pipe) = stdout_pipe.as_ref() {
         if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
-            let notes = terminate_and_note(child, slot);
+            let notes = terminate_and_note(child, slot, deadline);
             return Err(format!(
                 "COMMAND_SET_NONBLOCK_FAIL: {program}: STDOUT: {e}{notes}"
             ));
@@ -251,7 +251,7 @@ pub(crate) fn run_status_until(
     }
     if let Some(pipe) = stderr_pipe.as_ref() {
         if let Err(e) = set_nonblocking(pipe.as_raw_fd()) {
-            let notes = terminate_and_note(child, slot);
+            let notes = terminate_and_note(child, slot, deadline);
             return Err(format!(
                 "COMMAND_SET_NONBLOCK_FAIL: {program}: STDERR: {e}{notes}"
             ));
@@ -268,7 +268,7 @@ pub(crate) fn run_status_until(
         // 每轮先查截止：持续可读时也不让读取循环越过预算（EAGAIN 短睡后
         // 下一轮同样先查）。
         if Instant::now() >= deadline {
-            let notes = terminate_and_note(child, slot);
+            let notes = terminate_and_note(child, slot, deadline);
             return Err(timeout_error(program, notes));
         }
         if !stdout_eof {
@@ -285,15 +285,15 @@ pub(crate) fn run_status_until(
                     Ok(ReadProgress::Eof) => stdout_eof = true,
                     Ok(ReadProgress::Drained) => {}
                     Ok(ReadProgress::Limit) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(output_limit_error(program, notes));
                     }
                     Ok(ReadProgress::TimedOut) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(timeout_error(program, notes));
                     }
                     Err(e) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(format!("{e}{notes}"));
                     }
                 }
@@ -315,15 +315,15 @@ pub(crate) fn run_status_until(
                     Ok(ReadProgress::Eof) => stderr_eof = true,
                     Ok(ReadProgress::Drained) => {}
                     Ok(ReadProgress::Limit) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(output_limit_error(program, notes));
                     }
                     Ok(ReadProgress::TimedOut) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(timeout_error(program, notes));
                     }
                     Err(e) => {
-                        let notes = terminate_and_note(child, slot);
+                        let notes = terminate_and_note(child, slot, deadline);
                         return Err(format!("{e}{notes}"));
                     }
                 }
@@ -334,7 +334,7 @@ pub(crate) fn run_status_until(
         // 累计上限兜底（read_available 内已按剩余额度截断；这里再判一次防
         // 边界漂移：达到 LIMIT 即失败，绝不继续读）。
         if stdout_bytes.len() + stderr_bytes.len() >= limit {
-            let notes = terminate_and_note(child, slot);
+            let notes = terminate_and_note(child, slot, deadline);
             return Err(output_limit_error(program, notes));
         }
         if status.is_none() {
@@ -342,7 +342,7 @@ pub(crate) fn run_status_until(
                 Ok(Some(s)) => status = Some(s),
                 Ok(None) => {}
                 Err(e) => {
-                    let notes = terminate_and_note(child, slot);
+                    let notes = terminate_and_note(child, slot, deadline);
                     return Err(format!("COMMAND_WAIT_FAIL: {program}: {e}{notes}"));
                 }
             }
@@ -350,14 +350,14 @@ pub(crate) fn run_status_until(
         if stdout_eof && stderr_eof && status.is_some() {
             // 成功出口前再查一次截止：双流 EOF 也可能刚好耗完预算。
             if Instant::now() >= deadline {
-                let notes = terminate_and_note(child, slot);
+                let notes = terminate_and_note(child, slot, deadline);
                 return Err(timeout_error(program, notes));
             }
             break;
         }
         let now = Instant::now();
         if now >= deadline {
-            let notes = terminate_and_note(child, slot);
+            let notes = terminate_and_note(child, slot, deadline);
             return Err(timeout_error(program, notes));
         }
         std::thread::sleep((deadline - now).min(POLL_INTERVAL));
@@ -467,12 +467,17 @@ fn timeout_error(program: &str, notes: String) -> String {
 /// - 仍未退出：**把 `Child` 与并发槽一起移交后台线程**（该线程 `wait()` 后才
 ///   drop 槽位）——未真正回收的子进程继续占用并发上限，调用线程立即返回错误，
 ///   绝不无限等待，也绝不把未回收资源排除在并发上限之外。
-fn terminate_and_note(mut child: Child, slot: ActiveCommand) -> String {
+fn terminate_and_note(mut child: Child, slot: ActiveCommand, deadline: Instant) -> String {
     let mut notes = String::new();
     if let Err(e) = child.kill() {
         notes.push_str(&format!("; kill={e}"));
     }
-    match child.wait_timeout(REAP_GRACE) {
+    // scoped review Important 2：回收等待也受端点原始截止约束（最多 REAP_GRACE
+    // 且不超过剩余预算）；超时移交后台清理线程，调用线程立即返回。
+    let reap = deadline
+        .saturating_duration_since(Instant::now())
+        .min(REAP_GRACE);
+    match child.wait_timeout(reap) {
         Ok(Some(_)) => {}
         Ok(None) => {
             std::thread::spawn(move || {
@@ -1037,12 +1042,45 @@ fn read_screen_lines_for_pid_with_runner(
     runner: &dyn CommandRunner,
     pid: u32,
 ) -> Option<Vec<String>> {
+    // Review Important 1（scoped）：invalid 后**根本不启动屏读链**（不跑 ps /
+    // pgrep / osascript，不重新绑定到别的目标），后续轮询只会得到 None。
+    let pinned = SCREEN_TARGET.with(|slot| {
+        let slot = slot.borrow();
+        let Some(state) = slot.as_ref() else {
+            return Ok(None); // 无 scope：沿用原路径（调用方不固定绑定）
+        };
+        if state.invalid {
+            return Err(()); // 已证实漂移：根本不启动屏读链
+        }
+        Ok(state.pinned.clone())
+    });
+    let pinned = match pinned {
+        Ok(p) => p,
+        Err(()) => return None,
+    };
+
     let before = target_identity_with_runner(runner, pid)?;
+    // 读前即比对已知身份：已证实漂移（tty/lstart 不同）→ 立刻置 invalid 并
+    // 返回，**不读新目标的屏**（即使宿主读屏会失败也不能被误判成瞬态）。
+    if let Some((bound_pid, bound)) = &pinned {
+        if *bound_pid != pid || bound.identity != before {
+            log::debug!(
+                "macOS 屏读读前目标已漂移（pid={pid}：绑定 {bound:?} / 现 {before:?}）→ 绑定作废，停止轮询"
+            );
+            SCREEN_TARGET.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.invalid = true;
+                }
+            });
+            return None;
+        }
+    }
+
     let (lines, host) = read_screen_and_host_with_runner(runner, &before.tty)?;
-    // 目标复核：屏读期间进程可能退出、换终端或被复用——只接受「读前读后同一
-    // tty + 同一启动时间」的结果。**已证实漂移**（identity 不同）→ 绑定永久
-    // invalid，立即结束（不得重新绑定到别的目标）；**复核本身不可用**（命令
-    // 超时/spawn 失败）→ 瞬态 None，保留绑定，后续拍可重试。
+    // 读后复核：只接受「读前读后同一 tty + 同一启动时间」的结果。
+    // - 已证实漂移（identity 不同 / 宿主不同）→ 绑定永久 invalid，立即结束；
+    // - 复核本身不可用（命令超时/spawn 失败）→ 瞬态 None，保留绑定，待后续
+    //   拍在**原绑定完整复核通过**后才可恢复（绝不重新绑定别的目标）。
     let Some(after) = target_identity_with_runner(runner, pid) else {
         log::debug!("macOS 屏读目标复核暂不可用（pid={pid}）→ 保留绑定，本拍丢弃");
         return None;
@@ -1062,6 +1100,7 @@ fn read_screen_lines_for_pid_with_runner(
         identity: before,
         host,
     };
+    // 接受帧前在原绑定域里做完整身份复核：pid + identity + host 全部一致才收。
     let accepted = SCREEN_TARGET.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(state) = slot.as_mut() else {
@@ -1075,10 +1114,13 @@ fn read_screen_lines_for_pid_with_runner(
                 state.pinned = Some((pid, target));
                 true
             }
-            Some((old_pid, old)) if *old_pid == pid && *old == target => true,
-            _ => {
-                state.invalid = true;
-                false
+            Some((old_pid, old)) => {
+                if *old_pid != pid || *old != target {
+                    state.invalid = true;
+                    false
+                } else {
+                    true
+                }
             }
         }
     });
