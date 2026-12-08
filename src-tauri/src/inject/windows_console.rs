@@ -535,26 +535,92 @@ fn read_via<T>(pid: u32, read: impl FnOnce(HANDLE) -> Result<T, String>) -> Resu
 /// 无需真控制台（macOS 门禁也跑得到同一内核 [`read_verify_send_core`]）。
 /// 单锁单附加临界区内的读→验→发**操作体**（`conout` 句柄由 [`with_console`] 打开，
 /// 全部三个回调都在同一 attach + 锁作用域内执行；send 回调内自开自关 CONIN$）。
+/// 【复审 Important 4】门控键的纯写入结果（区分「确定未写」与「可能已写」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatedWriteOutcome {
+    /// 全部事件写入成功
+    Written,
+    /// 确定零写入（Ok(0) / 122）——可安全重试（但需重新读屏重验）
+    NotWritten,
+    /// 部分写入或底层失败——写事实未知，绝不再补发
+    MayHaveWritten,
+}
+
+/// 把单次 `WriteConsoleInput` 的返回值归一为 [`GatedWriteOutcome`]（纯函数，单测可驱动）。
+pub(crate) fn classify_gated_write(
+    written: u32,
+    expected: usize,
+    err: Option<u32>,
+) -> GatedWriteOutcome {
+    if let Some(code) = err {
+        if code == ERROR_INSUFFICIENT_BUFFER.0 {
+            return GatedWriteOutcome::NotWritten;
+        }
+        return GatedWriteOutcome::MayHaveWritten;
+    }
+    match written as usize {
+        0 => GatedWriteOutcome::NotWritten,
+        n if n == expected => GatedWriteOutcome::Written,
+        _ => GatedWriteOutcome::MayHaveWritten,
+    }
+}
+
+/// 【复审 Important 4】可替换读写端的读→验→发编排（平台无关，Windows/测试共用）。
+/// `read`/`write` 由调用方提供；`write` 返回的写事实决定错误文案，绝不自动重试。
+pub(crate) fn read_verify_send_orchestration<R, W>(
+    read: R,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    write: W,
+) -> Result<GatedWriteOutcome, String>
+where
+    R: FnOnce() -> Result<Vec<String>, String>,
+    W: FnOnce() -> GatedWriteOutcome,
+{
+    let screen = read()?;
+    verify(&screen)?;
+    Ok(write())
+}
+
 fn read_verify_send_op(
     conout: HANDLE,
     records: &[KeyRecordSpec],
     deadline: std::time::Instant,
     verify: &dyn Fn(&[String]) -> Result<(), String>,
 ) -> Result<(), String> {
-    super::engine::read_verify_send_core(
+    let outcome = read_verify_send_orchestration(
         || read_window_lines(conout),
-        |screen| verify(screen),
+        verify,
         || {
             // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
-            let conin = unsafe { open_conin() }?;
-            let result = paced_write(conin, records, false, deadline);
+            // 打开失败 = 确定未写入（无键可发），不基于旧屏重试。
+            let conin = match unsafe { open_conin() } {
+                Ok(h) => h,
+                Err(_) => return GatedWriteOutcome::NotWritten,
+            };
+            let flat: Vec<FlatKeyRecord> = records.iter().map(FlatKeyRecord::from).collect();
+            let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) } {
+                Ok(n) => (n, None),
+                Err(e) => (0, Some(e.code().0 as u32)),
+            };
             // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
             unsafe {
                 let _ = CloseHandle(conin);
             }
-            result.map(|_| ())
+            let _ = deadline; // 单批无等待；deadline 由外层取锁时把守
+            classify_gated_write(written, flat.len(), err)
         },
-    )
+    )?;
+    match outcome {
+        GatedWriteOutcome::Written => Ok(()),
+        GatedWriteOutcome::NotWritten => Err(
+            "INJECT_ZERO_WRITE: 本轮确定未写入任何键，请重新读屏核对后重试（不基于旧屏补发）"
+                .into(),
+        ),
+        GatedWriteOutcome::MayHaveWritten => Err(
+            "INJECT_PARTIAL_WRITE: 写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）"
+                .into(),
+        ),
+    }
 }
 
 /// 【Critical 5 / T7】批量 space/数字键的公共入口：先做键域/黑名单/预算检查，
@@ -1028,34 +1094,120 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
 mod tests {
     use super::*;
 
-    /// 【Critical 5 / T7】Windows 原语的读→验→发内核：喂一张**漂移屏**
-    /// （手动切勾后的屏），verify 返回 Err → 发键闭包一次都不执行（零写入），
-    /// 并把漂移原因原样上抛（StageAbort::screen 语义）。
-    /// 平台无关内核在 question.rs 单测里另有断言；本用例专锁 Windows 原语
-    /// 的闭包编排（records 先构造、verify 在 send 之前、Err 直达调用方）。
+    /// 【复审 Important 4 / Critical 2】Windows 编排的可替换读写端单测：
+    /// 漂移屏 + verify 拒绝 → write 闭包一次都不调用（零键）。
+    /// 与真实原语共用 `read_verify_send_orchestration`（非内核旁路）。
     #[test]
-    fn read_verify_send_op_drifted_screen_writes_no_key() {
+    fn read_verify_send_orchestration_drifted_screen_writes_nothing() {
         use std::cell::Cell;
         let writes = Cell::new(0usize);
-        let layout = WinKeyLayout;
-        let records = super::super::engine::control_records("space", &layout).unwrap();
-        let drifted = vec!["? Which?".to_string(), "❯ 1. [x] Alpha".to_string()];
-        // 不接真控制台：把 conout 读与 conin 写都换成闭包记录（内核原语的可注入缝）。
-        // 这里直接走 platform-agnostic 内核，断言同一录键契约（见 question.rs 同款测试）。
-        let result = super::super::engine::read_verify_send_core(
+        let drifted = vec!["? Which?".into(), "❯ 1. [x] Alpha".into()];
+        let result = read_verify_send_orchestration(
             || Ok(drifted.clone()),
-            |screen| {
+            &|screen| {
                 assert_eq!(screen, &drifted);
-                Err("INJECT_SCREEN_ABORT: 勾选态漂移".to_string())
+                Err("focus_drift".into())
             },
             || {
                 writes.set(writes.get() + 1);
-                Ok(())
+                GatedWriteOutcome::Written
             },
         );
-        assert!(result.is_err());
-        assert_eq!(writes.get(), 0, "验不过 → 零键写入");
-        assert!(!records.is_empty(), "space 键事件非空（调用路径可构造）");
+        assert_eq!(result.unwrap_err(), "focus_drift");
+        assert_eq!(writes.get(), 0, "验不过 → 零写入");
+    }
+
+    /// 稳定屏：验过后 write 恰好执行一次（防过度拦截），且写事实=Written。
+    #[test]
+    fn read_verify_send_orchestration_stable_screen_writes_exactly_once() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let result = read_verify_send_orchestration(
+            || Ok(vec!["? Which?".into(), "❯ 1. [ ] Alpha".into()]),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::Written
+            },
+        );
+        assert_eq!(result.unwrap(), GatedWriteOutcome::Written);
+        assert_eq!(writes.get(), 1);
+    }
+
+    /// 【复审 Critical 2】首次零写 / 122（NotWritten）：编排不自动重试，
+    /// 写闭包只执行一次；调用方必须重新读屏重验后才可重试。
+    #[test]
+    fn read_verify_send_orchestration_zero_write_no_retry() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let result = read_verify_send_orchestration(
+            || Ok(vec!["? Which?".into(), "❯ 1. [ ] Alpha".into()]),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::NotWritten
+            },
+        );
+        assert_eq!(result.unwrap(), GatedWriteOutcome::NotWritten);
+        assert_eq!(writes.get(), 1, "零写不自动重试（仅一次尝试）");
+    }
+
+    /// NotWritten → 重读+重验后第二次写（稳定屏）：恰好两次写，第二次 Written。
+    #[test]
+    fn read_verify_send_orchestration_retry_after_reread() {
+        use std::cell::{Cell, RefCell};
+        let writes = Cell::new(0usize);
+        let reads: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+        let for_attempt = || {
+            let n = writes.get();
+            let s = vec!["? Which?".into(), format!("❯ 1. [ ] Alpha#{n}")];
+            reads.borrow_mut().push(n);
+            s
+        };
+        // 第 1 轮：读→验→zero write；调用方重读→验→写成功（模拟重新读屏重验）。
+        let r1 = read_verify_send_orchestration(
+            || Ok(for_attempt()),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::NotWritten
+            },
+        );
+        assert_eq!(r1.unwrap(), GatedWriteOutcome::NotWritten);
+        let r2 = read_verify_send_orchestration(
+            || Ok(for_attempt()),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::Written
+            },
+        );
+        assert_eq!(r2.unwrap(), GatedWriteOutcome::Written);
+        assert_eq!(writes.get(), 2);
+        assert_eq!(reads.borrow().as_slice(), &[0, 1], "每轮都重新读屏");
+    }
+
+    /// 【复审 Important 4】写事实分类：全写/零写/部分写/122 各自独立，
+    /// MayHaveWritten 绝不退还为 NotWritten（不补发）。
+    #[test]
+    fn classify_gated_write_distinguishes_write_facts() {
+        assert_eq!(classify_gated_write(2, 2, None), GatedWriteOutcome::Written);
+        assert_eq!(
+            classify_gated_write(0, 2, None),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(1, 2, None),
+            GatedWriteOutcome::MayHaveWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(ERROR_INSUFFICIENT_BUFFER.0)),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(5)),
+            GatedWriteOutcome::MayHaveWritten
+        );
     }
 
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
