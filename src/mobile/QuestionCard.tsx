@@ -329,9 +329,23 @@ function BatchQuestionCard({
   const [result, setResult] = useState<QuestionBatchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  // 【第十轮 I2】可能已写：禁止直接重放原草稿，直到用户重新确认终端状态。
+  const [deliveryReconfirmed, setDeliveryReconfirmed] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const questions = info.questions;
   const readonly = info.screenProbeAvailable === false || unavailable;
+  // 可能已写：需要**重新确认终端**（专用标记），不能用通用「我已在终端核对」直接重放。
+  // 【第十轮 I2 / T10】优先用**结构化投递阶段**（与停止原因解耦）；旧服务端缺少
+  // deliveryStatus 时回退到 reasonCode 映射（兼容）。
+  const deliveryStatus =
+    result?.deliveryStatus ??
+    (result?.reasonCode === "possibly_delivered"
+      ? "possibly_delivered"
+      : result?.reasonCode === "definitely_unsent"
+        ? "definitely_unsent"
+        : null);
+  const possiblyDelivered = deliveryStatus === "possibly_delivered";
+  const definitelyUnsent = deliveryStatus === "definitely_unsent";
   const needsConfirmation = result?.status === "stopped" || error !== null;
   const filled = questions.filter(
     (q, i) =>
@@ -350,13 +364,15 @@ function BatchQuestionCard({
       stale ||
       submitted ||
       !complete ||
-      (needsConfirmation && !confirmed)
+      (needsConfirmation && !confirmed) ||
+      (possiblyDelivered && !deliveryReconfirmed)
     )
       return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
     setConfirmed(false);
+    setDeliveryReconfirmed(false);
     const epoch = currentPairingEpoch();
     try {
       const anchor = info.questionnaireAnchor;
@@ -408,6 +424,9 @@ function BatchQuestionCard({
     question_mismatch: i18n.t("mobile.question.batchQuestionMismatch"),
     selection_unverified: i18n.t("mobile.question.batchSelectionUnverified"),
     screen_unavailable: i18n.t("mobile.question.batchScreenUnknown"),
+    // 【第十轮 I2】投递阶段结构化区分：可能已写 / 确定未写
+    possibly_delivered: i18n.t("mobile.question.batchPossiblyDelivered"),
+    definitely_unsent: i18n.t("mobile.question.batchDefinitelyUnsent"),
   };
   return (
     <InteractiveCard
@@ -577,6 +596,26 @@ function BatchQuestionCard({
           )}
         </div>
       )}
+      {confirmPage && !submitted && possiblyDelivered && (
+        <QuestionStatus tone="warning" testId="question-possibly-delivered">
+          {i18n.t("mobile.question.batchPossiblyDelivered")}{" "}
+          {i18n.t("mobile.question.batchReConfirmTerminal")}
+          <label className="mt-1 block text-xs">
+            <input
+              type="checkbox"
+              checked={deliveryReconfirmed}
+              onChange={(event) => setDeliveryReconfirmed(event.target.checked)}
+              disabled={busy}
+            />{" "}
+            {i18n.t("mobile.question.batchDeliveryReconfirmed")}
+          </label>
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && definitelyUnsent && (
+        <QuestionStatus tone="warning" testId="question-definitely-unsent">
+          {i18n.t("mobile.question.batchDefinitelyUnsent")}
+        </QuestionStatus>
+      )}
       {confirmPage && !submitted && (
         <div className="mt-2">
           {needsConfirmation && (
@@ -593,7 +632,14 @@ function BatchQuestionCard({
           <button
             type="button"
             data-testid="question-confirm-submit"
-            disabled={busy || readonly || stale || !complete || (needsConfirmation && !confirmed)}
+            disabled={
+              busy ||
+              readonly ||
+              stale ||
+              !complete ||
+              (needsConfirmation && !confirmed) ||
+              (possiblyDelivered && !deliveryReconfirmed)
+            }
             onClick={submit}
             className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"
           >

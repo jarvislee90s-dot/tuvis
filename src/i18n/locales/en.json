@@ -2592,7 +2592,6 @@
       "batchFilled": "{{filled}} / {{total}} answered (local draft)",
       "batchNoScreen": "This terminal does not support screen verification. Please answer in the terminal.",
       "terminalInputRequired": "Please enter this manually in the terminal. Nothing was sent.",
-
       "batchSubmitted": "Answers submitted",
       "batchStopped": "Stopped at question {{index}} ({{completed}} / {{total}} completed). Check the terminal.",
       "batchTerminalState": "Current terminal state:",
@@ -2691,7 +2690,11 @@
       "batchClearPending": "The questionnaire changed (a clear event is pending). Please try again later or answer in the terminal.",
       "batchOpenCodeFreeText": "OpenCode free-text batch submission is not available. Please answer in the terminal.",
       "batchFreeTextPlatform": "This platform does not support draft injection without Enter. Please answer the free-text question in the terminal.",
-      "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal."
+      "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal.",
+      "batchPossiblyDelivered": "⚠ Possibly delivered (delivery unconfirmed): do NOT resend the same draft immediately.",
+      "batchDefinitelyUnsent": "Definitely not written to the terminal; safe to retry.",
+      "batchReConfirmTerminal": "Re-check the current input and selections in the terminal first:",
+      "batchDeliveryReconfirmed": "I re-read the terminal state and confirm retry is safe"
     },
     "pair": {
       "title": "Tuvis Remote Access",

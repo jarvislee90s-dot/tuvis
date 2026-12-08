@@ -101,6 +101,18 @@ pub enum BatchSubmitStatus {
     Rejected,
 }
 
+/// 【第十轮 I2 / T10】结构化**投递阶段**（与停止原因解耦）：
+/// - `DefinitelyUnsent`：确定未写入（可安全重读重验后重试）
+/// - `PossiblyDelivered`：可能已写入（**禁止直接重放原草稿**，须先核对终端）
+/// - `Verified`：所有按键均已写入且通过逐项核验
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchDeliveryStatus {
+    DefinitelyUnsent,
+    PossiblyDelivered,
+    Verified,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchSubmitResponse {
@@ -109,6 +121,9 @@ pub struct BatchSubmitResponse {
     pub total_count: usize,
     pub stopped_at_index: Option<usize>,
     pub reason_code: Option<String>,
+    /// 结构化投递阶段（见 [`BatchDeliveryStatus`]）；`None` = 未产生写动作
+    /// （参数拒绝/读屏阶段）或无夹带信息。
+    pub delivery_status: Option<BatchDeliveryStatus>,
     pub screen: Option<serde_json::Value>,
 }
 
@@ -6927,6 +6942,19 @@ fn kimi_edit_box_text(screen: &[String]) -> Option<String> {
         return None;
     };
     let (start, end) = boxes[0];
+    // 【第十轮 C1】完整框**之外**的区域若还有任何框体内容（`│…│` 行 / 孤立 `│`）=
+    // 来自残缺活框的游离输入行 → 无法证明唯一输入框 → 零写（不把「唯一完整框为空」
+    // 当成可写）。
+    for (i, line) in region.iter().enumerate() {
+        if i >= start && i <= end {
+            continue; // 完整框内部
+        }
+        let t = line.trim();
+        if t.starts_with('│') || t.ends_with('│') || t.starts_with('╭') || t.starts_with('╰')
+        {
+            return None;
+        }
+    }
     let mut content_lines: Vec<String> = Vec::new();
     let mut caret_lines = 0usize;
     for line in &region[start + 1..end] {
@@ -8094,21 +8122,56 @@ fn opencode_panel_geometry_ok(screen: &[String], offset_start: usize) -> bool {
     else {
         return false;
     };
+    // 【第十轮 I1】与题页解析共用**有边界**的向上收块：非编号行只有「空白」或
+    // 「比上一编号行更深的描述行（≤3 连续）」才可跳过；其余（Review 摘要/Confirm
+    // 标题/状态边界）即断块——历史完整题块与下方真实 Confirm 之间必被这些行隔开，
+    // 于是 Confirm 不会被误认成题页。
     let mut expect: Option<usize> = None;
     let mut own_seen = false;
     let mut saw_one = false;
+    let mut last_num_indent: Option<usize> = None;
+    let mut skipped = 0usize;
     for idx in (offset_start..footer_idx).rev() {
-        let t = screen[idx]
-            .trim()
-            .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}'])
-            .trim_start();
+        let raw = &screen[idx];
+        let raw_indent = raw.chars().take_while(|c| c.is_whitespace()).count();
+        let after = raw
+            .trim_start()
+            .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}']);
+        let indent = raw_indent + after.chars().take_while(|c| c.is_whitespace()).count();
+        let t = after.trim_start();
         let Some((n, label, _)) = crate::inject::dialog::parse_option_line(t) else {
-            continue;
+            if t.trim().is_empty() {
+                continue;
+            }
+            let is_status = {
+                let lower = t.to_lowercase();
+                t.starts_with('▣')
+                    || t.starts_with('●')
+                    || t.starts_with('⏺')
+                    || t.starts_with('✻')
+                    || t.starts_with('⠋')
+                    || t.starts_with('⠼')
+                    || lower.contains("build ·")
+                    || lower.contains("working…")
+                    || lower.contains("thought for")
+                    || lower.starts_with("tip:")
+            };
+            if is_status {
+                break;
+            }
+            if let Some(base) = last_num_indent {
+                if indent > base && skipped < 3 {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            break; // 边界：不得跨过 Review 摘要/Confirm 标题等
         };
         let n = n as usize;
-        match expect {
-            Some(want) if n != want => break,
-            _ => {}
+        if let Some(want) = expect {
+            if n != want {
+                break;
+            }
         }
         if n == 1 {
             saw_one = true;
@@ -8118,6 +8181,8 @@ fn opencode_panel_geometry_ok(screen: &[String], offset_start: usize) -> bool {
         {
             own_seen = true;
         }
+        last_num_indent = Some(indent);
+        skipped = 0;
         expect = Some(n.saturating_sub(1));
     }
     saw_one && own_seen
@@ -8240,6 +8305,7 @@ pub(crate) fn execute_batch_submit(
             total_count: questions.len(),
             stopped_at_index: Some(0),
             reason_code: Some("deadline_exceeded".into()),
+            delivery_status: Some(BatchDeliveryStatus::DefinitelyUnsent),
             screen: None,
         };
     }
@@ -8597,6 +8663,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         total_count: questions.len(),
         stopped_at_index: None,
         reason_code: None,
+        delivery_status: None,
         screen: None,
     };
     macro_rules! stop {
@@ -8604,6 +8671,10 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             result.status = $status;
             result.stopped_at_index = $index;
             result.reason_code = Some($reason.to_string());
+            // 【第十轮 I2】若尚未由 send! 标记投递事实：参数/读屏阶段停止 = 确定未写。
+            if result.delivery_status.is_none() {
+                result.delivery_status = Some(BatchDeliveryStatus::DefinitelyUnsent);
+            }
             return result;
         }};
     }
@@ -8811,6 +8882,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     result.screen = batch_snapshot_value(tool, &snap, questions);
                     stop!(BatchSubmitStatus::Stopped, Some($idx), preflight.as_str());
                 }
+                // 【第十轮 I2】结构化投递阶段：与停止原因解耦地标记写入事实。
+                result.delivery_status = match reason {
+                    "possibly_delivered" => Some(BatchDeliveryStatus::PossiblyDelivered),
+                    "definitely_unsent" | "deadline_exceeded" | "draft_unsupported"
+                    | "clear_pending" | "send_failed" => Some(BatchDeliveryStatus::DefinitelyUnsent),
+                    _ => result.delivery_status,
+                };
                 // 【第九轮 I1】possibly_delivered / anchor_mismatch：写入事实未知，
                 // 不提供任何「成功帧」证据（screen=None），并提示人工核对。
                 result.screen = if reason == "possibly_delivered" || error == "anchor_mismatch" {
@@ -9794,6 +9872,8 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         );
     }
     result.status = BatchSubmitStatus::Submitted;
+    // 【第十轮 I2】全部按键写入并通过逐项核验 → Verified
+    result.delivery_status = Some(BatchDeliveryStatus::Verified);
     result
 }
 
@@ -11602,6 +11682,66 @@ mod tests {
         );
     }
 
+    /// 【第十轮 I1】历史**完整题块**（含自由作答行）在上、下方是真实 Confirm →
+    /// 必须识别为 Confirm 可提交（不得把历史题块当活动题页卡住 verify_timeout）。
+    #[test]
+    fn opencode_confirm_below_history_block_submits() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Which modules one?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+        ]);
+        // 屏：历史完整题块（编号+自由行+旧页脚）在上；随后状态边界 + Review 摘要
+        // + 真实 Confirm 页脚（enter submit + esc）。
+        let screen = lines(&[
+            "  Old stale question?",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. [✓] Type your own answer", // 历史块含自由作答行
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss", // 历史页脚
+            "  ▣ Build · running",           // 状态边界
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss", // 真实 Confirm 页脚
+        ]);
+        // 确认键必须被识别为 enter（而不是因历史题块判成题页）
+        assert_eq!(
+            batch_review_key("opencode", &screen).as_deref(),
+            Some("enter"),
+            "下方真实 Confirm 必须被识别，不能被上方历史题块卡住"
+        );
+        // 端到端：原地数字选中 → tab → Confirm → Submitted
+        let page = opencode_multi_frame("Which modules one?", false, false);
+        let page_checked = opencode_multi_frame("Which modules one?", true, false);
+        let receipt = lines(&[opencode_answered_anchor()]);
+        let frames = vec![
+            Some(page.clone()),
+            Some(page.clone()),
+            Some(page.clone()),
+            Some(page_checked.clone()),
+            Some(page_checked.clone()),
+            Some(page_checked.clone()),
+            Some(screen.clone()), // tab 后：历史块+Confirm
+            Some(screen.clone()), // enter 前内层
+            Some(screen),         // 适配器锁内
+            Some(receipt),
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
+            "opencode",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert_eq!(
+            res.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?} keys={keys:?} reject={:?}",
+            res.reason_code,
+            gate.borrow().reject
+        );
+        assert!(keys.iter().any(|k| k == "tab"), "推进: {keys:?}");
+        assert!(keys.iter().any(|k| k == "enter"), "Confirm 提交: {keys:?}");
+    }
+
     /// 【第六轮 C2 回归正例】OpenCode 多选两题：数字切勾写出后，写后核验必须用
     /// 本次**实际发送的数字键绑定**（不是硬查空间），翻转成功并进入 Confirm 提交。
     #[test]
@@ -12384,6 +12524,31 @@ mod tests {
         );
     }
 
+    /// 【第十轮 C1】完整空框之外还有一条残缺活框的**非空输入行**（游离 `│…│`）→
+    /// 不能证明唯一输入框 → 零写（不得把「唯一完整框为空」当可写）。
+    #[test]
+    fn kimi_edit_box_stray_border_content_outside_complete_box_zero_write() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let screen = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │", // 唯一完整框：空
+            "   ╰──────────────────────────────╯",
+            "   │ > leftover from partial box  │", // 游离残缺活框输入行（非空）
+            "   type answer ↵ save  esc cancel",
+        ]);
+        let mut gate = BatchGate::default();
+        assert!(gate.bind_text("kimi", &screen, &q, 0, "\0text:hi"));
+        let bound = gate.bound_for_key("\0text:hi").cloned().unwrap();
+        let err = gate
+            .verify(&bound, &screen, "kimi", &q, &[])
+            .expect_err("完整框外有游离框体内容必须零写");
+        assert_eq!(err, "editor_box_unreadable");
+    }
+
     /// 【第九轮 C3】当前编辑框有真实内容、另处还有一个空框 → 必须取**当前 Other
     /// 与页脚之间**那个框（非空），不能把别处空框当空白放行。
     #[test]
@@ -12439,6 +12604,78 @@ mod tests {
                 || err == "editor_row_drift"
                 || err == "editor_not_empty",
             "必须是拒绝原因（实际 {err}）"
+        );
+    }
+
+    /// 【第十轮 I2 / T10】投递阶段结构化：Submitted → Verified；写前拒绝 → 确定未写；
+    /// 可能已写 → PossiblyDelivered（与 reasonCode 解耦）。
+    #[test]
+    fn batch_response_carries_structured_delivery_status() {
+        // Submitted → Verified
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let first = lines(&[
+            " ☐ First  ✔Submit  →",
+            "First question?",
+            "❯ 1. Alpha",
+            "  2. Beta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let second = lines(&[
+            " ☐ Second  ✔Submit  →",
+            "Second question?",
+            "❯ 1. Gamma",
+            "  2. Delta",
+            "  3. Type something",
+            "  Submit",
+        ]);
+        let review = lines(&[
+            " Review your answers",
+            " ● First question?",
+            " → Alpha",
+            " ● Second question?",
+            " → Gamma",
+            " 1. Submit answers",
+        ]);
+        let receipt = lines(&[answered_receipt_anchor()]);
+        let (res, _keys) = batch_run_strict(
+            "claude",
+            batch_request("q1", answers),
+            vec![
+                Some(first.clone()),
+                Some(first),
+                Some(second.clone()),
+                Some(second),
+                Some(review.clone()),
+                Some(review),
+                Some(receipt),
+            ],
+        );
+        assert_eq!(
+            res.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?}",
+            res.reason_code
+        );
+        assert_eq!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::Verified),
+            "提交成功必须标记 Verified"
+        );
+        // 写前参数拒绝 → 确定未写
+        let rejected = batch_run(
+            "claude",
+            batch_request("q1", serde_json::json!([])),
+            vec![Some(lines(&["First question?", "❯ 1. Alpha"]))],
+        )
+        .0;
+        assert_eq!(
+            rejected.delivery_status,
+            Some(BatchDeliveryStatus::DefinitelyUnsent),
+            "写前拒绝必须标记确定未写"
         );
     }
 

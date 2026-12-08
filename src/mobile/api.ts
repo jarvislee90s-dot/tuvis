@@ -2037,6 +2037,11 @@ export interface QuestionBatchResult {
   totalCount: number;
   stoppedAtIndex: number | null;
   reasonCode: string | null;
+  /// 【第十轮 I2 / T10】结构化投递阶段（与 reasonCode 解耦）：
+  /// - "definitely_unsent"：确定未写入（可安全重试）
+  /// - "possibly_delivered"：可能已写入（禁止直接重放，须先核对终端）
+  /// - "verified"：全部写入并通过核验
+  deliveryStatus?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
   screen: QuestionInfoView["screen"];
 }
 

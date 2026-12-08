@@ -6993,6 +6993,8 @@ pub(super) async fn session_question_submit_batch_in(
             total_count: req.answers.len(),
             stopped_at_index: None,
             reason_code: Some(reason.to_string()),
+            // 【第十轮 I2】拒绝在写动作之前 → 确定未写。
+            delivery_status: Some(crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent),
             screen: None,
         };
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
