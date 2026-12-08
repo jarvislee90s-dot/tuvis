@@ -24678,9 +24678,10 @@ mod tests {
                 manual.clone()
             })
         });
-        let fake = FakeInjector::ok();
+        // 第三轮复审 Important 3：用 IdentityTestInjector 捕获实际发键的绑定目标。
+        let injector = Arc::new(IdentityTestInjector::default());
         let (state, sid) = mode_state_with_screen(
-            fake.clone(),
+            injector.clone(),
             "sess_i7_macos_synthetic_ok",
             crate::session::AgentType::Claude,
             PID,
@@ -24705,6 +24706,18 @@ mod tests {
         assert!(
             reads.load(std::sync::atomic::Ordering::SeqCst) >= 4,
             "基线 / 守卫 / 重读 / 回读都发生在同一 synthetic 绑定域"
+        );
+        // 唯一一次发键必须携带与基线完全相同的 synthetic 目标。
+        let writes = injector.writes.lock().unwrap();
+        let keys: Vec<_> = writes
+            .iter()
+            .filter(|(_, v, _)| v == "key:shift+tab")
+            .collect();
+        assert_eq!(keys.len(), 1, "只允许一次发键：{writes:?}");
+        assert_eq!(
+            keys[0].2.as_ref(),
+            Some(&target()),
+            "发键绑定必须与基线相同：{writes:?}"
         );
     }
 
@@ -24739,24 +24752,24 @@ mod tests {
         let probe_reads = reads.clone();
         let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
             let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let accepted = if i >= 3 {
-                ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"))
-            } else {
-                ScreenReadTarget::record_synthetic(pid, target("Fri Dec  5 09:57:06 2026"))
-            };
-            // 模拟真实屏读链的契约：漂移登记失败（invalid）→ 本拍不采信该帧。
-            if i >= 3 && !accepted {
+            // 第三轮复审 Important 3：漂移发生在**持锁内首帧**——模拟真实链在
+            // 已知绑定失效时的契约：不采信该帧（返回 None）。端点因此走
+            // MODE_TARGET_REJECT screen_unavailable，发键前零投递。
+            let drift = i == 2;
+            if drift {
+                // 模拟已证实漂移后绑定 invalid：首帧即不可用。
                 return None;
             }
+            let _ = ScreenReadTarget::record_synthetic(pid, target("Fri Dec  5 09:57:06 2026"));
             Some(if i >= 3 {
                 accept.clone()
             } else {
                 manual.clone()
             })
         });
-        let fake = FakeInjector::ok();
+        let injector = Arc::new(IdentityTestInjector::default());
         let (state, sid) = mode_state_with_screen(
-            fake.clone(),
+            injector.clone(),
             "sess_i7_macos_synthetic_drift",
             crate::session::AgentType::Claude,
             PID,
@@ -24774,10 +24787,16 @@ mod tests {
             ))
             .await
             .unwrap();
+        let status = r.status();
         let body = body_string(r).await;
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["verified"], false, "漂移帧不得 verified：{body}");
-        assert!(v["current"].is_null(), "漂移帧不得作为当前档：{body}");
+        let _v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, 409, "投递前守卫遇漂移帧必须拒绝：{body}");
+        assert!(
+            body.contains("screen_unavailable"),
+            "漂移帧不得采信为安全输入区：{body}"
+        );
+        let writes = injector.writes.lock().unwrap();
+        assert!(writes.is_empty(), "漂移后必须零发键：{writes:?}");
     }
 
     /// scoped review 测试缺口：投递后回读 panic → 单发键、未核验回执、审计照写。

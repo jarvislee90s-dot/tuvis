@@ -1846,13 +1846,14 @@ where
         }
         let observed = read_with_budget(remaining)
             .and_then(|lines| parse_axis_from_screen(tool, group, &lines));
-        // scoped review Important 2：接受帧前复查同一个绝对截止——在途读屏
-        // 超过窗后返回的帧不得得到 verified=true（保守降级为未及确认）。
+        // scoped review Important 2 + 第三轮 Minor：接受帧前复查同一个绝对截止——
+        // 在途读屏超过窗后返回的帧既不得 verified=true，也不得作为 observed
+        // 流到 current / Kimi 菜单证据合成（整帧丢弃，只保留 reads 计数）。
         if Instant::now() >= deadline {
             timed_out = true;
             last = ModeReadbackOutcome {
                 verdict: ModeVerify::Unverifiable,
-                observed,
+                observed: None,
                 reads: i + 1,
             };
             break;
@@ -4416,6 +4417,7 @@ mod tests {
             "  ⏸ plan mode on (shift+tab to cycle) ·  for agents",
         ]);
         let deadline = Instant::now() + Duration::from_millis(5);
+        let reads = std::cell::Cell::new(0u32);
         let (out, timed_out) = poll_mode_readback_until(
             "claude",
             ModeGroupId::Mode,
@@ -4423,17 +4425,21 @@ mod tests {
             15,
             deadline,
             |_| {
+                reads.set(reads.get() + 1);
                 std::thread::sleep(Duration::from_millis(20));
                 Some(fresh.clone())
             },
             |_| {},
         );
+        assert_eq!(reads.get(), 1, "必须确实起了一拍（否则本用例空转）");
+        assert_eq!(out.reads, 1);
         assert!(timed_out, "在途超窗必须标记 timed_out");
         assert_ne!(
             out.verdict,
             ModeVerify::Confirmed,
             "超窗返回的命中帧不得 verified"
         );
+        assert!(out.observed.is_none(), "超窗帧不得作为 observed/current");
     }
 
     /// 读屏闭包收到的预算逐拍递减，且 settle 收到的等待不超过 POLL_STEP_MS。

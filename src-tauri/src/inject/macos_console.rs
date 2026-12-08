@@ -988,6 +988,16 @@ impl ScreenReadTarget {
 /// 经 runner 取 pid 身份（`ps` 也走 600 ms 硬超时）：`ps -p <pid> -o tty= -o lstart=`
 /// → 首个 token = tty（归一/形态校验），其余 = 启动时间。任一缺失 → `None`。
 fn target_identity_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<TargetIdentity> {
+    let identity = target_identity_collect(runner, pid)?;
+    // 前台进程组不满足 → 当前不可注入，但**身份证据已掌握**（第三轮复审
+    // Important 2：调用方仍需用它做漂移判定，不能被这里提前吞掉）。
+    identity.foreground.then_some(identity)
+}
+
+/// 身份采集（第三轮复审 Important 2）：把 `ps` 的 tty / lstart / 前台判定
+/// 拆开——返回**包含 foreground=false 的完整身份**，供漂移判定优先使用；
+/// 仅通道失败（ps 超时 / spawn 失败 / 字段不可解析）才返回 None（瞬态）。
+fn target_identity_collect(runner: &dyn CommandRunner, pid: u32) -> Option<TargetIdentity> {
     let raw = runner
         .run(
             "ps",
@@ -1026,9 +1036,6 @@ fn target_identity_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<T
         && stat.contains('+')
         && !stat.contains('T')
         && !stat.contains('Z');
-    if !foreground {
-        return None;
-    }
     Some(TargetIdentity {
         tty,
         start,
@@ -1059,13 +1066,19 @@ fn read_screen_lines_for_pid_with_runner(
         Err(()) => return None,
     };
 
-    let before = target_identity_with_runner(runner, pid)?;
+    // 第三轮复审 Important 2：用**完整身份采集**（含 foreground=false）判漂移，
+    // 即使目标已不在前台（ps 字段仍可读）也能识别 tty/lstart 变化；仅通道级
+    // 失败（ps 超时/spawn 失败）才是瞬态。
+    let collected = target_identity_collect(runner, pid)?;
     // 读前即比对已知身份：已证实漂移（tty/lstart 不同）→ 立刻置 invalid 并
     // 返回，**不读新目标的屏**（即使宿主读屏会失败也不能被误判成瞬态）。
     if let Some((bound_pid, bound)) = &pinned {
-        if *bound_pid != pid || bound.identity != before {
+        if *bound_pid != pid
+            || bound.identity.tty != collected.tty
+            || bound.identity.start != collected.start
+        {
             log::debug!(
-                "macOS 屏读读前目标已漂移（pid={pid}：绑定 {bound:?} / 现 {before:?}）→ 绑定作废，停止轮询"
+                "macOS 屏读读前目标已漂移（pid={pid}：绑定 {bound:?} / 现 {collected:?}）→ 绑定作废，停止轮询"
             );
             SCREEN_TARGET.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
@@ -1075,8 +1088,29 @@ fn read_screen_lines_for_pid_with_runner(
             return None;
         }
     }
+    // 前台不可注入：本拍无有效身份，丢弃（但上面已完成漂移判定）。
+    if !collected.foreground {
+        return None;
+    }
+    let before = collected;
 
     let (lines, host) = read_screen_and_host_with_runner(runner, &before.tty)?;
+    // 第三轮复审 Important 2：宿主已读到不同目标时，即使读后 ps 超时也不能
+    // 吞掉已知漂移——先比对已知 host，命中即作废绑定并立即结束。
+    if let Some((_, bound)) = &pinned {
+        if bound.host != host {
+            log::debug!(
+                "macOS 屏读宿主已漂移（pid={pid}：绑定 {:?} / 现 {host:?}）→ 绑定作废，立即结束",
+                bound.host
+            );
+            SCREEN_TARGET.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.invalid = true;
+                }
+            });
+            return None;
+        }
+    }
     // 读后复核：只接受「读前读后同一 tty + 同一启动时间」的结果。
     // - 已证实漂移（identity 不同 / 宿主不同）→ 绑定永久 invalid，立即结束；
     // - 复核本身不可用（命令超时/spawn 失败）→ 瞬态 None，保留绑定，待后续
@@ -1361,6 +1395,33 @@ mod tests {
         assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
         assert!(
             ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    /// 第三轮复审 Important 2：ps 返回变化的 tty **且进程不在前台**时，
+    /// 已知身份漂移必须优先作废绑定（不能被 foreground=false 的提前返回吞掉）。
+    #[test]
+    fn scoped_screen_target_non_foreground_tty_drift_still_invalidates() {
+        let target = ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys003".into(),
+                start: SCOPED_START.into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys003".into(),
+            },
+        };
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::record_synthetic(4242, target));
+        // 只给一条 ps：tty 已漂移（ttys009），stat 无 '+'（非前台）。
+        let runner = FakeRunner::from_outcomes(vec![FakeOutcome::Success(format!(
+            "ttys009 {SCOPED_START} 1234 1234 S\n"
+        ))]);
+        assert!(ScreenReadTarget::read_with_runner(&runner, 4242).is_none());
+        assert!(
+            ScreenReadTarget::current(4242).is_none(),
+            "已知 tty 漂移即使非前台也必须立即作废绑定"
         );
     }
 

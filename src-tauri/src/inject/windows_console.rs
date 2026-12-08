@@ -539,7 +539,13 @@ fn read_via_until<T>(
 /// 模式回读专用：端点传入的绝对截止经线程局部传到本函数，锁 / attach /
 /// 逐行读取与接受帧前检查共用同一个 Instant（不重新计算）。
 pub(crate) fn read_screen_window_until(pid: u32, deadline: Instant) -> Result<Vec<String>, String> {
-    read_via_until(pid, read_window_lines, Some(deadline))
+    // 第三轮复审 Important 1：把**原始** Instant 传进逐行读取——句柄打开后、
+    // 每次 FFI 前后都检查；超窗不再启动下一行。
+    read_via_until(
+        pid,
+        |handle| read_window_lines_until(handle, Some(deadline)),
+        Some(deadline),
+    )
 }
 
 /// 当前线程的模式回读绝对截止（端点通过 RAII 作用域设置，整条读屏链共用）。
@@ -857,14 +863,34 @@ pub(crate) fn read_screen_window(pid: u32) -> Result<Vec<String>, String> {
 
 /// 可见窗口逐行读取实现体（[`read_screen_window`] 已开 CONOUT$ 句柄）。
 fn read_window_lines(handle: HANDLE) -> Result<Vec<String>, String> {
+    read_window_lines_until(handle, None)
+}
+
+/// 带原始绝对截止的逐行读取（第三轮复审 Important 1）：句柄打开后、每次
+/// FFI 前后检查；到点不再启动下一行（超窗帧整体废弃，调用方如实降级）。
+///
+/// **边界如实申报**：`GetConsoleScreenBufferInfo` / `ReadConsoleOutputCharacterW`
+/// 与 `AttachConsole` 都是**同步 FFI**，只能在调用边界检查，无法在调用中途
+/// 硬中断；本函数不声称能打断已进入的 FFI，只保证不在截止后发起新的调用。
+fn read_window_lines_until(
+    handle: HANDLE,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>, String> {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    if expired() {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // SAFETY: FFI 调用；info 为本函数栈上缓冲
+    // SAFETY: FFI 调用；info 为本函数栈上缓冲（同步 FFI 不可中途硬中断）
     unsafe { GetConsoleScreenBufferInfo(handle, &mut info) }.map_err(|e| {
         format!(
             "GetConsoleScreenBufferInfo 失败（0x{:08X}）",
             e.code().0 as u32
         )
     })?;
+    if expired() {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     let win = info.srWindow;
     let width = (win.Right - win.Left + 1).max(0) as usize;
     let height = (win.Bottom - win.Top + 1).max(0) as usize;
@@ -874,12 +900,15 @@ fn read_window_lines(handle: HANDLE) -> Result<Vec<String>, String> {
     let mut lines = Vec::with_capacity(height);
     let mut buf = vec![0u16; width];
     for row in 0..height {
+        if expired() {
+            return Err("INJECT_DEADLINE_EXPIRED".into());
+        }
         let mut read = 0u32;
         let start = COORD {
             X: win.Left,
             Y: win.Top + row as i16,
         };
-        // SAFETY: FFI 调用；buf 长度即读取上限（windows-rs 绑定以切片长度为 nLength）
+        // SAFETY: FFI 调用；buf 长度即读取上限（同步 FFI 不可中途硬中断）
         unsafe { ReadConsoleOutputCharacterW(handle, &mut buf, start, &mut read) }.map_err(
             |e| {
                 format!(
@@ -888,6 +917,9 @@ fn read_window_lines(handle: HANDLE) -> Result<Vec<String>, String> {
                 )
             },
         )?;
+        if expired() {
+            return Err("INJECT_DEADLINE_EXPIRED".into());
+        }
         let line = String::from_utf16_lossy(&buf[..read as usize]);
         lines.push(line.trim_end().to_string());
     }
@@ -1010,6 +1042,20 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 第三轮复审 Important 1：逐行读取入口在截止已过时**不发起任何 FFI**
+    /// （这里用空句柄：若漏检会走到 FFI 并返回不同的错误）。同步 FFI 不可
+    /// 中途硬中断，本断言只钉「不在截止后启动新调用」。
+    #[test]
+    fn read_window_lines_until_expired_before_first_ffi() {
+        let handle = HANDLE(std::ptr::null_mut());
+        let past = Instant::now() - Duration::from_millis(1);
+        let err = read_window_lines_until(handle, Some(past)).unwrap_err();
+        assert!(
+            err.contains("INJECT_DEADLINE_EXPIRED"),
+            "截止前不得启动首行 FFI：{err}"
+        );
+    }
 
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
     /// `inject_text_spec` 的内嵌提交：正文 records + 恰一组 enter_records。
