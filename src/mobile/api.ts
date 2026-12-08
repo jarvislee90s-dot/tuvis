@@ -2256,15 +2256,25 @@ export function modeSwitchWroteSomething(result: {
   error?: string | null;
   writtenStage?: string | null;
   releaseWarning?: string | null;
+  deliveryFact?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
 }): boolean {
-  // **结构化字段优先**：新后端在失败回执里显式携带 writtenStage（可为 null）。
-  // 二者皆 null/缺省 = 投递前失败（如起始 FreeConsole/探测复位失败），此时
-  // 明确零写——不得仅凭 INJECT_ATTACH_RELEASE_FAILED 文案上锁，否则用户无法重试。
-  if ("writtenStage" in result || "releaseWarning" in result) {
-    return Boolean(result.writtenStage) || Boolean(result.releaseWarning);
+  // **deliveryFact 是权威三态**（新后端）：只有 definitely_unsent 放行重试；
+  // 其余（含 possibly_delivered / verified / 未知值）一律保守上锁核对。
+  if ("deliveryFact" in result && result.deliveryFact != null) {
+    return result.deliveryFact !== "definitely_unsent";
   }
-  // 老后端无结构化字段：回退既有不确定文案判据（兼容不误重发）。
-  return terminalDeliveryUncertain(result.error);
+  // 无 deliveryFact 的新后端中期形态：结构化字段优先；
+  // **但 writtenStage/releaseWarning 全 null 不等于零写**——macOS 的
+  // INJECT_FOCUS_DRIFT_UNCERTAIN 支路就是这种形状，必须继续按不确定文案保锁。
+  if ("writtenStage" in result || "releaseWarning" in result) {
+    if (Boolean(result.writtenStage) || Boolean(result.releaseWarning)) return true;
+    return terminalDeliveryUncertain(result.error);
+  }
+  // 老后端：旧不确定文案 + 旧「已写入但复位失败」码（无结构化字段时保守防重）。
+  return (
+    terminalDeliveryUncertain(result.error) ||
+    (typeof result.error === "string" && result.error.includes("INJECT_ATTACH_RELEASE_FAILED"))
+  );
 }
 
 /** 审批应答**错误码 → 用户可读文案**（第二轮复评 J1 抽出：ApproveCard 的
@@ -2449,11 +2459,15 @@ export type SessionModeSwitchResult =
       status: "failed";
       error: string;
       dialogChecked?: boolean;
-      /** 已写入阶段（draft / enqueued / final_key；null = 零写入）。
-       *  第十轮复审：阶段事实独立于 error 文案，不被错误码本地化压平。 */
+      /** 已写入阶段（draft / menu_open / selected / enqueued / final_key；
+       *  null = 无阶段记录）。阶段事实独立于 error 文案，不被本地化压平。 */
       writtenStage?: string | null;
       /** 已写入但终端控制台复位失败的独立警告 */
       releaseWarning?: string | null;
+      /** 权威投递事实（新后端）：definitely_unsent = 确定零写（可重试）；
+       *  possibly_delivered = 可能已写（必须核对）；verified = 已确认。
+       *  缺省 = 老后端（无结构化事实，按旧文案判据保守处理）。 */
+      deliveryFact?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
     };
 
 /** 终端配置读写（GET /session-mode、POST /session-mode/switch）的**冻结目标身份**

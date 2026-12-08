@@ -2989,7 +2989,9 @@ pub enum WriteStage {
     MenuOpen,
     /// Tab 已入宿主队列（消息已进 codex 队列，尚未直插）
     Enqueued,
-    /// 最终键（Esc / 提交回车 / 数字选择）已写入
+    /// 档位已选中但**尚未最终提交/确认**（codex 初次数字选档、kimi 方向导航）
+    Selected,
+    /// 最终键（Esc / 提交回车 / 确认框肯定项）已写入
     FinalKey,
 }
 
@@ -2998,6 +3000,7 @@ impl WriteStage {
         match self {
             WriteStage::Draft => "draft",
             WriteStage::MenuOpen => "menu_open",
+            WriteStage::Selected => "selected",
             WriteStage::Enqueued => "enqueued",
             WriteStage::FinalKey => "final_key",
         }

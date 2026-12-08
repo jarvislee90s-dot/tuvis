@@ -143,6 +143,136 @@ describe("C08 终端 Sheet 核对所有权", () => {
     );
   });
 
+  it("ModeBar macOS 不确定（writtenStage/releaseWarning 全 null 但 deliveryFact=possibly_delivered）→ 必须保锁", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端",
+            writtenStage: null,
+            releaseWarning: null,
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+  });
+
+  it("ModeBar 旧后端（无 deliveryFact，仅 INJECT_ATTACH_RELEASE_FAILED）→ 保守保锁", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败",
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+  });
+
+  it("ModeBar 初选后失败（selected）→ 保锁但不要求目标档（核对到离开基线即可解锁）", async () => {
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_MANUAL_CHECK: 确认框肯定项定位丢失",
+            writtenStage: "selected",
+            releaseWarning: null,
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          // 初选后终端仍停在原档（计划）→ 相对解锁条件满足（离开基线前允许）
+          return json(view("plan"));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    // 核对：读回仍是原档（非目标 default）也应能解锁（不因未提交阶段死锁）
+    const recheck = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+  });
+
+  it("ModeBar Kimi 导航后失败（selected）→ 保锁且可相对解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_MANUAL_CHECK: 导航后未见目标档",
+            writtenStage: "selected",
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view("plan"));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={{ ...session, agentType: "kimi" }} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    const recheck = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+  });
+
   it("ModeBar 预写阶段释放失败（结构化全 null）→ 不上核对锁，按钮保持可重试", async () => {
     let posts = 0;
     vi.stubGlobal(
@@ -169,6 +299,97 @@ describe("C08 终端 Sheet 核对所有权", () => {
     // 明确零写：不登记核对锁、不出现「重新核对」独占入口
     expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
     expect(screen.queryByRole("button", { name: /重新核对/ })).toBeNull();
+  });
+
+  it("Sheet macOS 不确定（结构化全 null 但 deliveryFact=possibly_delivered）→ 保锁并显示未确认", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端",
+            writtenStage: null,
+            releaseWarning: null,
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeTruthy();
+    expect(status).toHaveTextContent("结果未知");
+  });
+
+  it("Sheet 初选后失败（selected）→ 保锁，但核对到原档即可解锁（不死锁）", async () => {
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_MANUAL_CHECK: 确认框肯定项定位丢失",
+            writtenStage: "selected",
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view()); // 仍是原档（计划）——相对解锁条件应满足
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    const recheck = within(sheet).getByTestId("session-options-recheck");
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+  });
+
+  it("Sheet 旧后端（无 deliveryFact，仅 INJECT_ATTACH_RELEASE_FAILED）→ 保守保锁", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败",
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
   });
 
   it("Sheet 预写阶段失败（writtenStage/releaseWarning 均 null）→ 明确零写、不上核对锁、可重试", async () => {

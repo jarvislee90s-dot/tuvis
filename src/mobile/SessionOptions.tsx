@@ -2301,6 +2301,9 @@ export function TerminalSessionOptions({
       /** 与本次操作关联的权威回读读到的值（null=回读成功但无该字段/无读能力）。 */
       observed?: string | null;
       readConfirmed: boolean;
+      /** **未提交阶段的上锁**（draft/menu_open/selected）：只要求核对到「离开操作前
+       *  基线」，不要求命中目标档——否则尚未提交的切换永远等不到目标档 = 死锁。 */
+      precommitLock?: boolean;
       /** 明确结论（网络/超时/错配等不能由 settleField 从回执推导的路径）。 */
       override?: SessionOptionFieldSettlement;
       message: string | null;
@@ -2330,6 +2333,7 @@ export function TerminalSessionOptions({
         if (record === undefined) continue;
         if (!record.attempted) continue;
         if (record.write === "failed" || record.readConfirmed) continue;
+        if (record.precommitLock) continue;
         if (!record.relative) targets[change.key] = change.value;
       }
       return targets;
@@ -2338,12 +2342,14 @@ export function TerminalSessionOptions({
       const relative: Record<string, string | null> = {};
       for (const record of records.values()) {
         if (
-          record.relative &&
+          (record.relative || record.precommitLock) &&
           record.attempted &&
           record.write !== "failed" &&
           !record.readConfirmed
         ) {
-          relative[record.key] = record.relativeFrom;
+          // 未提交阶段：只要求读到任何权威非 null 值（null 基线 = 无「必须变化」
+          // 约束），因为根本没走到提交，不该等目标档也不该等变化。
+          relative[record.key] = record.precommitLock ? null : record.relativeFrom;
         }
       }
       return relative;
@@ -2590,6 +2596,10 @@ export function TerminalSessionOptions({
               // 已有写入发生（结构化阶段/释放警告/旧不确定文案）：先登记核对锁，
               // 展示已写阶段与防重提示，不允许第二入口绕过核对再写。
               record.write = "none";
+              // 仅 final_key（或老后端无阶段信息的已写）才要求核对到目标档；
+              // 未提交阶段只要求离开基线，避免死锁。
+              record.precommitLock =
+                typeof result.writtenStage === "string" && result.writtenStage !== "final_key";
               lockRecheck();
               record.override = "unknown";
               const stage = result.writtenStage

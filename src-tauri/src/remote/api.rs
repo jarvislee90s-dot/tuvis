@@ -13252,6 +13252,17 @@ pub async fn session_mode_switch(
             let stage = written_stage.map(|s| s.wire());
             // 已写事实 = 显式写入记录 或 旧 touched 标记（两者任一）
             let wrote = wrote || written_stage.is_some();
+            // **deliveryFact 是权威三态**（P1 复审）：writtenStage/releaseWarning 全 null
+            // 不等于确定零写——macOS 的 INJECT_FOCUS_DRIFT_UNCERTAIN 就是「可能已送达
+            // 但无阶段记录」。前端只对 definitely_unsent 放行重试。
+            // 可能已送达 = 已有写入 或 平台明确报告「操作可能已送达」
+            // （macOS INJECT_FOCUS_DRIFT_UNCERTAIN 支路无阶段记录但可能已发）。
+            let possibly = wrote || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN");
+            let delivery_fact = if possibly {
+                "possibly_delivered"
+            } else {
+                "definitely_unsent"
+            };
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
@@ -13267,6 +13278,8 @@ pub async fn session_mode_switch(
                             format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
                         })
                     }),
+                    // 权威投递事实三态：definitely_unsent / possibly_delivered / verified
+                    "deliveryFact": delivery_fact,
                 }),
             )
         }
@@ -13894,6 +13907,12 @@ fn menu_stages(
                                 "esc" => {}
                                 "tab" => written_stage
                                     .set(Some(crate::inject::queue::WriteStage::MenuOpen)),
+                                // 数字 = 选档（初次或确认框肯定项；成功路径随后覆盖）
+                                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                                    written_stage
+                                        .set(Some(crate::inject::queue::WriteStage::Selected))
+                                }
+                                // enter / 其他 = 最终提交/确认
                                 _ => written_stage
                                     .set(Some(crate::inject::queue::WriteStage::FinalKey)),
                             }
@@ -14024,7 +14043,11 @@ fn menu_stages(
                     // enter 为最终确认 → 推进 final_key。
                     match key {
                         "esc" => {}
-                        _ => written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey)),
+                        // enter = 最终确认；方向/空格/退格 = 导航到目标档（未提交）
+                        "enter" => {
+                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey))
+                        }
+                        _ => written_stage.set(Some(crate::inject::queue::WriteStage::Selected)),
                     }
                     key_delay();
                     Ok(())

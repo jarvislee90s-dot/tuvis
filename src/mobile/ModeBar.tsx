@@ -372,6 +372,10 @@ export default function ModeBar({
         } else {
           if (modeSwitchWroteSomething(res)) {
             const groupKey: ModeGroupId = g ?? "mode";
+            // **恢复条件与实际阶段一致**：只有最终键已发（final_key）才要求核对到
+            // 目标档；draft/menu_open/selected 属于「尚未提交」，核对只需确认当前档
+            // 已离开操作前基线（relativeFrom），否则永远等不到目标档 = 死锁。
+            const committed = res.writtenStage === "final_key";
             setSessionOptionNeedsRecheck(
               session.id,
               TERMINAL_MODE_OPERATION_CHANNEL,
@@ -379,9 +383,14 @@ export default function ModeBar({
               true,
               undefined,
               [groupKey],
-              lockTargets,
+              committed ? lockTargets : {},
               switchTargetKey,
-              relativeFrom
+              committed
+                ? relativeFrom
+                : {
+                    [groupKey]:
+                      activeGroup?.currentSource === "screen" ? activeGroup.current : null,
+                  }
             );
           }
           // 第十轮复审 Important 2：失败回执的**已写阶段**与独立复位警告必须可见
