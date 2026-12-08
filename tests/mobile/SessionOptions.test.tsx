@@ -27,7 +27,12 @@ import SessionOptionsSlot, {
   type SessionOptionChange,
   type SessionOptionWriteOutcome,
 } from "@/mobile/SessionOptions";
-import { ApiError, type SessionModeView } from "@/mobile/api";
+import {
+  ApiError,
+  rememberConfirmedHostId,
+  resetConfirmedHostIdForTests,
+  type SessionModeView,
+} from "@/mobile/api";
 import ModeBar from "@/mobile/ModeBar";
 import {
   TERMINAL_MODE_OPERATION_CHANNEL,
@@ -2817,7 +2822,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
     expect(within(sheet).getByTestId("session-options-mode-degraded-hint")).toHaveTextContent(
       "宿主不支持"
     );
-    const recheck = within(sheet).getByTestId("session-options-mode-recheck");
+    const recheck = within(sheet).getByTestId("session-options-recheck");
     fireEvent.click(recheck);
     // 重读命中 → 降级入口让位给正常选项槽（Sheet 由新槽自己打开）
     await waitFor(() => expect(screen.queryByTestId("session-options-mode-recheck")).toBeNull());
@@ -2875,7 +2880,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
         sessionOptionTargetKey({ agentType: "codex" })
       )
     ).toBe(true);
-    fireEvent.click(within(sheet).getByTestId("session-options-mode-recheck"));
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
     await waitFor(() =>
       expect(
         sessionOptionNeedsRecheck(
@@ -2926,7 +2931,7 @@ describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 �
     render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
-    const recheck = await within(sheet).findByTestId("session-options-mode-recheck");
+    const recheck = await within(sheet).findByTestId("session-options-recheck");
     fireEvent.click(recheck);
     await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
     expect(sessionOptionNeedsRecheck(SID_T13, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(
@@ -2994,7 +2999,7 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     );
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     const sheet = await screen.findByTestId("session-options-sheet");
-    fireEvent.click(within(sheet).getByTestId("session-options-mode-recheck"));
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
     await waitFor(() => expect(gets).toBe(3));
 
     // 冻结身份的核对 GET 在途，同 SID 换实例（PID 111 → 222）→ 不再成立
@@ -3139,6 +3144,9 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     )) as HTMLButtonElement;
     const wrapper = within(sheet).getByTestId("session-options-mode-recheck");
     expect(button.disabled).toBe(false); // 点击前按钮确实可用
+    // 复审轮 5：按钮可用时直接点父包装也零 GET（handler 只在按钮本体）。
+    fireEvent.click(wrapper);
+    expect(modeGets).toBe(2);
     fireEvent.click(button);
     await waitFor(() => expect(modeGets).toBe(3)); // 明确等到手动 GET 发出
     expect(button.disabled).toBe(true);
@@ -3386,7 +3394,7 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     ).toHaveLength(0);
   });
 
-  it("A 开窗 GET 挂起切到 B：B 后返回时 A 先到的失败/成功都不得作废 B 的在途读", async () => {
+  it("A 开窗 GET 挂起切到 B：A 先成功返回、B 后返回时 B 的有效结果不被作废", async () => {
     const aGet = deferred<Response>();
     const bGet = deferred<Response>();
     let gets = 0;
@@ -3414,12 +3422,12 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
       rerender(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 222 }} />);
     });
     await waitFor(() => expect(gets).toBe(3));
-    // A 先返回（500 且身份已漂移）：只丢弃自身，不递增读序、不作废 B 的在途读。
+    // A 先返回（成功但身份已漂移）：只丢弃自身，不递增读序、不作废 B 的在途读。
     await act(async () => {
-      aGet.resolve(new Response("gateway error", { status: 500 }));
+      aGet.resolve(json(codexView({ modeCurrent: "plan" })));
     });
     await flush();
-    // B 后返回：必须在 A 已失败落地后仍能写入视图（旧回调没有作废 B 的读票）。
+    // B 后返回：必须在 A 已成功落地后仍能写入视图（旧回调没有作废 B 的读票）。
     await act(async () => {
       bGet.resolve(json(codexView({ modeCurrent: "default" })));
     });
@@ -3493,5 +3501,102 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     fireEvent.click(button);
     await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
     expect(sheet.contains(document.activeElement)).toBe(true);
+  });
+
+  it("宿主身份晚到只发一次新目标 GET：第一次成功不被第二次失败/挂起作废", async () => {
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const secondGet = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+      if (url.includes("/session-mode")) {
+        gets += 1;
+        // 首读（host 空）返回缺证；host 落地后只允许一次新目标 GET，返回有效视图。
+        if (gets === 1) return json(missingView());
+        if (gets === 2) return json(codexView({ modeCurrent: "default" }));
+        return secondGet.promise; // 若实现重复发起第二次，挂起不得吞掉 #2 的结果
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    await screen.findByTestId("session-options-summary"); // 首读缺证 → 降级入口
+    await waitFor(() => expect(gets).toBe(1));
+
+    // 宿主身份晚到（同一轮会同时触发 identity-switch + 旧 revision effect）。
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round5");
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    await flush();
+    // #2 的有效结果必须落地：入口从降级切到正常字段。
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    // 宿主晚到只应发一次新目标 GET；若实现重复发起，第二次挂起也不得吞掉 #2 结果。
+    expect(gets).toBe(2);
+    secondGet.resolve(new Response("gateway error", { status: 500 }));
+    resetConfirmedHostIdForTests();
+  });
+
+  it("等待重读期间用户 Tab 到取消：成功移除重读按钮后不抢焦", async () => {
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode")) {
+          gets += 1;
+          return json(gets <= 2 ? missingView() : codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${String(input)}`);
+      })
+    );
+    const targetKey = keyFor();
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13D,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        targetKey
+      )
+    );
+    const recheck = vi.fn(async () => true);
+    render(
+      <SessionOptionsSlot
+        sessionId={SID_T13D}
+        options={[
+          option({
+            key: "mode",
+            current: "plan",
+            choices: [
+              { value: "plan", label: "计划" },
+              { value: "default", label: "操作" },
+            ],
+          }),
+        ]}
+        onApply={async () => [{ key: "mode", state: "unknown" }]}
+        onRecheck={recheck}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-status");
+    const button = within(sheet).getByTestId("session-options-recheck") as HTMLButtonElement;
+    button.focus();
+    fireEvent.click(button);
+    // 等待期间用户把焦点移到「取消」——成功清除按钮后不得抢回 Sheet。
+    const cancel = within(sheet).getByTestId("session-options-cancel");
+    cancel.focus();
+    await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
+    expect(document.activeElement).toBe(cancel);
   });
 });

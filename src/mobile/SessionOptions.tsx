@@ -1231,10 +1231,16 @@ export default function SessionOptionsSlot({
         setOutcomes([]);
         setNotice(null);
         onNoticeChange?.(null);
-        // 复审轮 4：仅有 outcome 的重读按钮被移除时字段数/降级态可能不变 →
-        // 显式把焦点从即将卸载的按钮收回 Sheet（打开时收焦 effect 不会重跑）。
-        if (sheetRef.current !== null && sheetRef.current.contains(document.activeElement)) {
-          sheetRef.current.focus();
+        // 复审轮 5：仅在焦点仍停在「即将被移除的重读按钮」或已掉到 body 时
+        // 收回 Sheet；等待期间用户已 Tab 到「取消」等其它控件则不抢焦点。
+        const active = document.activeElement;
+        const sheet = sheetRef.current;
+        if (
+          sheet !== null &&
+          (active === document.body ||
+            (active instanceof HTMLElement && active.dataset.testid === "session-options-recheck"))
+        ) {
+          sheet.focus();
         }
       }
     } catch (error) {
@@ -1494,10 +1500,10 @@ export default function SessionOptionsSlot({
                 )}
               </p>
               {/* 单一重读入口：与「结果未知」态共用 handleRecheck（成功统一清
-                  outcomes + 提示，失败保锁）。复审轮 4：兼容包装仍可点击（历史用例
-                  与真实用户都可能命中它），但 handleRecheck 自带 rechecking/refreshing
-                  闸门——按钮 disabled 期间点按钮或包装都不得发起额外 GET。 */}
-              <span data-testid="session-options-mode-recheck" onClick={() => void handleRecheck()}>
+                  outcomes + 提示，失败保锁）。复审轮 5：handler 只挂在真实按钮上——
+                  外层 span 仅保留兼容 testid 标记，不带 onClick；按钮可用时点包装
+                  的空白区不得触发 GET。 */}
+              <span data-testid="session-options-mode-recheck">
                 <button
                   type="button"
                   data-testid="session-options-recheck"
@@ -1853,8 +1859,6 @@ export function TerminalSessionOptions({
     currentIdentityRevision,
     currentIdentityRevision
   );
-  const lastIdentityRevisionRef = useRef(identityRevision);
-
   const load = useCallback(
     async (keepOnError = false, frozen?: RecheckFrozen): Promise<boolean> => {
       const epochAtStart = currentPairingEpoch();
@@ -1956,22 +1960,32 @@ export function TerminalSessionOptions({
     [session.id, requestIdentity, pendingTargetKey, readIdentityKey]
   );
 
-  /** 复审轮 4：同 SID 换工具/实例/宿主时**主动失效并按新目标重读**，不依赖旧
-   *  响应抵达。旧目标的在途 GET 全部标记 stale（迟到回调只丢弃自身），当前目标
-   *  的读序与视图不受污染。Identity 晚到的补读仍由下方 revision effect 负责。 */
+  /** 复审轮 5：合并「身份切换主动失效」与「宿主/工具登记晚到补读」为同一条路径——
+   *  一次宿主身份变化只发一次新目标 GET。拆成两条时同一轮会各发一次，第二次立刻
+   *  推进同一目标的读序，第一次的有效结果会被第二次的失败/挂起吞掉。
+   *  - 目标身份（宿主|工具|pid）变化：旧目标在途门标记 stale（迟到回调只丢弃自身），
+   *    清视图，随后按新目标重读一次；
+   *  - 身份版本变化但目标键未变（工具登记晚到）：视图仍空时补读一次；
+   *  - 其余 revision 抖动（同身份、视图已建立）不重复拉取。 */
   const identityKeyRef = useRef(currentIdentityKey());
+  const lastIdentityRevisionRef = useRef(identityRevision);
   useEffect(() => {
     const nextKey = currentIdentityKey();
     const previousKey = identityKeyRef.current;
-    if (nextKey === previousKey) return;
-    identityKeyRef.current = nextKey;
-    for (const gate of readGates.current) {
-      if (gate.key !== nextKey) gate.stale = true;
+    if (nextKey !== previousKey) {
+      identityKeyRef.current = nextKey;
+      lastIdentityRevisionRef.current = identityRevision;
+      for (const gate of readGates.current) {
+        if (gate.key !== nextKey) gate.stale = true;
+      }
+      if (aliveRef.current && sessionRef.current === session.id) setView(null);
+      if (!disabled) void load(true);
+      return;
     }
-    if (aliveRef.current && sessionRef.current === session.id) setView(null);
-    if (disabled) return;
-    // 布局 effect 已同步冻结身份的会话侧字段；load 在发起时现取 host 并冻结。
-    void load();
+    if (lastIdentityRevisionRef.current === identityRevision) return;
+    lastIdentityRevisionRef.current = identityRevision;
+    if (disabled || view !== null) return;
+    void load(true);
     // 稳定函数引用不会随身份变化触发；必须显式列出身份字段及 host 版本。
   }, [
     session.agentType,
@@ -1981,16 +1995,8 @@ export function TerminalSessionOptions({
     disabled,
     load,
     identityRevision,
+    view,
   ]);
-
-  // 目标身份晚到（/host 或会话工具登记晚于组件挂载）：此前严格身份的 GET 会被
-  // 后端 fail-closed，视图为空；身份一落地补一次读取，不用裸 SID 重新开口子。
-  useEffect(() => {
-    if (lastIdentityRevisionRef.current === identityRevision) return;
-    lastIdentityRevisionRef.current = identityRevision;
-    if (disabled || view !== null) return;
-    void load(true);
-  }, [identityRevision, disabled, view, load]);
 
   /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。
    *  返回值 = 本轮 GET 是否真的落地（false：失败/过期响应）——重新核对据此决定
