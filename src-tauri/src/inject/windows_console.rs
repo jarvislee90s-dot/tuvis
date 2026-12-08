@@ -73,21 +73,11 @@ const DRAIN_POLL_GAP: Duration = Duration::from_millis(15);
 /// 提交未完成，盲目重试会重复正文——对齐 macOS tmux「文本已入 pane」先例。
 const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复——建议先人工确认终端";
 
-/// round 15：**投递事实结构化前缀**——确定零写 / 可能已写。
-/// 批量回执据此区分：零写 → `clear_pending`（可重试）；可能已写 →
-/// `possibly_delivered`（必须先核对终端，禁止盲目重发）。
-pub(crate) const ERR_ZERO_WRITE: &str = "INJECT_ZERO_WRITE:";
-pub(crate) const ERR_POSSIBLY_DELIVERED: &str = "INJECT_POSSIBLY_DELIVERED:";
-
-/// 按**已实写事件数**给任何写后错误分类：`sent == 0` = 确定零写（可重试），
-/// `sent > 0` = 可能已写（必须先核对终端）。所有 drain/采样/续写失败统一走这里。
-fn classify_write_error(sent: usize, message: String) -> String {
-    if sent == 0 {
-        format!("{ERR_ZERO_WRITE}{message}")
-    } else {
-        format!("{ERR_POSSIBLY_DELIVERED}{message}")
-    }
-}
+/// round 15/17：投递事实前缀与分类统一由 [`crate::inject::delivery_facts`] 提供
+/// （跨平台纯函数，含反例单测）。
+pub(crate) use crate::inject::delivery_facts::{
+    classify_direct_write_error, classify_write_error, ERR_POSSIBLY_DELIVERED, ERR_ZERO_WRITE,
+};
 /// 判冻状态回执（§8.1/§8.3；D8 裁决：不自动介入——判冻即终止本轮注入，引导
 /// 用户在电脑上点一下终端窗口手动恢复，点击即清除选择模式）
 const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输入（输入积压）。请在电脑上点一下该终端窗口后重试（点击即清除选择模式），或稍后重发";
@@ -478,21 +468,22 @@ fn paced_write_checked(
             Ok(written) => {
                 if written == 0 {
                     // 未写入任何事件 → 视为「仍为零写」，下轮循环会再复查。
+                    // round 17：采样失败按**累计** sent 分类（不抹掉先前已写）。
                     sleep(RETRY_GAP);
                     watch
                         .sample(handle)
-                        .map_err(|e| classify_write_error(0, e))?;
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     attempted.set(true);
                     sent += written as usize;
                 }
             }
             Err(e) if is_insufficient_buffer(&e) => {
-                // 缓冲满 = 确定零写 → 下轮循环再复查后重试。
+                // 缓冲满 = 本次零写；采样失败仍按**累计** sent 分类。
                 sleep(RETRY_GAP);
                 watch
                     .sample(handle)
-                    .map_err(|e| classify_write_error(0, e))?;
+                    .map_err(|e| classify_write_error(sent, e))?;
             }
             Err(e) => {
                 let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
@@ -501,7 +492,8 @@ fn paced_write_checked(
                 } else {
                     msg
                 };
-                return Err(classify_write_error(sent, msg));
+                // round 17：非 122 的直接错误无法证明本次未写入 → 保守 possibly delivered。
+                return Err(classify_direct_write_error(sent, false, msg));
             }
         }
     }
@@ -556,11 +548,12 @@ fn paced_write_tracked(
             }
             Ok(written) => {
                 if written == 0 {
-                    // Ok(0) 不应发生（防御）：按 122 同款 100ms 重试同块，睡后采样
+                    // Ok(0) 不应发生（防御）：按 122 同款 100ms 重试同块，睡后采样。
+                    // round 17：按累计 sent 分类（本次 Ok(0) 不抹掉先前已写）。
                     sleep(RETRY_GAP);
                     watch
                         .sample(handle)
-                        .map_err(|e| classify_write_error(0, e))?;
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     // M6R 纪律：实写 < 分片长，从偏移续写（续写不睡眠）
                     sent += written as usize;
@@ -573,14 +566,14 @@ fn paced_write_tracked(
                 sleep(RETRY_GAP);
                 watch
                     .sample(handle)
-                    .map_err(|e| classify_write_error(0, e))?;
+                    .map_err(|e| classify_write_error(sent, e))?;
             }
             Err(e) => {
                 let msg = format!(
                     "WriteConsoleInput 失败（0x{:08X}）",
                     e.code().0 as u32
                 );
-                return Err(classify_write_error(sent, msg));
+                return Err(classify_direct_write_error(sent, false, msg));
             }
         }
     }

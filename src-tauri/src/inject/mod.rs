@@ -50,6 +50,8 @@ pub mod routing;
 // 总窗 + 文本分块/提交延迟；模块文档含 D20 三条规则与 (c) 例外、以及每条自裁值
 // 指向的 `#[ignore]` 实测项。改时序常量前先读那里。
 pub mod timing;
+/// 底层投递事实分类（跨平台纯函数）。
+pub mod delivery_facts;
 #[cfg(windows)]
 pub mod windows_console;
 // macOS 只读屏读底座（批次 B3.1）：pid → tty → 宿主（tmux / iTerm2 /
