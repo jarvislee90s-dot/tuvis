@@ -1210,10 +1210,18 @@ impl Injector for RealInjector {
                         MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
                         MacTerminalHost::Tmux { .. } => unreachable!(),
                     };
+                    // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
+                    // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
+                    // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
                     crate::window::applescript::execute_key_applescript_with_deadline(
                         &focus_script,
                         deadline,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
+                        )
+                    })?;
                     if ScreenReadTarget::current(pid).as_ref() != Some(target) {
                         return Err(
                             "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
@@ -1928,7 +1936,7 @@ mod tests {
             );
             let target = ScreenReadTarget::current(12345).expect("绑定目标应可复核");
             match case.as_str() {
-                "foreground" | "consistent_gui" | "pane_mode" => {}
+                "foreground" | "consistent_gui" | "pane_mode" | "ready_fail" => {}
                 _ => std::fs::write(dir.join("dispatch"), "").unwrap(),
             }
             let result = RealInjector.locate_and_send_key_bound_deadline(
@@ -1942,6 +1950,9 @@ mod tests {
                 assert!(result.is_ok(), "一致目标应发键成功：{result:?}");
             } else {
                 assert!(result.is_err(), "漂移目标必须拒绝发键：{case}");
+            }
+            if let Err(error) = &result {
+                std::fs::write(dir.join("error"), error).unwrap();
             }
             return;
         }
@@ -1965,7 +1976,7 @@ printf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\n'
 "#;
         const PGREP: &str = r#"#!/bin/sh
 case "$TUVIS_BOUND_KEY_CASE" in
-  foreground|consistent_gui) [ "$2" = Terminal ];;
+  foreground|consistent_gui|ready_fail) [ "$2" = Terminal ];;
   *) [ "$2" = tmux ];;
 esac
 "#;
@@ -2004,6 +2015,10 @@ case "$2" in
   *'repeat 20 times'*)
     : > "$d/focus-ready"
     if [ "$TUVIS_BOUND_KEY_CASE" = foreground ]; then : > "$d/dispatch"; fi
+    if [ "$TUVIS_BOUND_KEY_CASE" = ready_fail ]; then
+      printf 'AppleScript error: ready failed\n' >&2
+      exit 1
+    fi
     printf 'found\n'; exit 0;;
   *) printf 'stub screen\n'; exit 0;;
 esac
@@ -2017,6 +2032,7 @@ esac
             "pane_id",
             "pane_tty",
             "pane_mode",
+            "ready_fail",
             "consistent",
             "consistent_gui",
         ] {
@@ -2084,6 +2100,22 @@ esac
                         .expect("必须记录 list-panes 复核");
                     let lp: u32 = lp.trim().parse().unwrap();
                     assert!(lp >= 3, "发键前必须有一次额外 list-panes 复核（{lp}）");
+                }
+                "ready_fail" => {
+                    // 就绪段不含发键动作：启动失败/超时必须归为确定零发送，
+                    // 否则上层（api.rs::key_definitely_unsent）会把审批动作标成
+                    // 「可能已送达」并留下未消费的菜单屏面。
+                    assert!(sent.is_empty(), "ready 失败不得投递按键：{sent}");
+                    assert!(
+                        calls.is_empty(),
+                        "ready 失败后 keystroke 脚本不得被调用：{calls}"
+                    );
+                    let error = std::fs::read_to_string(dir.path().join("error"))
+                        .expect("子进程必须记录错误文本");
+                    assert!(
+                        error.starts_with("INJECT_FOCUS_UNVERIFIED"),
+                        "ready 失败必须是确定零发键码：{error}"
+                    );
                 }
                 _ => {
                     assert!(sent.is_empty(), "{case} 不得投递按键：{sent}");
