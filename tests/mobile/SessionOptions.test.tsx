@@ -30,6 +30,7 @@ import SessionOptionsSlot, {
 import {
   ApiError,
   rememberConfirmedHostId,
+  rememberSessionTool,
   resetConfirmedHostIdForTests,
   type SessionModeView,
 } from "@/mobile/api";
@@ -3537,6 +3538,89 @@ describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离
     // 宿主晚到只应发一次新目标 GET；若实现重复发起，第二次挂起也不得吞掉 #2 结果。
     expect(gets).toBe(2);
     secondGet.resolve(new Response("gateway error", { status: 500 }));
+    resetConfirmedHostIdForTests();
+  });
+
+  it("新目标首读在途时登记另一会话工具：无关 identityRevision 不触发第二 GET、不吞首读", async () => {
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const firstNewTarget = deferred<Response>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+      if (url.includes("/session-mode")) {
+        gets += 1;
+        if (gets === 1)
+          return json({ ...codexView(), current: null, currentLabel: null, groups: [] });
+        if (gets === 2) return firstNewTarget.promise; // 新目标首读挂起
+        return new Response("unexpected second get", { status: 500 }); // 任何 #3 都是错误
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    await waitFor(() => expect(gets).toBe(1));
+
+    // 宿主晚到：发起新目标首读（view 仍为空，GET 挂起）。
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round6");
+    });
+    await waitFor(() => expect(gets).toBe(2));
+
+    // 无关会话的工具登记使全局 identityRevision 递增；不得对当前目标再发 GET。
+    await act(async () => {
+      rememberSessionTool({
+        hostId: "host-t13-round6",
+        sessionId: "some-other-session",
+        agentType: "claude",
+      });
+    });
+    await flush();
+    expect(gets).toBe(2);
+
+    // 释放首读后有效结果必须落地（未被第二次 GET 作废）。
+    await act(async () => {
+      firstNewTarget.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    expect(gets).toBe(2);
+    resetConfirmedHostIdForTests();
+  });
+
+  it("真正空视图同轮双读反例：首读 500 + 宿主晚到只能有一条新目标 GET", async () => {
+    resetConfirmedHostIdForTests();
+    let gets = 0;
+    const newTargetGet = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          if (gets === 1) return new Response("gateway error", { status: 500 });
+          return newTargetGet.promise; // 新目标 GET 挂起；任何第二次都挂起
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex" }} />);
+    await waitFor(() => expect(gets).toBe(1));
+
+    await act(async () => {
+      rememberConfirmedHostId("host-t13-round6-empty");
+    });
+    await waitFor(() => expect(gets).toBe(2));
+    await flush();
+    expect(gets).toBe(2); // 同一轮不得再发第三条
+
+    await act(async () => {
+      newTargetGet.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
     resetConfirmedHostIdForTests();
   });
 

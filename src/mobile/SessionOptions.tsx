@@ -1985,6 +1985,12 @@ export function TerminalSessionOptions({
     if (lastIdentityRevisionRef.current === identityRevision) return;
     lastIdentityRevisionRef.current = identityRevision;
     if (disabled || view !== null) return;
+    // 复审轮 6：目标键未变时，无关会话的登记也会递增全局 identityRevision。
+    // 当前目标已有有效 GET 在途（宿主晚到刚发起、view 仍空）时不得再发第二次——
+    // 那会推进同一目标的读序，让首读的有效结果被丢弃。已有的在途读本身就是补读。
+    if ([...readGates.current].some((gate) => gate.key === nextKey && !gate.stale)) {
+      return;
+    }
     void load(true);
     // 稳定函数引用不会随身份变化触发；必须显式列出身份字段及 host 版本。
   }, [
