@@ -176,7 +176,7 @@ export async function acquireSubmissionLock(
 ): Promise<(() => void) | null> {
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
   if (!locks || typeof locks.request !== "function") {
-    // API 缺失（普通 HTTP）：宿主 attempt 认领 + 持久按-attempt 记录兜底。
+    // **API 缺失**（普通 HTTP 非安全上下文）：唯一允许委托宿主原子认领的路径。
     return () => {};
   }
   let release: (() => void) | null = null;

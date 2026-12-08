@@ -573,6 +573,7 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
     // 旧锚再次 POST：零发键
     let keys_before = fake.recorded_keys().len();
     let post2 = app
+        .clone()
         .oneshot(req(
             "POST",
             "/m/api/v1/session-question/submit-batch",
@@ -588,6 +589,73 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
         keys_before,
         "终态后旧锚必须零发键"
     );
+
+    // ---- **T16 P1：新 pending toolCallId → 新 GET 签不同锚，旧锚 anchor_mismatch** ----
+    let payload2 = r#"{"questions":[{"header":"H","question":"Second question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#;
+    let payload2_val: serde_json::Value = serde_json::from_str(payload2).unwrap();
+    let call2 = serde_json::json!({
+        "type": "context.append_loop_event",
+        "event": {
+            "type": "tool.call", "toolCallId": "call_2",
+            "name": "AskUserQuestion", "args": payload2_val,
+        },
+        "time": 4,
+    })
+    .to_string();
+    let request2 = serde_json::json!({
+        "type": "interaction.request", "kind": "question",
+        "toolCallId": "call_2", "time": 5,
+    })
+    .to_string();
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wire)
+            .unwrap();
+        f.write_all(format!("{call2}\n{request2}\n").as_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("kimi", SID, 40),
+        Some("kimi:tool_call:call_2".into()),
+        "新 pending 必须被原生读取识别"
+    );
+    let get2 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/m/api/v1/session-question?session_id=kimi-real-flow",
+            Some("mam_device=mm"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let info2: serde_json::Value = serde_json::from_str(&body_string(get2).await).unwrap();
+    let new_anchor = info2["questionnaireAnchor"]
+        .as_str()
+        .expect("新卷必须签锚")
+        .to_string();
+    assert_ne!(new_anchor, anchor, "新 toolCallId 必须签出不同锚");
+    let keys_before_stale = fake.recorded_keys().len();
+    let texts_before_stale = fake.recorded().len();
+    let post_stale = app
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let stale: serde_json::Value = serde_json::from_str(&body_string(post_stale).await).unwrap();
+    assert_eq!(stale["status"], "rejected", "{stale}");
+    assert_eq!(
+        stale["reasonCode"], "anchor_mismatch",
+        "新卷待答时旧锚必须 anchor_mismatch：{stale}"
+    );
+    assert_eq!(fake.recorded_keys().len(), keys_before_stale, "旧锚零发键");
+    assert_eq!(fake.recorded().len(), texts_before_stale, "旧锚零文本");
 }
 
 /// **真实 2.x SQLite 回合终态**：pending 后出现带文本且 `finish=stop` 的 assistant

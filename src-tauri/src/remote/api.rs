@@ -7213,15 +7213,29 @@ pub(super) async fn session_question_submit_batch_in(
         );
         // 【T7 P1】worker 已结算：HTTP 超时分支此后只按实际写入事实判定。
         settle_ledger.mark_work_settled();
-        // 【P1】宿主 attempt 结算：只有**本次** attempt 能收敛自己的认领；
-        // 结算后同实例才允许下一次认领。submitted / 权威零写 = 明确终态；
-        // possibly（写入未知）也结算为终态但由客户端 hold 继续拦重放。
+        // 【P1】宿主 attempt 结算（三态）：只有**本次** attempt 能推进自己的认领。
+        // - submitted / 明确零写 → verified / definite_unsent（解除阻断）；
+        // - 其余（possibly / 超时 / 未分类）→ possibly（**继续阻断**所有新
+        //   attempt：跨设备、旧客户端、重启都不能靠刷新重放）。
+        use crate::database::dao::question_attempt::AttemptState;
+        let settle_state = match response.status {
+            BatchSubmitStatus::Submitted => AttemptState::Verified,
+            _ => match response.delivery_status {
+                Some(crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent) => {
+                    AttemptState::DefiniteUnsent
+                }
+                // PossiblyDelivered / Verified（写入全部完成但停止）→ 仍需人工核对，
+                // 不得当作可安全重试；Verified 且 status=Submitted 已在上分支。
+                _ => AttemptState::Possibly,
+            },
+        };
         let settle = worker.store.with(|conn| {
             crate::database::dao::question_attempt::settle_attempt(
                 conn,
                 &sid,
                 &anchor,
                 &attempt_id,
+                settle_state,
                 now_millis(),
             )
         });
@@ -7386,6 +7400,19 @@ pub async fn session_question(
     };
     let batch_supported =
         matches!(tool_id.as_str(), "claude" | "opencode" | "kimi") && anchor.is_some();
+    // 只读查询：当前问卷实例是否存在阻断性的投递认领（inflight/possibly）。
+    // 读失败 → 保守按 "unknown" 上报（前端同样锁定，不当作空闲）。
+    let submit_pending_state: Option<String> = match anchor.as_deref() {
+        None => None,
+        Some(anchor_str) => match st.store.with(|conn| {
+            crate::database::dao::question_attempt::blocking_attempt(conn, &sid, anchor_str)
+        }) {
+            Ok(Some(_)) => Some("pending".to_string()),
+            Ok(None) => None,
+            // 读错：如实申报不确定（前端按锁定处理）。
+            Err(_) => Some("unknown".to_string()),
+        },
+    };
     // T3：工具键序档（前端据此决定渲染可作答按钮还是只读卡）——
     // `answerable=false` 时前端渲染只读卡 + 引导终端作答（zcode/dsh 等未实测工具；
     // codex 已于 2026-09-21 实机补测升格为可作答）
@@ -7618,6 +7645,10 @@ pub async fn session_question(
             // 据此直接提示终端作答，不渲染必然被拒的输入框。缺省 false（旧后端
             // 前向兼容：不给出可能被拒的输入面）。与单题 `freeText` 旗标独立。
             "batchFreeTextSupported": batch_free_text_supported,
+            // **投递认领状态**（P1：跨设备/旧客户端/重启都能看到同一阻断）：
+            // - "inflight"/"possibly" → 前端保持锁定，只提示终端核对；
+            // - null = 空闲或已确证终态。**不是解锁凭据**：GET 只读，不结算。
+            "submissionPending": submit_pending_state,
             // **覆盖写入/清空能力位**（2026-10-05 深夜）：这两个按钮的键序语义须逐
             // 工具实机取证才可出手——opencode 已取证（enter 探针走位 + 退格清空闭环，
             // 本机自建会话活体验证）→ false（前端不渲染覆盖写入/清空按钮——「未取证
@@ -7903,6 +7934,8 @@ pub async fn session_question_answer(
         // 载荷 question 全集（保存后 sheet 落点校验的基准）
         let payload_questions: Vec<String> =
             hit.questions.iter().map(|q| q.question.clone()).collect();
+        // 锁内完整有序题面比对基准（题干/多选题形态/选项顺序）。
+        let locked_questions_for_check = hit.questions.clone();
         let pages = hit.questions.len() + 1; // 题目数 + Submit 页（opencode prev 用）
         let q = hit.questions.into_iter().nth(q_idx).unwrap_or_else(|| {
             // unreachable（上面已判界内），防御性占位——序列构造会因选项越界拒绝
@@ -7995,6 +8028,7 @@ pub async fn session_question_answer(
             expected_idx,
             q_idx,
             hit.instance,
+            locked_questions_for_check,
         ))
     })
     .await
@@ -8019,6 +8053,7 @@ pub async fn session_question_answer(
         expected_idx,
         q_idx,
         hit_instance,
+        locked_questions_for_check,
     ) = match lookup {
         Ok(v) => v,
         Err(code) => {
@@ -8087,9 +8122,8 @@ pub async fn session_question_answer(
     let rescan_state = probe_st2.clone();
     let lock_scan_needed = matches!(rescan_tool.as_str(), "claude" | "opencode" | "kimi");
     let expected_question_for_check = expected_question.clone();
-    let expected_payload = payload_questions_for_dispatch.clone();
-    let expected_question_options: Vec<String> =
-        q_for_plan.options.iter().map(|o| o.label.clone()).collect();
+    // 锁内比对的完整有序题面（初检扫描的题目结构克隆）。
+    let expected_questions = locked_questions_for_check.clone();
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&answer_sid)?;
         if lock_scan_needed {
@@ -8115,44 +8149,45 @@ pub async fn session_question_answer(
             // 非空且与锁内一致。缺实例/终态/读错 → 零键拒绝。
             let locked_instance = locked_hit.instance.as_deref().unwrap_or("").trim();
             let first_instance = hit_instance.as_deref().unwrap_or("").trim();
-            // 完整题面一致：题数 + 逐题题干文本 + **当前题选项标签集合**（同题改
-            // 选项/加删选项必须识别为换卷）。
-            let same_payload = locked_hit.questions.len() == expected_payload.len()
+            // 完整**有序**题面一致：题数 + 逐题题干 + 逐题 multi_select + 当前题
+            // 选项**按屏上顺序**的标签序列（同题改选项/改顺序/改勾选形态都必须
+            // 识别为换卷；排序后比较会漏掉顺序变更）。
+            let same_payload = locked_hit.questions.len() == expected_questions.len()
                 && locked_hit
                     .questions
                     .iter()
-                    .zip(expected_payload.iter())
-                    .all(|(q, expected_text)| q.question == *expected_text)
-                && {
-                    let mut got: Vec<&str> = locked_hit.questions[q_idx_for_dispatch]
-                        .options
-                        .iter()
-                        .map(|o| o.label.as_str())
-                        .collect();
-                    let mut want: Vec<&str> = expected_question_options
-                        .iter()
-                        .map(|label| label.as_str())
-                        .collect();
-                    got.sort_unstable();
-                    want.sort_unstable();
-                    got == want
-                };
-            // **opencode/kimi 消息尾路径**（wire 严格读取）：实例 id 必须非空且
-            // 前后一致，且 `native_ok`（严格原生读取正向核验当前仍待答）为真——
-            // 绝不允许 None == None 放行（终态/读错必须零键）。
-            // claude 走 question_wait_marks（通道 A），其原生证据不是 wire 事件：
-            // 两边都有 id 时要求一致，任一侧为空时退回题面同一性判据。
+                    .zip(expected_questions.iter())
+                    .all(|(got, want)| {
+                        got.question == want.question
+                            && got.multi_select == want.multi_select
+                            && got.options.len() == want.options.len()
+                            && got
+                                .options
+                                .iter()
+                                .zip(want.options.iter())
+                                .all(|(a, b)| a.label == b.label)
+                    });
+            // **所有迁移三家**都要求：实例 id 非空、前后一致、且当前话语义正向
+            // 证明仍待答——绝不 None == None 放行（终态/读错/纯文本结束必须零键）。
+            // - opencode/kimi（wire 消息尾）：`native_ok` = 严格原生读取正向核验；
+            // - claude（question_wait_marks）：除 mark 行外还要求**当前代际证明**
+            //   （generation_proof_matches 命中同一 tool/session/mark/instance）——
+            //   仅有陈旧 mark 行、终态后未清的场景不得放行。
             let strict_wire = matches!(rescan_tool.as_str(), "opencode" | "kimi");
-            let instance_ok = if strict_wire {
-                !locked_instance.is_empty()
-                    && !first_instance.is_empty()
-                    && locked_hit.native_ok
-                    && locked_instance == first_instance
+            let current_pending_proof = if strict_wire {
+                locked_hit.native_ok
             } else {
-                locked_instance.is_empty()
-                    || first_instance.is_empty()
-                    || locked_instance == first_instance
+                crate::monitor::hooks::generation_proof_matches(
+                    rescan_tool.as_str(),
+                    &rescan_sid,
+                    locked_hit.source,
+                    locked_instance,
+                )
             };
+            let instance_ok = !locked_instance.is_empty()
+                && !first_instance.is_empty()
+                && locked_instance == first_instance
+                && current_pending_proof;
             if !instance_ok || !same_payload || locked_hit.questions.len() != 1 {
                 return Some(QuestionDispatch::AnyRefused(
                     "question_mismatch".to_string(),
@@ -19264,5 +19299,95 @@ mod plan_feedback_tests {
             "队首旧态不算证据，新回执行出现即命中"
         );
         assert_eq!(last, fresh, "命中拍行集 = screen_tail 消费面");
+    }
+}
+
+/// POST /m/api/v1/session-question/submit-batch/resolve —— **投递认领的证据式恢复**
+/// （P1：崩溃遗留/部分写后的唯一安全解锁路径）。
+///
+/// 请求体（camelCase，全部可选但**必须给出明确证据**）：
+/// - `sessionId`、`questionnaireAnchor`：定位同一问卷实例；
+/// - `attemptId`：**原 attempt 标识**（必须匹配当前阻断记录）；
+/// - `submitted: true`：调用方已用**同实例终态**确认问卷已提交（重扫发现实例不再
+///   待答）→ 结算 `verified`；
+/// - `confirmedZeroWrite: true`：用户已在终端人工核对确认**零写** → 结算
+///   `definite_unsent`（允许重试）。
+///
+/// 两个证据都为 false → 400 `evidence_required`，**保持阻断**（客户端「应该没事」
+/// 的自证一律拒绝）。不提供 TTL/时间解锁；GET 也只读上报，不结算。
+pub async fn session_question_submit_batch_resolve(
+    State(st): State<Arc<RemoteState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let Some((_device_id, _device_name)) = device_identity(&st, &headers) else {
+        return forbidden_defense();
+    };
+    let sid = req
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let anchor = req
+        .get("questionnaireAnchor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let attempt_id = req
+        .get("attemptId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if sid.is_empty() || anchor.is_empty() || attempt_id.is_empty() {
+        return bad_request();
+    }
+    let submitted = req
+        .get("submitted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let confirmed_zero_write = req
+        .get("confirmedZeroWrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !submitted && !confirmed_zero_write {
+        // 无明确证据：保持阻断，不猜测。
+        return json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "status": "blocked",
+                "error": "evidence_required",
+                "detail": "QUESTION_ATTEMPT_EVIDENCE_REQUIRED: 必须提供同实例终态证据（submitted）或人工核对确认零写（confirmedZeroWrite）；不提供时间解锁",
+            }),
+        );
+    }
+    match st.store.with(|conn| {
+        crate::database::dao::question_attempt::resolve_attempt(
+            conn,
+            &sid,
+            &anchor,
+            &attempt_id,
+            submitted,
+            confirmed_zero_write,
+            now_millis(),
+        )
+    }) {
+        Ok(state) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "resolved",
+                "attemptState": match state {
+                    crate::database::dao::question_attempt::AttemptState::Verified => "verified",
+                    crate::database::dao::question_attempt::AttemptState::DefiniteUnsent => "definite_unsent",
+                    _ => "unknown",
+                },
+            }),
+        ),
+        Err(error) => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "status": "blocked", "error": error }),
+        ),
     }
 }

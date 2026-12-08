@@ -9051,9 +9051,11 @@ pub(crate) fn execute_batch_submit(
 /// **单次发送结果的账本结算**（结构化，不按原因字符串白名单猜）。
 ///
 /// - `Ok` → Written；
-/// - 结构化写前拒绝（`prewrite_rejected`／`INJECT_SCREEN_ABORT` 哨兵）→ 本次
-///   in-flight 回落（DefinitelyUnsent）；若此前已有写入，单调语义保持不降级；
-/// - 其余错误（已发起写入调用）→ PossiblyWritten。
+/// - 结构化写前拒绝（`prewrite_rejected`／`INJECT_SCREEN_ABORT` 哨兵／
+///   `INJECT_ZERO_WRITE`（首键 Ok(0)/122、写前 pre_write/截止拒绝）／发前全局
+///   拒绝 clear_pending·clear_gate_unavailable·deadline）→ 本次 in-flight 回落
+///   （DefinitelyUnsent）；若此前已有写入，单调语义保持不降级；
+/// - 其余错误（已发起写入调用且未知，含非 122 FFI 错误）→ PossiblyWritten。
 pub(crate) fn settle_send_fact(
     ledger: &BatchWriteLedger,
     prewrite_rejected: bool,
@@ -9062,9 +9064,26 @@ pub(crate) fn settle_send_fact(
     match error {
         None => ledger.mark_written(),
         Some(e) => {
-            // INJECT_SCREEN_ABORT 是 verify→pre_write 阶段唯一的专用 sentinel
-            // （锁内屏不可用/漂移/外层最终屏不符）——语义是「发送调用从未发生」。
-            let prewrite = prewrite_rejected || e.starts_with("INJECT_SCREEN_ABORT");
+            // **结构化写前事实**（均来自底层平台层的显式判据，不是文案启发式）：
+            // - `INJECT_SCREEN_ABORT`：verify→pre_write 阶段的专用 sentinel
+            //   （锁内屏不可用/漂移/外层最终屏不符）——发送调用从未发生；
+            // - `INJECT_ZERO_WRITE`：平台层明确零写（首键 Ok(0)/122 缓冲满、
+            //   写前 pre_write/截止拒绝）；
+            // - 发前全局拒绝（clear_pending / clear_gate_unavailable /
+            //   deadline_exceeded / draft_unsupported）同样发生在任何写入调用之前。
+            // 其余（PARTIAL_WRITE / POSSIBLY_DELIVERED / 非 122 未知 FFI）一律
+            // 保守 possibly，绝不按文案白名单降级。
+            let prewrite = prewrite_rejected
+                || e.starts_with("INJECT_SCREEN_ABORT")
+                || e.starts_with("INJECT_ZERO_WRITE")
+                || e.contains("INJECT_ZERO_WRITE")
+                || matches!(
+                    batch_send_reason(e),
+                    "clear_pending"
+                        | "clear_gate_unavailable"
+                        | "deadline_exceeded"
+                        | "draft_unsupported"
+                );
             if prewrite {
                 ledger.mark_definitely_unsent_from_inflight();
             } else {
@@ -12205,6 +12224,34 @@ mod tests {
         let ledger = BatchWriteLedger::default();
         ledger.mark_inflight();
         settle_send_fact(&ledger, false, Some(&"INJECT_PARTIAL_WRITE: x".to_string()));
+        assert_eq!(ledger.fact(), BatchWriteFact::PossiblyWritten);
+        // ④ Windows 首键明确零写（Ok(0)/122 + 超时）→ DefinitelyUnsent。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(&"INJECT_ZERO_WRITE:INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".to_string()),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::DefinitelyUnsent);
+        // ⑤ 先写过再遇零写前缀 → 不降级。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        ledger.mark_written();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(&"INJECT_ZERO_WRITE:INJECT_TIMEOUT".to_string()),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::Written);
+        // ⑥ 非 122 未知 FFI 错误（无前缀）→ Possibly。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(&"WriteConsoleInput 失败（0x00000005）".to_string()),
+        );
         assert_eq!(ledger.fact(), BatchWriteFact::PossiblyWritten);
         // ④ 成功 → Written。
         let ledger = BatchWriteLedger::default();

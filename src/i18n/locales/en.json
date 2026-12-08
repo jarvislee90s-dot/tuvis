@@ -2187,6 +2187,7 @@
     "injectPartialWrite": "Write outcome unknown — some keys may have been sent; stopped, please verify",
     "injectPossiblyDelivered": "The terminal may already contain partial input — verify it before resending",
     "injectDeadlineExpired": "Deadline reached before writing — no keys were sent; please retry",
+    "questionAttemptEvidenceRequired": "Delivery stays blocked until same-instance terminal evidence or a human-confirmed zero write is provided; no time-based auto-unlock",
     "questionAttemptClaimFail": "Failed to register the questionnaire delivery ownership; sending was blocked. Retry later.",
     "questionAttemptReadFail": "Could not read the questionnaire delivery state; sending was blocked conservatively.",
     "questionAttemptSettleFail": "Failed to settle the questionnaire delivery state; later requests will be blocked conservatively.",

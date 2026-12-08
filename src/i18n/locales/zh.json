@@ -2187,6 +2187,7 @@
     "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
     "injectPossiblyDelivered": "目标终端可能已写入部分按键但结果未确认——请先到终端核对，不要直接重发",
     "injectDeadlineExpired": "实际写入前截止已到，零写入未发任何键——请重试",
+    "questionAttemptEvidenceRequired": "必须提供同实例终态证据或人工核对确认零写，才会解除投递阻断；不提供时间自动解锁",
     "questionAttemptClaimFail": "登记问答投递所有权失败，已阻止发送；请稍后重试",
     "questionAttemptReadFail": "无法读取问答投递状态，已按保守策略阻止发送",
     "questionAttemptSettleFail": "问答投递状态结算失败，后续请求将保守阻止",

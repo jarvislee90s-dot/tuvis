@@ -407,6 +407,12 @@ function BatchQuestionCard({
       // 退化为「持久 attempt 认领 + 宿主会话 inflight」双闸：登记后回读校验
       // 所有权（后写者胜、先写者放弃零 POST），宿主 inflight 再保证单请求在途。
       releaseLock = await acquireSubmissionLock(sessionId, anchor);
+      if (!releaseLock) {
+        // **Web Locks 存在但忙/异常 → 零 POST**（不得当作「无 API」放行；
+        // 只有 API 缺失的 LAN 路径才返回 no-op）。
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
       // 持锁后再读一次（A 可能在本标签渲染后写入 hold 并释放锁）。
       if (isDeliveryHeld(sessionId, anchor)) {
         releaseLock?.();

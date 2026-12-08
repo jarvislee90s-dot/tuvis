@@ -1109,6 +1109,11 @@ fn api_router(state: Arc<RemoteState>) -> Router<Arc<RemoteState>> {
             "/session-question/submit-batch",
             post(api::session_question_submit_batch),
         )
+        // P1：投递认领的证据式恢复（崩溃遗留/部分写后的唯一安全解锁路径）
+        .route(
+            "/session-question/submit-batch/resolve",
+            post(api::session_question_submit_batch_resolve),
+        )
         .route(
             "/session-question/answer",
             post(api::session_question_answer),
@@ -12314,6 +12319,68 @@ mod tests {
         );
     }
 
+    /// **T16 P1**：锁内屏读丢失（None）必须零写——初检 #2 仍见原屏，第 3 次读
+    /// （持投递锁）返回 None。（「同选项不同操作」由
+    /// `kimi_29_changed_command_under_lock_sends_no_keys` 覆盖：同一组 Yes/No
+    /// 选项、仅命令文案变化。）
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approval_screen_lost_under_lock_sends_no_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fake = FakeInjector::ok();
+        let mut state = approve_state(fake.clone(), Some(APPROVE_HIT_MSG));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (probe_reads, probe_lost) = (reads.clone(), lost.clone());
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |_, _| {
+            let n = probe_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 3 {
+                probe_lost.store(true, Ordering::SeqCst);
+            }
+            if probe_lost.load(Ordering::SeqCst) {
+                return None;
+            }
+            Some(vec![
+                "Would you like to proceed?".into(),
+                "❯ 1. Yes".into(),
+                "  2. No".into(),
+                "Esc to cancel".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, "sess_a").await;
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(
+                    &serde_json::json!({
+                        "sessionId": "sess_a", "optionId": "dialog:1", "dialogToken": token
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 3 && lost.load(Ordering::SeqCst),
+            "锁内必须发生读屏丢失：{body}"
+        );
+        assert!(
+            (status == 409 && body.contains("\"held\""))
+                || (status == 200 && body.contains("\"failed\"")),
+            "屏读丢失须拒绝：{body}"
+        );
+        assert!(
+            fake.recorded().is_empty() && fake.recorded_keys().is_empty(),
+            "屏读丢失不得写入：{body}"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn kimi_29_unchanged_arrow_focus_never_confirms() {
@@ -15539,16 +15606,7 @@ mod tests {
             ],
             false,
         );
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_v",
-                1_000,
-                "等待回答",
-                Some(Q_SINGLE_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_v", Q_SINGLE_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .clone()
@@ -16309,16 +16367,7 @@ mod tests {
             }
         }
         let (state, fake, _script) = stage_rig(vec![stuck], true); // failing=true
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_ak",
-                1_000,
-                "等待回答",
-                Some(Q_MULTI_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_ak", Q_MULTI_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .oneshot(req(
@@ -16805,16 +16854,7 @@ mod tests {
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
-        state.store.with(|conn| {
-            crate::database::dao::question_wait::mark(
-                conn,
-                "claude",
-                "sess_y",
-                1_000,
-                "等待回答",
-                Some(Q_SINGLE_PAYLOAD),
-            )
-        });
+        mark_question(&state, "claude", "sess_y", Q_SINGLE_PAYLOAD);
         let app = router(state.clone());
         let r = app
             .clone()
@@ -18324,7 +18364,9 @@ mod tests {
         assert_eq!(v["available"], true, "未答 AUQ tool-call 在场 → 可用");
         assert_eq!(v["source"], "scan", "通道 B 识别口径");
         assert_eq!(v["questions"][0]["header"], "Next step");
-        // POST select：通道 B 会话照常出手
+        // POST select：claude 的**消息尾通道没有当前待答的正证据**（native 证据
+        // 只覆盖 wire 工具）→ 首键前零写拒绝（T12：不得仅凭题面相同放行，cancel
+        // 的 Esc 同样受此门约束）。claude 的可写路径是 marks 通道（通道 A）。
         let r = app
             .clone()
             .oneshot(req(
@@ -18335,12 +18377,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
-        assert!(body_string(r).await.contains("\"status\":\"key_sent\""));
-        assert_eq!(
-            fake.recorded_keys(),
-            vec![(44u32, "1".to_string())],
-            "通道 B select 出键：{:?}",
+        assert_eq!(r.status(), 409, "无当前待答正证据必须零写拒绝");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "拒绝时不得出键：{:?}",
             fake.recorded_keys()
         );
     }
