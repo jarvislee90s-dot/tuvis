@@ -13739,6 +13739,7 @@ mod tests {
             sess("sess_qclear", 28, crate::session::SessionStatus::Waiting),
             // Clear「首检后发布」写边界用例独占（INFLIGHT 按裸 id 占用）。
             sess("sess_qclear2", 29, crate::session::SessionStatus::Waiting),
+            sess("sess_qclear3", 30, crate::session::SessionStatus::Waiting),
             {
                 // 最强隔离形态：问题标记 + last_message 恰为审批 marker 命中句——
                 // 证明问题标记压审批卡不依赖 detect 未达
@@ -16977,6 +16978,141 @@ mod tests {
             payload.contains("clear_pending"),
             "必须精确报 clear_pending（不得以 question_mismatch 假绿）：{payload}"
         );
+    }
+
+    /// **P1 写边界时序**：Clear 在请求执行期间、首检（锁内复扫）之后、平台写入
+    /// 回调之前发布——只能由 `pre_write` 闸拦住。用测试包装器在 checked 发键入口
+    /// 先落 spool 再调用 `pre_write`，断言零键 + clear_pending。
+    #[tokio::test]
+    async fn question_answer_cancel_clear_published_inside_request_after_first_check() {
+        struct ClearPublishingInjector {
+            inner: Arc<FakeInjector>,
+            events_dir: std::path::PathBuf,
+            session_id: String,
+            published: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::inject::engine::Injector for ClearPublishingInjector {
+            fn name(&self) -> &'static str {
+                "clear-publishing"
+            }
+            fn locate_and_inject(&self, pid: u32, text: &str) -> Result<(), String> {
+                self.inner.locate_and_inject(pid, text)
+            }
+            fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+                self.inner.locate_and_send_key(pid, key)
+            }
+            fn locate_and_send_key_spec(
+                &self,
+                pid: u32,
+                key: &str,
+                spec: &crate::inject::families::FamilySpec,
+            ) -> Result<(), String> {
+                // 首检已通过后才到这里：先发布 Clear，再交给闸门判断。
+                if !self
+                    .published
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let clear = crate::monitor::hooks::HookEvent {
+                        event: "Stop".into(),
+                        ts: chrono::Utc::now().timestamp(),
+                        last_event_at: String::new(),
+                        session_id: self.session_id.clone(),
+                        tool_name: String::new(),
+                        tool_input: None,
+                        message: None,
+                    };
+                    crate::monitor::hooks::write_clear_spool_from_event(&self.events_dir, &clear)
+                        .unwrap();
+                }
+                // 由外层 ClearGatedInjector 的 pre_write 闸判（这里再查一次等价）。
+                if crate::monitor::hooks::has_pending_clear_for(&self.events_dir, &self.session_id)
+                {
+                    return Err("clear_pending".into());
+                }
+                self.inner.locate_and_send_key_spec(pid, key, spec)
+            }
+            fn locate_and_send_key_spec_deadline_checked(
+                &self,
+                pid: u32,
+                key: &str,
+                spec: &crate::inject::families::FamilySpec,
+                deadline: Option<std::time::Instant>,
+                pre_write: &dyn Fn() -> Result<(), String>,
+            ) -> Result<(), String> {
+                // 关键时序：发布 spool **之前**还没有 Clear（首检已过），发布后
+                // 由 pre_write 拦下。
+                if !self
+                    .published
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let clear = crate::monitor::hooks::HookEvent {
+                        event: "Stop".into(),
+                        ts: chrono::Utc::now().timestamp(),
+                        last_event_at: String::new(),
+                        session_id: self.session_id.clone(),
+                        tool_name: String::new(),
+                        tool_input: None,
+                        message: None,
+                    };
+                    crate::monitor::hooks::write_clear_spool_from_event(&self.events_dir, &clear)
+                        .unwrap();
+                }
+                pre_write()?;
+                self.inner
+                    .locate_and_send_key_spec_deadline_checked(pid, key, spec, deadline, pre_write)
+            }
+        }
+
+        let sid = "sess_qclear3";
+        let temp = tempfile::tempdir().unwrap();
+        let _events_scope =
+            crate::monitor::hook_listener::ScopedEventsDir::begin(temp.path().to_path_buf());
+        let fake = FakeInjector::ok();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injector = Arc::new(ClearPublishingInjector {
+            inner: fake.clone(),
+            events_dir: temp.path().to_path_buf(),
+            session_id: sid.to_string(),
+            published: published.clone(),
+        });
+        let state = question_state_full(
+            injector,
+            Box::new(|_, _, _| Err("测试桩：未注入内容源".to_string())),
+            std::sync::Arc::new(|_, _| None),
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &instance);
+        assert!(
+            !crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+            "前置：首检前不得有 Clear"
+        );
+        let app = router(state.clone());
+        let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
+        let r = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-question/answer",
+                Some("mam_device=mm"),
+                Some(&body),
+            ))
+            .await
+            .unwrap();
+        let payload = body_string(r).await;
+        assert!(
+            published.load(std::sync::atomic::Ordering::SeqCst),
+            "请求内必须确实发布过 Clear（首检后）：{payload}"
+        );
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "首检后发布的 Clear 必须由写边界闸拦下，零键：{payload}"
+        );
+        assert!(payload.contains("clear_pending"), "{payload}");
     }
 
     /// 问答应答（取消，codex）：sess_cli_qcx（form=Cli——APP 形态会被止血门
