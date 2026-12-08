@@ -1082,8 +1082,10 @@ export default function SessionOptionsSlot({
     if (sheet === null) return;
     const active = document.activeElement;
     // 只在焦点真的掉到 body（按钮被移除）时收回；关闭回焦到摘要后不要抢焦点。
+    // 复审轮 4：仅有 outcome 的重读按钮消失时 fields/degraded 都可能不变 → 用
+    // recheck 完成的状态变化作为额外依赖，确保 effect 重跑并收回焦点。
     if (active === document.body) sheet.focus();
-  }, [open, sheetOptions.length, modeDegraded]);
+  }, [open, sheetOptions.length, modeDegraded, rechecking, requiresRecheck, outcomes.length]);
 
   // 二次确认出现时把焦点移进确认块，键盘用户立即知道需要再次确认。
   useEffect(() => {
@@ -1211,8 +1213,13 @@ export default function SessionOptionsSlot({
     setPendingWiden(null);
   };
 
+  /** 复审轮 4：动作闸门用同步 ref——按钮本体与兼容包装同一次点击会冒泡触发
+   *  两次 handler，state 更新是异步的，只有 ref 能当场拒绝第二次 GET。 */
+  const recheckGuardRef = useRef(false);
   const handleRecheck = async () => {
     if (onRecheck === undefined) return;
+    if (rechecking || refreshing || recheckGuardRef.current) return;
+    recheckGuardRef.current = true;
     setRechecking(true);
     const requestSession = sessionId;
     try {
@@ -1224,6 +1231,11 @@ export default function SessionOptionsSlot({
         setOutcomes([]);
         setNotice(null);
         onNoticeChange?.(null);
+        // 复审轮 4：仅有 outcome 的重读按钮被移除时字段数/降级态可能不变 →
+        // 显式把焦点从即将卸载的按钮收回 Sheet（打开时收焦 effect 不会重跑）。
+        if (sheetRef.current !== null && sheetRef.current.contains(document.activeElement)) {
+          sheetRef.current.focus();
+        }
       }
     } catch (error) {
       if (sessionRef.current === requestSession) {
@@ -1237,6 +1249,7 @@ export default function SessionOptionsSlot({
       }
     } finally {
       if (sessionRef.current === requestSession) setRechecking(false);
+      recheckGuardRef.current = false;
     }
   };
 
@@ -1481,13 +1494,15 @@ export default function SessionOptionsSlot({
                 )}
               </p>
               {/* 单一重读入口：与「结果未知」态共用 handleRecheck（成功统一清
-                  outcomes + 提示，失败保锁）；外层 span 保留原 mode-recheck
-                  testid，按钮本体用通用 recheck testid，DOM 上仍只有一个钮。 */}
+                  outcomes + 提示，失败保锁）。复审轮 4：兼容包装仍可点击（历史用例
+                  与真实用户都可能命中它），但 handleRecheck 自带 rechecking/refreshing
+                  闸门——按钮 disabled 期间点按钮或包装都不得发起额外 GET。 */}
               <span data-testid="session-options-mode-recheck" onClick={() => void handleRecheck()}>
                 <button
                   type="button"
                   data-testid="session-options-recheck"
                   disabled={rechecking || refreshing}
+                  onClick={() => void handleRecheck()}
                   className="session-options-quiet"
                 >
                   {i18n.t(
@@ -1757,8 +1772,24 @@ export function TerminalSessionOptions({
   const [refreshing, setRefreshing] = useState(false);
   const aliveRef = useRef(true);
   const sessionRef = useRef(session.id);
-  /** 读取轮次：打开面板/重新核对可能并发触发 GET，最新一轮胜出（慢的旧响应不得覆盖）。 */
-  const readSeqRef = useRef(0);
+  /** 读取轮次**按目标身份分键**：同一目标的并发 GET 最新一轮胜出；不同目标各走
+   *  自己的序列，旧目标的迟到回调绝不能递增/作废新目标的读序。 */
+  const readSeqByTarget = useRef(new Map<string, number>());
+  /** 在途读门：每次 GET 独立持有一个门；身份切换只把「旧目标」的门标记作废，
+   *  迟到回调据此只丢弃自身，不触碰当前目标的视图或读序。 */
+  const readGates = useRef(new Set<{ key: string; seq: number; stale: boolean }>());
+  const readIdentityKey = useCallback(
+    (identity: SessionModeTargetIdentity): string =>
+      `${identity.expectedHostId}|${identity.agentType}|${identity.expectedPid ?? ""}`,
+    []
+  );
+  const currentIdentityKey = useCallback(
+    (): string =>
+      `${currentConfirmedHostId()}|${sessionMetaRef.current.agentType}|${
+        sessionMetaRef.current.pid ?? ""
+      }`,
+    []
+  );
   /** 刷新轮次：并发 onOpen 时只有最后一轮结束时才撤掉 refreshing。 */
   const refreshSeqRef = useRef(0);
   /** 最近一次非操作性状态（失败/未知/已提交待核对）：工具带卸载/降级后仍由父层
@@ -1784,6 +1815,8 @@ export function TerminalSessionOptions({
     pid: session.pid,
   });
 
+  /** 冻结身份的会话侧字段在 props 变化时同步；身份漂移的主动失效/重读由下方
+   *  identity-switch effect 处理（需在 load 定义注册后运行）。 */
   useLayoutEffect(() => {
     sessionRef.current = session.id;
     sessionMetaRef.current = {
@@ -1824,36 +1857,37 @@ export function TerminalSessionOptions({
 
   const load = useCallback(
     async (keepOnError = false, frozen?: RecheckFrozen): Promise<boolean> => {
-      const seq = ++readSeqRef.current;
       const epochAtStart = currentPairingEpoch();
       // **所有 GET（挂载/开窗/写后回读/手动核对）都在发起时冻结身份**。
       // 手动核对额外冻结目标键/字段/锁版本；其余 GET 只冻结身份用于响应验收。
       // 同 SID 换工具/PID/宿主后迟到的旧响应不得落到新实例视图，也不得解锁。
       const identityAtRequest = requestIdentity();
       const identity = frozen?.identity ?? identityAtRequest;
+      const key = readIdentityKey(identity);
+      const seq = (readSeqByTarget.current.get(key) ?? 0) + 1;
+      readSeqByTarget.current.set(key, seq);
+      const gate = { key, seq, stale: false };
+      readGates.current.add(gate);
       const targetKey = frozen?.targetKey ?? pendingTargetKey();
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
+      /** 本轮结果是否仍可落地：会话/配对代际/目标读序/身份/票均未漂移。
+       *  `gate.stale` 由身份切换主动置位——旧回调只丢弃自身，不碰当前视图/读序。 */
+      const current = () =>
+        aliveRef.current &&
+        sessionRef.current === session.id &&
+        isPairingEpochCurrent(epochAtStart) &&
+        !gate.stale &&
+        seq === (readSeqByTarget.current.get(key) ?? 0) &&
+        sessionMetaRef.current.agentType === identity.agentType &&
+        sessionMetaRef.current.pid === identity.expectedPid &&
+        currentConfirmedHostId() === identity.expectedHostId;
       try {
         const next = await fetchSessionMode(session.id, identity);
-        const identityStillCurrent =
-          sessionMetaRef.current.agentType === identity.agentType &&
-          sessionMetaRef.current.pid === identity.expectedPid &&
-          currentConfirmedHostId() === identity.expectedHostId;
-        if (!identityStillCurrent) {
-          // 身份漂移：作废旧视图与在途读票，绝不让旧实例的响应落进新实例。
-          readSeqRef.current += 1;
-          if (aliveRef.current && sessionRef.current === session.id) setView(null);
-          return false;
-        }
-        if (
-          aliveRef.current &&
-          sessionRef.current === session.id &&
-          isPairingEpochCurrent(epochAtStart) &&
-          seq === readSeqRef.current &&
-          shouldAcceptSessionOptionRead(ticket) &&
-          identityStillCurrent
-        ) {
+        // 复审轮 4：过期回调只丢弃自身结果——不递增读序、不清当前视图、
+        // 不作废新目标正在进行的读。身份变化时的主动失效由 identity-switch effect 完成。
+        if (!current()) return false;
+        if (shouldAcceptSessionOptionRead(ticket)) {
           setView(next);
           // F09 修复轮 4：GET 成功 ≠ 核对成功。HTTP 200 但重投影后字段 current
           // 仍为 null（模式未知/无机制/空结构）说明权威值没落地，返回 false，
@@ -1909,29 +1943,45 @@ export function TerminalSessionOptions({
             });
         }
       } catch {
-        if (
-          aliveRef.current &&
-          sessionRef.current === session.id &&
-          isPairingEpochCurrent(epochAtStart) &&
-          seq === readSeqRef.current
-        ) {
+        if (current()) {
           // 刷新失败保留上一次可用视图；只有首次加载失败才隐藏（避免面板被临时断网关掉）。
           if (!keepOnError) setView(null);
         }
       } finally {
-        if (
-          aliveRef.current &&
-          sessionRef.current === session.id &&
-          isPairingEpochCurrent(epochAtStart) &&
-          seq === readSeqRef.current
-        ) {
-          setReady(true);
-        }
+        readGates.current.delete(gate);
+        if (current()) setReady(true);
       }
       return applied;
     },
-    [session.id, requestIdentity, pendingTargetKey]
+    [session.id, requestIdentity, pendingTargetKey, readIdentityKey]
   );
+
+  /** 复审轮 4：同 SID 换工具/实例/宿主时**主动失效并按新目标重读**，不依赖旧
+   *  响应抵达。旧目标的在途 GET 全部标记 stale（迟到回调只丢弃自身），当前目标
+   *  的读序与视图不受污染。Identity 晚到的补读仍由下方 revision effect 负责。 */
+  const identityKeyRef = useRef(currentIdentityKey());
+  useEffect(() => {
+    const nextKey = currentIdentityKey();
+    const previousKey = identityKeyRef.current;
+    if (nextKey === previousKey) return;
+    identityKeyRef.current = nextKey;
+    for (const gate of readGates.current) {
+      if (gate.key !== nextKey) gate.stale = true;
+    }
+    if (aliveRef.current && sessionRef.current === session.id) setView(null);
+    if (disabled) return;
+    // 布局 effect 已同步冻结身份的会话侧字段；load 在发起时现取 host 并冻结。
+    void load();
+    // 稳定函数引用不会随身份变化触发；必须显式列出身份字段及 host 版本。
+  }, [
+    session.agentType,
+    session.pid,
+    session.id,
+    currentIdentityKey,
+    disabled,
+    load,
+    identityRevision,
+  ]);
 
   // 目标身份晚到（/host 或会话工具登记晚于组件挂载）：此前严格身份的 GET 会被
   // 后端 fail-closed，视图为空；身份一落地补一次读取，不用裸 SID 重新开口子。

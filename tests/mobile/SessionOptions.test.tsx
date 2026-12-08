@@ -3082,7 +3082,9 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     expect(document.activeElement).toBe(summary);
   });
 
-  it("从 MessageComposer 真实挂载链路：unsupported 缺证仍给重读，HTTP 失败保锁且零 POST", async () => {
+  it("从 MessageComposer 真实挂载链路：按钮可用才点击，禁用期点按钮/包装零额外 GET，deferred 500 后保锁", async () => {
+    let modeGets = 0;
+    const failedGet = deferred<Response>();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/m/api/v1/channel"))
@@ -3100,11 +3102,10 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
       if (url.includes("/session-question")) return json({ available: false, questions: [] });
       if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
       if (url.includes("/session-mode")) {
-        const gets = fetchMock.mock.calls.filter((c) =>
-          String(c[0]).includes("/session-mode")
-        ).length;
-        if (gets === 1 || gets === 2) return json(missingView());
-        return new Response("gateway error", { status: 500 });
+        modeGets += 1;
+        // 挂载首读 + 打开 Sheet 自动重读都缺证；显式重读（第 3 次）挂 deferred 500。
+        if (modeGets <= 2) return json(missingView());
+        return failedGet.promise;
       }
       if (url.includes("/session-send")) return json({ status: "delivered" });
       if (url.includes("/session-queue")) return json({ items: [] });
@@ -3133,18 +3134,26 @@ describe("TerminalSessionOptions：核对冻结身份与降级 Sheet 契约（T1
     const summary = await screen.findByTestId("session-options-summary");
     fireEvent.click(summary);
     const sheet = await screen.findByTestId("session-options-sheet");
-    const recheck = await within(sheet).findByTestId("session-options-mode-recheck");
-    fireEvent.click(recheck);
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.filter(
-          (c) => String(c[0]).includes("/session-mode") && !String(c[0]).includes("switch")
-        ).length
-      ).toBeGreaterThanOrEqual(3)
-    );
+    const button = (await within(sheet).findByTestId(
+      "session-options-recheck"
+    )) as HTMLButtonElement;
+    const wrapper = within(sheet).getByTestId("session-options-mode-recheck");
+    expect(button.disabled).toBe(false); // 点击前按钮确实可用
+    fireEvent.click(button);
+    await waitFor(() => expect(modeGets).toBe(3)); // 明确等到手动 GET 发出
+    expect(button.disabled).toBe(true);
+    // 禁用期间点按钮本体与外层包装都不得再发 GET（包装不再是 handler 宿主）。
+    fireEvent.click(button);
+    fireEvent.click(wrapper);
+    expect(modeGets).toBe(3);
+    await act(async () => {
+      failedGet.resolve(new Response("gateway error", { status: 500 }));
+    });
+    await waitFor(() => expect(button.disabled).toBe(false)); // 等失败处理完成
     expect(sessionOptionNeedsRecheck(SID_T13B, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(
       true
     );
+    expect(within(sheet).getByTestId("session-options-mode-degraded-hint")).toBeTruthy();
     expect(
       fetchMock.mock.calls.filter((c) => String(c[0]).includes("/session-mode/switch"))
     ).toHaveLength(0);
@@ -3293,6 +3302,196 @@ describe("TerminalSessionOptions：开窗 GET 身份冻结与 Sheet 键盘契约
     button.focus();
     fireEvent.click(button);
     await waitFor(() => expect(screen.queryByTestId("session-options-recheck")).toBeNull());
+    expect(sheet.contains(document.activeElement)).toBe(true);
+  });
+});
+
+// ==== T13 复审轮 4：切实例主动失效 / 过期回调只丢自身结果 / 焦点边界 ====
+describe("TerminalSessionOptions：身份切换主动失效与过期回调隔离（T13 复审轮 4）", () => {
+  const SID_T13D = "session_000000000000000000000000000000f";
+  const keyFor = (pid?: number) => sessionOptionTargetKey({ agentType: "codex", pid });
+  function missingView(): SessionModeView {
+    const base = codexView();
+    return {
+      ...base,
+      current: null,
+      currentLabel: null,
+      groups: base.groups?.map((g) => ({
+        ...g,
+        current: null,
+        currentLabel: null,
+        currentSource: "null" as const,
+      })),
+    };
+  }
+  /** 带 pid 的 GET URL（用于按目标区分 A/B 的读）。 */
+  function getPid(url: string): string | null {
+    return new URL(url, "http://localhost").searchParams.get("expected_pid");
+  }
+
+  it("A 开窗 GET 挂起切到 B：B 先返回时 A 的迟到响应不得清 B 的视图或作废 B 的读序", async () => {
+    const aGet = deferred<Response>();
+    let gets = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+      if (url.includes("/session-mode")) {
+        gets += 1;
+        // #1 挂载；#2 A 开窗；#3 切实例后 B 主动补读；A 迟到。
+        if (gets === 1) return json(missingView());
+        if (gets === 2) return aGet.promise;
+        return json(codexView({ modeCurrent: "default" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const oldKey = keyFor(111);
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13D,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        oldKey
+      )
+    );
+    const { rerender } = render(
+      <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 111 }} />
+    );
+    await screen.findByTestId("session-options-summary");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    await waitFor(() => expect(gets).toBe(2)); // A 开窗 GET 在途
+
+    // 切实例：身份变化必须主动失效旧视图并按新目标重读，不依赖 A 的迟到响应。
+    rerender(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 222 }} />);
+    await waitFor(() => expect(gets).toBe(3));
+    await waitFor(() => expect(getPid(String(fetchMock.mock.calls[2][0]))).toBe("222"));
+    // B 的新读先落地（摘要展示 B 的值）。
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+
+    // A 的旧响应迟到：只丢弃自身结果，不碰 B 的视图/读序，也不解锁 A 的旧锁。
+    await act(async () => {
+      aGet.resolve(json(missingView()));
+    });
+    await flush();
+    expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作");
+    expect(sessionOptionNeedsRecheck(SID_T13D, TERMINAL_MODE_OPERATION_CHANNEL, oldKey)).toBe(true);
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/session-mode/switch"))
+    ).toHaveLength(0);
+  });
+
+  it("A 开窗 GET 挂起切到 B：B 后返回时 A 先到的失败/成功都不得作废 B 的在途读", async () => {
+    const aGet = deferred<Response>();
+    const bGet = deferred<Response>();
+    let gets = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/session-mode/switch")) throw new Error("unexpected POST");
+      if (url.includes("/session-mode")) {
+        gets += 1;
+        if (gets === 1) return json(codexView({ modeCurrent: "plan" }));
+        if (gets === 2) return aGet.promise; // A 开窗，在途
+        if (gets === 3) return bGet.promise; // B 主动补读，在途
+        return json(codexView({ modeCurrent: "default" }));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(
+      <TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 111 }} />
+    );
+    await screen.findByTestId("session-options-summary");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    await waitFor(() => expect(gets).toBe(2));
+
+    await act(async () => {
+      rerender(<TerminalSessionOptions session={{ id: SID_T13D, agentType: "codex", pid: 222 }} />);
+    });
+    await waitFor(() => expect(gets).toBe(3));
+    // A 先返回（500 且身份已漂移）：只丢弃自身，不递增读序、不作废 B 的在途读。
+    await act(async () => {
+      aGet.resolve(new Response("gateway error", { status: 500 }));
+    });
+    await flush();
+    // B 后返回：必须在 A 已失败落地后仍能写入视图（旧回调没有作废 B 的读票）。
+    await act(async () => {
+      bGet.resolve(json(codexView({ modeCurrent: "default" })));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("session-options-summary").getAttribute("title")).toContain("操作")
+    );
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    expect(
+      within(await screen.findByTestId("session-options-sheet")).getByTestId(
+        "session-option-select-mode"
+      )
+    ).toBeTruthy();
+  });
+
+  it("仅有 outcome 的重读按钮消失后焦点仍在 Sheet 内", async () => {
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/session-mode")) {
+          gets += 1;
+          return json(gets <= 2 ? missingView() : codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${String(input)}`);
+      })
+    );
+    const targetKey = keyFor();
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13D,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        targetKey
+      )
+    );
+    // 用 outcome（结果未知）态触发重读：先 Apply 得到 unknown 结论，
+    // 重读成功后 degradedKind/字段数都不变，只有 outcome 重读按钮消失。
+    const recheck = vi.fn(async () => true);
+    render(
+      <SessionOptionsSlot
+        sessionId={SID_T13D}
+        options={[
+          option({
+            key: "mode",
+            current: "plan",
+            choices: [
+              { value: "plan", label: "计划" },
+              { value: "default", label: "操作" },
+            ],
+          }),
+        ]}
+        onApply={async () => [{ key: "mode", state: "unknown" }]}
+        onRecheck={recheck}
+      />
+    );
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.change(within(sheet).getByTestId("session-option-select-mode"), {
+      target: { value: "default" },
+    });
+    fireEvent.click(within(sheet).getByTestId("session-options-apply"));
+    await within(sheet).findByTestId("session-options-status");
+    const button = within(sheet).getByTestId("session-options-recheck") as HTMLButtonElement;
+    // 点击按钮前先确认它确实拿到了焦点（成功移除后焦点会从 body 掉出）。
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull());
     expect(sheet.contains(document.activeElement)).toBe(true);
   });
 });
