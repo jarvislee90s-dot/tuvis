@@ -1783,6 +1783,7 @@ pub(crate) fn verify_and_inject_text_draft_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<std::time::Instant>,
     verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = console_lock_deadline(outer_deadline)?;
     let chars = text.chars().count();
@@ -1795,6 +1796,9 @@ pub(crate) fn verify_and_inject_text_draft_spec_deadline(
         // 1) 同一临界区内重读当前可见窗并验证（零缓存屏）。
         let screen = read_window_lines(conout)?;
         verify(&screen)?;
+        // 【第十六轮 C2 / T9 合流】最终屏 verify → pre_write（会话 spool Clear +
+        // 有效截止）→ 首块写入，全部同一锁/附加内。
+        pre_write()?;
         // 2) 验过后才打开 CONIN$ 写正文；写前紧邻绝对截止检查。
         // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
         let conin = match unsafe { open_conin() } {

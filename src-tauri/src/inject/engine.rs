@@ -950,6 +950,7 @@ pub trait Injector: Send + Sync {
         _spec: &crate::inject::families::FamilySpec,
         _deadline: Option<std::time::Instant>,
         _verify: &dyn Fn(&[String]) -> Result<(), String>,
+        _pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         Err("INJECT_WINDOWS_ONLY_VERIFIED_TEXT".into())
     }
@@ -1352,10 +1353,40 @@ impl Injector for RealInjector {
                         deadline,
                     )
                 } else {
+                    // 【第十六轮 C2】非高影响键（up/down/right/space 等）也必须：
+                    // GUI 锁（已持）→ 聚焦就绪 → 原目标复核 → pre_write → 截止 →
+                    // **无等待**发键。不再直接发普通脚本。
+                    let focus_script = match host {
+                        MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                        MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                        MacTerminalHost::Tmux { .. } => unreachable!(),
+                    };
+                    crate::window::applescript::execute_key_applescript_with_deadline(
+                        &focus_script,
+                        deadline,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
+                        )
+                    })?;
+                    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                        return Err(
+                            "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
+                        );
+                    }
+                    if let Some(pw) = pre_write {
+                        pw()?;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(
+                            "INJECT_SEND_NOT_STARTED: 本次按键未发送（截止时间已到）".into()
+                        );
+                    }
                     let script = match host {
-                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
+                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
                         MacTerminalHost::TerminalApp { .. } => {
-                            terminal_send_key_script(suffix, key)
+                            terminal_send_key_final_script(suffix, key)
                         }
                         MacTerminalHost::Tmux { .. } => unreachable!(),
                     };
@@ -1634,9 +1665,10 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         crate::inject::windows_console::verify_and_inject_text_draft_spec_deadline(
-            pid, text, spec, deadline, verify,
+            pid, text, spec, deadline, verify, pre_write,
         )
     }
 }

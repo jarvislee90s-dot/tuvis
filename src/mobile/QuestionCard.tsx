@@ -413,10 +413,32 @@ function BatchQuestionCard({
       // （跨卸载/刷新保持）；确定未写则清除。
       // 【第十三轮 C2】只有「确定未写」或「已核验提交成功」才结算清除；
       // possibly_delivered / 未标注（含网络异常前中断）保持 POST 前的 hold。
+      // 【第十六轮 C3】可证明的写前拒绝（服务端在写动作前返回）→ 确定未写 →
+      // 释放 hold，避免误上永久锁。服务端以 deliveryStatus=definitely_unsent 或
+      // 以下 reason 表达写前拒绝。
+      const preWriteRejected =
+        response.status === "rejected" ||
+        [
+          "anchor_mismatch",
+          "invalid_answer",
+          "invalid_answers",
+          "unsupported_tool",
+          "clear_pending",
+          "terminal_input_required",
+          "delivery_busy",
+          "anchor_unverifiable",
+          "fresh_scan_unavailable",
+          "editor_unverified",
+          "screen_drift",
+          "question_mismatch",
+          "option_identity_unverified",
+          "text_present_unexpected",
+          "free_text_platform_unverified",
+          "opencode_free_text_unverified",
+        ].includes(response.reasonCode ?? "");
       if (
         response.deliveryStatus === "definitely_unsent" ||
-        // rejected = 写前参数/身份拒绝（服务端在写动作前返回），确定未写 → 结算。
-        response.status === "rejected" ||
+        preWriteRejected ||
         response.status === "submitted"
       ) {
         clearDeliveryHoldDefinitelyUnsent(sessionId, anchor);

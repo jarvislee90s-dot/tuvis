@@ -8294,23 +8294,28 @@ pub(crate) fn opencode_active_confirm_slice<'a>(screen: &'a [String]) -> Option<
     }) {
         return None;
     }
-    // 有边界块
-    let mut start = footer_idx;
-    for idx in (0..footer_idx).rev() {
-        let t = screen[idx].trim();
-        if t.is_empty() {
-            continue;
-        }
-        if t.starts_with('▣')
-            || t.starts_with('●')
-            || t.starts_with('⏺')
-            || t.starts_with('✻')
-            || t.starts_with('⠋')
-            || t.starts_with('⠼')
-        {
-            break;
-        }
-        start = idx;
+    // 【第十六轮 C1】边界：**最新明确标题（Review/Confirm）或 `Questions` 页锚**，
+    // 且不得跨过**上一页脚**。这样「旧 Confirm 仅第二题 + 新 Confirm 仅第一题、
+    // 中间无状态符」会各自成块：新块只有第一题 → 缺第二题摘要 → 拒绝（不合并）。
+    let title_or_anchor = |l: &str| {
+        let lower = l.to_lowercase();
+        lower.contains("review")
+            || lower.contains("confirm")
+            || l.trim().trim_start_matches(['┃', '│', '→', '❯']).trim() == "Questions"
+    };
+    let start_boundary = (0..footer_idx).rev().find(|&i| title_or_anchor(&screen[i]));
+    // 上一页脚：start_boundary 之后、footer 之前的最后一个页脚（若有）即真边界
+    let prev_footer = (start_boundary.unwrap_or(0)..footer_idx)
+        .rev()
+        .find(|&i| is_footer(&screen[i]));
+    let start = match (prev_footer, start_boundary) {
+        // 有更近的页脚 → 从其后一行开始（旧 Confirm 已结束）
+        (Some(pf), _) => pf + 1,
+        (None, Some(tb)) => tb,
+        (None, None) => return None, // 无明确标题/锚 → 不是 Confirm
+    };
+    if start > footer_idx {
+        return None;
     }
     Some(&screen[start..=footer_idx])
 }
@@ -8737,6 +8742,20 @@ pub(crate) fn execute_batch_submit(
                     return Err("terminal_input_required".into());
                 }
                 let text = crate::inject::normalize::normalize_newlines(text);
+                // 【第十六轮 C2 / T9 合流】文本：最终屏 verify → pre_write（spool Clear
+                // + 有效截止）→ 首块写入，全在同一锁/附加内（由原语保证顺序）。
+                let pre_write_text = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
                 return dispatch_verified_send(
                     &gate,
                     key,
@@ -8752,6 +8771,7 @@ pub(crate) fn execute_batch_submit(
                             &spec,
                             Some(deadline),
                             verify,
+                            &pre_write_text,
                         )
                     },
                 );
@@ -12074,6 +12094,36 @@ mod tests {
             gate.reject.as_ref().map(|r| r.1.clone()),
             Some(editor_closed),
             "拒绝帧 = 触发拒绝的最终屏"
+        );
+    }
+
+    /// 【第十六轮 C1】旧 Confirm 仅第二题 + 新 Confirm 仅第一题、两页脚间**无状态符**
+    /// → 新块缺第二题摘要 → 零写（不得跨页脚合并成「完整」）。
+    #[test]
+    fn opencode_confirm_adjacent_partial_blocks_no_state_marker_rejected() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Q one?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]},{"question":"Q two?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let screen = lines(&[
+            "  Review",
+            "  Q two?: bravo",
+            "  ⇆ tab  enter submit  esc dismiss",
+            "  Review",
+            "  Q one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":null,"selectedIndices":[1],"freeText":null}
+        ]))
+        .unwrap();
+        assert!(
+            !batch_review_matches_answers("opencode", &screen, &questions, &answers),
+            "不得跨页脚把旧第二题与新第一题拼成完整"
+        );
+        assert!(
+            !opencode_active_confirm_slice(&screen)
+                .map(|b| b.iter().any(|l| l.contains("Q two?")))
+                .unwrap_or(false),
+            "末端切片不得包含旧块的 Q two?"
         );
     }
 

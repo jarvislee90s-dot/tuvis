@@ -2693,7 +2693,7 @@
       "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal.",
       "batchPossiblyDelivered": "⚠ Possibly delivered (delivery unconfirmed): do NOT resend the same draft immediately.",
       "batchDefinitelyUnsent": "Definitely not written to the terminal; safe to retry.",
-      "batchReConfirmTerminal": "Check the actual input/selections in the terminal, then reopen or refresh this card before retrying (replaying the same draft is blocked here).",
+      "batchReConfirmTerminal": "Possibly delivered (unconfirmed): verify in the terminal and finish/clear this questionnaire there; replaying the same draft is blocked in this card. Note: merely refreshing/reopening the card will NOT unlock it automatically.",
       "batchHoldRegisterFailed": "Could not safely record the anti-duplication state (local storage unavailable); sending was blocked. Please refresh and retry."
     },
     "pair": {
