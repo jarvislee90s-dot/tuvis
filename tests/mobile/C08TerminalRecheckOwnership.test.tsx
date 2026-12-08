@@ -608,8 +608,15 @@ describe("C08 终端 Sheet 核对所有权", () => {
         ])
       );
       render(<ModeBar session={session} />);
-      const modeBar = await screen.findByTestId("mode-bar");
-      const recheck = within(modeBar).getByTestId("session-options-recheck");
+      // 首读落地会把「待核对骨架」分支替换成「完整视图」分支——两棵 JSX 树不同，
+      // 核对按钮节点随之被 React 替换；骨架期缓存的按钮引用在分支切换后是**游离
+      // 节点**，点击不会冒泡到 React 根、静默丢失（四文件并发时实测偶发：第二次
+      // 核对点击丢失，锁一直 true，单条重跑因时序不同而通过）。先等首读提交完整
+      // 视图（二维组结构），再取当前挂载的活按钮。
+      await waitFor(() =>
+        expect(screen.getByTestId("mode-bar").getAttribute("data-structure")).toBe("twoAxis")
+      );
+      const recheck = within(screen.getByTestId("mode-bar")).getByTestId("session-options-recheck");
       fireEvent.click(recheck);
       await waitFor(() => expect(gets).toBe(2));
       await waitFor(() => expect(recheck).toBeEnabled());
@@ -617,6 +624,9 @@ describe("C08 终端 Sheet 核对所有权", () => {
       fireEvent.click(screen.getByTestId("mode-switch-permission-readOnly"));
       await act(async () => {});
       expect(posts).toBe(0);
+      // 重试点击必须点在**当前挂载**的按钮上；若中途分支换过节点，这里立即暴露，
+      // 而不是像点击游离节点那样静默丢事件。
+      expect(screen.getByTestId("session-options-recheck")).toBe(recheck);
       fireEvent.click(recheck);
       await waitFor(() =>
         expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
