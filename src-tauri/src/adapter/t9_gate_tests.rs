@@ -88,7 +88,8 @@ fn restart_with_only_old_db_row_has_no_generation_proof_until_fresh_commit() {
     assert!(outcome
         .applied_marks
         .contains(&("claude".into(), sid.to_string())));
-    crate::monitor::hooks::record_generation_proof(sid); // 生产扫描路径在成功提交后调用
+    let inst = crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid).map(|(i, _)| i).unwrap_or_default();
+    crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &inst);
     assert!(has_generation_proof(sid), "新鲜事件提交后才可写");
     assert!(clear_gate_read(sid).unwrap().writable());
 }
@@ -107,7 +108,7 @@ fn clear_observation_registers_block_before_transaction_and_survives_write_failu
     }];
     // 会话此前已证明当前代际可写（发键线程已经拿到可写锚）；这正是竞态起点——
     // 若 Clear 观察不立即翻成 blocked，发键线程仍可用旧锚穿过。
-    crate::monitor::hooks::record_generation_proof(sid);
+    crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", "proof-instance");
     assert!(clear_gate_read(sid).unwrap().writable());
 
     // 生产扫描顺序：observe_native_clears → persist（即便写盘失败也阻写）
@@ -136,7 +137,9 @@ fn clear_observation_registers_block_before_transaction_and_survives_write_failu
     // 事务成功后按真实提交水位解除 block
     let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs);
     assert!(outcome.ok);
-    converge_committed_clears(&outcome, &inputs);
+    for (s, w) in &outcome.committed_watermarks {
+        converge_committed_clears(s, *w);
+    }
     assert!(
         crate::database::dao::question_wait::clear_watermark_ts_of(&conn, sid)
             .unwrap()
@@ -174,7 +177,9 @@ fn immutable_pending_event_survives_first_spool_write_failure_and_is_released_by
     retry_pending_spool_writes(temp.path());
     let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs);
     assert!(outcome.ok);
-    converge_committed_clears(&outcome, &inputs);
+    for (s, w) in &outcome.committed_watermarks {
+        converge_committed_clears(s, *w);
+    }
     assert!(crate::monitor::hooks::pending_clear_events(sid).is_empty());
     assert!(!has_pending_clear_for(temp.path(), sid));
 }
@@ -316,7 +321,7 @@ fn unorderable_marker_read_failure_is_not_treated_as_absent() {
 fn clear_gate_read_guard_blocks_concurrent_block_registration_until_released() {
     let sid = "t9-r4-lock-boundary";
     fresh_env();
-    crate::monitor::hooks::record_generation_proof(sid);
+    crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", "proof-instance");
     let guard = clear_gate_read(sid).unwrap();
     assert!(guard.writable());
 
@@ -336,4 +341,241 @@ fn clear_gate_read_guard_blocks_concurrent_block_registration_until_released() {
         !clear_gate_read(sid).unwrap().writable(),
         "读守卫释放后阻写生效"
     );
+}
+
+// ==================== T9 round 5 复审六项真实生产路径回归 ====================
+
+fn fresh_mark<'a>(sid: &'a str, ts: i64, payload: &'a str) -> QuestionMarkInput<'a> {
+    QuestionMarkInput {
+        tool: "claude",
+        sid,
+        ts,
+        payload: Some(payload),
+        pending_clear: false,
+    }
+}
+
+/// **真实重启前有效旧锚**：旧行在库 + 旧锚有效，但重启后没有任何本进程证明 →
+/// GET/POST 的 proof 查询必须为 false；本进程用新 ts 建立实例后才可匹配。
+#[test]
+fn valid_pre_restart_anchor_has_no_bound_proof_after_restart() {
+    let _temp = fresh_env();
+    let sid = "t9-r5-pre-restart-anchor";
+    let conn = mem_db();
+    let payload = r#"{"questions":[{"header":"H","question":"same","options":[{"label":"A"}]}]}"#;
+    crate::database::dao::question_wait::mark_with_ts(
+        &conn, "claude", sid, 1_000, "等待回答", Some(payload), false,
+    );
+    let old_instance = crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
+        .unwrap().0;
+    // 旧锚（用生产同一 hash 入口构造）
+    let questions = crate::inject::question::parse_questions(payload).unwrap();
+    let old_anchor = crate::remote::api::questionnaire_anchor_for_test(&questions, "claude", sid, &old_instance);
+    assert!(!old_anchor.is_empty(), "重启前旧锚必须有效");
+
+    reset_pending_clear_blocks_for_test();
+    assert!(
+        !crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", &old_instance),
+        "重启后旧行不构成绑定证明"
+    );
+
+    // 本进程新鲜 Clear + Mark 真正轮换实例 → 才有匹配证明；旧锚不再匹配。
+    let clear = hook_event_with_sid("Stop", sid, 1_500);
+    let outcome = apply_question_event_batch(
+        &conn, _temp.path(), &[fresh_mark(sid, 2_000, payload)],
+        &[QuestionClearInput { event: clear }],
+    );
+    assert!(outcome.ok);
+    assert_eq!(outcome.new_generation_marks.len(), 1);
+    // 生产扫描顺序：先按提交水位解除 Clear block（Released），再写绑定证明。
+    for (s, w) in &outcome.committed_watermarks {
+        converge_committed_clears(s, *w);
+    }
+    let new_instance = &outcome.new_generation_marks[0].2;
+    assert_ne!(new_instance, &old_instance);
+    crate::monitor::hooks::record_generation_proof_bound(
+        crate::monitor::hooks::GenerationProof {
+            tool: "claude".into(), session_id: sid.into(),
+            source: "mark".into(), instance_id: new_instance.clone(),
+        },
+    );
+    assert!(crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", new_instance));
+    assert!(!crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", &old_instance));
+}
+
+/// **旧 hook 幂等重放**：同 ts 的旧 Mark 在 TTL 内重放，DAO 幂等空操作不得产生新证明。
+#[test]
+fn old_hook_replay_is_idempotent_and_never_becomes_new_generation_proof() {
+    let temp = fresh_env();
+    let sid = "t9-r5-old-hook-replay";
+    let conn = mem_db();
+    let payload = r#"{"questions":[{"question":"replay"}]}"#;
+    crate::database::dao::question_wait::mark_with_ts(
+        &conn, "claude", sid, 1_000, "等待回答", Some(payload), false,
+    );
+    let old_instance = crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
+        .unwrap().0;
+    reset_pending_clear_blocks_for_test();
+
+    // 同 ts 旧事件重放（30s TTL 内主文件仍在）
+    let replay = apply_question_event_batch(&conn, temp.path(), &[fresh_mark(sid, 1_000, payload)], &[]);
+    assert!(replay.ok);
+    assert!(replay.new_generation_marks.is_empty(), "幂等重放不得产生新代际");
+    assert!(!crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", &old_instance));
+    assert_eq!(
+        crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid).unwrap().0,
+        old_instance,
+        "实例不得被重放换掉"
+    );
+}
+
+/// **历史 Kimi/OpenCode 终态**：严格原生读源拿不到「当前待答实例」时，通道 B 不登记
+/// 绑定证明（只读），且任何读路径都不能覆盖已登记的 Blocked。
+#[test]
+fn historical_channel_b_terminal_state_never_grants_proof_and_reads_cannot_unblock() {
+    let _temp = fresh_env();
+    for tool in ["kimi", "opencode"] {
+        let sid = format!("t9-r5-chb-{tool}");
+        // 严格原生读源在非真实数据目录必失败 → 无生命周期证据
+        assert!(
+            crate::remote::content::native_pending_question_evidence(tool, &sid, 40).is_none(),
+            "{tool} 历史终态不得给出原生待答实例"
+        );
+        // 读路径（GET 使用的 proof 查询）不能把 Blocked 翻成可写
+        crate::monitor::hooks::mark_pending_clear_block(&sid);
+        assert!(!crate::monitor::hooks::generation_proof_matches(tool, &sid, "scan", "any-instance"));
+        crate::monitor::hooks::record_generation_proof_bound(
+            crate::monitor::hooks::GenerationProof {
+                tool: tool.into(), session_id: sid.clone(),
+                source: "scan".into(), instance_id: "any-instance".into(),
+            },
+        );
+        assert!(!crate::monitor::hooks::generation_proof_matches(tool, &sid, "scan", "any-instance"),
+            "Blocked 不得被任何读路径覆盖");
+    }
+}
+
+/// **生产 DB 锁与最终发键并发**：扫描持 DB 守卫时不等待会话锁；发键持会话读守卫
+/// 再取 DB 锁可在 200ms 内返回，不形成死锁闭环。
+#[test]
+fn db_guard_and_final_key_session_lock_are_deadlock_free() {
+    let temp = fresh_env();
+    let sid = "t9-r5-lock-order";
+    let conn = mem_db();
+    crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", "instance-lock-order");
+
+    // 发键侧：先取会话读守卫，再进 DB 临界区（唯一顺序）
+    let gate_lock = crate::monitor::hooks::gate_lock_for_test(sid);
+    let guard = crate::monitor::hooks::gate_read_for_test(gate_lock).expect("闸门必须可读");
+    assert!(guard.writable());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder_sid = sid.to_string();
+    let holder = std::thread::spawn(move || {
+        let _db = crate::database::connection::DB.lock().unwrap_or_else(|e| e.into_inner());
+        // 扫描线程在 DB 守卫内**不**取会话写锁：只写数据库
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c);
+        let _ = crate::database::dao::question_wait::instance_payload_of(&c, "claude", &holder_sid);
+        tx.send(()).unwrap();
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(), "不得死锁");
+    holder.join().unwrap();
+    drop(guard);
+    // 超时零发键：写锁被持有时 clear_gate_read 必须在 200ms 内返回 None
+    let writer = {
+        let sid = sid.to_string();
+        std::thread::spawn(move || {
+            let _g = crate::monitor::hooks::mark_pending_clear_block_held(&sid);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(
+        crate::monitor::hooks::gate_read_for_test(gate_lock).is_none(),
+        "闸门等待超时必须零发键"
+    );
+    writer.join().unwrap();
+}
+
+/// **连续两轮同秒冲突**：C10/M10 后 C20/M20 不得清新冲突或误删 spool；
+/// 版本绑定解除只针对被提交的旧版本。
+#[test]
+fn two_consecutive_same_second_conflicts_keep_evidence_version_bound() {
+    let temp = fresh_env();
+    let sid = "t9-r5-two-conflicts";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    // 第 1 轮：C10/M10 冲突
+    write_spool(temp.path(), sid, "Stop", now);
+    let r1 = apply_question_event_batch(
+        &conn, temp.path(), &[fresh_mark(sid, now, "{}")], &[],
+    );
+    assert!(r1.ok);
+    assert_eq!(unorderable_ts_result(temp.path(), sid).unwrap(), Some(now));
+
+    // 第 2 轮：C20/M20 —— 新冲突覆盖版本，旧 spool 不得被删
+    write_spool(temp.path(), sid, "Stop", now + 10);
+    let r2 = apply_question_event_batch(
+        &conn, temp.path(), &[fresh_mark(sid, now + 10, "{}")], &[],
+    );
+    assert!(r2.ok);
+    assert_eq!(unorderable_ts_result(temp.path(), sid).unwrap(), Some(now + 10),
+        "新冲突标记必须留存（旧候选不得误删）");
+    assert!(has_pending_clear_for(temp.path(), sid), "冲突跨轮持续阻写");
+    let spools = crate::monitor::hooks::read_clear_spool_groups(temp.path());
+    assert!(spools.iter().any(|g| g.session_id == sid), "spool 必须留存");
+}
+
+/// **spool-only 恢复**：本轮只有 spool Clear（无原生 inputs），提交成功后按水位解除
+/// 对应会话闸门，不靠原生事件再传入。
+#[test]
+fn spool_only_commit_releases_gate_without_native_replay() {
+    let temp = fresh_env();
+    let sid = "t9-r5-spool-only";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    crate::monitor::hooks::mark_pending_clear_block(sid);
+    let event = hook_event_with_sid("Stop", sid, now);
+    crate::monitor::hooks::register_pending_clear_event(&event);
+    write_spool(temp.path(), sid, "Stop", now);
+
+    // 仅传 spool，不传 native inputs
+    let batch = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+    assert!(batch.ok);
+    assert!(batch.committed_watermarks.get(sid).is_some_and(|&w| w >= now));
+    for (s, w) in &batch.committed_watermarks {
+        converge_committed_clears(s, *w);
+    }
+    assert!(crate::monitor::hooks::pending_clear_events(sid).is_empty());
+    assert!(
+        !crate::monitor::hooks::has_pending_clear_block(sid),
+        "spool-only 成功提交后必须解除闸门"
+    );
+}
+
+/// **多条 Clear 去重型**：同会话两条未提交 Clear 都登记；只有较旧水位提交时，
+/// 较新 Clear 仍在注册表并持续阻写（不得因旧证据被消费而放行）。
+#[test]
+fn all_uncleared_clear_events_are_kept_until_their_own_watermark_commits() {
+    let _temp = fresh_env();
+    let sid = "t9-r5-two-clears";
+    let now = chrono::Utc::now().timestamp();
+    let older = hook_event_with_sid("Stop", sid, now);
+    let newer = hook_event_with_sid("Stop", sid, now + 10);
+    let inputs = vec![
+        QuestionClearInput { event: older.clone() },
+        QuestionClearInput { event: newer.clone() },
+    ];
+    observe_native_clears(&inputs);
+    assert_eq!(
+        crate::monitor::hooks::pending_clear_events(sid).len(),
+        2,
+        "同会话两条不同 ts 的 Clear 必须都保留"
+    );
+    converge_committed_clears(sid, now);
+    assert_eq!(crate::monitor::hooks::pending_clear_events(sid).len(), 1);
+    assert!(crate::monitor::hooks::has_pending_clear_block(sid));
+    converge_committed_clears(sid, now + 10);
+    assert!(crate::monitor::hooks::pending_clear_events(sid).is_empty());
+    assert!(!crate::monitor::hooks::has_pending_clear_block(sid));
 }

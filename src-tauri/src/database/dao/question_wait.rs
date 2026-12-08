@@ -100,6 +100,71 @@ pub fn apply_events_in_transaction(
     Ok(applied)
 }
 
+/// 与 [`apply_events_in_transaction`] 同事务的 Mark 专用入口，但返回**代际新鲜度**：
+///
+/// - `None`：被水位抑制、幂等重放（同 ts 旧事件）、或写库失败 → 不得产生代际证明；
+/// - `Some(instance_id)`：本事务**真正建立或轮换**了实例（新行 / force_new_instance）。
+///
+/// round 5 Critical 1：Claude 的旧 hook 文件在 30s TTL 内被重启后重放时，DAO 走
+/// 「同 ts 幂等空操作」，`Some` 不会返回，因此不会把旧行变成新的可写代际。
+#[derive(Debug, Clone)]
+pub struct MarkApplied {
+    /// 本事件是否真正写入/刷新了标记行（被 Clear 水位抑制时为 false）。
+    pub applied: bool,
+    /// 仅当本事务建立/轮换新代际时非空；幂等重放恒 None。
+    pub fresh_instance: Option<String>,
+}
+
+pub fn apply_mark_in_transaction(
+    tx: &Transaction<'_>,
+    tool_id: &str,
+    session_id: &str,
+    ts: i64,
+    summary: &str,
+    payload: Option<&str>,
+    force_new_instance: bool,
+) -> rusqlite::Result<MarkApplied> {
+    let noop = || MarkApplied {
+        applied: false,
+        fresh_instance: None,
+    };
+    if clear_watermark_ts_of(tx, session_id)?.is_some_and(|watermark| ts <= watermark) {
+        return Ok(noop());
+    }
+    let existing = mark_ts_of(tx, tool_id, session_id)?;
+    // 同事件重放：既有行 ts 相同 → 幂等空操作，**不是**新代际证据。
+    if existing == Some(ts) && !force_new_instance {
+        return Ok(noop());
+    }
+    let new_instance = force_new_instance || existing.is_none();
+    let existing_instance = if new_instance {
+        None
+    } else {
+        tx.query_row(
+            "SELECT instance_id FROM question_wait_marks WHERE tool_id=?1 AND session_id=?2",
+            params![tool_id, session_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+    };
+    mark_with_ts_checked(tx, tool_id, session_id, ts, summary, payload, force_new_instance)?;
+    Ok(MarkApplied {
+        applied: true,
+        fresh_instance: if new_instance {
+            Some(
+                instance_payload_of(tx, tool_id, session_id)
+                    .map(|(id, _)| id)
+                    .unwrap_or_default(),
+            )
+        } else {
+            // 同实例刷新（可能是旧 hook 事件重放）**不是**新代际证明。
+            let _ = existing_instance;
+            None
+        },
+    })
+}
+
 /// 推进持久 Clear 水位（max 语义，幂等）。水位表独立于标记行，**无行 Clear 也
 /// 必须写入**；老库缺行 = 从未 Clear（NULL 语义），绝不填 0。
 fn advance_clear_watermark(conn: &Connection, session_id: &str, ts: i64) -> rusqlite::Result<()> {

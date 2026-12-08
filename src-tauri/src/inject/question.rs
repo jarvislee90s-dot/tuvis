@@ -6632,6 +6632,7 @@ pub(crate) fn execute_batch_submit(
             let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
                 .ok_or_else(|| "clear_gate_unavailable".to_string())?;
             if !gate_guard.writable()
+                || gate_guard.instance() != Some(instance_id)
                 || crate::monitor::hooks::has_pending_clear_for(
                     events_dir,
                     request.session_id.trim(),
@@ -6640,6 +6641,8 @@ pub(crate) fn execute_batch_submit(
                 return Err("clear_pending".into());
             }
             // 守卫必须覆盖到真正按键那一刻：此处不显式 drop，随闭包作用域末尾释放。
+            // 唯一锁序：会话读守卫已持有 → 才进入下方 state.store.with(DB 锁)。
+            // 扫描线程只在 DB 守卫之外写会话闸门，不构成反向等待。
             // Claude 的实例身份落在 question_wait_marks；OpenCode/Kimi 没有该表行，
             // 其身份来自调用方在会话锁内完成的新鲜扫描（anchor 已比对），执行器
             // 不得跨来源回退或伪造 DAO 行。
@@ -6970,6 +6973,9 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     "draft_unsupported"
                 } else if error == "clear_pending" {
                     "clear_pending"
+                } else if error == "clear_gate_unavailable" {
+                    // round 5：会话闸门限时读取失败 = 状态未知，必须如实回执零发键。
+                    "clear_gate_unavailable"
                 } else if error.contains("DEADLINE") || error == "deadline_exceeded" {
                     "deadline_exceeded"
                 } else if error == "anchor_mismatch" {

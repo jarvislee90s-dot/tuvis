@@ -1100,26 +1100,88 @@ static SESSION_GATES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, &'static std::sync::RwLock<SessionGate>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionGate {
+/// **证明绑定到具体实例**（round 5 Critical 1）：只记 session_id 会让 Claude 旧 hook
+/// 文件的幂等重放、或 GET 自己拿展示消息尾页就把会话重新变成可写。证明必须携带
+/// `(tool, session, source, instance_id)`；GET/POST 只在证明与本次现算实例完全一致时
+/// 才签发/接受锚点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationProof {
+    pub tool: String,
+    pub session_id: String,
+    /// `"mark"` = Claude 新鲜 hook Mark 事务；`"native"` = OpenCode/Kimi 原生待答实例。
+    pub source: String,
+    pub instance_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SessionGate {
     Blocked,
-    /// Clear 已提交确认、等待新鲜 Mark 重新证明（未受阻写，但尚不可签发可写锚）。
+    /// Clear 已提交确认、等待新代际证明（未阻写，但不可签发可写锚）。
     Released,
-    Proven,
+    Proven(GenerationProof),
 }
 
 /// 取（或惰性建立）某会话的闸门条目；外层 Mutex 只保护 map，临界区极短。
-/// 条目以 `Box::leak` 固定生命周期：会话 ID 有界（活跃会话数），且这样读守卫可以
-/// 安全地跨越发键临界区持有——正是「同一同步边界」的实现前提。
+/// 条目以 `Box::leak` 固定生命周期：会话 ID 有界，且这样读守卫可以安全地跨越发键
+/// 临界区持有——正是「同一同步边界」的实现前提。
 fn session_gate(session_id: &str) -> &'static std::sync::RwLock<SessionGate> {
-    let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = SESSION_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *map.entry(session_id.to_string())
         .or_insert_with(|| Box::leak(Box::new(std::sync::RwLock::new(SessionGate::Blocked))))
     // 未知 = 不证明
 }
 
-/// 登记「已观察到未提交 Clear / 事件序未证明」；必须**先于**数据库事务、在观察
-/// 到原生 Clear 时立即调用。写盘失败、冲突标记写失败同样调用（保守阻写）。
+/// 限时取读锁（stable Rust 无 `try_read_for`；用 `try_read` + 短轮询实现同样的
+/// 零发键超时语义）。超时返回 None，调用方必须保守停住。
+fn gate_read_timed<'a>(
+    lock: &'a std::sync::RwLock<SessionGate>,
+) -> Option<std::sync::RwLockReadGuard<'a, SessionGate>> {
+    let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+    loop {
+        match lock.try_read() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Some(e.into_inner()); // 毒化数据可读，但判据保守（State 仍可能 Blocked）
+            }
+        }
+    }
+}
+
+/// 限时取写锁；超时/毒化按 `poisoned` 返回，调用方保守处理。
+fn gate_write_timed<'a>(
+    lock: &'a std::sync::RwLock<SessionGate>,
+) -> Result<std::sync::RwLockWriteGuard<'a, SessionGate>, ()> {
+    let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+    loop {
+        match lock.try_write() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(());
+                }
+                std::thread::yield_now();
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+        }
+    }
+}
+
+/// **唯一锁序 discipline（round 5 Critical 2）**：
+///
+/// 发键路径：`会话闸门读锁 → DB 锁`。扫描路径：原生/spool Clear 观察时先在
+/// **DB 锁之外**取会话写锁登记阻断；事务提交后先释放 DB 守卫，再取会话写锁收敛。
+/// 禁止在持有 DB 守卫时等待会话闸门写锁——那会与发键路径构成闭环死锁。
+pub const GATE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 登记「已观察到未提交 Clear / 事件序未证明」；原生与 spool 两条来源共用本入口。
 pub fn mark_pending_clear_block(session_id: &str) {
     let gate = session_gate(session_id);
     let poisoned = match gate.write() {
@@ -1132,72 +1194,156 @@ pub fn mark_pending_clear_block(session_id: &str) {
             true
         }
     };
-    // 写锁曾毒化：状态不可信 → 删除条目，下次惰性建为 Blocked（不凭残留放行）。
     if poisoned {
         evict_session_gate(session_id);
     }
 }
 
 fn evict_session_gate(session_id: &str) {
-    let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = SESSION_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     map.remove(session_id);
 }
 
-/// 证明当前问卷代际已在本进程提交：仅由**新鲜事件成功落库**的扫描路径调用。
-/// 与阻写共用同一把会话锁，写锁保证「登记 block」与「写 proof」线性一致。
-pub fn record_generation_proof(session_id: &str) {
-    if let Ok(mut gate) = session_gate(session_id).write() {
-        *gate = SessionGate::Proven;
+/// 绑定实例的代际证明。**绝不覆盖 Blocked**：任何读路径（GET/POST/消息扫描）都
+/// 不能把待确认 Clear 冲掉；只有扫描线程事务提交成功后、在 DB 守卫之外调用才生效。
+pub fn record_generation_proof_bound(proof: GenerationProof) -> bool {
+    let gate = session_gate(&proof.session_id);
+    match gate_write_timed(gate) {
+        Ok(mut guard) => {
+            if matches!(*guard, SessionGate::Blocked) {
+                return false;
+            }
+            *guard = SessionGate::Proven(proof);
+            true
+        }
+        Err(_) => false, // 超时/毒化 → 不写证明（保守）
     }
 }
 
-/// 仅在数据库确认水位 >= 该 Clear ts 后解除；调用方负责证明。解除 = `Released`
-/// （不是 Proven）——还需要后续新鲜 Mark 提交才重新开放写入。
+/// 兼容旧调用入口：无实例绑定 ⇒ 无证明能力。但 Released 会话需要显式转成 Blocked，
+/// 防止无证据的旧调用意外放行。新代码必须使用 [`record_generation_proof_bound`]。
+pub fn record_generation_proof(session_id: &str) {
+    let gate = session_gate(session_id);
+    if let Ok(mut guard) = gate_write_timed(gate) {
+        if matches!(*guard, SessionGate::Released) {
+            *guard = SessionGate::Blocked;
+        }
+    }
+}
+
+/// 仅在数据库确认水位后解除；解除 = `Released`（未阻写但不可签发可写锚）。
+/// 必须**在 DB 守卫作用域之外**调用。
 pub fn clear_pending_clear_block(session_id: &str) {
     let gate = session_gate(session_id);
-    match gate.write() {
-        Ok(mut guard) => *guard = SessionGate::Released,
-        Err(poison) => *poison.into_inner() = SessionGate::Blocked,
+    match gate_write_timed(gate) {
+        Ok(mut guard) => {
+            // 调用方已用真实提交水位证明所有待确认事件被覆盖：解除 Blocked，回到
+            // Released（未阻写但不可签发可写锚，等待新的绑定证明）。
+            *guard = SessionGate::Released;
+        }
+        Err(_) => mark_pending_clear_block(session_id), // 超时保守阻写
     }
 }
 
-/// 供发键闸查询：进程内是否仍有未证实的 Clear。
 pub fn has_pending_clear_block(session_id: &str) -> bool {
-    session_gate(session_id)
-        .read()
-        .map(|gate| *gate == SessionGate::Blocked)
-        .unwrap_or(true) // 锁毒化 = 未知 → 保守阻写
+    gate_read_timed(session_gate(session_id))
+        .map(|gate| matches!(*gate, SessionGate::Blocked))
+        .unwrap_or(true) // 超时/毒化 = 未知 → 保守阻写
 }
 
-/// 当前会话是否已有**新鲜事件提交证明**（重启后恒 false，直到本进程重新观察并
-/// 成功落库当前代际）。仅由 GET/POST 在发锚前查询。
-pub fn has_generation_proof(session_id: &str) -> bool {
-    session_gate(session_id)
-        .read()
-        .map(|gate| *gate == SessionGate::Proven)
+/// 查询与本次现算实例**完全匹配**的证明；旧实例/不同来源/不同工具一律按无证明处理。
+/// GET/POST 的锚点签发/接受必须用它。
+pub fn generation_proof_matches(
+    tool: &str,
+    session_id: &str,
+    source: &str,
+    instance: &str,
+) -> bool {
+    gate_read_timed(session_gate(session_id))
+        .map(|gate| match &*gate {
+            SessionGate::Proven(p) => {
+                p.tool == tool
+                    && p.session_id == session_id
+                    && p.source == source
+                    && p.instance_id == instance
+            }
+            _ => false,
+        })
         .unwrap_or(false)
 }
 
-/// 发键路径的**同会话读守卫**：与扫描线程的写锁（`mark_pending_clear_block` /
-/// [`record_generation_proof`]）构成同一同步边界。返回 `Some` 表示可继续复核；
-/// `None` = 锁不可用（毒化 / 并发状态更新未定）→ 调用方必须零发键保守停住。
+pub fn has_generation_proof(session_id: &str) -> bool {
+    gate_read_timed(session_gate(session_id))
+        .map(|gate| matches!(*gate, SessionGate::Proven(_)))
+        .unwrap_or(false)
+}
+
+/// 发键路径的**限时同会话读守卫**；超时 = `clear_gate_unavailable` 零发键。
 pub struct ClearGateReadGuard(std::sync::RwLockReadGuard<'static, SessionGate>);
 
 impl ClearGateReadGuard {
-    /// 闸门状态是否允许写入（已证明当前代际且未观察到未提交 Clear）。
     pub fn writable(&self) -> bool {
-        *self.0 == SessionGate::Proven
+        matches!(*self.0, SessionGate::Proven(_))
+    }
+    /// 证明实例（供发键前与现算实例比对）。
+    pub fn instance(&self) -> Option<&str> {
+        match &*self.0 {
+            SessionGate::Proven(p) => Some(p.instance_id.as_str()),
+            _ => None,
+        }
     }
 }
 
-/// 取同会话读守卫（供发键阶段在真正按键前复核；调用方持有期间扫描线程不能换态）。
+/// 取同会话读守卫（必须在取 DB 锁之前调用；调用方持有期间扫描线程不能换态）。
 pub fn clear_gate_read(session_id: &str) -> Option<ClearGateReadGuard> {
-    session_gate(session_id).read().ok().map(ClearGateReadGuard)
+    gate_read_timed(session_gate(session_id)).map(ClearGateReadGuard)
+}
+
+/// 测试夹具：暴露会话闸门锁引用（用于并发边界测试，避免 reset 重建条目）。
+#[cfg(test)]
+pub(crate) fn gate_lock_for_test(session_id: &str) -> &'static std::sync::RwLock<SessionGate> {
+    session_gate(session_id)
+}
+
+/// 测试夹具：对给定闸门锁做限时读守卫。
+#[cfg(test)]
+pub(crate) fn gate_read_for_test(
+    lock: &'static std::sync::RwLock<SessionGate>,
+) -> Option<ClearGateReadGuard> {
+    gate_read_timed(lock).map(ClearGateReadGuard)
+}
+
+/// 测试夹具：持有会话写锁直到 Drop（用于验证发键侧限时读锁零发键）。
+#[cfg(test)]
+pub(crate) fn mark_pending_clear_block_held(session_id: &str) -> std::sync::RwLockWriteGuard<'static, SessionGate> {
+    let lock = session_gate(session_id);
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    *guard = SessionGate::Blocked;
+    guard
+}
+
+/// 测试夹具：以完整绑定信息登记证明（生产路径必须走 bound 入口）。
+#[cfg(test)]
+pub(crate) fn seed_generation_proof(tool: &str, sid: &str, source: &str, instance: &str) {
+    // 测试夹具直接写，不受 Blocked 限制——仅用于构造「本进程已证明」的前置态。
+    let gate = session_gate(sid);
+    if let Ok(mut guard) = gate_write_timed(gate) {
+        *guard = SessionGate::Proven(GenerationProof {
+            tool: tool.to_string(),
+            session_id: sid.to_string(),
+            source: source.to_string(),
+            instance_id: instance.to_string(),
+        });
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn reset_pending_clear_blocks_for_test() {
-    let mut map = SESSION_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = SESSION_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     map.clear();
 }
 
@@ -1304,7 +1450,7 @@ pub fn unorderable_ts_of(events_dir: &std::path::Path, sid: &str) -> Option<i64>
 /// 重试。这里保留批次捕获的原生 Clear 事件克隆与观察时刻；消费路径按**实际提交
 /// 水位**确认两条来源（原生 + spool）后才移除条目并解除 block。
 static PENDING_CLEAR_EVENTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, PendingClearEvent>>,
+    std::sync::Mutex<std::collections::HashMap<String, Vec<PendingClearEvent>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[derive(Debug, Clone)]
@@ -1314,17 +1460,25 @@ pub struct PendingClearEvent {
     pub observed_at: std::time::Instant,
 }
 
-/// 登记不可变 Clear 事件（同一会话只保留**最早**观察到的那一条；后来的同类事件
-/// 由 spool/水位吸收，不能被覆盖成较新事件而丢掉更早待消费证据）。
+/// 事件去重键 = `(sid, event族, ts)`。同一事件重复观察保持最早条目，不被覆盖；
+/// 不同 ts / 不同族视为**不同待确认证据**，全部保留（round 5 Important 1）。
+fn pending_event_key(e: &HookEvent) -> (String, String, i64) {
+    (e.session_id.clone(), e.event.clone(), e.ts)
+}
+
+/// 登记不可变 Clear 事件（按事件去重；未被水位覆盖者全部保留）。
 pub fn register_pending_clear_event(event: &HookEvent) {
     let mut map = PENDING_CLEAR_EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.entry(event.session_id.clone())
-        .or_insert_with(|| PendingClearEvent {
+    let list = map.entry(event.session_id.clone()).or_default();
+    let key = pending_event_key(event);
+    if !list.iter().any(|p| pending_event_key(&p.event) == key) {
+        list.push(PendingClearEvent {
             event: event.clone(),
             observed_at: std::time::Instant::now(),
         });
+    }
 }
 
 /// 读取某会话全部待确认事件（按观察时刻升序，调用方只读，不改）。
@@ -1333,11 +1487,10 @@ pub fn pending_clear_events(session_id: &str) -> Vec<PendingClearEvent> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<_> = map
-        .values()
-        .filter(|pending| pending.event.session_id == session_id)
+        .get(session_id)
         .cloned()
-        .collect();
-    out.sort_by_key(|p| p.observed_at);
+        .unwrap_or_default();
+    out.sort_by_key(|p| (p.event.ts, p.observed_at));
     out
 }
 
@@ -1346,22 +1499,35 @@ pub fn all_pending_clear_events() -> Vec<PendingClearEvent> {
     let map = PENDING_CLEAR_EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<_> = map.values().cloned().collect();
-    out.sort_by_key(|p| (p.event.session_id.clone(), p.observed_at));
+    let mut out: Vec<_> = map.values().flatten().cloned().collect();
+    out.sort_by_key(|p| (p.event.session_id.clone(), p.event.ts, p.observed_at));
     out
 }
 
-/// 按**已提交水位**确认并移除<= water_ts 的待确认事件；水位来自真实数据库提交
-/// 结果，未达到时不移除（保留跨轮重试证据）。返回被确认移除的条数。
+/// 按**已提交水位**确认并移除 `event.ts <= water_ts` 的待确认事件；水位来自真实
+/// 数据库提交结果。返回被确认移除的条数；剩余事件继续留存供下轮重试。
 pub fn release_pending_clear_events_committed(session_id: &str, water_ts: i64) -> usize {
     let mut map = PENDING_CLEAR_EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|_, pending| {
-        !(pending.event.session_id == session_id && pending.event.ts <= water_ts)
-    });
-    before - map.len()
+    let Some(list) = map.get_mut(session_id) else {
+        return 0;
+    };
+    let before = list.len();
+    list.retain(|p| p.event.ts > water_ts);
+    let removed = before - list.len();
+    if list.is_empty() {
+        map.remove(session_id);
+    }
+    removed
+}
+
+/// 是否仍有任何未被水位覆盖的待确认事件（spool-only 来源亦计入）。
+pub fn has_pending_clear_events(session_id: &str) -> bool {
+    let map = PENDING_CLEAR_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(session_id).is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(test)]
@@ -1380,6 +1546,28 @@ pub fn clear_unorderable(events_dir: &std::path::Path, sid: &str) -> bool {
         Err(e) => {
             log::warn!("同秒冲突标记删除失败 {sid}: {e}");
             false
+        }
+    }
+}
+
+/// **版本绑定解除**（round 5 Important 2）：只有当前标记版本仍等于 `expected_ts`
+/// 时才删除。若本轮同批又写入了 `C20/M20` 的新冲突（ts=20），旧候选（ts=10）
+/// 不得把新标记删掉，也不得让新 spool 被误消费。
+pub fn clear_unorderable_if_version(
+    events_dir: &std::path::Path,
+    sid: &str,
+    expected_ts: i64,
+) -> bool {
+    match unorderable_ts_result(events_dir, sid) {
+        Ok(Some(ts)) if ts == expected_ts => clear_unorderable(events_dir, sid),
+        Ok(Some(_)) => {
+            log::debug!("冲突标记版本已变更，保留新标记 sid={sid}");
+            false
+        }
+        Ok(None) => true, // 已由他人删除（幂等）
+        Err(e) => {
+            log::warn!("冲突标记版本读取失败，保持阻写 sid={sid}: {e}");
+            false // 状态未知 → 不删除
         }
     }
 }

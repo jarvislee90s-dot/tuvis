@@ -55,8 +55,13 @@ async fn question_get_with_old_db_row_after_restart_is_read_only_until_generatio
     assert_eq!(info["batchSupported"], false);
     assert_eq!(info["available"], true, "卡仍可见，只是只读");
 
-    // 本进程新鲜事件提交 → 证明 → 同一份 DB 行恢复可写锚
-    crate::monitor::hooks::record_generation_proof(sid);
+    // 本进程新鲜事件提交 → 绑定证明 → 同一份 DB 行恢复可写锚
+    let instance = state.store.with(|conn| {
+        crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+    });
+    crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &instance);
     let get2 = app
         .oneshot(req(
             "GET",

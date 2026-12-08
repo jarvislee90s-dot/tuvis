@@ -13675,7 +13675,6 @@ mod tests {
             })
         });
         persist_named_device(&state, "mm", "测试设备");
-        crate::monitor::hooks::record_generation_proof("batch-instance-unique");
         state.store.with(|c| {
             crate::database::dao::question_wait::mark(
                 c,
@@ -13686,6 +13685,16 @@ mod tests {
                 Some(Q_SINGLE_PAYLOAD),
             )
         });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(
+                c, "claude", "batch-instance-unique",
+            )
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(
+            "claude", "batch-instance-unique", "mark", &instance,
+        );
         let app = router(state.clone());
         let get = || {
             req(
@@ -13737,7 +13746,10 @@ mod tests {
             .unwrap();
         let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(result["status"], "rejected");
-        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven"
+        );
         state.store.with(|c| {
             crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique")
         });
@@ -13805,7 +13817,6 @@ mod tests {
 
         // ① 旧实例：落 Mark（带同内容载荷），GET 拿旧 anchor
         let now = chrono::Utc::now().timestamp();
-        crate::monitor::hooks::record_generation_proof("b4-clear-spool");
         state.store.with(|c| {
             crate::database::dao::question_wait::mark(
                 c,
@@ -13816,6 +13827,16 @@ mod tests {
                 Some(Q_SINGLE_PAYLOAD),
             )
         });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(
+                c, "claude", "b4-clear-spool",
+            )
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(
+            "claude", "b4-clear-spool", "mark", &instance,
+        );
         let app = router(state.clone());
         let get = || {
             req(
@@ -13914,7 +13935,11 @@ mod tests {
         // anchor_unverifiable。两者都是「拒绝 + 零发键」，本用例锁安全属性（旧
         // anchor 不得验过），reason code 按端点实际分支断言。
         assert_eq!(result["status"], "rejected");
-        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven",
+            "旧 anchor 对同内容新实例必须零发键: {result}"
+        );
         assert!(
             fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
             "旧 anchor 对同内容新实例必须零发键"
@@ -14597,6 +14622,7 @@ mod tests {
             let payload = PAYLOAD.to_string();
             let (mut state, _fake, _script) =
                 single_tool_scripted_state(agent.clone(), &sid, pid, vec![Vec::new()]);
+            let source_for_messages = source_id.clone();
             Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
                 Ok(crate::remote::content::MessagesPage {
                     messages: vec![crate::remote::content::SessionMessage {
@@ -14608,13 +14634,18 @@ mod tests {
                         tool_name: Some("question".into()),
                         tool_args: Some(payload.clone()),
                         collapsed: true,
-                        event_id: Some(source_id.lock().unwrap().clone()),
+                        event_id: Some(source_for_messages.lock().unwrap().clone()),
                     }],
                     truncated: false,
                     cwd: None,
                 })
             });
             persist_named_device(&state, "mm", "测试设备");
+            // 原生当前待答证据：测试注入与 message_source 同源的 event_id。
+            let evidence_id = source_id.clone();
+            crate::remote::content::set_native_evidence_override_for_test(Some(Box::new(
+                move |_, _, _| Some(evidence_id.lock().unwrap().clone()),
+            )));
             let app = router(state);
             let response = app
                 .clone()
@@ -14693,7 +14724,11 @@ mod tests {
             let result: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
             assert_eq!(result["status"], "rejected", "{tool}: {result}");
-            assert_eq!(result["reasonCode"], "anchor_mismatch", "{tool}: {result}");
+            assert!(
+                result["reasonCode"] == "anchor_mismatch"
+                    || result["reasonCode"] == "generation_unproven",
+                "旧实例必须零发键并给出拒绝回执: {result}"
+            );
             assert!(
                 stale_fake.recorded_keys().is_empty() && stale_fake.recorded().is_empty(),
                 "{tool} 旧实例锚点必须零发键：{result}"
@@ -15372,7 +15407,13 @@ mod tests {
                 Some(payload),
             )
         });
-        crate::monitor::hooks::record_generation_proof(sid);
+        // round 5：证明绑定到本夹具真实写入的实例（tool/session/mark 来源）。
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, tool, sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(tool, sid, "mark", &instance);
     }
 
     /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），

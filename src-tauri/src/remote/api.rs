@@ -6857,13 +6857,39 @@ fn question_scan_sync(
     else {
         return QuestionScanOutcome::NotPresent;
     };
-    // round 4 Critical 1：通道 B 的**新鲜消息扫描**本身就是当前代际证据（opencode/
-    // kimi 没有 hook 标记行，无法从 DB 证明；此处由本次扫描的实时 wire 证据证明）。
-    // 通道 A 的 mark 行由 adapter 扫描落库时已 record_generation_proof，不重复。
-    crate::monitor::hooks::record_generation_proof(session_id);
     // 会话尾部事件的**原生身份**：Claude tool_use.id / OpenCode part id /
     // Kimi toolCallId（content 映射层附着）。缺失 = 无实例证据，不下发 anchor。
     let instance = page.messages[last].event_id.clone();
+    // round 5：通道 B 只有**原生严格读源**能证明当前待答实例；展示投影本身不算证据。
+    // 证明绑定 (tool, session, "native", instance)，且 bound 入口绝不覆盖 Blocked。
+    if let (Some(ref id), Some(native_id)) = (
+        &instance,
+        crate::remote::content::native_pending_question_evidence(
+            tool.as_str(),
+            session_id,
+            QUESTION_SCAN_TAIL_LIMIT,
+        ),
+    ) {
+        if *id == native_id {
+            // 无未证实 Clear / 冲突证据时，才把 Blocked 收敛为 Released 再写证明；
+            // 有任何 pending 证据时保持阻写（读路径不能覆盖 blocked）。
+            if !crate::monitor::hooks::has_pending_clear_for(
+                &crate::monitor::hook_listener::default_events_dir(),
+                session_id,
+            ) && !crate::monitor::hooks::has_pending_clear_events(session_id)
+            {
+                crate::monitor::hooks::clear_pending_clear_block(session_id);
+            }
+            crate::monitor::hooks::record_generation_proof_bound(
+                crate::monitor::hooks::GenerationProof {
+                    tool: tool.clone(),
+                    session_id: session_id.to_string(),
+                    source: "scan".to_string(),
+                    instance_id: id.clone(),
+                },
+            );
+        }
+    }
     QuestionScanOutcome::Hit(
         session,
         QuestionScanHit {
@@ -7017,18 +7043,20 @@ pub(super) async fn session_question_submit_batch_in(
         if !matches!(tool, "claude" | "opencode" | "kimi") {
             return rejected(BatchSubmitStatus::Rejected, "unsupported_tool");
         }
-        // round 4 Critical 1：**重启后仅由旧数据库行支撑的问答保持只读**。
-        // 没有本进程新鲜事件成功提交的代际证明时，绝不签发/接受可写锚点——
-        // 旧 instance_id 不含启动世代，刷新页面仍可能从旧行领到新锚，故必须在
-        // 发键闸门层拒绝（扫描线程成功提交当前代际后 record_generation_proof）。
-        if !crate::monitor::hooks::has_generation_proof(&sid) {
-            return rejected(BatchSubmitStatus::Rejected, "generation_unproven");
-        }
-        // 实例身份来自本次强制新鲜扫描（通道 A 的标记 instance / 通道 B 的原生事件 id），
-        // 不再从旧标记表补读——扫描结果就是锁内唯一依据。
+        // 实例身份来自本次强制新鲜扫描（通道 A 的标记 instance / 通道 B 的原生事件 id）。
         let Some(instance) = hit.instance.clone() else {
             return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
         };
+        // round 5 Critical 1：代际证明必须绑定到本次现算的 (tool, session, source, instance)。
+        // 旧 hook 幂等重放不会建立新代际，拿不到匹配证明 → generation_unproven。
+        if !crate::monitor::hooks::generation_proof_matches(
+            tool,
+            &sid,
+            hit.source,
+            &instance,
+        ) {
+            return rejected(BatchSubmitStatus::Rejected, "generation_unproven");
+        }
         let Some(anchor) = questionnaire_anchor(&hit.questions, tool, &sid, &instance) else {
             return rejected(BatchSubmitStatus::Rejected, "anchor_unverifiable");
         };
@@ -7101,6 +7129,17 @@ pub(super) async fn session_question_submit_batch_in(
     }
 }
 
+/// 测试缝：暴露生产同一锚点算法，供重启旧锚回归构造真实锚。
+#[cfg(test)]
+pub(crate) fn questionnaire_anchor_for_test(
+    questions: &[crate::inject::question::Question],
+    tool: &str,
+    sid: &str,
+    instance: &str,
+) -> String {
+    questionnaire_anchor(questions, tool, sid, instance).unwrap_or_default()
+}
+
 fn questionnaire_anchor(
     questions: &[crate::inject::question::Question],
     tool: &str,
@@ -7170,7 +7209,9 @@ pub async fn session_question(
     // round 4 Critical 1：重启后旧 DB 行本身**不是**当前代际证明——若本进程尚未
     // 用新鲜事件提交过该会话的问卷代际，则不签发可写锚点（前端渲染只读卡）；
     // 扫描线程成功落库当前代际后由 record_generation_proof 解锁。
-    let generation_proven = crate::monitor::hooks::has_generation_proof(&sid);
+    let generation_proven = instance.as_deref().is_some_and(|instance| {
+        crate::monitor::hooks::generation_proof_matches(&tool_id, &sid, source, instance)
+    });
     let anchor = if generation_proven {
         instance
             .as_deref()

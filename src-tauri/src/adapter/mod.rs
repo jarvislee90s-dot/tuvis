@@ -2647,11 +2647,12 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     for input in question_clear_inputs_from_hook_events(&hook_events) {
         native_clear_inputs.push(input);
     }
-    // round 4 Critical 2：**观察即阻写**——必须先于事务、在持有 DB 锁之前登记，
-    // 否则发键线程可在两检查之间穿过（复审原缺陷）。
-    observe_native_clears(&native_clear_inputs);
-    // round 4 Important 1：把首轮写失败留下的不可变事件重建为 spool 证据，
-    // 让本轮批处理能从持久 spool 消费，而不是依赖已过期的主事件。
+    // round 5：原生 **与 spool** Clear 共用同一观察入口——在打开数据库事务之前、
+    // 在 DB 锁之外登记阻写与不可变事件。spool-only 会话同样必须阻写，否则旧锚可在
+    // 扫描与发键之间穿过。
+    let spool_groups = crate::monitor::hooks::read_clear_spool_groups(&events_dir);
+    observe_clears(&native_clear_inputs, &spool_groups);
+    // 把首轮写失败留下的不可变事件重建为 spool 证据（主事件可能已被覆盖/过期）。
     retry_pending_spool_writes(&events_dir);
     let batch = {
         let conn = crate::database::connection::DB
@@ -2659,25 +2660,34 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
             .unwrap_or_else(|e| e.into_inner());
         apply_question_event_batch(&conn, &events_dir, &mark_inputs, &native_clear_inputs)
     };
-    // round 3/4：事务失败 → 用**已捕获的不可变事件**保留可重试证据；重试写失败
-    // 也必须传播到发键闸。事务成功 → 仅当水位已确认 >= Clear ts 才解除 block。
+    // DB 守卫在上面的块末尾已释放；下面所有闸门写入均在 DB 锁之外，唯一锁序
+    // `会话写锁 → (短暂 DB 读) → 会话写锁` 不成立——这里不持 DB 守卫等会话锁。
     if !batch.ok {
         if let Err(error) = persist_native_clear_retry(&events_dir, &native_clear_inputs) {
             log::warn!("原生 Clear 证据写入失败，保持零发键: {error}");
         }
+        // spool-only 且批次失败：仍需保证会话闸门处于 Blocked。
+        for group in &spool_groups {
+            crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
+        }
     } else {
-        converge_committed_clears(&batch, &native_clear_inputs);
-        // 已提交的水位释放**全部**待确认事件（含 spool 来源、原生 Clear 来源），
-        // 而非仅本轮观察到的原生事件。
+        // 按**本事务真实提交水位**收敛闸门：同时覆盖原生与 spool-only 来源，
+        // 只有 water_ts >= 该会话全部待确认事件 ts 才解除 Blocked。
         for (sid, watermark) in &batch.committed_watermarks {
-            crate::monitor::hooks::release_pending_clear_events_committed(sid, *watermark);
+            converge_committed_clears(sid, *watermark);
         }
     }
-    // 当前代际证明：只有本进程**新鲜事件成功落库**的 Mark 会话才可写。
-    // 重启后 SESSION_GATES 空 → clear_gate_read 恒 blocked → GET 不发可写锚、
-    // POST 拒绝；直到下一轮 hook Mark 在此成功提交才 record_generation_proof。
-    for sid in &batch.applied_marks {
-        crate::monitor::hooks::record_generation_proof(&sid.1);
+    // 当前代际证明：**绑定 tool/session/source/instance**，只有本进程新鲜事件
+    // 真实建立新实例才写。幂等重放（DAO 返回 false）不产生证明。
+    for (tool, sid, instance) in &batch.new_generation_marks {
+        crate::monitor::hooks::record_generation_proof_bound(
+            crate::monitor::hooks::GenerationProof {
+                tool: tool.clone(),
+                session_id: sid.clone(),
+                source: "mark".to_string(),
+                instance_id: instance.clone(),
+            },
+        );
     }
     // 内存镜像：在 DB 落库**之后**取快照，天然不含已删的旧实例。
     let mut wait_marks: HashMap<(String, String), i64> =
@@ -2895,6 +2905,9 @@ struct QuestionEventBatchOutcome {
     /// **同一事务提交成功后的** Clear 水位（sid → 已提交水位）。发键闸的解除
     /// 必须读这份产物，而不是另开连接重读全局 DB——后者会跨事务/跨进程漂移。
     committed_watermarks: HashMap<String, i64>,
+    /// **真正建立/轮换的新代际**（tool, sid, instance_id）。幂等重放不在此列——
+    /// 它不能给旧 instance 换发可写资格（round 5 Critical 1）。
+    new_generation_marks: Vec<(String, String, String)>,
     /// false = 事务失败/无法定序；spool 必须保留，卡面按 clear_pending 停住。
     ok: bool,
 }
@@ -2922,27 +2935,41 @@ fn question_clear_inputs_from_hook_events(
     out
 }
 
-/// **观察即阻写**（round 4 Critical 2）：扫描线程在读到原生 Clear 的第一时间、
-/// 任何数据库事务之前登记 block，并登记该会话的不可变事件。这样发键执行器的
-/// 同会话读锁复核一定能看到 blocked，消除「查 pending → DB 锁释放 → 尚未登记
-/// block → 发键读到旧实例」的竞态窗口。
-fn observe_native_clears(clears: &[QuestionClearInput]) {
+/// **观察即阻写**（round 5 Critical 2）：原生与 spool Clear 共用本入口，在事务与
+/// DB 锁之外登记。发键路径的会话读锁因此一定看到 Blocked，消除竞态窗口。
+fn observe_clears(
+    clears: &[QuestionClearInput],
+    groups: &[crate::monitor::hooks::ClearSpoolGroup],
+) {
     for clear in clears {
         crate::monitor::hooks::mark_pending_clear_block(clear.sid());
         crate::monitor::hooks::register_pending_clear_event(&clear.event);
     }
+    for group in groups {
+        crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
+        for event in &group.events {
+            crate::monitor::hooks::register_pending_clear_event(event);
+        }
+        // 超龄 spool 的 `events` 为空但 `latest` 仍是失效证据，同样登记。
+        if group.events.is_empty() {
+            crate::monitor::hooks::register_pending_clear_event(&group.latest);
+        }
+    }
 }
 
-/// 事务失败后为原生 Clear 落可重试 spool（可测缝）；主事件文件可被覆盖/TTL 过期，
-/// spool 是发键闸门 `has_pending_clear_for` 的持久证据。**不可变事件已由
-/// [`observe_native_clears`] 登记**，写 spool 失败仍可下一轮从注册表重建证据。
+/// 兼容旧调用的原生-only 观察入口（测试缝）。
+fn observe_native_clears(clears: &[QuestionClearInput]) {
+    observe_clears(clears, &[]);
+}
+
+/// 事务失败后为原生 Clear 落可重试 spool；不可变事件已由观察入口登记，写盘失败
+/// 仍可从注册表重建证据。
 fn persist_native_clear_retry(
     events_dir: &std::path::Path,
     clears: &[QuestionClearInput],
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for clear in clears {
-        // round 4：block 已在观察时登记；这里重复登记无害，保持旧调用形态兼容。
         crate::monitor::hooks::mark_pending_clear_block(clear.sid());
         crate::monitor::hooks::register_pending_clear_event(&clear.event);
         if let Err(error) =
@@ -2962,8 +2989,7 @@ fn persist_native_clear_retry(
     }
 }
 
-/// 用注册表里的不可变事件补充本轮 spool 来源（round 4 Important 1）：即使首轮
-/// 写 spool 也失败、主事件已被覆盖/过期，下一轮仍能从进程内证据重建可重试 spool。
+/// 用注册表重建 spool（主事件可能已被覆盖/过期）。
 fn retry_pending_spool_writes(events_dir: &std::path::Path) {
     let events = crate::monitor::hooks::all_pending_clear_events();
     for pending in events {
@@ -2978,37 +3004,19 @@ fn retry_pending_spool_writes(events_dir: &std::path::Path) {
     }
 }
 
-/// 事务成功后的证明收敛（round 4 Critical 1 + Important 1）：
-/// - 仅当**数据库水位 >= 事件 ts**（真实提交结果）才确认该 Clear；
-/// - 确认后按水位释放进程内待确认事件，并解除 block（回到未证明，等待新鲜 Mark
-///   在同一会话写入 `proven`）；
-/// - 未能证明 → 保持 block 与事件留存，写 spool 作为持久兜底。
-fn converge_committed_clears(
-    batch: &QuestionEventBatchOutcome,
-    native_clears: &[QuestionClearInput],
-) {
-    for clear in native_clears {
-        // 优先使用**本事务提交产物**里的水位（同会话同批次，无跨连接漂移）；
-        // 缺失时才读全局 DB，且读失败一律保守保持阻写。
-        let committed = batch
-            .committed_watermarks
-            .get(clear.sid())
-            .is_some_and(|&w| w >= clear.ts())
-            || {
-                let conn = crate::database::connection::DB
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                crate::database::dao::question_wait::clear_watermark_ts_of(&conn, clear.sid())
-                    .ok()
-                    .flatten()
-                    .is_some_and(|watermark| watermark >= clear.ts())
-            };
-        if committed {
-            crate::monitor::hooks::release_pending_clear_events_committed(clear.sid(), clear.ts());
-            crate::monitor::hooks::clear_pending_clear_block(clear.sid());
-        } else {
-            crate::monitor::hooks::mark_pending_clear_block(clear.sid());
-        }
+/// 按**本事务真实提交水位**收敛单一会话闸门（原生与 spool-only 共用）。
+///
+/// 必须先释放 DB 守卫再调用。`water_ts` 来自 `committed_watermarks`，不是跨连接重读。
+/// 只有该会话**全部**待确认事件都被水位覆盖时才解除 Blocked；仍有更晚 Clear 未入账
+/// 则保持阻写（round 5 Important 1）。
+fn converge_committed_clears(sid: &str, water_ts: i64) {
+    let remaining = crate::monitor::hooks::pending_clear_events(sid);
+    let all_covered = remaining.iter().all(|p| p.event.ts <= water_ts);
+    crate::monitor::hooks::release_pending_clear_events_committed(sid, water_ts);
+    if all_covered {
+        crate::monitor::hooks::clear_pending_clear_block(sid);
+    } else {
+        crate::monitor::hooks::mark_pending_clear_block(sid);
     }
 }
 
@@ -3035,7 +3043,7 @@ fn apply_question_event_batch(
     let mut unorderable_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut conflict_ts_by_sid: HashMap<String, i64> = HashMap::new();
     // 仅在更晚证据**成功提交**后才删除的冲突标记候选（禁止提前删）。
-    let mut conflict_release_candidates: Vec<String> = Vec::new();
+    let mut conflict_release_candidates: Vec<(String, i64)> = Vec::new();
     // round 4 Important 2：冲突标记「没读到」与「读失败」必须分开。读失败 → 未知 →
     // 保持阻写与证据留存，不能当没有冲突。
     let mut unknown_gate_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3057,7 +3065,7 @@ fn apply_question_event_batch(
                         .any(|g| g.session_id == *sid && g.latest.ts > conflict_ts);
                 if newer_evidence {
                     // 记录候选：只有**该更晚事件成功提交**后才真正删除标记（下方 commit 后）。
-                    conflict_release_candidates.push(sid.clone());
+                    conflict_release_candidates.push((sid.clone(), conflict_ts));
                 } else {
                     conflict_ts_by_sid.insert(sid.clone(), conflict_ts);
                     unorderable_sids.insert(sid.clone());
@@ -3107,6 +3115,7 @@ fn apply_question_event_batch(
     // ② Mark 按事件 ts 升序；用 `ts <= clear.ts` 的有界 DELETE 保护已落库的较新行。
     //    同一会话的 Clear/Mark 同秒 = 无法证明先后 → **保守抑制 Mark**（不写库、
     //    不进内存镜像、spool 保留），等下一轮更晚事件再入账。
+    let mut new_generations: Vec<(String, String, String)> = Vec::new();
     if result.is_ok() {
         let mut mark_order: Vec<usize> = (0..marks.len()).collect();
         mark_order.sort_by_key(|&i| marks[i].ts);
@@ -3136,17 +3145,27 @@ fn apply_question_event_batch(
                 );
                 continue;
             }
-            let event = question_wait::QuestionEvent::Mark {
-                ts: mark.ts,
-                summary: "等待回答",
-                payload: mark.payload,
-                // 有未消费 spool Clear 时换新实例；本轮已消费 Clear 的会话由
-                // 有界 DELETE + 事件序保证新实例——旧行若比 Clear 新则**保留**
-                // （同内容新卷），此时不能强制换掉它。
-                force_new_instance: mark.pending_clear && !cleared.contains_key(mark.sid),
-            };
-            match question_wait::apply_events_in_transaction(&tx, mark.tool, mark.sid, &[event]) {
-                Ok(flags) => applied_flags[i] = flags.first().copied().unwrap_or(false),
+            let force_new_instance = mark.pending_clear && !cleared.contains_key(mark.sid);
+            match question_wait::apply_mark_in_transaction(
+                &tx,
+                mark.tool,
+                mark.sid,
+                mark.ts,
+                "等待回答",
+                mark.payload,
+                force_new_instance,
+            ) {
+                Ok(marked) => {
+                    applied_flags[i] = marked.applied;
+                    // 幂等重放（fresh_instance=None）不得产生代际证明。
+                    if let Some(instance) = marked.fresh_instance {
+                        new_generations.push((
+                            mark.tool.to_string(),
+                            mark.sid.to_string(),
+                            instance,
+                        ));
+                    }
+                }
                 Err(error) => {
                     result = Err(error);
                     break;
@@ -3160,13 +3179,12 @@ fn apply_question_event_batch(
         }
     }
 
-    // 代际证明 sids 在 applied_marks 被 move 进 outcome 之前先留存。
-    let proven_sids: Vec<String> = applied_marks.iter().map(|(_, sid)| sid.clone()).collect();
     let outcome = if result.is_ok() {
         match tx.commit() {
             Ok(()) => QuestionEventBatchOutcome {
                 applied_marks,
                 committed_watermarks: cleared.clone(),
+                new_generation_marks: new_generations.clone(),
                 ok: true,
             },
             Err(error) => {
@@ -3184,9 +3202,13 @@ fn apply_question_event_batch(
     if outcome.ok {
         // round 4 Important 2：**只有更晚可定序证据真实提交后**才解除冲突标记；
         // 本轮回滚 / 标记状态未知 → 候选不解除，下一轮继续阻写。
-        for sid in &conflict_release_candidates {
-            crate::monitor::hooks::clear_unorderable(events_dir, sid);
-            unorderable_sids.remove(sid);
+        for (sid, version_ts) in &conflict_release_candidates {
+            if crate::monitor::hooks::clear_unorderable_if_version(events_dir, sid, *version_ts) {
+                unorderable_sids.remove(sid);
+            } else {
+                // 同批写入了新版本冲突标记（或删除失败）→ 保持阻写与 spool 留存。
+                unorderable_sids.insert(sid.clone());
+            }
         }
         // 事务已提交——此刻才删证据文件；同秒不可定序会话的 spool 必须留存。
         let deletable: Vec<std::path::PathBuf> = groups
@@ -3199,11 +3221,6 @@ fn apply_question_event_batch(
         // 来源本轮缺席，例如原生 Clear 已消费并完成落库）。
         for (sid, water_ts) in &cleared {
             crate::monitor::hooks::release_pending_clear_events_committed(sid, *water_ts);
-        }
-        // 当前代际证明只由**本事务成功提交的 Mark**产生；事务失败/回滚不写证明。
-        // 此处与扫描层的 record_generation_proof 双写同一状态，幂等且同一会话锁。
-        for sid in &proven_sids {
-            crate::monitor::hooks::record_generation_proof(sid);
         }
     }
     outcome

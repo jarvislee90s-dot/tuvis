@@ -25,9 +25,53 @@ use crate::monitor::app_status::EntryOrigin;
 use serde::Serialize;
 use std::path::Path;
 
+#[cfg(test)]
+static NATIVE_EVIDENCE_OVERRIDE: std::sync::Mutex<
+    Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_evidence_override_for_test(
+    f: Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+) {
+    *NATIVE_EVIDENCE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
 /// 统一消息条目（camelCase 序列化 = 移动端契约，勿改字段名）。
 /// `seq` 是返回数组内的稳定顺序号（0 起文件序递增，前端按 seq 排序稳定）；
 /// `collapsed`：thinking 与 tool-call 默认折叠（plan 一等卡片恒展开）。
+/// **原生待答实例的可核验生命周期证据**（round 5 Critical 1）。
+///
+/// 展示投影会跳过 `turn.ended` / `interaction.resolved`，因此「显示层尾页有问答
+/// tool-call」不足以证明当前待答。本函数用严格读源要求：最后一条问答形态 tool-call
+/// 带非空原生 id，且其后没有任何工具结果。读不到原生内容 → None（保守只读）。
+pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> Option<String> {
+    #[cfg(test)]
+    if let Some(override_fn) = NATIVE_EVIDENCE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return override_fn(tool, sid, limit);
+    }
+    if !matches!(tool, "kimi" | "opencode") {
+        return None;
+    }
+    let page = read_session_messages_strict(tool, sid, limit).ok()?;
+    let last = page.messages.iter().rposition(|m| {
+        m.kind == "tool-call"
+            && m.tool_args
+                .as_deref()
+                .is_some_and(|a| crate::inject::question::parse_questions(a).is_some())
+    })?;
+    if page.messages[last + 1..]
+        .iter()
+        .any(|m| m.kind == "tool-result" || m.kind == "plan")
+    {
+        return None;
+    }
+    page.messages[last]
+        .event_id
+        .clone()
+        .filter(|id| !id.is_empty())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessage {
