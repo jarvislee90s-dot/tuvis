@@ -16922,16 +16922,40 @@ mod tests {
         assert_eq!(audits[0].summary, "cancel");
     }
 
+    /// 问答端点测试路由：挂 `session_question_answer_in`，把**请求级 events 目录**
+    /// 注入到用例 tempdir——不设置任何进程级全局状态，并行用例零串扰。
+    fn question_answer_router_with_events(
+        state: Arc<RemoteState>,
+        events_dir: std::path::PathBuf,
+    ) -> axum::Router {
+        axum::Router::new().route(
+            "/m/api/v1/session-question/answer",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(request): axum::Json<
+                    crate::remote::api::SessionQuestionAnswerReq,
+                >| {
+                    let state = state.clone();
+                    let events_dir = events_dir.clone();
+                    async move {
+                        crate::remote::api::session_question_answer_in(
+                            state, headers, request, events_dir,
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+    }
+
     /// **P1**：cancel 也必须受「首键前待处理 Clear」门约束——spool 有未消费
     /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
     #[tokio::test]
     async fn question_answer_cancel_blocked_by_pending_clear_spool() {
-        // **独立临时 events 目录**（ScopedEventsDir 重定向 default_events_dir）+
-        // 落盘 spool，走生产磁盘判据；显式断言 409 + clear_pending + 零键。
+        // **独立临时 events 目录**（请求级注入；生产磁盘判据实际读该目录）+
+        // 落盘 spool，显式断言 409 + clear_pending + 零键。
         let sid = "sess_qclear";
         let temp = tempfile::tempdir().unwrap();
-        let _events_scope =
-            crate::monitor::hook_listener::ScopedEventsDir::begin(temp.path().to_path_buf());
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
@@ -16956,7 +16980,7 @@ mod tests {
             crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
             "前置：spool 必须被生产判据看到"
         );
-        let app = router(state.clone());
+        let app = question_answer_router_with_events(state.clone(), temp.path().to_path_buf());
         let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
         let r = app
             .oneshot(req(
@@ -17065,8 +17089,6 @@ mod tests {
 
         let sid = "sess_qclear3";
         let temp = tempfile::tempdir().unwrap();
-        let _events_scope =
-            crate::monitor::hook_listener::ScopedEventsDir::begin(temp.path().to_path_buf());
         let fake = FakeInjector::ok();
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let injector = Arc::new(ClearPublishingInjector {
@@ -17092,7 +17114,7 @@ mod tests {
             !crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
             "前置：首检前不得有 Clear"
         );
-        let app = router(state.clone());
+        let app = question_answer_router_with_events(state.clone(), temp.path().to_path_buf());
         let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
         let r = app
             .oneshot(req(

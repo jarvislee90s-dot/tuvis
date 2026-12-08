@@ -480,51 +480,15 @@ pub fn app_data_home() -> std::path::PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
 
-/// **测试专用 events 目录覆盖**（P1）：让用例把「生产读取路径」重定向到独立
-/// 临时目录——不依赖进程内登记、也不读默认/真实目录（release 语义同理）。
-#[cfg(test)]
-static EVENTS_DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// 作用域守卫：设置后 `default_events_dir()` 返回该目录，Drop 恢复。
-#[cfg(test)]
-pub(crate) struct ScopedEventsDir {
-    /// 串行保护：override 是进程级全局，并行用例必须互斥持有。
-    _serial: std::sync::MutexGuard<'static, ()>,
-}
-#[cfg(test)]
-static EVENTS_DIR_SERIAL: std::sync::LazyLock<std::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
-#[cfg(test)]
-impl ScopedEventsDir {
-    pub(crate) fn begin(dir: std::path::PathBuf) -> Self {
-        let serial = EVENTS_DIR_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        *EVENTS_DIR_OVERRIDE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(dir);
-        Self { _serial: serial }
-    }
-}
-#[cfg(test)]
-impl Drop for ScopedEventsDir {
-    fn drop(&mut self) {
-        *EVENTS_DIR_OVERRIDE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
 /// 事件目录（helper 写侧与读取侧 read_hook_events 的同源定位点：写读两侧经同一
 /// 函数出路径，任何配置下都不会互看不到对方）
+///
+/// **不得在此引入测试用进程级 override**（2026-12-09 复审裁决）：该模块被
+/// `tuvis-hook-listener` helper bin 以 `#[path]` 复用为独立编译单元，
+/// `cfg(test)` 全局静态会在 bin 的测试构建里成为 dead_code，且进程级目录覆盖会
+/// 让并行用例互相串扰。测试隔离一律走**请求/状态级目录注入**（如
+/// `remote::api::session_question_answer_in` 的 `events_dir` 参数）。
 pub fn default_events_dir() -> std::path::PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = EVENTS_DIR_OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
-        return dir;
-    }
     app_data_home().join(".tuvis").join("events")
 }
 

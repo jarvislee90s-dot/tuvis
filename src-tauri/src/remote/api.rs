@@ -7911,6 +7911,28 @@ pub async fn session_question_answer(
     headers: axum::http::HeaderMap,
     Json(req): Json<SessionQuestionAnswerReq>,
 ) -> Response {
+    session_question_answer_in(
+        st,
+        headers,
+        req,
+        crate::monitor::hook_listener::default_events_dir(),
+    )
+    .await
+}
+
+/// 问答应答的**请求级 events 目录注入入口**（与 `session_question_submit_batch_in`
+/// 同款纪律）：首检、逐键写前闸与 Clear 判据全部消费本参数。
+///
+/// 测试用它把「生产磁盘判据」重定向到用例自己的 tempdir——**不设置任何进程级
+/// 全局状态**，并行用例之间零串扰（此前 `ScopedEventsDir` 的进程级 override 会在
+/// 并行测试间互相踩踏，且其 `cfg(test)` 代码随 helper bin 的测试编译单元编译时
+/// 暴露为 dead_code）。生产路由恒传 `default_events_dir()`。
+pub(super) async fn session_question_answer_in(
+    st: Arc<RemoteState>,
+    headers: axum::http::HeaderMap,
+    req: SessionQuestionAnswerReq,
+    events_dir: std::path::PathBuf,
+) -> Response {
     let sid = req.session_id.trim().to_string();
     let action = match crate::inject::question::AnswerAction::parse(req.action.trim()) {
         Some(a) => a,
@@ -8319,10 +8341,8 @@ pub async fn session_question_answer(
             }
             // **首键前待处理 Clear 检查**（与批量发送同一判据）：spool/内存证据
             // 存在即零键（含 cancel 的 Esc）。只读目录，不取 DB，不破坏锁序。
-            if crate::monitor::hooks::has_pending_clear_for(
-                &crate::monitor::hook_listener::default_events_dir(),
-                &rescan_sid,
-            ) {
+            // 目录来自请求级注入参数（生产 = default_events_dir；测试 = 用例 tempdir）。
+            if crate::monitor::hooks::has_pending_clear_for(&events_dir, &rescan_sid) {
                 return Some(QuestionDispatch::AnyRefused("clear_pending".to_string()));
             }
             if !instance_ok || !same_payload || locked_hit.questions.len() != 1 {
@@ -8386,9 +8406,10 @@ pub async fn session_question_answer(
             }
         }
         // 逐键写前闸：代为注入器，使代际/Clear 守卫覆盖到每一条真实写入。
+        // 目录同源 = 请求级注入参数（首检与写边界读同一份，判别面不分裂）。
         let gated = ClearGatedInjector {
             inner: injector.as_ref(),
-            events_dir: crate::monitor::hook_listener::default_events_dir(),
+            events_dir: events_dir.clone(),
             session_id: answer_sid.clone(),
         };
         let dispatched = dispatch_question_action(
