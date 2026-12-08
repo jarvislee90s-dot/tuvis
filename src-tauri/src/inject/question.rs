@@ -3734,6 +3734,9 @@ pub struct StageAbort {
     /// 【第四轮 I3】触发中止的**同一帧屏读**（走位漂移等）——由批量回执直接消费，
     /// 不重读换屏；`None` = 该中止点无可用屏帧。
     pub screen: Option<Vec<String>>,
+    /// 【第五轮 I3】结构化原因码（machine-readable），由批量回执直接消费，
+    /// 不再一律折叠成 `toggle_unverified`。`None` = 未分类的中止。
+    pub reason: Option<&'static str>,
 }
 
 /// 见 [`StageAbort`]
@@ -3753,14 +3756,20 @@ impl StageAbort {
             kind: StageAbortKind::Screen,
             message: message.into(),
             screen: None,
+            reason: None,
         }
     }
-    /// 【第四轮 I3】带触发帧的屏读中止。
-    pub(crate) fn screen_with(message: impl Into<String>, screen: Vec<String>) -> Self {
+    /// 【第五轮 I3】带触发帧 + 原因码的屏读中止。
+    pub(crate) fn screen_with_reason(
+        message: impl Into<String>,
+        screen: Vec<String>,
+        reason: &'static str,
+    ) -> Self {
         Self {
             kind: StageAbortKind::Screen,
             message: message.into(),
             screen: Some(screen),
+            reason: Some(reason),
         }
     }
     /// 投递失败的中止（包装 `Injector` 或终端写入返回的错误文案）
@@ -3769,6 +3778,7 @@ impl StageAbort {
             kind: StageAbortKind::Delivery,
             message: message.into(),
             screen: None,
+            reason: None,
         }
     }
 }
@@ -4615,20 +4625,33 @@ where
         })?;
         let next_rows = parse_question_rows(&lines);
         if next_rows.is_empty() {
-            return Err(StageAbort::screen(
+            return Err(StageAbort::screen_with_reason(
                 "步进后屏上解析不出问答选项块（形态崩）——已中止，未发空格；请人工核对终端",
+                lines,
+                "option_block_unparseable",
             ));
         }
-        let next_cur = unique_focused_row(&next_rows).ok_or_else(|| {
-            StageAbort::screen("INJECT_SCREEN_ABORT: 步进后屏上解析不到唯一焦点行——已中止，未发空格；请人工核对终端")
-        })?;
+        let next_cur = match unique_focused_row(&next_rows) {
+            Some(focus) => focus,
+            None => {
+                return Err(StageAbort::screen_with_reason(
+                    "INJECT_SCREEN_ABORT: 步进后屏上解析不到唯一焦点行——已中止，未发空格；请人工核对终端",
+                    lines,
+                    "focus_unreadable",
+                ));
+            }
+        };
         // 先做既有的方向位移校验（保留原有中止文案/回归语义）。
         let expected_move: i64 = if key == "down" { 1 } else { -1 };
         let moved = next_cur as i64 - cur as i64;
         if moved != expected_move {
-            return Err(StageAbort::screen(format!(
-                "按一次 {key} 后焦点位移了 {moved} 行（应沿目标方向恰 1 行）——屏幕行序与预期不一致，已中止（未发空格）"
-            )));
+            return Err(StageAbort::screen_with_reason(
+                format!(
+                    "按一次 {key} 后焦点位移了 {moved} 行（应沿目标方向恰 1 行）——屏幕行序与预期不一致，已中止（未发空格）"
+                ),
+                lines.clone(),
+                "focus_displacement",
+            ));
         }
         // 【复审 Critical 1】走位期间用户手动切勾：勾态必须与绑定时逐行相同，
         // 否则绝不把变化后的勾态当作新预期（否则最终空格会反向取消用户操作）。
@@ -4638,10 +4661,11 @@ where
                 .zip(&rows)
                 .any(|(a, b)| a.number != b.number || a.label != b.label || a.checked != b.checked)
         {
-            // 【第四轮 I3】触发帧随中止回传，不再重读换屏
-            return Err(StageAbort::screen_with(
+            // 【第五轮 I3】触发帧 + 原因码随中止回传，不再重读换屏
+            return Err(StageAbort::screen_with_reason(
                 "INJECT_SCREEN_ABORT: 走位期间选项编号、标签或勾选态发生变化（用户手动切勾/切题）——已中止，未发空格；请人工核对终端",
                 lines,
+                "option_state_drift_during_walk",
             ));
         }
         rows = next_rows;
@@ -6005,9 +6029,15 @@ fn batch_question_snapshot(
     Some(snapshot)
 }
 
-/// 【第四轮 C3】OpenCode 无 `Questions` 页锚时的**安全活动题页判据**。
-/// 不得只凭选项/勾态相同就冒充题目身份：必须有唯一连续的编号选项簇（末行为
-/// 自有作答入口），且题干区规范化文本唯一对位到载荷当前题。入口与最终屏共用本函数。
+/// 【第五轮 C3】OpenCode 无 `Questions` 页锚时的**唯一活动题页判据**。
+///
+/// 上一版只检查「全窗搜出的编号值是否按序」，历史题干 + 历史编号行仍可能被当成
+/// 活动题页。本版要求**同一可唯一定位的活动区块**同时满足：
+/// 1. 有 OpenCode 题页页脚锚（`enter toggle`/`enter edit`/`enter done` 之一）——
+///    该页脚只出现在活对话框，历史 transcript 不含；
+/// 2. 区块内是**连续编号** 1..=n 的选项行（末行 = 自有作答入口），逐个对位载荷选项；
+/// 3. 区块题干区规范化文本唯一对位当前载荷题（不含任何其他载荷题）。
+/// 入口（`matches_question`）与最终屏（`heading_matches`）共用本函数。
 pub(crate) fn active_question_identity_ok(
     tool: &str,
     screen: &[String],
@@ -6020,32 +6050,100 @@ pub(crate) fn active_question_identity_ok(
     let Some(question) = questions.get(index) else {
         return false;
     };
-    // 页锚在场时用有锚快照；无页锚时退回 dialect_option_view（与入口同源），
-    // 但要求**活动题干唯一对位**，不是「选项相同即可」。
+    // 页锚在场：走有锚快照（唯一对位已在快照内）。
     if batch_question_snapshot(tool, screen, questions, index).is_some() {
         return true;
     }
-    let Some(view) = dialect_option_view(tool, screen, question) else {
-        return false;
-    };
-    let numbers: Vec<usize> = view
-        .options
-        .iter()
-        .map(|(number, _, _)| *number)
-        .chain(view.own_number)
-        .collect();
-    let sequential = numbers.iter().enumerate().all(|(i, n)| *n == i + 1);
-    if !sequential
-        || view.options.len() != question.options.len()
-        || view
-            .options
-            .iter()
-            .zip(&question.options)
-            .any(|((_, label, _), expected)| label.trim() != expected.label.trim())
-    {
+    // 无页锚：必须先见到 OpenCode 题页页脚锚（活对话框信号；历史残留无此锚）。
+    let footer_present = screen.iter().any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("enter toggle")
+            || lower.contains("enter edit")
+            || lower.contains("enter done")
+    });
+    if !footer_present {
         return false;
     }
-    let heading = normalize_review_text(&question_heading_of(screen));
+    // 从**最后一个**页脚锚向前收一个活动区块：编号行必须连续且属同一块，
+    // 题干区在块首之前。历史编号行与本块之间必然被非编号行/断号隔开。
+    let footer_idx = screen
+        .iter()
+        .rposition(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("enter toggle")
+                || lower.contains("enter edit")
+                || lower.contains("enter done")
+        })
+        .unwrap_or(screen.len());
+    let block = &screen[..footer_idx];
+    // 反向收「紧邻页脚、编号严格递减 1」的块：描述行（非编号）在已起块内可跳过，
+    // 一旦遇到**编号断号**即断块（历史残留必然在此处断）。收到 1 号即完成。
+    let mut numbered: Vec<(usize, String)> = Vec::new();
+    let mut active_block_start: Option<usize> = None;
+    let mut expect = None::<usize>;
+    for (pos, line) in block.iter().enumerate().rev() {
+        let text = line
+            .trim()
+            .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}'])
+            .trim_start();
+        let Some((n, label, _)) = crate::inject::dialog::parse_option_line(text) else {
+            // 未起块（页脚上方是描述/题干）继续找；已起块内的描述行跳过。
+            continue;
+        };
+        let n = n as usize;
+        if let Some(want) = expect {
+            // 已起块：必须严格递减 1，否则断块（不把历史编号并进来）。
+            if n != want {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        }
+        numbered.push((n, label));
+        active_block_start = Some(pos);
+        expect = Some(n.saturating_sub(1));
+        if n == 1 {
+            break;
+        }
+    }
+    numbered.reverse();
+    if numbered.len() != question.options.len() + 1 {
+        return false;
+    }
+    let sequential = numbered.iter().enumerate().all(|(i, (n, _))| *n == i + 1);
+    if !sequential {
+        return false;
+    }
+    let own = &numbered.last().expect("非空");
+    let own_lower = own.1.to_lowercase();
+    if !(own_lower.contains(OPENCODE_OWN_ANSWER_LABEL) || own_lower.starts_with("type something")) {
+        return false;
+    }
+    for ((_, label), expected) in numbered.iter().zip(
+        question
+            .options
+            .iter()
+            .map(|o| &o.label)
+            .chain(std::iter::once(&String::new())),
+    ) {
+        if expected.is_empty() {
+            continue;
+        }
+        let pure = split_checkbox(label.trim()).1.trim();
+        let pure = pure.trim_end().trim_end_matches(['✓', '✔']).trim();
+        if pure != expected.trim() {
+            return false;
+        }
+    }
+    // 题干区：**活动块首行之前**最近的非空行（≤4 行）——只取紧邻活块的那一段，
+    // 不把历史题干并进来（历史题干与活块之间隔着若干编号行/空行）。
+    let block_first_option_idx = active_block_start.unwrap_or(0);
+    let heading_start = block_first_option_idx.saturating_sub(4);
+    let normalized_heading: String = block[heading_start..block_first_option_idx]
+        .iter()
+        .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+        .collect();
+    let heading = normalize_review_text(&normalized_heading);
     let normalized_question = normalize_review_text(&question.question);
     !heading.is_empty()
         && heading.contains(&normalized_question)
@@ -6210,9 +6308,16 @@ fn kimi_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool
     Some(rows.into_iter().map(|(_, state)| state).collect())
 }
 
+/// 【第五轮 C4】切勾阶段终端包装：**每个实际键**（走位方向键 + 切勾空格）发出前
+/// 都先经生产动作入口**绑定**——方向键单独绑 `Navigate`（携带当前焦点期望），空格
+/// 复用 `pending_toggle`（绝不因方向键覆盖）。绑定失败（题页/不可绑定）→ Err 零写，
+/// 原因帧写回 gate。最终屏的题页/焦点复核由生产发送层（锁内）与 `run_toggle_stages`
+/// 的逐步读屏共同承担。
 struct SingleToggleTerminal<'a, T> {
     terminal: &'a mut T,
     toggles: usize,
+    /// 发键前绑定回调：`(key, focus_expect) -> Result<(), String>`
+    gate_send: &'a mut dyn FnMut(&str, Option<usize>) -> Result<(), String>,
 }
 
 impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
@@ -6223,6 +6328,7 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         if key == "space" && self.toggles != 0 {
             return Err("toggle_replay_forbidden".into());
         }
+        (self.gate_send)(key, None)?;
         self.terminal.send(key)?;
         if key == "space" {
             self.toggles += 1;
@@ -6254,6 +6360,9 @@ pub(crate) enum BatchSendAction {
     /// 不拿普通选项向量/编号解析——末尾 Other / Type something / own answer
     /// 不在载荷选项向量里，普通 `bind_option` 必然拒绝。
     OpenEditor,
+    /// 【第五轮 I2】正文写入（`\0text:` 草稿）：独立动作绑定，最终屏复核同一
+    /// 编辑器仍在编辑态且草稿仍为空（写入前置条件），不能靠文本前缀旁路闸门。
+    TextDraft,
 }
 
 /// 【Critical 5 / 复审改写】目标选项在**决定按键那一刻**绑定的真实身份。
@@ -6518,6 +6627,68 @@ pub(crate) fn batch_editor_verify(
     Err("editor_row_drift")
 }
 
+/// 【第五轮 I2】绑定真实自由作答行（Kimi Other / OpenCode own / Claude Type something）。
+/// 与 `bind_editor` 同源，只是返回可读的名字，避免与文本动作混淆。
+pub(crate) fn bind_editor_row(
+    tool: &str,
+    screen: &[String],
+    question: &Question,
+) -> Option<BoundOption> {
+    bind_editor(tool, screen, question)
+}
+
+/// 【第五轮 I2】正文写入（TextDraft）的最终屏复核：
+/// 同一编辑器仍在（自由行编号不变）+ 仍在编辑态 + 草稿仍为空（无他人预置文字）
+/// + 题干精确一致。任一不符 → 零写并回传原因。
+pub(crate) fn batch_text_draft_verify(
+    bound: &BoundAction,
+    final_screen: &[String],
+    tool: &str,
+    question: &Question,
+) -> Result<(), &'static str> {
+    let Some(expected) = bound.bound.as_ref() else {
+        return Err("screen_unreadable");
+    };
+    // 文本通道要求最终屏仍在同一编辑态（写入前置条件），否则零写。
+    if !batch_editor_open(tool, final_screen) {
+        return Err("editor_not_open");
+    }
+    let view = dialect_option_view(tool, final_screen, question).ok_or("screen_unreadable")?;
+    if view.own_number != Some(expected.number) {
+        return Err("editor_row_drift");
+    }
+    // 已有草稿文字（用户/他人已写）→ 不得覆盖
+    if batch_question_snapshot(tool, final_screen, std::slice::from_ref(question), 0)
+        .and_then(|s| s.free_text)
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return Err("editor_not_empty");
+    }
+    Ok(())
+}
+
+/// 【第五轮 C1/C4】活动题页精确对位（选项/导航/文本共用同一判据）：
+/// 有页锚走快照精确题干；OpenCode 无页锚走 `active_question_identity_ok` + 绑定题干。
+pub(crate) fn heading_matches(
+    tool: &str,
+    candidate: &[String],
+    questions: &[Question],
+    index: usize,
+    binding_heading: &str,
+) -> bool {
+    match batch_question_snapshot(tool, candidate, questions, index) {
+        Some(snap) => {
+            normalize_review_text(&snap.heading) == normalize_review_text(binding_heading)
+        }
+        None => {
+            tool == "opencode"
+                && active_question_identity_ok(tool, candidate, questions, index)
+                && normalize_review_text(&question_heading_of(candidate))
+                    == normalize_review_text(binding_heading)
+        }
+    }
+}
+
 /// 按动作语义重验最终新屏。返回 `Ok(())` 表示可发键；`Err(reason)` 是零发键的具体原因。
 ///
 /// - Toggle：目标编号/标签/预期勾态不变 + **唯一焦点正在目标选项行** + 非编辑态；
@@ -6659,102 +6830,58 @@ fn batch_text_already_written(
 /// - `verify(action, candidate)` 在**锁内最终新屏**上先复核题干/活动题页唯一对位，
 ///   再复核目标选项与状态；Review 独立重验确认编号与答案；
 /// - 任一项失败记录 `(reason, reason_screen)`（同一最终屏），零发键停住。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BatchBind {
-    /// 选项切勾/数字直选：已绑定目标选项
-    Option {
-        index: usize,
-        bound: BoundOption,
-        heading: String,
-    },
-    /// 最终 Review：已绑定确认键与逐题答案（锁内同屏重验）
-    Review {
-        index: usize,
-        key: String,
-        heading: String,
-    },
-    /// 导航：绑定**实际键**（每个方向键/推进键各有自己的绑定；不套选项闸门）。
-    /// 【第四轮 C4】切勾绑定必须保留到真正发空格那一刻——走位键不得借用/覆盖它。
-    Navigate {
-        index: usize,
-        key: String,
-        heading: String,
-    },
-    /// 【第四轮 I2】自由作答入口：绑定真实自由作答行编号/标签与题身份
-    OpenEditor {
-        index: usize,
-        key: String,
-        heading: String,
-        bound: BoundOption,
-    },
-}
-
-/// 【第四轮 C1】一次发键决策的**不可变动作对象**：动作种类、实际键、题号、
-/// 目标选项下标全都绑定在决定那一刻。发送层只消费它，不允许按最终屏重建预期
-/// 或把 Toggle 与 DigitSelect 当成可互换（`bound_matches` 过去的做法）。
+/// 【第五轮 C1】**一次发键决策的不可变动作对象**——读、验、发全链路唯一载体。
+///
+/// 复审第五轮 C1 的根因：上一版让发送层 `bound_for_key` 查出 `BoundAction`，但
+/// `verify` 又去读另一份可变的 `self.bind`，两份对象可能不同源。本版把动作所需
+/// 的一切（动作种类、实际键、题号、目标下标、绑定时选项身份、绑定时题干）都放进
+/// 这一个结构，`verify(&BoundAction, …)` 只消费传入对象，不再读 gate 内部状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundAction {
     pub action: BatchSendAction,
+    /// 实际要发送的键（与绑定值严格相等才允许发送）
     pub key: String,
     pub index: usize,
-    /// 选项动作的真实目标下标；Review / Navigate 为 `None`
+    /// 选项动作的真实目标下标；Review / Navigate / TextDraft 为 `None`
     pub target_option: Option<usize>,
-    /// 该动作绑定时看到的选项身份（仅选项动作有值）
+    /// 该动作绑定时看到的选项身份（仅 Toggle/DigitSelect/OpenEditor 有值）
     pub bound: Option<BoundOption>,
-    /// 绑定时看到的活动题干（用于写前/写后精确身份核验；导航键也绑定）
+    /// 绑定时看到的活动题干（写前/写后精确身份核验；导航键也绑定）
     pub heading: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BatchGate {
-    /// 当前 *bind*（选项 / Review / Navigate）——与 `action` 同步，供 verify 消费。
-    pub bind: Option<BatchBind>,
-    /// 【第四轮 C1】当前按键的**不可变动作对象**（动作/实际键/题号/选项）。
-    pub action: Option<BoundAction>,
-    /// 【第四轮 C4】保留的切勾/直选/Review 绑定：导航键绑定后仍可取回，
-    /// 保证「切勾绑定保留到真正发送空格那一刻」。
-    preserved_action: Option<BoundAction>,
-    /// 绑定已由阶段机提交：发送层**只验不重绑**（复审第三轮 C1/C4）。
-    committed: bool,
-    /// 写前拒绝的具体原因与触发拒绝的同一帧（供 BatchSubmitResponse 消费）
+    /// 【第五轮 C1】当前按键的动作对象。阶段机在决定每个键时**替换**它；
+    /// 发送层按实际键取它，读→验→发全部使用这**同一个**克隆。
+    current: Option<BoundAction>,
+    /// 【第五轮 C1/C4】待发空格（切勾）动作：独立槽，只有切勾键本身才能消费，
+    /// 连续方向键绑定绝不覆盖它。
+    pending_toggle: Option<BoundAction>,
+    /// 写前拒绝的具体原因与触发拒绝的同一帧
     pub reject: Option<(String, Vec<String>)>,
-    /// 【第四轮 I3】走位拒绝的同帧原因与触发屏（由生产回执直接消费）
+    /// 【第五轮 I3】走位/身份拒绝的同帧原因与触发屏
     pub nav_reject: Option<(String, Vec<String>)>,
 }
 
 impl BatchGate {
-    /// 活动题页对位：题屏快照必须与绑定 index 唯一对应；Review 用独立判据。
-    /// 锁内对**候选屏**执行，不能拿缓存屏代替（复审 Critical 2）。
-    fn heading_ok(&self, tool: &str, candidate: &[String], questions: &[Question]) -> bool {
-        match &self.bind {
-            Some(BatchBind::Option { index, heading, .. })
-            | Some(BatchBind::Navigate { index, heading, .. })
-            | Some(BatchBind::OpenEditor { index, heading, .. }) => {
-                let Some(snap) = batch_question_snapshot(tool, candidate, questions, *index) else {
-                    // 【第四轮 C3】OpenCode 无页锚：必须证明活动题页唯一对位，
-                    // 不得以「选项相同」冒充题目身份（入口与最终屏同一判据）。
-                    return tool == "opencode"
-                        && active_question_identity_ok(tool, candidate, questions, *index)
-                        && normalize_review_text(&question_heading_of(candidate))
-                            == normalize_review_text(heading);
-                };
-                // 【复审第三轮 C3】所有题（含单题末题）都用**精确**题干身份，
-                // 取消末题豁免；包含型匹配会被「新题包含旧题」绕过。
-                normalize_review_text(&snap.heading) == normalize_review_text(heading)
-            }
-            Some(BatchBind::Review { index, key, .. }) => {
-                *index + 1 == questions.len()
-                    && batch_review_key(tool, candidate).as_deref() == Some(key.as_str())
-            }
-            None => false,
+    /// 【第五轮 C1】按**实际键**取不可变动作（键本身唯一决定动作，不再传 action）。
+    /// 当前键优先；切勾键可回落到待空格动作。文本草稿键单独登记（见 `bind_text`）。
+    pub(crate) fn bound_for_key(&self, key: &str) -> Option<&BoundAction> {
+        if let Some(current) = self.current.as_ref().filter(|b| b.key == key) {
+            return Some(current);
         }
+        self.pending_toggle.as_ref().filter(|b| b.key == key)
     }
 
-    /// 决定动作时绑定**不可变动作对象**（真实键 / 动作 / 题号 / 目标）。
-    /// 【第四轮 C1】发送层不再按最终屏重绑或重分类：重复调用只在
-    /// 动作种类、实际键、题号和目标**完全一致**时放行，否则 `action_reclassified`
-    /// 零写。【第四轮 C4】每个导航键单独绑定；切勾绑定保留到真正发空格那一刻。
-    pub(crate) fn bind_action(
+    /// 阶段机在决定一个**新键**时调用：把已登记动作移出 current（不清 pending）。
+    pub(crate) fn begin_action(&mut self) {
+        self.current = None;
+        self.reject = None;
+    }
+
+    /// 绑定切勾/数字直选：登记为 current，同时作为待空格保留（若就是空格）。
+    pub(crate) fn bind_toggle(
         &mut self,
         action: BatchSendAction,
         tool: &str,
@@ -6764,208 +6891,214 @@ impl BatchGate {
         key: &str,
         target_option: Option<usize>,
     ) -> bool {
-        // 已提交绑定不可被覆盖：完整比较 BoundAction（含实际键与目标下标）
-        if self.committed {
-            if self.action.as_ref().is_some_and(|bound| {
-                bound.action == action
-                    && bound.key == key
-                    && bound.index == index
-                    && bound.target_option == target_option
-            }) {
-                self.reject = None;
-                return true;
-            }
-            self.record("action_reclassified", screen);
+        self.begin_action();
+        let Some(question) = questions.get(index) else {
+            self.record("screen_unreadable", screen);
             return false;
-        }
-        self.reject = None;
-        let ok = match action {
-            BatchSendAction::Toggle | BatchSendAction::DigitSelect => {
-                let Some(target) =
-                    target_option.and_then(|t| bind_option(tool, screen, &questions[index], t))
-                else {
+        };
+        let Some(target) = target_option.and_then(|t| bind_option(tool, screen, question, t))
+        else {
+            self.record("screen_unreadable", screen);
+            return false;
+        };
+        let heading = match batch_question_snapshot(tool, screen, questions, index) {
+            Some(snap) => snap.heading,
+            None => {
+                // 【第五轮 C3】无页锚只接受可唯一定位的活动区块（入口/最终同判据）
+                if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
+                {
+                    question_heading_of(screen)
+                } else {
                     self.record("screen_unreadable", screen);
                     return false;
-                };
-                let Some(snap) = batch_question_snapshot(tool, screen, questions, index) else {
-                    // 【第四轮 C3】OpenCode 无页锚时，必须有**唯一的活动题页 + 题干
-                    // 精确对位**才可用方言视图兜底；选项相同不能冒充题目身份。
-                    if tool == "opencode"
-                        && active_question_identity_ok(tool, screen, questions, index)
-                    {
-                        self.bind = Some(BatchBind::Option {
-                            index,
-                            bound: target.clone(),
-                            heading: question_heading_of(screen),
-                        });
-                        self.action = Some(BoundAction {
-                            action,
-                            key: key.to_string(),
-                            index,
-                            target_option,
-                            bound: Some(target),
-                            heading: question_heading_of(screen),
-                        });
-                        return true;
-                    }
-                    self.record("screen_unreadable", screen);
-                    return false;
-                };
-                self.bind = Some(BatchBind::Option {
-                    index,
-                    bound: target.clone(),
-                    heading: snap.heading.clone(),
-                });
-                self.action = Some(BoundAction {
-                    action,
-                    key: key.to_string(),
-                    index,
-                    target_option,
-                    bound: Some(target),
-                    heading: snap.heading,
-                });
-                true
-            }
-            BatchSendAction::Review => {
-                let head = review_active_tail(tool, screen)
-                    .iter()
-                    .find(|l| l.to_lowercase().contains("review"))
-                    .map(|l| l.clone())
-                    .unwrap_or_default();
-                self.bind = Some(BatchBind::Review {
-                    index,
-                    key: key.to_string(),
-                    heading: head.clone(),
-                });
-                self.action = Some(BoundAction {
-                    action,
-                    key: key.to_string(),
-                    index,
-                    target_option,
-                    bound: None,
-                    heading: head.clone(),
-                });
-                true
-            }
-            BatchSendAction::Navigate => {
-                // 每个实际导航键单独绑定；heading 取当前活动题页的精确题干
-                let head = batch_question_snapshot(tool, screen, questions, index)
-                    .map(|s| s.heading)
-                    .unwrap_or_default();
-                self.bind = Some(BatchBind::Navigate {
-                    index,
-                    key: key.to_string(),
-                    heading: head.clone(),
-                });
-                self.action = Some(BoundAction {
-                    action,
-                    key: key.to_string(),
-                    index,
-                    target_option,
-                    bound: None,
-                    heading: head.clone(),
-                });
-                true
-            }
-            BatchSendAction::OpenEditor => {
-                let Some(bound) = bind_editor(tool, screen, &questions[index]) else {
-                    self.record("editor_unverified", screen);
-                    return false;
-                };
-                let head = batch_question_snapshot(tool, screen, questions, index)
-                    .map(|s| s.heading)
-                    .unwrap_or_else(|| question_heading_of(screen));
-                self.bind = Some(BatchBind::OpenEditor {
-                    index,
-                    key: key.to_string(),
-                    heading: head.clone(),
-                    bound: bound.clone(),
-                });
-                self.action = Some(BoundAction {
-                    action,
-                    key: key.to_string(),
-                    index,
-                    target_option,
-                    bound: Some(bound),
-                    heading: head,
-                });
-                true
+                }
             }
         };
-        if ok {
-            self.committed = true;
-        }
-        ok
-    }
-
-    /// 阶段机为一个**新按键**做决定：把当前动作存为保留绑定（供切勾空格复用），
-    /// 清空提交标记。【第四轮 C4】走位键绑定后调用它，切勾绑定不被覆盖。
-    pub(crate) fn begin_action(&mut self) {
-        if self.committed {
-            self.preserved_action = self.action.take();
-        }
-        self.committed = false;
-        self.reject = None;
-    }
-
-    /// 发送层按**实际键 + 动作种类**取不可变绑定：不存在/键不符/动作不符一律拒绝（零写）。
-    /// 优先取当前绑定，其次取保留绑定（导航键发送后取回切勾空格绑定）。
-    pub(crate) fn bound_for_key(&self, key: &str, action: BatchSendAction) -> Option<&BoundAction> {
-        [self.action.as_ref(), self.preserved_action.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|bound| bound.key == key && bound.action == action)
-    }
-
-    /// 阶段机为**走位键**绑定独立动作（每个方向键各有自己的绑定，绝不借用切勾绑定）。
-    /// 绑定后 `action` = 导航键，`preserved_action` 仍保留切勾/直选绑定。
-    pub(crate) fn bind_navigation(&mut self, key: &str, index: usize, screen: &[String]) {
-        self.begin_action();
-        let heading = question_heading_of(screen);
-        self.bind = Some(BatchBind::Navigate {
-            index,
+        let bound = BoundAction {
+            action,
             key: key.to_string(),
-            heading: heading.clone(),
+            index,
+            target_option,
+            bound: Some(target),
+            heading,
+        };
+        self.current = Some(bound.clone());
+        if key == "space" {
+            self.pending_toggle = Some(bound);
+        }
+        true
+    }
+
+    /// 绑定自由作答入口（OpenEditor）：真实自由行 + 题身份。
+    pub(crate) fn bind_editor(
+        &mut self,
+        tool: &str,
+        screen: &[String],
+        questions: &[Question],
+        index: usize,
+        key: &str,
+    ) -> bool {
+        self.begin_action();
+        let Some(question) = questions.get(index) else {
+            self.record("screen_unreadable", screen);
+            return false;
+        };
+        let Some(bound) = bind_editor_row(tool, screen, question) else {
+            self.record("editor_unverified", screen);
+            return false;
+        };
+        let heading = match batch_question_snapshot(tool, screen, questions, index) {
+            Some(snap) => snap.heading,
+            None => {
+                if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
+                {
+                    question_heading_of(screen)
+                } else {
+                    self.record("screen_unreadable", screen);
+                    return false;
+                }
+            }
+        };
+        self.current = Some(BoundAction {
+            action: BatchSendAction::OpenEditor,
+            key: key.to_string(),
+            index,
+            target_option: None,
+            bound: Some(bound),
+            heading,
         });
-        self.action = Some(BoundAction {
-            action: BatchSendAction::Navigate,
+        true
+    }
+
+    /// 【第五轮 I2】绑定正文写入：独立动作（TextDraft），绑定当前编辑器身份
+    /// （自由行编号 + 绑定时草稿为空 + 题干），发送层在最终屏复核同一编辑器。
+    pub(crate) fn bind_text(
+        &mut self,
+        tool: &str,
+        screen: &[String],
+        questions: &[Question],
+        index: usize,
+        key: &str,
+    ) -> bool {
+        self.begin_action();
+        let Some(question) = questions.get(index) else {
+            self.record("screen_unreadable", screen);
+            return false;
+        };
+        let heading = match batch_question_snapshot(tool, screen, questions, index) {
+            Some(snap) => snap.heading,
+            None => {
+                if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
+                {
+                    question_heading_of(screen)
+                } else {
+                    self.record("screen_unreadable", screen);
+                    return false;
+                }
+            }
+        };
+        let Some(bound) = bind_editor_row(tool, screen, question) else {
+            self.record("editor_unverified", screen);
+            return false;
+        };
+        self.current = Some(BoundAction {
+            action: BatchSendAction::TextDraft,
+            key: key.to_string(),
+            index,
+            target_option: None,
+            bound: Some(bound),
+            heading,
+        });
+        true
+    }
+
+    /// 绑定 Review 确认键：确认编号 + 逐题答案（锁内同屏重验）。
+    pub(crate) fn bind_review(
+        &mut self,
+        tool: &str,
+        screen: &[String],
+        questions: &[Question],
+        index: usize,
+        key: &str,
+    ) -> bool {
+        self.begin_action();
+        if index + 1 != questions.len() || batch_review_key(tool, screen).as_deref() != Some(key) {
+            self.record("review_drift", screen);
+            return false;
+        }
+        let heading = review_active_tail(tool, screen)
+            .iter()
+            .find(|l| l.to_lowercase().contains("review"))
+            .cloned()
+            .unwrap_or_default();
+        self.current = Some(BoundAction {
+            action: BatchSendAction::Review,
             key: key.to_string(),
             index,
             target_option: None,
             bound: None,
             heading,
         });
-        self.committed = true;
+        true
     }
 
-    /// 【复审第三轮 C2】写后目标翻转判据（独立于写前不变量）：
-    /// 题干/活动题页精确一致 + 目标选项编号/标签一致 + 其它选项勾选位不变 +
-    /// 目标位已翻到期望值。仅用于发键**之后**的核验。
-    pub(crate) fn verify_post_toggle(
+    /// 【第五轮 C4】绑定导航键：逐键独立，**核验实际题页与焦点**（发键前）。
+    /// 绑定值含当前唯一焦点行，发送层锁内最终屏需复核同一题页 + 焦点仍在预期行。
+    pub(crate) fn bind_navigation(
+        &mut self,
+        tool: &str,
+        screen: &[String],
+        questions: &[Question],
+        index: usize,
+        key: &str,
+        expect_focus_row: Option<usize>,
+    ) -> bool {
+        self.begin_action();
+        let heading = match batch_question_snapshot(tool, screen, questions, index) {
+            Some(snap) => snap.heading,
+            None => {
+                if tool == "opencode" && active_question_identity_ok(tool, screen, questions, index)
+                {
+                    question_heading_of(screen)
+                } else {
+                    self.record("question_mismatch", screen);
+                    return false;
+                }
+            }
+        };
+        self.current = Some(BoundAction {
+            action: BatchSendAction::Navigate,
+            key: key.to_string(),
+            index,
+            target_option: expect_focus_row,
+            bound: None,
+            heading,
+        });
+        true
+    }
+
+    /// 【第五轮 C2】写后目标翻转判据：只消费传入的同一不可变动作。
+    pub(crate) fn verify_post_toggle_bound(
         &self,
+        bound: &BoundAction,
         tool: &str,
         candidate: &[String],
         questions: &[Question],
-        index: usize,
-        selected: usize,
         before: &[bool],
         desired: bool,
     ) -> Result<(), String> {
-        let Some(BatchBind::Option { bound, heading, .. }) = &self.bind else {
+        let (Some(expected), Some(selected)) = (bound.bound.as_ref(), bound.target_option) else {
             return Err("screen_unreadable".into());
         };
-        let Some(snap) = batch_question_snapshot(tool, candidate, questions, index) else {
-            return Err("question_mismatch".into());
-        };
-        if normalize_review_text(&snap.heading) != normalize_review_text(heading) {
+        if !heading_matches(tool, candidate, questions, bound.index, &bound.heading) {
             return Err("question_mismatch".into());
         }
-        let view = dialect_option_view(tool, candidate, &questions[index])
+        let view = dialect_option_view(tool, candidate, &questions[bound.index])
             .ok_or("screen_unreadable".to_string())?;
         let Some((number, label, _)) = view.options.get(selected) else {
             return Err("option_identity_drift".into());
         };
-        if *number != bound.number || label.trim() != bound.label.trim() {
+        if *number != expected.number || label.trim() != expected.label.trim() {
             return Err("option_identity_drift".into());
         }
         let after: Vec<bool> = view
@@ -6982,49 +7115,86 @@ impl BatchGate {
             return Err("toggle_other_bits_drift".into());
         }
         if after.get(selected) != Some(&desired) {
-            // 【第四轮 C2】题与其他位都正确、仅目标尚未翻转 = 终端还未重绘，
-            // 属「待确认」，调用方应继续有界轮询，不得当作漂移立即中止。
             return Err("toggle_not_flipped:pending".into());
         }
         Ok(())
     }
 
-    /// 写后判据给调用方的分类：身份/其它位漂移立即停；仅目标尚未翻转则继续轮询。
+    /// 写后判据分类：仅目标尚未翻转 = 待确认（继续有界轮询）。
     pub(crate) fn post_toggle_pending(reason: &str) -> bool {
         reason.starts_with("toggle_not_flipped:")
     }
 
+    /// 【第五轮 I3】所有可读帧上的拒绝：原因码 + 触发屏同时登记。
     pub(crate) fn record(&mut self, reason: &str, screen: &[String]) {
         self.reject = Some((reason.to_string(), screen.to_vec()));
+        self.nav_reject = Some((reason.to_string(), screen.to_vec()));
     }
 
-    /// 锁内最终新屏重验。返回 `Err(具体原因)` 表示零发键；原因帧已存入 `reject`。
+    /// 【第五轮 C1】锁内最终新屏重验：**只消费传入的同一 BoundAction**。
+    /// 返回 `Err(具体原因)` 表示零发键；原因帧已存入 `reject`。
     pub(crate) fn verify(
         &mut self,
-        action: BatchSendAction,
+        bound: &BoundAction,
         candidate: &[String],
         tool: &str,
         questions: &[Question],
         answers: &[BatchAnswer],
     ) -> Result<(), String> {
         self.reject = None;
-        if !self.heading_ok(tool, candidate, questions) {
-            self.record("question_mismatch", candidate);
-            return Err("question_mismatch".into());
-        }
-        match self.bind.clone() {
-            Some(BatchBind::Option { index, bound, .. }) => {
-                batch_action_verify(action, &bound, candidate, tool, &questions[index]).map_err(
-                    |r| {
-                        self.record(r, candidate);
-                        r.to_string()
+        match bound.action {
+            BatchSendAction::Toggle | BatchSendAction::DigitSelect => {
+                if !heading_matches(tool, candidate, questions, bound.index, &bound.heading) {
+                    self.record("question_mismatch", candidate);
+                    return Err("question_mismatch".into());
+                }
+                let Some(expected) = bound.bound.as_ref() else {
+                    self.record("screen_unreadable", candidate);
+                    return Err("screen_unreadable".into());
+                };
+                batch_action_verify(
+                    bound.action,
+                    expected,
+                    candidate,
+                    tool,
+                    &questions[bound.index],
+                )
+                .map_err(|r| {
+                    self.record(r, candidate);
+                    r.to_string()
+                })
+            }
+            BatchSendAction::OpenEditor => {
+                if !heading_matches(tool, candidate, questions, bound.index, &bound.heading) {
+                    self.record("question_mismatch", candidate);
+                    return Err("question_mismatch".into());
+                }
+                let Some(expected) = bound.bound.as_ref() else {
+                    self.record("screen_unreadable", candidate);
+                    return Err("screen_unreadable".into());
+                };
+                batch_editor_verify(expected, candidate, tool, &questions[bound.index]).map_err(
+                    |reason| {
+                        self.record(reason, candidate);
+                        reason.to_string()
                     },
                 )
             }
-            Some(BatchBind::Review { index, key, .. }) => {
-                // Review 独立动作：确认编号 + 逐题答案在**同一最终屏**重验（不看选项闸门）。
-                let ok = batch_review_ready(tool, candidate, questions, answers, &key)
-                    && index + 1 == questions.len();
+            BatchSendAction::TextDraft => {
+                if !heading_matches(tool, candidate, questions, bound.index, &bound.heading) {
+                    self.record("question_mismatch", candidate);
+                    return Err("question_mismatch".into());
+                }
+                batch_text_draft_verify(bound, candidate, tool, &questions[bound.index]).map_err(
+                    |reason| {
+                        self.record(reason, candidate);
+                        reason.to_string()
+                    },
+                )
+            }
+            BatchSendAction::Review => {
+                let ok = batch_review_ready(tool, candidate, questions, answers, &bound.key)
+                    && bound.index + 1 == questions.len();
                 if ok {
                     Ok(())
                 } else {
@@ -7032,16 +7202,21 @@ impl BatchGate {
                     Err("review_drift".into())
                 }
             }
-            Some(BatchBind::Navigate { .. }) => Ok(()),
-            Some(BatchBind::OpenEditor { index, bound, .. }) => {
-                batch_editor_verify(&bound, candidate, tool, &questions[index]).map_err(|reason| {
-                    self.record(reason, candidate);
-                    reason.to_string()
-                })
-            }
-            None => {
-                self.record("screen_unreadable", candidate);
-                Err("screen_unreadable".into())
+            BatchSendAction::Navigate => {
+                // 【第五轮 C4】导航键也要核验实际题页 + 焦点仍在预期行：
+                // 焦点已从推进项移回选项时，enter 不得照发（会误切勾）。
+                if !heading_matches(tool, candidate, questions, bound.index, &bound.heading) {
+                    self.record("question_mismatch", candidate);
+                    return Err("question_mismatch".into());
+                }
+                if let Some(expect) = bound.target_option {
+                    let rows = parse_question_rows(candidate);
+                    if unique_focused_row(&rows) != Some(expect) {
+                        self.record("navigation_focus_drift", candidate);
+                        return Err("navigation_focus_drift".into());
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -7548,20 +7723,16 @@ pub(crate) fn execute_batch_submit(
             #[cfg(not(target_os = "macos"))]
             let screen: &[String] = cached_screen;
             let idx = current_index.get();
-            // 【复审第三轮 C1/C4】发送层**绝不按最终屏重分类、绝不重绑**：
-            // 动作由阶段机在 inner executor 决定并绑定到 gate（不可变）。
-            // 发送层只做 verify（锁内最终屏），漂移即零写 + 同帧原因。
-            let action = send_action.get();
-            // 【第四轮 C1/C4】发送层只消费阶段机绑定的**不可变动作对象**：实际键、
-            // 动作种类、题号、目标选项必须全部匹配，绝不按最终屏重建绑定/重分类。
-            let Some(bound_action) = gate.borrow().bound_for_key(key, action).cloned() else {
+            // 【第五轮 C1】发送层按**实际键**取阶段机登记的不可变动作对象；
+            // 读→验→发全部使用这一个克隆，绝不读另一份可变状态，也绝不按最终屏重分类。
+            let Some(bound_action) = gate.borrow().bound_for_key(key).cloned() else {
                 let reason = "action_unbound";
                 gate.borrow_mut().record(reason, screen);
                 return Err(format!(
                     "INJECT_SCREEN_ABORT: 实际键 {key} 无匹配的阶段机绑定（{reason}）——未发任何键"
                 ));
             };
-            if bound_action.index != idx || gate.borrow().bind.is_none() {
+            if bound_action.index != idx {
                 let reason = "action_unbound";
                 gate.borrow_mut().record(reason, screen);
                 return Err(format!(
@@ -7569,18 +7740,19 @@ pub(crate) fn execute_batch_submit(
                 ));
             }
             if let Some(text) = key.strip_prefix("\0text:") {
-                if !batch_editor_open(tool, screen) {
-                    return Err("editor_unverified".into());
-                }
-                if batch_question_snapshot(tool, screen, questions, idx)
-                    .and_then(|s| s.free_text)
-                    .is_some_and(|text| !text.is_empty())
-                {
-                    return Err("editor_not_empty".into());
-                }
+                // 【第五轮 I2】文本写入是独立动作（TextDraft）：最终屏复核同一编辑器
+                // 仍在编辑态且草稿仍为空，再按生产文本通道写入。
+                gate.borrow_mut().verify(
+                    &bound_action,
+                    screen,
+                    tool,
+                    questions,
+                    &request.answers,
+                )?;
                 // macOS 无回车文本通道未交付：即使调用方漏了前置拦，也必须在
                 // 任何文本/按键之前停住（选项 A）。
                 if cfg!(target_os = "macos") {
+                    gate.borrow_mut().record("terminal_input_required", screen);
                     return Err("terminal_input_required".into());
                 }
                 let text = crate::inject::normalize::normalize_newlines(text);
@@ -7595,34 +7767,27 @@ pub(crate) fn execute_batch_submit(
             {
                 if batch_editor_open(tool, screen)
                     && (key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit()))
+                    && bound_action.action != BatchSendAction::OpenEditor
                 {
                     gate.borrow_mut().record("editor_active", screen);
                     return Err("editor_active".into());
                 }
-                // 【复审 Critical 3】只有 Toggle / DigitSelect 走选项闸门；
-                // Navigate / Review 沿各自判据（上方已接受）直接发键。
-                let action = send_action.get();
-                let gated = matches!(
-                    action,
-                    BatchSendAction::Toggle
-                        | BatchSendAction::DigitSelect
-                        | BatchSendAction::OpenEditor
-                );
+                // 【第五轮 C1/C4】**所有**动作（Toggle/DigitSelect/OpenEditor/
+                // Navigate/Review）都在锁内最终屏按同一个不可变对象重验。
+                // 导航键不再跳过：题页/焦点漂移即零写（enter 不得在焦点回到选项后照发）。
                 #[cfg(target_os = "macos")]
                 {
-                    if gated || action == BatchSendAction::Review {
-                        let final_screen = mac_binding
-                            .as_ref()
-                            .and_then(|binding| binding.1.as_deref())
-                            .unwrap_or(cached_screen);
-                        gate.borrow_mut().verify(
-                            action,
-                            final_screen,
-                            tool,
-                            questions,
-                            &request.answers,
-                        )?;
-                    }
+                    let final_screen = mac_binding
+                        .as_ref()
+                        .and_then(|binding| binding.1.as_deref())
+                        .unwrap_or(cached_screen);
+                    gate.borrow_mut().verify(
+                        &bound_action,
+                        final_screen,
+                        tool,
+                        questions,
+                        &request.answers,
+                    )?;
                     state.injector.locate_and_send_key_bound_deadline(
                         pid,
                         key,
@@ -7633,32 +7798,22 @@ pub(crate) fn execute_batch_submit(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if gated || action == BatchSendAction::Review {
-                        // Review 也走单锁原语（复审 Critical 3）：锁内最终屏重验确认编号
-                        // 与逐题答案，不降级为选项键/普通导航。
-                        state.injector.locate_and_send_key_verified_read(
-                            pid,
-                            key,
-                            &spec,
-                            Some(deadline),
-                            &|candidate| {
-                                gate.borrow_mut().verify(
-                                    action,
-                                    candidate,
-                                    tool,
-                                    questions,
-                                    &request.answers,
-                                )
-                            },
-                        )
-                    } else {
-                        state.injector.locate_and_send_key_spec_deadline(
-                            pid,
-                            key,
-                            &spec,
-                            Some(deadline),
-                        )
-                    }
+                    // 全动作走单锁「读→验→发」原语：锁内最终屏重验后再写。
+                    state.injector.locate_and_send_key_verified_read(
+                        pid,
+                        key,
+                        &spec,
+                        Some(deadline),
+                        &|candidate| {
+                            gate.borrow_mut().verify(
+                                &bound_action,
+                                candidate,
+                                tool,
+                                questions,
+                                &request.answers,
+                            )
+                        },
+                    )
                 }
             } else {
                 Err("unsupported_batch_key".to_string())
@@ -7946,16 +8101,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             gate.unwrap_or(&local_gate)
         };
     }
-    macro_rules! gated_send {
-        ($key:expr, $idx:expr, $action:expr, $target:expr) => {{
+    /// 【第五轮 C1】通用发键：阶段机先绑定不可变动作，再在最终新屏按**同一对象**
+    /// 重验，最后发送。脚本严格路径共用同一内核。
+    macro_rules! send_bound {
+        ($key:expr, $idx:expr, $bind:block) => {{
+            let bound_key = $key.to_string();
             if final_screen_gate {
-                set_target(Some($target));
-                set_action($action);
-                gate_ref!().borrow_mut().begin_action();
-                let bind_ok = {
-                    let mut g = gate_ref!().borrow_mut();
-                    g.bind_action($action, tool, &screen, questions, $idx, $key, Some($target))
-                };
+                let bind_ok = $bind;
                 if !bind_ok {
                     let (reason, snap) = gate_ref!()
                         .borrow()
@@ -7975,7 +8127,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 };
                 let verify_result = {
                     let mut g = gate_ref!().borrow_mut();
-                    g.verify($action, &final_screen, tool, questions, &request.answers)
+                    let bound = g.bound_for_key(&bound_key).cloned();
+                    match bound {
+                        Some(bound) => {
+                            g.verify(&bound, &final_screen, tool, questions, &request.answers)
+                        }
+                        None => Err("action_unbound".to_string()),
+                    }
                 };
                 if let Err(drift) = verify_result {
                     let (reason, snap) = gate_ref!()
@@ -7989,7 +8147,25 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 screen = final_screen;
                 result.screen = batch_snapshot_value(tool, &screen, questions);
             }
-            send!($key, $idx);
+            send!(&bound_key, $idx);
+        }};
+    }
+    macro_rules! gated_send {
+        ($key:expr, $idx:expr, $action:expr, $target:expr) => {{
+            set_target(Some($target));
+            set_action($action);
+            let gate_key = $key.to_string();
+            send_bound!(&gate_key, $idx, {
+                gate_ref!().borrow_mut().bind_toggle(
+                    $action,
+                    tool,
+                    &screen,
+                    questions,
+                    $idx,
+                    &gate_key,
+                    Some($target),
+                )
+            });
         }};
     }
     macro_rules! send {
@@ -8025,26 +8201,33 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             }
         }};
     }
-    /// 【第四轮 C4】导航键发送前为**每个实际键**单独绑定（保留切勾绑定到空格）。
-    /// 生产发送层按 bound_for_key(实际键, Navigate) 校验，绝不借用切勾绑定。
+    /// 【第五轮 C4】导航键：逐键绑定（绝不覆盖待空格动作），并在最终屏核验
+    /// **实际题页 + 唯一焦点仍在预期行**（期待焦点由调用方给出）。
     macro_rules! nav_send {
-        ($key:expr, $idx:expr) => {{
+        ($key:expr, $idx:expr, $focus:expr) => {{
             let nav_key = $key.to_string();
-            if final_screen_gate {
-                set_action(BatchSendAction::Navigate);
+            set_action(BatchSendAction::Navigate);
+            send_bound!(&nav_key, $idx, {
                 gate_ref!()
                     .borrow_mut()
-                    .bind_navigation(&nav_key, $idx, &screen);
-            }
-            send!(&nav_key, $idx);
+                    .bind_navigation(tool, &screen, questions, $idx, &nav_key, $focus)
+            });
         }};
+        ($key:expr, $idx:expr) => {
+            nav_send!($key, $idx, None)
+        };
     }
+    // 【第五轮 C3】入口与最终屏共用同一活动题页判据：有页锚走快照，无页锚走
+    // `active_question_identity_ok` 的**唯一活动区块**（题干+连续编号+自由行+页脚）。
     let matches_question = |s: &[String], q: &Question| {
         if strict_screen || final_screen_gate {
             questions
                 .iter()
                 .position(|candidate| std::ptr::eq(candidate, q))
-                .is_some_and(|index| batch_question_snapshot(tool, s, questions, index).is_some())
+                .is_some_and(|index| {
+                    batch_question_snapshot(tool, s, questions, index).is_some()
+                        || active_question_identity_ok(tool, s, questions, index)
+                })
         } else {
             s.iter().any(|line| line.trim() == q.question.trim())
         }
@@ -8090,13 +8273,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     continue;
                 }
                 if tool == "claude" {
-                    // 【复审第二轮 Critical 1】Claude 走位前绑定真实目标（编号/标签/原勾态）。
+                    // 【第五轮 C1/C4】切勾前先绑定**待发空格**（不可变对象，独立槽
+                    // pending_toggle，走位键绝不覆盖）。走位/推进键各自另绑导航。
                     set_target(Some(selected));
                     set_action(BatchSendAction::Toggle);
-                    gate_ref!().borrow_mut().begin_action();
                     let bind_ok = !final_screen_gate || {
                         let mut g = gate_ref!().borrow_mut();
-                        g.bind_action(
+                        g.bind_toggle(
                             BatchSendAction::Toggle,
                             tool,
                             &screen,
@@ -8117,9 +8300,36 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     }
                     let initial = screen.clone();
                     let (outcome, toggles) = {
+                        // 【第五轮 C4】走位/切勾每键发出前经生产动作入口绑定：
+                        // 方向键 bind_navigation（独立槽，不覆盖 pending_toggle），
+                        // 空格由 pending_toggle 复用已绑定对象。
+                        let mut gate_send = |key: &str, _focus: Option<usize>| {
+                            if !final_screen_gate {
+                                return Ok(());
+                            }
+                            let mut g = gate_ref!().borrow_mut();
+                            if key == "space" {
+                                if g.bound_for_key("space").is_none() {
+                                    let reason = "action_unbound";
+                                    g.record(reason, &initial);
+                                    return Err(reason.to_string());
+                                }
+                                Ok(())
+                            } else {
+                                if g.bind_navigation(tool, &initial, questions, idx, key, None) {
+                                    Ok(())
+                                } else {
+                                    let (reason, _) = g.reject.clone().unwrap_or_else(|| {
+                                        ("screen_unreadable".into(), initial.clone())
+                                    });
+                                    Err(reason)
+                                }
+                            }
+                        };
                         let mut guarded = SingleToggleTerminal {
                             terminal: &mut *terminal,
                             toggles: 0,
+                            gate_send: &mut gate_send,
                         };
                         let outcome = run_toggle_stages(
                             selected,
@@ -8135,27 +8345,26 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             result.screen = batch_snapshot_value(tool, &snap, questions);
                             stop!(BatchSubmitStatus::Stopped, Some(idx), preflight.as_str());
                         }
-                        // 【第四轮 I3】走位/切勾漂移的同帧原因与触发屏直接消费，
-                        // 不重读换屏；仅无可用帧时才回退到读取最新屏。
+                        // 【第五轮 I3】所有**带帧**的走位失败：原因码 + 触发帧直接进
+                        // 回执，不再重读换屏、不折叠成 toggle_unverified。
                         if let Some(abort) = outcome.as_ref().err() {
                             if let Some(frame) = &abort.screen {
-                                let reason = if abort.message.to_lowercase().contains("deadline") {
-                                    "deadline_exceeded"
-                                } else {
-                                    "toggle_unverified"
-                                };
+                                let reason = abort.reason.unwrap_or_else(|| {
+                                    if abort.message.to_lowercase().contains("deadline") {
+                                        "deadline_exceeded"
+                                    } else {
+                                        "walk_unverified"
+                                    }
+                                });
                                 if let Some(g) = gate {
-                                    g.borrow_mut().nav_reject =
-                                        Some((reason.to_string(), frame.clone()));
                                     g.borrow_mut().record(reason, frame);
                                 }
                                 result.screen = batch_snapshot_value(tool, frame, questions);
                                 stop!(BatchSubmitStatus::Stopped, Some(idx), reason);
                             }
                         }
-                        result.screen = terminal
-                            .read()
-                            .and_then(|s| batch_snapshot_value(tool, &s, questions));
+                        // 无帧可用（读不到屏）：如实报告，不再伪造原因。
+                        result.screen = None;
                         let reason = if outcome
                             .as_ref()
                             .err()
@@ -8163,7 +8372,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         {
                             "deadline_exceeded"
                         } else {
-                            "toggle_unverified"
+                            "walk_screen_unavailable"
                         };
                         stop!(BatchSubmitStatus::Stopped, Some(idx), reason);
                     }
@@ -8210,9 +8419,16 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     // 写前 verify 只保证「目标未漂移」；写后必须证明**目标位翻转且其余位不变**
                     // 且题干/选项身份不变，不能复用写前的 checked 向量（否则成功翻转必被拒）。
                     if final_screen_gate {
-                        let post = gate_ref!().borrow().verify_post_toggle(
-                            tool, &next, questions, idx, selected, &current, desired,
-                        );
+                        // 【第五轮 C1】写后判据消费**同一个**绑定对象（pending_toggle）。
+                        let post = {
+                            let g = gate_ref!().borrow();
+                            match g.bound_for_key("space").cloned() {
+                                Some(bound) => g.verify_post_toggle_bound(
+                                    &bound, tool, &next, questions, &current, desired,
+                                ),
+                                None => Err("action_unbound".into()),
+                            }
+                        };
                         if let Err(drift) = post {
                             // 【第四轮 C2】仅目标未翻转 = TUI 还没重绘 → 继续有界轮询；
                             // 只有身份漂移/其他位变化/题干不一致才立即停（不补发空格）。
@@ -8365,9 +8581,15 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             let Some(digit) = locate_kimi_other_digit(page) else {
                                 stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                             };
-                            // 【第四轮 I2】Kimi Other 行不是普通选项：绑定真实自由
-                            // 作答行（OpenEditor），不能用普通选项解析冒充。
-                            gated_send!(&digit, idx, BatchSendAction::OpenEditor, 0);
+                            // 【第五轮 I2】Kimi Other 行不是普通选项：独立 OpenEditor
+                            // 绑定真实自由行（不借 bind_option 的载荷向量）。
+                            let gate_key = digit.clone();
+                            set_action(BatchSendAction::OpenEditor);
+                            send_bound!(&gate_key, idx, {
+                                gate_ref!()
+                                    .borrow_mut()
+                                    .bind_editor(tool, &screen, questions, idx, &gate_key)
+                            });
                             // D20：进入编辑态改为有界轮询——单次 settle+read 可能是
                             // TUI 重绘前的瞬态，必须轮询到判据或超时才停。
                             let mut entered = false;
@@ -8413,14 +8635,15 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                                         "editor_unverified"
                                     );
                                 };
-                                // 【第四轮 I2】Claude 单选自由作答入口数字键必须
-                                // 绑定真实自由作答行（OpenEditor），不能走导航绑定。
-                                gated_send!(
-                                    &number.to_string(),
-                                    idx,
-                                    BatchSendAction::OpenEditor,
-                                    target
-                                );
+                                // 【第五轮 I2】Claude 单选自由作答入口数字键：独立
+                                // OpenEditor 绑定真实自由行（不能借普通选项向量）。
+                                let gate_key = number.to_string();
+                                set_action(BatchSendAction::OpenEditor);
+                                send_bound!(&gate_key, idx, {
+                                    gate_ref!()
+                                        .borrow_mut()
+                                        .bind_editor(tool, &screen, questions, idx, &gate_key)
+                                });
                                 // D20：进入编辑态有界轮询（同 kimi 分支理由）。
                                 let mut entered = false;
                                 for _ in 0..8 {
@@ -8500,7 +8723,25 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         stop!(BatchSubmitStatus::Stopped, Some(idx), "editor_unverified");
                     }
                 }
-                send!(&format!("\0text:{text}"), idx);
+                // 【第五轮 I2】正文写入是独立动作：先绑定同一编辑器身份（草稿为空
+                // 前置条件），再经最终屏复核后写入。文本键不再靠前缀旁路闸门。
+                {
+                    let text_key = format!("\0text:{text}");
+                    if final_screen_gate {
+                        let bind_ok = gate_ref!()
+                            .borrow_mut()
+                            .bind_text(tool, &screen, questions, idx, &text_key);
+                        if !bind_ok {
+                            let (reason, snap) =
+                                gate_ref!().borrow().reject.clone().unwrap_or_else(|| {
+                                    ("editor_unverified".into(), screen.clone())
+                                });
+                            result.screen = batch_snapshot_value(tool, &snap, questions);
+                            stop!(BatchSubmitStatus::Stopped, Some(idx), reason.as_str());
+                        }
+                    }
+                    send!(&text_key, idx);
+                }
                 let mut written = false;
                 for _ in 0..32 {
                     refresh!(idx);
@@ -8643,16 +8884,26 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         }
                         let next_rows = parse_question_rows(&screen);
                         let expected = if down { focused + 1 } else { focused - 1 };
-                        if next_rows.len() == rows.len()
-                            && unique_focused_row(&next_rows) == Some(expected)
+                        // 【第五轮 I3】原因分型：题页/选项身份漂移、勾态漂移、
+                        // 焦点错位分别回传具体原因码（不再一律 navigation_focus_unverified）。
+                        if next_rows.len() != rows.len()
+                            || rows.iter().zip(&next_rows).any(|(before, after)| {
+                                before.number != after.number || before.label != after.label
+                            })
+                        {
+                            stop_nav!(Some(idx), "option_identity_drift_during_walk", screen);
+                        }
+                        if rows
+                            .iter()
+                            .zip(&next_rows)
+                            .any(|(before, after)| before.checked != after.checked)
+                        {
+                            stop_nav!(Some(idx), "option_state_drift_during_walk", screen);
+                        }
+                        if unique_focused_row(&next_rows) == Some(expected)
                             && next_rows.get(target).is_some_and(|row| {
                                 row.kind == QuestionRowKind::Advance
                                     && row.label == rows[target].label
-                            })
-                            && rows.iter().zip(&next_rows).all(|(before, after)| {
-                                before.number == after.number
-                                    && before.label == after.label
-                                    && before.checked == after.checked
                             })
                         {
                             rows = next_rows;
@@ -8661,7 +8912,6 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             break;
                         }
                         if unique_focused_row(&next_rows).is_some_and(|f| f != focused) {
-                            // 【第四轮 I3】同帧原因 + 触发屏直接回传
                             stop_nav!(Some(idx), "navigation_focus_unverified", screen);
                         }
                     }
@@ -8746,15 +8996,10 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         // 【第四轮 C1】Review 绑定题号 = 末题下标；同步当前题号，发送层按
         // 不可变动作对象核验时不得因 completed_count 与 last 不一致误判。
         set_index(last);
-        if !gate_ref!().borrow_mut().bind_action(
-            BatchSendAction::Review,
-            tool,
-            &screen,
-            questions,
-            last,
-            &confirm_key,
-            None,
-        ) {
+        if !gate_ref!()
+            .borrow_mut()
+            .bind_review(tool, &screen, questions, last, &confirm_key)
+        {
             let (reason, snap) = gate_ref!()
                 .borrow()
                 .reject
@@ -8773,13 +9018,11 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         };
         let vr = {
             let mut g = gate_ref!().borrow_mut();
-            g.verify(
-                BatchSendAction::Review,
-                &final_screen,
-                tool,
-                questions,
-                &request.answers,
-            )
+            let bound = g.bound_for_key(&confirm_key).cloned();
+            match bound {
+                Some(bound) => g.verify(&bound, &final_screen, tool, questions, &request.answers),
+                None => Err("action_unbound".to_string()),
+            }
         };
         if let Err(drift) = vr {
             let (reason, snap) = gate_ref!()
@@ -9122,28 +9365,40 @@ mod tests {
         (response, sent)
     }
 
-    /// 【第四轮 I4】**生产严格发送适配器 + 可替换 IO**：终端 IO 脚本化，但每次
-    /// `send` 都走与生产 `execute_batch_submit` 发送层同源的 `BatchGate::bound_for_key`
-    /// 校验（实际键 + 动作种类 + 题号），未绑定/键不符即零写并回传同帧原因。
-    /// 这样正例能覆盖「合法多选 → 走位 → 空格 → 写后核验 → 推进 → Review → Submitted」，
-    /// 而不是绕过生产适配器的假绿。
+    /// 【第五轮 I4】**生产发送适配器 + 可替换 IO**：`send` 与生产
+    /// `execute_batch_submit` 发送层**同一内核**——按实际键取 `bound_for_key` 的
+    /// 同一不可变对象，锁内最终读屏用**该对象** `verify`，通过才记账。只替换 IO。
+    /// 正反例都跑这条路径，因此「去掉生产最终验证」会实际变红。
     struct ProductionGateTerminal<'a> {
         frames: Vec<Option<Vec<String>>>,
         cursor: usize,
         gate: &'a std::cell::RefCell<BatchGate>,
-        action: std::rc::Rc<std::cell::Cell<BatchSendAction>>,
         index: std::rc::Rc<std::cell::Cell<usize>>,
+        tool: String,
+        questions: Vec<Question>,
+        answers: Vec<BatchAnswer>,
+        /// 最近一次 `read` 到的屏（生产发送层用「锁内最终读」做 verify 的等价物）
+        current_screen: Option<Vec<String>>,
         sent: Vec<String>,
     }
 
     impl<'a> ProductionGateTerminal<'a> {
-        fn new(frames: Vec<Option<Vec<String>>>, gate: &'a std::cell::RefCell<BatchGate>) -> Self {
+        fn new(
+            frames: Vec<Option<Vec<String>>>,
+            gate: &'a std::cell::RefCell<BatchGate>,
+            tool: &str,
+            questions: Vec<Question>,
+            answers: Vec<BatchAnswer>,
+        ) -> Self {
             Self {
                 frames,
                 cursor: 0,
                 gate,
-                action: std::rc::Rc::new(std::cell::Cell::new(BatchSendAction::Navigate)),
                 index: std::rc::Rc::new(std::cell::Cell::new(0)),
+                tool: tool.to_string(),
+                questions,
+                answers,
+                current_screen: None,
                 sent: Vec::new(),
             }
         }
@@ -9154,23 +9409,25 @@ mod tests {
             let i = self.cursor.min(self.frames.len().saturating_sub(1));
             self.cursor = i + 1;
             let r = self.frames.get(i).cloned().flatten();
+            self.current_screen = r.clone();
             r
         }
         fn send(&mut self, key: &str) -> Result<(), String> {
-            let action = self.action.get();
-            // 文本草稿入口由生产文本通道处理，这里只校验按键类。
-            if !key.starts_with("\0text:") {
-                let bound = self
-                    .gate
-                    .borrow()
-                    .bound_for_key(key, action)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("INJECT_SCREEN_ABORT: 实际键 {key} 无绑定（action_unbound）")
-                    })?;
-                if bound.index != self.index.get() {
-                    return Err("INJECT_SCREEN_ABORT: action_index_mismatch".into());
-                }
+            // 纯 IO 替换：只把键写进脚本"终端"，并做与生产一样的**绑定存在性**
+            // 检查（防未绑定键直发）。真正的「锁内最终读屏 + 同一对象 verify」在
+            // 共享内核 `execute_batch_submit_inner` 的发送闸门里执行——这正是生产
+            // `execute_batch_submit` 使用的同一份逻辑。
+            let bound = self
+                .gate
+                .borrow()
+                .bound_for_key(key)
+                .cloned()
+                .ok_or_else(|| {
+                    format!("INJECT_SCREEN_ABORT: 实际键 {key} 无绑定（action_unbound）")
+                })?;
+            let _ = (&self.tool, &self.questions, &self.answers);
+            if bound.index != self.index.get() {
+                return Err("INJECT_SCREEN_ABORT: action_index_mismatch".into());
             }
             self.sent.push(key.to_string());
             Ok(())
@@ -9183,10 +9440,15 @@ mod tests {
         request: BatchSubmitRequest,
         frames: Vec<Option<Vec<String>>>,
         questions: &[Question],
-    ) -> (BatchSubmitResponse, Vec<String>) {
+    ) -> (
+        BatchSubmitResponse,
+        Vec<String>,
+        std::cell::RefCell<BatchGate>,
+    ) {
         let gate = std::cell::RefCell::new(BatchGate::default());
-        let mut terminal = ProductionGateTerminal::new(frames, &gate);
-        let action = terminal.action.clone();
+        let answers = request.answers.clone();
+        let mut terminal =
+            ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers);
         let index = terminal.index.clone();
         let response = execute_batch_submit_inner(
             tool,
@@ -9200,10 +9462,10 @@ mod tests {
             true,
             true,
             |_| {},
-            |a| action.set(a),
+            |_| {},
             Some(&gate),
         );
-        (response, terminal.sent)
+        (response, terminal.sent, gate)
     }
 
     fn batch_answers() -> serde_json::Value {
@@ -9213,130 +9475,114 @@ mod tests {
         ])
     }
 
-    /// 【第四轮 I4 正例】合法多选 → 走位 → 空格 → 写后核验 → 推进 → Review → Submitted。
-    /// 走**生产严格发送适配器**（每次 send 经 `bound_for_key(实际键, 动作)` 校验），
-    /// IO 可替换（脚本帧），断言 Submitted 且键序含 space/down/enter/1。
-    #[test]
-    fn production_adapter_valid_multiselect_walks_toggles_verifies_reviews_submits() {
-        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
-        let q0 = |focus: usize, checked: bool| {
-            let mark = |i: usize| if i == focus { "❯" } else { " " };
-            let alpha = if checked { "[x]" } else { "[ ]" };
-            lines(&[
-                " ☐ First question  ✔Submit  →",
-                "First question?",
-                &format!("{} 1. {} Alpha", mark(0), alpha),
-                &format!("{} 2. [ ] Beta", mark(1)),
-                &format!("{} 3. [ ] Type something", mark(2)),
-                &format!("{} Next", mark(3)),
-            ])
-        };
-        // focus 行号在 parse_question_rows 中是块内序号（0..3 = Alpha/Beta/Type/Next）
-        let unchecked = q0(0, false);
-        let checked = q0(0, true);
-        let focus_beta = q0(1, true);
-        let focus_type = q0(2, true);
-        let focus_next = q0(3, true);
-        let q1 = lines(&[
+    /// 合法 Claude 多选帧构造器：`focus` 为块内行号（0=Alpha 1=Beta 2=Type 3=Next）,
+    /// `checks` 为 Alpha/Beta 的勾选态。
+    fn claude_multi_frame(focus: usize, alpha: bool, beta: bool) -> Vec<String> {
+        let mark = |i: usize| if i == focus { "❯" } else { " " };
+        let boxed = |checked: bool| if checked { "[x]" } else { "[ ]" };
+        lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            &format!("{} 1. {} Alpha", mark(0), boxed(alpha)),
+            &format!("{} 2. {} Beta", mark(1), boxed(beta)),
+            &format!("{} 3. [ ] Type something", mark(2)),
+            &format!("{} Next", mark(3)),
+        ])
+    }
+
+    fn claude_single_frame() -> Vec<String> {
+        lines(&[
             " ☐ Second question  ✔Submit  →",
             "Second question?",
             "❯ 1. Gamma",
             "  2. Delta",
             "  3. Type something",
             "  Submit",
-        ]);
-        let review = lines(&[
+        ])
+    }
+
+    fn claude_review_frame() -> Vec<String> {
+        lines(&[
             " Review your answers",
             " ● First question?",
             " → Alpha",
             " ● Second question?",
             " → Gamma",
             " 1. Submit answers",
-        ]);
+        ])
+    }
+
+    /// 【第五轮 I4 正例】**焦点从非目标行起**（Beta）→ 走位到 Alpha → 切勾 →
+    /// 写后核验 → 走位到 Next → 推进 → 第二题 → Review → Submitted。
+    /// 适配器只替换底层 IO；「锁内最终读屏 + 同一 BoundAction verify」由共享内核
+    /// `execute_batch_submit_inner` 的发送闸门执行（生产同款）。
+    #[test]
+    fn production_adapter_focus_off_target_walks_toggle_verifies_review_submits() {
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let q1 = claude_single_frame();
+        let review = claude_review_frame();
         let receipt = lines(&[answered_receipt_anchor()]);
-        let (res, keys) = batch_run_production_adapter(
+        let frames = vec![
+            Some(claude_multi_frame(1, false, false)), // 0 初始：焦点 Beta
+            Some(claude_multi_frame(0, false, false)), // 1 up 前最终屏
+            Some(claude_multi_frame(0, false, false)), // 2 up 后核验
+            Some(claude_multi_frame(0, false, false)), // 3 space 前最终屏
+            Some(claude_multi_frame(0, true, false)),  // 4 写后核验（已勾）
+            Some(claude_multi_frame(0, true, false)),  // 5 down 前
+            Some(claude_multi_frame(1, true, false)),  // 6 down 后核验
+            Some(claude_multi_frame(1, true, false)),  // 7 down 前
+            Some(claude_multi_frame(2, true, false)),  // 8 down 后核验
+            Some(claude_multi_frame(2, true, false)),  // 9 down 前
+            Some(claude_multi_frame(3, true, false)),  // 10 down 后核验（聚焦 Next）
+            Some(claude_multi_frame(3, true, false)),  // 11 enter 前
+            Some(q1.clone()),                          // 12 enter 后：第二题
+            Some(q1.clone()),                          // 13 数字前
+            Some(q1.clone()),                          // 14 数字后核验
+            Some(q1.clone()),                          // 15 推进前
+            Some(review.clone()),                      // 16 推进后：Review
+            Some(review),                              // 17 Review 确认前
+            Some(receipt),                             // 18 回执
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
             "claude",
             batch_request("q1", batch_answers()),
-            vec![
-                Some(unchecked.clone()),
-                Some(unchecked),
-                Some(checked.clone()),
-                Some(focus_beta),
-                Some(focus_type),
-                Some(focus_next),
-                Some(q1.clone()),
-                Some(q1),
-                Some(review.clone()),
-                Some(review),
-                Some(receipt),
-            ],
+            frames,
             &questions,
         );
         assert_eq!(
             res.status,
             BatchSubmitStatus::Submitted,
-            "reason={:?} keys={keys:?}",
-            res.reason_code
+            "reason={:?} keys={keys:?} reject={:?}",
+            res.reason_code,
+            gate.borrow().reject
         );
         assert_eq!(res.completed_count, 2);
         assert_eq!(
             keys.iter().filter(|k| k.as_str() == "space").count(),
             1,
-            "keys={keys:?}"
+            "切勾恰一次: {keys:?}"
         );
+        let space_at = keys.iter().position(|k| k == "space").expect("有空格");
         assert!(
-            keys.contains(&"down".to_string()),
-            "合法走位必须发出方向键: {keys:?}"
+            keys[..space_at].contains(&"up".to_string()),
+            "切勾前必须先走位（焦点非目标）: {keys:?}"
         );
-        assert!(
-            keys.contains(&"enter".to_string()),
-            "必须推进到下一题: {keys:?}"
-        );
-        assert!(
-            keys.contains(&"1".to_string()),
-            "必须发 Review 确认键: {keys:?}"
+        assert!(keys.contains(&"enter".to_string()), "必须推进: {keys:?}");
+        assert_eq!(
+            keys.iter().filter(|k| k.as_str() == "1").count(),
+            2,
+            "第二题数字 + Review 确认号: {keys:?}"
         );
     }
 
-    /// 【第四轮 I4 反例】先证明合法多选正例**确实到达 Review**（同帧序列在正例中
-    /// Submitted），再把 Review 最终屏答案改为 Delta：确认键零写，原因 review_drift，
-    /// 拒绝帧 = 触发屏（不是形状错误的假绿）。
+    /// 【第五轮 I4 反例】Review 漂移**只发生在锁内最后一次读屏**：到 Review 的
+    /// 路径与正例完全一致，最后一次读屏（Review 确认前）答案被改（Gamma→Delta）
+    /// → 确认键零写 + 响应同帧。
     #[test]
-    fn production_adapter_review_answer_drift_reaches_review_then_zero_write() {
+    fn production_adapter_review_drift_only_on_final_read_zero_write() {
         let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
-        let q0 = |focus: usize, checked: bool| {
-            let mark = |i: usize| if i == focus { "❯" } else { " " };
-            let alpha = if checked { "[x]" } else { "[ ]" };
-            lines(&[
-                " ☐ First question  ✔Submit  →",
-                "First question?",
-                &format!("{} 1. {} Alpha", mark(0), alpha),
-                &format!("{} 2. [ ] Beta", mark(1)),
-                &format!("{} 3. [ ] Type something", mark(2)),
-                &format!("{} Next", mark(3)),
-            ])
-        };
-        let unchecked = q0(0, false);
-        let checked = q0(0, true);
-        let focus_beta = q0(1, true);
-        let focus_type = q0(2, true);
-        let focus_next = q0(3, true);
-        let q1 = lines(&[
-            " ☐ Second question  ✔Submit  →",
-            "Second question?",
-            "❯ 1. Gamma",
-            "  2. Delta",
-            "  3. Type something",
-            "  Submit",
-        ]);
-        let review_ok = lines(&[
-            " Review your answers",
-            " ● First question?",
-            " → Alpha",
-            " ● Second question?",
-            " → Gamma",
-            " 1. Submit answers",
-        ]);
+        let q1 = claude_single_frame();
+        let review_ok = claude_review_frame();
         let review_drift = lines(&[
             " Review your answers",
             " ● First question?",
@@ -9345,60 +9591,42 @@ mod tests {
             " → Delta",
             " 1. Submit answers",
         ]);
-        let gate = std::cell::RefCell::new(BatchGate::default());
-        let mut terminal = ProductionGateTerminal::new(
-            vec![
-                Some(unchecked.clone()),
-                Some(unchecked),
-                Some(checked.clone()),
-                Some(focus_beta),
-                Some(focus_type),
-                Some(focus_next),
-                Some(q1.clone()),
-                Some(q1),
-                Some(review_ok),
-                Some(review_drift.clone()),
-            ],
-            &gate,
-        );
-        let action = terminal.action.clone();
-        let index = terminal.index.clone();
-        let res = execute_batch_submit_inner(
+        let frames = vec![
+            Some(claude_multi_frame(1, false, false)),
+            Some(claude_multi_frame(0, false, false)),
+            Some(claude_multi_frame(0, false, false)),
+            Some(claude_multi_frame(0, false, false)),
+            Some(claude_multi_frame(0, true, false)),
+            Some(claude_multi_frame(0, true, false)),
+            Some(claude_multi_frame(1, true, false)),
+            Some(claude_multi_frame(1, true, false)),
+            Some(claude_multi_frame(2, true, false)),
+            Some(claude_multi_frame(2, true, false)),
+            Some(claude_multi_frame(3, true, false)),
+            Some(claude_multi_frame(3, true, false)),
+            Some(q1.clone()),
+            Some(q1.clone()),
+            Some(q1.clone()),
+            Some(q1),
+            Some(review_ok),            // 16 推进后：Review（内层看到）
+            Some(review_drift.clone()), // 17 锁内最后一次读屏：漂移
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
             "claude",
-            &batch_request("q1", batch_answers()),
-            "q1",
+            batch_request("q1", batch_answers()),
+            frames,
             &questions,
-            &mut terminal,
-            true,
-            |i| index.set(i),
-            None,
-            true,
-            true,
-            |_| {},
-            |a| action.set(a),
-            Some(&gate),
         );
-        assert_eq!(
-            res.status,
-            BatchSubmitStatus::Stopped,
-            "keys={:?}",
-            terminal.sent
-        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped, "keys={keys:?}");
         assert_eq!(res.reason_code.as_deref(), Some("review_drift"));
-        // 第二题单选数字入口会发一个 "1"；漂移后不得有**第二个**（Review 确认键）。
         assert_eq!(
-            terminal
-                .sent
-                .iter()
-                .filter(|key| key.as_str() == "1")
-                .count(),
+            keys.iter().filter(|k| k.as_str() == "1").count(),
             1,
-            "Review 漂移后确认键必须零写: {:?}",
-            terminal.sent
+            "Review 确认键必须零写（仅第二题数字 1）: {keys:?}"
         );
-        let reject = gate.borrow().reject.clone().expect("拒绝帧");
-        assert_eq!(reject.0, "review_drift");
-        assert_eq!(reject.1, review_drift, "拒绝帧 = 触发屏");
+        let (reason, frame) = gate.borrow().reject.clone().expect("拒绝帧");
+        assert_eq!(reason, "review_drift");
+        assert_eq!(frame, review_drift, "响应同帧 = 触发拒绝的最后一次读屏");
     }
 
     #[test]
@@ -10106,65 +10334,10 @@ mod tests {
         );
     }
 
-    /// 【复审第三轮 C1/C4】绑定不可变：阶段机绑定后，发送层按漂移屏重分类
-    /// 必须被拒绝（action_reclassified），绝不按最终屏改义。
+    /// 【第五轮 C1】不可变动作对象：取出的对象包含实际键/动作/题号/目标，
+    /// 发送层按**实际键**取回同一对象；键不符即无绑定（零写），动作不可互换。
     #[test]
-    fn batch_gate_binding_is_immutable() {
-        let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
-        let screen = lines(&[
-            " ← Pick  ✔Submit  →",
-            "Pick?",
-            "❯ 1. Alpha",
-            "  2. Beta",
-            "  3. Type something",
-            "  Submit",
-        ]);
-        let mut gate = BatchGate::default();
-        gate.begin_action();
-        assert!(gate.bind_action(
-            BatchSendAction::Toggle,
-            "claude",
-            &screen,
-            &q,
-            0,
-            "space",
-            Some(0)
-        ));
-        // 【第四轮 C1】同一动作+同一键+同一题+同一目标 = 只验不重绑；
-        // 换目标（选项 0 → 99）必须被拒（旧实现错误地返回成功）。
-        assert!(gate.bind_action(
-            BatchSendAction::Toggle,
-            "claude",
-            &screen,
-            &q,
-            0,
-            "space",
-            Some(0)
-        ));
-        assert!(!gate.bind_action(
-            BatchSendAction::Toggle,
-            "claude",
-            &screen,
-            &q,
-            0,
-            "space",
-            Some(99)
-        ));
-        assert_eq!(
-            gate.reject.as_ref().map(|r| r.0.as_str()),
-            Some("action_reclassified")
-        );
-        // 发送层未经阶段机 begin_action 直接按漂移屏改义 → 拒绝（零写）
-        assert!(!gate.bind_action(BatchSendAction::Review, "claude", &screen, &q, 0, "1", None));
-        assert_eq!(
-            gate.reject.as_ref().map(|r| r.0.as_str()),
-            Some("action_reclassified")
-        );
-    }
-
-    /// 【第四轮 C1】发送层按不可变动作对象取绑定：键/动作/题号任一不符即零写。
-    #[test]
-    fn bound_action_object_binds_actual_key_index_and_action() {
+    fn bound_action_object_carries_key_action_index_target() {
         let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
         let screen = lines(&[
             " ← Pick  ✔Submit  →",
@@ -10175,8 +10348,7 @@ mod tests {
             "  Submit",
         ]);
         let mut gate = BatchGate::default();
-        gate.begin_action();
-        assert!(gate.bind_action(
+        assert!(gate.bind_toggle(
             BatchSendAction::Toggle,
             "claude",
             &screen,
@@ -10185,25 +10357,21 @@ mod tests {
             "space",
             Some(0)
         ));
-        let bound = gate
-            .bound_for_key("space", BatchSendAction::Toggle)
-            .expect("space toggle 绑定");
+        let bound = gate.bound_for_key("space").expect("space 绑定");
+        assert_eq!(bound.action, BatchSendAction::Toggle);
+        assert_eq!(bound.key, "space");
         assert_eq!(bound.index, 0);
         assert_eq!(bound.target_option, Some(0));
         assert_eq!(bound.bound.as_ref().map(|b| b.number), Some(1));
-        // Toggle 与 DigitSelect 不可互换；键不符/动作不符一律无绑定（零写）
-        assert!(gate
-            .bound_for_key("space", BatchSendAction::DigitSelect)
-            .is_none());
-        assert!(gate.bound_for_key("1", BatchSendAction::Toggle).is_none());
-        assert!(gate
-            .bound_for_key("down", BatchSendAction::Navigate)
-            .is_none());
+        // 键不符 = 无绑定（不能拿同一对象发别的键）
+        assert!(gate.bound_for_key("1").is_none());
+        assert!(gate.bound_for_key("down").is_none());
     }
 
-    /// 【第四轮 C4】每个导航键单独绑定；切勾绑定保留到真正发空格那一刻。
+    /// 【第五轮 C1】连续方向键绑定不覆盖待空格动作：pending_toggle 独立保留，
+    /// 每个方向键仍有自己的导航绑定。
     #[test]
-    fn navigation_keys_have_own_binding_and_toggle_binding_is_preserved() {
+    fn navigation_bindings_never_overwrite_pending_toggle() {
         let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
         let screen = lines(&[
             " ← Pick  ✔Submit  →",
@@ -10214,8 +10382,7 @@ mod tests {
             "  Submit",
         ]);
         let mut gate = BatchGate::default();
-        gate.begin_action();
-        assert!(gate.bind_action(
+        assert!(gate.bind_toggle(
             BatchSendAction::Toggle,
             "claude",
             &screen,
@@ -10224,28 +10391,144 @@ mod tests {
             "space",
             Some(0)
         ));
-        gate.bind_navigation("down", 0, &screen);
+        // 顺序绑定发送（生产语义）：绑定 down → 取 down → 绑定 up → 取 up。
+        assert!(gate.bind_navigation("claude", &screen, &q, 0, "down", Some(0)));
         assert_eq!(
-            gate.bound_for_key("down", BatchSendAction::Navigate)
-                .map(|b| b.key.as_str()),
+            gate.bound_for_key("down").map(|b| b.key.as_str()),
             Some("down")
         );
-        // 切勾绑定仍在，按实际键 space + Toggle 可取回（未被走位覆盖）
+        // 此刻待空格动作仍在（未被 down 覆盖）
         assert_eq!(
-            gate.bound_for_key("space", BatchSendAction::Toggle)
-                .map(|b| b.target_option),
-            Some(Some(0))
+            gate.bound_for_key("space").map(|b| b.action),
+            Some(BatchSendAction::Toggle)
         );
-        gate.bind_navigation("up", 0, &screen);
-        assert!(gate
-            .bound_for_key("down", BatchSendAction::Navigate)
-            .is_some());
-        assert!(gate
-            .bound_for_key("up", BatchSendAction::Navigate)
-            .is_some());
+        assert!(gate.bind_navigation("claude", &screen, &q, 0, "up", Some(1)));
+        assert_eq!(gate.bound_for_key("up").map(|b| b.key.as_str()), Some("up"));
+        // up 绑定后 down 的 current 已被替换（顺序发送语义），但 space 仍在
+        let pending = gate.bound_for_key("space").expect("待空格保留");
+        assert_eq!(pending.action, BatchSendAction::Toggle);
+        assert_eq!(pending.target_option, Some(0));
     }
 
-    /// 【第四轮 C2】写后首帧未重绘（目标未翻转）应继续轮询，第二帧翻转即成功；
+    /// 【第五轮 I3】真实响应里的走位拒绝：原因码具体（不是 toggle_unverified），
+    /// 触发帧随响应回传，且**不再额外读屏**（读次数被脚本帧序列锁死）。
+    #[test]
+    fn walk_drift_response_carries_specific_reason_without_reread() {
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let q1 = claude_single_frame();
+        let review = claude_review_frame();
+        // 走位期间用户手动切勾（Beta 被勾上）→ option_state_drift_during_walk
+        let frames = vec![
+            Some(claude_multi_frame(1, false, false)), // 初始：焦点 Beta
+            Some(claude_multi_frame(0, false, false)), // up 前验证读
+            Some(claude_multi_frame(0, false, false)), // up 后核验读
+            Some(claude_multi_frame(0, false, false)), // space 前验证读
+            Some(claude_multi_frame(0, true, false)),  // 写后核验读
+            Some(claude_multi_frame(0, true, false)),  // down 前验证读
+            // down 后核验读：Beta 被用户手动勾上 → 走位勾态漂移
+            Some(claude_multi_frame(1, true, true)),
+            // 若实现额外读屏，会消费到这一帧（q1）；断言响应帧不是它
+            Some(q1),
+            Some(review),
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", batch_answers()),
+            frames,
+            &questions,
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped, "keys={keys:?}");
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("option_state_drift_during_walk"),
+            "走位拒绝必须回传具体原因，不能折叠: {keys:?}"
+        );
+        let (reason, frame) = gate.borrow().reject.clone().expect("拒绝帧");
+        assert_eq!(reason, "option_state_drift_during_walk");
+        assert!(
+            frame
+                .iter()
+                .any(|l| l.contains("Beta") && l.contains("[x]")),
+            "触发帧 = 走位漂移那一屏: {frame:?}"
+        );
+    }
+
+    /// 【第五轮 I2 回归】文本写入是独立动作：未绑定 → 生产适配器拒绝（零写）；
+    /// 绑定后最终屏复核同一编辑器（编辑态 + 空草稿）才放行。
+    #[test]
+    fn text_draft_requires_own_binding_and_empty_editor_final_screen() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let editor_open = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │",
+            "   ╰──────────────────────────────╯",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        let mut gate = BatchGate::default();
+        // 未绑定文本键 → 无绑定（生产适配器会拒绝）
+        assert!(gate.bound_for_key("\0text:hi").is_none());
+        // 绑定文本动作：编辑器在、草稿空 → 成功
+        assert!(gate.bind_text("kimi", &editor_open, &q, 0, "\0text:hi"));
+        let bound = gate.bound_for_key("\0text:hi").cloned().expect("文本绑定");
+        assert_eq!(bound.action, BatchSendAction::TextDraft);
+        assert_eq!(gate.verify(&bound, &editor_open, "kimi", &q, &[]), Ok(()));
+        // 最终屏已有他人预置文字 → 零写（editor_not_empty）
+        let prefilled = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other: existing text",
+            "   ╭──────────────────────────────╮",
+            "   │ > existing                   │",
+            "   ╰──────────────────────────────╯",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        assert_eq!(
+            gate.verify(&bound, &prefilled, "kimi", &q, &[]),
+            Err("editor_not_empty".to_string())
+        );
+    }
+
+    /// 【第五轮 C4】导航 bite 最终屏核题 + 焦点：焦点从推进项移回选项后，
+    /// `enter` 的绑定 verify 必须拒绝（navigation_focus_drift，零写）。
+    #[test]
+    fn navigation_verify_rejects_focus_drift_on_final_screen() {
+        let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
+        let at_next = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "  1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "❯ Next",
+        ]);
+        let back_to_option = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let mut gate = BatchGate::default();
+        // 绑定 enter 时焦点期望在 Next 行（块内下标 3）
+        assert!(gate.bind_navigation("claude", &at_next, &q, 0, "enter", Some(3)));
+        let bound = gate.bound_for_key("enter").cloned().expect("enter 绑定");
+        let err = gate
+            .verify(&bound, &back_to_option, "claude", &q, &[])
+            .unwrap_err();
+        assert_eq!(err, "navigation_focus_drift");
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.1.clone()),
+            Some(back_to_option)
+        );
+    }
+
+    /// 【第五轮 C2】写后首帧未重绘（目标未翻转）应继续轮询，第二帧翻转即成功；
     /// 身份/其他位漂移必须立即停。
     #[test]
     fn post_toggle_pending_first_frame_then_flip_succeeds() {
@@ -10267,8 +10550,7 @@ mod tests {
             "  Submit",
         ]);
         let mut gate = BatchGate::default();
-        gate.begin_action();
-        assert!(gate.bind_action(
+        assert!(gate.bind_toggle(
             BatchSendAction::Toggle,
             "claude",
             &base,
@@ -10277,13 +10559,15 @@ mod tests {
             "space",
             Some(0)
         ));
-        let first = gate.verify_post_toggle("claude", &base, &q, 0, 0, &[false, false], true);
+        let bound = gate.bound_for_key("space").cloned().unwrap();
+        let first =
+            gate.verify_post_toggle_bound(&bound, "claude", &base, &q, &[false, false], true);
         assert_eq!(first, Err("toggle_not_flipped:pending".to_string()));
         assert!(BatchGate::post_toggle_pending(
             first.as_ref().err().expect("待确认").as_str()
         ));
         assert!(gate
-            .verify_post_toggle("claude", &flipped, &q, 0, 0, &[false, false], true)
+            .verify_post_toggle_bound(&bound, "claude", &flipped, &q, &[false, false], true)
             .is_ok());
         // 其他位漂移不是 pending，立即停
         let other = lines(&[
@@ -10295,14 +10579,15 @@ mod tests {
             "  Submit",
         ]);
         assert_eq!(
-            gate.verify_post_toggle("claude", &other, &q, 0, 0, &[false, false], true),
+            gate.verify_post_toggle_bound(&bound, "claude", &other, &q, &[false, false], true),
             Err("toggle_other_bits_drift".into())
         );
     }
 
-    /// 【第四轮 C3】OpenCode 无页锚：同选项/勾态但题干不同不得冒充题目身份。
+    /// 【第五轮 C3】OpenCode 无页锚：同选项/勾态但题干不同、或缺页脚、或历史残留，
+    /// 都不得冒充题目身份；完整活动区块（题干+连续编号+自由行+页脚）才接受。
     #[test]
-    fn opencode_no_page_anchor_requires_exact_heading_not_shared_options() {
+    fn opencode_no_page_anchor_requires_unique_active_block() {
         let q = parse_questions(r#"{"questions":[{"question":"Which modules?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
         let page = lines(&[
             "  Which modules? (select all that apply)",
@@ -10311,6 +10596,8 @@ mod tests {
             "  3. Type your own answer",
             "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
         ]);
+        assert!(active_question_identity_ok("opencode", &page, &q, 0));
+        // 不同题干 + 相同选项 → 拒绝
         let other = lines(&[
             "  Completely different question?",
             "  1. [ ] alpha",
@@ -10318,11 +10605,36 @@ mod tests {
             "  3. Type your own answer",
             "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
         ]);
-        assert!(active_question_identity_ok("opencode", &page, &q, 0));
         assert!(!active_question_identity_ok("opencode", &other, &q, 0));
+        // 缺页脚锚（历史残留）→ 拒绝
+        let no_footer = lines(&[
+            "  Which modules? (select all that apply)",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. Type your own answer",
+        ]);
+        assert!(!active_question_identity_ok("opencode", &no_footer, &q, 0));
+        // 历史题干 + 历史编号行在前，活区块在后：以活区块为准仍成立
+        let with_history = lines(&[
+            "  Old stale question?",
+            "  1. [ ] old one",
+            "  2. [ ] old two",
+            "  (some transcript text)",
+            "  Which modules? (select all that apply)",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. Type your own answer",
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
+        ]);
+        assert!(active_question_identity_ok(
+            "opencode",
+            &with_history,
+            &q,
+            0
+        ));
     }
 
-    /// 【第四轮 I2】OpenEditor 绑定真实自由作答行（Kimi Other 不在载荷选项向量里）。
+    /// 【第五轮 I2】OpenEditor 绑定真实自由作答行（Kimi Other 不在载荷选项向量里）。
     #[test]
     fn open_editor_binds_real_free_text_row() {
         let q = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
@@ -10333,7 +10645,7 @@ mod tests {
             "   [ ] Other",
             "   ↑↓ select  1-3 / ↵ toggle  ←/→/tab switch  esc cancel",
         ]);
-        let bound = bind_editor("kimi", &screen, &q[0]).expect("真实 Other 行绑定");
+        let bound = bind_editor_row("kimi", &screen, &q[0]).expect("真实 Other 行绑定");
         assert_eq!(bound.number, 3, "Other 是第 3 个 checkbox 行");
         assert_eq!(bound.label, "other");
         assert!(batch_editor_verify(&bound, &screen, "kimi", &q[0]).is_ok());
@@ -10349,18 +10661,9 @@ mod tests {
         );
     }
 
-    /// 【第四轮 I3】走位拒绝携带同帧原因与触发屏。
+    /// 【第五轮 I3】走位拒绝同帧原因 + 触发帧同时写 reject/nav_reject。
     #[test]
     fn walk_reject_carries_reason_and_trigger_frame() {
-        let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
-        let base = lines(&[
-            " ← Pick  ✔Submit  →",
-            "Pick?",
-            "❯ 1. [ ] Alpha",
-            "  2. [ ] Beta",
-            "  3. [ ] Type something",
-            "  Submit",
-        ]);
         let drift = lines(&[
             " ← Pick  ✔Submit  →",
             "Pick?",
@@ -10369,13 +10672,21 @@ mod tests {
             "  3. [ ] Type something",
             "  Submit",
         ]);
-        let gate = std::cell::RefCell::new(BatchGate::default());
-        // 模拟走位发现勾态漂移，直接以触发帧记录
-        gate.borrow_mut().record("navigation_drift", &drift);
-        let (reason, frame) = gate.borrow().reject.clone().expect("原因帧");
-        assert_eq!(reason, "navigation_drift");
-        assert_eq!(frame, drift);
-        let _ = (q, base);
+        let mut gate = BatchGate::default();
+        gate.record("navigation_drift", &drift);
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.0.as_str()),
+            Some("navigation_drift")
+        );
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.1.clone()),
+            Some(drift.clone())
+        );
+        assert_eq!(
+            gate.nav_reject.as_ref().map(|r| r.1.clone()),
+            Some(drift),
+            "响应同帧"
+        );
     }
 
     /// 【复审第三轮 C3】题干包含型漂移：新题题干包含旧题题干、选项/勾态/焦点相同，
@@ -10400,8 +10711,7 @@ mod tests {
             "  Submit",
         ]);
         let mut gate = BatchGate::default();
-        gate.begin_action();
-        assert!(gate.bind_action(
+        assert!(gate.bind_toggle(
             BatchSendAction::DigitSelect,
             "claude",
             &base,
@@ -10410,8 +10720,9 @@ mod tests {
             "1",
             Some(0)
         ));
+        let bound = gate.bound_for_key("1").cloned().unwrap();
         let err = gate
-            .verify(BatchSendAction::DigitSelect, &contains, "claude", &q, &[])
+            .verify(&bound, &contains, "claude", &q, &[])
             .unwrap_err();
         assert_eq!(err, "question_mismatch");
         assert_eq!(gate.reject.as_ref().map(|r| r.1.clone()), Some(contains));
@@ -10544,32 +10855,15 @@ mod tests {
             "1. Submit answers",
         ]);
         let mut gate = BatchGate::default();
-        assert!(gate.bind_action(
-            BatchSendAction::Review,
-            "claude",
-            &review_ok,
-            &questions,
-            0,
-            "1",
-            None
-        ));
+        assert!(gate.bind_review("claude", &review_ok, &questions, 0, "1"));
+        let bound = gate.bound_for_key("1").cloned().unwrap();
         assert!(gate
-            .verify(
-                BatchSendAction::Review,
-                &review_ok,
-                "claude",
-                &questions,
-                &answers
-            )
+            .verify(&bound, &review_ok, "claude", &questions, &answers)
             .is_ok());
+        assert!(gate.bind_review("claude", &review_ok, &questions, 0, "1"));
+        let bound = gate.bound_for_key("1").cloned().unwrap();
         let err = gate
-            .verify(
-                BatchSendAction::Review,
-                &review_drift,
-                "claude",
-                &questions,
-                &answers,
-            )
+            .verify(&bound, &review_drift, "claude", &questions, &answers)
             .unwrap_err();
         assert_eq!(err, "review_drift");
         assert_eq!(
