@@ -278,7 +278,11 @@ impl DeviceStore {
         #[cfg(test)] probe: Option<&crate::services::codex_desktop_ipc::hint_test_probe::TestProbe>,
     ) -> Result<R, ()> {
         #[cfg(test)]
-        fire_db_refcheck_hook();
+        match self {
+            // 只有全局库参与该同步点；内存库不触发（避免抢占信号）。
+            DeviceStore::Global => fire_db_refcheck_hook(),
+            DeviceStore::Owned(_) => {}
+        }
         let (mutex, recover) = match self {
             DeviceStore::Global => (&*crate::database::connection::DB, true),
             DeviceStore::Owned(arc) => (&**arc, false),
@@ -623,21 +627,35 @@ mod tests {
 
 /// 测试缝：真实 `with` 在尝试获取全局 DB 锁**之前**触发的同步点。
 /// 并发用例据此**显式**证明发送已到达 DB 复核锁点（而非靠超时推断）。
+///
+/// 双重绑定，避免「任意 DeviceStore 消费」与跨用例抢占：
+/// 1) 只对 **`DeviceStore::Global`** 生效（内存库不触发）；
+/// 2) 只对**指定线程**（本次 Claude 发送线程）生效。
 #[cfg(test)]
-static DB_REFCHECK_HOOK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
-    std::sync::Mutex::new(None);
+static DB_REFCHECK_HOOK: std::sync::Mutex<
+    Option<(std::thread::ThreadId, std::sync::mpsc::Sender<()>)>,
+> = std::sync::Mutex::new(None);
 
+/// 绑定本次发送线程的同步钩子（只对该线程的 Global `with` 触发）。
 #[cfg(test)]
-pub(crate) fn set_db_refcheck_hook(tx: Option<std::sync::mpsc::Sender<()>>) {
-    *DB_REFCHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+pub(crate) fn set_db_refcheck_hook(
+    thread: std::thread::ThreadId,
+    tx: Option<std::sync::mpsc::Sender<()>>,
+) {
+    *DB_REFCHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = tx.map(|tx| (thread, tx));
 }
 
 #[cfg(test)]
 fn fire_db_refcheck_hook() {
+    let current = std::thread::current().id();
     let mut guard = DB_REFCHECK_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = guard.take() {
-        let _ = tx.send(());
+    let matches = guard.as_ref().is_some_and(|(thread, _)| *thread == current);
+    if matches {
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(());
+        }
     }
 }
+

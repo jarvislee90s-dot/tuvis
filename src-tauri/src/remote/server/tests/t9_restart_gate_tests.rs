@@ -843,14 +843,21 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     let db_holder = crate::database::connection::DB
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // 显式同步点：发送在**尝试取全局 DB 锁之前**触发（证明已到达 DB 复核锁点）。
+    // 显式同步点：**绑定本次 Claude 发送线程**（钩子只对该线程的 Global `with`
+    // 触发，内存库/其他线程不会抢先消费）。
     let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-    crate::remote::pairing::set_db_refcheck_hook(Some(reached_tx));
+    let (send_tx, send_rx) = std::sync::mpsc::channel();
+    let (scan_tx, scan_rx) = std::sync::mpsc::channel();
     let send_state = state.clone();
     let send_dir = spool_dir.clone();
     let send_inst = inst.clone();
-    let (send_tx, send_rx) = std::sync::mpsc::channel();
-    let send = std::thread::spawn(move || {
+    let send = std::thread::spawn({
+        let hook_tx = reached_tx.clone();
+        move || {
+            crate::remote::pairing::set_db_refcheck_hook(
+                std::thread::current().id(),
+                Some(hook_tx),
+            );
         let result = crate::inject::question::execute_batch_submit(
             &send_state,
             "claude",
@@ -866,7 +873,8 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
             &send_dir,
             "mark",
         );
-        let _ = send_tx.send(result);
+            let _ = send_tx.send(result);
+        }
     });
     // 显式等待：发送已到达 DB 复核锁点（非超时推断）。
     reached_rx
@@ -887,13 +895,28 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         crate::monitor::hooks::has_pending_clear_for(&spool_dir, SID),
         "前置：目标 spool 必须对发键闸可见"
     );
-    // 释放 DB → 发送继续到发键前复查。
+    // 只读目录：read_dir 可读、remove_file 失败 → 三态复查未知（清理失败）。
+    #[cfg(unix)]
+    let original_perms = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&spool_dir).unwrap().permissions();
+        let original = perms.clone();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&spool_dir, perms).unwrap();
+        original
+    };
+    // **发送仍在途时**启动生产扫描（两条生产路径真正重叠），随后分别有界等待。
+    let scan_dir = spool_dir.clone();
+    let scan = std::thread::spawn(move || {
+        let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
+        let _ = scan_tx.send(ok);
+    });
+    // 释放 DB → 发送继续到发键前最终复查；扫描排队进 DB。
     drop(db_holder);
     let send_result = send_rx
         .recv_timeout(std::time::Duration::from_secs(6))
         .expect("发送必须在时限内返回（有界退出）");
     send.join().expect("发送线程不得死锁");
-    crate::remote::pairing::set_db_refcheck_hook(None);
     // 等待期间新出现的目标 spool → 零发键。
     assert_eq!(
         send_result.reason_code.as_deref(),
@@ -905,22 +928,13 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         "spool 出现后必须零写"
     );
 
-    // 扫描：只读目录制造清理失败（read_dir 可读、remove_file 失败）。
-    let mut perms = std::fs::metadata(&spool_dir).unwrap().permissions();
-    let original = perms.clone();
-    perms.set_mode(0o555);
-    std::fs::set_permissions(&spool_dir, perms).unwrap();
-    let (scan_tx, scan_rx) = std::sync::mpsc::channel();
-    let scan_dir = spool_dir.clone();
-    let scan = std::thread::spawn(move || {
-        let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
-        let _ = scan_tx.send(ok);
-    });
+    // 扫描（与发送重叠执行）：只读目录制造清理失败（read_dir 可读、remove_file 失败）。
     let scan_ok = scan_rx
-        .recv_timeout(std::time::Duration::from_secs(6))
+        .recv_timeout(std::time::Duration::from_secs(8))
         .expect("扫描必须在时限内返回（有界退出）");
     scan.join().expect("扫描线程不得死锁");
-    std::fs::set_permissions(&spool_dir, original).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&spool_dir, original_perms).unwrap();
     assert!(scan_ok, "扫描必须成功提交（清理失败走阻断而非回滚）");
     assert!(
         crate::monitor::hooks::has_pending_clear_block(SID),

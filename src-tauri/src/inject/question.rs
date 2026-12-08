@@ -6751,11 +6751,26 @@ pub(crate) fn execute_batch_submit(
                     return Err("terminal_input_required".into());
                 }
                 let text = crate::inject::normalize::normalize_newlines(text);
-                state.injector.locate_and_inject_draft_spec_deadline(
+                // round 13：写前检查下传到底层（控制台锁 + attach + 目标核验之后、
+                // 首次写入之前）；只读目录、复用同一绝对截止、不取 DB/会话锁。
+                let pre_write = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
+                state.injector.locate_and_inject_draft_spec_deadline_checked(
                     pid,
                     &text,
                     &spec,
                     Some(deadline),
+                    &pre_write,
                 )
             } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
                 || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
@@ -6765,23 +6780,39 @@ pub(crate) fn execute_batch_submit(
                 {
                     return Err("editor_active".into());
                 }
+                // round 13：写前检查下传到底层（Windows 控制台锁/attach/核验之后、
+                // macOS GUI 锁 + 焦点就绪 + 目标核验之后，首次写入之前）。
+                let pre_write = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
                 #[cfg(target_os = "macos")]
                 {
-                    state.injector.locate_and_send_key_bound_deadline(
+                    state.injector.locate_and_send_key_bound_deadline_checked(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
                         mac_binding.as_ref().and_then(|binding| binding.2.as_ref()),
+                        &pre_write,
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    state.injector.locate_and_send_key_spec_deadline(
+                    state.injector.locate_and_send_key_spec_deadline_checked(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
+                        &pre_write,
                     )
                 }
             } else {

@@ -894,6 +894,31 @@ pub trait Injector: Send + Sync {
     ) -> Result<(), String> {
         Err("INJECT_WINDOWS_ONLY_BACKSPACE: 批量退格仅 Windows ConPTY 通道支持".to_string())
     }
+    /// round 13：带**底层写前检查**的按键（检查在控制台/GUI 锁 + 目标核验之后、
+    /// 首次写入之前；沿用同一绝对截止；不得取 DB 或会话锁）。默认实现丢弃检查。
+    fn locate_and_send_key_spec_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _ = pre_write;
+        self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+    }
+    /// round 13：带底层写前检查的草稿文本（同上）。
+    fn locate_and_inject_draft_spec_deadline_checked(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _ = pre_write;
+        self.locate_and_inject_draft_spec_deadline(pid, text, spec, deadline)
+    }
     /// 带外层截止的按键；未实现的平台保守拒绝。
     fn locate_and_send_key_spec_deadline(
         &self,
@@ -918,6 +943,22 @@ pub trait Injector: Send + Sync {
     ) -> Result<(), String> {
         let _ = target;
         self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+    }
+
+    /// round 13：带底层写前检查的绑定发键（macOS GUI 锁 + 焦点就绪 + 目标核验
+    /// 之后、最终发键之前执行检查）。默认实现丢弃检查。
+    #[cfg(target_os = "macos")]
+    fn locate_and_send_key_bound_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _ = pre_write;
+        self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
     }
 
     #[cfg(target_os = "macos")]
@@ -1139,121 +1180,25 @@ impl Injector for RealInjector {
         &self,
         pid: u32,
         key: &str,
-        _spec: &crate::inject::families::FamilySpec,
+        spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
     ) -> Result<(), String> {
-        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
-        if let Some(reason) = forbidden_key_reason(key) {
-            return Err(reason);
-        }
-        let deadline = deadline
-            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
-        let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
-        if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-            return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
-        }
-        match &target.host {
-            MacTerminalHost::Tmux { pane_id } => {
-                // 发键前复核 pane 绑定：入口 current(pid) 之后若有别的动作
-                // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
-                // 明确回报目标变化原因，不回退其他宿主。
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
-                }
-                let mut command = std::process::Command::new("tmux");
-                command.args(tmux_key_args(pane_id, key));
-                let output =
-                    crate::window::applescript::command_with_deadline(&mut command, deadline)
-                        .map_err(|error| {
-                            // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
-                            // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
-                            let definite_zero = [
-                                "COMMAND_SPAWN_FAIL",
-                                "COMMAND_CONCURRENCY_LIMIT",
-                                "COMMAND_DEADLINE_EXPIRED",
-                                "INJECT_DEADLINE_EXPIRED",
-                            ]
-                            .iter()
-                            .any(|prefix| error.starts_with(prefix));
-                            if definite_zero {
-                                format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
-                            } else {
-                                format!(
-                            "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
-                        )
-                            }
-                        })?;
-                if output.success {
-                    Ok(())
-                } else {
-                    Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
-                }
-            }
-            host => {
-                let _guard = gui_key_lock(Some(deadline))?;
-                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                    return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
-                }
-                let suffix = target
-                    .identity
-                    .tty
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&target.identity.tty);
-                if is_high_impact_key(key) {
-                    // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
-                    // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
-                    // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
-                    let focus_script = match host {
-                        MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
-                        MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
-                        MacTerminalHost::Tmux { .. } => unreachable!(),
-                    };
-                    // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
-                    // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
-                    // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
-                    crate::window::applescript::execute_key_applescript_with_deadline(
-                        &focus_script,
-                        deadline,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
-                        )
-                    })?;
-                    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
-                        return Err(
-                            "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
-                        );
-                    }
-                    let key_script = match host {
-                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
-                        MacTerminalHost::TerminalApp { .. } => {
-                            terminal_send_key_final_script(suffix, key)
-                        }
-                        MacTerminalHost::Tmux { .. } => unreachable!(),
-                    };
-                    crate::window::applescript::execute_key_applescript_with_deadline(
-                        &key_script,
-                        deadline,
-                    )
-                } else {
-                    let script = match host {
-                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
-                        MacTerminalHost::TerminalApp { .. } => {
-                            terminal_send_key_script(suffix, key)
-                        }
-                        MacTerminalHost::Tmux { .. } => unreachable!(),
-                    };
-                    crate::window::applescript::execute_key_applescript_with_deadline(
-                        &script, deadline,
-                    )
-                }
-            }
-        }
+        macos_bound_send_key_inner(pid, key, spec, deadline, target, &|| Ok(()))
+    }
+    fn locate_and_send_key_bound_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        macos_bound_send_key_inner(pid, key, spec, deadline, target, pre_write)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn locate_and_inject_bound(
         &self,
         pid: u32,
@@ -1480,6 +1425,31 @@ impl Injector for RealInjector {
         deadline: Option<std::time::Instant>,
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_key_spec_deadline(pid, key, spec, deadline)
+    }
+    fn locate_and_send_key_spec_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::inject_key_spec_deadline_checked(
+            pid, key, spec, deadline, pre_write,
+        )
+    }
+    fn locate_and_inject_draft_spec_deadline_checked(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::inject_text_draft_spec_deadline_checked(
+            pid, text, spec, deadline, pre_write,
+        )
+        .map(|_| ())
     }
     fn locate_and_send_key_spec(
         &self,
@@ -3088,5 +3058,132 @@ esac
         // 域外：未知键名 + 大小写敏感（"Up" ≠ "up"）→ None
         assert!(vk_arrow_records("bad", &FakeLayout).is_none());
         assert!(vk_arrow_records("Up", &FakeLayout).is_none());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn macos_bound_send_key_inner(
+    pid: u32,
+    key: &str,
+    _spec: &crate::inject::families::FamilySpec,
+    deadline: Option<std::time::Instant>,
+    target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
+    if let Some(reason) = forbidden_key_reason(key) {
+        return Err(reason);
+    }
+    let deadline = deadline
+        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let target = target.ok_or("INJECT_TARGET_DRIFT: 终端目标不可核验，本次按键未发送")?;
+    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+        return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+    }
+    match &target.host {
+        MacTerminalHost::Tmux { pane_id } => {
+            // 发键前复核 pane 绑定：入口 current(pid) 之后若有别的动作
+            // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
+            // 明确回报目标变化原因，不回退其他宿主。
+            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
+            }
+            // round 13：底层写前检查（目标核验完成之后、首次写入之前）。
+            pre_write()?;
+            let mut command = std::process::Command::new("tmux");
+            command.args(tmux_key_args(pane_id, key));
+            let output =
+                crate::window::applescript::command_with_deadline(&mut command, deadline)
+                    .map_err(|error| {
+                        // spawn 前失败（并发槽/启动失败/截止先于 spawn）是确定未发送；
+                        // 只有命令已启动后的超时/读错才可能是「已送达但结果未知」。
+                        let definite_zero = [
+                            "COMMAND_SPAWN_FAIL",
+                            "COMMAND_CONCURRENCY_LIMIT",
+                            "COMMAND_DEADLINE_EXPIRED",
+                            "INJECT_DEADLINE_EXPIRED",
+                        ]
+                        .iter()
+                        .any(|prefix| error.starts_with(prefix));
+                        if definite_zero {
+                            format!("INJECT_SEND_NOT_STARTED: 本次按键未发送：{error}")
+                        } else {
+                            format!(
+                        "INJECT_FOCUS_DRIFT_UNCERTAIN: 按键可能已送达，请先核对终端：{error}"
+                    )
+                        }
+                    })?;
+            if output.success {
+                Ok(())
+            } else {
+                Err("INJECT_TMUX_KEY_FAIL: tmux 按键结果不确定，请核对终端".into())
+            }
+        }
+        host => {
+            let _guard = gui_key_lock(Some(deadline))?;
+            if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+            }
+            let suffix = target
+                .identity
+                .tty
+                .rsplit('/')
+                .next()
+                .unwrap_or(&target.identity.tty);
+            if is_high_impact_key(key) {
+                // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
+                // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
+                // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
+                let focus_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                // 就绪段不含任何发键动作：超时/启动失败/脚本错误都证明零发送，
+                // 必须映射为确定未发送码（INJECT_FOCUS_UNVERIFIED 在
+                // key_definitely_unsent 白名单内），不得沿用「可能已送达」。
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &focus_script,
+                    deadline,
+                )
+                .map_err(|error| {
+                    format!(
+                        "INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}"
+                    )
+                })?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err(
+                        "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
+                    );
+                }
+                let key_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
+                    MacTerminalHost::TerminalApp { .. } => {
+                        terminal_send_key_final_script(suffix, key)
+                    }
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                // round 13：GUI 锁 + 聚焦就绪 + 目标核验均已完成，首次写前检查。
+                pre_write()?;
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &key_script,
+                    deadline,
+                )
+            } else {
+                let script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
+                    MacTerminalHost::TerminalApp { .. } => {
+                        terminal_send_key_script(suffix, key)
+                    }
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                // round 13：GUI 锁 + 目标核验完成，首次写前检查。
+                pre_write()?;
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &script, deadline,
+                )
+            }
+        }
     }
 }

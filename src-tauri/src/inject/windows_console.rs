@@ -476,11 +476,30 @@ fn paced_write_tracked(
 /// 泛型 `T`（Task 4 引入）：闭包可携带结果出临界区（现调用方 `T = ()`，泛型
 /// 保留以不动注入链结构）。
 fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
+    inject_via_checked(pid, &|| Ok(()), write)
+}
+
+/// round 13：**目标核验完成、首次写入之前**执行一次只读检查（如目标 spool 复查）。
+/// 检查在 `open_conin` 成功之后、`write` 调用之前运行——此时控制台锁已取得、
+/// 目标已 attach 并核验，任何「等待锁/附加」窗口都不再位于检查之后。
+/// 检查不得获取 DB 或会话锁（调用方已持有会话读锁；DB 锁序禁止反序）。
+fn inject_via_checked<T>(
+    pid: u32,
+    pre_write: &dyn Fn() -> Result<(), String>,
+    write: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
     let target = resolve_target(pid)?;
     attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
     let _guard = AttachGuard;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
+    if let Err(error) = pre_write() {
+        // SAFETY: 句柄为本函数刚打开的内核句柄
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(error);
+    }
     let result = write(handle);
     // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
     unsafe {
@@ -606,6 +625,18 @@ pub(crate) fn inject_text_draft_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<InjectStats, String> {
+    inject_text_draft_spec_deadline_checked(pid, text, spec, outer_deadline, &|| Ok(()))
+}
+
+/// round 13：带**底层写前检查**的草稿注入（同上；锁 + attach + 核验之后、首次
+/// 写入之前调用，沿用同一绝对截止）。
+pub(crate) fn inject_text_draft_spec_deadline_checked(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<InjectStats, String> {
     let _lock = console_lock_deadline(outer_deadline)?;
     let chars = text.chars().count();
     let bp = families::use_backpressure(spec, chars);
@@ -614,7 +645,7 @@ pub(crate) fn inject_text_draft_spec_deadline(
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
-    inject_via(pid, move |handle| {
+    inject_via_checked(pid, pre_write, move |handle| {
         paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))
     })?;
     Ok(InjectStats {
@@ -672,6 +703,18 @@ pub(crate) fn inject_key_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<(), String> {
+    inject_key_spec_deadline_checked(pid, key, spec, outer_deadline, &|| Ok(()))
+}
+
+/// round 13：带**底层写前检查**的单键注入（检查在控制台锁 + attach + 目标核验
+/// 之后、首次写入之前；沿用同一绝对截止）。
+pub(crate) fn inject_key_spec_deadline_checked(
+    pid: u32,
+    key: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
     // （opencode 按下即退出应用；单点拒绝防日后域扩展回归）。
     // 【#79 上提后本处是**纵深第二道**】：第一道已在 Injector 引擎入口
@@ -690,7 +733,7 @@ pub(crate) fn inject_key_spec_deadline(
     // 键事件 ≤ 8 条；外层截止早于本地预算时必须采用外层截止。
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
-    inject_via(pid, move |handle| {
+    inject_via_checked(pid, pre_write, move |handle| {
         paced_write(handle, &records, false, deadline)?;
         Ok(())
     })
