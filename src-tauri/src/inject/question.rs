@@ -6632,6 +6632,10 @@ pub(crate) fn execute_batch_submit(
             // 「查 pending → 扫描回滚 → block 未登记 → 发键读到旧实例」的窗口。
             let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
                 .ok_or_else(|| "clear_gate_unavailable".to_string())?;
+            // round 12 P1：此处只校验**会话证明**（不查文件）。目标 spool 的复查
+            // 放到所有可能阻塞的操作（DB 复核 / 原生重读 / 截止检查 / 屏幕判据）
+            // 之后、紧邻实际发送处（见下方 pre-send 复查）——否则「查 spool → 等 DB
+            // → 期间出现新 spool → 继续发键」的窗口会漏过。
             if !gate_guard.writable()
                 || !gate_guard.proof().is_some_and(|p| {
                     p.tool == tool
@@ -6639,10 +6643,6 @@ pub(crate) fn execute_batch_submit(
                         && p.source == source
                         && p.instance_id == instance_id
                 })
-                || crate::monitor::hooks::has_pending_clear_for(
-                    events_dir,
-                    request.session_id.trim(),
-                )
             {
                 return Err("clear_pending".into());
             }
@@ -6721,6 +6721,19 @@ pub(crate) fn execute_batch_submit(
             };
             if !accepts(screen) {
                 return Err("question_mismatch".into());
+            }
+            // round 12 P1：**DB 复核与所有可能阻塞的操作（含 macOS 重新读屏）完成后、
+            // 真正发送之前**，再查一次目标 spool。等待 DB 期间外部 hook 可能刚写入
+            // 目标 spool；此刻未知/存在都必须零发键（不引入 DB→会话锁反序：仍在
+            // 已持有的会话读守卫之下，仅读目录）。
+            if crate::monitor::hooks::has_pending_clear_for(
+                events_dir,
+                request.session_id.trim(),
+            ) {
+                return Err("clear_pending".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("deadline_exceeded".into());
             }
             if let Some(text) = key.strip_prefix("\0text:") {
                 if !batch_editor_open(tool, screen) {
@@ -7046,12 +7059,18 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         result.screen = terminal
                             .read()
                             .and_then(|s| batch_snapshot_value(tool, &s, questions));
-                        let reason = if outcome
+                        // round 12：把发键闸的拒绝如实透传，不折叠成 toggle_unverified。
+                        let err_lower = outcome
                             .as_ref()
                             .err()
-                            .is_some_and(|e| e.message.to_lowercase().contains("deadline"))
-                        {
+                            .map(|e| e.message.to_lowercase())
+                            .unwrap_or_default();
+                        let reason = if err_lower.contains("deadline") {
                             "deadline_exceeded"
+                        } else if err_lower.contains("clear_pending") {
+                            "clear_pending"
+                        } else if err_lower.contains("clear_gate_unavailable") {
+                            "clear_gate_unavailable"
                         } else {
                             "toggle_unverified"
                         };

@@ -784,19 +784,22 @@ fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
 #[cfg(unix)]
 #[test]
 fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Arc as StdArc;
     const SID: &str = "t9-r10-claude-lock";
-    // 全局 DB（测试内落进程私有 temp）播种 Claude 问题标记
+    let payload = r#"{"questions":[{"header":"Favorite fruits","multiSelect":true,"options":[{"description":"A sweet, crisp fruit.","label":"Apple"},{"description":"A soft, tropical fruit.","label":"Banana"},{"description":"A juicy summer fruit.","label":"Peach"}],"question":"Which fruits are your favorites? (Select all that apply)"}]}"#;
+    // 全局 DB 播种 Claude 标记（测试内落进程私有 temp 库）
     {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::database::schema::init(&conn);
         crate::database::dao::question_wait::mark_with_ts(
-            &conn, "claude", SID, 1_000, "等待回答",
-            Some(r#"{"questions":[{"header":"Favorite fruits","multiSelect":true,"options":[{"description":"A sweet, crisp fruit.","label":"Apple"},{"description":"A soft, tropical fruit.","label":"Banana"},{"description":"A juicy summer fruit.","label":"Peach"}],"question":"Which fruits are your favorites? (Select all that apply)"}]}"#),
+            &conn,
+            "claude",
+            SID,
+            1_000,
+            "等待回答",
+            Some(payload),
             false,
         );
     }
@@ -810,59 +813,42 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     };
     crate::monitor::hooks::seed_generation_proof("claude", SID, "mark", &inst);
 
-    // state：DeviceStore::Global + Claude 会话
+    // state：DeviceStore::Global + Claude 会话（真实发送走 store.with → 全局 DB）
     let screens: Vec<Vec<String>> = vec![screen_fixtures::multi_option_focus()];
     let script = stage_screen::Script::new(screens);
-    let adv = StdArc::new(AdvancingInjector {
-        inner: FakeInjector::ok(),
+    let fake_injector = FakeInjector::ok();
+    let adv = std::sync::Arc::new(AdvancingInjector {
+        inner: fake_injector.clone(),
         script: script.clone(),
         failing: false,
     });
-    let base = question_state_full(
+    let mut state = question_state_full(
         adv,
         Box::new(|_, _, _| Err("未注入".to_string())),
         script.probe(),
     );
-    let mut state = base;
     Arc::get_mut(&mut state).unwrap().store = crate::remote::pairing::DeviceStore::Global;
-    Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
-        let session = inj_sess(
-            SID,
-            crate::session::AgentType::Claude,
-            357,
-            crate::session::SessionStatus::Waiting,
-        );
-        crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
-            sessions: vec![session],
-            total_count: 1,
-            waiting_count: 1,
-        })
-    });
 
-    // 事件目录：**先不写 spool**（让发送通过文件门禁），稍后由扫描侧制造清理失败。
+    // 事件目录**初始为空**：发送先通过首个文件门禁，随后在 DB 复核处等待。
     let temp = tempfile::tempdir().unwrap();
     let spool_dir = temp.path().to_path_buf();
-
-    // 同步点：主线程先持有全局 DB 锁（模拟扫描事务临界区）。发送线程通过文件门禁
-    // 后会在 Claude 的 `store.with`（DB 复核）处阻塞 —— 这正是需要触达的锁点。
-    let db_holder = crate::database::connection::DB
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    let questions = crate::inject::question::parse_questions(
-        r#"{"questions":[{"header":"Favorite fruits","multiSelect":true,"options":[{"description":"A sweet, crisp fruit.","label":"Apple"},{"description":"A soft, tropical fruit.","label":"Banana"},{"description":"A juicy summer fruit.","label":"Peach"}],"question":"Which fruits are your favorites? (Select all that apply)"}]}"#,
-    )
-    .unwrap();
+    let questions = crate::inject::question::parse_questions(payload).unwrap();
     let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(
         serde_json::json!({"sessionId": SID, "questionId": "test", "questionnaireAnchor": "test",
             "answers": [{"questionIndex": 0, "selectedIndices": [0]}]}),
     )
     .unwrap();
+
+    // 主线程先持全局 DB 锁，强制发送在 DB 复核处等待。
+    let db_holder = crate::database::connection::DB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // 显式同步点：发送在**尝试取全局 DB 锁之前**触发（证明已到达 DB 复核锁点）。
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    crate::remote::pairing::set_db_refcheck_hook(Some(reached_tx));
     let send_state = state.clone();
-    let send_dir = temp.path().to_path_buf();
+    let send_dir = spool_dir.clone();
     let send_inst = inst.clone();
-    let send_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let send_done_flag = send_done.clone();
     let (send_tx, send_rx) = std::sync::mpsc::channel();
     let send = std::thread::spawn(move || {
         let result = crate::inject::question::execute_batch_submit(
@@ -872,65 +858,75 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
             &request,
             "test",
             &questions,
-            (&send_inst, std::time::Instant::now() + std::time::Duration::from_secs(5),
-             &std::sync::atomic::AtomicUsize::new(0)),
+            (
+                &send_inst,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
             &send_dir,
             "mark",
         );
-        send_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = send_tx.send(result);
     });
-    // 断言：DB 锁被主线程持有时，发送线程必须已通过文件门禁并阻塞在 DB 复核点
-    // （150ms 内不得返回）。
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    let early = send_done.load(std::sync::atomic::Ordering::SeqCst);
-    drop(db_holder);
-    if early {
-        let early_result = send_rx.recv_timeout(std::time::Duration::from_secs(1)).ok();
-        panic!("发送线程提前返回: {early_result:?}");
-    }
-
-    // 构造清理失败：写一条 spool 并把目录设为只读（read_dir 可读、
-    // remove_file 失败 → 三态复查未知）。
+    // 显式等待：发送已到达 DB 复核锁点（非超时推断）。
+    reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("发送必须到达 DB 复核锁点");
+    // 等待 DB 期间外部 hook 写入目标 spool。
     let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
         r#"{{"session_id":"{SID}","hook_event_name":"Stop"}}"#
     ))
     .unwrap();
-    crate::monitor::hook_listener::write_event_file(&spool_dir, &parsed, chrono::Utc::now().timestamp())
-        .unwrap();
-    #[cfg(unix)]
-    let original_perms = {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&spool_dir).unwrap().permissions();
-        let original = perms.clone();
-        perms.set_mode(0o555);
-        std::fs::set_permissions(&spool_dir, perms).unwrap();
-        original
-    };
-    // 扫描（生产入口）：DB 锁内批处理提交 → 释放 DB → 会话写锁登记阻断。
-    let scan_dir = temp.path().to_path_buf();
-    let scan_ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
-    assert!(scan_ok, "扫描必须成功提交（清理失败走阻断而非回滚）");
-    // 有界退出：发送回执必须在时限内到达
+    crate::monitor::hook_listener::write_event_file(
+        &spool_dir,
+        &parsed,
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap();
+    assert!(
+        crate::monitor::hooks::has_pending_clear_for(&spool_dir, SID),
+        "前置：目标 spool 必须对发键闸可见"
+    );
+    // 释放 DB → 发送继续到发键前复查。
+    drop(db_holder);
     let send_result = send_rx
         .recv_timeout(std::time::Duration::from_secs(6))
-        .expect("发送线程必须在时限内返回（有界退出）");
+        .expect("发送必须在时限内返回（有界退出）");
     send.join().expect("发送线程不得死锁");
-    #[cfg(unix)]
-    std::fs::set_permissions(&spool_dir, original_perms).unwrap();
-    // 清理未知 → 会话必须保留阻写（不得因 Clear 水位解除）
+    crate::remote::pairing::set_db_refcheck_hook(None);
+    // 等待期间新出现的目标 spool → 零发键。
+    assert_eq!(
+        send_result.reason_code.as_deref(),
+        Some("clear_pending"),
+        "{send_result:?}"
+    );
+    assert!(
+        fake_injector.recorded_keys().is_empty() && fake_injector.recorded().is_empty(),
+        "spool 出现后必须零写"
+    );
+
+    // 扫描：只读目录制造清理失败（read_dir 可读、remove_file 失败）。
+    let mut perms = std::fs::metadata(&spool_dir).unwrap().permissions();
+    let original = perms.clone();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&spool_dir, perms).unwrap();
+    let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+    let scan_dir = spool_dir.clone();
+    let scan = std::thread::spawn(move || {
+        let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
+        let _ = scan_tx.send(ok);
+    });
+    let scan_ok = scan_rx
+        .recv_timeout(std::time::Duration::from_secs(6))
+        .expect("扫描必须在时限内返回（有界退出）");
+    scan.join().expect("扫描线程不得死锁");
+    std::fs::set_permissions(&spool_dir, original).unwrap();
+    assert!(scan_ok, "扫描必须成功提交（清理失败走阻断而非回滚）");
     assert!(
         crate::monitor::hooks::has_pending_clear_block(SID),
         "清理失败后必须保留阻写"
     );
-    // 发送回执必须是确定性结果（不得 panic/挂死）
-    assert!(matches!(
-        send_result.status,
-        crate::inject::question::BatchSubmitStatus::Submitted
-            | crate::inject::question::BatchSubmitStatus::Stopped
-            | crate::inject::question::BatchSubmitStatus::Rejected
-    ));
-    // 收尾：清掉全局 DB 中本用例的标记，避免污染其他用例
+    // 收尾：清掉全局 DB 中本用例的标记，避免污染其他用例。
     let conn = crate::database::connection::DB
         .lock()
         .unwrap_or_else(|e| e.into_inner());

@@ -277,6 +277,8 @@ impl DeviceStore {
         f: impl FnOnce(&rusqlite::Connection) -> R,
         #[cfg(test)] probe: Option<&crate::services::codex_desktop_ipc::hint_test_probe::TestProbe>,
     ) -> Result<R, ()> {
+        #[cfg(test)]
+        fire_db_refcheck_hook();
         let (mutex, recover) = match self {
             DeviceStore::Global => (&*crate::database::connection::DB, true),
             DeviceStore::Owned(arc) => (&**arc, false),
@@ -615,5 +617,27 @@ mod tests {
         persist_device(&conn, &dev("d1", "UA", "1.1.1.1", 1000)).unwrap();
         assert_eq!(device_name(&conn, "d1"), "自报名-d1");
         assert_eq!(device_name(&conn, "no-such"), "unknown");
+    }
+}
+
+
+/// 测试缝：真实 `with` 在尝试获取全局 DB 锁**之前**触发的同步点。
+/// 并发用例据此**显式**证明发送已到达 DB 复核锁点（而非靠超时推断）。
+#[cfg(test)]
+static DB_REFCHECK_HOOK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_db_refcheck_hook(tx: Option<std::sync::mpsc::Sender<()>>) {
+    *DB_REFCHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+}
+
+#[cfg(test)]
+fn fire_db_refcheck_hook() {
+    let mut guard = DB_REFCHECK_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.take() {
+        let _ = tx.send(());
     }
 }
