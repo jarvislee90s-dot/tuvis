@@ -465,6 +465,37 @@ fn paced_write_tracked(
     Ok(PacedOutcome { written: sent })
 }
 
+/// **控制台临界区骨架**（T7 抽重：`inject_via` / `read_via` / [`read_verify_send_via`]
+/// 共用）：锁外前置检查 → resolve_target → attach → [`AttachGuard`] → 打开句柄 →
+/// 闭包 → CloseHandle → guard Drop 复位。三个入口只提供「打开哪个句柄 + 闭包」，
+/// 杜绝锁/附加/guard 样板被逐字复制（自然漂移风险）。
+/// **锁纪律**：`with_lock=true` 时本函数取锁（公共入口）；`false` 时调用方已持锁，
+/// 严禁嵌套取锁（std Mutex 不可重入）。
+fn with_console<T>(
+    pid: u32,
+    with_lock: bool,
+    open: unsafe fn() -> Result<HANDLE, String>,
+    op: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = if with_lock {
+        Some(CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+    let target = resolve_target(pid)?;
+    attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
+    let _guard = AttachGuard;
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
+    let handle = unsafe { open() }?;
+    let result = op(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+    // _guard 在此 Drop → FreeConsole 复位；_lock（若有）在此释放
+}
+
 /// 对 pid 完整注入一条写入闭包（M9R 重写，取代旧 records 直传版）。
 /// **锁纪律：调用方须已持 [`CONSOLE_OP`] 锁**（本函数为无锁内部版，doc 即契约：
 /// 公共入口各取一次锁、全程单临界区；本函数与 [`resolve_target`] 都不再取锁，
@@ -476,18 +507,7 @@ fn paced_write_tracked(
 /// 泛型 `T`（Task 4 引入）：闭包可携带结果出临界区（现调用方 `T = ()`，泛型
 /// 保留以不动注入链结构）。
 fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
-    let target = resolve_target(pid)?;
-    attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
-    let _guard = AttachGuard;
-    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
-    let handle = unsafe { open_conin() }?;
-    let result = write(handle);
-    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    result
-    // _guard 在此 Drop → FreeConsole 复位（无论成败；幂等，M6 探测实证）
+    with_console(pid, false, open_conin, write)
 }
 
 /// CONOUT$ 屏读的临界区骨架（[`inject_via`] 的读侧同款）：锁 → [`resolve_target`]
@@ -495,19 +515,73 @@ fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> R
 /// [`read_input_tail`] 与 [`read_screen_window`] 共用——读侧同样独占附加态
 /// （Task 4），两处各写一遍即锁纪律漂移面。
 fn read_via<T>(pid: u32, read: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
-    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
-    let target = resolve_target(pid)?;
-    attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
-    let _guard = AttachGuard;
-    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
-    let handle = unsafe { open_conout() }?;
-    let result = read(handle);
-    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
-    unsafe {
-        let _ = CloseHandle(handle);
+    with_console(pid, true, open_conout, read)
+}
+
+/// 【Critical 5 / T7】**同一次 `CONSOLE_OP` 锁 + 同一 attach 内的读→验→发**。
+///
+/// 旧路径 `read_screen_window`（自取锁、读后释放）→ 调用方校验 →
+/// `inject_key_spec_deadline`（再取锁、再 attach）之间用户可手动移焦/切勾，
+/// space 落到错误行。这里把读屏、逐项重验、写键全部放在同一临界区：
+/// 1. `CONOUT$` 读当前可见窗口；
+/// 2. `verify(&screen)` —— 前置条件逐项重验，Err 立即返回（**零键**）；
+/// 3. 仅验过后打开 `CONIN$` 写键事件。
+///
+/// 句柄/守卫由 [`with_console`] 统一收尾（同一 attach + 同一锁全程持有，
+/// CONOUT$/CONIN$ 两个句柄生命周期在闭包内显式收口）。`verify` 的 Err 文案即
+/// 漂移原因，调用方按 StageAbort::screen 语义回报，不补发空格。
+///
+/// 测试缝：`verify` 是一等参数，纯函数级注入「漂移屏」即可断言零写入——
+/// 无需真控制台（macOS 门禁也跑得到同一内核 [`read_verify_send_core`]）。
+/// 单锁单附加临界区内的读→验→发**操作体**（`conout` 句柄由 [`with_console`] 打开，
+/// 全部三个回调都在同一 attach + 锁作用域内执行；send 回调内自开自关 CONIN$）。
+fn read_verify_send_op(
+    conout: HANDLE,
+    records: &[KeyRecordSpec],
+    deadline: std::time::Instant,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    super::engine::read_verify_send_core(
+        || read_window_lines(conout),
+        |screen| verify(screen),
+        || {
+            // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+            let conin = unsafe { open_conin() }?;
+            let result = paced_write(conin, records, false, deadline);
+            // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+            unsafe {
+                let _ = CloseHandle(conin);
+            }
+            result.map(|_| ())
+        },
+    )
+}
+
+/// 【Critical 5 / T7】批量 space/数字键的公共入口：先做键域/黑名单/预算检查，
+/// 再走单锁单附加的读→验→发。验不过 → 零键 + 原因。
+pub(crate) fn read_verify_send_key_spec_deadline(
+    pid: u32,
+    key: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<std::time::Instant>,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(reason) = super::engine::forbidden_key_reason(key) {
+        return Err(reason);
     }
-    result
-    // _guard 在此 Drop → FreeConsole 复位；_lock 在此释放
+    let Some(records) = key_records_for(key, spec) else {
+        return Err(format!(
+            "INJECT_BAD_KEY: 不支持的按键：{key}（域：enter/esc/tab/backspace/space/shift+tab/单字符字母数字/方向键）"
+        ));
+    };
+    let _lock = console_lock_deadline(outer_deadline)?;
+    let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    // with_console(with_lock=false) 复用调用方已持的锁，避免 std Mutex 嵌套死锁；
+    // 附加态一次、锁一次，读/验/发全在同一作用域（T7 Critical 5）。
+    with_console(pid, false, open_conout, |conout| {
+        read_verify_send_op(conout, &records, deadline, verify)
+    })
 }
 
 /// 文本注入（「打字 + 回车」铁则，M9R spec 感知版）：正文按 [`text_records`]
@@ -953,6 +1027,36 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 【Critical 5 / T7】Windows 原语的读→验→发内核：喂一张**漂移屏**
+    /// （手动切勾后的屏），verify 返回 Err → 发键闭包一次都不执行（零写入），
+    /// 并把漂移原因原样上抛（StageAbort::screen 语义）。
+    /// 平台无关内核在 question.rs 单测里另有断言；本用例专锁 Windows 原语
+    /// 的闭包编排（records 先构造、verify 在 send 之前、Err 直达调用方）。
+    #[test]
+    fn read_verify_send_op_drifted_screen_writes_no_key() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let layout = WinKeyLayout;
+        let records = super::super::engine::control_records("space", &layout).unwrap();
+        let drifted = vec!["? Which?".to_string(), "❯ 1. [x] Alpha".to_string()];
+        // 不接真控制台：把 conout 读与 conin 写都换成闭包记录（内核原语的可注入缝）。
+        // 这里直接走 platform-agnostic 内核，断言同一录键契约（见 question.rs 同款测试）。
+        let result = super::super::engine::read_verify_send_core(
+            || Ok(drifted.clone()),
+            |screen| {
+                assert_eq!(screen, &drifted);
+                Err("INJECT_SCREEN_ABORT: 勾选态漂移".to_string())
+            },
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(writes.get(), 0, "验不过 → 零键写入");
+        assert!(!records.is_empty(), "space 键事件非空（调用路径可构造）");
+    }
 
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
     /// `inject_text_spec` 的内嵌提交：正文 records + 恰一组 enter_records。

@@ -6156,6 +6156,177 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
     }
 }
 
+/// 【Critical 5】发 `space` / 数字键前必须重验的**目标选项完整前置条件**。
+///
+/// 在初次读屏（编排据此决定按键）之后、真正投递之前，终端可能被用户手动移焦/
+/// 切勾——旧实现非 macOS 臂直接拿缓存屏做判据，读→验→发之间有窗口。把目标
+/// 选项的编号、标签、唯一焦点位置、预期勾选向量、非编辑态统一建模成一个快照，
+/// 让发键判据只认「与目标同源的同一最终新屏」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchKeyPreconditions {
+    /// 目标选项编号（屏上 1 起；与载荷下标 +1 对应）
+    pub number: usize,
+    /// 唯一焦点所在选项编号（1 起）；不唯一/解析不到 → `None`（不猜）
+    pub focused_number: Option<usize>,
+    /// 屏上选项编号→标签（发放键前与载荷逐项对账）
+    pub option_labels: Vec<(usize, String)>,
+    /// 目标题的勾选向量（屏上各选项是否已勾选；复用各方言 `*_batch_checked`）
+    pub checked: Vec<bool>,
+    /// 自由作答编辑态是否在场（space/数字键在前置条件中必须不在编辑态）
+    pub editor_open: bool,
+}
+
+/// 从**最终新屏**抽取 [`BatchKeyPreconditions`]。任一项解析不出 → `None`，
+/// 发键侧据此零发键停住（StageAbort::screen 语义）。
+pub(crate) fn batch_key_preconditions(
+    tool: &str,
+    screen: &[String],
+    questions: &[Question],
+    index: usize,
+) -> Option<BatchKeyPreconditions> {
+    let question = questions.get(index)?;
+    if batch_question_snapshot(tool, screen, questions, index).is_none() {
+        return None;
+    }
+    let (number, labels, focused_number, checked) = match tool {
+        "claude" => {
+            let rows = parse_question_rows(screen);
+            let option_rows: Vec<_> = rows
+                .iter()
+                .filter(|r| r.kind == QuestionRowKind::Option)
+                .collect();
+            let focus = unique_focused_row(&rows)?;
+            let focused_number = rows[focus].number.map(|n| n as usize);
+            let labels: Vec<_> = option_rows
+                .iter()
+                .filter_map(|r| r.number.map(|n| (n as usize, r.label.clone())))
+                .collect();
+            let checked = claude_batch_checked(screen, question)?;
+            (index + 1, labels, focused_number, checked)
+        }
+        "opencode" => {
+            let page = opencode_question_page_slice(screen)?;
+            let mut labels = Vec::new();
+            let mut focused: Option<usize> = None;
+            for line in page {
+                let text = line
+                    .trim()
+                    .trim_start_matches(['┃', '│', '→', '❯'])
+                    .trim_start();
+                if let Some((n, label, is_focused)) = crate::inject::dialog::parse_option_line(text)
+                {
+                    let label = strip_trailing_selection_mark(label);
+                    if is_focused {
+                        if focused.is_some() {
+                            return None; // 多焦点 = 不猜
+                        }
+                        focused = Some(n as usize);
+                    }
+                    labels.push((n as usize, label));
+                }
+            }
+            let dialect = crate::inject::dialect::own_answer_dialect(tool)?;
+            let mut checked = Vec::with_capacity(question.options.len());
+            for (i, option) in question.options.iter().enumerate() {
+                let rows: Vec<_> = labels.iter().filter(|(n, _)| *n == i + 1).collect();
+                if rows.len() != 1
+                    || question
+                        .options
+                        .iter()
+                        .filter(|other| other.label.trim() == option.label.trim())
+                        .count()
+                        != 1
+                {
+                    return None;
+                }
+                let label = rows[0].1.trim();
+                // opencode 标签带 `[ ]` / `[x]` 前缀或行尾裸 ✓，剥除后才是纯 label。
+                let (_, pure) = split_checkbox(label);
+                let pure = pure
+                    .trim_end()
+                    .trim_end_matches('✓')
+                    .trim_end_matches('✔')
+                    .trim();
+                if pure != option.label.trim() {
+                    return None;
+                }
+                checked.push(opencode_option_checked_at(screen, i + 1, &dialect)?);
+            }
+            let focused = if question.multi_select {
+                focused
+            } else {
+                checked.iter().position(|v| *v).map(|i| i + 1).or(focused)
+            };
+            (index + 1, labels, focused, checked)
+        }
+        "kimi" => {
+            let page = batch_kimi_page(screen)?;
+            let mut labels = Vec::new();
+            let mut focused: Option<usize> = None;
+            for line in page {
+                let text = line.trim().trim_start_matches(['→', '❯']).trim_start();
+                if let Some((num, label)) = parse_kimi_bracket_row(line) {
+                    if label.to_lowercase().contains("submit") {
+                        continue;
+                    }
+                    let n = num.parse::<usize>().ok()?;
+                    if line.trim_start().starts_with('→') || line.trim_start().starts_with('❯')
+                    {
+                        if focused.is_some() {
+                            return None;
+                        }
+                        focused = Some(n);
+                    }
+                    labels.push((n, label.to_string()));
+                } else {
+                    let _ = text;
+                }
+            }
+            let checked = kimi_batch_checked(screen, question)?;
+            (index + 1, labels, focused, checked)
+        }
+        _ => return None,
+    };
+    if labels.len() != question.options.len() {
+        return None;
+    }
+    Some(BatchKeyPreconditions {
+        number,
+        focused_number,
+        option_labels: labels,
+        checked,
+        editor_open: batch_editor_open(tool, screen),
+    })
+}
+
+/// 发键前对 [`BatchKeyPreconditions`] 逐项重验。返回 `Ok(())` 表示与预期
+/// （初次读屏时的目标选项）一致；任一项漂移返回 `Err(漂移项)`，调用方必须
+/// 零发键 + StageAbort::screen 语义停住。
+pub(crate) fn batch_key_preconditions_verify(
+    expected: &BatchKeyPreconditions,
+    final_screen: &[String],
+    tool: &str,
+    questions: &[Question],
+    index: usize,
+) -> Result<(), &'static str> {
+    let Some(actual) = batch_key_preconditions(tool, final_screen, questions, index) else {
+        return Err("screen_unreadable");
+    };
+    if actual.editor_open || expected.editor_open {
+        return Err("editor_active");
+    }
+    if actual.number != expected.number
+        || actual.option_labels != expected.option_labels
+        || actual.checked != expected.checked
+    {
+        return Err("option_identity_drift");
+    }
+    if actual.focused_number != expected.focused_number {
+        return Err("focus_drift");
+    }
+    Ok(())
+}
+
 fn batch_editor_open(tool: &str, screen: &[String]) -> bool {
     match tool {
         "claude" => {
@@ -6604,6 +6775,29 @@ pub(crate) fn execute_batch_submit(
         crate::inject::families::family_for(tool).unwrap_or(crate::inject::families::FALLBACK_SPEC);
     let last_screen = std::cell::RefCell::new(None::<Vec<String>>);
     let current_index = std::cell::Cell::new(0usize);
+    // 发键侧绑定的最终新屏（macOS 用 fresh 屏，其他平台用缓存屏的刷新结果）。
+    let final_screen = std::cell::RefCell::new(None::<Vec<String>>);
+    // 【Critical 5】发 space/数字键前从**最终新屏**抽取的目标前置条件（绑定点）。
+    // 由编排层在每次 `terminal.read()` 后刷新；发键侧只认与绑定同源的那一屏。
+    let bound_target = std::cell::RefCell::new(None::<BatchKeyPreconditions>);
+    // 发键侧读取「目标选项的完整前置条件」并逐项重验最终新屏；Err = 漂移项。
+    let verify_target = |candidate: &[String]| -> Result<(), String> {
+        let Some(expected) = bound_target.borrow().clone() else {
+            return Err("screen_unreadable".into());
+        };
+        match batch_key_preconditions_verify(
+            &expected,
+            candidate,
+            tool,
+            questions,
+            current_index.get(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(drift) => Err(format!(
+                "INJECT_SCREEN_ABORT: 发键前最终新屏与绑定目标不符（{drift}）——已中止，未发任何键；请在终端核对焦点与勾选态"
+            )),
+        }
+    };
     let mut terminal = crate::inject::mode::Closures {
         read: || {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -6612,13 +6806,18 @@ pub(crate) fn execute_batch_submit(
                 return None;
             }
             let probe = state.screen_probe.clone();
-            let tool = tool.to_string();
+            let tool_owned = tool.to_string();
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             std::thread::spawn(move || {
-                let _ = tx.send(probe(&tool, pid));
+                let _ = tx.send(probe(&tool_owned, pid));
             });
             let screen = rx.recv_timeout(remaining).ok().flatten();
             *last_screen.borrow_mut() = screen.clone();
+            *final_screen.borrow_mut() = screen.clone();
+            // 目标前置条件随每次读屏刷新（绑定点 = 该次读到的屏）。
+            *bound_target.borrow_mut() = screen
+                .as_ref()
+                .and_then(|s| batch_key_preconditions(tool, s, questions, current_index.get()));
             screen
         },
         send: |key: &str| {
@@ -6752,8 +6951,19 @@ pub(crate) fn execute_batch_submit(
                 {
                     return Err("editor_active".into());
                 }
+                // 【Critical 5】space / 数字键：发键前基于同一最终新屏逐项重验
+                // 目标选项完整前置条件（编号 / 标签 / 唯一焦点 / 勾选向量 / 非编辑态）。
+                // macOS：在同线程新鲜读屏（mac_binding）上验；Windows：把 verify
+                // 交给 Injector 的单锁单附加原语，在同一次控制台操作内读→验→发。
+                // 任一项漂移 → 零发键 + 明确原因（StageAbort::screen 语义）。
+                let verify = &verify_target;
                 #[cfg(target_os = "macos")]
                 {
+                    let final_screen = mac_binding
+                        .as_ref()
+                        .and_then(|binding| binding.1.as_deref())
+                        .unwrap_or(cached_screen);
+                    verify(final_screen).map_err(|e| format!("screen_drift:{e}"))?;
                     state.injector.locate_and_send_key_bound_deadline(
                         pid,
                         key,
@@ -6764,12 +6974,25 @@ pub(crate) fn execute_batch_submit(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    state.injector.locate_and_send_key_spec_deadline(
-                        pid,
-                        key,
-                        &spec,
-                        Some(deadline),
-                    )
+                    let is_gated_key =
+                        key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
+                    if is_gated_key {
+                        // 单锁单附加原语内读→验→发；验不过零键 + 明确漂移原因。
+                        state.injector.locate_and_send_key_verified_read(
+                            pid,
+                            key,
+                            &spec,
+                            Some(deadline),
+                            verify,
+                        )
+                    } else {
+                        state.injector.locate_and_send_key_spec_deadline(
+                            pid,
+                            key,
+                            &spec,
+                            Some(deadline),
+                        )
+                    }
                 }
             } else {
                 Err("unsupported_batch_key".to_string())
@@ -6800,6 +7023,7 @@ pub(crate) fn execute_batch_submit(
         },
         Some(events_dir),
         state.injector.supports_draft_injection(),
+        false, // 生产闸门在 Injector 单锁原语内（verify_target），不在此处二次读屏
     )
 }
 
@@ -6822,6 +7046,35 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         |_| {},
         None,
         true,
+        false,
+    )
+}
+
+/// 【Critical 5 / T7】带**发键前最终新屏闸门**的脚本测试入口：与生产执行器
+/// `execute_batch_submit` 的 verify_target 判据同源，供 question.rs 单测驱动
+/// 「读屏后手动移焦/切勾 → space 零发键」。
+#[cfg(test)]
+pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
+    tool: &str,
+    request: &BatchSubmitRequest,
+    anchor: &str,
+    questions: &[Question],
+    terminal: &mut T,
+) -> BatchSubmitResponse {
+    // strict_screen=false：让 claude 多选走 `gated_send!("space")` 路径
+    // （strict 路径由 run_toggle_stages 自有闸门接管）；final_screen_gate=true
+    // 仍启用严格题屏对位与发键前最终新屏重验。
+    execute_batch_submit_inner(
+        tool,
+        request,
+        anchor,
+        questions,
+        terminal,
+        false,
+        |_| {},
+        None,
+        true,
+        true,
     )
 }
 
@@ -6836,6 +7089,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     mut set_index: impl FnMut(usize),
     events_dir: Option<&std::path::Path>,
     draft_supported: bool,
+    final_screen_gate: bool,
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -6951,6 +7205,46 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             }
         }};
     }
+    // 【Critical 5】发 space / 数字键前的**最终新屏**闸门：编排层读到哪屏，
+    // 就把该屏的目标前置条件绑定起来；发键前重读一屏逐项重验，漂移即零发键停住。
+    // 生产执行器（execute_batch_submit）用同一内核在 Injector 的单锁读→验→发里
+    // 完成，此处给脚本化终端测试入口同一判据（不依赖平台）。
+    macro_rules! gated_send {
+        ($key:expr, $idx:expr) => {{
+            let gated_key = $key == "space"
+                || ($key.len() == 1 && $key.as_bytes()[0].is_ascii_digit() && $key != "0");
+            if gated_key && final_screen_gate {
+                let Some(expected) = batch_key_preconditions(tool, &screen, questions, $idx) else {
+                    stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_drift");
+                };
+                terminal.settle();
+                let final_screen = match terminal.read() {
+                    Some(s) => s,
+                    None => {
+                        result.screen = None;
+                        stop!(BatchSubmitStatus::Stopped, Some($idx), "screen_unavailable");
+                    }
+                };
+                match batch_key_preconditions_verify(
+                    &expected,
+                    &final_screen,
+                    tool,
+                    questions,
+                    $idx,
+                ) {
+                    Ok(()) => {
+                        screen = final_screen;
+                        result.screen = batch_snapshot_value(tool, &screen, questions);
+                    }
+                    Err(drift) => {
+                        result.screen = batch_snapshot_value(tool, &final_screen, questions);
+                        stop!(BatchSubmitStatus::Stopped, Some($idx), drift);
+                    }
+                }
+            }
+            send!($key, $idx);
+        }};
+    }
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
             if let Err(error) = terminal.send($key) {
@@ -6979,7 +7273,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         }};
     }
     let matches_question = |s: &[String], q: &Question| {
-        if strict_screen {
+        if strict_screen || final_screen_gate {
             questions
                 .iter()
                 .position(|candidate| std::ptr::eq(candidate, q))
@@ -6992,7 +7286,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     for (idx, (question, answer)) in questions.iter().zip(&request.answers).enumerate() {
         set_index(idx);
         if !matches_question(&screen, question) {
-            stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
+            let reason = if final_screen_gate {
+                "screen_drift"
+            } else {
+                "question_mismatch"
+            };
+            stop!(BatchSubmitStatus::Stopped, Some(idx), reason);
         }
         // B4 终审：终端当前题屏已有自由作答/Other，而草稿没有对应文本（或文本
         // 不同）→ 不得继续写入或最终提交（旧文字/已选 Other 不得被静默忽略）。
@@ -7141,7 +7440,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 {
                     continue;
                 }
-                send!("space", idx);
+                gated_send!("space", idx);
                 refresh!(idx);
                 let checked = matches_question(&screen, question)
                     && screen.iter().any(|line| {
@@ -7167,7 +7466,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     "option_identity_unverified"
                 );
             }
-            send!(&(selected + 1).to_string(), idx);
+            gated_send!(&(selected + 1).to_string(), idx);
             let mut verified = false;
             for _ in 0..8 {
                 refresh!(idx);
@@ -7799,6 +8098,38 @@ mod tests {
         (response, sent)
     }
 
+    /// 【Critical 5 / T7】与 batch_run 同款夹具，但走最终新屏闸门入口。
+    fn batch_run_gated(
+        tool: &str,
+        request: BatchSubmitRequest,
+        frames: Vec<Option<Vec<String>>>,
+    ) -> (BatchSubmitResponse, Vec<String>) {
+        use std::cell::Cell;
+        let index = Cell::new(0usize);
+        let mut sent = Vec::new();
+        let mut terminal = crate::inject::mode::Closures {
+            read: || {
+                let i = index.get().min(frames.len().saturating_sub(1));
+                index.set(i + 1);
+                frames.get(i).cloned().flatten()
+            },
+            send: |key: &str| {
+                sent.push(key.to_string());
+                Ok(())
+            },
+            settle: || {},
+        };
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let response = execute_batch_submit_with_final_screen_gate(
+            tool,
+            &request,
+            "q1",
+            &questions,
+            &mut terminal,
+        );
+        (response, sent)
+    }
+
     fn batch_answers() -> serde_json::Value {
         serde_json::json!([
             {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
@@ -7992,6 +8323,47 @@ mod tests {
         assert_eq!(res.status, BatchSubmitStatus::Rejected);
         assert_eq!(res.reason_code.as_deref(), Some("unsupported_tool"));
         assert!(keys.is_empty());
+    }
+
+    /// 【Critical 5 / T7】Windows `read → verify → send` 原语的纯内核单测：
+    /// 用户手动切勾后的**漂移屏**喂给最终重验 → `send` 闭包一次都不能被调用
+    /// （零写入），且返回明确的漂移原因。
+    #[test]
+    fn read_verify_send_core_drifted_screen_sends_no_key() {
+        use std::cell::Cell;
+        let sends = Cell::new(0usize);
+        let drifted = lines(&["First question?", "❯ 1. [x] Alpha", "  2. [ ] Beta"]);
+        let result = crate::inject::engine::read_verify_send_core(
+            || Ok(drifted.clone()),
+            |screen| {
+                assert!(screen.iter().any(|line| line.contains("[x] Alpha")));
+                Err("focus_drift: 焦点/勾选态已在读屏后漂移".to_string())
+            },
+            || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "漂移必须中止: {result:?}");
+        assert_eq!(sends.get(), 0, "verify 失败必须零发键");
+    }
+
+    /// 同一内核：验过后 `send` 恰好执行一次（防「过度拦截」回归）。
+    #[test]
+    fn read_verify_send_core_stable_screen_sends_once() {
+        use std::cell::Cell;
+        let sends = Cell::new(0usize);
+        let stable = lines(&["First question?", "❯ 1. [ ] Alpha", "  2. [ ] Beta"]);
+        let result = crate::inject::engine::read_verify_send_core(
+            || Ok(stable.clone()),
+            |_| Ok(()),
+            || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(sends.get(), 1);
     }
 
     // 脚本按屏读观察序列表达状态，连续重复的帧允许阶段机进行有界核验。
@@ -8244,6 +8616,94 @@ mod tests {
         assert_eq!(res.completed_count, 2);
         assert_eq!(res.total_count, 2);
         assert!(!keys.is_empty());
+    }
+
+    /// 【Critical 5 / TDD RED】读屏后用户手动移焦（焦点从目标行挪到另一行）→
+    /// 发 `space` 前的最终屏重验必须拒绝，零发键 + 明确停止原因。
+    /// 脚本序列：第一屏 = 焦点在目标行（编排据此决定发 space），第二屏 =
+    /// 焦点被用户移到第二行（send 闭包在发键前读到的最终屏）。
+    #[test]
+    fn batch_submit_space_zero_keys_when_focus_drifts_after_initial_read() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let focused_alpha = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let focus_drifted = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "  1. [ ] Alpha",
+            "❯ 2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let (res, keys) = batch_run_gated(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(focused_alpha), Some(focus_drifted)],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(res.stopped_at_index, Some(0));
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("focus_drift"),
+            "停止原因须明确指出焦点漂移: {:?}",
+            res.reason_code
+        );
+        assert!(
+            !keys.iter().any(|k| k == "space"),
+            "零发 space（当前编排可能因后续核验才停，发键前须拦下）: {keys:?}"
+        );
+    }
+
+    /// 【Critical 5 / TDD RED】读屏后用户手动切勾（目标行已被勾选）→
+    /// 预期勾选向量与最终新屏不符 → 零发键，禁止补发空格。
+    #[test]
+    fn batch_submit_space_zero_keys_when_checkbox_drifts_after_initial_read() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let unchecked = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let manually_checked = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [x] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        let (res, keys) = batch_run_gated(
+            "claude",
+            batch_request("q1", answers),
+            vec![Some(unchecked), Some(manually_checked)],
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped);
+        assert_eq!(res.stopped_at_index, Some(0));
+        assert_eq!(
+            res.reason_code.as_deref(),
+            Some("option_identity_drift"),
+            "停止原因须明确指出勾选态漂移: {:?}",
+            res.reason_code
+        );
+        assert!(
+            !keys.iter().any(|k| k == "space"),
+            "零发 space（当前编排可能因后续核验才停，发键前须拦下）: {keys:?}"
+        );
     }
 
     #[test]

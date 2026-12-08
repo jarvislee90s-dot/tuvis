@@ -787,6 +787,24 @@ pub enum InjectWriteFact {
     MayHaveWritten,
 }
 
+/// 【Critical 5 / T7】「读屏 → 逐项重验 → 发键」的平台无关内核。
+///
+/// Windows 的 [`crate::inject::windows_console::read_verify_send_key_spec_deadline`]
+/// 把三个回调都装在**同一次 `CONSOLE_OP` 锁 + 同一 attach**里；此处把它们拆成
+/// 可注入缝，使「验不过 → 零发键」在 macOS 门禁里也能单测（不靠实机 Windows）。
+/// 契约：`verify` 返回 Err 时 `send` 闭包**从未被调用**（零键）。
+#[cfg(any(windows, test))]
+pub(crate) fn read_verify_send_core<R, V, S>(read: R, verify: V, send: S) -> Result<(), String>
+where
+    R: FnOnce() -> Result<Vec<String>, String>,
+    V: FnOnce(&[String]) -> Result<(), String>,
+    S: FnOnce() -> Result<(), String>,
+{
+    let screen = read()?;
+    verify(&screen)?;
+    send()
+}
+
 /// 注入失败及执行层的写入事实。
 #[derive(Debug)]
 pub struct InjectFailure {
@@ -907,6 +925,20 @@ pub trait Injector: Send + Sync {
         }
         self.locate_and_send_key_spec(pid, key, spec)
     }
+    /// 【Critical 5 / T7】Windows 批量 space/数字键的「同锁读→验→发」原语。
+    /// 默认实现保持保守拒绝（非 Windows / 测试假体不实现），调用方在拒绝时
+    /// 必须零发键停住并回报原因——不得回退到「缓存屏判据 + 独立发键」旧路径。
+    fn locate_and_send_key_verified_read(
+        &self,
+        _pid: u32,
+        _key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _verify: &dyn Fn(&[String]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_WINDOWS_ONLY_VERIFIED_KEY".into())
+    }
+
     #[cfg(target_os = "macos")]
     fn locate_and_send_key_bound_deadline(
         &self,
@@ -1496,6 +1528,21 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_backspaces_spec(pid, count, spec)
+    }
+
+    /// 【Critical 5 / T7】同一 `CONSOLE_OP` 锁 + 同一 attach 内
+    /// 「读屏 → 逐项重验 → 发键」；验证不过 → 零键 + 明确漂移原因。
+    fn locate_and_send_key_verified_read(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::read_verify_send_key_spec_deadline(
+            pid, key, spec, deadline, verify,
+        )
     }
 }
 
