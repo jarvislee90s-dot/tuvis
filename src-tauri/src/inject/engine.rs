@@ -3171,15 +3171,32 @@ fn macos_bound_send_key_inner(
                     deadline,
                 )
             } else {
+                // round 14：**所有** checked GUI 按键（含非高影响键）都先完成聚焦
+                // 等待 + 目标复核，再 pre_write，最后用**不再等待/换焦**的 final 脚本。
+                let focus_script = match host {
+                    MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                    MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                    MacTerminalHost::Tmux { .. } => unreachable!(),
+                };
+                crate::window::applescript::execute_key_applescript_with_deadline(
+                    &focus_script,
+                    deadline,
+                )
+                .map_err(|error| {
+                    format!("INJECT_FOCUS_UNVERIFIED: 终端聚焦就绪失败，本次按键未发送：{error}")
+                })?;
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
+                }
+                pre_write()?;
+                // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
                 let script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
+                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
                     MacTerminalHost::TerminalApp { .. } => {
-                        terminal_send_key_script(suffix, key)
+                        terminal_send_key_final_script(suffix, key)
                     }
                     MacTerminalHost::Tmux { .. } => unreachable!(),
                 };
-                // round 13：GUI 锁 + 目标核验完成，首次写前检查。
-                pre_write()?;
                 crate::window::applescript::execute_key_applescript_with_deadline(
                     &script, deadline,
                 )

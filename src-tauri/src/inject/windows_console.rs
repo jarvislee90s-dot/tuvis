@@ -399,7 +399,73 @@ fn paced_write(
         backpressure,
         deadline,
         &std::cell::Cell::new(false),
+        &|| Ok(()),
     )
+}
+
+/// round 14：带**重试前复查**的分块写入。`pre_write` 在**每次可能成为首次写入
+/// 的尝试之前**执行：进入循环时（首写）以及任何「尚未实写事件」的重试
+/// （Ok(0) / 122 缓冲满）之前，都重新校验（如目标 spool）。一旦已有事件实写
+/// （`sent > 0` / `attempted`），不再复查后续分片——避免半写入时中途放弃。
+fn paced_write_checked(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<PacedOutcome, String> {
+    let attempted = std::cell::Cell::new(false);
+    let mut sent = 0usize;
+    let chunk_events = families::CHUNK_CHARS * 2;
+    let mut watch = OccWatch::new();
+    while sent < records.len() {
+        if Instant::now() >= deadline {
+            return Err("INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".into());
+        }
+        // 尚未写入任何事件（含 Ok(0)/122 后的重试）→ 必须重新校验。
+        if sent == 0 {
+            pre_write()?;
+        }
+        let end = (sent + chunk_events).min(records.len());
+        let chunk: Vec<FlatKeyRecord> =
+            records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        match unsafe { write_chunk(handle, &chunk) } {
+            Ok(written) if written as usize >= chunk.len() => {
+                attempted.set(true);
+                sent = end;
+                if backpressure {
+                    drain_to(handle, deadline, &mut watch)?;
+                } else {
+                    if sent < records.len() {
+                        sleep(Duration::from_millis(families::CHUNK_GAP_MS));
+                    }
+                    watch.sample(handle)?;
+                }
+            }
+            Ok(written) => {
+                if written == 0 {
+                    // 未写入任何事件 → 视为「仍为零写」，下轮循环会再复查。
+                    sleep(RETRY_GAP);
+                    watch.sample(handle)?;
+                } else {
+                    attempted.set(true);
+                    sent += written as usize;
+                }
+            }
+            Err(e) if is_insufficient_buffer(&e) => {
+                // 缓冲满 = 确定零写 → 下轮循环再复查后重试。
+                sleep(RETRY_GAP);
+                watch.sample(handle)?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "WriteConsoleInput 失败（0x{:08X}）",
+                    e.code().0 as u32
+                ));
+            }
+        }
+    }
+    Ok(PacedOutcome { written: sent })
 }
 
 fn paced_write_tracked(
@@ -408,6 +474,7 @@ fn paced_write_tracked(
     backpressure: bool,
     deadline: Instant,
     attempted: &std::cell::Cell<bool>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
     let mut sent = 0usize; // 已实写事件数（部分写续写的游标）
@@ -416,6 +483,10 @@ fn paced_write_tracked(
         // P2-1：真总预算检查（写入/重试/轮询全走这里，一处收口）
         if Instant::now() >= deadline {
             return Err("INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".into());
+        }
+        // round 14：**任何可能成为首次写入的尝试**（含 Ok(0)/122 后的重试）前复查。
+        if sent == 0 {
+            pre_write()?;
         }
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
@@ -559,11 +630,11 @@ pub(crate) fn inject_text_spec_with_evidence(
     inject_via(pid, |handle| {
         // N1：正文路径防重警示在调用点拼接（正文已部分写入输入行 → 任何正文错误
         // 皆带防重提示；判冻回执源头为裸 FREEZE_ERR，杜绝双重拼接）
-        paced_write_tracked(handle, &body, bp, deadline, &started_write)
+        paced_write_tracked(handle, &body, bp, deadline, &started_write, &|| Ok(()))
             .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
         // 提交回车：正文写完固定延迟后单批发（回车不进 chunk 计划，§8.1）
         sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
-        paced_write_tracked(handle, &enter, false, deadline, &started_write).map_err(|e| {
+        paced_write_tracked(handle, &enter, false, deadline, &started_write, &|| Ok(())).map_err(|e| {
             // 半成功防重（对齐 macOS tmux「文本已入 pane」先例）：正文已进输入行、
             // 回车未提交，盲目重试会重复正文——追加人工确认提示（PARTIAL_WARN
             // 与正文调用点共用拼接，I1；判冻回执源头裸 FREEZE_ERR，N1）
@@ -646,7 +717,8 @@ pub(crate) fn inject_text_draft_spec_deadline_checked(
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
     inject_via_checked(pid, pre_write, move |handle| {
-        paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))
+        paced_write_checked(handle, &body, bp, deadline, pre_write)
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))
     })?;
     Ok(InjectStats {
         written: chars,
@@ -734,7 +806,7 @@ pub(crate) fn inject_key_spec_deadline_checked(
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     inject_via_checked(pid, pre_write, move |handle| {
-        paced_write(handle, &records, false, deadline)?;
+        paced_write_checked(handle, &records, false, deadline, pre_write)?;
         Ok(())
     })
 }

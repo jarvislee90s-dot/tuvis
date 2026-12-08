@@ -905,13 +905,26 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
         std::fs::set_permissions(&spool_dir, perms).unwrap();
         original
     };
-    // **发送仍在途时**启动生产扫描（两条生产路径真正重叠），随后分别有界等待。
+    // **发送仍在途时**启动生产扫描（两条生产路径真正重叠），并显式等待它到达
+    // 同会话阻写锁点（而非仅“已启动”），随后才释放 DB。
+    let (block_tx, block_rx) = std::sync::mpsc::channel();
     let scan_dir = spool_dir.clone();
-    let scan = std::thread::spawn(move || {
-        let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
-        let _ = scan_tx.send(ok);
+    let scan = std::thread::spawn({
+        let block_tx = block_tx.clone();
+        move || {
+            crate::monitor::hooks::set_block_lock_hook(
+                std::thread::current().id(),
+                SID,
+                Some(block_tx),
+            );
+            let ok = crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir);
+            let _ = scan_tx.send(ok);
+        }
     });
-    // 释放 DB → 发送继续到发键前最终复查；扫描排队进 DB。
+    block_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("扫描必须到达同会话阻写锁点");
+    // 释放 DB → 发送继续到发键前最终复查；扫描在 DB 提交后取会话写锁。
     drop(db_holder);
     let send_result = send_rx
         .recv_timeout(std::time::Duration::from_secs(6))

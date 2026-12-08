@@ -1243,8 +1243,42 @@ fn gate_write_timed<'a>(
 /// 禁止在持有 DB 守卫时等待会话闸门写锁——那会与发键路径构成闭环死锁。
 pub const GATE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// 测试缝：`mark_pending_clear_block` 在**真正取写锁之前**触发的同步点，
+/// 供并发用例显式证明「生产扫描已到达同会话阻写锁点」（只对 GMT 绑定线程）。
+#[cfg(test)]
+static BLOCK_HOOK: std::sync::Mutex<
+    Option<(std::thread::ThreadId, String, std::sync::mpsc::Sender<()>)>,
+> = std::sync::Mutex::new(None);
+
+/// 绑定本次扫描线程 + 目标会话的阻写同步钩子。
+#[cfg(test)]
+pub(crate) fn set_block_lock_hook(
+    thread: std::thread::ThreadId,
+    session_id: &str,
+    tx: Option<std::sync::mpsc::Sender<()>>,
+) {
+    *BLOCK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+        tx.map(|tx| (thread, session_id.to_string(), tx));
+}
+
+#[cfg(test)]
+fn fire_block_lock_hook(session_id: &str) {
+    let current = std::thread::current().id();
+    let mut guard = BLOCK_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .as_ref()
+        .is_some_and(|(thread, sid, _)| *thread == current && sid == session_id);
+    if matches {
+        if let Some((_, _, tx)) = guard.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// 登记「已观察到未提交 Clear / 事件序未证明」；原生与 spool 两条来源共用本入口。
 pub fn mark_pending_clear_block(session_id: &str) {
+    #[cfg(test)]
+    fire_block_lock_hook(session_id);
     let gate = session_gate(session_id);
     let poisoned = match gate.write() {
         Ok(mut guard) => {
