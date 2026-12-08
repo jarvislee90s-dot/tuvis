@@ -413,34 +413,13 @@ function BatchQuestionCard({
       // （跨卸载/刷新保持）；确定未写则清除。
       // 【第十三轮 C2】只有「确定未写」或「已核验提交成功」才结算清除；
       // possibly_delivered / 未标注（含网络异常前中断）保持 POST 前的 hold。
-      // 【第十六轮 C3】可证明的写前拒绝（服务端在写动作前返回）→ 确定未写 →
-      // 释放 hold，避免误上永久锁。服务端以 deliveryStatus=definitely_unsent 或
-      // 以下 reason 表达写前拒绝。
-      const preWriteRejected =
-        response.status === "rejected" ||
-        [
-          "anchor_mismatch",
-          "invalid_answer",
-          "invalid_answers",
-          "unsupported_tool",
-          "clear_pending",
-          "terminal_input_required",
-          "delivery_busy",
-          "anchor_unverifiable",
-          "fresh_scan_unavailable",
-          "editor_unverified",
-          "screen_drift",
-          "question_mismatch",
-          "option_identity_unverified",
-          "text_present_unexpected",
-          "free_text_platform_unverified",
-          "opencode_free_text_unverified",
-        ].includes(response.reasonCode ?? "");
-      if (
-        response.deliveryStatus === "definitely_unsent" ||
-        preWriteRejected ||
-        response.status === "submitted"
-      ) {
+      // 【第十七轮 C1】**deliveryStatus 是唯一权威**：只有服务端明确给出
+      // definite 零写（`definitely_unsent`）或已核验提交成功（`submitted`）才清除
+      // hold。**不得**用 reason 白名单猜测（如 `clear_pending`——它可能发生在
+      // 前一题已写之后；此时清除会让「第一题已写 → 第二题 Clear → 重挂」重放）。
+      // `possibly_delivered` 永不被任何 reason 覆盖。
+      const authoritativeUnsent = response.deliveryStatus === "definitely_unsent";
+      if (authoritativeUnsent || response.status === "submitted") {
         clearDeliveryHoldDefinitelyUnsent(sessionId, anchor);
       }
       setResult(response);

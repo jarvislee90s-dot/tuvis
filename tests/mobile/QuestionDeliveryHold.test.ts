@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  __resetDeliveryHoldMemoryForTests,
   clearDeliveryHoldSettled,
   isDeliveryHeld,
   markDeliveryHoldBeforeSend,
@@ -67,6 +68,18 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
     } finally {
       setSpy.mockRestore();
     }
+  });
+
+  // 【第十七轮 C1】前端清除以 deliveryStatus 为权威：possibly_delivered 不得被
+  // 任何 reason（如 clear_pending）覆盖——由 QuestionCard 的结算条件保证；
+  // hold 模块只暴露 clear API，语义上仅服务端 definite/submitted 才会调用。
+  it("possibly_delivered 时 hold 在重挂后仍保持（不清）", () => {
+    markDeliveryHoldBeforeSend(SID, ANCHOR);
+    // 模拟「第一题已写 → 第二题 clear_pending」：调用方不 clear
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    // 模拟重挂（内存清空、localStorage 保留）——仍拦
+    __resetDeliveryHoldMemoryForTests();
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
   });
 
   it("settled 清除（宿主明确零写/提交成功）后才解除", () => {

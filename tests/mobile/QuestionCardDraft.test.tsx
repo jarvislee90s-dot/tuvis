@@ -759,6 +759,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       totalCount: 2,
       stoppedAtIndex: null,
       reasonCode: "question_mismatch",
+      // 【第十七轮 C1】服务端写前拒绝一律带结构化投递事实 definite；前端清除
+      // hold 只认 deliveryStatus（不再靠 reason 白名单）。
+      deliveryStatus: status === "rejected" ? "definitely_unsent" : null,
       screen: null,
     });
     render(<QuestionCard session={{ id: status, agentType: "claude" }} />);

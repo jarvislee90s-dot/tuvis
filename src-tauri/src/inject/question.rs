@@ -191,14 +191,17 @@ impl BatchWriteLedger {
         }
     }
     /// **可能写入的调用开始前**标记 InFlight（供 HTTP 超时分支判定未决写）。
+    #[track_caller]
     pub(crate) fn mark_inflight(&self) {
         self.bump(BatchWriteFact::InFlight);
     }
     /// 确认写成功。
+    #[track_caller]
     pub(crate) fn mark_written(&self) {
         self.bump(BatchWriteFact::Written);
     }
     /// 部分写/写事实未知。
+    #[track_caller]
     pub(crate) fn mark_possibly_written(&self) {
         self.bump(BatchWriteFact::PossiblyWritten);
     }
@@ -6644,9 +6647,50 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
             Ok(()) => self.ledger.mark_written(),
             Err(e) => {
                 let reason = batch_send_reason(&e);
-                if reason == "possibly_delivered" {
-                    self.ledger.mark_possibly_written();
-                } else if reason == "definitely_unsent" {
+                // 【第十七轮 C3】发送层/锁内 verify 在实际写入前的拒绝（INJECT_SCREEN_ABORT
+                // 语义，含绑定/题号/verify 失败）→ **结构化确证零写**，不升级为 possibly。
+                // 锁内 verify/绑定拒绝的原因文本（见 BatchGate::verify 的 Err 码）也
+                // 一律是**实际写入前**拒绝 → 确证零写。未知错误才保守 possibly。
+                let prewrite_abort = e.contains("INJECT_SCREEN_ABORT")
+                    || matches!(
+                        reason,
+                        "definitely_unsent"
+                            | "clear_pending"
+                            | "deadline_exceeded"
+                            | "editor_active"
+                            | "draft_unsupported"
+                    )
+                    || [
+                        "screen_unreadable",
+                        "question_mismatch",
+                        "option_identity_drift",
+                        "option_state_drift_during_walk",
+                        "option_identity_drift_during_walk",
+                        "focus_drift",
+                        "focus_unreadable",
+                        "navigation_focus_drift",
+                        "navigation_focus_unreadable",
+                        "navigation_identity_drift",
+                        "navigation_row_absent",
+                        "navigation_target_absent",
+                        "toggle_other_bits_drift",
+                        "review_drift",
+                        "editor_row_drift",
+                        "editor_not_open",
+                        "editor_not_empty",
+                        "editor_box_unreadable",
+                        "editor_active",
+                        "editor_other_checked",
+                        "editor_other_present",
+                        "action_unbound",
+                        "action_index_mismatch",
+                        "action_reclassified",
+                        "screen_unavailable",
+                        "walk_screen_unavailable",
+                        "unsupported_batch_key",
+                    ]
+                    .contains(&e.trim());
+                if prewrite_abort {
                     self.ledger.mark_definitely_unsent_from_inflight();
                 } else {
                     self.ledger.mark_possibly_written();
@@ -7501,6 +7545,9 @@ pub(crate) struct BatchGate {
     pub reject: Option<(String, Vec<String>)>,
     /// 【第五轮 I3】走位/身份拒绝的同帧原因与触发屏
     pub nav_reject: Option<(String, Vec<String>)>,
+    /// 【第十七轮 C3】最近一次发送是否在**实际写入之前**被结构化拒绝
+    /// （绑定缺失/题号不符/锁内最终屏 verify 失败）——此时可确证零写。
+    pub prewrite_rejected: bool,
 }
 
 impl BatchGate {
@@ -8297,11 +8344,24 @@ pub(crate) fn opencode_active_confirm_slice<'a>(screen: &'a [String]) -> Option<
     // 【第十六轮 C1】边界：**最新明确标题（Review/Confirm）或 `Questions` 页锚**，
     // 且不得跨过**上一页脚**。这样「旧 Confirm 仅第二题 + 新 Confirm 仅第一题、
     // 中间无状态符」会各自成块：新块只有第一题 → 缺第二题摘要 → 拒绝（不合并）。
+    // 【第十七轮 C2】**精确结构匹配**标题/锚，不用 contains("review"/"confirm")
+    // （逐题答案摘要的题干里可能含这些词，会把合法块从中间截断）：
+    // - 标题行 = 去框线后整行恰为 `Review` / `Confirm`（大小写不敏感），或
+    //   `Review your answers` / `Confirm` 区标题式（整行以这些词开头且不超过限定词数）；
+    // - 或 `Questions` 页锚。
     let title_or_anchor = |l: &str| {
-        let lower = l.to_lowercase();
-        lower.contains("review")
-            || lower.contains("confirm")
-            || l.trim().trim_start_matches(['┃', '│', '→', '❯']).trim() == "Questions"
+        let t = l.trim().trim_start_matches(['┃', '│', '→', '❯']).trim();
+        let lower = t.to_lowercase();
+        if t == "Questions" {
+            return true;
+        }
+        // 精确标题：整行就是 Review / Confirm（允许尾随标点）
+        let bare = lower.trim_end_matches([':', '：', '.', '。']);
+        if bare == "review" || bare == "confirm" {
+            return true;
+        }
+        // 标题式句：`Review your answers` / `Review your answer before submit`
+        bare.starts_with("review your answer") || bare.starts_with("confirm your answer")
     };
     let start_boundary = (0..footer_idx).rev().find(|&i| title_or_anchor(&screen[i]));
     // 上一页脚：start_boundary 之后、footer 之前的最后一个页脚（若有）即真边界
@@ -8571,6 +8631,7 @@ where
             if let Some(screen) = available_screen {
                 gate.borrow_mut().record("action_unbound", screen);
             }
+            gate.borrow_mut().prewrite_rejected = true; // 【第十七轮 C3】确证零写
             return Err(format!(
                 "INJECT_SCREEN_ABORT: 实际键 {key} 无匹配的阶段机绑定（action_unbound）——未发任何键"
             ));
@@ -8580,13 +8641,20 @@ where
         if let Some(screen) = available_screen {
             gate.borrow_mut().record("action_index_mismatch", screen);
         }
+        gate.borrow_mut().prewrite_rejected = true; // 【第十七轮 C3】确证零写
         return Err(format!(
             "INJECT_SCREEN_ABORT: 阶段机动作与当前题号不符（action_index_mismatch）——未发任何键"
         ));
     }
     let verify = |candidate: &[String]| {
-        gate.borrow_mut()
-            .verify(&bound, candidate, tool, questions, answers)
+        // 【第十七轮 C3】锁内最终屏 verify 失败发生在实际写入之前 → 结构化确证零写。
+        let r = gate
+            .borrow_mut()
+            .verify(&bound, candidate, tool, questions, answers);
+        if r.is_err() {
+            gate.borrow_mut().prewrite_rejected = true;
+        }
+        r
     };
     io(&bound, &verify)
 }
@@ -8861,22 +8929,30 @@ pub(crate) fn execute_batch_submit(
                         )
                     }
                 };
-                // 【第十四轮 C1】按写入结果推进账本：成功→Written；明确零写→从
-                // InFlight 回落；partial/不确定（含 macOS uncertain）→PossiblyWritten。
+                // 【第十七轮 C3】按**结构化事实**推进账本（不靠前端/原因白名单猜）：
+                // - 成功 → Written；
+                // - `prewrite_rejected`（绑定/题号/锁内 verify 失败，均在实际写入前）
+                //   或明确零写 reason → 从 InFlight 回落（首步安全解除 hold）；
+                // - 已写过后再失败 → 单调保持 Possibly（不降级）；
+                // - 其余（partial/uncertain）→ Possibly。
                 match &send_result {
                     Ok(()) => ledger.mark_written(),
                     Err(e) => {
                         let reason = batch_send_reason(e);
-                        if reason == "definitely_unsent" || reason == "clear_pending" {
+                        let prewrite = gate.borrow().prewrite_rejected;
+                        if prewrite
+                            || reason == "definitely_unsent"
+                            || reason == "clear_pending"
+                            || reason == "deadline_exceeded"
+                        {
                             ledger.mark_definitely_unsent_from_inflight();
-                        } else if reason == "possibly_delivered" {
-                            ledger.mark_possibly_written();
                         } else {
-                            // 未分类错误：无法证明未写 → 保守按可能已写（macOS uncertain）
+                            // 未分类/partial/uncertain：无法证明未写 → 保守可能已写
                             ledger.mark_possibly_written();
                         }
                     }
                 }
+                gate.borrow_mut().prewrite_rejected = false;
                 send_result
             } else {
                 Err("unsupported_batch_key".to_string())
@@ -9260,14 +9336,16 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             ledger.mark_inflight();
             if let Err(error) = terminal.send($key) {
                 let reason = batch_send_reason(&error);
+                // 【第十七轮 C3】结构化事实优先：发送层/锁内 verify 已标记
+                // prewrite_rejected（实际写入前拒绝）→ 确证零写，不按文本猜。
+                let prewrite = gate_ref!().borrow().prewrite_rejected;
                 match reason {
-                    "possibly_delivered" => ledger.mark_possibly_written(),
-                    // 【第十五轮 C4】可证明的写前拒绝（明确零写 / spool Clear / 截止 /
-                    // 编辑态 / 屏幕身份拒绝）→ 确定未写，避免误上永久 hold。
+                    "possibly_delivered" if !prewrite => ledger.mark_possibly_written(),
                     "definitely_unsent" | "clear_pending" | "deadline_exceeded"
                     | "editor_active" | "draft_unsupported" => {
                         ledger.mark_definitely_unsent_from_inflight()
                     }
+                    _ if prewrite => ledger.mark_definitely_unsent_from_inflight(),
                     _ => ledger.mark_possibly_written(),
                 }
                 // 【复审第二轮 Important 3】写前拒绝（INJECT_SCREEN_ABORT:）的原因
@@ -9483,6 +9561,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         sent_toggle = gate_ref!().borrow().bound_for_key("space").cloned();
                     }
                     if toggles != 1 {
+                        // 【第十七轮 C3】切勾阶段零写且未发出任何 space（toggles==0）
+                        // = 结构化确证未写；若 gate 标记 prewrite_rejected 同样确证。
+                        // 已发过（toggles==1）但核验失败 → 实际已写，保持 possibly。
+                        if toggles == 0 || gate_ref!().borrow().prewrite_rejected {
+                            ledger.mark_definitely_unsent_from_inflight();
+                        }
                         if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
                             result.screen = batch_snapshot_value(tool, &snap, questions);
                             stop!(BatchSubmitStatus::Stopped, Some(idx), preflight.as_str());
@@ -10658,7 +10742,11 @@ mod tests {
                     let screen = this
                         .read()
                         .ok_or_else(|| "screen_unavailable".to_string())?;
-                    verify(&screen)?;
+                    if let Err(e) = verify(&screen) {
+                        // 【第十七轮 C3】verify 失败发生在实际写入前 → 结构化确证零写
+                        this.ledger.mark_definitely_unsent_from_inflight();
+                        return Err(e);
+                    }
                     // 仅验过后才「写」（记账），并统计真实写次数。
                     this.ledger.mark_written();
                     writes += 1;
@@ -12094,6 +12182,80 @@ mod tests {
             gate.reject.as_ref().map(|r| r.1.clone()),
             Some(editor_closed),
             "拒绝帧 = 触发拒绝的最终屏"
+        );
+    }
+
+    /// 【第十七轮 C3】首步锁内 verify 拒绝（实际写入前）→ 响应 deliveryStatus 为
+    /// definitely_unsent（hold 可安全解除）；若此前已有真实写 → 保持 possibly。
+    #[test]
+    fn prewrite_verify_reject_is_definitely_unsent_first_step() {
+        // 第一题多选：屏未勾 → 决定 space；但最终屏核对时焦点漂移（verify 失败）
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let focused_alpha = claude_multi_frame(0, false, false);
+        // 空格前最终屏：目标行标签被换成别的题选项（option identity drift → 零写）
+        let drifted = lines(&[
+            " ☐ First question  ✔Submit  →",
+            "First question?",
+            "❯ 1. [ ] Zeta",
+            "  2. [ ] Omega",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        // 初始读给编排做决策（Alpha 未勾）；**适配器锁内读**（第 2 帧）即为漂移屏
+        // → verify 在实际写入前拒绝 → 零写。
+        let frames = vec![
+            Some(focused_alpha),
+            Some(drifted.clone()),
+            Some(drifted.clone()),
+            Some(drifted),
+        ];
+        let (res, keys, _gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert!(
+            !keys.iter().any(|k| k == "space"),
+            "verify 拒绝不得发键: {keys:?}"
+        );
+        assert_eq!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::DefinitelyUnsent),
+            "首步实际写入前被 verify 拒绝 → 确证零写（reason={:?}）",
+            res.reason_code
+        );
+    }
+
+    /// 【第十七轮 C2】逐题答案摘要的**题干**含 `Confirm`/`Review` 字样时不得被当作
+    /// 标题截断合法块（标题只认整行精确 `Review`/`Confirm` 或 `Review your answer…`）。
+    #[test]
+    fn opencode_confirm_summary_heading_with_confirm_word_not_truncated() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Confirm the deployment?","multiSelect":true,"options":[{"label":"yes"},{"label":"no"}]}]}"#).unwrap();
+        let screen = lines(&[
+            "  ▣ Build · running",
+            "  Review",
+            "  Confirm the deployment?: yes",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+        ]))
+        .unwrap();
+        let block = opencode_active_confirm_slice(&screen).expect("合法 Confirm 块");
+        assert!(
+            block
+                .iter()
+                .any(|l| l.contains("Confirm the deployment?: yes")),
+            "摘要行（题干含 Confirm）必须在块内，不得截断: {block:?}"
+        );
+        assert!(
+            batch_review_matches_answers("opencode", &screen, &questions, &answers),
+            "含 Confirm 词的摘要仍需被正确对账"
         );
     }
 
