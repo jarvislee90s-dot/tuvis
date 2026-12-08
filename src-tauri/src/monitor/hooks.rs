@@ -1083,23 +1083,65 @@ pub fn read_clear_spool_groups(events_dir: &std::path::Path) -> Vec<ClearSpoolGr
     out
 }
 
-/// 把**原生 hook Clear**（无 helper spool / 事务失败）落为可重试 spool 证据。
+/// 事务失败期间「已观察到但未提交」的 Clear 会话：发键闸的进程内保守信号。
 ///
-/// T9 fix round 2：原生 Clear 的采集已与活跃会话解耦；若本批事务失败，主事件文件
-/// 会被后续事件覆盖且受 30s TTL 限制，必须用 spool 保留「旧实例已失效」的唯一
-/// 证据。`has_pending_clear_for` 据此在发键前停住，下轮扫描按持久水位幂等消费。
-/// 写入失败只 warn（保守降级：仍尝试写，不 panic）。
-pub fn write_clear_spool_from_event(events_dir: &std::path::Path, sid: &str, ts: i64) {
+/// T9 round 3：重试 spool 写失败时**不能**依赖重读主事件（可覆盖/TTL 过期），
+/// 也不能静默放行——本集合保证只要曾观察到 Clear 且未能证明其已落库，
+/// `has_pending_clear_for` 一律返回 true（零发键）。入库提交确认后由
+/// [`clear_pending_clear_block`] 解除。
+static PENDING_CLEAR_BLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// 记录「已观察到未提交 Clear」；写入失败也必须调用（保守阻写）。
+pub fn mark_pending_clear_block(session_id: &str) {
+    let mut blocks = PENDING_CLEAR_BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    blocks.insert(session_id.to_string());
+}
+
+/// 仅在数据库确认水位 >= 该 Clear ts 后解除；调用方负责证明。
+pub fn clear_pending_clear_block(session_id: &str) {
+    let mut blocks = PENDING_CLEAR_BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    blocks.remove(session_id);
+}
+
+/// 供发键闸查询：进程内是否仍有未证实的 Clear。
+pub fn has_pending_clear_block(session_id: &str) -> bool {
+    PENDING_CLEAR_BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_pending_clear_blocks_for_test() {
+    if let Ok(mut blocks) = PENDING_CLEAR_BLOCKS.lock() {
+        blocks.clear();
+    }
+}
+
+/// 把**本批次已捕获的不可变 Clear 事件**落为可重试 spool 证据（round 3）。
+///
+/// 必须传从 hook 事件表**当时捕获的** `HookEvent`，不得在此重读主事件文件：
+/// 它会被后续事件覆盖并受 30s TTL 限制。写入失败返回 Err，由调用方传播到
+/// 发键闸（进程内 block 集合 + spool 双保险）。
+pub fn write_clear_spool_from_event(
+    events_dir: &std::path::Path,
+    event: &HookEvent,
+) -> Result<(), String> {
     use std::io::Write;
-    let Some(event) = read_hook_events_from(events_dir).remove(sid) else {
-        return;
-    };
-    if !hook_listener::is_clear_family(&event.event) || event.session_id != sid {
-        return;
+    let sid = event.session_id.as_str();
+    if !hook_listener::is_clear_family(&event.event) || !hook_listener::session_id_allowed(sid) {
+        return Err(format!("invalid native clear event: sid={sid}"));
     }
     let filename = format!(
-        "{sid}.{}.{ts}.{}.{}.json",
+        "{sid}.{}.{}.{}.{}.json",
         hook_listener::CLEAR_SPOOL_SUFFIX,
+        event.ts,
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1108,19 +1150,22 @@ pub fn write_clear_spool_from_event(events_dir: &std::path::Path, sid: &str, ts:
     );
     let path = events_dir.join(filename);
     let tmp = events_dir.join(format!("{sid}.{}.spool-retry.tmp", std::process::id()));
-    match serde_json::to_string(&event) {
-        Ok(body) => match std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(body.as_bytes()))
-            .and_then(|_| std::fs::rename(&tmp, &path))
-        {
-            Ok(()) => {}
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp);
-                log::warn!("原生 Clear 重试证据落盘失败: {sid}: {error}");
-            }
-        },
-        Err(error) => log::warn!("原生 Clear 重试证据序列化失败: {sid}: {error}"),
-    }
+    let body = serde_json::to_string(event).map_err(|e| format!("serialize native clear: {e}"))?;
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()))
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("write native clear spool: {e}")
+        })
+}
+
+/// 文件名是否为 clear spool（通用事件清理必须豁免，由已提交的消费路径删除）。
+pub fn is_clear_spool_path(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_clear_spool_name)
+        .is_some()
 }
 
 /// 删除 clear spool 文件（消费成功 / 确认过时后才允许调用；失败静默跳过，
@@ -1131,12 +1176,49 @@ pub fn delete_clear_spool_files(files: &[std::path::PathBuf]) {
     }
 }
 
+/// 同秒不可定序状态的持久标记：`<sid>.clear-unordered.<ts>.json`。
+/// 内容只是 ts 文本；**不设 TTL**，只有出现明确更晚的可定序事件才能解除。
+fn unorderable_marker_path(events_dir: &std::path::Path, sid: &str) -> std::path::PathBuf {
+    events_dir.join(format!("{sid}.clear-unordered.json"))
+}
+
+/// 记录无法定序的 Clear/Mark 时间戳（跨轮持久，发键闸据此持续阻写）。
+pub fn mark_unorderable(events_dir: &std::path::Path, sid: &str, ts: i64) -> bool {
+    let path = unorderable_marker_path(events_dir, sid);
+    std::fs::write(&path, ts.to_string().as_bytes())
+        .map_err(|e| log::warn!("同秒冲突标记写入失败 {sid}: {e}"))
+        .is_ok()
+}
+
+/// 读取未定序时间戳（None = 无未决冲突；Err 视为未知，调用方必须保守）。
+pub fn unorderable_ts_of(events_dir: &std::path::Path, sid: &str) -> Option<i64> {
+    let content = std::fs::read_to_string(unorderable_marker_path(events_dir, sid)).ok()?;
+    content.trim().parse::<i64>().ok()
+}
+
+/// 仅在拿到明确更晚的可定序事件后由消费路径删除（不得因「本轮没有 Mark」删除）。
+pub fn clear_unorderable(events_dir: &std::path::Path, sid: &str) -> bool {
+    match std::fs::remove_file(unorderable_marker_path(events_dir, sid)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            log::warn!("同秒冲突标记删除失败 {sid}: {e}");
+            false
+        }
+    }
+}
+
 /// 该会话当前是否存在**未被成功消费**的 Clear 证据（非消费式读取，绝不删文件）。
 ///
 /// POST 每次发键前调用：只要 spool 里还有该 SID 的清除事件（**不设 TTL 下限**，
 /// 超龄但没被成功消费的文件同样算数），就说明「旧问卷实例已失效」尚未落库，
 /// 必须零发键停住，交由终端作答 / 下一轮扫描消费后再重试。
+/// round 3：另外检查进程内未证实 block 与持久的未定序标记——二者都表示
+/// 「Clear 未被证明已提交 / 事件序未证明」，一律零发键。
 pub fn has_pending_clear_for(events_dir: &std::path::Path, session_id: &str) -> bool {
+    if has_pending_clear_block(session_id) || unorderable_ts_of(events_dir, session_id).is_some() {
+        return true;
+    }
     let entries = match fs::read_dir(events_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,

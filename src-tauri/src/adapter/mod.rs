@@ -2622,7 +2622,7 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     }
     let events_dir = crate::monitor::hook_listener::default_events_dir();
     let mut mark_inputs: Vec<QuestionMarkInput<'_>> = Vec::new();
-    let mut native_clear_inputs: Vec<QuestionClearInput<'_>> = Vec::new();
+    let mut native_clear_inputs: Vec<QuestionClearInput> = Vec::new();
     for (session, action) in all_sessions.iter().zip(actions.iter()) {
         let Some(event) = hook_events.get(&session.id) else {
             continue;
@@ -2653,11 +2653,30 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
             .unwrap_or_else(|e| e.into_inner());
         apply_question_event_batch(&conn, &events_dir, &mark_inputs, &native_clear_inputs)
     };
-    // 复审 fix round 2：原生 Clear 若事务失败，必须保留可重试证据。spool 文件是
-    // 现有唯一的持久证据/发键闸门（has_pending_clear_for），故在失败时把原生 Clear
-    // 落为 spool 文件；下一轮扫描按持久水位幂等消费，未落库前禁止发键。
+    // round 3：事务失败 → 用**已捕获的不可变事件**保留可重试证据；重试写失败
+    // 也必须传播到发键闸（mark_pending_clear_block 先行，has_pending_clear_for
+    // 一律 true）。事务成功 → 仅当水位已确认 >= Clear ts 才解除 block。
     if !batch.ok {
-        persist_native_clear_retry(&events_dir, &native_clear_inputs);
+        if let Err(error) = persist_native_clear_retry(&events_dir, &native_clear_inputs) {
+            log::warn!("原生 Clear 证据写入失败，保持零发键: {error}");
+        }
+    } else {
+        let conn = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for clear in &native_clear_inputs {
+            let committed =
+                crate::database::dao::question_wait::clear_watermark_ts_of(&conn, clear.sid())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|watermark| watermark >= clear.ts());
+            if committed {
+                crate::monitor::hooks::clear_pending_clear_block(clear.sid());
+            } else {
+                // 未能证明已落库 → 保守保持阻写，等下一轮带新证据重试。
+                crate::monitor::hooks::mark_pending_clear_block(clear.sid());
+            }
+        }
     }
     // 内存镜像：在 DB 落库**之后**取快照，天然不含已删的旧实例。
     let mut wait_marks: HashMap<(String, String), i64> =
@@ -2850,11 +2869,21 @@ struct QuestionMarkInput<'a> {
 }
 
 /// 原生 hook Clear（无 spool / spool 延迟读取时的证据），同样进本批事务。
-#[derive(Debug, Clone, Copy)]
-struct QuestionClearInput<'a> {
-    sid: &'a str,
-    /// 清除事件自身时间；无法定序时调用方必须保守拒绝整批（见 `apply_question_event_batch`）。
-    ts: i64,
+///
+/// round 3：**持有本批次捕获的不可变事件本身**，而不是 sid/ts 后再回读主事件
+/// （可覆盖 / 30s TTL 过期）。事务失败时用它写重试 spool，证据不依赖重读。
+#[derive(Debug, Clone)]
+struct QuestionClearInput {
+    event: crate::monitor::hooks::HookEvent,
+}
+
+impl QuestionClearInput {
+    fn sid(&self) -> &str {
+        &self.event.session_id
+    }
+    fn ts(&self) -> i64 {
+        self.event.ts
+    }
 }
 
 /// 一批事件的应用结果（供扫描同步内存镜像 / 测试断言）。
@@ -2872,29 +2901,47 @@ struct QuestionEventBatchOutcome {
 /// 复审 fix round 2：从 hook 事件表采集原生 Clear（**不依赖活跃会话列表**）。
 /// 问答进入族优先，避免 PostToolUse(AUQ) 等被误判为 Clear；返回顺序按 sid 稳定
 /// 便于测试与诊断。
-fn question_clear_inputs_from_hook_events<'a>(
-    hook_events: &'a HashMap<String, crate::monitor::hooks::HookEvent>,
-) -> Vec<QuestionClearInput<'a>> {
-    let mut out: Vec<QuestionClearInput<'a>> = hook_events
-        .iter()
-        .filter(|(_, event)| {
+fn question_clear_inputs_from_hook_events(
+    hook_events: &HashMap<String, crate::monitor::hooks::HookEvent>,
+) -> Vec<QuestionClearInput> {
+    let mut out: Vec<QuestionClearInput> = hook_events
+        .values()
+        .filter(|event| {
             crate::monitor::hook_listener::is_clear_family(&event.event)
                 && !is_question_entry_event(event)
         })
-        .map(|(sid, event)| QuestionClearInput {
-            sid: sid.as_str(),
-            ts: event.ts,
+        .map(|event| QuestionClearInput {
+            event: event.clone(),
         })
         .collect();
-    out.sort_by_key(|input| (input.sid, input.ts));
+    out.sort_by_key(|input| (input.sid().to_string(), input.ts()));
     out
 }
 
 /// 事务失败后为原生 Clear 落可重试 spool（可测缝）；主事件文件可被覆盖/TTL 过期，
 /// spool 是发键闸门 `has_pending_clear_for` 的唯一持久证据。
-fn persist_native_clear_retry(events_dir: &std::path::Path, clears: &[QuestionClearInput<'_>]) {
+fn persist_native_clear_retry(
+    events_dir: &std::path::Path,
+    clears: &[QuestionClearInput],
+) -> Result<(), String> {
+    let mut errors = Vec::new();
     for clear in clears {
-        crate::monitor::hooks::write_clear_spool_from_event(events_dir, clear.sid, clear.ts);
+        // round 3：先用捕获的不可变事件标 block（写盘失败也阻写），再尝试落 spool。
+        crate::monitor::hooks::mark_pending_clear_block(clear.sid());
+        if let Err(error) =
+            crate::monitor::hooks::write_clear_spool_from_event(events_dir, &clear.event)
+        {
+            log::warn!("原生 Clear 重试证据落盘失败: {}: {error}", clear.sid());
+            errors.push(error);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "native clear retry evidence failed: {}",
+            errors.join("; ")
+        ))
     }
 }
 
@@ -2902,7 +2949,7 @@ fn apply_question_event_batch(
     conn: &rusqlite::Connection,
     events_dir: &std::path::Path,
     marks: &[QuestionMarkInput<'_>],
-    native_clears: &[QuestionClearInput<'_>],
+    native_clears: &[QuestionClearInput],
 ) -> QuestionEventBatchOutcome {
     use crate::database::dao::question_wait;
 
@@ -2916,9 +2963,34 @@ fn apply_question_event_batch(
     };
     let mut cleared: HashMap<String, i64> = HashMap::new();
     let mut applied_marks = std::collections::HashSet::new();
-    // 复审 fix round 2：同秒不可定序的会话——其 spool 必须**留存重试**，不可
-    // 因本批事务提交成功而删除（否则 Clear 证据永久丢失）。
+    // round 3：同秒不可定序状态**跨轮持久**。只有出现明确更晚的可定序事件才能解除；
+    // 「本轮没有 Mark」不构成解除证据。冲突未解除期间 spool 一律留存、Mark 抑制。
     let mut unorderable_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut conflict_ts_by_sid: HashMap<String, i64> = HashMap::new();
+    let sids_with_events: std::collections::HashSet<String> = marks
+        .iter()
+        .map(|m| m.sid.to_string())
+        .chain(native_clears.iter().map(|c| c.sid().to_string()))
+        .chain(groups.iter().map(|g| g.session_id.clone()))
+        .collect();
+    for sid in &sids_with_events {
+        if let Some(conflict_ts) = crate::monitor::hooks::unorderable_ts_of(events_dir, sid) {
+            let newer_evidence = marks.iter().any(|m| m.sid == sid && m.ts > conflict_ts)
+                || native_clears
+                    .iter()
+                    .any(|c| c.sid() == sid && c.ts() > conflict_ts)
+                || groups
+                    .iter()
+                    .any(|g| g.session_id == *sid && g.latest.ts > conflict_ts);
+            if newer_evidence {
+                // 明确可定序证据：解除持久冲突标记，允许本轮按事件序正常处理。
+                crate::monitor::hooks::clear_unorderable(events_dir, sid);
+            } else {
+                conflict_ts_by_sid.insert(sid.clone(), conflict_ts);
+                unorderable_sids.insert(sid.clone());
+            }
+        }
+    }
     let mut result: rusqlite::Result<()> = Ok(());
 
     // ① 同批 Clear（spool + 原生 hook），按事件 ts 升序；同 ts 的 Clear 幂等（水位 max）。
@@ -2929,7 +3001,7 @@ fn apply_question_event_batch(
         clears.push((group.latest.ts, group.session_id.as_str()));
     }
     for clear in native_clears {
-        clears.push((clear.ts, clear.sid));
+        clears.push((clear.ts(), clear.sid()));
     }
     clears.sort_by_key(|(ts, sid)| (*ts, *sid));
     for (ts, sid) in clears {
@@ -2961,12 +3033,20 @@ fn apply_question_event_batch(
         let mut applied_flags = vec![false; marks.len()];
         for i in mark_order {
             let mark = &marks[i];
+            let persistent_conflict = conflict_ts_by_sid.contains_key(mark.sid);
             let same_ts_clear = cleared
                 .get(mark.sid)
                 .is_some_and(|&clear_ts| clear_ts >= mark.ts);
-            if same_ts_clear {
+            if persistent_conflict || same_ts_clear {
                 // 同 ts 无法定序：保守降级——Mark 抑制 + **该会话 spool 留存重试**。
                 unorderable_sids.insert(mark.sid.to_string());
+                if same_ts_clear && !persistent_conflict {
+                    // 新发现的冲突：写持久标记，下一轮没有新证据也继续阻写。
+                    if !crate::monitor::hooks::mark_unorderable(events_dir, mark.sid, mark.ts) {
+                        // 标记写失败 = 无法证明安全 → 保持进程内 block，发键闸停住。
+                        crate::monitor::hooks::mark_pending_clear_block(mark.sid);
+                    }
+                }
                 log::debug!(
                     "Clear/Mark 同秒无法定序，抑制 Mark（sid={}, ts={}）",
                     mark.sid,
@@ -3309,8 +3389,7 @@ mod tests {
             temp.path(),
             &[],
             &[QuestionClearInput {
-                sid: "t9-native",
-                ts: now,
+                event: hook_event_with_sid("Stop", "t9-native", now),
             }],
         );
         assert!(outcome.ok);
@@ -3378,8 +3457,7 @@ mod tests {
                 pending_clear: false,
             }],
             &[QuestionClearInput {
-                sid: "t9-same-ts",
-                ts: now,
+                event: hook_event_with_sid("Stop", "t9-same-ts", now),
             }],
         );
         assert!(outcome.ok);
@@ -3459,15 +3537,18 @@ mod tests {
     #[test]
     fn native_clear_is_collected_even_when_session_is_absent_from_snapshot() {
         let mut events = HashMap::new();
-        events.insert("departed-session".to_string(), hook_ev("SessionEnd", 1_234));
+        events.insert(
+            "departed-session".to_string(),
+            hook_event_with_sid("SessionEnd", "departed-session", 1_234),
+        );
         events.insert(
             "active-question".to_string(),
             hook_ev_tool("PreToolUse", "AskUserQuestion", Some("{}"), 1_235),
         );
         let inputs = question_clear_inputs_from_hook_events(&events);
         assert_eq!(inputs.len(), 1, "只有离场会话的 Clear 被采集");
-        assert_eq!(inputs[0].sid, "departed-session");
-        assert_eq!(inputs[0].ts, 1_234);
+        assert_eq!(inputs[0].sid(), "departed-session");
+        assert_eq!(inputs[0].ts(), 1_234);
     }
 
     /// 复审 Important：同秒 spool 不可定序时必须**留存真实文件**，不能随提交删除。
@@ -3540,11 +3621,155 @@ mod tests {
             sid
         ));
 
-        persist_native_clear_retry(temp.path(), &[QuestionClearInput { sid, ts: now }]);
+        let _ = persist_native_clear_retry(
+            temp.path(),
+            &[QuestionClearInput {
+                event: hook_event_with_sid("Stop", sid, now),
+            }],
+        );
         assert!(
             crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
             "失败后必须有可重试证据，发键前据此 stop"
         );
+    }
+
+    /// round 3 Critical：批次失败后用**已捕获事件**写重试证据；随后主事件被覆盖、
+    /// 超过 30s TTL，仍不得丢失阻写依据。重试写盘失败必须返回 Err 且闸保持 true。
+    #[test]
+    fn retry_uses_captured_event_survives_overwrite_and_propagates_write_failure() {
+        use crate::monitor::hooks::{
+            clear_pending_clear_block, has_pending_clear_for, reset_pending_clear_blocks_for_test,
+        };
+        reset_pending_clear_blocks_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "t9-captured-retry";
+        let now = chrono::Utc::now().timestamp();
+        // 捕获当时的 Clear 事件（批次观察时刻）
+        let captured = hook_event_with_sid("Stop", sid, now);
+        // 写主事件文件，再清掉自动 spool（模拟 helper spool 失败）
+        let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &parsed, now).unwrap();
+        for group in crate::monitor::hooks::read_clear_spool_groups(temp.path()) {
+            crate::monitor::hooks::delete_clear_spool_files(&group.files);
+        }
+
+        // 主事件被**更晚事件覆盖**（sid 同名主文件被改写成另一个事件）
+        let overwrite = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"UserPromptSubmit"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &overwrite, now + 1).unwrap();
+        // 且捕获事件时间已超 30s TTL（重读主事件将为空）
+        let stale_captured = hook_event_with_sid("Stop", sid, now - 60);
+
+        // 用捕获事件（而非重读）落重试证据：仍成功，闸门 true
+        let ok = persist_native_clear_retry(
+            temp.path(),
+            &[QuestionClearInput {
+                event: stale_captured.clone(),
+            }],
+        );
+        assert!(ok.is_ok(), "捕获事件本身可序列化，不依赖主事件 TTL");
+        assert!(has_pending_clear_for(temp.path(), sid));
+
+        // 清掉 spool + block 后注入写盘失败：必须 Err，且闸门仍 true
+        for group in crate::monitor::hooks::read_clear_spool_groups(temp.path()) {
+            crate::monitor::hooks::delete_clear_spool_files(&group.files);
+        }
+        clear_pending_clear_block(sid);
+        let blocked_dir = temp.path().join("nonexistent-write-target");
+        assert!(std::fs::create_dir(&blocked_dir).is_ok());
+        // 让 rename 目标目录不可写（目录只读在部分平台无效，改用存在同名目录占名）
+        let occupied = blocked_dir.join(format!(
+            "{sid}.clear.{}.{}.0.json",
+            stale_captured.ts,
+            std::process::id()
+        ));
+        let _ = occupied;
+        // 用不存在目录直接触发写失败
+        let missing = temp.path().join("does-not-exist");
+        let failed = persist_native_clear_retry(
+            &missing,
+            &[QuestionClearInput {
+                event: stale_captured,
+            }],
+        );
+        assert!(failed.is_err(), "重试写盘失败必须传播");
+        assert!(
+            has_pending_clear_for(temp.path(), sid),
+            "写失败后仍须零发键（进程内 block）"
+        );
+    }
+
+    /// round 3 Important 三阶段真实文件：冲突当轮 → 下一轮无 Mark → 更晚可定序事件。
+    #[test]
+    fn same_second_conflict_persists_across_rounds_until_newer_evidence() {
+        use crate::database::dao::question_wait;
+        use crate::monitor::hooks::{has_pending_clear_for, reset_pending_clear_blocks_for_test};
+        reset_pending_clear_blocks_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&conn);
+        let now = chrono::Utc::now().timestamp();
+        let sid = "t9-three-phase";
+
+        // 阶段 1：真实 spool + 同秒 Mark → Mark 抑制、spool 留存、冲突持久标记
+        let clear = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+            r#"{{"session_id":"{sid}","hook_event_name":"Stop"}}"#
+        ))
+        .unwrap();
+        crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
+        let phase1 = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid,
+                ts: now,
+                payload: Some("{}"),
+                pending_clear: true,
+            }],
+            &[],
+        );
+        assert!(phase1.ok);
+        assert!(!phase1
+            .applied_marks
+            .contains(&("claude".into(), sid.to_string())));
+        assert!(has_pending_clear_for(temp.path(), sid));
+        assert!(crate::monitor::hooks::unorderable_ts_of(temp.path(), sid).is_some());
+
+        // 阶段 2：下一轮**没有任何 Mark**（会话离场/TTL 过期）→ spool 与冲突标记仍在
+        let phase2 = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        assert!(phase2.ok);
+        assert!(has_pending_clear_for(temp.path(), sid));
+        assert!(crate::monitor::hooks::unorderable_ts_of(temp.path(), sid).is_some());
+        assert!(question_wait::clear_watermark_ts_of(&conn, sid)
+            .unwrap()
+            .is_some());
+
+        // 阶段 3：明确更晚的可定序 Mark（ts > 冲突 ts）→ 解除冲突，Mark 落库，spool 可删
+        let phase3 = apply_question_event_batch(
+            &conn,
+            temp.path(),
+            &[QuestionMarkInput {
+                tool: "claude",
+                sid,
+                ts: now + 10,
+                payload: Some("{}"),
+                pending_clear: true,
+            }],
+            &[],
+        );
+        assert!(phase3.ok);
+        assert!(phase3
+            .applied_marks
+            .contains(&("claude".into(), sid.to_string())));
+        assert!(question_wait::has(&conn, "claude", sid));
+        assert!(!has_pending_clear_for(temp.path(), sid));
+        assert!(crate::monitor::hooks::unorderable_ts_of(temp.path(), sid).is_none());
     }
 
     /// 复审 Important：水位表读取失败（表被 rename）→ 不得吞成「从未 Clear」
@@ -3829,6 +4054,12 @@ mod tests {
             turn_termination: crate::session::TurnTermination::Unknown,
             unread_turned_green_at_ms: None,
         }
+    }
+
+    fn hook_event_with_sid(name: &str, sid: &str, ts: i64) -> crate::monitor::hooks::HookEvent {
+        let mut event = hook_ev(name, ts);
+        event.session_id = sid.to_string();
+        event
     }
 
     fn hook_ev(name: &str, ts: i64) -> crate::monitor::hooks::HookEvent {
