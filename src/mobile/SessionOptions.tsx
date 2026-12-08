@@ -156,6 +156,13 @@ export interface SessionOptionsSlotProps {
   /** F09：最近一次非操作性状态透传（失败/结果未知/已提交待核对）。父层在
    *  手机收起 Sheet 后把提示保留在 status-row；重新打开不清空。 */
   onNoticeChange?: (notice: string | null) => void;
+  /** Task 13：模式降级提示 + 手动重读（仍有可编辑字段时留在正常 Sheet 内，
+   *  不另起一条工具带入口）。重读由调用方走 C08 冻结目标/代际/读票/锁校验。 */
+  modeDegraded?: {
+    kind: "unsupported" | "evidenceMissing";
+    onRecheck: () => void;
+    rechecking: boolean;
+  };
   className?: string;
 }
 
@@ -865,6 +872,122 @@ function FieldStatus({ outcome }: { outcome: SessionOptionWriteOutcome | undefin
   );
 }
 
+/** 模式降级槽（Task 13 复审）：宿主不支持 / 暂时读不到屏读证据时，正常投影为空，
+ *  不能让 Sheet 整体消失——用户仍需要一个说明 + 手动重读入口来恢复写入。
+ *  - 复用 SUMMARY/Sheet 的 testid 与样式，保证「唯一入口」契约不变；
+ *  - 重读走调用方传入的 `onRecheck`（TerminalSessionOptions 的 `recheckOptions`）：
+ *    同一目标键、配对代际、读票、写忙态与 revision 校验，证据不足失败时保留锁；
+ *  - 不渲染任何模式/权限字段，避免给未实测机制或没读到的档位编造按钮。
+ */
+function TerminalModeDegradedSlot({
+  toolLabel,
+  sessionLabel,
+  kind,
+  rechecking,
+  onRecheck,
+}: {
+  toolLabel: string;
+  sessionLabel: string;
+  kind: "unsupported" | "evidenceMissing";
+  rechecking: boolean;
+  onRecheck: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      data-testid="session-options"
+      data-session-options="true"
+      data-degraded-kind={kind}
+      className="session-options"
+    >
+      <button
+        type="button"
+        data-testid="session-options-summary"
+        aria-label={i18n.t("mobile.sessionOptions.openAria")}
+        onClick={() => setOpen(true)}
+        className="session-options-summary"
+      >
+        <SlidersHorizontal size={14} aria-hidden="true" />
+        <span className="session-options-summary-text">
+          {i18n.t("mobile.sessionOptions.summaryFallback")}
+        </span>
+        <ChevronDown size={12} aria-hidden="true" />
+      </button>
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            data-testid="session-options-overlay"
+            className="session-options-overlay"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setOpen(false);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              data-testid="session-options-sheet"
+              className="session-options-sheet"
+            >
+              <header className="session-options-head">
+                <h2>{i18n.t("mobile.sessionOptions.title")}</h2>
+                <button
+                  type="button"
+                  data-testid="session-options-close-icon"
+                  aria-label={i18n.t("mobile.sessionOptions.cancel")}
+                  onClick={() => setOpen(false)}
+                  className="session-options-icon-button"
+                >
+                  ×
+                </button>
+              </header>
+              <p data-testid="session-options-identity" className="session-options-identity">
+                {toolLabel} · {sessionLabel}
+              </p>
+              <div className="session-options-fields">
+                <p
+                  data-testid="session-options-mode-degraded-hint"
+                  role="status"
+                  className="session-options-warning"
+                >
+                  {i18n.t(
+                    kind === "unsupported"
+                      ? "mobile.mode.unsupportedHint"
+                      : "mobile.mode.evidenceMissingHint"
+                  )}
+                </p>
+              </div>
+              <footer className="session-options-foot">
+                <button
+                  type="button"
+                  data-testid="session-options-mode-recheck"
+                  disabled={rechecking}
+                  onClick={onRecheck}
+                  className="session-options-quiet"
+                >
+                  {i18n.t(
+                    rechecking
+                      ? "mobile.sessionOptions.rechecking"
+                      : "mobile.sessionOptions.recheck"
+                  )}
+                </button>
+                <button
+                  type="button"
+                  data-testid="session-options-cancel"
+                  onClick={() => setOpen(false)}
+                  className="session-options-quiet"
+                >
+                  {i18n.t("mobile.sessionOptions.cancel")}
+                </button>
+              </footer>
+            </div>
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+}
+
 /** 共享选项槽：调用方传入字段投影与写入契约；本组件不触碰消息/队列/终止。 */
 export default function SessionOptionsSlot({
   sessionId,
@@ -881,6 +1004,7 @@ export default function SessionOptionsSlot({
   onOpen,
   optionsForDraft,
   onNoticeChange,
+  modeDegraded,
   className,
 }: SessionOptionsSlotProps) {
   const [open, setOpen] = useState(false);
@@ -1448,6 +1572,34 @@ export default function SessionOptionsSlot({
               </div>
             );
           })}
+          {modeDegraded !== undefined && (
+            <>
+              <p
+                data-testid="session-options-mode-degraded-hint"
+                role="status"
+                className="session-options-warning"
+              >
+                {i18n.t(
+                  modeDegraded.kind === "unsupported"
+                    ? "mobile.mode.unsupportedHint"
+                    : "mobile.mode.evidenceMissingHint"
+                )}
+              </p>
+              <button
+                type="button"
+                data-testid="session-options-mode-recheck"
+                disabled={modeDegraded.rechecking}
+                onClick={modeDegraded.onRecheck}
+                className="session-options-quiet"
+              >
+                {i18n.t(
+                  modeDegraded.rechecking
+                    ? "mobile.sessionOptions.rechecking"
+                    : "mobile.sessionOptions.recheck"
+                )}
+              </button>
+            </>
+          )}
           {notice !== null && (
             <p role="status" className="session-options-note">
               {notice}
@@ -1983,6 +2135,32 @@ export function TerminalSessionOptions({
     }
     onAvailabilityChange?.(available);
   }, [available, disabled, ready, onAvailabilityChange, reportNotice]);
+
+  // Task 13 复审：真实会话页只挂本入口（不挂旧 ModeBar）。unsupported / 暂时缺证
+  // 时投影为空，不能让 Sheet 整体隐藏——须给说明 + 手动重读入口（沿用 C08 的
+  // recheckOptions：冻结目标、配对代际、读票、写忙态与 revision 校验全在内）。
+  const degradedKind: "unsupported" | "evidenceMissing" | null =
+    !disabled && ready && view !== null
+      ? view.switchKind === "unsupported" || view.structure === "none"
+        ? "unsupported"
+        : view.current === null && modeGroups(view).every((group) => group.current === null)
+          ? "evidenceMissing"
+          : null
+      : null;
+  // 投影已空（unsupported / 全组缺证且没有任何可显示字段）→ 退化槽单独承载入口；
+  // 投影非空（未知档仍有 step/select 等真实字段）→ 保留正常 Sheet，把提示与重读
+  // 作为新的一块塞进 Sheet，不吞掉既有可编辑字段（C1 未知档相对动作必须保留）。
+  if (degradedKind !== null && options.length === 0) {
+    return (
+      <TerminalModeDegradedSlot
+        toolLabel={getAgentLabel(session.agentType ?? view?.tool ?? "")}
+        sessionLabel={session.title ?? session.projectName ?? session.id}
+        kind={degradedKind}
+        rechecking={refreshing}
+        onRecheck={() => void recheckOptions()}
+      />
+    );
+  }
 
   if (disabled || !ready || !projectable || options.length === 0) return null;
 
@@ -2596,6 +2774,15 @@ export function TerminalSessionOptions({
         onRecheck={recheckOptions}
         onOpen={handleOpen}
         onNoticeChange={reportNotice}
+        modeDegraded={
+          degradedKind === null
+            ? undefined
+            : {
+                kind: degradedKind,
+                onRecheck: () => void recheckOptions(),
+                rechecking: refreshing,
+              }
+        }
         className="composer-session-options"
       />
     </>

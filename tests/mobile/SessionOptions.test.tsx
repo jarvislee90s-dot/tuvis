@@ -37,6 +37,7 @@ import {
   resetSessionOptionOperationsForTests,
   sessionOptionNeedsRecheck,
   sessionOptionTargetKey,
+  setSessionOptionNeedsRecheck,
   shouldAcceptSessionOptionRead,
 } from "@/mobile/session-option-operations";
 import type { SelectionView } from "@/lib/api/zcodeControl";
@@ -1662,7 +1663,15 @@ describe("SessionOptions：终端适配器", () => {
       />
     );
     await waitFor(() => expect(seen.at(-1)).toBe(false));
-    expect(screen.queryByTestId("session-options")).toBeNull();
+    // Task 13：unsupported 仍上报不可用（不占工具带），但必须保留手动重读入口，
+    // 否则 Sheet 整体隐藏后用户无法恢复（旧断言「完全不渲染」已与新要求冲突）。
+    const degraded = await screen.findByTestId("session-options");
+    expect(degraded.getAttribute("data-degraded-kind")).toBe("unsupported");
+    fireEvent.click(screen.getByTestId("session-options-summary"));
+    expect(await screen.findByTestId("session-options-mode-degraded-hint")).toHaveTextContent(
+      "宿主不支持"
+    );
+    expect(screen.getByTestId("session-options-mode-recheck")).toBeTruthy();
   });
 
   it("终端写入错误分类：网络/5xx 为未知，明确拒绝为失败", () => {
@@ -2752,5 +2761,176 @@ describe("SessionOptions：相对 step 的屏读核对与明确零投递", () =>
     // 不锁死：明确零投递允许立即重试，同一草案再次 Apply 照常发一次 POST。
     fireEvent.click(within(sheet).getByTestId("session-options-apply"));
     await waitFor(() => expect(switchCalls).toBe(2));
+  });
+});
+
+// ==== Task 13 复审缺口：真实会话页入口（TerminalSessionOptions）的缺证/不支持恢复 ====
+// SessionDetail 实际挂载 TerminalSessionOptions，不是 ModeBar。旧实现收到 unsupported
+// 时投影为空 → Sheet 整体隐藏；暂时缺证时 Sheet 里也没有专用提示/重读。下面从真实
+// 入口验证两类提示、手动 GET、C08 目标/代际/读票/锁校验与恢复写入。
+describe("TerminalSessionOptions：模式降级提示与手动重读（Task 13 复审）", () => {
+  const SID_T13 = "session_000000000000000000000000000000c";
+  const unsupportedView = (): SessionModeView => ({
+    tool: "workbuddy",
+    current: null,
+    currentLabel: null,
+    readback: false,
+    switchKind: "unsupported",
+    structure: "none",
+    groups: [],
+  });
+  const missingEvidenceView = (): SessionModeView => ({
+    ...codexView(),
+    current: null,
+    currentLabel: null,
+    groups: codexView().groups?.map((group) => ({
+      ...group,
+      current: null,
+      currentLabel: null,
+      currentSource: "null" as const,
+    })),
+  });
+
+  it("unsupported：摘要 + Sheet 内「宿主不支持」提示与重读入口，重读拿到可用结构后恢复写入", async () => {
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts += 1;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          return json(gets === 1 ? unsupportedView() : codexView());
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    expect(within(sheet).getByTestId("session-options-mode-degraded-hint")).toHaveTextContent(
+      "宿主不支持"
+    );
+    const recheck = within(sheet).getByTestId("session-options-mode-recheck");
+    fireEvent.click(recheck);
+    // 重读命中 → 降级入口让位给正常选项槽（Sheet 由新槽自己打开）
+    await waitFor(() => expect(screen.queryByTestId("session-options-mode-recheck")).toBeNull());
+    expect(screen.queryByTestId("session-options-mode-degraded-hint")).toBeNull();
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const normalSheet = await screen.findByTestId("session-options-sheet");
+    const select = await within(normalSheet).findByTestId("session-option-select-mode");
+    fireEvent.change(select, { target: { value: "default" } });
+    fireEvent.click(within(normalSheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts).toBe(1));
+    expect(gets).toBeGreaterThanOrEqual(2);
+  });
+
+  it("暂时缺证：Sheet 内「暂时读不到终端屏读证据」提示 + 重读；有待核对锁时重读成功后解锁并可写", async () => {
+    let gets = 0;
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts += 1;
+          return json({ status: "key_sent", verified: true });
+        }
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          // 挂载首读 + 打开 Sheet 的自动重读都缺证；只有显式重读（第 3 次）才恢复。
+          return json(gets <= 2 ? missingEvidenceView() : codexView({ modeCurrent: "default" }));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        sessionOptionTargetKey({ agentType: "codex" })
+      )
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const hint = await within(sheet).findByTestId("session-options-mode-degraded-hint");
+    expect(hint).toHaveTextContent("暂时读不到终端屏读证据");
+    expect(
+      sessionOptionNeedsRecheck(
+        SID_T13,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        sessionOptionTargetKey({ agentType: "codex" })
+      )
+    ).toBe(true);
+    fireEvent.click(within(sheet).getByTestId("session-options-mode-recheck"));
+    await waitFor(() =>
+      expect(
+        sessionOptionNeedsRecheck(
+          SID_T13,
+          TERMINAL_MODE_OPERATION_CHANNEL,
+          sessionOptionTargetKey({ agentType: "codex" })
+        )
+      ).toBe(false)
+    );
+    await waitFor(() => expect(screen.queryByTestId("session-options-mode-recheck")).toBeNull());
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const normalSheet = await screen.findByTestId("session-options-sheet");
+    const select = await within(normalSheet).findByTestId("session-option-select-mode");
+    fireEvent.change(select, { target: { value: "plan" } });
+    fireEvent.click(within(normalSheet).getByTestId("session-options-apply"));
+    await waitFor(() => expect(posts).toBe(1));
+  });
+
+  it("重读失败/旧值漂移：保留待核对锁与重读入口，不解锁也不放行写入", async () => {
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) throw new Error("unexpected switch");
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          // 首读缺证；重读仍缺证（模拟失败/漂移，权威值没落地）
+          return json(missingEvidenceView());
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+    const targetKey = sessionOptionTargetKey({ agentType: "codex" });
+    act(() =>
+      setSessionOptionNeedsRecheck(
+        SID_T13,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        0,
+        true,
+        undefined,
+        ["mode"],
+        { mode: "default" },
+        targetKey
+      )
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID_T13, agentType: "codex" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    const recheck = await within(sheet).findByTestId("session-options-mode-recheck");
+    fireEvent.click(recheck);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    expect(sessionOptionNeedsRecheck(SID_T13, TERMINAL_MODE_OPERATION_CHANNEL, targetKey)).toBe(
+      true
+    );
+    expect(within(sheet).getByTestId("session-options-mode-recheck")).toBeTruthy();
   });
 });
