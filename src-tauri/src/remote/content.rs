@@ -139,24 +139,41 @@ pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
             _ => {}
         }
         // 挂起证据：interaction.request 必须与当前 toolCallId 配对。
-        if (outer == "interaction.request" || kind == "interaction.request")
-            && pending_call.is_some()
-        {
-            let req_id = v
-                .get("toolCallId")
-                .or_else(|| v.pointer("/request/toolCallId"))
-                .and_then(|x| x.as_str());
-            if req_id == pending_call.as_deref() {
-                // round 9：`kind` 缺省 = question（兼容旧夹具）；存在但非字符串或
-                // 非 question/approval 的**无效值** → 状态未知，整体降级 None。
-                match v.get("kind") {
-                    None | Some(serde_json::Value::Null) => pending_requested = true,
-                    Some(serde_json::Value::String(k)) if k == "question" => {
-                        pending_requested = true
+        if outer == "interaction.request" || kind == "interaction.request" {
+            // round 10 Important：**先校验生命周期请求的结构**，再据调用 ID 更新。
+            // 字段缺省 = question（兼容旧夹具）；显式 null / 非字符串 / 未知枚举
+            // 都是无效值 → 整体未知（不能被当成兼容缺省）。
+            let kind_value = v.get("kind");
+            let kind_is_valid = match kind_value {
+                None => true,
+                Some(serde_json::Value::String(k)) => k == "question" || k == "approval",
+                Some(_) => false, // 显式 null / 数字 / 对象 → 无效
+            };
+            if !kind_is_valid {
+                loop_lines_ok = false;
+                pending_requested = false;
+            } else {
+                let is_question = kind_value.is_none()
+                    || kind_value.and_then(|k| k.as_str()) == Some("question");
+                // 调用 ID：缺失或非字符串 = 结构损坏 → 未知。
+                let req_id = v
+                    .get("toolCallId")
+                    .or_else(|| v.pointer("/request/toolCallId"));
+                match req_id {
+                    None => {
+                        // 无 ID 的请求不能改变生命周期（可能是无关/损坏记录）→ 未知。
+                        loop_lines_ok = false;
+                        pending_requested = false;
                     }
-                    Some(serde_json::Value::String(_)) => pending_requested = false,
+                    Some(serde_json::Value::String(id)) => {
+                        if pending_call.as_deref() == Some(id) {
+                            pending_requested = is_question;
+                        } else if pending_call.is_none() {
+                            // 合法请求但当前无待答调用：不影响已有状态。
+                        }
+                    }
                     Some(_) => {
-                        loop_lines_ok = false; // 类型错误 → 未知
+                        loop_lines_ok = false; // ID 非字符串 → 未知
                         pending_requested = false;
                     }
                 }
@@ -448,25 +465,29 @@ fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
             let Some(role) = mv.get("role").and_then(|r| r.as_str()) else {
                 return None; // role 缺失/非字符串 → 无法确定回合边界
             };
-            match role {
-                "user" => rows.push(("user".to_string(), "{}".to_string())),
-                "assistant" => {
-                    // assistant 消息级终态（若 1.x 侧带 finish/outcome）也传给归并器
-                    if opencode_message_finished(&mv) {
-                        rows.push((
-                            "assistant".to_string(),
-                            serde_json::json!({"finish": "stop"}).to_string(),
-                        ));
-                    }
-                }
-                _ => rows.push((role.to_string(), "{}".to_string())),
+            // round 10 Important：未知 role = 无法确定回合边界 → 未知。
+            if role != "user" && role != "assistant" {
+                return None;
             }
+            // 先推进本消息的回合边界：user → 清空旧候选。
+            if role == "user" {
+                rows.push(("user".to_string(), "{}".to_string()));
+            }
+            // **先消费本消息的全部 parts**，再应用消息级终态——否则同一已终止
+            // 消息里的旧 pending part 会在终态之后把候选重新立起来（1.x 顺序反例）。
             let mut pstmt = conn
                 .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC")
                 .ok()?;
             let prows = pstmt.query_map([mid], |r| sqlite_text(r, 0)).ok()?;
             for prow in prows {
                 rows.push(("part".to_string(), prow.ok()?));
+            }
+            if role == "assistant" && opencode_message_finished(&mv) {
+                // parts 之后再落消息终态（finish/outcome）。
+                rows.push((
+                    "assistant".to_string(),
+                    serde_json::json!({"finish": "stop"}).to_string(),
+                ));
             }
         }
     }
@@ -766,6 +787,19 @@ pub fn read_session_messages(
     limit: usize,
 ) -> Result<MessagesPage, String> {
     read_session_messages_prod(agent_type, session_id, limit, false)
+}
+
+/// 测试用生产读口：与  共用**同一 home 覆写**
+/// （），确保展示投影与严格原生证据读同一份临时存储。
+#[cfg(test)]
+pub(crate) fn read_session_messages_for_native_test(
+    tool: &str,
+    sid: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    let home = native_home().ok_or_else(|| "no native home".to_string())?;
+    let (dsh, kimi) = read_env_homes();
+    read_session_messages_impl(&home, dsh.as_deref(), kimi.as_deref(), tool, sid, limit, false)
 }
 
 /// **严格读入口**（B2.3 复审 Critical 1）：确认链专用——JSONL 读失败返回

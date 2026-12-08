@@ -250,7 +250,9 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
             waiting_count: 1,
         })
     });
-    attach_native_question_display_only(&mut state, SID, payload, "opencode:part:prt_flow");
+    // 展示与原生证明都从**同一份临时 SQLite**走生产读取（不注入展示假体）。
+    Arc::get_mut(&mut state).unwrap().message_source =
+        Box::new(|tool, sid, limit| crate::remote::content::read_session_messages_for_native_test(tool, sid, limit));
 
     let app = router(state.clone());
     let get = app
@@ -453,7 +455,9 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
             waiting_count: 1,
         })
     });
-    attach_native_question_display_only(&mut state, SID, payload, "kimi:tool_call:call_1");
+    // 展示与原生证明都从**同一份临时 wire**走生产读取。
+    Arc::get_mut(&mut state).unwrap().message_source =
+        Box::new(|tool, sid, limit| crate::remote::content::read_session_messages_for_native_test(tool, sid, limit));
 
     let app = router(state.clone());
     let get = app
@@ -626,16 +630,66 @@ async fn opencode_real_sqlite_1x_step_finish_and_bad_role() {
         None,
         "1.x step-finish(stop) 后旧 pending 必须失效"
     );
-    // 无法解码的较新用户消息（role 非字符串）⇒ 未知
+}
+
+/// **1.x 未知/坏角色独立覆盖**：干净 pending 在前，追加坏 role 的较新消息后
+/// 必须整体未知（不得沿用旧 pending）。
+#[tokio::test]
+async fn opencode_real_sqlite_1x_bad_role_alone_is_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+         CREATE TABLE part (id TEXT, message_id TEXT, data TEXT, time_created INTEGER);",
+    )
+    .unwrap();
+    let sid = "oc-1x-badrole";
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
     db.execute(
-        "INSERT INTO message VALUES ('m2', ?1, '{\"role\":123}', 3)",
+        "INSERT INTO message VALUES ('m1', ?1, '{\"role\":\"assistant\"}', 1)",
+        [sid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('p1', 'm1', ?1, 1)",
+        [serde_json::json!({
+            "type": "tool", "id": "prt_bad", "tool": "question",
+            "state": {"status": "pending", "input": payload},
+        })
+        .to_string()],
+    )
+    .unwrap();
+    let _guard = crate::remote::content::with_native_home(temp.path().to_path_buf());
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        Some("opencode:part:prt_bad".into()),
+        "前置：干净 pending 可命中"
+    );
+    // 追加无法解码 role 的较新消息 → 未知
+    db.execute(
+        "INSERT INTO message VALUES ('m2', ?1, '{\"role\":123}', 2)",
         [sid],
     )
     .unwrap();
     assert_eq!(
         crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
         None,
-        "角色解码失败必须未知"
+        "角色类型错误必须未知"
+    );
+    // 未知字符串角色同效
+    db.execute(
+        "UPDATE message SET data = '{\"role\":\"system\"}' WHERE id = 'm2'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        None,
+        "未知 role 必须未知"
     );
 }
 
@@ -722,4 +776,171 @@ fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
         crate::inject::question::BatchSubmitStatus::Submitted
             | crate::inject::question::BatchSubmitStatus::Stopped
     ));
+}
+
+/// **Claude DeviceStore::Global × 真实发送 × 清理失败**：可写证明 + spool 清理
+/// 未知（目录不可读）下，生产扫描（DB 锁内）与真实发送闭包（会话读锁→DB）
+/// 并发到达双方锁点并有界退出，不得死锁。
+#[cfg(unix)]
+#[test]
+fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc as StdArc;
+    const SID: &str = "t9-r10-claude-lock";
+    // 全局 DB（测试内落进程私有 temp）播种 Claude 问题标记
+    {
+        let conn = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::database::schema::init(&conn);
+        crate::database::dao::question_wait::mark_with_ts(
+            &conn, "claude", SID, 1_000, "等待回答",
+            Some(r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#),
+            false,
+        );
+    }
+    let inst = {
+        let conn = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::database::dao::question_wait::instance_payload_of(&conn, "claude", SID)
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+    };
+    crate::monitor::hooks::seed_generation_proof("claude", SID, "mark", &inst);
+
+    // state：DeviceStore::Global + Claude 会话
+    let screens: Vec<Vec<String>> = vec![screen_fixtures::multi_option_focus()];
+    let script = stage_screen::Script::new(screens);
+    let adv = StdArc::new(AdvancingInjector {
+        inner: FakeInjector::ok(),
+        script: script.clone(),
+        failing: false,
+    });
+    let base = question_state_full(
+        adv,
+        Box::new(|_, _, _| Err("未注入".to_string())),
+        script.probe(),
+    );
+    let mut state = base;
+    Arc::get_mut(&mut state).unwrap().store = crate::remote::pairing::DeviceStore::Global;
+    Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+        let session = inj_sess(
+            SID,
+            crate::session::AgentType::Claude,
+            357,
+            crate::session::SessionStatus::Waiting,
+        );
+        crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+            sessions: vec![session],
+            total_count: 1,
+            waiting_count: 1,
+        })
+    });
+
+    // 事件目录：写一条 spool 后把目录设为不可读（清理结果未知 → Err）
+    let temp = tempfile::tempdir().unwrap();
+    let spool_dir = temp.path().to_path_buf();
+    let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
+        r#"{{"session_id":"{SID}","hook_event_name":"Stop"}}"#
+    ))
+    .unwrap();
+    crate::monitor::hook_listener::write_event_file(&spool_dir, &parsed, chrono::Utc::now().timestamp())
+        .unwrap();
+    let mut perms = std::fs::metadata(&spool_dir).unwrap().permissions();
+    let original = perms.clone();
+    // 可读但不可写：read_dir 正常、remove_file 失败 → 清理结果未知
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&spool_dir, perms).unwrap();
+
+    // 发送线程：真实 execute_batch_submit（Claude 分支 → store.with(Global) 取 DB 锁）
+    let questions = crate::inject::question::parse_questions(
+        r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#,
+    )
+    .unwrap();
+    let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(
+        serde_json::json!({"sessionId": SID, "questionId": "test", "questionnaireAnchor": "test",
+            "answers": [{"questionIndex": 0, "selectedIndex": 0}]}),
+    )
+    .unwrap();
+    let send_state = state.clone();
+    let send_dir = temp.path().to_path_buf();
+    let send_inst = inst.clone();
+    let send = std::thread::spawn(move || {
+        crate::inject::question::execute_batch_submit(
+            &send_state,
+            "claude",
+            357,
+            &request,
+            "test",
+            &questions,
+            (&send_inst, std::time::Instant::now() + std::time::Duration::from_secs(5),
+             &std::sync::atomic::AtomicUsize::new(0)),
+            &send_dir,
+            "mark",
+        )
+    });
+    // 扫描线程：生产入口（DB 锁内批处理；清理复查遇目录不可读 → block_on_release）
+    let scan_dir = temp.path().to_path_buf();
+    let scan = std::thread::spawn(move || {
+        crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_dir)
+    });
+    let send_result = send.join().expect("发送线程不得死锁");
+    let _ = scan.join().expect("扫描线程不得死锁");
+    // 恢复权限以便清理
+    std::fs::set_permissions(&spool_dir, original).unwrap();
+    // 有界退出 + 明确回执（安全面：不得因清理未知放行可写锚之外的东西）
+    assert!(matches!(
+        send_result.status,
+        crate::inject::question::BatchSubmitStatus::Submitted
+            | crate::inject::question::BatchSubmitStatus::Stopped
+            | crate::inject::question::BatchSubmitStatus::Rejected
+    ));
+    // 清理未知 → 会话必须处于阻断（不得因水位解除）
+    assert!(crate::monitor::hooks::has_pending_clear_block(SID));
+    // 收尾：清掉全局 DB 中本用例的标记，避免污染其他用例
+    let conn = crate::database::connection::DB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = crate::database::dao::question_wait::clear_checked(&conn, "claude", SID);
+}
+
+/// **1.x 同消息终态 + 残留 pending（真实 SQLite）**：assistant 消息带 `finish=stop`
+/// 且其 parts 里仍有 pending 问答 → 终态必须在 parts 之后生效，最终只读。
+#[tokio::test]
+async fn opencode_real_sqlite_1x_same_message_finish_beats_pending_part() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+         CREATE TABLE part (id TEXT, message_id TEXT, data TEXT, time_created INTEGER);",
+    )
+    .unwrap();
+    let sid = "oc-1x-finish-pending";
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    db.execute(
+        "INSERT INTO message VALUES ('m1', ?1, '{\"role\":\"assistant\",\"finish\":\"stop\"}', 1)",
+        [sid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('p1', 'm1', ?1, 1)",
+        [serde_json::json!({
+            "type": "tool", "id": "prt_ep", "tool": "question",
+            "state": {"status": "pending", "input": payload},
+        })
+        .to_string()],
+    )
+    .unwrap();
+    let _guard = crate::remote::content::with_native_home(temp.path().to_path_buf());
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        None,
+        "消息级 finish 必须压过同消息残留 pending"
+    );
 }

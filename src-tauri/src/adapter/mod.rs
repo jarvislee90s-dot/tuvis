@@ -3414,9 +3414,11 @@ fn apply_question_event_batch(
                 }
             }
         }
+        // round 10 Critical：**禁止在 DB 守卫内取会话写锁**。清理失败 / 复查未知
+        // 的会话只登记到 block_on_release，由调用方在 DB 守卫释放后统一阻写。
         for sid in unknown_sids.iter().chain(not_cleared.iter()) {
             unorderable_sids.insert(sid.clone());
-            crate::monitor::hooks::mark_pending_clear_block(sid);
+            final_outcome.block_on_release.push(sid.clone());
         }
         final_outcome.committed_clears = cleared
             .iter()

@@ -1165,4 +1165,121 @@ fn spool_clear_tristate_reports_present_absent_and_unknown() {
         crate::monitor::hooks::session_spool_cleared(&missing, sid),
         Ok(true)
     );
+    // 路径存在但不是目录（read_dir 报错）= 状态未知
+    let not_dir = temp.path().join("not-a-dir");
+    std::fs::write(&not_dir, b"x").unwrap();
+    assert_eq!(
+        crate::monitor::hooks::session_spool_cleared(&not_dir, sid),
+        Err(())
+    );
+}
+
+// ==================== T9 round 10 ====================
+
+/// **OpenCode 1.x 同消息终态 + 残留 pending**：消息级 finish=stop 必须在
+/// 本消息全部 parts 之后应用，否则残留 pending part 会把候选重新立起。
+#[test]
+fn opencode_1x_message_finish_applies_after_parts() {
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    // 归并器输入顺序 = parts 先、终态后（reader 已保证）；这里锁归并器语义本身
+    let pending_part = serde_json::json!({
+        "type": "tool", "id": "prt_m", "tool": "question",
+        "state": {"status": "pending", "input": payload},
+    })
+    .to_string();
+    let finish = serde_json::json!({"finish": "stop"}).to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("part".into(), pending_part.clone()),
+            ("assistant".into(), finish),
+        ]),
+        None,
+        "终态在 parts 之后必须清除残留 pending"
+    );
+    // 反序（旧实现缺陷形态：终态先、pending 后）会复活候选——锁住正确顺序的必要性
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("assistant".into(), serde_json::json!({"finish":"stop"}).to_string()),
+            ("part".into(), pending_part),
+        ]),
+        Some("opencode:part:prt_m".into()),
+        "反序会复活（证明必须约定 parts 先于终态）"
+    );
+}
+
+/// **Kimi 显式无效 kind**：`kind:null` / 非字符串 / 未知枚举都不得被当成兼容缺省；
+/// 且结构校验先于调用 ID 匹配。
+#[test]
+fn kimi_explicit_invalid_kind_is_unknown_even_with_matching_id() {
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    let call = serde_json::json!({
+        "type": "context.append_loop_event",
+        "event": {"type": "tool.call", "toolCallId": "c1", "args": payload},
+        "time": 1,
+    })
+    .to_string();
+    for bad in [serde_json::json!({"type":"interaction.request","kind":null,"toolCallId":"c1","time":2}),
+                serde_json::json!({"type":"interaction.request","kind":5,"toolCallId":"c1","time":2}),
+                serde_json::json!({"type":"interaction.request","kind":"other","toolCallId":"c1","time":2})] {
+        let lines = vec![call.clone(), bad.to_string()];
+        assert_eq!(
+            crate::remote::content::kimi_native_pending_from_lines(&lines),
+            None,
+            "显式无效 kind 必须未知: {:?}", bad
+        );
+    }
+    // 坏 ID 类型（数字）同样未知
+    let lines = vec![
+        call,
+        r#"{"type":"interaction.request","kind":"question","toolCallId":7,"time":2}"#.into(),
+    ];
+    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines), None);
+}
+
+/// **完整索引身份校验**：正文 SID 与文件名错配、或非 Clear 族事件的文件，
+/// 不能被当作有效持久副本（索引返回未知）。
+#[test]
+fn full_index_rejects_sid_mismatch_and_non_clear_family() {
+    let temp = fresh_env();
+    let sid = "t9-r10-index-identity";
+    let ts = chrono::Utc::now().timestamp();
+    // 合法文件
+    write_spool(temp.path(), sid, "Stop", ts);
+    assert!(crate::monitor::hooks::full_spool_evidence_index(temp.path()).is_ok());
+    // 正文 SID 错配的文件（文件名 sid 正确、正文另一 sid）
+    let bad_sid = temp
+        .path()
+        .join(format!("{sid}.clear.{}.{}.9.json", ts + 1, std::process::id()));
+    std::fs::write(
+        &bad_sid,
+        r#"{"event":"Stop","ts":1,"last_event_at":"","session_id":"someone-else"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::monitor::hooks::full_spool_evidence_index(temp.path()),
+        Err(()),
+        "正文 SID 错配必须未知"
+    );
+    std::fs::remove_file(&bad_sid).unwrap();
+    // 非 Clear 族事件
+    let non_clear = temp
+        .path()
+        .join(format!("{sid}.clear.{}.{}.8.json", ts + 2, std::process::id()));
+    std::fs::write(
+        &non_clear,
+        format!(
+            r#"{{"event":"PreToolUse","ts":{},"last_event_at":"","session_id":"{sid}"}}"#,
+            ts + 2
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::monitor::hooks::full_spool_evidence_index(temp.path()),
+        Err(()),
+        "非 Clear 族事件必须未知"
+    );
 }

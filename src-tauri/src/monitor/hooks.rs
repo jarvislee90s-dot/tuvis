@@ -1019,6 +1019,11 @@ pub fn full_spool_evidence_index(
         };
         let content = fs::read_to_string(&path).map_err(|_| ())?;
         let event: HookEvent = serde_json::from_str(&content).map_err(|_| ())?;
+        // round 10 Important：按**消费侧同一身份校验**核对正文 SID 与事件族。
+        // 正文 SID 错配 / 非清除族 = 格式合法但身份不符 → 未知（不得当有效副本去重）。
+        if event.session_id != sid || !hook_listener::is_clear_family(&event.event) {
+            return Err(());
+        }
         out.insert((sid.to_string(), event.event, ts));
     }
     Ok(out)
