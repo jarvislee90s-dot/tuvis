@@ -10,7 +10,7 @@
 //! ## M9R 执行纪律（本文件落实项，证据 `research/refs/phase2-消息注入/`）
 //! - **P1-2 进程级互斥**：控制台附加态进程全局唯一，[`CONSOLE_OP`] 串行化
 //!   「定位 → 附加 → 写入 → 复位」全程单临界区——公共入口 [`inject_text_spec`] /
-//!   [`inject_key_spec`] 各取一次锁；[`resolve_target`] 与 [`inject_via`] 为
+//!   [`inject_key_spec`] 各取一次锁；[`resolve_target_until`] 与 [`inject_via`] 为
 //!   **无锁内部版**（调用方已持锁），禁止嵌套取锁（std Mutex 不可重入，嵌套即死锁）；
 //! - **P1-1 RAII 复位**：[`AttachGuard`] Drop → `FreeConsole` 无条件复位，任何
 //!   错误/panic 早退路径都兜底——滞留附加列表的进程在宿主终端窗口关闭时会收到
@@ -79,7 +79,7 @@ const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输
 /// P1-2：进程级注入互斥。控制台「附加态」是进程全局唯一的资源，任何并发注入
 /// （多会话同时 flush）都会互踩 attach/detach；此处串行化全部
 /// 「定位 → 附加 → 写入 → 复位」临界区。锁纪律：公共入口各取一次锁；
-/// `resolve_target` / `inject_via` 为无锁内部版，严禁嵌套取锁。
+/// `resolve_target_until` / `inject_via` 为无锁内部版，严禁嵌套取锁。
 ///
 /// 最坏持锁时长 ≈ `families::inject_budget_ms`（背压按 45ms/字符斜率放宽，
 /// 万字符最高 ≈460s）；等待方的 deadline 在**取锁之后**才起算——排队等待不计入
@@ -467,16 +467,16 @@ fn paced_write_tracked(
 
 /// 对 pid 完整注入一条写入闭包（M9R 重写，取代旧 records 直传版）。
 /// **锁纪律：调用方须已持 [`CONSOLE_OP`] 锁**（本函数为无锁内部版，doc 即契约：
-/// 公共入口各取一次锁、全程单临界区；本函数与 [`resolve_target`] 都不再取锁，
+/// 公共入口各取一次锁、全程单临界区；本函数与 [`resolve_target_until`] 都不再取锁，
 /// 杜绝 std Mutex 不可重入导致的嵌套死锁）。
-/// 流程：resolve_target（锁内探测附加+祖先回退，每步失败即 FreeConsole 复位）
+/// 流程：resolve_target_until（锁内探测附加+祖先回退，每步失败即 FreeConsole 复位）
 /// → attach(target) → [`AttachGuard`] → open_conin → 写入闭包 → CloseHandle
 /// → guard Drop 复位。闭包在 guard 作用域内执行、不早退出；任何错误/panic
 /// 路径由 guard Drop 兜底复位（P1-1，CTRL_CLOSE_EVENT 防连带终止）。
 /// 泛型 `T`（Task 4 引入）：闭包可携带结果出临界区（现调用方 `T = ()`，泛型
 /// 保留以不动注入链结构）。
 fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
-    let target = resolve_target(pid)?;
+    let target = resolve_target_until(pid, None)?;
     attach(target).map_err(|code| format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"))?;
     let _guard = AttachGuard;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
@@ -490,7 +490,7 @@ fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> R
     // _guard 在此 Drop → FreeConsole 复位（无论成败；幂等，M6 探测实证）
 }
 
-/// CONOUT$ 屏读的临界区骨架（[`inject_via`] 的读侧同款）：锁 → [`resolve_target`]
+/// CONOUT$ 屏读的临界区骨架（[`inject_via`] 的读侧同款）：锁 → [`resolve_target_until`]
 /// → attach → [`AttachGuard`] → `open_conout` → 读闭包 → CloseHandle → Drop 复位。
 /// [`read_input_tail`] 与 [`read_screen_window`] 共用——读侧同样独占附加态
 /// （Task 4），两处各写一遍即锁纪律漂移面。
@@ -511,7 +511,9 @@ fn read_via_until<T>(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    let target = resolve_target(pid)?;
+    // 第四轮复审 Important 1：原始绝对截止贯穿目标解析——快照前后 / 每次祖先
+    // 探测前 / FreeConsole 与新 attach 之间都检查，超窗即停止，不启动新 FFI。
+    let target = resolve_target_until(pid, deadline)?;
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
@@ -591,7 +593,7 @@ pub(crate) fn inject_text_spec_with_evidence(
 ) -> Result<InjectStats, super::engine::InjectFailure> {
     // P1-2：进程级串行（附加态全局唯一）；毒锁就地恢复（前次 panic 不放大为死锁）
     let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
-    // 域内路径：锁内 resolve_target（探测附加+祖先回退全在锁内，杜绝并发附加竞态）
+    // 域内路径：锁内 resolve_target_until（探测附加+祖先回退全在锁内，杜绝并发附加竞态）
     let chars = text.chars().count();
     let bp = families::use_backpressure(spec, chars);
     // P2-1：真总预算（背压按斜率放宽）；取锁后起算（预算度量注入而非等锁）
@@ -1012,7 +1014,26 @@ pub(crate) fn locate_and_send_key(pid: u32, key: &str) -> Result<(), String> {
 /// M9R 锁纪律：**无锁内部版**——假定调用方已持 [`CONSOLE_OP`] 锁（公共入口
 /// 各取一次锁、全程单临界区；resolve 与注入不得各自加锁嵌套）。探测性附加/
 /// 祖先回退每一步失败都 FreeConsole 复位，任何路径不滞留附加态。
-fn resolve_target(pid: u32) -> Result<u32, String> {
+/// 截止守门纯判据（第四轮复审 Important 1）：原始 `Instant` 不重算；到点即拒。
+/// 单独抽出以便在非 Windows 主机上也能编译进纯逻辑测试（Windows 模块本身仅
+/// Windows 构建，交叉检查只覆盖编译，不覆盖运行）。
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// 带原始绝对截止的目标解析：同一 `deadline` 贯穿
+/// ①系统快照前 ②系统快照后 ③每次祖先探测前 ④`FreeConsole` 与新 `attach` 之间；
+/// 任一处超窗立即 `Err`，**保留必要的清理调用**（探测命中即 `FreeConsole` 复位，
+/// 早退时上一次失败的 attach 也已由 [`attach`] 自身的 `FreeConsole` 复位，
+/// 不滞留附加态）。
+///
+/// **边界如实申报**：`System::new_all()` / `AttachConsole` / `FreeConsole` 是
+/// 同步调用，只能在调用边界检查，无法硬中断已进入的调用；本函数只保证不在
+/// 截止后发起**新的**快照或探测。
+fn resolve_target_until(pid: u32, deadline: Option<Instant>) -> Result<u32, String> {
+    if deadline_expired(deadline) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     let mut tried: Vec<String> = Vec::new();
     // 探测性附加：命中即复位（inject_via 会重新附加）——任何路径都不滞留附加态
     if let Err(code) = attach(pid) {
@@ -1021,11 +1042,19 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
         let _ = unsafe { FreeConsole() };
         return Ok(pid);
     }
+    // 系统快照本身可能很慢：前后各查一次，超窗即不进入祖先回退。
+    if deadline_expired(deadline) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     let system = sysinfo::System::new_all();
-    for ancestor in crate::window::win32::collect_ancestor_pids(&system, pid) {
-        if ancestor == pid {
-            continue; // 本体已试过
-        }
+    if deadline_expired(deadline) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
+    let chain = crate::window::win32::collect_ancestor_pids(&system, pid);
+    let mut cursor = 0usize;
+    while let Some(ancestor) = next_ancestor_from(&chain, &mut cursor, pid, deadline) {
+        // 循环顶部已查一次（含 FreeConsole 与新 attach 之间）；`attach` 内部
+        // 先 FreeConsole 再 AttachConsole，超窗后绝不启动新的探测附加。
         if let Err(code) = attach(ancestor) {
             tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
         } else {
@@ -1033,10 +1062,34 @@ fn resolve_target(pid: u32) -> Result<u32, String> {
             return Ok(ancestor);
         }
     }
+    if deadline_expired(deadline) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
     Err(format!(
         "附加目标控制台失败（pid={pid}，尝试：{}）",
         tried.join("；")
     ))
+}
+
+/// 祖先游标推进：每轮都先查原始截止，超窗即停（与 [`next_ancestor`] 同一判据，
+/// 这里用游标避免重复扫描已试祖先）。
+fn next_ancestor_from(
+    chain: &[u32],
+    cursor: &mut usize,
+    pid: u32,
+    deadline: Option<Instant>,
+) -> Option<u32> {
+    if deadline_expired(deadline) {
+        return None;
+    }
+    while *cursor < chain.len() {
+        let candidate = chain[*cursor];
+        *cursor += 1;
+        if candidate != pid {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1055,6 +1108,52 @@ mod tests {
             err.contains("INJECT_DEADLINE_EXPIRED"),
             "截止前不得启动首行 FFI：{err}"
         );
+    }
+
+    /// 第四轮复审 Important 1（行间截止反例）：逐行读取在**行与行之间**也会查
+    /// 截止——用纯判据钉死「旧 Instant 到点后返回 false」，避免只覆盖首行之前
+    /// 的检查点。同步 FFI 不能硬中断；本断言只保证不在截止后发起下一行调用。
+    #[test]
+    fn deadline_expired_between_rows_stops_new_ffi() {
+        let past = Instant::now() - Duration::from_nanos(1);
+        assert!(deadline_expired(Some(past)), "行间超窗必须停手");
+        assert!(
+            !deadline_expired(Some(Instant::now() + Duration::from_secs(30))),
+            "预算未到不得提前放弃"
+        );
+        assert!(!deadline_expired(None), "无截止与原行为一致");
+    }
+
+    /// 第四轮复审 Important 1（祖先回退反例）：本体附加失败、祖先链非空，
+    /// 但预算在 FreeConsole 与新 attach 之间耗尽时，`next_ancestor_from`
+    /// 必须返回 None——即使存在可回退祖先也不启动新探测；只有未超窗才推进。
+    /// **测试说明**：`System::new_all` / `AttachConsole` / `FreeConsole` 都是
+    /// 同步 FFI，一旦调用已进入便无法在调用中途硬中断；本用例只证明「到点后
+    /// 不再发起新的快照或探测」，不声称能打断已进入的 FFI（本环境 Windows
+    /// 用例只交叉编译覆盖，实机运行需 Windows 主机，不虚报实跑）。
+    #[test]
+    fn ancestor_fallback_respects_original_deadline() {
+        let chain = vec![100u32, 200, 300];
+        let past = Instant::now() - Duration::from_nanos(1);
+        let mut cursor = 0usize;
+        assert_eq!(
+            next_ancestor_from(&chain, &mut cursor, 100, Some(past)),
+            None,
+            "超窗后不得再探测祖先，游标不应推进"
+        );
+        assert_eq!(cursor, 0, "超窗不得消耗祖先链游标");
+        let future = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            next_ancestor_from(&chain, &mut cursor, 100, Some(future)),
+            Some(200),
+            "预算内按近→远回退，跳过本体"
+        );
+        assert_eq!(
+            next_ancestor_from(&chain, &mut cursor, 100, Some(past)),
+            None,
+            "第二次探测前预算耗尽，300 不得被附加"
+        );
+        assert_eq!(cursor, 1, "已试祖先游标停在 200 之后");
     }
 
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
@@ -1370,7 +1469,7 @@ mod tests {
 
         // 单线程测试直调内部通道（无并发，锁纪律不适用）：
         // resolve → attach → guard → open_conin → 背压连写 4000 字符制造占用
-        let target = resolve_target(pid).expect("resolve 目标失败");
+        let target = resolve_target_until(pid, None).expect("resolve 目标失败");
         attach(target).expect("attach 目标失败");
         let guard = AttachGuard;
         // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle
@@ -1421,7 +1520,7 @@ mod tests {
 
         // 阶段①：直发文本，不发 enter（输入行滞留 = 屏读对象）
         {
-            let target = resolve_target(pid).expect("resolve 目标失败");
+            let target = resolve_target_until(pid, None).expect("resolve 目标失败");
             attach(target).expect("attach 目标失败");
             let guard = AttachGuard;
             // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle
@@ -1455,7 +1554,7 @@ mod tests {
 
         // 阶段③：补发 enter 清行（提交滞留行，防探测残留挂输入行）
         {
-            let target = resolve_target(pid).expect("resolve 目标失败(清行)");
+            let target = resolve_target_until(pid, None).expect("resolve 目标失败(清行)");
             attach(target).expect("attach 目标失败(清行)");
             let guard = AttachGuard;
             // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle

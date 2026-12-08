@@ -24721,11 +24721,12 @@ mod tests {
         );
     }
 
-    /// scoped review Important 3（漂移负例）：回读拍登记不同 start 的目标
-    /// （并给出目标档屏），该帧不得采信：verified=false、current=null。
+    /// 第四轮复审 Important 3（端点①投递前漂移）：先让持锁读登记**原绑定**，
+    /// 随后在发键前**实际提交一个不同 synthetic 身份**（`record_synthetic`
+    /// 返回 false 并把绑定置 invalid），断言零发键、零审计。
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn macos_mode_switch_synthetic_drift_frame_rejected() {
+    async fn macos_mode_switch_registered_binding_drift_before_delivery_zero_keys_and_audit() {
         use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
         const PID: u32 = 1982;
         let target = |start: &'static str| ScreenReadTarget {
@@ -24738,6 +24739,87 @@ mod tests {
                 tty: "/dev/ttys982".into(),
             },
         };
+        let baseline_start = "Fri Dec  5 09:57:06 2026";
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_reads = reads.clone();
+        let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i == 2 {
+                // 持锁守卫拍（i=0 lookup、i=1 投递前对话框门在 scope 外）：
+                // 先登记原绑定，再在同一拍实际提交不同身份 → 绑定作废，发键前零投递。
+                assert!(
+                    ScreenReadTarget::record_synthetic(pid, target(baseline_start)),
+                    "原绑定必须先登记成功才能制造投递前漂移"
+                );
+                assert!(
+                    !ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"),),
+                    "不同 synthetic 身份必须被拒绝"
+                );
+                assert!(
+                    ScreenReadTarget::current(pid).is_none(),
+                    "提交漂移后绑定必须已失效"
+                );
+            }
+            Some(manual.clone())
+        });
+        let injector = Arc::new(IdentityTestInjector::default());
+        let (state, sid) = mode_state_with_screen(
+            injector.clone(),
+            "sess_i7_macos_binding_drift_before_delivery",
+            crate::session::AgentType::Claude,
+            PID,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let writes = injector.writes.lock().unwrap();
+        assert!(writes.is_empty(), "投递前绑定已漂移必须零发键：{writes:?}");
+        drop(writes);
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "投递前绑定已漂移必须零审计：{audits:?}");
+        assert!(
+            body.contains("INJECT_TARGET_DRIFT"),
+            "应如实回报目标漂移而零投递：{body}"
+        );
+    }
+
+    /// 第四轮复审 Important 3（端点②投递后漂移）：发键成功后，在回读拍
+    /// **实际提交不同 synthetic 身份**并让该拍屏读返回 None（模拟真实链绑定
+    /// 失效后不采信该帧），断言漂移帧不成为 `current`、不触发额外投递。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_mode_switch_registered_binding_drift_after_delivery_frame_not_accepted() {
+        use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget, TargetIdentity};
+        const PID: u32 = 1983;
+        let target = |start: &'static str| ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys983".into(),
+                start: start.into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys983".into(),
+            },
+        };
+        let baseline_start = "Fri Dec  5 09:57:06 2026";
         let manual = screen_lines(&[
             "────────────────────────",
             ">",
@@ -24752,16 +24834,22 @@ mod tests {
         let probe_reads = reads.clone();
         let probe: Arc<ScreenProbeFn> = Arc::new(move |_sid, pid| {
             let i = probe_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // 第三轮复审 Important 3：漂移发生在**持锁内首帧**——模拟真实链在
-            // 已知绑定失效时的契约：不采信该帧（返回 None）。端点因此走
-            // MODE_TARGET_REJECT screen_unavailable，发键前零投递。
-            let drift = i == 2;
-            if drift {
-                // 模拟已证实漂移后绑定 invalid：首帧即不可用。
+            if i >= 3 {
+                // 回读首拍：实际提交不同身份，绑定失效 → 该帧不采信。
+                assert!(
+                    !ScreenReadTarget::record_synthetic(pid, target("Sat Dec  6 10:00:00 2026"),),
+                    "回读拍提交的漂移身份必须被拒绝"
+                );
                 return None;
             }
-            let _ = ScreenReadTarget::record_synthetic(pid, target("Fri Dec  5 09:57:06 2026"));
-            Some(if i >= 3 {
+            if i == 2 {
+                // 持锁守卫拍：登记原绑定（i=0 lookup / i=1 投递前门在 scope 外）。
+                assert!(
+                    ScreenReadTarget::record_synthetic(pid, target(baseline_start)),
+                    "发键前必须登记同一原绑定"
+                );
+            }
+            Some(if i == 2 {
                 accept.clone()
             } else {
                 manual.clone()
@@ -24770,7 +24858,7 @@ mod tests {
         let injector = Arc::new(IdentityTestInjector::default());
         let (state, sid) = mode_state_with_screen(
             injector.clone(),
-            "sess_i7_macos_synthetic_drift",
+            "sess_i7_macos_binding_drift_after_delivery",
             crate::session::AgentType::Claude,
             PID,
             crate::session::SessionStatus::Idle,
@@ -24778,7 +24866,7 @@ mod tests {
             probe,
         );
         persist_named_device(&state, "mm", "测试设备");
-        let r = router(state)
+        let r = router(state.clone())
             .oneshot(req(
                 "POST",
                 "/m/api/v1/session-mode/switch",
@@ -24787,16 +24875,22 @@ mod tests {
             ))
             .await
             .unwrap();
-        let status = r.status();
         let body = body_string(r).await;
-        let _v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(status, 409, "投递前守卫遇漂移帧必须拒绝：{body}");
-        assert!(
-            body.contains("screen_unavailable"),
-            "漂移帧不得采信为安全输入区：{body}"
-        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "key_sent", "已投递事实不变：{body}");
+        assert_eq!(v["verified"], false, "漂移帧不得确认：{body}");
+        assert!(v["current"].is_null(), "漂移帧不得成为 current：{body}");
         let writes = injector.writes.lock().unwrap();
-        assert!(writes.is_empty(), "漂移后必须零发键：{writes:?}");
+        assert_eq!(
+            writes.len(),
+            1,
+            "只有一次发键，漂移帧不触发额外投递：{writes:?}"
+        );
+        assert_eq!(
+            writes[0].2.as_ref(),
+            Some(&target(baseline_start)),
+            "唯一一次发键必须携带原绑定目标：{writes:?}"
+        );
     }
 
     /// scoped review 测试缺口：投递后回读 panic → 单发键、未核验回执、审计照写。
@@ -31704,6 +31798,13 @@ mod tests {
             _deadline: Option<std::time::Instant>,
             target: Option<&crate::inject::macos_console::ScreenReadTarget>,
         ) -> Result<(), String> {
+            // 与生产 RealInjector 同口径：绑定目标缺失/已变即零发键，返回
+            // INJECT_TARGET_DRIFT（被 key_definitely_unsent 归入「确定未发送」）。
+            if target.is_none_or(|t| {
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref() != Some(t)
+            }) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次按键未发送".into());
+            }
             self.record(pid, format!("key:{key}"), target)
         }
         fn locate_and_inject_bound(
@@ -31713,6 +31814,11 @@ mod tests {
             _spec: &crate::inject::families::FamilySpec,
             target: Option<&crate::inject::macos_console::ScreenReadTarget>,
         ) -> Result<(), String> {
+            if target.is_none_or(|t| {
+                crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref() != Some(t)
+            }) {
+                return Err("INJECT_TARGET_DRIFT: 终端目标已变化，本次未发送".into());
+            }
             self.record(pid, format!("text:{text}"), target)
         }
         fn locate_and_inject_draft_spec(
