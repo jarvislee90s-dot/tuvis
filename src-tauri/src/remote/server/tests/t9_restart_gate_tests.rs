@@ -175,3 +175,139 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
     assert_eq!(result["reasonCode"], "generation_unproven");
     assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
 }
+
+
+/// **真实 OpenCode SQLite 全链**：GET 用真实原生 pending 证据签锚 → POST 走批量发键 →
+/// 把同一 part 置为终态 → 再次 POST 零发键（anchor 不再签发 / 严格原生判据拒绝）。
+#[tokio::test]
+async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
+    const SID: &str = "oc-real-flow";
+    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"},{"label":"B"}]}]}"#;
+    // 真实临时 home + opencode.db（v2 schema）
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+         CREATE TABLE session_message (
+             session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+             type TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER
+         );",
+    )
+    .unwrap();
+    let assistant = |status: &str| {
+        serde_json::json!({
+            "content": [{
+                "type": "tool", "id": "prt_flow", "name": "question",
+                "state": {"status": status, "input": serde_json::from_str::<serde_json::Value>(payload).unwrap()},
+            }]
+        })
+        .to_string()
+    };
+    db.execute(
+        "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, 1, 'assistant', ?2, 1)",
+        rusqlite::params![SID, assistant("pending")],
+    )
+    .unwrap();
+    let _native_home = scopeguard_set_native_home(temp.path().to_path_buf());
+
+    // state：opencode 会话 + 展示源提供同一实例
+    let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+    Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+        let session = inj_sess(
+            SID,
+            crate::session::AgentType::OpenCode,
+            271,
+            crate::session::SessionStatus::Waiting,
+        );
+        crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+            sessions: vec![session],
+            total_count: 1,
+            waiting_count: 1,
+        })
+    });
+    attach_native_question_display_only(&mut state, SID, payload, "opencode:part:prt_flow");
+
+    let app = router(state.clone());
+    let get = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/m/api/v1/session-question?session_id=oc-real-flow",
+            Some("mam_device=mm"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
+    let anchor = info["questionnaireAnchor"]
+        .as_str()
+        .expect("真实原生 pending 必须签锚")
+        .to_string();
+    assert_eq!(info["batchSupported"], true, "{info}");
+
+    // 批量 POST：发键（fake 终端按脚本推屏）
+    let body = serde_json::json!({
+        "sessionId": SID, "questionId": anchor, "questionnaireAnchor": anchor,
+        "answers": [{"questionIndex": 0, "selectedIndex": 0}]
+    })
+    .to_string();
+    let post = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body_string(post).await).unwrap();
+    // 发键路径要么提交成功、要么因展示屏不可用停住；两者都不得是四元组/原生误放行
+    assert!(
+        matches!(result["status"].as_str(), Some("submitted") | Some("stopped")),
+        "{result}"
+    );
+
+    // 终态：同一 part → completed
+    db.execute(
+        "UPDATE session_message SET data = ?1 WHERE session_id = ?2",
+        rusqlite::params![assistant("completed"), SID],
+    )
+    .unwrap();
+    // 严格原生证据必须消失
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", SID, 40),
+        None,
+        "终态必须只读"
+    );
+    // 终态后再次 POST：零发键（generation_unproven / anchor_unverifiable）
+    let keys_before = fake.recorded_keys().len();
+    let post2 = app
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let result2: serde_json::Value = serde_json::from_str(&body_string(post2).await).unwrap();
+    assert_eq!(result2["status"], "rejected", "{result2}");
+    assert_eq!(fake.recorded_keys().len(), keys_before, "终态后零发键");
+}
+
+/// 测试作用域内设置/恢复原生 home 覆写与证据覆盖（Drop 时恢复，避免跨用例泄漏）。
+fn scopeguard_set_native_home(home: std::path::PathBuf) -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::remote::content::set_native_home_for_test(None);
+            crate::remote::content::set_native_evidence_override_for_test(None);
+        }
+    }
+    crate::remote::content::set_native_home_for_test(Some(home));
+    crate::remote::content::set_native_evidence_override_for_test(None);
+    Guard
+}

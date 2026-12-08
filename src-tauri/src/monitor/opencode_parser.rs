@@ -925,6 +925,11 @@ fn input_has_questions_shape(state: &serde_json::Value) -> bool {
 /// 照常成立。受影响的是**卡片**：端点拿不到 questions → `available=false` → 卡自隐
 /// 一拍，等下一次状态跃迁重拉补上（前端已知限制见 `src/mobile/QuestionCard.tsx`
 /// 文件头「已知限制之二」）。
+/// 供内容层原生待答核验复用（单一判据源，避免两处漂移）。
+pub(crate) fn pending_question_part_pub(part: &serde_json::Value) -> bool {
+    pending_question_part(part)
+}
+
 fn pending_question_part(part: &serde_json::Value) -> bool {
     if part.get("type").and_then(|t| t.as_str()) != Some("tool") {
         return false;

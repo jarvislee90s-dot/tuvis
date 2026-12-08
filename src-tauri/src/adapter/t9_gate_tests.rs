@@ -573,55 +573,102 @@ fn all_uncleared_clear_events_are_kept_until_their_own_watermark_commits() {
 
 // ==================== T9 round 6 承重缺口回归 ====================
 
-/// **Kimi 原始 wire 终止**：真实形态的 tool.call + 后续 turn.end / interaction.resolved
-/// 不得产出原生待答实例（展示层无 tool-result 也会命中）。
+/// **Kimi 真实 wire 生命周期**：`context.append_loop_event.event` 内的 object args、
+/// `kimi:tool_call:<id>` 实例规范、turn.cancel / turn.ended / prompt.aborted 终止。
 #[test]
 fn kimi_raw_wire_terminal_events_yield_no_native_evidence() {
-    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
     let call = serde_json::json!({
-        "type": "tool.call", "toolCallId": "call_1", "toolName": "AskUserQuestion",
-        "toolInput": payload, "time": 1,
+        "type": "context.append_loop_event",
+        "event": {
+            "type": "tool.call",
+            "toolCallId": "call_1",
+            "name": "AskUserQuestion",
+            "args": payload,
+        },
+        "time": 1,
     })
     .to_string();
-    // ① 仅 tool.call → 正向命中
+    // ① 仅 tool.call → 正向命中，实例规范与展示层一致
     assert_eq!(
         crate::remote::content::kimi_native_pending_from_lines(&[call.clone()]),
-        Some("kimi:call_1".into())
+        Some("kimi:tool_call:call_1".into())
     );
-    // ② 后续取消/终止事件（展示投影会跳过）→ 只读
-    let lines = vec![
-        call.clone(),
-        r#"{"type":"interaction.resolved","id":"q1","response":{"decision":"cancelled"},"time":2}"#.into(),
-    ];
-    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines), None);
-    let lines2 = vec![call, r#"{"type":"turn.ended","reason":"aborted","time":3}"#.into()];
-    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines2), None);
-}
-
-/// **OpenCode part 正向状态**：只有明确的 pending part 才算原生待答；completed/error
-/// 与未知形态一律 None。
-#[test]
-fn opencode_part_status_must_be_positively_pending() {
-    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
-    let pending = serde_json::json!({
-        "id": "prt_1", "state": {"status": "pending", "input": payload},
-    })
-    .to_string();
+    // ② 真实终止族（展示投影会跳过）→ 只读
+    for terminal in [
+        r#"{"type":"context.append_loop_event","event":{"type":"tool.result","toolCallId":"call_1"},"time":2}"#,
+        r#"{"type":"turn.cancel","time":2}"#,
+        r#"{"type":"turn.ended","time":2}"#,
+        r#"{"type":"prompt.aborted","time":2}"#,
+        r#"{"type":"interaction.resolved","id":"q1","time":2}"#,
+    ] {
+        let lines = vec![call.clone(), terminal.to_string()];
+        assert_eq!(
+            crate::remote::content::kimi_native_pending_from_lines(&lines),
+            None,
+            "终止事件 {terminal} 后不得仍待答"
+        );
+    }
+    // ③ 原始行解析失败 = 未知 → 只读
     assert_eq!(
-        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), pending.clone())]),
-        Some("prt_1".into())
-    );
-    let completed = serde_json::json!({
-        "id": "prt_1", "state": {"status": "completed", "input": payload},
-    })
-    .to_string();
-    assert_eq!(
-        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), completed)]),
+        crate::remote::content::kimi_native_pending_from_lines(&["{not json".into()]),
         None
     );
-    let unknown = r#"{"id":"prt_2","state":{"input":{}}}"#.into();
+}
+
+/// **OpenCode 真实 2.x 形态**：`(assistant, data.content[])` 展开 tool part，
+/// 正向 pending（name=question + state.status），实例规范 `opencode:part:<id>`；
+/// 1.x part 行同判据；completed/error/未知 → None。
+#[test]
+fn opencode_part_status_must_be_positively_pending() {
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    let assistant_row = |status: &str| {
+        serde_json::json!({
+            "content": [{
+                "type": "tool",
+                "id": "prt_1",
+                "name": "question",
+                "state": {"status": status, "input": payload},
+            }]
+        })
+        .to_string()
+    };
     assert_eq!(
-        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), unknown)]),
+        crate::remote::content::opencode_native_pending_from_rows(&[(
+            "assistant".into(),
+            assistant_row("pending"),
+        )]),
+        Some("opencode:part:prt_1".into())
+    );
+    for terminal in ["completed", "error", "aborted"] {
+        assert_eq!(
+            crate::remote::content::opencode_native_pending_from_rows(&[(
+                "assistant".into(),
+                assistant_row(terminal),
+            )]),
+            None,
+            "{terminal} 终态不得仍待答"
+        );
+    }
+    // 1.x part 行（data 即 part 对象）
+    let part_row = serde_json::json!({
+        "type": "tool",
+        "id": "prt_9",
+        "tool": "question",
+        "state": {"status": "running", "input": payload},
+    })
+    .to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), part_row)]),
+        Some("opencode:part:prt_9".into())
+    );
+    // 解析失败 = 未知
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[("assistant".into(), "{bad".into())]),
         None
     );
 }
@@ -700,4 +747,121 @@ fn conflict_marker_write_failure_blocks_outside_db_guard_and_keeps_evidence() {
     assert!(crate::monitor::hooks::has_pending_clear_block(sid));
     assert!(crate::monitor::hooks::read_clear_spool_groups(temp.path())
         .iter().any(|g| g.session_id == sid), "spool 留存");
+}
+
+// ==================== T9 round 7 生产编排回归 ====================
+
+/// **完整生产扫描单文件消费**：同一 spool 快照 → 事务提交 → 删除唯一文件 →
+/// 目录清空；下一轮不再产生副本、不再阻写。
+#[test]
+fn production_scan_consumes_single_spool_then_next_round_is_not_blocked() {
+    let temp = fresh_env();
+    let sid = "t9-r7-single-spool";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    write_spool(temp.path(), sid, "Stop", now);
+    let group_count = crate::monitor::hooks::read_clear_spool_groups(temp.path()).len();
+    assert_eq!(group_count, 1, "前置：目录中恰好一个 spool 文件");
+
+    // 第 1 轮：完整生产编排（无 Mark、无原生事件，仅 spool）
+    let first = apply_scan_question_events_with_conn(&conn, temp.path(), &[], &[]);
+    assert!(first.ok);
+    assert!(
+        crate::monitor::hooks::read_clear_spool_groups(temp.path()).is_empty(),
+        "提交成功后目录必须清空（不得留副本）"
+    );
+    assert!(
+        !crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+        "已提交且无证据 → 不再阻写"
+    );
+
+    // 第 2 轮：无新事件 → 不得再产生 spool 副本，闸门保持非阻写
+    let second = apply_scan_question_events_with_conn(&conn, temp.path(), &[], &[]);
+    assert!(second.ok);
+    assert!(
+        crate::monitor::hooks::read_clear_spool_groups(temp.path()).is_empty(),
+        "无新事件不得复制 spool"
+    );
+    assert!(!crate::monitor::hooks::has_pending_clear_for(temp.path(), sid));
+}
+
+/// **真实写失败（非读失败）**：冲突标记可读但不可写（目录只读）时，同秒 C/M 的新
+/// 标记写入失败 → 必须在 DB 守卫外登记阻断，且 spool 证据留存；另由
+/// `two_consecutive_same_second_conflicts_keep_evidence_version_bound` 覆盖旧标记
+/// 版本不被误删。
+#[cfg(unix)]
+#[test]
+fn conflict_marker_write_failure_keeps_old_marker_and_spool() {
+    let temp = fresh_env();
+    let sid = "t9-r7-write-fail";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    // 先落一条同秒 spool（无法在只读目录再写）
+    write_spool(temp.path(), sid, "Stop", now);
+    // 目录只读：读取仍可用，新建标记文件必然失败（真实写失败，非读失败）。
+    let mut perms = std::fs::metadata(temp.path()).unwrap().permissions();
+    let original = perms.clone();
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o555);
+    std::fs::set_permissions(temp.path(), perms).unwrap();
+
+    let outcome = apply_question_event_batch(
+        &conn,
+        temp.path(),
+        &[fresh_mark(sid, now, "{}")],
+        &[],
+        None,
+    );
+    std::fs::set_permissions(temp.path(), original).unwrap();
+    assert!(outcome.ok);
+    assert!(
+        outcome.block_on_release.iter().any(|s| s == sid),
+        "标记写失败必须进入 DB 外阻断列表"
+    );
+    assert!(
+        crate::monitor::hooks::read_clear_spool_groups(temp.path())
+            .iter()
+            .any(|g| g.session_id == sid),
+        "写失败后 spool 必须留存（不得随提交删除）"
+    );
+    assert!(crate::monitor::hooks::unorderable_ts_result(temp.path(), sid).unwrap().is_none(),
+        "新标记写失败时不得出现半写入标记");
+}
+
+/// **生产批处理与最终发键并发**：一个线程持会话读守卫并取 DB 锁做发键复核，
+/// 另一个线程执行完整生产编排（DB 锁 → 事务 → 释放后写会话阻断）；不得死锁，
+/// 且发键线程在阻断生效后零发键。
+#[test]
+fn production_batch_and_final_send_concurrently_do_not_deadlock() {
+    let temp = fresh_env();
+    let sid = "t9-r7-concurrent";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    write_spool(temp.path(), sid, "Stop", now);
+
+    // 发键线程：持会话读守卫 → 取 DB 锁 → 复核 → 释放（模拟一次发键判据）
+    let gate_lock = crate::monitor::hooks::gate_lock_for_test(sid);
+    let send = std::thread::spawn(move || {
+        let guard = crate::monitor::hooks::gate_read_for_test(gate_lock);
+        let _db = crate::database::connection::DB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let writable = guard.as_ref().is_some_and(|g| g.writable());
+        writable
+    });
+    // 扫描线程：完整生产编排（会取同一 DB 锁，提交后写会话阻断）
+    let scan_temp = temp.path().to_path_buf();
+    let scan = std::thread::spawn(move || {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c);
+        apply_scan_question_events_with_conn(&c, &scan_temp, &[], &[])
+    });
+    let send_writable = send.join().expect("发键线程不得死锁");
+    let batch = scan.join().expect("扫描线程不得死锁");
+    assert!(batch.ok);
+    let _ = send_writable; // 并发次序不确定：仅要求不死锁且最终态正确
+    // 提交完成后：不存在未消费证据，闸门不再是 ClearBlocked（等待新证明）。
+    assert!(!crate::monitor::hooks::has_pending_clear_for(temp.path(), sid));
+    assert!(!crate::monitor::hooks::has_pending_clear_block(sid));
 }

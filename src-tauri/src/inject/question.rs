@@ -6666,33 +6666,15 @@ pub(crate) fn execute_batch_submit(
                     return Err("anchor_mismatch".into());
                 }
             } else {
-                // OpenCode/Kimi：按**原生来源**复核待答事件实例；同内容换卷
-                // （取消 A 后立即出现 B）不得让 A 的草稿写进 B。
-                let page = (state.message_source)(
+                // OpenCode/Kimi（round 7）：**每次发键**都重读严格原生记录，正向核验
+                // 当前待答实例与投递实例一致。展示投影看不到取消/终态，不能作发键依据；
+                // 缺失 / 终态 / 读错 / 不匹配 → 零发键停住（不回退展示源）。
+                let native = crate::remote::content::native_pending_question_evidence(
                     tool,
                     request.session_id.trim(),
                     crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
-                )
-                .ok();
-                let current = page.and_then(|page| {
-                    // 先确定**最新**的待答调用（不按旧载荷筛选——否则同内容换卷
-                    // 且新调用改了任一题时，会回找旧调用并误发它的草稿）。
-                    let last = page.messages.iter().rposition(|message| {
-                        message.kind == "tool-call"
-                            && message
-                                .tool_args
-                                .as_deref()
-                                .is_some_and(|args| parse_questions(args).is_some())
-                    })?;
-                    if page.messages[last + 1..]
-                        .iter()
-                        .any(|message| message.kind == "tool-result")
-                    {
-                        return None;
-                    }
-                    page.messages[last].event_id.clone()
-                });
-                if current.as_deref() != Some(instance_id) {
+                );
+                if native.as_deref() != Some(instance_id) {
                     return Err("anchor_mismatch".into());
                 }
             }

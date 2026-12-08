@@ -41,76 +41,145 @@ use std::path::Path;
 ///
 /// 两个入口都是纯函数，便于用真实 raw 夹具回归；读失败/未知一律 None（只读）。
 pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
+    // 真实 wire 形态（2026-10 实录）：`tool.call` 位于
+    // `{"type":"context.append_loop_event","event":{...}}`，`args` 是**对象**，
+    // 实例 ID 规范与展示层一致：`kimi:tool_call:<toolCallId>`。
+    // 终止面：tool.result / turn.cancel / turn.ended / prompt.aborted /
+    // interaction.resolved / session.end —— 任一出现即清除待答。
     let mut pending: Option<String> = None;
     for line in lines {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             return None; // 原始行解析失败 = 未知 → 只读
         };
-        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        match kind {
-            "tool.call" | "tool_call" => {
-                let args = v
-                    .get("toolInput")
-                    .or_else(|| v.get("arguments"))
-                    .or_else(|| v.get("input"))
-                    .and_then(|x| x.as_str())
-                    .or_else(|| v.get("toolInput").and_then(|x| x.as_str()));
-                let is_question = args
+        let outer = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        // 事件体：append_loop_event 内层 event；顶层 tool.* 兼容旧夹具。
+        let event = v.get("event").unwrap_or(&v);
+        let kind = event.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let is_loop = outer == "context.append_loop_event";
+        match (is_loop, kind) {
+            (true, "tool.call") | (false, "tool.call") | (false, "tool_call") => {
+                // 真实 args 是对象；兼容字符串形态。
+                let args_json: Option<String> = match event.get("args") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(v) if !v.is_null() => serde_json::to_string(v).ok(),
+                    _ => event
+                        .get("toolInput")
+                        .or_else(|| event.get("arguments"))
+                        .or_else(|| event.get("input"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                };
+                let is_question = args_json
                     .as_deref()
                     .is_some_and(|a| crate::inject::question::parse_questions(a).is_some());
                 if is_question {
-                    pending = v
+                    pending = event
                         .get("toolCallId")
-                        .or_else(|| v.get("id"))
+                        .or_else(|| event.get("id"))
                         .and_then(|x| x.as_str())
                         .filter(|s| !s.is_empty())
-                        .map(|s| format!("kimi:{s}"));
+                        .map(|id| format!("kimi:tool_call:{id}"));
                 }
             }
-            "tool.result" | "tool_result" => pending = None,
-            "turn.end" | "turn.ended" | "interaction.resolved" | "interaction.cancel"
-            | "session.end" => pending = None,
+            (true, "tool.result") | (false, "tool.result") | (false, "tool_result") => {
+                pending = None
+            }
+            // 真实实录终止族（turn.cancel 14/14、prompt.aborted）。
+            (true, "turn.cancel")
+            | (true, "turn.ended")
+            | (true, "turn.end")
+            | (true, "prompt.aborted")
+            | (true, "interaction.resolved")
+            | (true, "interaction.cancel")
+            | (true, "session.end") => pending = None,
+            (false, "turn.cancel")
+            | (false, "turn.ended")
+            | (false, "turn.end")
+            | (false, "prompt.aborted")
+            | (false, "interaction.resolved")
+            | (false, "interaction.cancel")
+            | (false, "session.end") => pending = None,
             _ => {}
         }
     }
     pending
 }
 
-/// OpenCode 原始 part 行（`type` + `data` JSON）→ 当前待答 part 原生 id。
-/// 只认**正向待答状态**，未知 state 一律 None。
+/// OpenCode 原始行 → 当前待答 part 原生 id（规范与展示层一致：
+/// `opencode:part:<id>`）。只认**正向待答状态**（`pending_question_part` 同口径），
+/// 终态/未知/解析失败一律 None。
+///
+/// 输入形态同时覆盖：
+/// - 2.x `session_message` 的 `(type="assistant", data.content[])` 行；
+/// - 1.x `part` 表的单 part JSON（`data` 即 part 对象）。
 pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<String> {
     let mut pending: Option<String> = None;
     for (mtype, data) in rows {
-        if mtype != "message" && mtype != "part" {
-            continue;
-        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
             return None;
         };
-        // part 待答形态：state.status ∈ pending/incomplete 且无 tool result。
-        let state = v.get("state").cloned().unwrap_or_else(|| v.clone());
-        let status = state
-            .get("status")
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if status == "completed" || status == "error" || status == "aborted" {
-            pending = None;
+        // 2.x：assistant 行的 data.content[] 展开为 part 元素
+        if mtype == "assistant" {
+            let Some(content) = v.get("content").and_then(|c| c.as_array()) else {
+                continue; // 无内容消息（idle/system）不参与
+            };
+            for part in content {
+                if let Some(id) = opencode_part_pending_id(part) {
+                    pending = Some(id);
+                } else if opencode_part_is_terminal_question(part) {
+                    pending = None;
+                }
+            }
             continue;
         }
-        let input = state
-            .get("input")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.get("input").and_then(|x| x.as_str()));
-        if status == "pending" && input.is_some_and(|a| crate::inject::question::parse_questions(a).is_some()) {
-            pending = v
-                .get("id")
-                .or_else(|| v.get("callID"))
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+        // 1.x：data 即 part 对象（type 列可能是 "part"/"tool" 或缺省）
+        if let Some(id) = opencode_part_pending_id(&v) {
+            pending = Some(id);
+        } else if opencode_part_is_terminal_question(&v) {
+            pending = None;
         }
     }
     pending
+}
+
+fn opencode_part_pending_id(part: &serde_json::Value) -> Option<String> {
+    if !crate::monitor::opencode_parser::pending_question_part_pub(part) {
+        return None;
+    }
+    part.get("id")
+        .or_else(|| part.get("callID"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("opencode:part:{id}"))
+}
+
+fn opencode_part_is_terminal_question(part: &serde_json::Value) -> bool {
+    // 同 content 层 is_answered_question_part 判据（问答 part 的 completed/error 终态）。
+    is_answered_question_part(part)
+}
+
+/// 测试专用 home 覆写（零真实数据目录接触）：原生读取器用它替代 `dirs::home_dir()`。
+#[cfg(test)]
+static NATIVE_HOME_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_home_for_test(home: Option<std::path::PathBuf>) {
+    *NATIVE_HOME_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = home;
+}
+
+#[cfg(test)]
+fn native_home() -> Option<std::path::PathBuf> {
+    NATIVE_HOME_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(dirs::home_dir)
+}
+
+#[cfg(not(test))]
+fn native_home() -> Option<std::path::PathBuf> {
+    dirs::home_dir()
 }
 
 #[cfg(test)]
@@ -137,7 +206,7 @@ pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> 
     }
     match tool {
         "kimi" => {
-            let home = dirs::home_dir()?;
+            let home = native_home()?;
             let (_, kimi_env) = read_env_homes();
             let root = crate::monitor::kimi_parser::resolve_data_root(kimi_env.as_deref(), &home)?;
             let entry = crate::monitor::kimi_parser::parse_session_index(&root)
@@ -145,27 +214,70 @@ pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> 
                 .find(|e| e.session_id == sid)?;
             let dir = crate::monitor::kimi_parser::resolve_session_dir(&root, &entry.session_dir);
             let wire = dir.join("agents").join("main").join("wire.jsonl");
-            let (lines, _) = read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), true).ok()?;
+            let (lines, _) =
+                read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), true).ok()?;
             kimi_native_pending_from_lines(&lines)
         }
-        "opencode" => {
-            let home = dirs::home_dir()?;
-            let db = home.join(".local").join("share").join("opencode").join("opencode.db");
-            let conn = crate::monitor::sqlite::open_readonly_with_timeout(&db)?;
-            let sql = format!(
-                "SELECT type, data FROM session_message WHERE session_id = ?1 \
-                 ORDER BY seq DESC LIMIT {limit}"
-            );
-            let mut stmt = conn.prepare(&sql).ok()?;
-            let rows = stmt
-                .query_map([sid], |r| Ok((sqlite_text(r, 0)?, sqlite_text(r, 1)?)))
-                .ok()?;
-            let mut collected: Vec<(String, String)> = rows.into_iter().filter_map(|r| r.ok()).collect();
-            collected.reverse();
-            opencode_native_pending_from_rows(&collected)
-        }
+        "opencode" => native_opencode_pending_evidence(sid, limit),
         _ => None,
     }
+}
+
+/// OpenCode 原生待答证据（严格）：schema 分派与展示读一致；任何 SQL/JSON 行错误、
+/// 截断（可能漏掉终态）或空集 → None（只读）。**不得** filter_map 跳过错误行。
+fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
+    let home = native_home()?;
+    let db = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let conn = crate::monitor::sqlite::open_readonly_with_timeout(&db)?;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if crate::monitor::opencode_parser::schema_is_v2(&conn) {
+        let sql = format!(
+            "SELECT type, data FROM session_message WHERE session_id = ?1 \
+             ORDER BY seq DESC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let mapped = stmt
+            .query_map([sid], |r| Ok((sqlite_text(r, 0)?, sqlite_text(r, 1)?)))
+            .ok()?;
+        let mut count = 0usize;
+        for row in mapped {
+            let pair = row.ok()?; // 任一行错误 → None（严格）
+            count += 1;
+            rows.push(pair);
+        }
+        if count == 0 || count >= limit {
+            return None; // 空集或截断都可能隐藏终态 → 只读
+        }
+    } else {
+        // 1.x：message 表定位消息，再按 message_id 查 part 表（展示读同款顺序）。
+        let sql = format!(
+            "SELECT id FROM message WHERE session_id = ?1 ORDER BY time_created DESC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let ids = stmt.query_map([sid], |r| sqlite_text(r, 0)).ok()?;
+        let mut message_ids: Vec<String> = Vec::new();
+        for row in ids {
+            message_ids.push(row.ok()?);
+        }
+        if message_ids.is_empty() || message_ids.len() >= limit {
+            return None;
+        }
+        message_ids.reverse();
+        for mid in message_ids {
+            let mut pstmt = conn
+                .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC")
+                .ok()?;
+            let prows = pstmt.query_map([mid], |r| sqlite_text(r, 0)).ok()?;
+            for prow in prows {
+                rows.push(("part".to_string(), prow.ok()?));
+            }
+        }
+    }
+    opencode_native_pending_from_rows(&rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

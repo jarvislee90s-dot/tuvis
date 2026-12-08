@@ -2647,58 +2647,10 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
     for input in question_clear_inputs_from_hook_events(&hook_events) {
         native_clear_inputs.push(input);
     }
-    // round 5：原生 **与 spool** Clear 共用同一观察入口——在打开数据库事务之前、
-    // 在 DB 锁之外登记阻写与不可变事件。spool-only 会话同样必须阻写，否则旧锚可在
-    // 扫描与发键之间穿过。
-    let spool_groups = crate::monitor::hooks::read_clear_spool_groups(&events_dir);
-    observe_clears(&native_clear_inputs, &spool_groups);
-    // 把首轮写失败留下的不可变事件重建为 spool 证据（主事件可能已被覆盖/过期）。
-    retry_pending_spool_writes(&events_dir);
-    let batch = {
-        let conn = crate::database::connection::DB
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        apply_question_event_batch(
-            &conn,
-            &events_dir,
-            &mark_inputs,
-            &native_clear_inputs,
-            Some(&spool_groups),
-        )
-    };
-    // DB 守卫在上面的块末尾已释放；下面所有闸门写入均在 DB 锁之外，唯一锁序
-    // `会话写锁 → (短暂 DB 读) → 会话写锁` 不成立——这里不持 DB 守卫等会话锁。
-    // 事务内标记写失败等需要在 DB 外登记阻断的会话，统一在此处理。
-    for sid in &batch.block_on_release {
-        crate::monitor::hooks::mark_pending_clear_block(sid);
-    }
-    if !batch.ok {
-        if let Err(error) = persist_native_clear_retry(&events_dir, &native_clear_inputs) {
-            log::warn!("原生 Clear 证据写入失败，保持零发键: {error}");
-        }
-        // spool-only 且批次失败：仍需保证会话闸门处于 Blocked。
-        for group in &spool_groups {
-            crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
-        }
-    } else {
-        // 按**本事务真实提交水位**收敛闸门：同时覆盖原生与 spool-only 来源，
-        // 只有 water_ts >= 该会话全部待确认事件 ts 才解除 Blocked。
-        for (sid, watermark) in &batch.committed_watermarks {
-            converge_committed_clears(sid, *watermark);
-        }
-    }
-    // 当前代际证明：**绑定 tool/session/source/instance**，只有本进程新鲜事件
-    // 真实建立新实例才写。幂等重放（DAO 返回 false）不产生证明。
-    for (tool, sid, instance) in &batch.new_generation_marks {
-        crate::monitor::hooks::record_generation_proof_bound(
-            crate::monitor::hooks::GenerationProof {
-                tool: tool.clone(),
-                session_id: sid.clone(),
-                source: "mark".to_string(),
-                instance_id: instance.clone(),
-            },
-        );
-    }
+    // 生产扫描的问答事件编排（观察→阻写→事务→收敛→证明）抽为可测缝：
+    // 测试可对同一 conn/events_dir 连续跑两轮，验证 spool 目录清空且下一轮不阻写。
+    let batch = apply_scan_question_events(&events_dir, &mark_inputs, &native_clear_inputs);
+    // block_on_release / 证明写入都已在 orchestration 内部于 DB 守卫之外完成。
     // 内存镜像：在 DB 落库**之后**取快照，天然不含已删的旧实例。
     let mut wait_marks: HashMap<(String, String), i64> =
         crate::database::dao::approval_wait::list_all_wait()
@@ -2918,6 +2870,11 @@ struct QuestionEventBatchOutcome {
     /// **真正建立/轮换的新代际**（tool, sid, instance_id）。幂等重放不在此列——
     /// 它不能给旧 instance 换发可写资格（round 5 Critical 1）。
     new_generation_marks: Vec<(String, String, String)>,
+    /// 本事务**实际提交**的 Clear 事件 ts（按 sid）。与 Blocked 解除分离：
+    /// 只有不在 unorderable/unknown/block 集合里的会话才可用于解除 Clear 阻写。
+    committed_clears: Vec<(String, i64)>,
+    /// 本事务内被抑制/未知/待阻断的会话（不得被 Clear 水位误解除）。
+    conflicted_sids: Vec<String>,
     /// 事务内发现必须在 DB 守卫外登记阻断的会话。
     block_on_release: Vec<String>,
     /// false = 事务失败/无法定序；spool 必须保留，卡面按 clear_pending 停住。
@@ -3003,8 +2960,19 @@ fn persist_native_clear_retry(
 
 /// 用注册表重建 spool（主事件可能已被覆盖/过期）。
 fn retry_pending_spool_writes(events_dir: &std::path::Path) {
+    // round 7 Critical 2：**只补写尚无持久副本**的内存事件。已落盘的 spool 文件由
+    // 本轮事务消费并删除；若无条件再写，会每轮产生新副本，文件闸永远 clear_pending。
+    let persisted: std::collections::HashSet<(String, i64)> =
+        crate::monitor::hooks::read_clear_spool_groups(events_dir)
+            .iter()
+            .map(|g| (g.session_id.clone(), g.latest.ts))
+            .collect();
     let events = crate::monitor::hooks::all_pending_clear_events();
     for pending in events {
+        let key = (pending.event.session_id.clone(), pending.event.ts);
+        if persisted.contains(&key) {
+            continue; // 已有持久副本 → 不复制
+        }
         if let Err(error) =
             crate::monitor::hooks::write_clear_spool_from_event(events_dir, &pending.event)
         {
@@ -3030,6 +2998,92 @@ fn converge_committed_clears(sid: &str, water_ts: i64) {
     } else {
         crate::monitor::hooks::mark_pending_clear_block(sid);
     }
+}
+
+/// **生产扫描问答事件编排**（round 7 抽为可测缝）：
+/// `观察（同快照）→ 只补写缺失的 spool → 事务 → DB 外登记阻断/收敛 → 写绑定证明`。
+/// 调用方必须**已释放 DB 守卫**才能进入本函数（内部自己取锁并在事务后释放）。
+fn apply_scan_question_events(
+    events_dir: &std::path::Path,
+    marks: &[QuestionMarkInput<'_>],
+    native_clear_inputs: &[QuestionClearInput],
+) -> QuestionEventBatchOutcome {
+    apply_scan_question_events_with(events_dir, marks, native_clear_inputs, None)
+}
+
+/// 测试缝：注入独立连接（不取全局 DB 锁）——完整生产编排的同一逻辑。
+fn apply_scan_question_events_with_conn(
+    conn: &rusqlite::Connection,
+    events_dir: &std::path::Path,
+    marks: &[QuestionMarkInput<'_>],
+    native_clear_inputs: &[QuestionClearInput],
+) -> QuestionEventBatchOutcome {
+    apply_scan_question_events_with(events_dir, marks, native_clear_inputs, Some(conn))
+}
+
+fn apply_scan_question_events_with(
+    events_dir: &std::path::Path,
+    marks: &[QuestionMarkInput<'_>],
+    native_clear_inputs: &[QuestionClearInput],
+    injected_conn: Option<&rusqlite::Connection>,
+) -> QuestionEventBatchOutcome {
+    let spool_groups = crate::monitor::hooks::read_clear_spool_groups(events_dir);
+    observe_clears(native_clear_inputs, &spool_groups);
+    retry_pending_spool_writes(events_dir);
+    // 事务使用同一份快照；DB 守卫仅覆盖批处理调用（注入连接时不取全局锁）。
+    let batch = match injected_conn {
+        Some(conn) => apply_question_event_batch(
+            conn,
+            events_dir,
+            marks,
+            native_clear_inputs,
+            Some(&spool_groups),
+        ),
+        None => {
+            let conn = crate::database::connection::DB
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            apply_question_event_batch(
+                &conn,
+                events_dir,
+                marks,
+                native_clear_inputs,
+                Some(&spool_groups),
+            )
+        }
+    };
+    // —— 以下全部在 DB 守卫之外（唯一锁序：会话锁从不等待 DB 锁）——
+    for sid in &batch.block_on_release {
+        crate::monitor::hooks::mark_pending_clear_block(sid);
+    }
+    if !batch.ok {
+        if let Err(error) = persist_native_clear_retry(events_dir, native_clear_inputs) {
+            log::warn!("原生 Clear 证据写入失败，保持零发键: {error}");
+        }
+        for group in &spool_groups {
+            crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
+        }
+    } else {
+        // round 7 Important 2：**Clear 提交确认与冲突解除分离**——只有不在
+        // 冲突/未知集合里的会话才按 Clear 水位解除；冲突会话保持阻断。
+        for (sid, watermark) in &batch.committed_clears {
+            converge_committed_clears(sid, *watermark);
+        }
+        for sid in &batch.conflicted_sids {
+            crate::monitor::hooks::mark_pending_clear_block(sid);
+        }
+    }
+    for (tool, sid, instance) in &batch.new_generation_marks {
+        crate::monitor::hooks::record_generation_proof_bound(
+            crate::monitor::hooks::GenerationProof {
+                tool: tool.clone(),
+                session_id: sid.clone(),
+                source: "mark".to_string(),
+                instance_id: instance.clone(),
+            },
+        );
+    }
+    batch
 }
 
 fn apply_question_event_batch(
@@ -3140,6 +3194,23 @@ fn apply_question_event_batch(
             .and_modify(|old: &mut i64| *old = (*old).max(ts))
             .or_insert(ts);
     }
+    // round 7 Important 2：**明确更晚的 Clear 独立提交**也能解除旧冲突（按版本）。
+    // 只对「本事务实际写入水位且 ts > 冲突版本」的会话生成解除候选。
+    if result.is_ok() {
+        let sids_with_marks: std::collections::HashSet<&str> =
+            marks.iter().map(|m| m.sid).collect();
+        for (sid, clear_ts) in &cleared {
+            // 同批有 Mark 的会话由 Mark 路径决定解除；避免 Clear 提前解冲突。
+            if sids_with_marks.contains(sid.as_str()) {
+                continue;
+            }
+            if let Some(&conflict_ts) = conflict_ts_by_sid.get(sid) {
+                if *clear_ts > conflict_ts && !unknown_gate_sids.contains(sid) {
+                    conflict_release_candidates.push((sid.clone(), conflict_ts));
+                }
+            }
+        }
+    }
     // ② Mark 按事件 ts 升序；用 `ts <= clear.ts` 的有界 DELETE 保护已落库的较新行。
     //    同一会话的 Clear/Mark 同秒 = 无法证明先后 → **保守抑制 Mark**（不写库、
     //    不进内存镜像、spool 保留），等下一轮更晚事件再入账。
@@ -3191,7 +3262,7 @@ fn apply_question_event_batch(
             ) {
                 Ok(marked) => {
                     applied_flags[i] = marked.applied;
-                    // round 6：只有**实际可定序落库**的更晚 Mark 才生成冲突解除候选。
+                    let _ = &cleared;
                     if marked.applied {
                         if let Some(&conflict_ts) = conflict_ts_by_sid.get(mark.sid) {
                             if mark.ts > conflict_ts {
@@ -3233,6 +3304,12 @@ fn apply_question_event_batch(
                 committed_watermarks: cleared.clone(),
                 new_generation_marks: new_generations.clone(),
                 block_on_release: block_on_release.iter().cloned().collect(),
+                committed_clears: cleared
+                    .iter()
+                    .filter(|(sid, _)| !unorderable_sids.contains(*sid))
+                    .map(|(sid, ts)| (sid.clone(), *ts))
+                    .collect(),
+                conflicted_sids: unorderable_sids.iter().cloned().collect(),
                 ok: true,
             },
             Err(error) => {

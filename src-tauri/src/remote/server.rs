@@ -15424,7 +15424,26 @@ mod tests {
 
     /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），
     /// 供首键前的原生来源复核。
+    /// 展示源夹具 + 原生证据覆盖（严格发键重验用；真实 SQLite 全链请直接用
+    /// ）。
     fn attach_native_question_event(
+        state: &mut Arc<RemoteState>,
+        sid: &str,
+        payload: &str,
+        instance: &str,
+    ) {
+        let native_instance = instance.to_string();
+        let native_sid = sid.to_string();
+        crate::remote::content::set_native_evidence_override_for_test(Some(Box::new(
+            move |_tool, query_sid, _limit| {
+                (query_sid == native_sid).then(|| native_instance.clone())
+            },
+        )));
+        attach_native_question_display_only(state, sid, payload, instance);
+    }
+
+    /// 仅展示源（不设置原生证据覆盖）——真实 SQLite/wire 全链用。
+    fn attach_native_question_display_only(
         state: &mut Arc<RemoteState>,
         sid: &str,
         payload: &str,
