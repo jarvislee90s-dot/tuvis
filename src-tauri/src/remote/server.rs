@@ -5555,6 +5555,9 @@ mod tests {
         /// 只被 macOS 的 `bound()` / `requires_bound_target()` 使用，跨平台门控一致。
         #[cfg(target_os = "macos")]
         requires_bound_target: bool,
+        /// 写入成功但控制台复位失败的码（第八轮复审 Important 1：切档臂必须
+        /// 仍报 key_sent + 复位故障提示，不得压成 failed）。
+        release_fault: Option<u32>,
     }
 
     impl FakeInjector {
@@ -5566,6 +5569,7 @@ mod tests {
                 fail: None,
                 #[cfg(target_os = "macos")]
                 requires_bound_target: false,
+                release_fault: None,
             })
         }
         /// 要求绑定屏读目标的假体：屏文本可用但没有 `ScreenReadTarget` 时，
@@ -5580,6 +5584,7 @@ mod tests {
                 fail: None,
                 #[cfg(target_os = "macos")]
                 requires_bound_target: true,
+                release_fault: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -5590,6 +5595,7 @@ mod tests {
                 fail: Some(reason),
                 #[cfg(target_os = "macos")]
                 requires_bound_target: false,
+                release_fault: None,
             })
         }
         fn recorded(&self) -> Vec<(u32, String)> {
@@ -5629,6 +5635,15 @@ mod tests {
                 Some(e) => Err(e.to_string()),
                 None => Ok(()),
             }
+        }
+        fn locate_and_send_key_spec_release(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_send_key_spec(pid, key, spec)
+                .map(|()| self.release_fault)
         }
         fn locate_and_send_key_spec(
             &self,
@@ -23308,6 +23323,65 @@ mod tests {
         }
     }
 
+    /// **第八轮复审 Important 1（切档臂）**：按键已写入但控制台复位失败时，
+    /// 回执仍必须是 `key_sent`（保留回读/审计事实），并在 hint 中单独带复位
+    /// 故障——绝不压成 `failed`（前端会显示未发送，诱导重发）。
+    ///
+    /// 复位故障缝只在 Windows 通道存在（`locate_and_send_key_spec_release`），
+    /// 故本用例仅非 macOS 构建运行；macOS 侧由
+    /// `merge_release_fault_hint_keeps_hint_and_appends_fault` 纯函数用例覆盖
+    /// hint 合并语义。
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn session_mode_switch_release_fault_keeps_key_sent_receipt() {
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        // 注入器缝：写入成功 + 复位故障（模拟 Windows 通道复位失败）。
+        let mut fake_mut = FakeInjector::ok();
+        std::sync::Arc::get_mut(&mut fake_mut)
+            .unwrap()
+            .release_fault = Some(0x1234);
+        let probe = scripted_screen_probe(vec![Some(manual.clone()), Some(manual.clone())]);
+        let (state, sid) = mode_state_with_screen(
+            fake_mut,
+            "sess_r7_release_fault_mode",
+            crate::session::AgentType::Claude,
+            771,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state.clone())
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "key_sent",
+            "已发键 + 复位失败必须仍报 key_sent：{body}"
+        );
+        assert!(
+            v["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("INJECT_ATTACH_RELEASE_FAILED")),
+            "hint 必须单独携带复位故障：{body}"
+        );
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits[0].action, "mode", "审计照记：{body}");
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn task10_kimi_permission_menu_prevents_mode_switch_after_screen_read() {
@@ -24630,6 +24704,36 @@ mod tests {
             .store
             .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
         assert!(audits_b.is_empty(), "B busy 必须零审计：{audits_b:?}");
+    }
+
+    /// 第八轮复审 Important 1：`merge_release_fault_hint` 必须保留既有 hint 并
+    /// 追加复位故障（不改变 status；status 由调用点保持 key_sent）。
+    #[test]
+    fn merge_release_fault_hint_keeps_hint_and_appends_fault() {
+        let merged = crate::remote::api::merge_release_fault_hint(
+            serde_json::Value::Null,
+            Some(0x1234),
+            true,
+        );
+        let s = merged.as_str().expect("应为字符串 hint");
+        assert!(s.contains("INJECT_ATTACH_RELEASE_FAILED"), "{s}");
+        assert!(s.contains("0x00001234"), "{s}");
+
+        let merged = crate::remote::api::merge_release_fault_hint(
+            serde_json::json!("已有提示"),
+            Some(0x1234),
+            false,
+        );
+        let s = merged.as_str().expect("应为字符串 hint");
+        assert!(s.starts_with("已有提示；"), "既有 hint 必须保留：{s}");
+        assert!(s.contains("INJECT_ATTACH_RELEASE_FAILED"), "{s}");
+
+        // 无复位故障 → 原 hint 原样返回。
+        let hint = serde_json::json!("原样");
+        assert_eq!(
+            crate::remote::api::merge_release_fault_hint(hint.clone(), None, true),
+            hint
+        );
     }
 
     /// scoped review Important 3（macOS 端点夹具）：在每一处屏读（lookup 前读、

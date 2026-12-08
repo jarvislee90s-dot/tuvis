@@ -856,6 +856,40 @@ pub trait Injector: Send + Sync {
             })
     }
 
+    /// **写入/复位分离版**（第八轮复审 Important 1）：`Ok(None)` = 写入成功且
+    /// 复位正常；`Ok(Some(code))` = **写入已成功**、但控制台复位失败——调用方
+    /// 必须保留派发/提交/防重语义并单独上报复位故障。`Err` = 未写入或写入失败。
+    /// 默认实现（无平台复位概念的通道）直接把旧方法映射为 `Ok(None)`。
+    fn locate_and_inject_spec_release(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        self.locate_and_inject_spec(pid, text, spec).map(|()| None)
+    }
+
+    /// 草稿路径的写入/复位分离版（默认同旧语义）。
+    fn locate_and_inject_draft_spec_release(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        self.locate_and_inject_draft_spec(pid, text, spec)
+            .map(|()| None)
+    }
+
+    /// 按键路径的写入/复位分离版（默认同旧语义）。
+    fn locate_and_send_key_spec_release(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        self.locate_and_send_key_spec(pid, key, spec).map(|()| None)
+    }
+
     /// **草稿注入能力**（B4 批量自由文本前置判据）：平台是否提供「打字入输入区但
     /// 不带提交回车」的通道。默认 false（macOS 三通道文本/回车绑定，无此原语）；
     /// Windows ConPTY 覆写 true。批量提交在**发任何键之前**据此明确停住，不得把
@@ -1450,6 +1484,30 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), InjectFailure> {
         crate::inject::windows_console::inject_text_spec_with_evidence(pid, text, spec).map(|_| ())
+    }
+    fn locate_and_inject_spec_release(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        crate::inject::windows_console::inject_text_spec_release(pid, text, spec)
+    }
+    fn locate_and_inject_draft_spec_release(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        crate::inject::windows_console::inject_text_draft_spec_release(pid, text, spec, None)
+    }
+    fn locate_and_send_key_spec_release(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, String> {
+        crate::inject::windows_console::inject_key_spec_release(pid, key, spec, None)
     }
     fn locate_and_inject_draft_spec(
         &self,

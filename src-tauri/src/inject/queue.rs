@@ -1234,6 +1234,39 @@ fn explicit_dispatch_binding(
     }
 }
 
+/// 把「复位故障」附加到已写入的 receipt 上（第八轮复审 Important 1）：写入事实、
+/// 派发屏障与防重语义保持不变，复位故障作为**独立证据**并入失败文案（不把已
+/// 投递的消息压成普通未发送失败）。
+fn attach_release_fault(
+    receipt: super::confirm::DirectReceipt,
+    release: Option<u32>,
+) -> super::confirm::DirectReceipt {
+    match (receipt, release) {
+        (receipt, None) => receipt,
+        (super::confirm::DirectReceipt::Failed(e), Some(code)) => {
+            super::confirm::DirectReceipt::Failed(format!(
+                "INJECT_ATTACH_RELEASE_FAILED: 终端控制台复位失败（0x{code:08X}），消息可能已送达，请人工核对终端后再决定是否重发；原始结果：{e}"
+            ))
+        }
+        // 中性 Submitted 已如实表达「已投递未确认」——复位故障只记日志，
+        // 不改 wire 形状（前端已有「可能已送达」语义）。
+        (
+            submitted @ super::confirm::DirectReceipt::Submitted { .. },
+            Some(code),
+        ) => {
+            log::error!(
+                "队列投递已写入但控制台复位失败（0x{code:08X}）→ 保留 Submitted（已投递未确认）"
+            );
+            submitted
+        }
+        (super::confirm::DirectReceipt::Confirmed, Some(code)) => {
+            super::confirm::DirectReceipt::Failed(format!(
+                "INJECT_ATTACH_RELEASE_FAILED: 已投递且已确认，但终端控制台复位失败（0x{code:08X}），消息已送达——请人工核对终端，勿重复发送"
+            ))
+        }
+    }
+}
+
 /// 单次投递结论（[`try_flush`] 的产出，[`settle`] 按此落账；P1-4 起同时是投递内核
 /// 的对外回执——端点按态精确映射 delivered/submitted/queued/failed）。
 /// 可见性说明：`pub fn flush_one` 的返回类型必须同级可见（private_interfaces 门禁），
@@ -1924,40 +1957,60 @@ pub(crate) fn try_flush_with(
         //   会因为这次失败被再派后继 C。
         // 送达确认走占用排空 best-effort（Esc 直插后新回合即起，无 claude 式
         // 「等回合停」窗——直插本身就是新回合的起点）。
-        let drafted = st
-            .injector
-            .locate_and_inject_draft_spec(session.pid, &item.content, &spec);
+        // 第八轮复审 Important 1：写入事实与复位故障分离——草稿/Tab/Esc 任一
+        // 「已写入」后再遇复位失败，仍必须走 commit_dispatch（提交屏障）并保留
+        // 防重语义，复位故障只作为附带证据上报。
+        let mut release_fault: Option<u32> = None;
+        let drafted =
+            st.injector
+                .locate_and_inject_draft_spec_release(session.pid, &item.content, &spec);
         match drafted {
             Err(e) => super::confirm::DirectReceipt::Failed(e),
-            Ok(()) => match st
-                .injector
-                .locate_and_send_key_spec(session.pid, "tab", &spec)
-            {
-                Err(e) => super::confirm::DirectReceipt::Failed(format!(
-                    "QUEUE_ENQUEUE_FAIL: Tab 入队失败（草稿已入 composer，请人工检查终端）：{e}"
-                )),
-                Ok(()) => match st
+            Ok(release) => {
+                release_fault = release_fault.or(release);
+                match st
                     .injector
-                    .locate_and_send_key_spec(session.pid, "esc", &spec)
+                    .locate_and_send_key_spec_release(session.pid, "tab", &spec)
                 {
-                    Ok(()) => {
-                        // 草稿 + Tab + Esc 全部成功：正文已提交
-                        commit_dispatch!();
-                        match super::confirm::await_jump_receipt(st, &session, &item.content) {
-                            Ok(()) => super::confirm::DirectReceipt::Confirmed,
-                            Err(e) => super::confirm::DirectReceipt::Failed(e),
+                    Err(e) => super::confirm::DirectReceipt::Failed(format!(
+                        "QUEUE_ENQUEUE_FAIL: Tab 入队失败（草稿已入 composer，请人工检查终端）：{e}"
+                    )),
+                    Ok(release) => {
+                        release_fault = release_fault.or(release);
+                        match st.injector.locate_and_send_key_spec_release(
+                            session.pid,
+                            "esc",
+                            &spec,
+                        ) {
+                            Ok(release) => {
+                                release_fault = release_fault.or(release);
+                                // 草稿 + Tab + Esc 全部成功：正文已提交
+                                commit_dispatch!();
+                                let receipt = match super::confirm::await_jump_receipt(
+                                    st,
+                                    &session,
+                                    &item.content,
+                                ) {
+                                    Ok(()) => super::confirm::DirectReceipt::Confirmed,
+                                    Err(e) => super::confirm::DirectReceipt::Failed(e),
+                                };
+                                attach_release_fault(receipt, release_fault)
+                            }
+                            Err(e) => {
+                                // Tab 成功 = 消息已入宿主队列：Esc 失败也只是「未直插」，
+                                // 仍按已提交收口，不得把同一终态留给后继自动派发。
+                                commit_dispatch!();
+                                attach_release_fault(
+                                    super::confirm::DirectReceipt::Failed(format!(
+                                        "Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}"
+                                    )),
+                                    release_fault,
+                                )
+                            }
                         }
                     }
-                    Err(e) => {
-                        // Tab 成功 = 消息已入宿主队列：Esc 失败也只是「未直插」，
-                        // 仍按已提交收口，不得把同一终态留给后继自动派发。
-                        commit_dispatch!();
-                        super::confirm::DirectReceipt::Failed(format!(
-                            "Esc 直插失败（消息已入 codex 队列，请人工检查终端）：{e}"
-                        ))
-                    }
-                },
-            },
+                }
+            }
         }
     } else {
         // B2.3：直发确认基线必须在**注入动作之前**捕获（消息 ts 位置快照）——
@@ -1982,13 +2035,17 @@ pub(crate) fn try_flush_with(
                 session.id.as_str(),
             ))
         };
-        match st
-            .injector
-            .locate_and_inject_spec(session.pid, &item.content, &spec)
-        {
-            // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
-            Err(e) => super::confirm::DirectReceipt::Failed(e),
-            Ok(()) => {
+        let inject_release =
+            match st
+                .injector
+                .locate_and_inject_spec_release(session.pid, &item.content, &spec)
+            {
+                // 注入失败短路确认（时序锁语义）：确认只在注入成功后起跑
+                Err(e) => return (FlushOutcome::Failed(e), Some(dispatch_token.clone())),
+                Ok(release) => release,
+            };
+        let receipt = {
+            {
                 // F01 提交边界：正文注入写入成功返回后**立即**落定扫描纪元边界并切
                 // AwaitingTurnStart（自动与显式同路径）；确认轮询/落账都在提交之后，
                 // 不得用确认完成时刻
@@ -2047,7 +2104,8 @@ pub(crate) fn try_flush_with(
                     )
                 }
             }
-        }
+        };
+        attach_release_fault(receipt, inject_release)
     };
     // 走完投递：正文已写入（或确认结论已定）——ownership token 一并交回调用方，
     // 供 settle 判断「本次是否是该行的占位所有者」。
@@ -3755,6 +3813,9 @@ mod tests {
         /// F03 目标变化缝：按键**写入成功后**执行（Esc 生效 → 改会话状态/pid，
         /// 模拟真实终端在等停窗口内发生的目标变化）
         key_hook: Option<KeyHook>,
+        /// 写入成功但控制台复位失败的注入缝（第八轮复审 Important 1）：模拟
+        /// Windows「已写入 + 复位失败」，验证队列仍保留提交屏障与防重语义。
+        release_fault: Option<u32>,
     }
 
     impl FakeInjector {
@@ -3767,6 +3828,7 @@ mod tests {
                 key_fail_on: None,
                 inject_hook: None,
                 key_hook: None,
+                release_fault: None,
             })
         }
         fn failing(reason: &'static str) -> std::sync::Arc<Self> {
@@ -3778,6 +3840,7 @@ mod tests {
                 key_fail_on: None,
                 inject_hook: None,
                 key_hook: None,
+                release_fault: None,
             })
         }
         /// 指定键失败的假体（codex「Tab 成功、Esc 失败」半步用例）
@@ -3790,6 +3853,7 @@ mod tests {
                 key_fail_on: Some(key),
                 inject_hook: None,
                 key_hook: None,
+                release_fault: None,
             })
         }
         /// 注入时执行 hook 的假体（F01 提交边界竞态用例）
@@ -3804,6 +3868,7 @@ mod tests {
                 key_fail_on: None,
                 inject_hook: Some(hook),
                 key_hook: None,
+                release_fault: None,
             })
         }
         /// 按键成功后执行 hook 的假体（F03：Esc 生效后的状态/目标变化）
@@ -3816,6 +3881,20 @@ mod tests {
                 key_fail_on: None,
                 inject_hook: None,
                 key_hook: Some(hook),
+                release_fault: None,
+            })
+        }
+        /// 写入成功但复位失败的假体（模拟 Windows「已写入 + 复位失败」）。
+        fn ok_with_release_fault(code: u32) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+                key_fail: None,
+                key_fail_on: None,
+                inject_hook: None,
+                key_hook: None,
+                release_fault: Some(code),
             })
         }
         fn recorded(&self) -> Vec<(u32, String)> {
@@ -3879,6 +3958,33 @@ mod tests {
                 Some(e) => Err(e.to_string()),
                 None => Ok(()),
             }
+        }
+        fn locate_and_inject_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_spec(pid, text, spec)
+                .map(|()| self.release_fault)
+        }
+        fn locate_and_inject_draft_spec_release(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_inject_draft_spec(pid, text, spec)
+                .map(|()| self.release_fault)
+        }
+        fn locate_and_send_key_spec_release(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+        ) -> Result<Option<u32>, String> {
+            self.locate_and_send_key_spec(pid, key, spec)
+                .map(|()| self.release_fault)
         }
         fn locate_and_send_key_inner(&self, _pid: u32, key: &str) -> Result<(), String> {
             self.ops.lock().unwrap().push(format!("key:{key}"));
@@ -7691,6 +7797,7 @@ mod tests {
             key_fail_on: None,
             inject_hook: None,
             key_hook: None,
+            release_fault: None,
         });
         // 可输入态才允许 codex 键序写入（运行中由 steer_unverified 硬门前置拦截）
         let mut s = sess("s-cxf", SessionStatus::Idle, 4272);
@@ -7719,6 +7826,50 @@ mod tests {
             inj.ops(),
             vec!["draft:codex 半步失败".to_string(), "key:tab".to_string()],
             "Tab 失败后不得再发 Esc（消息滞留 composer，后续键会打到错误态；key 的 op 记录先于报错）"
+        );
+    }
+
+    /// **第八轮复审 Important 1（队列臂）**：写入成功但控制台复位失败时，
+    /// 队列必须按「已写入」收口——派发屏障（dispatch）已提交、行被消费、
+    /// 绝不落成普通未发送失败（否则诱导重发 = 双发）。
+    #[test]
+    fn release_fault_after_write_keeps_dispatch_and_never_reports_plain_unsent() {
+        let inj = FakeInjector::ok_with_release_fault(0x1234);
+        let st = state_with(vec![sess("s-relf", SessionStatus::Idle, 4281)], inj.clone());
+        st.store.with(|c| {
+            inject_queue::enqueue_conn(c, "s-relf", "claude", "dev-1", "测试设备", "已写入", 1000)
+        });
+        let outcome = flush_one(&st, "s-relf", false);
+        // 已写入：不得是「普通未发送失败」的洁净文案；要么 Sent/Submitted，
+        // 要么 Failed 文案里明确携带复位故障码与「可能已送达」防重语义。
+        match &outcome {
+            FlushOutcome::Sent => {}
+            FlushOutcome::Submitted { .. } => {}
+            FlushOutcome::Failed(e) => {
+                assert!(
+                    e.contains("INJECT_ATTACH_RELEASE_FAILED"),
+                    "失败文案必须携带复位故障码（不得压成普通投递失败）：{e}"
+                );
+                assert!(
+                    e.contains("可能已送达")
+                        || e.contains("消息已送达")
+                        || e.contains("勿重复发送"),
+                    "必须保留防重语义（不得暗示未发送）：{e}"
+                );
+            }
+            other => panic!("已写入的复位故障不得落成 {other:?}"),
+        }
+        assert_eq!(
+            inj.recorded(),
+            vec![(4281, "已写入".to_string())],
+            "正文只允许写入一次（复位故障不得触发重投）"
+        );
+        let queued = st
+            .store
+            .with(|c| inject_queue::visible_for_session_tool_conn(c, "s-relf", "claude").len());
+        assert_eq!(
+            queued, 0,
+            "已写入的行必须被消费（不再 pending，重投即双发）"
         );
     }
 

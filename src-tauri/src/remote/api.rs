@@ -12665,7 +12665,7 @@ pub async fn session_mode_switch(
         let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         if inject_identity {
             if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
-                return Some((Err(format!("{MODE_TARGET_REJECT}host_changed")), None));
+                return Some((Err(format!("{MODE_TARGET_REJECT}host_changed")), None, None));
             }
             // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
             let snapshot = screen_st.fresh_session_source();
@@ -12677,24 +12677,43 @@ pub async fn session_mode_switch(
             ) {
                 Ok(session) => session,
                 Err(err) => {
-                    return Some((Err(format!("{MODE_TARGET_REJECT}{}", err.code())), None));
+                    return Some((
+                        Err(format!("{MODE_TARGET_REJECT}{}", err.code())),
+                        None,
+                        None,
+                    ));
                 }
             };
             if current.pid != pid || current.agent_type.tool_id() != tool_for_inject.as_str() {
-                return Some((Err(format!("{MODE_TARGET_REJECT}target_changed")), None));
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}target_changed")),
+                    None,
+                    None,
+                ));
             }
             if codex_app_form(&current) {
                 return Some((
                     Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")),
+                    None,
                     None,
                 ));
             }
         }
         #[cfg(target_os = "macos")]
         let initial_mode_screen = match (screen_st.screen_probe)(&switch_sid_for_screen, pid) {
-            None => return Some((Err(format!("{MODE_TARGET_REJECT}screen_unavailable")), None)),
+            None => {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}screen_unavailable")),
+                    None,
+                    None,
+                ))
+            }
             Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
-                return Some((Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")), None));
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")),
+                    None,
+                    None,
+                ));
             }
             Some(lines) => lines,
         };
@@ -12734,6 +12753,10 @@ pub async fn session_mode_switch(
             None
         };
         let touched = std::cell::Cell::new(false);
+        // 第八轮复审 Important 1：非 macOS 的写入/复位分离——写入已成功而复位
+        // 失败时，不得压成普通投递失败（会丢失 key_sent 与回读、审计语义）。
+        // 复位故障单独收集，最终以 key_sent + release 提示如实回报。
+        let release_fault = std::cell::Cell::new(None::<u32>);
         let send_key = |key: &str| {
             #[cfg(target_os = "macos")]
             let result = injector.locate_and_send_key_bound_deadline(
@@ -12744,7 +12767,15 @@ pub async fn session_mode_switch(
                 crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
             );
             #[cfg(not(target_os = "macos"))]
-            let result = injector.locate_and_send_key_spec(pid, key, &spec);
+            let result = match injector.locate_and_send_key_spec_release(pid, key, &spec) {
+                Ok(release) => {
+                    if let Some(code) = release {
+                        release_fault.set(Some(code));
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
             if !result
                 .as_ref()
                 .err()
@@ -12763,7 +12794,15 @@ pub async fn session_mode_switch(
                 crate::inject::macos_console::ScreenReadTarget::current(pid).as_ref(),
             );
             #[cfg(not(target_os = "macos"))]
-            let result = injector.locate_and_inject_spec(pid, text, &spec);
+            let result = match injector.locate_and_inject_spec_release(pid, text, &spec) {
+                Ok(release) => {
+                    if let Some(code) = release {
+                        release_fault.set(Some(code));
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
             if !result
                 .as_ref()
                 .err()
@@ -13038,13 +13077,16 @@ pub async fn session_mode_switch(
                 &audit_result,
             );
         }
-        Some((result, locked))
+        Some((result, locked, release_fault.get()))
     })
     .await;
-    let result = match attempt {
-        Ok(Some((Ok(attempt), locked))) => {
-            Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt)))
-        }
+    // 第八轮复审 Important 1：切档已投递但复位失败 → 仍按 key_sent 回执（保留
+    // 回读与审计事实），追加复位故障提示；绝不压成 failed（否则前端显示未发送）。
+    let (result, release_fault) = match attempt {
+        Ok(Some((Ok(attempt), locked, release))) => (
+            Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt))),
+            release,
+        ),
         // 忙让位（None 哨兵）：不落审计（无投递发生）
         Ok(None) => {
             return json_no_store(
@@ -13055,7 +13097,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some((Err(e), _))) => Err(e),
+        Ok(Some((Err(e), _, release))) => (Err(e), release),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -13144,6 +13186,9 @@ pub async fn session_mode_switch(
                     // 权限档记忆（终审 P0-1 回归修复）：verified × 权限组 → 写记忆
                     //（Mode 组零写入，判定表单点在 helper）。
                     remember_permission_tier_if_verified(verified, group, &st.store, &sid, mode);
+                    // 切档已投递但控制台复位失败：仍报 key_sent（保留已投递事实与
+                    // 回读结果），hint 追加复位故障提示，绝不压成 failed。
+                    let hint = merge_release_fault_hint(hint, release_fault, verified);
                     return json_no_store(
                         StatusCode::OK,
                         serde_json::json!({
@@ -13168,6 +13213,7 @@ pub async fn session_mode_switch(
             // Permission 组）。曾在此留有一段 `out.verified && group == Permission`
             // 守卫的记忆写入：守卫恒 false = 死码（终审 P0-1 识别后删除）；权限组
             // 的记忆写入唯一落点 = Pending 臂早退段（上方）。
+            let toggle_hint = merge_release_fault_hint(toggle_hint, release_fault, out.verified);
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
@@ -14140,6 +14186,27 @@ fn read_screen_for_readback(
 /// 墙钟截止耗尽时的**保守回执**：沿用 `mode_verify_receipt` 的三态文案，但把
 /// 「不符」降级为「未及确认」（超窗时最后一次读数可能来自旧的帧，不足以断言
 /// 「切错档」），保留末拍 observed 供前端刷新。无新增 wire 字段。
+/// 切档回执的复位故障合并（第八轮复审 Important 1）：status 保持 key_sent，
+/// 仅在 hint 上追加「已投递但复位失败」的如实提示；已有 hint 时以「；」拼接。
+pub(crate) fn merge_release_fault_hint(
+    hint: serde_json::Value,
+    release_fault: Option<u32>,
+    _verified: bool,
+) -> serde_json::Value {
+    let Some(code) = release_fault else {
+        return hint;
+    };
+    let fault = format!(
+        "INJECT_ATTACH_RELEASE_FAILED: 已投递但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端"
+    );
+    match hint {
+        serde_json::Value::Null => serde_json::json!(fault),
+        serde_json::Value::String(existing) if existing.is_empty() => serde_json::json!(fault),
+        serde_json::Value::String(existing) => serde_json::json!(format!("{existing}；{fault}")),
+        other => serde_json::json!(format!("{other}；{fault}")),
+    }
+}
+
 fn mode_verify_receipt_with_timeout(
     verdict: crate::inject::mode::ModeVerify,
     timed_out: bool,

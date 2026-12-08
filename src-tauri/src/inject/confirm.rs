@@ -1356,26 +1356,40 @@ pub(crate) fn await_jump_receipt(
 /// 插队确认平台实现分派（见 [`await_jump_receipt`] 语义注）。
 #[cfg(windows)]
 fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), String> {
+    // 第八轮复审 Important 2：排空结论与复位故障**分离**——排空超时（false）
+    // 仍是超时，不得因复位失败被反转成成功；复位故障只记日志（清理异常）。
     match super::windows_console::wait_input_drained(session.pid, JUMP_DRAIN_TIMEOUT_MS) {
-        Ok(true) => {
-            // 屏读草稿尾：best-effort 诊断（裁决「屏读失败则以写入成功+排空为准」；
-            // busy TUI 消费后草稿离开输入行亦属正常，故不含也只记日志）
-            let probe = screen_probe(content);
-            match super::windows_console::read_input_tail(session.pid, 64) {
-                Ok(tail) if !probe.is_empty() && !tail.contains(&probe) => {
-                    log::debug!("插队屏读未见草稿尾（best-effort 不 Gate）：tail={tail:?}");
-                }
-                Ok(_) => {}
-                Err(e) => log::debug!("插队屏读失败（best-effort 不 Gate）：{e}"),
+        Ok((drained, release)) => {
+            if let Some(code) = release {
+                log::error!("插队排空后控制台复位失败（0x{code:08X}）→ 排空结论保留");
             }
-            Ok(())
+            if drained {
+                drain_confirmed(session.pid, content)
+            } else {
+                Err(DELIVERY_TIMEOUT_MSG.to_string())
+            }
         }
-        Ok(false) => Err(DELIVERY_TIMEOUT_MSG.to_string()),
         Err(e) => {
             log::debug!("插队排空查询失败（best-effort 以写入成功为准）：{e}");
             Ok(())
         }
     }
+}
+
+/// 排空确认后的 best-effort 屏读诊断（原 `Ok(true)` 分支逻辑抽出）。
+#[cfg(windows)]
+fn drain_confirmed(pid: u32, content: &str) -> Result<(), String> {
+    // 屏读草稿尾：best-effort 诊断（裁决「屏读失败则以写入成功+排空为准」；
+    // busy TUI 消费后草稿离开输入行亦属正常，故不含也只记日志）
+    let probe = screen_probe(content);
+    match super::windows_console::read_input_tail(pid, 64) {
+        Ok(tail) if !probe.is_empty() && !tail.contains(&probe) => {
+            log::debug!("插队屏读未见草稿尾（best-effort 不 Gate）：tail={tail:?}");
+        }
+        Ok(_) => {}
+        Err(e) => log::debug!("插队屏读失败（best-effort 不 Gate）：{e}"),
+    }
+    Ok(())
 }
 
 /// 插队确认平台实现分派（macOS 降级：无 drain 可等，直接 Sent 保持既有行为）。
