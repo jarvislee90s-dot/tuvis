@@ -6983,6 +6983,8 @@ pub(super) async fn session_question_submit_batch_in(
     let total = req.answers.len();
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let worker_progress = progress.clone();
+    // 【第十一轮 C2】外层超时分支用：快照派发前的真实写入计数。
+    let writes_before = crate::inject::question::batch_write_count();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
         #[cfg(target_os = "macos")]
@@ -7080,12 +7082,20 @@ pub(super) async fn session_question_submit_batch_in(
             let completed = progress
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(total);
+            // 【第十一轮 C2】超时期间若有**未决发键/已发生真实写** → possibly_delivered
+            // （禁止直接重放原草稿；前端须实际新鲜屏读核验后才能恢复）。
+            let wrote = crate::inject::question::batch_write_count() > writes_before;
+            let (reason, delivery) = if wrote {
+                ("possibly_delivered", "possibly_delivered")
+            } else {
+                ("deadline_exceeded", "definitely_unsent")
+            };
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
                     "status":"stopped", "completedCount": completed, "totalCount": total,
                     "stoppedAtIndex": Some(completed.min(total - 1)),
-                    "reasonCode":"deadline_exceeded", "screen": null
+                    "reasonCode": reason, "deliveryStatus": delivery, "screen": null
                 }),
             )
         }

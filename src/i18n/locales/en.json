@@ -2693,8 +2693,7 @@
       "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal.",
       "batchPossiblyDelivered": "⚠ Possibly delivered (delivery unconfirmed): do NOT resend the same draft immediately.",
       "batchDefinitelyUnsent": "Definitely not written to the terminal; safe to retry.",
-      "batchReConfirmTerminal": "Re-check the current input and selections in the terminal first:",
-      "batchDeliveryReconfirmed": "I re-read the terminal state and confirm retry is safe"
+      "batchReConfirmTerminal": "Check the actual input/selections in the terminal, then reopen or refresh this card before retrying (replaying the same draft is blocked here)."
     },
     "pair": {
       "title": "Tuvis Remote Access",

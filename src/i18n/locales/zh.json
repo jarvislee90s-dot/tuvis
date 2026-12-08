@@ -2693,8 +2693,7 @@
       "batchTextPresentUnexpected": "终端已有自由作答/Other 内容，与草稿不一致，请到终端核对",
       "batchPossiblyDelivered": "⚠ 可能已写入终端（未确认送达）：不要直接重发原草稿。",
       "batchDefinitelyUnsent": "确定未写入终端，可安全重试。",
-      "batchReConfirmTerminal": "请先到终端重新确认当前输入与勾选状态：",
-      "batchDeliveryReconfirmed": "我已重新读取终端状态并确认可以重试"
+      "batchReConfirmTerminal": "请到终端实际核对当前输入/勾选状态，并重新打开或刷新卡片后再操作（本卡片内已禁止重放原草稿）。"
     },
     "pair": {
       "title": "兔维斯 远程接入",

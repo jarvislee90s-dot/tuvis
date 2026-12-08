@@ -329,8 +329,6 @@ function BatchQuestionCard({
   const [result, setResult] = useState<QuestionBatchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
-  // 【第十轮 I2】可能已写：禁止直接重放原草稿，直到用户重新确认终端状态。
-  const [deliveryReconfirmed, setDeliveryReconfirmed] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const questions = info.questions;
   const readonly = info.screenProbeAvailable === false || unavailable;
@@ -365,14 +363,15 @@ function BatchQuestionCard({
       submitted ||
       !complete ||
       (needsConfirmation && !confirmed) ||
-      (possiblyDelivered && !deliveryReconfirmed)
+      // 【第十一轮 C2】可能已写：**不允许在同一卡片内重放原草稿**——
+      // 必须先到终端/刷新重新读屏核验（刷新会重建卡片状态），此处保守禁止。
+      possiblyDelivered
     )
       return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
     setConfirmed(false);
-    setDeliveryReconfirmed(false);
     const epoch = currentPairingEpoch();
     try {
       const anchor = info.questionnaireAnchor;
@@ -600,15 +599,6 @@ function BatchQuestionCard({
         <QuestionStatus tone="warning" testId="question-possibly-delivered">
           {i18n.t("mobile.question.batchPossiblyDelivered")}{" "}
           {i18n.t("mobile.question.batchReConfirmTerminal")}
-          <label className="mt-1 block text-xs">
-            <input
-              type="checkbox"
-              checked={deliveryReconfirmed}
-              onChange={(event) => setDeliveryReconfirmed(event.target.checked)}
-              disabled={busy}
-            />{" "}
-            {i18n.t("mobile.question.batchDeliveryReconfirmed")}
-          </label>
         </QuestionStatus>
       )}
       {confirmPage && !submitted && definitelyUnsent && (
@@ -638,7 +628,7 @@ function BatchQuestionCard({
               stale ||
               !complete ||
               (needsConfirmation && !confirmed) ||
-              (possiblyDelivered && !deliveryReconfirmed)
+              possiblyDelivered
             }
             onClick={submit}
             className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"

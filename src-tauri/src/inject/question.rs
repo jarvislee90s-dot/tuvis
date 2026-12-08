@@ -127,6 +127,16 @@ pub struct BatchSubmitResponse {
     pub screen: Option<serde_json::Value>,
 }
 
+/// 【第十一轮 C2】进程级**真实写入计数**（单调递增）。外层 HTTP 超时分支用它判断
+/// 「本次请求期间是否发生过任何真实写」——有 → `possibly_delivered`（禁止直接重放），
+/// 无 → 确定未写。
+static BATCH_WRITE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 读取当前真实写入计数（供外层超时分支快照/比较）。
+pub(crate) fn batch_write_count() -> usize {
+    BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 应答动作（POST /session-question/answer 的 action 域）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerAction {
@@ -6538,6 +6548,8 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         let step_screen = self.last_screen.clone();
         (self.gate_send)(key, focus, step_screen.as_deref())?;
         self.terminal.send(key)?;
+        // 【第十一轮 C1/C2】切勾阶段的真实写成功也计入进程级写计数（外层超时判定）。
+        BATCH_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if key == "space" {
             self.toggles += 1;
         }
@@ -6898,19 +6910,33 @@ fn kimi_edit_box_text(screen: &[String]) -> Option<String> {
             lower.contains("esc cancel") && lower.contains("type answer")
         })
         .map(|(i, _)| i)?;
-    // 当前 Other 行（页脚之上最近一条）
-    let other_idx = (0..footer_idx).rev().find(|&i| {
-        let t = screen[i].trim().to_lowercase();
-        // 编号 Other 行 / 方框 Other 行
-        (t.contains("other")
-            && (t.contains("[ ]")
-                || t.contains("[?]")
-                || t.contains("[✓]")
-                || t.contains("[√]")
-                || t.contains("] other")
-                || t.contains("other:")))
-            || t.starts_with("other")
-    })?;
+    // 【第十一轮 C4】当前 Other 行必须是**真实编号行或复选框行**：
+    // - 编号形态：`parse_kimi_bracket_row` 命中且标签以 other 开头；
+    // - 复选框形态：`[ ] Other` / `[?] Other` / `[✓] Other`（方框标记 + other）。
+    // 明确**排除**框体文本行（`│ Other: … │`）与裸 `other` 起始行——它们既不是
+    // 选项行也不是边界，若当作 Other 边界会把框内文本误当边界。
+    let is_real_other_row = |raw: &str| -> bool {
+        let t = raw.trim();
+        if t.starts_with('│') || t.ends_with('│') {
+            return false; // 框体内容行不是 Other 选项行
+        }
+        if let Some((_, text)) = parse_kimi_bracket_row(raw) {
+            if text.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL) {
+                return true; // 编号 Other 行
+            }
+        }
+        let lower = t.to_lowercase();
+        ["[ ]", "[?]", "[✓]", "[√]"].iter().any(|mark| {
+            lower
+                .find(mark)
+                .and_then(|i| t.get(i + mark.len()..))
+                .is_some_and(|rest| rest.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL))
+        })
+    };
+    // 当前 Other 行（页脚之上最近一条真实编号/复选框 Other 行）
+    let other_idx = (0..footer_idx)
+        .rev()
+        .find(|&i| is_real_other_row(&screen[i]))?;
     if other_idx >= footer_idx {
         return None;
     }
@@ -7776,9 +7802,7 @@ fn batch_review_key(tool: &str, screen: &[String]) -> Option<String> {
             let items = review_confirm_items(screen);
             (items.len() == 1).then(|| items[0].0.to_string())
         }
-        "opencode"
-            if opencode_confirm_present(screen) && !opencode_question_page_active(screen) =>
-        {
+        "opencode" if opencode_active_confirm_ok(screen) => {
             // 【第九轮 I2】用同一活动页模型排除普通单选题屏（它也含 `enter submit`）。
             Some("enter".into())
         }
@@ -8101,6 +8125,58 @@ fn opencode_question_page_active(screen: &[String]) -> bool {
     // 用任一载荷无关的探针：只要锚后存在「编号块 + 自由行 + 真实页脚」结构即算题页。
     // 这里复用面板扫描的几何判据（不依赖具体 question 标签）。
     opencode_panel_geometry_ok(screen, offset)
+}
+
+/// 【第十一轮 C3】OpenCode **正向识别唯一活动 Confirm**：同一有边界块内必须同时含
+/// ① Review 标题/副题行 ② 至少一条 `label: answer` 摘要行 ③ 含 `enter submit` 的
+/// 提交键 footer；且该块**不含**活动题页（编号块+自由行）。题页解析失败（无法判定
+/// 是题页）时也**不得**当成 Confirm——要求正向三要素齐全。
+/// 历史完整题块在上、真实 Confirm 在下时，只有 Confirm 块自身满足三要素。
+pub(crate) fn opencode_active_confirm_ok(screen: &[String]) -> bool {
+    if opencode_question_page_active(screen) {
+        return false; // 活动题页在场 → 不是 Confirm
+    }
+    // footer：最近一条含 enter submit + esc 的行
+    let is_footer = |l: &str| {
+        let lower = l.to_lowercase();
+        lower.contains(OPENCODE_CONFIRM_FOOTER) && lower.contains("esc")
+    };
+    let Some(footer_idx) = screen.iter().rposition(|l| is_footer(l)) else {
+        return false;
+    };
+    // 有边界块：自 footer 向上，收集到「状态边界/更浅非编号行」为止的区间
+    let mut start = footer_idx;
+    for idx in (0..footer_idx).rev() {
+        let t = screen[idx].trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('▣')
+            || t.starts_with('●')
+            || t.starts_with('⏺')
+            || t.starts_with('✻')
+            || t.starts_with('⠋')
+            || t.starts_with('⠼')
+        {
+            break;
+        }
+        start = idx;
+    }
+    let block = &screen[start..=footer_idx];
+    let has_review_title = block.iter().any(|l| {
+        let lower = l.to_lowercase();
+        lower.contains("review") || lower.contains("confirm")
+    });
+    // 摘要行：`label: answer`（排除 footer 自身与标题）
+    let has_summary = block.iter().any(|l| {
+        let t = l.trim();
+        !t.is_empty()
+            && t.split_once(':').is_some_and(|(label, answer)| {
+                !label.trim().is_empty() && !answer.trim().is_empty()
+            })
+            && !t.to_lowercase().contains(OPENCODE_CONFIRM_FOOTER)
+    });
+    has_review_title && has_summary
 }
 
 /// 面板几何判据（不依赖载荷）：自 footer 向上收严格递减 1..=n 的编号块，
@@ -8666,13 +8742,22 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         delivery_status: None,
         screen: None,
     };
+    // 【第十一轮 C1】进入执行器时的真实写计数快照：任何停止点若计数已增 → 有过真实写。
+    let writes_at_entry = BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     macro_rules! stop {
         ($status:expr, $index:expr, $reason:expr) => {{
             result.status = $status;
             result.stopped_at_index = $index;
             result.reason_code = Some($reason.to_string());
-            // 【第十轮 I2】若尚未由 send! 标记投递事实：参数/读屏阶段停止 = 确定未写。
-            if result.delivery_status.is_none() {
+            // 【第十轮 I2 / 第十一轮 C1】判定依据：本次执行是否有过**真实写**。
+            // 有（计数增）→ PossiblyDelivered（绝不降级）；无 → DefinitelyUnsent。
+            let wrote_now =
+                BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed) > writes_at_entry;
+            if wrote_now {
+                if result.delivery_status != Some(BatchDeliveryStatus::Verified) {
+                    result.delivery_status = Some(BatchDeliveryStatus::PossiblyDelivered);
+                }
+            } else if result.delivery_status.is_none() {
                 result.delivery_status = Some(BatchDeliveryStatus::DefinitelyUnsent);
             }
             return result;
@@ -8883,10 +8968,18 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     stop!(BatchSubmitStatus::Stopped, Some($idx), preflight.as_str());
                 }
                 // 【第十轮 I2】结构化投递阶段：与停止原因解耦地标记写入事实。
+                // 【第十一轮 C1】已累计 PossiblyDelivered（此前有真实写）时，任何错误
+                // 都不得降级；只有此前从未写过才可记 DefinitelyUnsent。
+                let already_written =
+                    result.delivery_status == Some(BatchDeliveryStatus::PossiblyDelivered);
                 result.delivery_status = match reason {
                     "possibly_delivered" => Some(BatchDeliveryStatus::PossiblyDelivered),
                     "definitely_unsent" | "deadline_exceeded" | "draft_unsupported"
-                    | "clear_pending" | "send_failed" => Some(BatchDeliveryStatus::DefinitelyUnsent),
+                    | "clear_pending" | "send_failed"
+                        if !already_written =>
+                    {
+                        Some(BatchDeliveryStatus::DefinitelyUnsent)
+                    }
                     _ => result.delivery_status,
                 };
                 // 【第九轮 I1】possibly_delivered / anchor_mismatch：写入事实未知，
@@ -8899,6 +8992,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         .and_then(|s| batch_snapshot_value(tool, &s, questions))
                 };
                 stop!(BatchSubmitStatus::Stopped, Some($idx), reason);
+            } else {
+                // 【第十一轮 C1/C2】每次**真实写成功**立即累计「已写」事实。此后任何
+                // verify_timeout / 不确定错误都不得把它降级为 DefinitelyUnsent
+                // （只有最终 Submitted 才升级为 Verified）。同时递增进程级写计数，
+                // 供外层 HTTP 超时分支判定 possibly_delivered。
+                BATCH_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                result.delivery_status = Some(BatchDeliveryStatus::PossiblyDelivered);
             }
         }};
     }
@@ -12604,6 +12704,149 @@ mod tests {
                 || err == "editor_row_drift"
                 || err == "editor_not_empty",
             "必须是拒绝原因（实际 {err}）"
+        );
+    }
+
+    /// 【第十一轮 C1】已真实写过后 verify_timeout 等停止**不得**降级 DefinitelyUnsent：
+    /// 空格写入成功但目标始终未翻转 → 写后核验耗尽（toggle_unverified）→
+    /// delivery_status 必须仍是 PossiblyDelivered（有过真实写）。
+    #[test]
+    fn delivery_status_not_downgraded_after_real_write() {
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let unchecked = claude_multi_frame(0, false, false);
+        // 空格写入成功，但之后**始终未翻转**（一直 unchecked）→ 核验耗尽
+        let frames = vec![
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+            Some(unchecked.clone()),
+        ];
+        let (res, keys, _gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert!(
+            keys.iter().any(|k| k == "space"),
+            "必须确有空格写动作（否则用例不成立）: {keys:?}"
+        );
+        assert_eq!(
+            res.delivery_status,
+            Some(BatchDeliveryStatus::PossiblyDelivered),
+            "已真实写后不得降级为 DefinitelyUnsent（reason={:?}）",
+            res.reason_code
+        );
+    }
+
+    /// 【第十一轮 C1/C2】进程级写计数：一次成功写后计数递增（外层超时分支据此判
+    /// possibly_delivered）。
+    #[test]
+    fn batch_write_count_increments_on_real_write() {
+        let before = batch_write_count();
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let multi = claude_multi_frame(0, false, false);
+        let multi_checked = claude_multi_frame(0, true, false);
+        let q1 = claude_single_frame();
+        let frames = vec![
+            Some(multi.clone()),
+            Some(multi.clone()),
+            Some(multi_checked.clone()),
+            Some(multi_checked.clone()),
+            Some(multi_checked.clone()),
+            Some(q1.clone()),
+            Some(q1.clone()),
+            Some(q1.clone()),
+            Some(q1.clone()),
+        ];
+        let (_res, keys, _g) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", answers),
+            frames,
+            &parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap(),
+        );
+        assert!(!keys.is_empty());
+        assert!(
+            batch_write_count() > before,
+            "真实写后进程级计数必须递增（{} -> {}）",
+            before,
+            batch_write_count()
+        );
+    }
+
+    /// 【第十一轮 C3】正向识别唯一活动 Confirm：历史完整题块在上 + Review 标题/摘要/
+    /// 提交键同块在下 → 识别为 Confirm；无 Review 标题/摘要的裸 `enter submit` 题页
+    /// 不得当 Confirm。
+    #[test]
+    fn opencode_confirm_requires_review_title_summary_in_bounded_block() {
+        let confirm = lines(&[
+            "  ▣ Build · running",
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        assert!(
+            opencode_active_confirm_ok(&confirm),
+            "标题+摘要+提交键同块 → 必须识别为 Confirm"
+        );
+        // 普通单选页：footer 也是 enter submit，但**无 Review 标题/摘要** → 不是 Confirm
+        let single_page = lines(&[
+            "  Which one?",
+            "  1. alpha",
+            "  2. bravo",
+            "  3. Type your own answer",
+            "  ↑ select  enter submit  esc dismiss",
+        ]);
+        assert!(
+            !opencode_active_confirm_ok(&single_page),
+            "普通单选页不得当成 Confirm"
+        );
+        // 只有 footer 无标题/摘要
+        let bare = lines(&["  something", "  ⇆ tab  enter submit  esc dismiss"]);
+        assert!(
+            !opencode_active_confirm_ok(&bare),
+            "裸 enter submit 不得当 Confirm"
+        );
+    }
+
+    /// 【第十一轮 C4】Kimi：框体文本行 `│ Other: x │` 不得作为 Other 边界；真实编号
+    /// Other 行才是边界。区域内有游离残缺框体 → 零写。
+    #[test]
+    fn kimi_other_row_must_be_real_option_not_box_text() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        // 真实编号 Other 行 + 完整空框 + 框体外游离非空 → 零写
+        let screen = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │",
+            "   ╰──────────────────────────────╯",
+            "   │ Other: leftover │", // 框体文本行，不得当 Other 边界
+            "   type answer ↵ save  esc cancel",
+        ]);
+        let mut gate = BatchGate::default();
+        assert!(gate.bind_text("kimi", &screen, &q, 0, "\0text:hi"));
+        let bound = gate.bound_for_key("\0text:hi").cloned().unwrap();
+        assert_eq!(
+            gate.verify(&bound, &screen, "kimi", &q, &[]),
+            Err("editor_box_unreadable".to_string()),
+            "游离框体内容必须零写"
         );
     }
 
