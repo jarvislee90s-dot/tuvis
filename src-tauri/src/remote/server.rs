@@ -14134,8 +14134,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(2),
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
-            temp.path(),
-        );
+            temp.path(), "mark");
         assert_eq!(result.reason_code.as_deref(), Some("clear_pending"));
         assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
         assert!(crate::monitor::hooks::has_pending_clear_for(
@@ -14170,6 +14169,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14212,6 +14212,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14293,6 +14294,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14341,6 +14343,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14386,6 +14389,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14443,6 +14447,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         let keys: Vec<_> = fake
             .recorded_keys()
@@ -14495,6 +14500,7 @@ mod tests {
                     &std::sync::atomic::AtomicUsize::new(0),
                 ),
                 tempfile::tempdir().unwrap().path(),
+                "mark",
             );
             assert_eq!(
                 result.status,

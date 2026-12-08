@@ -83,7 +83,7 @@ fn restart_with_only_old_db_row_has_no_generation_proof_until_fresh_commit() {
     drop(guard);
 
     // 新鲜 Mark 事件成功提交 → 证明解锁
-    let outcome = apply_question_event_batch(&conn, temp.path(), &[mark_input(sid, 1_100)], &[]);
+    let outcome = apply_question_event_batch(&conn, temp.path(), &[mark_input(sid, 1_100)], &[], None);
     assert!(outcome.ok);
     assert!(outcome
         .applied_marks
@@ -135,7 +135,7 @@ fn clear_observation_registers_block_before_transaction_and_survives_write_failu
     );
 
     // 事务成功后按真实提交水位解除 block
-    let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs);
+    let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs, None);
     assert!(outcome.ok);
     for (s, w) in &outcome.committed_watermarks {
         converge_committed_clears(s, *w);
@@ -175,7 +175,7 @@ fn immutable_pending_event_survives_first_spool_write_failure_and_is_released_by
 
     // 下一轮重建 spool 并提交成功
     retry_pending_spool_writes(temp.path());
-    let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs);
+    let outcome = apply_question_event_batch(&conn, temp.path(), &[], &inputs, None);
     assert!(outcome.ok);
     for (s, w) in &outcome.committed_watermarks {
         converge_committed_clears(s, *w);
@@ -205,8 +205,7 @@ fn same_second_conflict_is_released_only_after_commit_and_read_failure_keeps_blo
             payload: Some("{}"),
             pending_clear: true,
         }],
-        &[],
-    );
+        &[], None);
     assert!(phase1.ok);
     assert!(has_pending_clear_for(temp.path(), sid));
     assert!(unorderable_ts_result(temp.path(), sid).unwrap().is_some());
@@ -228,8 +227,7 @@ fn same_second_conflict_is_released_only_after_commit_and_read_failure_keeps_blo
             payload: Some("{}"),
             pending_clear: true,
         }],
-        &[],
-    );
+        &[], None);
     assert!(!phase2.ok, "事务必须失败");
     assert!(
         unorderable_ts_result(temp.path(), sid).unwrap().is_some(),
@@ -249,8 +247,7 @@ fn same_second_conflict_is_released_only_after_commit_and_read_failure_keeps_blo
             payload: Some("{}"),
             pending_clear: true,
         }],
-        &[],
-    );
+        &[], None);
     assert!(phase3.ok);
     assert!(
         unorderable_ts_result(temp.path(), sid).unwrap().is_none(),
@@ -279,8 +276,7 @@ fn unorderable_marker_read_failure_is_not_treated_as_absent() {
             payload: Some("{}"),
             pending_clear: true,
         }],
-        &[],
-    );
+        &[], None);
     assert!(has_pending_clear_for(temp.path(), sid));
 
     // 让标记读取失败：把文件换成目录（read_to_string → IsADirectory）
@@ -307,8 +303,7 @@ fn unorderable_marker_read_failure_is_not_treated_as_absent() {
             payload: Some("{}"),
             pending_clear: true,
         }],
-        &[],
-    );
+        &[], None);
     assert!(outcome.ok); // 事务本身可提交，但 Mark 被保守抑制
     assert!(!outcome
         .applied_marks
@@ -383,8 +378,7 @@ fn valid_pre_restart_anchor_has_no_bound_proof_after_restart() {
     let clear = hook_event_with_sid("Stop", sid, 1_500);
     let outcome = apply_question_event_batch(
         &conn, _temp.path(), &[fresh_mark(sid, 2_000, payload)],
-        &[QuestionClearInput { event: clear }],
-    );
+        &[QuestionClearInput { event: clear }], None);
     assert!(outcome.ok);
     assert_eq!(outcome.new_generation_marks.len(), 1);
     // 生产扫描顺序：先按提交水位解除 Clear block（Released），再写绑定证明。
@@ -418,7 +412,7 @@ fn old_hook_replay_is_idempotent_and_never_becomes_new_generation_proof() {
     reset_pending_clear_blocks_for_test();
 
     // 同 ts 旧事件重放（30s TTL 内主文件仍在）
-    let replay = apply_question_event_batch(&conn, temp.path(), &[fresh_mark(sid, 1_000, payload)], &[]);
+    let replay = apply_question_event_batch(&conn, temp.path(), &[fresh_mark(sid, 1_000, payload)], &[], None);
     assert!(replay.ok);
     assert!(replay.new_generation_marks.is_empty(), "幂等重放不得产生新代际");
     assert!(!crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", &old_instance));
@@ -483,9 +477,8 @@ fn db_guard_and_final_key_session_lock_are_deadlock_free() {
     drop(guard);
     // 超时零发键：写锁被持有时 clear_gate_read 必须在 200ms 内返回 None
     let writer = {
-        let sid = sid.to_string();
         std::thread::spawn(move || {
-            let _g = crate::monitor::hooks::mark_pending_clear_block_held(&sid);
+            let _g = crate::monitor::hooks::hold_gate_for_test(gate_lock);
             std::thread::sleep(std::time::Duration::from_secs(1));
         })
     };
@@ -508,16 +501,14 @@ fn two_consecutive_same_second_conflicts_keep_evidence_version_bound() {
     // 第 1 轮：C10/M10 冲突
     write_spool(temp.path(), sid, "Stop", now);
     let r1 = apply_question_event_batch(
-        &conn, temp.path(), &[fresh_mark(sid, now, "{}")], &[],
-    );
+        &conn, temp.path(), &[fresh_mark(sid, now, "{}")], &[], None);
     assert!(r1.ok);
     assert_eq!(unorderable_ts_result(temp.path(), sid).unwrap(), Some(now));
 
     // 第 2 轮：C20/M20 —— 新冲突覆盖版本，旧 spool 不得被删
     write_spool(temp.path(), sid, "Stop", now + 10);
     let r2 = apply_question_event_batch(
-        &conn, temp.path(), &[fresh_mark(sid, now + 10, "{}")], &[],
-    );
+        &conn, temp.path(), &[fresh_mark(sid, now + 10, "{}")], &[], None);
     assert!(r2.ok);
     assert_eq!(unorderable_ts_result(temp.path(), sid).unwrap(), Some(now + 10),
         "新冲突标记必须留存（旧候选不得误删）");
@@ -540,7 +531,7 @@ fn spool_only_commit_releases_gate_without_native_replay() {
     write_spool(temp.path(), sid, "Stop", now);
 
     // 仅传 spool，不传 native inputs
-    let batch = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+    let batch = apply_question_event_batch(&conn, temp.path(), &[], &[], None);
     assert!(batch.ok);
     assert!(batch.committed_watermarks.get(sid).is_some_and(|&w| w >= now));
     for (s, w) in &batch.committed_watermarks {
@@ -578,4 +569,135 @@ fn all_uncleared_clear_events_are_kept_until_their_own_watermark_commits() {
     converge_committed_clears(sid, now + 10);
     assert!(crate::monitor::hooks::pending_clear_events(sid).is_empty());
     assert!(!crate::monitor::hooks::has_pending_clear_block(sid));
+}
+
+// ==================== T9 round 6 承重缺口回归 ====================
+
+/// **Kimi 原始 wire 终止**：真实形态的 tool.call + 后续 turn.end / interaction.resolved
+/// 不得产出原生待答实例（展示层无 tool-result 也会命中）。
+#[test]
+fn kimi_raw_wire_terminal_events_yield_no_native_evidence() {
+    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
+    let call = serde_json::json!({
+        "type": "tool.call", "toolCallId": "call_1", "toolName": "AskUserQuestion",
+        "toolInput": payload, "time": 1,
+    })
+    .to_string();
+    // ① 仅 tool.call → 正向命中
+    assert_eq!(
+        crate::remote::content::kimi_native_pending_from_lines(&[call.clone()]),
+        Some("kimi:call_1".into())
+    );
+    // ② 后续取消/终止事件（展示投影会跳过）→ 只读
+    let lines = vec![
+        call.clone(),
+        r#"{"type":"interaction.resolved","id":"q1","response":{"decision":"cancelled"},"time":2}"#.into(),
+    ];
+    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines), None);
+    let lines2 = vec![call, r#"{"type":"turn.ended","reason":"aborted","time":3}"#.into()];
+    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines2), None);
+}
+
+/// **OpenCode part 正向状态**：只有明确的 pending part 才算原生待答；completed/error
+/// 与未知形态一律 None。
+#[test]
+fn opencode_part_status_must_be_positively_pending() {
+    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
+    let pending = serde_json::json!({
+        "id": "prt_1", "state": {"status": "pending", "input": payload},
+    })
+    .to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), pending.clone())]),
+        Some("prt_1".into())
+    );
+    let completed = serde_json::json!({
+        "id": "prt_1", "state": {"status": "completed", "input": payload},
+    })
+    .to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), completed)]),
+        None
+    );
+    let unknown = r#"{"id":"prt_2","state":{"input":{}}}"#.into();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[("part".into(), unknown)]),
+        None
+    );
+}
+
+/// **force-new 同秒重放**：force_new_instance=true 但事件 ts 与既有行相同 → DAO 内层
+/// 幂等空操作，外层不得把旧实例冒充新代际证明。
+#[test]
+fn force_new_same_ts_replay_is_not_a_fresh_generation() {
+    let _temp = fresh_env();
+    let sid = "t9-r6-force-same-ts";
+    let conn = mem_db();
+    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
+    crate::database::dao::question_wait::mark_with_ts(
+        &conn, "claude", sid, 1_000, "等待回答", Some(payload), false,
+    );
+    let old = crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid)
+        .unwrap().0;
+    let tx = conn.unchecked_transaction().unwrap();
+    let result = crate::database::dao::question_wait::apply_mark_in_transaction(
+        &tx, "claude", sid, 1_000, "等待回答", Some(payload), true,
+    ).unwrap();
+    assert!(!result.applied && result.fresh_instance.is_none(),
+        "同 ts force-new 不得成为新代际");
+    drop(tx);
+    assert_eq!(
+        crate::database::dao::question_wait::instance_payload_of(&conn, "claude", sid).unwrap().0,
+        old
+    );
+}
+
+/// **首次合法 Mark**：无前置 Clear 的新实例必须产生绑定证明（Claude 不再永远无法证明）。
+#[test]
+fn first_legal_mark_produces_bound_generation() {
+    let temp = fresh_env();
+    let sid = "t9-r6-first-mark";
+    let conn = mem_db();
+    let payload = r#"{"questions":[{"header":"H","question":"Q?","options":[{"label":"A"}]}]}"#;
+    let outcome = apply_question_event_batch(
+        &conn, temp.path(), &[fresh_mark(sid, 1_000, payload)], &[], None,
+    );
+    assert!(outcome.ok);
+    assert_eq!(outcome.new_generation_marks.len(), 1, "首次 Mark 必须建新代");
+    let instance = &outcome.new_generation_marks[0].2;
+    // 未阻写（Unproven）接受证明
+    assert!(crate::monitor::hooks::record_generation_proof_bound(
+        crate::monitor::hooks::GenerationProof {
+            tool: "claude".into(), session_id: sid.into(),
+            source: "mark".into(), instance_id: instance.clone(),
+        },
+    ));
+    assert!(crate::monitor::hooks::generation_proof_matches("claude", sid, "mark", instance));
+}
+
+/// **冲突标记写失败**：事务内不能取会话锁；写失败经 block_on_release 在 DB 外登记阻断，
+/// 同时旧标记/spool 必须留存。
+#[test]
+fn conflict_marker_write_failure_blocks_outside_db_guard_and_keeps_evidence() {
+    let temp = fresh_env();
+    let sid = "t9-r6-conflict-write-fail";
+    let conn = mem_db();
+    let now = chrono::Utc::now().timestamp();
+    // 把冲突标记路径占成目录 → std::fs::write 失败
+    let marker = temp.path().join(format!("{sid}.clear-unordered.json"));
+    std::fs::create_dir(&marker).unwrap();
+    write_spool(temp.path(), sid, "Stop", now);
+    let outcome = apply_question_event_batch(
+        &conn, temp.path(), &[fresh_mark(sid, now, "{}")], &[], None,
+    );
+    assert!(outcome.ok);
+    assert!(outcome.block_on_release.iter().any(|s| s == sid),
+        "写失败必须进入 DB 外阻断列表");
+    // 事务函数本身不取会话锁（此处表现为未死锁且正常返回）
+    for s in &outcome.block_on_release {
+        crate::monitor::hooks::mark_pending_clear_block(s);
+    }
+    assert!(crate::monitor::hooks::has_pending_clear_block(sid));
+    assert!(crate::monitor::hooks::read_clear_spool_groups(temp.path())
+        .iter().any(|g| g.session_id == sid), "spool 留存");
 }

@@ -1115,7 +1115,10 @@ pub struct GenerationProof {
 
 #[derive(Debug, Clone)]
 pub(crate) enum SessionGate {
-    Blocked,
+    /// 已观察到未提交 Clear / 冲突 / 写盘失败：阻写，且拒绝任何证明写入。
+    ClearBlocked,
+    /// 无待确认 Clear，但本进程尚未建立新代际证明（重启后的默认态）。
+    Unproven,
     /// Clear 已提交确认、等待新代际证明（未阻写，但不可签发可写锚）。
     Released,
     Proven(GenerationProof),
@@ -1129,7 +1132,7 @@ fn session_gate(session_id: &str) -> &'static std::sync::RwLock<SessionGate> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *map.entry(session_id.to_string())
-        .or_insert_with(|| Box::leak(Box::new(std::sync::RwLock::new(SessionGate::Blocked))))
+        .or_insert_with(|| Box::leak(Box::new(std::sync::RwLock::new(SessionGate::Unproven))))
     // 未知 = 不证明
 }
 
@@ -1148,8 +1151,8 @@ fn gate_read_timed<'a>(
                 }
                 std::thread::yield_now();
             }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                return Some(e.into_inner()); // 毒化数据可读，但判据保守（State 仍可能 Blocked）
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return None; // 毒化 = 状态未知 → 保守拒绝（零发键）
             }
         }
     }
@@ -1169,7 +1172,7 @@ fn gate_write_timed<'a>(
                 }
                 std::thread::yield_now();
             }
-            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()), // 毒化 → 拒绝写入
         }
     }
 }
@@ -1186,11 +1189,11 @@ pub fn mark_pending_clear_block(session_id: &str) {
     let gate = session_gate(session_id);
     let poisoned = match gate.write() {
         Ok(mut guard) => {
-            *guard = SessionGate::Blocked;
+            *guard = SessionGate::ClearBlocked;
             false
         }
         Err(poison) => {
-            *poison.into_inner() = SessionGate::Blocked;
+            *poison.into_inner() = SessionGate::ClearBlocked;
             true
         }
     };
@@ -1212,8 +1215,8 @@ pub fn record_generation_proof_bound(proof: GenerationProof) -> bool {
     let gate = session_gate(&proof.session_id);
     match gate_write_timed(gate) {
         Ok(mut guard) => {
-            if matches!(*guard, SessionGate::Blocked) {
-                return false;
+            if matches!(*guard, SessionGate::ClearBlocked) {
+                return false; // 有未确认 Clear → 读路径不能覆盖阻断
             }
             *guard = SessionGate::Proven(proof);
             true
@@ -1228,7 +1231,7 @@ pub fn record_generation_proof(session_id: &str) {
     let gate = session_gate(session_id);
     if let Ok(mut guard) = gate_write_timed(gate) {
         if matches!(*guard, SessionGate::Released) {
-            *guard = SessionGate::Blocked;
+            *guard = SessionGate::Unproven;
         }
     }
 }
@@ -1239,9 +1242,9 @@ pub fn clear_pending_clear_block(session_id: &str) {
     let gate = session_gate(session_id);
     match gate_write_timed(gate) {
         Ok(mut guard) => {
-            // 调用方已用真实提交水位证明所有待确认事件被覆盖：解除 Blocked，回到
-            // Released（未阻写但不可签发可写锚，等待新的绑定证明）。
-            *guard = SessionGate::Released;
+            // 调用方已用真实提交水位证明所有待确认事件被覆盖：回到 Unproven
+            // （未阻写但不可签发可写锚，等待新的绑定证明）。
+            *guard = SessionGate::Unproven;
         }
         Err(_) => mark_pending_clear_block(session_id), // 超时保守阻写
     }
@@ -1249,7 +1252,7 @@ pub fn clear_pending_clear_block(session_id: &str) {
 
 pub fn has_pending_clear_block(session_id: &str) -> bool {
     gate_read_timed(session_gate(session_id))
-        .map(|gate| matches!(*gate, SessionGate::Blocked))
+        .map(|gate| matches!(*gate, SessionGate::ClearBlocked))
         .unwrap_or(true) // 超时/毒化 = 未知 → 保守阻写
 }
 
@@ -1287,12 +1290,16 @@ impl ClearGateReadGuard {
     pub fn writable(&self) -> bool {
         matches!(*self.0, SessionGate::Proven(_))
     }
-    /// 证明实例（供发键前与现算实例比对）。
-    pub fn instance(&self) -> Option<&str> {
+    /// 完整证明四元组（tool/session/source/instance），供最终发送前逐项复核。
+    pub fn proof(&self) -> Option<&GenerationProof> {
         match &*self.0 {
-            SessionGate::Proven(p) => Some(p.instance_id.as_str()),
+            SessionGate::Proven(p) => Some(p),
             _ => None,
         }
+    }
+    /// 证明实例（兼容旧调用）。
+    pub fn instance(&self) -> Option<&str> {
+        self.proof().map(|p| p.instance_id.as_str())
     }
 }
 
@@ -1305,6 +1312,16 @@ pub fn clear_gate_read(session_id: &str) -> Option<ClearGateReadGuard> {
 #[cfg(test)]
 pub(crate) fn gate_lock_for_test(session_id: &str) -> &'static std::sync::RwLock<SessionGate> {
     session_gate(session_id)
+}
+
+/// 测试夹具：持有给定闸门锁直到 Drop。
+#[cfg(test)]
+pub(crate) fn hold_gate_for_test(
+    lock: &'static std::sync::RwLock<SessionGate>,
+) -> std::sync::RwLockWriteGuard<'static, SessionGate> {
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    *guard = SessionGate::ClearBlocked;
+    guard
 }
 
 /// 测试夹具：对给定闸门锁做限时读守卫。
@@ -1320,7 +1337,7 @@ pub(crate) fn gate_read_for_test(
 pub(crate) fn mark_pending_clear_block_held(session_id: &str) -> std::sync::RwLockWriteGuard<'static, SessionGate> {
     let lock = session_gate(session_id);
     let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    *guard = SessionGate::Blocked;
+    *guard = SessionGate::ClearBlocked;
     guard
 }
 

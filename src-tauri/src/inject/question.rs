@@ -6588,6 +6588,7 @@ pub(crate) fn execute_batch_submit(
     questions: &[Question],
     execution: (&str, std::time::Instant, &std::sync::atomic::AtomicUsize),
     events_dir: &std::path::Path,
+    source: &str,
 ) -> BatchSubmitResponse {
     let (instance_id, deadline, progress) = execution;
     if std::time::Instant::now() >= deadline {
@@ -6632,7 +6633,12 @@ pub(crate) fn execute_batch_submit(
             let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
                 .ok_or_else(|| "clear_gate_unavailable".to_string())?;
             if !gate_guard.writable()
-                || gate_guard.instance() != Some(instance_id)
+                || !gate_guard.proof().is_some_and(|p| {
+                    p.tool == tool
+                        && p.session_id == request.session_id.trim()
+                        && p.source == source
+                        && p.instance_id == instance_id
+                })
                 || crate::monitor::hooks::has_pending_clear_for(
                     events_dir,
                     request.session_id.trim(),

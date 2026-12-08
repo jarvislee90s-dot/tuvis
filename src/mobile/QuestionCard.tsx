@@ -396,6 +396,8 @@ function BatchQuestionCard({
     screen_probe_unavailable: i18n.t("mobile.question.batchNoScreen"),
     fresh_scan_unavailable: i18n.t("mobile.question.batchFreshScanUnavailable"),
     clear_pending: i18n.t("mobile.question.batchClearPending"),
+    generation_unproven: i18n.t("mobile.question.batchGenerationUnproven"),
+    clear_gate_unavailable: i18n.t("mobile.question.batchClearGateUnavailable"),
     verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
     toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
     kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),

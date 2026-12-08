@@ -104,15 +104,35 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
             Some(Q_SINGLE_PAYLOAD),
         )
     });
+    // 先用本进程证明拿一次 GET，**取得重启前真实有效锚**，再重置闸门模拟重启。
+    let real_anchor = {
+        let inst = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &inst);
+        let app0 = router(state.clone());
+        let r = app0
+            .oneshot(req(
+                "GET",
+                "/m/api/v1/session-question?session_id=t9-r4-post-restart",
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+        info["questionnaireAnchor"].as_str().unwrap().to_string()
+    };
     crate::monitor::hooks::reset_pending_clear_blocks_for_test();
 
     // 直接调 _in 缝（events_dir 为 tempdir，零真实路径）
     let temp = tempfile::tempdir().unwrap();
-    // 锚可从证明后的一次 GET 推出（此测试只验未证明时 POST 拒绝，锚用任意值）。
     let request = crate::inject::question::BatchSubmitRequest {
         session_id: sid.to_string(),
-        question_id: "any-anchor".to_string(),
-        questionnaire_anchor: "any-anchor".to_string(),
+        question_id: real_anchor.clone(),
+        questionnaire_anchor: real_anchor,
         answers: vec![crate::inject::question::BatchAnswer {
             question_index: 0,
             selected_index: Some(0),

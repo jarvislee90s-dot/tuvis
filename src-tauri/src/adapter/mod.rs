@@ -2658,10 +2658,20 @@ pub(crate) fn get_all_sessions_inner() -> SessionsResponse {
         let conn = crate::database::connection::DB
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        apply_question_event_batch(&conn, &events_dir, &mark_inputs, &native_clear_inputs)
+        apply_question_event_batch(
+            &conn,
+            &events_dir,
+            &mark_inputs,
+            &native_clear_inputs,
+            Some(&spool_groups),
+        )
     };
     // DB 守卫在上面的块末尾已释放；下面所有闸门写入均在 DB 锁之外，唯一锁序
     // `会话写锁 → (短暂 DB 读) → 会话写锁` 不成立——这里不持 DB 守卫等会话锁。
+    // 事务内标记写失败等需要在 DB 外登记阻断的会话，统一在此处理。
+    for sid in &batch.block_on_release {
+        crate::monitor::hooks::mark_pending_clear_block(sid);
+    }
     if !batch.ok {
         if let Err(error) = persist_native_clear_retry(&events_dir, &native_clear_inputs) {
             log::warn!("原生 Clear 证据写入失败，保持零发键: {error}");
@@ -2908,6 +2918,8 @@ struct QuestionEventBatchOutcome {
     /// **真正建立/轮换的新代际**（tool, sid, instance_id）。幂等重放不在此列——
     /// 它不能给旧 instance 换发可写资格（round 5 Critical 1）。
     new_generation_marks: Vec<(String, String, String)>,
+    /// 事务内发现必须在 DB 守卫外登记阻断的会话。
+    block_on_release: Vec<String>,
     /// false = 事务失败/无法定序；spool 必须保留，卡面按 clear_pending 停住。
     ok: bool,
 }
@@ -3025,10 +3037,20 @@ fn apply_question_event_batch(
     events_dir: &std::path::Path,
     marks: &[QuestionMarkInput<'_>],
     native_clears: &[QuestionClearInput],
+    spool_snapshot: Option<&[crate::monitor::hooks::ClearSpoolGroup]>,
 ) -> QuestionEventBatchOutcome {
     use crate::database::dao::question_wait;
 
-    let groups = crate::monitor::hooks::read_clear_spool_groups(events_dir);
+    // round 6：观察、阻写与事务使用**同一份 spool 快照**，杜绝两次读取之间
+    // 新 Clear 未登记阻写却被事务消费的窗口。
+    let owned_groups;
+    let groups: &[crate::monitor::hooks::ClearSpoolGroup] = match spool_snapshot {
+        Some(s) => s,
+        None => {
+            owned_groups = crate::monitor::hooks::read_clear_spool_groups(events_dir);
+            &owned_groups
+        }
+    };
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(error) => {
@@ -3047,6 +3069,8 @@ fn apply_question_event_batch(
     // round 4 Important 2：冲突标记「没读到」与「读失败」必须分开。读失败 → 未知 →
     // 保持阻写与证据留存，不能当没有冲突。
     let mut unknown_gate_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 需要在事务外登记阻断的会话（冲突标记写失败等）。
+    let mut block_on_release: std::collections::HashSet<String> = std::collections::HashSet::new();
     let sids_with_events: std::collections::HashSet<String> = marks
         .iter()
         .map(|m| m.sid.to_string())
@@ -3064,8 +3088,10 @@ fn apply_question_event_batch(
                         .iter()
                         .any(|g| g.session_id == *sid && g.latest.ts > conflict_ts);
                 if newer_evidence {
-                    // 记录候选：只有**该更晚事件成功提交**后才真正删除标记（下方 commit 后）。
-                    conflict_release_candidates.push((sid.clone(), conflict_ts));
+                    // round 6：只看到更晚输入**不**足以解除。候选必须来自实际落库且
+                    // 可定序的事件（下方 Mark 成功应用时登记）；这里仅标记待观察。
+                    conflict_ts_by_sid.insert(sid.clone(), conflict_ts);
+                    unorderable_sids.insert(sid.clone());
                 } else {
                     conflict_ts_by_sid.insert(sid.clone(), conflict_ts);
                     unorderable_sids.insert(sid.clone());
@@ -3076,6 +3102,8 @@ fn apply_question_event_batch(
                 // 标记状态未知：保守维持阻写，不得删除/消费该会话证据。
                 unknown_gate_sids.insert(sid.clone());
                 unorderable_sids.insert(sid.clone());
+                // 状态未知即无法证明安全：DB 守卫外必须登记阻断（不在事务内取会话锁）。
+                block_on_release.insert(sid.clone());
             }
         }
     }
@@ -3085,7 +3113,7 @@ fn apply_question_event_batch(
     //    原生 Clear 是「spool 未写/延迟读取」时的兜底证据，必须与 Mark 同事务，
     //    否则本轮读到的 Mark 会在 Clear 缺席时复活旧卡。
     let mut clears: Vec<(i64, &str)> = Vec::new();
-    for group in &groups {
+    for group in groups {
         clears.push((group.latest.ts, group.session_id.as_str()));
     }
     for clear in native_clears {
@@ -3123,8 +3151,13 @@ fn apply_question_event_batch(
         for i in mark_order {
             let mark = &marks[i];
             // 未知闸门 = 有冲突，Mark 一律抑制；未定序冲突持续阻写。
-            let persistent_conflict =
-                conflict_ts_by_sid.contains_key(mark.sid) || unknown_gate_sids.contains(mark.sid);
+            // 更晚可定序事件可以解除旧冲突：ts > conflict_ts 时不算「持久冲突抑制」。
+            let orderable_newer = conflict_ts_by_sid
+                .get(mark.sid)
+                .is_some_and(|&ts| mark.ts > ts);
+            let persistent_conflict = (conflict_ts_by_sid.contains_key(mark.sid)
+                && !orderable_newer)
+                || unknown_gate_sids.contains(mark.sid);
             let same_ts_clear = cleared
                 .get(mark.sid)
                 .is_some_and(|&clear_ts| clear_ts >= mark.ts);
@@ -3134,8 +3167,9 @@ fn apply_question_event_batch(
                 if same_ts_clear && !persistent_conflict {
                     // 新发现的冲突：写持久标记，下一轮没有新证据也继续阻写。
                     if !crate::monitor::hooks::mark_unorderable(events_dir, mark.sid, mark.ts) {
-                        // 标记写失败 = 无法证明安全 → 保持进程内 block，发键闸停住。
-                        crate::monitor::hooks::mark_pending_clear_block(mark.sid);
+                        // round 6：事务/DB 守卫内绝不取会话锁 —— 只记录待办，
+                        // 由调用方在 DB 守卫释放后统一登记阻断。
+                        block_on_release.insert(mark.sid.to_string());
                     }
                 }
                 log::debug!(
@@ -3157,6 +3191,19 @@ fn apply_question_event_batch(
             ) {
                 Ok(marked) => {
                     applied_flags[i] = marked.applied;
+                    // round 6：只有**实际可定序落库**的更晚 Mark 才生成冲突解除候选。
+                    if marked.applied {
+                        if let Some(&conflict_ts) = conflict_ts_by_sid.get(mark.sid) {
+                            if mark.ts > conflict_ts {
+                                conflict_release_candidates
+                                    .push((mark.sid.to_string(), conflict_ts));
+                            }
+                        }
+                        // 可定序的新事件落库：该会话不再不可定序，spool 可在提交后删。
+                        if !same_ts_clear && !unknown_gate_sids.contains(mark.sid) {
+                            unorderable_sids.remove(mark.sid);
+                        }
+                    }
                     // 幂等重放（fresh_instance=None）不得产生代际证明。
                     if let Some(instance) = marked.fresh_instance {
                         new_generations.push((
@@ -3185,11 +3232,15 @@ fn apply_question_event_batch(
                 applied_marks,
                 committed_watermarks: cleared.clone(),
                 new_generation_marks: new_generations.clone(),
+                block_on_release: block_on_release.iter().cloned().collect(),
                 ok: true,
             },
             Err(error) => {
                 log::warn!("问答事件批事务提交失败，保留 Clear spool: {error}");
-                QuestionEventBatchOutcome::default()
+                QuestionEventBatchOutcome {
+                    block_on_release: block_on_release.iter().cloned().collect(),
+                    ..Default::default()
+                }
             }
         }
     } else {
@@ -3197,12 +3248,34 @@ fn apply_question_event_batch(
         if let Err(error) = result {
             log::warn!("问答事件批写库失败，保留 Clear spool: {error}");
         }
-        QuestionEventBatchOutcome::default()
+        QuestionEventBatchOutcome {
+            block_on_release: block_on_release.iter().cloned().collect(),
+            ..Default::default()
+        }
     };
     if outcome.ok {
         // round 4 Important 2：**只有更晚可定序证据真实提交后**才解除冲突标记；
         // 本轮回滚 / 标记状态未知 → 候选不解除，下一轮继续阻写。
+        let conflict_release_applied: std::collections::HashSet<String> = conflict_release_candidates
+            .iter()
+            .filter(|(sid, _)| !unorderable_sids.contains(sid))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        // 同批写入新冲突失败且旧版本仍在时，否决所有解除（防止误删旧标记 + spool）。
+        let mut veto_release: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (sid, _) in &conflict_release_candidates {
+            if let Ok(Some(current)) = crate::monitor::hooks::unorderable_ts_result(events_dir, sid) {
+                let _ = current;
+                if unorderable_sids.contains(sid) && !conflict_release_applied.contains(sid) {
+                    veto_release.insert(sid.clone());
+                }
+            }
+        }
         for (sid, version_ts) in &conflict_release_candidates {
+            if veto_release.contains(sid) {
+                unorderable_sids.insert(sid.clone());
+                continue;
+            }
             if crate::monitor::hooks::clear_unorderable_if_version(events_dir, sid, *version_ts) {
                 unorderable_sids.remove(sid);
             } else {
@@ -3363,8 +3436,7 @@ mod tests {
                 payload,
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(first.ok);
         assert!(!first
             .applied_marks
@@ -3385,8 +3457,7 @@ mod tests {
                 payload,
                 pending_clear: false,
             }],
-            &[],
-        );
+            &[], None);
         assert!(second.ok);
         assert_eq!(
             question_wait::clear_watermark_ts_of(&conn, "t9-delayed").unwrap(),
@@ -3417,7 +3488,7 @@ mod tests {
         crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
 
         // 第一轮：无行可删，但 Clear 必须写入持久水位
-        let first = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        let first = apply_question_event_batch(&conn, temp.path(), &[], &[], None);
         assert!(first.ok);
         assert_eq!(
             question_wait::clear_watermark_ts_of(&conn, "t9-no-row").unwrap(),
@@ -3436,6 +3507,7 @@ mod tests {
                 pending_clear: false,
             }],
             &[],
+            None,
         );
         assert!(second.ok);
         assert!(!second
@@ -3471,6 +3543,7 @@ mod tests {
                 pending_clear: true,
             }],
             &[],
+            None,
         );
         assert!(!outcome.ok, "写库失败必须报降级");
         assert!(crate::monitor::hooks::has_pending_clear_for(
@@ -3513,8 +3586,7 @@ mod tests {
             &[],
             &[QuestionClearInput {
                 event: hook_event_with_sid("Stop", "t9-native", now),
-            }],
-        );
+            }], None);
         assert!(outcome.ok);
         assert!(!question_wait::has(&conn, "claude", "t9-native"));
         assert_eq!(
@@ -3533,8 +3605,7 @@ mod tests {
                 payload,
                 pending_clear: false,
             }],
-            &[],
-        );
+            &[], None);
         assert!(stale.ok);
         assert!(!stale
             .applied_marks
@@ -3549,8 +3620,7 @@ mod tests {
                 payload,
                 pending_clear: false,
             }],
-            &[],
-        );
+            &[], None);
         assert!(fresh
             .applied_marks
             .contains(&("claude".into(), "t9-native".into())));
@@ -3581,8 +3651,7 @@ mod tests {
             }],
             &[QuestionClearInput {
                 event: hook_event_with_sid("Stop", "t9-same-ts", now),
-            }],
-        );
+            }], None);
         assert!(outcome.ok);
         assert!(!outcome
             .applied_marks
@@ -3623,8 +3692,7 @@ mod tests {
                 payload,
                 pending_clear: false,
             }],
-            &[],
-        );
+            &[], None);
         assert!(round1.ok);
         let after_first = question_wait::instance_payload_of(&conn, "claude", sid).unwrap();
         assert_eq!(after_first.0, old, "第一轮没有 Clear 证据，实例尚未轮换");
@@ -3639,7 +3707,7 @@ mod tests {
         ))
         .unwrap();
         crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now).unwrap();
-        let round2 = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        let round2 = apply_question_event_batch(&conn, temp.path(), &[], &[], None);
         assert!(round2.ok);
         let after_second =
             question_wait::instance_payload_of(&conn, "claude", sid).expect("较新 Mark 必须存续");
@@ -3703,8 +3771,7 @@ mod tests {
                 payload: Some("{}"),
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(outcome.ok);
         assert!(!outcome
             .applied_marks
@@ -3855,8 +3922,7 @@ mod tests {
                 payload: Some("{}"),
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(phase1.ok);
         assert!(!phase1
             .applied_marks
@@ -3865,7 +3931,7 @@ mod tests {
         assert!(crate::monitor::hooks::unorderable_ts_of(temp.path(), sid).is_some());
 
         // 阶段 2：下一轮**没有任何 Mark**（会话离场/TTL 过期）→ spool 与冲突标记仍在
-        let phase2 = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        let phase2 = apply_question_event_batch(&conn, temp.path(), &[], &[], None);
         assert!(phase2.ok);
         assert!(has_pending_clear_for(temp.path(), sid));
         assert!(crate::monitor::hooks::unorderable_ts_of(temp.path(), sid).is_some());
@@ -3884,8 +3950,7 @@ mod tests {
                 payload: Some("{}"),
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(phase3.ok);
         assert!(phase3
             .applied_marks
@@ -3926,8 +3991,7 @@ mod tests {
                 payload: Some("{}"),
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(!outcome.ok, "水位不可读 ⇒ 事件序不可证 ⇒ 保守降级");
         assert!(crate::monitor::hooks::has_pending_clear_for(
             temp.path(),
@@ -4003,8 +4067,7 @@ mod tests {
                 payload,
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(newer.ok, "新卷 Mark 必须成功落库");
         let new_instance = question_wait::instance_payload_of(&conn, "claude", sid)
             .unwrap()
@@ -4018,7 +4081,7 @@ mod tests {
         crate::monitor::hook_listener::write_event_file(temp.path(), &clear, now - 50).unwrap();
 
         // ③ 消费迟到的旧 Clear：有界 DELETE (ts <= clear.ts) 不得删掉较新 Mark
-        let consumed = apply_question_event_batch(&conn, temp.path(), &[], &[]);
+        let consumed = apply_question_event_batch(&conn, temp.path(), &[], &[], None);
         assert!(consumed.ok, "旧 Clear 必须成功消费并推进水位");
         assert_eq!(
             question_wait::clear_watermark_ts_of(&conn, sid).unwrap(),
@@ -4053,8 +4116,7 @@ mod tests {
                 payload: fail_payload,
                 pending_clear: true,
             }],
-            &[],
-        );
+            &[], None);
         assert!(!failed.ok, "写库失败必须降级");
         assert!(crate::monitor::hooks::has_pending_clear_for(
             temp.path(),

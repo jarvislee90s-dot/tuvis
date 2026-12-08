@@ -132,34 +132,30 @@ pub fn apply_mark_in_transaction(
         return Ok(noop());
     }
     let existing = mark_ts_of(tx, tool_id, session_id)?;
-    // 同事件重放：既有行 ts 相同 → 幂等空操作，**不是**新代际证据。
-    if existing == Some(ts) && !force_new_instance {
-        return Ok(noop());
-    }
-    let new_instance = force_new_instance || existing.is_none();
-    let existing_instance = if new_instance {
-        None
-    } else {
-        tx.query_row(
+    let before_instance = tx
+        .query_row(
             "SELECT instance_id FROM question_wait_marks WHERE tool_id=?1 AND session_id=?2",
             params![tool_id, session_id],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
-        .flatten()
-    };
+        .flatten();
+    // 同事件重放（含 force_new 意图）：既有行 ts 相同 ⇒ DAO 内层是幂等空操作，
+    // 实例不会改变，**绝不**把意图当成实际换代。
+    if existing == Some(ts) {
+        return Ok(noop());
+    }
+    let new_instance = force_new_instance || existing.is_none();
+    // 真正执行写入后再读回**实际落库**的实例；不根据 force_new 意图推断。
     mark_with_ts_checked(tx, tool_id, session_id, ts, summary, payload, force_new_instance)?;
+    let after_instance = instance_payload_of(tx, tool_id, session_id)
+        .map(|(id, _)| id)
+        .unwrap_or_default();
     Ok(MarkApplied {
         applied: true,
-        fresh_instance: if new_instance {
-            Some(
-                instance_payload_of(tx, tool_id, session_id)
-                    .map(|(id, _)| id)
-                    .unwrap_or_default(),
-            )
+        fresh_instance: if new_instance && after_instance != before_instance.unwrap_or_default() {
+            Some(after_instance)
         } else {
-            // 同实例刷新（可能是旧 hook 事件重放）**不是**新代际证明。
-            let _ = existing_instance;
             None
         },
     })

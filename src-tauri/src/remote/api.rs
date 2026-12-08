@@ -6730,6 +6730,9 @@ struct QuestionScanHit {
     /// **原生待答实例身份**：Claude 标记的 `instance_id`；OpenCode/Kimi 的待决
     /// tool part 原生 id（`event_id`）。None = 没有可靠实例证据（批量只读）。
     instance: Option<String>,
+    /// 通道 B：本次严格原生读取是否正向核验出「当前待答实例且与之匹配」。
+    /// GET/POST 只有它为 true 才签发/接受可写锚；读失败/终态/unknown → false。
+    native_ok: bool,
 }
 
 /// 问答扫描结果（B4 终审：区分「问答不在场」与「强制新鲜扫描降级」——后者在
@@ -6812,6 +6815,7 @@ fn question_scan_sync(
                     questions: qs,
                     source: "mark",
                     instance: Some(instance),
+                    native_ok: true, // Claude 通道 A：由 adapter 事务提交的绑定证明把关
                 },
             );
         }
@@ -6860,26 +6864,15 @@ fn question_scan_sync(
     // 会话尾部事件的**原生身份**：Claude tool_use.id / OpenCode part id /
     // Kimi toolCallId（content 映射层附着）。缺失 = 无实例证据，不下发 anchor。
     let instance = page.messages[last].event_id.clone();
-    // round 5：通道 B 只有**原生严格读源**能证明当前待答实例；展示投影本身不算证据。
-    // 证明绑定 (tool, session, "native", instance)，且 bound 入口绝不覆盖 Blocked。
-    if let (Some(ref id), Some(native_id)) = (
-        &instance,
-        crate::remote::content::native_pending_question_evidence(
-            tool.as_str(),
-            session_id,
-            QUESTION_SCAN_TAIL_LIMIT,
-        ),
-    ) {
-        if *id == native_id {
-            // 无未证实 Clear / 冲突证据时，才把 Blocked 收敛为 Released 再写证明；
-            // 有任何 pending 证据时保持阻写（读路径不能覆盖 blocked）。
-            if !crate::monitor::hooks::has_pending_clear_for(
-                &crate::monitor::hook_listener::default_events_dir(),
-                session_id,
-            ) && !crate::monitor::hooks::has_pending_clear_events(session_id)
-            {
-                crate::monitor::hooks::clear_pending_clear_block(session_id);
-            }
+    // round 6：通道 B 仅在原始记录正向核验出当前待答实例时登记绑定证明；
+    // 读路径**绝不**解除 ClearBlocked（record_generation_proof_bound 拒绝覆盖阻断态）。
+    let native_id = crate::remote::content::native_pending_question_evidence(
+        tool.as_str(),
+        session_id,
+        QUESTION_SCAN_TAIL_LIMIT,
+    );
+    if let (Some(ref id), Some(ref verified)) = (&instance, &native_id) {
+        if id == verified {
             crate::monitor::hooks::record_generation_proof_bound(
                 crate::monitor::hooks::GenerationProof {
                     tool: tool.clone(),
@@ -6895,7 +6888,10 @@ fn question_scan_sync(
         QuestionScanHit {
             questions: qs,
             source: "scan",
-            instance,
+            instance: instance.clone(),
+            native_ok: instance.as_deref().is_some_and(|instance| {
+                native_id.as_deref() == Some(instance)
+            }),
         },
     )
 }
@@ -7049,12 +7045,14 @@ pub(super) async fn session_question_submit_batch_in(
         };
         // round 5 Critical 1：代际证明必须绑定到本次现算的 (tool, session, source, instance)。
         // 旧 hook 幂等重放不会建立新代际，拿不到匹配证明 → generation_unproven。
-        if !crate::monitor::hooks::generation_proof_matches(
-            tool,
-            &sid,
-            hit.source,
-            &instance,
-        ) {
+        if !hit.native_ok
+            || !crate::monitor::hooks::generation_proof_matches(
+                tool,
+                &sid,
+                hit.source,
+                &instance,
+            )
+        {
             return rejected(BatchSubmitStatus::Rejected, "generation_unproven");
         }
         let Some(anchor) = questionnaire_anchor(&hit.questions, tool, &sid, &instance) else {
@@ -7086,6 +7084,7 @@ pub(super) async fn session_question_submit_batch_in(
             &hit.questions,
             (&instance, deadline, &worker_progress),
             &events_dir,
+            hit.source,
         );
         if matches!(
             response.status,
@@ -7192,16 +7191,17 @@ pub async fn session_question(
             );
         }
     };
-    let (questions, source, tool_id, session_pid, instance) = match scan {
+    let (questions, source, tool_id, session_pid, instance, native_ok) = match scan {
         QuestionScanOutcome::Hit(session, hit) => (
             hit.questions,
             hit.source,
             session.agent_type.tool_id().to_string(),
             Some(session.pid),
             hit.instance,
+            hit.native_ok,
         ),
         QuestionScanOutcome::NotPresent | QuestionScanOutcome::Degraded => {
-            (Vec::new(), "", String::new(), None, None)
+            (Vec::new(), "", String::new(), None, None, false)
         }
     };
     // **锚点统一**：`(tool, sid, 原生实例, questions_hash)`——GET 与批量 POST 共用
@@ -7209,9 +7209,10 @@ pub async fn session_question(
     // round 4 Critical 1：重启后旧 DB 行本身**不是**当前代际证明——若本进程尚未
     // 用新鲜事件提交过该会话的问卷代际，则不签发可写锚点（前端渲染只读卡）；
     // 扫描线程成功落库当前代际后由 record_generation_proof 解锁。
-    let generation_proven = instance.as_deref().is_some_and(|instance| {
-        crate::monitor::hooks::generation_proof_matches(&tool_id, &sid, source, instance)
-    });
+    let generation_proven = native_ok
+        && instance.as_deref().is_some_and(|instance| {
+            crate::monitor::hooks::generation_proof_matches(&tool_id, &sid, source, instance)
+        });
     let anchor = if generation_proven {
         instance
             .as_deref()
