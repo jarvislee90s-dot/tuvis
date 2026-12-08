@@ -13994,6 +13994,12 @@ mod tests {
             result["batchSupported"], true,
             "标记实例在场必须宣称批量可用"
         );
+        // Minor 1：claude 在非 macOS 上批量自由文本可用（Windows 语义 true）。
+        assert_eq!(
+            result["batchFreeTextSupported"],
+            !cfg!(target_os = "macos"),
+            "claude 批量自由文本能力位必须显式下发（macOS false）"
+        );
         assert!(result["questionnaireAnchor"]
             .as_str()
             .is_some_and(|anchor| !anchor.is_empty()));
@@ -15044,6 +15050,13 @@ mod tests {
                 serde_json::from_str(&body_string(response).await).unwrap();
             assert_eq!(info["available"], true, "{tool}: {info}");
             assert_eq!(info["batchSupported"], true, "{tool}: {info}");
+            // Minor 1：批量自由文本能力位——OpenCode 恒 false（批量自由文本未
+            // 交付，端点 terminal_input_required 前截）；Kimi 在非 macOS 为 true。
+            assert_eq!(
+                info["batchFreeTextSupported"],
+                tool == "kimi" && !cfg!(target_os = "macos"),
+                "{tool}: 批量自由文本能力位必须与批量端点支持面一致：{info}"
+            );
             let anchor = info["questionnaireAnchor"]
                 .as_str()
                 .expect("原生事件 id 必须签发 anchor")
@@ -21695,6 +21708,13 @@ mod tests {
             v["feedbackOption"], "dialog:3",
             "反馈选项 id = 账本锚命中的屏上编号"
         );
+        // Important 9：计划反馈能力位显式下发——非 macOS 为 true，macOS 为 false
+        // （/session-plan-feedback 在 macOS 恒 terminal_input_required）。
+        assert_eq!(
+            v["planFeedbackSupported"],
+            !cfg!(target_os = "macos"),
+            "计划反馈能力位必须显式下发（macOS false）"
+        );
     }
 
     /// 反向锁：缝给**非计划框**的普通对话框选项（无 FEEDBACK_OPTION 锚）→
@@ -21736,6 +21756,8 @@ mod tests {
         assert_eq!(v["dialog"], true);
         assert_eq!(v["planDialog"], false);
         assert_eq!(v["feedbackOption"], serde_json::Value::Null);
+        // Important 9：非计划框恒无反馈通道 → 能力位 false（前端据此不进反馈态）。
+        assert_eq!(v["planFeedbackSupported"], false);
     }
 
     /// 2026-10-04 审批卡不出修复：**claude 计划预期态 → 屏读出 1/2/3**。

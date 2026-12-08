@@ -1831,6 +1831,11 @@ export interface ApproveOptionsView {
    *  「告诉 Claude 要改什么」入口，点击走 /session-plan-feedback 的 start 动作
    *  （选中该选项进入反馈编辑态），而非直发按键。 */
   feedbackOption?: string | null;
+  /** **计划反馈能力位**（Important 9）：计划反馈要「先发反馈键退出审批框、再走
+   *  /session-plan-feedback 打字」两步，而该端点 macOS 恒 409 `terminal_input_required`。
+   *  显式 false（macOS 计划框）→ 反馈入口**点击前**直接呈现「请在终端操作」，
+   *  绝不出键；缺省/true（旧后端 / Windows 计划框）→ 维持既有入口行为。 */
+  planFeedbackSupported?: boolean;
 }
 
 /** 拉取审批选项卡数据源（红卡挂载时一次）。非 2xx → 抛 ApiError（调用方静默
@@ -1995,6 +2000,12 @@ export interface QuestionInfoView {
    *  true（opencode 的 toggle 双 enter 语义编排已定案）；kimi/codex 未取证恒 false。
    *  缺省 → 按 false 处理（旧后端前向兼容）。 */
   multiFreeText?: boolean;
+  /** **批量自由文本能力位**（Minor 1）：批量提交（submit-batch）的 freeText 在
+   *  macOS（无回车草稿注入未交付）与 OpenCode（批量自由文本未交付）上恒被端点
+   *  `terminal_input_required` 打回。显式 false → 批量卡**填写前**直接提示终端
+   *  作答，不渲染必然被拒的输入框；缺省/true（旧后端 / 支持面）= 既有行为。
+   *  与单题 `freeText` 旗标独立（/answer 单题路径语义不变）。 */
+  batchFreeTextSupported?: boolean;
   /** **覆盖写入/清空能力位**（2026-10-05 深夜）：键序语义逐工具实机取证后才渲染
    *  这两个按钮——opencode 已取证（enter 探针走位 + 退格清空闭环）；codex notes
    *  覆盖语义未取证、kimi 多选自由作答未接入 → false（缺省 false，旧后端兼容） */

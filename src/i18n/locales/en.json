@@ -2700,6 +2700,7 @@
       "batchClearPending": "The questionnaire changed (a clear event is pending). Please try again later or answer in the terminal.",
       "batchOpenCodeFreeText": "OpenCode free-text batch submission is not available. Please answer in the terminal.",
       "batchFreeTextPlatform": "This platform does not support draft injection without Enter. Please answer the free-text question in the terminal.",
+      "batchFreeTextTerminalOnly": "Batch submission of free text is not supported here — please answer in the terminal.",
       "batchTextPresentUnexpected": "The terminal already has free-text/Other content that differs from the draft. Please review in the terminal."
     },
     "pair": {
@@ -3248,6 +3249,7 @@
       "dialogLabel": "Options read from the terminal dialog — tapping presses the matching number key for you",
       "dialogLabelPlan": "Options read from the terminal dialog — tapping navigates with the arrow keys for you; the feedback item opens the comment input",
       "feedbackEntry": "Add feedback →",
+      "feedbackTerminalOnly": "Plan feedback cannot be entered on the phone on this platform — enter your feedback directly in the terminal",
       "degradedChecking": "Verifying the terminal dialog — the buttons above enable once options are read",
       "degradedMissed": "Still no options read from the terminal dialog — the buttons above stay disabled; confirm the current panel in the terminal",
       "tokenMissingHint": "The terminal dialog was recognized but no screen identity was issued this time — clear the popup / finish granting permission in the terminal, then tap \"Check terminal dialog\" to re-verify",

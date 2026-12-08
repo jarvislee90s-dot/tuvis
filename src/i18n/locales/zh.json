@@ -2700,6 +2700,7 @@
       "batchClearPending": "检测到问卷已更新（清除事件待处理），请稍后重试或到终端作答",
       "batchOpenCodeFreeText": "OpenCode 自由文本批量提交未交付，请在终端作答",
       "batchFreeTextPlatform": "当前平台不支持无回车草稿注入，请在终端完成自由作答",
+      "batchFreeTextTerminalOnly": "当前暂不支持批量提交自由文本——请在终端作答",
       "batchTextPresentUnexpected": "终端已有自由作答/Other 内容，与草稿不一致，请到终端核对"
     },
     "pair": {
@@ -3248,6 +3249,7 @@
       "dialogLabel": "以下选项读自终端对话框，点按即代你按对应数字键",
       "dialogLabelPlan": "以下选项读自终端对话框——点按即代你用方向键选择；反馈项会打开意见输入框",
       "feedbackEntry": "输入修改意见 →",
+      "feedbackTerminalOnly": "当前平台不支持在手机上输入计划反馈——请直接在终端输入修改意见",
       "degradedChecking": "正在核对终端对话框——读到选项后上方按键可用",
       "degradedMissed": "仍未读到终端对话框选项——上方按键保持禁用，请到终端确认当前面板",
       "tokenMissingHint": "已识别终端对话框但尚未取得本次屏面身份——请在终端清除弹框/完成授权后点「检查终端对话框」重新核对",
