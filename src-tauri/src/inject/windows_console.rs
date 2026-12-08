@@ -1717,11 +1717,21 @@ fn paced_write_text_strict(
         match unsafe { write_chunk(handle, &chunk) } {
             Ok(written) if written as usize >= chunk.len() => {
                 sent = end;
+                // 【第九轮 I1】写后 drain/watch 失败也必须**保留已写事实**：该块已
+                // 完整写入，错误只能是 PARTIAL_WRITE（可能已写），绝不能报成零写或原始错误。
                 if backpressure {
-                    drain_to(handle, deadline, &mut watch)?;
+                    if let Err(e) = drain_to(handle, deadline, &mut watch) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但背压排空失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
                 } else if sent < records.len() {
                     sleep(Duration::from_millis(families::CHUNK_GAP_MS));
-                    watch.sample(handle)?;
+                    if let Err(e) = watch.sample(handle) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但判冻采样失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
                 }
             }
             Ok(0) => {
