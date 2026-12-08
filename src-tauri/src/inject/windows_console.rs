@@ -72,6 +72,12 @@ const DRAIN_POLL_GAP: Duration = Duration::from_millis(15);
 /// 半成功防重警示后缀（I1，正文判冻回执与回车块错误共用）：前缀内容已进输入行、
 /// 提交未完成，盲目重试会重复正文——对齐 macOS tmux「文本已入 pane」先例。
 const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复——建议先人工确认终端";
+
+/// round 15：**投递事实结构化前缀**——确定零写 / 可能已写。
+/// 批量回执据此区分：零写 → `clear_pending`（可重试）；可能已写 →
+/// `possibly_delivered`（必须先核对终端，禁止盲目重发）。
+pub(crate) const ERR_ZERO_WRITE: &str = "INJECT_ZERO_WRITE:";
+pub(crate) const ERR_POSSIBLY_DELIVERED: &str = "INJECT_POSSIBLY_DELIVERED:";
 /// 判冻状态回执（§8.1/§8.3；D8 裁决：不自动介入——判冻即终止本轮注入，引导
 /// 用户在电脑上点一下终端窗口手动恢复，点击即清除选择模式）
 const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输入（输入积压）。请在电脑上点一下该终端窗口后重试（点击即清除选择模式），或稍后重发";
@@ -420,11 +426,24 @@ fn paced_write_checked(
     let mut watch = OccWatch::new();
     while sent < records.len() {
         if Instant::now() >= deadline {
-            return Err("INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".into());
+            return Err(if sent == 0 {
+                format!("{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试")
+            } else {
+                format!(
+                    "{ERR_POSSIBLY_DELIVERED}INJECT_TIMEOUT: 注入超时（已写入 {sent} 事件），请先核对终端"
+                )
+            });
         }
         // 尚未写入任何事件（含 Ok(0)/122 后的重试）→ 必须重新校验。
         if sent == 0 {
-            pre_write()?;
+            if let Err(error) = pre_write() {
+                return Err(format!("{ERR_ZERO_WRITE}{error}"));
+            }
+            // round 15：pre_write 含文件 I/O，返回后必须按**同一个有效截止**
+            // （min(外层, 本地预算)）再检查一次，绝不在越过预算后仍发起 FFI 写。
+            if Instant::now() >= deadline {
+                return Err(format!("{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试"));
+            }
         }
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
@@ -458,10 +477,14 @@ fn paced_write_checked(
                 watch.sample(handle)?;
             }
             Err(e) => {
-                return Err(format!(
-                    "WriteConsoleInput 失败（0x{:08X}）",
-                    e.code().0 as u32
-                ));
+                let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
+                return Err(if sent == 0 {
+                    // FFI 直接失败且零实写 → 确定未投递（可重试）。
+                    format!("{ERR_ZERO_WRITE}{msg}")
+                } else {
+                    // 已有事件实写后失败 → 可能已投递，禁止盲重发。
+                    format!("{ERR_POSSIBLY_DELIVERED}{msg}{PARTIAL_WARN}")
+                });
             }
         }
     }
@@ -717,8 +740,9 @@ pub(crate) fn inject_text_draft_spec_deadline_checked(
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
     inject_via_checked(pid, pre_write, move |handle| {
+        // round 15：错误已带结构化投递事实前缀（零写/可能已写），不得再无条件下
+        // 追加「部分写」警告——零写被 spool 拒绝时更不能伪装成部分写。
         paced_write_checked(handle, &body, bp, deadline, pre_write)
-            .map_err(|e| format!("{e}{PARTIAL_WARN}"))
     })?;
     Ok(InjectStats {
         written: chars,

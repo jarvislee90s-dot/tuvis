@@ -6869,6 +6869,36 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     )
 }
 
+/// 发键失败 → 批量回执 reason（round 15 抽为纯函数，便于锁定投递事实语义）。
+///
+/// 语义要点：
+/// - `INJECT_POSSIBLY_DELIVERED`（部分写后续写超时/失败）→ `possibly_delivered`，
+///   必须先核对终端，禁止盲目重发；
+/// - `INJECT_ZERO_WRITE` + `clear_pending`（零写被 spool 拒绝）→ `clear_pending`
+///   （可重试），不得伪装成部分写或普通失败。
+pub(crate) fn batch_send_failure_reason(error: &str) -> &'static str {
+    if error == "INJECT_DEADLINE_UNSUPPORTED" || error == "INJECT_WINDOWS_ONLY_DRAFT" {
+        "draft_unsupported"
+    } else if error.contains("INJECT_POSSIBLY_DELIVERED") {
+        "possibly_delivered"
+    } else if error == "clear_pending"
+        || (error.contains("INJECT_ZERO_WRITE") && error.contains("clear_pending"))
+    {
+        "clear_pending"
+    } else if error == "clear_gate_unavailable" {
+        "clear_gate_unavailable"
+    } else if error.contains("DEADLINE")
+        || error.contains("INJECT_TIMEOUT")
+        || error == "deadline_exceeded"
+    {
+        "deadline_exceeded"
+    } else if error == "anchor_mismatch" {
+        "anchor_mismatch"
+    } else {
+        "send_failed"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_batch_submit_inner<T: MenuTerminal>(
     tool: &str,
@@ -6998,23 +7028,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
             if let Err(error) = terminal.send($key) {
-                let reason = if error == "INJECT_DEADLINE_UNSUPPORTED"
-                    || error == "INJECT_WINDOWS_ONLY_DRAFT"
-                {
-                    // 平台无「无回车草稿注入」通道：能力未交付，不是预算耗尽。
-                    "draft_unsupported"
-                } else if error == "clear_pending" {
-                    "clear_pending"
-                } else if error == "clear_gate_unavailable" {
-                    // round 5：会话闸门限时读取失败 = 状态未知，必须如实回执零发键。
-                    "clear_gate_unavailable"
-                } else if error.contains("DEADLINE") || error == "deadline_exceeded" {
-                    "deadline_exceeded"
-                } else if error == "anchor_mismatch" {
-                    "anchor_mismatch"
-                } else {
-                    "send_failed"
-                };
+                let reason = batch_send_failure_reason(&error);
                 let latest = terminal.read();
                 result.screen = if error == "anchor_mismatch" {
                     None
@@ -14974,6 +14988,44 @@ mod scratch_debug {
         eprintln!(
             "has_checkboxes = {}",
             super::opencode_page_has_checkboxes(&lines, &d)
+        );
+    }
+}
+
+#[cfg(test)]
+mod round15_receipt_tests {
+    use super::batch_send_failure_reason;
+
+    /// 零写被 spool 拒绝 → clear_pending（可重试）；可能已写 → possibly_delivered。
+    #[test]
+    fn batch_reason_distinguishes_zero_write_from_possibly_delivered() {
+        // 零写 + spool 拒绝
+        assert_eq!(
+            batch_send_failure_reason("INJECT_ZERO_WRITE:clear_pending"),
+            "clear_pending"
+        );
+        assert_eq!(batch_send_failure_reason("clear_pending"), "clear_pending");
+        // 可能已写（部分写后续写失败）
+        assert_eq!(
+            batch_send_failure_reason(
+                "INJECT_POSSIBLY_DELIVERED:WriteConsoleInput 失败（0x00000001）；正文可能已写入输入行"
+            ),
+            "possibly_delivered"
+        );
+        // 可能已写优先于 deadline
+        assert_eq!(
+            batch_send_failure_reason("INJECT_POSSIBLY_DELIVERED:INJECT_TIMEOUT"),
+            "possibly_delivered"
+        );
+        // 纯零写超时 → deadline（可重试）
+        assert_eq!(
+            batch_send_failure_reason("INJECT_ZERO_WRITE:INJECT_TIMEOUT: 注入超时"),
+            "deadline_exceeded"
+        );
+        // 能力未交付仍优先
+        assert_eq!(
+            batch_send_failure_reason("INJECT_WINDOWS_ONLY_DRAFT"),
+            "draft_unsupported"
         );
     }
 }
