@@ -162,6 +162,14 @@ pub fn init(conn: &Connection) {
             instance_id   TEXT,
             PRIMARY KEY (tool_id, session_id)
         );
+        -- T9（Clear/Mark 单事务事件序）：无行 Clear 的持久水位表。**按 session_id
+        -- 分键**——Clear 事件可能与 (tool, session) 行尚未配对（或本来就没有行），
+        -- 水位必须独立于标记行存在，跨扫描/跨重启仍生效。缺行（NULL）= 从未 Clear，
+        -- **绝不能读成水位 0**（否则 0 会吞掉事件 ts >= 0 的正常 Mark——采集域教训）。
+        CREATE TABLE IF NOT EXISTS question_wait_clear_watermarks (
+            session_id    TEXT PRIMARY KEY,
+            ts            INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS inject_queue (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id    TEXT NOT NULL,

@@ -5,12 +5,186 @@
 // 状态链接入（adapter/mod.rs）据此把会话状态强制 Waiting。payload 列存放事件携带的
 // tool_input 原文 JSON（questions 载荷随标记落库，问答端点 GET 据此出卡——避免二次
 // 回读 30s TTL 事件文件的竞态）。
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::database::connection::DB;
 
+/// 一次可定序的问答状态事件（T9 单事务事件序）。
+///
+/// `ts` 必须是**事件自身时间**（hook 事件 ts / clear spool 文件名 ts），不是扫描
+/// 时间；只有调用方确实拿不到事件 ts 时才用 now 作保守兜底（见 [`mark`] 注释）。
+#[derive(Debug, Clone, Copy)]
+pub enum QuestionEvent<'a> {
+    /// 清除事件：删除已有标记行 + 把水位推进到该事件 ts（无行也必须推进）。
+    Clear { ts: i64 },
+    /// 进入事件：仅当 `ts` 严格晚于持久 Clear 水位才允许落库。
+    Mark {
+        ts: i64,
+        summary: &'a str,
+        payload: Option<&'a str>,
+        /// 有未消费 Clear 时强制换实例（旧 anchor 立即失效）。
+        force_new_instance: bool,
+    },
+}
+
+/// 在同一事务内按事件序应用 Clear/Mark（T9 核心不变量）。
+///
+/// 调用方负责排序（本函数按传入顺序逐条执行）：同 ts 的 Clear 必须先于 Mark，
+/// 无法证明顺序时以 Clear 优先——保守抑制 Mark。
+/// 返回与**输入 Mark 事件同序**的落库标志：true = 已写/幂等命中，false = 被 Clear
+/// 水位抑制（不得进内存镜像）。任一步失败 → Err，调用方必须回滚并**保留 spool
+/// 证据**（保守降级）。
+pub fn apply_events_in_transaction(
+    tx: &Transaction<'_>,
+    tool_id: &str,
+    session_id: &str,
+    events: &[QuestionEvent<'_>],
+) -> rusqlite::Result<Vec<bool>> {
+    // 逐输入事件应用：调用方（adapter 批处理器）负责先 Clear 后 Mark 的事件序。
+    let mut applied = Vec::with_capacity(events.len());
+    for event in events {
+        match *event {
+            QuestionEvent::Clear { ts } => {
+                tx.execute(
+                    "DELETE FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2",
+                    params![tool_id, session_id],
+                )?;
+                advance_clear_watermark(tx, session_id, ts)?;
+            }
+            QuestionEvent::Mark {
+                ts,
+                summary,
+                payload,
+                force_new_instance,
+            } => {
+                // 早于/等于 Clear 水位的 Mark 是**可定序的合法抑制**（不是写库失败），
+                // 只跳过本事件，不回滚整批 Clear——否则 Clear 永远无法提交。
+                if clear_watermark_ts_of(tx, session_id).is_some_and(|watermark| ts <= watermark) {
+                    applied.push(false);
+                    continue;
+                }
+                mark_with_ts_checked(
+                    tx,
+                    tool_id,
+                    session_id,
+                    ts,
+                    summary,
+                    payload,
+                    force_new_instance,
+                )?;
+                applied.push(true);
+            }
+        }
+    }
+    Ok(applied)
+}
+
+/// 推进持久 Clear 水位（max 语义，幂等）。水位表独立于标记行，**无行 Clear 也
+/// 必须写入**；老库缺行 = 从未 Clear（NULL 语义），绝不填 0。
+fn advance_clear_watermark(conn: &Connection, session_id: &str, ts: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO question_wait_clear_watermarks (session_id, ts) VALUES (?1, ?2)
+         ON CONFLICT(session_id) DO UPDATE SET ts = max(ts, excluded.ts)",
+        params![session_id, ts],
+    )?;
+    Ok(())
+}
+
+/// 读取持久 Clear 水位；None = 从未 Clear（老库无表/无行同义），**不是 0**。
+pub fn clear_watermark_ts_of(conn: &Connection, session_id: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT ts FROM question_wait_clear_watermarks WHERE session_id = ?1",
+        params![session_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// 带显式事件 ts 的 Clear：删行 + 写持久水位（供单事务路径调用）。
+pub fn clear_with_ts(conn: &Connection, tool_id: &str, session_id: &str, ts: i64) -> bool {
+    let tx = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(_) => return false,
+    };
+    let applied =
+        apply_events_in_transaction(&tx, tool_id, session_id, &[QuestionEvent::Clear { ts }])
+            .is_ok();
+    if applied {
+        let _ = tx.commit();
+    }
+    applied
+}
+
+/// 带显式事件 ts 的 Mark：写**事件自身时间**（不是扫描 now）；同事件重复扫描
+/// 幂等（ts 与实例不变）；早于/等于 Clear 水位则保守拒绝（返回 false）。
+pub fn mark_with_ts(
+    conn: &Connection,
+    tool_id: &str,
+    session_id: &str,
+    event_ts: i64,
+    summary: &str,
+    payload: Option<&str>,
+    force_new_instance: bool,
+) -> bool {
+    mark_with_ts_checked(
+        conn,
+        tool_id,
+        session_id,
+        event_ts,
+        summary,
+        payload,
+        force_new_instance,
+    )
+    .is_ok()
+}
+
+/// 可传播错误的事件序 Mark 内核（单事务路径用）；被 Clear 水位抑制时以
+/// `InvalidQuery` 以外的 rusqlite 错误返回会造成“降级保留 spool”——这里用一个
+/// 确定的错误码表达「事件序不可证」，与写库失败一样走保守分支。
+fn mark_with_ts_checked(
+    conn: &Connection,
+    tool_id: &str,
+    session_id: &str,
+    event_ts: i64,
+    summary: &str,
+    payload: Option<&str>,
+    force_new_instance: bool,
+) -> rusqlite::Result<()> {
+    // NULL 水位 = 从未 Clear：不得当成 0 吞掉正常 Mark（老库回归锁见 migration.rs）
+    if clear_watermark_ts_of(conn, session_id).is_some_and(|watermark| event_ts <= watermark) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "question mark is not after clear watermark".into(),
+        ));
+    }
+    // 同 ts 重复事件（普通扫描重放）不得续期，也不得换实例——否则旧 anchor 失效。
+    let existing_ts = mark_ts_of(conn, tool_id, session_id).unwrap_or(None);
+    if existing_ts == Some(event_ts) {
+        return Ok(());
+    }
+    let new_instance = force_new_instance || existing_ts.is_none();
+    let sql = if new_instance {
+        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
+         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload, instance_id = excluded.instance_id"
+    } else {
+        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
+         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload"
+    };
+    conn.execute(
+        sql,
+        params![tool_id, session_id, event_ts, summary, payload],
+    )?;
+    Ok(())
+}
+
 /// 写入/覆盖标记（同 tool_id + session_id 幂等，刷新 ts / 摘要 / payload）。
 /// `payload` = tool_input 原文 JSON（None = 无载荷，标记仍有效——出卡回落通道 B）
+///
+/// T9：`ts` 必须由调用方传**事件自身时间**；只有确实拿不到事件 ts 的老调用点
+/// 才把扫描 now 当保守兜底（普通扫描路径已改为事件 ts，见 adapter/mod.rs）。
 pub fn mark(
     conn: &Connection,
     tool_id: &str,
@@ -19,12 +193,7 @@ pub fn mark(
     summary: &str,
     payload: Option<&str>,
 ) {
-    let _ = conn.execute(
-        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
-         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload",
-        params![tool_id, session_id, ts, summary, payload],
-    );
+    mark_with_ts(conn, tool_id, session_id, ts, summary, payload, false);
 }
 
 /// 写入/覆盖标记，并**强制生成新实例**（B4 Clear/Mark 竞态修复：旧实例的 Clear
@@ -38,20 +207,20 @@ pub fn mark_new_instance(
     summary: &str,
     payload: Option<&str>,
 ) {
-    let _ = conn.execute(
-        "INSERT INTO question_wait_marks (tool_id, session_id, ts, summary, payload, instance_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))
-         ON CONFLICT(tool_id, session_id) DO UPDATE SET ts = excluded.ts, summary = excluded.summary, payload = excluded.payload, instance_id = excluded.instance_id",
-        params![tool_id, session_id, ts, summary, payload],
-    );
+    mark_with_ts(conn, tool_id, session_id, ts, summary, payload, true);
 }
 
-/// 清除标记（清除事件 / 会话消失）。**只清本表**——与 approval_wait 分表互不相干
+/// 清除标记（清除事件 / 会话消失）。**只清本表**——与 approval_wait 分表互不相干。
+///
+/// T9：本入口没有事件 ts，无法参与事件定序 → 只删已知行、**不写水位**（写了
+/// 就等于把未知时刻当成 Clear 时刻，会误伤后续 Mark）。带 ts 的 spool 路径必须
+/// 走 [`clear_with_ts`] / [`apply_events_in_transaction`]。
 pub fn clear(conn: &Connection, tool_id: &str, session_id: &str) {
     let _ = clear_checked(conn, tool_id, session_id);
 }
 
 /// 清除并**报告是否落库成功**（B4 Clear spool 消费：失败时不得删除 spool 证据）。
+/// 无事件 ts 的老兼容口，语义同 [`clear`]：只删行、不动水位。
 pub fn clear_checked(conn: &Connection, tool_id: &str, session_id: &str) -> bool {
     conn.execute(
         "DELETE FROM question_wait_marks WHERE tool_id = ?1 AND session_id = ?2",
@@ -222,6 +391,115 @@ mod tests {
 
     /// 硬约束的 DAO 面回归锁：本表与 approval_wait_marks 完全分表——写本表不动
     /// 审批表（反向亦然由 approval_wait 既有测试锁定）
+    /// T9 RED：无行 Clear 必须持久化为水位（不依赖内存一轮）；后续同 ts 的 Mark
+    /// 不得复活旧锚点，更晚的 Mark（新实例）才允许落库。
+    #[test]
+    fn no_row_clear_watermark_persists_and_blocks_later_stale_mark() {
+        let c = mem();
+        let applied = clear_with_ts(&c, "claude", "t9-no-row", 5_000);
+        assert!(applied, "无行 Clear 也必须成功写入水位");
+        assert_eq!(
+            clear_watermark_ts_of(&c, "t9-no-row"),
+            Some(5_000),
+            "老库无水位 → 读到刚写入的 Clear 事件时间"
+        );
+        // 与 Clear 同秒（无法证明晚于 Clear）的 Mark 必须被保守拒绝
+        assert!(!mark_with_ts(
+            &c,
+            "claude",
+            "t9-no-row",
+            5_000,
+            "x",
+            None,
+            false
+        ));
+        assert!(!has(&c, "claude", "t9-no-row"));
+        // 明确晚于 Clear 的新 Mark 才允许落库
+        assert!(mark_with_ts(
+            &c,
+            "claude",
+            "t9-no-row",
+            5_001,
+            "x",
+            None,
+            false
+        ));
+        assert!(has(&c, "claude", "t9-no-row"));
+    }
+
+    /// T9 RED：老库 NULL 水位 = 从未 Clear（绝不能读成水位 0 而吞掉正常 Mark）。
+    #[test]
+    fn legacy_null_watermark_means_never_cleared() {
+        let c = mem();
+        assert_eq!(
+            clear_watermark_ts_of(&c, "never-cleared"),
+            None,
+            "从未 Clear 的会话水位必须是 NULL，不是 0"
+        );
+        assert!(
+            mark_with_ts(&c, "claude", "never-cleared", 1, "x", None, false),
+            "NULL 水位不得阻止正常 Mark"
+        );
+    }
+
+    /// T9 RED：Clear/Mark 在同一事务里按事件序原子应用；注入失败（DELETE 触发器）
+    /// 时 Mark 也不得落库——半应用状态会让旧锚点复活。
+    #[test]
+    fn clear_and_mark_are_atomic_under_injected_delete_failure() {
+        let c = mem();
+        mark_with_ts(&c, "claude", "t9-tx", 1_000, "old", None, false);
+        c.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON question_wait_marks BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        let result = apply_events_in_transaction(
+            &tx,
+            "claude",
+            "t9-tx",
+            &[QuestionEvent::Clear { ts: 2_000 }],
+        );
+        drop(tx);
+        assert!(result.is_err(), "DELETE 失败必须使整批事件回滚");
+        assert!(
+            has(&c, "claude", "t9-tx"),
+            "事务失败后旧行必须仍在（保守降级）"
+        );
+        assert_eq!(
+            mark_ts_of(&c, "claude", "t9-tx").unwrap(),
+            Some(1_000),
+            "旧实例时间戳不得被失败事务改写"
+        );
+    }
+
+    /// T9 RED：同一 Mark 事件跨两轮扫描不得续期数据库 ts。
+    #[test]
+    fn repeated_mark_of_same_event_does_not_renew_ts() {
+        let c = mem();
+        assert!(mark_with_ts(
+            &c,
+            "claude",
+            "t9-renew",
+            1_000,
+            "x",
+            Some("payload"),
+            false
+        ));
+        let instance = instance_payload_of(&c, "claude", "t9-renew").unwrap().0;
+        // 同一事件在下一轮扫描重放：传入的仍是**事件 ts**（而非扫描 now）
+        assert!(
+            mark_with_ts(&c, "claude", "t9-renew", 1_000, "x", Some("payload"), false),
+            "同 ts 重复事件视为成功幂等写入"
+        );
+        assert_eq!(
+            mark_ts_of(&c, "claude", "t9-renew").unwrap(),
+            Some(1_000),
+            "普通扫描不得用 now_ts 刷新事件 ts"
+        );
+        assert_eq!(
+            instance_payload_of(&c, "claude", "t9-renew").unwrap().0,
+            instance,
+            "代际不变"
+        );
+    }
+
     #[test]
     fn question_table_is_isolated_from_approval_table() {
         let c = mem();
