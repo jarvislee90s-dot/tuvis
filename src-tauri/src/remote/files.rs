@@ -28,14 +28,46 @@ use std::path::{Path, PathBuf};
 
 use super::content::SessionMessage;
 
+/// Kimi 计划审批的允许根 = **当前绑定会话自己**的 `agents/main/plans/`（严格小于
+/// 整个 `.kimi-code` 数据根）。sessionId → sessionDir 复用 content 层同款索引解析与
+/// 越界口径（只允许落在 `sessions/` 之下）；任一步失败 → `None` ⇒ 只读不签发。
+#[cfg(target_os = "macos")]
+fn kimi_session_plans_root(home: Option<&str>, session_id: &str) -> Option<PathBuf> {
+    use crate::monitor::kimi_parser::{
+        parse_session_index, resolve_data_root, resolve_session_dir,
+    };
+    let home = Path::new(home?);
+    // env 单一归口：与 content::read_session_messages 的 Kimi 数据根判定同源，
+    // 禁止在本处复制 std::env::var 逻辑（测试路径零真实数据目录接触）。
+    let (_, kimi_env) = super::content::read_env_homes();
+    let root = resolve_data_root(kimi_env.as_deref(), home)?;
+    let entry = parse_session_index(&root)
+        .into_iter()
+        .find(|entry| entry.session_id == session_id)?;
+    let session_dir = resolve_session_dir(&root, &entry.session_dir);
+    if !session_dir.starts_with(&root.sessions) {
+        return None;
+    }
+    let plans = session_dir.join("agents").join("main").join("plans");
+    Some(if let Ok(rest) = plans.strip_prefix("/var") {
+        Path::new("/private/var").join(rest)
+    } else if let Ok(rest) = plans.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rest)
+    } else {
+        plans
+    })
+}
+
 /// 计划审批只绑定受信目录中的普通文件，逐级拒绝符号链接。
 /// 计划文件路径的**词法规范化与允许域校验**（哈希与屏面/消息路径对齐共用同一口径）。
+/// `session_id`：Kimi 会话级计划根推导所需；其他工具忽略。
 #[cfg(target_os = "macos")]
 pub(crate) fn resolve_plan_file_path(
     tool: &str,
     cwd: &str,
     path: &str,
     home: Option<&str>,
+    session_id: Option<&str>,
 ) -> Result<PathBuf, String> {
     use std::path::Component;
     fn clean(path: &Path) -> bool {
@@ -84,6 +116,9 @@ pub(crate) fn resolve_plan_file_path(
             &Path::new(home).join(".claude/plans"),
         )),
         "codex" => Some(collapse_system_alias(&Path::new(home).join(".codex/plans"))),
+        // 只放行当前会话自己的 plans 目录；无会话上下文/未建索引 ⇒ 不放行。
+        "kimi" => session_id
+            .and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
     if !expanded.starts_with(&project)
@@ -103,13 +138,18 @@ pub(crate) fn resolve_plan_file_path(
     Ok(expanded)
 }
 
+/// 计划文件的**单次受限读**：产出同一份字节的 UTF-8 正文与 SHA-256 摘要，供
+/// 「展示正文」与「令牌绑定」共用——禁止两次读之间磁盘改写造成「A 正文 + B 哈希」
+/// 混合对（Critical 2）。安全链保持 openat 逐级 O_NOFOLLOW、末段 O_NONBLOCK、
+/// nlink==1、读前后 len/mtime/ctime 复核、2 MiB 上限不变；UTF-8 不合法 ⇒ Err（只读）。
 #[cfg(target_os = "macos")]
-pub(crate) fn hash_plan_file_bounded(
+pub(crate) fn read_and_hash_plan_file_bounded(
     tool: &str,
     cwd: &str,
     path: &str,
     home: Option<&str>,
-) -> Result<[u8; 32], String> {
+    session_id: Option<&str>,
+) -> Result<(String, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -118,7 +158,7 @@ pub(crate) fn hash_plan_file_bounded(
     use std::path::Component;
 
     const LIMIT: u64 = 2 * 1024 * 1024;
-    let expanded = resolve_plan_file_path(tool, cwd, path, home)?;
+    let expanded = resolve_plan_file_path(tool, cwd, path, home, session_id)?;
     let root = std::ffi::CString::new("/").map_err(|_| "invalid root")?;
     // SAFETY: CString 以 NUL 结尾；成功的描述符立即交由 OwnedFd 管理。
     let fd = unsafe {
@@ -165,6 +205,7 @@ pub(crate) fn hash_plan_file_bounded(
     }
     let mut reader = (&file).take(LIMIT + 1);
     let mut hasher = Sha256::new();
+    let mut bytes = Vec::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 8192];
     loop {
@@ -177,6 +218,7 @@ pub(crate) fn hash_plan_file_bounded(
             return Err("plan too large".into());
         }
         hasher.update(&buffer[..n]);
+        bytes.extend_from_slice(&buffer[..n]);
     }
     let after = file.metadata().map_err(|_| "cannot inspect plan")?;
     if metadata.len() != after.len()
@@ -188,7 +230,19 @@ pub(crate) fn hash_plan_file_bounded(
     {
         return Err("plan changed during read".into());
     }
-    Ok(hasher.finalize().into())
+    let content = String::from_utf8(bytes).map_err(|_| "invalid plan utf8")?;
+    Ok((content, hasher.finalize().into()))
+}
+
+/// 仅摘要的薄壳（files.rs 单元用例沿用既有调用口径）。
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn hash_plan_file_bounded(
+    tool: &str,
+    cwd: &str,
+    path: &str,
+    home: Option<&str>,
+) -> Result<[u8; 32], String> {
+    read_and_hash_plan_file_bounded(tool, cwd, path, home, None).map(|(_, hash)| hash)
 }
 
 /// 文件路径源函数形态（RemoteState 注入缝的类型别名，生产 = extract_file_paths）

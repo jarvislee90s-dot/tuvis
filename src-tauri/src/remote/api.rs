@@ -4351,6 +4351,7 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
                 &tool,
                 &session.project_path,
                 home.as_deref(),
+                &session.id,
                 dialog_identity.as_deref()?,
                 &page.messages,
             )
@@ -4376,6 +4377,17 @@ fn approve_options_scan(st: &Arc<RemoteState>, session_id: &str) -> Option<Appro
         let _ = dialog_identity;
         None
     };
+    // 同源展示：计划文件可绑定并签发时，卡片正文取绑定内的磁盘快照（同一次读），
+    // 不用消息生成时的旧正文；未绑定（含无法对齐）时保留消息侧降级展示，但无令牌。
+    #[cfg(target_os = "macos")]
+    let plan_body = binding_plan
+        .as_ref()
+        .filter(|binding| binding.file_path.is_some())
+        .map(|binding| ApprovePlanBody {
+            content: binding.body.content.clone(),
+            is_file: binding.body.is_file,
+        })
+        .or(plan_body);
     Some(ApproveScanHit {
         available: hit,
         options,
@@ -4493,6 +4505,7 @@ fn resolve_plan_binding(
     tool: &str,
     cwd: &str,
     home: Option<&str>,
+    session_id: &str,
     identity: &[String],
     msgs: &[crate::remote::content::SessionMessage],
 ) -> Option<PlanApprovalBinding> {
@@ -4514,56 +4527,81 @@ fn resolve_plan_binding(
         .iter()
         .rposition(|m| m.kind == "plan-file")
         .map(|index| msgs[index].content.clone());
+    // 同源绑定：文件路径一旦可解析绑定，展示正文与摘要必须来自同一次受限读，
+    // 否则「消息生成时的正文」与「绑定时的磁盘摘要」可分别来自 A/B 两版文件。
+    // 任一环无法对齐 ⇒ None（只读，不签发）。
     match screen_ctrl_g_path(identity) {
         Err(()) => None,
         Ok(Some(screen_path)) => {
-            let screen_resolved =
-                crate::remote::files::resolve_plan_file_path(tool, cwd, &screen_path, home).ok()?;
+            let screen_resolved = crate::remote::files::resolve_plan_file_path(
+                tool,
+                cwd,
+                &screen_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
             // 屏面明确指向一个文件：消息侧必须拿出同一路径，不能只凭屏面文案放行。
             let message_path = message_file.as_deref()?;
-            let message_resolved =
-                crate::remote::files::resolve_plan_file_path(tool, cwd, message_path, home).ok()?;
+            let message_resolved = crate::remote::files::resolve_plan_file_path(
+                tool,
+                cwd,
+                message_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
             if screen_resolved != message_resolved {
                 return None;
             }
-            let file_hash =
-                crate::remote::files::hash_plan_file_bounded(tool, cwd, &screen_path, home).ok()?;
+            let (content, hash) = crate::remote::files::read_and_hash_plan_file_bounded(
+                tool,
+                cwd,
+                &screen_path,
+                home,
+                Some(session_id),
+            )
+            .ok()?;
             Some(PlanApprovalBinding {
-                body,
+                body: ApprovePlanBody {
+                    content,
+                    is_file: false,
+                },
                 file_path: Some(screen_path),
-                file_hash: Some(file_hash),
+                file_hash: Some(hash),
                 event_key,
             })
         }
         Ok(None) => {
-            let (file_path, file_hash) = match message_file {
+            let bound_path = message_file.or_else(|| body.is_file.then(|| body.content.clone()));
+            match bound_path {
                 Some(path) => {
-                    let hash = crate::remote::files::hash_plan_file_bounded(tool, cwd, &path, home)
-                        .ok()?;
-                    (Some(path), Some(hash))
+                    let (content, hash) = crate::remote::files::read_and_hash_plan_file_bounded(
+                        tool,
+                        cwd,
+                        &path,
+                        home,
+                        Some(session_id),
+                    )
+                    .ok()?;
+                    Some(PlanApprovalBinding {
+                        body: ApprovePlanBody {
+                            content,
+                            is_file: false,
+                        },
+                        file_path: Some(path),
+                        file_hash: Some(hash),
+                        event_key,
+                    })
                 }
-                None => {
-                    if body.is_file {
-                        // 正文本身就是文件路径 → 必须能安全读到才签发。
-                        let hash = crate::remote::files::hash_plan_file_bounded(
-                            tool,
-                            cwd,
-                            &body.content,
-                            home,
-                        )
-                        .ok()?;
-                        (Some(body.content.clone()), Some(hash))
-                    } else {
-                        (None, None)
-                    }
-                }
-            };
-            Some(PlanApprovalBinding {
-                body,
-                file_path,
-                file_hash,
-                event_key,
-            })
+                // 无文件路径可绑定：正文不来自磁盘，维持只读展示，摘要/路径均 None。
+                None => Some(PlanApprovalBinding {
+                    body,
+                    file_path: None,
+                    file_hash: None,
+                    event_key,
+                }),
+            }
         }
     }
 }
@@ -5014,6 +5052,7 @@ fn observe_approval_screen(st: &RemoteState, session: &crate::session::Session, 
                 tool,
                 &session.project_path,
                 home.as_deref(),
+                &session.id,
                 &identity,
                 &page.messages,
             ) else {
@@ -5536,6 +5575,7 @@ pub async fn session_approve(
                         &approval_tool,
                         &approval_cwd,
                         approval_home.as_deref(),
+                        &approve_sid,
                         identity,
                         &page.messages,
                     )
@@ -5599,6 +5639,7 @@ pub async fn session_approve(
                                 &approval_tool,
                                 &approval_cwd,
                                 approval_home.as_deref(),
+                                &approve_sid,
                                 identity,
                                 &page.messages,
                             )
