@@ -589,6 +589,180 @@ pub fn terminal_send_key_script(tty_suffix: &str, key: &str) -> String {
     )
 }
 
+/// 高影响按键（审批 Enter、模式/菜单确认键 enter/tab/1-9）：绑定路径上必须
+/// 走「聚焦就绪 → Rust 侧复核 → 发键」两段式，杜绝单脚本 400ms ready 窗内
+/// 接收者切换（CLI 退出、shell 接管同 tty）对发键不可见。
+pub(crate) fn is_high_impact_key(key: &str) -> bool {
+    matches!(key, "enter" | "tab")
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
+}
+
+/// iTerm2 聚焦就绪脚本（两段式第一段）：只选 tab/session、activate 并等到
+/// tty + 前台一致，**不含任何发键动作**。返回后由 Rust 侧 `current(pid)`
+/// 重新校验前台进程组，再调 [`iterm_send_key_final_script`] 发键。
+pub fn iterm_focus_ready_script(tty_suffix: &str) -> String {
+    format!(
+        r#"{guard}
+        tell application "iTerm2"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        if tty of s is "/dev/{suffix}" then
+                            select s
+                            select t
+                            set index of w to 1
+                            activate
+                            set ready to false
+                            repeat 20 times
+                                set selectedTTY to tty of current session of current tab of current window
+                                tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                                if selectedTTY is "/dev/{suffix}" and isFront then
+                                    set ready to true
+                                    exit repeat
+                                end if
+                                delay 0.02
+                            end repeat
+                            if not ready then return "focus mismatch"
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
+                            tell application "System Events"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch"
+                            end tell
+                            return "found"
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        end tell
+        return "not found"
+    "#,
+        guard = app_running_guard("iTerm2"),
+        suffix = tty_suffix
+    )
+}
+
+/// iTerm2 发键脚本（两段式第二段）：保留原有 tty/前台守卫（发键前最后一道），
+/// **不含 ready 等待循环**——等待已在 [`iterm_focus_ready_script`] 完成。
+pub fn iterm_send_key_final_script(tty_suffix: &str, key: &str) -> String {
+    format!(
+        r#"{guard}
+        tell application "iTerm2"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        if tty of s is "/dev/{suffix}" then
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus mismatch"
+                            tell application "System Events"
+                                if frontmost of process "iTerm2" is false then return "focus mismatch"
+                                {action}
+                            end tell
+                            tell application "System Events" to set isFront to frontmost of process "iTerm2"
+                            if not isFront then return "focus drift"
+                            if tty of current session of current tab of current window is not "/dev/{suffix}" then return "focus drift"
+                            return "found"
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        end tell
+        return "not found"
+    "#,
+        guard = app_running_guard("iTerm2"),
+        suffix = tty_suffix,
+        action = key_action_line(key)
+    )
+}
+
+/// Terminal.app 聚焦就绪脚本（两段式第一段）：选 tab / activate / ready 循环，
+/// 不含 keystroke；Rust 侧复核后才调 [`terminal_send_key_final_script`]。
+pub fn terminal_focus_ready_script(tty_suffix: &str) -> String {
+    format!(
+        r#"{guard}
+        tell application "Terminal"
+            set found to false
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if tty of t is "/dev/{suffix}" then
+                        set selected tab of w to t
+                        set index of w to 1
+                        set found to true
+                        exit repeat
+                    end if
+                end repeat
+                if found then exit repeat
+            end repeat
+            if found then
+                activate
+            end if
+        end tell
+        if found then
+            set ready to false
+            repeat 20 times
+                tell application "Terminal" to set selectedTTY to tty of selected tab of front window
+                tell application "System Events" to set isFront to frontmost of process "Terminal"
+                if selectedTTY is "/dev/{suffix}" and isFront then
+                    set ready to true
+                    exit repeat
+                end if
+                delay 0.02
+            end repeat
+            if not ready then return "focus mismatch"
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+            end tell
+            tell application "System Events"
+                if frontmost of process "Terminal" is false then return "focus mismatch"
+            end tell
+            return "found"
+        else
+            return "not found"
+        end if
+    "#,
+        guard = app_running_guard("Terminal"),
+        suffix = tty_suffix
+    )
+}
+
+/// Terminal.app 发键脚本（两段式第二段）：保留原有 tty/前台守卫 + keystroke，
+/// 不含 ready 等待循环。
+pub fn terminal_send_key_final_script(tty_suffix: &str, key: &str) -> String {
+    format!(
+        r#"{guard}
+        tell application "Terminal"
+            set found to false
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if tty of t is "/dev/{suffix}" then
+                        set found to true
+                        exit repeat
+                    end if
+                end repeat
+                if found then exit repeat
+            end repeat
+        end tell
+        if found then
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus mismatch"
+            end tell
+            tell application "System Events"
+                if frontmost of process "Terminal" is false then return "focus mismatch"
+                {action}
+            end tell
+            tell application "System Events" to set isFront to frontmost of process "Terminal"
+            if not isFront then return "focus drift"
+            tell application "Terminal"
+                if tty of selected tab of front window is not "/dev/{suffix}" then return "focus drift"
+            end tell
+            return "found"
+        else
+            return "not found"
+        end if
+    "#,
+        guard = app_running_guard("Terminal"),
+        suffix = tty_suffix,
+        action = key_action_line(key)
+    )
+}
+
 /// 单键动作行（iTerm2/Terminal 通用派发）：回车、Esc 和方向键走控制键；
 /// 其余用 `keystroke "<key>"` 发送字面量（内部完成转义）。
 fn key_action_line(key: &str) -> String {
@@ -981,6 +1155,12 @@ impl Injector for RealInjector {
         }
         match &target.host {
             MacTerminalHost::Tmux { pane_id } => {
+                // 发键前复核 pane 绑定：入口 current(pid) 之后若有别的动作
+                // （此处虽无，仍保留纵深）复制模式/死亡/漂移都必须零发键，
+                // 明确回报目标变化原因，不回退其他宿主。
+                if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                    return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
+                }
                 let mut command = std::process::Command::new("tmux");
                 command.args(tmux_key_args(pane_id, key));
                 let output =
@@ -1021,12 +1201,47 @@ impl Injector for RealInjector {
                     .rsplit('/')
                     .next()
                     .unwrap_or(&target.identity.tty);
-                let script = match host {
-                    MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
-                    MacTerminalHost::TerminalApp { .. } => terminal_send_key_script(suffix, key),
-                    MacTerminalHost::Tmux { .. } => unreachable!(),
-                };
-                crate::window::applescript::execute_key_applescript_with_deadline(&script, deadline)
+                if is_high_impact_key(key) {
+                    // 设计 A：聚焦就绪（≤400ms ready 循环）在第一段脚本内完成，
+                    // 返回后立即在 Rust 侧重跑 current(pid)（含 ps foreground），
+                    // 才把发键脚本交出去——就绪窗内 shell 接管 tty/tpgid 可以拦截。
+                    let focus_script = match host {
+                        MacTerminalHost::ITerm2 { .. } => iterm_focus_ready_script(suffix),
+                        MacTerminalHost::TerminalApp { .. } => terminal_focus_ready_script(suffix),
+                        MacTerminalHost::Tmux { .. } => unreachable!(),
+                    };
+                    crate::window::applescript::execute_key_applescript_with_deadline(
+                        &focus_script,
+                        deadline,
+                    )?;
+                    if ScreenReadTarget::current(pid).as_ref() != Some(target) {
+                        return Err(
+                            "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
+                        );
+                    }
+                    let key_script = match host {
+                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),
+                        MacTerminalHost::TerminalApp { .. } => {
+                            terminal_send_key_final_script(suffix, key)
+                        }
+                        MacTerminalHost::Tmux { .. } => unreachable!(),
+                    };
+                    crate::window::applescript::execute_key_applescript_with_deadline(
+                        &key_script,
+                        deadline,
+                    )
+                } else {
+                    let script = match host {
+                        MacTerminalHost::ITerm2 { .. } => iterm_send_key_script(suffix, key),
+                        MacTerminalHost::TerminalApp { .. } => {
+                            terminal_send_key_script(suffix, key)
+                        }
+                        MacTerminalHost::Tmux { .. } => unreachable!(),
+                    };
+                    crate::window::applescript::execute_key_applescript_with_deadline(
+                        &script, deadline,
+                    )
+                }
             }
         }
     }
@@ -1691,6 +1906,10 @@ mod tests {
     }
 
     // 绑定屏读与发键在同一子进程和线程内完成，PATH/HOME 不污染并行测试。
+    // 反例时序纪律：tty/lstart/pane_id/pane_tty 在入口检查前漂移；foreground 与
+    // pane_mode 必须在入口检查健康之后、最终发键之前才漂移——否则测不到本任务新增的
+    // 发键前复核。foreground 由 fake 聚焦脚本翻转 tpgid；pane_mode 由 fake tmux
+    // 在发键前那次 4 字段 list-panes 翻转 in_mode。
     #[cfg(target_os = "macos")]
     #[test]
     fn bound_key_rejects_identity_and_pane_drift_without_host_fallback() {
@@ -1708,7 +1927,10 @@ mod tests {
                 "屏读应先绑定目标"
             );
             let target = ScreenReadTarget::current(12345).expect("绑定目标应可复核");
-            std::fs::write(dir.join("dispatch"), "").unwrap();
+            match case.as_str() {
+                "foreground" | "consistent_gui" | "pane_mode" => {}
+                _ => std::fs::write(dir.join("dispatch"), "").unwrap(),
+            }
             let result = RealInjector.locate_and_send_key_bound_deadline(
                 12345,
                 "enter",
@@ -1716,7 +1938,7 @@ mod tests {
                 Some(Instant::now() + Duration::from_secs(10)),
                 Some(&target),
             );
-            if case == "consistent" {
+            if case.starts_with("consistent") {
                 assert!(result.is_ok(), "一致目标应发键成功：{result:?}");
             } else {
                 assert!(result.is_err(), "漂移目标必须拒绝发键：{case}");
@@ -1724,13 +1946,89 @@ mod tests {
             return;
         }
 
-        for case in ["tty", "lstart", "pane_id", "pane_tty", "consistent"] {
+        const PS: &str = r#"#!/bin/sh
+d="$TUVIS_BOUND_KEY_DIR"
+n=0
+[ -f "$d/ps-count" ] && read n < "$d/ps-count"
+n=$((n+1))
+printf '%s\n' "$n" > "$d/ps-count"
+if [ -e "$d/dispatch" ]; then
+  case "$TUVIS_BOUND_KEY_CASE" in
+    tty) printf 'ttys988 Mon Jan  1 00:00:00 2024 1234 1234 S+\n'; exit 0;;
+    lstart) printf 'ttys987 Tue Jan  2 00:00:00 2024 1234 1234 S+\n'; exit 0;;
+    foreground)
+      printf '%s\n' "$n" > "$d/ps-drift-at"
+      printf 'ttys987 Mon Jan  1 00:00:00 2024 1234 4321 S+\n'; exit 0;;
+  esac
+fi
+printf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\n'
+"#;
+        const PGREP: &str = r#"#!/bin/sh
+case "$TUVIS_BOUND_KEY_CASE" in
+  foreground|consistent_gui) [ "$2" = Terminal ];;
+  *) [ "$2" = tmux ];;
+esac
+"#;
+        const TMUX: &str = r#"#!/bin/sh
+d="$TUVIS_BOUND_KEY_DIR"
+case "$1" in
+  list-panes)
+    if [ "$4" != '#{pane_id} #{pane_tty} #{pane_in_mode} #{pane_dead}' ]; then
+      printf '%%42 /dev/ttys987\n'; exit 0
+    fi
+    n=0
+    [ -f "$d/lp-count" ] && read n < "$d/lp-count"
+    n=$((n+1))
+    printf '%s\n' "$n" > "$d/lp-count"
+    if [ "$TUVIS_BOUND_KEY_CASE" = pane_mode ] && [ "$n" -ge 3 ]; then
+      printf '%%42 /dev/ttys987 1 0\n'; exit 0
+    fi
+    if [ -e "$d/dispatch" ]; then
+      case "$TUVIS_BOUND_KEY_CASE" in
+        pane_id) printf '%%43 /dev/ttys987 0 0\n'; exit 0;;
+        pane_tty) printf '%%42 /dev/ttys988 0 0\n'; exit 0;;
+      esac
+    fi
+    printf '%%42 /dev/ttys987 0 0\n';;
+  capture-pane) printf 'screen\n';;
+  send-keys) printf '%s\n' "$3" >> "$d/sent";;
+  *) exit 2;;
+esac
+"#;
+        const OSASCRIPT: &str = r#"#!/bin/sh
+d="$TUVIS_BOUND_KEY_DIR"
+case "$2" in
+  *'keystroke return'*)
+    printf 'call\n' >> "$d/osascript-called"
+    printf 'found\n'; exit 0;;
+  *'repeat 20 times'*)
+    : > "$d/focus-ready"
+    if [ "$TUVIS_BOUND_KEY_CASE" = foreground ]; then : > "$d/dispatch"; fi
+    printf 'found\n'; exit 0;;
+  *) printf 'stub screen\n'; exit 0;;
+esac
+"#;
+
+        let only = std::env::var("TUVIS_BOUND_KEY_ONLY").unwrap_or_default();
+        for case in [
+            "tty",
+            "lstart",
+            "foreground",
+            "pane_id",
+            "pane_tty",
+            "pane_mode",
+            "consistent",
+            "consistent_gui",
+        ] {
+            if !only.is_empty() && only != case {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             for (name, script) in [
-                ("ps", "#!/bin/sh\nif [ -e \"$TUVIS_BOUND_KEY_DIR/dispatch\" ]; then\n case \"$TUVIS_BOUND_KEY_CASE\" in\n  tty) printf 'ttys988 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'; exit 0 ;;\n  lstart) printf 'ttys987 Tue Jan  2 00:00:00 2024 1234 1234 S+\\n'; exit 0 ;;\n esac\nfi\nprintf 'ttys987 Mon Jan  1 00:00:00 2024 1234 1234 S+\\n'\n"),
-                ("pgrep", "#!/bin/sh\n[ \"$2\" = tmux ]\n"),
-                ("tmux", "#!/bin/sh\ncase \"$1\" in\n list-panes)\n  if [ -e \"$TUVIS_BOUND_KEY_DIR/dispatch\" ]; then\n   case \"$TUVIS_BOUND_KEY_CASE\" in\n    pane_id) printf '%%43 /dev/ttys987 0 0\\n'; exit 0 ;;\n    pane_tty) printf '%%42 /dev/ttys988 0 0\\n'; exit 0 ;;\n   esac\n  fi\n  printf '%%42 /dev/ttys987 0 0\\n' ;;\n capture-pane) printf 'screen\\n' ;;\n send-keys) printf '%s\\n' \"$3\" >> \"$TUVIS_BOUND_KEY_DIR/sent\" ;;\n *) exit 2 ;;\nesac\n"),
-                ("osascript", "#!/bin/sh\nprintf 'called\\n' >> \"$TUVIS_BOUND_KEY_DIR/osascript-called\"\nexit 0\n"),
+                ("ps", PS),
+                ("pgrep", PGREP),
+                ("tmux", TMUX),
+                ("osascript", OSASCRIPT),
             ] {
                 let path = dir.path().join(name);
                 std::fs::write(&path, script).unwrap();
@@ -1743,6 +2041,7 @@ mod tests {
                 .env("TUVIS_HOME", dir.path())
                 .env("TUVIS_BOUND_KEY_CASE", case)
                 .env("TUVIS_BOUND_KEY_DIR", dir.path())
+                .env("TUVIS_BOUND_KEY_ONLY", &only)
                 .output()
                 .unwrap();
             assert!(
@@ -1752,15 +2051,45 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             let sent = std::fs::read_to_string(dir.path().join("sent")).unwrap_or_default();
-            if case == "consistent" {
-                assert_eq!(sent.lines().collect::<Vec<_>>(), vec!["%42"]);
-            } else {
-                assert!(sent.is_empty(), "{case} 不得投递按键：{sent}");
+            let calls =
+                std::fs::read_to_string(dir.path().join("osascript-called")).unwrap_or_default();
+            match case {
+                "consistent" => {
+                    assert_eq!(sent.lines().collect::<Vec<_>>(), vec!["%42"]);
+                    assert!(calls.is_empty());
+                }
+                "consistent_gui" => {
+                    assert!(sent.is_empty());
+                    assert_eq!(calls.lines().count(), 1, "一致 GUI 目标应恰好发键一次");
+                    assert!(dir.path().join("focus-ready").exists());
+                }
+                "foreground" => {
+                    assert!(sent.is_empty(), "tpgid 漂移后不得 tmux 发键：{sent}");
+                    assert!(
+                        calls.is_empty(),
+                        "tpgid 漂移后 keystroke 脚本不得被调用：{calls}"
+                    );
+                    let drift_at = std::fs::read_to_string(dir.path().join("ps-drift-at"))
+                        .expect("必须记录漂移发生在第几次 ps");
+                    let at: u32 = drift_at.trim().parse().unwrap();
+                    assert!(
+                        at >= 5,
+                        "tpgid 漂移必须发生在入口检查之后（ps#{at}），不能提前污染绑定"
+                    );
+                }
+                "pane_mode" => {
+                    assert!(sent.is_empty(), "pane in_mode 时不得发键：{sent}");
+                    assert!(calls.is_empty());
+                    let lp = std::fs::read_to_string(dir.path().join("lp-count"))
+                        .expect("必须记录 list-panes 复核");
+                    let lp: u32 = lp.trim().parse().unwrap();
+                    assert!(lp >= 3, "发键前必须有一次额外 list-panes 复核（{lp}）");
+                }
+                _ => {
+                    assert!(sent.is_empty(), "{case} 不得投递按键：{sent}");
+                    assert!(calls.is_empty(), "{case} 不得调用 GUI 发键：{calls}");
+                }
             }
-            assert!(
-                !dir.path().join("osascript-called").exists(),
-                "{case} 不得回退图形宿主"
-            );
         }
     }
 
@@ -1868,7 +2197,9 @@ mod tests {
                 );
             }
             "key" => {
-                assert_eq!(calls.lines().count(), 1, "审批单键应恰好派发一次");
+                // 高影响键走两段式：focus-ready 脚本后还有 keystroke 脚本，
+                // 两次 osascript 调用均属同一次审批单键的绑定投递（focus 不含按键）。
+                assert_eq!(calls.lines().count(), 2, "审批单键应先聚焦后发键");
                 assert!(
                     scripts.contains("tell application \"Terminal\""),
                     "审批单键必须留在 Terminal.app：{scripts}"
@@ -2406,6 +2737,45 @@ mod tests {
             r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch""#,
             "Terminal",
         );
+    }
+
+    #[test]
+    fn high_impact_keys_use_split_ready_then_key_scripts() {
+        // 设计 A 结构锁：高影响键必须拆成 ready 脚本 + final 脚本——ready 段
+        // 只聚焦不按键（含 ready 循环）；final 段不等待、守卫仍先于 keystroke。
+        for key in ["enter", "tab", "1", "9"] {
+            assert!(is_high_impact_key(key), "{key} 应为高影响键");
+            for (ready, final_script, tty_guard, process) in [
+                (
+                    iterm_focus_ready_script("ttys005"),
+                    iterm_send_key_final_script("ttys005", key),
+                    r#"if tty of current session of current tab of current window is not "/dev/ttys005" then return "focus mismatch""#,
+                    "iTerm2",
+                ),
+                (
+                    terminal_focus_ready_script("ttys005"),
+                    terminal_send_key_final_script("ttys005", key),
+                    r#"if tty of selected tab of front window is not "/dev/ttys005" then return "focus mismatch""#,
+                    "Terminal",
+                ),
+            ] {
+                assert!(ready.contains("repeat 20 times"), "ready 段须等待聚焦");
+                assert!(
+                    !ready.contains("keystroke") && !ready.contains("key code"),
+                    "ready 段不得发键：{key}"
+                );
+                assert!(
+                    !final_script.contains("repeat 20 times"),
+                    "final 段不得重跑 ready 等待窗"
+                );
+                if key == "enter" {
+                    assert_key_guards_precede_action(&final_script, tty_guard, process);
+                }
+            }
+        }
+        for key in ["esc", "left", "up", "0", "shift+tab"] {
+            assert!(!is_high_impact_key(key), "{key} 不应拆成两段式");
+        }
     }
 
     #[test]
