@@ -38,10 +38,13 @@ import {
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
-  modeSwitchWroteSomething,
+  modeRecheckPolicy,
+  modeRecheckSatisfied,
+  isAuthoritativeModeObservation,
   subscribeIdentityRevision,
   currentIdentityRevision,
   type MamMode,
+  type ModeRecheckPolicy,
   type ModeGroupView,
   type SessionModeTargetIdentity,
   type SessionModeView,
@@ -61,6 +64,7 @@ import {
   sessionOptionPendingTargetKeys,
   sessionOptionRecheckRevision,
   sessionOptionRecheckFields,
+  sessionOptionRecheckPolicy,
   sessionOptionRecheckTargets,
   sessionOptionRecheckRelativeFrom,
   sessionOptionTargetKey,
@@ -435,17 +439,10 @@ export function projectTerminalModeOptions(
 }
 
 /**
- * 终端回读值是否可作为**本次写**的权威证据（C08 / I5）。
- *
- * `screen` = 终端实时屏读；缺省（旧载荷未区分）= 沿用既有按屏读处理；
- * `memory` = 「上次切换」记忆、`null` = 未知——都只是**上次状态**，不得据此确认
- * 写入成功，也不得据此解除待核对锁。
+ * 终端回读值是否可作为**本次写**的权威证据（C08 / I5）——实现已收敛到
+ * `api.ts`（ModeBar / SessionOptions 共用同一判据）；此处重导出保持既有导入面。
  */
-export function isAuthoritativeModeObservation(
-  source: "screen" | "memory" | "null" | undefined
-): boolean {
-  return source === undefined || source === "screen";
-}
+export { isAuthoritativeModeObservation } from "./api";
 
 interface ZcodeCatalog {
   provider: string;
@@ -1740,6 +1737,7 @@ interface RecheckFrozen {
   fields: readonly string[];
   targets: Readonly<Record<string, string>>;
   relativeFrom: Readonly<Record<string, string | null>>;
+  policy?: ModeRecheckPolicy | "legacy";
 }
 
 /** 终端来源的选项槽：只读 GET /session-mode，写入只走 sessionModeSwitch。 */
@@ -1952,18 +1950,20 @@ export function TerminalSessionOptions({
           // **C08 / I5**：显式核对的判据必须逐字段比对**本次未决目标**，且来源
           // 只能是屏读（`memory` = 上次切换、`null` = 未知都不是本次写的证据）。
           // 只判断「读到了某个非空值」会把旧值/记忆值当成功并错误解锁。
+          // **三种核对策略与 ModeBar 共用同一判据**（`modeRecheckSatisfied`）：
+          // uncommitted 读到权威原档即可恢复；committed 须命中目标档；unknown
+          // 无基线时不能仅凭旧档解锁。
+          const policy =
+            frozen?.policy ??
+            sessionOptionRecheckPolicy(session.id, TERMINAL_MODE_OPERATION_CHANNEL, targetKey);
           applied =
             projected.length > 0 &&
             projected.every((option) => option.current !== null) &&
             requiredFields.every((key) => {
-              if (Object.prototype.hasOwnProperty.call(relativeFrom, key)) {
-                const group = next.groups?.find((candidate) => candidate.id === key);
-                return (
-                  group !== undefined &&
-                  group.current !== null &&
-                  isAuthoritativeModeObservation(group.currentSource) &&
-                  (relativeFrom[key] === null || group.current !== relativeFrom[key])
-                );
+              const group = next.groups?.find((candidate) => candidate.id === key);
+              if (group !== undefined) {
+                if (!isAuthoritativeModeObservation(group.currentSource)) return false;
+                return modeRecheckSatisfied(policy, group.current, targets[key], relativeFrom[key]);
               }
               const option = projected.find((candidate) => candidate.key === key);
               if (
@@ -1977,8 +1977,7 @@ export function TerminalSessionOptions({
               // （plan/default/...），必须经候选表反解后再逐字段比对。
               const currentValue = currentChoiceValue(option);
               if (currentValue === null) return false;
-              const target = targets[key];
-              return target === undefined || currentValue === target;
+              return modeRecheckSatisfied(policy, currentValue, targets[key], relativeFrom[key]);
             });
         }
       } catch {
@@ -2089,6 +2088,11 @@ export function TerminalSessionOptions({
         pendingTargetKey()
       ),
       relativeFrom: sessionOptionRecheckRelativeFrom(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pendingTargetKey()
+      ),
+      policy: sessionOptionRecheckPolicy(
         session.id,
         TERMINAL_MODE_OPERATION_CHANNEL,
         pendingTargetKey()
@@ -2301,9 +2305,12 @@ export function TerminalSessionOptions({
       /** 与本次操作关联的权威回读读到的值（null=回读成功但无该字段/无读能力）。 */
       observed?: string | null;
       readConfirmed: boolean;
-      /** **未提交阶段的上锁**（draft/menu_open/selected）：只要求核对到「离开操作前
-       *  基线」，不要求命中目标档——否则尚未提交的切换永远等不到目标档 = 死锁。 */
+      /** **未提交阶段的上锁**（draft/menu_open/selected）：只要求核对到权威
+       *  原档，不要求命中目标档——否则尚未提交的切换永远等不到目标档 = 死锁。 */
       precommitLock?: boolean;
+      /** **本字段的核对策略**（与 ModeBar 共用的三态；缺省 = 旧口径 legacy）。
+       *  逐字段保存：同批不同字段可能停在不同阶段（A 未提交、B 已提交）。 */
+      recheckPolicy?: ModeRecheckPolicy | "legacy";
       /** 明确结论（网络/超时/错配等不能由 settleField 从回执推导的路径）。 */
       override?: SessionOptionFieldSettlement;
       message: string | null;
@@ -2356,7 +2363,9 @@ export function TerminalSessionOptions({
     };
     /** 早期登记（POST 后、终态结算前卸载也能留下原目标）；最终集合由
      *  [`settlePendingLock`] 在整批收口时整体替换。 */
-    const lockRecheck = (): void => {
+    const lockRecheck = (
+      policy: "uncommitted" | "committed" | "unknown" | "legacy" = "legacy"
+    ): void => {
       const targets = unresolvedTargets();
       const relative = unresolvedRelative();
       const fields = [...Object.keys(targets), ...Object.keys(relative)];
@@ -2370,22 +2379,34 @@ export function TerminalSessionOptions({
         fields,
         targets,
         applyTargetKey,
-        relative
+        relative,
+        policy
       );
     };
     /** 整批收口：把该冻结目标的未决集合替换为「已尝试且未独立确认」的最终字段；
-     *  空集合 = 没有任何可能已写未确认项，撤锁（含已确认/明确拒绝/未发送字段）。 */
+     *  空集合 = 没有任何可能已写未确认项，撤锁（含已确认/明确拒绝/未发送字段）。
+     *  **核对策略随未决字段保留**：失败回执已按阶段登记 uncommitted/committed/
+     *  unknown 时，不能被结算默认值冲回 legacy（否则未提交锁会重新要求目标档、
+     *  未知锁会退化成「读到旧档即解锁」）。同批字段策略不一致 → 退回 legacy
+     *  （旧口径最保守合并）。 */
     const settlePendingLock = (): void => {
       const targets = unresolvedTargets();
       const relative = unresolvedRelative();
+      const unresolvedKeys = new Set([...Object.keys(targets), ...Object.keys(relative)]);
+      const policies = new Set(
+        [...unresolvedKeys].map((key) => records.get(key)?.recheckPolicy ?? ("legacy" as const))
+      );
+      const policy: ModeRecheckPolicy | "legacy" =
+        policies.size === 1 ? ([...policies][0] as ModeRecheckPolicy | "legacy") : "legacy";
       replaceSessionOptionPending(
         requestSession,
         TERMINAL_MODE_OPERATION_CHANNEL,
         pairingEpochAtStart,
-        [...Object.keys(targets), ...Object.keys(relative)],
+        [...unresolvedKeys],
         targets,
         applyTargetKey,
-        relative
+        relative,
+        policy
       );
     };
     /** 最终回读不可用/来自旧代际：未证实字段一律 unknown（已独立核实的保住证据）。 */
@@ -2592,15 +2613,16 @@ export function TerminalSessionOptions({
             // 组件卸载/重挂不得让第二入口绕过核对直接再写。
             lockRecheck();
           } else {
-            if (modeSwitchWroteSomething(result)) {
+            const recheckPolicy = modeRecheckPolicy(result);
+            if (recheckPolicy !== null) {
               // 已有写入发生（结构化阶段/释放警告/旧不确定文案）：先登记核对锁，
               // 展示已写阶段与防重提示，不允许第二入口绕过核对再写。
               record.write = "none";
-              // 仅 final_key（或老后端无阶段信息的已写）才要求核对到目标档；
-              // 未提交阶段只要求离开基线，避免死锁。
-              record.precommitLock =
-                typeof result.writtenStage === "string" && result.writtenStage !== "final_key";
-              lockRecheck();
+              // 未提交阶段只要求读到权威值（原档亦可）；committed 要求目标档；
+              // unknown 无基线时不能仅凭旧档解锁（命中目标档可解锁）。
+              record.precommitLock = recheckPolicy === "uncommitted";
+              record.recheckPolicy = recheckPolicy;
+              lockRecheck(recheckPolicy);
               record.override = "unknown";
               const stage = result.writtenStage
                 ? i18n.t(`mobile.mode.writtenStage.${result.writtenStage}`)
@@ -2679,8 +2701,10 @@ export function TerminalSessionOptions({
           if (state === "failed") record.write = "failed";
           record.message = zeroWrite
             ? i18n.t("mobile.sessionOptions.writeNotSubmitted")
-            : error instanceof SessionOptionApplyTimeoutError
-              ? i18n.t("mobile.sessionOptions.writeUnknown")
+            : error instanceof SessionOptionApplyTimeoutError || state === "unknown"
+              ? // 网络层/5xx/无法识别的失败 = 可能已送达：界面口径必须是「结果未知」，
+                // 不得把裸网络串（「网络异常——详见日志」）当结论展示。
+                i18n.t("mobile.sessionOptions.writeUnknown")
               : terminalModeErrorText(error);
           record.preserveDraft = true;
           if (state === "unknown") lockRecheck();

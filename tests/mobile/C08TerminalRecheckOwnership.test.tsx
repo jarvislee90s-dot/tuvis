@@ -367,6 +367,99 @@ describe("C08 终端 Sheet 核对所有权", () => {
     );
   });
 
+  it("P1 反例（Sheet）：提交状态未知 + 无基线，读到旧档不解锁，读到目标档才解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    /** 显式核对后屏读值：先旧档（plan），再目标档（default）。 */
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 提交状态未知（无阶段记录）但可能已送达：核对策略 = unknown。
+          return json({
+            status: "failed",
+            error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端",
+            writtenStage: null,
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // 第一次核对：只读到旧档（plan）——无基线不能仅凭旧档解锁（防误重发）。
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+    // 第二次核对：读到本次目标档（default）——提交确实落地的强证据，解锁。
+    screenLevel = "default";
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
+  it("P1 反例（ModeBar）：提交状态未知 + 无基线，读到旧档不解锁，读到目标档才解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "INJECT_FOCUS_DRIFT_UNCERTAIN: 操作可能已送达，请先核对终端",
+            writtenStage: null,
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    // 第一次核对：只读到旧档——锁必须保留。
+    const first = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(first);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // 第二次核对：读到目标档——解锁。
+    screenLevel = "default";
+    const second = await screen.findByRole("button", { name: /重新核对/ });
+    await waitFor(() => expect(second).toBeEnabled());
+    fireEvent.click(second);
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
   it("Sheet 旧后端（无 deliveryFact，仅 INJECT_ATTACH_RELEASE_FAILED）→ 保守保锁", async () => {
     let posts = 0;
     vi.stubGlobal(

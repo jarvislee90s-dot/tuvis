@@ -2911,6 +2911,23 @@ pub struct MenuStagesOutcome {
     pub receipt_seen: Option<bool>,
 }
 
+thread_local! {
+    /// **最终确认角色标记**（P1 复审）：编排在发出 Full Access 最终肯定项/最终提交键
+    /// 之前置位；生产 send 闭包消费该标记以区分「初选 selected」与「最终提交
+    /// final_key」——不能只按键名推断（初选与确认同为数字）。
+    static FINAL_CONFIRM_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 由编排在**最终提交键**发出前调用；随后的第一次 send 消费该标记。
+pub fn mark_final_confirm() {
+    FINAL_CONFIRM_PENDING.with(|c| c.set(true));
+}
+
+/// 生产 send 闭包在每次写入成功后调用：返回本次写入是否为最终提交角色。
+pub fn take_final_confirm_role() -> bool {
+    FINAL_CONFIRM_PENDING.with(|c| c.replace(false))
+}
+
 /// 菜单路径的**终端 IO 三件套**（读屏 / 发键 / 步进等待）——[`run_menu_stages`] 与
 /// [`navigate_until_highlighted`] 共用的能力包。
 ///
@@ -3260,6 +3277,8 @@ where
                     return Err("INJECT_MANUAL_CHECK: 确认框已变化，请核对终端".into());
                 }
             }
+            // 最终确认键（与初选同为数字，角色由编排显式标记）
+            mark_final_confirm();
             terminal.send(&o.number.to_string())?;
             terminal.settle();
             confirm_done = true;
@@ -7727,6 +7746,115 @@ mod tests {
             "两处硬性 ≥0.5s：步骤①→②（开菜单→数字）+ 步骤②→③（数字→确认框）"
         );
         assert_eq!(out.receipt_seen, Some(true));
+    }
+
+    /// **场景②之三：最终确认角色由编排显式标记，不按键名推断**（P1 复审）。
+    ///
+    /// Full Access 初选数字（4）与确认框肯定项数字（1）在键名上同为数字；生产
+    /// send 闭包靠 `take_final_confirm_role()` 区分。本测试用**与生产同款**的
+    /// send 闭包（标记消费 + 键名映射）驱动整条编排，断言：
+    /// - 初选 4 → `Selected`（尚未提交）；
+    /// - 确认框肯定项 1 → `FinalKey`（标记已由编排置位）。
+    #[test]
+    fn full_access_digit_roles_distinguish_selection_from_final_confirm() {
+        use crate::inject::queue::WriteStage;
+        use std::cell::{Cell, RefCell};
+        let clean = clean_idle();
+        let menu = e_stage2_screen("codex-perm-menu-4tier.txt");
+        let confirm = e_stage2_screen("codex-full-access-confirm.txt");
+        let receipt = lines(&["• Permissions updated to Full Access"]);
+        let screens = [clean, menu, confirm, receipt];
+        let cursor = Cell::new(0usize);
+        let cur = || screens[cursor.get().min(screens.len() - 1)].clone();
+        let advance = |cursor: &Cell<usize>| {
+            if cursor.get() + 1 < screens.len() {
+                cursor.set(cursor.get() + 1);
+            }
+        };
+        // (key, 是否为最终确认角色)
+        let sent: RefCell<Vec<(String, bool)>> = RefCell::new(Vec::new());
+        let stage = Cell::new(None::<WriteStage>);
+        let outcome = run_codex_permission_stages(
+            MamMode::Bypass,
+            || {
+                advance(&cursor);
+                Ok(())
+            },
+            || loop {
+                match codex_permission_digit_probe(&cur(), MamMode::Bypass) {
+                    PollStep::Ready(d) => return Ok(d),
+                    PollStep::Fatal(why) => return Err(why),
+                    PollStep::NotYet(_) => {
+                        if cursor.get() + 1 >= screens.len() {
+                            return Err("窗尽".into());
+                        }
+                        advance(&cursor);
+                    }
+                }
+            },
+            || loop {
+                match confirm_box_probe(&cur(), "codex", FULL_ACCESS_AFFIRMATIVE_KEYWORD) {
+                    PollStep::Ready((c, _)) => return Ok(Some(c)),
+                    PollStep::Fatal(why) => return Err(why),
+                    PollStep::NotYet(_) => {
+                        if cursor.get() + 1 >= screens.len() {
+                            return Ok(None);
+                        }
+                        advance(&cursor);
+                    }
+                }
+            },
+            || loop {
+                if permission_receipt_verified("codex", &cur(), "Full Access") {
+                    return Ok(Some(cur()));
+                }
+                if cursor.get() + 1 >= screens.len() {
+                    return Ok(None);
+                }
+                advance(&cursor);
+            },
+            || {},
+            &mut Closures {
+                read: || Some(cur()),
+                send: |key: &str| {
+                    // 与生产 send 闭包同款：角色标记优先，其次按键名映射。
+                    let final_role = take_final_confirm_role();
+                    sent.borrow_mut().push((key.to_string(), final_role));
+                    if final_role {
+                        stage.set(Some(WriteStage::FinalKey));
+                    } else {
+                        match key {
+                            "esc" => {}
+                            "tab" => stage.set(Some(WriteStage::MenuOpen)),
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                                stage.set(Some(WriteStage::Selected))
+                            }
+                            _ => stage.set(Some(WriteStage::FinalKey)),
+                        }
+                    }
+                    // 发键本身不推进脚本（重绘窗口由 settle 推进，与
+                    // `run_codex_stage_script` 语义一致）。
+                    Ok(())
+                },
+                settle: || {
+                    advance(&cursor);
+                },
+            },
+        );
+        let out = outcome.expect("Full Access 全链必须走通");
+        assert!(out.confirm_done);
+        let sent = sent.into_inner();
+        assert_eq!(
+            sent,
+            vec![("4".to_string(), false), ("1".to_string(), true)],
+            "初选 4 = 非最终确认角色；确认框肯定项 1 = 最终确认角色（同为数字，角色靠编排标记）"
+        );
+        // 终态：确认数字把阶段推进到 FinalKey（若只按键名映射会停在 Selected）
+        assert_eq!(
+            stage.get(),
+            Some(WriteStage::FinalKey),
+            "确认框肯定项写入后阶段必须是 final_key"
+        );
     }
 
     /// **场景②之二：确认键 = 肯定项的屏上编号，与高亮位置无关**（数字直达与

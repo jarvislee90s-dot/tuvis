@@ -12724,6 +12724,7 @@ pub async fn session_mode_switch(
                     None,
                     None,
                     false,
+                    false,
                 ));
             }
             // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
@@ -12742,6 +12743,7 @@ pub async fn session_mode_switch(
                         None,
                         None,
                         false,
+                        false,
                     ));
                 }
             };
@@ -12752,6 +12754,7 @@ pub async fn session_mode_switch(
                     None,
                     None,
                     false,
+                    false,
                 ));
             }
             if codex_app_form(&current) {
@@ -12760,6 +12763,7 @@ pub async fn session_mode_switch(
                     None,
                     None,
                     None,
+                    false,
                     false,
                 ));
             }
@@ -12773,7 +12777,8 @@ pub async fn session_mode_switch(
                     None,
                     None,
                     false,
-                ))
+                    false,
+                ));
             }
             Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
                 return Some((
@@ -12781,6 +12786,7 @@ pub async fn session_mode_switch(
                     None,
                     None,
                     None,
+                    false,
                     false,
                 ));
             }
@@ -12822,12 +12828,19 @@ pub async fn session_mode_switch(
             None
         };
         let touched = std::cell::Cell::new(false);
+        // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
+        // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
+        let _ = crate::inject::mode::take_final_confirm_role();
         // 第八轮复审 Important 1：非 macOS 的写入/复位分离——写入已成功而复位
         // 失败时，不得压成普通投递失败（会丢失 key_sent 与回读、审计语义）。
         // 复位故障单独收集，最终以 key_sent + release 提示如实回报。
         let release_fault = std::cell::Cell::new(None::<u32>);
         // 最后已写阶段（由各步真实写入推进，不靠 touched 推断零写）
         let written_stage = std::cell::Cell::new(None::<crate::inject::queue::WriteStage>);
+        // **独立写入事实**（P1 复审）：任何实际写入都置位——包括不推进阶段的
+        // 清理 Esc 或编排未映射动作。deliveryFact 据此判「可能已写」，绝不因
+        // stage 未推进而谎报 definitely_unsent。
+        let any_write = std::cell::Cell::new(false);
         let send_key = |key: &str| {
             #[cfg(target_os = "macos")]
             let result = injector.locate_and_send_key_bound_deadline(
@@ -12844,6 +12857,7 @@ pub async fn session_mode_switch(
                         release_fault.set(Some(code));
                     }
                     written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                    any_write.set(true);
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -12874,6 +12888,7 @@ pub async fn session_mode_switch(
                     // 文本注入内嵌提交回车 → 命令已提交（Text 路 = FinalKey；
                     // kimi 开菜单调用点随后覆盖为 MenuOpen）
                     written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                    any_write.set(true);
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -12990,6 +13005,7 @@ pub async fn session_mode_switch(
                             &injector,
                             &release_fault,
                             &written_stage,
+                            &any_write,
                         )
                     }
                 } else {
@@ -13035,6 +13051,7 @@ pub async fn session_mode_switch(
                                     &injector,
                                     &release_fault,
                                     &written_stage,
+                                    &any_write,
                                 )
                             }
                         }
@@ -13165,17 +13182,19 @@ pub async fn session_mode_switch(
             release_fault.get(),
             written_stage.get(),
             touched.get(),
+            any_write.get(),
         ))
     })
     .await;
     // 第八轮复审 Important 1：切档已投递但复位失败 → 仍按 key_sent 回执（保留
     // 回读与审计事实），追加复位故障提示；绝不压成 failed（否则前端显示未发送）。
-    let (result, release_fault, written_stage, wrote) = match attempt {
-        Ok(Some((Ok(attempt), locked, release, stage, wrote))) => (
+    let (result, release_fault, written_stage, wrote, any_write) = match attempt {
+        Ok(Some((Ok(attempt), locked, release, stage, wrote, any))) => (
             Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt))),
             release,
             stage,
             wrote,
+            any,
         ),
         // 忙让位（None 哨兵）：不落审计（无投递发生）
         Ok(None) => {
@@ -13187,7 +13206,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some((Err(e), _, release, stage, wrote))) => (Err(e), release, stage, wrote),
+        Ok(Some((Err(e), _, release, stage, wrote, any))) => (Err(e), release, stage, wrote, any),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -13257,7 +13276,12 @@ pub async fn session_mode_switch(
             // 但无阶段记录」。前端只对 definitely_unsent 放行重试。
             // 可能已送达 = 已有写入 或 平台明确报告「操作可能已送达」
             // （macOS INJECT_FOCUS_DRIFT_UNCERTAIN 支路无阶段记录但可能已发）。
-            let possibly = wrote || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN");
+            // **任何实际写入**（含不推进阶段的清理 Esc）与已捕获的复位故障都算
+            // 可能已送达；平台明确报告「可能已送达」同理。
+            let possibly = wrote
+                || any_write
+                || release_fault.is_some()
+                || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN");
             let delivery_fact = if possibly {
                 "possibly_delivered"
             } else {
@@ -13546,6 +13570,9 @@ fn macos_codex_menu_stages(
     let mut terminal = mode::Closures {
         read,
         send: |key: &str| {
+            // 角色标记必须消费（macOS 侧阶段由前端按 writtenStage 判定）；
+            // 未消费会残留到同线程下一个请求，污染其 selected/final_key 判定。
+            let _ = mode::take_final_confirm_role();
             let current = read().ok_or("INJECT_NO_SCREEN: 发键前读不到终端屏面")?;
             let Some((stage, options, _)) = codex_menu_screen_snapshot(sid, pid, &current) else {
                 return Err("INJECT_MANUAL_CHECK: 权限菜单已变化，请核对终端".into());
@@ -13857,6 +13884,7 @@ fn menu_stages(
     injector: &std::sync::Arc<dyn crate::inject::engine::Injector>,
     release_fault: &std::cell::Cell<Option<u32>>,
     written_stage: &std::cell::Cell<Option<crate::inject::queue::WriteStage>>,
+    any_write: &std::cell::Cell<bool>,
 ) -> Result<InjectAttempt, String> {
     #[cfg(not(windows))]
     {
@@ -13872,6 +13900,7 @@ fn menu_stages(
             injector,
             release_fault,
             written_stage,
+            any_write,
         );
         Err(
             "RAPI_NO_SCREENREAD: 本平台无屏读，权限菜单无法定位（命令已发送，请在终端选择档位）"
@@ -13892,6 +13921,9 @@ fn menu_stages(
             let mut terminal = crate::inject::mode::Closures {
                 read: || read_screen_lines(pid),
                 send: |key: &str| {
+                    // **角色标记必须先消费**（无论本次写入成败）：失败后标记若残留，
+                    // 同线程下一个请求的普通写入会被误标 final_key。
+                    let final_role = crate::inject::mode::take_final_confirm_role();
                     // 写入成功但复位失败 → 记为独立警告；按键本身算成功（已写入），
                     // 后续步骤继续（否则会把「已发键」误报成零写）。
                     match injector.locate_and_send_key_spec_release(pid, key, spec) {
@@ -13899,22 +13931,28 @@ fn menu_stages(
                             if let Some(code) = release {
                                 release_fault.set(Some(code));
                             }
-                            // 按**编排动作**记阶段，不按「发了键」一刀切：
-                            // - esc = 段 0 残留清理（尚未开菜单/选档）→ 不推进阶段；
-                            // - tab = 开菜单（首次或窗尽补发）→ menu_open；
-                            // - 数字/enter/方向/空格等 = 选档或确认 → final_key。
-                            match key {
-                                "esc" => {}
-                                "tab" => written_stage
-                                    .set(Some(crate::inject::queue::WriteStage::MenuOpen)),
-                                // 数字 = 选档（初次或确认框肯定项；成功路径随后覆盖）
-                                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                                    written_stage
-                                        .set(Some(crate::inject::queue::WriteStage::Selected))
+                            // **任何实际写入都置位**（P1 复审）：清理 Esc 虽不推进
+                            // 阶段，但已产生终端副作用——失败回执不得据此谎报零写。
+                            any_write.set(true);
+                            // **按编排角色记阶段**（P1 复审）：Full Access 初选数字与
+                            // 最终确认数字同为数字键，不能按键名推断——编排在发出
+                            // 最终肯定项前 `mark_final_confirm()`，这里消费该标记。
+                            if final_role {
+                                written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                            } else {
+                                match key {
+                                    "esc" => {}
+                                    "tab" => written_stage
+                                        .set(Some(crate::inject::queue::WriteStage::MenuOpen)),
+                                    // 数字 = 初选选档（尚未提交）
+                                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                                        written_stage
+                                            .set(Some(crate::inject::queue::WriteStage::Selected))
+                                    }
+                                    // enter / 其他 = 最终提交/确认
+                                    _ => written_stage
+                                        .set(Some(crate::inject::queue::WriteStage::FinalKey)),
                                 }
-                                // enter / 其他 = 最终提交/确认
-                                _ => written_stage
-                                    .set(Some(crate::inject::queue::WriteStage::FinalKey)),
                             }
                             key_delay();
                             Ok(())
@@ -13940,8 +13978,10 @@ fn menu_stages(
                                 if let Some(code) = release {
                                     release_fault.set(Some(code));
                                 }
-                                // 真实写成功才推进阶段（不用 touched 推断）
+                                // 真实写成功才推进阶段（不用 touched 推断）；
+                                // 独立写入事实同样置位（任何终端副作用都算）。
                                 written_stage.set(Some(crate::inject::queue::WriteStage::Draft));
+                                any_write.set(true);
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -13956,6 +13996,7 @@ fn menu_stages(
                                 }
                                 // 此闸门只发开菜单的 Tab → 菜单已打开（尚未选档）
                                 written_stage.set(Some(crate::inject::queue::WriteStage::MenuOpen));
+                                any_write.set(true);
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -14034,25 +14075,35 @@ fn menu_stages(
             // 推断成某个具体生命周期，而 `MenuTerminal::send(&str)` 要求对**任意**生命
             // 周期成立（higher-ranked）——缺标注即 `implementation of FnMut is not general
             // enough` 编译错。
-            send: |key: &str| match injector.locate_and_send_key_spec_release(pid, key, spec) {
-                Ok(release) => {
-                    if let Some(code) = release {
-                        release_fault.set(Some(code));
-                    }
-                    // 按编排动作：esc 为清理（不推进）；导航键 move 到目标档；
-                    // enter 为最终确认 → 推进 final_key。
-                    match key {
-                        "esc" => {}
-                        // enter = 最终确认；方向/空格/退格 = 导航到目标档（未提交）
-                        "enter" => {
-                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey))
+            send: |key: &str| {
+                // 角色标记先消费（失败也不得残留到同线程下一个请求）。
+                let final_role = crate::inject::mode::take_final_confirm_role();
+                match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                    Ok(release) => {
+                        if let Some(code) = release {
+                            release_fault.set(Some(code));
                         }
-                        _ => written_stage.set(Some(crate::inject::queue::WriteStage::Selected)),
+                        // 任何实际写入都置位（含不推进阶段的 Esc 清理）。
+                        any_write.set(true);
+                        // 编排角色优先（全套编排共用的最终确认标记）：kimi 的最终确认是
+                        // enter，esc 为关闭菜单——两者都不能仅按键名在本层推断。
+                        if final_role {
+                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                        } else {
+                            match key {
+                                "esc" => {}
+                                // enter = 最终确认；方向/空格/退格 = 导航到目标档（未提交）
+                                "enter" => written_stage
+                                    .set(Some(crate::inject::queue::WriteStage::FinalKey)),
+                                _ => written_stage
+                                    .set(Some(crate::inject::queue::WriteStage::Selected)),
+                            }
+                        }
+                        key_delay();
+                        Ok(())
                     }
-                    key_delay();
-                    Ok(())
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
             },
             settle,
         };

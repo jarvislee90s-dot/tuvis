@@ -17,7 +17,9 @@ import {
   currentConfirmedHostId,
   fetchSessionMode,
   sessionModeSwitch,
-  modeSwitchWroteSomething,
+  modeRecheckPolicy,
+  modeRecheckSatisfied,
+  isAuthoritativeModeObservation,
   type MamMode,
   type ModeGroupId,
   type ModeGroupView,
@@ -35,6 +37,7 @@ import {
   sessionOptionRecheckFields,
   sessionOptionRecheckRevision,
   sessionOptionRecheckTargets,
+  sessionOptionRecheckPolicy,
   sessionOptionRecheckRelativeFrom,
   sessionOptionTargetKey,
   setSessionOptionNeedsRecheck,
@@ -192,15 +195,14 @@ export default function ModeBar({
       const groups = modeGroups(next);
       // **C08**：待核对字段必须逐字段比对本次提交目标，且来源只能是屏读；
       // 「读到某个非空值」或「上次切换记忆」都不能解锁。
+      // **三种核对策略共用**（P1 复审）：committed 命中目标档；uncommitted 读到
+      // 任何权威非 null（原档即恢复）；unknown 必须有基线且已离开基线。
+      const policy = sessionOptionRecheckPolicy(session.id, channel, recheckTargetKey);
       const fieldsVerified = fields.every((key) => {
         const group = next.groups?.find((candidate) => candidate.id === key);
-        if (group === undefined || group.current === null) return false;
+        if (group === undefined) return false;
         if (group.currentSource === "memory" || group.currentSource === "null") return false;
-        if (Object.prototype.hasOwnProperty.call(relativeFrom, key)) {
-          return relativeFrom[key] === null || group.current !== relativeFrom[key];
-        }
-        const target = targets[key];
-        return target === undefined || group.current === target;
+        return modeRecheckSatisfied(policy, group.current, targets[key], relativeFrom[key]);
       });
       if (groups.length === 0 || groups.some((group) => group.current === null) || !fieldsVerified)
         return;
@@ -307,8 +309,16 @@ export default function ModeBar({
       const activeGroup = view ? modeGroups(view).find((item) => item.id === groupKey) : undefined;
       const relative = activeGroup?.step === true;
       const lockTargets = relative ? {} : { [groupKey]: target };
+      // 相对 step 的基线必须取**权威**当前档：旧后端无 `currentSource` 字段
+      // （undefined = 权威，同 `isAuthoritativeModeObservation`），不得因为字段
+      // 缺失就把基线记成 null——那会让 unknown 策略在登记时就没有基线可用。
       const relativeFrom = relative
-        ? { [groupKey]: activeGroup?.currentSource === "screen" ? activeGroup.current : null }
+        ? {
+            [groupKey]:
+              activeGroup !== undefined && isAuthoritativeModeObservation(activeGroup.currentSource)
+                ? activeGroup.current
+                : null,
+          }
         : {};
       try {
         if (!isPairingEpochCurrent(pairingEpochAtStart)) return;
@@ -370,12 +380,13 @@ export default function ModeBar({
             reportReceipt(res.hint ?? i18n.t("mobile.mode.sentVerifyHint"), "error");
           }
         } else {
-          if (modeSwitchWroteSomething(res)) {
+          const policy = modeRecheckPolicy(res);
+          if (policy !== null) {
             const groupKey: ModeGroupId = g ?? "mode";
-            // **恢复条件与实际阶段一致**：只有最终键已发（final_key）才要求核对到
-            // 目标档；draft/menu_open/selected 属于「尚未提交」，核对只需确认当前档
-            // 已离开操作前基线（relativeFrom），否则永远等不到目标档 = 死锁。
-            const committed = res.writtenStage === "final_key";
+            // **三种核对策略共用**（P1 复审）：committed 要求命中目标档；
+            // uncommitted 只需任何权威非 null 值（原档亦可）；
+            // unknown 保存目标 + 操作前基线——无基线旧档不能解锁，但读到本次
+            // 目标档（提交确实落地）可解锁；相对动作退为「离开基线」。
             setSessionOptionNeedsRecheck(
               session.id,
               TERMINAL_MODE_OPERATION_CHANNEL,
@@ -383,14 +394,10 @@ export default function ModeBar({
               true,
               undefined,
               [groupKey],
-              committed ? lockTargets : {},
+              policy === "uncommitted" ? {} : lockTargets,
               switchTargetKey,
-              committed
-                ? relativeFrom
-                : {
-                    [groupKey]:
-                      activeGroup?.currentSource === "screen" ? activeGroup.current : null,
-                  }
+              policy === "uncommitted" ? {} : relativeFrom,
+              policy
             );
           }
           // 第十轮复审 Important 2：失败回执的**已写阶段**与独立复位警告必须可见

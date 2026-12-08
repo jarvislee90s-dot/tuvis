@@ -2249,32 +2249,88 @@ export function terminalDeliveryUncertain(error: string | null | undefined): boo
   );
 }
 
-/** 模式切换失败回执是否**已有写入发生**（第十一轮复审 Important 2）：
- *  结构化 `writtenStage` 存在即视为已写（不再只靠错误文案判据）；
- *  同时兼容旧的「投递不确定」文案。ModeBar 与 SessionOptions 共用本判据。 */
-export function modeSwitchWroteSomething(result: {
+/** **核对策略三态**（P1 复审）：两个入口（ModeBar / SessionOptions）共用。
+ *  - `uncommitted`：明确未提交（draft/menu_open/selected）——核对只需看到权威
+ *    非 null 原档即可恢复（不需要目标档、也不要求「变化」）；
+ *  - `committed`：最终提交已发出（final_key / verified）——核对必须命中目标档；
+ *  - `unknown`：提交状态未知（可能已写但无阶段记录）——**不得**仅凭无基线旧档
+ *    解锁，必须确认离开操作前基线（无基线时保持锁）。
+ */
+export type ModeRecheckPolicy = "uncommitted" | "committed" | "unknown";
+
+/** 失败回执 → 核对策略。deliveryFact 为权威：definitely_unsent = 无锁（不返回
+ *  策略）；possibly_delivered 时按阶段细分；老后端按旧文案保守判 unknown。 */
+export function modeRecheckPolicy(result: {
   error?: string | null;
   writtenStage?: string | null;
   releaseWarning?: string | null;
   deliveryFact?: "definitely_unsent" | "possibly_delivered" | "verified" | null;
-}): boolean {
-  // **deliveryFact 是权威三态**（新后端）：只有 definitely_unsent 放行重试；
-  // 其余（含 possibly_delivered / verified / 未知值）一律保守上锁核对。
+}): ModeRecheckPolicy | null {
+  const stage = result.writtenStage ?? null;
   if ("deliveryFact" in result && result.deliveryFact != null) {
-    return result.deliveryFact !== "definitely_unsent";
+    if (result.deliveryFact === "definitely_unsent") return null;
+    if (result.deliveryFact === "verified") return "committed";
+    if (stage === "final_key") return "committed";
+    if (stage !== null) return "uncommitted";
+    return "unknown";
   }
-  // 无 deliveryFact 的新后端中期形态：结构化字段优先；
-  // **但 writtenStage/releaseWarning 全 null 不等于零写**——macOS 的
-  // INJECT_FOCUS_DRIFT_UNCERTAIN 支路就是这种形状，必须继续按不确定文案保锁。
   if ("writtenStage" in result || "releaseWarning" in result) {
-    if (Boolean(result.writtenStage) || Boolean(result.releaseWarning)) return true;
-    return terminalDeliveryUncertain(result.error);
+    if (stage === "final_key") return "committed";
+    if (stage !== null || result.releaseWarning) return "uncommitted";
+    // 全 null：macOS 不确定支路（可能已写但无阶段记录）
+    return terminalDeliveryUncertain(result.error) ? "unknown" : null;
   }
-  // 老后端：旧不确定文案 + 旧「已写入但复位失败」码（无结构化字段时保守防重）。
-  return (
-    terminalDeliveryUncertain(result.error) ||
+  // 老后端：旧不确定文案 / 旧复位失败码 → 未知（保守防重）
+  return terminalDeliveryUncertain(result.error) ||
     (typeof result.error === "string" && result.error.includes("INJECT_ATTACH_RELEASE_FAILED"))
-  );
+    ? "unknown"
+    : null;
+}
+
+/** 终端回读值是否可作为**本次写**的权威证据（C08 / I5）。
+ *
+ * `screen` = 终端实时屏读；缺省（旧载荷未区分）= 沿用既有按屏读处理；
+ * `memory` = 「上次切换」记忆、`null` = 未知——都只是**上次状态**，不得据此确认
+ * 写入成功，也不得据此解除待核对锁。ModeBar / SessionOptions 共用。 */
+export function isAuthoritativeModeObservation(
+  source: "screen" | "memory" | "null" | undefined
+): boolean {
+  return source === undefined || source === "screen";
+}
+
+/** 回读到的权威值是否满足给定策略的解锁条件（ModeBar / SessionOptions 共用）。
+ *  - uncommitted：读到任何权威非 null 值即可（原档也可）；
+ *  - committed：必须命中本次提交目标；
+ *  - unknown：**不能仅凭无基线的旧档解锁**——命中目标（提交确实落地）或
+ *    已离开操作前基线才可解锁；无基线且未命中目标 → 保持锁；
+ *  - legacy（历史锁记录）：沿用旧两个入口的合并口径——有基线键时要求满足
+ *    该基线约束（null 基线 = 任意权威值），否则有目标值须命中目标。 */
+export function modeRecheckSatisfied(
+  policy: ModeRecheckPolicy | "legacy",
+  current: string | null | undefined,
+  target: string | undefined,
+  baseline: string | null | undefined
+): boolean {
+  if (policy === "uncommitted") return current != null;
+  if (policy === "committed") {
+    // 最终提交已发出：必须命中目标档；相对动作（无可预测目标）退为「已离开基线」。
+    if (target !== undefined) return current === target;
+    if (baseline !== undefined)
+      return current != null && (baseline === null || current !== baseline);
+    return false;
+  }
+  if (policy === "unknown") {
+    // 提交状态未知：命中本次目标 = 提交确实落地的强证据，可解锁；
+    // 其余必须**有操作前基线且已离开基线**——无基线时读到旧档绝不放行重发。
+    if (target !== undefined && current != null && current === target) return true;
+    if (baseline == null) return false;
+    return current != null && current !== baseline;
+  }
+  // legacy（历史锁记录）：沿用旧两个入口的合并口径——有基线键时按基线约束
+  // （null 基线 = 任意权威值），否则有目标值须命中目标。
+  if (baseline !== undefined) return current != null && (baseline === null || current !== baseline);
+  if (target !== undefined) return current === target;
+  return current != null;
 }
 
 /** 审批应答**错误码 → 用户可读文案**（第二轮复评 J1 抽出：ApproveCard 的

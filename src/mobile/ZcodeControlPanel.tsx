@@ -2710,10 +2710,14 @@ export default function ZcodeControlPanel({
           : receipt.state === "unknown"
             ? "unknown"
             : "failed";
+    // **unknown = 已发出但结果未知**：界面口径必须是「结果未知」，不能拿
+    // 原因码缺省的兜底文案（「控制暂时不可用」）冒充结论；只有明确失败才映射原因码。
     const message =
-      state === "failed" || state === "unknown"
-        ? zcodeReasonText(receipt.reasonCode ?? "unknown")
-        : null;
+      state === "unknown"
+        ? i18n.t("mobile.sessionOptions.writeUnknown")
+        : state === "failed"
+          ? zcodeReasonText(receipt.reasonCode ?? "unknown")
+          : null;
     return keys.map((key) => ({ key, state, message }));
   };
 
@@ -2983,8 +2987,10 @@ export default function ZcodeControlPanel({
         }
       } catch (error) {
         const state = zcodeOptionWriteState(error);
+        // 写前现读失败（HTTP 500 / 网络层）= 目标状态未知：界面口径必须是
+        // 「结果未知」，不得用原因码兜底（「控制暂时不可用」）冒充结论。
         const message =
-          error instanceof Error && error.message === "zcode_apply_timeout"
+          state === "unknown" || (error instanceof Error && error.message === "zcode_apply_timeout")
             ? i18n.t("mobile.sessionOptions.writeUnknown")
             : zcodeOptionErrorMessage(error);
         if (outcomes.length > 0)

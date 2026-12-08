@@ -35,6 +35,7 @@ const pendingRechecks = new Map<
     fields: string[];
     targets: Record<string, string>;
     relativeFrom: Record<string, string | null>;
+    policy: "uncommitted" | "committed" | "unknown" | "legacy";
   }
 >();
 let nextRecheckRevision = 0;
@@ -83,6 +84,7 @@ function findPending(
     fields: string[];
     targets: Record<string, string>;
     relativeFrom: Record<string, string | null>;
+    policy: "uncommitted" | "committed" | "unknown" | "legacy";
   };
 } | null {
   if (targetKey !== "") {
@@ -152,6 +154,15 @@ export function sessionOptionRecheckTargets(
   return findPending(sessionId, channel, targetKey)?.record.targets ?? {};
 }
 
+/** 本次核对的解锁策略（P1 复审：ModeBar / SessionOptions 共用）。 */
+export function sessionOptionRecheckPolicy(
+  sessionId: string,
+  channel: string,
+  targetKey = ""
+): "uncommitted" | "committed" | "unknown" | "legacy" {
+  return findPending(sessionId, channel, targetKey)?.record.policy ?? "legacy";
+}
+
 export function sessionOptionRecheckRelativeFrom(
   sessionId: string,
   channel: string,
@@ -177,7 +188,8 @@ export function setSessionOptionNeedsRecheck(
   fields: readonly string[] = [],
   targets: Readonly<Record<string, string>> = {},
   targetKey = "",
-  relativeFrom: Readonly<Record<string, string | null>> = {}
+  relativeFrom: Readonly<Record<string, string | null>> = {},
+  policy: "uncommitted" | "committed" | "unknown" | "legacy" = "legacy"
 ): void {
   if (epoch !== currentPairingEpoch()) return;
   if (required) {
@@ -189,6 +201,7 @@ export function setSessionOptionNeedsRecheck(
       fields: [...new Set([...(previous?.fields ?? []), ...fields])],
       targets: { ...(previous?.targets ?? {}), ...targets },
       relativeFrom: { ...(previous?.relativeFrom ?? {}), ...relativeFrom },
+      policy,
     });
   } else {
     const found = findPending(sessionId, channel, targetKey);
@@ -211,7 +224,8 @@ export function replaceSessionOptionPending(
   fields: readonly string[],
   targets: Readonly<Record<string, string>> = {},
   targetKey = "",
-  relativeFrom: Readonly<Record<string, string | null>> = {}
+  relativeFrom: Readonly<Record<string, string | null>> = {},
+  policy: "uncommitted" | "committed" | "unknown" | "legacy" = "legacy"
 ): void {
   if (epoch !== currentPairingEpoch()) return;
   const found = findPending(sessionId, channel, targetKey);
@@ -227,6 +241,7 @@ export function replaceSessionOptionPending(
     fields: [...new Set(fields)],
     targets: { ...targets },
     relativeFrom: { ...relativeFrom },
+    policy,
   });
   notify();
 }
