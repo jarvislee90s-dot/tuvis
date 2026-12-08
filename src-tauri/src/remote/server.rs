@@ -14102,6 +14102,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(2),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             temp.path(),
         );
@@ -14137,6 +14138,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() - std::time::Duration::from_millis(1),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14179,6 +14181,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(1),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14260,6 +14263,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14308,6 +14312,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14353,6 +14358,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14410,6 +14416,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(4),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
         );
@@ -14462,6 +14469,9 @@ mod tests {
                     &instance,
                     std::time::Instant::now() + std::time::Duration::from_secs(3),
                     &std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::Arc::new(
+                        crate::inject::question::BatchWriteLedger::default(),
+                    ),
                 ),
                 tempfile::tempdir().unwrap().path(),
             );

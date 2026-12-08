@@ -6983,8 +6983,10 @@ pub(super) async fn session_question_submit_batch_in(
     let total = req.answers.len();
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let worker_progress = progress.clone();
-    // 【第十一轮 C2】外层超时分支用：快照派发前的真实写入计数。
-    let writes_before = crate::inject::question::batch_write_count();
+    // 【第十二轮 C2】**每请求**投递账本：随请求创建，共享给执行器与超时分支；
+    // 跨会话不污染。超时分支用其 fact 判定是否有未决/已发生写。
+    let write_ledger = std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default());
+    let ledger_for_task = write_ledger.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
         #[cfg(target_os = "macos")]
@@ -7049,7 +7051,7 @@ pub(super) async fn session_question_submit_batch_in(
             &req,
             &anchor,
             &hit.questions,
-            (&instance, deadline, &worker_progress),
+            (&instance, deadline, &worker_progress, ledger_for_task),
             &events_dir,
         );
         if matches!(
@@ -7082,9 +7084,9 @@ pub(super) async fn session_question_submit_batch_in(
             let completed = progress
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(total);
-            // 【第十一轮 C2】超时期间若有**未决发键/已发生真实写** → possibly_delivered
-            // （禁止直接重放原草稿；前端须实际新鲜屏读核验后才能恢复）。
-            let wrote = crate::inject::question::batch_write_count() > writes_before;
+            // 【第十二轮 C2】超时期间若有**未决发键/已发生真实写**（账本非 DefinitelyUnsent）
+            // → possibly_delivered（禁止直接重放；前端须实际新鲜屏读核验后才能恢复）。
+            let wrote = write_ledger.has_unresolved_or_written();
             let (reason, delivery) = if wrote {
                 ("possibly_delivered", "possibly_delivered")
             } else {

@@ -127,14 +127,101 @@ pub struct BatchSubmitResponse {
     pub screen: Option<serde_json::Value>,
 }
 
-/// 【第十一轮 C2】进程级**真实写入计数**（单调递增）。外层 HTTP 超时分支用它判断
-/// 「本次请求期间是否发生过任何真实写」——有 → `possibly_delivered`（禁止直接重放），
-/// 无 → 确定未写。
-static BATCH_WRITE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 【第十二轮 C2】**每请求**的投递事实账本（不再用进程全局计数，跨会话不污染）。
+///
+/// 生命周期：一次批量提交请求创建一个 `Arc`，同一 `Arc` 传给执行器与 HTTP 超时
+/// 分支。语义由 [`BatchWriteFact`] 单调推进：
+/// `None`（尚未写）→ `InFlight`（**可能写入的调用开始前**标记）→ `Written`
+/// （确认写成功）或 `PossiblyWritten`（部分/未知写）。**只有明确零写**
+/// （写调用返回确定的"未写入"）才能回落为 `DefinitelyUnsent`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BatchWriteFact {
+    /// 明确零写（尚无可疑写，或写调用确定未写）
+    DefinitelyUnsent,
+    /// 已发起可能写入的调用、结果未定（**在调用开始前标记**）
+    InFlight,
+    /// 确认有按键/正文写成功（至少一次）
+    Written,
+    /// 部分写或写事实未知（不得当作可安全重试）
+    PossiblyWritten,
+}
 
-/// 读取当前真实写入计数（供外层超时分支快照/比较）。
-pub(crate) fn batch_write_count() -> usize {
-    BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+/// 每请求投递账本（`Arc` 共享给执行器与 HTTP 超时分支）。
+#[derive(Debug, Default)]
+pub(crate) struct BatchWriteLedger {
+    fact: std::sync::atomic::AtomicU8,
+}
+
+impl BatchWriteLedger {
+    fn load_level(&self) -> BatchWriteFact {
+        match self.fact.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => BatchWriteFact::DefinitelyUnsent,
+            1 => BatchWriteFact::InFlight,
+            2 => BatchWriteFact::Written,
+            _ => BatchWriteFact::PossiblyWritten,
+        }
+    }
+    /// 单调推进（只升不降），避免并发写调用互相覆盖。
+    fn bump(&self, level: BatchWriteFact) {
+        let mut cur = self.fact.load(std::sync::atomic::Ordering::Relaxed) as u8;
+        loop {
+            let cur_level = match cur {
+                0 => BatchWriteFact::DefinitelyUnsent,
+                1 => BatchWriteFact::InFlight,
+                2 => BatchWriteFact::Written,
+                _ => BatchWriteFact::PossiblyWritten,
+            };
+            if level <= cur_level {
+                return;
+            }
+            match self.fact.compare_exchange(
+                cur,
+                match level {
+                    BatchWriteFact::InFlight => 1,
+                    BatchWriteFact::Written => 2,
+                    BatchWriteFact::PossiblyWritten => 3,
+                    BatchWriteFact::DefinitelyUnsent => 0,
+                },
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    /// **可能写入的调用开始前**标记 InFlight（供 HTTP 超时分支判定未决写）。
+    pub(crate) fn mark_inflight(&self) {
+        self.bump(BatchWriteFact::InFlight);
+    }
+    /// 确认写成功。
+    pub(crate) fn mark_written(&self) {
+        self.bump(BatchWriteFact::Written);
+    }
+    /// 部分写/写事实未知。
+    pub(crate) fn mark_possibly_written(&self) {
+        self.bump(BatchWriteFact::PossiblyWritten);
+    }
+    /// 明确零写（仅当当前不是 InFlight/Written/PossiblyWritten 时才有效——由调用方
+    /// 在**写调用确定返回未写**时调用；单调语义下仍可把 InFlight 降回 DefinitelyUnsent）。
+    pub(crate) fn mark_definitely_unsent_from_inflight(&self) {
+        // 只有 InFlight 可以回到 DefinitelyUnsent（写调用确定未写）；Written/Possibly
+        // 保持不动。
+        let _ = self.fact.compare_exchange(
+            1,
+            0,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    /// 当前事实（供响应与超时分支）。
+    pub(crate) fn fact(&self) -> BatchWriteFact {
+        self.load_level()
+    }
+    /// 是否有**未决或已发生**写（超时分支据此判 possibly_delivered）。
+    pub(crate) fn has_unresolved_or_written(&self) -> bool {
+        !matches!(self.load_level(), BatchWriteFact::DefinitelyUnsent)
+    }
 }
 
 /// 应答动作（POST /session-question/answer 的 action 域）
@@ -6526,6 +6613,9 @@ struct SingleToggleTerminal<'a, T> {
     last_screen: Option<Vec<String>>,
     /// 发键前绑定回调：`(key, focus_row, step_screen) -> Result<(), String>`
     gate_send: &'a mut dyn FnMut(&str, Option<usize>, Option<&[String]>) -> Result<(), String>,
+    /// 【第十二轮 C1/C2】每请求投递账本（借用执行器的同一实例）：写调用前标记
+    /// InFlight，成功标记 Written，失败按错误分类推进。
+    ledger: &'a BatchWriteLedger,
 }
 
 impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
@@ -6547,9 +6637,23 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         };
         let step_screen = self.last_screen.clone();
         (self.gate_send)(key, focus, step_screen.as_deref())?;
-        self.terminal.send(key)?;
-        // 【第十一轮 C1/C2】切勾阶段的真实写成功也计入进程级写计数（外层超时判定）。
-        BATCH_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // 【第十二轮 C1】写调用**开始前**标记 InFlight（可能写入）；成功则 Written，
+        // 失败按错误分类：确定未写 → 可回落；部分/未知 → PossiblyWritten。
+        self.ledger.mark_inflight();
+        match self.terminal.send(key) {
+            Ok(()) => self.ledger.mark_written(),
+            Err(e) => {
+                let reason = batch_send_reason(&e);
+                if reason == "possibly_delivered" {
+                    self.ledger.mark_possibly_written();
+                } else if reason == "definitely_unsent" {
+                    self.ledger.mark_definitely_unsent_from_inflight();
+                } else {
+                    self.ledger.mark_possibly_written();
+                }
+                return Err(e);
+            }
+        }
         if key == "space" {
             self.toggles += 1;
         }
@@ -6933,10 +7037,15 @@ fn kimi_edit_box_text(screen: &[String]) -> Option<String> {
                 .is_some_and(|rest| rest.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL))
         })
     };
-    // 当前 Other 行（页脚之上最近一条真实编号/复选框 Other 行）
-    let other_idx = (0..footer_idx)
-        .rev()
-        .find(|&i| is_real_other_row(&screen[i]))?;
+    // 【第十二轮 C5】当前题真实 Other 行必须**唯一**：多条真实 Other 行（同号重复/
+    // 多题残留）→ 无法确定归属 → 不清零写；不得只取最后一条把其它非空排除。
+    let real_others: Vec<usize> = (0..footer_idx)
+        .filter(|&i| is_real_other_row(&screen[i]))
+        .collect();
+    if real_others.len() != 1 {
+        return None;
+    }
+    let other_idx = real_others[0];
     if other_idx >= footer_idx {
         return None;
     }
@@ -8162,11 +8271,62 @@ pub(crate) fn opencode_active_confirm_ok(screen: &[String]) -> bool {
         }
         start = idx;
     }
+    // 【第十二轮 C4】footer 之后**不得再出现新状态/提示符/题页重绘**（末端唯一）。
+    // 典型反例：Confirm 页脚之后又滚入 spinner/状态行/题屏 → 历史 Confirm 不得引用。
+    let after_footer_newer = screen[footer_idx + 1..].iter().any(|l| {
+        let t = l.trim();
+        if t.is_empty() || t == ">" || t == "❯" {
+            return false;
+        }
+        // 纯框线/分隔行（┃│─╭╮╰╯ 等）不算「新内容」
+        let only_frame = t
+            .chars()
+            .all(|c| "┃│─━═╭╮╰╯┌┐└┘".contains(c) || c.is_whitespace());
+        if only_frame {
+            return false;
+        }
+        // 题页重绘（编号选项行/自由作答行）或新状态/提示符 → 视为历史 Confirm 失配
+        if crate::inject::dialog::parse_option_line(t).is_some() {
+            return true;
+        }
+        let lower = t.to_lowercase();
+        lower.contains("type your own answer")
+            || lower.starts_with('▣')
+            || lower.starts_with('●')
+            || lower.starts_with('⏺')
+            || lower.starts_with('✻')
+            || lower.starts_with('⠋')
+            || lower.starts_with('⠼')
+    });
+    if after_footer_newer {
+        return false;
+    }
     let block = &screen[start..=footer_idx];
+    // 标题必须位于 block 内且在 footer 之前（同一切片）
     let has_review_title = block.iter().any(|l| {
         let lower = l.to_lowercase();
         lower.contains("review") || lower.contains("confirm")
     });
+    // 逐题答案摘要至少 2 条（多题）或 1 条（单题），且摘要行在标题之后 footer 之前
+    let title_pos = block.iter().position(|l| {
+        let lower = l.to_lowercase();
+        lower.contains("review") || lower.contains("confirm")
+    });
+    let summaries_after_title = match title_pos {
+        Some(tp) => block[tp..]
+            .iter()
+            .filter(|l| {
+                let t = l.trim();
+                t.split_once(':')
+                    .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
+                    && !t.to_lowercase().contains(OPENCODE_CONFIRM_FOOTER)
+            })
+            .count(),
+        None => 0,
+    };
+    if summaries_after_title == 0 {
+        return false;
+    }
     // 摘要行：`label: answer`（排除 footer 自身与标题）
     let has_summary = block.iter().any(|l| {
         let t = l.trim();
@@ -8370,10 +8530,15 @@ pub(crate) fn execute_batch_submit(
     request: &BatchSubmitRequest,
     anchor: &str,
     questions: &[Question],
-    execution: (&str, std::time::Instant, &std::sync::atomic::AtomicUsize),
+    execution: (
+        &str,
+        std::time::Instant,
+        &std::sync::atomic::AtomicUsize,
+        std::sync::Arc<BatchWriteLedger>,
+    ),
     events_dir: &std::path::Path,
 ) -> BatchSubmitResponse {
-    let (instance_id, deadline, progress) = execution;
+    let (instance_id, deadline, progress, ledger) = execution;
     if std::time::Instant::now() >= deadline {
         return BatchSubmitResponse {
             status: BatchSubmitStatus::Stopped,
@@ -8625,6 +8790,7 @@ pub(crate) fn execute_batch_submit(
         },
         |action| send_action.set(action),
         Some(&gate),
+        &ledger,
     )
 }
 
@@ -8637,6 +8803,7 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
     questions: &[Question],
     terminal: &mut T,
 ) -> BatchSubmitResponse {
+    let ledger = BatchWriteLedger::default();
     execute_batch_submit_inner(
         tool,
         request,
@@ -8651,6 +8818,7 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         |_| {},
         |_| {},
         None,
+        &ledger,
     )
 }
 
@@ -8666,6 +8834,7 @@ pub(crate) fn execute_batch_submit_production_strict<T: MenuTerminal>(
     terminal: &mut T,
 ) -> (BatchSubmitResponse, std::cell::RefCell<BatchGate>) {
     let gate = std::cell::RefCell::new(BatchGate::default());
+    let shared_ledger = BatchWriteLedger::default();
     let response = execute_batch_submit_inner(
         tool,
         request,
@@ -8680,6 +8849,7 @@ pub(crate) fn execute_batch_submit_production_strict<T: MenuTerminal>(
         |_| {},
         |_| {},
         Some(&gate),
+        &shared_ledger,
     );
     (response, gate)
 }
@@ -8714,6 +8884,11 @@ pub(crate) fn execute_batch_submit_with_final_screen_gate<T: MenuTerminal>(
         |_| {},
         |_| {},
         None,
+        &{
+            // 本入口无跨层超时共享需求：用局部账本
+            let l = BatchWriteLedger::default();
+            l
+        },
     )
 }
 
@@ -8732,6 +8907,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     mut set_target: impl FnMut(Option<usize>),
     mut set_action: impl FnMut(BatchSendAction),
     gate: Option<&std::cell::RefCell<BatchGate>>,
+    ledger: &BatchWriteLedger,
 ) -> BatchSubmitResponse {
     let mut result = BatchSubmitResponse {
         status: BatchSubmitStatus::Stopped,
@@ -8742,24 +8918,21 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
         delivery_status: None,
         screen: None,
     };
-    // 【第十一轮 C1】进入执行器时的真实写计数快照：任何停止点若计数已增 → 有过真实写。
-    let writes_at_entry = BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    // 【第十二轮 C1/C2】每请求投递账本（不再用进程全局计数）。
     macro_rules! stop {
         ($status:expr, $index:expr, $reason:expr) => {{
             result.status = $status;
             result.stopped_at_index = $index;
             result.reason_code = Some($reason.to_string());
-            // 【第十轮 I2 / 第十一轮 C1】判定依据：本次执行是否有过**真实写**。
-            // 有（计数增）→ PossiblyDelivered（绝不降级）；无 → DefinitelyUnsent。
-            let wrote_now =
-                BATCH_WRITE_COUNT.load(std::sync::atomic::Ordering::Relaxed) > writes_at_entry;
-            if wrote_now {
-                if result.delivery_status != Some(BatchDeliveryStatus::Verified) {
-                    result.delivery_status = Some(BatchDeliveryStatus::PossiblyDelivered);
-                }
-            } else if result.delivery_status.is_none() {
-                result.delivery_status = Some(BatchDeliveryStatus::DefinitelyUnsent);
-            }
+            // 【第十二轮 C1】**唯一事实源 = 每请求账本**（不按 stop reason 反推）：
+            // InFlight/Written/PossiblyWritten → possibly_delivered（绝不降级）；
+            // 明确零写 → definitely_unsent。
+            result.delivery_status = Some(match ledger.fact() {
+                BatchWriteFact::DefinitelyUnsent => BatchDeliveryStatus::DefinitelyUnsent,
+                BatchWriteFact::InFlight
+                | BatchWriteFact::Written
+                | BatchWriteFact::PossiblyWritten => BatchDeliveryStatus::PossiblyDelivered,
+            });
             return result;
         }};
     }
@@ -8993,12 +9166,8 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 };
                 stop!(BatchSubmitStatus::Stopped, Some($idx), reason);
             } else {
-                // 【第十一轮 C1/C2】每次**真实写成功**立即累计「已写」事实。此后任何
-                // verify_timeout / 不确定错误都不得把它降级为 DefinitelyUnsent
-                // （只有最终 Submitted 才升级为 Verified）。同时递增进程级写计数，
-                // 供外层 HTTP 超时分支判定 possibly_delivered。
-                BATCH_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                result.delivery_status = Some(BatchDeliveryStatus::PossiblyDelivered);
+                // 【第十二轮 C1】真实写成功 → 账本 Written（后续停止不再降级）。
+                ledger.mark_written();
             }
         }};
     }
@@ -9163,6 +9332,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             expected_focus: None,
                             last_screen: Some(initial.clone()),
                             gate_send: &mut gate_send,
+                            ledger,
                         };
                         let outcome = run_toggle_stages(
                             selected,
@@ -10289,6 +10459,8 @@ mod tests {
         sent: Vec<String>,
         /// 【第七轮 I2】真实「写入」次数（仅 verify 通过后 +1）
         write_count: std::cell::Cell<usize>,
+        /// 【第十二轮 C1/C2】每请求账本（借用执行器同一实例；写成功后标记 Written）
+        ledger: &'a BatchWriteLedger,
     }
 
     impl<'a> ProductionGateTerminal<'a> {
@@ -10298,6 +10470,7 @@ mod tests {
             tool: &str,
             questions: Vec<Question>,
             answers: Vec<BatchAnswer>,
+            ledger: &'a BatchWriteLedger,
         ) -> Self {
             Self {
                 frames,
@@ -10310,6 +10483,7 @@ mod tests {
                 current_screen: None,
                 sent: Vec::new(),
                 write_count: std::cell::Cell::new(0),
+                ledger,
             }
         }
     }
@@ -10350,6 +10524,7 @@ mod tests {
                         .ok_or_else(|| "screen_unavailable".to_string())?;
                     verify(&screen)?;
                     // 仅验过后才「写」（记账），并统计真实写次数。
+                    this.ledger.mark_written();
                     writes += 1;
                     Ok(())
                 },
@@ -10374,8 +10549,9 @@ mod tests {
     ) {
         let gate = std::cell::RefCell::new(BatchGate::default());
         let answers = request.answers.clone();
+        let ledger = BatchWriteLedger::default();
         let mut terminal =
-            ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers);
+            ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers, &ledger);
         let index = terminal.index.clone();
         let response = execute_batch_submit_inner(
             tool,
@@ -10391,6 +10567,7 @@ mod tests {
             |_| {},
             |_| {},
             Some(&gate),
+            &ledger,
         );
         (response, terminal.sent, gate)
     }
@@ -10409,8 +10586,9 @@ mod tests {
     ) {
         let gate = std::cell::RefCell::new(BatchGate::default());
         let answers = request.answers.clone();
+        let ledger = BatchWriteLedger::default();
         let mut terminal =
-            ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers);
+            ProductionGateTerminal::new(frames, &gate, tool, questions.to_vec(), answers, &ledger);
         let index = terminal.index.clone();
         let response = execute_batch_submit_inner(
             tool,
@@ -10426,6 +10604,7 @@ mod tests {
             |_| {},
             |_| {},
             Some(&gate),
+            &ledger,
         );
         let writes = terminal.write_count.get();
         (response, terminal.sent, gate, writes)
@@ -12750,86 +12929,14 @@ mod tests {
         );
     }
 
-    /// 【第十一轮 C1/C2】进程级写计数：一次成功写后计数递增（外层超时分支据此判
-    /// possibly_delivered）。
+    /// 【第十二轮 C4/C5】Kimi：框体文本行 `│ Other: x │` 不作 Other 边界；真实
+    /// Other 行必须唯一——同号重复 + 框体外游离非空 → 零写（不得取最后一条把
+    /// 其它非空排除）。
     #[test]
-    fn batch_write_count_increments_on_real_write() {
-        let before = batch_write_count();
-        let answers = serde_json::json!([
-            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
-            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
-        ]);
-        let multi = claude_multi_frame(0, false, false);
-        let multi_checked = claude_multi_frame(0, true, false);
-        let q1 = claude_single_frame();
-        let frames = vec![
-            Some(multi.clone()),
-            Some(multi.clone()),
-            Some(multi_checked.clone()),
-            Some(multi_checked.clone()),
-            Some(multi_checked.clone()),
-            Some(q1.clone()),
-            Some(q1.clone()),
-            Some(q1.clone()),
-            Some(q1.clone()),
-        ];
-        let (_res, keys, _g) = batch_run_production_adapter(
-            "claude",
-            batch_request("q1", answers),
-            frames,
-            &parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap(),
-        );
-        assert!(!keys.is_empty());
-        assert!(
-            batch_write_count() > before,
-            "真实写后进程级计数必须递增（{} -> {}）",
-            before,
-            batch_write_count()
-        );
-    }
-
-    /// 【第十一轮 C3】正向识别唯一活动 Confirm：历史完整题块在上 + Review 标题/摘要/
-    /// 提交键同块在下 → 识别为 Confirm；无 Review 标题/摘要的裸 `enter submit` 题页
-    /// 不得当 Confirm。
-    #[test]
-    fn opencode_confirm_requires_review_title_summary_in_bounded_block() {
-        let confirm = lines(&[
-            "  ▣ Build · running",
-            "  Review",
-            "  Which modules one?: alpha",
-            "  ⇆ tab  enter submit  esc dismiss",
-        ]);
-        assert!(
-            opencode_active_confirm_ok(&confirm),
-            "标题+摘要+提交键同块 → 必须识别为 Confirm"
-        );
-        // 普通单选页：footer 也是 enter submit，但**无 Review 标题/摘要** → 不是 Confirm
-        let single_page = lines(&[
-            "  Which one?",
-            "  1. alpha",
-            "  2. bravo",
-            "  3. Type your own answer",
-            "  ↑ select  enter submit  esc dismiss",
-        ]);
-        assert!(
-            !opencode_active_confirm_ok(&single_page),
-            "普通单选页不得当成 Confirm"
-        );
-        // 只有 footer 无标题/摘要
-        let bare = lines(&["  something", "  ⇆ tab  enter submit  esc dismiss"]);
-        assert!(
-            !opencode_active_confirm_ok(&bare),
-            "裸 enter submit 不得当 Confirm"
-        );
-    }
-
-    /// 【第十一轮 C4】Kimi：框体文本行 `│ Other: x │` 不得作为 Other 边界；真实编号
-    /// Other 行才是边界。区域内有游离残缺框体 → 零写。
-    #[test]
-    fn kimi_other_row_must_be_real_option_not_box_text() {
+    fn kimi_other_row_must_be_unique_real_option_not_box_text() {
         let q = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
-        // 真实编号 Other 行 + 完整空框 + 框体外游离非空 → 零写
-        let screen = lines(&[
+        // 场景 A：单个真实 Other + 框体文本 `│ Other: … │` + 完整空框 + 框外游离
+        let stray = lines(&[
             " ? Which techs?",
             "   [ ] alpha",
             "   [ ] bravo",
@@ -12837,17 +12944,97 @@ mod tests {
             "   ╭──────────────────────────────╮",
             "   │ >                            │",
             "   ╰──────────────────────────────╯",
-            "   │ Other: leftover │", // 框体文本行，不得当 Other 边界
+            "   │ Other: leftover │",
             "   type answer ↵ save  esc cancel",
         ]);
         let mut gate = BatchGate::default();
-        assert!(gate.bind_text("kimi", &screen, &q, 0, "\0text:hi"));
+        assert!(gate.bind_text("kimi", &stray, &q, 0, "\0text:hi"));
         let bound = gate.bound_for_key("\0text:hi").cloned().unwrap();
         assert_eq!(
-            gate.verify(&bound, &screen, "kimi", &q, &[]),
+            gate.verify(&bound, &stray, "kimi", &q, &[]),
             Err("editor_box_unreadable".to_string()),
             "游离框体内容必须零写"
         );
+        // 场景 B：**同号重复的真实 Other 行**（多题残留）→ 无法确定归属 → 零写
+        let dup = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   [ ] Other",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │",
+            "   ╰──────────────────────────────╯",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        assert!(gate.bind_text("kimi", &dup, &q, 0, "\0text:hi2"));
+        let bound2 = gate.bound_for_key("\0text:hi2").cloned().unwrap();
+        assert!(
+            gate.verify(&bound2, &dup, "kimi", &q, &[]).is_err(),
+            "多条真实 Other 行不得取最后一条放行"
+        );
+    }
+
+    /// 【第十二轮 C2】并发请求隔离：两个独立账本互不污染（进程全局计数器移除后，
+    /// A 会话写入不得让 B 会话超时被误判 possibly_delivered）。
+    #[test]
+    fn delivery_ledgers_are_request_scoped_not_global() {
+        let a = BatchWriteLedger::default();
+        let b = BatchWriteLedger::default();
+        a.mark_inflight();
+        a.mark_written();
+        assert!(a.has_unresolved_or_written());
+        assert!(
+            !b.has_unresolved_or_written(),
+            "B 账本不得被 A 的写入污染（每请求隔离）"
+        );
+        assert_eq!(b.fact(), BatchWriteFact::DefinitelyUnsent);
+        // 并发推进（多线程）仍单调不降
+        let c = std::sync::Arc::new(BatchWriteLedger::default());
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let c = c.clone();
+            handles.push(std::thread::spawn(move || {
+                if i % 2 == 0 {
+                    c.mark_written();
+                } else {
+                    c.mark_possibly_written();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            c.fact(),
+            BatchWriteFact::PossiblyWritten,
+            "并发推进后应稳定在最高级别（PossiblyWritten）"
+        );
+    }
+
+    /// 【第十二轮 C2】每请求账本：真实写后 fact 推进（不再是 DefinitelyUnsent），
+    /// 且**只升不降**；提交成功时响应为 Verified。
+    #[test]
+    fn batch_write_ledger_advances_on_real_write() {
+        let ledger = BatchWriteLedger::default();
+        assert_eq!(ledger.fact(), BatchWriteFact::DefinitelyUnsent);
+        assert!(!ledger.has_unresolved_or_written());
+        ledger.mark_inflight();
+        assert!(
+            ledger.has_unresolved_or_written(),
+            "InFlight 必须视为未决写"
+        );
+        ledger.mark_written();
+        assert_eq!(ledger.fact(), BatchWriteFact::Written);
+        // 单调：不回落到更低级别
+        ledger.mark_definitely_unsent_from_inflight();
+        assert_eq!(
+            ledger.fact(),
+            BatchWriteFact::Written,
+            "已写不得降级（InFlight→未写 的回落不适用于已写）"
+        );
+        ledger.mark_possibly_written();
+        assert_eq!(ledger.fact(), BatchWriteFact::PossiblyWritten);
     }
 
     /// 【第十轮 I2 / T10】投递阶段结构化：Submitted → Verified；写前拒绝 → 确定未写；

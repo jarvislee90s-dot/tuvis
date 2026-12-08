@@ -67,6 +67,11 @@ import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
 import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import {
+import {
+  clearDeliveryHoldWithFreshScreen,
+  isDeliveryHeld,
+  markDeliveryHold,
+} from "./questionDeliveryHold";
   ApiError,
   fetchSessionQuestion,
   questionAnswerErrorCopy,
@@ -342,7 +347,11 @@ function BatchQuestionCard({
       : result?.reasonCode === "definitely_unsent"
         ? "definitely_unsent"
         : null);
-  const possiblyDelivered = deliveryStatus === "possibly_delivered";
+  // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
+  // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
+  const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
+  const persistedHold = isDeliveryHeld(session.id, holdAnchor);
+  const possiblyDelivered = deliveryStatus === "possibly_delivered" || persistedHold;
   const definitelyUnsent = deliveryStatus === "definitely_unsent";
   const needsConfirmation = result?.status === "stopped" || error !== null;
   const filled = questions.filter(
@@ -391,6 +400,13 @@ function BatchQuestionCard({
         })),
       });
       if (!isPairingEpochCurrent(epoch)) return;
+      // 【第十二轮 C2】按 session+问卷实例持久化投递事实：possibly_delivered 落 hold
+      // （跨卸载/刷新保持）；确定未写则清除。
+      if (response.deliveryStatus === "possibly_delivered") {
+        markDeliveryHold(session.id, anchor, "possibly_delivered");
+      } else if (response.deliveryStatus === "definitely_unsent") {
+        markDeliveryHold(session.id, anchor, "definitely_unsent");
+      }
       setResult(response);
       if (response.status === "submitted") {
         setSelected({});
@@ -695,6 +711,11 @@ export default function QuestionCard({
   }, [freeText]);
   /** 上次 GET 屏读的题号（0 起；null = 尚无屏读）——换题检测用 */
   const lastScreenIdxRef = useRef<number | null>(null);
+  /** 【第十二轮 C2】当前问卷实例 anchor 镜像（供 applyScreenSync 解除投递 hold）。 */
+  const anchorRefForHold = useRef<string>("");
+  useEffect(() => {
+    anchorRefForHold.current = info?.questionnaireAnchor ?? info?.questionId ?? "";
+  }, [info]);
   /** **按题留存未发送草稿**（C09）：codex 的屏读只有题号没有输入通道——换题时
    *  既不能把旧题草稿显示给新题，也不能把旧题草稿丢掉。切走时存入、切回时恢复；
    *  只有确证提交成功（成功回执分支）或该题内容换代（指纹变化）才清。 */
@@ -717,6 +738,15 @@ export default function QuestionCard({
   const [confirmSummary, setConfirmSummary] = useState<Record<string, string>>({});
   const applyScreenSync = useCallback((v: QuestionInfoView) => {
     if (!v.available || !v.screen) return;
+    // 【第十二轮 C2】新鲜屏读证据出现 → 解除该会话+问卷实例的「可能已写」hold。
+    // 仅此路径可解除（用户勾选/重开页面/本地 result 均不可）。
+    if (anchorRefForHold.current) {
+      clearDeliveryHoldWithFreshScreen(
+        session.id,
+        anchorRefForHold.current,
+        v.screen as { heading?: string; checked?: unknown; freeText?: unknown }
+      );
+    }
     // codex 题号对位（2026-10-09 设计 §3.1）：questionIdx 直读对位——不依赖
     // 题干文本匹配（codex 题干区可能带状态栏杂讯）。unanswered 驱动进度提示。
     // 不调 writeSnapshotState：codex 快照形状不同（无 checked/freeText）——
