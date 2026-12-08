@@ -132,6 +132,12 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
   // 实机——多选问题面板被误读成审批框，点「允许」真实发键）。此态下按钮禁用 +
   // 自动重读，读到选项即恢复可用（2026-10-10 用户裁决「读不到就别给钮」）。
   const degraded = typeof options?.degradedHint === "string" && options.degradedHint.trim() !== "";
+  // **已识别对话框但未签发令牌的中间态**（Task 13 / Important 8）：dialog=true、
+  // dialogToken=null、无 degradedHint——旧屏面身份已失效，不能拿它去投递；但并非
+  // 降级误读（不该禁用全部按钮），只缺一次现场重读。给明确引导 + 手动刷新入口
+  // （复用 handleCheck 同一数据通道，用户清掉弹框/授权后即可一键恢复）。
+  const tokenMissing =
+    options?.dialog === true && !options.dialogToken && !degraded && !needsRefresh && !sent;
 
   // 降级态自动重读：每 2.5s 重拉一次选项端点（现场屏读）——真审批框一旦绘制完成
   // 即读到选项、degraded 解除按钮亮起；假审批（多选面板等）永远读不到、按钮恒禁用。
@@ -426,7 +432,7 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
           {/* **降级态（读不到终端对话框）不给出键**（2026-10-10 用户裁决「读不到就
               别给钮」）：按钮已禁用，这里给「核对中/未读到」两种状态文案 + 手动检查
               钮；自动重读每 2.5s 一次，读到选项即整卡切换为可点形态 */}
-          {(degraded || needsRefresh) && (
+          {(degraded || needsRefresh || tokenMissing) && (
             <>
               <button
                 type="button"
@@ -437,14 +443,25 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
               >
                 {i18n.t(checking ? "mobile.approve.checking" : "mobile.approve.checkDialog")}
               </button>
-              <p
-                data-testid="approve-degraded-state"
-                className="mt-1 text-xs text-amber-700 dark:text-amber-400"
-              >
-                {i18n.t(
-                  checkMissed ? "mobile.approve.degradedMissed" : "mobile.approve.degradedChecking"
-                )}
-              </p>
+              {tokenMissing ? (
+                <p
+                  data-testid="approve-token-missing-hint"
+                  className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.approve.tokenMissingHint")}
+                </p>
+              ) : (
+                <p
+                  data-testid="approve-degraded-state"
+                  className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {i18n.t(
+                    checkMissed
+                      ? "mobile.approve.degradedMissed"
+                      : "mobile.approve.degradedChecking"
+                  )}
+                </p>
+              )}
             </>
           )}
         </>

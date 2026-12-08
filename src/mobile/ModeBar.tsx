@@ -461,18 +461,14 @@ export default function ModeBar({
     ]
   );
 
-  // 未就绪 / 拉取失败 / 无实测机制：不渲染
-  if (
-    !ready ||
-    viewSession !== session.id ||
-    viewEpoch !== pairingEpoch ||
-    view === null ||
-    view.switchKind === "unsupported"
-  ) {
+  // 无视图（未就绪 / 拉取失败 / 换会话/换代际未落地）：只有待核对锁才给重读入口，
+  // 否则静默自隐——这是「没有可推理载荷」的终态，与下面的缺证/不支持分开处理。
+  if (!ready || viewSession !== session.id || viewEpoch !== pairingEpoch || view === null) {
     return needsRecheck ? (
       <button
         type="button"
         data-testid="session-options-recheck"
+        data-recheck-kind="pending"
         disabled={rechecking || sharedBusy}
         onClick={() => void recheck()}
       >
@@ -486,6 +482,44 @@ export default function ModeBar({
   // 走统一 token**（InteractiveCard 的 mode 档）——四套界面同一套设计语言
   const t = toneTokens("mode");
   const groups = modeGroups(view);
+
+  // Task 13（Important 8）：宿主不支持是**终态**（该工具无实测切换机制），但重读
+  // 仍可恢复——换工具/换主机/后端升级后同一 GET 会下发可用结构。故不再用提前
+  // 返回藏掉整块，改为「说明文案 + 手动重读」的最小入口；文案必须与可恢复的
+  // 「暂时读不到证据」分开，不能让用户把宿主能力缺失误读成一次偶发屏读失败。
+  if (view.switchKind === "unsupported") {
+    return (
+      <div
+        data-testid="mode-bar"
+        data-mode={view.current ?? "unknown"}
+        data-recheck-kind="unsupported"
+        className={`flex flex-wrap items-center gap-2 px-2 py-1 ${t.box}`}
+      >
+        <span
+          data-testid="mode-unsupported-hint"
+          className="text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {i18n.t("mobile.mode.unsupportedHint")}
+        </span>
+        <button
+          type="button"
+          data-testid="session-options-recheck"
+          disabled={rechecking || sharedBusy}
+          onClick={() => void recheck()}
+        >
+          {i18n.t(
+            rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  // 可恢复的「暂时读不到证据」：有切换机制但本轮屏读未命中（顶层 current=null
+  // 且所有组 current=null）。此时逐档按钮仍可盲切（既有行为不变），但同时给一个
+  // 手动重读入口——用户清掉终端弹框/等屏读恢复后即可一键核对，不必等轮询。
+  const evidenceMissing =
+    view.current === null && groups.length > 0 && groups.every((group) => group.current === null);
   if (view.writeSupported === false) {
     return (
       <div
@@ -539,17 +573,27 @@ export default function ModeBar({
           onSwitch={(target) => handleSwitch(target, g.id)}
         />
       ))}
-      {needsRecheck && (
-        <button
-          type="button"
-          data-testid="session-options-recheck"
-          disabled={rechecking || sharedBusy}
-          onClick={() => void recheck()}
-        >
-          {i18n.t(
-            rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+      {(needsRecheck || evidenceMissing) && (
+        <>
+          {evidenceMissing && !needsRecheck && (
+            <span
+              data-testid="mode-evidence-missing-hint"
+              className="text-[11px] text-amber-700 dark:text-amber-400"
+            >
+              {i18n.t("mobile.mode.evidenceMissingHint")}
+            </span>
           )}
-        </button>
+          <button
+            type="button"
+            data-testid="session-options-recheck"
+            disabled={rechecking || sharedBusy}
+            onClick={() => void recheck()}
+          >
+            {i18n.t(
+              rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck"
+            )}
+          </button>
+        </>
       )}
       {questionPending && (
         <span

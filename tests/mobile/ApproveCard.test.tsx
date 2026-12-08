@@ -1036,3 +1036,52 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     expect(onReady).not.toHaveBeenCalled();
   });
 });
+
+// ==== Task 13（Important 8）：已识别对话但无令牌的中间态 → 引导 + 刷新入口 ====
+describe("ApproveCard：无令牌中间态的重新核对入口（Task 13）", () => {
+  it("dialog=true + dialogToken=null + degradedHint=null：引导文案 + 刷新按钮在场，点击重拉选项端点", async () => {
+    installFetch();
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: null,
+      degradedHint: null,
+      options: [{ id: "dialog:1", label: "Approve" }],
+    });
+    render(<ApproveCard session={{ id: "sess-no-token" }} />);
+    await screen.findByTestId("approve-card");
+
+    const guidance = await screen.findByTestId("approve-token-missing-hint");
+    expect(guidance.textContent).toContain("重新核对");
+    const recheck = screen.getByTestId("approve-degraded-check");
+    expect((recheck as HTMLButtonElement).disabled).toBe(false);
+
+    // 点击刷新 → 重拉 GET /session-approve-options（挂载 1 次 + 刷新 1 次）
+    fireEvent.click(recheck);
+    await flushAsync();
+    const optionsCalls = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-approve-options")
+    );
+    expect(optionsCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("重读到新令牌后：引导与刷新入口消失（清除弹框/授权后可一键恢复）", async () => {
+    installFetch();
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: null,
+      degradedHint: null,
+      options: [{ id: "dialog:1", label: "旧选项" }],
+    });
+    render(<ApproveCard session={{ id: "sess-no-token-recover" }} />);
+    await screen.findByTestId("approve-token-missing-hint");
+
+    routes.options = approveOptions({
+      dialog: true,
+      dialogToken: "new-token",
+      options: [{ id: "dialog:1", label: "旧选项" }],
+    });
+    fireEvent.click(screen.getByTestId("approve-degraded-check"));
+    await vi.waitFor(() => expect(screen.queryByTestId("approve-token-missing-hint")).toBeNull());
+    expect(screen.queryByTestId("approve-degraded-check")).toBeNull();
+  });
+});

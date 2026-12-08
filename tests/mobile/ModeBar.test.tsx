@@ -280,7 +280,7 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
     expect(body.target).toBe("default");
   });
 
-  it("unsupported 工具：不渲染（无实测切换机制）", async () => {
+  it("unsupported 工具：只给「宿主不支持」说明 + 手动核对入口，不渲染切换按钮（Task 13 覆盖原「整块不渲染」）", async () => {
     installFetch();
     routes.mode = {
       tool: "zcode",
@@ -289,10 +289,13 @@ describe("ModeBar：模式显示与切档（批次丙 T6）", () => {
       readback: false,
       switchKind: "unsupported",
     };
-    const { container } = render(<ModeBar session={{ id: "s5" }} />);
-    await flushAsync();
-    expect(container.firstChild).toBeNull();
-    expect(screen.queryByTestId("mode-bar")).toBeNull();
+    render(<ModeBar session={{ id: "s5" }} />);
+    // 终态不支持仍保留恢复入口（换工具/主机/后端升级后重读即可拿到结构表）。
+    expect(await screen.findByTestId("mode-unsupported-hint")).toBeTruthy();
+    expect(screen.getByTestId("session-options-recheck")).toBeTruthy();
+    // 无任何切换按钮或档位 chip（该工具没有实测机制）。
+    expect(screen.queryByTestId("mode-switch-next-mode")).toBeNull();
+    expect(screen.queryByTestId("mode-switch-mode-default")).toBeNull();
   });
 
   it("拉取失败：静默自隐（不渲染、不报错）", async () => {
@@ -1345,5 +1348,91 @@ describe("ModeBar：模式 POST 无回执的投递不确定", () => {
     await vi.waitFor(() => expect(again.disabled).toBe(false));
     fireEvent.click(again);
     await vi.waitFor(() => expect(switchCalls()).toHaveLength(2));
+  });
+});
+
+// ==== Task 13（Important 8）：缺证 vs 宿主不支持的文案区分 + 手动重读入口 ====
+// 「暂时读不到证据」= switchKind 有机制但 current 为 null（屏读未命中）→ 必须保留
+// 手动重读入口；「宿主不支持」= switchKind=unsupported 的终态，文案必须与前者不同。
+describe("ModeBar：缺证态与不支持态的区分（Task 13）", () => {
+  /** 有切换机制但屏读未命中（top-level current=null，组单轴 current 也 null） */
+  function missingEvidenceView(): SessionModeView {
+    return {
+      tool: "claude",
+      current: null,
+      currentLabel: null,
+      readback: true,
+      switchKind: "shiftTab",
+      structure: "singleAxis",
+      groups: [
+        {
+          id: "mode",
+          label: "模式",
+          step: true,
+          readback: true,
+          current: null,
+          currentLabel: null,
+          currentSource: "null",
+          tiers: [],
+          legacy: [],
+        },
+      ],
+    };
+  }
+
+  /** 宿主不支持的终态（未实测工具：无结构表、无屏读） */
+  function unsupportedView(): SessionModeView {
+    return {
+      tool: "workbuddy",
+      current: null,
+      currentLabel: null,
+      readback: false,
+      switchKind: "unsupported",
+      structure: "none",
+      groups: [],
+    };
+  }
+
+  it("暂时读不到证据（current=null、needsRecheck=false）：重读按钮在场且可点，点击触发 GET 重拉", async () => {
+    installFetch();
+    routes.mode = missingEvidenceView();
+    render(<ModeBar session={{ id: "mode-evidence-missing" }} />);
+    const recheck = await screen.findByTestId("session-options-recheck");
+    expect(screen.getByTestId("mode-evidence-missing-hint").textContent).toContain(
+      "读不到终端屏读证据"
+    );
+    expect((recheck as HTMLButtonElement).disabled).toBe(false);
+
+    // 点重读 → 多一次 GET /session-mode（同一端点，无新通道）
+    const getsBefore = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-mode?")
+    ).length;
+    fireEvent.click(recheck);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-mode?"))
+          .length
+      ).toBeGreaterThan(getsBefore)
+    );
+  });
+
+  it("宿主不支持（switchKind=unsupported）：文案与可恢复缺证态不同，且重读入口仍可拉一次 GET", async () => {
+    installFetch();
+    routes.mode = unsupportedView();
+    render(<ModeBar session={{ id: "mode-unsupported" }} />);
+    const recheck = await screen.findByTestId("session-options-recheck");
+    expect(screen.getByTestId("mode-unsupported-hint").textContent).toContain("不支持");
+    expect(screen.queryByTestId("mode-evidence-missing-hint")).toBeNull();
+
+    const getsBefore = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-mode?")
+    ).length;
+    fireEvent.click(recheck);
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-mode?"))
+          .length
+      ).toBeGreaterThan(getsBefore)
+    );
   });
 });
