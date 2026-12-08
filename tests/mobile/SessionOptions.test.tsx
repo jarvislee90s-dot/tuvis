@@ -1332,28 +1332,21 @@ describe("SessionOptions：终端适配器", () => {
     expect(body.group).toBe("mode");
   });
 
-  it("C1：OpenCode 未知档只发一次相对动作，并以有界回读的实际档结算", async () => {
+  it("P1：OpenCode 当前档未知 → step 写前重读无权威基线，零 POST、不登记核对锁、保留重读入口", async () => {
     const view = withUnknownMode(opencodeSingleAxis());
-    let switched = false;
     let switchCalls = 0;
+    let gets = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes("/session-mode/switch")) {
           switchCalls += 1;
-          switched = true;
           return json({ status: "key_sent", verified: false });
         }
         if (url.includes("/session-mode")) {
-          if (!switched) return json(view);
-          const observed = opencodeSingleAxis();
-          observed.current = "plan";
-          observed.currentLabel = "计划";
-          observed.groups![0].current = "plan";
-          observed.groups![0].currentLabel = "计划";
-          observed.groups![0].currentSource = "screen";
-          return json(observed);
+          gets += 1;
+          return json(view);
         }
         throw new Error(`unexpected fetch: ${url}`);
       })
@@ -1363,12 +1356,59 @@ describe("SessionOptions：终端适配器", () => {
     fireEvent.click(await screen.findByTestId("session-options-summary"));
     fireEvent.click(await screen.findByTestId("session-option-step-mode"));
 
-    await waitFor(() => expect(switchCalls).toBe(1));
-    await waitFor(() =>
-      expect(screen.getByTestId("session-options-summary")).toHaveTextContent("计划")
+    // 写前权威重读已完成（首读 + 写前读）
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    // 无基线 → 零 POST、不登记核对锁（不会形成无解死锁）
+    expect(switchCalls).toBe(0);
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    // 明确终端人工路径可见；重读入口保留，且 Apply 退出「应用中」可再操作
+    const status = await within(screen.getByTestId("session-options-sheet")).findByTestId(
+      "session-options-status"
     );
-    expect(screen.getByTestId("session-options-summary")).not.toHaveTextContent("结果未知");
-    expect(switchCalls).toBe(1);
+    expect(status).toHaveTextContent(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+    expect(
+      within(screen.getByTestId("session-options-sheet")).getByTestId("session-option-step-mode")
+    ).toBeEnabled();
+    expect(switchCalls).toBe(0);
+  });
+
+  it("P1：写前锁内重读由已知降为未知 → step 零 POST、不登记核对锁、重读入口保留", async () => {
+    const known = opencodeSingleAxis();
+    const unknown = withUnknownMode(opencodeSingleAxis());
+    let switchCalls = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          switchCalls += 1;
+          return json({ status: "key_sent", verified: false });
+        }
+        if (url.includes("/session-mode")) {
+          gets += 1;
+          // 首读（面板）为已知；写前锁内重读降为未知。
+          return json(gets === 1 ? known : unknown);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      })
+    );
+
+    render(<TerminalSessionOptions session={{ id: SID, agentType: "opencode" }} />);
+    fireEvent.click(await screen.findByTestId("session-options-summary"));
+    const sheet = await screen.findByTestId("session-options-sheet");
+    fireEvent.click(within(sheet).getByTestId("session-option-step-mode"));
+
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    expect(switchCalls).toBe(0);
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(status).toHaveTextContent(i18n.t("mobile.mode.unknownCurrentNoBaseline"));
+    // 重读入口保留（用户终端确认后可恢复）
+    expect(within(sheet).getByTestId("session-options-recheck")).toBeEnabled();
+    expect(switchCalls).toBe(0);
   });
 
   it("C1：已知档相对动作回读仍是原档时不得虚报已生效", async () => {

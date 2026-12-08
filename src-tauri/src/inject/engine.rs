@@ -909,6 +909,25 @@ pub trait Injector: Send + Sync {
         self.locate_and_send_key_spec(pid, key, spec).map(|()| None)
     }
 
+    /// **带结构化写入事实的按键路径**（P1 复审）：失败时返回
+    /// [`InjectFailure`]，由平台层给出 `NotWritten` / `MayHaveWritten`——
+    /// 调用方**不得**再按错误文案/错误码白名单推断是否已写。
+    ///
+    /// 默认实现（无平台结构化证据的通道）：保守按「可能已写」上报。
+    /// Windows ConPTY 覆写为真实证据（写键前的探测复位失败 = `NotWritten`）。
+    fn locate_and_send_key_spec_release_fact(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
+        self.locate_and_send_key_spec_release(pid, key, spec)
+            .map_err(|message| InjectFailure {
+                message,
+                fact: InjectWriteFact::MayHaveWritten,
+            })
+    }
+
     /// **草稿注入能力**（B4 批量自由文本前置判据）：平台是否提供「打字入输入区但
     /// 不带提交回车」的通道。默认 false（macOS 三通道文本/回车绑定，无此原语）；
     /// Windows ConPTY 覆写 true。批量提交在**发任何键之前**据此明确停住，不得把
@@ -1553,6 +1572,15 @@ impl Injector for RealInjector {
         key: &str,
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<Option<u32>, String> {
+        crate::inject::windows_console::inject_key_spec_release(pid, key, spec, None)
+            .map_err(|failure| failure.message)
+    }
+    fn locate_and_send_key_spec_release_fact(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+    ) -> Result<Option<u32>, InjectFailure> {
         crate::inject::windows_console::inject_key_spec_release(pid, key, spec, None)
     }
     fn locate_and_inject_draft_spec(

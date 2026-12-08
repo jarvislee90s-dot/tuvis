@@ -2595,6 +2595,23 @@ export function TerminalSessionOptions({
         }
         record.relative = group.step;
         record.relativeFrom = group.current;
+        // **P1 复审（与 ModeBar 同一契约）**：step 是相对动作，落点由「操作前
+        // 是哪一档」决定。写前锁内权威重读若仍拿不到非 null 基线，POST 一旦
+        // 响应丢失，核对锁既无目标档也无基线——之后读到任何档都无法证明本次
+        // 动作的落点，只能永久锁死或退回「任意档放行」。因此这里**零 POST**：
+        // 不登记核对锁、保留重读入口，明确提示用户到终端确认当前档后再操作。
+        if (record.relative && !isAuthoritativeModeObservation(group.currentSource)) {
+          record.write = "none";
+          record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
+          record.preserveDraft = true;
+          break;
+        }
+        if (record.relative && group.current === null) {
+          record.write = "none";
+          record.message = i18n.t("mobile.mode.unknownCurrentNoBaseline");
+          record.preserveDraft = true;
+          break;
+        }
         try {
           if (Date.now() >= applyDeadlineAt) throw new SessionOptionApplyTimeoutError();
           // POST 前最后一次复核：owner + 冻结目标（身份在请求里一并下发）。

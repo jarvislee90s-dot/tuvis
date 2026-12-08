@@ -14079,11 +14079,16 @@ fn menu_stages(
                 read: || read_screen_lines(pid),
                 send: |key: &str| {
                     // **角色标记必须先消费**（无论本次写入成败）：失败后标记若残留，
-                    // 同线程下一个请求的普通写入会被误标 final_key。
+                    // 同线程下一个请求的普通写入会被误标 final_key。maybe-final =
+                    // Full Access 初选数字（二次确认可被关闭 → 该数字可能已是提交）。
                     let final_role = crate::inject::mode::take_final_confirm_role();
+                    let maybe_final_role = crate::inject::mode::take_maybe_final_role();
                     // 写入成功但复位失败 → 记为独立警告；按键本身算成功（已写入），
                     // 后续步骤继续（否则会把「已发键」误报成零写）。
-                    match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                    // **结构化写入事实**（P1 复审）：失败时由平台层给出 NotWritten /
+                    // MayHaveWritten，不按错误码白名单猜（探测复位失败发生在写键前 =
+                    // NotWritten，不得升级为 final_uncertain 导致永锁）。
+                    match injector.locate_and_send_key_spec_release_fact(pid, key, spec) {
                         Ok(release) => {
                             if let Some(code) = release {
                                 release_fault.set(Some(code));
@@ -14106,7 +14111,30 @@ fn menu_stages(
                             key_delay();
                             Ok(())
                         }
-                        Err(e) => Err(e),
+                        Err(failure) => {
+                            // **P1 复审（最终确认键的底层部分写）**：Windows 写键可能
+                            // 在输入事件已写入后、随后查询输入缓冲失败时返回 `Err`。
+                            // 编排角色已标记本次是最终确认（final_role）或 Full Access
+                            // 初选（maybe_final_role——二次确认警告可能被关闭，该数字
+                            // 本身即可能是提交），所以既不能当作零写，也不能沿用
+                            // `selected`/`uncommitted` 让旧档解锁。是否已写**只信平台
+                            // 结构化事实**：NotWritten（含探测复位失败）= 明确零写，
+                            // 保持可重试；MayHaveWritten = 部分写 → final_uncertain。
+                            if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                                final_role,
+                                maybe_final_role,
+                                failure.fact,
+                            ) {
+                                any_write.set(true);
+                                // 已有更确定的 final_key 证据不被降级覆盖
+                                if written_stage.get()
+                                    != Some(crate::inject::queue::WriteStage::FinalKey)
+                                {
+                                    written_stage.set(Some(stage));
+                                }
+                            }
+                            Err(failure.message)
+                        }
                     }
                 },
                 settle: key_delay,
@@ -14227,7 +14255,8 @@ fn menu_stages(
             send: |key: &str| {
                 // 角色标记先消费（失败也不得残留到同线程下一个请求）。
                 let final_role = crate::inject::mode::take_final_confirm_role();
-                match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                let maybe_final_role = crate::inject::mode::take_maybe_final_role();
+                match injector.locate_and_send_key_spec_release_fact(pid, key, spec) {
                     Ok(release) => {
                         if let Some(code) = release {
                             release_fault.set(Some(code));
@@ -14248,7 +14277,25 @@ fn menu_stages(
                         key_delay();
                         Ok(())
                     }
-                    Err(e) => Err(e),
+                    Err(failure) => {
+                        // 与 codex 臂同款（P1 复审）：kimi 的 `enter` 最终确认键也可能
+                        // 在事件已写入后因缓冲查询失败而 Err；角色标记已知又是最终确认。
+                        // 是否已写只信平台结构化事实：NotWritten = 明确零写（可重试）；
+                        // MayHaveWritten = 保留可能写事实 + FinalUncertain（提交未知核对）。
+                        if let Some(stage) = crate::inject::mode::failed_key_write_stage(
+                            final_role,
+                            maybe_final_role,
+                            failure.fact,
+                        ) {
+                            any_write.set(true);
+                            if written_stage.get()
+                                != Some(crate::inject::queue::WriteStage::FinalKey)
+                            {
+                                written_stage.set(Some(stage));
+                            }
+                        }
+                        Err(failure.message)
+                    }
                 }
             },
             settle,

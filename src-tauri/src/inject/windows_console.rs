@@ -1409,17 +1409,41 @@ pub(crate) fn inject_key_spec_deadline_checked(
     outer_deadline: Option<Instant>,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline, pre_write).map(|_| ())
+    inject_key_spec_core(
+        pid,
+        key,
+        spec,
+        outer_deadline,
+        &std::cell::Cell::new(false),
+        pre_write,
+    )
+    .map(|_| ())
 }
 
 /// 按键路径的写入/复位分离版（切档端点 catch，避免把「已发键」压成未发送）。
+///
+/// **结构化写入事实**（P1 复审）：错误路径不靠调用方按错误码白名单猜，而是由本层
+/// 直接给出 [`super::engine::InjectWriteFact`]——
+/// - `NotWritten`：写键之前就失败（域校验/黑名单/取锁超时/目标解析/附加/起始
+///   释放/探测复位），或写键函数在被调用前已是零事件（`paced_write_tracked`
+///   的 `attempted` 从未置位）；
+/// - `MayHaveWritten`：已实际写入过至少一个输入事件（含部分写后失败）。
 pub(crate) fn inject_key_spec_release(
     pid: u32,
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
-) -> Result<Option<u32>, String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline, &|| Ok(()))
+) -> Result<Option<u32>, super::engine::InjectFailure> {
+    let attempted = std::cell::Cell::new(false);
+    let result = inject_key_spec_core(pid, key, spec, outer_deadline, &attempted, &|| Ok(()));
+    result.map_err(|message| super::engine::InjectFailure {
+        message,
+        fact: if attempted.get() {
+            super::engine::InjectWriteFact::MayHaveWritten
+        } else {
+            super::engine::InjectWriteFact::NotWritten
+        },
+    })
 }
 
 fn inject_key_spec_core(
@@ -1427,6 +1451,7 @@ fn inject_key_spec_core(
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
+    attempted: &std::cell::Cell<bool>,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<u32>, String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
@@ -1448,7 +1473,7 @@ fn inject_key_spec_core(
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     inject_via_checked(pid, pre_write, move |handle| {
-        paced_write_checked(handle, &records, false, deadline, pre_write)?;
+        paced_write_tracked(handle, &records, false, deadline, attempted, pre_write)?;
         Ok(())
     })
     .map(|(_, release)| release)
