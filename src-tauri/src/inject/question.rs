@@ -10384,6 +10384,89 @@ mod tests {
     }
 
     /// 【第六轮 I4 反例】Review 漂移**只在生产适配器锁内最后一次读屏发生**：
+    /// 【第九轮 C1 正例】**两步切勾走位**（3 选项，目标行 2，起点行 0）→ Submitted。
+    /// 绑定用**该步已核验屏**（非 initial），第二步 requires_focus 才为 true。
+    #[test]
+    fn production_adapter_two_step_toggle_walk_submits() {
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""},{"label":"Gamma","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let f = |focus: usize, a: bool, b: bool, g: bool| {
+            let mark = |i: usize| if i == focus { "❯" } else { " " };
+            let bx = |c: bool| if c { "[x]" } else { "[ ]" };
+            lines(&[
+                " ☐ First question  ✔Submit  →",
+                "First question?",
+                &format!("{} 1. {} Alpha", mark(0), bx(a)),
+                &format!("{} 2. {} Beta", mark(1), bx(b)),
+                &format!("{} 3. {} Gamma", mark(2), bx(g)),
+                &format!("{} 4. [ ] Type something", mark(3)),
+                &format!("{} Next", mark(4)),
+            ])
+        };
+        let q1 = claude_single_frame();
+        let review = lines(&[
+            " Review your answers",
+            " ● First question?",
+            " → Gamma",
+            " ● Second question?",
+            " → Gamma",
+            " 1. Submit answers",
+        ]);
+        let receipt = lines(&[answered_receipt_anchor()]);
+        let mut frames: Vec<Option<Vec<String>>> = Vec::new();
+        macro_rules! one {
+            ($f:expr) => {
+                frames.push(Some($f));
+            };
+        }
+        macro_rules! two {
+            ($f:expr) => {{
+                frames.push(Some($f.clone()));
+                frames.push(Some($f));
+            }};
+        }
+        one!(f(0, false, false, false));
+        one!(f(0, false, false, false));
+        one!(f(1, false, false, false));
+        one!(f(1, false, false, false));
+        one!(f(2, false, false, false));
+        one!(f(2, false, false, false));
+        one!(f(2, false, false, true));
+        one!(f(2, false, false, true));
+        two!(f(2, false, false, true));
+        one!(f(3, false, false, true));
+        two!(f(3, false, false, true));
+        one!(f(4, false, false, true));
+        two!(f(4, false, false, true));
+        one!(q1.clone());
+        two!(q1.clone());
+        one!(q1.clone());
+        two!(q1);
+        one!(review.clone());
+        two!(review);
+        one!(receipt);
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[2],"freeText":null},
+            {"questionIndex":1,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]);
+        let (res, keys, gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert_eq!(
+            res.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?} keys={keys:?} reject={:?}",
+            res.reason_code,
+            gate.borrow().reject
+        );
+        assert!(
+            keys.iter().filter(|k| k.as_str() == "down").count() >= 2,
+            "两步走位应发出多个 down: {keys:?}"
+        );
+    }
+
     /// 到 Review 的路径与正例一致；Review 确认的发键前两帧：内层 verify 读
     /// `review_ok`（外层通过），适配器锁内读 `review_drift`（答案被改）→ 确认键
     /// 零写 + 响应同帧。
