@@ -160,7 +160,21 @@ pub fn init(conn: &Connection) {
             summary       TEXT,
             payload       TEXT,
             instance_id   TEXT,
+            -- T9 fix round 2：问卷**代际起点**（创建当前 instance_id 的事件 ts），
+            -- 与「最近一次 Mark 时间」ts 分开。迟到 Clear 跨过代际边界但较新行
+            -- 因 ts > clear.ts 被保留时，必须在同事务轮换 instance_id，否则旧
+            -- anchor 仍可匹配同内容新卷。NULL = 老库未知代际，保守按「早于任意
+            -- Clear」处理（见 DAO 有界 Clear 分支）。
+            generation_ts INTEGER,
             PRIMARY KEY (tool_id, session_id)
+        );
+        -- T9（Clear/Mark 单事务事件序）：无行 Clear 的持久水位表。**按 session_id
+        -- 分键**——Clear 事件可能与 (tool, session) 行尚未配对（或本来就没有行），
+        -- 水位必须独立于标记行存在，跨扫描/跨重启仍生效。缺行（NULL）= 从未 Clear，
+        -- **绝不能读成水位 0**（否则 0 会吞掉事件 ts >= 0 的正常 Mark——采集域教训）。
+        CREATE TABLE IF NOT EXISTS question_wait_clear_watermarks (
+            session_id    TEXT PRIMARY KEY,
+            ts            INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS inject_queue (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,

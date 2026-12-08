@@ -72,6 +72,12 @@ const DRAIN_POLL_GAP: Duration = Duration::from_millis(15);
 /// 半成功防重警示后缀（I1，正文判冻回执与回车块错误共用）：前缀内容已进输入行、
 /// 提交未完成，盲目重试会重复正文——对齐 macOS tmux「文本已入 pane」先例。
 const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复——建议先人工确认终端";
+
+/// round 15/17：投递事实前缀与分类统一由 [`crate::inject::delivery_facts`] 提供
+/// （跨平台纯函数，含反例单测）。
+pub(crate) use crate::inject::delivery_facts::{
+    classify_direct_write_error, classify_write_error, ERR_POSSIBLY_DELIVERED, ERR_ZERO_WRITE,
+};
 /// 判冻状态回执（§8.1/§8.3；D8 裁决：不自动介入——判冻即终止本轮注入，引导
 /// 用户在电脑上点一下终端窗口手动恢复，点击即清除选择模式）
 const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输入（输入积压）。请在电脑上点一下该终端窗口后重试（点击即清除选择模式），或稍后重发";
@@ -576,7 +582,101 @@ fn paced_write(
         backpressure,
         deadline,
         &std::cell::Cell::new(false),
+        &|| Ok(()),
     )
+}
+
+/// round 14：带**重试前复查**的分块写入。`pre_write` 在**每次可能成为首次写入
+/// 的尝试之前**执行：进入循环时（首写）以及任何「尚未实写事件」的重试
+/// （Ok(0) / 122 缓冲满）之前，都重新校验（如目标 spool）。一旦已有事件实写
+/// （`sent > 0` / `attempted`），不再复查后续分片——避免半写入时中途放弃。
+fn paced_write_checked(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<PacedOutcome, String> {
+    let attempted = std::cell::Cell::new(false);
+    let mut sent = 0usize;
+    let chunk_events = families::CHUNK_CHARS * 2;
+    let mut watch = OccWatch::new();
+    while sent < records.len() {
+        if Instant::now() >= deadline {
+            return Err(if sent == 0 {
+                format!("{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试")
+            } else {
+                format!(
+                    "{ERR_POSSIBLY_DELIVERED}INJECT_TIMEOUT: 注入超时（已写入 {sent} 事件），请先核对终端"
+                )
+            });
+        }
+        // 尚未写入任何事件（含 Ok(0)/122 后的重试）→ 必须重新校验。
+        if sent == 0 {
+            if let Err(error) = pre_write() {
+                return Err(format!("{ERR_ZERO_WRITE}{error}"));
+            }
+            // round 15：pre_write 含文件 I/O，返回后必须按**同一个有效截止**
+            // （min(外层, 本地预算)）再检查一次，绝不在越过预算后仍发起 FFI 写。
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试"
+                ));
+            }
+        }
+        let end = (sent + chunk_events).min(records.len());
+        let chunk: Vec<FlatKeyRecord> =
+            records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        match unsafe { write_chunk(handle, &chunk) } {
+            Ok(written) if written as usize >= chunk.len() => {
+                attempted.set(true);
+                sent = end;
+                if backpressure {
+                    // round 16：写后 drain 失败同样可能是「已写后失败」→ 必须分类。
+                    drain_to(handle, deadline, &mut watch)
+                        .map_err(|e| classify_write_error(sent, e))?;
+                } else {
+                    if sent < records.len() {
+                        sleep(Duration::from_millis(families::CHUNK_GAP_MS));
+                    }
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
+                }
+            }
+            Ok(written) => {
+                if written == 0 {
+                    // 未写入任何事件 → 视为「仍为零写」，下轮循环会再复查。
+                    // round 17：采样失败按**累计** sent 分类（不抹掉先前已写）。
+                    sleep(RETRY_GAP);
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
+                } else {
+                    attempted.set(true);
+                    sent += written as usize;
+                }
+            }
+            Err(e) if is_insufficient_buffer(&e) => {
+                // 缓冲满 = 本次零写；采样失败仍按**累计** sent 分类。
+                sleep(RETRY_GAP);
+                watch
+                    .sample(handle)
+                    .map_err(|e| classify_write_error(sent, e))?;
+            }
+            Err(e) => {
+                let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
+                let msg = if sent > 0 {
+                    format!("{msg}{PARTIAL_WARN}")
+                } else {
+                    msg
+                };
+                // round 17：非 122 的直接错误无法证明本次未写入 → 保守 possibly delivered。
+                return Err(classify_direct_write_error(sent, false, msg));
+            }
+        }
+    }
+    Ok(PacedOutcome { written: sent })
 }
 
 fn paced_write_tracked(
@@ -585,6 +685,7 @@ fn paced_write_tracked(
     backpressure: bool,
     deadline: Instant,
     attempted: &std::cell::Cell<bool>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<PacedOutcome, String> {
     let chunk_events = families::CHUNK_CHARS * 2; // 80 字符 = 160 事件（§8.1）
     let mut sent = 0usize; // 已实写事件数（部分写续写的游标）
@@ -592,7 +693,14 @@ fn paced_write_tracked(
     while sent < records.len() {
         // P2-1：真总预算检查（写入/重试/轮询全走这里，一处收口）
         if Instant::now() >= deadline {
-            return Err("INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".into());
+            return Err(classify_write_error(
+                sent,
+                "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".to_string(),
+            ));
+        }
+        // round 14：**任何可能成为首次写入的尝试**（含 Ok(0)/122 后的重试）前复查。
+        if sent == 0 {
+            pre_write()?;
         }
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
@@ -603,22 +711,28 @@ fn paced_write_tracked(
                 sent = end;
                 if backpressure {
                     // 背压：每块后排空目标输入缓冲至阈值再继续（含末块，§8.1）——
-                    // 轮询处同步喂判冻监控（复用查询）
-                    drain_to(handle, deadline, &mut watch)?;
+                    // 轮询处同步喂判冻监控（复用查询）。round 16：写后失败须分类。
+                    drain_to(handle, deadline, &mut watch)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     if sent < records.len() {
                         // 非背压：块间短睡眠，给目标 TUI 留输入缓冲消费窗口
                         sleep(Duration::from_millis(families::CHUNK_GAP_MS));
                     }
                     // 每块写入后采样判冻（Task 4，§8.1；含末块，纯查询不睡眠）
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 }
             }
             Ok(written) => {
                 if written == 0 {
-                    // Ok(0) 不应发生（防御）：按 122 同款 100ms 重试同块，睡后采样
+                    // Ok(0) 不应发生（防御）：按 122 同款 100ms 重试同块，睡后采样。
+                    // round 17：按累计 sent 分类（本次 Ok(0) 不抹掉先前已写）。
                     sleep(RETRY_GAP);
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     // M6R 纪律：实写 < 分片长，从偏移续写（续写不睡眠）
                     sent += written as usize;
@@ -629,13 +743,13 @@ fn paced_write_tracked(
                 // 100ms 后重试同块（§8.1）；deadline 由循环顶部统一把守；
                 // 睡后采样判冻（Task 4：重试等待期同步监控消费进展）
                 sleep(RETRY_GAP);
-                watch.sample(handle)?;
+                watch
+                    .sample(handle)
+                    .map_err(|e| classify_write_error(sent, e))?;
             }
             Err(e) => {
-                return Err(format!(
-                    "WriteConsoleInput 失败（0x{:08X}）",
-                    e.code().0 as u32
-                ));
+                let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
+                return Err(classify_direct_write_error(sent, false, msg));
             }
         }
     }
@@ -663,6 +777,19 @@ fn inject_via<T>(
     pid: u32,
     write: impl FnOnce(HANDLE) -> Result<T, String>,
 ) -> Result<(T, Option<u32>), String> {
+    inject_via_checked(pid, &|| Ok(()), write)
+}
+
+/// round 13：**目标核验完成、首次写入之前**执行一次只读检查（如目标 spool 复查）。
+/// 检查在 `open_conin` 成功之后、`write` 调用之前运行——此时控制台锁已取得、
+/// 目标已 attach 并核验，任何「等待锁/附加」窗口都不再位于检查之后。
+/// 检查不得获取 DB 或会话锁（调用方已持有会话读锁；DB 锁序禁止反序）。
+/// 写入与复位结果分离语义同 [`inject_via`]（T6 第八轮复审 Important 1）。
+fn inject_via_checked<T>(
+    pid: u32,
+    pre_write: &dyn Fn() -> Result<(), String>,
+    write: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<(T, Option<u32>), String> {
     let target = resolve_target_until(pid, None)?;
     match attach_until_with(&REAL_CONSOLE_IO, target, None) {
         AttachOutcome::Attached => {}
@@ -677,6 +804,13 @@ fn inject_via<T>(
     let mut guard = AttachGuard::new(&REAL_CONSOLE_IO);
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
+    if let Err(error) = pre_write() {
+        // SAFETY: 句柄为本函数刚打开的内核句柄
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(error);
+    }
     let result = write(handle);
     // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
     unsafe {
@@ -850,16 +984,18 @@ fn inject_text_spec_core(
     inject_via(pid, |handle| {
         // N1：正文路径防重警示在调用点拼接（正文已部分写入输入行 → 任何正文错误
         // 皆带防重提示；判冻回执源头为裸 FREEZE_ERR，杜绝双重拼接）
-        paced_write_tracked(handle, &body, bp, deadline, &started_write)
+        paced_write_tracked(handle, &body, bp, deadline, &started_write, &|| Ok(()))
             .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
         // 提交回车：正文写完固定延迟后单批发（回车不进 chunk 计划，§8.1）
         sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
-        paced_write_tracked(handle, &enter, false, deadline, &started_write).map_err(|e| {
-            // 半成功防重（对齐 macOS tmux「文本已入 pane」先例）：正文已进输入行、
-            // 回车未提交，盲目重试会重复正文——追加人工确认提示（PARTIAL_WARN
-            // 与正文调用点共用拼接，I1；判冻回执源头裸 FREEZE_ERR，N1）
-            format!("{e}{PARTIAL_WARN}")
-        })?;
+        paced_write_tracked(handle, &enter, false, deadline, &started_write, &|| Ok(())).map_err(
+            |e| {
+                // 半成功防重（对齐 macOS tmux「文本已入 pane」先例）：正文已进输入行、
+                // 回车未提交，盲目重试会重复正文——追加人工确认提示（PARTIAL_WARN
+                // 与正文调用点共用拼接，I1；判冻回执源头裸 FREEZE_ERR，N1）
+                format!("{e}{PARTIAL_WARN}")
+            },
+        )?;
         Ok(())
     })
     .map_err(|message| super::engine::InjectFailure {
@@ -921,7 +1057,20 @@ pub(crate) fn inject_text_draft_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<InjectStats, String> {
-    inject_text_draft_spec_core(pid, text, spec, outer_deadline).map(|(stats, _)| stats)
+    inject_text_draft_spec_deadline_checked(pid, text, spec, outer_deadline, &|| Ok(()))
+}
+
+/// round 13：带**底层写前检查**的草稿注入（同上；锁 + attach + 核验之后、首次
+/// 写入之前调用，沿用同一绝对截止）。错误前缀由 [`paced_write_checked`] 统一
+/// 标注零写/可能已写（T9 回合 15）。
+pub(crate) fn inject_text_draft_spec_deadline_checked(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<InjectStats, String> {
+    inject_text_draft_spec_core(pid, text, spec, outer_deadline, pre_write).map(|(stats, _)| stats)
 }
 
 /// 草稿路径的写入/复位分离版（queue 插队键序消费）。
@@ -931,7 +1080,8 @@ pub(crate) fn inject_text_draft_spec_release(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<Option<u32>, String> {
-    inject_text_draft_spec_core(pid, text, spec, outer_deadline).map(|(_, release)| release)
+    inject_text_draft_spec_core(pid, text, spec, outer_deadline, &|| Ok(()))
+        .map(|(_, release)| release)
 }
 
 fn inject_text_draft_spec_core(
@@ -939,6 +1089,7 @@ fn inject_text_draft_spec_core(
     text: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(InjectStats, Option<u32>), String> {
     let _lock = console_lock_deadline(outer_deadline)?;
     let chars = text.chars().count();
@@ -948,8 +1099,10 @@ fn inject_text_draft_spec_core(
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
     let layout = WinKeyLayout;
     let body = text_records(text, &layout);
-    let (_, release) = inject_via(pid, move |handle| {
-        paced_write(handle, &body, bp, deadline).map_err(|e| format!("{e}{PARTIAL_WARN}"))
+    let (_, release) = inject_via_checked(pid, pre_write, move |handle| {
+        // round 15：错误已带结构化投递事实前缀（零写/可能已写），不得再无条件下
+        // 追加「部分写」警告——零写被 spool 拒绝时更不能伪装成部分写。
+        paced_write_checked(handle, &body, bp, deadline, pre_write)
     })?;
     Ok((
         InjectStats {
@@ -1009,7 +1162,19 @@ pub(crate) fn inject_key_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<(), String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline).map(|_| ())
+    inject_key_spec_deadline_checked(pid, key, spec, outer_deadline, &|| Ok(()))
+}
+
+/// round 13：带**底层写前检查**的单键注入（检查在控制台锁 + attach + 目标核验
+/// 之后、首次写入之前；沿用同一绝对截止）。
+pub(crate) fn inject_key_spec_deadline_checked(
+    pid: u32,
+    key: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    inject_key_spec_core(pid, key, spec, outer_deadline, pre_write).map(|_| ())
 }
 
 /// 按键路径的写入/复位分离版（切档端点 catch，避免把「已发键」压成未发送）。
@@ -1019,7 +1184,7 @@ pub(crate) fn inject_key_spec_release(
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
 ) -> Result<Option<u32>, String> {
-    inject_key_spec_core(pid, key, spec, outer_deadline)
+    inject_key_spec_core(pid, key, spec, outer_deadline, &|| Ok(()))
 }
 
 fn inject_key_spec_core(
@@ -1027,6 +1192,7 @@ fn inject_key_spec_core(
     key: &str,
     spec: &FamilySpec,
     outer_deadline: Option<Instant>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<u32>, String> {
     // 键黑名单（批次戊 E1⑤，裁19）：先于域校验——ctrl+c 无论域内域外一律拒绝
     // （opencode 按下即退出应用；单点拒绝防日后域扩展回归）。
@@ -1046,8 +1212,8 @@ fn inject_key_spec_core(
     // 键事件 ≤ 8 条；外层截止早于本地预算时必须采用外层截止。
     let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
     let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
-    inject_via(pid, move |handle| {
-        paced_write(handle, &records, false, deadline)?;
+    inject_via_checked(pid, pre_write, move |handle| {
+        paced_write_checked(handle, &records, false, deadline, pre_write)?;
         Ok(())
     })
     .map(|(_, release)| release)

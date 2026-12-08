@@ -28,6 +28,478 @@ use std::path::Path;
 /// 统一消息条目（camelCase 序列化 = 移动端契约，勿改字段名）。
 /// `seq` 是返回数组内的稳定顺序号（0 起文件序递增，前端按 seq 排序稳定）；
 /// `collapsed`：thinking 与 tool-call 默认折叠（plan 一等卡片恒展开）。
+/// **原生待答实例的可核验生命周期证据**（round 6）。
+///
+/// 展示投影会跳过 `turn.ended` / `interaction.resolved` 等终止事件；只靠严格读取
+/// 展示页会把历史问答当成当前待答。这里对**原始记录**做正向核验：
+///
+/// - Kimi：最后一条 `tool.call`（question 形态）后不得有 `tool.result`、`turn.end`、
+///   `interaction.resolved`、`cancelled`/`rejected`/`aborted` 等终止事件；实例取
+///   `toolCallId`；解析失败/空 id/终态在场 → None。
+/// - OpenCode：最后一条 question part 必须处于**待答状态**（`state.status == "pending"`
+///   或其等价正向字段），且无后续 tool-result；实例取 part id/callID。
+///
+/// 两个入口都是纯函数，便于用真实 raw 夹具回归；读失败/未知一律 None（只读）。
+pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
+    // 真实 wire 形态（2026-10 实录）：`tool.call` 位于
+    // `{"type":"context.append_loop_event","event":{...}}`，`args` 是**对象**，
+    // 实例 ID 规范与展示层一致：`kimi:tool_call:<toolCallId>`。
+    //
+    // round 8 Critical：**发起调用 ≠ 仍在等答案**。必须找到与该 toolCallId 配对的
+    // 当前挂起证据 `interaction.request`（并确认其后无 `interaction.resolved`），
+    // 且该调用属于**当前回合**（其前最近的回合边界是 `turn.prompt`）。任何新用户
+    // 回合 / 终止 / 不完整包装 / 未知结构都会使旧候选失效。
+    //
+    // 返回值：真正命中当前挂起问答时返回 `kimi:tool_call:<id>`；否则 None。
+    let mut pending_call: Option<String> = None;
+    let mut pending_requested = false;
+    let mut loop_lines_ok = true;
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return None; // 原始行解析失败 = 未知 → 只读
+        };
+        // round 11 P1：外层 type 缺失 / null / 非字符串 = 无法判定记录种类 → 未知。
+        let Some(outer) = v.get("type").and_then(|x| x.as_str()) else {
+            return None;
+        };
+        // round 9：append_loop_event 的结构必须**有效**——事件对象缺失 / null /
+        // 非对象 / 事件 type 非字符串，都是「无法重建生命周期」→ 整体未知。
+        if outer == "context.append_loop_event" {
+            match v.get("event") {
+                Some(serde_json::Value::Object(ev)) => match ev.get("type") {
+                    Some(serde_json::Value::String(_)) => {}
+                    _ => {
+                        loop_lines_ok = false;
+                        continue;
+                    }
+                },
+                _ => {
+                    loop_lines_ok = false;
+                    continue;
+                }
+            }
+        }
+        let event = v.get("event").unwrap_or(&v);
+        let kind = event.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let is_loop = outer == "context.append_loop_event";
+        match (is_loop, kind) {
+            (true, "tool.call") | (false, "tool.call") | (false, "tool_call") => {
+                let args_json: Option<String> = match event.get("args") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(v) if !v.is_null() => serde_json::to_string(v).ok(),
+                    _ => event
+                        .get("toolInput")
+                        .or_else(|| event.get("arguments"))
+                        .or_else(|| event.get("input"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                };
+                let is_question = args_json
+                    .as_deref()
+                    .is_some_and(|a| crate::inject::question::parse_questions(a).is_some());
+                if is_question {
+                    pending_call = event
+                        .get("toolCallId")
+                        .or_else(|| event.get("id"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    pending_requested = false;
+                }
+            }
+            // 新的用户回合开始：旧调用不再属于当前回合。
+            (true, "turn.prompt")
+            | (false, "turn.prompt")
+            | (true, "turn.steer")
+            | (false, "turn.steer") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (true, "tool.result") | (false, "tool.result") | (false, "tool_result") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (true, "turn.cancel")
+            | (true, "turn.ended")
+            | (true, "turn.end")
+            | (true, "prompt.aborted")
+            | (true, "interaction.cancel")
+            | (true, "session.end")
+            | (true, "prompt.end")
+            | (true, "turn.failed") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            (false, "turn.cancel")
+            | (false, "turn.ended")
+            | (false, "turn.end")
+            | (false, "prompt.aborted")
+            | (false, "interaction.cancel")
+            | (false, "session.end")
+            | (false, "prompt.end")
+            | (false, "turn.failed") => {
+                pending_call = None;
+                pending_requested = false;
+            }
+            _ => {}
+        }
+        // 挂起证据：interaction.request 必须与当前 toolCallId 配对。
+        if outer == "interaction.request" || kind == "interaction.request" {
+            // round 10 Important：**先校验生命周期请求的结构**，再据调用 ID 更新。
+            // 字段缺省 = question（兼容旧夹具）；显式 null / 非字符串 / 未知枚举
+            // 都是无效值 → 整体未知（不能被当成兼容缺省）。
+            let kind_value = v.get("kind");
+            let kind_is_valid = match kind_value {
+                None => true,
+                Some(serde_json::Value::String(k)) => k == "question" || k == "approval",
+                Some(_) => false, // 显式 null / 数字 / 对象 → 无效
+            };
+            if !kind_is_valid {
+                loop_lines_ok = false;
+                pending_requested = false;
+            } else {
+                let is_question =
+                    kind_value.is_none() || kind_value.and_then(|k| k.as_str()) == Some("question");
+                // 调用 ID：缺失或非字符串 = 结构损坏 → 未知。
+                let req_id = v
+                    .get("toolCallId")
+                    .or_else(|| v.pointer("/request/toolCallId"));
+                match req_id {
+                    None => {
+                        // 无 ID 的请求不能改变生命周期（可能是无关/损坏记录）→ 未知。
+                        loop_lines_ok = false;
+                        pending_requested = false;
+                    }
+                    Some(serde_json::Value::String(id)) => {
+                        if pending_call.as_deref() == Some(id) {
+                            pending_requested = is_question;
+                        } else if pending_call.is_none() {
+                            // 合法请求但当前无待答调用：不影响已有状态。
+                        }
+                    }
+                    Some(_) => {
+                        loop_lines_ok = false; // ID 非字符串 → 未知
+                        pending_requested = false;
+                    }
+                }
+            }
+        }
+        // interaction.resolved 关闭挂起证据（无论是否带 id）。
+        if (outer == "interaction.resolved" || kind == "interaction.resolved")
+            && v.get("toolCallId")
+                .and_then(|x| x.as_str())
+                .is_none_or(|id| Some(id) == pending_call.as_deref())
+        {
+            pending_requested = false;
+        }
+    }
+    if !loop_lines_ok {
+        return None; // 存在结构不完整的 loop 包装 → 无法重建生命周期
+    }
+    match (pending_call, pending_requested) {
+        (Some(id), true) => Some(format!("kimi:tool_call:{id}")),
+        _ => None,
+    }
+}
+
+/// OpenCode 原始行 → 当前待答 part 原生 id（规范：`opencode:part:<id>`）。
+///
+/// round 8 Critical：
+/// - **顺序 = 事件正序**（调用方必须按真实事件序传入，2.x 需 `seq ASC`）；
+/// - 只认**当前回合**内的正向 pending part：遇到 `idle`/`system`/新 `user` 回合
+///   或非问答终态，旧候选立即失效；
+/// - 行读取/JSON 解析失败、未知消息类型 → None（只读）。
+///
+/// 输入形态同时覆盖：
+/// - 2.x `session_message` 的 `(type, data)` 行（type ∈ user/assistant/idle/…）；
+/// - 1.x `part` 表的单 part JSON（type = "part"）。
+pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<String> {
+    let mut pending: Option<String> = None;
+    for (mtype, data) in rows {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            return None;
+        };
+        match mtype.as_str() {
+            // 用户新回合：上一条待答不再属于当前回合。
+            "user" => pending = None,
+            // 回合空闲 / 系统 / 合成：没有当前待答。
+            "idle" | "system" | "synthetic" => pending = None,
+            "assistant" => {
+                // round 9 Critical：2.x 回合终态 = 消息级 `finish == "stop"` 或
+                // `outcome == "completed"`。含文本尾巴的旧 pending 必须失效。
+                let finished = opencode_message_finished(&v);
+                let content = v.get("content").and_then(|c| c.as_array());
+                if content.is_none() {
+                    if finished {
+                        pending = None;
+                    }
+                    continue;
+                }
+                for part in content.unwrap_or(&Vec::new()) {
+                    let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if ptype == "text" || ptype == "reasoning" {
+                        continue; // 正文/推理本身不改变工具生命周期
+                    }
+                    if let Some(id) = opencode_part_pending_id(part) {
+                        pending = Some(id);
+                    } else if opencode_part_is_terminal_question(part) {
+                        pending = None;
+                    }
+                }
+                if finished {
+                    // 回合结束：无论尾巴是什么，旧待答都不再属于当前回合。
+                    pending = None;
+                }
+            }
+            // 1.x part 行：data 即 part 对象；`step-finish(reason=stop)` = 回合终态
+            "part" | "tool" => {
+                if opencode_step_finish_stopped(&v) {
+                    pending = None;
+                } else if let Some(id) = opencode_part_pending_id(&v) {
+                    pending = Some(id);
+                } else if opencode_part_is_terminal_question(&v) {
+                    pending = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    pending
+}
+
+fn opencode_part_pending_id(part: &serde_json::Value) -> Option<String> {
+    if !crate::monitor::opencode_parser::pending_question_part_pub(part) {
+        return None;
+    }
+    part.get("id")
+        .or_else(|| part.get("callID"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("opencode:part:{id}"))
+}
+
+fn opencode_part_is_terminal_question(part: &serde_json::Value) -> bool {
+    is_answered_question_part(part)
+}
+
+/// 2.x 消息级回合终态：`finish == "stop"` 或 `outcome == "completed"`。
+fn opencode_message_finished(msg: &serde_json::Value) -> bool {
+    matches!(msg.get("finish").and_then(|f| f.as_str()), Some("stop"))
+        || matches!(
+            msg.get("outcome").and_then(|o| o.as_str()),
+            Some("completed")
+        )
+}
+
+/// 1.x `step-finish` 部件且 `reason == "stop"` = 回合结束。
+fn opencode_step_finish_stopped(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(|t| t.as_str()) == Some("step-finish")
+        && part.get("reason").and_then(|r| r.as_str()) == Some("stop")
+}
+
+/// 测试专用 home 覆写（零真实数据目录接触）：原生读取器用它替代 `dirs::home_dir()`。
+#[cfg(test)]
+static NATIVE_HOME_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_home_for_test(home: Option<std::path::PathBuf>) {
+    *NATIVE_HOME_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = home;
+}
+
+#[cfg(test)]
+fn native_home() -> Option<std::path::PathBuf> {
+    NATIVE_HOME_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(dirs::home_dir)
+}
+
+#[cfg(not(test))]
+fn native_home() -> Option<std::path::PathBuf> {
+    dirs::home_dir()
+}
+
+#[cfg(test)]
+static NATIVE_EVIDENCE_OVERRIDE: std::sync::Mutex<
+    Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_native_evidence_override_for_test(
+    f: Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+) {
+    *NATIVE_EVIDENCE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+/// 测试作用域守卫：设置原生证据覆盖并在 Drop 时恢复为 None（**配对清理**，
+/// 防止全局静态跨用例泄漏）。
+#[cfg(test)]
+pub(crate) struct NativeEvidenceGuard;
+
+#[cfg(test)]
+impl Drop for NativeEvidenceGuard {
+    fn drop(&mut self) {
+        set_native_evidence_override_for_test(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_evidence_override(
+    f: Option<Box<dyn Fn(&str, &str, usize) -> Option<String> + Send + Sync>>,
+) -> NativeEvidenceGuard {
+    set_native_evidence_override_for_test(f);
+    NativeEvidenceGuard
+}
+
+/// 测试作用域守卫：设置原生 home 并在 Drop 时恢复（同时清证据覆盖）。
+#[cfg(test)]
+pub(crate) struct NativeHomeGuard;
+
+#[cfg(test)]
+impl Drop for NativeHomeGuard {
+    fn drop(&mut self) {
+        set_native_home_for_test(None);
+        set_native_evidence_override_for_test(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_home(home: std::path::PathBuf) -> NativeHomeGuard {
+    set_native_home_for_test(Some(home));
+    set_native_evidence_override_for_test(None);
+    NativeHomeGuard
+}
+
+/// 生产严格读：读取原生原始记录并交给上面的纯函数核验；任何读失败 → None。
+pub fn native_pending_question_evidence(tool: &str, sid: &str, limit: usize) -> Option<String> {
+    #[cfg(test)]
+    if let Some(override_fn) = NATIVE_EVIDENCE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return override_fn(tool, sid, limit);
+    }
+    match tool {
+        "kimi" => {
+            let home = native_home()?;
+            let (_, kimi_env) = read_env_homes();
+            let root = crate::monitor::kimi_parser::resolve_data_root(kimi_env.as_deref(), &home)?;
+            let entry = crate::monitor::kimi_parser::parse_session_index(&root)
+                .into_iter()
+                .find(|e| e.session_id == sid)?;
+            let dir = crate::monitor::kimi_parser::resolve_session_dir(&root, &entry.session_dir);
+            let wire = dir.join("agents").join("main").join("wire.jsonl");
+            let (lines, truncated) =
+                read_jsonl_lines(&wire, line_budget(limit), byte_budget(limit), true).ok()?;
+            if truncated {
+                return None; // 截断可能漏掉终止/新回合 → 不能重建生命周期
+            }
+            kimi_native_pending_from_lines(&lines)
+        }
+        "opencode" => native_opencode_pending_evidence(sid, limit),
+        _ => None,
+    }
+}
+
+/// OpenCode 原生待答证据（严格）：schema 分派与展示读一致；任何 SQL/JSON 行错误、
+/// 截断（可能漏掉终态）或空集 → None（只读）。**不得** filter_map 跳过错误行。
+fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
+    let home = native_home()?;
+    let db = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let conn = crate::monitor::sqlite::open_readonly_with_timeout(&db)?;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if crate::monitor::opencode_parser::schema_is_v2(&conn) {
+        // round 8 Critical：**事件正序**（seq ASC）——DESC 会让较新的待答被较早的
+        // 已答 part 覆盖，也会漏掉较新 idle 终止。
+        let sql = format!(
+            "SELECT type, data FROM session_message WHERE session_id = ?1 \
+             ORDER BY seq ASC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let mapped = stmt
+            .query_map([sid], |r| Ok((sqlite_text(r, 0)?, sqlite_text(r, 1)?)))
+            .ok()?;
+        let mut count = 0usize;
+        for row in mapped {
+            let pair = row.ok()?; // 任一行错误 → None（严格）
+            count += 1;
+            rows.push(pair);
+        }
+        if count == 0 || count >= limit {
+            return None; // 空集或截断都可能隐藏终态 → 只读
+        }
+    } else {
+        // 1.x：message 表按事件正序定位消息，再按 message_id 查 part 表；同时把
+        // user 消息作为回合边界传入，避免上一回合的旧 pending 被当成当前待答。
+        let sql = format!(
+            "SELECT id FROM message WHERE session_id = ?1 ORDER BY time_created ASC LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let ids = stmt.query_map([sid], |r| sqlite_text(r, 0)).ok()?;
+        let mut message_ids: Vec<String> = Vec::new();
+        for row in ids {
+            message_ids.push(row.ok()?);
+        }
+        if message_ids.is_empty() || message_ids.len() >= limit {
+            return None;
+        }
+        for mid in message_ids {
+            // round 9 Critical：1.x 消息读取 / role 解码**失败即未知**，不得 .ok() 吞掉
+            // （否则无法识别的较新用户回合会从证据里消失，旧 pending 被误判当前）。
+            let data: String = conn
+                .query_row(
+                    "SELECT data FROM message WHERE id = ?1",
+                    [mid.as_str()],
+                    |r| sqlite_text(r, 0),
+                )
+                .map_err(|_| ())
+                .ok()?;
+            let Ok(mv) = serde_json::from_str::<serde_json::Value>(&data) else {
+                return None;
+            };
+            let Some(role) = mv.get("role").and_then(|r| r.as_str()) else {
+                return None; // role 缺失/非字符串 → 无法确定回合边界
+            };
+            // round 10 Important：未知 role = 无法确定回合边界 → 未知。
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            // 先推进本消息的回合边界：user → 清空旧候选。
+            if role == "user" {
+                rows.push(("user".to_string(), "{}".to_string()));
+            }
+            // **先消费本消息的全部 parts**，再应用消息级终态——否则同一已终止
+            // 消息里的旧 pending part 会在终态之后把候选重新立起来（1.x 顺序反例）。
+            let mut pstmt = conn
+                .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC")
+                .ok()?;
+            let prows = pstmt.query_map([mid], |r| sqlite_text(r, 0)).ok()?;
+            for prow in prows {
+                rows.push(("part".to_string(), prow.ok()?));
+            }
+            if role == "assistant" && opencode_message_finished(&mv) {
+                // parts 之后再落消息终态（finish/outcome）。
+                rows.push((
+                    "assistant".to_string(),
+                    serde_json::json!({"finish": "stop"}).to_string(),
+                ));
+            }
+        }
+    }
+    opencode_native_pending_from_rows(&rows)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessage {
@@ -321,6 +793,27 @@ pub fn read_session_messages(
     limit: usize,
 ) -> Result<MessagesPage, String> {
     read_session_messages_prod(agent_type, session_id, limit, false)
+}
+
+/// 测试用生产读口：与  共用**同一 home 覆写**
+/// （），确保展示投影与严格原生证据读同一份临时存储。
+#[cfg(test)]
+pub(crate) fn read_session_messages_for_native_test(
+    tool: &str,
+    sid: &str,
+    limit: usize,
+) -> Result<MessagesPage, String> {
+    let home = native_home().ok_or_else(|| "no native home".to_string())?;
+    let (dsh, kimi) = read_env_homes();
+    read_session_messages_impl(
+        &home,
+        dsh.as_deref(),
+        kimi.as_deref(),
+        tool,
+        sid,
+        limit,
+        false,
+    )
 }
 
 /// **严格读入口**（B2.3 复审 Critical 1）：确认链专用——JSONL 读失败返回

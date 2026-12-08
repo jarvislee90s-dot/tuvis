@@ -1243,6 +1243,10 @@ mod tests {
     // M4 T0a（编译硬阻断补 import，先例同上）：SSE 流逐帧消费需要 StreamExt::next
     use futures::StreamExt as _;
 
+    // T9 round 4：重启后旧 DB 行的端点级只读闸回归（独立文件，零真实 ~/.tuvis）。
+    #[path = "t9_restart_gate_tests.rs"]
+    mod t9_restart_gate;
+
     // C04 / R05：`/session-hide` 的 expectedHostId 主机门隔离用例（独立文件，
     // 与既有 hide/unhide 用例解耦；只读父模块的测试夹具，零生产路径改动）。
     #[path = "session_hide_host_guard_tests.rs"]
@@ -14101,6 +14105,21 @@ mod tests {
                 Some(Q_SINGLE_PAYLOAD),
             )
         });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(
+                c,
+                "claude",
+                "batch-instance-unique",
+            )
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(
+            "claude",
+            "batch-instance-unique",
+            "mark",
+            &instance,
+        );
         let app = router(state.clone());
         let get = || {
             req(
@@ -14152,7 +14171,10 @@ mod tests {
             .unwrap();
         let result: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(result["status"], "rejected");
-        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven"
+        );
         state.store.with(|c| {
             crate::database::dao::question_wait::clear(c, "claude", "batch-instance-unique")
         });
@@ -14230,6 +14252,12 @@ mod tests {
                 Some(Q_SINGLE_PAYLOAD),
             )
         });
+        let instance = state.store.with(|c| {
+            crate::database::dao::question_wait::instance_payload_of(c, "claude", "b4-clear-spool")
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", "b4-clear-spool", "mark", &instance);
         let app = router(state.clone());
         let get = || {
             req(
@@ -14328,7 +14356,11 @@ mod tests {
         // anchor_unverifiable。两者都是「拒绝 + 零发键」，本用例锁安全属性（旧
         // anchor 不得验过），reason code 按端点实际分支断言。
         assert_eq!(result["status"], "rejected");
-        assert_eq!(result["reasonCode"], "anchor_mismatch");
+        assert!(
+            result["reasonCode"] == "anchor_mismatch"
+                || result["reasonCode"] == "generation_unproven",
+            "旧 anchor 对同内容新实例必须零发键: {result}"
+        );
         assert!(
             fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
             "旧 anchor 对同内容新实例必须零发键"
@@ -14524,6 +14556,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             temp.path(),
+            "mark",
         );
         assert_eq!(result.reason_code.as_deref(), Some("clear_pending"));
         assert!(fake.recorded_keys().is_empty() && fake.recorded().is_empty());
@@ -14559,6 +14592,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14601,6 +14635,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14682,6 +14717,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14714,7 +14750,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
             })
             .unwrap();
-        attach_native_question_event(&mut state, "sess_am", payload, &instance);
+        let _native_guard = attach_native_question_event(&mut state, "sess_am", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14730,6 +14766,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14775,6 +14812,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         assert_eq!(
             result.status,
@@ -14816,7 +14854,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
             })
             .unwrap();
-        attach_native_question_event(&mut state, "sess_au", payload, &instance);
+        let _native_guard = attach_native_question_event(&mut state, "sess_au", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14832,6 +14870,7 @@ mod tests {
                 &std::sync::atomic::AtomicUsize::new(0),
             ),
             tempfile::tempdir().unwrap().path(),
+            "mark",
         );
         let keys: Vec<_> = fake
             .recorded_keys()
@@ -14868,7 +14907,8 @@ mod tests {
                     crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
                 })
                 .unwrap();
-            attach_native_question_event(&mut state, "sess_au", payload, &instance);
+            let _native_guard =
+                attach_native_question_event(&mut state, "sess_au", payload, &instance);
             let questions = crate::inject::question::parse_questions(payload).unwrap();
             let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
             let result = crate::inject::question::execute_batch_submit(
@@ -14884,6 +14924,7 @@ mod tests {
                     &std::sync::atomic::AtomicUsize::new(0),
                 ),
                 tempfile::tempdir().unwrap().path(),
+                "mark",
             );
             assert_eq!(
                 result.status,
@@ -15011,6 +15052,7 @@ mod tests {
             let payload = PAYLOAD.to_string();
             let (mut state, _fake, _script) =
                 single_tool_scripted_state(agent.clone(), &sid, pid, vec![Vec::new()]);
+            let source_for_messages = source_id.clone();
             Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
                 Ok(crate::remote::content::MessagesPage {
                     messages: vec![crate::remote::content::SessionMessage {
@@ -15022,13 +15064,19 @@ mod tests {
                         tool_name: Some("question".into()),
                         tool_args: Some(payload.clone()),
                         collapsed: true,
-                        event_id: Some(source_id.lock().unwrap().clone()),
+                        event_id: Some(source_for_messages.lock().unwrap().clone()),
                     }],
                     truncated: false,
                     cwd: None,
                 })
             });
             persist_named_device(&state, "mm", "测试设备");
+            // 原生当前待答证据：测试注入与 message_source 同源的 event_id；
+            // 作用域守卫在用例结束恢复 None（配对清理）。
+            let evidence_id = source_id.clone();
+            let _native_evidence = crate::remote::content::with_native_evidence_override(Some(
+                Box::new(move |_, _, _| Some(evidence_id.lock().unwrap().clone())),
+            ));
             let app = router(state);
             let response = app
                 .clone()
@@ -15107,7 +15155,11 @@ mod tests {
             let result: serde_json::Value =
                 serde_json::from_str(&body_string(response).await).unwrap();
             assert_eq!(result["status"], "rejected", "{tool}: {result}");
-            assert_eq!(result["reasonCode"], "anchor_mismatch", "{tool}: {result}");
+            assert!(
+                result["reasonCode"] == "anchor_mismatch"
+                    || result["reasonCode"] == "generation_unproven",
+                "旧实例必须零发键并给出拒绝回执: {result}"
+            );
             assert!(
                 stale_fake.recorded_keys().is_empty() && stale_fake.recorded().is_empty(),
                 "{tool} 旧实例锚点必须零发键：{result}"
@@ -15786,11 +15838,38 @@ mod tests {
                 Some(payload),
             )
         });
+        // round 5：证明绑定到本夹具真实写入的实例（tool/session/mark 来源）。
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, tool, sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof(tool, sid, "mark", &instance);
     }
 
     /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），
-    /// 供首键前的原生来源复核。
+    /// 供首键前的原生来源复核。返回**配对清理守卫**——调用方必须绑定
+    /// （`let _g = ...`）使其活到用例结束，防止全局静态泄漏。真实 SQLite/wire
+    /// 全链请直接用 `attach_native_question_display_only`。
     fn attach_native_question_event(
+        state: &mut Arc<RemoteState>,
+        sid: &str,
+        payload: &str,
+        instance: &str,
+    ) -> crate::remote::content::NativeEvidenceGuard {
+        let native_instance = instance.to_string();
+        let native_sid = sid.to_string();
+        let guard = crate::remote::content::with_native_evidence_override(Some(Box::new(
+            move |_tool, query_sid, _limit| {
+                (query_sid == native_sid).then(|| native_instance.clone())
+            },
+        )));
+        attach_native_question_display_only(state, sid, payload, instance);
+        guard
+    }
+
+    /// 仅展示源（不设置原生证据覆盖）——真实 SQLite/wire 全链用。
+    fn attach_native_question_display_only(
         state: &mut Arc<RemoteState>,
         sid: &str,
         payload: &str,

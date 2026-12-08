@@ -6588,6 +6588,7 @@ pub(crate) fn execute_batch_submit(
     questions: &[Question],
     execution: (&str, std::time::Instant, &std::sync::atomic::AtomicUsize),
     events_dir: &std::path::Path,
+    source: &str,
 ) -> BatchSubmitResponse {
     let (instance_id, deadline, progress) = execution;
     if std::time::Instant::now() >= deadline {
@@ -6626,11 +6627,28 @@ pub(crate) fn execute_batch_submit(
                 return Err("deadline_exceeded".into());
             }
             // B4 终审：每次发键前**非消费式**复查该会话是否仍有未处理的 Clear。
-            // 扫描线程可能尚未消费刚落入 spool 的清除事件；此时旧 anchor 已不可信，
-            // 必须零发键停住（Clear 文件由扫描线程按 DB 落库结果决定删除）。
-            if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
+            // round 4 Critical 2：与扫描线程「观察即阻写」使用**同一会话读写锁**——
+            // 读守卫持有期间扫描线程无法切换 blocked/proven 状态，彻底消除
+            // 「查 pending → 扫描回滚 → block 未登记 → 发键读到旧实例」的窗口。
+            let gate_guard = crate::monitor::hooks::clear_gate_read(request.session_id.trim())
+                .ok_or_else(|| "clear_gate_unavailable".to_string())?;
+            // round 12 P1：此处只校验**会话证明**（不查文件）。目标 spool 的复查
+            // 放到所有可能阻塞的操作（DB 复核 / 原生重读 / 截止检查 / 屏幕判据）
+            // 之后、紧邻实际发送处（见下方 pre-send 复查）——否则「查 spool → 等 DB
+            // → 期间出现新 spool → 继续发键」的窗口会漏过。
+            if !gate_guard.writable()
+                || !gate_guard.proof().is_some_and(|p| {
+                    p.tool == tool
+                        && p.session_id == request.session_id.trim()
+                        && p.source == source
+                        && p.instance_id == instance_id
+                })
+            {
                 return Err("clear_pending".into());
             }
+            // 守卫必须覆盖到真正按键那一刻：此处不显式 drop，随闭包作用域末尾释放。
+            // 唯一锁序：会话读守卫已持有 → 才进入下方 state.store.with(DB 锁)。
+            // 扫描线程只在 DB 守卫之外写会话闸门，不构成反向等待。
             // Claude 的实例身份落在 question_wait_marks；OpenCode/Kimi 没有该表行，
             // 其身份来自调用方在会话锁内完成的新鲜扫描（anchor 已比对），执行器
             // 不得跨来源回退或伪造 DAO 行。
@@ -6648,33 +6666,15 @@ pub(crate) fn execute_batch_submit(
                     return Err("anchor_mismatch".into());
                 }
             } else {
-                // OpenCode/Kimi：按**原生来源**复核待答事件实例；同内容换卷
-                // （取消 A 后立即出现 B）不得让 A 的草稿写进 B。
-                let page = (state.message_source)(
+                // OpenCode/Kimi（round 7）：**每次发键**都重读严格原生记录，正向核验
+                // 当前待答实例与投递实例一致。展示投影看不到取消/终态，不能作发键依据；
+                // 缺失 / 终态 / 读错 / 不匹配 → 零发键停住（不回退展示源）。
+                let native = crate::remote::content::native_pending_question_evidence(
                     tool,
                     request.session_id.trim(),
                     crate::remote::api::QUESTION_SCAN_TAIL_LIMIT,
-                )
-                .ok();
-                let current = page.and_then(|page| {
-                    // 先确定**最新**的待答调用（不按旧载荷筛选——否则同内容换卷
-                    // 且新调用改了任一题时，会回找旧调用并误发它的草稿）。
-                    let last = page.messages.iter().rposition(|message| {
-                        message.kind == "tool-call"
-                            && message
-                                .tool_args
-                                .as_deref()
-                                .is_some_and(|args| parse_questions(args).is_some())
-                    })?;
-                    if page.messages[last + 1..]
-                        .iter()
-                        .any(|message| message.kind == "tool-result")
-                    {
-                        return None;
-                    }
-                    page.messages[last].event_id.clone()
-                });
-                if current.as_deref() != Some(instance_id) {
+                );
+                if native.as_deref() != Some(instance_id) {
                     return Err("anchor_mismatch".into());
                 }
             }
@@ -6722,6 +6722,16 @@ pub(crate) fn execute_batch_submit(
             if !accepts(screen) {
                 return Err("question_mismatch".into());
             }
+            // round 12 P1：**DB 复核与所有可能阻塞的操作（含 macOS 重新读屏）完成后、
+            // 真正发送之前**，再查一次目标 spool。等待 DB 期间外部 hook 可能刚写入
+            // 目标 spool；此刻未知/存在都必须零发键（不引入 DB→会话锁反序：仍在
+            // 已持有的会话读守卫之下，仅读目录）。
+            if crate::monitor::hooks::has_pending_clear_for(events_dir, request.session_id.trim()) {
+                return Err("clear_pending".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("deadline_exceeded".into());
+            }
             if let Some(text) = key.strip_prefix("\0text:") {
                 if !batch_editor_open(tool, screen) {
                     return Err("editor_unverified".into());
@@ -6738,12 +6748,29 @@ pub(crate) fn execute_batch_submit(
                     return Err("terminal_input_required".into());
                 }
                 let text = crate::inject::normalize::normalize_newlines(text);
-                state.injector.locate_and_inject_draft_spec_deadline(
-                    pid,
-                    &text,
-                    &spec,
-                    Some(deadline),
-                )
+                // round 13：写前检查下传到底层（控制台锁 + attach + 目标核验之后、
+                // 首次写入之前）；只读目录、复用同一绝对截止、不取 DB/会话锁。
+                let pre_write = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
+                state
+                    .injector
+                    .locate_and_inject_draft_spec_deadline_checked(
+                        pid,
+                        &text,
+                        &spec,
+                        Some(deadline),
+                        &pre_write,
+                    )
             } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
                 || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
             {
@@ -6752,23 +6779,39 @@ pub(crate) fn execute_batch_submit(
                 {
                     return Err("editor_active".into());
                 }
+                // round 13：写前检查下传到底层（Windows 控制台锁/attach/核验之后、
+                // macOS GUI 锁 + 焦点就绪 + 目标核验之后，首次写入之前）。
+                let pre_write = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
                 #[cfg(target_os = "macos")]
                 {
-                    state.injector.locate_and_send_key_bound_deadline(
+                    state.injector.locate_and_send_key_bound_deadline_checked(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
                         mac_binding.as_ref().and_then(|binding| binding.2.as_ref()),
+                        &pre_write,
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    state.injector.locate_and_send_key_spec_deadline(
+                    state.injector.locate_and_send_key_spec_deadline_checked(
                         pid,
                         key,
                         &spec,
                         Some(deadline),
+                        &pre_write,
                     )
                 }
             } else {
@@ -6823,6 +6866,36 @@ pub(crate) fn execute_batch_submit_with_scripted_screen<T: MenuTerminal>(
         None,
         true,
     )
+}
+
+/// 发键失败 → 批量回执 reason（round 15 抽为纯函数，便于锁定投递事实语义）。
+///
+/// 语义要点：
+/// - `INJECT_POSSIBLY_DELIVERED`（部分写后续写超时/失败）→ `possibly_delivered`，
+///   必须先核对终端，禁止盲目重发；
+/// - `INJECT_ZERO_WRITE` + `clear_pending`（零写被 spool 拒绝）→ `clear_pending`
+///   （可重试），不得伪装成部分写或普通失败。
+pub(crate) fn batch_send_failure_reason(error: &str) -> &'static str {
+    if error == "INJECT_DEADLINE_UNSUPPORTED" || error == "INJECT_WINDOWS_ONLY_DRAFT" {
+        "draft_unsupported"
+    } else if error.contains("INJECT_POSSIBLY_DELIVERED") {
+        "possibly_delivered"
+    } else if error == "clear_pending"
+        || (error.contains("INJECT_ZERO_WRITE") && error.contains("clear_pending"))
+    {
+        "clear_pending"
+    } else if error == "clear_gate_unavailable" {
+        "clear_gate_unavailable"
+    } else if error.contains("DEADLINE")
+        || error.contains("INJECT_TIMEOUT")
+        || error == "deadline_exceeded"
+    {
+        "deadline_exceeded"
+    } else if error == "anchor_mismatch" {
+        "anchor_mismatch"
+    } else {
+        "send_failed"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6954,20 +7027,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
             if let Err(error) = terminal.send($key) {
-                let reason = if error == "INJECT_DEADLINE_UNSUPPORTED"
-                    || error == "INJECT_WINDOWS_ONLY_DRAFT"
-                {
-                    // 平台无「无回车草稿注入」通道：能力未交付，不是预算耗尽。
-                    "draft_unsupported"
-                } else if error == "clear_pending" {
-                    "clear_pending"
-                } else if error.contains("DEADLINE") || error == "deadline_exceeded" {
-                    "deadline_exceeded"
-                } else if error == "anchor_mismatch" {
-                    "anchor_mismatch"
-                } else {
-                    "send_failed"
-                };
+                let reason = batch_send_failure_reason(&error);
                 let latest = terminal.read();
                 result.screen = if error == "anchor_mismatch" {
                     None
@@ -7043,12 +7103,18 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         result.screen = terminal
                             .read()
                             .and_then(|s| batch_snapshot_value(tool, &s, questions));
-                        let reason = if outcome
+                        // round 12：把发键闸的拒绝如实透传，不折叠成 toggle_unverified。
+                        let err_lower = outcome
                             .as_ref()
                             .err()
-                            .is_some_and(|e| e.message.to_lowercase().contains("deadline"))
-                        {
+                            .map(|e| e.message.to_lowercase())
+                            .unwrap_or_default();
+                        let reason = if err_lower.contains("deadline") {
                             "deadline_exceeded"
+                        } else if err_lower.contains("clear_pending") {
+                            "clear_pending"
+                        } else if err_lower.contains("clear_gate_unavailable") {
+                            "clear_gate_unavailable"
                         } else {
                             "toggle_unverified"
                         };
@@ -14921,6 +14987,44 @@ mod scratch_debug {
         eprintln!(
             "has_checkboxes = {}",
             super::opencode_page_has_checkboxes(&lines, &d)
+        );
+    }
+}
+
+#[cfg(test)]
+mod round15_receipt_tests {
+    use super::batch_send_failure_reason;
+
+    /// 零写被 spool 拒绝 → clear_pending（可重试）；可能已写 → possibly_delivered。
+    #[test]
+    fn batch_reason_distinguishes_zero_write_from_possibly_delivered() {
+        // 零写 + spool 拒绝
+        assert_eq!(
+            batch_send_failure_reason("INJECT_ZERO_WRITE:clear_pending"),
+            "clear_pending"
+        );
+        assert_eq!(batch_send_failure_reason("clear_pending"), "clear_pending");
+        // 可能已写（部分写后续写失败）
+        assert_eq!(
+            batch_send_failure_reason(
+                "INJECT_POSSIBLY_DELIVERED:WriteConsoleInput 失败（0x00000001）；正文可能已写入输入行"
+            ),
+            "possibly_delivered"
+        );
+        // 可能已写优先于 deadline
+        assert_eq!(
+            batch_send_failure_reason("INJECT_POSSIBLY_DELIVERED:INJECT_TIMEOUT"),
+            "possibly_delivered"
+        );
+        // 纯零写超时 → deadline（可重试）
+        assert_eq!(
+            batch_send_failure_reason("INJECT_ZERO_WRITE:INJECT_TIMEOUT: 注入超时"),
+            "deadline_exceeded"
+        );
+        // 能力未交付仍优先
+        assert_eq!(
+            batch_send_failure_reason("INJECT_WINDOWS_ONLY_DRAFT"),
+            "draft_unsupported"
         );
     }
 }

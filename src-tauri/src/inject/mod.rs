@@ -49,6 +49,11 @@ pub mod routing;
 // 注入时序常量族（**单一事实源**，D20 / 计划 §2.9）：注入后屏读轮询的步长与各阶段
 // 总窗 + 文本分块/提交延迟；模块文档含 D20 三条规则与 (c) 例外、以及每条自裁值
 // 指向的 `#[ignore]` 实测项。改时序常量前先读那里。
+/// 底层投递事实分类（跨平台纯函数）。生产仅 Windows 消费；非 Windows 仅测试
+/// 使用——门控 `cfg(any(windows, test))` 避免 Linux 非测试 clippy 的 dead_code
+/// 告警，同时保留跨平台单测。
+#[cfg(any(windows, test))]
+pub mod delivery_facts;
 pub mod timing;
 #[cfg(windows)]
 pub mod windows_console;

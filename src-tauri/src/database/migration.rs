@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     conn.prepare(&format!("SELECT {} FROM {} LIMIT 0", column, table))
@@ -166,6 +166,32 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     }
     conn.execute("UPDATE question_wait_marks SET instance_id = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-a' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))) WHERE instance_id IS NULL OR instance_id = ''", [])
         .map_err(|e| format!("MIGRATE_QUESTION_INSTANCE_FILL_FAIL: 回填问答实例标识失败: {e}"))?;
+    // T9 fix round 2：代际起点列。老行 NULL = 未知代际，**不回填成 0**（0 会被
+    // 误读成「任意 Clear 之前」之外的伪事实）；DAO 对 NULL 采取保守轮换策略。
+    // 新行由 mark 写入时带上事件 ts。幂等：已有列直接短路。
+    if !column_exists(conn, "question_wait_marks", "generation_ts") {
+        conn.execute(
+            "ALTER TABLE question_wait_marks ADD COLUMN generation_ts INTEGER",
+            [],
+        )
+        .map_err(|e| format!("MIGRATE_QUESTION_GENERATION_FAIL: 添加问答代际起点列失败: {e}"))?;
+    }
+    // T9：Clear 水位表（无行 Clear 也要跨扫描/重启生效）。schema::init 已按新 DDL
+    // 建好本表，本段只为老库补建（幂等）。**不回填任何默认行**：缺行/NULL = 从未
+    // Clear，绝不能落成 ts=0（否则 0 会吞掉事件 ts>=0 的正常 Mark——AGENTS.md
+    // 采集域「老游标语义变更=迁移」纪律的直接类比）。
+    if !table_exists(conn, "question_wait_clear_watermarks") {
+        conn.execute(
+            "CREATE TABLE question_wait_clear_watermarks (
+                session_id TEXT PRIMARY KEY,
+                ts INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| {
+            format!("MIGRATE_QUESTION_CLEAR_WATERMARK_FAIL: 补建问答 Clear 水位表失败: {e}")
+        })?;
+    }
     migrate_b1_hint_schema(conn)
         .map_err(|e| format!("MIGRATE_B1_HINT_SCHEMA_FAIL: 迁移 Codex 答题提示表失败: {e}"))?;
 
@@ -1013,6 +1039,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(id, again);
+    }
+
+    /// T9：老库（无水位表）迁移后缺行 = 从未 Clear，绝不能被当成
+    /// 水位 0；幂等重入不得把 NULL 改写成 0。
+    #[test]
+    fn question_clear_watermark_migration_keeps_legacy_null_as_never_cleared() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c);
+        c.execute_batch("DROP TABLE question_wait_clear_watermarks; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload) VALUES ('claude','legacy-clear',1,'{}')").unwrap();
+        migrate(&c).unwrap();
+        let watermark: Option<i64> = c
+            .query_row(
+                "SELECT ts FROM question_wait_clear_watermarks WHERE session_id='legacy-clear'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            watermark, None,
+            "老行水位为 NULL = 从未 Clear，不能读成 0 吞掉新 Mark"
+        );
+        assert_eq!(
+            crate::database::dao::question_wait::clear_watermark_ts_of(&c, "legacy-clear").unwrap(),
+            None
+        );
+        assert!(crate::database::dao::question_wait::mark_with_ts(
+            &c,
+            "claude",
+            "legacy-clear",
+            1,
+            "x",
+            None,
+            false
+        ));
+        migrate(&c).unwrap();
+        let again: Option<i64> = c
+            .query_row(
+                "SELECT ts FROM question_wait_clear_watermarks WHERE session_id='legacy-clear'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(again, None, "迁移重入不得改变老行 NULL 语义");
+    }
+
+    /// T9 fix round 2：老库缺 generation_ts 列迁移后保持 NULL（未知代际），
+    /// 不被回填成 0/事件 ts——DAO 对 NULL 采取保守轮换策略。
+    #[test]
+    fn question_generation_column_migration_keeps_legacy_null() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::database::schema::init(&c);
+        c.execute_batch("ALTER TABLE question_wait_marks DROP COLUMN generation_ts; INSERT INTO question_wait_marks(tool_id,session_id,ts,payload,instance_id) VALUES ('claude','legacy-gen',1,'{}','id');").unwrap();
+        migrate(&c).unwrap();
+        let generation: Option<i64> = c
+            .query_row(
+                "SELECT generation_ts FROM question_wait_marks WHERE session_id='legacy-gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, None, "老行代际未知，不能伪造任何时间戳");
+        migrate(&c).unwrap();
+        let again: Option<i64> = c
+            .query_row(
+                "SELECT generation_ts FROM question_wait_marks WHERE session_id='legacy-gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(again, None, "迁移重入不得改写 NULL 语义");
     }
 
     #[test]
