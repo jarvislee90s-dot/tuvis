@@ -461,45 +461,34 @@ export default function ModeBar({
     ]
   );
 
-  // 无视图（未就绪 / 拉取失败 / 换会话/换代际未落地）：只有待核对锁才给重读入口，
-  // 否则静默自隐——这是「没有可推理载荷」的终态，与下面的缺证/不支持分开处理。
-  if (!ready || viewSession !== session.id || viewEpoch !== pairingEpoch || view === null) {
-    return needsRecheck ? (
-      <button
-        type="button"
-        data-testid="session-options-recheck"
-        data-recheck-kind="pending"
-        disabled={rechecking || sharedBusy}
-        onClick={() => void recheck()}
-      >
-        {i18n.t(rechecking ? "mobile.sessionOptions.rechecking" : "mobile.sessionOptions.recheck")}
-      </button>
-    ) : null;
-  }
-
   // T10：本组件是**状态条**（非「等待用户输入」交互卡，任务书 §2.2 的容器契约
   // 针对 ApproveCard/QuestionCard 两类交互卡），故保留自身的横向布局；但**取色
   // 走统一 token**（InteractiveCard 的 mode 档）——四套界面同一套设计语言
   const t = toneTokens("mode");
-  const groups = modeGroups(view);
 
-  // Task 13（Important 8）：宿主不支持是**终态**（该工具无实测切换机制），但重读
-  // 仍可恢复——换工具/换主机/后端升级后同一 GET 会下发可用结构。故不再用提前
-  // 返回藏掉整块，改为「说明文案 + 手动重读」的最小入口；文案必须与可恢复的
-  // 「暂时读不到证据」分开，不能让用户把宿主能力缺失误读成一次偶发屏读失败。
-  if (view.switchKind === "unsupported") {
+  // Task 13（Important 8）：无视图（未就绪 / 拉取失败 / 换会话）与「宿主不支持」
+  // 两态共用**同一棵 JSX 树**（外层 div + 提示 span + 重读按钮，节点类型与位置
+  // 逐一对应）。首读落地从 pending 切到 unsupported 时 React 因而**复用同一个按钮
+  // DOM 节点**：测试/用户在首读前拿到的按钮引用不会变成游离节点，点击仍能触发
+  // recheck（C08 核对所有权靠这条入口解锁；节点被替换会静默丢点击，实测已复现）。
+  // 文案分开：unsupported = 宿主不支持（终态但可重读恢复）；空视图 = 待核对锁。
+  const noView =
+    !ready || viewSession !== session.id || viewEpoch !== pairingEpoch || view === null;
+  const unsupported = !noView && view.switchKind === "unsupported";
+  if (noView || unsupported) {
+    if (noView && !needsRecheck) return null;
     return (
       <div
         data-testid="mode-bar"
-        data-mode={view.current ?? "unknown"}
-        data-recheck-kind="unsupported"
+        data-mode={view?.current ?? "unknown"}
+        data-recheck-kind={unsupported ? "unsupported" : "pending"}
         className={`flex flex-wrap items-center gap-2 px-2 py-1 ${t.box}`}
       >
         <span
-          data-testid="mode-unsupported-hint"
+          data-testid={unsupported ? "mode-unsupported-hint" : "mode-pending-hint"}
           className="text-[11px] text-amber-700 dark:text-amber-400"
         >
-          {i18n.t("mobile.mode.unsupportedHint")}
+          {unsupported ? i18n.t("mobile.mode.unsupportedHint") : ""}
         </span>
         <button
           type="button"
@@ -514,6 +503,8 @@ export default function ModeBar({
       </div>
     );
   }
+
+  const groups = modeGroups(view);
 
   // 可恢复的「暂时读不到证据」：有切换机制但本轮屏读未命中（顶层 current=null
   // 且所有组 current=null）。此时逐档按钮仍可盲切（既有行为不变），但同时给一个

@@ -557,6 +557,18 @@ describe("C08 终端 Sheet 核对所有权", () => {
       render(<ModeBar session={session} />);
       const recheck = await screen.findByRole("button", { name: /重新核对/ });
       expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+      if (failure === "不支持") {
+        // 根因回归（Task 13 后续修正）：首读不支持落地后必须**复用同一个重读按钮节点**。
+        // 若两态的 JSX 树形状不同，React 会换节点，首读前拿到的按钮引用变成游离节点，
+        // 点击静默丢失 → 未决锁不解锁、后续写入被永久阻断。
+        await waitFor(() =>
+          expect(screen.getByTestId("mode-bar").getAttribute("data-recheck-kind")).toBe(
+            "unsupported"
+          )
+        );
+        expect(recheck.isConnected).toBe(true);
+        expect(screen.getByTestId("session-options-recheck")).toBe(recheck);
+      }
       fireEvent.click(recheck);
       await waitFor(() =>
         expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
