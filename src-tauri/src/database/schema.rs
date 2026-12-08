@@ -172,6 +172,21 @@ pub fn init(conn: &Connection) {
         -- 分键**——Clear 事件可能与 (tool, session) 行尚未配对（或本来就没有行），
         -- 水位必须独立于标记行存在，跨扫描/跨重启仍生效。缺行（NULL）= 从未 Clear，
         -- **绝不能读成水位 0**（否则 0 会吞掉事件 ts >= 0 的正常 Mark——采集域教训）。
+        -- 【P1 跨标签/跨刷新投递所有权】宿主侧**原子 attempt 认领**：
+        -- 每 (session_id, anchor) 至多一条未结算记录；认领 = INSERT ... WHERE NOT
+        -- EXISTS(未结算行) 的单条 CAS。它替代不可靠的 localStorage 覆盖语义：
+        -- B 无法覆盖 A 的记录，只有持有同一 attempt_id 的请求能结算。
+        -- state: 'inflight'（已认领未结算）/ 'settled'（终态，允许新 attempt）。
+        -- **进程重启后 inflight 行仍在** → GET 报 submissionPending，刷新不得重放；
+        -- 需人工在终端核对后由宿主明确终态（或用户重新加载后按明确零写回执）收敛。
+        CREATE TABLE IF NOT EXISTS question_submit_attempts (
+            session_id  TEXT NOT NULL,
+            anchor      TEXT NOT NULL,
+            attempt_id  TEXT NOT NULL,
+            state       TEXT NOT NULL,
+            ts          INTEGER NOT NULL,
+            PRIMARY KEY (session_id, anchor)
+        );
         CREATE TABLE IF NOT EXISTS question_wait_clear_watermarks (
             session_id    TEXT PRIMARY KEY,
             ts            INTEGER NOT NULL

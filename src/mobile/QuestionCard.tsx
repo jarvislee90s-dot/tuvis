@@ -423,6 +423,7 @@ function BatchQuestionCard({
         sessionId,
         questionId: info.questionId ?? anchor,
         questionnaireAnchor: anchor,
+        attemptId: hold.attemptId,
         answers: questions.map((question, i) => ({
           questionIndex: i,
           selectedIndex: question.multiSelect ? null : (selected[i] ?? null),
@@ -445,7 +446,10 @@ function BatchQuestionCard({
       // 【T7 P1】结算必须核对**本次 attempt 归属**：只有本标签页登记的 hold
       // 才可由本次回执删除；B 标签旧快照/他人 attempt 的回执不得清 A 的锁。
       const authoritativeUnsent = response.deliveryStatus === "definitely_unsent";
-      if (authoritativeUnsent || response.status === "submitted") {
+      // 【P1】submission_pending（宿主另有未结算 attempt，含重启遗留）不是本次
+      // 的结算凭据：保留本次 hold（若已写入），不得清他人/跨重启记录。
+      const notOurSettlement = response.reasonCode === "submission_pending";
+      if (!notOurSettlement && (authoritativeUnsent || response.status === "submitted")) {
         clearDeliveryHoldDefinitelyUnsent(sessionId, anchor, hold.attemptId);
       }
       setResult(response);

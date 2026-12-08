@@ -83,6 +83,12 @@ beforeEach(() => {
   const reset = (globalThis as unknown as { __resetWebLocksForTests?: () => void })
     .__resetWebLocksForTests;
   if (reset) reset();
+  // 每个用例一份干净 localStorage（jsdom 同文件共享；未清的 hold 会跨用例泄漏）。
+  try {
+    window.localStorage.clear();
+  } catch {
+    /* 个别用例自带只读 storage 替身 */
+  }
 });
 
 // Radix Tooltip/Popper 在 jsdom 里没有 ResizeObserver；补最小替身（仅测试）。

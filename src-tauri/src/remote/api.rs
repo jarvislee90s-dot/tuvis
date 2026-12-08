@@ -7169,6 +7169,36 @@ pub(super) async fn session_question_submit_batch_in(
             // 重新提交，故按 stopped 回执并指明原因。
             return rejected(BatchSubmitStatus::Stopped, "terminal_input_required");
         }
+        // 【P1 宿主原子 attempt 认领】锚点已与锁内现算一致；此处按 (session, anchor)
+        // 原子认领投递权。并发/在途/重启未结算 → 直接拒绝（B 不得覆盖 A、也不得
+        // 用 busy 回执清 A 的记录——认领与结算都是 attempt_id 条件更新）。
+        let attempt_id = if req.attempt_id.trim().is_empty() {
+            format!("srv-{}-{}", std::process::id(), now_millis())
+        } else {
+            req.attempt_id.trim().to_string()
+        };
+        let claim = worker.store.with(|conn| {
+            crate::database::dao::question_attempt::claim_attempt(
+                conn,
+                &sid,
+                &anchor,
+                &attempt_id,
+                now_millis(),
+            )
+        });
+        match claim {
+            Ok(crate::database::dao::question_attempt::AttemptClaim::Claimed) => {}
+            Ok(crate::database::dao::question_attempt::AttemptClaim::Busy { .. }) => {
+                // 他人 attempt 在途/未结算（含进程重启遗留）：零 POST，且**不得**
+                // 触碰对方的认领记录（不再按回执清 hold）。
+                return rejected(BatchSubmitStatus::Stopped, "submission_pending");
+            }
+            Err(error) => {
+                // 认领状态读不明 → 保守拒绝（不放行）。
+                log::warn!("问答投递认领不可用，保守拒绝: {error}");
+                return rejected(BatchSubmitStatus::Stopped, "clear_gate_unavailable");
+            }
+        }
         let settle_ledger = ledger_for_task.clone();
         let response = crate::inject::question::execute_batch_submit(
             &worker,
@@ -7183,6 +7213,21 @@ pub(super) async fn session_question_submit_batch_in(
         );
         // 【T7 P1】worker 已结算：HTTP 超时分支此后只按实际写入事实判定。
         settle_ledger.mark_work_settled();
+        // 【P1】宿主 attempt 结算：只有**本次** attempt 能收敛自己的认领；
+        // 结算后同实例才允许下一次认领。submitted / 权威零写 = 明确终态；
+        // possibly（写入未知）也结算为终态但由客户端 hold 继续拦重放。
+        let settle = worker.store.with(|conn| {
+            crate::database::dao::question_attempt::settle_attempt(
+                conn,
+                &sid,
+                &anchor,
+                &attempt_id,
+                now_millis(),
+            )
+        });
+        if let Err(error) = settle {
+            log::warn!("问答投递认领结算失败（保持未结算，后续保守）: {error}");
+        }
         if matches!(
             response.status,
             BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
@@ -8043,6 +8088,8 @@ pub async fn session_question_answer(
     let lock_scan_needed = matches!(rescan_tool.as_str(), "claude" | "opencode" | "kimi");
     let expected_question_for_check = expected_question.clone();
     let expected_payload = payload_questions_for_dispatch.clone();
+    let expected_question_options: Vec<String> =
+        q_for_plan.options.iter().map(|o| o.label.clone()).collect();
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&answer_sid)?;
         if lock_scan_needed {
@@ -8062,14 +8109,51 @@ pub async fn session_question_answer(
                 return Some(QuestionDispatch::AnyRefused("target_changed".to_string()));
             }
             // 当前必须仍是**同一内容、同一实例、真单题**（迁移三家多题一律走批量）。
+            //
+            // **不得 None == None 放行**（T12 P1）：锁内必须拿到**非空实例 id**
+            // 且 `native_ok`（严格原生读取正向核验为当前待答）；初检实例 id 必须
+            // 非空且与锁内一致。缺实例/终态/读错 → 零键拒绝。
+            let locked_instance = locked_hit.instance.as_deref().unwrap_or("").trim();
+            let first_instance = hit_instance.as_deref().unwrap_or("").trim();
+            // 完整题面一致：题数 + 逐题题干文本 + **当前题选项标签集合**（同题改
+            // 选项/加删选项必须识别为换卷）。
             let same_payload = locked_hit.questions.len() == expected_payload.len()
                 && locked_hit
                     .questions
                     .iter()
                     .zip(expected_payload.iter())
-                    .all(|(q, expected)| q.question == *expected);
-            let same_instance = locked_hit.instance.as_deref() == hit_instance.as_deref();
-            if !same_payload || !same_instance || locked_hit.questions.len() != 1 {
+                    .all(|(q, expected_text)| q.question == *expected_text)
+                && {
+                    let mut got: Vec<&str> = locked_hit.questions[q_idx_for_dispatch]
+                        .options
+                        .iter()
+                        .map(|o| o.label.as_str())
+                        .collect();
+                    let mut want: Vec<&str> = expected_question_options
+                        .iter()
+                        .map(|label| label.as_str())
+                        .collect();
+                    got.sort_unstable();
+                    want.sort_unstable();
+                    got == want
+                };
+            // **opencode/kimi 消息尾路径**（wire 严格读取）：实例 id 必须非空且
+            // 前后一致，且 `native_ok`（严格原生读取正向核验当前仍待答）为真——
+            // 绝不允许 None == None 放行（终态/读错必须零键）。
+            // claude 走 question_wait_marks（通道 A），其原生证据不是 wire 事件：
+            // 两边都有 id 时要求一致，任一侧为空时退回题面同一性判据。
+            let strict_wire = matches!(rescan_tool.as_str(), "opencode" | "kimi");
+            let instance_ok = if strict_wire {
+                !locked_instance.is_empty()
+                    && !first_instance.is_empty()
+                    && locked_hit.native_ok
+                    && locked_instance == first_instance
+            } else {
+                locked_instance.is_empty()
+                    || first_instance.is_empty()
+                    || locked_instance == first_instance
+            };
+            if !instance_ok || !same_payload || locked_hit.questions.len() != 1 {
                 return Some(QuestionDispatch::AnyRefused(
                     "question_mismatch".to_string(),
                 ));
@@ -11299,6 +11383,14 @@ fn observe_menu_identity(
             table.instance_nonce, entry.generation
         ))
     }
+}
+
+/// 当前毫秒时间戳（attempt 认领/结算的单调时间戳来源，避免多引入依赖）。
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn key_definitely_unsent(error: &str) -> bool {

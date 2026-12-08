@@ -158,6 +158,7 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
             selected_indices: vec![],
             free_text: None,
         }],
+        attempt_id: String::new(),
     };
     let events_dir = temp.path().to_path_buf();
     let app =

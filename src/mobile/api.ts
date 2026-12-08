@@ -2082,6 +2082,8 @@ export async function sessionQuestionSubmitBatch(input: {
   questionId: string;
   questionnaireAnchor: string;
   answers: QuestionBatchAnswer[];
+  /** 本次提交的唯一 attempt 标识（宿主原子认领/结算凭据；旧后端忽略）。 */
+  attemptId?: string;
 }): Promise<QuestionBatchResult> {
   const controller = new AbortController();
   // 【T7 P1】客户端预算必须**大于**服务端 180s D20 总预算并留响应余量：否则

@@ -46,17 +46,18 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
     }
   });
 
-  it("读抛错：当前键有内存锁 → 拦；当前键无锁 → 保守拦（不跨键放行）", () => {
+  it("读抛错：内存有记录 → 拦；内存无记录且读失败 → 保守拦（不跨键放行）", () => {
     markDeliveryHoldBeforeSend(SID, ANCHOR);
-    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    // 内存有记录：即便持久层不可读也必须拦。
+    const lenProp = vi.spyOn(Storage.prototype, "length", "get").mockImplementation(() => {
       throw new Error("denied");
     });
     try {
       expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
-      // 另一个键：内存无锁 + 读失败 → 仍保守拦（绝不因别的键有锁而放行）
+      // 另一个键：内存无记录 + 读失败 → 仍保守拦
       expect(isDeliveryHeld("other-session", "other-anchor")).toBe(true);
     } finally {
-      getSpy.mockRestore();
+      lenProp.mockRestore();
     }
   });
 
@@ -87,9 +88,9 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
   });
 
   it("settled 清除（宿主明确零写/提交成功）后才解除", () => {
-    markDeliveryHoldBeforeSend(SID, ANCHOR);
+    const h = markDeliveryHoldBeforeSend(SID, ANCHOR);
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
-    clearDeliveryHoldSettled(SID, ANCHOR);
+    clearDeliveryHoldSettled(SID, ANCHOR, h.attemptId);
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
   });
 
@@ -182,6 +183,10 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
   });
 
   it("P1：存储读异常 → 认领 fail-closed（registered=false，零覆盖）", () => {
+    const lenProp = vi.spyOn(Storage.prototype, "length", "get");
+    lenProp.mockImplementation(() => {
+      throw new Error("denied");
+    });
     const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("denied");
     });
@@ -191,6 +196,64 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
       expect(r.durable).toBe(false);
     } finally {
       getSpy.mockRestore();
+      lenProp.mockRestore();
+    }
+  });
+
+  it("P1 交错：A claim 后 POST 在途，B 的旧空读不能覆盖 A，busy 回执也不能清 A", () => {
+    console.log(
+      "DBG len",
+      window.localStorage.length,
+      Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i)),
+      "protoLen",
+      Object.getOwnPropertyDescriptor(Storage.prototype, "length")
+    );
+    // B 先读到空（渲染时）——但登记发生在写前，A 已先 claim。
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
+    const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(a.registered).toBe(true);
+    // B 继续：此刻重读看到 A → 拒绝登记，绝不覆盖。
+    const b = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(b.registered).toBe(false);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+    // B 收到 busy 回执（definitely_unsent 语义）但持他人 attemptId → 不清 A。
+    clearDeliveryHoldSettled(SID, ANCHOR, b.attemptId);
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+  });
+
+  it("P1 重启/丢响应：hold 跨内存重建仍在并且只允许自己的 attempt 结算", () => {
+    const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    // 模拟刷新：内存清空，localStorage 保留。
+    __resetDeliveryHoldMemoryForTests();
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+    // 新标签（新 attempt）不能登记，也不能清。
+    const b = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(b.registered).toBe(false);
+    clearDeliveryHoldSettled(SID, ANCHOR, b.attemptId);
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    // 原 attempt 的明确回执才结算。
+    clearDeliveryHoldSettled(SID, ANCHOR, a.attemptId);
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
+  });
+
+  it("P1 Web Locks 存在但忙 → null（拒绝发送），不得与无 API 的 no-op 混同", async () => {
+    const saved = (globalThis.navigator as Navigator | undefined)?.locks;
+    try {
+      Object.defineProperty(globalThis.navigator, "locks", {
+        value: {
+          request: (_name: string, _opts: unknown, cb: (lock: unknown) => Promise<unknown>) =>
+            cb(null),
+        },
+        configurable: true,
+      });
+      await expect(acquireSubmissionLock(SID, ANCHOR)).resolves.toBeNull();
+    } finally {
+      Object.defineProperty(globalThis.navigator, "locks", {
+        value: saved,
+        configurable: true,
+      });
     }
   });
 });

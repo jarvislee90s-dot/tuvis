@@ -510,7 +510,12 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       const [url, init] = fetchMock.mock.calls[0];
       expect(url).toBe("/m/api/v1/session-question/submit-batch");
       expect(init?.method).toBe("POST");
-      expect(JSON.parse(String(init?.body))).toEqual({
+      const sent = JSON.parse(String(init?.body));
+      // attemptId 为宿主原子认领凭据（每次提交唯一），其余字段精确对位。
+      expect(typeof sent.attemptId).toBe("string");
+      expect(sent.attemptId.length).toBeGreaterThan(0);
+      delete sent.attemptId;
+      expect(sent).toEqual({
         sessionId: "batch-session",
         questionId: "q-anchor",
         questionnaireAnchor: "q-anchor",

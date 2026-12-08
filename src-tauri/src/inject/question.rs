@@ -79,6 +79,10 @@ pub struct BatchSubmitRequest {
     pub question_id: String,
     pub questionnaire_anchor: String,
     pub answers: Vec<BatchAnswer>,
+    /// 客户端本次提交的唯一 attempt 标识（P1：宿主原子认领/结算的所有权凭据）。
+    /// 旧客户端不带 → 服务端生成一个（仍原子认领，只是结算靠回执自身）。
+    #[serde(default)]
+    pub attempt_id: String,
 }
 
 /// 一题的单选、多选及自由作答草稿。
@@ -8840,7 +8844,13 @@ pub(crate) fn execute_batch_submit(
             let screen: &[String] = cached_screen;
             let idx = current_index.get();
             if !batch_final_screen_accepts(tool, screen, questions, &request.answers, idx, key) {
-                return Err("question_mismatch".into());
+                // 【P1】**实际发送调用发生之前**的最终屏拒绝 = 结构化零写：
+                // 打 INJECT_SCREEN_ABORT 前缀（batch_send_reason 归 definitely_unsent），
+                // 让本次 in-flight 正确回落；此前已写过的整体事实仍由 ledger 单调
+                // 保持 possibly（不在此处降级）。
+                return Err(
+                    "INJECT_SCREEN_ABORT: 最终屏与预期问卷不符——未发任何键；请人工核对终端".into(),
+                );
             }
             // round 12 P1：**DB 复核与所有可能阻塞的操作（含 macOS 重新读屏）完成后、
             // 真正发送之前**，再查一次目标 spool。等待 DB 期间外部 hook 可能刚写入
@@ -8994,23 +9004,8 @@ pub(crate) fn execute_batch_submit(
                 //   或明确零写 reason → 从 InFlight 回落（首步安全解除 hold）；
                 // - 已写过后再失败 → 单调保持 Possibly（不降级）；
                 // - 其余（partial/uncertain）→ Possibly。
-                match &send_result {
-                    Ok(()) => ledger.mark_written(),
-                    Err(e) => {
-                        let reason = batch_send_reason(e);
-                        let prewrite = gate.borrow().prewrite_rejected;
-                        if prewrite
-                            || reason == "definitely_unsent"
-                            || reason == "clear_pending"
-                            || reason == "deadline_exceeded"
-                        {
-                            ledger.mark_definitely_unsent_from_inflight();
-                        } else {
-                            // 未分类/partial/uncertain：无法证明未写 → 保守可能已写
-                            ledger.mark_possibly_written();
-                        }
-                    }
-                }
+                let prewrite = gate.borrow().prewrite_rejected;
+                settle_send_fact(&ledger, prewrite, send_result.as_ref().err());
                 // 注意：`prewrite_rejected` 由外侧 `send!` 消费后统一清理（一次发送
                 // 只结算一次）；此处不重置，避免外层再按 reason 二次分类。
                 send_result
@@ -9051,6 +9046,32 @@ pub(crate) fn execute_batch_submit(
         Some(&gate),
         &ledger,
     )
+}
+
+/// **单次发送结果的账本结算**（结构化，不按原因字符串白名单猜）。
+///
+/// - `Ok` → Written；
+/// - 结构化写前拒绝（`prewrite_rejected`／`INJECT_SCREEN_ABORT` 哨兵）→ 本次
+///   in-flight 回落（DefinitelyUnsent）；若此前已有写入，单调语义保持不降级；
+/// - 其余错误（已发起写入调用）→ PossiblyWritten。
+pub(crate) fn settle_send_fact(
+    ledger: &BatchWriteLedger,
+    prewrite_rejected: bool,
+    error: Option<&String>,
+) {
+    match error {
+        None => ledger.mark_written(),
+        Some(e) => {
+            // INJECT_SCREEN_ABORT 是 verify→pre_write 阶段唯一的专用 sentinel
+            // （锁内屏不可用/漂移/外层最终屏不符）——语义是「发送调用从未发生」。
+            let prewrite = prewrite_rejected || e.starts_with("INJECT_SCREEN_ABORT");
+            if prewrite {
+                ledger.mark_definitely_unsent_from_inflight();
+            } else {
+                ledger.mark_possibly_written();
+            }
+        }
+    }
 }
 
 /// **生产最终屏守卫**（`execute_batch_submit` 的发键前判据，抽为可测单点）。
@@ -12154,6 +12175,42 @@ mod tests {
             Some(serde_json::json!({ "review": true })),
             "普通单选页不得被误判成 Review 快照"
         );
+    }
+
+    /// **P1**：单次发送的账本结算必须结构化——首键题面漂移（发送调用从未发生）
+    /// 回落 DefinitelyUnsent；此前已有写则整体事实不降级（Possibly）；只有真正
+    /// 发起过写入调用的失败才升 Possibly。
+    #[test]
+    fn settle_send_fact_uses_structured_facts_not_reason_strings() {
+        // ① 首键即锁内屏漂移 → 明确零写。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(&"INJECT_SCREEN_ABORT: 锁内最终屏漂移（focus_drift）——未发任何键".to_string()),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::DefinitelyUnsent);
+        // ② 先写过再漂移 → 不降级。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        ledger.mark_written();
+        settle_send_fact(
+            &ledger,
+            false,
+            Some(&"INJECT_SCREEN_ABORT: 锁内最终屏漂移".to_string()),
+        );
+        assert_eq!(ledger.fact(), BatchWriteFact::Written);
+        // ③ 已发起写入调用后的失败 → 可能。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(&ledger, false, Some(&"INJECT_PARTIAL_WRITE: x".to_string()));
+        assert_eq!(ledger.fact(), BatchWriteFact::PossiblyWritten);
+        // ④ 成功 → Written。
+        let ledger = BatchWriteLedger::default();
+        ledger.mark_inflight();
+        settle_send_fact(&ledger, false, None);
+        assert_eq!(ledger.fact(), BatchWriteFact::Written);
     }
 
     /// **T7 P1**：生产最终屏守卫对 OpenCode **无 `Questions` 页锚**的合法 Confirm

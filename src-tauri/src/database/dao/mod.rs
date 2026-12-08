@@ -12,6 +12,7 @@ pub mod heartbeat_seen;
 pub mod inject_queue;
 pub mod inject_relay_barrier;
 pub mod preset;
+pub mod question_attempt;
 pub mod question_wait;
 pub mod resource_binding;
 pub mod session;
