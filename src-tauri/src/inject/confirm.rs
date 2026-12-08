@@ -1363,16 +1363,23 @@ fn jump_receipt(session: &crate::session::Session, content: &str) -> Result<(), 
             if let Some(code) = release {
                 log::error!("插队排空后控制台复位失败（0x{code:08X}）→ 排空结论保留");
             }
-            if drained {
-                drain_confirmed(session.pid, content)
-            } else {
-                Err(DELIVERY_TIMEOUT_MSG.to_string())
-            }
+            drain_verdict_for_confirm(drained).and_then(|()| drain_confirmed(session.pid, content))
         }
         Err(e) => {
             log::debug!("插队排空查询失败（best-effort 以写入成功为准）：{e}");
             Ok(())
         }
+    }
+}
+
+/// 排空结论 → 确认结论（单点，生产路径与单测共用）：`drained=false` 恒为
+/// 投递超时；复位故障**不参与**该判定（只由调用方记日志）。
+#[cfg(windows)]
+pub(crate) fn drain_verdict_for_confirm(drained: bool) -> Result<(), String> {
+    if drained {
+        Ok(())
+    } else {
+        Err(DELIVERY_TIMEOUT_MSG.to_string())
     }
 }
 

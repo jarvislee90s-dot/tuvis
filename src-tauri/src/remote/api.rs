@@ -2131,6 +2131,7 @@ pub async fn session_send(
                 return crate::inject::queue::DispatchResult {
                     outcome: crate::inject::queue::FlushOutcome::Deferred,
                     attempted_item_id: None,
+                    release_warning: None,
                 };
             };
             crate::inject::queue::flush_one_detailed_scoped(
@@ -2148,12 +2149,15 @@ pub async fn session_send(
                     "RAPI_INTERNAL_TASK: 内部任务异常".to_string(),
                 ),
                 attempted_item_id: None,
+                release_warning: None,
             }
         });
         // 本次结果是否「属于刚入队的这条」——只有如此才允许把它套在本条的回执上。
         // 否则（队首是更早的 B）本条 C 只是**正常排队**：回 queued，绝不错报 unavailable。
         let owns_result = dispatch.attempted_item_id == Some(item_id);
         let outcome = dispatch.outcome;
+        // 已写入但控制台复位失败的独立警告（不影响 status 终态）。
+        let release_warning = dispatch.release_warning;
         // P1-4 五态精确映射（D7/T3 增 Submitted）：Sent/Submitted/Failed/
         // Deferred/Suspended → delivered/submitted/failed/queued/queued；守卫忙
         // 让位归 Deferred，与黄态/挂起同臂——单臂收敛（原 handler 帧守卫的
@@ -2206,7 +2210,15 @@ pub async fn session_send(
                 // 字段形态保持不变（自裁决登记）。
                 json_no_store(
                     StatusCode::OK,
-                    serde_json::json!({ "status": "delivered", "pairingHint": pairing_hint }),
+                    serde_json::json!({
+                        "status": "delivered",
+                        "pairingHint": pairing_hint,
+                        // 第八轮复审 Important 1：已确认送达 + 控制台复位失败 → 仍是
+                        // delivered（排障警告独立字段，不改变终态、不诱导重发）。
+                        "releaseWarning": release_warning.map(|code| {
+                            format!("INJECT_ATTACH_RELEASE_FAILED: 已送达但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
+                        }),
+                    }),
                 )
             }
             // D7/T3 中性回执（验收问题 #5）：注入 Ok + 戳未中 + 屏读无滞留草稿 =
@@ -12913,6 +12925,7 @@ pub async fn session_mode_switch(
                             pid,
                             &spec,
                             &injector,
+                            &release_fault,
                         )
                     }
                 } else {
@@ -12953,6 +12966,7 @@ pub async fn session_mode_switch(
                                     pid,
                                     &spec,
                                     &injector,
+                                    &release_fault,
                                 )
                             }
                         }
@@ -13736,12 +13750,22 @@ fn menu_stages(
     pid: u32,
     spec: &crate::inject::families::FamilySpec,
     injector: &std::sync::Arc<dyn crate::inject::engine::Injector>,
+    release_fault: &std::cell::Cell<Option<u32>>,
 ) -> Result<InjectAttempt, String> {
     #[cfg(not(windows))]
     {
         // 非 Windows 无屏读 → 菜单路径无法定位（数字直达与闭环导航都必须屏读）。
         // **如实回执**：不盲发（猜错会选到别的档——与导航的保守面同源）。
-        let _ = (tool, group, target, open_cmd, pid, spec, injector);
+        let _ = (
+            tool,
+            group,
+            target,
+            open_cmd,
+            pid,
+            spec,
+            injector,
+            release_fault,
+        );
         Err(
             "RAPI_NO_SCREENREAD: 本平台无屏读，权限菜单无法定位（命令已发送，请在终端选择档位）"
                 .to_string(),
@@ -13761,11 +13785,18 @@ fn menu_stages(
             let mut terminal = crate::inject::mode::Closures {
                 read: || read_screen_lines(pid),
                 send: |key: &str| {
-                    let r = injector.locate_and_send_key_spec(pid, key, spec);
-                    if r.is_ok() {
-                        key_delay();
+                    // 写入成功但复位失败 → 记为独立警告；按键本身算成功（已写入），
+                    // 后续步骤继续（否则会把「已发键」误报成零写）。
+                    match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                        Ok(release) => {
+                            if let Some(code) = release {
+                                release_fault.set(Some(code));
+                            }
+                            key_delay();
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
                     }
-                    r
                 },
                 settle: key_delay,
             };
@@ -13779,9 +13810,29 @@ fn menu_stages(
                     let rounds = crate::inject::timing::poll_rounds(
                         crate::inject::timing::CODEX_MENU_OPEN_POLL_TOTAL_MS,
                     );
-                    let mut write = || injector.locate_and_inject_draft_spec(pid, open_cmd, spec);
+                    let mut write = || match injector
+                        .locate_and_inject_draft_spec_release(pid, open_cmd, spec)
+                    {
+                        Ok(release) => {
+                            if let Some(code) = release {
+                                release_fault.set(Some(code));
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    };
                     let mut ready = || read_screen_lines(pid);
-                    let mut send = |key: &str| injector.locate_and_send_key_spec(pid, key, spec);
+                    let mut send = |key: &str| match injector
+                        .locate_and_send_key_spec_release(pid, key, spec)
+                    {
+                        Ok(release) => {
+                            if let Some(code) = release {
+                                release_fault.set(Some(code));
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    };
                     draft_then_gated_submit(
                         &mut write,
                         &mut ready,
@@ -13855,12 +13906,15 @@ fn menu_stages(
             // 推断成某个具体生命周期，而 `MenuTerminal::send(&str)` 要求对**任意**生命
             // 周期成立（higher-ranked）——缺标注即 `implementation of FnMut is not general
             // enough` 编译错。
-            send: |key: &str| {
-                let r = injector.locate_and_send_key_spec(pid, key, spec);
-                if r.is_ok() {
+            send: |key: &str| match injector.locate_and_send_key_spec_release(pid, key, spec) {
+                Ok(release) => {
+                    if let Some(code) = release {
+                        release_fault.set(Some(code));
+                    }
                     key_delay();
+                    Ok(())
                 }
-                r
+                Err(e) => Err(e),
             },
             settle,
         };

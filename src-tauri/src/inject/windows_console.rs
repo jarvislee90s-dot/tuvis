@@ -1295,9 +1295,19 @@ pub(crate) fn wait_input_drained(pid: u32, timeout_ms: u64) -> Result<(bool, Opt
     unsafe {
         let _ = CloseHandle(handle);
     }
-    match (drained, guard.release()) {
-        (Ok(drained), release) => Ok((drained, release.err())),
-        (Err(e), release) => {
+    merge_drain_outcome(drained, guard.release())
+}
+
+/// 排空结果与复位结果的**生产合并点**（第八轮复审 Critical）：排空结论是唯一
+/// 权威——`Ok(false)`（超时）即便复位也失败，仍必须是 `Ok((false, Some(code)))`，
+/// 上层据此判投递超时；只有排空查询本身失败才 `Err`。
+fn merge_drain_outcome(
+    drained: Result<bool, String>,
+    release: Result<(), u32>,
+) -> Result<(bool, Option<u32>), String> {
+    match drained {
+        Ok(drained) => Ok((drained, release.err())),
+        Err(e) => {
             let _ = release;
             Err(e)
         }
@@ -1814,15 +1824,26 @@ mod tests {
         let start = Instant::now();
         let io = TestIo::new(start);
         let deadline = start + Duration::from_millis(10);
-        // 占用恒高于阈值 → 必然超时；测试时钟不推进，内核会睡 15ms 后到点。
+        // 占用恒高于阈值 → 必然超时。**假时钟必须在查询缝里推进**（真实 sleep
+        // 不会推进可控时钟），否则内核永远到不了截止 → 死循环。
         let mut queries = 0usize;
         let drained = drain_pending_until(&io, deadline, || {
             queries += 1;
+            *io.now.borrow_mut() = deadline + Duration::from_nanos(1);
             Ok(families::DRAIN_TO + 1)
         })
         .unwrap();
         assert!(!drained, "排空超时必须是 false（不得被任何清理结果反转）");
-        assert!(queries >= 1, "必须真的查询过输入缓冲：queries={queries}");
+        assert_eq!(queries, 2, "第一拍高占用→到点再查一次→超时");
+
+        // 生产合并 + 确认分流：drained=false 且复位失败 → 仍是超时（不得反转）。
+        let merged = merge_drain_outcome(Ok(false), Err(0x1234)).unwrap();
+        assert_eq!(merged, (false, Some(0x1234)), "超时必须原样保留");
+        // 确认分流（生产函数）：false 恒为超时。
+        assert!(
+            super::super::confirm::drain_verdict_for_confirm(merged.0).is_err(),
+            "确认分流必须判投递超时（不得因复位失败变成功）"
+        );
     }
 
     /// 排空达标：占用已低于阈值 → `Ok(true)`，不受复位故障影响（两者独立）。
