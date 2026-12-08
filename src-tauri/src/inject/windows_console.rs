@@ -1720,31 +1720,18 @@ pub(crate) fn verify_and_inject_text_draft_spec_deadline(
                 return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
             }
         };
-        let flat: Vec<FlatKeyRecord> = body.iter().map(FlatKeyRecord::from).collect();
-        let outcome = gated_write_before_deadline(Instant::now(), deadline, || {
-            let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) } {
-                Ok(n) => (n, None),
-                Err(e) => (0, Some(e.code().0 as u32)),
-            };
-            classify_gated_write(written, flat.len(), err)
-        });
+        // 【第七轮 I3】恢复旧草稿通道的分块 + 背压语义（`paced_write`：每块
+        // `CHUNK_CHARS*2` 事件、背压族每块排空、非背压族块间睡眠），并由其内部
+        // 统一把守绝对截止；单块 Ok(0)/122 只在同块内重试，**绝不整段盲重发**。
+        let outcome = if Instant::now() >= deadline {
+            Err("INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".to_string())
+        } else {
+            paced_write(conin, &body, bp, deadline).map(|_| ())
+        };
         // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
         unsafe {
             let _ = CloseHandle(conin);
         }
-        match outcome {
-            GatedWriteOutcome::Written => Ok(()),
-            GatedWriteOutcome::NotWritten => Err(
-                "INJECT_ZERO_WRITE: 本轮确定未写入正文，请重新读屏核对后重试（不基于旧屏补发）"
-                    .into(),
-            ),
-            GatedWriteOutcome::MayHaveWritten => Err(
-                "INJECT_PARTIAL_WRITE: 正文写入事实未知，可能已发出部分字符——已停住，请人工核对（不补发）"
-                    .into(),
-            ),
-            GatedWriteOutcome::DeadlineExpired => Err(
-                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into(),
-            ),
-        }
+        outcome
     })
 }
