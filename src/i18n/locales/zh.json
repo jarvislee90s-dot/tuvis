@@ -2185,6 +2185,7 @@
     "injectScreenAbort": "屏读形态异常，已中止未发键——请人工核对终端",
     "injectZeroWrite": "确定未写入任何键——请重新读屏核对后重试（不补发）",
     "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
+    "injectDeadlineExpired": "实际写入前截止已到，零写入未发任何键——请重试",
     "qIndexOutOfRange": "选项序号越界",
     "qSubmitMultiOnly": "submit 仅用于多选题",
     "qStageMachineRequired": "该动作必须经阶段机（内部编排守卫）",

@@ -2185,6 +2185,7 @@
     "injectScreenAbort": "Screen shape unreadable — aborted without sending keys; please verify the terminal",
     "injectZeroWrite": "No keys were written — re-read the screen and retry (no blind re-send)",
     "injectPartialWrite": "Write outcome unknown — some keys may have been sent; stopped, please verify",
+    "injectDeadlineExpired": "Deadline reached before writing — no keys were sent; please retry",
     "qIndexOutOfRange": "Option index out of range",
     "qSubmitMultiOnly": "submit is for multi-select questions only",
     "qStageMachineRequired": "This action must go through the stage machine (internal guard)",
