@@ -969,6 +969,9 @@ pub trait Injector: Send + Sync {
 
     /// 【第十四轮 C1】**带写前检查的绑定目标发键**（macOS）：`pre_write` 在
     /// 目标核验之后、实际写之前执行；命中即零写（未发任何键）。
+    /// 【第十五轮 C3】带写前检查的绑定发键（macOS）：`pre_write` 必须在**目标核验
+    /// + GUI 锁 + 焦点就绪之后、实际发键脚本之前**执行。默认实现给测试假体用
+    /// （先检查再委托，等价保守）；`RealInjector` 覆写为真实顺序。
     #[cfg(target_os = "macos")]
     fn locate_and_send_key_bound_deadline_checked(
         &self,
@@ -979,9 +982,23 @@ pub trait Injector: Send + Sync {
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        // 默认：先做写前检查，再走既有绑定发键
         pre_write()?;
         self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
+    }
+
+    /// 【第十五轮 C3】绑定发键真实实现缝（可选写前检查）：`RealInjector` 覆写。
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    fn bound_send_with_pre_write(
+        &self,
+        _pid: u32,
+        _key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        _pre_write: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<(), String> {
+        Err("INJECT_TARGET_DRIFT: 绑定发键实现缺失".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -1203,9 +1220,33 @@ impl Injector for RealInjector {
         &self,
         pid: u32,
         key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    ) -> Result<(), String> {
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, None)
+    }
+
+    fn locate_and_send_key_bound_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, Some(pre_write))
+    }
+
+    fn bound_send_with_pre_write(
+        &self,
+        pid: u32,
+        key: &str,
         _spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<(), String> {
         use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
         if let Some(reason) = forbidden_key_reason(key) {
@@ -1224,6 +1265,10 @@ impl Injector for RealInjector {
                 // 明确回报目标变化原因，不回退其他宿主。
                 if ScreenReadTarget::current(pid).as_ref() != Some(target) {
                     return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
+                }
+                // 【第十五轮 C3】目标核验之后、实际 tmux 发键之前做写前检查。
+                if let Some(pw) = pre_write {
+                    pw()?;
                 }
                 let mut command = std::process::Command::new("tmux");
                 command.args(tmux_key_args(pane_id, key));
@@ -1290,6 +1335,10 @@ impl Injector for RealInjector {
                         return Err(
                             "INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into()
                         );
+                    }
+                    // 【第十五轮 C3】GUI 锁 + 焦点就绪 + 目标核验之后、发键脚本之前。
+                    if let Some(pw) = pre_write {
+                        pw()?;
                     }
                     let key_script = match host {
                         MacTerminalHost::ITerm2 { .. } => iterm_send_key_final_script(suffix, key),

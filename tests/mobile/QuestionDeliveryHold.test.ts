@@ -55,6 +55,20 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
     }
   });
 
+  it("durable=false 必须由调用方拒绝 POST（返回非 durable）", () => {
+    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    try {
+      const r = markDeliveryHoldBeforeSend(SID, ANCHOR);
+      expect(r.registered).toBe(true);
+      expect(r.durable).toBe(false);
+      // 调用方契约：!durable 即不发 POST（见 QuestionCard 守卫）
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
+
   it("settled 清除（宿主明确零写/提交成功）后才解除", () => {
     markDeliveryHoldBeforeSend(SID, ANCHOR);
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);

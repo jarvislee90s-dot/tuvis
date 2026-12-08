@@ -386,11 +386,12 @@ function BatchQuestionCard({
       const anchor = info.questionnaireAnchor;
       if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
         return;
-      // 【第十四轮 C2】POST **之前**登记「可能已写」：登记失败（参数缺失）→
-      // **不发 POST**；持久化失败（durable=false）→ 同页内存仍拦，但按保守策略
-      // 仍继续（同页锁生效、刷新后由读取失败路径保守拦截）。
+      // 【第十五轮 C1】POST **之前**持久登记「可能已写」：
+      // - 参数缺失（registered=false）→ 不发 POST；
+      // - **持久化失败（durable=false）→ 同样不发 POST**：纯内存锁跨刷新即丢，
+      //   无法在重开后继续防止重放，属「存储未知」→ fail-closed。
       const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
-      if (!hold.registered) {
+      if (!hold.registered || !hold.durable) {
         setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
         return;
       }

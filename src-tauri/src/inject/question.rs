@@ -8079,7 +8079,9 @@ fn batch_review_answer_rows(
             Some(out)
         }
         "opencode" => {
-            let screen = opencode_question_page_slice(screen).unwrap_or(screen);
+            // 【第十五轮 C2】只认**同一末端 Confirm slice**；缺任一题摘要即 None，
+            // 绝不从历史整窗补齐。
+            let screen = opencode_active_confirm_slice(screen)?;
             let mut out = Vec::with_capacity(questions.len());
             for question in questions {
                 let mut found: Option<Vec<String>> = None;
@@ -8267,6 +8269,52 @@ fn opencode_question_page_active(screen: &[String]) -> bool {
 /// 提交键 footer；且该块**不含**活动题页（编号块+自由行）。题页解析失败（无法判定
 /// 是题页）时也**不得**当成 Confirm——要求正向三要素齐全。
 /// 历史完整题块在上、真实 Confirm 在下时，只有 Confirm 块自身满足三要素。
+/// 【第十五轮 C2】OpenCode 唯一末端 Confirm 的**同一 slice**（标题+逐题答案+提交键
+/// 都必须在其中；footer 后只允许空白/框线）。返回该 slice 供答案对账共用，
+/// 杜绝「从历史整窗补齐缺题」。
+pub(crate) fn opencode_active_confirm_slice<'a>(screen: &'a [String]) -> Option<&'a [String]> {
+    if opencode_question_page_active(screen) {
+        return None;
+    }
+    let is_footer = |l: &str| {
+        let lower = l.to_lowercase();
+        lower.contains(OPENCODE_CONFIRM_FOOTER) && lower.contains("esc")
+    };
+    let footer_idx = screen.iter().rposition(|l| is_footer(l))?;
+    // footer 之后只允许空白/纯框线
+    if screen[footer_idx + 1..].iter().any(|l| {
+        let t = l.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let only_frame = t
+            .chars()
+            .all(|c| "┃│─━═╭╮╰╯┌┐└┘".contains(c) || c.is_whitespace());
+        !only_frame
+    }) {
+        return None;
+    }
+    // 有边界块
+    let mut start = footer_idx;
+    for idx in (0..footer_idx).rev() {
+        let t = screen[idx].trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('▣')
+            || t.starts_with('●')
+            || t.starts_with('⏺')
+            || t.starts_with('✻')
+            || t.starts_with('⠋')
+            || t.starts_with('⠼')
+        {
+            break;
+        }
+        start = idx;
+    }
+    Some(&screen[start..=footer_idx])
+}
+
 pub(crate) fn opencode_active_confirm_ok(screen: &[String]) -> bool {
     if opencode_question_page_active(screen) {
         return false; // 活动题页在场 → 不是 Confirm
@@ -9194,8 +9242,12 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                 let reason = batch_send_reason(&error);
                 match reason {
                     "possibly_delivered" => ledger.mark_possibly_written(),
-                    // 确定未写（明确零写/ZERO_WRITE）才允许从 InFlight 回落
-                    "definitely_unsent" => ledger.mark_definitely_unsent_from_inflight(),
+                    // 【第十五轮 C4】可证明的写前拒绝（明确零写 / spool Clear / 截止 /
+                    // 编辑态 / 屏幕身份拒绝）→ 确定未写，避免误上永久 hold。
+                    "definitely_unsent" | "clear_pending" | "deadline_exceeded"
+                    | "editor_active" | "draft_unsupported" => {
+                        ledger.mark_definitely_unsent_from_inflight()
+                    }
                     _ => ledger.mark_possibly_written(),
                 }
                 // 【复审第二轮 Important 3】写前拒绝（INJECT_SCREEN_ABORT:）的原因
@@ -12022,6 +12074,38 @@ mod tests {
             gate.reject.as_ref().map(|r| r.1.clone()),
             Some(editor_closed),
             "拒绝帧 = 触发拒绝的最终屏"
+        );
+    }
+
+    /// 【第十五轮 C2】Confirm 的逐题答案只从**同一末端切片**取：缺一题摘要即拒绝，
+    /// 不得从历史整窗（上方旧 Confirm 摘要）补齐。
+    #[test]
+    fn opencode_confirm_answer_rows_reject_history_backfill() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Q one?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]},{"question":"Q two?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        // 上方历史 Confirm（含两题摘要）——不得被引用
+        let screen = lines(&[
+            "  Review",
+            "  Q one?: alpha",
+            "  Q two?: bravo",
+            "  ⇆ tab  enter submit  esc dismiss",
+            "  ▣ Build · running",
+            "  Review",
+            "  Q one?: alpha",
+            // 缺 Q two? 的摘要
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":null,"selectedIndices":[1],"freeText":null}
+        ]))
+        .unwrap();
+        assert!(
+            !batch_review_matches_answers("opencode", &screen, &questions, &answers),
+            "缺题摘要不得从历史整窗补齐"
+        );
+        assert!(
+            !batch_review_ready("opencode", &screen, &questions, &answers, "enter"),
+            "缺题时不得确认"
         );
     }
 
