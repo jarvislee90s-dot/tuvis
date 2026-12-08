@@ -5616,7 +5616,11 @@ pub async fn session_approve(
                 return Some(Err("approval_held:dialog_unavailable".into()));
             };
             let current_identity = macos_approval_identity(&current);
-            if current_identity.as_deref() != Some(identity.as_slice()) || macos_approval_dialog_options(&current).is_none() {
+            let Some(current_options) = macos_approval_dialog_options(&current) else {
+                observe_approval_screen(&approve_probe_st, &approval_session, &current);
+                return Some(Err("approval_held:dialog_changed".into()));
+            };
+            if current_identity.as_deref() != Some(identity.as_slice()) {
                 observe_approval_screen(&approve_probe_st, &approval_session, &current);
                 return Some(Err("approval_held:dialog_changed".into()));
             }
@@ -5652,6 +5656,22 @@ pub async fn session_approve(
                 ApproveVerifyPlan::DigitFirst(n) | ApproveVerifyPlan::NavFirst(n) => n,
                 ApproveVerifyPlan::None => return Some(Err("approval_held:dialog_unavailable".into())),
             };
+            // **Important 9 服务端收口（macOS）**：所选编号若是计划批准框的
+            // FEEDBACK_OPTION（「Tell Claude what to change」），后续反馈通道
+            // /session-plan-feedback 在 macOS 恒 `terminal_input_required` ——
+            // 若放行，这里会先发方向键/回车把审批框**退出**，再在下一步报「不可用」。
+            // 故在**任何键之前**按锁内实时屏面拒绝（判据与 GET 的 feedbackOption
+            // 同源：`plan_feedback_option_number`）。普通批准/拒绝选项不受影响。
+            if crate::inject::dialog::plan_feedback_option_number(&current_options)
+                .is_some_and(|feedback| feedback == target)
+            {
+                log::info!(
+                    "session-approve：macOS 拒绝计划反馈选项（dialog:{target}）——反馈通道未交付，零键中止"
+                );
+                // `approval_held:` 前缀 → 409 {status:"held", error:"terminal_input_required"}
+                // （与 /session-plan-feedback 的 macOS 拒绝形状一致）；零投递不落审计。
+                return Some(Err("approval_held:terminal_input_required".into()));
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let sent_keys = std::cell::RefCell::new(Vec::<String>::new());
             let uncertain_delivery = std::cell::Cell::new(false);

@@ -2368,6 +2368,10 @@ export function approveErrorCopy(e: ApiError): string {
   if (code === "not_waiting") return i18n.t("mobile.approve.notWaiting");
   if (code === "no_mapping") return i18n.t("mobile.approve.noMapping");
   if (code === "no_session") return i18n.t("mobile.approve.noSession");
+  // Important 9 服务端收口：旧页面（不认识 planFeedbackSupported）仍可能携有效
+  // dialogToken 请求反馈项——macOS 审批端点在任何键之前以 terminal_input_required
+  // 拒绝（反馈通道未交付）。这里按同一终端引导文案分诊，不落「session-approve 409」。
+  if (code === "terminal_input_required") return i18n.t("mobile.approve.feedbackTerminalOnly");
   // Task 15 止血门（I2 新开的 409 出口）：codex APP 会话的审批写动作走协议通道
   //（开发中）——**必须**消费这条码，否则用户看到的是「session-approve 409」。
   // 取值逻辑单点见 [`appFormPendingCopy`]（与问答侧 / ModeBar 侧**同一实现**，不漂移）
