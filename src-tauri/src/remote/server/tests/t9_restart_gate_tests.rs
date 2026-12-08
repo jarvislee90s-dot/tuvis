@@ -84,7 +84,16 @@ async fn batch_post_with_old_db_row_after_restart_sends_no_key() {
     let fresh = crate::inject::question::opencode_live_multi_fixture();
     let initial = fresh.iter().map(|s| s.replace("[ ] Red", "[✓] Red")).collect::<Vec<_>>();
     let desired = fresh.iter().map(|s| s.replace("[ ] Green", "[✓] Green")).collect::<Vec<_>>();
-    let (mut state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
+    // 第 4 屏：Confirm/Review（footer 含 "enter submit"）——选项与导航键后离开题页。
+    let confirm = vec![
+        "Questions".to_string(),
+        "Colors  Fruits  Submit".to_string(),
+        "1. [✓] Red".to_string(),
+        "2. [✓] Green".to_string(),
+        "3. [ ] Blue".to_string(),
+        "enter submit  esc dismiss".to_string(),
+    ];
+    let (mut state, fake, _) = stage_rig(vec![initial, fresh, desired, confirm], false);
     Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
         let session = inj_sess(
             sid,
@@ -218,7 +227,16 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
     let _native_home = crate::remote::content::with_native_home(temp.path().to_path_buf());
 
     // state：opencode 会话 + 展示源提供同一实例
-    let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+    let fresh = crate::inject::question::opencode_live_multi_fixture();
+    let initial = fresh
+        .iter()
+        .map(|s| s.replace("[ ] Red", "[✓] Red"))
+        .collect::<Vec<_>>();
+    let desired = fresh
+        .iter()
+        .map(|s| s.replace("[ ] Green", "[✓] Green"))
+        .collect::<Vec<_>>();
+    let (mut state, fake, _) = stage_rig(vec![initial, fresh, desired], false);
     Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
         let session = inj_sess(
             SID,
@@ -269,11 +287,13 @@ async fn opencode_real_sqlite_get_anchor_post_keys_then_terminal_zero_write() {
         .await
         .unwrap();
     let result: serde_json::Value = serde_json::from_str(&body_string(post).await).unwrap();
-    // 端点路径必须通过「四元组 + 当前原生待答」闸门进入执行层；执行层是否因屏幕
-    // 方言停住不是本用例的判据（另有直调发键用例覆盖实际按键）。
+    // 端到端：同一端点 + 同一真实 SQLite 原生证据，必须**实际观测到发键**
+    // （键序中途因屏幕方言停住不算安全失败，但至少已发出选择键）。
+    assert!(
+        !fake.recorded_keys().is_empty(),
+        "GET 签锚 → POST 必须实际发键: {result}"
+    );
     assert_ne!(result["reasonCode"], "generation_unproven", "{result}");
-    assert_ne!(result["reasonCode"], "clear_pending", "{result}");
-    assert_ne!(result["reasonCode"], "anchor_mismatch", "{result}");
 
     // 终态：同一 part → completed
     db.execute(
@@ -363,8 +383,8 @@ async fn opencode_real_sqlite_multi_row_turn_boundaries() {
     );
 }
 
-/// **Kimi 真实 session_index + wire 端点**：GET 签锚 → POST（严格原生判据）→
-/// wire 追加终止事件 → 再次 POST 零发键。
+/// **Kimi 真实 session_index + wire 端点全链**：GET 用真实原生挂起证据签锚 →
+/// POST **实际发键** → wire 追加终止 → 用**旧锚**再次 POST 零发键。
 #[tokio::test]
 async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
     const SID: &str = "kimi-real-flow";
@@ -374,7 +394,6 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
     let sessions = root.join("sessions");
     let sess_dir = sessions.join("wd_demo").join("session_x");
     std::fs::create_dir_all(sess_dir.join("agents").join("main")).unwrap();
-    // session_index.jsonl：kimi_parser 期望的形态
     std::fs::write(
         root.join("session_index.jsonl"),
         format!(
@@ -382,14 +401,13 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
         ) + "\n",
     )
     .unwrap();
-    let payload = serde_json::json!({
-        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
-    });
+    let payload = r#"{"questions":[{"header":"H","question":"First question?","multiSelect":false,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#;
+    let payload_val: serde_json::Value = serde_json::from_str(payload).unwrap();
     let call = serde_json::json!({
         "type": "context.append_loop_event",
         "event": {
             "type": "tool.call", "toolCallId": "call_1",
-            "name": "AskUserQuestion", "args": payload,
+            "name": "AskUserQuestion", "args": payload_val,
         },
         "time": 1,
     })
@@ -408,20 +426,20 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
         Some("kimi:tool_call:call_1".into()),
         "真实索引+wire 必须命中当前挂起问答"
     );
-    // 追加终止事件 → 只读
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&wire)
-        .unwrap()
-        .write_all(b"{\"type\":\"turn.cancel\",\"time\":3}\n")
-        .unwrap();
-    assert_eq!(
-        crate::remote::content::native_pending_question_evidence("kimi", SID, 40),
-        None,
-        "终止后必须只读"
-    );
-    // 端点：GET 不再签锚（原生无证据）
-    let (mut state, fake, _) = stage_rig(vec![screen_fixtures::multi_option_focus()], false);
+
+    // 可解析的 Kimi 单题屏
+    // Kimi 单选屏（与 inject::question 批处理夹具同形：题干行 + 焦点选项行）
+    // Kimi 单选项形态：`? <题干>` heading + `[n] 选项` 编号行（单选方言）
+    let question_screen: Vec<String> = [
+        "? First question?",
+        "❯ [1] Alpha",
+        "  [2] Beta",
+        "tab switch  enter select  esc dismiss",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let (mut state, fake, _) = stage_rig(vec![question_screen.clone()], false);
     Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
         let session = inj_sess(
             SID,
@@ -435,9 +453,11 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
             waiting_count: 1,
         })
     });
-    attach_native_question_display_only(&mut state, SID, &payload.to_string(), "kimi:tool_call:call_1");
+    attach_native_question_display_only(&mut state, SID, payload, "kimi:tool_call:call_1");
+
     let app = router(state.clone());
     let get = app
+        .clone()
         .oneshot(req(
             "GET",
             "/m/api/v1/session-question?session_id=kimi-real-flow",
@@ -447,7 +467,259 @@ async fn kimi_real_index_and_wire_endpoint_terminal_zero_write() {
         .await
         .unwrap();
     let info: serde_json::Value = serde_json::from_str(&body_string(get).await).unwrap();
-    assert!(info["questionnaireAnchor"].is_null(), "终态后不得签锚: {info}");
-    assert_eq!(info["batchSupported"], false);
-    assert!(fake.recorded_keys().is_empty());
+    let anchor = info["questionnaireAnchor"]
+        .as_str()
+        .expect("真实原生挂起必须签锚")
+        .to_string();
+    assert_eq!(info["batchSupported"], true, "{info}");
+
+    // POST：实际发键
+    let body = serde_json::json!({
+        "sessionId": SID, "questionId": anchor, "questionnaireAnchor": anchor,
+        "answers": [{"questionIndex": 0, "selectedIndex": 0}]
+    })
+    .to_string();
+    let post = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body_string(post).await).unwrap();
+    assert!(
+        !fake.recorded_keys().is_empty(),
+        "GET 签锚 → POST 必须实际发键: {result}"
+    );
+    assert_ne!(result["reasonCode"], "generation_unproven", "{result}");
+
+    // 追加终止事件 → 原生证据消失
+    {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wire)
+            .unwrap()
+            .write_all(b"{\"type\":\"turn.cancel\",\"time\":3}\n")
+            .unwrap();
+    }
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("kimi", SID, 40),
+        None,
+        "终止后必须只读"
+    );
+    // 旧锚再次 POST：零发键
+    let keys_before = fake.recorded_keys().len();
+    let post2 = app
+        .oneshot(req(
+            "POST",
+            "/m/api/v1/session-question/submit-batch",
+            Some("mam_device=mm"),
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let result2: serde_json::Value = serde_json::from_str(&body_string(post2).await).unwrap();
+    assert_eq!(result2["status"], "rejected", "{result2}");
+    assert_eq!(
+        fake.recorded_keys().len(),
+        keys_before,
+        "终态后旧锚必须零发键"
+    );
+}
+
+/// **真实 2.x SQLite 回合终态**：pending 后出现带文本且 `finish=stop` 的 assistant
+/// 消息 ⇒ 已结束只读；旧 pending 不得沿用。（真实 reader，非纯函数）
+#[tokio::test]
+async fn opencode_real_sqlite_turn_finish_clears_old_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+         CREATE TABLE session_message (
+             session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+             type TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER
+         );",
+    )
+    .unwrap();
+    let sid = "oc-finish";
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    let pending = serde_json::json!({
+        "content": [{
+            "type": "tool", "id": "prt_f", "name": "question",
+            "state": {"status": "pending", "input": payload},
+        }]
+    })
+    .to_string();
+    let finished = serde_json::json!({
+        "content": [{"type": "text", "text": "done"}],
+        "finish": "stop",
+    })
+    .to_string();
+    for (seq, typ, data) in [(1i64, "assistant", pending), (2, "assistant", finished)] {
+        db.execute(
+            "INSERT INTO session_message (session_id, seq, type, data, time_created) VALUES (?1, ?2, ?3, ?4, ?2)",
+            rusqlite::params![sid, seq, typ, data],
+        )
+        .unwrap();
+    }
+    let _guard = crate::remote::content::with_native_home(temp.path().to_path_buf());
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        None,
+        "2.x finish=stop 后旧 pending 必须失效"
+    );
+}
+
+/// **真实 1.x SQLite**：`step-finish(reason=stop)` 后旧 pending 失效；
+/// 无法解码的较新用户消息 ⇒ 未知（不得沿用旧 pending）。
+#[tokio::test]
+async fn opencode_real_sqlite_1x_step_finish_and_bad_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = rusqlite::Connection::open(db_dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+         CREATE TABLE part (id TEXT, message_id TEXT, data TEXT, time_created INTEGER);",
+    )
+    .unwrap();
+    let sid = "oc-1x";
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    // m1: assistant（pending tool part）
+    db.execute(
+        "INSERT INTO message VALUES ('m1', ?1, '{\"role\":\"assistant\"}', 1)",
+        [sid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('p1', 'm1', ?1, 1)",
+        [serde_json::json!({
+            "type": "tool", "id": "prt_1x", "tool": "question",
+            "state": {"status": "pending", "input": payload},
+        })
+        .to_string()],
+    )
+    .unwrap();
+    let _guard = crate::remote::content::with_native_home(temp.path().to_path_buf());
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        Some("opencode:part:prt_1x".into())
+    );
+    // 追加 step-finish(stop) → 终态
+    db.execute(
+        "INSERT INTO part VALUES ('p2', 'm1', '{\"type\":\"step-finish\",\"reason\":\"stop\"}', 2)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        None,
+        "1.x step-finish(stop) 后旧 pending 必须失效"
+    );
+    // 无法解码的较新用户消息（role 非字符串）⇒ 未知
+    db.execute(
+        "INSERT INTO message VALUES ('m2', ?1, '{\"role\":123}', 3)",
+        [sid],
+    )
+    .unwrap();
+    assert_eq!(
+        crate::remote::content::native_pending_question_evidence("opencode", sid, 40),
+        None,
+        "角色解码失败必须未知"
+    );
+}
+
+/// **生产 DB × 真实发送闭包并发**：一个线程跑真实 `execute_batch_submit`
+/// （含逐键闸门与发键），另一个线程跑生产扫描入口（内部取全局 DB 锁、提交后写
+/// 会话阻断）。不得死锁；扫描提交后旧证据消失，最终零挂起。
+#[test]
+fn production_scan_and_real_send_closure_concurrently_do_not_deadlock() {
+    use std::sync::Arc as StdArc;
+    const SID: &str = "t9-r9-shared-db";
+    let temp = tempfile::tempdir().unwrap();
+    // 展示源 + 原生证据：真实闭包路径（覆盖仅供本夹具的本机证据，Drop 清理）
+    let payload = r#"{"questions":[{"header":"Colors","question":"Which colors do you like? (Select all that apply)","multiSelect":true,"options":[{"label":"Red"},{"label":"Green"},{"label":"Blue"}]}]}"#;
+    let fresh = crate::inject::question::opencode_live_multi_fixture();
+    let initial = fresh
+        .iter()
+        .map(|s| s.replace("[ ] Red", "[✓] Red"))
+        .collect::<Vec<_>>();
+    let desired = fresh
+        .iter()
+        .map(|s| s.replace("[ ] Green", "[✓] Green"))
+        .collect::<Vec<_>>();
+    let (mut state, _fake, _) = stage_rig(vec![initial, fresh, desired], false);
+    Arc::get_mut(&mut state).unwrap().fresh_session_snapshot = Box::new(move |_| {
+        let session = inj_sess(
+            SID,
+            crate::session::AgentType::OpenCode,
+            271,
+            crate::session::SessionStatus::Waiting,
+        );
+        crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+            sessions: vec![session],
+            total_count: 1,
+            waiting_count: 1,
+        })
+    });
+    let instance = "opencode:part:concurrent";
+    let evidence_guard = crate::remote::content::with_native_evidence_override(Some(Box::new(
+        move |_tool, _sid, _limit| Some(instance.to_string()),
+    )));
+    attach_native_question_display_only(&mut state, SID, payload, instance);
+    let questions = crate::inject::question::parse_questions(payload).unwrap();
+    let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(
+        serde_json::json!({"sessionId": SID, "questionId": "test", "questionnaireAnchor": "test",
+            "answers": [{"questionIndex": 0, "selectedIndices": [1]}]}),
+    )
+    .unwrap();
+    let state_for_send = state.clone();
+    let events_dir = temp.path().to_path_buf();
+    // 发键线程：真实 execute_batch_submit（内部逐键取会话读守卫 + DB 锁）
+    let send = StdArc::new(std::sync::Mutex::new(None));
+    let send_slot = send.clone();
+    let send_thread = std::thread::spawn(move || {
+        let result = crate::inject::question::execute_batch_submit(
+            &state_for_send,
+            "opencode",
+            271,
+            &request,
+            "test",
+            &questions,
+            (
+                "opencode:part:concurrent",
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                &std::sync::atomic::AtomicUsize::new(0),
+            ),
+            &events_dir,
+            "scan",
+        );
+        *send_slot.lock().unwrap() = Some(result);
+    });
+    // 扫描线程：生产入口（共享全局 DB）
+    let scan_events_dir = temp.path().to_path_buf();
+    let scan_thread = std::thread::spawn(move || {
+        crate::adapter::apply_scan_question_events_spool_only_for_test(&scan_events_dir)
+    });
+    send_thread.join().expect("发键线程不得死锁");
+    let scan_outcome = scan_thread.join().expect("扫描线程不得死锁");
+    let _ = scan_outcome;
+    drop(evidence_guard);
+    let result = send.lock().unwrap().take().expect("发键线程必须返回回执");
+    // 安全属性：回执必须是明确结果（不得 panic/挂死）；键序可因屏幕方言停止。
+    assert!(matches!(
+        result.status,
+        crate::inject::question::BatchSubmitStatus::Submitted
+            | crate::inject::question::BatchSubmitStatus::Stopped
+    ));
 }

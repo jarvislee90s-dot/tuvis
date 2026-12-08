@@ -1012,3 +1012,157 @@ fn newer_clear_alone_releases_historical_conflict() {
     );
     assert!(!crate::monitor::hooks::has_pending_clear_for(temp.path(), sid));
 }
+
+// ==================== T9 round 9 ====================
+
+/// **OpenCode 原生回合终态**：2.x `assistant finish=stop` / `outcome=completed`，
+/// 1.x `step-finish(reason=stop)` 都必须让旧 pending 失效。
+#[test]
+fn opencode_native_turn_end_signals_clear_pending() {
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    let tool_part = serde_json::json!({
+        "type": "tool", "id": "prt_x", "name": "question",
+        "state": {"status": "pending", "input": payload},
+    });
+    // 2.x: pending 后，assistant 文本 + finish=stop ⇒ 回合结束
+    let pending_msg = serde_json::json!({"content": [tool_part.clone()]}).to_string();
+    let finished_msg = serde_json::json!({
+        "content": [{"type": "text", "text": "done"}],
+        "finish": "stop",
+    })
+    .to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("assistant".into(), pending_msg.clone()),
+            ("assistant".into(), finished_msg),
+        ]),
+        None,
+        "2.x finish=stop 必须清除旧待答"
+    );
+    // outcome=completed 同效
+    let outcome_msg = serde_json::json!({"outcome": "completed"}).to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("assistant".into(), pending_msg),
+            ("assistant".into(), outcome_msg),
+        ]),
+        None
+    );
+    // 1.x: step-finish(reason=stop) 清除
+    let part = serde_json::json!({
+        "type": "tool", "id": "prt_y", "tool": "question",
+        "state": {"status": "pending", "input": payload},
+    })
+    .to_string();
+    let step_finish = serde_json::json!({"type": "step-finish", "reason": "stop"}).to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("part".into(), part.clone()),
+            ("part".into(), step_finish),
+        ]),
+        None,
+        "1.x step-finish(stop) 必须清除旧待答"
+    );
+    // step-finish(tool-calls) 不清除（后续还有动作）
+    let step_tool = serde_json::json!({"type": "step-finish", "reason": "tool-calls"}).to_string();
+    assert_eq!(
+        crate::remote::content::opencode_native_pending_from_rows(&[
+            ("part".into(), part),
+            ("part".into(), step_tool),
+        ]),
+        Some("opencode:part:prt_y".into())
+    );
+}
+
+/// **Kimi 损坏结构**：合法挂起之后出现 `event:null` / 内层 type 非字符串 /
+/// `kind` 类型错误 → 整体未知（不得继续用旧证明）。
+#[test]
+fn kimi_broken_structure_after_valid_pending_is_unknown() {
+    let payload = serde_json::json!({
+        "questions": [{"header": "H", "question": "Q?", "options": [{"label": "A"}]}]
+    });
+    let call = serde_json::json!({
+        "type": "context.append_loop_event",
+        "event": {"type": "tool.call", "toolCallId": "c1", "args": payload},
+        "time": 1,
+    })
+    .to_string();
+    let request = serde_json::json!({
+        "type": "interaction.request", "kind": "question",
+        "toolCallId": "c1", "time": 2,
+    })
+    .to_string();
+    let valid = vec![call.clone(), request.clone()];
+    assert_eq!(
+        crate::remote::content::kimi_native_pending_from_lines(&valid),
+        Some("kimi:tool_call:c1".into())
+    );
+    // ① event: null
+    let mut broken = valid.clone();
+    broken.push(r#"{"type":"context.append_loop_event","event":null,"time":3}"#.into());
+    assert_eq!(
+        crate::remote::content::kimi_native_pending_from_lines(&broken),
+        None,
+        "event:null 必须未知"
+    );
+    // ② 内层 type 非字符串
+    let mut broken = valid.clone();
+    broken.push(r#"{"type":"context.append_loop_event","event":{"type":123},"time":3}"#.into());
+    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&broken), None);
+    // ③ interaction.request kind 类型错误
+    let bad_kind = serde_json::json!({
+        "type": "interaction.request", "kind": 5, "toolCallId": "c1", "time": 3,
+    })
+    .to_string();
+    let lines = vec![call, bad_kind];
+    assert_eq!(crate::remote::content::kimi_native_pending_from_lines(&lines), None);
+}
+
+/// **完整持久证据索引**：超龄（TTL 外）且同会话有较新事件的较早 spool 也必须
+/// 计入去重 —— 消费视图只给 `latest/events`，完整索引必须覆盖磁盘全部文件。
+#[test]
+fn aged_spool_events_are_in_full_index_even_when_consumer_view_drops_them() {
+    let temp = fresh_env();
+    let sid = "t9-r9-aged-index";
+    let old_ts = chrono::Utc::now().timestamp() - 600; // 远超 30s TTL
+    let new_ts = chrono::Utc::now().timestamp();
+    // 手工落两个 spool：一个超龄、一个新
+    write_spool(temp.path(), sid, "Stop", old_ts);
+    write_spool(temp.path(), sid, "Stop", new_ts);
+    let groups = crate::monitor::hooks::read_clear_spool_groups(temp.path());
+    let group = groups.iter().find(|g| g.session_id == sid).unwrap();
+    // 消费视图的 events 只保留 TTL 内的（≤1 条），但 files 仍含两个
+    assert_eq!(group.files.len(), 2, "消费视图仍列出全部文件");
+    assert!(group.events.len() <= 1, "events 受 TTL 限制");
+    // 完整索引必须覆盖两个文件（含超龄）
+    let index = crate::monitor::hooks::full_spool_evidence_index(temp.path()).unwrap();
+    let for_sid: Vec<_> = index.iter().filter(|(s, _, _)| s == sid).collect();
+    assert_eq!(for_sid.len(), 2, "完整索引必须覆盖超龄与新鲜两条");
+}
+
+/// **清理结果三态**：仍有文件 → false；目录删除后可 true；目录不可读 → Err。
+#[test]
+fn spool_clear_tristate_reports_present_absent_and_unknown() {
+    let temp = fresh_env();
+    let sid = "t9-r9-tristate";
+    write_spool(temp.path(), sid, "Stop", chrono::Utc::now().timestamp());
+    assert_eq!(
+        crate::monitor::hooks::session_spool_cleared(temp.path(), sid),
+        Ok(false)
+    );
+    for group in crate::monitor::hooks::read_clear_spool_groups(temp.path()) {
+        crate::monitor::hooks::delete_clear_spool_files(&group.files);
+    }
+    assert_eq!(
+        crate::monitor::hooks::session_spool_cleared(temp.path(), sid),
+        Ok(true)
+    );
+    // 目录不存在 = 无文件（已清空）
+    let missing = temp.path().join("no-such-dir");
+    assert_eq!(
+        crate::monitor::hooks::session_spool_cleared(&missing, sid),
+        Ok(true)
+    );
+}

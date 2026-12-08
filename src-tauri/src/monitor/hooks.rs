@@ -994,6 +994,60 @@ fn parse_clear_spool_name(filename: &str) -> Option<(&str, i64)> {
     Some((sid, ts))
 }
 
+/// **完整持久 spool 证据索引**（round 9 Important 1）：独立于 TTL / 数量预算的
+/// 消费视图，枚举目录中**全部** clear spool 文件，返回 `(sid, event族, ts)` 键集。
+///
+/// - 读取 / 解析失败 → `Err(())`（状态未知，调用方不得据此复制或放行）；
+/// - 超龄、超单会话上限、超全局上限的文件**都**入索引（这就是「持久」的含义）。
+pub fn full_spool_evidence_index(
+    events_dir: &std::path::Path,
+) -> Result<std::collections::HashSet<(String, String, i64)>, ()> {
+    let mut out = std::collections::HashSet::new();
+    let entries = match fs::read_dir(events_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(_) => return Err(()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        let path = entry.path();
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((sid, ts)) = parse_clear_spool_name(filename) else {
+            continue;
+        };
+        let content = fs::read_to_string(&path).map_err(|_| ())?;
+        let event: HookEvent = serde_json::from_str(&content).map_err(|_| ())?;
+        out.insert((sid.to_string(), event.event, ts));
+    }
+    Ok(out)
+}
+
+/// spool 清理后的**三态复查**（round 9 Important 3）：
+/// - `Ok(true)` = 该会话已无任何 spool 文件（可解闸）；
+/// - `Ok(false)` = 仍有文件（不得解闸）；
+/// - `Err(())` = 目录/文件读取失败（未知，不得解闸）。
+pub fn session_spool_cleared(events_dir: &std::path::Path, sid: &str) -> Result<bool, ()> {
+    let entries = match fs::read_dir(events_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Err(()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        let Some(filename) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some((fsid, _)) = parse_clear_spool_name(&filename) {
+            if fsid == sid {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// 读取 clear spool 分组但**不删除任何文件**（生产消费方必须先更新 DB 再删除；
 /// POST 前的 pending 检查也走非消费式读取）。
 ///
@@ -1400,6 +1454,11 @@ pub fn write_clear_spool_from_event(
         })
 }
 
+/// 从 spool 文件名解析 session_id（供适配层按文件删除结果定位会话）。
+pub fn parse_spool_sid_for_adapter(filename: &str) -> Option<String> {
+    parse_clear_spool_name(filename).map(|(sid, _)| sid.to_string())
+}
+
 /// 文件名是否为 clear spool（通用事件清理必须豁免，由已提交的消费路径删除）。
 pub fn is_clear_spool_path(path: &std::path::Path) -> bool {
     path.file_name()
@@ -1410,6 +1469,25 @@ pub fn is_clear_spool_path(path: &std::path::Path) -> bool {
 
 /// 删除 clear spool 文件（消费成功 / 确认过时后才允许调用；失败静默跳过，
 /// 未删掉的文件下轮还会被读到，不会丢失效证据）。
+/// 删除 clear spool 文件并返回**逐文件结果**（round 9 Important 3）：
+/// `Ok` = 删除成功或本就不存在；`Err` = 删除失败（调用方必须按「未知」处理，
+/// 不得据此解闸）。
+pub fn delete_clear_spool_files_checked(
+    files: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, Result<(), ()>)> {
+    files
+        .iter()
+        .map(|path| {
+            let result = match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(()),
+            };
+            (path.clone(), result)
+        })
+        .collect()
+}
+
 pub fn delete_clear_spool_files(files: &[std::path::PathBuf]) {
     for path in files {
         let _ = fs::remove_file(path);

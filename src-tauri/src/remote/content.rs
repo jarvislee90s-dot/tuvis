@@ -59,10 +59,22 @@ pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
             return None; // 原始行解析失败 = 未知 → 只读
         };
         let outer = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        // append_loop_event 必须带内层 event；缺失 = 结构不完整 → 不能用于证明。
-        if outer == "context.append_loop_event" && v.get("event").is_none() {
-            loop_lines_ok = false;
-            continue;
+        // round 9：append_loop_event 的结构必须**有效**——事件对象缺失 / null /
+        // 非对象 / 事件 type 非字符串，都是「无法重建生命周期」→ 整体未知。
+        if outer == "context.append_loop_event" {
+            match v.get("event") {
+                Some(serde_json::Value::Object(ev)) => match ev.get("type") {
+                    Some(serde_json::Value::String(_)) => {}
+                    _ => {
+                        loop_lines_ok = false;
+                        continue;
+                    }
+                },
+                _ => {
+                    loop_lines_ok = false;
+                    continue;
+                }
+            }
         }
         let event = v.get("event").unwrap_or(&v);
         let kind = event.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -135,11 +147,19 @@ pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
                 .or_else(|| v.pointer("/request/toolCallId"))
                 .and_then(|x| x.as_str());
             if req_id == pending_call.as_deref() {
-                let is_question = v
-                    .get("kind")
-                    .and_then(|k| k.as_str())
-                    .is_none_or(|k| k == "question");
-                pending_requested = is_question;
+                // round 9：`kind` 缺省 = question（兼容旧夹具）；存在但非字符串或
+                // 非 question/approval 的**无效值** → 状态未知，整体降级 None。
+                match v.get("kind") {
+                    None | Some(serde_json::Value::Null) => pending_requested = true,
+                    Some(serde_json::Value::String(k)) if k == "question" => {
+                        pending_requested = true
+                    }
+                    Some(serde_json::Value::String(_)) => pending_requested = false,
+                    Some(_) => {
+                        loop_lines_ok = false; // 类型错误 → 未知
+                        pending_requested = false;
+                    }
+                }
             }
         }
         // interaction.resolved 关闭挂起证据（无论是否带 id）。
@@ -184,13 +204,20 @@ pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<St
             // 回合空闲 / 系统 / 合成：没有当前待答。
             "idle" | "system" | "synthetic" => pending = None,
             "assistant" => {
-                let Some(content) = v.get("content").and_then(|c| c.as_array()) else {
-                    continue; // assistant 无内容（过场）不改变当前待答
-                };
-                for part in content {
+                // round 9 Critical：2.x 回合终态 = 消息级 `finish == "stop"` 或
+                // `outcome == "completed"`。含文本尾巴的旧 pending 必须失效。
+                let finished = opencode_message_finished(&v);
+                let content = v.get("content").and_then(|c| c.as_array());
+                if content.is_none() {
+                    if finished {
+                        pending = None;
+                    }
+                    continue;
+                }
+                for part in content.unwrap_or(&Vec::new()) {
                     let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if ptype == "text" || ptype == "reasoning" {
-                        continue; // 正文/推理不改变工具生命周期
+                        continue; // 正文/推理本身不改变工具生命周期
                     }
                     if let Some(id) = opencode_part_pending_id(part) {
                         pending = Some(id);
@@ -198,10 +225,16 @@ pub fn opencode_native_pending_from_rows(rows: &[(String, String)]) -> Option<St
                         pending = None;
                     }
                 }
+                if finished {
+                    // 回合结束：无论尾巴是什么，旧待答都不再属于当前回合。
+                    pending = None;
+                }
             }
-            // 1.x part 行：data 即 part 对象
+            // 1.x part 行：data 即 part 对象；`step-finish(reason=stop)` = 回合终态
             "part" | "tool" => {
-                if let Some(id) = opencode_part_pending_id(&v) {
+                if opencode_step_finish_stopped(&v) {
+                    pending = None;
+                } else if let Some(id) = opencode_part_pending_id(&v) {
                     pending = Some(id);
                 } else if opencode_part_is_terminal_question(&v) {
                     pending = None;
@@ -226,6 +259,23 @@ fn opencode_part_pending_id(part: &serde_json::Value) -> Option<String> {
 
 fn opencode_part_is_terminal_question(part: &serde_json::Value) -> bool {
     is_answered_question_part(part)
+}
+
+/// 2.x 消息级回合终态：`finish == "stop"` 或 `outcome == "completed"`。
+fn opencode_message_finished(msg: &serde_json::Value) -> bool {
+    matches!(
+        msg.get("finish").and_then(|f| f.as_str()),
+        Some("stop")
+    ) || matches!(
+        msg.get("outcome").and_then(|o| o.as_str()),
+        Some("completed")
+    )
+}
+
+/// 1.x `step-finish` 部件且 `reason == "stop"` = 回合结束。
+fn opencode_step_finish_stopped(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(|t| t.as_str()) == Some("step-finish")
+        && part.get("reason").and_then(|r| r.as_str()) == Some("stop")
 }
 
 /// 测试专用 home 覆写（零真实数据目录接触）：原生读取器用它替代 `dirs::home_dir()`。
@@ -382,22 +432,34 @@ fn native_opencode_pending_evidence(sid: &str, limit: usize) -> Option<String> {
             return None;
         }
         for mid in message_ids {
-            // 读出消息自身 role：user → 回合边界
-            let role: Option<String> = conn
+            // round 9 Critical：1.x 消息读取 / role 解码**失败即未知**，不得 .ok() 吞掉
+            // （否则无法识别的较新用户回合会从证据里消失，旧 pending 被误判当前）。
+            let data: String = conn
                 .query_row(
                     "SELECT data FROM message WHERE id = ?1",
                     [mid.as_str()],
                     |r| sqlite_text(r, 0),
                 )
-                .ok()
-                .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-                .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(str::to_string));
-            if let Some(role) = role {
-                match role.as_str() {
-                    "user" => rows.push(("user".to_string(), "{}".to_string())),
-                    "assistant" => {}
-                    _ => rows.push((role, "{}".to_string())),
+                .map_err(|_| ())
+                .ok()?;
+            let Ok(mv) = serde_json::from_str::<serde_json::Value>(&data) else {
+                return None;
+            };
+            let Some(role) = mv.get("role").and_then(|r| r.as_str()) else {
+                return None; // role 缺失/非字符串 → 无法确定回合边界
+            };
+            match role {
+                "user" => rows.push(("user".to_string(), "{}".to_string())),
+                "assistant" => {
+                    // assistant 消息级终态（若 1.x 侧带 finish/outcome）也传给归并器
+                    if opencode_message_finished(&mv) {
+                        rows.push((
+                            "assistant".to_string(),
+                            serde_json::json!({"finish": "stop"}).to_string(),
+                        ));
+                    }
                 }
+                _ => rows.push((role.to_string(), "{}".to_string())),
             }
             let mut pstmt = conn
                 .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC")

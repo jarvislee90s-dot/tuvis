@@ -2937,8 +2937,15 @@ fn persist_native_clear_retry(
     events_dir: &std::path::Path,
     clears: &[QuestionClearInput],
 ) -> Result<(), String> {
-    // 事务失败分支同样不得复制已持久事件（全量索引去重）。
-    let persisted = persisted_clear_keys(events_dir);
+    // 事务失败分支同样不得复制已持久事件；索引未知时保守不写。
+    let Some(persisted) = persisted_clear_keys(events_dir) else {
+        // 索引未知：只登记内存证据与阻写，不写盘（避免复制/半写）。
+        for clear in clears {
+            crate::monitor::hooks::mark_pending_clear_block(clear.sid());
+            crate::monitor::hooks::register_pending_clear_event(&clear.event);
+        }
+        return Err("spool evidence index unknown".to_string());
+    };
     let mut errors = Vec::new();
     for clear in clears {
         crate::monitor::hooks::mark_pending_clear_block(clear.sid());
@@ -2972,30 +2979,21 @@ fn persist_native_clear_retry(
 /// **所有重试入口共用的持久证据索引**：`(sid, event族, ts)` 全量展开，
 /// 覆盖快照里的**每个** spool 事件（不是只 group.latest）——C10+C20 同会话时
 /// 少认一条就会把已落盘事件再写一份副本。
+/// **完整持久证据索引**（round 9）：与 TTL/数量受限的消费视图分离，枚举目录中
+/// 全部 spool 文件。读取/解析失败 = 未知（返回 None）——调用方此时不得复制写盘，
+/// 保持保守即可（文件仍在磁盘，天然是证据）。
 fn persisted_clear_keys(
     events_dir: &std::path::Path,
-) -> std::collections::HashSet<(String, String, i64)> {
-    let mut out = std::collections::HashSet::new();
-    for group in crate::monitor::hooks::read_clear_spool_groups(events_dir) {
-        for event in &group.events {
-            out.insert((group.session_id.clone(), event.event.clone(), event.ts));
-        }
-        // 超龄 spool（events 为空）仍以 latest 作为已持久证据。
-        if group.events.is_empty() {
-            out.insert((
-                group.session_id.clone(),
-                group.latest.event.clone(),
-                group.latest.ts,
-            ));
-        }
-    }
-    out
+) -> Option<std::collections::HashSet<(String, String, i64)>> {
+    crate::monitor::hooks::full_spool_evidence_index(events_dir).ok()
 }
 
 fn retry_pending_spool_writes(events_dir: &std::path::Path) {
-    // round 8 Critical 2：用**全量事件索引**去重；已持久的事件（含较早的 C10）
-    // 一律不再复制。
-    let persisted = persisted_clear_keys(events_dir);
+    // round 9：用**完整持久证据索引**去重（含超龄/超预算文件）；索引未知时
+    // 一律不写（文件仍在磁盘即证据，宁可少写不复制）。
+    let Some(persisted) = persisted_clear_keys(events_dir) else {
+        return;
+    };
     let events = crate::monitor::hooks::all_pending_clear_events();
     for pending in events {
         let key = (
@@ -3036,7 +3034,7 @@ fn converge_committed_clears(sid: &str, water_ts: i64) {
 /// **生产扫描问答事件编排**（round 7 抽为可测缝）：
 /// `观察（同快照）→ 只补写缺失的 spool → 事务 → DB 外登记阻断/收敛 → 写绑定证明`。
 /// 调用方必须**已释放 DB 守卫**才能进入本函数（内部自己取锁并在事务后释放）。
-fn apply_scan_question_events(
+pub(crate) fn apply_scan_question_events(
     events_dir: &std::path::Path,
     marks: &[QuestionMarkInput<'_>],
     native_clear_inputs: &[QuestionClearInput],
@@ -3393,17 +3391,37 @@ fn apply_question_event_batch(
             .filter(|g| !unorderable_sids.contains(&g.session_id))
             .flat_map(|g| g.files.iter().cloned())
             .collect();
-        crate::monitor::hooks::delete_clear_spool_files(&deletable);
-        // 删除结果确定后，重算最终闸门状态：删除失败（文件仍在）的会话不得算作已解除。
-        let still_present: std::collections::HashSet<String> =
-            crate::monitor::hooks::read_clear_spool_groups(events_dir)
-                .iter()
-                .map(|g| g.session_id.clone())
-                .collect();
+        // round 9：逐文件删除结果 + 三态复查定稿。
+        let delete_results = crate::monitor::hooks::delete_clear_spool_files_checked(&deletable);
+        let mut unknown_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (path, result) in &delete_results {
+            if result.is_err() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Some(sid) = crate::monitor::hooks::parse_spool_sid_for_adapter(name)
+                    {
+                        unknown_sids.insert(sid);
+                    }
+                }
+            }
+        }
+        // 三态复查：只有明确「已清空」的会话才允许解闸；未知 / 仍存在一律不放行。
+        let mut not_cleared: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (sid, _) in &cleared {
+            match crate::monitor::hooks::session_spool_cleared(events_dir, sid) {
+                Ok(true) => {}
+                Ok(false) | Err(()) => {
+                    not_cleared.insert(sid.clone());
+                }
+            }
+        }
+        for sid in unknown_sids.iter().chain(not_cleared.iter()) {
+            unorderable_sids.insert(sid.clone());
+            crate::monitor::hooks::mark_pending_clear_block(sid);
+        }
         final_outcome.committed_clears = cleared
             .iter()
             .filter(|(sid, _)| {
-                !unorderable_sids.contains(*sid) && !still_present.contains(*sid)
+                !unorderable_sids.contains(*sid) && !not_cleared.contains(*sid)
             })
             .map(|(sid, ts)| (sid.clone(), *ts))
             .collect();
@@ -3479,6 +3497,14 @@ fn consume_question_clear_spools(
 #[cfg(test)]
 #[path = "t9_gate_tests.rs"]
 mod t9_gate;
+
+/// 测试缝：只带 spool 的生产编排（无 Mark / 无原生 Clear 输入）。
+#[cfg(test)]
+pub(crate) fn apply_scan_question_events_spool_only_for_test(
+    events_dir: &std::path::Path,
+) -> bool {
+    apply_scan_question_events(events_dir, &[], &[]).ok
+}
 
 #[cfg(test)]
 mod tests {
