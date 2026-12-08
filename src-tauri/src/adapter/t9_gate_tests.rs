@@ -1283,3 +1283,53 @@ fn full_index_rejects_sid_mismatch_and_non_clear_family() {
         "非 Clear 族事件必须未知"
     );
 }
+
+/// **P0：文件名命中目标 SID、正文身份/事件族不符或解析未知 → 发键闸必须阻写**。
+#[test]
+fn pending_gate_blocks_on_sid_matched_spool_with_bad_body() {
+    let temp = fresh_env();
+    let sid = "t9-r11-bad-body-spool";
+    let ts = chrono::Utc::now().timestamp();
+    // ① 正文 SID 指向另一会话
+    let bad_sid = temp
+        .path()
+        .join(format!("{sid}.clear.{}.{}.1.json", ts, std::process::id()));
+    std::fs::write(
+        &bad_sid,
+        r#"{"event":"Stop","ts":1,"last_event_at":"","session_id":"someone-else"}"#,
+    )
+    .unwrap();
+    assert!(
+        crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+        "正文 SID 错配必须阻写（不得跳过放行旧锚）"
+    );
+    // ② 非 Clear 族事件
+    std::fs::remove_file(&bad_sid).unwrap();
+    let non_clear = temp
+        .path()
+        .join(format!("{sid}.clear.{}.{}.2.json", ts, std::process::id()));
+    std::fs::write(
+        &non_clear,
+        format!(
+            r#"{{"event":"PreToolUse","ts":{},"last_event_at":"","session_id":"{sid}"}}"#,
+            ts
+        ),
+    )
+    .unwrap();
+    assert!(
+        crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+        "非 Clear 族必须阻写"
+    );
+    // ③ 解析失败
+    std::fs::remove_file(&non_clear).unwrap();
+    let broken = temp
+        .path()
+        .join(format!("{sid}.clear.{}.{}.3.json", ts + 1, std::process::id()));
+    std::fs::write(&broken, b"{not json").unwrap();
+    assert!(
+        crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+        "解析失败必须阻写"
+    );
+    // ④ 无该 SID 文件 → 不阻写
+    assert!(!crate::monitor::hooks::has_pending_clear_for(temp.path(), "other-sid"));
+}

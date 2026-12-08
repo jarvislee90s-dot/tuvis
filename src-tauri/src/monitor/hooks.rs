@@ -1710,15 +1710,10 @@ pub fn has_pending_clear_for(events_dir: &std::path::Path, session_id: &str) -> 
         if sid != session_id {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
-            return true;
-        };
-        let Ok(event) = serde_json::from_str::<HookEvent>(&content) else {
-            return true;
-        };
-        if event.session_id == sid && hook_listener::is_clear_family(&event.event) {
-            return true;
-        }
+        // round 11 P0：**文件名命中目标 SID** 即视为该会话存在未消费清除证据。
+        // 正文读取失败 / 解析失败 / 正文 SID 或事件族不符，都是「身份未知」——
+        // 一律阻写，绝不 continue 放行旧锚（消费侧与索引侧才做严格身份校验）。
+        return true;
     }
     false
 }

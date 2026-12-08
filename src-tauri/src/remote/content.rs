@@ -58,7 +58,10 @@ pub fn kimi_native_pending_from_lines(lines: &[String]) -> Option<String> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             return None; // 原始行解析失败 = 未知 → 只读
         };
-        let outer = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        // round 11 P1：外层 type 缺失 / null / 非字符串 = 无法判定记录种类 → 未知。
+        let Some(outer) = v.get("type").and_then(|x| x.as_str()) else {
+            return None;
+        };
         // round 9：append_loop_event 的结构必须**有效**——事件对象缺失 / null /
         // 非对象 / 事件 type 非字符串，都是「无法重建生命周期」→ 整体未知。
         if outer == "context.append_loop_event" {
