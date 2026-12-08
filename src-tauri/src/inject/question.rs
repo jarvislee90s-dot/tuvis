@@ -6116,14 +6116,20 @@ fn opencode_active_panel(
     // 上一已收编号行的缩进（剥框线/箭头后）；用于判定中间非编号行是否为「描述行」。
     let mut last_number_indent: Option<usize> = None;
     for idx in (offset_start..footer_idx).rev() {
-        let (text, _) = strip_marker(&screen[idx]);
+        let raw = &screen[idx];
+        // 【第八轮 C2】**原始缩进**（整行前导空白，不先 trim）——无框线的描述行
+        // 也必须保留缩进信息用于边界判定。
+        let raw_indent = raw.chars().take_while(|c| c.is_whitespace()).count();
+        let (text, _) = strip_marker(raw);
         let after_glyph = text
             .trim_start()
             .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}']);
-        let indent = after_glyph
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .count();
+        // 缩进 = 原始前导空白 + 剥框线/箭头后的额外空白（两者相加反映真实层级）
+        let indent = raw_indent
+            + after_glyph
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .count();
         let t = after_glyph.trim_start();
         let Some((n, label, _)) = crate::inject::dialog::parse_option_line(t) else {
             // 非编号行：**只有比上一编号行缩进更深**（描述行）才允许跨过；
@@ -6832,21 +6838,53 @@ pub(crate) fn bind_editor_row(
 /// `│ > <text> │` 行），返回框内 `> ` 之后的文字。框内没有 `> ` 提示（非编辑框）→
 /// `None`；框内为空（`│ > │`）→ `Some("")`。只看**最后一个**方框（活动编辑框）。
 fn kimi_edit_box_text(screen: &[String]) -> Option<String> {
-    // 找最后一个 `│ ` 行且该行同时含 `│` 收尾（框内行形）。
-    for line in screen.iter().rev() {
-        let t = line.trim();
-        if !(t.starts_with('│') && t.ends_with('│') && t.len() > 2) {
-            continue;
-        }
-        let inner = &t['│'.len_utf8()..t.len() - '│'.len_utf8()];
-        let inner = inner.trim();
-        // 编辑框输入行以 `> ` 起头（同一沿用实际终端形态）；无 `> ` = 非编辑框行
-        let Some(rest) = inner.strip_prefix('>') else {
-            continue;
-        };
-        return Some(rest.trim_start().to_string());
+    // 【第八轮 C3】只解析**与当前编辑页脚关联的唯一完整输入框**：
+    // 1. 编辑态 footer 必须在场（最近一条 esc cancel 行含 `type answer`）；
+    // 2. 找一个完整方框：上边框 `╭…╮`、下边框 `╰…╯`，且两者之间**所有**非边框行
+    //    都是 `│…│` 内容行；取**最后一个**完整框（活动编辑框在最下方）；
+    // 3. 框内须恰有且仅有一行以 `> ` 起头（输入光标行）；有多行/无光标行 → 不清；
+    // 4. 把框内**全部内容行**拼起来（多行输入不得只看第一行）作为编辑框正文。
+    let footer_ok = screen
+        .iter()
+        .rfind(|l| l.to_lowercase().contains("esc cancel"))
+        .map(|l| l.to_lowercase())
+        .is_some_and(|f| f.contains("type answer"));
+    if !footer_ok {
+        return None;
     }
-    None
+    // 找完整框（自下而上）：上边框 `╭`，下边框 `╰`，中间全部 `│`…
+    let is_border_top = |t: &str| t.starts_with('╭') && t.ends_with('╮');
+    let is_border_bottom = |t: &str| t.starts_with('╰') && t.ends_with('╯');
+    // 定位最后一个下边框
+    let bottom = screen.iter().rposition(|l| is_border_bottom(l.trim()))?;
+    // 向上找最近的上边框；两者之间必须是完整内容行
+    let top = (0..bottom)
+        .rev()
+        .find(|&i| is_border_top(screen[i].trim()))?;
+    if bottom <= top + 1 {
+        return None;
+    }
+    let mut content_lines: Vec<String> = Vec::new();
+    let mut caret_lines = 0usize;
+    for line in &screen[top + 1..bottom] {
+        let t = line.trim();
+        // 前后缀剥离（**不用字节切片**，单个 `│` 或截断框不会 panic）
+        let Some(inner) = t.strip_prefix('│').and_then(|r| r.strip_suffix('│')) else {
+            // 完整框内出现非 `│` 行 = 框不完整 → 不清
+            return None;
+        };
+        let inner = inner.trim();
+        if let Some(rest) = inner.strip_prefix('>') {
+            caret_lines += 1;
+            content_lines.push(rest.trim_start().to_string());
+        } else {
+            content_lines.push(inner.to_string());
+        }
+    }
+    if caret_lines != 1 {
+        return None; // 光标行不唯一 → 无法证明是同一个编辑框
+    }
+    Some(content_lines.join("\n").trim_end().to_string())
 }
 
 fn editor_box_text(tool: &str, screen: &[String]) -> Option<String> {
@@ -6855,6 +6893,26 @@ fn editor_box_text(tool: &str, screen: &[String]) -> Option<String> {
             // 【第七轮 C3】**优先读真实编辑框**（方框输入区 `╭…╮ / │ > <text> │ / ╰…╯`）：
             // 框内出现的实际文字才是当前输入内容；框内为空才算「空草稿」。
             if let Some(box_text) = kimi_edit_box_text(screen) {
+                // 【第八轮 C3】框内文字与 Other 编辑行回显**互相矛盾**（都有内容但
+                // 不一致）→ 不清零写（返回 None 让上层拒绝），不猜哪个是真的。
+                let echo = screen
+                    .iter()
+                    .rev()
+                    .filter_map(|l| parse_kimi_bracket_row(l))
+                    .find(|(_, t)| t.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL))
+                    .and_then(|(_, t)| t.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .or_else(|| {
+                        kimi_boxed_other_row(screen).and_then(|(_, rest)| {
+                            rest.split_once(':').map(|(_, v)| v.trim().to_string())
+                        })
+                    });
+                // 框内有字 → 非空是事实（矛盾也不改变「非空」结论）；
+                // 框内为空但 Other 回显有字 → 两种显示矛盾 → 不清（None）。
+                if box_text.trim().is_empty()
+                    && echo.as_deref().is_some_and(|e| !e.trim().is_empty())
+                {
+                    return None;
+                }
                 return Some(box_text);
             }
             // 无方框：退回 Other 编辑行，但**必须有冒号**（`[N] Other: <text>` /
@@ -6957,18 +7015,33 @@ pub(crate) fn heading_matches(
             normalize_review_text(&snap.heading) == normalize_review_text(binding_heading)
         }
         None => {
-            // 【第六轮 C3】无页锚最终屏：用**同一活动面板**的题干与绑定题干精确比对
-            // （面板解析已限定边界、编号、自由行、真实页脚；有页锚但题干不符即拒）。
+            // 【第八轮 C2】OpenCode 最终屏：**有 `Questions` 页锚时只认锚后的活动
+            // 面板**（锚后无有效页脚/面板 → 直接拒绝，绝不从整窗偏移 0 回找历史块）；
+            // 无页锚才从 0 起解析。题干必须与绑定题干精确一致。
             if tool != "opencode" {
                 return false;
             }
             let Some(question) = questions.get(index) else {
                 return false;
             };
-            let Some(panel) = opencode_active_panel(candidate, question, 0) else {
-                return false;
+            let Some(offset) =
+                opencode_question_page_slice(candidate).map(|page| candidate.len() - page.len())
+            else {
+                // 无页锚：从 0 起解析
+                return opencode_active_panel(candidate, question, 0)
+                    .map(|panel| {
+                        normalize_review_text(&panel.heading)
+                            == normalize_review_text(binding_heading)
+                    })
+                    .unwrap_or(false);
             };
-            normalize_review_text(&panel.heading) == normalize_review_text(binding_heading)
+            // 有页锚：必须锚后活动面板成立且题干一致（锚后重绘不完整 → 拒绝）。
+            match opencode_active_panel(candidate, question, offset) {
+                Some(panel) => {
+                    normalize_review_text(&panel.heading) == normalize_review_text(binding_heading)
+                }
+                None => false,
+            }
         }
     }
 }
@@ -7135,6 +7208,9 @@ pub(crate) struct NavTarget {
     pub kind: QuestionRowKind,
     /// 该行的标签（逐字对账）
     pub label: String,
+    /// 【第八轮 C1】绑定时该行是否就是唯一焦点行——是则最终屏必须**仍有且仅有**
+    /// 这一个焦点（标记缺失/多义 → 零写，不得因 `unique_focused_row == None` 放行）。
+    pub requires_focus: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7391,10 +7467,12 @@ impl BatchGate {
         let row = row?;
         let rows = parse_question_rows(screen);
         let target = rows.get(row)?;
+        let requires_focus = unique_focused_row(&rows) == Some(row);
         Some(NavTarget {
             row,
             kind: target.kind,
             label: target.label.clone(),
+            requires_focus,
         })
     }
 
@@ -7542,13 +7620,19 @@ impl BatchGate {
                         self.record("navigation_identity_drift", candidate);
                         return Err("navigation_identity_drift".into());
                     }
-                    // 焦点可读时，方向键与推进键都要求焦点仍在绑定的那一行
-                    // （推进键：焦点被移回选项 → enter 会误切勾，必须零写）；
-                    // 焦点不可读（字符层不可见）时仅以行身份为准，不伪造焦点。
-                    if let Some(focus) = unique_focused_row(&rows) {
-                        if focus != target.row {
-                            self.record("navigation_focus_drift", candidate);
-                            return Err("navigation_focus_drift".into());
+                    // 【第八轮 C1】绑定时该行是唯一焦点 → 最终屏必须**仍有且仅有**
+                    // 这一个焦点；标记缺失（None）/多义（多行）都零写。
+                    if target.requires_focus {
+                        match unique_focused_row(&rows) {
+                            Some(focus) if focus == target.row => {}
+                            Some(_) => {
+                                self.record("navigation_focus_drift", candidate);
+                                return Err("navigation_focus_drift".into());
+                            }
+                            None => {
+                                self.record("navigation_focus_unreadable", candidate);
+                                return Err("navigation_focus_unreadable".into());
+                            }
                         }
                     }
                 }
@@ -7912,9 +7996,14 @@ fn batch_snapshot_value(
     questions: &[Question],
 ) -> Option<serde_json::Value> {
     if batch_review_present(tool, screen) {
-        return (batch_review_matches_questions(tool, screen, questions)
-            && (tool != "opencode" || opencode_question_page_slice(screen).is_some()))
-        .then(|| serde_json::json!({ "review": true }));
+        // 【第八轮 I2】OpenCode Confirm 响应与发送接受判据一致：有页锚要求锚在场，
+        // **无页锚真实 Confirm** 也允许（`opencode_confirm_present`）——不再只因缺
+        // `Questions` 页锚就把响应丢成 null。
+        let opencode_ok = tool != "opencode"
+            || opencode_question_page_slice(screen).is_some()
+            || opencode_confirm_present(screen);
+        return (batch_review_matches_questions(tool, screen, questions) && opencode_ok)
+            .then(|| serde_json::json!({ "review": true }));
     }
     let snapshots: Vec<_> = (0..questions.len())
         .filter_map(|index| batch_question_snapshot(tool, screen, questions, index))
@@ -7939,19 +8028,34 @@ pub(crate) fn dispatch_verified_send<F>(
     tool: &str,
     questions: &[Question],
     answers: &[BatchAnswer],
+    // 【第八轮 I2】调用方已持有的当前屏（发送前拒绝登记为触发帧；None = 无帧）
+    available_screen: Option<&[String]>,
     io: F,
 ) -> Result<(), String>
 where
     F: FnOnce(&BoundAction, &dyn Fn(&[String]) -> Result<(), String>) -> Result<(), String>,
 {
-    let bound = gate.borrow().bound_for_key(key).cloned().ok_or_else(|| {
-        format!(
-            "INJECT_SCREEN_ABORT: 实际键 {key} 无匹配的阶段机绑定（action_unbound）——未发任何键"
-        )
-    })?;
+    // 先取绑定（结束借用），再视情况登记拒绝帧，避免 RefCell 双重借用。
+    let found = gate.borrow().bound_for_key(key).cloned();
+    let bound = match found {
+        Some(bound) => bound,
+        None => {
+            // 【第八轮 I2】发送前拒绝也登记原因 + 已有帧（上层不再折叠成
+            // send_failed 或另读换帧）。
+            if let Some(screen) = available_screen {
+                gate.borrow_mut().record("action_unbound", screen);
+            }
+            return Err(format!(
+                "INJECT_SCREEN_ABORT: 实际键 {key} 无匹配的阶段机绑定（action_unbound）——未发任何键"
+            ));
+        }
+    };
     if bound.index != expected_index {
+        if let Some(screen) = available_screen {
+            gate.borrow_mut().record("action_index_mismatch", screen);
+        }
         return Err(format!(
-            "INJECT_SCREEN_ABORT: 阶段机动作与当前题号不符（action_unbound）——未发任何键"
+            "INJECT_SCREEN_ABORT: 阶段机动作与当前题号不符（action_index_mismatch）——未发任何键"
         ));
     }
     let verify = |candidate: &[String]| {
@@ -8113,6 +8217,7 @@ pub(crate) fn execute_batch_submit(
                     tool,
                     questions,
                     &request.answers,
+                    Some(screen),
                     |_bound, verify| {
                         state.injector.locate_and_inject_text_draft_verified_read(
                             pid,
@@ -8154,6 +8259,7 @@ pub(crate) fn execute_batch_submit(
                         tool,
                         questions,
                         &request.answers,
+                        Some(screen),
                         |_bound, verify| {
                             verify(final_screen)?;
                             state.injector.locate_and_send_key_bound_deadline(
@@ -8175,6 +8281,7 @@ pub(crate) fn execute_batch_submit(
                         tool,
                         questions,
                         &request.answers,
+                        Some(screen),
                         |_bound, verify| {
                             state.injector.locate_and_send_key_verified_read(
                                 pid,
@@ -9880,6 +9987,7 @@ mod tests {
             // 借出 self 的可变引用给 IO 闭包（脚本读 + 计数写）。
             let this: &mut Self = self;
             let mut writes = 0usize;
+            let avail = this.current_screen.clone();
             let result = dispatch_verified_send(
                 gate,
                 key,
@@ -9887,6 +9995,7 @@ mod tests {
                 &tool,
                 &questions,
                 &answers,
+                avail.as_deref(),
                 |_bound, verify| {
                     // 锁内最终读屏（生产 = verified_read 内部读；测试 = 脚本帧）。
                     let screen = this
@@ -10770,6 +10879,148 @@ mod tests {
         let (reason, frame) = gate.borrow().reject.clone().expect("拒绝帧");
         assert_eq!(reason, "review_drift");
         assert_eq!(frame, review_drift);
+    }
+
+    /// 【第八轮 I2】生产发送入口 `dispatch_verified_send` 的**发送前拒绝**也要
+    /// 登记原因 + 已有帧（缺绑定 / 题号不符），上层不再折叠成 send_failed 另读一帧。
+    #[test]
+    fn dispatch_verified_send_preflight_reject_records_reason_and_frame() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null}
+        ]))
+        .unwrap();
+        let screen = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Submit",
+        ]);
+        // 缺绑定：gate 为空 → 拒绝并登记 action_unbound + 帧
+        let gate = std::cell::RefCell::new(BatchGate::default());
+        let err = dispatch_verified_send(
+            &gate,
+            "space",
+            0,
+            "claude",
+            &questions,
+            &answers,
+            Some(&screen),
+            |_b, _v| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("action_unbound"), "{err}");
+        assert_eq!(
+            gate.borrow().reject.as_ref().map(|r| r.0.as_str()),
+            Some("action_unbound"),
+            "缺绑定必须登记原因"
+        );
+        assert_eq!(
+            gate.borrow().reject.as_ref().map(|r| r.1.clone()),
+            Some(screen.clone()),
+            "缺绑定必须登记已有帧"
+        );
+        // 题号不符：绑定了 index 0，却以 expected_index 1 调用 → 拒绝 + 帧
+        let gate2 = std::cell::RefCell::new(BatchGate::default());
+        assert!(gate2.borrow_mut().bind_toggle(
+            BatchSendAction::Toggle,
+            "claude",
+            &screen,
+            &questions,
+            0,
+            "space",
+            Some(0)
+        ));
+        let err = dispatch_verified_send(
+            &gate2,
+            "space",
+            1,
+            "claude",
+            &questions,
+            &answers,
+            Some(&screen),
+            |_b, _v| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("action_index_mismatch"), "{err}");
+        assert_eq!(
+            gate2.borrow().reject.as_ref().map(|r| r.0.as_str()),
+            Some("action_index_mismatch")
+        );
+        assert_eq!(
+            gate2.borrow().reject.as_ref().map(|r| r.1.clone()),
+            Some(screen),
+            "题号不符必须登记已有帧"
+        );
+    }
+
+    /// 【第八轮 C1】焦点标记缺失/多义：绑定时焦点在 Next，最终屏行身份不变但焦点
+    /// 标记消失（None）或多行（多义）→ 零写（`navigation_focus_unreadable` /
+    /// `navigation_focus_drift`），不得因 `unique_focused_row==None` 放行 enter。
+    #[test]
+    fn navigation_verify_requires_unique_bound_focus_on_final_screen() {
+        let q = parse_questions(r#"{"questions":[{"question":"Pick?","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}"#).unwrap();
+        let at_next = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "  1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "❯ Next",
+        ]);
+        // 行身份不变，但焦点标记**消失**（无 ❯）
+        let no_focus = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "  1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "  Next",
+        ]);
+        // 行身份不变，但焦点**多义**（两行 ❯）
+        let multi_focus = lines(&[
+            " ← Pick  ✔Submit  →",
+            "Pick?",
+            "❯ 1. [ ] Alpha",
+            "  2. [ ] Beta",
+            "  3. [ ] Type something",
+            "❯ Next",
+        ]);
+        let mut gate = BatchGate::default();
+        assert!(gate.bind_navigation(
+            "claude",
+            &at_next,
+            &q,
+            0,
+            "enter",
+            BatchGate::nav_target_at(&at_next, Some(3))
+        ));
+        let bound = gate.bound_for_key("enter").cloned().unwrap();
+        assert!(
+            bound.nav_target.as_ref().is_some_and(|t| t.requires_focus),
+            "推进项绑定时是唯一焦点 → 必须要求最终唯一焦点"
+        );
+        assert_eq!(
+            gate.verify(&bound, &no_focus, "claude", &q, &[]),
+            Err("navigation_focus_unreadable".to_string()),
+            "焦点标记消失必须零写: no_focus"
+        );
+        assert!(gate.bind_navigation(
+            "claude",
+            &at_next,
+            &q,
+            0,
+            "enter",
+            BatchGate::nav_target_at(&at_next, Some(3))
+        ));
+        let bound = gate.bound_for_key("enter").cloned().unwrap();
+        assert_eq!(
+            gate.verify(&bound, &multi_focus, "claude", &q, &[]),
+            Err("navigation_focus_unreadable".to_string()),
+            "焦点多义（无法唯一确定）必须零写: multi_focus"
+        );
     }
 
     /// 【第七轮 C1】推进键行身份：同下标行从 `Next` 变成普通选项 → 零写。
@@ -11711,6 +11962,96 @@ mod tests {
         assert!(
             active_question_identity_ok("opencode", &stacked, &q, 0),
             "只应解析紧邻页脚的活块，不跨过提示符拼接历史块"
+        );
+    }
+
+    /// 【第八轮 C2】边界负例：活块**缺 1 号**（只有 2,3），另一侧历史块恰有 `1`。
+    /// 若解析器跨过边界，会把历史 `1` 与活块 `2,3` 拼成 1,2,3（伪完整）→ 接受；
+    /// 正确实现必须在活块首断块 → 拒绝（活块自身不完整）。
+    #[test]
+    fn opencode_panel_rejects_missing_one_with_history_one_across_boundary() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which modules?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let screen = lines(&[
+            "  1. [ ] stale one",
+            "  ▣ Build · running", // 边界（同缩进提示符）
+            "  2. [ ] alpha",      // 活块缺 1 号
+            "  3. [ ] bravo",
+            "  4. Type your own answer",
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
+        ]);
+        assert!(
+            !active_question_identity_ok("opencode", &screen, &q, 0),
+            "活块缺 1 号时不得跨边界借历史 1 号拼出伪完整块"
+        );
+    }
+
+    /// 【第八轮 C2】局部重绘反例：新 `Questions` 页锚之后只有旧题块 + 旧页脚
+    /// （题干已是新题 → 题干失配）。有页锚必须只认锚后活动面板并**拒绝**，
+    /// 不回退整窗历史块。
+    #[test]
+    fn opencode_page_anchor_partial_repaint_old_block_rejected() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which modules?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        // 页锚后是旧题（题干不同）的完整块 + 旧页脚
+        let screen = lines(&[
+            " Questions",
+            "  Previous stale question?",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. Type your own answer",
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
+        ]);
+        assert!(
+            !active_question_identity_ok("opencode", &screen, &q, 0),
+            "页锚后是旧题块（题干失配）必须拒绝"
+        );
+    }
+
+    /// 【第八轮 C2/I1】局部重绘且锚后无页脚：最终屏校验必须拒绝（不回退整窗）。
+    #[test]
+    fn heading_matches_rejects_anchor_without_active_panel() {
+        let q = parse_questions(r#"{"questions":[{"question":"Which modules?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        // 旧完整块 + 旧页脚在上方；`Questions` 页锚之后只有局部行（新题无页脚）。
+        // 若最终屏回退整窗 offset 0，会命中上方旧页脚与旧编号块 → 误通过。
+        let candidate = lines(&[
+            "  Other transcript",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. Type your own answer",
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
+            " Questions",
+            "  Which modules? (select all that apply)",
+            "  1. [ ] alpha",
+            "  2. [ ] bravo",
+            "  3. Type your own answer",
+        ]);
+        let heading = question_heading_of(&candidate);
+        assert!(
+            !heading_matches("opencode", &candidate, &q, 0, &heading),
+            "有页锚但无有效页脚 → 不得回退整窗通过最终屏"
+        );
+    }
+
+    /// 【第八轮 C3】单个 `│` / 截断框不得 panic，且不清（返回 None）。
+    #[test]
+    fn kimi_edit_box_single_or_truncated_border_never_panics() {
+        let single = lines(&[
+            " ? Which techs?",
+            "   [ ] Other",
+            "   │",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        assert_eq!(kimi_edit_box_text(&single), None);
+        let truncated = lines(&[
+            " ? Which techs?",
+            "   [ ] Other",
+            "   ╭────────────────────╮",
+            "   │ > existing",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        assert_eq!(
+            kimi_edit_box_text(&truncated),
+            None,
+            "缺下边框 = 不完整框 → 不清"
         );
     }
 

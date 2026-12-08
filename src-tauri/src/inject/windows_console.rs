@@ -1690,6 +1690,70 @@ mod tests {
     }
 }
 
+/// 【第八轮 I3】正文草稿严格分块写入：保留分块/背压，但**首次零写即停止**
+/// （不基于旧屏重写同块）。已写入部分块时返回 `INJECT_PARTIAL_WRITE`（可能已写，
+/// 不得当作安全重试）；确定零写返回 `INJECT_ZERO_WRITE`（需重读重验再试）。
+fn paced_write_text_strict(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let chunk_events = families::CHUNK_CHARS * 2;
+    let mut sent = 0usize;
+    let mut watch = OccWatch::new();
+    while sent < records.len() {
+        if Instant::now() >= deadline {
+            return Err(if sent > 0 {
+                "INJECT_PARTIAL_WRITE: 正文写入中途截止，可能已写部分字符——不补发，请人工核对"
+                    .into()
+            } else {
+                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into()
+            });
+        }
+        let end = (sent + chunk_events).min(records.len());
+        let chunk: Vec<FlatKeyRecord> =
+            records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        match unsafe { write_chunk(handle, &chunk) } {
+            Ok(written) if written as usize >= chunk.len() => {
+                sent = end;
+                if backpressure {
+                    drain_to(handle, deadline, &mut watch)?;
+                } else if sent < records.len() {
+                    sleep(Duration::from_millis(families::CHUNK_GAP_MS));
+                    watch.sample(handle)?;
+                }
+            }
+            Ok(0) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、下一块零写——写入事实不完整，不补发，请人工核对"
+                        .into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入，请重新读屏核对后重试（不用旧屏补发）".into()
+                });
+            }
+            Ok(written) => {
+                // 部分写（< chunk）：推进游标继续下一块（保留「已写部分」事实）
+                sent += written as usize;
+            }
+            Err(e) if is_insufficient_buffer(&e) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、缓冲满——不盲重发，请人工核对".into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入（缓冲暂满），请重新读屏核对后重试".into()
+                });
+            }
+            Err(e) => {
+                return Err(format!(
+                    "INJECT_PARTIAL_WRITE: WriteConsoleInput 失败（0x{:08X}），可能已写部分字符——不补发",
+                    e.code().0 as u32
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 【第六轮 I2】批量正文草稿的**单锁单附加**读→验→写入口：与
 /// [`read_verify_send_key_spec_deadline`] 同一纪律——一次取锁、一次 attach、
 /// 同一 `CONOUT$` 读当前可见窗 → `verify(&screen)` → 仅验过后开 `CONIN$` 写正文
@@ -1720,13 +1784,13 @@ pub(crate) fn verify_and_inject_text_draft_spec_deadline(
                 return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
             }
         };
-        // 【第七轮 I3】恢复旧草稿通道的分块 + 背压语义（`paced_write`：每块
-        // `CHUNK_CHARS*2` 事件、背压族每块排空、非背压族块间睡眠），并由其内部
-        // 统一把守绝对截止；单块 Ok(0)/122 只在同块内重试，**绝不整段盲重发**。
+        // 【第八轮 I3】保留分块 + 背压（CHUNK_CHARS*2 / 背压族每块排空 / 非背压
+        // 块间睡眠），但**首次零写（Ok(0)/122）后不再用旧屏重写同块**——用户可能已
+        // 切焦点/退出编辑；直接停止并明确报告。已写部分块 → PARTIAL_WRITE 事实。
         let outcome = if Instant::now() >= deadline {
             Err("INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".to_string())
         } else {
-            paced_write(conin, &body, bp, deadline).map(|_| ())
+            paced_write_text_strict(conin, &body, bp, deadline)
         };
         // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
         unsafe {
