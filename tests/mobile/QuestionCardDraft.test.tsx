@@ -90,6 +90,9 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  // 【第十三轮 C2】投递 hold 持久化按 session+anchor：测试间必须隔离，
+  // 否则前一用例遗留的 hold 会拦截后续提交。
+  window.localStorage.clear();
   answerBodies = [];
   answerExtra = {};
   vi.stubGlobal(

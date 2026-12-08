@@ -7149,21 +7149,47 @@ fn editor_box_text(tool: &str, screen: &[String]) -> Option<String> {
             }) {
                 return None;
             }
-            // 无方框：退回 Other 编辑行，但**必须有冒号**（`[N] Other: <text>` /
-            // `[ ] Other: <text>`）；无冒号 = 不能证明编辑框状态 → None（保守拒绝，
-            // 不得当作空）。这样「框内有字但 Other 无冒号」不会被误判为空。
-            if let Some((_, text)) = screen
+            // 【第十三轮 C5】无方框回退也必须先证明**唯一**真实 Other 行：同号重复
+            // （多题残留）→ 零写，不得取最后一条。且必须有冒号（否则无法证明编辑态）。
+            let footer_ok = screen
                 .iter()
-                .rev()
-                .filter_map(|l| parse_kimi_bracket_row(l))
-                .find(|(_, text)| text.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL))
-            {
-                return text.split_once(':').map(|(_, v)| v.trim().to_string());
+                .rfind(|l| l.to_lowercase().contains("esc cancel"))
+                .map(|l| l.to_lowercase())
+                .is_some_and(|f| f.contains("type answer"));
+            if !footer_ok {
+                return None;
             }
-            if let Some((_, rest)) = kimi_boxed_other_row(screen) {
-                return rest.split_once(':').map(|(_, v)| v.trim().to_string());
+            // 统计真实 Other 行（编号行或复选框行；框体文本行不计）
+            let mut others: Vec<(usize, Option<String>)> = Vec::new();
+            for (i, raw) in screen.iter().enumerate() {
+                let t = raw.trim();
+                if t.starts_with('│') || t.ends_with('│') {
+                    continue;
+                }
+                if let Some((_, text)) = parse_kimi_bracket_row(raw) {
+                    if text.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL) {
+                        let after = text.split_once(':').map(|(_, v)| v.trim().to_string());
+                        others.push((i, after));
+                        continue;
+                    }
+                }
+                let lower = t.to_lowercase();
+                if ["[ ]", "[?]", "[✓]", "[√]"].iter().any(|mark| {
+                    lower
+                        .find(mark)
+                        .and_then(|i| t.get(i + mark.len()..))
+                        .is_some_and(|rest| {
+                            rest.trim().to_lowercase().starts_with(KIMI_OTHER_ROW_LABEL)
+                        })
+                }) {
+                    let after = t.split_once(':').map(|(_, v)| v.trim().to_string());
+                    others.push((i, after));
+                }
             }
-            None
+            if others.len() != 1 {
+                return None; // 多义/缺失 → 零写
+            }
+            others.into_iter().next().and_then(|(_, after)| after)
         }
         "opencode" => {
             let (num, content) = opencode_single_own_row(screen)?;
@@ -8275,8 +8301,13 @@ pub(crate) fn opencode_active_confirm_ok(screen: &[String]) -> bool {
     // 典型反例：Confirm 页脚之后又滚入 spinner/状态行/题屏 → 历史 Confirm 不得引用。
     let after_footer_newer = screen[footer_idx + 1..].iter().any(|l| {
         let t = l.trim();
-        if t.is_empty() || t == ">" || t == "❯" {
+        // 【第十三轮 C4】空行可忽略；但**裸 `>` / `❯` 输入提示行 = 已离开 Confirm**
+        // （回到题屏输入区）→ 视为新状态，历史 Confirm 不得再引用。
+        if t.is_empty() {
             return false;
+        }
+        if t == ">" || t == "❯" {
+            return true;
         }
         // 纯框线/分隔行（┃│─╭╮╰╯ 等）不算「新内容」
         let only_frame = t
@@ -8466,8 +8497,12 @@ pub(crate) fn batch_send_reason(error: &str) -> &'static str {
         "deadline_exceeded"
     } else if error == "anchor_mismatch" {
         "anchor_mismatch"
-    } else if error.starts_with("INJECT_PARTIAL_WRITE") {
-        // 可能已写：提示人工核对，绝不当作可安全重试。
+    } else if error.starts_with("INJECT_PARTIAL_WRITE")
+        // 【第十三轮 C1 / T9 合流】T9 底层事实接口以 `POSSIBLY_DELIVERED` 文案上报
+        // 已写/未决（Windows drain/watch 失败、Claude 首次 space 部分写等）——必须
+        // 归入 possibly_delivered，绝不降级零写。
+        || error.contains("POSSIBLY_DELIVERED")
+    {
         "possibly_delivered"
     } else if error.starts_with("INJECT_ZERO_WRITE") {
         // 确定零写：可安全重读重验后再试。
@@ -9132,8 +9167,17 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
     }
     macro_rules! send {
         ($key:expr, $idx:expr) => {{
+            // 【第十三轮 C1】**实际发送调用前**请求级标记 in-flight：即便底层
+            // 不回事实、或调用中途 panic/超时，HTTP 超时分支也已看到未决写。
+            ledger.mark_inflight();
             if let Err(error) = terminal.send($key) {
                 let reason = batch_send_reason(&error);
+                match reason {
+                    "possibly_delivered" => ledger.mark_possibly_written(),
+                    // 确定未写（明确零写/ZERO_WRITE）才允许从 InFlight 回落
+                    "definitely_unsent" => ledger.mark_definitely_unsent_from_inflight(),
+                    _ => ledger.mark_possibly_written(),
+                }
                 // 【复审第二轮 Important 3】写前拒绝（INJECT_SCREEN_ABORT:）的原因
                 // 与触发拒绝的同一帧直接进响应，不折叠成 send_failed、不重读换屏。
                 if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
@@ -11959,6 +12003,35 @@ mod tests {
             Some(editor_closed),
             "拒绝帧 = 触发拒绝的最终屏"
         );
+    }
+
+    /// 【第十三轮 C4】页脚后出现**裸 `>` / `❯` 输入提示行** = 已离开 Confirm
+    /// （回到题屏输入区）→ 历史 Confirm 不得引用。
+    #[test]
+    fn opencode_confirm_rejected_when_bare_prompt_after_footer() {
+        let left = lines(&[
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+            "  >",
+        ]);
+        assert!(
+            !opencode_active_confirm_ok(&left),
+            "页脚后裸 > = 离开 Confirm，不得再生成确认键"
+        );
+        let left2 = lines(&[
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+            " ❯ ",
+        ]);
+        assert!(!opencode_active_confirm_ok(&left2), "页脚后裸 ❯ 同样离开");
+        let still = lines(&[
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        assert!(opencode_active_confirm_ok(&still), "无裸提示符仍成立");
     }
 
     /// 【第十轮 I1】历史**完整题块**（含自由作答行）在上、下方是真实 Confirm →

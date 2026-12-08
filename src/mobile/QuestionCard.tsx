@@ -67,11 +67,6 @@ import InteractiveCard, { toneTokens } from "./InteractiveCard";
 import QuestionChoiceRow from "./QuestionChoiceRow";
 import QuestionNavigation, { QuestionProgress, QuestionStatus } from "./QuestionNavigation";
 import {
-import {
-  clearDeliveryHoldWithFreshScreen,
-  isDeliveryHeld,
-  markDeliveryHold,
-} from "./questionDeliveryHold";
   ApiError,
   fetchSessionQuestion,
   questionAnswerErrorCopy,
@@ -83,6 +78,12 @@ import {
   type QuestionInfoView,
   type QuestionView,
 } from "./api";
+import {
+  clearDeliveryHoldDefinitelyUnsent,
+  isDeliveryHeld,
+  markDeliveryHoldBeforeSend,
+  releaseDeliveryHoldWithSettledScreen,
+} from "./questionDeliveryHold";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 阶段名 → 用户可读文案的 i18n 键（**进行中态与中止回执共用**，两处不会漂移）。
@@ -350,7 +351,7 @@ function BatchQuestionCard({
   // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
   // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
   const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
-  const persistedHold = isDeliveryHeld(session.id, holdAnchor);
+  const persistedHold = isDeliveryHeld(sessionId, holdAnchor);
   const possiblyDelivered = deliveryStatus === "possibly_delivered" || persistedHold;
   const definitelyUnsent = deliveryStatus === "definitely_unsent";
   const needsConfirmation = result?.status === "stopped" || error !== null;
@@ -386,6 +387,9 @@ function BatchQuestionCard({
       const anchor = info.questionnaireAnchor;
       if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
         return;
+      // 【第十三轮 C2】POST **之前**登记「可能已写」：请求在途/网络中断/页面被杀
+      // 都按可能已写处理（跨卸载/刷新保持）；只有明确零写回执才清除。
+      markDeliveryHoldBeforeSend(sessionId, anchor);
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -402,10 +406,15 @@ function BatchQuestionCard({
       if (!isPairingEpochCurrent(epoch)) return;
       // 【第十二轮 C2】按 session+问卷实例持久化投递事实：possibly_delivered 落 hold
       // （跨卸载/刷新保持）；确定未写则清除。
-      if (response.deliveryStatus === "possibly_delivered") {
-        markDeliveryHold(session.id, anchor, "possibly_delivered");
-      } else if (response.deliveryStatus === "definitely_unsent") {
-        markDeliveryHold(session.id, anchor, "definitely_unsent");
+      // 【第十三轮 C2】只有「确定未写」或「已核验提交成功」才结算清除；
+      // possibly_delivered / 未标注（含网络异常前中断）保持 POST 前的 hold。
+      if (
+        response.deliveryStatus === "definitely_unsent" ||
+        // rejected = 写前参数/身份拒绝（服务端在写动作前返回），确定未写 → 结算。
+        response.status === "rejected" ||
+        response.status === "submitted"
+      ) {
+        clearDeliveryHoldDefinitelyUnsent(sessionId, anchor);
       }
       setResult(response);
       if (response.status === "submitted") {
@@ -667,6 +676,8 @@ export default function QuestionCard({
   const [ready, setReady] = useState(false);
   // 应答进行中（防连点）
   const [busy, setBusy] = useState(false);
+  // 【第十三轮 C2】是否有**在途 POST**（用于判定「前次发送已结算」才允许解锁 hold）。
+  const pendingSendRef = useRef(false);
   // **进行中态**（丁T5 §2.3）：请求在途期间显示「进行中（走到哪一段）」——
   // 阶段机动作（submit/freeText）是**一条同步请求内走完整条闭环**的，故前端拿不到
   // 中间段；这里显示的是「已发起的动作」，段名文案按动作类型取首段（`stage` 字段
@@ -741,11 +752,16 @@ export default function QuestionCard({
     // 【第十二轮 C2】新鲜屏读证据出现 → 解除该会话+问卷实例的「可能已写」hold。
     // 仅此路径可解除（用户勾选/重开页面/本地 result 均不可）。
     if (anchorRefForHold.current) {
-      clearDeliveryHoldWithFreshScreen(
-        session.id,
-        anchorRefForHold.current,
-        v.screen as { heading?: string; checked?: unknown; freeText?: unknown }
-      );
+      // 【第十三轮 C2】仅当新鲜屏读**绑定同一问卷实例**、且**无在途 POST**（前次发送
+      // 已结算）时才解锁；任意 heading/checked 不解锁。
+      releaseDeliveryHoldWithSettledScreen({
+        sessionId: session.id,
+        anchor: anchorRefForHold.current,
+        screen: v.screen as { heading?: string; checked?: unknown; freeText?: unknown },
+        screenAnchor: v.questionnaireAnchor ?? null,
+        fresh: true,
+        previousSendSettled: !pendingSendRef.current,
+      });
     }
     // codex 题号对位（2026-10-09 设计 §3.1）：questionIdx 直读对位——不依赖
     // 题干文本匹配（codex 题干区可能带状态栏杂讯）。unanswered 驱动进度提示。
