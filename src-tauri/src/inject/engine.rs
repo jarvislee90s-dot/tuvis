@@ -788,6 +788,24 @@ pub enum InjectWriteFact {
     MayHaveWritten,
 }
 
+/// 【Critical 5 / T7】「读屏 → 逐项重验 → 发键」的平台无关内核。
+///
+/// Windows 的 [`crate::inject::windows_console::read_verify_send_key_spec_deadline`]
+/// 把三个回调都装在**同一次 `CONSOLE_OP` 锁 + 同一 attach**里；此处把它们拆成
+/// 可注入缝，使「验不过 → 零发键」在 macOS 门禁里也能单测（不靠实机 Windows）。
+/// 契约：`verify` 返回 Err 时 `send` 闭包**从未被调用**（零键）。
+#[cfg(any(windows, test))]
+pub(crate) fn read_verify_send_core<R, V, S>(read: R, verify: V, send: S) -> Result<(), String>
+where
+    R: FnOnce() -> Result<Vec<String>, String>,
+    V: FnOnce(&[String]) -> Result<(), String>,
+    S: FnOnce() -> Result<(), String>,
+{
+    let screen = read()?;
+    verify(&screen)?;
+    send()
+}
+
 /// 注入失败及执行层的写入事实。
 #[derive(Debug)]
 pub struct InjectFailure {
@@ -967,6 +985,36 @@ pub trait Injector: Send + Sync {
         }
         self.locate_and_send_key_spec(pid, key, spec)
     }
+    /// 【Critical 5 / T7】Windows 批量 space/数字键的「同锁读→验→发」原语。
+    /// 默认实现保持保守拒绝（非 Windows / 测试假体不实现），调用方在拒绝时
+    /// 必须零发键停住并回报原因——不得回退到「缓存屏判据 + 独立发键」旧路径。
+    fn locate_and_send_key_verified_read(
+        &self,
+        _pid: u32,
+        _key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _verify: &dyn Fn(&[String]) -> Result<(), String>,
+        _pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_WINDOWS_ONLY_VERIFIED_KEY".into())
+    }
+
+    /// 【第六轮 I2】Windows 批量正文草稿的「同锁读→验→写」原语：读当前可见窗
+    /// 验证活动编辑器与空草稿后，**在同一 attach+锁**内写入正文。默认保守拒绝；
+    /// 调用方不得回退到「缓存屏判据 + 独立文本注入」旧路径。
+    fn locate_and_inject_text_draft_verified_read(
+        &self,
+        _pid: u32,
+        _text: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _verify: &dyn Fn(&[String]) -> Result<(), String>,
+        _pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_WINDOWS_ONLY_VERIFIED_TEXT".into())
+    }
+
     #[cfg(target_os = "macos")]
     fn locate_and_send_key_bound_deadline(
         &self,
@@ -980,8 +1028,10 @@ pub trait Injector: Send + Sync {
         self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
     }
 
-    /// round 13：带底层写前检查的绑定发键（macOS GUI 锁 + 焦点就绪 + 目标核验
-    /// 之后、最终发键之前执行检查）。默认实现丢弃检查。
+    /// 【第十四轮 C1 / 第十五轮 C3】**带写前检查的绑定目标发键**（macOS）：
+    /// `pre_write` 必须在**目标核验 + GUI 锁 + 焦点就绪之后、实际发键脚本之前**
+    /// 执行；命中即零写（未发任何键）。默认实现给测试假体用：**先检查再委托**
+    /// （等价保守，绝不静默丢弃检查）；`RealInjector` 覆写为真实顺序。
     #[cfg(target_os = "macos")]
     fn locate_and_send_key_bound_deadline_checked(
         &self,
@@ -992,8 +1042,24 @@ pub trait Injector: Send + Sync {
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        let _ = pre_write;
+        pre_write()?;
         self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
+    }
+
+    /// 【第十五轮 C3】绑定发键真实实现缝（可选写前检查）：`RealInjector` 覆写。
+    /// 默认实现保守拒绝（测试假体不得静默绕过检查）。
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    fn bound_send_with_pre_write(
+        &self,
+        _pid: u32,
+        _key: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        _pre_write: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<(), String> {
+        Err("INJECT_TARGET_DRIFT: 绑定发键实现缺失".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -1219,8 +1285,9 @@ impl Injector for RealInjector {
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
     ) -> Result<(), String> {
-        macos_bound_send_key_inner(pid, key, spec, deadline, target, &|| Ok(()))
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, None)
     }
+
     fn locate_and_send_key_bound_deadline_checked(
         &self,
         pid: u32,
@@ -1230,7 +1297,25 @@ impl Injector for RealInjector {
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        macos_bound_send_key_inner(pid, key, spec, deadline, target, pre_write)
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, Some(pre_write))
+    }
+
+    /// 【第十五轮 C3】绑定发键真实实现：macOS GUI 先锁 + 焦点就绪 + 原目标复核，
+    /// 之后才执行可选的写前检查（会话/实例 + Clear proof → spool 复查 + 截止），
+    /// 最后发出**不等待/不换焦**的 final 按键脚本。既有 `Ok(())` 去重逻辑保留。
+    fn bound_send_with_pre_write(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<(), String> {
+        macos_bound_send_key_inner(pid, key, spec, deadline, target, &|| match pre_write {
+            Some(pw) => pw(),
+            None => Ok(()),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1525,6 +1610,36 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_backspaces_spec(pid, count, spec)
+    }
+
+    /// 【Critical 5 / T7】同一 `CONSOLE_OP` 锁 + 同一 attach 内
+    /// 「读屏 → 逐项重验 → 发键」；验证不过 → 零键 + 明确漂移原因。
+    fn locate_and_send_key_verified_read(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::read_verify_send_key_spec_deadline(
+            pid, key, spec, deadline, verify, pre_write,
+        )
+    }
+
+    fn locate_and_inject_text_draft_verified_read(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::verify_and_inject_text_draft_spec_deadline(
+            pid, text, spec, deadline, verify, pre_write,
+        )
     }
 }
 

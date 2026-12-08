@@ -2183,6 +2183,12 @@
     "focusToolWindowMissing": "未找到该工具的可聚焦窗口",
     "injectDeliveryFail": "键投递失败——详见日志（步骤名在原始错误串）",
     "injectScreenAbort": "屏读形态异常，已中止未发键——请人工核对终端",
+    "injectZeroWrite": "确定未写入任何键——请重新读屏核对后重试（不补发）",
+    "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
+    "injectPossiblyDelivered": "目标终端可能已写入部分按键但结果未确认——请先到终端核对，不要直接重发",
+    "injectDeadlineExpired": "实际写入前截止已到，零写入未发任何键——请重试",
+    "migrateQuestionClearWatermarkFail": "升级问答清除水位表失败，请重启应用后重试",
+    "migrateQuestionGenerationFail": "升级问答代际列失败，请重启应用后重试",
     "qIndexOutOfRange": "选项序号越界",
     "qSubmitMultiOnly": "submit 仅用于多选题",
     "qStageMachineRequired": "该动作必须经阶段机（内部编排守卫）",
@@ -2702,7 +2708,11 @@
       "batchFreeTextPlatform": "当前平台不支持无回车草稿注入，请在终端完成自由作答",
       "batchTextPresentUnexpected": "终端已有自由作答/Other 内容，与草稿不一致，请到终端核对",
       "batchGenerationUnproven": "当前问卷尚无新代际证据，请在终端作答或稍后重试",
-      "batchClearGateUnavailable": "问卷状态暂不可核验，未发送任何按键，请在终端核对"
+      "batchClearGateUnavailable": "问卷状态暂不可核验，未发送任何按键，请在终端核对",
+      "batchPossiblyDelivered": "⚠ 可能已写入终端（未确认送达）：不要直接重发原草稿。",
+      "batchDefinitelyUnsent": "确定未写入终端，可安全重试。",
+      "batchReConfirmTerminal": "可能已写入终端（未确认送达）：请到终端人工核对并直接在终端完成/清理本卷；本卡片内禁止重放原草稿。注意：仅刷新/重开卡片不会自动解锁此项。",
+      "batchHoldRegisterFailed": "无法安全登记防重放状态（本地存储不可用），已阻止发送；请刷新页面后重试。"
     },
     "pair": {
       "title": "兔维斯 远程接入",

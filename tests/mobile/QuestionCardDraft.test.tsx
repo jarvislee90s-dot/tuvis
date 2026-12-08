@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import QuestionCard from "@/mobile/QuestionCard";
+import { __resetDeliveryHoldMemoryForTests } from "@/mobile/questionDeliveryHold";
 import type { QuestionInfoView } from "@/mobile/api";
 import i18n from "@/i18n";
 
@@ -90,6 +91,10 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  // 【第十三轮 C2】投递 hold 持久化按 session+anchor：测试间必须隔离，
+  // 否则前一用例遗留的 hold 会拦截后续提交。
+  window.localStorage.clear();
+  __resetDeliveryHoldMemoryForTests();
   answerBodies = [];
   answerExtra = {};
   vi.stubGlobal(
@@ -754,6 +759,9 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
       totalCount: 2,
       stoppedAtIndex: null,
       reasonCode: "question_mismatch",
+      // 【第十七轮 C1】服务端写前拒绝一律带结构化投递事实 definite；前端清除
+      // hold 只认 deliveryStatus（不再靠 reason 白名单）。
+      deliveryStatus: status === "rejected" ? "definitely_unsent" : null,
       screen: null,
     });
     render(<QuestionCard session={{ id: status, agentType: "claude" }} />);

@@ -14554,6 +14554,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(2),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             temp.path(),
             "mark",
@@ -14590,6 +14591,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() - std::time::Duration::from_millis(1),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14633,6 +14635,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(1),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14715,6 +14718,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14764,6 +14768,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14810,6 +14815,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(3),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14868,6 +14874,7 @@ mod tests {
                 &instance,
                 std::time::Instant::now() + std::time::Duration::from_secs(4),
                 &std::sync::atomic::AtomicUsize::new(0),
+                std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
             ),
             tempfile::tempdir().unwrap().path(),
             "mark",
@@ -14922,6 +14929,7 @@ mod tests {
                     &instance,
                     std::time::Instant::now() + std::time::Duration::from_secs(3),
                     &std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default()),
                 ),
                 tempfile::tempdir().unwrap().path(),
                 "mark",
@@ -14930,13 +14938,24 @@ mod tests {
                 result.status,
                 crate::inject::question::BatchSubmitStatus::Stopped
             );
-            assert_eq!(result.reason_code.as_deref(), Some("toggle_unverified"));
+            // T7 步进细化：切勾期间可归因到具体漂移（other 位漂移/身份漂移）时
+            // 回具体原因码（前端同样提示人工核对），旧契约 toggle_unverified 仍
+            // 作为通用未核验原因保留。二者都是「停住 + 零重放」。
+            assert!(
+                matches!(
+                    result.reason_code.as_deref(),
+                    Some("toggle_unverified") | Some("toggle_other_bits_drift")
+                ),
+                "切勾失败必须停住并给出可核对原因: {:?}",
+                result.reason_code
+            );
             assert_eq!(
                 fake.recorded_keys()
                     .iter()
                     .map(|(_, key)| key.clone())
                     .collect::<Vec<_>>(),
-                vec!["1"]
+                vec!["1"],
+                "失败后绝不重放切勾键"
             );
         }
     }

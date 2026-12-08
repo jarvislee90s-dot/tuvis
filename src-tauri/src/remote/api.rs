@@ -7061,6 +7061,13 @@ pub(super) async fn session_question_submit_batch_in(
     let total = req.answers.len();
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let worker_progress = progress.clone();
+    // 【第十二轮 C2】**每请求**投递账本：随请求创建，共享给执行器与超时分支；
+    // 跨会话不污染。超时分支用其 fact 判定是否有未决/已发生写。
+    let write_ledger = std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default());
+    // 【第十四轮 C1】请求一开始即视为**可能写入**（在途未决）：即便阻塞线程尚未
+    // 跑到首次 mark_inflight，HTTP 超时分支也必须判 possibly_delivered。
+    write_ledger.mark_inflight();
+    let ledger_for_task = write_ledger.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
         #[cfg(target_os = "macos")]
@@ -7071,6 +7078,8 @@ pub(super) async fn session_question_submit_batch_in(
             total_count: req.answers.len(),
             stopped_at_index: None,
             reason_code: Some(reason.to_string()),
+            // 【第十轮 I2】拒绝在写动作之前 → 确定未写。
+            delivery_status: Some(crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent),
             screen: None,
         };
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
@@ -7129,7 +7138,7 @@ pub(super) async fn session_question_submit_batch_in(
             &req,
             &anchor,
             &hit.questions,
-            (&instance, deadline, &worker_progress),
+            (&instance, deadline, &worker_progress, ledger_for_task),
             &events_dir,
             hit.source,
         );
@@ -7163,12 +7172,20 @@ pub(super) async fn session_question_submit_batch_in(
             let completed = progress
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(total);
+            // 【第十二轮 C2】超时期间若有**未决发键/已发生真实写**（账本非 DefinitelyUnsent）
+            // → possibly_delivered（禁止直接重放；前端须实际新鲜屏读核验后才能恢复）。
+            let wrote = write_ledger.has_unresolved_or_written();
+            let (reason, delivery) = if wrote {
+                ("possibly_delivered", "possibly_delivered")
+            } else {
+                ("deadline_exceeded", "definitely_unsent")
+            };
             json_no_store(
                 StatusCode::OK,
                 serde_json::json!({
                     "status":"stopped", "completedCount": completed, "totalCount": total,
                     "stoppedAtIndex": Some(completed.min(total - 1)),
-                    "reasonCode":"deadline_exceeded", "screen": null
+                    "reasonCode": reason, "deliveryStatus": delivery, "screen": null
                 }),
             )
         }
@@ -11171,6 +11188,16 @@ fn key_definitely_unsent(error: &str) -> bool {
         || error == "Tab not found"
 }
 
+/// **T9 P1-1**：`*_release` 路径失败错误是否自带「可能已写入」的结构化事实。
+///
+/// Windows 写后采样/排空失败、drain 超时等会让底层返回
+/// `INJECT_POSSIBLY_DELIVERED:...` / `INJECT_PARTIAL_WRITE:...`。这类错误
+/// **不得**因为没有 `Ok(release)` 的 `any_write` 更新而被报成
+/// `definitely_unsent`（前端会解除防重门禁）；也不得据此冒记已完成阶段。
+fn release_error_may_have_written(error: &str) -> bool {
+    error.contains("INJECT_POSSIBLY_DELIVERED") || error.contains("INJECT_PARTIAL_WRITE")
+}
+
 fn signed_screen_identity(
     table: &crate::inject::capability::Table,
     key: &str,
@@ -13337,7 +13364,10 @@ pub async fn session_mode_switch(
             let possibly = wrote
                 || any_write
                 || release_fault.is_some()
-                || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN");
+                || e.starts_with("INJECT_FOCUS_DRIFT_UNCERTAIN")
+                // **T9 P1-1**：错误本身携带结构化写事实（写后失败/部分写）时，
+                // 即使调用点未更新 any_write，也必须报 possibly_delivered。
+                || release_error_may_have_written(&e);
             let delivery_fact = if possibly {
                 "possibly_delivered"
             } else {
@@ -16581,6 +16611,32 @@ pub async fn create_projects(
 
 #[cfg(test)]
 mod tests {
+    /// **T9 P1-1 回归**：`*_release` 路径的错误文本自带「可能已写」事实时，
+    /// 错误回执必须报 possibly_delivered，绝不因调用点未更新 any_write 而降级
+    /// definitely_unsent（前端会据此解除防重门禁）。
+    #[test]
+    fn release_error_write_fact_is_not_downgraded_to_definitely_unsent() {
+        for error in [
+            "INJECT_POSSIBLY_DELIVERED:WriteConsoleInput 失败（0x00000001）",
+            "INJECT_PARTIAL_WRITE:写入事实未知，可能已发出部分按键",
+        ] {
+            assert!(
+                super::release_error_may_have_written(error),
+                "写后失败必须携带可能已写事实：{error}"
+            );
+        }
+        for error in [
+            "INJECT_ZERO_WRITE:clear_pending",
+            "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入",
+            "INJECT_TARGET_DRIFT: 终端目标已变化",
+        ] {
+            assert!(
+                !super::release_error_may_have_written(error),
+                "确定零写/未开始不得被升级：{error}"
+            );
+        }
+    }
+
     /// 【Critical 3 · D20】`draft_then_gated_submit` 的屏面闸门：
     /// ① 屏面始终未到草稿/补全判据 → 零提交键、如实 Err；
     /// ② **composer 行**（footer 之上最近光标标记行）出现草稿 → 恰好一次 Tab

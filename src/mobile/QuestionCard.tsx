@@ -78,6 +78,11 @@ import {
   type QuestionInfoView,
   type QuestionView,
 } from "./api";
+import {
+  clearDeliveryHoldDefinitelyUnsent,
+  isDeliveryHeld,
+  markDeliveryHoldBeforeSend,
+} from "./questionDeliveryHold";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
 /** 阶段名 → 用户可读文案的 i18n 键（**进行中态与中止回执共用**，两处不会漂移）。
@@ -332,6 +337,22 @@ function BatchQuestionCard({
   const [unavailable, setUnavailable] = useState(false);
   const questions = info.questions;
   const readonly = info.screenProbeAvailable === false || unavailable;
+  // 可能已写：需要**重新确认终端**（专用标记），不能用通用「我已在终端核对」直接重放。
+  // 【第十轮 I2 / T10】优先用**结构化投递阶段**（与停止原因解耦）；旧服务端缺少
+  // deliveryStatus 时回退到 reasonCode 映射（兼容）。
+  const deliveryStatus =
+    result?.deliveryStatus ??
+    (result?.reasonCode === "possibly_delivered"
+      ? "possibly_delivered"
+      : result?.reasonCode === "definitely_unsent"
+        ? "definitely_unsent"
+        : null);
+  // 【第十二轮 C2】持久化防重放：按 session+问卷实例（anchor）记录，跨卸载/刷新存在；
+  // 只有新鲜屏读证据（下方 applyScreenSync 路径）能解除，不能靠本地 result/重开清掉。
+  const holdAnchor = info.questionnaireAnchor ?? info.questionId ?? "";
+  const persistedHold = isDeliveryHeld(sessionId, holdAnchor);
+  const possiblyDelivered = deliveryStatus === "possibly_delivered" || persistedHold;
+  const definitelyUnsent = deliveryStatus === "definitely_unsent";
   const needsConfirmation = result?.status === "stopped" || error !== null;
   const filled = questions.filter(
     (q, i) =>
@@ -350,7 +371,10 @@ function BatchQuestionCard({
       stale ||
       submitted ||
       !complete ||
-      (needsConfirmation && !confirmed)
+      (needsConfirmation && !confirmed) ||
+      // 【第十一轮 C2】可能已写：**不允许在同一卡片内重放原草稿**——
+      // 必须先到终端/刷新重新读屏核验（刷新会重建卡片状态），此处保守禁止。
+      possiblyDelivered
     )
       return;
     busyRef.current = true;
@@ -362,6 +386,15 @@ function BatchQuestionCard({
       const anchor = info.questionnaireAnchor;
       if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
         return;
+      // 【第十五轮 C1】POST **之前**持久登记「可能已写」：
+      // - 参数缺失（registered=false）→ 不发 POST；
+      // - **持久化失败（durable=false）→ 同样不发 POST**：纯内存锁跨刷新即丢，
+      //   无法在重开后继续防止重放，属「存储未知」→ fail-closed。
+      const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
+      if (!hold.registered || !hold.durable) {
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -376,6 +409,19 @@ function BatchQuestionCard({
         })),
       });
       if (!isPairingEpochCurrent(epoch)) return;
+      // 【第十二轮 C2】按 session+问卷实例持久化投递事实：possibly_delivered 落 hold
+      // （跨卸载/刷新保持）；确定未写则清除。
+      // 【第十三轮 C2】只有「确定未写」或「已核验提交成功」才结算清除；
+      // possibly_delivered / 未标注（含网络异常前中断）保持 POST 前的 hold。
+      // 【第十七轮 C1】**deliveryStatus 是唯一权威**：只有服务端明确给出
+      // definite 零写（`definitely_unsent`）或已核验提交成功（`submitted`）才清除
+      // hold。**不得**用 reason 白名单猜测（如 `clear_pending`——它可能发生在
+      // 前一题已写之后；此时清除会让「第一题已写 → 第二题 Clear → 重挂」重放）。
+      // `possibly_delivered` 永不被任何 reason 覆盖。
+      const authoritativeUnsent = response.deliveryStatus === "definitely_unsent";
+      if (authoritativeUnsent || response.status === "submitted") {
+        clearDeliveryHoldDefinitelyUnsent(sessionId, anchor);
+      }
       setResult(response);
       if (response.status === "submitted") {
         setSelected({});
@@ -400,6 +446,9 @@ function BatchQuestionCard({
     clear_gate_unavailable: i18n.t("mobile.question.batchClearGateUnavailable"),
     verify_timeout: i18n.t("mobile.question.batchVerifyTimeout"),
     toggle_unverified: i18n.t("mobile.question.batchToggleUnverified"),
+    // T7 步进引入的更精确切勾漂移原因码（other 位漂移/身份漂移）：同样按
+    // 「未翻转或未核验」提示人工核对，绝不静默；不重放由 deliveryStatus 防重门承担。
+    toggle_other_bits_drift: i18n.t("mobile.question.batchToggleUnverified"),
     kimi_manual_confirm_required: i18n.t("mobile.question.batchManualConfirm"),
     terminal_input_required: i18n.t("mobile.question.terminalInputRequired"),
     opencode_free_text_unverified: i18n.t("mobile.question.batchOpenCodeFreeText"),
@@ -410,6 +459,9 @@ function BatchQuestionCard({
     question_mismatch: i18n.t("mobile.question.batchQuestionMismatch"),
     selection_unverified: i18n.t("mobile.question.batchSelectionUnverified"),
     screen_unavailable: i18n.t("mobile.question.batchScreenUnknown"),
+    // 【第十轮 I2】投递阶段结构化区分：可能已写 / 确定未写
+    possibly_delivered: i18n.t("mobile.question.batchPossiblyDelivered"),
+    definitely_unsent: i18n.t("mobile.question.batchDefinitelyUnsent"),
   };
   return (
     <InteractiveCard
@@ -579,6 +631,17 @@ function BatchQuestionCard({
           )}
         </div>
       )}
+      {confirmPage && !submitted && possiblyDelivered && (
+        <QuestionStatus tone="warning" testId="question-possibly-delivered">
+          {i18n.t("mobile.question.batchPossiblyDelivered")}{" "}
+          {i18n.t("mobile.question.batchReConfirmTerminal")}
+        </QuestionStatus>
+      )}
+      {confirmPage && !submitted && definitelyUnsent && (
+        <QuestionStatus tone="warning" testId="question-definitely-unsent">
+          {i18n.t("mobile.question.batchDefinitelyUnsent")}
+        </QuestionStatus>
+      )}
       {confirmPage && !submitted && (
         <div className="mt-2">
           {needsConfirmation && (
@@ -595,7 +658,14 @@ function BatchQuestionCard({
           <button
             type="button"
             data-testid="question-confirm-submit"
-            disabled={busy || readonly || stale || !complete || (needsConfirmation && !confirmed)}
+            disabled={
+              busy ||
+              readonly ||
+              stale ||
+              !complete ||
+              (needsConfirmation && !confirmed) ||
+              possiblyDelivered
+            }
             onClick={submit}
             className="mt-1 w-full rounded-full bg-[var(--btnp)] px-3 py-2 text-xs text-[var(--btnpt)] disabled:opacity-40"
           >
@@ -683,6 +753,11 @@ export default function QuestionCard({
   const [confirmSummary, setConfirmSummary] = useState<Record<string, string>>({});
   const applyScreenSync = useCallback((v: QuestionInfoView) => {
     if (!v.available || !v.screen) return;
+    // 【第十二轮 C2】新鲜屏读证据出现 → 解除该会话+问卷实例的「可能已写」hold。
+    // 仅此路径可解除（用户勾选/重开页面/本地 result 均不可）。
+    // 【第十四轮 C2】**不在客户端自动解锁**：fresh/previousSendSettled 都是客户端
+    // 自证，不是宿主「同实例 + 上次提交已结算」证据（当前协议未提供该凭据）。
+    // hold 只能由宿主明确零写回执/已核验提交成功结算（下方 submit 结果分支）。
     // codex 题号对位（2026-10-09 设计 §3.1）：questionIdx 直读对位——不依赖
     // 题干文本匹配（codex 题干区可能带状态栏杂讯）。unanswered 驱动进度提示。
     // 不调 writeSnapshotState：codex 快照形状不同（无 checked/freeText）——

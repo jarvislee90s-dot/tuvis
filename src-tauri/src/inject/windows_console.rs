@@ -73,6 +73,11 @@ const DRAIN_POLL_GAP: Duration = Duration::from_millis(15);
 /// 提交未完成，盲目重试会重复正文——对齐 macOS tmux「文本已入 pane」先例。
 const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复——建议先人工确认终端";
 
+/// T7 批量读验发路径的两条「写前截止」报文：完整码句放常量（错误码门禁识别为
+/// 已迁移码字面量），与 `ERR_ZERO_WRITE` 前缀在运行时拼接，避免双码前缀字面量。
+const DEADLINE_BEFORE_WRITE_ZERO: &str = "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入";
+const DEADLINE_AFTER_PREWRITE_ZERO: &str = "INJECT_DEADLINE_EXPIRED: 写前检查后截止已到——零写入";
+
 /// round 15/17：投递事实前缀与分类统一由 [`crate::inject::delivery_facts`] 提供
 /// （跨平台纯函数，含反例单测）。
 pub(crate) use crate::inject::delivery_facts::{
@@ -756,6 +761,64 @@ fn paced_write_tracked(
     Ok(PacedOutcome { written: sent })
 }
 
+/// **控制台临界区骨架**（T7 抽重：`inject_via` / `read_via` / [`read_verify_send_via`]
+/// 共用）：锁外前置检查 → resolve_target → attach → [`AttachGuard`] → 打开句柄 →
+/// 闭包 → CloseHandle → guard Drop 复位。三个入口只提供「打开哪个句柄 + 闭包」，
+/// 杜绝锁/附加/guard 样板被逐字复制（自然漂移风险）。
+/// **锁纪律**：`with_lock=true` 时本函数取锁（公共入口）；`false` 时调用方已持锁，
+/// 严禁嵌套取锁（std Mutex 不可重入）。
+/// T6/T7 合流后版本：保留 T6 的显式 release 语义（写入结果与复位故障分离），
+/// 截止贯穿目标解析/附加/闭包；`with_lock=false` 时调用方已持锁（严禁嵌套取锁）。
+fn with_console<T>(
+    pid: u32,
+    with_lock: bool,
+    deadline: Option<Instant>,
+    open: unsafe fn() -> Result<HANDLE, String>,
+    op: impl FnOnce(HANDLE) -> Result<T, String>,
+) -> Result<(T, Option<u32>), String> {
+    let _lock = if with_lock {
+        Some(console_lock_deadline(deadline)?)
+    } else {
+        None
+    };
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
+    let target = resolve_target_until(pid, deadline)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("INJECT_DEADLINE_EXPIRED".into());
+    }
+    match attach_until_with(&REAL_CONSOLE_IO, target, deadline) {
+        AttachOutcome::Attached => {}
+        AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
+        AttachOutcome::Failed(code) => return Err(attach_failure_message(target, code)),
+        AttachOutcome::FreeFailed(code) => {
+            return Err(format!(
+                "INJECT_FREE_CONSOLE_FAILED: 起始控制台释放连续失败（0x{code:08X}），附加态不确定"
+            ));
+        }
+    }
+    let mut guard = AttachGuard::new(&REAL_CONSOLE_IO);
+    // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）。
+    // 打开失败走 guard Drop 兜底复位。
+    let handle = unsafe { open() }?;
+    let result = op(handle);
+    // SAFETY: FFI 调用；handle 为本函数刚打开的内核句柄
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    // 正常返回路径显式复位；复位失败**单独**返回给调用方，写入结果原样保留。
+    let release_failure = match guard.release() {
+        Ok(()) => None,
+        Err(code) => {
+            log::error!("注入后控制台复位失败（0x{code:08X}）→ 写入事实保留，复位故障单独上报");
+            Some(code)
+        }
+    };
+    result.map(|value| (value, release_failure))
+    // _lock（若有）在此释放
+}
+
 /// 对 pid 完整注入一条写入闭包（M9R 重写，取代旧 records 直传版）。
 /// **锁纪律：调用方须已持 [`CONSOLE_OP`] 锁**（本函数为无锁内部版，doc 即契约：
 /// 公共入口各取一次锁、全程单临界区；本函数与 [`resolve_target_until`] 都不再取锁，
@@ -932,6 +995,177 @@ impl Drop for ScopedReadbackDeadline {
     fn drop(&mut self) {
         READBACK_DEADLINE.with(|slot| slot.replace(self.0));
     }
+}
+
+/// 【Critical 5 / T7】**同一次 `CONSOLE_OP` 锁 + 同一 attach 内的读→验→发**。
+///
+/// 旧路径 `read_screen_window`（自取锁、读后释放）→ 调用方校验 →
+/// `inject_key_spec_deadline`（再取锁、再 attach）之间用户可手动移焦/切勾，
+/// space 落到错误行。这里把读屏、逐项重验、写键全部放在同一临界区：
+/// 1. `CONOUT$` 读当前可见窗口；
+/// 2. `verify(&screen)` —— 前置条件逐项重验，Err 立即返回（**零键**）；
+/// 3. 仅验过后打开 `CONIN$` 写键事件。
+///
+/// 句柄/守卫由 [`with_console`] 统一收尾（同一 attach + 同一锁全程持有，
+/// CONOUT$/CONIN$ 两个句柄生命周期在闭包内显式收口）。`verify` 的 Err 文案即
+/// 漂移原因，调用方按 StageAbort::screen 语义回报，不补发空格。
+///
+/// 测试缝：`verify` 是一等参数，纯函数级注入「漂移屏」即可断言零写入——
+/// 无需真控制台（macOS 门禁也跑得到同一内核 [`read_verify_send_core`]）。
+/// 单锁单附加临界区内的读→验→发**操作体**（`conout` 句柄由 [`with_console`] 打开，
+/// 全部三个回调都在同一 attach + 锁作用域内执行；send 回调内自开自关 CONIN$）。
+/// 【复审 Important 4】门控键的纯写入结果（区分「确定未写」与「可能已写」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatedWriteOutcome {
+    /// 全部事件写入成功
+    Written,
+    /// 确定零写入（Ok(0) / 122）——可安全重试（但需重新读屏重验）
+    NotWritten,
+    /// 部分写入或底层失败——写事实未知，绝不再补发
+    MayHaveWritten,
+    /// 【复审第三轮 I1】实际 FFI 写入前绝对截止已过——确定零写，原因独立于普通零写
+    DeadlineExpired,
+}
+
+/// 把单次 `WriteConsoleInput` 的返回值归一为 [`GatedWriteOutcome`]（纯函数，单测可驱动）。
+pub(crate) fn classify_gated_write(
+    written: u32,
+    expected: usize,
+    err: Option<u32>,
+) -> GatedWriteOutcome {
+    if let Some(code) = err {
+        // 【复审第二轮 Important 1】windows-rs 的 `e.code().0` 是 HRESULT（0x8007007A），
+        // 必须用与 `is_insufficient_buffer` 同源的 HRESULT 判据，不能比较裸 122。
+        if code == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0).0 as u32 {
+            return GatedWriteOutcome::NotWritten;
+        }
+        return GatedWriteOutcome::MayHaveWritten;
+    }
+    match written as usize {
+        0 => GatedWriteOutcome::NotWritten,
+        n if n == expected => GatedWriteOutcome::Written,
+        _ => GatedWriteOutcome::MayHaveWritten,
+    }
+}
+
+/// 【复审 Important 4】可替换读写端的读→验→发编排（平台无关，Windows/测试共用）。
+/// `read`/`write` 由调用方提供；`write` 返回的写事实决定错误文案，绝不自动重试。
+pub(crate) fn read_verify_send_orchestration<R, W>(
+    read: R,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    write: W,
+) -> Result<GatedWriteOutcome, String>
+where
+    R: FnOnce() -> Result<Vec<String>, String>,
+    W: FnOnce() -> GatedWriteOutcome,
+{
+    let screen = read()?;
+    verify(&screen)?;
+    Ok(write())
+}
+
+/// 【复审第二轮 Important 1】实际写键前的绝对截止判定（纯函数，单测可驱动）。
+pub(crate) fn gated_write_before_deadline(
+    now: Instant,
+    deadline: Instant,
+    write: impl FnOnce() -> GatedWriteOutcome,
+) -> GatedWriteOutcome {
+    if now >= deadline {
+        GatedWriteOutcome::DeadlineExpired
+    } else {
+        write()
+    }
+}
+
+fn read_verify_send_op(
+    conout: HANDLE,
+    records: &[KeyRecordSpec],
+    deadline: std::time::Instant,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    // 【第十四轮 C1 / T9 合流】把 pre_write 串进「验证」阶段：最终屏 verify 通过后
+    // 立即在同一锁/附加内执行 spool Clear + 截止检查；失败即零写（不打开 CONIN$）。
+    let verify_then_pre_write = |screen: &[String]| -> Result<(), String> {
+        verify(screen)?;
+        pre_write()?;
+        Ok(())
+    };
+    let outcome = read_verify_send_orchestration(
+        || read_window_lines(conout),
+        &verify_then_pre_write,
+        || {
+            // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+            // 打开失败 = 确定未写入（无键可发），不基于旧屏重试。
+            let conin = match unsafe { open_conin() } {
+                Ok(h) => h,
+                Err(_) => return GatedWriteOutcome::NotWritten,
+            };
+            let flat: Vec<FlatKeyRecord> = records.iter().map(FlatKeyRecord::from).collect();
+            // 【第四轮 I1】句柄与键事件备齐后、**实际 FFI 写之前**检查绝对截止，
+            // 调用与单测同一个 `gated_write_before_deadline`（生产路径不可被旁路）。
+            let outcome = gated_write_before_deadline(Instant::now(), deadline, || {
+                let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) }
+                {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.code().0 as u32)),
+                };
+                classify_gated_write(written, flat.len(), err)
+            });
+            // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+            unsafe {
+                let _ = CloseHandle(conin);
+            }
+            outcome
+        },
+    )?;
+    match outcome {
+        GatedWriteOutcome::Written => Ok(()),
+        GatedWriteOutcome::NotWritten => Err(
+            "INJECT_ZERO_WRITE: 本轮确定未写入任何键，请重新读屏核对后重试（不基于旧屏补发）"
+                .into(),
+        ),
+        GatedWriteOutcome::MayHaveWritten => Err(
+            "INJECT_PARTIAL_WRITE: 写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）"
+                .into(),
+        ),
+        GatedWriteOutcome::DeadlineExpired => {
+            Err("INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何键".into())
+        }
+    }
+}
+
+/// 【Critical 5 / T7】批量 space/数字键的公共入口：先做键域/黑名单/预算检查，
+/// 再走单锁单附加的读→验→发。验不过 → 零键 + 原因。
+pub(crate) fn read_verify_send_key_spec_deadline(
+    pid: u32,
+    key: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<std::time::Instant>,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(reason) = super::engine::forbidden_key_reason(key) {
+        return Err(reason);
+    }
+    let Some(records) = key_records_for(key, spec) else {
+        return Err(format!(
+            "INJECT_BAD_KEY: 不支持的按键：{key}（域：enter/esc/tab/backspace/space/shift+tab/单字符字母数字/方向键）"
+        ));
+    };
+    let _lock = console_lock_deadline(outer_deadline)?;
+    let local_deadline = Instant::now() + Duration::from_millis(families::BASE_BUDGET_MS);
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    // with_console(with_lock=false) 复用调用方已持的锁，避免 std Mutex 嵌套死锁；
+    // 附加态一次、锁一次，读/验/发全在同一作用域（T7 Critical 5）。
+    let (_, release) = with_console(pid, false, Some(deadline), open_conout, |conout| {
+        read_verify_send_op(conout, &records, deadline, verify, pre_write)
+    })?;
+    if let Some(code) = release {
+        // op 失败已由 with_console 的 Err 透传；复位失败独立记录（批量回执无 release 通道）。
+        log::error!("批量发键后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
+    }
+    Ok(())
 }
 
 /// 文本注入（「打字 + 回车」铁则，M9R spec 感知版）：正文按 [`text_records`]
@@ -2152,6 +2386,155 @@ mod tests {
         );
     }
 
+    /// 【复审 Important 4 / Critical 2】Windows 编排的可替换读写端单测：
+    /// 漂移屏 + verify 拒绝 → write 闭包一次都不调用（零键）。
+    /// 与真实原语共用 `read_verify_send_orchestration`（非内核旁路）。
+    #[test]
+    fn read_verify_send_orchestration_drifted_screen_writes_nothing() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let drifted = vec!["? Which?".into(), "❯ 1. [x] Alpha".into()];
+        let result = read_verify_send_orchestration(
+            || Ok(drifted.clone()),
+            &|screen| {
+                assert_eq!(screen, &drifted);
+                Err("focus_drift".into())
+            },
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::Written
+            },
+        );
+        assert_eq!(result.unwrap_err(), "focus_drift");
+        assert_eq!(writes.get(), 0, "验不过 → 零写入");
+    }
+
+    /// 稳定屏：验过后 write 恰好执行一次（防过度拦截），且写事实=Written。
+    #[test]
+    fn read_verify_send_orchestration_stable_screen_writes_exactly_once() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let result = read_verify_send_orchestration(
+            || Ok(vec!["? Which?".into(), "❯ 1. [ ] Alpha".into()]),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::Written
+            },
+        );
+        assert_eq!(result.unwrap(), GatedWriteOutcome::Written);
+        assert_eq!(writes.get(), 1);
+    }
+
+    /// 【复审 Critical 2】首次零写 / 122（NotWritten）：编排不自动重试，
+    /// 写闭包只执行一次；调用方必须重新读屏重验后才可重试。
+    #[test]
+    fn read_verify_send_orchestration_zero_write_no_retry() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let result = read_verify_send_orchestration(
+            || Ok(vec!["? Which?".into(), "❯ 1. [ ] Alpha".into()]),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::NotWritten
+            },
+        );
+        assert_eq!(result.unwrap(), GatedWriteOutcome::NotWritten);
+        assert_eq!(writes.get(), 1, "零写不自动重试（仅一次尝试）");
+    }
+
+    /// 【复审第二轮 Important 1】真实 FFI 的 122 是 HRESULT 0x8007007A，
+    /// 必须归为 NotWritten（确定未写），不是裸 122 也不是 MayHaveWritten。
+    #[test]
+    fn classify_gated_write_real_hresult_122_is_not_written() {
+        let hresult = HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0).0 as u32;
+        assert_eq!(hresult, 0x8007_007A, "windows-rs 的真实 HRESULT 形态");
+        assert_eq!(
+            classify_gated_write(0, 2, Some(hresult)),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(ERROR_INSUFFICIENT_BUFFER.0)),
+            GatedWriteOutcome::MayHaveWritten,
+            "裸 122 不是 windows-rs FFI 形态——不得据此放行重试语义"
+        );
+    }
+
+    /// 【复审第二轮 Important 1 / 用户要求】实际写前绝对截止检查：
+    /// 暴露为纯函数判定，deadline 已过 → 零写入（write 闭包永不调用）。
+    #[test]
+    fn deadline_expired_before_write_never_writes() {
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let now = std::time::Instant::now();
+        let expired = now - std::time::Duration::from_secs(1);
+        let outcome = gated_write_before_deadline(now, expired, || {
+            writes.set(writes.get() + 1);
+            GatedWriteOutcome::Written
+        });
+        assert_eq!(outcome, GatedWriteOutcome::DeadlineExpired);
+        assert_eq!(writes.get(), 0, "超时零写");
+    }
+
+    /// NotWritten → 重读+重验后第二次写（稳定屏）：恰好两次写，第二次 Written。
+    #[test]
+    fn read_verify_send_orchestration_retry_after_reread() {
+        use std::cell::{Cell, RefCell};
+        let writes = Cell::new(0usize);
+        let reads: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+        let for_attempt = || {
+            let n = writes.get();
+            let s = vec!["? Which?".into(), format!("❯ 1. [ ] Alpha#{n}")];
+            reads.borrow_mut().push(n);
+            s
+        };
+        // 第 1 轮：读→验→zero write；调用方重读→验→写成功（模拟重新读屏重验）。
+        let r1 = read_verify_send_orchestration(
+            || Ok(for_attempt()),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::NotWritten
+            },
+        );
+        assert_eq!(r1.unwrap(), GatedWriteOutcome::NotWritten);
+        let r2 = read_verify_send_orchestration(
+            || Ok(for_attempt()),
+            &|_| Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                GatedWriteOutcome::Written
+            },
+        );
+        assert_eq!(r2.unwrap(), GatedWriteOutcome::Written);
+        assert_eq!(writes.get(), 2);
+        assert_eq!(reads.borrow().as_slice(), &[0, 1], "每轮都重新读屏");
+    }
+
+    /// 【复审 Important 4】写事实分类：全写/零写/部分写/122 各自独立，
+    /// MayHaveWritten 绝不退还为 NotWritten（不补发）。
+    #[test]
+    fn classify_gated_write_distinguishes_write_facts() {
+        assert_eq!(classify_gated_write(2, 2, None), GatedWriteOutcome::Written);
+        assert_eq!(
+            classify_gated_write(0, 2, None),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(1, 2, None),
+            GatedWriteOutcome::MayHaveWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(ERROR_INSUFFICIENT_BUFFER.0)),
+            GatedWriteOutcome::NotWritten
+        );
+        assert_eq!(
+            classify_gated_write(0, 2, Some(5)),
+            GatedWriteOutcome::MayHaveWritten
+        );
+    }
+
     /// 【Critical 3】Windows 切档命令的「一次提交 Enter」必须**只**来自
     /// `inject_text_spec` 的内嵌提交：正文 records + 恰一组 enter_records。
     /// 调用方若再补发一次 enter（sleep 后盲发），本记录层断言即锁不住——
@@ -2572,4 +2955,136 @@ mod tests {
 
         kill_probe(pid);
     }
+}
+
+/// 【第八轮 I3】正文草稿严格分块写入：保留分块/背压，但**首次零写即停止**
+/// （不基于旧屏重写同块）。已写入部分块时返回 `INJECT_PARTIAL_WRITE`（可能已写，
+/// 不得当作安全重试）；确定零写返回 `INJECT_ZERO_WRITE`（需重读重验再试）。
+fn paced_write_text_strict(
+    handle: HANDLE,
+    records: &[KeyRecordSpec],
+    backpressure: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let chunk_events = families::CHUNK_CHARS * 2;
+    let mut sent = 0usize;
+    let mut watch = OccWatch::new();
+    while sent < records.len() {
+        if Instant::now() >= deadline {
+            return Err(if sent > 0 {
+                "INJECT_PARTIAL_WRITE: 正文写入中途截止，可能已写部分字符——不补发，请人工核对"
+                    .into()
+            } else {
+                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into()
+            });
+        }
+        let end = (sent + chunk_events).min(records.len());
+        let chunk: Vec<FlatKeyRecord> =
+            records[sent..end].iter().map(FlatKeyRecord::from).collect();
+        match unsafe { write_chunk(handle, &chunk) } {
+            Ok(written) if written as usize >= chunk.len() => {
+                sent = end;
+                // 【第九轮 I1】写后 drain/watch 失败也必须**保留已写事实**：该块已
+                // 完整写入，错误只能是 PARTIAL_WRITE（可能已写），绝不能报成零写或原始错误。
+                if backpressure {
+                    if let Err(e) = drain_to(handle, deadline, &mut watch) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但背压排空失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
+                } else if sent < records.len() {
+                    sleep(Duration::from_millis(families::CHUNK_GAP_MS));
+                    if let Err(e) = watch.sample(handle) {
+                        return Err(format!(
+                            "INJECT_PARTIAL_WRITE: 正文该块已写入但判冻采样失败（{e}）——不补发，请人工核对"
+                        ));
+                    }
+                }
+            }
+            Ok(0) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、下一块零写——写入事实不完整，不补发，请人工核对"
+                        .into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入，请重新读屏核对后重试（不用旧屏补发）".into()
+                });
+            }
+            Ok(written) => {
+                // 部分写（< chunk）：推进游标继续下一块（保留「已写部分」事实）
+                sent += written as usize;
+            }
+            Err(e) if is_insufficient_buffer(&e) => {
+                return Err(if sent > 0 {
+                    "INJECT_PARTIAL_WRITE: 正文部分块已写、缓冲满——不盲重发，请人工核对".into()
+                } else {
+                    "INJECT_ZERO_WRITE: 正文确定零写入（缓冲暂满），请重新读屏核对后重试".into()
+                });
+            }
+            Err(e) => {
+                return Err(format!(
+                    "INJECT_PARTIAL_WRITE: WriteConsoleInput 失败（0x{:08X}），可能已写部分字符——不补发",
+                    e.code().0 as u32
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 【第六轮 I2】批量正文草稿的**单锁单附加**读→验→写入口：与
+/// [`read_verify_send_key_spec_deadline`] 同一纪律——一次取锁、一次 attach、
+/// 同一 `CONOUT$` 读当前可见窗 → `verify(&screen)` → 仅验过后开 `CONIN$` 写正文
+/// （不带提交回车）。**绝不使用缓存屏**：验证与写入在同一临界区的同一读屏上完成。
+pub(crate) fn verify_and_inject_text_draft_spec_deadline(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<std::time::Instant>,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = console_lock_deadline(outer_deadline)?;
+    let chars = text.chars().count();
+    let local_deadline =
+        Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    let bp = families::use_backpressure(spec, chars);
+    let body = text_records(text, &WinKeyLayout);
+    let (_, release) = with_console(pid, false, Some(deadline), open_conout, |conout| {
+        // 1) 同一临界区内重读当前可见窗并验证（零缓存屏）。
+        let screen = read_window_lines(conout)?;
+        verify(&screen)?;
+        // 【第十六轮 C2 / T9 合流】最终屏 verify → pre_write（会话 spool Clear +
+        // 有效截止）→ 首块写入，全部同一锁/附加内。
+        pre_write()?;
+        // pre_write 含文件 I/O：返回后按同一有效截止再查一次（T9 round 15）。
+        if Instant::now() >= deadline {
+            // 单码前缀：投递事实常量拼接，避免双码字面量（错误码门禁）。
+            return Err(format!("{ERR_ZERO_WRITE}{DEADLINE_AFTER_PREWRITE_ZERO}"));
+        }
+        // 2) 验过后才打开 CONIN$ 写正文；写前紧邻绝对截止检查。
+        // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+        let conin = match unsafe { open_conin() } {
+            Ok(handle) => handle,
+            Err(_) => {
+                return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
+            }
+        };
+        // 【第八轮 I3】保留分块 + 背压，但**首次零写（Ok(0)/122）后不再用旧屏
+        // 重写同块**；已写部分块 → 可能已写事实。
+        let outcome = if Instant::now() >= deadline {
+            Err(format!("{ERR_ZERO_WRITE}{DEADLINE_BEFORE_WRITE_ZERO}"))
+        } else {
+            paced_write_text_strict(conin, &body, bp, deadline)
+        };
+        // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+        unsafe {
+            let _ = CloseHandle(conin);
+        }
+        outcome
+    })?;
+    if let Some(code) = release {
+        log::error!("批量文本写入后控制台复位失败（0x{code:08X}）→ 写入事实保留，附加态不确定");
+    }
+    Ok(())
 }

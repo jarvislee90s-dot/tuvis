@@ -2910,12 +2910,17 @@ fn observe_clears(
     clears: &[QuestionClearInput],
     groups: &[crate::monitor::hooks::ClearSpoolGroup],
 ) {
+    // **T9 P1-2 修复**：**先**登记不可变待确认事件（只取进程内注册表 mutex），
+    // **再**取会话写锁置阻断。发键方在持有会话读锁期间调用末端 pre_write 只读
+    // `has_pending_clear_for`（读注册表 + spool 目录）——若顺序反过来，扫描线程
+    // 会卡在写锁上等待发键方释放读锁，而事件尚未登记，pre_write 两者都看不到，
+    // 旧问卷按键被放行。登记先行使该窗口闭合，且不引入 DB/会话锁反序
+    // （注册表 mutex 与 DB 锁、会话锁均无嵌套关系）。
     for clear in clears {
-        crate::monitor::hooks::mark_pending_clear_block(clear.sid());
         crate::monitor::hooks::register_pending_clear_event(&clear.event);
+        crate::monitor::hooks::mark_pending_clear_block(clear.sid());
     }
     for group in groups {
-        crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
         for event in &group.events {
             crate::monitor::hooks::register_pending_clear_event(event);
         }
@@ -2923,6 +2928,7 @@ fn observe_clears(
         if group.events.is_empty() {
             crate::monitor::hooks::register_pending_clear_event(&group.latest);
         }
+        crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
     }
 }
 
@@ -3506,6 +3512,46 @@ pub(crate) fn apply_scan_question_events_spool_only_for_test(events_dir: &std::p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **T9 P1-2 回归**：观察到原生 Clear 后，扫描线程必须在取会话写锁**之前**
+    /// 已发布不可变待确认事件——发键方持会话读锁时末端 pre_write 只读注册表
+    /// 也必须看到证据（否则 spool 写失败 + 主事件成功会放行旧问卷按键）。
+    /// 同步点用 `set_block_lock_hook`（mark_pending_clear_block 取写锁前触发）。
+    #[test]
+    fn pending_clear_registered_before_gate_write_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "t9-p1-2-observe-order";
+        let clear = crate::monitor::hooks::HookEvent {
+            event: "Stop".into(),
+            ts: chrono::Utc::now().timestamp(),
+            last_event_at: String::new(),
+            session_id: sid.to_string(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx_seen, rx_seen) = std::sync::mpsc::channel::<bool>();
+        crate::monitor::hooks::set_block_lock_hook(std::thread::current().id(), sid, Some(tx));
+        // 观察端：钩子触发时（尚未取写锁）读取注册表并回报。
+        let seen = std::thread::spawn(move || {
+            if rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok() {
+                let visible = crate::monitor::hooks::has_pending_clear_events(sid);
+                let _ = tx_seen.send(visible);
+            }
+        });
+        super::apply_scan_question_events(temp.path(), &[], &[QuestionClearInput { event: clear }]);
+        let visible = rx_seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("必须到达会话阻写锁点");
+        assert!(
+            visible,
+            "取会话写锁前必须先发布不可变待确认 Clear（否则 pre_write 读不到证据）"
+        );
+        crate::monitor::hooks::set_block_lock_hook(std::thread::current().id(), sid, None);
+        seen.join().unwrap();
+        crate::monitor::hooks::reset_pending_clear_blocks_for_test();
+    }
 
     /// 本轮消费 Clear 必须报告会话 id：扫描循环据此丢弃**同轮缓存**的旧 Mark。
     /// （缓存快照里的 Mark 可能早于 Clear；重写会生成新实例，让旧锚点复活。）
