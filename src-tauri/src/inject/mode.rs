@@ -2825,7 +2825,23 @@ pub fn navigate_until_highlighted<T: MenuTerminal>(
     loop {
         // 2. 高亮已在目标行 → 这是**唯一**的提交点
         if items[cur].label.eq_ignore_ascii_case(&target_label) {
+            // **最终提交点显式标记角色**（P1 复审）：本函数发出的 enter 在
+            // kimi 权限菜单 / 确认框里就是生效提交。唯一例外 = codex Full Access
+            // 的**初选**（档位菜单回车后还有二次确认框，提交尚未发生）——那种
+            // 情况的最终肯定项由段 3 在发送前单独标记，这里不得提前标 final。
+            let is_initial_pick = match plan {
+                MenuNavPlan::PermissionTier { tool, target } => {
+                    needs_full_access_confirm(tool, ModeGroupId::Permission, *target)
+                }
+                MenuNavPlan::ConfirmAffirmative { .. } => false,
+            };
+            if !is_initial_pick {
+                mark_final_confirm();
+            }
             terminal.send("enter")?;
+            // 标记只对这一次 send 有效：生产闭包会消费；测试/异常实现未消费时
+            // 就地清除，避免残留在同线程后续请求/用例上。
+            let _ = take_final_confirm_role();
             sent.push("enter".to_string());
             log::debug!(
                 "闭环导航（{stage}）：高亮已落在「{target_label}」→ 提交（共 {} 键）",
@@ -3297,7 +3313,20 @@ where
             return Err("INJECT_MANUAL_CHECK: 权限菜单已变化，请核对终端".into());
         }
     }
-    terminal.send(&digit)?;
+    // **提交角色标记**（P1 复审）：本数字键的语义取决于是否有二次确认——
+    // - 无二次确认（1/2/3 档）：数字直达即生效提交 → 显式标 final_role；
+    // - Full Access（4 档）：数字只是**初选**（尚未确认），角色保持 selected，
+    //   最终肯定项由段 3 在发送前单独标记。
+    let digit_is_final = !needs_full_access_confirm("codex", ModeGroupId::Permission, target);
+    if digit_is_final {
+        mark_final_confirm();
+    }
+    let sent_digit = terminal.send(&digit);
+    if digit_is_final {
+        // 与 enter 同纪律：标记只对这一次 send 有效，未消费即清除。
+        let _ = take_final_confirm_role();
+    }
+    sent_digit?;
     terminal.settle();
     let menu_keys = vec![digit];
     // ===== 段 3：Full Access 二阶段确认 =====
@@ -3334,7 +3363,9 @@ where
             }
             // 最终确认键（与初选同为数字，角色由编排显式标记）
             mark_final_confirm();
-            terminal.send(&o.number.to_string())?;
+            let sent_confirm = terminal.send(&o.number.to_string());
+            let _ = take_final_confirm_role();
+            sent_confirm?;
             terminal.settle();
             confirm_done = true;
         } else {
@@ -7963,6 +7994,144 @@ mod tests {
             stage.get(),
             Some(WriteStage::FinalKey),
             "确认框肯定项写入后阶段必须是 final_key"
+        );
+    }
+
+    /// **场景②之四：Codex 无二次确认的档位 = 数字直达即最终提交**（P1 复审）。
+    ///
+    /// 1/2/3 档在菜单数字键按下后立刻生效（没有 Full Access 确认框）。编排必须
+    /// 在该数字键上标 final_role，否则 MayHaveWritten 失败会停在 `selected`，
+    /// 两个入口按 uncommitted 用旧档解锁并允许重发。本测试用与生产同款 send
+    /// 闭包驱动整条编排，断言数字键角色为 true、失败可落 final_uncertain。
+    #[test]
+    fn non_confirm_codex_digit_is_marked_as_final_role() {
+        use crate::inject::queue::WriteStage;
+        use std::cell::{Cell, RefCell};
+        let clean = clean_idle();
+        let menu = e_stage2_screen("codex-perm-menu-4tier.txt");
+        let receipt = lines(&["• Permissions updated to Read Only"]);
+        let screens = [clean, menu, receipt];
+        let cursor = Cell::new(0usize);
+        let cur = || screens[cursor.get().min(screens.len() - 1)].clone();
+        let advance = |cursor: &Cell<usize>| {
+            if cursor.get() + 1 < screens.len() {
+                cursor.set(cursor.get() + 1);
+            }
+        };
+        let sent: RefCell<Vec<(String, bool)>> = RefCell::new(Vec::new());
+        let stage = Cell::new(None::<WriteStage>);
+        let outcome = run_codex_permission_stages(
+            MamMode::ReadOnly,
+            || {
+                advance(&cursor);
+                Ok(())
+            },
+            || loop {
+                match codex_permission_digit_probe(&cur(), MamMode::ReadOnly) {
+                    PollStep::Ready(d) => return Ok(d),
+                    PollStep::Fatal(why) => return Err(why),
+                    PollStep::NotYet(_) => {
+                        if cursor.get() + 1 >= screens.len() {
+                            return Err("窗尽".into());
+                        }
+                        advance(&cursor);
+                    }
+                }
+            },
+            || Ok(None),
+            || loop {
+                if permission_receipt_verified("codex", &cur(), "Read Only") {
+                    return Ok(Some(cur()));
+                }
+                if cursor.get() + 1 >= screens.len() {
+                    return Ok(None);
+                }
+                advance(&cursor);
+            },
+            || {},
+            &mut Closures {
+                read: || Some(cur()),
+                send: |key: &str| {
+                    let final_role = take_final_confirm_role();
+                    sent.borrow_mut().push((key.to_string(), final_role));
+                    stage.set(Some(menu_key_write_stage(key, final_role, false)));
+                    Ok(())
+                },
+                settle: || {
+                    advance(&cursor);
+                },
+            },
+        );
+        let out = outcome.expect("Read Only 全链必须走通");
+        assert!(!out.confirm_done, "1/2/3 档无二次确认");
+        let sent = sent.into_inner();
+        assert_eq!(
+            sent,
+            vec![("1".to_string(), true)],
+            "无二次确认的数字键 = 最终提交角色（否则 MayHaveWritten 失败会停在 selected）"
+        );
+        assert_eq!(
+            stage.get(),
+            Some(WriteStage::FinalKey),
+            "数字直达成功即 final_key"
+        );
+        // 失败路径：同一角色下 MayHaveWritten 必须能落 final_uncertain
+        assert_eq!(
+            failed_key_write_stage(true, crate::inject::engine::InjectWriteFact::MayHaveWritten),
+            Some(WriteStage::FinalUncertain)
+        );
+    }
+
+    /// **场景②之五：Kimi 的 Enter = 最终提交点，编排必须标角色**（P1 复审）。
+    ///
+    /// kimi 权限菜单回车即切换（无二次确认）。`navigate_until_highlighted` 在
+    /// 高亮命中目标档后（发送 enter 之前）置位角色标记；同时确认 codex Full
+    /// Access 的**初选**回车不被误标（该路径的提交在二次确认框）。
+    #[test]
+    fn kimi_enter_submit_is_marked_but_full_access_initial_pick_is_not() {
+        // kimi：高亮已在目标档 → 直达 enter
+        let screen = kimi_menu_highlight(2); // Ask When Needed
+        let plan = MenuNavPlan::PermissionTier {
+            tool: "kimi",
+            target: MamMode::AcceptEdits,
+        };
+        let mut sent: Vec<(String, bool)> = Vec::new();
+        let mut terminal = Closures {
+            read: || Some(screen.clone()),
+            send: |key: &str| {
+                sent.push((key.to_string(), take_final_confirm_role()));
+                Ok(())
+            },
+            settle: || {},
+        };
+        navigate_until_highlighted(&mut terminal, &plan).expect("kimi 预选直通");
+        assert_eq!(
+            sent,
+            vec![("enter".to_string(), true)],
+            "kimi 的 Enter 是生效提交 → 必须标 final_role"
+        );
+
+        // codex Full Access 初选：高亮**已在** Full Access、直达回车也不得标 final
+        // （提交在二次确认框；这里 enter 确实会发出，负断言因此非空集）。
+        let menu = codex_menu_with_highlight(4);
+        let plan = MenuNavPlan::PermissionTier {
+            tool: "codex",
+            target: MamMode::Bypass,
+        };
+        let mut sent: Vec<(String, bool)> = Vec::new();
+        let mut terminal = Closures {
+            read: || Some(menu.clone()),
+            send: |key: &str| {
+                sent.push((key.to_string(), take_final_confirm_role()));
+                Ok(())
+            },
+            settle: || {},
+        };
+        navigate_until_highlighted(&mut terminal, &plan).expect("初选直达回车");
+        assert_eq!(
+            sent,
+            vec![("enter".to_string(), false)],
+            "Full Access 初选阶段的回车不得标最终角色（提交在二次确认框）：{sent:?}"
         );
     }
 
