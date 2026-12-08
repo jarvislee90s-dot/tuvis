@@ -24363,6 +24363,233 @@ mod tests {
         );
     }
 
+    // ===== Important 7：Claude/OpenCode 的基线 + 回读必须在同一投递锁内 =====
+    //
+    // 屏读缝按「调用序」出帧（lookup 前读 → 持锁重读 → 回读拍）。为避免与共享
+    // `sess_a` 的并行假红，这里的三帧全部封在用例自己的 Arc 里，会话 id 唯一。
+
+    /// 持锁重读的期望：lookup 阶段读到 AcceptEdits（过期基线），但持锁后重读到
+    /// Default → 预期档必须按 **locked re-read** 算 = AcceptEdits（环序下一档），
+    /// 而不是按过期基线算成 Plan。回读屏给出 AcceptEdits → verified=true。
+    #[tokio::test]
+    async fn session_mode_switch_claude_baseline_reread_under_lock() {
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        // 读序：lookup before / 对话框探测（macOS）/ 持锁重读 / 锁内回读。
+        // 前两帧都给过期基线 AcceptEdits，只有持锁重读给真实 Default。
+        let mut frames: Vec<Option<Vec<String>>> = vec![Some(accept.clone())];
+        if cfg!(target_os = "macos") {
+            frames.push(Some(accept.clone())); // 投递前的 macOS 安全输入区守卫
+        }
+        frames.push(Some(manual)); // 持锁重读（权威 before）
+        frames.push(Some(accept)); // 回读命中（预期 = AcceptEdits）
+        let probe = scripted_screen_probe(frames);
+        let fake = FakeInjector::ok();
+        let (state, sid) = mode_state_with_screen(
+            fake.clone(),
+            "sess_i7_baseline_reread",
+            crate::session::AgentType::Claude,
+            1971,
+            crate::session::SessionStatus::Idle,
+            std::sync::Arc::new(|_, _| None),
+            probe,
+        );
+        persist_named_device(&state, "mm", "测试设备");
+        let r = router(state)
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            ))
+            .await
+            .unwrap();
+        let body = body_string(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(1971u32, "shift+tab".to_string())]
+        );
+        assert_eq!(v["verified"], true, "locked 重读基线应命中：{body}");
+        assert_eq!(v["current"], "acceptEdits", "expected=AcceptEdits：{body}");
+    }
+
+    /// 并发串台防护（真并发 + 变异敏感）：两个切档请求共用同一个 session id
+    /// （INFLIGHT 按裸 id 占位，生产并发的同一会话也是同 id），各自独立 state /
+    /// pid，共用一条**按 pid 分流、可被 A 的回读闸住**的屏读缝。
+    ///
+    /// A(pid=1972) 的落点 = AcceptEdits，B(pid=1973) 的落点 = Plan。A 发键后，
+    /// 屏幕帧翻到 AcceptEdits；A 的**回读首拍**在缝上打闸，等 B 注入完成才放行：
+    /// - 修复后（回读在锁内）：闸住时 A 仍持 INFLIGHT → B 抢锁失败（busy，零注入）
+    ///   → 闸超时放行 → A 只看到自己的 AcceptEdits；
+    /// - 旧实现（回读在锁外）：闸住时 A 已释放 INFLIGHT → B 注入并把 A 的屏帧也
+    ///   翻成 Plan → A 回读串台，回执 current=plan → 本测试红。
+    #[tokio::test]
+    async fn session_mode_switch_claude_readback_not_cross_talked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let manual = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ manual mode on · ? for shortuts ·←for agents",
+        ]);
+        let accept = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ]);
+        let plan = screen_lines(&[
+            "────────────────────────",
+            ">",
+            "  ⏸ plan mode on (shift+tab to cycle) ·  for agents",
+        ]);
+        let screen: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::from([
+                (1972u32, manual.clone()),
+                (1973u32, manual.clone()),
+            ])));
+        let a_sent = Arc::new(AtomicBool::new(false));
+        let a_waiting = Arc::new(AtomicBool::new(false));
+        let b_injected = Arc::new(AtomicBool::new(false));
+
+        let probe_screen = screen.clone();
+        let probe_a_sent = a_sent.clone();
+        let probe_a_waiting = a_waiting.clone();
+        let probe_b_injected = b_injected.clone();
+        let probe: Arc<crate::remote::server::ScreenProbeFn> = Arc::new(move |_sid, pid| {
+            // A 发键后的回读首拍：闸住，等 B 注入（或 600ms 超时）。
+            // 修复后 B 因 INFLIGHT 被 A 持有而 busy → 超时放行；旧实现 B 抢到锁
+            // → 注入并把 A 的屏帧翻成 Plan → A 回读串台。
+            if pid == 1972 && probe_a_sent.load(Ordering::SeqCst) {
+                probe_a_waiting.store(true, Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                while !probe_b_injected.load(Ordering::SeqCst)
+                    && start.elapsed() < std::time::Duration::from_millis(600)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            probe_screen.lock().unwrap().get(&pid).cloned()
+        });
+
+        struct CrossTalkInjector {
+            pid: u32,
+            a_sent: Arc<AtomicBool>,
+            b_injected: Arc<AtomicBool>,
+            screen: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>>,
+            after: Vec<String>,
+            cross_talk: bool,
+        }
+        impl crate::inject::engine::Injector for CrossTalkInjector {
+            fn name(&self) -> &'static str {
+                "cross-talk-fake"
+            }
+            fn locate_and_inject(&self, _pid: u32, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn locate_and_send_key_inner(&self, pid: u32, key: &str) -> Result<(), String> {
+                if key != "shift+tab" {
+                    return Err(format!("unexpected key: {key}"));
+                }
+                let mut guard = self.screen.lock().unwrap();
+                guard.insert(pid, self.after.clone());
+                if self.pid == 1972 {
+                    self.a_sent.store(true, Ordering::SeqCst);
+                } else if self.cross_talk && self.a_sent.load(Ordering::SeqCst) {
+                    // B 把 A 的屏帧也翻成自己的落点（并发切档串台的实机形态）。
+                    guard.insert(1972, self.after.clone());
+                    self.b_injected.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let (state_a, sid_a) = mode_state_with_screen(
+            Arc::new(CrossTalkInjector {
+                pid: 1972,
+                a_sent: a_sent.clone(),
+                b_injected: b_injected.clone(),
+                screen: screen.clone(),
+                after: accept.clone(),
+                cross_talk: false,
+            }),
+            "sess_i7_cross_talk_a",
+            crate::session::AgentType::Claude,
+            1972,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe.clone(),
+        );
+        let (state_b, sid_b) = mode_state_with_screen(
+            Arc::new(CrossTalkInjector {
+                pid: 1973,
+                a_sent,
+                b_injected,
+                screen,
+                after: plan.clone(),
+                cross_talk: true,
+            }),
+            // **同一个裸 session id**：INFLIGHT 按裸 id 占位，并发的真实形态
+            "sess_i7_cross_talk_a",
+            crate::session::AgentType::Claude,
+            1973,
+            crate::session::SessionStatus::Idle,
+            Arc::new(|_, _| None),
+            probe,
+        );
+        assert_eq!(sid_a, sid_b, "两条请求必须命中同一 INFLIGHT 键");
+        persist_named_device(&state_a, "mm", "测试设备");
+        persist_named_device(&state_b, "mm", "测试设备");
+
+        let app_a = router(state_a);
+        let app_b = router(state_b);
+        let req_body = |sid: &str| {
+            req(
+                "POST",
+                "/m/api/v1/session-mode/switch",
+                Some("mam_device=mm"),
+                Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
+            )
+        };
+        let task_a = tokio::spawn(async move {
+            let r = app_a.oneshot(req_body(&sid_a)).await.unwrap();
+            body_string(r).await
+        });
+        let task_b = tokio::spawn(async move {
+            // 等 A 的回读闸确实落下，再发 B——保证两条命令的时序是「A 投递后、
+            // A 回读中」，正是串台窗口。
+            let start = std::time::Instant::now();
+            while !a_waiting.load(Ordering::SeqCst)
+                && start.elapsed() < std::time::Duration::from_millis(2000)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            let r = app_b.oneshot(req_body(&sid_b)).await.unwrap();
+            body_string(r).await
+        });
+        let body_a = task_a.await.unwrap();
+        let body_b = task_b.await.unwrap_or_default();
+        let v_a: serde_json::Value = serde_json::from_str(&body_a).unwrap();
+        assert_eq!(v_a["verified"], true, "A 自己的落点应命中：{body_a}");
+        assert_eq!(
+            v_a["current"], "acceptEdits",
+            "A 的回执不得串到 B 的 plan：{body_a}"
+        );
+        assert!(
+            body_b.contains("RAPI_DELIVERY_BUSY") || body_b.contains("failed"),
+            "修复后 B 在 A 持锁期间必须 busy 让位：{body_b}"
+        );
+    }
+
     // ============================================================
     // C6 远程新建会话端点（spec §3/§5）：POST /session-create 三校验链 + 全局单飞
     // + 黄字信号 + status 快照 + create-projects 聚合 + 审计三类行。

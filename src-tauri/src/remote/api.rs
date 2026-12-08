@@ -12407,7 +12407,9 @@ pub async fn session_mode_switch(
             );
         }
     };
-    let (session, tool, group, plan, readback, label, before) = match lookup {
+    // `before` = lookup 阶段的**过期基线**，仅保留供查找期语义说明；切档的预期档
+    // 一律用持锁重读（Important 7），故此值在动作路径不再被消费。
+    let (session, tool, group, plan, readback, label, _before) = match lookup {
         Ok(v) => v,
         Err(code) => {
             // codex APP 止血门（Task 3）：409 + 审计（其余校验失败码维持零审计口径
@@ -12622,6 +12624,10 @@ pub async fn session_mode_switch(
     // 注入闭包内的工具名副本（闭包 move 走了 tool，审计与回读还要用原值）
     let tool_for_inject = tool.clone();
     let group_for_inject = group;
+    // Important 7：注入闭包内要重读基线并跑有界回读——带上工具/组/目标/会话副本
+    let mode_for_inject = mode;
+    let readback_for_inject = readback;
+    let plan_label = label.to_string();
     // codex toggle 臂的屏读缝要的 sid 副本（闭包 move 走 sid 前再克隆一份；st 是
     // Arc 每处各自 clone）
     let switch_sid_for_screen = sid.clone();
@@ -12659,7 +12665,7 @@ pub async fn session_mode_switch(
         let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
         if inject_identity {
             if confirmed_host_guard(&screen_st, &inject_expected_host).is_some() {
-                return Some(Err(format!("{MODE_TARGET_REJECT}host_changed")));
+                return Some((Err(format!("{MODE_TARGET_REJECT}host_changed")), None));
             }
             // **同一份新鲜快照**同时用于身份/实例与健康度判定（探测后、注入前）。
             let snapshot = screen_st.fresh_session_source();
@@ -12671,24 +12677,47 @@ pub async fn session_mode_switch(
             ) {
                 Ok(session) => session,
                 Err(err) => {
-                    return Some(Err(format!("{MODE_TARGET_REJECT}{}", err.code())));
+                    return Some((Err(format!("{MODE_TARGET_REJECT}{}", err.code())), None));
                 }
             };
             if current.pid != pid || current.agent_type.tool_id() != tool_for_inject.as_str() {
-                return Some(Err(format!("{MODE_TARGET_REJECT}target_changed")));
+                return Some((Err(format!("{MODE_TARGET_REJECT}target_changed")), None));
             }
             if codex_app_form(&current) {
-                return Some(Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")));
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}{APP_FORM_PENDING_CODE}")),
+                    None,
+                ));
             }
         }
         #[cfg(target_os = "macos")]
         let initial_mode_screen = match (screen_st.screen_probe)(&switch_sid_for_screen, pid) {
-            None => return Some(Err(format!("{MODE_TARGET_REJECT}screen_unavailable"))),
+            None => return Some((Err(format!("{MODE_TARGET_REJECT}screen_unavailable")), None)),
             Some(lines) if !macos_mode_screen_safe(&tool_for_inject, &lines) => {
-                return Some(Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")));
+                return Some((Err(format!("{MODE_TARGET_REJECT}blocked_by_dialog")), None));
             }
             Some(lines) => lines,
         };
+        // **Important 7**：lookup 阶段的 `before` 是锁外快照，取锁到投递之间可能已被
+        // 并发切档改写。持锁后再读一拍作为**权威基线**（仅步进组用；codex toggle
+        // 有自己的前读，macOS 已读过的 initial_mode_screen 复用即可），这样预期档
+        // 与回读都落在这同一把 INFLIGHT + ScopedScreenTarget 作用域内。
+        #[cfg(target_os = "macos")]
+        let locked_before = crate::inject::mode::parse_axis_from_screen(
+            &tool_for_inject,
+            group_for_inject,
+            &initial_mode_screen,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let locked_before = read_screen_for_readback(
+            &screen_st,
+            switch_sid_for_screen.as_str(),
+            pid,
+            readback_for_inject,
+        )
+        .and_then(|lines| {
+            crate::inject::mode::parse_axis_from_screen(&tool_for_inject, group_for_inject, &lines)
+        });
         let touched = std::cell::Cell::new(false);
         let send_key = |key: &str| {
             #[cfg(target_os = "macos")]
@@ -12890,6 +12919,63 @@ pub async fn session_mode_switch(
         } else {
             result
         };
+        // **Important 7**：回读必须在此处（_guard + ScopedScreenTarget 尚未 drop）
+        // 完成——延迟到外层 result 处理段会让同会话的并发切档插进来进行串台。
+        // codex toggle 臂已由内核闭环，不再二次回读。
+        let locked = result.as_ref().ok().and_then(|attempt| match attempt {
+            InjectAttempt::CodexModeToggle(_) => None,
+            attempt => {
+                let expected = crate::inject::mode::expected_mode_after(
+                    &tool_for_inject,
+                    group_for_inject,
+                    mode_for_inject,
+                    locked_before,
+                );
+                let rounds = crate::inject::timing::poll_rounds(
+                    crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
+                );
+                let settle_ms = crate::inject::timing::POLL_STEP_MS;
+                let outcome = crate::inject::mode::poll_mode_readback(
+                    tool_for_inject.as_str(),
+                    group_for_inject,
+                    expected,
+                    rounds,
+                    || {
+                        read_screen_for_readback(
+                            &screen_st,
+                            switch_sid_for_screen.as_str(),
+                            pid,
+                            readback_for_inject,
+                        )
+                    },
+                    || std::thread::sleep(std::time::Duration::from_millis(settle_ms)),
+                );
+                let observed = outcome.observed;
+                let (mut verified, mut hint) = mode_verify_receipt(
+                    outcome.verdict,
+                    group_for_inject,
+                    &plan_label,
+                    plan.is_two_stage(),
+                );
+                if let InjectAttempt::Menu { receipt_seen } = attempt {
+                    let seen = if tool_for_inject == "kimi"
+                        && observed.is_some()
+                        && expected.is_some()
+                        && observed != expected
+                    {
+                        Some(false)
+                    } else {
+                        *receipt_seen
+                    };
+                    (verified, hint) = receipt_and_verdict(seen, verified, hint, &plan_label);
+                }
+                Some(ModeToggleWait::VerifiedReadback(LockedReadback {
+                    observed,
+                    verified,
+                    hint,
+                }))
+            }
+        });
         #[cfg(target_os = "macos")]
         if touched.get() {
             let audit_result = match &result {
@@ -12907,11 +12993,13 @@ pub async fn session_mode_switch(
                 &audit_result,
             );
         }
-        Some(result)
+        Some((result, locked))
     })
     .await;
     let result = match attempt {
-        Ok(Some(Ok(attempt))) => Ok(ModeToggleWait::from(attempt)),
+        Ok(Some((Ok(attempt), locked))) => {
+            Ok(locked.unwrap_or_else(|| ModeToggleWait::from(attempt)))
+        }
         // 忙让位（None 哨兵）：不落审计（无投递发生）
         Ok(None) => {
             return json_no_store(
@@ -12922,7 +13010,7 @@ pub async fn session_mode_switch(
                 }),
             );
         }
-        Ok(Some(Err(e))) => Err(e),
+        Ok(Some((Err(e), _))) => Err(e),
         Err(e) => {
             log::error!("session-mode 投递任务异常: {e}");
             return json_no_store(
@@ -12996,86 +13084,20 @@ pub async fn session_mode_switch(
             // 组装（hint 文案按 spec §3.1 三态：命中/不符/未生效——2026-10-10 用户
             // 指令后「已在目标档」态不复存在，点切换必然发键）；
             // `observed` 字段 = 末拍屏读档，前端据此前读/后读不一致时自理卡面）。
-            // 其余臂（`Pending`）照旧走下方回读。
+            // 两条 toggle 臂（codex / claude-opencode）都在投递闭包内闭环，外层
+            // **不再二次回读**（Important 7：再轮一次窗既拖时延又与同会话的并发
+            // 切档串台）。Pending 臂保留作 `From<InjectAttempt>` 的兜底形态，
+            // 生产路径已被 `VerifiedReadback` 覆盖。
             let codex_toggle = match result_ok {
                 ModeToggleWait::CodexModeToggle(out) => Some(out),
-                ModeToggleWait::Pending(attempt) => {
-                    let verify_st = st.clone();
-                    let verify_sid = sid.clone();
-                    let verify_tool = tool.clone();
-                    let verify_pid = session.pid;
-                    let expected =
-                        crate::inject::mode::expected_mode_after(&tool, group, mode, before);
-                    // 窗（D20(b) 的有界）：步长 × 拍数全部取自单一事实源 `inject::timing`。
-                    // **「该组有没有判据」不由本处判**：无回读源时 `expected_mode_after`
-                    // 给 None，内核据此只读一拍（判据单点在 `poll_mode_readback`）
-                    let rounds = crate::inject::timing::poll_rounds(
-                        crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
-                    );
-                    let settle_ms = crate::inject::timing::POLL_STEP_MS;
-                    let outcome = match tokio::task::spawn_blocking(move || {
-                        crate::inject::mode::poll_mode_readback(
-                            verify_tool.as_str(),
-                            group,
-                            expected,
-                            rounds,
-                            || {
-                                read_screen_for_readback(
-                                    &verify_st,
-                                    verify_sid.as_str(),
-                                    verify_pid,
-                                    readback,
-                                )
-                            },
-                            || {
-                                std::thread::sleep(std::time::Duration::from_millis(settle_ms));
-                            },
-                        )
-                    })
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::error!("session-mode 回读任务异常: {e}");
-                            crate::inject::mode::ModeReadbackOutcome {
-                                verdict: crate::inject::mode::ModeVerify::Unverifiable,
-                                observed: None,
-                                reads: 0,
-                            }
-                        }
-                    };
-                    let observed = outcome.observed;
-                    let verdict = outcome.verdict;
-                    // T4 复评 I2：两段式（Menu）的「无法判定」要多带一句「屏读推算、
-                    // 未回读确认」——判据在 mode::ModeSwitchPlan::is_two_stage（内核单点）
-                    let mode_shot_from_screen = plan.is_two_stage();
-                    let (verified, hint) =
-                        mode_verify_receipt(verdict, group, label, mode_shot_from_screen);
-                    // 菜单路的**额外证据**：工具自证（成功回执行）——见
-                    // [`receipt_and_verdict`] 文档
-                    let (verified, hint) = match attempt {
-                        InjectAttempt::Plain => (verified, hint),
-                        InjectAttempt::Menu { receipt_seen } => {
-                            let receipt_seen = if tool == "kimi"
-                                && observed.is_some()
-                                && expected.is_some()
-                                && observed != expected
-                            {
-                                Some(false)
-                            } else {
-                                receipt_seen
-                            };
-                            receipt_and_verdict(receipt_seen, verified, hint, label)
-                        }
-                        InjectAttempt::CodexModeToggle(_) => unreachable!(
-                            "CodexModeToggle 已在 match result 分流，Pending 不可能携带"
-                        ),
-                    };
-                    // 权限档记忆（终审 P0-1 回归修复）：本臂提前 return，旧公共尾的
-                    // 「verified × 权限组 → 写记忆」必须在此补回——kimi 权限切换
-                    // verified 后 GET 才有「上次切换」可回放（既有功能），codex 三级
-                    // 回落的中层（记忆）也由它供血。判定表收在
-                    // [`remember_permission_tier_if_verified`]（Mode 组零写入）。
+                ModeToggleWait::VerifiedReadback(readback) => {
+                    let LockedReadback {
+                        observed,
+                        verified,
+                        hint,
+                    } = readback;
+                    // 权限档记忆（终审 P0-1 回归修复）：verified × 权限组 → 写记忆
+                    //（Mode 组零写入，判定表单点在 helper）。
                     remember_permission_tier_if_verified(verified, group, &st.store, &sid, mode);
                     return json_no_store(
                         StatusCode::OK,
@@ -13083,16 +13105,15 @@ pub async fn session_mode_switch(
                             "status": status_line,
                             "verified": verified,
                             "hint": hint,
-                            // 屏读到的当前档（前端可直接用它刷新显示，省一次 GET）
                             "current": observed.map(|m| m.wire()),
                             "currentLabel": observed.map(|m| m.label()),
-                            // T4-F3：codex toggle 专属字段——其余臂恒 null
+                            // claude/opencode 路无 codex toggle 专属字段
                             "observed": serde_json::Value::Null,
-                            // 丁T3：本次是否真的做过对话框在场检测
                             "dialogChecked": dialog_checked,
                         }),
                     );
                 }
+                ModeToggleWait::Pending(_) => None,
             };
             // ===== codex toggle 臂回执（outcome 已闭环）=====
             let out = codex_toggle.expect("codex_toggle 分支已保证 Some");
@@ -13215,14 +13236,32 @@ enum InjectAttempt {
     CodexModeToggle(crate::inject::mode::ModeToggleOutcome),
 }
 
-/// 注入结果 → 回执段判定的中间形态（T4-F3）：codex toggle 臂**核验已在投递闭包内
-/// 闭环**（基线差分轮询随键完成），回执段必须跳过 `poll_mode_readback` 二次回读
-/// （再轮一次窗既拖时延又与内核结论可能相左）——用本枚举把「已闭环」显式带到
-/// 回执段。其余路（`Pending`）照旧走回读。
+/// Claude/OpenCode（步进组）**在同一 INFLIGHT 锁内**完成基线重读与有界回读的
+/// 核验产物（Important 7）：外层的 `before` 是 lookup 阶段的快照，可能已过期，
+/// 故核验预期必须由**持锁重读**算出；回读的末拍屏读档就是回执的 observed。
+/// 回执字段沿用既有形状（status/hint/current/observed/dialogChecked），不新增 wire 字段。
+struct LockedReadback {
+    /// 末拍屏读判出的档（回执 `current` / `observed` 同源）
+    observed: Option<crate::inject::mode::MamMode>,
+    /// 回执 `verified`（已合并菜单路的「工具自证」证据）
+    verified: bool,
+    /// 回执 `hint`（命中为 null；不符/未核实行文来自 `mode_verify_receipt`）
+    hint: serde_json::Value,
+}
+
+/// 注入结果 → 回执段判定的中间形态（T4-F3 + Important 7）：两条 toggle 臂
+/// （codex 基线差分 / claude-opencode 锁内回读）**核验都已在投递闭包内闭环**，
+/// 回执段跳过二次 `poll_mode_readback`（再轮一次窗既拖时延又可能串台）——
+/// 本枚举把「已闭环」显式带到回执段。
 enum ModeToggleWait {
-    /// 已闭环：outcome 自带 verified/hint 依据/observed
+    /// codex 已闭环：outcome 自带 verified/hint 依据/observed
     CodexModeToggle(crate::inject::mode::ModeToggleOutcome),
-    /// 其余路：回执段照旧跑 `poll_mode_readback`
+    /// claude/opencode 已闭环（Important 7）：基线重读 + 预期 + 回读都在同一把
+    /// INFLIGHT 锁内完成，回执段只消费本结构
+    VerifiedReadback(LockedReadback),
+    /// `From<InjectAttempt>` 的兜底形态（生产路径全部已闭环，不会落到这里；
+    /// 保留使转换穷尽而不丢注入尝试的形态）。
+    #[allow(dead_code)]
     Pending(InjectAttempt),
 }
 
