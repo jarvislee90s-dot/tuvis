@@ -4839,6 +4839,12 @@ pub async fn session_approve_options(
             // 反馈选项的屏上编号（如 "dialog:3"；null = 非计划批准框）——前端把该
             // 选项渲染为反馈入口，点击走 /session-plan-feedback 的 start 动作
             "feedbackOption": feedback_number.map(|n| serde_json::json!(format!("dialog:{n}"))),
+            // **计划反馈能力位**（Important 9）：反馈入口点击后要先发反馈键（选 3）
+            // 再走 /session-plan-feedback 打字——macOS 上该端点恒 `terminal_input_required`
+            // 拒绝（见 [`session_plan_feedback`]）。故独立下发能力位：非计划框恒
+            // false；计划框在非 macOS 为 true、macOS 为 false。前端据此**点击前**
+            // 直接提示终端操作，绝不先发反馈键退出审批框再报不可用。
+            "planFeedbackSupported": plan_dialog && !cfg!(target_os = "macos"),
         }),
     )
 }
@@ -5610,7 +5616,11 @@ pub async fn session_approve(
                 return Some(Err("approval_held:dialog_unavailable".into()));
             };
             let current_identity = macos_approval_identity(&current);
-            if current_identity.as_deref() != Some(identity.as_slice()) || macos_approval_dialog_options(&current).is_none() {
+            let Some(current_options) = macos_approval_dialog_options(&current) else {
+                observe_approval_screen(&approve_probe_st, &approval_session, &current);
+                return Some(Err("approval_held:dialog_changed".into()));
+            };
+            if current_identity.as_deref() != Some(identity.as_slice()) {
                 observe_approval_screen(&approve_probe_st, &approval_session, &current);
                 return Some(Err("approval_held:dialog_changed".into()));
             }
@@ -5646,6 +5656,22 @@ pub async fn session_approve(
                 ApproveVerifyPlan::DigitFirst(n) | ApproveVerifyPlan::NavFirst(n) => n,
                 ApproveVerifyPlan::None => return Some(Err("approval_held:dialog_unavailable".into())),
             };
+            // **Important 9 服务端收口（macOS）**：所选编号若是计划批准框的
+            // FEEDBACK_OPTION（「Tell Claude what to change」），后续反馈通道
+            // /session-plan-feedback 在 macOS 恒 `terminal_input_required` ——
+            // 若放行，这里会先发方向键/回车把审批框**退出**，再在下一步报「不可用」。
+            // 故在**任何键之前**按锁内实时屏面拒绝（判据与 GET 的 feedbackOption
+            // 同源：`plan_feedback_option_number`）。普通批准/拒绝选项不受影响。
+            if crate::inject::dialog::plan_feedback_option_number(&current_options)
+                .is_some_and(|feedback| feedback == target)
+            {
+                log::info!(
+                    "session-approve：macOS 拒绝计划反馈选项（dialog:{target}）——反馈通道未交付，零键中止"
+                );
+                // `approval_held:` 前缀 → 409 {status:"held", error:"terminal_input_required"}
+                // （与 /session-plan-feedback 的 macOS 拒绝形状一致）；零投递不落审计。
+                return Some(Err("approval_held:terminal_input_required".into()));
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let sent_keys = std::cell::RefCell::new(Vec::<String>::new());
             let uncertain_delivery = std::cell::Cell::new(false);
@@ -7327,6 +7353,14 @@ pub async fn session_question(
     // 不能用一个布尔表示。
     let free_text_supported =
         crate::inject::question::free_text_supported(&tool_id) && !cfg!(target_os = "macos");
+    // **批量自由文本能力位**（Minor 1）：批量提交的 freeText 字段在 macOS 与
+    // OpenCode 上恒被端点前截（见 `session_question_submit_batch` 的
+    // `terminal_input_required` 分支）——前端批量卡据此**填写前**直接提示终端
+    // 作答，不渲染必然被拒的输入框。批量族 = claude/opencode/kimi（见上方
+    // `batch_supported`），故此处按「族内 ∧ 非 opencode ∧ 非 macOS」判定。
+    // 单题 `freeText` 旗标语义不变。
+    let batch_free_text_supported =
+        !cfg!(target_os = "macos") && matches!(tool_id.as_str(), "claude" | "kimi");
     // **批次戊 E4-E6 + 2026-09-24**：多题交互能力（kimi K-5 / codex Tab 备注 /
     // opencode tab 切页 / claude Next+回车切题——用户实机取证 2.1.278）。
     let multi_question = matches!(tool_id.as_str(), "kimi" | "codex" | "opencode" | "claude");
@@ -7533,6 +7567,12 @@ pub async fn session_question(
             // 有编号 → 全链通；多选 Other 无编号 → 第 1 段如实中止引导终端，
             // 「未验不出手」由阶段机本身把守而非旗标一刀切）
             "multiFreeText": matches!(tool_id.as_str(), "claude" | "opencode" | "kimi"),
+            // **批量自由文本能力位**（Minor 1）：批量提交（submit-batch）的
+            // freeText 在 macOS（无回车草稿注入未交付）与 OpenCode（批量自由文本
+            // 未交付）上恒 `terminal_input_required` 中止——前端批量卡在**填写前**
+            // 据此直接提示终端作答，不渲染必然被拒的输入框。缺省 false（旧后端
+            // 前向兼容：不给出可能被拒的输入面）。与单题 `freeText` 旗标独立。
+            "batchFreeTextSupported": batch_free_text_supported,
             // **覆盖写入/清空能力位**（2026-10-05 深夜）：这两个按钮的键序语义须逐
             // 工具实机取证才可出手——opencode 已取证（enter 探针走位 + 退格清空闭环，
             // 本机自建会话活体验证）→ false（前端不渲染覆盖写入/清空按钮——「未取证

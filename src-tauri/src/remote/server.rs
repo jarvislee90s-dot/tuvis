@@ -13031,6 +13031,152 @@ mod tests {
         assert_eq!(audits[0].session_id, "sess_e");
     }
 
+    /// **Important 9（服务端收口）**：macOS 审批写端点必须在**任何键之前**识别
+    /// 「被请求的编号是计划批准框的反馈项（FEEDBACK_OPTION）」并拒绝——旧页面
+    /// （不认识 `planFeedbackSupported`）仍会携有效 dialogToken 请求 `dialog:3`；
+    /// 若放行，会先发导航/确认键**退出审批框**，随后 /session-plan-feedback 才报
+    /// `terminal_input_required`。本用例走真实路由 + 真实挂载 + FakeInjector：
+    /// 409 held `terminal_input_required`、零键、零审计。会话 id 独占
+    /// （投递类用例守卫 id 立规）。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approve_feedback_option_rejected_before_any_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sid = "sess_macos_feedback_gate";
+        // 与 inject::dialog 的 Claude 真机计划审批屏夹具同源（含反馈锚行）。
+        let screen = vec![
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                .to_string(),
+            String::new(),
+            " ❯ 1. Yes, and use auto mode".to_string(),
+            "   2. Yes, manually approve edits".to_string(),
+            "   3. Tell Claude what to change".to_string(),
+            "      shift+tab to approve with this feedback".to_string(),
+        ];
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2931, vec![screen]);
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        // 锁内实时屏读计数（反馈项判定依赖它；也为「未出键」留第二道证据）。
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_probe = reads.clone();
+        let inner_probe = state.screen_probe.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = Arc::new(move |sid_arg, pid| {
+            reads_probe.fetch_add(1, Ordering::SeqCst);
+            (inner_probe)(sid_arg, pid)
+        });
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:3", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409, "反馈项必须在出键前拒绝");
+        let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(value["status"], "held");
+        assert_eq!(value["error"], "terminal_input_required");
+        assert!(
+            fake.recorded_keys().is_empty() && fake.recorded().is_empty(),
+            "拒绝必须零投递（不得先退出审批框）"
+        );
+        assert!(reads.load(Ordering::SeqCst) > 0, "须先做锁内实时屏读");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits.is_empty(), "零投递不得写审计：{audits:?}");
+    }
+
+    /// **Important 9 反向锁（普通选项不回归）**：同一计划批准框的非反馈项
+    /// （`dialog:2`）照常走导航→确认，回执 key_sent 且只发 `down`+`enter`。
+    /// 屏读缝随按键推屏（焦点/输入区），与 task10 导航用例同骨架；会话 id 独占。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_approve_normal_option_still_sends_keys() {
+        let sid = "sess_macos_normal_option";
+        let (mut state, fake, _) =
+            single_tool_scripted_state(crate::session::AgentType::Claude, sid, 2932, vec![]);
+        Arc::get_mut(&mut state).unwrap().message_source = Box::new(|_, _, _| {
+            Ok(crate::remote::content::MessagesPage {
+                messages: vec![plan_msg(1, "# 计划：创建 a.txt")],
+                truncated: false,
+                cwd: None,
+            })
+        });
+        let probe_fake = fake.clone();
+        Arc::get_mut(&mut state).unwrap().screen_probe = std::sync::Arc::new(move |_, _| {
+            let keys = probe_fake.recorded_keys();
+            if keys.iter().any(|(_, key)| key == "enter") {
+                return Some(vec!["❯".into()]);
+            }
+            let focus_moved = keys.iter().any(|(_, key)| key == "down");
+            Some(vec![
+                " Claude has written up a plan and is ready to execute. Would you like to proceed?"
+                    .into(),
+                String::new(),
+                if focus_moved {
+                    "   1. Yes, and use auto mode"
+                } else {
+                    " ❯ 1. Yes, and use auto mode"
+                }
+                .into(),
+                if focus_moved {
+                    " ❯ 2. Yes, manually approve edits"
+                } else {
+                    "   2. Yes, manually approve edits"
+                }
+                .into(),
+                "   3. Tell Claude what to change".into(),
+                "      shift+tab to approve with this feedback".into(),
+            ])
+        });
+        persist_named_device(&state, "mm", "测试设备");
+        let app = router(state.clone());
+        let token = approval_dialog_token(&app, sid).await;
+        let request_body =
+            serde_json::json!({"sessionId": sid, "optionId": "dialog:2", "dialogToken": token})
+                .to_string();
+        let response = app
+            .oneshot(req(
+                "POST",
+                "/m/api/v1/session-approve",
+                Some("mam_device=mm"),
+                Some(&request_body),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(
+            fake.recorded_keys(),
+            vec![(2932, "down".to_string()), (2932, "enter".to_string())],
+            "普通选项必须照常导航并确认：{body}"
+        );
+        assert_eq!(status, 200, "普通选项不得回归为拒绝：{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["status"], "key_sent", "{body}");
+        let audits = state
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert_eq!(audits.len(), 1, "成功投递须留一条审计：{audits:?}");
+        assert_eq!(audits[0].action, "approve");
+        assert_eq!(audits[0].result, "ok");
+    }
+
     /// 审批应答（批准）：sess_h optionId=approve → 200 key_sent + FakeInjector 收到
     /// (pid=18, "1")（**无 [mobile] 前缀**——按键非文本）+ 审计 action=approve result=ok。
     /// 独占会话 sess_h——契约行为不变（按键映射/无前缀/审计）；sess_h 全测试集唯一归
@@ -13997,6 +14143,12 @@ mod tests {
         assert_eq!(
             result["batchSupported"], true,
             "标记实例在场必须宣称批量可用"
+        );
+        // Minor 1：claude 在非 macOS 上批量自由文本可用（Windows 语义 true）。
+        assert_eq!(
+            result["batchFreeTextSupported"],
+            !cfg!(target_os = "macos"),
+            "claude 批量自由文本能力位必须显式下发（macOS false）"
         );
         assert!(result["questionnaireAnchor"]
             .as_str()
@@ -15111,6 +15263,13 @@ mod tests {
                 serde_json::from_str(&body_string(response).await).unwrap();
             assert_eq!(info["available"], true, "{tool}: {info}");
             assert_eq!(info["batchSupported"], true, "{tool}: {info}");
+            // Minor 1：批量自由文本能力位——OpenCode 恒 false（批量自由文本未
+            // 交付，端点 terminal_input_required 前截）；Kimi 在非 macOS 为 true。
+            assert_eq!(
+                info["batchFreeTextSupported"],
+                tool == "kimi" && !cfg!(target_os = "macos"),
+                "{tool}: 批量自由文本能力位必须与批量端点支持面一致：{info}"
+            );
             let anchor = info["questionnaireAnchor"]
                 .as_str()
                 .expect("原生事件 id 必须签发 anchor")
@@ -21793,6 +21952,13 @@ mod tests {
             v["feedbackOption"], "dialog:3",
             "反馈选项 id = 账本锚命中的屏上编号"
         );
+        // Important 9：计划反馈能力位显式下发——非 macOS 为 true，macOS 为 false
+        // （/session-plan-feedback 在 macOS 恒 terminal_input_required）。
+        assert_eq!(
+            v["planFeedbackSupported"],
+            !cfg!(target_os = "macos"),
+            "计划反馈能力位必须显式下发（macOS false）"
+        );
     }
 
     /// 反向锁：缝给**非计划框**的普通对话框选项（无 FEEDBACK_OPTION 锚）→
@@ -21834,6 +22000,8 @@ mod tests {
         assert_eq!(v["dialog"], true);
         assert_eq!(v["planDialog"], false);
         assert_eq!(v["feedbackOption"], serde_json::Value::Null);
+        // Important 9：非计划框恒无反馈通道 → 能力位 false（前端据此不进反馈态）。
+        assert_eq!(v["planFeedbackSupported"], false);
     }
 
     /// 2026-10-04 审批卡不出修复：**claude 计划预期态 → 屏读出 1/2/3**。

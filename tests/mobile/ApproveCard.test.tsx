@@ -976,6 +976,49 @@ describe("ApproveCard：计划批准卡（2026-10-04）", () => {
       false
     );
   });
+
+  it("Important 9：planFeedbackSupported=false（macOS）→ 反馈入口渲染为终端提示，点击零请求、不进反馈态", async () => {
+    installFetch();
+    routes.options = approveOptions({
+      ...planDialogOptions(),
+      planFeedbackSupported: false,
+    });
+    const onReady = vi.fn();
+    render(<ApproveCard session={{ id: "sess-plan-macos" }} onPlanFeedbackReady={onReady} />);
+    // 反馈行降级为提示（无按钮）——文案为终端操作引导
+    const hint = await screen.findByTestId("approve-feedback-terminal-hint");
+    expect(hint.textContent).toContain("终端输入修改意见");
+    // 不提供可点的反馈入口（绝不先发反馈键退出审批框）
+    expect(screen.queryByTestId("approve-option-feedback")).toBeNull();
+    // 其余选项照常可用（不误伤整卡）
+    expect(screen.getByTestId("approve-option-dialog:1")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("approve-option-dialog:1"));
+    await flushAsync();
+    // 只有点选项的 1 次请求；反馈键（dialog:3）从未发出
+    expect(approveCalls()).toHaveLength(1);
+    expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body)).optionId).toBe(
+      "dialog:1"
+    );
+    expect(onReady).not.toHaveBeenCalled();
+    const fbCalls = fetchMock.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes("/session-plan-feedback")
+    );
+    expect(fbCalls).toHaveLength(0);
+  });
+
+  it("Important 9 对照：planFeedbackSupported 缺省/true → 反馈入口维持可点（既有行为零变化）", async () => {
+    installFetch();
+    routes.options = planDialogOptions();
+    routes.approve = { status: "key_sent" };
+    const onReady = vi.fn();
+    render(<ApproveCard session={{ id: "sess-plan-win" }} onPlanFeedbackReady={onReady} />);
+    fireEvent.click(await screen.findByTestId("approve-option-feedback"));
+    await flushAsync();
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((approveCalls()[0][1] as RequestInit).body)).optionId).toBe(
+      "dialog:3"
+    );
+  });
 });
 
 // ==== Task 15 止血门（第二轮复评 J1）：session-approve 409 的前端分诊 ====
@@ -1034,6 +1077,37 @@ describe("ApproveCard：app_form_pending 分诊（Task 15 止血门）", () => {
     expect(err.textContent).toBe(REASON);
     expect(err.textContent).not.toContain("409");
     expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("旧页面携有效令牌点反馈项，服务端在任何键前 409 terminal_input_required → 展示终端引导而非原样「... 409」", async () => {
+    installFetch();
+    // 旧页面载荷：无 planFeedbackSupported（= 84b3f8b6 已打开的页面），反馈入口仍可点
+    routes.options = approveOptions({
+      dialog: true,
+      planDialog: true,
+      feedbackOption: "dialog:3",
+      options: [
+        { id: "dialog:1", label: "Yes, and use auto mode" },
+        { id: "dialog:2", label: "Yes, manually approve edits" },
+        { id: "dialog:3", label: "Tell Claude what to change" },
+      ],
+    });
+    routes.approveStatus = 409;
+    routes.approveBody = { status: "held", error: "terminal_input_required" };
+    const onReady = vi.fn();
+    render(
+      <ApproveCard session={{ id: "sess-old-page-feedback" }} onPlanFeedbackReady={onReady} />
+    );
+    fireEvent.click(await screen.findByTestId("approve-option-feedback"));
+    const err = await screen.findByTestId("approve-error");
+    expect(err.textContent).toContain("终端输入修改意见");
+    expect(err.textContent).not.toContain("409");
+    expect(onReady).not.toHaveBeenCalled();
+    // 只有一次审批请求（反馈键）；零 plan-feedback 调用
+    expect(approveCalls()).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter((c: unknown[]) => String(c[0]).includes("/session-plan-feedback"))
+    ).toHaveLength(0);
   });
 });
 

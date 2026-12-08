@@ -522,6 +522,44 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     }
   );
 
+  it("Minor 1：batchFreeTextSupported=false（OpenCode/macOS）→ 批量卡不渲染输入框，改提示终端作答", async () => {
+    const info = { ...batchInfo("opencode"), batchFreeTextSupported: false };
+    const fetchMock = installBatchFetch(info);
+    render(<QuestionCard session={{ id: "batch-notxt", agentType: "opencode" }} />);
+    await screen.findByTestId("question-multi-current");
+    // 第一题多选/单选均不给输入框；终端作答提示可见
+    expect(screen.queryByTestId("question-multi-freetext-input")).toBeNull();
+    expect(screen.getByTestId("question-multi-freetext-terminal-hint").textContent).toContain(
+      "请在终端作答"
+    );
+    // 切到下一题同样不给（能力位是整卷的）
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    await flushAsync();
+    expect(screen.queryByTestId("question-multi-freetext-input")).toBeNull();
+    expect(screen.getByTestId("question-multi-freetext-terminal-hint")).toBeTruthy();
+    // 选项点选照常可用（只降级自由文本面，不误伤整卡）
+    fetchMock.mockClear();
+    fireEvent.click(screen.getByTestId("question-multi-option-0"));
+    await flushAsync();
+    expect(fetchMock).not.toHaveBeenCalled();
+    // 确认卡提交仍走一次整卷请求（无自由文本 → freeText 恒 null）
+    fireEvent.click(screen.getByTestId("question-multi-advance"));
+    await flushAsync();
+    fireEvent.click(screen.getByTestId("question-confirm-submit"));
+    await flushAsync();
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body.answers.every((a: { freeText: string | null }) => a.freeText === null)).toBe(true);
+  });
+
+  it("Minor 1 对照：batchFreeTextSupported 缺省/true → 批量卡输入框维持既有行为", async () => {
+    installBatchFetch(batchInfo("claude"));
+    render(<QuestionCard session={{ id: "batch-freetext-ok", agentType: "claude" }} />);
+    await screen.findByTestId("question-multi-current");
+    expect(screen.getByTestId("question-multi-freetext-input")).toBeTruthy();
+    expect(screen.queryByTestId("question-multi-freetext-terminal-hint")).toBeNull();
+  });
+
   it("B4.7 填完草稿后屏读不可用时禁用提交和编辑", async () => {
     let info = batchInfo("opencode");
     const fetchMock = vi.fn(

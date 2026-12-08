@@ -2713,7 +2713,8 @@
       "batchPossiblyDelivered": "⚠ 可能已写入终端（未确认送达）：不要直接重发原草稿。",
       "batchDefinitelyUnsent": "确定未写入终端，可安全重试。",
       "batchReConfirmTerminal": "可能已写入终端（未确认送达）：请到终端人工核对并直接在终端完成/清理本卷；本卡片内禁止重放原草稿。注意：仅刷新/重开卡片不会自动解锁此项。",
-      "batchHoldRegisterFailed": "无法安全登记防重放状态（本地存储不可用），已阻止发送；请刷新页面后重试。"
+      "batchHoldRegisterFailed": "无法安全登记防重放状态（本地存储不可用），已阻止发送；请刷新页面后重试。",
+      "batchFreeTextTerminalOnly": "当前暂不支持批量提交自由文本——请在终端作答"
     },
     "pair": {
       "title": "兔维斯 远程接入",
@@ -3261,6 +3262,7 @@
       "dialogLabel": "以下选项读自终端对话框，点按即代你按对应数字键",
       "dialogLabelPlan": "以下选项读自终端对话框——点按即代你用方向键选择；反馈项会打开意见输入框",
       "feedbackEntry": "输入修改意见 →",
+      "feedbackTerminalOnly": "当前平台不支持在手机上输入计划反馈——请直接在终端输入修改意见",
       "degradedChecking": "正在核对终端对话框——读到选项后上方按键可用",
       "degradedMissed": "仍未读到终端对话框选项——上方按键保持禁用，请到终端确认当前面板",
       "tokenMissingHint": "已识别终端对话框但尚未取得本次屏面身份——请在终端清除弹框/完成授权后点「检查终端对话框」重新核对",

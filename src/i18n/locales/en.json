@@ -2713,7 +2713,8 @@
       "batchPossiblyDelivered": "⚠ Possibly delivered (delivery unconfirmed): do NOT resend the same draft immediately.",
       "batchDefinitelyUnsent": "Definitely not written to the terminal; safe to retry.",
       "batchReConfirmTerminal": "Possibly delivered (unconfirmed): verify in the terminal and finish/clear this questionnaire there; replaying the same draft is blocked in this card. Note: merely refreshing/reopening the card will NOT unlock it automatically.",
-      "batchHoldRegisterFailed": "Could not safely record the anti-duplication state (local storage unavailable); sending was blocked. Please refresh and retry."
+      "batchHoldRegisterFailed": "Could not safely record the anti-duplication state (local storage unavailable); sending was blocked. Please refresh and retry.",
+      "batchFreeTextTerminalOnly": "Batch submission of free text is not supported here — please answer in the terminal."
     },
     "pair": {
       "title": "Tuvis Remote Access",
@@ -3261,6 +3262,7 @@
       "dialogLabel": "Options read from the terminal dialog — tapping presses the matching number key for you",
       "dialogLabelPlan": "Options read from the terminal dialog — tapping navigates with the arrow keys for you; the feedback item opens the comment input",
       "feedbackEntry": "Add feedback →",
+      "feedbackTerminalOnly": "Plan feedback cannot be entered on the phone on this platform — enter your feedback directly in the terminal",
       "degradedChecking": "Verifying the terminal dialog — the buttons above enable once options are read",
       "degradedMissed": "Still no options read from the terminal dialog — the buttons above stay disabled; confirm the current panel in the terminal",
       "tokenMissingHint": "The terminal dialog was recognized but no screen identity was issued this time — clear the popup / finish granting permission in the terminal, then tap \"Check terminal dialog\" to re-verify",

@@ -236,9 +236,13 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
   /** 2026-10-04 计划批准卡：反馈入口（feedbackOption 行）——**就是点选项 3 本身**
    *  （POST /session-approve {optionId:"dialog:3"}，后端计划框导航优先键序；探测定
    *  案 2026-10-04 §S3：选 3 = 计划被拒回空 composer、plan 模式保持）。成功即上报
-   *  父级换渲染 PlanFeedbackBar；失败文案复用 error 态（按钮保持可点可重试）。 */
+   *  父级换渲染 PlanFeedbackBar；失败文案复用 error 态（按钮保持可点可重试）。
+   *  **能力位先行（Important 9）**：`planFeedbackSupported === false`（macOS）时
+   *  入口在渲染层已降级为终端提示，本函数不可达；保留首行守卫作纵深防御——绝不
+   *  先发反馈键退出审批框再发现反馈通道不可用。 */
   const handleFeedbackStart = useCallback(async () => {
     if (busy || sent) return;
+    if (options?.planFeedbackSupported === false) return;
     setBusy(true);
     setError(null);
     const pairingEpochAtStart = currentPairingEpoch();
@@ -478,6 +482,20 @@ export default function ApproveCard({ session, onPlanFeedbackReady }: ApproveCar
             // 「告诉 Claude 要改什么」入口——点击 start 进反馈编辑态（换渲染
             // PlanFeedbackBar），**不**直发按键。其余选项照常代按。
             const isFeedback = options.planDialog === true && o.id === options.feedbackOption;
+            // **Important 9 能力位降级**：反馈通道不可用（macOS）→ 该行渲染为
+            // 终端提示行而非按钮——绝不先发反馈键退出审批框再报不可用。
+            if (isFeedback && options.planFeedbackSupported === false) {
+              return (
+                <div
+                  key={o.id}
+                  data-testid="approve-feedback-terminal-hint"
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-700 dark:border-amber-400/40 dark:bg-amber-400/5 dark:text-amber-400"
+                >
+                  <span className="font-medium">{o.label}</span>
+                  <p className="mt-0.5">{i18n.t("mobile.approve.feedbackTerminalOnly")}</p>
+                </div>
+              );
+            }
             return (
               <button
                 key={o.id}

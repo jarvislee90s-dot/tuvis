@@ -580,8 +580,26 @@ function BatchQuestionCard({
               />
             ))}
           </div>
-          {info.freeText === true &&
-            (!q.multiSelect || info.navBoth === true || info.multiFreeText === true) && (
+          {(() => {
+            // **Minor 1 能力位降级**：批量提交的 freeText 在该平台/工具上恒被
+            // `terminal_input_required` 打回（macOS 无回车草稿注入未交付 /
+            // OpenCode 批量自由文本未交付）→ 填写前直接提示终端作答，不渲染
+            // 必然被拒的输入框（单题 /answer 路径的 freeText 旗标不受影响）。
+            const wouldRenderInput =
+              info.freeText === true &&
+              (!q.multiSelect || info.navBoth === true || info.multiFreeText === true);
+            if (!wouldRenderInput) return null;
+            if (info.batchFreeTextSupported === false) {
+              return (
+                <p
+                  data-testid="question-multi-freetext-terminal-hint"
+                  className="mt-2 text-xs text-amber-700 dark:text-amber-400"
+                >
+                  {i18n.t("mobile.question.batchFreeTextTerminalOnly")}
+                </p>
+              );
+            }
+            return (
               <label className="mt-2 block text-xs">
                 {i18n.t("mobile.question.freeInputLabel")}
                 <input
@@ -602,7 +620,8 @@ function BatchQuestionCard({
                   className="mt-1 w-full rounded-lg border border-[var(--cb)] bg-[var(--cbg)] px-2 py-1.5"
                 />
               </label>
-            )}
+            );
+          })()}
         </div>
       )}
       {confirmPage && !submitted && (
