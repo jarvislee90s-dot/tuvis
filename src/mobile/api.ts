@@ -2245,7 +2245,6 @@ export function terminalDeliveryUncertain(error: string | null | undefined): boo
     typeof error === "string" &&
     (error.includes("INJECT_FOCUS_DRIFT_UNCERTAIN") ||
       error.includes("INJECT_TMUX_KEY_FAIL") ||
-      error.includes("INJECT_ATTACH_RELEASE_FAILED") ||
       error.includes("(sent keys:"))
   );
 }
@@ -2258,11 +2257,14 @@ export function modeSwitchWroteSomething(result: {
   writtenStage?: string | null;
   releaseWarning?: string | null;
 }): boolean {
-  return (
-    Boolean(result.writtenStage) ||
-    Boolean(result.releaseWarning) ||
-    terminalDeliveryUncertain(result.error)
-  );
+  // **结构化字段优先**：新后端在失败回执里显式携带 writtenStage（可为 null）。
+  // 二者皆 null/缺省 = 投递前失败（如起始 FreeConsole/探测复位失败），此时
+  // 明确零写——不得仅凭 INJECT_ATTACH_RELEASE_FAILED 文案上锁，否则用户无法重试。
+  if ("writtenStage" in result || "releaseWarning" in result) {
+    return Boolean(result.writtenStage) || Boolean(result.releaseWarning);
+  }
+  // 老后端无结构化字段：回退既有不确定文案判据（兼容不误重发）。
+  return terminalDeliveryUncertain(result.error);
 }
 
 /** 审批应答**错误码 → 用户可读文案**（第二轮复评 J1 抽出：ApproveCard 的

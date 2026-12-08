@@ -2510,6 +2510,7 @@
       "releaseWarningUnconfirmed": "Written but delivery is unconfirmed, and the console reset failed — verify the terminal manually (do not resend)",
       "writtenStage": {
         "draft": "draft already written",
+        "menu_open": "menu already opened (tier not selected yet)",
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent"
       },
@@ -3518,7 +3519,8 @@
       "sessionEnded": "The session has ended — return to the board and refresh",
       "releaseWarning": "The terminal console reset failed; the attach state is uncertain — verify the terminal manually",
       "writtenStage": {
-        "draft": "draft/command already written",
+        "draft": "draft already written",
+        "menu_open": "menu already opened (tier not selected yet)",
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent"
       },

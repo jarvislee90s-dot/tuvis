@@ -2510,6 +2510,7 @@
       "releaseWarningUnconfirmed": "已写入但尚未确认送达，且控制台复位异常——请人工核对终端（请勿重复发送）",
       "writtenStage": {
         "draft": "草稿已写入",
+        "menu_open": "菜单已打开（尚未选档）",
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出"
       },
@@ -3518,7 +3519,8 @@
       "sessionEnded": "会话已结束，请返回看板刷新",
       "releaseWarning": "终端控制台复位异常，附加态不确定——请人工核对终端",
       "writtenStage": {
-        "draft": "已写入草稿/命令",
+        "draft": "草稿已写入",
+        "menu_open": "菜单已打开（尚未选档）",
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出"
       },

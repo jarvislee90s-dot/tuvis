@@ -13886,7 +13886,17 @@ fn menu_stages(
                             if let Some(code) = release {
                                 release_fault.set(Some(code));
                             }
-                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
+                            // 按**编排动作**记阶段，不按「发了键」一刀切：
+                            // - esc = 段 0 残留清理（尚未开菜单/选档）→ 不推进阶段；
+                            // - tab = 开菜单（首次或窗尽补发）→ menu_open；
+                            // - 数字/enter/方向/空格等 = 选档或确认 → final_key。
+                            match key {
+                                "esc" => {}
+                                "tab" => written_stage
+                                    .set(Some(crate::inject::queue::WriteStage::MenuOpen)),
+                                _ => written_stage
+                                    .set(Some(crate::inject::queue::WriteStage::FinalKey)),
+                            }
                             key_delay();
                             Ok(())
                         }
@@ -14009,6 +14019,12 @@ fn menu_stages(
                 Ok(release) => {
                     if let Some(code) = release {
                         release_fault.set(Some(code));
+                    }
+                    // 按编排动作：esc 为清理（不推进）；导航键 move 到目标档；
+                    // enter 为最终确认 → 推进 final_key。
+                    match key {
+                        "esc" => {}
+                        _ => written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey)),
                     }
                     key_delay();
                     Ok(())

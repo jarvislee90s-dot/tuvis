@@ -112,6 +112,97 @@ function editAndApply(sheet: HTMLElement) {
 }
 
 describe("C08 终端 Sheet 核对所有权", () => {
+  it("ModeBar 已写阶段失败（writtenStage=enqueued）→ 保锁并显示阶段文案", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error: "QUEUE_ESC_FAIL: Esc 直插失败",
+            writtenStage: "enqueued",
+            releaseWarning: null,
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    // 已写：必须登记核对锁，且错误提示带阶段文案（不压平）
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("mode-error").textContent).toContain("已进入终端队列")
+    );
+  });
+
+  it("ModeBar 预写阶段释放失败（结构化全 null）→ 不上核对锁，按钮保持可重试", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          return json({
+            status: "failed",
+            error:
+              "INJECT_ATTACH_RELEASE_FAILED: 起始控制台释放连续失败（0x00001234），附加态不确定",
+            writtenStage: null,
+            releaseWarning: null,
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    // 明确零写：不登记核对锁、不出现「重新核对」独占入口
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(screen.queryByRole("button", { name: /重新核对/ })).toBeNull();
+  });
+
+  it("Sheet 预写阶段失败（writtenStage/releaseWarning 均 null）→ 明确零写、不上核对锁、可重试", async () => {
+    let posts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 投递前释放失败：结构化字段都是 null —— 必须按零写处理
+          return json({
+            status: "failed",
+            error:
+              "INJECT_ATTACH_RELEASE_FAILED: 起始控制台释放连续失败（0x00001234），附加态不确定",
+            writtenStage: null,
+            releaseWarning: null,
+          });
+        }
+        if (url.includes("/session-mode")) return json(view());
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    // 明确零写：不得登记核对锁（否则用户无法重试）
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false);
+    expect(within(sheet).queryByTestId("session-options-recheck")).toBeNull();
+    expect(status).not.toHaveTextContent("结果未知");
+  });
+
   it("Sheet 写失败带 writtenStage（已写阶段）→ 登记核对锁并展示阶段 + 防重", async () => {
     let posts = 0;
     vi.stubGlobal(
