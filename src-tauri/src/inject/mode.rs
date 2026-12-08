@@ -2808,6 +2808,10 @@ pub trait MenuTerminal {
     fn send(&mut self, key: &str) -> Result<(), String>;
     /// 按键后给 TUI 重绘留时间（生产 = 睡眠；测试 = 空操作或推进脚本）
     fn settle(&mut self);
+    /// 【第五轮 C4】阶段机在发出**导航键**前告知该步的**预期起始焦点**（块内行号）。
+    /// 生产包装层据此把预期焦点绑进导航动作，供锁内最终屏核对「焦点仍在预期行」。
+    /// 默认 no-op（普通终端不关心）。
+    fn set_expected_focus(&mut self, _row: Option<usize>) {}
 }
 
 /// 把三个独立闭包（读/发/等）适配成 [`MenuTerminal`]——生产侧与既有单测的便利入口。

@@ -1689,3 +1689,62 @@ mod tests {
         kill_probe(pid);
     }
 }
+
+/// 【第六轮 I2】批量正文草稿的**单锁单附加**读→验→写入口：与
+/// [`read_verify_send_key_spec_deadline`] 同一纪律——一次取锁、一次 attach、
+/// 同一 `CONOUT$` 读当前可见窗 → `verify(&screen)` → 仅验过后开 `CONIN$` 写正文
+/// （不带提交回车）。**绝不使用缓存屏**：验证与写入在同一临界区的同一读屏上完成。
+pub(crate) fn verify_and_inject_text_draft_spec_deadline(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    outer_deadline: Option<std::time::Instant>,
+    verify: &dyn Fn(&[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = console_lock_deadline(outer_deadline)?;
+    let chars = text.chars().count();
+    let local_deadline =
+        Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let deadline = outer_deadline.map_or(local_deadline, |outer| outer.min(local_deadline));
+    let bp = families::use_backpressure(spec, chars);
+    let body = text_records(text, &WinKeyLayout);
+    with_console(pid, false, open_conout, |conout| {
+        // 1) 同一临界区内重读当前可见窗并验证（零缓存屏）。
+        let screen = read_window_lines(conout)?;
+        verify(&screen)?;
+        // 2) 验过后才打开 CONIN$ 写正文；写前紧邻绝对截止检查。
+        // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
+        let conin = match unsafe { open_conin() } {
+            Ok(handle) => handle,
+            Err(_) => {
+                return Err("INJECT_ZERO_WRITE: 打开 CONIN$ 失败，确定未写入".into());
+            }
+        };
+        let flat: Vec<FlatKeyRecord> = body.iter().map(FlatKeyRecord::from).collect();
+        let outcome = gated_write_before_deadline(Instant::now(), deadline, || {
+            let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) } {
+                Ok(n) => (n, None),
+                Err(e) => (0, Some(e.code().0 as u32)),
+            };
+            classify_gated_write(written, flat.len(), err)
+        });
+        // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
+        unsafe {
+            let _ = CloseHandle(conin);
+        }
+        match outcome {
+            GatedWriteOutcome::Written => Ok(()),
+            GatedWriteOutcome::NotWritten => Err(
+                "INJECT_ZERO_WRITE: 本轮确定未写入正文，请重新读屏核对后重试（不基于旧屏补发）"
+                    .into(),
+            ),
+            GatedWriteOutcome::MayHaveWritten => Err(
+                "INJECT_PARTIAL_WRITE: 正文写入事实未知，可能已发出部分字符——已停住，请人工核对（不补发）"
+                    .into(),
+            ),
+            GatedWriteOutcome::DeadlineExpired => Err(
+                "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何字符".into(),
+            ),
+        }
+    })
+}

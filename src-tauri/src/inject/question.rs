@@ -4506,15 +4506,20 @@ where
     })?;
     let mut rows = parse_question_rows(&first);
     if rows.is_empty() {
-        return Err(StageAbort::screen(
+        // 【第六轮 I3】已有屏 → 携带触发帧 + 原因码
+        return Err(StageAbort::screen_with_reason(
             "屏上解析不出问答选项块（未见推进行 Submit/Next 或编号块不连续）——已中止，未发任何键；请人工核对终端",
+            first.clone(),
+            "option_block_unparseable",
         ));
     }
     // 身份核验（2026-09-24 评审 I1）：屏上题干与载荷题干不一致 = 终端显示的不是
     // 手机卡当前的题（用户已手动 ←/→ 切题）——切勾会作用到别的题上，必须中止
     if !screen_question_matches(&first, expected_question) {
-        return Err(StageAbort::screen(
+        return Err(StageAbort::screen_with_reason(
             "屏幕上的题目与手机卡片不一致（可能已在终端手动切题）——已中止，未发任何键；请在终端回到当前题目后重试",
+            first.clone(),
+            "question_identity_mismatch",
         ));
     }
     // ===== 数字直选自适应（2026-10-03 用户设计）：先按能力值分流 =====
@@ -4588,18 +4593,30 @@ where
             break; // 回退走位（下方既有编排）
         }
     }
-    let mut cur = unique_focused_row(&rows).ok_or_else(|| {
-        StageAbort::screen(
-            "问答屏上解析不到唯一焦点行（❯ 标记缺失或多行）——不猜起点，已中止，未发任何键",
-        )
-    })?;
-    let target = locate_option_row(&rows, target_option).ok_or_else(|| {
-        StageAbort::screen(format!(
-            "屏上选项块里找不到第 {} 个模型选项（编号 {} 行）——已中止，未发任何键",
-            target_option + 1,
-            target_option + 1
-        ))
-    })?;
+    let mut cur = match unique_focused_row(&rows) {
+        Some(row) => row,
+        None => {
+            return Err(StageAbort::screen_with_reason(
+                "问答屏上解析不到唯一焦点行（❯ 标记缺失或多行）——不猜起点，已中止，未发任何键",
+                first.clone(),
+                "focus_unreadable",
+            ));
+        }
+    };
+    let target = match locate_option_row(&rows, target_option) {
+        Some(row) => row,
+        None => {
+            return Err(StageAbort::screen_with_reason(
+                format!(
+                    "屏上选项块里找不到第 {} 个模型选项（编号 {} 行）——已中止，未发任何键",
+                    target_option + 1,
+                    target_option + 1
+                ),
+                first.clone(),
+                "target_option_absent",
+            ));
+        }
+    };
     // ===== 第 2 段：走位（方向感知；每步复核沿目标方向位移恰 1 行）=====
     let max_steps = rows.len() + 2;
     let mut steps = 0usize;
@@ -4610,6 +4627,9 @@ where
             )));
         }
         let key = if target > cur { "down" } else { "up" };
+        // 【第五轮 C4】把本步预期的**起始焦点行**告知包装层：导航动作在锁内
+        // 最终屏核对「焦点仍在 cur」——用户已把焦点挪走时 enter/方向键零写。
+        terminal.set_expected_focus(Some(cur));
         terminal.send(key).map_err(|e| {
             StageAbort::delivery(format!(
                 "INJECT_DELIVERY_FAIL: 方向键 {key} 投递失败（{e}）"
@@ -6029,15 +6049,134 @@ fn batch_question_snapshot(
     Some(snapshot)
 }
 
-/// 【第五轮 C3】OpenCode 无 `Questions` 页锚时的**唯一活动题页判据**。
+/// 【第六轮 C3】OpenCode **唯一活动面板**（一次解析，多处共享）。
 ///
-/// 上一版只检查「全窗搜出的编号值是否按序」，历史题干 + 历史编号行仍可能被当成
-/// 活动题页。本版要求**同一可唯一定位的活动区块**同时满足：
-/// 1. 有 OpenCode 题页页脚锚（`enter toggle`/`enter edit`/`enter done` 之一）——
-///    该页脚只出现在活对话框，历史 transcript 不含；
-/// 2. 区块内是**连续编号** 1..=n 的选项行（末行 = 自有作答入口），逐个对位载荷选项；
-/// 3. 区块题干区规范化文本唯一对位当前载荷题（不含任何其他载荷题）。
-/// 入口（`matches_question`）与最终屏（`heading_matches`）共用本函数。
+/// 复审第五轮 C3：上一版判据在全窗反向收编号，跳过任意非编号行，仍可能把旧编号块
+/// 和后面的页脚拼起来；且各消费方（入口/绑定/写后/最终）各写一套判据。本版把
+/// 「面板边界 + 题干 + 连续编号 + 自由行 + 页脚」一次性解析成一个结构：
+/// - 面板**上边界** = 最后一个 `Questions` 页锚（有页锚）或最后一个「页脚之前、
+///   题干/编号块起点」；下边界 = 页脚行（含 `enter toggle`/`enter edit`/
+///   `enter done`/`enter submit`/`enter confirm`）。
+/// - 面板内**必须**是同一连续块：编号严格 1..=n（允许选项后的缩进描述行），末行为
+///   自有作答；**遇到块外非编号实质文本（题干/历史残留）即停**，绝不越过边界拼接。
+/// - 面板页脚只接受真实页脚词形（多选 toggle / 单选 submit|confirm / 编辑 edit|done）。
+/// 入口、选项绑定、单选校验、写后核验、最终屏共用本函数。
+pub(crate) struct OpenCodePanel {
+    /// 面板切片在整屏中的起止（用于后续解析只在该区间内进行）
+    pub start: usize,
+    pub end: usize,
+    /// 面板题干规范化文本（活动块首之前最近的非空行）
+    pub heading: String,
+    /// 逐项编号行（含末行自由作答）：`(屏上编号, 纯标签)`
+    pub numbered: Vec<(usize, String)>,
+    /// 自由作答行编号
+    pub own_number: usize,
+}
+
+/// 解析唯一活动面板。`offset_start` 为搜索起点（有页锚时 = 页锚后一行）。
+///
+/// **以页脚为锚向上收块**（活动面板紧邻其页脚，历史编号块在其上方被断号隔开）：
+/// 1. 页脚 = `offset_start` 之后**最后一个**真实页脚词形行（多选 `enter toggle`、
+///    单选 `enter submit`/`enter confirm`、编辑 `enter edit`/`enter done`）；
+/// 2. 从页脚向上逐行：编号行必须**严格递减 1**（1,2,… 的逆序），非编号行忽略；
+///    一旦某编号行不等于期望值 → 断块（历史块/正文列表到此为止）；
+/// 3. 必须收到 1 号；块内编号恰 1..=n+1（选项+自由行），末行自由作答，逐项对位；
+/// 4. 题干 = 块首之前最近 ≤4 行非空（限在 `offset_start..块首` 内）。
+fn opencode_active_panel(
+    screen: &[String],
+    question: &Question,
+    offset_start: usize,
+) -> Option<OpenCodePanel> {
+    let strip_marker = crate::inject::dialog::strip_cursor_marker;
+    // 1) 最后一个真实页脚
+    let footer_idx = screen[offset_start..]
+        .iter()
+        .rposition(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("enter toggle")
+                || lower.contains("enter edit")
+                || lower.contains("enter done")
+                || lower.contains("enter submit")
+                || lower.contains("enter confirm")
+        })
+        .map(|i| offset_start + i)?;
+    // 2) 向上收连续递减编号块
+    let mut numbered: Vec<(usize, String, usize)> = Vec::new();
+    let mut expect: Option<usize> = None;
+    let mut block_first_idx = footer_idx;
+    for idx in (offset_start..footer_idx).rev() {
+        let (text, _) = strip_marker(&screen[idx]);
+        let t = text
+            .trim_start()
+            .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}'])
+            .trim_start();
+        let Some((n, label, _)) = crate::inject::dialog::parse_option_line(t) else {
+            // 非编号行（题干/描述/空行）：忽略，继续向上
+            continue;
+        };
+        let n = n as usize;
+        match expect {
+            Some(want) => {
+                if n != want {
+                    break; // 断号 = 上方是历史/正文编号块
+                }
+            }
+            None => {
+                // 块首：页脚上方第一个编号行
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        numbered.push((n, label, idx));
+        block_first_idx = idx;
+        if n == 1 {
+            break;
+        }
+        expect = Some(n.saturating_sub(1));
+    }
+    numbered.reverse();
+    if numbered.is_empty() || numbered.len() != question.options.len() + 1 {
+        return None;
+    }
+    let sequential = numbered
+        .iter()
+        .enumerate()
+        .all(|(i, (n, _, _))| *n == i + 1);
+    if !sequential {
+        return None;
+    }
+    let own = numbered.last()?;
+    let own_lower = own.1.to_lowercase();
+    if !(own_lower.contains(OPENCODE_OWN_ANSWER_LABEL) || own_lower.starts_with("type something")) {
+        return None;
+    }
+    for ((_, label, _), expected) in numbered.iter().zip(question.options.iter()) {
+        let pure = split_checkbox(label.trim()).1.trim();
+        let pure = pure.trim_end().trim_end_matches(['✓', '✔']).trim();
+        if pure != expected.label.trim() {
+            return None;
+        }
+    }
+    // 4) 题干：块首之前最近 ≤4 行非空（只在 offset_start..块首 内取）
+    let heading_lo = block_first_idx.saturating_sub(4).max(offset_start);
+    let heading: String = screen[heading_lo..block_first_idx]
+        .iter()
+        .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+        .collect();
+    let own_number = numbered.last().map(|(n, _, _)| *n).unwrap_or(0);
+    Some(OpenCodePanel {
+        start: block_first_idx,
+        end: footer_idx,
+        heading,
+        numbered: numbered.into_iter().map(|(n, l, _)| (n, l)).collect(),
+        own_number,
+    })
+}
+
+/// 【第六轮 C3】OpenCode 活动题页判据（统一入口）：一次解析唯一活动面板，
+/// 题干唯一对位当前载荷题（不含其他载荷题），页脚真实、编号连续、末行自由作答。
+/// **有页锚但题干身份不符 → 直接拒绝**（不再退回选项视图）。
 pub(crate) fn active_question_identity_ok(
     tool: &str,
     screen: &[String],
@@ -6050,100 +6189,20 @@ pub(crate) fn active_question_identity_ok(
     let Some(question) = questions.get(index) else {
         return false;
     };
-    // 页锚在场：走有锚快照（唯一对位已在快照内）。
-    if batch_question_snapshot(tool, screen, questions, index).is_some() {
-        return true;
-    }
-    // 无页锚：必须先见到 OpenCode 题页页脚锚（活对话框信号；历史残留无此锚）。
-    let footer_present = screen.iter().any(|line| {
-        let lower = line.to_lowercase();
-        lower.contains("enter toggle")
-            || lower.contains("enter edit")
-            || lower.contains("enter done")
-    });
-    if !footer_present {
+    // 有页锚：面板从页锚之后开始；无页锚：从头开始。两种都由同一解析器判定。
+    let offset = opencode_question_page_slice(screen)
+        .map(|page| screen.len() - page.len())
+        .unwrap_or(0);
+    let Some(panel) = opencode_active_panel(screen, question, offset) else {
+        return false;
+    };
+    // 面板内编号必须恰好 1..=n+1（选项 + 自由行）且末行 = 自由行编号。
+    if panel.numbered.len() != question.options.len() + 1
+        || panel.own_number != panel.numbered.len()
+    {
         return false;
     }
-    // 从**最后一个**页脚锚向前收一个活动区块：编号行必须连续且属同一块，
-    // 题干区在块首之前。历史编号行与本块之间必然被非编号行/断号隔开。
-    let footer_idx = screen
-        .iter()
-        .rposition(|line| {
-            let lower = line.to_lowercase();
-            lower.contains("enter toggle")
-                || lower.contains("enter edit")
-                || lower.contains("enter done")
-        })
-        .unwrap_or(screen.len());
-    let block = &screen[..footer_idx];
-    // 反向收「紧邻页脚、编号严格递减 1」的块：描述行（非编号）在已起块内可跳过，
-    // 一旦遇到**编号断号**即断块（历史残留必然在此处断）。收到 1 号即完成。
-    let mut numbered: Vec<(usize, String)> = Vec::new();
-    let mut active_block_start: Option<usize> = None;
-    let mut expect = None::<usize>;
-    for (pos, line) in block.iter().enumerate().rev() {
-        let text = line
-            .trim()
-            .trim_start_matches(['\u{2503}', '\u{2502}', '\u{2192}', '\u{276f}'])
-            .trim_start();
-        let Some((n, label, _)) = crate::inject::dialog::parse_option_line(text) else {
-            // 未起块（页脚上方是描述/题干）继续找；已起块内的描述行跳过。
-            continue;
-        };
-        let n = n as usize;
-        if let Some(want) = expect {
-            // 已起块：必须严格递减 1，否则断块（不把历史编号并进来）。
-            if n != want {
-                break;
-            }
-        } else if n == 0 {
-            break;
-        }
-        numbered.push((n, label));
-        active_block_start = Some(pos);
-        expect = Some(n.saturating_sub(1));
-        if n == 1 {
-            break;
-        }
-    }
-    numbered.reverse();
-    if numbered.len() != question.options.len() + 1 {
-        return false;
-    }
-    let sequential = numbered.iter().enumerate().all(|(i, (n, _))| *n == i + 1);
-    if !sequential {
-        return false;
-    }
-    let own = &numbered.last().expect("非空");
-    let own_lower = own.1.to_lowercase();
-    if !(own_lower.contains(OPENCODE_OWN_ANSWER_LABEL) || own_lower.starts_with("type something")) {
-        return false;
-    }
-    for ((_, label), expected) in numbered.iter().zip(
-        question
-            .options
-            .iter()
-            .map(|o| &o.label)
-            .chain(std::iter::once(&String::new())),
-    ) {
-        if expected.is_empty() {
-            continue;
-        }
-        let pure = split_checkbox(label.trim()).1.trim();
-        let pure = pure.trim_end().trim_end_matches(['✓', '✔']).trim();
-        if pure != expected.trim() {
-            return false;
-        }
-    }
-    // 题干区：**活动块首行之前**最近的非空行（≤4 行）——只取紧邻活块的那一段，
-    // 不把历史题干并进来（历史题干与活块之间隔着若干编号行/空行）。
-    let block_first_option_idx = active_block_start.unwrap_or(0);
-    let heading_start = block_first_option_idx.saturating_sub(4);
-    let normalized_heading: String = block[heading_start..block_first_option_idx]
-        .iter()
-        .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-        .collect();
-    let heading = normalize_review_text(&normalized_heading);
+    let heading = normalize_review_text(&panel.heading);
     let normalized_question = normalize_review_text(&question.question);
     !heading.is_empty()
         && heading.contains(&normalized_question)
@@ -6155,6 +6214,17 @@ pub(crate) fn active_question_identity_ok(
             == 0
 }
 
+/// 【第六轮 C3】OpenCode 活动切片（入口/选项绑定/写后/最终统一来源）：
+/// 有页锚 → 页锚之后；无页锚 → 用唯一活动面板的 [start..end)。返回切片。
+fn opencode_active_slice<'a>(screen: &'a [String], question: &Question) -> Option<&'a [String]> {
+    if let Some(page) = opencode_question_page_slice(screen) {
+        return Some(page);
+    }
+    let offset = 0usize;
+    let panel = opencode_active_panel(screen, question, offset)?;
+    Some(&screen[panel.start..panel.end])
+}
+
 fn batch_single_options_verified(tool: &str, screen: &[String], question: &Question) -> bool {
     let rows: Vec<(usize, String)> = match tool {
         "claude" => parse_question_rows(screen)
@@ -6163,7 +6233,7 @@ fn batch_single_options_verified(tool: &str, screen: &[String], question: &Quest
             .filter_map(|row| row.number.map(|number| (number as usize, row.label)))
             .collect(),
         "opencode" => {
-            let Some(page) = opencode_question_page_slice(screen) else {
+            let Some(page) = opencode_active_slice(screen, question) else {
                 return false;
             };
             page.iter()
@@ -6234,7 +6304,7 @@ fn claude_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bo
 }
 
 fn opencode_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool>> {
-    let page = opencode_question_page_slice(screen)?;
+    let page = opencode_active_slice(screen, question)?;
     let dialect = crate::inject::dialect::own_answer_dialect("opencode")?;
     let mut checked = Vec::with_capacity(question.options.len());
     for (index, option) in question.options.iter().enumerate() {
@@ -6316,6 +6386,8 @@ fn kimi_batch_checked(screen: &[String], question: &Question) -> Option<Vec<bool
 struct SingleToggleTerminal<'a, T> {
     terminal: &'a mut T,
     toggles: usize,
+    /// 【第五轮 C4】`run_toggle_stages` 每步告知的预期起始焦点行
+    expected_focus: Option<usize>,
     /// 发键前绑定回调：`(key, focus_expect) -> Result<(), String>`
     gate_send: &'a mut dyn FnMut(&str, Option<usize>) -> Result<(), String>,
 }
@@ -6328,7 +6400,14 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
         if key == "space" && self.toggles != 0 {
             return Err("toggle_replay_forbidden".into());
         }
-        (self.gate_send)(key, None)?;
+        // 【第五轮 C4】方向键带上真实预期起始焦点（不传 None）；
+        // 空格无焦点要求（pending_toggle 自身已绑定目标行）。
+        let focus = if key == "space" {
+            None
+        } else {
+            self.expected_focus
+        };
+        (self.gate_send)(key, focus)?;
         self.terminal.send(key)?;
         if key == "space" {
             self.toggles += 1;
@@ -6337,6 +6416,9 @@ impl<T: MenuTerminal> MenuTerminal for SingleToggleTerminal<'_, T> {
     }
     fn settle(&mut self) {
         self.terminal.settle();
+    }
+    fn set_expected_focus(&mut self, row: Option<usize>) {
+        self.expected_focus = row;
     }
 }
 
@@ -6441,9 +6523,9 @@ pub(crate) fn dialect_option_view(
             })
         }
         "opencode" => {
-            // 与 `opencode_single_own_row` / `opencode_option_checked_at` 同源：
-            // 页锚缺席（旧夹具/无 Questions 标题形态）回落全窗，不因此判死题屏。
-            let page = opencode_question_page_slice(screen).unwrap_or(screen);
+            // 【第六轮 C3】与入口/写后/最终同一活动切片：有页锚取页锚之后，
+            // 无页锚取唯一活动面板边界（不再回落全窗，避免历史残留误匹配）。
+            let page = opencode_active_slice(screen, question)?;
             let dialect = crate::inject::dialect::own_answer_dialect(tool)?;
             let mut options = Vec::new();
             let mut own_number = None;
@@ -6617,14 +6699,39 @@ pub(crate) fn batch_editor_verify(
         return Err("editor_active");
     }
     let view = dialect_option_view(tool, final_screen, question).ok_or("screen_unreadable")?;
-    if view.own_number == Some(bound.number)
-        && view
+    if view.own_number != Some(bound.number)
+        || view
             .focused_number
-            .is_none_or(|focus| focus != bound.number)
+            .is_some_and(|focus| focus == bound.number)
     {
-        return Ok(());
+        return Err("editor_row_drift");
     }
-    Err("editor_row_drift")
+    // 【第六轮 I2】OpenEditor 最终屏复核 Other 的勾态与已存文字：
+    // - Kimi：Other 行已勾（`[?]`/`[✓]`）或 `Other: <text>` 已有内容 → 拒绝；
+    // - OpenCode：own 行已存文字（非占位）→ 拒绝（入口前不该已有内容）。
+    if tool == "kimi" {
+        if let Some(page) = batch_kimi_page(final_screen) {
+            if locate_kimi_other_checked(page) == Some(true) {
+                return Err("editor_other_checked");
+            }
+            if locate_kimi_other_residue_len(page).is_some_and(|n| n > 0) {
+                return Err("editor_other_present");
+            }
+        }
+    }
+    if tool == "opencode" {
+        if let Some((_, content)) = opencode_single_own_row(final_screen) {
+            let clean = content.trim_end().trim_end_matches('✓').trim();
+            if !clean
+                .to_lowercase()
+                .contains(crate::inject::question::OPENCODE_OWN_ANSWER_LABEL)
+                && !clean.is_empty()
+            {
+                return Err("editor_other_present");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 【第五轮 I2】绑定真实自由作答行（Kimi Other / OpenCode own / Claude Type something）。
@@ -6637,9 +6744,79 @@ pub(crate) fn bind_editor_row(
     bind_editor(tool, screen, question)
 }
 
-/// 【第五轮 I2】正文写入（TextDraft）的最终屏复核：
-/// 同一编辑器仍在（自由行编号不变）+ 仍在编辑态 + 草稿仍为空（无他人预置文字）
-/// + 题干精确一致。任一不符 → 零写并回传原因。
+/// 【第六轮 I2】取**当前编辑框内实际文字**（不是 `Other:` 行回显）：
+/// - Kimi：优先编号编辑行 `→ [N] Other: <残留>`；无编号形态取方框 `[ ] Other:`
+///   行的冒号之后文字；编辑行不在场 → `None`（无法证明编辑框 → 调用方保守拒绝）。
+/// - OpenCode：own answer 编号行内容（去掉占位标签/行尾选中标记）→ 有字即非空。
+/// - Claude：`Type something` 行的已打字内容（快照 free_text）。
+/// 返回 `Some(字符串)` = 编辑框在场、其内文字（可为空串）；`None` = 编辑器不可读。
+fn editor_box_text(tool: &str, screen: &[String]) -> Option<String> {
+    match tool {
+        "kimi" => {
+            // 编号编辑行：`[N] Other: <text>` / `[N] label`（打字后为裸内容）
+            if let Some((_, text)) = screen
+                .iter()
+                .rev()
+                .filter_map(|l| parse_kimi_bracket_row(l))
+                .find(|(_, text)| {
+                    let lower = text.to_lowercase();
+                    lower.trim().starts_with(KIMI_OTHER_ROW_LABEL)
+                })
+            {
+                let after = text.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                return Some(after.to_string());
+            }
+            // 多选无编号编辑行：`[ ] Other: <text>`
+            if let Some((_, rest)) = kimi_boxed_other_row(screen) {
+                let after = rest.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                return Some(after.to_string());
+            }
+            None
+        }
+        "opencode" => {
+            let (num, content) = opencode_single_own_row(screen)?;
+            let _ = num;
+            let clean = content.trim_end().trim_end_matches('✓').trim_end().trim();
+            if clean
+                .to_lowercase()
+                .contains(crate::inject::question::OPENCODE_OWN_ANSWER_LABEL)
+            {
+                Some(String::new()) // 占位标签 = 空
+            } else {
+                Some(clean.to_string())
+            }
+        }
+        "claude" => batch_question_snapshot(
+            tool,
+            screen,
+            std::slice::from_ref(&Question {
+                header: String::new(),
+                question: String::new(),
+                multi_select: true,
+                options: vec![],
+            }),
+            0,
+        )
+        .and_then(|s| s.free_text)
+        .or_else(|| {
+            parse_question_rows(screen)
+                .into_iter()
+                .find(|r| r.kind == QuestionRowKind::FreeText)
+                .map(|r| {
+                    if r.label.starts_with(FREE_TEXT_ROW_LABEL) {
+                        String::new()
+                    } else {
+                        strip_trailing_selection_mark(r.label)
+                    }
+                })
+        }),
+        _ => None,
+    }
+}
+
+/// 【第六轮 I2】正文写入（TextDraft）的最终屏复核：
+/// 同一编辑器仍在（自由行编号不变）+ 仍在编辑态 + **编辑框实际为空**（读编辑框，
+/// 不是 `Other:` 回显）+ 题干精确一致。任一不符 → 零写并回传原因。
 pub(crate) fn batch_text_draft_verify(
     bound: &BoundAction,
     final_screen: &[String],
@@ -6657,14 +6834,13 @@ pub(crate) fn batch_text_draft_verify(
     if view.own_number != Some(expected.number) {
         return Err("editor_row_drift");
     }
-    // 已有草稿文字（用户/他人已写）→ 不得覆盖
-    if batch_question_snapshot(tool, final_screen, std::slice::from_ref(question), 0)
-        .and_then(|s| s.free_text)
-        .is_some_and(|text| !text.trim().is_empty())
-    {
-        return Err("editor_not_empty");
+    // **读当前编辑框实际文字**（Kimi 编辑行 / OpenCode own 行 / Claude FreeText）：
+    // 不可读 → 无法证明为空 → 保守拒绝。
+    match editor_box_text(tool, final_screen) {
+        Some(text) if text.trim().is_empty() => Ok(()),
+        Some(_) => Err("editor_not_empty"),
+        None => Err("editor_box_unreadable"),
     }
-    Ok(())
 }
 
 /// 【第五轮 C1/C4】活动题页精确对位（选项/导航/文本共用同一判据）：
@@ -6681,10 +6857,18 @@ pub(crate) fn heading_matches(
             normalize_review_text(&snap.heading) == normalize_review_text(binding_heading)
         }
         None => {
-            tool == "opencode"
-                && active_question_identity_ok(tool, candidate, questions, index)
-                && normalize_review_text(&question_heading_of(candidate))
-                    == normalize_review_text(binding_heading)
+            // 【第六轮 C3】无页锚最终屏：用**同一活动面板**的题干与绑定题干精确比对
+            // （面板解析已限定边界、编号、自由行、真实页脚；有页锚但题干不符即拒）。
+            if tool != "opencode" {
+                return false;
+            }
+            let Some(question) = questions.get(index) else {
+                return false;
+            };
+            let Some(panel) = opencode_active_panel(candidate, question, 0) else {
+                return false;
+            };
+            normalize_review_text(&panel.heading) == normalize_review_text(binding_heading)
         }
     }
 }
@@ -7740,27 +7924,29 @@ pub(crate) fn execute_batch_submit(
                 ));
             }
             if let Some(text) = key.strip_prefix("\0text:") {
-                // 【第五轮 I2】文本写入是独立动作（TextDraft）：最终屏复核同一编辑器
-                // 仍在编辑态且草稿仍为空，再按生产文本通道写入。
-                gate.borrow_mut().verify(
-                    &bound_action,
-                    screen,
-                    tool,
-                    questions,
-                    &request.answers,
-                )?;
-                // macOS 无回车文本通道未交付：即使调用方漏了前置拦，也必须在
-                // 任何文本/按键之前停住（选项 A）。
+                // 【第六轮 I2】文本写入是独立动作（TextDraft）：**不在缓存屏上验**，
+                // 而是交给 Injector 的「同锁读→验→写」原语——它在同一 attach+锁内
+                // 重读当前可见窗，验证同一活动编辑器与空草稿后，才写正文。
+                // macOS 无回车文本通道未交付：必须在任何文本/按键之前停住（选项 A）。
                 if cfg!(target_os = "macos") {
                     gate.borrow_mut().record("terminal_input_required", screen);
                     return Err("terminal_input_required".into());
                 }
                 let text = crate::inject::normalize::normalize_newlines(text);
-                state.injector.locate_and_inject_draft_spec_deadline(
+                state.injector.locate_and_inject_text_draft_verified_read(
                     pid,
                     &text,
                     &spec,
                     Some(deadline),
+                    &|candidate| {
+                        gate.borrow_mut().verify(
+                            &bound_action,
+                            candidate,
+                            tool,
+                            questions,
+                            &request.answers,
+                        )
+                    },
                 )
             } else if matches!(key, "space" | "tab" | "up" | "down" | "right" | "enter")
                 || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0")
@@ -8267,6 +8453,9 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     "option_identity_unverified"
                 );
             };
+            // 【第六轮 C2】本次切勾**实际使用的动作绑定**（Claude=space / 其它=数字键），
+            // 写后按同一对象验证翻转——不再硬编码查 "space"。
+            let mut sent_toggle: Option<BoundAction> = None;
             for selected in 0..question.options.len() {
                 let desired = answer.selected_indices.contains(&selected);
                 if current[selected] == desired {
@@ -8303,7 +8492,7 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         // 【第五轮 C4】走位/切勾每键发出前经生产动作入口绑定：
                         // 方向键 bind_navigation（独立槽，不覆盖 pending_toggle），
                         // 空格由 pending_toggle 复用已绑定对象。
-                        let mut gate_send = |key: &str, _focus: Option<usize>| {
+                        let mut gate_send = |key: &str, focus: Option<usize>| {
                             if !final_screen_gate {
                                 return Ok(());
                             }
@@ -8315,20 +8504,20 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                                     return Err(reason.to_string());
                                 }
                                 Ok(())
+                            } else if g.bind_navigation(tool, &initial, questions, idx, key, focus)
+                            {
+                                Ok(())
                             } else {
-                                if g.bind_navigation(tool, &initial, questions, idx, key, None) {
-                                    Ok(())
-                                } else {
-                                    let (reason, _) = g.reject.clone().unwrap_or_else(|| {
-                                        ("screen_unreadable".into(), initial.clone())
-                                    });
-                                    Err(reason)
-                                }
+                                let (reason, _) = g.reject.clone().unwrap_or_else(|| {
+                                    ("screen_unreadable".into(), initial.clone())
+                                });
+                                Err(reason)
                             }
                         };
                         let mut guarded = SingleToggleTerminal {
                             terminal: &mut *terminal,
                             toggles: 0,
+                            expected_focus: None,
                             gate_send: &mut gate_send,
                         };
                         let outcome = run_toggle_stages(
@@ -8340,6 +8529,9 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         );
                         (outcome, guarded.toggles)
                     };
+                    if final_screen_gate {
+                        sent_toggle = gate_ref!().borrow().bound_for_key("space").cloned();
+                    }
                     if toggles != 1 {
                         if let Some((preflight, snap)) = gate_ref!().borrow().reject.clone() {
                             result.screen = batch_snapshot_value(tool, &snap, questions);
@@ -8396,7 +8588,25 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             "option_identity_unverified"
                         );
                     }
-                    gated_send!(&sequence[0], idx, BatchSendAction::DigitSelect, selected);
+                    {
+                        let tok = sequence[0].clone();
+                        set_target(Some(selected));
+                        set_action(BatchSendAction::DigitSelect);
+                        send_bound!(&tok, idx, {
+                            gate_ref!().borrow_mut().bind_toggle(
+                                BatchSendAction::DigitSelect,
+                                tool,
+                                &screen,
+                                questions,
+                                idx,
+                                &tok,
+                                Some(selected),
+                            )
+                        });
+                        if final_screen_gate {
+                            sent_toggle = gate_ref!().borrow().bound_for_key(&tok).cloned();
+                        }
+                    }
                 }
                 let mut verified = None;
                 for attempt in 0..8 {
@@ -8419,15 +8629,13 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                     // 写前 verify 只保证「目标未漂移」；写后必须证明**目标位翻转且其余位不变**
                     // 且题干/选项身份不变，不能复用写前的 checked 向量（否则成功翻转必被拒）。
                     if final_screen_gate {
-                        // 【第五轮 C1】写后判据消费**同一个**绑定对象（pending_toggle）。
-                        let post = {
-                            let g = gate_ref!().borrow();
-                            match g.bound_for_key("space").cloned() {
-                                Some(bound) => g.verify_post_toggle_bound(
-                                    &bound, tool, &next, questions, &current, desired,
-                                ),
-                                None => Err("action_unbound".into()),
-                            }
+                        // 【第六轮 C2】写后判据消费本次**实际发送**的同一绑定对象
+                        // （Claude=space / Kimi·OpenCode=数字键），不再硬编码 space。
+                        let post = match &sent_toggle {
+                            Some(bound) => gate_ref!().borrow().verify_post_toggle_bound(
+                                bound, tool, &next, questions, &current, desired,
+                            ),
+                            None => Err("action_unbound".into()),
                         };
                         if let Err(drift) = post {
                             // 【第四轮 C2】仅目标未翻转 = TUI 还没重绘 → 继续有界轮询；
@@ -8842,18 +9050,38 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             }
         }
         if matches_question(&screen, question) {
-            if tool == "kimi" && (!strict_screen || batch_editor_open(tool, &screen)) {
+            if tool == "kimi" && batch_editor_open(tool, &screen) {
+                // 仍停在编辑态 = 未离开该题 → 不能继续（自由文本路径已各自处理）
                 stop!(BatchSubmitStatus::Stopped, Some(idx), "question_mismatch");
+            }
+            // 【第六轮 C2】Kimi 多选无自由文本：数字切勾不自动推进，需显式 `right`
+            // 前进下一题 / 进 Review；带真实焦点（不可读 → None，不伪造）。
+            if tool == "kimi" && strict_screen {
+                let focus = unique_focused_row(&parse_question_rows(&screen));
+                nav_send!("right", idx, focus);
+                let mut left_question = false;
+                for _ in 0..8 {
+                    refresh!(idx);
+                    if !matches_question(&screen, question) {
+                        left_question = true;
+                        break;
+                    }
+                }
+                if !left_question {
+                    stop_nav!(Some(idx), "navigation_unverified", screen);
+                }
+                if idx + 1 < questions.len() && !matches_question(&screen, &questions[idx + 1]) {
+                    stop_nav!(Some(idx), "question_identity_drift_during_walk", screen);
+                }
+                result.completed_count += 1;
+                set_index(result.completed_count);
+                continue;
             }
             // Claude 的 Enter 在选项行会切勾；方向键每步都须屏读核对焦点。
             if tool == "claude" {
                 let mut rows = parse_question_rows(&screen);
                 let Some(mut focused) = unique_focused_row(&rows) else {
-                    stop!(
-                        BatchSubmitStatus::Stopped,
-                        Some(idx),
-                        "navigation_focus_unverified"
-                    );
+                    stop_nav!(Some(idx), "navigation_focus_unverified", screen);
                 };
                 let Some(target) = rows.iter().position(|row| {
                     row.kind == QuestionRowKind::Advance
@@ -8861,26 +9089,19 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                             || (idx + 1 == questions.len()
                                 && row.label.eq_ignore_ascii_case("submit")))
                 }) else {
-                    stop!(
-                        BatchSubmitStatus::Stopped,
-                        Some(idx),
-                        "navigation_focus_unverified"
-                    );
+                    stop_nav!(Some(idx), "navigation_target_absent", screen);
                 };
                 while focused != target {
                     let down = focused < target;
-                    nav_send!(if down { "down" } else { "up" }, idx);
+                    // 【第五轮 C4】导航键携带真实预期起始焦点（当前焦点行）
+                    nav_send!(if down { "down" } else { "up" }, idx, Some(focused));
                     // D20：Claude 方向键走位逐步核验——每次按键后轮询到「焦点
                     // 恰为预期行、其余行内容不变」；出现错位焦点立即停。
                     let mut verified = false;
                     for _ in 0..8 {
                         refresh!(idx);
                         if !matches_question(&screen, question) {
-                            stop!(
-                                BatchSubmitStatus::Stopped,
-                                Some(idx),
-                                "navigation_focus_unverified"
-                            );
+                            stop_nav!(Some(idx), "question_identity_drift_during_walk", screen);
                         }
                         let next_rows = parse_question_rows(&screen);
                         let expected = if down { focused + 1 } else { focused - 1 };
@@ -8916,21 +9137,35 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
                         }
                     }
                     if !verified {
-                        stop!(
-                            BatchSubmitStatus::Stopped,
-                            Some(idx),
-                            "navigation_focus_unverified"
-                        );
+                        stop_nav!(Some(idx), "navigation_focus_unverified", screen);
                     }
                 }
             }
+            // 【第五轮 C4】推进键携带**推进项身份**：Claude 的 enter 只在焦点仍
+            // 停在 Next/Submit 行时才允许（用户已把焦点移回选项 → 零写，避免误切勾）；
+            // tab/right 用当前唯一焦点（不可读 → None，不伪造）。
+            let advance_focus = if tool == "claude" {
+                let advance_rows = parse_question_rows(&screen);
+                advance_rows
+                    .iter()
+                    .position(|row| {
+                        row.kind == QuestionRowKind::Advance
+                            && (row.label.eq_ignore_ascii_case("next")
+                                || (idx + 1 == questions.len()
+                                    && row.label.eq_ignore_ascii_case("submit")))
+                    })
+                    .or_else(|| unique_focused_row(&advance_rows))
+            } else {
+                unique_focused_row(&parse_question_rows(&screen))
+            };
             nav_send!(
                 match tool {
                     "opencode" => "tab",
                     "kimi" => "right",
                     _ => "enter",
                 },
-                idx
+                idx,
+                advance_focus
             );
             for _ in 0..8 {
                 refresh!(idx);
@@ -9413,10 +9648,9 @@ mod tests {
             r
         }
         fn send(&mut self, key: &str) -> Result<(), String> {
-            // 纯 IO 替换：只把键写进脚本"终端"，并做与生产一样的**绑定存在性**
-            // 检查（防未绑定键直发）。真正的「锁内最终读屏 + 同一对象 verify」在
-            // 共享内核 `execute_batch_submit_inner` 的发送闸门里执行——这正是生产
-            // `execute_batch_submit` 使用的同一份逻辑。
+            // 【第六轮 I4】**生产发送适配器**：与 `execute_batch_submit` 发送闭包
+            // 同一顺序——按实际键取**同一** `BoundAction`，在锁内**自读最终屏**
+            // （不缓存），用该对象 `verify`，通过后才记键。只替换底层 IO。
             let bound = self
                 .gate
                 .borrow()
@@ -9425,10 +9659,20 @@ mod tests {
                 .ok_or_else(|| {
                     format!("INJECT_SCREEN_ABORT: 实际键 {key} 无绑定（action_unbound）")
                 })?;
-            let _ = (&self.tool, &self.questions, &self.answers);
             if bound.index != self.index.get() {
                 return Err("INJECT_SCREEN_ABORT: action_index_mismatch".into());
             }
+            // 锁内最终读屏（生产 = verified_read 原语内部读；测试 = 脚本下一帧）。
+            let screen = self
+                .read()
+                .ok_or_else(|| "screen_unavailable".to_string())?;
+            self.gate.borrow_mut().verify(
+                &bound,
+                &screen,
+                &self.tool,
+                &self.questions,
+                &self.answers,
+            )?;
             self.sent.push(key.to_string());
             Ok(())
         }
@@ -9512,37 +9756,62 @@ mod tests {
         ])
     }
 
-    /// 【第五轮 I4 正例】**焦点从非目标行起**（Beta）→ 走位到 Alpha → 切勾 →
+    /// 【第六轮 I4 正例】**焦点从非目标行起**（Beta）→ 走位到 Alpha → 切勾 →
     /// 写后核验 → 走位到 Next → 推进 → 第二题 → Review → Submitted。
-    /// 适配器只替换底层 IO；「锁内最终读屏 + 同一 BoundAction verify」由共享内核
-    /// `execute_batch_submit_inner` 的发送闸门执行（生产同款）。
+    /// 走**真实生产发送适配器**：`send` 按实际键取同一 `BoundAction`、在锁内自读
+    /// 最终屏（**发键前屏**）并用该对象 `verify`，通过后才记键。
+    /// 帧义：
+    /// - `run_toggle_stages` 的走位/空格键：适配器锁内读 1 帧（前）+ 阶段机核验读 1 帧（后）
+    /// - 阶段机 `send_bound!` 的键（推进/数字/Review）：内层 verify 读 1 + 适配器读 1（前）
+    ///   + 后续轮询读 1（后）
     #[test]
     fn production_adapter_focus_off_target_walks_toggle_verifies_review_submits() {
         let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
         let q1 = claude_single_frame();
         let review = claude_review_frame();
         let receipt = lines(&[answered_receipt_anchor()]);
-        let frames = vec![
-            Some(claude_multi_frame(1, false, false)), // 0 初始：焦点 Beta
-            Some(claude_multi_frame(0, false, false)), // 1 up 前最终屏
-            Some(claude_multi_frame(0, false, false)), // 2 up 后核验
-            Some(claude_multi_frame(0, false, false)), // 3 space 前最终屏
-            Some(claude_multi_frame(0, true, false)),  // 4 写后核验（已勾）
-            Some(claude_multi_frame(0, true, false)),  // 5 down 前
-            Some(claude_multi_frame(1, true, false)),  // 6 down 后核验
-            Some(claude_multi_frame(1, true, false)),  // 7 down 前
-            Some(claude_multi_frame(2, true, false)),  // 8 down 后核验
-            Some(claude_multi_frame(2, true, false)),  // 9 down 前
-            Some(claude_multi_frame(3, true, false)),  // 10 down 后核验（聚焦 Next）
-            Some(claude_multi_frame(3, true, false)),  // 11 enter 前
-            Some(q1.clone()),                          // 12 enter 后：第二题
-            Some(q1.clone()),                          // 13 数字前
-            Some(q1.clone()),                          // 14 数字后核验
-            Some(q1.clone()),                          // 15 推进前
-            Some(review.clone()),                      // 16 推进后：Review
-            Some(review),                              // 17 Review 确认前
-            Some(receipt),                             // 18 回执
-        ];
+        let mut frames: Vec<Option<Vec<String>>> = Vec::new();
+        macro_rules! one {
+            ($f:expr) => {
+                frames.push(Some($f));
+            };
+        }
+        macro_rules! two {
+            ($f:expr) => {{
+                frames.push(Some($f.clone()));
+                frames.push(Some($f));
+            }};
+        }
+        // 1 初始读（Beta）
+        one!(claude_multi_frame(1, false, false));
+        // up：适配器读（前 Beta）；阶段机核验读（后 Alpha）
+        one!(claude_multi_frame(1, false, false));
+        one!(claude_multi_frame(0, false, false));
+        // space：适配器读（前 Alpha 未勾）；run_toggle 核验 + 内层核验（后 Alpha 已勾）
+        one!(claude_multi_frame(0, false, false));
+        one!(claude_multi_frame(0, true, false));
+        one!(claude_multi_frame(0, true, false));
+        // down1（advance walk，send_bound=内层+适配器 两前读）：前 Alpha → 后 Beta
+        two!(claude_multi_frame(0, true, false));
+        one!(claude_multi_frame(1, true, false));
+        // down2：前 Beta → 后 Type
+        two!(claude_multi_frame(1, true, false));
+        one!(claude_multi_frame(2, true, false));
+        // down3：前 Type → 后 Next
+        two!(claude_multi_frame(2, true, false));
+        one!(claude_multi_frame(3, true, false));
+        // enter 推进：两前读 Next → 后 第二题
+        two!(claude_multi_frame(3, true, false));
+        one!(q1.clone());
+        // 第二题数字：两前读 q1 → 后核验 q1
+        two!(q1.clone());
+        one!(q1.clone());
+        // 第二题推进 enter：两前读 q1 → 后 Review
+        two!(q1);
+        one!(review.clone());
+        // Review 确认：两前读 Review → 后 回执
+        two!(review);
+        one!(receipt);
         let (res, keys, gate) = batch_run_production_adapter(
             "claude",
             batch_request("q1", batch_answers()),
@@ -9575,9 +9844,10 @@ mod tests {
         );
     }
 
-    /// 【第五轮 I4 反例】Review 漂移**只发生在锁内最后一次读屏**：到 Review 的
-    /// 路径与正例完全一致，最后一次读屏（Review 确认前）答案被改（Gamma→Delta）
-    /// → 确认键零写 + 响应同帧。
+    /// 【第六轮 I4 反例】Review 漂移**只在生产适配器锁内最后一次读屏发生**：
+    /// 到 Review 的路径与正例一致；Review 确认的发键前两帧：内层 verify 读
+    /// `review_ok`（外层通过），适配器锁内读 `review_drift`（答案被改）→ 确认键
+    /// 零写 + 响应同帧。
     #[test]
     fn production_adapter_review_drift_only_on_final_read_zero_write() {
         let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
@@ -9591,26 +9861,39 @@ mod tests {
             " → Delta",
             " 1. Submit answers",
         ]);
-        let frames = vec![
-            Some(claude_multi_frame(1, false, false)),
-            Some(claude_multi_frame(0, false, false)),
-            Some(claude_multi_frame(0, false, false)),
-            Some(claude_multi_frame(0, false, false)),
-            Some(claude_multi_frame(0, true, false)),
-            Some(claude_multi_frame(0, true, false)),
-            Some(claude_multi_frame(1, true, false)),
-            Some(claude_multi_frame(1, true, false)),
-            Some(claude_multi_frame(2, true, false)),
-            Some(claude_multi_frame(2, true, false)),
-            Some(claude_multi_frame(3, true, false)),
-            Some(claude_multi_frame(3, true, false)),
-            Some(q1.clone()),
-            Some(q1.clone()),
-            Some(q1.clone()),
-            Some(q1),
-            Some(review_ok),            // 16 推进后：Review（内层看到）
-            Some(review_drift.clone()), // 17 锁内最后一次读屏：漂移
-        ];
+        let mut frames: Vec<Option<Vec<String>>> = Vec::new();
+        macro_rules! one {
+            ($f:expr) => {
+                frames.push(Some($f));
+            };
+        }
+        macro_rules! two {
+            ($f:expr) => {{
+                frames.push(Some($f.clone()));
+                frames.push(Some($f));
+            }};
+        }
+        one!(claude_multi_frame(1, false, false));
+        one!(claude_multi_frame(1, false, false));
+        one!(claude_multi_frame(0, false, false));
+        one!(claude_multi_frame(0, false, false));
+        one!(claude_multi_frame(0, true, false));
+        one!(claude_multi_frame(0, true, false));
+        two!(claude_multi_frame(0, true, false));
+        one!(claude_multi_frame(1, true, false));
+        two!(claude_multi_frame(1, true, false));
+        one!(claude_multi_frame(2, true, false));
+        two!(claude_multi_frame(2, true, false));
+        one!(claude_multi_frame(3, true, false));
+        two!(claude_multi_frame(3, true, false));
+        one!(q1.clone());
+        two!(q1.clone());
+        one!(q1.clone());
+        two!(q1);
+        one!(review_ok.clone()); // 推进后 Review
+                                 // Review 确认：内层 verify 读 review_ok（通过），适配器锁内读漂移
+        one!(review_ok);
+        one!(review_drift.clone());
         let (res, keys, gate) = batch_run_production_adapter(
             "claude",
             batch_request("q1", batch_answers()),
@@ -9626,7 +9909,7 @@ mod tests {
         );
         let (reason, frame) = gate.borrow().reject.clone().expect("拒绝帧");
         assert_eq!(reason, "review_drift");
-        assert_eq!(frame, review_drift, "响应同帧 = 触发拒绝的最后一次读屏");
+        assert_eq!(frame, review_drift, "响应同帧 = 适配器锁内最后一次读屏");
     }
 
     #[test]
@@ -10124,7 +10407,250 @@ mod tests {
         assert!(!keys.is_empty());
     }
 
-    /// 【Critical 5 / TDD RED】读屏后用户手动移焦（焦点从目标行挪到另一行）→
+    /// Kimi 多选页构造器（`? ` 题干页锚 + `[ ] label` 复选框 + Other + footer）。
+    fn kimi_multi_frame(heading: &str, alpha: bool, beta: bool) -> Vec<String> {
+        let mark = |c: bool| if c { "[✓]" } else { "[ ]" };
+        lines(&[
+            &format!(" ? {heading}"),
+            &format!("   {} alpha", mark(alpha)),
+            &format!("   {} bravo", mark(beta)),
+            "   [ ] Other",
+            "   ↑↓ select  1-3 / ↵ toggle  ←/→/tab switch  esc cancel",
+        ])
+    }
+
+    /// OpenCode 多选题页构造器（`Questions` 页锚 + 编号复选框 + own 行 + footer）。
+    fn opencode_multi_frame(heading: &str, alpha: bool, beta: bool) -> Vec<String> {
+        let mark = |c: bool| if c { "[✓]" } else { "[ ]" };
+        lines(&[
+            " Questions",
+            &format!("  {heading} (select all that apply)"),
+            &format!("  1. {} alpha", mark(alpha)),
+            &format!("  2. {} bravo", mark(beta)),
+            "  3. [ ] Type your own answer",
+            "  ⇆ tab  ↑ select  enter toggle  esc dismiss",
+        ])
+    }
+
+    /// 【第六轮 C4】推进焦点漂移（生产适配器）：走位到 Next 后、`enter` 的适配器
+    /// 锁内读发现焦点被移回选项行 → `navigation_focus_drift` 零写（enter 不误切勾）。
+    #[test]
+    fn production_adapter_advance_focus_drift_zero_write() {
+        let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
+        let mut frames: Vec<Option<Vec<String>>> = Vec::new();
+        macro_rules! one {
+            ($f:expr) => {
+                frames.push(Some($f));
+            };
+        }
+        one!(claude_multi_frame(1, false, false)); // 初始 Beta
+        one!(claude_multi_frame(1, false, false)); // up 前
+        one!(claude_multi_frame(0, false, false)); // up 后 Alpha
+        one!(claude_multi_frame(0, false, false)); // space 前
+        one!(claude_multi_frame(0, true, false)); // 写后
+        one!(claude_multi_frame(0, true, false)); // 内层写后核验
+                                                  // advance walk down×3（send_bound 两前读 + 一后读）
+        frames.push(Some(claude_multi_frame(0, true, false)));
+        frames.push(Some(claude_multi_frame(0, true, false)));
+        one!(claude_multi_frame(1, true, false));
+        frames.push(Some(claude_multi_frame(1, true, false)));
+        frames.push(Some(claude_multi_frame(1, true, false)));
+        one!(claude_multi_frame(2, true, false));
+        frames.push(Some(claude_multi_frame(2, true, false)));
+        frames.push(Some(claude_multi_frame(2, true, false)));
+        one!(claude_multi_frame(3, true, false));
+        // enter 推进：内层前读 Next（通过）→ 适配器锁内读 **焦点已回 Alpha** → 漂移
+        one!(claude_multi_frame(3, true, false));
+        one!(claude_multi_frame(0, true, false));
+        let (res, keys, gate) = batch_run_production_adapter(
+            "claude",
+            batch_request("q1", batch_answers()),
+            frames,
+            &questions,
+        );
+        assert_eq!(res.status, BatchSubmitStatus::Stopped, "keys={keys:?}");
+        assert_eq!(res.reason_code.as_deref(), Some("navigation_focus_drift"));
+        assert!(
+            !keys.iter().any(|k| k == "enter"),
+            "焦点漂移后 enter 必须零写: {keys:?}"
+        );
+        let (reason, frame) = gate.borrow().reject.clone().expect("拒绝帧");
+        assert_eq!(reason, "navigation_focus_drift");
+        assert!(
+            frame.iter().any(|l| l.contains("❯") && l.contains("Alpha")),
+            "拒绝帧 = 焦点回 Alpha 的触发屏: {frame:?}"
+        );
+    }
+
+    /// 【第六轮 I2】自由编辑漂移（生产适配器）：TextDraft 绑定后，适配器锁内读
+    /// 发现编辑框已退出（非编辑态）→ `editor_not_open` 零写，正文不进错误编辑器。
+    #[test]
+    fn production_adapter_editor_drift_zero_write() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Which techs?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let editor_open = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   ╭──────────────────────────────╮",
+            "   │ >                            │",
+            "   ╰──────────────────────────────╯",
+            "   type answer ↵ save  esc cancel",
+        ]);
+        // 退出编辑态：footer 回选项页（非 type answer）
+        let editor_closed = lines(&[
+            " ? Which techs?",
+            "   [ ] alpha",
+            "   [ ] bravo",
+            "   [ ] Other",
+            "   ↑↓ select  1-3 / ↵ toggle  ←/→/tab switch  esc cancel",
+        ]);
+        let mut gate = BatchGate::default();
+        assert!(gate.bind_text("kimi", &editor_open, &questions, 0, "\0text:hi"));
+        let bound = gate.bound_for_key("\0text:hi").cloned().expect("文本绑定");
+        // 锁内读已是「编辑态已退出」的最终屏 → 拒绝
+        assert_eq!(
+            gate.verify(&bound, &editor_closed, "kimi", &questions, &[]),
+            Err("editor_not_open".to_string())
+        );
+        assert_eq!(
+            gate.reject.as_ref().map(|r| r.1.clone()),
+            Some(editor_closed),
+            "拒绝帧 = 触发拒绝的最终屏"
+        );
+    }
+
+    /// 【第六轮 C2 回归正例】OpenCode 多选两题：数字切勾写出后，写后核验必须用
+    /// 本次**实际发送的数字键绑定**（不是硬查空间），翻转成功并进入 Confirm 提交。
+    #[test]
+    fn opencode_multiselect_digit_toggle_post_verify_uses_sent_binding_and_submits() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":null,"selectedIndices":[1],"freeText":null}
+        ]);
+        let q0 = opencode_multi_frame("Which modules one?", false, false);
+        let q0_checked = opencode_multi_frame("Which modules one?", true, false);
+        let q1 = opencode_multi_frame("Which modules two?", false, false);
+        let q1_checked = opencode_multi_frame("Which modules two?", false, true);
+        // OpenCode Confirm 页（enter submit footer，无编号题页 → 视为 Review）
+        let confirm = lines(&[
+            " Questions",
+            "  E-A1 multi   Confirm",
+            "  Review",
+            "  Which modules one?: alpha",
+            "  Which modules two?: bravo",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        let receipt = lines(&[opencode_answered_anchor()]);
+        let frames = vec![
+            Some(q0.clone()),         // 初始
+            Some(q0.clone()),         // 数字前内层
+            Some(q0.clone()),         // 适配器
+            Some(q0_checked.clone()), // 写后
+            Some(q0_checked.clone()), // right 前内层
+            Some(q0_checked.clone()), // right 适配器
+            Some(q1.clone()),         // right 后第二题
+            Some(q1.clone()),         // 第二题数字前内层
+            Some(q1.clone()),         // 适配器
+            Some(q1_checked.clone()), // 第二题写后
+            Some(q1_checked.clone()), // right 前内层
+            Some(q1_checked.clone()), // right 适配器
+            Some(confirm.clone()),    // Confirm 页
+            Some(confirm.clone()),    // 确认前内层
+            Some(confirm),            // 适配器
+            Some(receipt),            // 回执
+        ];
+        let questions = vec![
+            parse_questions(r#"{"questions":[{"question":"Which modules one?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap().remove(0),
+            parse_questions(r#"{"questions":[{"question":"Which modules two?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap().remove(0),
+        ];
+        let (res, keys, gate) = batch_run_production_adapter(
+            "opencode",
+            batch_request("q1", answers),
+            frames,
+            &questions,
+        );
+        assert_eq!(
+            res.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?} keys={keys:?} reject={:?}",
+            res.reason_code,
+            gate.borrow().reject
+        );
+        assert_eq!(res.completed_count, 2);
+        assert!(
+            keys.iter().any(|k| k == "1" || k == "2"),
+            "必须发出数字切勾: {keys:?}"
+        );
+        assert!(keys.iter().any(|k| k == "enter"), "Confirm 提交: {keys:?}");
+    }
+
+    /// 【第六轮 C2 回归正例】Kimi 多选两题：数字切勾写出后，写后核验必须用本次
+    /// **实际发送的数字键绑定**（不是硬查空间），翻转成功推进到下一题并 Submit。
+    /// Kimi 多选数字 = 单次切勾后自动推进下一题（K-5 定案）：写后读到的可能已是下一题。
+    #[test]
+    fn kimi_multiselect_digit_toggle_post_verify_uses_sent_binding_and_submits() {
+        let answers = serde_json::json!([
+            {"questionIndex":0,"selectedIndex":null,"selectedIndices":[0],"freeText":null},
+            {"questionIndex":1,"selectedIndex":null,"selectedIndices":[1],"freeText":null}
+        ]);
+        let q0 = kimi_multi_frame("Which techs one?", false, false);
+        let q0_checked = kimi_multi_frame("Which techs one?", true, false);
+        let q1 = kimi_multi_frame("Which techs two?", false, false);
+        let q1_checked = kimi_multi_frame("Which techs two?", false, true);
+        let review = lines(&[
+            "  (✓) Techs   Submit",
+            "  Review your answer before submit",
+            "   Q  Which techs one?",
+            "   →  alpha",
+            "   Q  Which techs two?",
+            "   →  bravo",
+            "  Ready to submit your answers?",
+            "   → [1] Submit",
+            "     [2] Cancel",
+            "   ↑↓ select  1/2 choose  ↵ confirm  ←/→/tab switch  esc cancel",
+        ]);
+        let receipt = lines(&[kimi_answered_anchor()]);
+        let frames = vec![
+            Some(q0.clone()),         // 初始题屏
+            Some(q0.clone()),         // 数字前（内层读）
+            Some(q0.clone()),         // 适配器锁内读
+            Some(q0_checked.clone()), // 数字后（仍在第一题，已勾）
+            Some(q0_checked.clone()), // right 前（内层读）
+            Some(q0_checked.clone()), // right 适配器锁内读
+            Some(q1.clone()),         // right 后：第二题
+            Some(q1.clone()),         // 第二题数字前（内层读）
+            Some(q1.clone()),         // 适配器锁内读
+            Some(q1_checked.clone()), // 第二题数字后（切勾后仍在第二题）
+            Some(q1_checked.clone()), // right 前（内层读）
+            Some(q1_checked.clone()), // right 适配器锁内读
+            Some(review.clone()),     // 显式推进后进入 Review
+            Some(review.clone()),     // Review 确认前
+            Some(review),             // Review 适配器锁内读
+            Some(receipt),            // 回执
+        ];
+        let questions = vec![
+            parse_questions(r#"{"questions":[{"question":"Which techs one?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap().remove(0),
+            parse_questions(r#"{"questions":[{"question":"Which techs two?","multiSelect":true,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap().remove(0),
+        ];
+        let (res, keys, gate) =
+            batch_run_production_adapter("kimi", batch_request("q1", answers), frames, &questions);
+        assert_eq!(
+            res.status,
+            BatchSubmitStatus::Submitted,
+            "reason={:?} keys={keys:?} reject={:?}",
+            res.reason_code,
+            gate.borrow().reject
+        );
+        assert_eq!(res.completed_count, 2);
+        assert!(
+            keys.iter().any(|k| k == "1" || k == "2"),
+            "必须发出数字切勾: {keys:?}"
+        );
+        assert!(keys.iter().any(|k| k == "1"), "Review 确认键: {keys:?}");
+    }
+
+    /// 【Critical 5 / TDD RED】读屏后用户手动移焦（焦点从目标行挪到另一行）→    /// 【Critical 5 / TDD RED】读屏后用户手动移焦（焦点从目标行挪到另一行）→
     /// 发 `space` 前的最终屏重验必须拒绝，零发键 + 明确停止原因。
     /// 脚本序列：第一屏 = 焦点在目标行（编排据此决定发 space），第二屏 =
     /// 焦点被用户移到第二行（send 闭包在发键前读到的最终屏）。
@@ -10415,21 +10941,26 @@ mod tests {
     #[test]
     fn walk_drift_response_carries_specific_reason_without_reread() {
         let questions = parse_questions(r#"{"questions":[{"header":"A","question":"First question?","multiSelect":true,"options":[{"label":"Alpha","description":""},{"label":"Beta","description":""}]},{"header":"B","question":"Second question?","multiSelect":false,"options":[{"label":"Gamma","description":""},{"label":"Delta","description":""}]}]}"#).unwrap();
-        let q1 = claude_single_frame();
-        let review = claude_review_frame();
-        // 走位期间用户手动切勾（Beta 被勾上）→ option_state_drift_during_walk
+        // 切勾阶段（run_toggle_stages）走位：适配器读前 + 阶段机核验读后（2 帧/键）。
+        // 初始焦点 Beta → up 到 Alpha；space 前 Alpha 未勾 → 写后 Alpha 已勾（两读）。
+        // down（advance walk，send_bound 两前读）：前 Alpha 已勾；**后帧**焦点回 Alpha
+        // 且 Beta 被手动勾上 = 走位期间用户切勾 → option_state_drift_during_walk。
         let frames = vec![
-            Some(claude_multi_frame(1, false, false)), // 初始：焦点 Beta
-            Some(claude_multi_frame(0, false, false)), // up 前验证读
-            Some(claude_multi_frame(0, false, false)), // up 后核验读
-            Some(claude_multi_frame(0, false, false)), // space 前验证读
-            Some(claude_multi_frame(0, true, false)),  // 写后核验读
-            Some(claude_multi_frame(0, true, false)),  // down 前验证读
-            // down 后核验读：Beta 被用户手动勾上 → 走位勾态漂移
-            Some(claude_multi_frame(1, true, true)),
-            // 若实现额外读屏，会消费到这一帧（q1）；断言响应帧不是它
-            Some(q1),
-            Some(review),
+            Some(claude_multi_frame(1, false, false)), // 0 初始（Beta）
+            // up：前(Beta) + 后(Alpha)
+            Some(claude_multi_frame(1, false, false)),
+            Some(claude_multi_frame(0, false, false)),
+            // space：前(Alpha 未勾) + 写后核验(Alpha 已勾) ×2
+            Some(claude_multi_frame(0, false, false)),
+            Some(claude_multi_frame(0, true, false)),
+            Some(claude_multi_frame(0, true, false)),
+            // down（advance）：两前读 Alpha 已勾
+            Some(claude_multi_frame(0, true, false)),
+            Some(claude_multi_frame(0, true, false)),
+            // 后帧：焦点回 Alpha，但 Beta 被勾上 → 勾态漂移
+            Some(claude_multi_frame(0, true, true)),
+            // 若实现额外读屏，会消费到这一帧；断言响应帧不是它
+            Some(claude_single_frame()),
         ];
         let (res, keys, gate) = batch_run_production_adapter(
             "claude",
@@ -10450,6 +10981,17 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Beta") && l.contains("[x]")),
             "触发帧 = 走位漂移那一屏: {frame:?}"
+        );
+        // 响应 screen 是**触发帧**的快照（Beta 与 Alpha 均勾选），证明未重读换屏。
+        assert_eq!(
+            res.screen,
+            Some(serde_json::json!({
+                "checked": [true, true],
+                "freeText": null,
+                "freeTextPresent": true,
+                "heading": "Firstquestion?"
+            })),
+            "响应 screen = 触发拒绝的同帧快照"
         );
     }
 

@@ -939,6 +939,20 @@ pub trait Injector: Send + Sync {
         Err("INJECT_WINDOWS_ONLY_VERIFIED_KEY".into())
     }
 
+    /// 【第六轮 I2】Windows 批量正文草稿的「同锁读→验→写」原语：读当前可见窗
+    /// 验证活动编辑器与空草稿后，**在同一 attach+锁**内写入正文。默认保守拒绝；
+    /// 调用方不得回退到「缓存屏判据 + 独立文本注入」旧路径。
+    fn locate_and_inject_text_draft_verified_read(
+        &self,
+        _pid: u32,
+        _text: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _deadline: Option<std::time::Instant>,
+        _verify: &dyn Fn(&[String]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_WINDOWS_ONLY_VERIFIED_TEXT".into())
+    }
+
     #[cfg(target_os = "macos")]
     fn locate_and_send_key_bound_deadline(
         &self,
@@ -1542,6 +1556,19 @@ impl Injector for RealInjector {
     ) -> Result<(), String> {
         crate::inject::windows_console::read_verify_send_key_spec_deadline(
             pid, key, spec, deadline, verify,
+        )
+    }
+
+    fn locate_and_inject_text_draft_verified_read(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        verify: &dyn Fn(&[String]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::verify_and_inject_text_draft_spec_deadline(
+            pid, text, spec, deadline, verify,
         )
     }
 }
