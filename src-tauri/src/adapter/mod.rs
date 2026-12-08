@@ -3383,7 +3383,7 @@ fn apply_question_event_batch(
     let mut final_outcome = outcome;
     if final_outcome.ok {
         // 只有**本轮新写**的冲突否决解除；历史冲突（更晚 Clear/Mark 已提交）允许解除。
-        let mut veto_release: std::collections::HashSet<String> = new_conflict_sids.clone();
+        let veto_release: std::collections::HashSet<String> = new_conflict_sids.clone();
         for (sid, version_ts) in &conflict_release_candidates {
             if veto_release.contains(sid) {
                 unorderable_sids.insert(sid.clone());

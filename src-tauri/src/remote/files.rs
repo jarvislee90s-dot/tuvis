@@ -142,24 +142,50 @@ pub(crate) fn resolve_plan_file_path(
         "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
-    // **Kimi sessions 数据区强制边界**（P1）：落在 sessions 数据根内的路径只能
-    // 属于**当前会话自己的** plans 目录——project OR 分支不得把它放行到别的会话
-    // （cwd 包含 sessions 根时 project 判定会误放行）。别名大小写按不区分处理，
-    // 已在上方 collapse_system_alias 归一 /var /tmp。
+    // **Kimi sessions 数据区强制边界**（P1，安全规范化归属）：数据根可能是项目
+    // 内的真实目录、或经 symlink 指向项目内；字符串前缀比较会漏判并被 cwd 分支
+    // 放行。这里对候选与 sessions 根分别规范化（含 symlink 解析；不存在时按最近
+    // 存在祖先规范化后拼接），只有规范化后仍落在 sessions 根内才按「本会话」处理；
+    // 无法规范化/无法证明归属 → 保守拒绝（不允许经 symlink 逃出会话后再放行）。
     if tool == "kimi" {
-        if let Some(sessions_root) = kimi_sessions_data_root(home) {
-            let inside_sessions = expanded.starts_with(&sessions_root)
-                || expanded
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with(&sessions_root.to_string_lossy().to_ascii_lowercase());
-            if inside_sessions {
-                let own_plans = tool_root
-                    .as_ref()
-                    .is_some_and(|root| clean(root) && expanded.starts_with(root));
-                if !own_plans {
-                    return Err("plan outside allowed roots".into());
+        fn canonical_best_effort(p: &Path) -> Option<PathBuf> {
+            if let Ok(c) = std::fs::canonicalize(p) {
+                return Some(c);
+            }
+            let mut cur = p.to_path_buf();
+            let mut rest: Vec<std::ffi::OsString> = Vec::new();
+            loop {
+                let name = cur.file_name()?.to_os_string();
+                rest.push(name);
+                let parent = cur.parent()?.to_path_buf();
+                if let Ok(c) = std::fs::canonicalize(&parent) {
+                    let mut out = c;
+                    for part in rest.iter().rev() {
+                        out.push(part);
+                    }
+                    return Some(out);
                 }
+                cur = parent;
+            }
+        }
+        let Some(sessions_root) = kimi_sessions_data_root(home) else {
+            // 无数据根/无索引 ⇒ 无会话上下文，保守拒绝。
+            return Err("plan outside allowed roots".into());
+        };
+        let (Some(canon_sessions), Some(canon_expanded)) = (
+            canonical_best_effort(&sessions_root),
+            canonical_best_effort(&expanded),
+        ) else {
+            // 无法证明归属 → 拒绝（绝不放行）。
+            return Err("plan outside allowed roots".into());
+        };
+        if canon_expanded.starts_with(&canon_sessions) {
+            let own_ok = tool_root
+                .as_ref()
+                .and_then(|root| canonical_best_effort(root))
+                .is_some_and(|root| canon_expanded.starts_with(root));
+            if !own_ok {
+                return Err("plan outside allowed roots".into());
             }
         }
     }

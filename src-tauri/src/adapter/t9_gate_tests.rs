@@ -519,9 +519,9 @@ fn historical_channel_b_terminal_state_never_grants_proof_and_reads_cannot_unblo
 /// 再取 DB 锁可在 200ms 内返回，不形成死锁闭环。
 #[test]
 fn db_guard_and_final_key_session_lock_are_deadlock_free() {
-    let temp = fresh_env();
+    let _temp = fresh_env();
     let sid = "t9-r5-lock-order";
-    let conn = mem_db();
+    let _conn = mem_db();
     crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", "instance-lock-order");
 
     // 发键侧：先取会话读守卫，再进 DB 临界区（唯一顺序）

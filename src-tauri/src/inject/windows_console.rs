@@ -619,16 +619,22 @@ fn paced_write_checked(
                 format!("{ERR_POSSIBLY_DELIVERED}{INJECT_TIMEOUT_AFTER_WRITE}")
             });
         }
-        // 尚未写入任何事件（含 Ok(0)/122 后的重试）→ 必须重新校验。
-        if sent == 0 {
-            if let Err(error) = pre_write() {
-                return Err(format!("{ERR_ZERO_WRITE}{error}"));
-            }
-            // round 15：pre_write 含文件 I/O，返回后必须按**同一个有效截止**
-            // （min(外层, 本地预算)）再检查一次，绝不在越过预算后仍发起 FFI 写。
-            if Instant::now() >= deadline {
-                return Err(format!("{ERR_ZERO_WRITE}{INJECT_TIMEOUT_ZERO}"));
-            }
+        // 【P1】**每块前**都执行 pre_write（首块与中间块同样受代际/Clear 约束）；
+        // 零写分类只在尚未实写时使用（已写块后的拒绝不降级）。
+        if let Err(error) = pre_write() {
+            return Err(if sent == 0 {
+                format!("{ERR_ZERO_WRITE}{error}")
+            } else {
+                format!("{ERR_POSSIBLY_DELIVERED}{error}")
+            });
+        }
+        // pre_write 含文件 I/O，返回后必须按**同一个有效截止**再检查一次。
+        if Instant::now() >= deadline {
+            return Err(if sent == 0 {
+                format!("{ERR_ZERO_WRITE}{INJECT_TIMEOUT_ZERO}")
+            } else {
+                format!("{ERR_POSSIBLY_DELIVERED}{INJECT_TIMEOUT_ZERO}")
+            });
         }
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
@@ -704,10 +710,9 @@ fn paced_write_tracked(
                 "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".to_string(),
             ));
         }
-        // round 14：**任何可能成为首次写入的尝试**（含 Ok(0)/122 后的重试）前复查。
-        if sent == 0 {
-            pre_write()?;
-        }
+        // 【P1】**每块写入前**都复查（不再只在首写前）：中间 chunk 之间也可能有
+        // Clear/代际变化。pre_write 只读目录/内存，代价可忽略；已写过的块不回滚。
+        pre_write()?;
         let end = (sent + chunk_events).min(records.len());
         let chunk: Vec<FlatKeyRecord> =
             records[sent..end].iter().map(FlatKeyRecord::from).collect();

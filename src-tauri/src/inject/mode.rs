@@ -1023,10 +1023,35 @@ fn parse_claude_footer(lines: &[String]) -> Option<MamMode> {
 /// 供 opencode 底栏（Important 6 的同帧边界）与 kimi 底栏共用——两家的底部
 /// chrome 形态同源，判据保持一份，避免漂移。
 fn input_area_boundary_line(text: &str) -> bool {
+    // **分隔线不是输入框证据**（T5 P1）：单条 `──────` 既可能是输入框边，也可能是
+    // 正文分隔/表格线，不能单独作证；只认明确提示符 `>` / `❯` 与圆角框底边。
     matches!(text, ">" | "❯")
         || (text.starts_with('╰') && text.ends_with('╯') && text.contains('─'))
-        || (text.chars().filter(|c| *c == '─').count() >= 4
-            && text.chars().all(|c| matches!(c, '─' | ' ')))
+}
+
+/// **同帧活动输入区证据**（T5 P1 口径）：用于「上下文是否安全发键」的判据，
+/// 与「当前档是否可识别」分离。
+///
+/// - opencode：需要圆角输入框（`╭…╮` + `╰…╯` 且框内为空）或 `>` / `❯` 提示符；
+/// - claude：需要提示符行（`>` / `❯` / `›`）；
+/// - 其余工具（codex/kimi）由各自既有判据承担，这里保守返回 true（行为不变）。
+///
+/// 截断正文行（唯一非空行或紧随分隔线）不含上述证据 → false。
+pub fn screen_has_input_context(tool: &str, lines: &[String]) -> bool {
+    let has_prompt = lines
+        .iter()
+        .any(|line| matches!(line.trim(), ">" | "❯" | "›"));
+    match tool {
+        "opencode" => {
+            let has_box = lines.iter().any(|line| {
+                let t = line.trim();
+                t.starts_with('╰') && t.ends_with('╯') && t.contains('─')
+            });
+            has_box || has_prompt
+        }
+        "claude" => has_prompt,
+        _ => true,
+    }
 }
 
 /// opencode 底栏（自底向上；`Build`=Default 是裁6 的术语来源，`Plan`=Plan）
@@ -1084,10 +1109,11 @@ fn opencode_footer_in_input_area(lines: &[String], index: usize) -> bool {
         .find(|line| !line.trim().is_empty())
     {
         Some(line) => input_area_boundary_line(line.trim()),
-        // 窗口内全空：仅当整屏上方也没有非空行（唯一非空行形态）才认。
-        None => lines[..window_start]
-            .iter()
-            .all(|line| line.trim().is_empty()),
+        // 窗口内全空 = 上方没有任何输入区证据：**不认**（T5 P1）。唯一的截断行
+        // 可能是正文内容（如 `  Build   remote matrix ·high`），不能凭它认档，
+        // 更不能据此盲发高影响键。真机 5/5 的「只截到底栏」形态由调用方按
+        // 「读不到档 → 未知」保守处理（不猜），不在此处豁免。
+        None => false,
     }
 }
 
@@ -5145,6 +5171,30 @@ mod tests {
         );
     }
 
+    /// **T5 P1**：屏幕**唯一非空行**就是「底栏形状」的截断正文（无任何输入区
+    /// 证据）→ 必须判未知；不得凭该单行认档（更不能据此盲发高影响键）。
+    #[test]
+    fn opencode_sole_footer_like_line_without_input_evidence_is_unknown() {
+        let screen = lines(&["  Build   remote matrix ·high"]);
+        assert_eq!(
+            parse_mode_from_screen("opencode", &screen),
+            None,
+            "唯一非空行无输入区证据 → 档未知"
+        );
+    }
+
+    /// **T5 P1**：正文分隔线 + 同形行（`────` 之后一条底栏形状行）同样不构成
+    /// 输入区证据（分隔线不是输入框边界）→ 未知。
+    #[test]
+    fn opencode_divider_then_footer_like_line_is_unknown() {
+        let screen = lines(&[
+            "  │ the remote matrix rows follow │",
+            "────────────────────────────────",
+            "  Build   remote matrix ·high",
+        ]);
+        assert_eq!(parse_mode_from_screen("opencode", &screen), None);
+    }
+
     /// 正例配对：底栏紧贴圆角输入框底边（`╰─…─╯`）→ 仍认 Default。
     #[test]
     fn opencode_footer_below_input_box_reports_mode() {
@@ -5193,17 +5243,31 @@ mod tests {
     /// opencode：`Build`/`Plan` 双档真机快照（5/5 校准的形态）
     #[test]
     fn parse_opencode_real_footers() {
+        // **T5 P1 收口**：真机「只截到底栏」的单行形态不再认档——单行无同帧输入区
+        // 证据，与截断正文不可区分（见
+        // `opencode_sole_footer_like_line_without_input_evidence_is_unknown`）。
+        // 保留真机正例的完整形态（输入框底边 + 底栏）：
         assert_eq!(
             parse_mode_from_screen(
                 "opencode",
-                &lines(&["  Build   DeepSeek V4.1 Flash Ollama Cloud ·high"])
+                &lines(&[
+                    "  ╭─────────────────────────────╮",
+                    "  │                             │",
+                    "  ╰─────────────────────────────╯",
+                    "  Build   DeepSeek V4.1 Flash Ollama Cloud ·high",
+                ])
             ),
             Some(MamMode::Default)
         );
         assert_eq!(
             parse_mode_from_screen(
                 "opencode",
-                &lines(&["  Plan   DeepSeek V4.1 Flash Ollama Cloud   high"])
+                &lines(&[
+                    "  ╭─────────────────────────────╮",
+                    "  │                             │",
+                    "  ╰─────────────────────────────╯",
+                    "  Plan   DeepSeek V4.1 Flash Ollama Cloud   high",
+                ])
             ),
             Some(MamMode::Plan)
         );

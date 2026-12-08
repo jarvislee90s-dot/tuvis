@@ -1253,7 +1253,7 @@ impl Injector for RealInjector {
         &self,
         pid: u32,
         key: &str,
-        spec: &crate::inject::families::FamilySpec,
+        _spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {

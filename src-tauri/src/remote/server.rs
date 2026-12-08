@@ -13737,6 +13737,8 @@ mod tests {
             sess("sess_qsub", 27, crate::session::SessionStatus::Waiting),
             // 守卫 id 立规：Clear 闸门 cancel 用例独占（不与 sess_y 共享证据）。
             sess("sess_qclear", 28, crate::session::SessionStatus::Waiting),
+            // Clear「首检后发布」写边界用例独占（INFLIGHT 按裸 id 占用）。
+            sess("sess_qclear2", 29, crate::session::SessionStatus::Waiting),
             {
                 // 最强隔离形态：问题标记 + last_message 恰为审批 marker 命中句——
                 // 证明问题标记压审批卡不依赖 detect 未达
@@ -15885,6 +15887,40 @@ mod tests {
             }
             result
         }
+        /// 【P1】checked 文本：先执行写前检查（测试假体必执行，不得静默跳过），
+        /// 再走与普通文本同一的脚本推进语义。
+        fn locate_and_inject_spec_checked(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_inject_spec(pid, text, spec)
+        }
+        fn locate_and_send_key_spec_deadline_checked(
+            &self,
+            pid: u32,
+            key: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+        }
+        fn locate_and_inject_draft_spec_deadline_checked(
+            &self,
+            pid: u32,
+            text: &str,
+            spec: &crate::inject::families::FamilySpec,
+            deadline: Option<std::time::Instant>,
+            pre_write: &dyn Fn() -> Result<(), String>,
+        ) -> Result<(), String> {
+            pre_write()?;
+            self.locate_and_inject_draft_spec_deadline(pid, text, spec, deadline)
+        }
         fn locate_and_send_key_spec_deadline(
             &self,
             pid: u32,
@@ -16889,15 +16925,16 @@ mod tests {
     /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
     #[tokio::test]
     async fn question_answer_cancel_blocked_by_pending_clear_spool() {
-        // **精确断言 clear_pending**、零键；证据用进程内待确认登记（生产同源判据），
-        // 不落任何磁盘目录 → 不会读写真实/默认 events 目录（release 亦然）。
-        // 独立 SID（sess_qclear 在夹具会话表中独占）。
+        // **独立临时 events 目录**（ScopedEventsDir 重定向 default_events_dir）+
+        // 落盘 spool，走生产磁盘判据；显式断言 409 + clear_pending + 零键。
         let sid = "sess_qclear";
+        let temp = tempfile::tempdir().unwrap();
+        let _events_scope =
+            crate::monitor::hook_listener::ScopedEventsDir::begin(temp.path().to_path_buf());
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
         mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
-        // 有效代际证明 + 待确认 Clear 同时在场：闸门先报 clear_pending。
         let instance = state.store.with(|conn| {
             crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
                 .map(|(id, _)| id)
@@ -16913,8 +16950,11 @@ mod tests {
             tool_input: None,
             message: None,
         };
-        crate::monitor::hooks::register_pending_clear_event(&clear);
-        crate::monitor::hooks::mark_pending_clear_block(sid);
+        crate::monitor::hooks::write_clear_spool_from_event(temp.path(), &clear).unwrap();
+        assert!(
+            crate::monitor::hooks::has_pending_clear_for(temp.path(), sid),
+            "前置：spool 必须被生产判据看到"
+        );
         let app = router(state.clone());
         let body = serde_json::json!({"sessionId": sid, "action": "cancel"}).to_string();
         let r = app
@@ -16937,8 +16977,6 @@ mod tests {
             payload.contains("clear_pending"),
             "必须精确报 clear_pending（不得以 question_mismatch 假绿）：{payload}"
         );
-        // 只回收本用例的 SID 证据。
-        crate::monitor::hooks::release_pending_clear_events_committed(sid, i64::MAX);
     }
 
     /// 问答应答（取消，codex）：sess_cli_qcx（form=Cli——APP 形态会被止血门

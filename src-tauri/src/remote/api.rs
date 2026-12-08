@@ -4494,22 +4494,33 @@ struct ApprovePlanBody {
 /// **为什么用「紧邻」而不是「窗口内任意正文」**：避免把**更早**的正文卡（上一版计划）
 /// 与**最新**的文件卡（这一版计划）错配成一对——紧邻性是 `kimi_plan_cards` 的确定性
 /// 产物，只有同一事件的两半才满足。
+/// 最新**待决事件**的正文（P1：先定事件，再在事件内选正文/文件）。
+///
+/// 判定顺序：取尾部最后一条计划类消息作为「最新待决事件」的锚；该事件由
+/// 同一 event_id 的消息组成（缺 id 时退化为紧邻同 ts）。事件内**优先正文卡**
+/// （`kind="plan"`），没有正文才用文件卡自身作为正文来源（路径仍由
+/// `resolve_plan_binding` 做同事件校验）。
 fn plan_from_page(msgs: &[crate::remote::content::SessionMessage]) -> Option<ApprovePlanBody> {
-    // 从尾部向前找最近一条计划类消息
     let last = msgs
         .iter()
         .rposition(|m| matches!(m.kind.as_str(), "plan" | "plan-file"))?;
-    // 同一事件「正文优先」：最新是文件卡 ∧ 紧邻前一条是正文卡 → 取正文
-    if msgs[last].kind == "plan-file" && last > 0 && msgs[last - 1].kind == "plan" {
-        return Some(ApprovePlanBody {
-            content: msgs[last - 1].content.clone(),
-            is_file: false,
-        });
-    }
-    let m = &msgs[last];
+    let anchor = &msgs[last];
+    let same_event = |m: &crate::remote::content::SessionMessage| -> bool {
+        match (m.event_id.as_deref(), anchor.event_id.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => m.ts.is_some() && m.ts == anchor.ts,
+            _ => false,
+        }
+    };
+    // 事件内正文卡优先（同事件、kind=plan），否则用锚自身。
+    let body = msgs
+        .iter()
+        .filter(|m| m.kind == "plan" && same_event(m))
+        .last()
+        .unwrap_or(anchor);
     Some(ApprovePlanBody {
-        content: m.content.clone(),
-        is_file: m.kind == "plan-file",
+        content: body.content.clone(),
+        is_file: body.kind == "plan-file",
     })
 }
 
@@ -7262,6 +7273,11 @@ pub(super) async fn session_question_submit_batch_in(
         // 客户端会清 hold 并重试（submitted 还会清草稿）——必须读回权威状态，
         // 且**状态与账本一致**：非宿主确证终态时，status 也降为 stopped。
         let mut response = response;
+        let settle_result_for_flag = match &settle {
+            Ok(true) => Ok(true),
+            Ok(false) => Ok(false),
+            Err(_) => Err(()),
+        };
         match settle {
             Ok(true) => {}
             Ok(false) => {
@@ -7316,8 +7332,15 @@ pub(super) async fn session_question_submit_batch_in(
                 }
             }
         }
-        // 账本结算完成之后才标记 worker 已结算（超时分支据此只读实际写入事实）。
-        settle_ledger.mark_work_settled();
+        // **仅当宿主账本已成功结算**才标记 worker 已结算（P1）：否则超时分支会凭
+        // 内存账本报零写/possibly，与持久事实不一致。失败路径保持「在途」，
+        // 超时分支据此保守报 possibly（不会清 hold）。
+        let settled_ok = matches!(settle_result_for_flag, Ok(true));
+        if settled_ok {
+            settle_ledger.mark_work_settled();
+        } else {
+            log::warn!("问答投递认领未在宿主账本结算，worker 标记保持在途（超时分支保守）");
+        }
         if matches!(
             response.status,
             BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
@@ -8226,11 +8249,6 @@ pub async fn session_question_answer(
             // 且 `native_ok`（严格原生读取正向核验为当前待答）；初检实例 id 必须
             // 非空且与锁内一致。缺实例/终态/读错 → 零键拒绝。
             let locked_instance = locked_hit.instance.as_deref().unwrap_or("").trim();
-            gate_identity = Some((
-                rescan_tool.clone(),
-                locked_hit.source.to_string(),
-                locked_instance.to_string(),
-            ));
             let first_instance = hit_instance.as_deref().unwrap_or("").trim();
             // 完整**有序**题面一致：题数 + 逐题题干 + 逐题 multi_select + 当前题
             // 选项**按屏上顺序**的标签序列（同题改选项/改顺序/改勾选形态都必须
@@ -8277,8 +8295,11 @@ pub async fn session_question_answer(
             // 存在阻断态认领（inflight/possibly），旧 /answer 一律零键——否则
             // 批量部分写留下的 possibly 可被旧客户端重放。只读查询，无锁反序。
             // 本次投递的实例身份（供最终闸门身份匹配；取自本次锁内复扫）。
-            let locked_source = locked_hit.source;
-            let locked_instance_for_gate = locked_hit.instance.clone().unwrap_or_default();
+            gate_identity = Some((
+                rescan_tool.clone(),
+                locked_hit.source.to_string(),
+                locked_hit.instance.clone().unwrap_or_default(),
+            ));
             // **会话级**账本闸（P1）：旧 /answer 无锚点语义，任一锚上的
             // inflight/possibly 都必须阻止——按会话查，换锚也不得绕开。
             let attempt_gate = worker_attempt_session_block(&rescan_state, &rescan_sid);
@@ -8347,6 +8368,23 @@ pub async fn session_question_answer(
         } else {
             None
         };
+        // **写前原生实例/目标复核**（P1，wire 工具）：闸门证明可能缓存于等待
+        // 平台锁之前；此刻终端可能已进入另一实例。写入前重读一次严格原生证据，
+        // 与本次投递实例不一致即零键。
+        if matches!(tool_for_dispatch.as_str(), "opencode" | "kimi") {
+            let native_now = crate::remote::content::native_pending_question_evidence(
+                &tool_for_dispatch,
+                &answer_sid,
+                QUESTION_SCAN_TAIL_LIMIT,
+            );
+            let expected_instance = gate_identity
+                .as_ref()
+                .map(|(_, _, instance)| instance.as_str())
+                .unwrap_or("");
+            if !expected_instance.is_empty() && native_now.as_deref() != Some(expected_instance) {
+                return Some(QuestionDispatch::AnyRefused("anchor_mismatch".to_string()));
+            }
+        }
         // 逐键写前闸：代为注入器，使代际/Clear 守卫覆盖到每一条真实写入。
         let gated = ClearGatedInjector {
             inner: injector.as_ref(),
@@ -9329,8 +9367,19 @@ impl crate::inject::engine::Injector for ClearGatedInjector<'_> {
         // 会在控制台锁 + attach 之后、实际写入之前再执行一次，消除「排队等锁期间
         // Clear 已发布」的窗口。其余平台退化为锁外闸门（已有行为）。
         self.gate()?;
-        self.inner
-            .locate_and_send_key_spec_deadline_checked(pid, key, spec, None, &|| self.gate())
+        // **必须带截止**（P1）：macOS 的 checked 发键只有在有截止时才把闸门放进
+        // GUI 锁内；无截止会保守拒绝（会把 Codex 单题/取消整体打死）。
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(
+                crate::inject::families::inject_budget_ms(spec, key.chars().count()) + 5_000,
+            );
+        self.inner.locate_and_send_key_spec_deadline_checked(
+            pid,
+            key,
+            spec,
+            Some(deadline),
+            &|| self.gate(),
+        )
     }
     fn locate_and_send_key_spec_deadline(
         &self,
@@ -13439,6 +13488,32 @@ pub async fn session_mode_switch(
         } else {
             None
         };
+        // **T5 P1 口径（评审确认）**：区分「输入上下文是否安全发键」与「当前档是否
+        // 可识别」。上下文可靠时，一次相对步进是允许的；当前档未知**不阻止**发送，
+        // 而是让回读降级为 Unverifiable（expected=None → 只读一拍、不谎报成功）。
+        // 因此这里只要求**输入区证据**（同帧活动输入区），不要求档位识别。
+        #[cfg(not(target_os = "macos"))]
+        if needs_locked_baseline {
+            let input_proven = read_screen_for_readback(
+                &screen_st,
+                switch_sid_for_screen.as_str(),
+                pid,
+                readback_for_inject,
+            )
+            .is_some_and(|lines| {
+                crate::inject::mode::screen_has_input_context(&tool_for_inject, &lines)
+            });
+            if !input_proven {
+                return Some((
+                    Err(format!("{MODE_TARGET_REJECT}input_not_proven")),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        }
         let touched = std::cell::Cell::new(false);
         // 角色标记是线程局部状态：进入本请求先清掉任何残留（上一次编排异常时
         // 可能未消费），保证本次首个写入的 selected/final_key 判定只反映本次动作。
@@ -18551,10 +18626,22 @@ mod tests {
     /// **正文**（markdown 比路径更完整），不得因文件卡更靠后而降级成路径提示。
     #[test]
     fn plan_from_page_prefers_body_adjacent_to_file_card() {
-        // kimi 形态：tool-result(...plan-file) → [plan, plan-file]（同事件两半）
-        let b = plan_from_page(&plan_pair(&["user", "plan", "plan-file"])).unwrap();
+        // **同事件**两半（event_id 相同）→ 正文优先（markdown 比路径完整）。
+        let mut pair = plan_pair(&["user", "plan", "plan-file"]);
+        for m in pair.iter_mut() {
+            if matches!(m.kind.as_str(), "plan" | "plan-file") {
+                m.event_id = Some("evt-plan-1".into());
+            }
+        }
+        let b = plan_from_page(&pair).unwrap();
         assert_eq!(b.content, "# markdown 正文");
-        assert!(!b.is_file, "同事件的正文优先（不降级为路径）");
+        assert!(!b.is_file, "同一事件的正文优先（不降级为路径）");
+
+        // **无事件身份**的相邻 plan + plan-file：不构成同事件证明（P1）→ 取最新
+        // 一条（文件卡，给路径）。正文与文件是否同源交由绑定层按 event_id 校验。
+        let b = plan_from_page(&plan_pair(&["user", "plan", "plan-file"])).unwrap();
+        assert_eq!(b.content, "C:/u/plans/p.md");
+        assert!(b.is_file, "无事件 ID 时不得凭相邻把旧正文配给新文件卡");
 
         // 只有文件卡（kimi 的 T7 引用形态 / display.plan 缺失）→ 仍给路径
         let b = plan_from_page(&plan_pair(&["user", "plan-file"])).unwrap();
