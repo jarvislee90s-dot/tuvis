@@ -328,7 +328,8 @@ export default function ModeBar({
         if (res.status === "key_sent") {
           if (!res.verified) {
             // 未核实投递 = 可能已写且未确认：登记同一把目标级写锁，Sheet/重挂的
-            // 第二入口在核对前不得再写。
+            // 第二入口在核对前不得再写。**策略 unknown**（P1 复审）：投递已发出
+            // 但核验不通过，提交状态不明——无基线旧档不得解锁。
             const groupKey: ModeGroupId = g ?? "mode";
             setSessionOptionNeedsRecheck(
               session.id,
@@ -339,7 +340,8 @@ export default function ModeBar({
               [groupKey],
               lockTargets,
               switchTargetKey,
-              relativeFrom
+              relativeFrom,
+              "unknown"
             );
           }
           if (res.verified) {
@@ -413,6 +415,9 @@ export default function ModeBar({
           return;
         if (classifyTerminalModeWriteError(e) === "unknown") {
           const groupKey: ModeGroupId = g ?? "mode";
+          // **POST 发出后异常/响应丢失 = 提交状态未知**（P1 复审）：不能落 legacy
+          // （legacy 在 null 基线下接受任意非空读数，读到旧档就会解锁并再发一次）。
+          // 明确 unknown 策略：命中本次目标档或确认离开操作前基线才解锁。
           setSessionOptionNeedsRecheck(
             session.id,
             TERMINAL_MODE_OPERATION_CHANNEL,
@@ -422,7 +427,8 @@ export default function ModeBar({
             [groupKey],
             lockTargets,
             switchTargetKey,
-            relativeFrom
+            relativeFrom,
+            "unknown"
           );
         }
         if (e instanceof ApiError) {

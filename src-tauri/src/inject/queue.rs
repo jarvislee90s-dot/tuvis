@@ -2991,6 +2991,10 @@ pub enum WriteStage {
     Enqueued,
     /// 档位已选中但**尚未最终提交/确认**（codex 初次数字选档、kimi 方向导航）
     Selected,
+    /// **仅清理/关闭动作已写入，尚未选择或提交任何变更**（codex 残留 overlay
+    /// 的 Esc 清场）。与 Draft/Selected 同属「未提交」，但语义更弱（连草稿都没写），
+    /// 核对只需读到权威原档即可恢复。
+    Cleanup,
     /// 最终键（Esc / 提交回车 / 确认框肯定项）已写入
     FinalKey,
 }
@@ -3000,8 +3004,9 @@ impl WriteStage {
         match self {
             WriteStage::Draft => "draft",
             WriteStage::MenuOpen => "menu_open",
-            WriteStage::Selected => "selected",
             WriteStage::Enqueued => "enqueued",
+            WriteStage::Selected => "selected",
+            WriteStage::Cleanup => "cleanup",
             WriteStage::FinalKey => "final_key",
         }
     }

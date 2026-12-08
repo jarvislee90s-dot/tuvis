@@ -2271,6 +2271,7 @@ export function modeRecheckPolicy(result: {
     if (result.deliveryFact === "definitely_unsent") return null;
     if (result.deliveryFact === "verified") return "committed";
     if (stage === "final_key") return "committed";
+    // cleanup/draft/menu_open/selected = 明确未提交：核对读到权威原档即可恢复。
     if (stage !== null) return "uncommitted";
     return "unknown";
   }

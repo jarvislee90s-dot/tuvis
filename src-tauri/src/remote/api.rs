@@ -13296,9 +13296,11 @@ pub async fn session_mode_switch(
                     "dialogChecked": dialog_checked,
                     // 已发生写入的阶段标记（null = 零写入）
                     "writtenStage": stage,
-                    // 独立复位警告（null = 无复位故障）
+                    // 独立复位警告（null = 无复位故障）。**判定与已写事实同源**：
+                    // 仅清理 Esc 也要如实带出警告（any_write），不能因为阶段未推进
+                    // 就吞掉已捕获的复位故障。
                     "releaseWarning": release_fault.and_then(|code| {
-                        wrote.then(|| {
+                        (wrote || any_write).then(|| {
                             format!("INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x{code:08X}），附加态不确定——请人工核对终端")
                         })
                     }),
@@ -13932,27 +13934,19 @@ fn menu_stages(
                                 release_fault.set(Some(code));
                             }
                             // **任何实际写入都置位**（P1 复审）：清理 Esc 虽不推进
-                            // 阶段，但已产生终端副作用——失败回执不得据此谎报零写。
+                            // 提交阶段，但已产生终端副作用——失败回执不得据此谎报零写。
                             any_write.set(true);
-                            // **按编排角色记阶段**（P1 复审）：Full Access 初选数字与
-                            // 最终确认数字同为数字键，不能按键名推断——编排在发出
-                            // 最终肯定项前 `mark_final_confirm()`，这里消费该标记。
-                            if final_role {
-                                written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
-                            } else {
-                                match key {
-                                    "esc" => {}
-                                    "tab" => written_stage
-                                        .set(Some(crate::inject::queue::WriteStage::MenuOpen)),
-                                    // 数字 = 初选选档（尚未提交）
-                                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                                        written_stage
-                                            .set(Some(crate::inject::queue::WriteStage::Selected))
-                                    }
-                                    // enter / 其他 = 最终提交/确认
-                                    _ => written_stage
-                                        .set(Some(crate::inject::queue::WriteStage::FinalKey)),
-                                }
+                            // **按编排角色记阶段**（P1 复审，判据单点
+                            // [`crate::inject::mode::menu_key_write_stage`]）：Full Access
+                            // 初选数字与最终确认数字同为数字键，不能按键名推断——编排在
+                            // 发出最终肯定项前 `mark_final_confirm()`，这里消费该标记。
+                            let next =
+                                crate::inject::mode::menu_key_write_stage(key, final_role, false);
+                            // 二次清场的 Cleanup 不得覆盖已记录的更后阶段（不降级）。
+                            if !(next == crate::inject::queue::WriteStage::Cleanup
+                                && written_stage.get().is_some())
+                            {
+                                written_stage.set(Some(next));
                             }
                             key_delay();
                             Ok(())
@@ -14083,21 +14077,18 @@ fn menu_stages(
                         if let Some(code) = release {
                             release_fault.set(Some(code));
                         }
-                        // 任何实际写入都置位（含不推进阶段的 Esc 清理）。
+                        // 任何实际写入都置位（含不推进提交阶段的 Esc 清理）。
                         any_write.set(true);
                         // 编排角色优先（全套编排共用的最终确认标记）：kimi 的最终确认是
                         // enter，esc 为关闭菜单——两者都不能仅按键名在本层推断。
-                        if final_role {
-                            written_stage.set(Some(crate::inject::queue::WriteStage::FinalKey));
-                        } else {
-                            match key {
-                                "esc" => {}
-                                // enter = 最终确认；方向/空格/退格 = 导航到目标档（未提交）
-                                "enter" => written_stage
-                                    .set(Some(crate::inject::queue::WriteStage::FinalKey)),
-                                _ => written_stage
-                                    .set(Some(crate::inject::queue::WriteStage::Selected)),
-                            }
+                        // 判据单点 [`crate::inject::mode::menu_key_write_stage`]；
+                        // kimi_navigation=true 使方向/空格归「导航未提交」。
+                        let next = crate::inject::mode::menu_key_write_stage(key, final_role, true);
+                        // 关闭菜单的 Cleanup 不得覆盖已记录的更后阶段（不降级）。
+                        if !(next == crate::inject::queue::WriteStage::Cleanup
+                            && written_stage.get().is_some())
+                        {
+                            written_stage.set(Some(next));
                         }
                         key_delay();
                         Ok(())

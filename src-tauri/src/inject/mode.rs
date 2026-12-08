@@ -2928,6 +2928,40 @@ pub fn take_final_confirm_role() -> bool {
     FINAL_CONFIRM_PENDING.with(|c| c.replace(false))
 }
 
+/// **菜单键 → 写入阶段**（P1 复审，判据单点）：生产 send 闭包在写入成功后
+/// 按本函数推进 `written_stage`。`final_role` = 编排显式标记的最终确认角色。
+///
+/// 两个族对「非数字普通键」的语义不同：codex 数字直达里除 tab/esc/数字之外
+/// 只可能是提交类键（→ FinalKey），kimi 闭环导航里方向/空格是**导航**（未提交，
+/// → Selected）、只有 enter 是最终确认。`kimi_navigation` 区分这一点。
+///
+/// 语义：
+/// - `esc` = 关闭/清理残留 overlay，**未选档/未提交** → [`WriteStage::Cleanup`]；
+/// - `tab` = 开菜单（kimi 首段 / codex 窗尽补发）→ [`WriteStage::MenuOpen`]；
+/// - 数字 = 初选选档（尚未提交）→ [`WriteStage::Selected`]；
+/// - `enter` = 最终确认 → [`WriteStage::FinalKey`]；
+/// - `final_role` = 编排在 Full Access 最终肯定项前显式置位 → 恒为
+///   [`WriteStage::FinalKey`]（初选与确认同为数字，不能按键名推断）。
+pub fn menu_key_write_stage(
+    key: &str,
+    final_role: bool,
+    kimi_navigation: bool,
+) -> crate::inject::queue::WriteStage {
+    use crate::inject::queue::WriteStage;
+    if final_role {
+        return WriteStage::FinalKey;
+    }
+    match key {
+        "esc" => WriteStage::Cleanup,
+        "tab" => WriteStage::MenuOpen,
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => WriteStage::Selected,
+        "enter" => WriteStage::FinalKey,
+        // kimi：方向/空格/退格 = 导航到目标档（尚未提交）；codex：其他键 = 提交类
+        _ if kimi_navigation => WriteStage::Selected,
+        _ => WriteStage::FinalKey,
+    }
+}
+
 /// 菜单路径的**终端 IO 三件套**（读屏 / 发键 / 步进等待）——[`run_menu_stages`] 与
 /// [`navigate_until_highlighted`] 共用的能力包。
 ///
@@ -7748,6 +7782,54 @@ mod tests {
         assert_eq!(out.receipt_seen, Some(true));
     }
 
+    /// **P1 复审：菜单键 → 写入阶段的判据单点**（生产两处 Windows send 闭包共用）。
+    ///
+    /// 覆盖：清理 Esc = `Cleanup`（未选档/未提交，前端按 uncommitted 核对、
+    /// 权威原档即可恢复）；tab = `MenuOpen`；数字 = `Selected`；enter = `FinalKey`；
+    /// kimi 导航键 = `Selected`；编排角色标记存在时**恒为** `FinalKey`（初选数字与
+    /// 最终确认数字同为数字，不能按键名推断）。
+    #[test]
+    fn menu_key_write_stage_maps_actions_not_key_names() {
+        use crate::inject::queue::WriteStage;
+        // codex 数字直达（kimi_navigation=false）
+        assert_eq!(
+            menu_key_write_stage("esc", false, false),
+            WriteStage::Cleanup
+        );
+        assert_eq!(
+            menu_key_write_stage("tab", false, false),
+            WriteStage::MenuOpen
+        );
+        assert_eq!(
+            menu_key_write_stage("4", false, false),
+            WriteStage::Selected
+        );
+        assert_eq!(
+            menu_key_write_stage("1", false, false),
+            WriteStage::Selected
+        );
+        assert_eq!(
+            menu_key_write_stage("enter", false, false),
+            WriteStage::FinalKey
+        );
+        // 编排角色标记：初选同为数字也必须是 FinalKey（角色优先于键名）
+        assert_eq!(menu_key_write_stage("4", true, false), WriteStage::FinalKey);
+        assert_eq!(menu_key_write_stage("1", true, false), WriteStage::FinalKey);
+        // kimi 闭环：方向/空格 = 导航（未提交）；enter = 最终确认
+        assert_eq!(
+            menu_key_write_stage("down", false, true),
+            WriteStage::Selected
+        );
+        assert_eq!(
+            menu_key_write_stage("enter", false, true),
+            WriteStage::FinalKey
+        );
+        assert_eq!(
+            menu_key_write_stage("esc", false, true),
+            WriteStage::Cleanup
+        );
+    }
+
     /// **场景②之三：最终确认角色由编排显式标记，不按键名推断**（P1 复审）。
     ///
     /// Full Access 初选数字（4）与确认框肯定项数字（1）在键名上同为数字；生产
@@ -7817,21 +7899,10 @@ mod tests {
             &mut Closures {
                 read: || Some(cur()),
                 send: |key: &str| {
-                    // 与生产 send 闭包同款：角色标记优先，其次按键名映射。
+                    // 与生产 send 闭包同款：角色标记优先，阶段映射走共享判据。
                     let final_role = take_final_confirm_role();
                     sent.borrow_mut().push((key.to_string(), final_role));
-                    if final_role {
-                        stage.set(Some(WriteStage::FinalKey));
-                    } else {
-                        match key {
-                            "esc" => {}
-                            "tab" => stage.set(Some(WriteStage::MenuOpen)),
-                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                                stage.set(Some(WriteStage::Selected))
-                            }
-                            _ => stage.set(Some(WriteStage::FinalKey)),
-                        }
-                    }
+                    stage.set(Some(menu_key_write_stage(key, final_role, false)));
                     // 发键本身不推进脚本（重绘窗口由 settle 推进，与
                     // `run_codex_stage_script` 语义一致）。
                     Ok(())

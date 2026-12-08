@@ -2513,7 +2513,8 @@
         "menu_open": "菜单已打开（尚未选档）",
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出",
-        "selected": "档位已选（尚未确认提交）"
+        "selected": "档位已选（尚未确认提交）",
+        "cleanup": "已发送关闭/清理按键（尚未选档）"
       },
       "submittedAmbiguous": "（同文提交待核对，未自动清稿）",
       "queuedNoPosition": "排队中",
@@ -3524,7 +3525,8 @@
         "menu_open": "菜单已打开（尚未选档）",
         "enqueued": "已进入终端队列",
         "final_key": "最终按键已发出",
-        "selected": "档位已选（尚未确认提交）"
+        "selected": "档位已选（尚未确认提交）",
+        "cleanup": "已发送关闭/清理按键（尚未选档）"
       },
       "noMechanism": "该工具的模式切换未实测",
       "unsupportedHint": "宿主不支持该工具的模式切换（无实测机制）——可重新核对宿主/工具状态",

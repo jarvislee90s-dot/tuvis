@@ -2513,7 +2513,8 @@
         "menu_open": "menu already opened (tier not selected yet)",
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent",
-        "selected": "tier selected (not yet confirmed)"
+        "selected": "tier selected (not yet confirmed)",
+        "cleanup": "cleanup key already sent (no tier selected)"
       },
       "submittedAmbiguous": "(same-text submissions pending; draft kept)",
       "queuedNoPosition": "Queued",
@@ -3524,7 +3525,8 @@
         "menu_open": "menu already opened (tier not selected yet)",
         "enqueued": "already enqueued in the terminal",
         "final_key": "final key already sent",
-        "selected": "tier selected (not yet confirmed)"
+        "selected": "tier selected (not yet confirmed)",
+        "cleanup": "cleanup key already sent (no tier selected)"
       },
       "noMechanism": "Mode switching is unverified for this tool",
       "unsupportedHint": "The host does not support mode switching for this tool (no verified mechanism) — re-check the host/tool state to recover",

@@ -2308,8 +2308,9 @@ export function TerminalSessionOptions({
       /** **未提交阶段的上锁**（draft/menu_open/selected）：只要求核对到权威
        *  原档，不要求命中目标档——否则尚未提交的切换永远等不到目标档 = 死锁。 */
       precommitLock?: boolean;
-      /** **本字段的核对策略**（与 ModeBar 共用的三态；缺省 = 旧口径 legacy）。
-       *  逐字段保存：同批不同字段可能停在不同阶段（A 未提交、B 已提交）。 */
+      /** **本字段的核对策略**（与 ModeBar 共用的三态）。逐字段保存：同批不同
+       *  字段可能停在不同阶段（A 未提交、B 已提交）；从未赋值 = 写入尝试后
+       *  状态未知 → 结算时按 unknown 处理（不回落 legacy）。 */
       recheckPolicy?: ModeRecheckPolicy | "legacy";
       /** 明确结论（网络/超时/错配等不能由 settleField 从回执推导的路径）。 */
       override?: SessionOptionFieldSettlement;
@@ -2362,10 +2363,13 @@ export function TerminalSessionOptions({
       return relative;
     };
     /** 早期登记（POST 后、终态结算前卸载也能留下原目标）；最终集合由
-     *  [`settlePendingLock`] 在整批收口时整体替换。 */
-    const lockRecheck = (
-      policy: "uncommitted" | "committed" | "unknown" | "legacy" = "legacy"
-    ): void => {
+     *  [`settlePendingLock`] 在整批收口时整体替换。
+     *
+     *  **默认策略 = unknown**（P1 复审）：本函数只在**写入尝试之后**调用
+     *  （key_sent 未确认、步间/末读失败、超时、POST 异常）。这些路径的共同点是
+     *  「提交状态未知」——绝不能落 legacy（legacy 在 null 基线下接受任意非空
+     *  读数，读到旧档就会解锁并允许再发一次相对动作）。 */
+    const lockRecheck = (policy: ModeRecheckPolicy | "legacy" = "unknown"): void => {
       const targets = unresolvedTargets();
       const relative = unresolvedRelative();
       const fields = [...Object.keys(targets), ...Object.keys(relative)];
@@ -2387,17 +2391,21 @@ export function TerminalSessionOptions({
      *  空集合 = 没有任何可能已写未确认项，撤锁（含已确认/明确拒绝/未发送字段）。
      *  **核对策略随未决字段保留**：失败回执已按阶段登记 uncommitted/committed/
      *  unknown 时，不能被结算默认值冲回 legacy（否则未提交锁会重新要求目标档、
-     *  未知锁会退化成「读到旧档即解锁」）。同批字段策略不一致 → 退回 legacy
-     *  （旧口径最保守合并）。 */
+     *  未知锁会退化成「读到旧档即解锁」）。同批字段策略不一致时取 **unknown**
+     *  （「可能已写但阶段不明」——绝不放宽成 legacy 的旧档即解锁）。 */
     const settlePendingLock = (): void => {
       const targets = unresolvedTargets();
       const relative = unresolvedRelative();
       const unresolvedKeys = new Set([...Object.keys(targets), ...Object.keys(relative)]);
       const policies = new Set(
-        [...unresolvedKeys].map((key) => records.get(key)?.recheckPolicy ?? ("legacy" as const))
+        [...unresolvedKeys].map(
+          // 从未按阶段分类的字段 = 写入尝试后状态未知（不是 legacy 的「读旧档
+          // 即解锁」口径）——默认按 unknown 结算。
+          (key) => records.get(key)?.recheckPolicy ?? ("unknown" as const)
+        )
       );
       const policy: ModeRecheckPolicy | "legacy" =
-        policies.size === 1 ? ([...policies][0] as ModeRecheckPolicy | "legacy") : "legacy";
+        policies.size === 1 ? ([...policies][0] as ModeRecheckPolicy | "legacy") : "unknown";
       replaceSessionOptionPending(
         requestSession,
         TERMINAL_MODE_OPERATION_CHANNEL,
@@ -2627,7 +2635,12 @@ export function TerminalSessionOptions({
               const stage = result.writtenStage
                 ? i18n.t(`mobile.mode.writtenStage.${result.writtenStage}`)
                 : "";
-              record.message = [stage, i18n.t("mobile.sessionOptions.writeUnknown")]
+              // 独立复位警告必须可见（与 ModeBar 同款）：错误码本地化会替换整句，
+              // 阶段/复位事实不能只靠 error 文案。
+              const releaseWarning = result.releaseWarning
+                ? i18n.t("mobile.mode.releaseWarning")
+                : "";
+              record.message = [stage, i18n.t("mobile.sessionOptions.writeUnknown"), releaseWarning]
                 .filter(Boolean)
                 .join("；");
               record.preserveDraft = true;

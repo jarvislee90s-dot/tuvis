@@ -460,6 +460,129 @@ describe("C08 终端 Sheet 核对所有权", () => {
     expect(posts).toBe(1);
   });
 
+  it("P1 反例（ModeBar · POST 响应丢失）：无基线时旧档不解锁，目标档才解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 网络层异常：请求可能已送达，但响应丢失（无任何写事实字段）。
+          throw new TypeError("network down");
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<ModeBar session={session} />);
+    fireEvent.click(await screen.findByTestId("mode-switch-mode-default"));
+    await waitFor(() => expect(posts).toBe(1));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true)
+    );
+    // 第一次核对只读到旧档：POST 异常路径必须按 unknown 上锁，旧档不解锁。
+    const first = await screen.findByRole("button", { name: /重新核对/ });
+    fireEvent.click(first);
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // 读到目标档 = 提交确实落地 → 解锁。
+    screenLevel = "default";
+    const second = await screen.findByRole("button", { name: /重新核对/ });
+    await waitFor(() => expect(second).toBeEnabled());
+    fireEvent.click(second);
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
+  it("P1 反例（Sheet · POST 响应丢失）：无基线时旧档不解锁，目标档才解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    let screenLevel: "plan" | "default" = "plan";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          throw new TypeError("network down");
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view(screenLevel));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    await within(sheet).findByTestId("session-options-status");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await act(async () => {});
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    screenLevel = "default";
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
+  it("P1 反例（Sheet · 仅清理 Esc 已写 + 复位失败）：cleanup 阶段按未提交上锁，权威原档即可解锁", async () => {
+    let posts = 0;
+    let gets = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/session-mode/switch")) {
+          posts++;
+          // 只写了清理 Esc（未选档/未提交）+ 已捕获复位故障；随后读屏超时失败。
+          return json({
+            status: "failed",
+            error: "INJECT_NO_SCREEN: 清理后读屏超时",
+            writtenStage: "cleanup",
+            releaseWarning:
+              "INJECT_ATTACH_RELEASE_FAILED: 已写入但终端控制台复位失败（0x00001234），附加态不确定——请人工核对终端",
+            deliveryFact: "possibly_delivered",
+          });
+        }
+        if (url.includes("/session-mode")) {
+          gets++;
+          return json(view("plan")); // 权威原档：清理动作没有改变权限档
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      })
+    );
+    render(<TerminalSessionOptions session={session} />);
+    const sheet = await open();
+    editAndApply(sheet);
+    const status = await within(sheet).findByTestId("session-options-status");
+    expect(posts).toBe(1);
+    // 复位警告与清理阶段都必须如实可见（不被错误码本地化压平）
+    expect(status).toHaveTextContent("已发送关闭/清理按键（尚未选档）");
+    expect(status).toHaveTextContent("复位异常");
+    expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(true);
+    // cleanup = 明确未提交：核对读到权威原档即可恢复（不死锁）。
+    fireEvent.click(within(sheet).getByTestId("session-options-recheck"));
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
+    );
+    expect(posts).toBe(1);
+  });
+
   it("Sheet 旧后端（无 deliveryFact，仅 INJECT_ATTACH_RELEASE_FAILED）→ 保守保锁", async () => {
     let posts = 0;
     vi.stubGlobal(
