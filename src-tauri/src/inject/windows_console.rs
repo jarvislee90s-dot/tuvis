@@ -78,6 +78,16 @@ const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复�
 /// `possibly_delivered`（必须先核对终端，禁止盲目重发）。
 pub(crate) const ERR_ZERO_WRITE: &str = "INJECT_ZERO_WRITE:";
 pub(crate) const ERR_POSSIBLY_DELIVERED: &str = "INJECT_POSSIBLY_DELIVERED:";
+
+/// 按**已实写事件数**给任何写后错误分类：`sent == 0` = 确定零写（可重试），
+/// `sent > 0` = 可能已写（必须先核对终端）。所有 drain/采样/续写失败统一走这里。
+fn classify_write_error(sent: usize, message: String) -> String {
+    if sent == 0 {
+        format!("{ERR_ZERO_WRITE}{message}")
+    } else {
+        format!("{ERR_POSSIBLY_DELIVERED}{message}")
+    }
+}
 /// 判冻状态回执（§8.1/§8.3；D8 裁决：不自动介入——判冻即终止本轮注入，引导
 /// 用户在电脑上点一下终端窗口手动恢复，点击即清除选择模式）
 const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输入（输入积压）。请在电脑上点一下该终端窗口后重试（点击即清除选择模式），或稍后重发";
@@ -453,19 +463,25 @@ fn paced_write_checked(
                 attempted.set(true);
                 sent = end;
                 if backpressure {
-                    drain_to(handle, deadline, &mut watch)?;
+                    // round 16：写后 drain 失败同样可能是「已写后失败」→ 必须分类。
+                    drain_to(handle, deadline, &mut watch)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     if sent < records.len() {
                         sleep(Duration::from_millis(families::CHUNK_GAP_MS));
                     }
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 }
             }
             Ok(written) => {
                 if written == 0 {
                     // 未写入任何事件 → 视为「仍为零写」，下轮循环会再复查。
                     sleep(RETRY_GAP);
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(0, e))?;
                 } else {
                     attempted.set(true);
                     sent += written as usize;
@@ -474,17 +490,18 @@ fn paced_write_checked(
             Err(e) if is_insufficient_buffer(&e) => {
                 // 缓冲满 = 确定零写 → 下轮循环再复查后重试。
                 sleep(RETRY_GAP);
-                watch.sample(handle)?;
+                watch
+                    .sample(handle)
+                    .map_err(|e| classify_write_error(0, e))?;
             }
             Err(e) => {
                 let msg = format!("WriteConsoleInput 失败（0x{:08X}）", e.code().0 as u32);
-                return Err(if sent == 0 {
-                    // FFI 直接失败且零实写 → 确定未投递（可重试）。
-                    format!("{ERR_ZERO_WRITE}{msg}")
+                let msg = if sent > 0 {
+                    format!("{msg}{PARTIAL_WARN}")
                 } else {
-                    // 已有事件实写后失败 → 可能已投递，禁止盲重发。
-                    format!("{ERR_POSSIBLY_DELIVERED}{msg}{PARTIAL_WARN}")
-                });
+                    msg
+                };
+                return Err(classify_write_error(sent, msg));
             }
         }
     }
@@ -505,7 +522,10 @@ fn paced_write_tracked(
     while sent < records.len() {
         // P2-1：真总预算检查（写入/重试/轮询全走这里，一处收口）
         if Instant::now() >= deadline {
-            return Err("INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".into());
+            return Err(classify_write_error(
+                sent,
+                "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试".to_string(),
+            ));
         }
         // round 14：**任何可能成为首次写入的尝试**（含 Ok(0)/122 后的重试）前复查。
         if sent == 0 {
@@ -520,22 +540,27 @@ fn paced_write_tracked(
                 sent = end;
                 if backpressure {
                     // 背压：每块后排空目标输入缓冲至阈值再继续（含末块，§8.1）——
-                    // 轮询处同步喂判冻监控（复用查询）
-                    drain_to(handle, deadline, &mut watch)?;
+                    // 轮询处同步喂判冻监控（复用查询）。round 16：写后失败须分类。
+                    drain_to(handle, deadline, &mut watch)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 } else {
                     if sent < records.len() {
                         // 非背压：块间短睡眠，给目标 TUI 留输入缓冲消费窗口
                         sleep(Duration::from_millis(families::CHUNK_GAP_MS));
                     }
                     // 每块写入后采样判冻（Task 4，§8.1；含末块，纯查询不睡眠）
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(sent, e))?;
                 }
             }
             Ok(written) => {
                 if written == 0 {
                     // Ok(0) 不应发生（防御）：按 122 同款 100ms 重试同块，睡后采样
                     sleep(RETRY_GAP);
-                    watch.sample(handle)?;
+                    watch
+                        .sample(handle)
+                        .map_err(|e| classify_write_error(0, e))?;
                 } else {
                     // M6R 纪律：实写 < 分片长，从偏移续写（续写不睡眠）
                     sent += written as usize;
@@ -546,13 +571,16 @@ fn paced_write_tracked(
                 // 100ms 后重试同块（§8.1）；deadline 由循环顶部统一把守；
                 // 睡后采样判冻（Task 4：重试等待期同步监控消费进展）
                 sleep(RETRY_GAP);
-                watch.sample(handle)?;
+                watch
+                    .sample(handle)
+                    .map_err(|e| classify_write_error(0, e))?;
             }
             Err(e) => {
-                return Err(format!(
+                let msg = format!(
                     "WriteConsoleInput 失败（0x{:08X}）",
                     e.code().0 as u32
-                ));
+                );
+                return Err(classify_write_error(sent, msg));
             }
         }
     }
