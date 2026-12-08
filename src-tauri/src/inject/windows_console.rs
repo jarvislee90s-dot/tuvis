@@ -211,7 +211,8 @@ impl KeyLayout for WinKeyLayout {
 /// 「另写一份断言逻辑」假绿。
 trait ConsoleIo {
     fn now(&self) -> Instant;
-    fn free_console(&self);
+    /// 释放结果显式返回：失败码是「是否需要重试释放」的唯一证据。
+    fn free_console(&self) -> Result<(), u32>;
     fn attach_console(&self, pid: u32) -> Result<(), u32>;
     fn screen_info(&self, handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32>;
     fn read_row(&self, handle: HANDLE, start: COORD, buf: &mut [u16]) -> Result<u32, u32>;
@@ -223,11 +224,9 @@ impl ConsoleIo for RealConsoleIo {
     fn now(&self) -> Instant {
         Instant::now()
     }
-    fn free_console(&self) {
+    fn free_console(&self) -> Result<(), u32> {
         // SAFETY: FreeConsole 幂等（未附加时也安全，M6 探测实证）
-        unsafe {
-            let _ = FreeConsole();
-        }
+        unsafe { FreeConsole() }.map_err(|e| e.code().0 as u32)
     }
     fn attach_console(&self, pid: u32) -> Result<(), u32> {
         // SAFETY: 无特殊前置条件；失败仅返回错误码，附加态由调用方清理
@@ -253,35 +252,42 @@ impl ConsoleIo for RealConsoleIo {
     }
 }
 
-/// 附加结果三态：成功 / 截止已到（未启动 AttachConsole）/ 真失败码。
+/// 附加结果：成功 / 截止已到（未启动 AttachConsole）/ 附加失败 / 释放失败。
 enum AttachOutcome {
     Attached,
     Deadline,
     Failed(u32),
+    FreeFailed(u32),
 }
 
 fn expired_with(io: &dyn ConsoleIo, deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| io.now() >= d)
 }
 
-/// 有时限附加：**FreeConsole 返回后、AttachConsole 前**检查同一个 `Instant`；
-/// 截止已到则不再启动新附加，并再做一次幂等 `FreeConsole` 清理（不滞留附加态）。
+/// 有时限附加，**统一清理契约**：每次附加尝试只做一次起始 `FreeConsole`；
+/// 它成功后、AttachConsole 前检查同一个原始 `Instant`——截止已到就直接返回
+/// `Deadline`，**不再做第二次同步释放**（首次已成功且尚未 attach，没有新状态
+/// 可清理）。只有起始释放本身失败（明确错误码证据）才重试一次；重试仍失败
+/// 则返回 `FreeFailed`，绝不启动 AttachConsole。AttachConsole 失败后进程未
+/// 处于附加态，清理由起始那次释放覆盖，不做多余重复调用。
 /// 本体探测、祖先探测与最终附加全部走这里。
 fn attach_until_with(io: &dyn ConsoleIo, pid: u32, deadline: Option<Instant>) -> AttachOutcome {
     if expired_with(io, deadline) {
         return AttachOutcome::Deadline;
     }
-    io.free_console();
+    if let Err(_first_code) = io.free_console() {
+        // 明确的释放失败证据（首次错误码）→ 只重试一次；成功则继续，
+        // 失败则以重试的错误码放弃本轮附加。
+        if let Err(code) = io.free_console() {
+            return AttachOutcome::FreeFailed(code);
+        }
+    }
     if expired_with(io, deadline) {
-        io.free_console(); // 必要清理：FreeConsole 幂等，确保无残留附加态
         return AttachOutcome::Deadline;
     }
     match io.attach_console(pid) {
         Ok(()) => AttachOutcome::Attached,
-        Err(code) => {
-            io.free_console();
-            AttachOutcome::Failed(code)
-        }
+        Err(code) => AttachOutcome::Failed(code),
     }
 }
 
@@ -292,6 +298,7 @@ fn attach(pid: u32) -> Result<(), u32> {
         AttachOutcome::Attached => Ok(()),
         AttachOutcome::Failed(code) => Err(code),
         AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
+        AttachOutcome::FreeFailed(_) => unreachable!("无截止路径不会失败"),
     }
 }
 
@@ -563,6 +570,9 @@ fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> R
             return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
         }
         AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
+        AttachOutcome::FreeFailed(code) => {
+            return Err(format!("FreeConsole 失败（0x{code:08X}）"));
+        }
     }
     let _guard = AttachGuard;
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
@@ -608,6 +618,9 @@ fn read_via_until<T>(
         AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
         AttachOutcome::Failed(code) => {
             return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
+        }
+        AttachOutcome::FreeFailed(code) => {
+            return Err(format!("FreeConsole 失败（0x{code:08X}）"));
         }
     }
     let _guard = AttachGuard;
@@ -1129,11 +1142,12 @@ fn resolve_target_until_with(
     // 探测性附加：命中即复位（后续会重新附加）——任何路径都不滞留附加态
     match attach_until_with(io, pid, deadline) {
         AttachOutcome::Attached => {
-            io.free_console();
+            let _ = io.free_console();
             return Ok(pid);
         }
         AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
         AttachOutcome::Failed(code) => tried.push(format!("pid={pid} 0x{code:08X}")),
+        AttachOutcome::FreeFailed(code) => tried.push(format!("FreeConsole 0x{code:08X}")),
     }
     // 系统快照本身可能很慢：前后各查一次，超窗即不进入祖先回退。
     if expired_with(io, deadline) {
@@ -1149,12 +1163,15 @@ fn resolve_target_until_with(
         // 超窗即停止，不会再启动任何新附加。
         match attach_until_with(io, ancestor, deadline) {
             AttachOutcome::Attached => {
-                io.free_console();
+                let _ = io.free_console();
                 return Ok(ancestor);
             }
             AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
             AttachOutcome::Failed(code) => {
                 tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
+            }
+            AttachOutcome::FreeFailed(code) => {
+                tried.push(format!("FreeConsole 0x{code:08X}"));
             }
         }
     }
@@ -1193,8 +1210,13 @@ mod tests {
         /// 第 n 次 read_row 后把时钟拨到 expire_to（模拟 FFI 耗时超窗）
         expire_after_row: std::cell::Cell<Option<usize>>,
         /// FreeConsole 返回后把时钟拨到 expire_to（模拟清理耗时超窗）
-        expire_after_free: std::cell::Cell<bool>,
+        expire_after_free_nth: std::cell::Cell<Option<usize>>,
+        free_calls: std::cell::Cell<usize>,
         expire_to: std::cell::RefCell<Option<Instant>>,
+        /// 前 n 次 free_console 返回失败（模拟释放失败证据，驱动一次重试）
+        free_fail_count: std::cell::Cell<usize>,
+        /// 前 n 次 attach_console 返回失败（用于驱动祖先回退）
+        attach_fail_count: std::cell::Cell<usize>,
     }
 
     impl TestIo {
@@ -1203,8 +1225,11 @@ mod tests {
                 now: std::cell::RefCell::new(now),
                 calls: std::cell::RefCell::new(Vec::new()),
                 expire_after_row: std::cell::Cell::new(None),
-                expire_after_free: std::cell::Cell::new(false),
+                expire_after_free_nth: std::cell::Cell::new(None),
+                free_calls: std::cell::Cell::new(0),
                 expire_to: std::cell::RefCell::new(None),
+                free_fail_count: std::cell::Cell::new(0),
+                attach_fail_count: std::cell::Cell::new(0),
             }
         }
         fn call(&self, what: &str) {
@@ -1217,9 +1242,15 @@ mod tests {
             self.expire_after_row.set(Some(n));
             *self.expire_to.borrow_mut() = Some(at);
         }
-        fn expire_after_free(&self, at: Instant) {
-            self.expire_after_free.set(true);
+        fn expire_after_free_nth(&self, n: usize, at: Instant) {
+            self.expire_after_free_nth.set(Some(n));
             *self.expire_to.borrow_mut() = Some(at);
+        }
+        fn fail_next_free(&self, n: usize) {
+            self.free_fail_count.set(n);
+        }
+        fn fail_next_attach(&self, n: usize) {
+            self.attach_fail_count.set(n);
         }
     }
 
@@ -1227,16 +1258,26 @@ mod tests {
         fn now(&self) -> Instant {
             *self.now.borrow()
         }
-        fn free_console(&self) {
+        fn free_console(&self) -> Result<(), u32> {
             self.call("free");
-            if self.expire_after_free.get() {
+            self.free_calls.set(self.free_calls.get() + 1);
+            if self.free_fail_count.get() > 0 {
+                self.free_fail_count.set(self.free_fail_count.get() - 1);
+                return Err(0x1234);
+            }
+            if self.expire_after_free_nth.get() == Some(self.free_calls.get()) {
                 if let Some(at) = *self.expire_to.borrow() {
                     *self.now.borrow_mut() = at;
                 }
             }
+            Ok(())
         }
         fn attach_console(&self, pid: u32) -> Result<(), u32> {
             self.call(&format!("attach:{pid}"));
+            if self.attach_fail_count.get() > 0 {
+                self.attach_fail_count.set(self.attach_fail_count.get() - 1);
+                return Err(0x5678);
+            }
             Ok(())
         }
         fn screen_info(&self, _handle: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, u32> {
@@ -1293,13 +1334,14 @@ mod tests {
 
     /// 第五轮复审 Important 1/2（FreeConsole 后过期，接生产共享内核）：
     /// FreeConsole 返回后时钟已越界 → 本体探测不得启动 AttachConsole；
-    /// 目标解析立即失败且不取祖先链。最终附加路径同样检查并做幂等清理。
+    /// 目标解析立即失败且不取祖先链；首次释放已成功，跨过截止时不再做第二次
+    /// 同步释放。最终附加路径走同一契约。
     #[test]
     fn attach_stops_after_free_console_when_deadline_passed() {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(30);
         let io = TestIo::new(start);
-        io.expire_after_free(deadline + Duration::from_nanos(1));
+        io.expire_after_free_nth(1, deadline + Duration::from_nanos(1));
         let chain = || vec![100u32, 200, 300];
         let err = resolve_target_until_with(&io, 100, Some(deadline), &chain).unwrap_err();
         assert!(
@@ -1314,15 +1356,75 @@ mod tests {
 
         // 最终附加同缝：超窗后不调用 AttachConsole，并再做一次幂等清理。
         let io2 = TestIo::new(start);
-        io2.expire_after_free(deadline + Duration::from_nanos(1));
+        io2.expire_after_free_nth(1, deadline + Duration::from_nanos(1));
         assert!(matches!(
             attach_until_with(&io2, 100, Some(deadline)),
             AttachOutcome::Deadline
         ));
         assert_eq!(
             io2.calls(),
+            vec!["free".to_string()],
+            "首次释放已成功且尚未 attach：超窗后不得再做第二次同步释放，也不启动 AttachConsole"
+        );
+    }
+
+    /// 统一清理契约：只有「首次释放失败」才允许第二次释放（明确错误码证据），
+    /// 成功后续一次即可；释放两次都失败则带着 FreeFailed 放弃，绝不 attach。
+    #[test]
+    fn free_console_retry_only_on_observed_failure() {
+        let io = TestIo::new(Instant::now());
+        io.fail_next_free(1); // 首次释放失败，重试成功
+        assert!(matches!(
+            attach_until_with(&io, 100, None),
+            AttachOutcome::Attached
+        ));
+        assert_eq!(
+            io.calls(),
+            vec![
+                "free".to_string(),
+                "free".to_string(),
+                "attach:100".to_string()
+            ],
+            "重试仅由释放失败证据驱动"
+        );
+
+        let io2 = TestIo::new(Instant::now());
+        io2.fail_next_free(2);
+        assert!(matches!(
+            attach_until_with(&io2, 100, None),
+            AttachOutcome::FreeFailed(0x1234)
+        ));
+        assert_eq!(
+            io2.calls(),
             vec!["free".to_string(), "free".to_string()],
-            "最终附加超窗必须清理且不启动 AttachConsole"
+            "两次释放均失败时不得启动 attach"
+        );
+    }
+
+    /// 真正进入祖先回退后再超时：本体附加失败 → 取祖先链 → 祖先探测的
+    /// FreeConsole 返回后越界，必须停手，绝不启动任何祖先 AttachConsole。
+    #[test]
+    fn ancestor_fallback_stops_after_free_console_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let io = TestIo::new(start);
+        io.fail_next_attach(1); // 本体附加失败，进入祖先回退
+        io.expire_after_free_nth(2, deadline + Duration::from_nanos(1));
+        let chain = || vec![100u32, 200, 300];
+        let err = resolve_target_until_with(&io, 100, Some(deadline), &chain).unwrap_err();
+        assert!(
+            err.contains("INJECT_DEADLINE_EXPIRED"),
+            "祖先探测超窗必须停止：{err}"
+        );
+        assert_eq!(
+            io.calls(),
+            vec![
+                "free".to_string(),
+                "attach:100".to_string(),
+                "free".to_string()
+            ],
+            "已尝试本体一次，祖先的 FreeConsole 后超窗即停止：{:?}",
+            io.calls()
         );
     }
 
