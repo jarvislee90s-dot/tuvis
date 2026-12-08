@@ -2937,10 +2937,20 @@ fn persist_native_clear_retry(
     events_dir: &std::path::Path,
     clears: &[QuestionClearInput],
 ) -> Result<(), String> {
+    // 事务失败分支同样不得复制已持久事件（全量索引去重）。
+    let persisted = persisted_clear_keys(events_dir);
     let mut errors = Vec::new();
     for clear in clears {
         crate::monitor::hooks::mark_pending_clear_block(clear.sid());
         crate::monitor::hooks::register_pending_clear_event(&clear.event);
+        let key = (
+            clear.event.session_id.clone(),
+            clear.event.event.clone(),
+            clear.event.ts,
+        );
+        if persisted.contains(&key) {
+            continue; // 已有持久副本 → 不重复写
+        }
         if let Err(error) =
             crate::monitor::hooks::write_clear_spool_from_event(events_dir, &clear.event)
         {
@@ -2959,19 +2969,42 @@ fn persist_native_clear_retry(
 }
 
 /// 用注册表重建 spool（主事件可能已被覆盖/过期）。
+/// **所有重试入口共用的持久证据索引**：`(sid, event族, ts)` 全量展开，
+/// 覆盖快照里的**每个** spool 事件（不是只 group.latest）——C10+C20 同会话时
+/// 少认一条就会把已落盘事件再写一份副本。
+fn persisted_clear_keys(
+    events_dir: &std::path::Path,
+) -> std::collections::HashSet<(String, String, i64)> {
+    let mut out = std::collections::HashSet::new();
+    for group in crate::monitor::hooks::read_clear_spool_groups(events_dir) {
+        for event in &group.events {
+            out.insert((group.session_id.clone(), event.event.clone(), event.ts));
+        }
+        // 超龄 spool（events 为空）仍以 latest 作为已持久证据。
+        if group.events.is_empty() {
+            out.insert((
+                group.session_id.clone(),
+                group.latest.event.clone(),
+                group.latest.ts,
+            ));
+        }
+    }
+    out
+}
+
 fn retry_pending_spool_writes(events_dir: &std::path::Path) {
-    // round 7 Critical 2：**只补写尚无持久副本**的内存事件。已落盘的 spool 文件由
-    // 本轮事务消费并删除；若无条件再写，会每轮产生新副本，文件闸永远 clear_pending。
-    let persisted: std::collections::HashSet<(String, i64)> =
-        crate::monitor::hooks::read_clear_spool_groups(events_dir)
-            .iter()
-            .map(|g| (g.session_id.clone(), g.latest.ts))
-            .collect();
+    // round 8 Critical 2：用**全量事件索引**去重；已持久的事件（含较早的 C10）
+    // 一律不再复制。
+    let persisted = persisted_clear_keys(events_dir);
     let events = crate::monitor::hooks::all_pending_clear_events();
     for pending in events {
-        let key = (pending.event.session_id.clone(), pending.event.ts);
+        let key = (
+            pending.event.session_id.clone(),
+            pending.event.event.clone(),
+            pending.event.ts,
+        );
         if persisted.contains(&key) {
-            continue; // 已有持久副本 → 不复制
+            continue;
         }
         if let Err(error) =
             crate::monitor::hooks::write_clear_spool_from_event(events_dir, &pending.event)
@@ -3125,6 +3158,8 @@ fn apply_question_event_batch(
     let mut unknown_gate_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
     // 需要在事务外登记阻断的会话（冲突标记写失败等）。
     let mut block_on_release: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 本轮**新写**的冲突（与历史冲突区分）：只有它们否决本轮解除候选。
+    let mut new_conflict_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let sids_with_events: std::collections::HashSet<String> = marks
         .iter()
         .map(|m| m.sid.to_string())
@@ -3237,10 +3272,13 @@ fn apply_question_event_batch(
                 unorderable_sids.insert(mark.sid.to_string());
                 if same_ts_clear && !persistent_conflict {
                     // 新发现的冲突：写持久标记，下一轮没有新证据也继续阻写。
-                    if !crate::monitor::hooks::mark_unorderable(events_dir, mark.sid, mark.ts) {
+                    if crate::monitor::hooks::mark_unorderable(events_dir, mark.sid, mark.ts) {
+                        new_conflict_sids.insert(mark.sid.to_string());
+                    } else {
                         // round 6：事务/DB 守卫内绝不取会话锁 —— 只记录待办，
                         // 由调用方在 DB 守卫释放后统一登记阻断。
                         block_on_release.insert(mark.sid.to_string());
+                        new_conflict_sids.insert(mark.sid.to_string());
                     }
                 }
                 log::debug!(
@@ -3330,24 +3368,13 @@ fn apply_question_event_batch(
             ..Default::default()
         }
     };
-    if outcome.ok {
-        // round 4 Important 2：**只有更晚可定序证据真实提交后**才解除冲突标记；
-        // 本轮回滚 / 标记状态未知 → 候选不解除，下一轮继续阻写。
-        let conflict_release_applied: std::collections::HashSet<String> = conflict_release_candidates
-            .iter()
-            .filter(|(sid, _)| !unorderable_sids.contains(sid))
-            .map(|(sid, _)| sid.clone())
-            .collect();
-        // 同批写入新冲突失败且旧版本仍在时，否决所有解除（防止误删旧标记 + spool）。
-        let mut veto_release: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (sid, _) in &conflict_release_candidates {
-            if let Ok(Some(current)) = crate::monitor::hooks::unorderable_ts_result(events_dir, sid) {
-                let _ = current;
-                if unorderable_sids.contains(sid) && !conflict_release_applied.contains(sid) {
-                    veto_release.insert(sid.clone());
-                }
-            }
-        }
+    // round 8 Important 2：**先按版本完成文件清理，再生成最终闸门结果**。返回
+    // outcome 不得早于删除定稿，否则闸门看到的 committed_clears/conflicted_sids
+    // 与磁盘真值不一致。
+    let mut final_outcome = outcome;
+    if final_outcome.ok {
+        // 只有**本轮新写**的冲突否决解除；历史冲突（更晚 Clear/Mark 已提交）允许解除。
+        let mut veto_release: std::collections::HashSet<String> = new_conflict_sids.clone();
         for (sid, version_ts) in &conflict_release_candidates {
             if veto_release.contains(sid) {
                 unorderable_sids.insert(sid.clone());
@@ -3356,24 +3383,37 @@ fn apply_question_event_batch(
             if crate::monitor::hooks::clear_unorderable_if_version(events_dir, sid, *version_ts) {
                 unorderable_sids.remove(sid);
             } else {
-                // 同批写入了新版本冲突标记（或删除失败）→ 保持阻写与 spool 留存。
+                // 版本已变（新冲突）或删除失败 → 保持阻写与 spool 留存。
                 unorderable_sids.insert(sid.clone());
             }
         }
-        // 事务已提交——此刻才删证据文件；同秒不可定序会话的 spool 必须留存。
+        // 事务已提交——此刻才删证据文件；不可定序/冲突会话的 spool 必须留存。
         let deletable: Vec<std::path::PathBuf> = groups
             .iter()
             .filter(|g| !unorderable_sids.contains(&g.session_id))
             .flat_map(|g| g.files.iter().cloned())
             .collect();
         crate::monitor::hooks::delete_clear_spool_files(&deletable);
-        // round 4 Important 1：已提交的水位同时确认进程内待确认事件（即使 spool
-        // 来源本轮缺席，例如原生 Clear 已消费并完成落库）。
+        // 删除结果确定后，重算最终闸门状态：删除失败（文件仍在）的会话不得算作已解除。
+        let still_present: std::collections::HashSet<String> =
+            crate::monitor::hooks::read_clear_spool_groups(events_dir)
+                .iter()
+                .map(|g| g.session_id.clone())
+                .collect();
+        final_outcome.committed_clears = cleared
+            .iter()
+            .filter(|(sid, _)| {
+                !unorderable_sids.contains(*sid) && !still_present.contains(*sid)
+            })
+            .map(|(sid, ts)| (sid.clone(), *ts))
+            .collect();
+        final_outcome.conflicted_sids = unorderable_sids.iter().cloned().collect();
+        // round 4 Important 1：已提交的水位同时确认进程内待确认事件。
         for (sid, water_ts) in &cleared {
             crate::monitor::hooks::release_pending_clear_events_committed(sid, *water_ts);
         }
     }
-    outcome
+    final_outcome
 }
 
 /// 老兼容口（仅既有测试使用；生产扫描走 [`apply_question_event_batch`] 单事务路径）。

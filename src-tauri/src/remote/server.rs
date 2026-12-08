@@ -14327,7 +14327,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "opencode", "sess_am")
             })
             .unwrap();
-        attach_native_question_event(&mut state, "sess_am", payload, &instance);
+        let _native_guard = attach_native_question_event(&mut state, "sess_am", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_am", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14431,7 +14431,7 @@ mod tests {
                 crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
             })
             .unwrap();
-        attach_native_question_event(&mut state, "sess_au", payload, &instance);
+        let _native_guard = attach_native_question_event(&mut state, "sess_au", payload, &instance);
         let questions = crate::inject::question::parse_questions(payload).unwrap();
         let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[1]}]})).unwrap();
         let result = crate::inject::question::execute_batch_submit(
@@ -14484,7 +14484,7 @@ mod tests {
                     crate::database::dao::question_wait::instance_payload_of(c, "kimi", "sess_au")
                 })
                 .unwrap();
-            attach_native_question_event(&mut state, "sess_au", payload, &instance);
+            let _native_guard = attach_native_question_event(&mut state, "sess_au", payload, &instance);
             let questions = crate::inject::question::parse_questions(payload).unwrap();
             let request: crate::inject::question::BatchSubmitRequest = serde_json::from_value(serde_json::json!({"sessionId":"sess_au", "questionId":"test", "questionnaireAnchor":"test", "answers":[{"questionIndex":0,"selectedIndices":[0]}]})).unwrap();
             let result = crate::inject::question::execute_batch_submit(
@@ -14647,11 +14647,12 @@ mod tests {
                 })
             });
             persist_named_device(&state, "mm", "测试设备");
-            // 原生当前待答证据：测试注入与 message_source 同源的 event_id。
+            // 原生当前待答证据：测试注入与 message_source 同源的 event_id；
+            // 作用域守卫在用例结束恢复 None（配对清理）。
             let evidence_id = source_id.clone();
-            crate::remote::content::set_native_evidence_override_for_test(Some(Box::new(
-                move |_, _, _| Some(evidence_id.lock().unwrap().clone()),
-            )));
+            let _native_evidence = crate::remote::content::with_native_evidence_override(Some(
+                Box::new(move |_, _, _| Some(evidence_id.lock().unwrap().clone())),
+            ));
             let app = router(state);
             let response = app
                 .clone()
@@ -15423,23 +15424,24 @@ mod tests {
     }
 
     /// 给 OpenCode/Kimi 批量执行器提供**原生待答事件**（event_id 与 mark 实例一致），
-    /// 供首键前的原生来源复核。
-    /// 展示源夹具 + 原生证据覆盖（严格发键重验用；真实 SQLite 全链请直接用
-    /// ）。
+    /// 供首键前的原生来源复核。返回**配对清理守卫**——调用方必须绑定
+    /// （`let _g = ...`）使其活到用例结束，防止全局静态泄漏。真实 SQLite/wire
+    /// 全链请直接用 `attach_native_question_display_only`。
     fn attach_native_question_event(
         state: &mut Arc<RemoteState>,
         sid: &str,
         payload: &str,
         instance: &str,
-    ) {
+    ) -> crate::remote::content::NativeEvidenceGuard {
         let native_instance = instance.to_string();
         let native_sid = sid.to_string();
-        crate::remote::content::set_native_evidence_override_for_test(Some(Box::new(
+        let guard = crate::remote::content::with_native_evidence_override(Some(Box::new(
             move |_tool, query_sid, _limit| {
                 (query_sid == native_sid).then(|| native_instance.clone())
             },
         )));
         attach_native_question_display_only(state, sid, payload, instance);
+        guard
     }
 
     /// 仅展示源（不设置原生证据覆盖）——真实 SQLite/wire 全链用。
