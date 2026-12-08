@@ -2215,6 +2215,8 @@
     "injectDialogMalformed": "对话框有多行高亮标记，形态异常，不出手",
     "injectTimeout": "注入超时（总预算耗尽），请重试",
     "injectBadKey": "不支持的按键",
+    "injectFreeConsoleFailed": "控制台释放失败，终端附加状态不确定，本次操作已中止——请稍后重试或人工核对终端",
+    "injectAttachReleaseFailed": "终端控制台复位失败，附加状态不确定——请人工核对终端后再操作",
     "queueEnqueueFail": "Tab 入队失败（草稿已入 composer，请人工检查终端）",
     "queueFailedPersistFail": "失败状态落账失败——详见日志",
     "queueHeldPersistFail": "保留待处理状态落账失败——详见日志",

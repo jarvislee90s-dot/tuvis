@@ -88,25 +88,49 @@ const FREEZE_ERR: &str = "目标终端疑似进入选择模式或暂停读取输
 /// 交错改读同一输入行）。
 static CONSOLE_OP: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
 
-/// P1-1：附加态 RAII 守卫——构造前调用方已 `AttachConsole` 成功；Drop 时无条件
-/// `FreeConsole` 复位。任何错误/panic 早退路径都经过 Drop（旧实现手工收尾，
-/// `?` 早退/panic 路径会漏出滞留附加态 → CTRL_CLOSE_EVENT 连带终止风险）。
-struct AttachGuard;
-impl Drop for AttachGuard {
-    fn drop(&mut self) {
-        // SAFETY: FFI 调用；FreeConsole 幂等（未附加时也安全，M6 探测实证）。
-        // 第六轮复审：释放失败必须可观测——记日志并计数（测试/诊断可读），
-        // 不做第二次重试（已进入的同步 FFI 不可中断，保守记录不假装成功）。
-        // SAFETY: FreeConsole 无特殊前置条件
-        if let Err(e) = unsafe { FreeConsole() } {
-            log::error!(
-                "AttachGuard 复位 FreeConsole 失败（0x{:08X}）",
-                e.code().0 as u32
-            );
+/// P1-1：附加态 RAII 守卫——构造前调用方已 `AttachConsole` 成功。**正常返回
+/// 路径必须显式调用 [`AttachGuard::release`] 并把结果纳入调用结果**；Drop 只
+/// 兜底提前返回/panic 的复位（失败记日志/计数并标记附加态不确定，不重试已进入
+/// 的同步 FFI）。旧实现把释放结果吞在 Drop 里，调用方可能收到普通成功。
+struct AttachGuard<'a> {
+    io: &'a dyn ConsoleIo,
+    /// 显式复位结果；Some 表示已释放（Drop 不再重复调用）。
+    released: Option<Result<(), u32>>,
+}
+
+impl<'a> AttachGuard<'a> {
+    fn new(io: &'a dyn ConsoleIo) -> Self {
+        Self { io, released: None }
+    }
+
+    /// 显式复位：把 FreeConsole 结果交给调用方判断（正常返回路径必须调用）。
+    /// 失败时记录日志/计数并标记「附加态不确定」；已进入的同步 FFI 不重试。
+    fn release(&mut self) -> Result<(), u32> {
+        if let Some(result) = self.released {
+            return result;
+        }
+        let result = self.io.free_console();
+        self.released = Some(result);
+        if let Err(code) = result {
+            log::error!("AttachGuard 复位 FreeConsole 失败（0x{code:08X}）→ 附加态不确定");
             ATTACH_RELEASE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            mark_attach_uncertain();
+        }
+        result
+    }
+}
+
+impl Drop for AttachGuard<'_> {
+    fn drop(&mut self) {
+        // 兜底提前返回/panic；正常路径已显式 release，不重复调用。
+        if self.released.is_none() {
+            let _ = self.release();
         }
     }
 }
+
+/// 生产 IO 单例（附加值/屏读路径的 AttachGuard 显式复位用）。
+static REAL_CONSOLE_IO: RealConsoleIo = RealConsoleIo;
 
 /// 最终 AttachGuard 复位失败计数（可观测面；生产日志同时记录），测试可清零。
 static ATTACH_RELEASE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -118,6 +142,45 @@ pub(crate) fn attach_release_failure_count(reset: bool) -> u64 {
         ATTACH_RELEASE_FAILURES.swap(0, std::sync::atomic::Ordering::SeqCst)
     } else {
         ATTACH_RELEASE_FAILURES.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 控制台附加态是否「不确定」：探测复位连续失败或最终 AttachGuard 复位失败后
+/// 置位。置位期间目标解析会先做一次恢复释放；恢复失败即拒绝一切新的附加 /
+/// 读屏 / 注入——进程全局附加态不明，继续操作不安全。
+static ATTACH_STATE_UNCERTAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn mark_attach_uncertain() {
+    ATTACH_STATE_UNCERTAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn attach_state_is_uncertain() -> bool {
+    ATTACH_STATE_UNCERTAIN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 恢复策略：附加态不确定时先做一次显式 FreeConsole；成功即清除标记
+/// （进程已不附加任何控制台），失败则拒绝后续操作。属必要清理例外。
+fn recover_attach_state(io: &dyn ConsoleIo) -> Result<(), u32> {
+    if !attach_state_is_uncertain() {
+        return Ok(());
+    }
+    match io.free_console() {
+        Ok(()) => {
+            ATTACH_STATE_UNCERTAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        Err(code) => Err(code),
+    }
+}
+
+/// 诊断/单测读取或清零「附加态不确定」标记。
+#[allow(dead_code)]
+pub(crate) fn attach_state_uncertain(reset: bool) -> bool {
+    if reset {
+        ATTACH_STATE_UNCERTAIN.swap(false, std::sync::atomic::Ordering::SeqCst)
+    } else {
+        attach_state_is_uncertain()
     }
 }
 
@@ -297,8 +360,10 @@ fn attach_until_with(io: &dyn ConsoleIo, pid: u32, deadline: Option<Instant>) ->
     }
     if let Err(_first_code) = io.free_console() {
         // 明确的释放失败证据（首次错误码）→ 只重试一次；成功则继续，
-        // 失败则以重试的错误码放弃本轮附加。
+        // 失败则以重试的错误码放弃本轮附加。连续失败意味着附加态不明，
+        // 标记后由后续目标解析先做恢复释放，恢复失败则拒绝新操作。
         if let Err(code) = io.free_console() {
+            mark_attach_uncertain();
             return AttachOutcome::FreeFailed(code);
         }
     }
@@ -317,8 +382,8 @@ fn attach(pid: u32) -> Result<(), u32> {
     match attach_until_with(&RealConsoleIo, pid, None) {
         AttachOutcome::Attached => Ok(()),
         AttachOutcome::Failed(code) => Err(code),
-        AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
-        AttachOutcome::FreeFailed(_) => unreachable!("无截止路径不会失败"),
+        AttachOutcome::Deadline => unreachable!("no deadline on this path"),
+        AttachOutcome::FreeFailed(_) => unreachable!("no release failure on this path"),
     }
 }
 
@@ -584,17 +649,19 @@ fn paced_write_tracked(
 /// 保留以不动注入链结构）。
 fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
     let target = resolve_target_until(pid, None)?;
-    match attach_until_with(&RealConsoleIo, target, None) {
+    match attach_until_with(&REAL_CONSOLE_IO, target, None) {
         AttachOutcome::Attached => {}
         AttachOutcome::Failed(code) => {
             return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
         }
-        AttachOutcome::Deadline => unreachable!("无截止路径不会到期"),
+        AttachOutcome::Deadline => unreachable!("no deadline on this path"),
         AttachOutcome::FreeFailed(code) => {
-            return Err(format!("FreeConsole 失败（0x{code:08X}）"));
+            return Err(format!(
+                "INJECT_FREE_CONSOLE_FAILED: 起始控制台释放连续失败（0x{code:08X}），附加态不确定"
+            ));
         }
     }
-    let _guard = AttachGuard;
+    let mut guard = AttachGuard::new(&REAL_CONSOLE_IO);
     // SAFETY: FFI 调用；句柄生命周期收敛于本函数（下方无条件 CloseHandle）
     let handle = unsafe { open_conin() }?;
     let result = write(handle);
@@ -602,8 +669,20 @@ fn inject_via<T>(pid: u32, write: impl FnOnce(HANDLE) -> Result<T, String>) -> R
     unsafe {
         let _ = CloseHandle(handle);
     }
-    result
-    // _guard 在此 Drop → FreeConsole 复位（无论成败；幂等，M6 探测实证）
+    // 第七轮复审 Important 1：正常返回路径显式复位并把结果纳入返回——写成功
+    // 而复位失败时保留「已投递」事实，绝不报成「未发送」诱发重发。
+    match guard.release() {
+        Ok(()) => result,
+        Err(code) => match result {
+            Ok(_) => Err(format!(
+                "INJECT_ATTACH_RELEASE_FAILED: 已投递但终端控制台复位失败（0x{code:08X}），操作可能已送达——请人工核对终端后再决定是否重发"
+            )),
+            Err(error) => {
+                log::error!("注入后控制台复位失败（0x{code:08X}），保留原始结果：{error}");
+                Err(error)
+            }
+        },
+    }
 }
 
 /// CONOUT$ 屏读的临界区骨架（[`inject_via`] 的读侧同款）：锁 → [`resolve_target_until`]
@@ -633,17 +712,19 @@ fn read_via_until<T>(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
-    match attach_until_with(&RealConsoleIo, target, deadline) {
+    match attach_until_with(&REAL_CONSOLE_IO, target, deadline) {
         AttachOutcome::Attached => {}
         AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
         AttachOutcome::Failed(code) => {
             return Err(format!("AttachConsole(pid={target}) 失败（0x{code:08X}）"));
         }
         AttachOutcome::FreeFailed(code) => {
-            return Err(format!("FreeConsole 失败（0x{code:08X}）"));
+            return Err(format!(
+                "INJECT_FREE_CONSOLE_FAILED: 起始控制台释放连续失败（0x{code:08X}），附加态不确定"
+            ));
         }
     }
-    let _guard = AttachGuard;
+    let mut guard = AttachGuard::new(&REAL_CONSOLE_IO);
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
@@ -659,8 +740,21 @@ fn read_via_until<T>(
     unsafe {
         let _ = CloseHandle(handle);
     }
-    result
-    // _guard 在此 Drop → FreeConsole 复位；_lock 在此释放
+    // 第七轮复审 Important 1：读侧复位失败时本次读数不可信，保守返回错误；
+    // 读本身失败则保留原错误（清理失败已记录并标记不确定态）。
+    match guard.release() {
+        Ok(()) => result,
+        Err(code) => match result {
+            Ok(_) => Err(format!(
+                "INJECT_ATTACH_RELEASE_FAILED: 屏读完成但终端控制台复位失败（0x{code:08X}），本次读数不可信——请稍后重试或人工核对终端"
+            )),
+            Err(error) => {
+                log::error!("屏读后控制台复位失败（0x{code:08X}），保留原始结果：{error}");
+                Err(error)
+            }
+        },
+    }
+    // _lock 在此释放
 }
 
 /// 模式回读专用：端点传入的绝对截止经线程局部传到本函数，锁 / attach /
@@ -1134,13 +1228,20 @@ pub(crate) fn locate_and_send_key(pid: u32, key: &str) -> Result<(), String> {
 }
 
 /// 探测附加成功后的复位策略：先释放一次；失败则用同一 IO 显式重试一次。
-/// 返回 `(首次成功, 清理结果)`：首次失败即**不得报告成功**（即便重试成功，
-/// 也保守地让本次目标解析失败），调用方据此在解锁前拒绝 Ok。重试是必要
-/// 清理例外，不受截止限制（已进入的同步 FFI 仍不可中断）。
-fn probe_release(io: &dyn ConsoleIo) -> (bool, Result<(), u32>) {
+/// 返回 `(首次成功, 清理结果)`：首次失败即**不得报告成功**（即便重试成功也
+/// 不报 Ok）；连续两次失败返回两次错误码，并标记「附加态不确定」，在恢复
+/// 释放成功前阻止后续操作。重试是必要清理例外，不受截止限制（已进入的
+/// 同步 FFI 仍不可中断）。
+fn probe_release(io: &dyn ConsoleIo) -> (bool, Result<(), (u32, u32)>) {
     match io.free_console() {
         Ok(()) => (true, Ok(())),
-        Err(first) => (false, io.free_console().map_err(|_| first)),
+        Err(first) => match io.free_console() {
+            Ok(()) => (false, Ok(())),
+            Err(retry) => {
+                mark_attach_uncertain();
+                (false, Err((first, retry)))
+            }
+        },
     }
 }
 
@@ -1169,6 +1270,13 @@ fn resolve_target_until_with(
     if expired_with(io, deadline) {
         return Err("INJECT_DEADLINE_EXPIRED".into());
     }
+    // 第七轮复审 Important 2：上次探测/最终复位连续失败会留下「附加态不确定」；
+    // 先做一次显式恢复释放，成功才允许继续，失败则拒绝后续操作（零快照/零附加）。
+    recover_attach_state(io).map_err(|code| {
+        format!(
+            "INJECT_ATTACH_RELEASE_FAILED: 控制台附加态不确定，恢复释放失败（0x{code:08X}），已拒绝后续操作"
+        )
+    })?;
     let mut tried: Vec<String> = Vec::new();
     // 探测性附加：命中即复位（后续会重新附加）——任何路径都不滞留附加态
     match attach_until_with(io, pid, deadline) {
@@ -1179,9 +1287,14 @@ fn resolve_target_until_with(
             return if first_ok {
                 Ok(pid)
             } else {
-                Err(format!(
-                    "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（pid={pid}，清理={cleanup:?}）"
-                ))
+                Err(match cleanup {
+                    Ok(()) => format!(
+                        "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（pid={pid}），已重试清理，请人工核对终端"
+                    ),
+                    Err((first, retry)) => format!(
+                        "INJECT_ATTACH_RELEASE_FAILED: 探测后复位连续失败（pid={pid}，首次=0x{first:08X}，重试=0x{retry:08X}）→ 附加态不确定，后续操作已阻止"
+                    ),
+                })
             };
         }
         AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
@@ -1189,7 +1302,9 @@ fn resolve_target_until_with(
         // 释放失败 = AttachConsole 根本没尝试：不得回退祖先（否则可能错选
         // 原本可附加的本体的祖先控制台），立即带错误码退出。
         AttachOutcome::FreeFailed(code) => {
-            return Err(format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"));
+            return Err(format!(
+                "INJECT_FREE_CONSOLE_FAILED: 起始控制台释放连续失败（0x{code:08X}）→ 附加态不确定"
+            ));
         }
     }
     // 系统快照本身可能很慢：前后各查一次，超窗即不进入祖先回退。
@@ -1210,9 +1325,14 @@ fn resolve_target_until_with(
                 return if first_ok {
                     Ok(ancestor)
                 } else {
-                    Err(format!(
-                        "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（ancestor={ancestor}，清理={cleanup:?}）"
-                    ))
+                    Err(match cleanup {
+                        Ok(()) => format!(
+                            "INJECT_ATTACH_RELEASE_FAILED: 探测后首次复位失败（ancestor={ancestor}），已重试清理，请人工核对终端"
+                        ),
+                        Err((first, retry)) => format!(
+                            "INJECT_ATTACH_RELEASE_FAILED: 探测后复位连续失败（ancestor={ancestor}，首次=0x{first:08X}，重试=0x{retry:08X}）→ 附加态不确定，后续操作已阻止"
+                        ),
+                    })
                 };
             }
             AttachOutcome::Deadline => return Err("INJECT_DEADLINE_EXPIRED".into()),
@@ -1220,7 +1340,9 @@ fn resolve_target_until_with(
                 tried.push(format!("ancestor={ancestor} 0x{code:08X}"));
             }
             AttachOutcome::FreeFailed(code) => {
-                return Err(format!("INJECT_FREE_CONSOLE_FAILED: 0x{code:08X}"));
+                return Err(format!(
+                    "INJECT_FREE_CONSOLE_FAILED: 起始控制台释放连续失败（0x{code:08X}）→ 附加态不确定"
+                ));
             }
         }
     }
@@ -1368,10 +1490,16 @@ mod tests {
         }
     }
 
+    /// 清空「附加态不确定」标记（测试隔离：上一条用例的失败态不得泄漏）。
+    fn reset_attach_uncertain() {
+        let _ = attach_state_uncertain(true);
+    }
+
     /// 第五轮复审 Important 2（行间截止，接生产共享内核）：第一行读完后时钟
     /// 越过绝对截止 → 内核必须丢弃超窗帧，且**不启动第二行**的 FFI。
     #[test]
     fn read_window_lines_stops_before_next_row_after_deadline() {
+        reset_attach_uncertain();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(30);
         let io = TestIo::new(start);
@@ -1396,6 +1524,7 @@ mod tests {
     /// 同步释放。最终附加路径走同一契约。
     #[test]
     fn attach_stops_after_free_console_when_deadline_passed() {
+        reset_attach_uncertain();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(30);
         let io = TestIo::new(start);
@@ -1430,6 +1559,7 @@ mod tests {
     /// 成功后续一次即可；释放两次都失败则带着 FreeFailed 放弃，绝不 attach。
     #[test]
     fn free_console_retry_only_on_observed_failure() {
+        reset_attach_uncertain();
         let io = TestIo::new(Instant::now());
         io.fail_next_free(1); // 首次释放失败，重试成功
         assert!(matches!(
@@ -1463,6 +1593,7 @@ mod tests {
     /// 绝不取系统快照、绝不探测祖先（祖先链缝一旦被调用就 panic）。
     #[test]
     fn free_failed_on_self_exits_without_ancestor_fallback() {
+        reset_attach_uncertain();
         let io = TestIo::new(Instant::now());
         io.fail_next_free(2);
         let err = resolve_target_until_with(&io, 100, None, &|| {
@@ -1484,6 +1615,7 @@ mod tests {
     /// 不再继续探测更远的祖先。
     #[test]
     fn free_failed_on_ancestor_exits_without_further_fallback() {
+        reset_attach_uncertain();
         let io = TestIo::new(Instant::now());
         io.fail_next_attach(1); // 本体实际附加失败 → 进入祖先回退
         io.fail_free_at(2); // 祖先 probe 的起始释放失败
@@ -1507,6 +1639,7 @@ mod tests {
     /// 重试（必要清理例外），但绝不报告成功；调用记录可验证清理策略。
     #[test]
     fn probe_release_failure_rejects_success_and_cleans_up() {
+        reset_attach_uncertain();
         let io = TestIo::new(Instant::now());
         io.fail_free_at(2); // 起始释放成功；探测后的复位首次失败
         let err =
@@ -1547,10 +1680,81 @@ mod tests {
         );
     }
 
+    /// 第七轮复审 Important 2：探测复位连续两次失败必须标记「附加态不确定」，
+    /// 并保留两次错误码；下一次操作先做恢复释放，恢复失败则拒绝且零快照/零附加，
+    /// 恢复成功才放行。
+    #[test]
+    fn probe_release_double_failure_marks_uncertain_and_blocks_until_recovered() {
+        reset_attach_uncertain();
+        let io = TestIo::new(Instant::now());
+        io.fail_free_at(2); // 探测后首次复位失败
+        io.fail_free_at(3); // 重试释放也失败 → 不确定附加态
+        let err =
+            resolve_target_until_with(&io, 100, None, &|| panic!("探测已成功，不应进入祖先链"))
+                .unwrap_err();
+        assert!(err.contains("INJECT_ATTACH_RELEASE_FAILED"), "{err}");
+        assert!(err.contains("首次=0x00001234"), "必须保留首次错误码：{err}");
+        assert!(err.contains("重试=0x00001234"), "必须保留重试错误码：{err}");
+        assert!(
+            attach_state_uncertain(false),
+            "连续失败必须标记不确定附加态"
+        );
+        assert_eq!(
+            io.calls(),
+            vec!["free", "attach:100", "free", "free"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+
+        // 后续操作先走恢复释放；恢复也失败 → 拒绝且不取快照/不附加。
+        io.fail_free_at(4);
+        let err2 = resolve_target_until_with(&io, 100, None, &|| {
+            panic!("不确定态未恢复前不得取快照/祖先")
+        })
+        .unwrap_err();
+        assert!(err2.contains("INJECT_ATTACH_RELEASE_FAILED"), "{err2}");
+        assert!(attach_state_uncertain(false), "恢复失败后仍为不确定态");
+
+        // 恢复释放成功 → 清除标记并允许后续正常解析。
+        let pid = resolve_target_until_with(&io, 100, None, &|| Vec::<u32>::new()).unwrap();
+        assert_eq!(pid, 100);
+        assert!(!attach_state_uncertain(false), "恢复成功后必须清除标记");
+        reset_attach_uncertain();
+    }
+
+    /// 第七轮复审 Important 1：最终 AttachGuard 的显式复位失败必须可观测
+    /// （计数 + 不确定标记），且 Drop 不重复释放。
+    #[test]
+    fn attach_guard_release_failure_is_observable_and_marks_uncertain() {
+        reset_attach_uncertain();
+        attach_release_failure_count(true);
+        let io = TestIo::new(Instant::now());
+        io.fail_free_at(1);
+        let mut guard = AttachGuard::new(&io);
+        let code = guard.release().unwrap_err();
+        assert_eq!(code, 0x1234);
+        assert!(
+            attach_state_uncertain(false),
+            "复位失败必须标记不确定附加态"
+        );
+        assert_eq!(
+            attach_release_failure_count(false),
+            1,
+            "复位失败计数必须可观测"
+        );
+        assert_eq!(io.calls(), vec!["free".to_string()]);
+        drop(guard); // 已显式释放：Drop 不得重复调用
+        assert_eq!(io.calls(), vec!["free".to_string()]);
+        attach_release_failure_count(true);
+        reset_attach_uncertain();
+    }
+
     /// 真正进入祖先回退后再超时：本体附加失败 → 取祖先链 → 祖先探测的
     /// FreeConsole 返回后越界，必须停手，绝不启动任何祖先 AttachConsole。
     #[test]
     fn ancestor_fallback_stops_after_free_console_deadline() {
+        reset_attach_uncertain();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(30);
         let io = TestIo::new(start);
@@ -1913,7 +2117,7 @@ mod tests {
         // resolve → attach → guard → open_conin → 背压连写 4000 字符制造占用
         let target = resolve_target_until(pid, None).expect("resolve 目标失败");
         attach(target).expect("attach 目标失败");
-        let guard = AttachGuard;
+        let guard = AttachGuard::new(&REAL_CONSOLE_IO);
         // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle
         let handle = unsafe { open_conin() }.expect("打开 CONIN$ 失败");
         let text = "x".repeat(4000);
@@ -1964,7 +2168,7 @@ mod tests {
         {
             let target = resolve_target_until(pid, None).expect("resolve 目标失败");
             attach(target).expect("attach 目标失败");
-            let guard = AttachGuard;
+            let guard = AttachGuard::new(&REAL_CONSOLE_IO);
             // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle
             let handle = unsafe { open_conin() }.expect("打开 CONIN$ 失败");
             let records = text_records("echo tail123", &WinKeyLayout);
@@ -1998,7 +2202,7 @@ mod tests {
         {
             let target = resolve_target_until(pid, None).expect("resolve 目标失败(清行)");
             attach(target).expect("attach 目标失败(清行)");
-            let guard = AttachGuard;
+            let guard = AttachGuard::new(&REAL_CONSOLE_IO);
             // SAFETY: 测试 FFI；句柄在下方无条件 CloseHandle
             let handle = unsafe { open_conin() }.expect("打开 CONIN$ 失败(清行)");
             let enter = enter_records(&WinKeyLayout);
