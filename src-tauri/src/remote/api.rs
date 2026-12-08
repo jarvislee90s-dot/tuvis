@@ -12048,6 +12048,28 @@ enum PickOutcome {
     Done { receipt: Option<String> },
 }
 
+/// composer 行文本（footer 之上最近的光标标记行）——与
+/// [`crate::inject::mode::codex_composer_text`] 的行定位同源，但**不做 overlay bail**：
+/// 本判据要在「菜单已画出、composer 位置仍残留 `/permissions`」的屏上也拿到 composer
+/// 文本，才能由 `codex_menu_options(...).is_none()` 这道防线真正拦住第二次提交。
+/// 对话流中部（footer 之上更远）的历史回显 `› /permissions` 不会被选中。
+#[cfg(any(test, not(target_os = "macos")))]
+fn composer_line_text(lines: &[String]) -> Option<String> {
+    let footer = lines.iter().rposition(|line| {
+        line.contains(" · ") && crate::inject::dialog::parse_option_line(line).is_none()
+    })?;
+    for line in lines[..footer].iter().rev() {
+        if crate::inject::dialog::parse_option_line(line).is_some() {
+            continue; // 菜单高亮行 `› 2. …` 不是 composer
+        }
+        let (rest, marked) = crate::inject::dialog::strip_cursor_marker(line);
+        if marked {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
 /// 【Critical 3 / D20】把「写草稿 → 等屏面判据 → 发一次提交键」做成单一缝：
 /// `write_draft` 只写正文（无尾回车）；`submit_ready(&lines)` 是屏面判据，
 /// 返回 true 时**恰好**发一次 `submit_key`（codex `/permissions` = Tab，
@@ -12076,11 +12098,13 @@ where
     for _ in 0..rounds.max(1) {
         if submit_ready().is_some_and(|lines| {
             let lowered: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
-            // 判据 = 屏上出现 `/permissions` 草稿/补全回显，且权限菜单尚未画出
-            // （已画出即上一轮已提交，绝不发第二次）。
-            lines
-                .iter()
-                .any(|l| l.to_lowercase().contains("/permissions"))
+            // 判据 = **composer 行**（footer 之上最近的光标标记行）出现 `/permissions`
+            // 草稿/补全回显，且权限菜单尚未画出（已画出即上一轮已提交，绝不发第二次）。
+            // 只认 composer 行是关键：`read_screen_window` 返回整个可见窗，对话流中部的
+            // 历史回显 `› /permissions`（mode.rs::composer_residue 登记的形态）绝不能
+            // 让空 composer 误判成「草稿已写出」——否则会把 Tab 盲发到空输入行（D20）。
+            composer_line_text(&lines)
+                .is_some_and(|text| text.to_lowercase().contains("/permissions"))
                 && crate::inject::mode::codex_menu_options(&lines, &lowered).is_none()
                 && !crate::inject::mode::codex_approval_box_present(&lowered)
         }) {
@@ -16095,27 +16119,45 @@ pub async fn create_projects(
 mod tests {
     /// 【Critical 3 · D20】`draft_then_gated_submit` 的屏面闸门：
     /// ① 屏面始终未到草稿/补全判据 → 零提交键、如实 Err；
-    /// ② 判据到达 → 恰好一次 Tab（3787fa7d 用户实测定案，不得反向为 Enter）；
-    /// ③ 菜单已画出 → 不再发第二次（防重复提交）。
+    /// ② **composer 行**（footer 之上最近光标标记行）出现草稿 → 恰好一次 Tab
+    ///    （3787fa7d 用户实测定案，不得反向为 Enter）；
+    /// ③ 只有对话流中部的**历史回显** `› /permissions`、composer 为空 → 零 Tab
+    ///    （Important 1：`read_screen_window` 返回整窗，不能拿任意行当草稿证据）；
+    /// ④ 菜单已画出（含 composer 位置的 `/permissions`）→ 零 Tab（防重复提交）。
     /// 平台无关（不碰真控制台/真屏读），macOS 门禁也真跑。
     #[test]
     fn draft_then_gated_submit_never_sends_blind_and_submits_once() {
-        let draft = vec![
+        let footer = "  glm-5.3-flash · ~\\proj";
+        // 草稿在 composer 行（footer 之上最近的光标标记行）。
+        let draft = vec!["› /permissions".to_string(), footer.to_string()];
+        let idle = vec!["› Ask Codex to do anything".to_string(), footer.to_string()];
+        // 历史回显在对话流中部；composer（footer 之上最近标记行）是空占位。
+        let history_echo_only = vec![
             "› /permissions".to_string(),
-            "  glm-5.3-flash · ~\\proj".to_string(),
+            "  some earlier conversation output".to_string(),
+            "› Ask Codex to do anything".to_string(),
+            footer.to_string(),
         ];
-        let idle = vec!["› Ask Codex to do anything".to_string(), "".to_string()];
-        let menu = vec![
+        // 完整权限菜单已画出（title + 四档 + footer 锚），且上方残留 `/permissions`
+        // 回显——即便 composer 判据被误命中，菜单 guard 也必须拦住第二次提交。
+        let menu_drawn = vec![
+            "› /permissions".to_string(),
             "  Update Model Permissions".to_string(),
-            "  1. Read Only".to_string(),
-            "› 2. Ask for approval".to_string(),
+            "  1. Read Only                   Codex can read files".to_string(),
+            "› 2. Ask for approval (current)  Codex can read and edit files".to_string(),
+            "  3. Approve for me              Only ask for unsafe actions".to_string(),
+            "  4. Full Access                 Codex can edit outside workspace".to_string(),
             "  enter select · esc back".to_string(),
         ];
         for (screens, expect_tab, expect_ok) in [
             (vec![idle.clone(), idle.clone()], 0, false),
             (vec![idle.clone(), draft.clone(), draft.clone()], 1, true),
-            // 菜单已画出（无草稿回显）→ 判据不成立 → 零提交键（防重复提交）
-            (vec![menu.clone(), menu.clone()], 0, false),
+            (
+                vec![history_echo_only.clone(), history_echo_only.clone()],
+                0,
+                false,
+            ),
+            (vec![menu_drawn.clone(), menu_drawn.clone()], 0, false),
         ] {
             let mut idx = 0usize;
             let mut writes = 0usize;

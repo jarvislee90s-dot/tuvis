@@ -2203,6 +2203,7 @@
     "injectManualCheck": "Please verify the terminal manually (command sent, state unconfirmed)",
     "injectGuiBusy": "Terminal operation is busy; this key was not sent. Try again shortly.",
     "injectScreenUnverified": "Could not verify a safe terminal input area; no keys were sent. Please operate in the terminal.",
+    "injectScreenUnready": "No command draft or completion echo appeared in the terminal; no submit key was sent. Please verify the terminal manually.",
     "rapiModeBusy": "Codex is running and cannot switch modes (shift+tab). Try again when the turn ends.",
     "injectFocusUnverified": "Could not verify terminal focus; this key was not sent.",
     "injectSendNotStarted": "The terminal key process did not start; nothing was sent",

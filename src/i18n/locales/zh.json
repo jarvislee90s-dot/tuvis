@@ -2203,6 +2203,7 @@
     "injectManualCheck": "请人工核对终端（命令已发送但状态未确认）",
     "injectGuiBusy": "终端操作正忙，本次按键未发送，请稍后重试",
     "injectScreenUnverified": "无法确认终端安全输入区（屏读未见空输入框），已拒绝盲发——请到终端操作",
+    "injectScreenUnready": "终端未出现命令草稿/补全回显，未发提交键，请人工核对终端",
     "rapiModeBusy": "codex 运行中不接受模式切换（shift+tab），请等回合结束后重试",
     "injectFocusUnverified": "无法确认目标终端焦点，本次按键未发送",
     "injectSendNotStarted": "终端按键进程未启动，本次未发送",
