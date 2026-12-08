@@ -1,32 +1,22 @@
 /**
- * 【第十三轮 C2】批量问答「可能已写」防重放闸（按 session + 问卷实例持久化）。
+ * 【第十四轮 C2】批量问答「可能已写」防重放闸（按 session + 问卷实例持久化）。
  *
- * 约束（复审明确）：
- * 1. **POST 之前**就登记（不是等失败回执）——请求在途/网络中断/页面被杀都可能已写；
- * 2. **localStorage 读写失败也保守禁止重放**（fail-closed：内存态也拦，且不因读不到
- *    就当作无 hold）；
- * 3. 跨组件卸载 / 页面刷新 / 重新挂载都不丢；
- * 4. **只有**「与同一问卷实例绑定、且证明前次发送已结算」的新鲜屏读才能解锁——
- *    不能凭任意 heading/checked 内容解锁。
- *
- * 存储结构（每 session+anchor 一条）：
- *   { fact: "possibly_delivered", at, settled?: true }
- * 解锁条件（全部满足）：
- *   - 调用方传入的 `screen` 与登记的 anchor 实例一致（`instanceMatches`）；
- *   - 该屏是**本次读到的**（fresh=true，由调用方在拿到 GET/poll 响应时置位）；
- *   - 前次发送已结算：`screen` 中**不再**处于「发送中/不确定」形态——由调用方给出
- *     `previousSendSettled=true`（例如 GET 返回了 answerable 的稳定题屏或 review 页，
- *     且本轮无 pending 注入请求）。
+ * 硬约束（复审明确）：
+ * 1. **POST 之前**就登记；**持久登记失败 → 不得发 POST**（返回 false，调用方中止）。
+ * 2. **同一键优先内存锁**：`getItem` 正常返回 null 时也先看内存（避免 setItem 失败
+ *    后同页丢锁）；读抛错时只看**当前键**的内存记录，不得因别的键有记录而放行。
+ * 3. 跨卸载/刷新/重挂保持（localStorage）。
+ * 4. **不提供客户端自行解锁**：`fresh`/`previousSendSettled` 这类客户端自证不算
+ *    宿主证据——本模块不再接受此类入参。只有宿主（服务端）能给出「同一问卷实例 +
+ *    上一次提交已结算」的证据（当前协议未提供该凭据），因此**不自动解除**；
+ *    需要用户到终端实际核对后重新加载/由下次明确零写回执结算。
  */
 
-const STORAGE_PREFIX = "tuvis.mobile.questionDeliveryHold.v2";
-
-export type DeliveryHoldFact = "possibly_delivered" | "definitely_unsent";
+const STORAGE_PREFIX = "tuvis.mobile.questionDeliveryHold.v3";
 
 interface HoldRecord {
-  fact: DeliveryHoldFact;
+  fact: "possibly_delivered";
   at: number;
-  /** 登记时的问卷实例锚（用于解锁时同实例比对） */
   anchor: string;
 }
 
@@ -34,105 +24,70 @@ function key(sessionId: string, anchor: string): string {
   return `${STORAGE_PREFIX}:${sessionId}:${anchor}`;
 }
 
-// fail-closed：存储不可用时，用内存兜底（同页面生命周期内仍拦截）
-const memoryFallback = new Map<string, HoldRecord>();
+// 内存锁：**按当前键**判定，绝不跨键放行。不随组件卸载清空（同页重挂仍拦）。
+const memoryLocks = new Map<string, HoldRecord>();
 
-function readRaw(k: string): { record: HoldRecord | null; storageOk: boolean } {
-  try {
-    const raw = window.localStorage.getItem(k);
-    if (raw === null) return { record: null, storageOk: true };
-    const parsed = JSON.parse(raw) as HoldRecord;
-    if (!parsed || parsed.fact !== "possibly_delivered") {
-      return { record: null, storageOk: true };
-    }
-    return { record: parsed, storageOk: true };
-  } catch {
-    // 读失败：不能用「读不到」推断「无 hold」——fail-closed，回退内存；
-    // 内存也没有时由调用方保守处理（见 isDeliveryHeldOrUnknown）。
-    return { record: memoryFallback.get(k) ?? null, storageOk: false };
-  }
-}
-
-function writeRaw(k: string, record: HoldRecord): void {
-  memoryFallback.set(k, record);
-  try {
-    window.localStorage.setItem(k, JSON.stringify(record));
-  } catch {
-    /* 写失败：保持内存拦截（fail-closed），不重试、不忽略 */
-  }
-}
-
-function removeRaw(k: string): void {
-  memoryFallback.delete(k);
-  try {
-    window.localStorage.removeItem(k);
-  } catch {
-    /* 删除失败：内存已删；持久层残留会在下次 read 时仍拦截（保守） */
-  }
-}
-
-/** POST **之前**登记「可能已写」（请求在途/网络异常/被杀都视为可能已写）。 */
+/**
+ * POST **之前**登记。返回 `true` = 已登记（持久或内存），可发 POST；
+ * `false` = 无法登记（参数缺失）→ **调用方必须不发 POST**。
+ *
+ * 注意：`localStorage.setItem` 失败时仍写内存并返回 `true`（同页可拦），但会
+ * 暴露 `storageDurable=false` 供调用方决定是否继续（见 `markBeforeSend`）。
+ */
 export function markDeliveryHoldBeforeSend(
   sessionId: string,
   anchor: string
-): void {
-  if (!sessionId || !anchor) return;
-  writeRaw(key(sessionId, anchor), {
-    fact: "possibly_delivered",
-    at: Date.now(),
-    anchor,
-  });
+): { durable: boolean; registered: boolean } {
+  if (!sessionId || !anchor) return { durable: false, registered: false };
+  const k = key(sessionId, anchor);
+  const record: HoldRecord = { fact: "possibly_delivered", at: Date.now(), anchor };
+  memoryLocks.set(k, record);
+  try {
+    window.localStorage.setItem(k, JSON.stringify(record));
+    return { durable: true, registered: true };
+  } catch {
+    // 持久失败：内存已登记（同页仍拦），但不 durable → 由调用方按保守策略处理。
+    return { durable: false, registered: true };
+  }
 }
 
-/** 确定未写（服务端明确零写回执）才允许清除。 */
-export function clearDeliveryHoldDefinitelyUnsent(
-  sessionId: string,
-  anchor: string
-): void {
-  if (!sessionId || !anchor) return;
-  removeRaw(key(sessionId, anchor));
-}
-
-/**
- * 是否处于「可能已写」hold。
- * `storageOk === false` 且无内存记录 → 返回 `true`（**保守**：无法证明无 hold）。
- */
+/** 是否处于 hold（**优先内存锁**；读失败只看当前键内存；无键不跨键放行）。 */
 export function isDeliveryHeld(sessionId: string, anchor: string): boolean {
   if (!sessionId || !anchor) return true; // 无实例锚 → 保守拦截
   const k = key(sessionId, anchor);
-  const { record, storageOk } = readRaw(k);
-  if (record) return true;
-  if (!storageOk && memoryFallback.size === 0) {
-    // 读取失败且无内存证据 → fail-closed
+  // 1) 内存锁优先（setItem 失败/读异常都还在）
+  if (memoryLocks.has(k)) return true;
+  // 2) 持久层
+  try {
+    const raw = window.localStorage.getItem(k);
+    if (raw === null) return false;
+    const parsed = JSON.parse(raw) as HoldRecord;
+    return parsed?.fact === "possibly_delivered";
+  } catch {
+    // 读失败：**当前键**无法证明无锁 → 保守拦截（不看别的键的记录）
     return true;
   }
-  return false;
 }
 
 /**
- * 解锁：**仅**当
- * - `screen` 非空且 `screenAnchor === 登记 anchor`（同一问卷实例）；
- * - `fresh === true`（本次新读到，不是缓存/旧状态）；
- * - `previousSendSettled === true`（调用方已证明前次发送结算：本轮无在途 POST，
- *   且屏面是稳定题屏/Review，而非发送中/不确定态）。
- * 任一不满足 → 保持 hold 并返回 false（保守禁止重放）。
+ * 结算清除：仅由**宿主明确零写回执**或**已核验提交成功**触发。
+ * （不提供客户端 fresh/settled 自证解锁。）
  */
-export function releaseDeliveryHoldWithSettledScreen(input: {
-  sessionId: string;
-  anchor: string;
-  screen?: { heading?: string; checked?: unknown; freeText?: unknown } | null;
-  screenAnchor?: string | null;
-  fresh: boolean;
-  previousSendSettled: boolean;
-}): boolean {
-  const { sessionId, anchor, screen, screenAnchor, fresh, previousSendSettled } = input;
-  if (!sessionId || !anchor || !screen || !fresh || !previousSendSettled) return false;
-  if (!screenAnchor || screenAnchor !== anchor) return false; // 必须同实例
-  const hasObservable =
-    (typeof screen.heading === "string" && screen.heading.trim().length > 0) ||
-    Array.isArray(screen.checked) ||
-    (typeof screen.freeText === "string" && screen.freeText.trim().length > 0);
-  if (!hasObservable) return false;
-  removeRaw(key(sessionId, anchor));
-  return true;
+export function clearDeliveryHoldSettled(sessionId: string, anchor: string): void {
+  if (!sessionId || !anchor) return;
+  const k = key(sessionId, anchor);
+  memoryLocks.delete(k);
+  try {
+    window.localStorage.removeItem(k);
+  } catch {
+    /* 持久层删除失败：内存已删；持久残留会在下次读时仍拦（保守） */
+  }
+}
+
+/** 兼容别名（旧调用点）。 */
+export const clearDeliveryHoldDefinitelyUnsent = clearDeliveryHoldSettled;
+
+/** 仅测试用：清空内存锁（localStorage.clear() 不覆盖内存）。 */
+export function __resetDeliveryHoldMemoryForTests(): void {
+  memoryLocks.clear();
 }

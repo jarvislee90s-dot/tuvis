@@ -82,7 +82,6 @@ import {
   clearDeliveryHoldDefinitelyUnsent,
   isDeliveryHeld,
   markDeliveryHoldBeforeSend,
-  releaseDeliveryHoldWithSettledScreen,
 } from "./questionDeliveryHold";
 import { currentPairingEpoch, isPairingEpochCurrent } from "./pairing-epoch";
 
@@ -387,9 +386,14 @@ function BatchQuestionCard({
       const anchor = info.questionnaireAnchor;
       if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
         return;
-      // 【第十三轮 C2】POST **之前**登记「可能已写」：请求在途/网络中断/页面被杀
-      // 都按可能已写处理（跨卸载/刷新保持）；只有明确零写回执才清除。
-      markDeliveryHoldBeforeSend(sessionId, anchor);
+      // 【第十四轮 C2】POST **之前**登记「可能已写」：登记失败（参数缺失）→
+      // **不发 POST**；持久化失败（durable=false）→ 同页内存仍拦，但按保守策略
+      // 仍继续（同页锁生效、刷新后由读取失败路径保守拦截）。
+      const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
+      if (!hold.registered) {
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
       const response = await sessionQuestionSubmitBatch({
         sessionId,
         questionId: info.questionId ?? anchor,
@@ -676,8 +680,6 @@ export default function QuestionCard({
   const [ready, setReady] = useState(false);
   // 应答进行中（防连点）
   const [busy, setBusy] = useState(false);
-  // 【第十三轮 C2】是否有**在途 POST**（用于判定「前次发送已结算」才允许解锁 hold）。
-  const pendingSendRef = useRef(false);
   // **进行中态**（丁T5 §2.3）：请求在途期间显示「进行中（走到哪一段）」——
   // 阶段机动作（submit/freeText）是**一条同步请求内走完整条闭环**的，故前端拿不到
   // 中间段；这里显示的是「已发起的动作」，段名文案按动作类型取首段（`stage` 字段
@@ -722,11 +724,6 @@ export default function QuestionCard({
   }, [freeText]);
   /** 上次 GET 屏读的题号（0 起；null = 尚无屏读）——换题检测用 */
   const lastScreenIdxRef = useRef<number | null>(null);
-  /** 【第十二轮 C2】当前问卷实例 anchor 镜像（供 applyScreenSync 解除投递 hold）。 */
-  const anchorRefForHold = useRef<string>("");
-  useEffect(() => {
-    anchorRefForHold.current = info?.questionnaireAnchor ?? info?.questionId ?? "";
-  }, [info]);
   /** **按题留存未发送草稿**（C09）：codex 的屏读只有题号没有输入通道——换题时
    *  既不能把旧题草稿显示给新题，也不能把旧题草稿丢掉。切走时存入、切回时恢复；
    *  只有确证提交成功（成功回执分支）或该题内容换代（指纹变化）才清。 */
@@ -751,18 +748,9 @@ export default function QuestionCard({
     if (!v.available || !v.screen) return;
     // 【第十二轮 C2】新鲜屏读证据出现 → 解除该会话+问卷实例的「可能已写」hold。
     // 仅此路径可解除（用户勾选/重开页面/本地 result 均不可）。
-    if (anchorRefForHold.current) {
-      // 【第十三轮 C2】仅当新鲜屏读**绑定同一问卷实例**、且**无在途 POST**（前次发送
-      // 已结算）时才解锁；任意 heading/checked 不解锁。
-      releaseDeliveryHoldWithSettledScreen({
-        sessionId: session.id,
-        anchor: anchorRefForHold.current,
-        screen: v.screen as { heading?: string; checked?: unknown; freeText?: unknown },
-        screenAnchor: v.questionnaireAnchor ?? null,
-        fresh: true,
-        previousSendSettled: !pendingSendRef.current,
-      });
-    }
+    // 【第十四轮 C2】**不在客户端自动解锁**：fresh/previousSendSettled 都是客户端
+    // 自证，不是宿主「同实例 + 上次提交已结算」证据（当前协议未提供该凭据）。
+    // hold 只能由宿主明确零写回执/已核验提交成功结算（下方 submit 结果分支）。
     // codex 题号对位（2026-10-09 设计 §3.1）：questionIdx 直读对位——不依赖
     // 题干文本匹配（codex 题干区可能带状态栏杂讯）。unanswered 驱动进度提示。
     // 不调 writeSnapshotState：codex 快照形状不同（无 checked/freeText）——

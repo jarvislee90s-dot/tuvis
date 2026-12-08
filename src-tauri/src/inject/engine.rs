@@ -935,6 +935,7 @@ pub trait Injector: Send + Sync {
         _spec: &crate::inject::families::FamilySpec,
         _deadline: Option<std::time::Instant>,
         _verify: &dyn Fn(&[String]) -> Result<(), String>,
+        _pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         Err("INJECT_WINDOWS_ONLY_VERIFIED_KEY".into())
     }
@@ -964,6 +965,23 @@ pub trait Injector: Send + Sync {
     ) -> Result<(), String> {
         let _ = target;
         self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
+    }
+
+    /// 【第十四轮 C1】**带写前检查的绑定目标发键**（macOS）：`pre_write` 在
+    /// 目标核验之后、实际写之前执行；命中即零写（未发任何键）。
+    #[cfg(target_os = "macos")]
+    fn locate_and_send_key_bound_deadline_checked(
+        &self,
+        pid: u32,
+        key: &str,
+        spec: &crate::inject::families::FamilySpec,
+        deadline: Option<std::time::Instant>,
+        target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // 默认：先做写前检查，再走既有绑定发键
+        pre_write()?;
+        self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
     }
 
     #[cfg(target_os = "macos")]
@@ -1553,9 +1571,10 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         verify: &dyn Fn(&[String]) -> Result<(), String>,
+        pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         crate::inject::windows_console::read_verify_send_key_spec_deadline(
-            pid, key, spec, deadline, verify,
+            pid, key, spec, deadline, verify, pre_write,
         )
     }
 

@@ -603,10 +603,18 @@ fn read_verify_send_op(
     records: &[KeyRecordSpec],
     deadline: std::time::Instant,
     verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    // 【第十四轮 C1 / T9 合流】把 pre_write 串进「验证」阶段：最终屏 verify 通过后
+    // 立即在同一锁/附加内执行 spool Clear + 截止检查；失败即零写（不打开 CONIN$）。
+    let verify_then_pre_write = |screen: &[String]| -> Result<(), String> {
+        verify(screen)?;
+        pre_write()?;
+        Ok(())
+    };
     let outcome = read_verify_send_orchestration(
         || read_window_lines(conout),
-        verify,
+        &verify_then_pre_write,
         || {
             // SAFETY: FFI 调用；conin 句柄在本闭包内无条件 CloseHandle
             // 打开失败 = 确定未写入（无键可发），不基于旧屏重试。
@@ -656,6 +664,7 @@ pub(crate) fn read_verify_send_key_spec_deadline(
     spec: &FamilySpec,
     outer_deadline: Option<std::time::Instant>,
     verify: &dyn Fn(&[String]) -> Result<(), String>,
+    pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if let Some(reason) = super::engine::forbidden_key_reason(key) {
         return Err(reason);
@@ -671,7 +680,7 @@ pub(crate) fn read_verify_send_key_spec_deadline(
     // with_console(with_lock=false) 复用调用方已持的锁，避免 std Mutex 嵌套死锁；
     // 附加态一次、锁一次，读/验/发全在同一作用域（T7 Critical 5）。
     with_console(pid, false, open_conout, |conout| {
-        read_verify_send_op(conout, &records, deadline, verify)
+        read_verify_send_op(conout, &records, deadline, verify, pre_write)
     })
 }
 

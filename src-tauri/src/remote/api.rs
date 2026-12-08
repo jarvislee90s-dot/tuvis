@@ -6986,6 +6986,9 @@ pub(super) async fn session_question_submit_batch_in(
     // 【第十二轮 C2】**每请求**投递账本：随请求创建，共享给执行器与超时分支；
     // 跨会话不污染。超时分支用其 fact 判定是否有未决/已发生写。
     let write_ledger = std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default());
+    // 【第十四轮 C1】请求一开始即视为**可能写入**（在途未决）：即便阻塞线程尚未
+    // 跑到首次 mark_inflight，HTTP 超时分支也必须判 possibly_delivered。
+    write_ledger.mark_inflight();
     let ledger_for_task = write_ledger.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};

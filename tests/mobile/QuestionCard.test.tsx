@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import ApproveCard from "@/mobile/ApproveCard";
 import QuestionCard from "@/mobile/QuestionCard";
+import { __resetDeliveryHoldMemoryForTests } from "@/mobile/questionDeliveryHold";
 import type { QuestionInfoView } from "@/mobile/api";
 
 // tests/setup.ts 未初始化 i18n，显式引入并固定中文（#80：取消钮文案改走

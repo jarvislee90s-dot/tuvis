@@ -8299,37 +8299,19 @@ pub(crate) fn opencode_active_confirm_ok(screen: &[String]) -> bool {
     }
     // 【第十二轮 C4】footer 之后**不得再出现新状态/提示符/题页重绘**（末端唯一）。
     // 典型反例：Confirm 页脚之后又滚入 spinner/状态行/题屏 → 历史 Confirm 不得引用。
-    let after_footer_newer = screen[footer_idx + 1..].iter().any(|l| {
+    // 【第十四轮 C3】footer 之后**只允许空白或纯框线**；任何其他内容（裸/带文字的
+    // 提示符、题页重绘、状态行、任意文本）= 已离开 Confirm → 历史页脚不得引用。
+    let after_footer_leaves = screen[footer_idx + 1..].iter().any(|l| {
         let t = l.trim();
-        // 【第十三轮 C4】空行可忽略；但**裸 `>` / `❯` 输入提示行 = 已离开 Confirm**
-        // （回到题屏输入区）→ 视为新状态，历史 Confirm 不得再引用。
         if t.is_empty() {
             return false;
         }
-        if t == ">" || t == "❯" {
-            return true;
-        }
-        // 纯框线/分隔行（┃│─╭╮╰╯ 等）不算「新内容」
         let only_frame = t
             .chars()
             .all(|c| "┃│─━═╭╮╰╯┌┐└┘".contains(c) || c.is_whitespace());
-        if only_frame {
-            return false;
-        }
-        // 题页重绘（编号选项行/自由作答行）或新状态/提示符 → 视为历史 Confirm 失配
-        if crate::inject::dialog::parse_option_line(t).is_some() {
-            return true;
-        }
-        let lower = t.to_lowercase();
-        lower.contains("type your own answer")
-            || lower.starts_with('▣')
-            || lower.starts_with('●')
-            || lower.starts_with('⏺')
-            || lower.starts_with('✻')
-            || lower.starts_with('⠋')
-            || lower.starts_with('⠼')
+        !only_frame
     });
-    if after_footer_newer {
+    if after_footer_leaves {
         return false;
     }
     let block = &screen[start..=footer_idx];
@@ -8742,54 +8724,92 @@ pub(crate) fn execute_batch_submit(
                 // 【第七轮 I2】**同一生产发送入口**：所有动作（Toggle/DigitSelect/
                 // OpenEditor/Navigate/Review）都经 `dispatch_verified_send` 取同一
                 // BoundAction，锁内最终屏 `verify` 后再写。
-                #[cfg(target_os = "macos")]
-                {
-                    let final_screen = mac_binding
-                        .as_ref()
-                        .and_then(|binding| binding.1.as_deref())
-                        .unwrap_or(cached_screen);
-                    let target = mac_binding.as_ref().and_then(|binding| binding.2.as_ref());
-                    dispatch_verified_send(
-                        &gate,
-                        key,
-                        idx,
-                        tool,
-                        questions,
-                        &request.answers,
-                        Some(screen),
-                        |_bound, verify| {
-                            verify(final_screen)?;
-                            state.injector.locate_and_send_key_bound_deadline(
-                                pid,
-                                key,
-                                &spec,
-                                Some(deadline),
-                                target,
-                            )
-                        },
-                    )
+                // 【第十四轮 C1 / T9 合流】写前检查（会话 spool Clear + 有效截止）：
+                // 在**同一次有效附加/锁内**、最终屏 verify 之后、实际写入之前执行；
+                // 命中即确定零写（未发任何键）。
+                let pre_write = || -> Result<(), String> {
+                    if crate::monitor::hooks::has_pending_clear_for(
+                        events_dir,
+                        request.session_id.trim(),
+                    ) {
+                        return Err("clear_pending".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("deadline_exceeded".into());
+                    }
+                    Ok(())
+                };
+                // 发送前登记 in-flight（请求级账本；底层可能写前即已计入）。
+                ledger.mark_inflight();
+                let send_result = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let final_screen = mac_binding
+                            .as_ref()
+                            .and_then(|binding| binding.1.as_deref())
+                            .unwrap_or(cached_screen);
+                        let target = mac_binding.as_ref().and_then(|binding| binding.2.as_ref());
+                        dispatch_verified_send(
+                            &gate,
+                            key,
+                            idx,
+                            tool,
+                            questions,
+                            &request.answers,
+                            Some(screen),
+                            |_bound, verify| {
+                                verify(final_screen)?;
+                                state.injector.locate_and_send_key_bound_deadline_checked(
+                                    pid,
+                                    key,
+                                    &spec,
+                                    Some(deadline),
+                                    target,
+                                    &pre_write,
+                                )
+                            },
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        dispatch_verified_send(
+                            &gate,
+                            key,
+                            idx,
+                            tool,
+                            questions,
+                            &request.answers,
+                            Some(screen),
+                            |_bound, verify| {
+                                state.injector.locate_and_send_key_verified_read(
+                                    pid,
+                                    key,
+                                    &spec,
+                                    Some(deadline),
+                                    verify,
+                                    &pre_write,
+                                )
+                            },
+                        )
+                    }
+                };
+                // 【第十四轮 C1】按写入结果推进账本：成功→Written；明确零写→从
+                // InFlight 回落；partial/不确定（含 macOS uncertain）→PossiblyWritten。
+                match &send_result {
+                    Ok(()) => ledger.mark_written(),
+                    Err(e) => {
+                        let reason = batch_send_reason(e);
+                        if reason == "definitely_unsent" || reason == "clear_pending" {
+                            ledger.mark_definitely_unsent_from_inflight();
+                        } else if reason == "possibly_delivered" {
+                            ledger.mark_possibly_written();
+                        } else {
+                            // 未分类错误：无法证明未写 → 保守按可能已写（macOS uncertain）
+                            ledger.mark_possibly_written();
+                        }
+                    }
                 }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    dispatch_verified_send(
-                        &gate,
-                        key,
-                        idx,
-                        tool,
-                        questions,
-                        &request.answers,
-                        Some(screen),
-                        |_bound, verify| {
-                            state.injector.locate_and_send_key_verified_read(
-                                pid,
-                                key,
-                                &spec,
-                                Some(deadline),
-                                verify,
-                            )
-                        },
-                    )
-                }
+                send_result
             } else {
                 Err("unsupported_batch_key".to_string())
             }
@@ -12032,6 +12052,27 @@ mod tests {
             "  ⇆ tab  enter submit  esc dismiss",
         ]);
         assert!(opencode_active_confirm_ok(&still), "无裸提示符仍成立");
+        // 【第十四轮 C3】页脚后**带文字提示符**同样判离开（旧确认页不得引用）
+        let with_text_prompt = lines(&[
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+            " ❯ draft",
+        ]);
+        assert!(
+            !opencode_active_confirm_ok(&with_text_prompt),
+            "页脚后 ❯ draft = 已离开 Confirm"
+        );
+        let with_gt_text = lines(&[
+            "  Review",
+            "  Which modules one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+            " > some draft",
+        ]);
+        assert!(
+            !opencode_active_confirm_ok(&with_gt_text),
+            "页脚后 > some draft 同样离开"
+        );
     }
 
     /// 【第十轮 I1】历史**完整题块**（含自由作答行）在上、下方是真实 Confirm →

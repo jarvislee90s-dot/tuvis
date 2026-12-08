@@ -1,109 +1,71 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  clearDeliveryHoldDefinitelyUnsent,
+  clearDeliveryHoldSettled,
   isDeliveryHeld,
   markDeliveryHoldBeforeSend,
-  releaseDeliveryHoldWithSettledScreen,
 } from "../../src/mobile/questionDeliveryHold";
 
 const SID = "sess-1";
 const ANCHOR = "anchor-1";
 
-describe("questionDeliveryHold（第十二/十三轮 C2）", () => {
+describe("questionDeliveryHold（第十四轮 C2）", () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
 
-  it("POST 前登记 → 处于 hold（跨重挂/刷新持久）", () => {
-    markDeliveryHoldBeforeSend(SID, ANCHOR);
+  it("POST 前登记 → hold 生效并持久（跨重挂）", () => {
+    const r = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(r.registered).toBe(true);
+    expect(r.durable).toBe(true);
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
-    // 模拟重挂/刷新：仅 localStorage 存在，重新查询仍拦
-    expect(window.localStorage.getItem("tuvis.mobile.questionDeliveryHold.v2:" + SID + ":" + ANCHOR)).toBeTruthy();
-    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
-  });
-
-  it("网络异常（无回执）不清除 hold", () => {
-    markDeliveryHoldBeforeSend(SID, ANCHOR);
-    // 不发 clear（模拟请求中断）
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
   });
 
-  it("localStorage 读写失败 → fail-closed（仍拦截）", () => {
-    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("storage denied");
-    });
+  it("参数缺失 → registered=false（调用方不得发 POST）", () => {
+    expect(markDeliveryHoldBeforeSend(SID, "").registered).toBe(false);
+    expect(markDeliveryHoldBeforeSend("", ANCHOR).registered).toBe(false);
+    expect(isDeliveryHeld(SID, "")).toBe(true);
+  });
+
+  it("setItem 失败但 getItem 返回 null → 同页仍拦（内存优先）", () => {
     const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("storage denied");
+      throw new Error("quota");
     });
     try {
-      markDeliveryHoldBeforeSend("sess-x", "anchor-x");
-      expect(isDeliveryHeld("sess-x", "anchor-x")).toBe(true);
+      const r = markDeliveryHoldBeforeSend(SID, ANCHOR);
+      expect(r.registered).toBe(true);
+      expect(r.durable).toBe(false);
+      expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
     } finally {
-      getSpy.mockRestore();
       setSpy.mockRestore();
     }
   });
 
-  it("仅明确零写回执才清除", () => {
+  it("读抛错：当前键有内存锁 → 拦；当前键无锁 → 保守拦（不跨键放行）", () => {
     markDeliveryHoldBeforeSend(SID, ANCHOR);
-    clearDeliveryHoldDefinitelyUnsent(SID, ANCHOR);
-    expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
-  });
-
-  it("任意 heading/checked 且非结算/异实例 → 不得解锁", () => {
-    markDeliveryHoldBeforeSend(SID, ANCHOR);
-    const screen = { heading: "Something", checked: [true] };
-    // 异实例
-    expect(
-      releaseDeliveryHoldWithSettledScreen({
-        sessionId: SID,
-        anchor: ANCHOR,
-        screen,
-        screenAnchor: "other-anchor",
-        fresh: true,
-        previousSendSettled: true,
-      })
-    ).toBe(false);
-    // 非新鲜
-    expect(
-      releaseDeliveryHoldWithSettledScreen({
-        sessionId: SID,
-        anchor: ANCHOR,
-        screen,
-        screenAnchor: ANCHOR,
-        fresh: false,
-        previousSendSettled: true,
-      })
-    ).toBe(false);
-    // 前次发送未结算
-    expect(
-      releaseDeliveryHoldWithSettledScreen({
-        sessionId: SID,
-        anchor: ANCHOR,
-        screen,
-        screenAnchor: ANCHOR,
-        fresh: true,
-        previousSendSettled: false,
-      })
-    ).toBe(false);
-    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
-  });
-
-  it("同实例 + 新鲜 + 已结算 → 解锁", () => {
-    markDeliveryHoldBeforeSend(SID, ANCHOR);
-    const ok = releaseDeliveryHoldWithSettledScreen({
-      sessionId: SID,
-      anchor: ANCHOR,
-      screen: { heading: "Which one?", checked: [false] },
-      screenAnchor: ANCHOR,
-      fresh: true,
-      previousSendSettled: true,
+    const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
     });
-    expect(ok).toBe(true);
+    try {
+      expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+      // 另一个键：内存无锁 + 读失败 → 仍保守拦（绝不因别的键有锁而放行）
+      expect(isDeliveryHeld("other-session", "other-anchor")).toBe(true);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("settled 清除（宿主明确零写/提交成功）后才解除", () => {
+    markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    clearDeliveryHoldSettled(SID, ANCHOR);
     expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
   });
 
-  it("无实例锚 → 保守拦截", () => {
-    expect(isDeliveryHeld(SID, "")).toBe(true);
+  it("不提供客户端 fresh/settled 自证解锁（模块无该 API）", async () => {
+    const mod = await import("../../src/mobile/questionDeliveryHold");
+    expect(
+      (mod as Record<string, unknown>).releaseDeliveryHoldWithSettledScreen
+    ).toBeUndefined();
   });
 });
