@@ -24460,20 +24460,23 @@ mod tests {
         let a_sent = Arc::new(AtomicBool::new(false));
         let a_waiting = Arc::new(AtomicBool::new(false));
         let b_injected = Arc::new(AtomicBool::new(false));
+        // 双向同步的核心信号：B 的取锁**确实被 A 持锁拒绝**（acquired=false），
+        // A 的回读闸等这个真实事件，而不是盲等超时。
+        let b_busy = Arc::new(AtomicBool::new(false));
 
         let probe_screen = screen.clone();
         let probe_a_sent = a_sent.clone();
         let probe_a_waiting = a_waiting.clone();
-        let probe_b_injected = b_injected.clone();
+        let probe_b_busy = b_busy.clone();
         let probe: Arc<crate::remote::server::ScreenProbeFn> = Arc::new(move |_sid, pid| {
-            // A 发键后的回读首拍：闸住，等 B 注入（或 600ms 超时）。
-            // 修复后 B 因 INFLIGHT 被 A 持有而 busy → 超时放行；旧实现 B 抢到锁
-            // → 注入并把 A 的屏帧翻成 Plan → A 回读串台。
-            if pid == 1972 && probe_a_sent.load(Ordering::SeqCst) {
+            if pid == 1972
+                && probe_a_sent.load(Ordering::SeqCst)
+                && !probe_b_busy.load(Ordering::SeqCst)
+            {
                 probe_a_waiting.store(true, Ordering::SeqCst);
                 let start = std::time::Instant::now();
-                while !probe_b_injected.load(Ordering::SeqCst)
-                    && start.elapsed() < std::time::Duration::from_millis(600)
+                while !probe_b_busy.load(Ordering::SeqCst)
+                    && start.elapsed() < std::time::Duration::from_millis(2000)
                 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -24488,6 +24491,12 @@ mod tests {
             screen: Arc<Mutex<std::collections::HashMap<u32, Vec<String>>>>,
             after: Vec<String>,
             cross_talk: bool,
+            keys: Arc<Mutex<Vec<String>>>,
+        }
+        impl CrossTalkInjector {
+            fn recorded_keys(&self) -> Vec<String> {
+                self.keys.lock().unwrap().clone()
+            }
         }
         impl crate::inject::engine::Injector for CrossTalkInjector {
             fn name(&self) -> &'static str {
@@ -24500,6 +24509,7 @@ mod tests {
                 if key != "shift+tab" {
                     return Err(format!("unexpected key: {key}"));
                 }
+                self.keys.lock().unwrap().push(key.to_string());
                 let mut guard = self.screen.lock().unwrap();
                 guard.insert(pid, self.after.clone());
                 if self.pid == 1972 {
@@ -24521,6 +24531,7 @@ mod tests {
                 screen: screen.clone(),
                 after: accept.clone(),
                 cross_talk: false,
+                keys: Arc::new(Mutex::new(Vec::new())),
             }),
             "sess_i7_cross_talk_a",
             crate::session::AgentType::Claude,
@@ -24529,16 +24540,17 @@ mod tests {
             Arc::new(|_, _| None),
             probe.clone(),
         );
+        let injector_b = Arc::new(CrossTalkInjector {
+            pid: 1973,
+            a_sent: a_sent.clone(),
+            b_injected: b_injected.clone(),
+            screen: screen.clone(),
+            after: plan.clone(),
+            cross_talk: true,
+            keys: Arc::new(Mutex::new(Vec::new())),
+        });
         let (state_b, sid_b) = mode_state_with_screen(
-            Arc::new(CrossTalkInjector {
-                pid: 1973,
-                a_sent,
-                b_injected,
-                screen,
-                after: plan.clone(),
-                cross_talk: true,
-            }),
-            // **同一个裸 session id**：INFLIGHT 按裸 id 占位，并发的真实形态
+            injector_b.clone(),
             "sess_i7_cross_talk_a",
             crate::session::AgentType::Claude,
             1973,
@@ -24550,8 +24562,8 @@ mod tests {
         persist_named_device(&state_a, "mm", "测试设备");
         persist_named_device(&state_b, "mm", "测试设备");
 
-        let app_a = router(state_a);
-        let app_b = router(state_b);
+        let app_a = router(state_a.clone());
+        let app_b = router(state_b.clone());
         let req_body = |sid: &str| {
             req(
                 "POST",
@@ -24560,24 +24572,36 @@ mod tests {
                 Some(&format!(r#"{{"sessionId":"{sid}","target":"plan"}}"#)),
             )
         };
+        // 安装 INFLIGHT 观察器：捕获 B 的取锁是否真的被 A 拒绝（acquired=false）。
+        let observer_busy = b_busy.clone();
+        crate::inject::queue::observe_inflight_attempts(Some(
+            move |sid: String, acquired: bool| {
+                if sid == "sess_i7_cross_talk_a" && !acquired {
+                    observer_busy.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
         let task_a = tokio::spawn(async move {
             let r = app_a.oneshot(req_body(&sid_a)).await.unwrap();
             body_string(r).await
         });
         let task_b = tokio::spawn(async move {
-            // 等 A 的回读闸确实落下，再发 B——保证两条命令的时序是「A 投递后、
-            // A 回读中」，正是串台窗口。
             let start = std::time::Instant::now();
             while !a_waiting.load(Ordering::SeqCst)
                 && start.elapsed() < std::time::Duration::from_millis(2000)
             {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
+            assert!(
+                a_waiting.load(Ordering::SeqCst),
+                "B 必须在 A 的回读窗口内发请求，否则串台时序不成立"
+            );
             let r = app_b.oneshot(req_body(&sid_b)).await.unwrap();
             body_string(r).await
         });
         let body_a = task_a.await.unwrap();
         let body_b = task_b.await.unwrap_or_default();
+        crate::inject::queue::observe_inflight_attempts(None::<fn(String, bool)>);
         let v_a: serde_json::Value = serde_json::from_str(&body_a).unwrap();
         assert_eq!(v_a["verified"], true, "A 自己的落点应命中：{body_a}");
         assert_eq!(
@@ -24585,9 +24609,27 @@ mod tests {
             "A 的回执不得串到 B 的 plan：{body_a}"
         );
         assert!(
-            body_b.contains("RAPI_DELIVERY_BUSY") || body_b.contains("failed"),
-            "修复后 B 在 A 持锁期间必须 busy 让位：{body_b}"
+            b_busy.load(Ordering::SeqCst),
+            "B 必须确实在 A 回读期间被 INFLIGHT 拒绝（双向同步）"
         );
+        let v_b: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(v_b["status"], "failed", "B 必须 busy 让位：{body_b}");
+        assert_eq!(
+            v_b["error"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("RAPI_DELIVERY_BUSY:")),
+            Some(" 投递进行中，请稍后重试"),
+            "B 必须是精确的 RAPI_DELIVERY_BUSY（不是泛化 failed）：{body_b}"
+        );
+        assert!(
+            injector_b.recorded_keys().is_empty(),
+            "B busy 必须零发键：{:?}",
+            injector_b.recorded_keys()
+        );
+        let audits_b = state_b
+            .store
+            .with(|c| crate::database::dao::write_audit::recent_conn(c, 10));
+        assert!(audits_b.is_empty(), "B busy 必须零审计：{audits_b:?}");
     }
 
     // ============================================================

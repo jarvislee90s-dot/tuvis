@@ -3356,11 +3356,36 @@ impl Drop for InflightGuard {
 /// 尝试占用会话的 in-flight 名额：空闲 → `Some(守卫)`；已有投递进行中 → `None`
 pub(crate) fn try_acquire_inflight(session_id: &str) -> Option<InflightGuard> {
     let mut set = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    if set.contains(session_id) {
-        return None;
+    let acquired = !set.contains(session_id);
+    if acquired {
+        set.insert(session_id.to_string());
     }
-    set.insert(session_id.to_string());
-    Some(InflightGuard(session_id.to_string()))
+    #[cfg(test)]
+    if let Some(callback) = INFLIGHT_OBSERVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        callback(session_id.to_string(), acquired);
+    }
+    if acquired {
+        Some(InflightGuard(session_id.to_string()))
+    } else {
+        None
+    }
+}
+
+/// 测试专用：观察同一会话的 INFLIGHT 取锁尝试（acquired=false = busy 让位）。
+/// 进程级 Mutex（端点跑在 tokio worker 线程，thread_local 观察不到）。
+#[cfg(test)]
+static INFLIGHT_OBSERVER: std::sync::Mutex<Option<Box<dyn Fn(String, bool) + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// 安装/清除 INFLIGHT 观察器（测试串行执行，避免串台）。
+#[cfg(test)]
+pub(crate) fn observe_inflight_attempts<F: Fn(String, bool) + Send + 'static>(callback: Option<F>) {
+    *INFLIGHT_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) =
+        callback.map(|f| Box::new(f) as Box<dyn Fn(String, bool) + Send>);
 }
 
 /// 幂等护栏（对齐 watcher::LOOP_HANDLE 模式）：serve() 可重入（开关切换/热重启），

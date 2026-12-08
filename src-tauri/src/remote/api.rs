@@ -12698,26 +12698,41 @@ pub async fn session_mode_switch(
             }
             Some(lines) => lines,
         };
-        // **Important 7**：lookup 阶段的 `before` 是锁外快照，取锁到投递之间可能已被
-        // 并发切档改写。持锁后再读一拍作为**权威基线**（仅步进组用；codex toggle
-        // 有自己的前读，macOS 已读过的 initial_mode_screen 复用即可），这样预期档
-        // 与回读都落在这同一把 INFLIGHT + ScopedScreenTarget 作用域内。
+        // **Important 7 + review Important 1**：lookup 阶段的 `before` 是锁外快照，
+        // 取锁到投递之间可能已被并发切档改写。只有**步进组**（claude/opencode）的
+        // 预期档依赖切前当前档，才在持锁后重读基线；直达组（codex/kimi）的预期
+        // 档 = 目标档，多读一帧会打乱既有屏序（Codex 差分前读 / Kimi 菜单失败
+        // 用例的探针次数），故一律不读。macOS 已读过的 initial_mode_screen 复用。
+        let needs_locked_baseline =
+            crate::inject::mode::is_step_group(&tool_for_inject, group_for_inject);
         #[cfg(target_os = "macos")]
-        let locked_before = crate::inject::mode::parse_axis_from_screen(
-            &tool_for_inject,
-            group_for_inject,
-            &initial_mode_screen,
-        );
+        let locked_before = if needs_locked_baseline {
+            crate::inject::mode::parse_axis_from_screen(
+                &tool_for_inject,
+                group_for_inject,
+                &initial_mode_screen,
+            )
+        } else {
+            None
+        };
         #[cfg(not(target_os = "macos"))]
-        let locked_before = read_screen_for_readback(
-            &screen_st,
-            switch_sid_for_screen.as_str(),
-            pid,
-            readback_for_inject,
-        )
-        .and_then(|lines| {
-            crate::inject::mode::parse_axis_from_screen(&tool_for_inject, group_for_inject, &lines)
-        });
+        let locked_before = if needs_locked_baseline {
+            read_screen_for_readback(
+                &screen_st,
+                switch_sid_for_screen.as_str(),
+                pid,
+                readback_for_inject,
+            )
+            .and_then(|lines| {
+                crate::inject::mode::parse_axis_from_screen(
+                    &tool_for_inject,
+                    group_for_inject,
+                    &lines,
+                )
+            })
+        } else {
+            None
+        };
         let touched = std::cell::Cell::new(false);
         let send_key = |key: &str| {
             #[cfg(target_os = "macos")]
@@ -12922,58 +12937,89 @@ pub async fn session_mode_switch(
         // **Important 7**：回读必须在此处（_guard + ScopedScreenTarget 尚未 drop）
         // 完成——延迟到外层 result 处理段会让同会话的并发切档插进来进行串台。
         // codex toggle 臂已由内核闭环，不再二次回读。
+        // Review Minor：回读异常不得吞掉「已投递」的事实——用 catch_unwind 把
+        // 回读包起来：panic 时仍返回 key_sent + 未核验提示，且下方审计照写。
         let locked = result.as_ref().ok().and_then(|attempt| match attempt {
             InjectAttempt::CodexModeToggle(_) => None,
             attempt => {
-                let expected = crate::inject::mode::expected_mode_after(
-                    &tool_for_inject,
-                    group_for_inject,
-                    mode_for_inject,
-                    locked_before,
-                );
-                let rounds = crate::inject::timing::poll_rounds(
-                    crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
-                );
-                let settle_ms = crate::inject::timing::POLL_STEP_MS;
-                let outcome = crate::inject::mode::poll_mode_readback(
-                    tool_for_inject.as_str(),
-                    group_for_inject,
-                    expected,
-                    rounds,
-                    || {
-                        read_screen_for_readback(
-                            &screen_st,
-                            switch_sid_for_screen.as_str(),
-                            pid,
-                            readback_for_inject,
-                        )
-                    },
-                    || std::thread::sleep(std::time::Duration::from_millis(settle_ms)),
-                );
-                let observed = outcome.observed;
-                let (mut verified, mut hint) = mode_verify_receipt(
-                    outcome.verdict,
-                    group_for_inject,
-                    &plan_label,
-                    plan.is_two_stage(),
-                );
-                if let InjectAttempt::Menu { receipt_seen } = attempt {
-                    let seen = if tool_for_inject == "kimi"
-                        && observed.is_some()
-                        && expected.is_some()
-                        && observed != expected
-                    {
-                        Some(false)
-                    } else {
-                        *receipt_seen
-                    };
-                    (verified, hint) = receipt_and_verdict(seen, verified, hint, &plan_label);
-                }
-                Some(ModeToggleWait::VerifiedReadback(LockedReadback {
-                    observed,
-                    verified,
-                    hint,
+                let readback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let expected = crate::inject::mode::expected_mode_after(
+                        &tool_for_inject,
+                        group_for_inject,
+                        mode_for_inject,
+                        locked_before,
+                    );
+                    let rounds = crate::inject::timing::poll_rounds(
+                        crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
+                    );
+                    // **Review Important 3**：同一个绝对截止时间同时约束拍间等待和
+                    // 底层读屏（macOS 把 remaining 传给屏读链的每条命令），而不是只
+                    // 把总窗换算成轮数。到点后不再起新拍、不再发键。
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(
+                            crate::inject::timing::MODE_READBACK_POLL_TOTAL_MS,
+                        );
+                    let (outcome, timed_out) = crate::inject::mode::poll_mode_readback_until(
+                        tool_for_inject.as_str(),
+                        group_for_inject,
+                        expected,
+                        rounds,
+                        deadline,
+                        |remaining| {
+                            if remaining.is_zero() {
+                                return None;
+                            }
+                            // 走同一条 screen_probe 缝（测试脚本屏序列可见）；macOS 生产
+                            // 用 RAII 作用域把剩余预算注入整条屏读命令链。
+                            #[cfg(target_os = "macos")]
+                            let _deadline_scope =
+                                crate::inject::macos_console::ScopedReadbackDeadline::begin(
+                                    std::time::Instant::now() + remaining,
+                                );
+                            read_screen_for_readback(
+                                &screen_st,
+                                switch_sid_for_screen.as_str(),
+                                pid,
+                                readback_for_inject,
+                            )
+                        },
+                        |wait| std::thread::sleep(wait),
+                    );
+                    let observed = outcome.observed;
+                    let (mut verified, mut hint) = mode_verify_receipt_with_timeout(
+                        outcome.verdict,
+                        timed_out,
+                        group_for_inject,
+                        &plan_label,
+                        plan.is_two_stage(),
+                    );
+                    if let InjectAttempt::Menu { receipt_seen } = attempt {
+                        let seen = if tool_for_inject == "kimi"
+                            && observed.is_some()
+                            && expected.is_some()
+                            && observed != expected
+                        {
+                            Some(false)
+                        } else {
+                            *receipt_seen
+                        };
+                        (verified, hint) = receipt_and_verdict(seen, verified, hint, &plan_label);
+                    }
+                    Some(ModeToggleWait::VerifiedReadback(LockedReadback {
+                        observed,
+                        verified,
+                        hint,
+                    }))
                 }))
+                .unwrap_or_else(|_| {
+                    log::error!("session-mode 锁内回读异常：投递已完成，按未核验如实回执");
+                    Some(ModeToggleWait::VerifiedReadback(LockedReadback {
+                        observed: None,
+                        verified: false,
+                        hint: serde_json::json!("切档已投递，但本次屏读回读异常——请人工核对终端"),
+                    }))
+                });
+                readback
             }
         });
         #[cfg(target_os = "macos")]
@@ -14092,6 +14138,29 @@ fn read_screen_for_readback(
 ///
 /// **与 [`receipt_and_verdict`] 的关系**：本函数只说「档位回读」这一路的结论；菜单路径
 /// 还有**工具自证**（成功回执行）这一路更强的证据，两路在 [`receipt_and_verdict`] 合并。
+/// 墙钟截止耗尽时的**保守回执**：沿用 `mode_verify_receipt` 的三态文案，但把
+/// 「不符」降级为「未及确认」（超窗时最后一次读数可能来自旧的帧，不足以断言
+/// 「切错档」），保留末拍 observed 供前端刷新。无新增 wire 字段。
+fn mode_verify_receipt_with_timeout(
+    verdict: crate::inject::mode::ModeVerify,
+    timed_out: bool,
+    group: crate::inject::mode::ModeGroupId,
+    label: &str,
+    mode_shot_from_screen: bool,
+) -> (bool, serde_json::Value) {
+    if timed_out && !matches!(verdict, crate::inject::mode::ModeVerify::Confirmed) {
+        let (verified, _hint) = mode_verify_receipt(
+            crate::inject::mode::ModeVerify::Unverifiable,
+            group,
+            label,
+            mode_shot_from_screen,
+        );
+        (verified, _hint)
+    } else {
+        mode_verify_receipt(verdict, group, label, mode_shot_from_screen)
+    }
+}
+
 fn mode_verify_receipt(
     verdict: crate::inject::mode::ModeVerify,
     group: crate::inject::mode::ModeGroupId,

@@ -120,6 +120,18 @@ pub(crate) struct CommandStatus {
 pub(crate) trait CommandRunner {
     fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String>;
 
+    /// 带调用方截止的版本：默认实现按公共默认值执行，SystemRunner 覆写为
+    /// [`run_status_until`]（每条命令共用调用方给定的绝对截止时间）。
+    fn run_status_until(
+        &self,
+        program: &str,
+        args: &[String],
+        deadline: Instant,
+    ) -> Result<CommandStatus, String> {
+        let _ = deadline;
+        self.run_status(program, args)
+    }
+
     fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
         let status = self.run_status(program, args)?;
         if status.success {
@@ -130,6 +142,20 @@ pub(crate) trait CommandRunner {
                 status.stderr.trim()
             ))
         }
+    }
+}
+
+/// 把调用方绝对截止时间注入整条屏读命令链：包装一个 `CommandRunner`，
+/// `run_status` 委托给底层 runner 的 `run_status_until`。屏读链上所有命令
+/// （pgrep / ps / tmux / osascript）共享同一预算；预算耗尽后不再 spawn 新命令。
+struct DeadlineRunner<'a> {
+    inner: &'a dyn CommandRunner,
+    deadline: Instant,
+}
+
+impl CommandRunner for DeadlineRunner<'_> {
+    fn run_status(&self, program: &str, args: &[String]) -> Result<CommandStatus, String> {
+        self.inner.run_status_until(program, args, self.deadline)
     }
 }
 
@@ -173,6 +199,17 @@ impl CommandRunner for SystemRunner {
             COMMAND_TIMEOUT
         };
         let deadline = Instant::now() + budget;
+        run_status_until(program, args, deadline)
+    }
+
+    fn run_status_until(
+        &self,
+        program: &str,
+        args: &[String],
+        deadline: Instant,
+    ) -> Result<CommandStatus, String> {
+        // 模式回读把同一绝对截止时间传到这里：预算耗尽直接返回命令级 deadline
+        // 错误（不会 spawn 新命令），超时后 kill + 有界回收（见 run_status_until）。
         run_status_until(program, args, deadline)
     }
 }
@@ -849,15 +886,13 @@ impl Drop for ScopedScreenTarget {
 
 impl ScreenReadTarget {
     fn read_with_runner(runner: &dyn CommandRunner, pid: u32) -> Option<Vec<String>> {
-        let lines = read_screen_lines_for_pid_with_runner(runner, pid);
-        if lines.is_none() {
-            SCREEN_TARGET.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.invalid = true;
-                }
-            });
-        }
-        lines
+        // T6 评审 Important 2：`None` 有两种来源——①底层读屏链瞬态不可用
+        // （并发槽满 / pgrep 超时 / 屏读命令 deadline 耗尽），②目标身份已证实漂移
+        // （读前读后 tty/lstart 不一致 / 宿主 pane 变）。只有②能把绑定永久置
+        // invalid；①保留绑定，后续拍在原绑定复核通过后仍可恢复。
+        // 区分在 read_screen_lines_for_pid_with_runner 内就地完成（它掌握证据），
+        // 本处不再对任何 None 一律置 invalid。
+        read_screen_lines_for_pid_with_runner(runner, pid)
     }
     #[cfg(test)]
     pub(crate) fn record_synthetic(pid: u32, target: Self) -> bool {
@@ -1005,12 +1040,22 @@ fn read_screen_lines_for_pid_with_runner(
     let before = target_identity_with_runner(runner, pid)?;
     let (lines, host) = read_screen_and_host_with_runner(runner, &before.tty)?;
     // 目标复核：屏读期间进程可能退出、换终端或被复用——只接受「读前读后同一
-    // tty + 同一启动时间」的结果。
-    let after = target_identity_with_runner(runner, pid)?;
+    // tty + 同一启动时间」的结果。**已证实漂移**（identity 不同）→ 绑定永久
+    // invalid，立即结束（不得重新绑定到别的目标）；**复核本身不可用**（命令
+    // 超时/spawn 失败）→ 瞬态 None，保留绑定，后续拍可重试。
+    let Some(after) = target_identity_with_runner(runner, pid) else {
+        log::debug!("macOS 屏读目标复核暂不可用（pid={pid}）→ 保留绑定，本拍丢弃");
+        return None;
+    };
     if after != before {
         log::debug!(
-            "macOS 屏读目标复核失败（pid={pid}：读前 {before:?} / 读后 {after:?}）→ 丢弃结果"
+            "macOS 屏读目标已证实漂移（pid={pid}：读前 {before:?} / 读后 {after:?}）→ 绑定作废，立即结束"
         );
+        SCREEN_TARGET.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.invalid = true;
+            }
+        });
         return None;
     }
     let target = ScreenReadTarget {
@@ -1044,7 +1089,45 @@ fn read_screen_lines_for_pid_with_runner(
 /// 非法 / 目标复核不一致 / 无权限 / 超时 / 输出超界 / 并发超限一律 `None`
 /// （调用方走 `Unavailable` 降级）。
 pub(crate) fn read_screen_lines_for_pid(pid: u32) -> Option<Vec<String>> {
+    // 若本线程处于模式回读的「带截止」作用域，则整条命令链共用该截止；
+    // 否则按公共预算（SystemRunner::run_status 的 600ms/测试 5s）。
+    if let Some(deadline) = READBACK_DEADLINE.with(|slot| *slot.borrow()) {
+        return read_screen_lines_for_pid_until(pid, deadline);
+    }
     ScreenReadTarget::read_with_runner(&SystemRunner, pid)
+}
+
+thread_local! {
+    /// 当前线程的模式回读绝对截止时间（ScopedReadbackDeadline 设置）。
+    static READBACK_DEADLINE: std::cell::RefCell<Option<Instant>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 在作用域内约束 macOS 屏读命令链共用同一绝对截止时间（RAII，panic 也恢复）。
+/// 端点读回调用它包住每次 `screen_probe`（生产缝走 read_screen_lines_for_pid；
+/// 测试缝不读屏，不受影响）。
+pub(crate) struct ScopedReadbackDeadline(Option<Instant>);
+impl ScopedReadbackDeadline {
+    pub(crate) fn begin(deadline: Instant) -> Self {
+        let previous = READBACK_DEADLINE.with(|slot| slot.replace(Some(deadline)));
+        Self(previous)
+    }
+}
+impl Drop for ScopedReadbackDeadline {
+    fn drop(&mut self) {
+        READBACK_DEADLINE.with(|slot| slot.replace(self.0));
+    }
+}
+
+/// 带调用方绝对截止时间的屏读（T6 评审 Important 3）：整条命令链（pgrep / ps /
+/// tmux / osascript）共享同一 `deadline`，预算耗尽后不再 spawn 新命令。
+/// 只用于模式回读；其余阶段机沿用 [`read_screen_lines_for_pid`] 的公共预算。
+pub(crate) fn read_screen_lines_for_pid_until(pid: u32, deadline: Instant) -> Option<Vec<String>> {
+    let runner = DeadlineRunner {
+        inner: &SystemRunner,
+        deadline,
+    };
+    ScreenReadTarget::read_with_runner(&runner, pid)
 }
 
 #[cfg(test)]
@@ -1139,6 +1222,20 @@ mod tests {
                 }),
             }
         }
+
+        fn run_status_until(
+            &self,
+            program: &str,
+            args: &[String],
+            deadline: Instant,
+        ) -> Result<CommandStatus, String> {
+            // 测试假体：预算耗尽即命令级 deadline 失败（与 SystemRunner 同口径），
+            // 否则委托 run_status（脚本化结果）。
+            if Instant::now() >= deadline {
+                return Err("COMMAND_DEADLINE_EXPIRED".into());
+            }
+            self.run_status(program, args)
+        }
     }
 
     /// SystemRunner 测试串行锁：全局并发槽只有 2 个，多个真实子进程测试并行会
@@ -1222,6 +1319,89 @@ mod tests {
         assert!(ScreenReadTarget::current_with_runner(&runner, 4242).is_none());
         assert!(
             ScreenReadTarget::current_with_runner(&FakeRunner::panic_if_called(), 4242).is_none()
+        );
+    }
+
+    /// T6 评审 Important 4：synthetic 绑定域——同 pid/tty/start 的回读必须
+    /// 接受，漂移（不同 start）必须拒绝且立即作废绑定，不重新绑定。
+    #[test]
+    fn scoped_screen_target_synthetic_binding_same_ok_drift_rejected() {
+        let target = ScreenReadTarget {
+            identity: TargetIdentity {
+                tty: "/dev/ttys777".into(),
+                start: "Fri Dec  5 09:57:06 2026".into(),
+                foreground: true,
+            },
+            host: MacTerminalHost::TerminalApp {
+                tty: "/dev/ttys777".into(),
+            },
+        };
+        {
+            let _scope = ScopedScreenTarget::begin_with_runner();
+            assert!(ScreenReadTarget::record_synthetic(4242, target.clone()));
+            // 同绑定复核：current 返回原 target
+            assert_eq!(
+                ScreenReadTarget::current(4242),
+                Some(target.clone()),
+                "同绑定必须可继续回读"
+            );
+            // 漂移 target：record_synthetic 拒绝并置 invalid
+            let drift = ScreenReadTarget {
+                identity: TargetIdentity {
+                    start: "Sat Dec  6 10:00:00 2026".into(),
+                    ..target.identity.clone()
+                },
+                host: target.host.clone(),
+            };
+            assert!(
+                !ScreenReadTarget::record_synthetic(4242, drift),
+                "漂移必须拒绝（不得重新绑定）"
+            );
+            assert!(
+                ScreenReadTarget::current(4242).is_none(),
+                "漂移后绑定必须立即作废"
+            );
+        }
+        // 作用域外不留绑定
+        assert!(ScreenReadTarget::current(4242).is_none());
+    }
+
+    /// T6 评审 Important 2：已固定绑定后，一次**瞬态**读屏失败（pgrep 通道
+    /// 超时）不得把绑定永久置 invalid；后续同目标读屏仍可恢复。
+    #[test]
+    fn scoped_screen_target_transient_read_failure_keeps_binding_and_recovers() {
+        // 第一次完整读（固定绑定）
+        let first = FakeRunner::from_outcomes(scoped_terminal_read());
+        let _scope = ScopedScreenTarget::begin_with_runner();
+        assert!(ScreenReadTarget::read_with_runner(&first, 4242).is_some());
+        // current_with_runner 会真实调用 ps 复核目标身份；用脚本化 runner 提供
+        // 同 tty/start 的复核结果（不能用 panic_if_called——复核本就该发生）。
+        let mut verify_ok = scoped_terminal_read();
+        verify_ok.push(FakeOutcome::Success(format!(
+            "ttys003 {SCOPED_START} 1234 1234 S+\n"
+        )));
+        assert!(
+            ScreenReadTarget::current_with_runner(&FakeRunner::from_outcomes(verify_ok), 4242)
+                .is_some()
+        );
+        // 第二次瞬态失败：pgrep 第一次就超时（通道级 Err），整次 None
+        let transient = FakeRunner::new(vec![Err("COMMAND_TIMEOUT: fake".into())]);
+        assert!(ScreenReadTarget::read_with_runner(&transient, 4242).is_none());
+        // 绑定仍在：可以用 current 复核（runner 返回同 tty/start → Some）
+        let mut verify = scoped_terminal_read();
+        verify.push(FakeOutcome::Success(format!(
+            "ttys003 {SCOPED_START} 1234 1234 S+\n"
+        )));
+        let verify_runner = FakeRunner::from_outcomes(verify);
+        assert!(
+            ScreenReadTarget::current_with_runner(&verify_runner, 4242).is_some(),
+            "瞬态失败后同绑定复核必须通过（不得永久 invalid）"
+        );
+        // 随后同目标读屏恢复
+        let recover = FakeRunner::from_outcomes(scoped_terminal_read());
+        assert!(
+            ScreenReadTarget::read_with_runner(&recover, 4242).is_some(),
+            "瞬态失败后同绑定读屏必须可恢复"
         );
     }
 

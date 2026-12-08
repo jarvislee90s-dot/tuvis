@@ -107,6 +107,7 @@
 //!   GET 的当前档都是**瞬时快照**——单次读、不轮询，**不要**给它们加窗。
 
 use crate::inject::dialog::DialogOption;
+use std::time::{Duration, Instant};
 
 /// 该工具是否支持**打断式插队**（批次丙 T9 定名；批次戊 E1 扩展为三家）。
 ///
@@ -1683,6 +1684,15 @@ pub enum ModeVerify {
     Unverifiable,
 }
 
+/// 该组是否为**步进组**（claude/opencode 单轴）：只有步进组的预期档依赖「切前
+/// 当前档」，才需要在投递锁内重读基线。直达组（codex/kimi）的预期档 = 目标档，
+/// 多读一帧会打乱既有屏序（T6 评审 Important 1），故此判据单点在此。
+pub fn is_step_group(tool: &str, group: ModeGroupId) -> bool {
+    mode_structure(tool)
+        .group(group)
+        .is_some_and(|spec| spec.step)
+}
+
 /// 切完一轮后**应到的档**（纯函数）。
 ///
 /// - 步进组（claude/opencode）：环序推算 [`cycle_next`]——**当前档未知时返回 None**
@@ -1781,6 +1791,45 @@ where
     Rd: FnMut() -> Option<Vec<String>>,
     Sl: FnMut(),
 {
+    poll_mode_readback_until(
+        tool,
+        group,
+        expected,
+        rounds,
+        Instant::now() + Duration::from_secs(3600),
+        |_| read(),
+        |_| settle(),
+    )
+    .0
+}
+
+/// **带绝对截止时间的回读内核**（T6 评审 Important 3）：读屏与拍间等待共用同一
+/// `deadline`（墙钟），而非只把总窗换算成轮数。
+///
+/// - 每拍把 `remaining`（距截止还有多久）交给 `read_with_budget`：生产 macOS 用
+///   它约束读屏链上**每一条**外部命令（`read_screen_lines_for_pid_until`），
+///   Windows 侧在预算耗尽时直接放弃本拍（不做新的等待）；
+/// - 命中即停；预算耗尽 → 用**最后一次有效判定**收尾，保守不伪装命中，
+///   `timed_out=true` 供端点如实回执「未及确认」；
+/// - `settle` 只在仍有预算时执行，参数 = `min(POLL_STEP_MS, remaining)`；
+/// - 判据三态与 [`poll_mode_readback`] 完全一致；无判据（`expected=None`）仍只读
+///   一拍。
+///
+/// 返回 `(outcome, timed_out)`。所有等待都在此函数内完成，返回后不再有任何
+/// 后台任务继续读屏或发键（投递在调用本函数之前已经同步完成）。
+pub fn poll_mode_readback_until<Rd, Sl>(
+    tool: &str,
+    group: ModeGroupId,
+    expected: Option<MamMode>,
+    rounds: u32,
+    deadline: Instant,
+    mut read_with_budget: Rd,
+    mut settle: Sl,
+) -> (ModeReadbackOutcome, bool)
+where
+    Rd: FnMut(Duration) -> Option<Vec<String>>,
+    Sl: FnMut(Duration),
+{
     // 见文档「两个刻意的短路径」②：无判据可读 → 只读一拍即返回
     let effective = if expected.is_some() { rounds.max(1) } else { 1 };
     let mut last = ModeReadbackOutcome {
@@ -1788,8 +1837,15 @@ where
         observed: None,
         reads: 0,
     };
+    let mut timed_out = false;
     for i in 0..effective {
-        let observed = read().and_then(|lines| parse_axis_from_screen(tool, group, &lines));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let observed = read_with_budget(remaining)
+            .and_then(|lines| parse_axis_from_screen(tool, group, &lines));
         let verdict = verify_mode_switch(expected, observed);
         last = ModeReadbackOutcome {
             verdict,
@@ -1803,19 +1859,24 @@ where
             );
             break;
         }
-        // 末拍不再等（等下去也没有下一拍可读）
+        // 末拍不再等；等待前再看一次截止，避免睡过窗（墙钟上限的真实约束）。
         if i + 1 < effective {
-            settle();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            settle(remaining.min(Duration::from_millis(crate::inject::timing::POLL_STEP_MS)));
         }
     }
     if last.verdict != ModeVerify::Confirmed {
         log::debug!(
-            "模式回读：窗尽（{effective} 拍）最后判定 = {:?}（reads={}）——如实回执",
+            "模式回读：窗尽（{effective} 拍，timed_out={timed_out}）最后判定 = {:?}（reads={}）——如实回执",
             last.verdict,
             last.reads
         );
     }
-    last
+    (last, timed_out)
 }
 
 /// **有界轮询内核**（通用形态；2026-10-10 用户指令：picker Done 的回执核验从
@@ -4295,6 +4356,78 @@ mod tests {
     ///
     /// 还原动作（变异①）：把 `poll_mode_readback` 的循环去掉、改成「读一次就返回」
     /// （等价于旧实现）→ 本测试先红（verdict 会是 Mismatch{Plan, Default}）。
+    /// T6 评审 Important 1 回归锁：只有步进组才依赖切前当前档，直达组不得
+    /// 额外多读一帧（会打乱 Codex 差分前读/Kimi 菜单探针的既有槽序）。
+    #[test]
+    fn locked_baseline_only_applies_to_step_groups() {
+        assert!(is_step_group("claude", ModeGroupId::Mode));
+        assert!(is_step_group("opencode", ModeGroupId::Mode));
+        assert!(!is_step_group("codex", ModeGroupId::Mode));
+        assert!(!is_step_group("codex", ModeGroupId::Permission));
+        assert!(!is_step_group("kimi", ModeGroupId::Mode));
+        assert!(!is_step_group("kimi", ModeGroupId::Permission));
+    }
+
+    /// T6 评审 Important 3 回归锁：绝对截止同时约束读屏（预算传给 read 闭包）
+    /// 和拍间等待（参数化 settle）。预算耗尽后不再起新拍，timed_out=true。
+    #[test]
+    fn readback_until_absolute_deadline_stops_reads_and_settles() {
+        let fresh = lines(&["⏸ manual mode on · ? for shortuts ·←for agents"]);
+        let reads = std::cell::Cell::new(0u32);
+        let waited = std::cell::RefCell::new(Vec::<Duration>::new());
+        // 截止已过 → 第一拍就不读；返回 timed_out=true、reads=0。
+        let past = Instant::now() - Duration::from_millis(1);
+        let (out, timed_out) = poll_mode_readback_until(
+            "claude",
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            15,
+            past,
+            |_| {
+                reads.set(reads.get() + 1);
+                Some(fresh.clone())
+            },
+            |d| waited.borrow_mut().push(d),
+        );
+        assert_eq!(reads.get(), 0, "预算耗尽后不得起新拍");
+        assert!(waited.borrow().is_empty(), "预算耗尽后不得继续等待");
+        assert!(timed_out, "墙钟耗尽必须如实标记");
+        assert_eq!(out.verdict, ModeVerify::Unverifiable);
+        assert_eq!(out.reads, 0);
+    }
+
+    /// 读屏闭包收到的预算逐拍递减，且 settle 收到的等待不超过 POLL_STEP_MS。
+    #[test]
+    fn readback_until_passes_shrinking_budget_to_read_and_settle() {
+        let stale = lines(&["⏸ manual mode on · ? for shortuts ·←for agents"]);
+        let budgets = std::cell::RefCell::new(Vec::<Duration>::new());
+        let waits = std::cell::RefCell::new(Vec::<Duration>::new());
+        let deadline = Instant::now() + Duration::from_millis(3);
+        poll_mode_readback_until(
+            "claude",
+            ModeGroupId::Mode,
+            Some(MamMode::Plan),
+            15,
+            deadline,
+            |budget| {
+                budgets.borrow_mut().push(budget);
+                Some(stale.clone())
+            },
+            |wait| {
+                waits.borrow_mut().push(wait);
+                // 测试侧不真睡：人为推进到截止，下一拍必须停。
+            },
+        );
+        let budgets = budgets.borrow();
+        let waits = waits.borrow();
+        assert!(!budgets.is_empty(), "至少读一拍");
+        assert!(budgets.iter().all(|d| *d <= Duration::from_millis(3)));
+        assert!(
+            waits.iter().all(|d| *d <= Duration::from_millis(100)),
+            "等待不得超过 POLL_STEP_MS"
+        );
+    }
+
     #[test]
     fn readback_poll_covers_observation_one_stale_frame() {
         let stale = lines(&[
