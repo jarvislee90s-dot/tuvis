@@ -615,21 +615,21 @@ fn read_verify_send_op(
                 Err(_) => return GatedWriteOutcome::NotWritten,
             };
             let flat: Vec<FlatKeyRecord> = records.iter().map(FlatKeyRecord::from).collect();
-            // 【复审第三轮 I1】句柄与键事件备齐后、**实际 FFI 写之前**检查绝对截止，
-            // 独立于普通零写原因（不晚于 HTTP 回执）。
-            if Instant::now() >= deadline {
-                unsafe { let _ = CloseHandle(conin); }
-                return GatedWriteOutcome::DeadlineExpired;
-            }
-            let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) } {
-                Ok(n) => (n, None),
-                Err(e) => (0, Some(e.code().0 as u32)),
-            };
+            // 【第四轮 I1】句柄与键事件备齐后、**实际 FFI 写之前**检查绝对截止，
+            // 调用与单测同一个 `gated_write_before_deadline`（生产路径不可被旁路）。
+            let outcome = gated_write_before_deadline(Instant::now(), deadline, || {
+                let (written, err): (u32, Option<u32>) = match unsafe { write_chunk(conin, &flat) }
+                {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.code().0 as u32)),
+                };
+                classify_gated_write(written, flat.len(), err)
+            });
             // SAFETY: FFI 调用；conin 为本闭包刚打开的内核句柄
             unsafe {
                 let _ = CloseHandle(conin);
             }
-            classify_gated_write(written, flat.len(), err)
+            outcome
         },
     )?;
     match outcome {
@@ -642,9 +642,9 @@ fn read_verify_send_op(
             "INJECT_PARTIAL_WRITE: 写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）"
                 .into(),
         ),
-        GatedWriteOutcome::DeadlineExpired => Err(
-            "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何键".into(),
-        ),
+        GatedWriteOutcome::DeadlineExpired => {
+            Err("INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入，未发任何键".into())
+        }
     }
 }
 
