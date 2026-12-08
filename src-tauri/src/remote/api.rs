@@ -7064,23 +7064,35 @@ pub(super) async fn session_question_submit_batch_in(
     // 【第十二轮 C2】**每请求**投递账本：随请求创建，共享给执行器与超时分支；
     // 跨会话不污染。超时分支用其 fact 判定是否有未决/已发生写。
     let write_ledger = std::sync::Arc::new(crate::inject::question::BatchWriteLedger::default());
-    // 【第十四轮 C1】请求一开始即视为**可能写入**（在途未决）：即便阻塞线程尚未
-    // 跑到首次 mark_inflight，HTTP 超时分支也必须判 possibly_delivered。
-    write_ledger.mark_inflight();
+    // 【第十四轮 C1 + T7 P1】**worker 在途**与**实际写入未决**必须区分：
+    // - 这里只标记「工作线程尚未结算」（work_inflight），供超时分支判断「排队的
+    //   worker 还在跑」；
+    // - 实际写入事实由执行器在真正写调用前 mark_inflight、写前零写回落
+    //   DefinitelyUnsent、写后 unknown 升 PossiblyWritten。
+    // 若在这里直接 mark_inflight，则「首次屏读暂不可用即停」的确定零写会被
+    // 永久报成 possibly_delivered 并锁住问卷。
+    write_ledger.mark_work_inflight();
     let ledger_for_task = write_ledger.clone();
     let task = tokio::task::spawn_blocking(move || {
         use crate::inject::question::{BatchSubmitResponse, BatchSubmitStatus};
         #[cfg(target_os = "macos")]
         let _target_scope = crate::inject::macos_console::ScopedScreenTarget::begin();
-        let rejected = |status, reason: &str| BatchSubmitResponse {
-            status,
-            completed_count: 0,
-            total_count: req.answers.len(),
-            stopped_at_index: None,
-            reason_code: Some(reason.to_string()),
-            // 【第十轮 I2】拒绝在写动作之前 → 确定未写。
-            delivery_status: Some(crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent),
-            screen: None,
+        let rejected = |status, reason: &str| {
+            // 【T7 P1】所有写前拒绝/停住出口统一结算 worker（零写），HTTP 超时
+            // 分支据此不再把这些可恢复路径报成 possibly_delivered。
+            ledger_for_task.mark_work_settled();
+            BatchSubmitResponse {
+                status,
+                completed_count: 0,
+                total_count: req.answers.len(),
+                stopped_at_index: None,
+                reason_code: Some(reason.to_string()),
+                // 【第十轮 I2】拒绝在写动作之前 → 确定未写。
+                delivery_status: Some(
+                    crate::inject::question::BatchDeliveryStatus::DefinitelyUnsent,
+                ),
+                screen: None,
+            }
         };
         let Some(_guard) = crate::inject::queue::try_acquire_inflight(&sid) else {
             return rejected(BatchSubmitStatus::Stopped, "delivery_busy");
@@ -7131,6 +7143,7 @@ pub(super) async fn session_question_submit_batch_in(
             // 重新提交，故按 stopped 回执并指明原因。
             return rejected(BatchSubmitStatus::Stopped, "terminal_input_required");
         }
+        let settle_ledger = ledger_for_task.clone();
         let response = crate::inject::question::execute_batch_submit(
             &worker,
             tool,
@@ -7142,6 +7155,8 @@ pub(super) async fn session_question_submit_batch_in(
             &events_dir,
             hit.source,
         );
+        // 【T7 P1】worker 已结算：HTTP 超时分支此后只按实际写入事实判定。
+        settle_ledger.mark_work_settled();
         if matches!(
             response.status,
             BatchSubmitStatus::Submitted | BatchSubmitStatus::Stopped
@@ -7172,9 +7187,23 @@ pub(super) async fn session_question_submit_batch_in(
             let completed = progress
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(total);
-            // 【第十二轮 C2】超时期间若有**未决发键/已发生真实写**（账本非 DefinitelyUnsent）
-            // → possibly_delivered（禁止直接重放；前端须实际新鲜屏读核验后才能恢复）。
-            let wrote = write_ledger.has_unresolved_or_written();
+            // 【第十二轮 C2 + T7 P1】超时期间判据 = **实际写入事实**：
+            // - 已有真实写/部分写（Written/PossiblyWritten）→ possibly_delivered；
+            // - worker 仍在途且尚未出现零写回落（fact=InFlight）→ 可能写到一半，
+            //   同样 possibly_delivered；
+            // - worker 仍在途但 fact 已回落 DefinitelyUnsent（写前明确零写停住，
+            //   只是 HTTP 超时抢在结算前）→ 不得报 possibly；
+            // - worker 已结算且零写 → definitely_unsent（可安全重试）。
+            let wrote = match write_ledger.fact() {
+                crate::inject::question::BatchWriteFact::Written
+                | crate::inject::question::BatchWriteFact::PossiblyWritten => true,
+                crate::inject::question::BatchWriteFact::InFlight => true,
+                crate::inject::question::BatchWriteFact::DefinitelyUnsent => {
+                    // 线程仍在途但尚未发生写：保守按「可能」处理（写入可能在任何
+                    // 时刻开始）；只有已结算的零写才敢报 definitely_unsent。
+                    write_ledger.work_inflight()
+                }
+            };
             let (reason, delivery) = if wrote {
                 ("possibly_delivered", "possibly_delivered")
             } else {

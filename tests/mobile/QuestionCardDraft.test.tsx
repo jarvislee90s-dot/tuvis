@@ -848,7 +848,8 @@ describe("QuestionCard：B4 整卷草稿与屏读降级", () => {
     try {
       fireEvent.click(screen.getByTestId("question-confirm-submit"));
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(180_000);
+        // 客户端预算 195s（大于服务端 180s D20 总预算，留出权威回执窗口）。
+        await vi.advanceTimersByTimeAsync(195_000);
       });
       expect((screen.getByTestId("question-confirm-submit") as HTMLButtonElement).disabled).toBe(
         true

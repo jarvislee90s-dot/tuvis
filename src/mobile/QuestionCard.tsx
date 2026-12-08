@@ -79,6 +79,7 @@ import {
   type QuestionView,
 } from "./api";
 import {
+  acquireSubmissionLock,
   clearDeliveryHoldDefinitelyUnsent,
   isDeliveryHeld,
   markDeliveryHoldBeforeSend,
@@ -382,6 +383,9 @@ function BatchQuestionCard({
     setError(null);
     setConfirmed(false);
     const epoch = currentPairingEpoch();
+    // 外层持有释放函数（finally 用）；try 内重新赋值 → 必须 let。
+    // eslint-disable-next-line prefer-const
+    let releaseLock: (() => void) | null = null;
     try {
       const anchor = info.questionnaireAnchor;
       if (info.batchSupported !== true || info.screenProbeAvailable !== true || !anchor?.trim())
@@ -390,8 +394,16 @@ function BatchQuestionCard({
       // - 参数缺失（registered=false）→ 不发 POST；
       // - **持久化失败（durable=false）→ 同样不发 POST**：纯内存锁跨刷新即丢，
       //   无法在重开后继续防止重放，属「存储未知」→ fail-closed。
+      // 【T7 P1】跨标签原子排他：先抢 session+anchor 命名的 Web Lock；抢不到
+      // （另有标签在途/浏览器不支持）→ 不发。锁覆盖「登记 hold → POST → 结算」。
+      releaseLock = await acquireSubmissionLock(sessionId, anchor);
+      if (!releaseLock) {
+        setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
+        return;
+      }
       const hold = markDeliveryHoldBeforeSend(sessionId, anchor);
       if (!hold.registered || !hold.durable) {
+        releaseLock();
         setError(i18n.t("mobile.question.batchHoldRegisterFailed"));
         return;
       }
@@ -418,9 +430,11 @@ function BatchQuestionCard({
       // hold。**不得**用 reason 白名单猜测（如 `clear_pending`——它可能发生在
       // 前一题已写之后；此时清除会让「第一题已写 → 第二题 Clear → 重挂」重放）。
       // `possibly_delivered` 永不被任何 reason 覆盖。
+      // 【T7 P1】结算必须核对**本次 attempt 归属**：只有本标签页登记的 hold
+      // 才可由本次回执删除；B 标签旧快照/他人 attempt 的回执不得清 A 的锁。
       const authoritativeUnsent = response.deliveryStatus === "definitely_unsent";
       if (authoritativeUnsent || response.status === "submitted") {
-        clearDeliveryHoldDefinitelyUnsent(sessionId, anchor);
+        clearDeliveryHoldDefinitelyUnsent(sessionId, anchor, hold.attemptId);
       }
       setResult(response);
       if (response.status === "submitted") {
@@ -429,9 +443,11 @@ function BatchQuestionCard({
         setTexts({});
       } else if (response.status === "unavailable") setUnavailable(true);
     } catch (e) {
+      // 网络中断/客户端超时等服务端未结算情形：**保守保留 hold**（不假称已结算）。
       if (isPairingEpochCurrent(epoch))
         setError(e instanceof ApiError ? questionAnswerErrorCopy(e) : String(e));
     } finally {
+      if (releaseLock) releaseLock();
       busyRef.current = false;
       setBusy(false);
     }

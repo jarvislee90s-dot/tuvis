@@ -150,6 +150,10 @@ pub(crate) enum BatchWriteFact {
 #[derive(Debug, Default)]
 pub(crate) struct BatchWriteLedger {
     fact: std::sync::atomic::AtomicU8,
+    /// 【T7 P1】worker 是否仍在途（已入队/尚未结算）。与 `fact`（实际写入事实）
+    /// 分离：HTTP 超时分支用「work_inflight 且 fact 仍为零写」区分「排队中未写」
+    /// 与「可能已写」；worker 明确零写终止时必须清掉它。
+    work_inflight: std::sync::atomic::AtomicBool,
 }
 
 impl BatchWriteLedger {
@@ -220,6 +224,21 @@ impl BatchWriteLedger {
     /// 当前事实（供响应与超时分支）。
     pub(crate) fn fact(&self) -> BatchWriteFact {
         self.load_level()
+    }
+    /// 标记 worker 在途（HTTP 入口调用；不触碰实际写入事实）。
+    pub(crate) fn mark_work_inflight(&self) {
+        self.work_inflight
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// worker 已结算（任何终止路径都必须调用，含零写/拒绝）。
+    pub(crate) fn mark_work_settled(&self) {
+        self.work_inflight
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// worker 是否仍在途。
+    pub(crate) fn work_inflight(&self) -> bool {
+        self.work_inflight
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// 是否有**未决或已发生**写（超时分支据此判 possibly_delivered）。
     pub(crate) fn has_unresolved_or_written(&self) -> bool {
@@ -8815,24 +8834,7 @@ pub(crate) fn execute_batch_submit(
             #[cfg(not(target_os = "macos"))]
             let screen: &[String] = cached_screen;
             let idx = current_index.get();
-            let accepts = |candidate: &[String]| {
-                let question_ok =
-                    batch_question_snapshot(tool, candidate, questions, idx).is_some();
-                // 标题、确认编号、逐题答案必须来自**同一活动 Review 切片**。
-                let review_screen = review_active_tail(tool, candidate);
-                let review_ok = idx + 1 == questions.len()
-                    && batch_review_key(tool, candidate).as_deref() == Some(key)
-                    && batch_review_matches_questions(tool, review_screen, questions)
-                    && batch_review_matches_answers(
-                        tool,
-                        review_screen,
-                        questions,
-                        &request.answers,
-                    )
-                    && (tool != "opencode" || opencode_question_page_slice(candidate).is_some());
-                question_ok || review_ok
-            };
-            if !accepts(screen) {
+            if !batch_final_screen_accepts(tool, screen, questions, &request.answers, idx, key) {
                 return Err("question_mismatch".into());
             }
             // round 12 P1：**DB 复核与所有可能阻塞的操作（含 macOS 重新读屏）完成后、
@@ -8934,6 +8936,9 @@ pub(crate) fn execute_batch_submit(
                             .and_then(|binding| binding.1.as_deref())
                             .unwrap_or(cached_screen);
                         let target = mac_binding.as_ref().and_then(|binding| binding.2.as_ref());
+                        // 【T7 P1】verify 下传到底层：GUI 锁 + 聚焦 + 原目标复核之后
+                        // 用**锁内新屏**验证（不再用锁前缓存屏），随后 pre_write → final。
+                        let _ = final_screen;
                         dispatch_verified_send(
                             &gate,
                             key,
@@ -8943,13 +8948,13 @@ pub(crate) fn execute_batch_submit(
                             &request.answers,
                             Some(screen),
                             |_bound, verify| {
-                                verify(final_screen)?;
                                 state.injector.locate_and_send_key_bound_deadline_checked(
                                     pid,
                                     key,
                                     &spec,
                                     Some(deadline),
                                     target,
+                                    Some(verify),
                                     &pre_write,
                                 )
                             },
@@ -9041,6 +9046,33 @@ pub(crate) fn execute_batch_submit(
         Some(&gate),
         &ledger,
     )
+}
+
+/// **生产最终屏守卫**（`execute_batch_submit` 的发键前判据，抽为可测单点）。
+///
+/// - 题页分支：当前题号的题目快照成立；
+/// - Review 分支：处于最后一题、阶段机给的动作键与屏上 Review 提交键一致、
+///   逐题答案摘要匹配；
+/// - **OpenCode 不再额外硬要求 `Questions` 页锚**：无锚 Confirm 是真实合法最终屏
+///   （`batch_review_key` → `opencode_active_confirm_ok` 与
+///   `batch_review_matches_answers` → `opencode_active_confirm_slice` 已用同一
+///   活动块模型证明标题/逐题答案/提交键同块）。历史 Confirm 或退回题页仍被
+///   活动块判据拒绝。
+pub(crate) fn batch_final_screen_accepts(
+    tool: &str,
+    candidate: &[String],
+    questions: &[Question],
+    answers: &[BatchAnswer],
+    idx: usize,
+    key: &str,
+) -> bool {
+    let question_ok = batch_question_snapshot(tool, candidate, questions, idx).is_some();
+    let review_screen = review_active_tail(tool, candidate);
+    let review_ok = idx + 1 == questions.len()
+        && batch_review_key(tool, candidate).as_deref() == Some(key)
+        && batch_review_matches_questions(tool, review_screen, questions)
+        && batch_review_matches_answers(tool, review_screen, questions, answers);
+    question_ok || review_ok
 }
 
 /// 脚本屏测试入口，保留原有阶段机回归夹具。
@@ -9212,6 +9244,15 @@ fn execute_batch_submit_inner<T: MenuTerminal>(
             result.status = BatchSubmitStatus::Stopped;
             result.stopped_at_index = $index;
             result.reason_code = Some(reason);
+            // 【T7 P1】所有出口统一回传**权威投递事实**（只读 ledger，不按 reason 反推）：
+            // 走位/导航拒绝多发生在写前 → DefinitelyUnsent（可安全重试）；
+            // 已写过后的拒绝 → 单调保持 Possibly/Written。
+            result.delivery_status = Some(match ledger.fact() {
+                BatchWriteFact::DefinitelyUnsent => BatchDeliveryStatus::DefinitelyUnsent,
+                BatchWriteFact::InFlight
+                | BatchWriteFact::Written
+                | BatchWriteFact::PossiblyWritten => BatchDeliveryStatus::PossiblyDelivered,
+            });
             return result;
         }};
     }
@@ -12107,6 +12148,67 @@ mod tests {
             res.screen,
             Some(serde_json::json!({ "review": true })),
             "普通单选页不得被误判成 Review 快照"
+        );
+    }
+
+    /// **T7 P1**：生产最终屏守卫对 OpenCode **无 `Questions` 页锚**的合法 Confirm
+    /// 必须放行（此前外层硬要求页锚，会让已通过阶段机/Gate 的最终 Enter 被
+    /// question_mismatch 拒绝，且此时选项/Tab 可能已写过）；历史 Confirm 或
+    /// 退回题页仍必须拒绝。
+    #[test]
+    fn final_screen_accepts_opencode_unanchored_confirm_but_rejects_history() {
+        let questions = parse_questions(r#"{"questions":[{"question":"Which one?","multiSelect":false,"options":[{"label":"alpha"},{"label":"bravo"}]}]}"#).unwrap();
+        let answers: Vec<BatchAnswer> = serde_json::from_value(serde_json::json!([
+            {"questionIndex":0,"selectedIndex":0,"selectedIndices":[],"freeText":null}
+        ]))
+        .unwrap();
+        // 真实无页锚 Confirm：标题 + 逐题答案 + 提交键同块。
+        let confirm = lines(&[
+            "  Confirm",
+            "  Review",
+            "  Which one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        assert!(
+            batch_final_screen_accepts("opencode", &confirm, &questions, &answers, 0, "enter"),
+            "无页锚合法 Confirm 必须放行"
+        );
+        // 历史 Confirm：其后又滚入题页内容（活动块判据拒绝）。
+        let history_then_page = lines(&[
+            "  Confirm",
+            "  Which one?: alpha",
+            "  ⇆ tab  enter submit  esc dismiss",
+            "  Which one?",
+            "  1. alpha",
+            "  2. bravo",
+        ]);
+        assert!(
+            !batch_final_screen_accepts(
+                "opencode",
+                &history_then_page,
+                &questions,
+                &answers,
+                0,
+                "enter"
+            ),
+            "历史 Confirm 不得作为最终屏放行"
+        );
+        // 题干/答案不匹配：不得放行。
+        let wrong_answer = lines(&[
+            "  Confirm",
+            "  Which one?: bravo",
+            "  ⇆ tab  enter submit  esc dismiss",
+        ]);
+        assert!(
+            !batch_final_screen_accepts(
+                "opencode",
+                &wrong_answer,
+                &questions,
+                &answers,
+                0,
+                "enter"
+            ),
+            "逐题答案不符不得放行"
         );
     }
 

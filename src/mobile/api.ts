@@ -2073,7 +2073,10 @@ export async function sessionQuestionSubmitBatch(input: {
   answers: QuestionBatchAnswer[];
 }): Promise<QuestionBatchResult> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 180_000);
+  // 【T7 P1】客户端预算必须**大于**服务端 180s D20 总预算并留响应余量：否则
+  // 网络延迟会让客户端先 abort，拿不到服务端权威的零写/possibly 回执，可恢复
+  // 请求被持久 hold 永久锁住。不缩短服务端预算。
+  const timer = setTimeout(() => controller.abort(), 195_000);
   try {
     let response: Response;
     try {

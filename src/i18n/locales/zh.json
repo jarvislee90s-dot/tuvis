@@ -2187,6 +2187,7 @@
     "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
     "injectPossiblyDelivered": "目标终端可能已写入部分按键但结果未确认——请先到终端核对，不要直接重发",
     "injectDeadlineExpired": "实际写入前截止已到，零写入未发任何键——请重试",
+    "questionOrderMarkerParseFail": "同一秒内问答清除事件的顺序标记无法解析，已按保守策略阻止发键；请稍后重试或到终端确认",
     "migrateQuestionClearWatermarkFail": "升级问答清除水位表失败，请重启应用后重试",
     "migrateQuestionGenerationFail": "升级问答代际列失败，请重启应用后重试",
     "qIndexOutOfRange": "选项序号越界",

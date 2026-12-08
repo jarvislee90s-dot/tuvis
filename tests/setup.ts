@@ -4,7 +4,7 @@ import "@testing-library/jest-dom";
 // 库名，localStorage 只作提示缓存），故这里补齐该浏览器 API。需要验「持久层不可用
 // → 零 POST」的用例仍可自行 `vi.stubGlobal("indexedDB", undefined)` 覆盖。
 import "fake-indexeddb/auto";
-import { vi } from "vitest";
+import { beforeEach, vi } from "vitest";
 import { resetPersistentSendSlotForTests } from "@/mobile/workspace-state";
 import { server } from "./msw/server";
 import { convertFileSrcMock, tauriInvokeMock } from "./msw/tauriMocks";
@@ -29,6 +29,64 @@ vi.mock("@tauri-apps/api/event", () => ({
   once: vi.fn(async () => () => {}),
   emit: vi.fn(async () => {}),
 }));
+
+// jsdom 不实现 Web Locks API（`navigator.locks`）。问答提交的跨标签防重放
+// 排他依赖它（生产缺失即 fail-closed 零 POST）；测试环境补一个**真正排他**的
+// 最小实现（同 origin 内按 name 串行），需要验「无 Web Locks → 零 POST」的
+// 用例可自行 `vi.stubGlobal("navigator", { ...navigator, locks: undefined })`。
+if (!(globalThis.navigator as Navigator | undefined)?.locks) {
+  const queues = new Map<string, Promise<unknown>>();
+  const held = new Set<string>();
+  const locks = {
+    request(
+      name: string,
+      optionsOrCallback: unknown,
+      maybeCallback?: unknown
+    ): Promise<unknown> {
+      const callback = (typeof optionsOrCallback === "function"
+        ? optionsOrCallback
+        : maybeCallback) as (lock: unknown) => Promise<unknown> | unknown;
+      const options = (typeof optionsOrCallback === "function"
+        ? {}
+        : (optionsOrCallback as { ifAvailable?: boolean })) ?? {};
+      if (held.has(name)) {
+        // 与浏览器 `ifAvailable` 语义一致：持锁者存在 → 回调收到 null。
+        return options.ifAvailable
+          ? Promise.resolve(callback(null))
+          : (queues.get(name) ?? Promise.resolve()).then(() => locks.request(name, callback));
+      }
+      held.add(name);
+      const run = Promise.resolve()
+        .then(() => callback({ name }))
+        .finally(() => held.delete(name));
+      queues.set(
+        name,
+        run.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return run;
+    },
+  };
+  // 用例隔离：上一个用例若以「POST 永不返回」结束，其锁在真实浏览器语义下
+  // 仍被持有；测试环境每个用例重建浏览器，故每例开始前清空。
+  (globalThis as unknown as { __resetWebLocksForTests?: () => void }).__resetWebLocksForTests =
+    () => {
+      held.clear();
+      queues.clear();
+    };
+  Object.defineProperty(globalThis.navigator, "locks", {
+    value: locks,
+    configurable: true,
+  });
+}
+
+beforeEach(() => {
+  const reset = (globalThis as unknown as { __resetWebLocksForTests?: () => void })
+    .__resetWebLocksForTests;
+  if (reset) reset();
+});
 
 // Radix Tooltip/Popper 在 jsdom 里没有 ResizeObserver；补最小替身（仅测试）。
 if (!("ResizeObserver" in globalThis)) {

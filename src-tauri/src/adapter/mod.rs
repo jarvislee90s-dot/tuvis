@@ -2910,15 +2910,13 @@ fn observe_clears(
     clears: &[QuestionClearInput],
     groups: &[crate::monitor::hooks::ClearSpoolGroup],
 ) {
-    // **T9 P1-2 修复**：**先**登记不可变待确认事件（只取进程内注册表 mutex），
-    // **再**取会话写锁置阻断。发键方在持有会话读锁期间调用末端 pre_write 只读
-    // `has_pending_clear_for`（读注册表 + spool 目录）——若顺序反过来，扫描线程
-    // 会卡在写锁上等待发键方释放读锁，而事件尚未登记，pre_write 两者都看不到，
-    // 旧问卷按键被放行。登记先行使该窗口闭合，且不引入 DB/会话锁反序
-    // （注册表 mutex 与 DB 锁、会话锁均无嵌套关系）。
+    // **T9 P1-2 修复（两阶段）**：
+    // 阶段 1：遍历**同一份不可变快照**，只做无 DB、无会话锁的只读注册——
+    // 把原生 Clear 与 spool Clear 的待确认事实**全部**发布到进程内注册表。
+    // 发键方持会话读锁时末端 pre_write 只读该注册表，因此任何已观察到的
+    // Clear（含同快照中位于 A 之后、尚未轮到取写锁的 B）都立即可见。
     for clear in clears {
         crate::monitor::hooks::register_pending_clear_event(&clear.event);
-        crate::monitor::hooks::mark_pending_clear_block(clear.sid());
     }
     for group in groups {
         for event in &group.events {
@@ -2928,6 +2926,13 @@ fn observe_clears(
         if group.events.is_empty() {
             crate::monitor::hooks::register_pending_clear_event(&group.latest);
         }
+    }
+    // 阶段 2：全部事实已发布后才取会话写锁置阻断（锁序同前：会话锁不等待
+    // DB 锁；DB 锁不在此阶段内等待会话锁）。
+    for clear in clears {
+        crate::monitor::hooks::mark_pending_clear_block(clear.sid());
+    }
+    for group in groups {
         crate::monitor::hooks::mark_pending_clear_block(&group.session_id);
     }
 }
@@ -3550,7 +3555,67 @@ mod tests {
         );
         crate::monitor::hooks::set_block_lock_hook(std::thread::current().id(), sid, None);
         seen.join().unwrap();
-        crate::monitor::hooks::reset_pending_clear_blocks_for_test();
+        // **不调用全局 reset**：那会并行清掉其它用例正在使用的注册表（t9_gate
+        // 用例因此间歇失败）。本用例使用全局唯一的 sid，残留闸门/事件不影响
+        // 其它会话；专项清理由该 sid 自身语义承担。
+    }
+
+    /// **T9 P1-2b 回归**：同快照含 A、B 两条原生 Clear，A 的会话读锁被发键方
+    /// 持有（扫描线程取得 A 的写锁会阻塞）时，B 的待确认事实必须在**任何**写锁
+    /// 等待之前就以只读方式发布——否则 B 的 spool 写失败 + 主事件已落时，B 的
+    /// 末端 pre_write 可能放行旧按键。
+    #[test]
+    fn later_session_clear_is_published_before_any_gate_write_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid_a = "t9-p1-2b-lock-a";
+        let sid_b = "t9-p1-2b-lock-b";
+        let mk = |sid: &str| crate::monitor::hooks::HookEvent {
+            event: "Stop".into(),
+            ts: chrono::Utc::now().timestamp(),
+            last_event_at: String::new(),
+            session_id: sid.to_string(),
+            tool_name: String::new(),
+            tool_input: None,
+            message: None,
+        };
+        // 发键方：持有 A 的会话读锁（扫描线程取 A 写锁会被阻塞）。
+        let lock_a = crate::monitor::hooks::gate_lock_for_test(sid_a);
+        let read_guard = lock_a.read().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let dir = temp.path().to_path_buf();
+        let scan = std::thread::spawn(move || {
+            super::apply_scan_question_events(
+                &dir,
+                &[],
+                &[
+                    QuestionClearInput { event: mk(sid_a) },
+                    QuestionClearInput { event: mk(sid_b) },
+                ],
+            );
+            let _ = done_tx.send(());
+        });
+        // 等扫描线程开始等待：轮询 B 的发布是否已可见（B 的发布必须发生在
+        // 试图取 A 写锁之前）。
+        let mut visible_before_a_released = false;
+        for _ in 0..500 {
+            if crate::monitor::hooks::has_pending_clear_events(sid_b) {
+                visible_before_a_released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if done_rx.try_recv().is_ok() {
+                break;
+            }
+        }
+        let _ = tx.send(visible_before_a_released);
+        drop(read_guard);
+        scan.join().unwrap();
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap_or(false),
+            "A 写锁被持期间，B 的不可变待确认 Clear 必须已发布（否则末端 pre_write 看不到证据）"
+        );
     }
 
     /// 本轮消费 Clear 必须报告会话 id：扫描循环据此丢弃**同轮缓存**的旧 Mark。

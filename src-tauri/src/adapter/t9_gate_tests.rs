@@ -1167,7 +1167,7 @@ fn opencode_native_turn_end_signals_clear_pending() {
             ("assistant".into(), finished_msg),
         ]),
         None,
-        "2.x finish=stop 必须清除旧待答"
+        "2.x finish=stop must clear the previous pending question"
     );
     // outcome=completed 同效
     let outcome_msg = serde_json::json!({"outcome": "completed"}).to_string();
@@ -1191,7 +1191,7 @@ fn opencode_native_turn_end_signals_clear_pending() {
             ("part".into(), step_finish),
         ]),
         None,
-        "1.x step-finish(stop) 必须清除旧待答"
+        "1.x step-finish(stop) must clear the previous pending question"
     );
     // step-finish(tool-calls) 不清除（后续还有动作）
     let step_tool = serde_json::json!({"type": "step-finish", "reason": "tool-calls"}).to_string();
@@ -1407,7 +1407,7 @@ fn full_index_rejects_sid_mismatch_and_non_clear_family() {
     assert_eq!(
         crate::monitor::hooks::full_spool_evidence_index(temp.path()),
         Err(()),
-        "正文 SID 错配必须未知"
+        "body SID mismatch must be unknown"
     );
     std::fs::remove_file(&bad_sid).unwrap();
     // 非 Clear 族事件
@@ -1427,7 +1427,7 @@ fn full_index_rejects_sid_mismatch_and_non_clear_family() {
     assert_eq!(
         crate::monitor::hooks::full_spool_evidence_index(temp.path()),
         Err(()),
-        "非 Clear 族事件必须未知"
+        "non-clear-family event must be unknown"
     );
 }
 

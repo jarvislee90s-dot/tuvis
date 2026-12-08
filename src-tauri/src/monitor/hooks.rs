@@ -1556,7 +1556,7 @@ pub fn unorderable_ts_result(
         Ok(content) => content.trim().parse::<i64>().map(Some).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("同秒冲突标记解析失败 {sid}: {e}"),
+                format!("QUESTION_ORDER_MARKER_PARSE_FAIL: 同秒冲突标记解析失败 {sid}: {e}"),
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

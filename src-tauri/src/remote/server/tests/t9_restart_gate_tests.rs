@@ -831,7 +831,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     });
     let mut state = question_state_full(
         adv,
-        Box::new(|_, _, _| Err("未注入".to_string())),
+        Box::new(|_, _, _| Err("not injected".to_string())),
         script.probe(),
     );
     Arc::get_mut(&mut state).unwrap().store = crate::remote::pairing::DeviceStore::Global;
@@ -887,7 +887,7 @@ fn claude_global_store_real_send_vs_cleanup_failure_lock_points_bounded() {
     // 显式等待：发送已到达 DB 复核锁点（非超时推断）。
     reached_rx
         .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("发送必须到达 DB 复核锁点");
+        .expect("send must reach the DB recheck lock point");
     // 等待 DB 期间外部 hook 写入目标 spool。
     let parsed = crate::monitor::hook_listener::parse_hook_stdin(&format!(
         r#"{{"session_id":"{SID}","hook_event_name":"Stop"}}"#

@@ -1040,8 +1040,12 @@ pub trait Injector: Send + Sync {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
+        // 默认（测试假体）：无锁内屏读能力——显式丢弃 verify 并只做 pre_write
+        // （绝不静默丢检查：pre_write 一定执行）。
+        let _ = verify;
         pre_write()?;
         self.locate_and_send_key_bound_deadline(pid, key, spec, deadline, target)
     }
@@ -1057,6 +1061,7 @@ pub trait Injector: Send + Sync {
         _spec: &crate::inject::families::FamilySpec,
         _deadline: Option<std::time::Instant>,
         _target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        _verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
         _pre_write: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<(), String> {
         Err("INJECT_TARGET_DRIFT: 绑定发键实现缺失".into())
@@ -1285,7 +1290,7 @@ impl Injector for RealInjector {
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
     ) -> Result<(), String> {
-        self.bound_send_with_pre_write(pid, key, spec, deadline, target, None)
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, None, None)
     }
 
     fn locate_and_send_key_bound_deadline_checked(
@@ -1295,9 +1300,10 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        self.bound_send_with_pre_write(pid, key, spec, deadline, target, Some(pre_write))
+        self.bound_send_with_pre_write(pid, key, spec, deadline, target, verify, Some(pre_write))
     }
 
     /// 【第十五轮 C3】绑定发键真实实现：macOS GUI 先锁 + 焦点就绪 + 原目标复核，
@@ -1310,12 +1316,21 @@ impl Injector for RealInjector {
         spec: &crate::inject::families::FamilySpec,
         deadline: Option<std::time::Instant>,
         target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+        verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
         pre_write: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<(), String> {
-        macos_bound_send_key_inner(pid, key, spec, deadline, target, &|| match pre_write {
-            Some(pw) => pw(),
-            None => Ok(()),
-        })
+        macos_bound_send_key_inner(
+            pid,
+            key,
+            spec,
+            deadline,
+            target,
+            verify,
+            &|| match pre_write {
+                Some(pw) => pw(),
+                None => Ok(()),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3238,12 +3253,34 @@ esac
 
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
+/// 【T7 P1】**锁内新屏复核**：在已持有 GUI 锁、且调用方已复核目标未漂移之后，
+/// 用生产屏读重读**同一目标**当前屏并执行不可变 BoundAction 的 verify。
+///
+/// 只读、不取 DB、不取会话锁（发键方已持会话读锁）。`verify=None`（非批量调用方）
+/// 跳过；`verify=Some` 时屏读失败或 verify 拒绝 → 零写错误（绝不发旧屏键）。
+#[cfg(target_os = "macos")]
+fn verify_locked_screen(
+    pid: u32,
+    verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
+) -> Result<(), String> {
+    let Some(verify) = verify else {
+        return Ok(());
+    };
+    let Some(lines) = crate::inject::macos_console::read_screen_lines_for_pid(pid) else {
+        return Err("INJECT_SCREEN_ABORT: 锁内屏读不可用——未发任何键".into());
+    };
+    verify(&lines)
+        .map_err(|reason| format!("INJECT_SCREEN_ABORT: 锁内最终屏漂移（{reason}）——未发任何键"))
+}
+
+#[cfg(target_os = "macos")]
 fn macos_bound_send_key_inner(
     pid: u32,
     key: &str,
     _spec: &crate::inject::families::FamilySpec,
     deadline: Option<std::time::Instant>,
     target: Option<&crate::inject::macos_console::ScreenReadTarget>,
+    verify: Option<&dyn Fn(&[String]) -> Result<(), String>>,
     pre_write: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     use crate::inject::macos_console::{MacTerminalHost, ScreenReadTarget};
@@ -3264,6 +3301,10 @@ fn macos_bound_send_key_inner(
             if ScreenReadTarget::current(pid).as_ref() != Some(target) {
                 return Err("INJECT_TARGET_DRIFT: 终端 pane 状态已变化，本次按键未发送".into());
             }
+            // 【T7 P1】GUI/宿主锁内**新屏**复核（同目标）：锁外缓存屏不得作为
+            // 最终验证依据——等待期间用户可能已切题/改选项。读失败或 verify 漂移
+            // 一律零写。
+            verify_locked_screen(pid, verify)?;
             // round 13：底层写前检查（目标核验完成之后、首次写入之前）。
             pre_write()?;
             let mut command = std::process::Command::new("tmux");
@@ -3334,7 +3375,10 @@ fn macos_bound_send_key_inner(
                     }
                     MacTerminalHost::Tmux { .. } => unreachable!(),
                 };
-                // round 13：GUI 锁 + 聚焦就绪 + 目标核验均已完成，首次写前检查。
+                // 【T7 P1】GUI 锁 + 聚焦就绪 + 原目标复核之后，用**锁内新屏**验证
+                // 不可变 BoundAction；屏不可用/漂移 → 零写（不得凭锁前缓存屏发键）。
+                verify_locked_screen(pid, verify)?;
+                // round 13：首次写前检查。
                 pre_write()?;
                 crate::window::applescript::execute_key_applescript_with_deadline(
                     &key_script,
@@ -3358,6 +3402,8 @@ fn macos_bound_send_key_inner(
                 if ScreenReadTarget::current(pid).as_ref() != Some(target) {
                     return Err("INJECT_TARGET_DRIFT: 终端前台进程组已变化，本次按键未发送".into());
                 }
+                // 【T7 P1】锁内新屏验证（同目标），之后才 pre_write → final 发键。
+                verify_locked_screen(pid, verify)?;
                 pre_write()?;
                 // final 脚本只做「焦点/会话仍是目标」的守卫 + 发键，不再 select/activate。
                 let script = match host {

@@ -365,6 +365,8 @@ describe("C08 终端 Sheet 核对所有权", () => {
     await waitFor(() =>
       expect(sessionOptionNeedsRecheck(SID, TERMINAL_MODE_OPERATION_CHANNEL)).toBe(false)
     );
+    // 核对只读、绝不重放提交：本用例全程仅一次 POST。
+    expect(posts).toBe(1);
   });
 
   it("P1 反例（Sheet）：提交状态未知 + 无基线，读到旧档不解锁，读到目标档才解锁", async () => {

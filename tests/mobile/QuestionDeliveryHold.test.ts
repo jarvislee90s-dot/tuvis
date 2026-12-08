@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDeliveryHoldMemoryForTests,
+  acquireSubmissionLock,
   clearDeliveryHoldSettled,
+  deliveryHoldOwner,
   isDeliveryHeld,
   markDeliveryHoldBeforeSend,
 } from "../../src/mobile/questionDeliveryHold";
@@ -92,5 +94,47 @@ describe("questionDeliveryHold（第十四轮 C2）", () => {
   it("不提供客户端 fresh/settled 自证解锁（模块无该 API）", async () => {
     const mod = await import("../../src/mobile/questionDeliveryHold");
     expect((mod as Record<string, unknown>).releaseDeliveryHoldWithSettledScreen).toBeUndefined();
+  });
+
+  it("T7：只有 hold 的归属 attempt 才能结算（别的标签页 busy 回执不得清锁）", () => {
+    const a = markDeliveryHoldBeforeSend(SID, ANCHOR);
+    expect(deliveryHoldOwner(SID, ANCHOR)).toBe(a.attemptId);
+    // B 标签旧快照拿到的 floor/别人的 attemptId → 不得删除 A 的 hold。
+    clearDeliveryHoldSettled(SID, ANCHOR, "other-attempt-id");
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(true);
+    // 只有 A 自己的 attemptId 才能结算清除。
+    clearDeliveryHoldSettled(SID, ANCHOR, a.attemptId);
+    expect(isDeliveryHeld(SID, ANCHOR)).toBe(false);
+  });
+
+  it("T7：Web Locks 不可用 → acquireSubmissionLock 返回 null（调用方不得发 POST）", async () => {
+    const saved = (globalThis.navigator as Navigator | undefined)?.locks;
+    try {
+      Object.defineProperty(globalThis.navigator, "locks", {
+        value: undefined,
+        configurable: true,
+      });
+      await expect(acquireSubmissionLock(SID, ANCHOR)).resolves.toBeNull();
+    } finally {
+      Object.defineProperty(globalThis.navigator, "locks", {
+        value: saved,
+        configurable: true,
+      });
+    }
+  });
+
+  it("T7：两个并发提交只有一个拿到排他锁（另一个 fail-closed 零 POST）", async () => {
+    const first = await acquireSubmissionLock(SID, ANCHOR);
+    expect(first).not.toBeNull();
+    // ifAvailable：持锁者存在 → 第二个立即拿到 null（不排队、不等待）。
+    const second = await acquireSubmissionLock(SID, ANCHOR);
+    expect(second).toBeNull();
+    (first as () => void)();
+    // 释放是异步结算（浏览器锁亦然）：等宏任务让 lock 回调的 finally 完成。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 释放后可再次获取。
+    const third = await acquireSubmissionLock(SID, ANCHOR);
+    expect(third).not.toBeNull();
+    (third as () => void)();
   });
 });

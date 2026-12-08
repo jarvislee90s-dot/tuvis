@@ -73,6 +73,11 @@ const DRAIN_POLL_GAP: Duration = Duration::from_millis(15);
 /// 提交未完成，盲目重试会重复正文——对齐 macOS tmux「文本已入 pane」先例。
 const PARTIAL_WARN: &str = "；正文可能已写入输入行，重试将重复——建议先人工确认终端";
 
+/// 注入超时前缀码句（与写入事实前缀运行时拼接；单码字面量，门禁可识别）。
+const INJECT_TIMEOUT_ZERO: &str = "INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试";
+/// 已写后的超时（提示先核对终端，不补发）。
+const INJECT_TIMEOUT_AFTER_WRITE: &str = "INJECT_TIMEOUT: 注入超时（已写入部分事件），请先核对终端";
+
 /// T7 批量读验发路径的两条「写前截止」报文：完整码句放常量（错误码门禁识别为
 /// 已迁移码字面量），与 `ERR_ZERO_WRITE` 前缀在运行时拼接，避免双码前缀字面量。
 const DEADLINE_BEFORE_WRITE_ZERO: &str = "INJECT_DEADLINE_EXPIRED: 实际写入前截止已到——零写入";
@@ -609,11 +614,9 @@ fn paced_write_checked(
     while sent < records.len() {
         if Instant::now() >= deadline {
             return Err(if sent == 0 {
-                format!("{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试")
+                format!("{ERR_ZERO_WRITE}{INJECT_TIMEOUT_ZERO}")
             } else {
-                format!(
-                    "{ERR_POSSIBLY_DELIVERED}INJECT_TIMEOUT: 注入超时（已写入 {sent} 事件），请先核对终端"
-                )
+                format!("{ERR_POSSIBLY_DELIVERED}{INJECT_TIMEOUT_AFTER_WRITE}")
             });
         }
         // 尚未写入任何事件（含 Ok(0)/122 后的重试）→ 必须重新校验。
@@ -624,9 +627,7 @@ fn paced_write_checked(
             // round 15：pre_write 含文件 I/O，返回后必须按**同一个有效截止**
             // （min(外层, 本地预算)）再检查一次，绝不在越过预算后仍发起 FFI 写。
             if Instant::now() >= deadline {
-                return Err(format!(
-                    "{ERR_ZERO_WRITE}INJECT_TIMEOUT: 注入超时（总预算耗尽），请重试"
-                ));
+                return Err(format!("{ERR_ZERO_WRITE}{INJECT_TIMEOUT_ZERO}"));
             }
         }
         let end = (sent + chunk_events).min(records.len());

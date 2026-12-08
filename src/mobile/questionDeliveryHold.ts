@@ -18,6 +18,12 @@ interface HoldRecord {
   fact: "possibly_delivered";
   at: number;
   anchor: string;
+  /**
+   * 【T7 P1】本次提交的**唯一归属 ID**。hold 的写入与删除都必须带同一
+   * attemptId：只有真正持有该 attempt 的标签页能结算它；别的标签页（旧快照
+   * 或 busy 回执）attemptId 不匹配 → 不得删除。
+   */
+  attemptId: string;
 }
 
 function key(sessionId: string, anchor: string): string {
@@ -36,18 +42,96 @@ const memoryLocks = new Map<string, HoldRecord>();
  */
 export function markDeliveryHoldBeforeSend(
   sessionId: string,
-  anchor: string
-): { durable: boolean; registered: boolean } {
-  if (!sessionId || !anchor) return { durable: false, registered: false };
+  anchor: string,
+  attemptId: string = newAttemptId()
+): { durable: boolean; registered: boolean; attemptId: string } {
+  if (!sessionId || !anchor) {
+    return { durable: false, registered: false, attemptId };
+  }
   const k = key(sessionId, anchor);
-  const record: HoldRecord = { fact: "possibly_delivered", at: Date.now(), anchor };
+  const record: HoldRecord = {
+    fact: "possibly_delivered",
+    at: Date.now(),
+    anchor,
+    attemptId,
+  };
   memoryLocks.set(k, record);
   try {
     window.localStorage.setItem(k, JSON.stringify(record));
-    return { durable: true, registered: true };
+    return { durable: true, registered: true, attemptId };
   } catch {
     // 持久失败：内存已登记（同页仍拦），但不 durable → 由调用方按保守策略处理。
-    return { durable: false, registered: true };
+    return { durable: false, registered: true, attemptId };
+  }
+}
+
+/** 生成一次提交的唯一归属 ID（crypto.randomUUID 缺失时退化为时间+随机）。 */
+export function newAttemptId(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 【T7 P1】**跨标签原子排他**：以 `session+anchor` 命名的 Web Locks 互斥。
+ *
+ * - 拿到锁才允许发 POST（两个标签页并发提交同一问卷 → 只有一个进入）；
+ * - 浏览器不支持 Web Locks 或请求失败 → `null`，调用方必须**不发**（fail-closed）；
+ * - 锁只能包住「提交 + 结算」全程，不能在等待回执期间释放（否则 B 可趁 A
+ *   在途时进入）。
+ *
+ * 返回值：获得锁时返回释放函数；未获得返回 null。
+ */
+export async function acquireSubmissionLock(
+  sessionId: string,
+  anchor: string
+): Promise<(() => void) | null> {
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+  if (!locks || typeof locks.request !== "function") return null;
+  let release: (() => void) | null = null;
+  // `ifAvailable`：持锁者存在时**立即**返回 null（不排队、不等待），调用方
+  // fail-closed 零 POST。全部为微任务，不依赖定时器（fake timers 下亦确定）。
+  const granted = await new Promise<boolean>((resolve) => {
+    void locks
+      .request(
+        `tuvis.question.submit:${sessionId}:${anchor}`,
+        { ifAvailable: true },
+        async (lock) => {
+          if (!lock) {
+            resolve(false);
+            return;
+          }
+          resolve(true);
+          // 一直持有直到调用方显式 release（覆盖「登记 hold → POST → 结算」）。
+          await new Promise<void>((done) => {
+            release = () => done();
+          });
+        }
+      )
+      .catch(() => resolve(false));
+  });
+  if (!granted || !release) {
+    if (release) (release as () => void)();
+    return null;
+  }
+  return () => (release as () => void)();
+}
+
+/** 读取当前 hold 的归属 attemptId（无 hold → null；读失败 → null 并由调用方保守）。 */
+export function deliveryHoldOwner(sessionId: string, anchor: string): string | null {
+  if (!sessionId || !anchor) return null;
+  const k = key(sessionId, anchor);
+  const mem = memoryLocks.get(k);
+  if (mem) return mem.attemptId;
+  try {
+    const raw = window.localStorage.getItem(k);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as HoldRecord;
+    return parsed?.fact === "possibly_delivered" ? (parsed.attemptId ?? null) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -73,9 +157,19 @@ export function isDeliveryHeld(sessionId: string, anchor: string): boolean {
  * 结算清除：仅由**宿主明确零写回执**或**已核验提交成功**触发。
  * （不提供客户端 fresh/settled 自证解锁。）
  */
-export function clearDeliveryHoldSettled(sessionId: string, anchor: string): void {
+export function clearDeliveryHoldSettled(
+  sessionId: string,
+  anchor: string,
+  attemptId?: string
+): void {
   if (!sessionId || !anchor) return;
   const k = key(sessionId, anchor);
+  // 【T7 P1】归属校验：给了 attemptId 时，只有 hold 属于该 attempt 才能删除。
+  // 别的标签页的 busy/旧快照回执（attemptId 不匹配）绝不能清掉在途请求的锁。
+  if (attemptId !== undefined) {
+    const owner = deliveryHoldOwner(sessionId, anchor);
+    if (owner !== null && owner !== attemptId) return;
+  }
   memoryLocks.delete(k);
   try {
     window.localStorage.removeItem(k);

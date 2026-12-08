@@ -2187,6 +2187,7 @@
     "injectPartialWrite": "Write outcome unknown — some keys may have been sent; stopped, please verify",
     "injectPossiblyDelivered": "The terminal may already contain partial input — verify it before resending",
     "injectDeadlineExpired": "Deadline reached before writing — no keys were sent; please retry",
+    "questionOrderMarkerParseFail": "Failed to parse the same-second clear-event ordering marker; keys are blocked conservatively. Retry later or verify in the terminal.",
     "migrateQuestionClearWatermarkFail": "Failed to upgrade the question clear watermark table; restart the app and retry",
     "migrateQuestionGenerationFail": "Failed to upgrade the question generation column; restart the app and retry",
     "qIndexOutOfRange": "Option index out of range",
