@@ -2185,6 +2185,7 @@
     "injectScreenAbort": "屏读形态异常，已中止未发键——请人工核对终端",
     "injectZeroWrite": "确定未写入任何键——请重新读屏核对后重试（不补发）",
     "injectPartialWrite": "写入事实未知，可能已发出部分按键——已停住，请人工核对（不补发）",
+    "injectTextCheckUnsupported": "该通道无法在任何写入之前完成检查（无锁/无截止），已拒绝发送；请到终端操作",
     "injectPossiblyDelivered": "目标终端可能已写入部分按键但结果未确认——请先到终端核对，不要直接重发",
     "injectDeadlineExpired": "实际写入前截止已到，零写入未发任何键——请重试",
     "questionAttemptEvidenceRequired": "必须提供同实例终态证据或人工核对确认零写，才会解除投递阻断；不提供时间自动解锁",

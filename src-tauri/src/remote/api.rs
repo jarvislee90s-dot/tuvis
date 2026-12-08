@@ -4575,10 +4575,30 @@ fn resolve_plan_binding(
         .event_id
         .clone()
         .or_else(|| msgs[body_index].ts.map(|ts| format!("ts:{ts}")))?;
-    let message_file = msgs
-        .iter()
-        .rposition(|m| m.kind == "plan-file")
-        .map(|index| msgs[index].content.clone());
+    // **同事件绑定**（P1）：plan-file 只允许取与**当前正文卡相邻的下一条**
+    // （kimi 固定顺序 body→file），且必须与正文同一事件身份——不得对全页做
+    // rposition 抓到更早的旧 plan-file A 而配当前内联正文 B。无法关联 ⇒ None，
+    // 走「内联正文只读绑定」（不签文件摘要/路径）。
+    // **同事件绑定**（P1）：plan-file 必须与正文卡**同一原生事件 id**（或同一
+    // 父子事件可验证关系）；仅位置相邻/时间顺序**不构成身份证明**。无法证明同源
+    // ⇒ 不做文件绑定（走内联正文只读绑定，不签文件路径/摘要）。
+    //
+    // - 正文卡自身就是 plan-file（kimi 的 body 缺失形态）：它引用的就是自己事件
+    //   的文件，平凡同源；
+    // - 否则只接受**下一条紧邻** plan-file 且 event_id 严格相同（两侧都必须有 id）。
+    let message_file = if msgs[body_index].kind == "plan-file" {
+        Some(msgs[body_index].content.clone())
+    } else {
+        msgs.get(body_index + 1)
+            .filter(|m| m.kind == "plan-file")
+            .filter(|m| {
+                matches!(
+                    (m.event_id.as_deref(), msgs[body_index].event_id.as_deref()),
+                    (Some(a), Some(b)) if a == b
+                )
+            })
+            .map(|m| m.content.clone())
+    };
     // 同源绑定：文件路径一旦可解析绑定，展示正文与摘要必须来自同一次受限读，
     // 否则「消息生成时的正文」与「绑定时的磁盘摘要」可分别来自 A/B 两版文件。
     // 任一环无法对齐 ⇒ None（只读，不签发）。
@@ -7238,8 +7258,9 @@ pub(super) async fn session_question_submit_batch_in(
             )
         });
         // **CAS 结果必须显式处理**（P1）：`Ok(false)` = 该行已不再是本 attempt 的
-        // inflight（被 resolve/CAS 抢走）。此时回执若仍宣称 definite_unsent，客户端
-        // 会清掉 hold 并重试——必须改为读回权威状态并按「未证零写」保守上报。
+        // inflight（被并发收敛）。此时回执若仍宣称 definite_unsent/submitted，
+        // 客户端会清 hold 并重试（submitted 还会清草稿）——必须读回权威状态，
+        // 且**状态与账本一致**：非宿主确证终态时，status 也降为 stopped。
         let mut response = response;
         match settle {
             Ok(true) => {}
@@ -7268,15 +7289,31 @@ pub(super) async fn session_question_submit_batch_in(
                 // 只有宿主确证「该 attempt 已 definite_unsent」才允许回
                 // definitely_unsent；其余（verified/possibly/unknown）一律按
                 // 可能已投递处理（客户端保持 hold，重放被宿主账本继续拦）。
-                response.delivery_status = match authoritative {
-                    Some(St::DefiniteUnsent) => response.delivery_status,
-                    _ => Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered),
-                };
+                match authoritative {
+                    Some(St::DefiniteUnsent) => {}
+                    Some(St::Verified) => {
+                        // 宿主确证已提交：保留 submitted（客户端清 hold 正确）。
+                    }
+                    _ => {
+                        // 未知/possibly/inflight：状态与投递事实都必须降级，
+                        // 不得让前端据 submitted/definitely_unsent 清 hold。
+                        response.delivery_status =
+                            Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered);
+                        if response.status == BatchSubmitStatus::Submitted {
+                            response.status = BatchSubmitStatus::Stopped;
+                            response.reason_code = Some("delivery_uncertain".to_string());
+                        }
+                    }
+                }
             }
             Err(error) => {
                 log::warn!("问答投递认领结算失败（保持未结算，后续保守）: {error}");
                 response.delivery_status =
                     Some(crate::inject::question::BatchDeliveryStatus::PossiblyDelivered);
+                if response.status == BatchSubmitStatus::Submitted {
+                    response.status = BatchSubmitStatus::Stopped;
+                    response.reason_code = Some("delivery_uncertain".to_string());
+                }
             }
         }
         // 账本结算完成之后才标记 worker 已结算（超时分支据此只读实际写入事实）。
@@ -8165,6 +8202,8 @@ pub async fn session_question_answer(
     let expected_questions = locked_questions_for_check.clone();
     let attempt = tokio::task::spawn_blocking(move || {
         let _guard = crate::inject::queue::try_acquire_inflight(&answer_sid)?;
+        // 锁内复扫得到的实例身份（非迁移三家时 None → 闸门不启用）。
+        let mut gate_identity: Option<(String, String, String)> = None;
         if lock_scan_needed {
             let (locked_session, locked_hit) =
                 match question_scan_sync(&rescan_state, &rescan_sid, FreshSessionMode::Forced) {
@@ -8187,6 +8226,11 @@ pub async fn session_question_answer(
             // 且 `native_ok`（严格原生读取正向核验为当前待答）；初检实例 id 必须
             // 非空且与锁内一致。缺实例/终态/读错 → 零键拒绝。
             let locked_instance = locked_hit.instance.as_deref().unwrap_or("").trim();
+            gate_identity = Some((
+                rescan_tool.clone(),
+                locked_hit.source.to_string(),
+                locked_instance.to_string(),
+            ));
             let first_instance = hit_instance.as_deref().unwrap_or("").trim();
             // 完整**有序**题面一致：题数 + 逐题题干 + 逐题 multi_select + 当前题
             // 选项**按屏上顺序**的标签序列（同题改选项/改顺序/改勾选形态都必须
@@ -8232,6 +8276,9 @@ pub async fn session_question_answer(
             // **旧单题路径不得绕过批量投递账本**（P1）：同一 (session, anchor) 若
             // 存在阻断态认领（inflight/possibly），旧 /answer 一律零键——否则
             // 批量部分写留下的 possibly 可被旧客户端重放。只读查询，无锁反序。
+            // 本次投递的实例身份（供最终闸门身份匹配；取自本次锁内复扫）。
+            let locked_source = locked_hit.source;
+            let locked_instance_for_gate = locked_hit.instance.clone().unwrap_or_default();
             // **会话级**账本闸（P1）：旧 /answer 无锚点语义，任一锚上的
             // inflight/possibly 都必须阻止——按会话查，换锚也不得绕开。
             let attempt_gate = worker_attempt_session_block(&rescan_state, &rescan_sid);
@@ -8269,14 +8316,27 @@ pub async fn session_question_answer(
                 ));
             }
         }
-        // **代际守卫持续到写入**（仅迁移三家——它们依赖会话代际证明；Codex 等
-        // 既有路径语义不变）：持有该会话读守卫（限时），使扫描线程无法在本次
-        // 投递期间切换闸门/提交新代际；锁序仍是「会话锁 → DB/平台锁」。
-        let gate_guard = if lock_scan_needed {
+        // **代际守卫持续到写入**（仅迁移三家）：必须**完整身份匹配**
+        // (tool, session, source, instance)——只 writable 会让旧实例的证明锁住
+        // 新实例；持有到 dispatch 返回，扫描线程期间无法切换闸门。
+        let gate_guard = if let Some((tool_id, source_id, instance_id)) = gate_identity.as_ref() {
             match crate::monitor::hooks::clear_gate_read(&answer_sid) {
-                Some(guard) if guard.writable() => Some(guard),
-                Some(_) => {
+                Some(guard)
+                    if guard.writable()
+                        && guard.proof().is_some_and(|p| {
+                            p.tool == *tool_id
+                                && p.session_id == answer_sid
+                                && p.source == *source_id
+                                && p.instance_id == *instance_id
+                        }) =>
+                {
+                    Some(guard)
+                }
+                Some(guard) if !guard.writable() => {
                     return Some(QuestionDispatch::AnyRefused("clear_pending".to_string()));
+                }
+                Some(_) => {
+                    return Some(QuestionDispatch::AnyRefused("anchor_mismatch".to_string()));
                 }
                 None => {
                     return Some(QuestionDispatch::AnyRefused(
@@ -9289,8 +9349,11 @@ impl crate::inject::engine::Injector for ClearGatedInjector<'_> {
         text: &str,
         spec: &crate::inject::families::FamilySpec,
     ) -> Result<(), String> {
+        // 文本（含隐式提交回车）同样下传写前闸；平台无 checked 能力 → 保守拒绝
+        // （不得静默降级为无闸写入）。
         self.gate()?;
-        self.inner.locate_and_inject_spec(pid, text, spec)
+        self.inner
+            .locate_and_inject_spec_checked(pid, text, spec, &|| self.gate())
     }
     fn locate_and_inject_draft_spec(
         &self,

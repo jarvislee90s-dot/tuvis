@@ -979,6 +979,19 @@ pub trait Injector: Send + Sync {
         let _ = pre_write;
         self.locate_and_send_key_spec_deadline(pid, key, spec, deadline)
     }
+    /// 【P1】带**写前检查的文本注入（含隐式提交回车）**：`pre_write` 在平台锁 /
+    /// 附加之后、正文首块与尾部回车块之前执行。默认实现保守拒绝（调用方不得
+    /// 静默降级为无闸文本写入）。
+    fn locate_and_inject_spec_checked(
+        &self,
+        _pid: u32,
+        _text: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("INJECT_TEXT_CHECK_UNSUPPORTED: 该平台不支持带写前检查的文本注入".into())
+    }
+
     /// round 13：带底层写前检查的草稿文本（同上）。
     fn locate_and_inject_draft_spec_deadline_checked(
         &self,
@@ -1245,8 +1258,14 @@ impl Injector for RealInjector {
         pre_write: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(deadline) = deadline else {
-            pre_write()?;
-            return self.locate_and_send_key(pid, key);
+            // **无截止路径保守拒绝**（P1）：没有 GUI 锁与截止就无法把 pre_write
+            // 放在「焦点确定之后、脚本之前」，写后检查无法撤销已发生的误发。
+            // 因此该通道不支持带闸发键——调用方必须改走带截止路径或停住。
+            let _ = pre_write;
+            return Err(
+                "INJECT_TEXT_CHECK_UNSUPPORTED: 该通道无截止，无法保证写前检查在发键脚本之前执行——已拒绝发送"
+                    .into(),
+            );
         };
         if let Some(reason) = forbidden_key_reason(key) {
             return Err(reason);
@@ -1428,6 +1447,21 @@ impl Injector for RealInjector {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// 【P1】macOS 无「文本写入并可在脚本前插检查」的无锁通道：绑定路径由
+    /// `locate_and_inject_bound`（自带 pre_write）承担；此 checked 入口保守拒绝，
+    /// 调用方必须停住（不得降级为无闸文本注入）。
+    fn locate_and_inject_spec_checked(
+        &self,
+        _pid: u32,
+        _text: &str,
+        _spec: &crate::inject::families::FamilySpec,
+        _pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err(
+            "INJECT_TEXT_CHECK_UNSUPPORTED: macOS 无带写前检查的无绑定文本通道——请走绑定目标路径或到终端输入"
+                .into(),
+        )
+    }
     fn locate_and_inject_bound(
         &self,
         pid: u32,
@@ -1710,6 +1744,18 @@ impl Injector for RealInjector {
     ) -> Result<(), String> {
         crate::inject::windows_console::inject_text_draft_spec_deadline_checked(
             pid, text, spec, deadline, pre_write,
+        )
+        .map(|_| ())
+    }
+    fn locate_and_inject_spec_checked(
+        &self,
+        pid: u32,
+        text: &str,
+        spec: &crate::inject::families::FamilySpec,
+        pre_write: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        crate::inject::windows_console::inject_text_spec_deadline_checked(
+            pid, text, spec, pre_write,
         )
         .map(|_| ())
     }

@@ -32,6 +32,28 @@ use super::content::SessionMessage;
 /// 整个 `.kimi-code` 数据根）。sessionId → sessionDir 复用 content 层同款索引解析与
 /// 越界口径（只允许落在 `sessions/` 之下）；任一步失败 → `None` ⇒ 只读不签发。
 #[cfg(target_os = "macos")]
+/// Kimi **sessions 数据根**（与 `kimi_session_plans_root` 同一推导链）。
+/// 用于「任何落在 sessions 数据区内的路径都只能属于本会话」这条强制边界：
+/// 项目目录恰好包含 sessions 根时，project OR 分支不得放行别的会话 plans。
+fn kimi_sessions_data_root(home: Option<&str>) -> Option<PathBuf> {
+    use crate::monitor::kimi_parser::{
+        parse_session_index, resolve_data_root, resolve_session_dir,
+    };
+    let home = Path::new(home?);
+    let (_, kimi_env) = super::content::read_env_homes();
+    let root = resolve_data_root(kimi_env.as_deref(), home)?;
+    // 触发一次索引解析，确保 root 结构可用（与 plans 根推导同源判据）。
+    let _ = parse_session_index(&root);
+    let _ = resolve_session_dir;
+    Some(if let Ok(rest) = root.sessions.strip_prefix("/var") {
+        Path::new("/private/var").join(rest)
+    } else if let Ok(rest) = root.sessions.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rest)
+    } else {
+        root.sessions.clone()
+    })
+}
+
 fn kimi_session_plans_root(home: Option<&str>, session_id: &str) -> Option<PathBuf> {
     use crate::monitor::kimi_parser::{
         parse_session_index, resolve_data_root, resolve_session_dir,
@@ -120,6 +142,27 @@ pub(crate) fn resolve_plan_file_path(
         "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
+    // **Kimi sessions 数据区强制边界**（P1）：落在 sessions 数据根内的路径只能
+    // 属于**当前会话自己的** plans 目录——project OR 分支不得把它放行到别的会话
+    // （cwd 包含 sessions 根时 project 判定会误放行）。别名大小写按不区分处理，
+    // 已在上方 collapse_system_alias 归一 /var /tmp。
+    if tool == "kimi" {
+        if let Some(sessions_root) = kimi_sessions_data_root(home) {
+            let inside_sessions = expanded.starts_with(&sessions_root)
+                || expanded
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with(&sessions_root.to_string_lossy().to_ascii_lowercase());
+            if inside_sessions {
+                let own_plans = tool_root
+                    .as_ref()
+                    .is_some_and(|root| clean(root) && expanded.starts_with(root));
+                if !own_plans {
+                    return Err("plan outside allowed roots".into());
+                }
+            }
+        }
+    }
     if !expanded.starts_with(&project)
         && !tool_root
             .as_ref()

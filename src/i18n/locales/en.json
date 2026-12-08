@@ -2185,6 +2185,7 @@
     "injectScreenAbort": "Screen shape unreadable — aborted without sending keys; please verify the terminal",
     "injectZeroWrite": "No keys were written — re-read the screen and retry (no blind re-send)",
     "injectPartialWrite": "Write outcome unknown — some keys may have been sent; stopped, please verify",
+    "injectTextCheckUnsupported": "This channel cannot run the pre-write check before any write (no lock/deadline); sending was refused. Use the terminal.",
     "injectPossiblyDelivered": "The terminal may already contain partial input — verify it before resending",
     "injectDeadlineExpired": "Deadline reached before writing — no keys were sent; please retry",
     "questionAttemptEvidenceRequired": "Delivery stays blocked until same-instance terminal evidence or a human-confirmed zero write is provided; no time-based auto-unlock",

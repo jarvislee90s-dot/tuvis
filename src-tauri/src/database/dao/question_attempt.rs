@@ -102,8 +102,9 @@ pub fn session_blocking_attempt(
     session_id: &str,
 ) -> Result<Option<(String, String)>, String> {
     conn.query_row(
+        // **含旧版 'settled'**（无法证明是零写还是已写 → 保守按可能已写阻断）。
         "SELECT anchor, attempt_id FROM question_submit_attempts
-         WHERE session_id=?1 AND state IN ('inflight','possibly')
+         WHERE session_id=?1 AND state IN ('inflight','possibly','settled')
          ORDER BY ts DESC LIMIT 1",
         params![session_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
@@ -153,7 +154,8 @@ pub fn claim_attempt(
              SELECT ?1, ?2, ?3, 'inflight', ?4
              WHERE NOT EXISTS (
                  SELECT 1 FROM question_submit_attempts AS o
-                 WHERE o.session_id=?1 AND o.state IN ('inflight','possibly')
+                 WHERE o.session_id=?1
+                   AND o.state IN ('inflight','possibly','settled')
              )
              ON CONFLICT(session_id, anchor) DO UPDATE SET
                  attempt_id=excluded.attempt_id, state='inflight', ts=excluded.ts
@@ -161,7 +163,7 @@ pub fn claim_attempt(
                AND NOT EXISTS (
                    SELECT 1 FROM question_submit_attempts AS o
                    WHERE o.session_id=?1
-                     AND o.state IN ('inflight','possibly')
+                     AND o.state IN ('inflight','possibly','settled')
                      AND NOT (o.session_id=?1 AND o.anchor=?2)
                )",
             params![session_id, anchor, attempt_id, ts],

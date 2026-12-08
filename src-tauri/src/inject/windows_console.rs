@@ -1205,6 +1205,62 @@ pub(crate) fn inject_text_spec_release(
         .map_err(|failure| failure.message)
 }
 
+/// 【P1】带**写前检查**的文本注入（含隐式提交回车）：`pre_write` 在控制台锁 +
+/// attach 之后、正文首块与**尾部回车块**之前分别执行——覆盖自由文本与隐式 Enter。
+pub(crate) fn inject_text_spec_deadline_checked(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<InjectStats, String> {
+    inject_text_spec_core_checked(pid, text, spec, pre_write)
+        .map(|(stats, _)| stats)
+        .map_err(|failure| failure.message)
+}
+
+fn inject_text_spec_core_checked(
+    pid: u32,
+    text: &str,
+    spec: &FamilySpec,
+    pre_write: &dyn Fn() -> Result<(), String>,
+) -> Result<(InjectStats, Option<u32>), super::engine::InjectFailure> {
+    let _lock = CONSOLE_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let chars = text.chars().count();
+    let bp = families::use_backpressure(spec, chars);
+    let deadline = Instant::now() + Duration::from_millis(families::inject_budget_ms(spec, chars));
+    let layout = WinKeyLayout;
+    let body = text_records(text, &layout);
+    let enter = enter_records(&layout);
+    let started_write = std::cell::Cell::new(false);
+    inject_via_checked(pid, pre_write, |handle| {
+        paced_write_tracked(handle, &body, bp, deadline, &started_write, pre_write)
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        sleep(Duration::from_millis(families::SUBMIT_DELAY_MS));
+        // 尾部隐式提交回车同样受写前闸约束（正文已写则闸门不再阻止，避免半写放弃）。
+        pre_write()?;
+        paced_write_tracked(handle, &enter, false, deadline, &started_write, pre_write)
+            .map_err(|e| format!("{e}{PARTIAL_WARN}"))?;
+        Ok(())
+    })
+    .map_err(|message| super::engine::InjectFailure {
+        message,
+        fact: if started_write.get() {
+            super::engine::InjectWriteFact::MayHaveWritten
+        } else {
+            super::engine::InjectWriteFact::NotWritten
+        },
+    })
+    .map(|(_, release)| {
+        (
+            InjectStats {
+                written: chars,
+                backpressure: bp,
+            },
+            release,
+        )
+    })
+}
+
 fn inject_text_spec_core(
     pid: u32,
     text: &str,

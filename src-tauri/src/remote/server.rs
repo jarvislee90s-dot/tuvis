@@ -11456,10 +11456,12 @@ mod tests {
         let plan_for_messages = plan.clone();
         Arc::get_mut(&mut state).unwrap().message_source = Box::new(move |_, _, _| {
             let body = std::fs::read_to_string(&plan_for_messages).unwrap();
-            let messages = vec![
-                plan_msg(1, &body),
-                plan_file_msg(2, plan_for_messages.to_str().unwrap()),
-            ];
+            // 同一原生事件的两半（kimi 固定顺序 body→file）：event_id 相同。
+            let mut body_card = plan_msg(1, &body);
+            let mut file_card = plan_file_msg(2, plan_for_messages.to_str().unwrap());
+            body_card.event_id = Some("evt-plan-same".into());
+            file_card.event_id = Some("evt-plan-same".into());
+            let messages = vec![body_card, file_card];
             // 模拟消息生成后、绑定读取前，磁盘计划被改写。
             std::fs::write(&plan_for_messages, "new plan").unwrap();
             Ok(crate::remote::content::MessagesPage {
@@ -16887,15 +16889,21 @@ mod tests {
     /// Clear 时零键（此前 cancel 不查 spool，会向已换卷/失效实例发 Esc）。
     #[tokio::test]
     async fn question_answer_cancel_blocked_by_pending_clear_spool() {
-        // **专属 SID + 专属 events 目录**：不与 sess_y 等并行用例共享证据，
-        // 且不触碰全局默认目录（测试下已是进程私有 temp，但仍显式隔离）。
-        // 夹具中为本用例独占的会话（不与 sess_y 等并行用例共享证据）。
+        // **精确断言 clear_pending**、零键；证据用进程内待确认登记（生产同源判据），
+        // 不落任何磁盘目录 → 不会读写真实/默认 events 目录（release 亦然）。
+        // 独立 SID（sess_qclear 在夹具会话表中独占）。
         let sid = "sess_qclear";
         let fake = FakeInjector::ok();
         let state = question_state(fake.clone());
         persist_named_device(&state, "mm", "测试设备");
         mark_question(&state, "claude", sid, Q_SINGLE_PAYLOAD);
-        // 只在该 SID 上登记进程内待确认 Clear（生产判据同源，无需落盘）。
+        // 有效代际证明 + 待确认 Clear 同时在场：闸门先报 clear_pending。
+        let instance = state.store.with(|conn| {
+            crate::database::dao::question_wait::instance_payload_of(conn, "claude", sid)
+                .map(|(id, _)| id)
+                .unwrap_or_default()
+        });
+        crate::monitor::hooks::seed_generation_proof("claude", sid, "mark", &instance);
         let clear = crate::monitor::hooks::HookEvent {
             event: "Stop".into(),
             ts: chrono::Utc::now().timestamp(),
@@ -16926,10 +16934,10 @@ mod tests {
         );
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{payload}");
         assert!(
-            payload.contains("clear_pending") || payload.contains("question_mismatch"),
-            "必须明确拒绝：{payload}"
+            payload.contains("clear_pending"),
+            "必须精确报 clear_pending（不得以 question_mismatch 假绿）：{payload}"
         );
-        // 只清理本用例创建的证据（按 SID 精确回收）。
+        // 只回收本用例的 SID 证据。
         crate::monitor::hooks::release_pending_clear_events_committed(sid, i64::MAX);
     }
 
