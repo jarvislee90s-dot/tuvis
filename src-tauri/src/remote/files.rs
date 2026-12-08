@@ -1168,6 +1168,7 @@ mod tests {
         (tmp, cwd, plans)
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn plan_hash_changes_when_same_path_content_changes() {
         let (tmp, cwd, plans) = plan_hash_fixture();

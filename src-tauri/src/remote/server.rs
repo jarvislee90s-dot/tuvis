@@ -5554,6 +5554,8 @@ mod tests {
         /// true = 该平台通道要求**已绑定的真实屏读目标**（macOS 注入路径：
         /// `ScreenReadTarget::current(pid)`）才构成写能力证据。缺省 false 维持
         /// 既有用例的「有屏即证据」语义；需要锁目标绑定判据的用例用 `Self::bound()`。
+        /// 只被 macOS 的 `bound()` / `requires_bound_target()` 使用，跨平台门控一致。
+        #[cfg(target_os = "macos")]
         requires_bound_target: bool,
     }
 
@@ -5564,6 +5566,7 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: None,
+                #[cfg(target_os = "macos")]
                 requires_bound_target: false,
             })
         }
@@ -5577,6 +5580,7 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: None,
+                #[cfg(target_os = "macos")]
                 requires_bound_target: true,
             })
         }
@@ -5586,6 +5590,7 @@ mod tests {
                 key_calls: std::sync::Mutex::new(Vec::new()),
                 key_spec_calls: std::sync::Mutex::new(Vec::new()),
                 fail: Some(reason),
+                #[cfg(target_os = "macos")]
                 requires_bound_target: false,
             })
         }
@@ -5609,6 +5614,7 @@ mod tests {
             // 使批量自由文本状态机在门禁内可驱动。
             true
         }
+        #[cfg(target_os = "macos")]
         fn requires_bound_target(&self) -> bool {
             self.requires_bound_target
         }
@@ -18093,13 +18099,14 @@ mod tests {
             crate::database::dao::approval_wait::mark(conn, "claude", "sess_bh", 1_000, "计划批准")
         });
         let app = router(state.clone());
-        let body = if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        let body = {
             let token = approval_dialog_token(&app, "sess_bh").await;
             serde_json::json!({"sessionId":"sess_bh","optionId":"dialog:1","dialogToken":token})
                 .to_string()
-        } else {
-            r#"{"sessionId":"sess_bh","optionId":"approve"}"#.to_string()
         };
+        #[cfg(not(target_os = "macos"))]
+        let body = r#"{"sessionId":"sess_bh","optionId":"approve"}"#.to_string();
         let r = app
             .oneshot(req(
                 "POST",

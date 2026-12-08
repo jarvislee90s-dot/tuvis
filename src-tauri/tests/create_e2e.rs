@@ -990,7 +990,7 @@ async fn c9_http_harness(
         global_pin_limiter: std::sync::Mutex::new(PinRateLimiter::global()),
         pin_source: Box::new(|| Some("1234".to_string())),
         now_source: Box::new(|| chrono::Utc::now().timestamp_millis()),
-        rate_bucket_channels_source: Box::new(Vec::new()),
+        rate_bucket_channels_source: Box::new(Vec::new),
         via_hosts_source: Box::new(|| None),
         home_source: Box::new(|| None),
         dialog_probe: Arc::new(|_sid: &str, pid: u32| {
