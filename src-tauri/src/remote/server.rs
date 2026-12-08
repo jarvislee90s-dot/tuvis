@@ -11109,17 +11109,31 @@ mod tests {
             ];
             // 模拟消息生成后、绑定读取前，磁盘计划被改写。
             std::fs::write(&plan_for_messages, "new plan").unwrap();
-            Ok(crate::remote::content::MessagesPage { messages, truncated: false, cwd: None })
+            Ok(crate::remote::content::MessagesPage {
+                messages,
+                truncated: false,
+                cwd: None,
+            })
         });
         let response = router(state)
-            .oneshot(req("GET", &format!("/m/api/v1/session-approve-options?session_id={sid}"), Some("mam_device=mm"), None))
-            .await.unwrap();
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(value["dialog"], true, "夹具必须到达真实计划对话框");
         assert_eq!(
-            (value["plan"]["content"].as_str(), value["plan"]["isFile"].as_bool(),
-             value["dialogToken"].as_str().is_some_and(|s| !s.is_empty()), value["writeSupported"].as_bool()),
+            (
+                value["plan"]["content"].as_str(),
+                value["plan"]["isFile"].as_bool(),
+                value["dialogToken"].as_str().is_some_and(|s| !s.is_empty()),
+                value["writeSupported"].as_bool()
+            ),
             (Some("new plan"), Some(false), true, Some(true)),
             "GET 显示的正文和签发的令牌必须对应同一次文件读取，响应为 {value}"
         );
@@ -11138,7 +11152,9 @@ mod tests {
         };
         let other_sid = "22222222-2222-4222-8222-222222222222";
         let current = root.join("sessions/wd_demo").join(format!("session_{sid}"));
-        let other = root.join("sessions/wd_demo").join(format!("session_{other_sid}"));
+        let other = root
+            .join("sessions/wd_demo")
+            .join(format!("session_{other_sid}"));
         let current_plans = current.join("agents/main/plans");
         let other_plans = other.join("agents/main/plans");
         std::fs::create_dir_all(&project).unwrap();
@@ -11150,29 +11166,86 @@ mod tests {
         std::fs::write(&other_plan, "current plan").unwrap();
         let link = current_plans.join("link.md");
         std::os::unix::fs::symlink(&current_plan, &link).unwrap();
-        let path = match case { "current" => &current_plan, "other" => &other_plan, "link" => &link, _ => unreachable!() };
-        let index = [(&sid, &current), (&other_sid, &other)].into_iter().map(|(id, dir)| {
-            serde_json::json!({"sessionId": id, "sessionDir": dir, "workDir": project}).to_string()
-        }).collect::<Vec<_>>().join("\n");
+        let path = match case {
+            "current" => &current_plan,
+            "other" => &other_plan,
+            "link" => &link,
+            _ => unreachable!(),
+        };
+        let index = [(&sid, &current), (&other_sid, &other)]
+            .into_iter()
+            .map(|(id, dir)| {
+                serde_json::json!({"sessionId": id, "sessionDir": dir, "workDir": project})
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         std::fs::write(root.join("session_index.jsonl"), index).unwrap();
         let wire = serde_json::json!({"type":"interaction.request", "agentId":"main", "id":"approval_1", "kind":"approval", "toolCallId":"call_1", "request":{"id":"approval_1", "sessionId":sid, "agentId":"main", "turnId":0, "toolCallId":"call_1", "toolName":"ExitPlanMode", "action":"Presenting plan and exiting plan mode", "display":{"kind":"plan_review", "plan":"current plan", "path":path}}, "time":1789977432472i64});
         std::fs::write(current.join("agents/main/wire.jsonl"), wire.to_string()).unwrap();
         let fixture = include_str!("../../../tests/fixtures/e-stage2/claude-approve-dialog-e1.txt");
-        let screen = fixture.lines().skip(1).map(|line| line.replace(r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md", path.to_str().unwrap())).collect();
-        let (mut state, _, _) = single_tool_scripted_state(crate::session::AgentType::Kimi, sid, 2931, vec![screen]);
-        let mut session = inj_sess(sid, crate::session::AgentType::Kimi, 2931, crate::session::SessionStatus::Waiting);
+        let screen = fixture
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.replace(
+                    r"~\.claude\plans\e-e1-write-a-detailed-magical-aurora.md",
+                    path.to_str().unwrap(),
+                )
+            })
+            .collect();
+        let (mut state, _, _) =
+            single_tool_scripted_state(crate::session::AgentType::Kimi, sid, 2931, vec![screen]);
+        let mut session = inj_sess(
+            sid,
+            crate::session::AgentType::Kimi,
+            2931,
+            crate::session::SessionStatus::Waiting,
+        );
         session.project_path = project.to_str().unwrap().into();
         let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.session_source = Box::new({ let session = session.clone(); move || crate::session::SessionsResponse { sessions: vec![session.clone()], total_count: 1, waiting_count: 1 } });
-        state_mut.fresh_session_snapshot = Box::new(move |_| crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse { sessions: vec![session.clone()], total_count: 1, waiting_count: 1 }));
+        state_mut.session_source = Box::new({
+            let session = session.clone();
+            move || crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            }
+        });
+        state_mut.fresh_session_snapshot = Box::new(move |_| {
+            crate::adapter::scan_bus::FreshSnapshot::from(crate::session::SessionsResponse {
+                sessions: vec![session.clone()],
+                total_count: 1,
+                waiting_count: 1,
+            })
+        });
         let home = temp.path().to_path_buf();
-        state_mut.home_source = Box::new({ let home = home.clone(); move || Some(home.to_string_lossy().into_owned()) });
-        state_mut.message_source = Box::new(move |tool, session_id, limit| crate::remote::content::read_session_messages_with(&home, tool, session_id, limit));
-        let response = router(state).oneshot(req("GET", &format!("/m/api/v1/session-approve-options?session_id={sid}"), Some("mam_device=mm"), None)).await.unwrap();
+        state_mut.home_source = Box::new({
+            let home = home.clone();
+            move || Some(home.to_string_lossy().into_owned())
+        });
+        state_mut.message_source = Box::new(move |tool, session_id, limit| {
+            crate::remote::content::read_session_messages_with(&home, tool, session_id, limit)
+        });
+        let response = router(state)
+            .oneshot(req(
+                "GET",
+                &format!("/m/api/v1/session-approve-options?session_id={sid}"),
+                Some("mam_device=mm"),
+                None,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         let value: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
-        assert_eq!(value["dialog"], true, "屏幕夹具必须解析为审批对话框: {value}");
-        assert_eq!(value["planPending"], true, "真实索引必须读出当前会话计划: {value}");
+        assert_eq!(
+            value["dialog"], true,
+            "屏幕夹具必须解析为审批对话框: {value}"
+        );
+        assert_eq!(
+            value["planPending"], true,
+            "真实索引必须读出当前会话计划: {value}"
+        );
         value
     }
 
@@ -11180,7 +11253,10 @@ mod tests {
     #[tokio::test]
     async fn regression_kimi_indexed_current_session_plan_allows_token() {
         let value = regression_kimi_indexed_plan_get("current").await;
-        assert_eq!(value["writeSupported"], true, "当前会话的项目外计划应可审批: {value}");
+        assert_eq!(
+            value["writeSupported"], true,
+            "当前会话的项目外计划应可审批: {value}"
+        );
         assert!(value["dialogToken"].as_str().is_some_and(|s| !s.is_empty()));
     }
 

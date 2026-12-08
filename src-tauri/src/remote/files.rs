@@ -117,8 +117,7 @@ pub(crate) fn resolve_plan_file_path(
         )),
         "codex" => Some(collapse_system_alias(&Path::new(home).join(".codex/plans"))),
         // 只放行当前会话自己的 plans 目录；无会话上下文/未建索引 ⇒ 不放行。
-        "kimi" => session_id
-            .and_then(|sid| kimi_session_plans_root(Some(home), sid)),
+        "kimi" => session_id.and_then(|sid| kimi_session_plans_root(Some(home), sid)),
         _ => None,
     });
     if !expanded.starts_with(&project)
