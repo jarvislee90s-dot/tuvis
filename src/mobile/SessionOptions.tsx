@@ -160,8 +160,6 @@ export interface SessionOptionsSlotProps {
    *  不另起一条工具带入口）。重读由调用方走 C08 冻结目标/代际/读票/锁校验。 */
   modeDegraded?: {
     kind: "unsupported" | "evidenceMissing";
-    onRecheck: () => void;
-    rechecking: boolean;
   };
   className?: string;
 }
@@ -872,122 +870,6 @@ function FieldStatus({ outcome }: { outcome: SessionOptionWriteOutcome | undefin
   );
 }
 
-/** 模式降级槽（Task 13 复审）：宿主不支持 / 暂时读不到屏读证据时，正常投影为空，
- *  不能让 Sheet 整体消失——用户仍需要一个说明 + 手动重读入口来恢复写入。
- *  - 复用 SUMMARY/Sheet 的 testid 与样式，保证「唯一入口」契约不变；
- *  - 重读走调用方传入的 `onRecheck`（TerminalSessionOptions 的 `recheckOptions`）：
- *    同一目标键、配对代际、读票、写忙态与 revision 校验，证据不足失败时保留锁；
- *  - 不渲染任何模式/权限字段，避免给未实测机制或没读到的档位编造按钮。
- */
-function TerminalModeDegradedSlot({
-  toolLabel,
-  sessionLabel,
-  kind,
-  rechecking,
-  onRecheck,
-}: {
-  toolLabel: string;
-  sessionLabel: string;
-  kind: "unsupported" | "evidenceMissing";
-  rechecking: boolean;
-  onRecheck: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div
-      data-testid="session-options"
-      data-session-options="true"
-      data-degraded-kind={kind}
-      className="session-options"
-    >
-      <button
-        type="button"
-        data-testid="session-options-summary"
-        aria-label={i18n.t("mobile.sessionOptions.openAria")}
-        onClick={() => setOpen(true)}
-        className="session-options-summary"
-      >
-        <SlidersHorizontal size={14} aria-hidden="true" />
-        <span className="session-options-summary-text">
-          {i18n.t("mobile.sessionOptions.summaryFallback")}
-        </span>
-        <ChevronDown size={12} aria-hidden="true" />
-      </button>
-      {open &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            data-testid="session-options-overlay"
-            className="session-options-overlay"
-            onClick={(event) => {
-              if (event.target === event.currentTarget) setOpen(false);
-            }}
-          >
-            <div
-              role="dialog"
-              aria-modal="true"
-              data-testid="session-options-sheet"
-              className="session-options-sheet"
-            >
-              <header className="session-options-head">
-                <h2>{i18n.t("mobile.sessionOptions.title")}</h2>
-                <button
-                  type="button"
-                  data-testid="session-options-close-icon"
-                  aria-label={i18n.t("mobile.sessionOptions.cancel")}
-                  onClick={() => setOpen(false)}
-                  className="session-options-icon-button"
-                >
-                  ×
-                </button>
-              </header>
-              <p data-testid="session-options-identity" className="session-options-identity">
-                {toolLabel} · {sessionLabel}
-              </p>
-              <div className="session-options-fields">
-                <p
-                  data-testid="session-options-mode-degraded-hint"
-                  role="status"
-                  className="session-options-warning"
-                >
-                  {i18n.t(
-                    kind === "unsupported"
-                      ? "mobile.mode.unsupportedHint"
-                      : "mobile.mode.evidenceMissingHint"
-                  )}
-                </p>
-              </div>
-              <footer className="session-options-foot">
-                <button
-                  type="button"
-                  data-testid="session-options-mode-recheck"
-                  disabled={rechecking}
-                  onClick={onRecheck}
-                  className="session-options-quiet"
-                >
-                  {i18n.t(
-                    rechecking
-                      ? "mobile.sessionOptions.rechecking"
-                      : "mobile.sessionOptions.recheck"
-                  )}
-                </button>
-                <button
-                  type="button"
-                  data-testid="session-options-cancel"
-                  onClick={() => setOpen(false)}
-                  className="session-options-quiet"
-                >
-                  {i18n.t("mobile.sessionOptions.cancel")}
-                </button>
-              </footer>
-            </div>
-          </div>,
-          document.body
-        )}
-    </div>
-  );
-}
-
 /** 共享选项槽：调用方传入字段投影与写入契约；本组件不触碰消息/队列/终止。 */
 export default function SessionOptionsSlot({
   sessionId,
@@ -1366,7 +1248,9 @@ export default function SessionOptionsSlot({
     if (persistentNotice !== null) onNoticeChange?.(persistentNotice);
   }, [persistentNotice, onNoticeChange]);
 
-  if (visible.length === 0) return null;
+  // 空投影 + 模式降级：仍走本组件的 Sheet 壳（aria 名称、打开聚焦、Tab 约束、
+  // Escape 与关闭回焦全复用），不另造一个没有键盘管理的弹层。
+  if (visible.length === 0 && modeDegraded === undefined) return null;
 
   const changes = collectChanges(sheetOptions, draft, baselineValues);
   const widenOption = pendingWiden === null ? null : (sheetByKey.get(pendingWiden.key) ?? null);
@@ -1585,19 +1469,23 @@ export default function SessionOptionsSlot({
                     : "mobile.mode.evidenceMissingHint"
                 )}
               </p>
-              <button
-                type="button"
-                data-testid="session-options-mode-recheck"
-                disabled={modeDegraded.rechecking}
-                onClick={modeDegraded.onRecheck}
-                className="session-options-quiet"
-              >
-                {i18n.t(
-                  modeDegraded.rechecking
-                    ? "mobile.sessionOptions.rechecking"
-                    : "mobile.sessionOptions.recheck"
-                )}
-              </button>
+              {/* 单一重读入口：与「结果未知」态共用 handleRecheck（成功统一清
+                  outcomes + 提示，失败保锁）；外层 span 保留原 mode-recheck
+                  testid，按钮本体用通用 recheck testid，DOM 上仍只有一个钮。 */}
+              <span data-testid="session-options-mode-recheck" onClick={() => void handleRecheck()}>
+                <button
+                  type="button"
+                  data-testid="session-options-recheck"
+                  disabled={rechecking || refreshing}
+                  className="session-options-quiet"
+                >
+                  {i18n.t(
+                    rechecking
+                      ? "mobile.sessionOptions.rechecking"
+                      : "mobile.sessionOptions.recheck"
+                  )}
+                </button>
+              </span>
             </>
           )}
           {notice !== null && (
@@ -1660,6 +1548,7 @@ export default function SessionOptionsSlot({
                         })}
                   </span>
                   {onRecheck !== undefined &&
+                    modeDegraded === undefined &&
                     (badOutcome.state === "unknown" || requiresRecheck) && (
                       <button
                         type="button"
@@ -1681,7 +1570,7 @@ export default function SessionOptionsSlot({
                   <span className="session-options-note">
                     {acceptedOutcome.message ?? i18n.t("mobile.sessionOptions.writeAccepted")}
                   </span>
-                  {onRecheck !== undefined && (
+                  {onRecheck !== undefined && modeDegraded === undefined && (
                     <button
                       type="button"
                       data-testid="session-options-recheck"
@@ -1732,6 +1621,7 @@ export default function SessionOptionsSlot({
     <div
       data-testid="session-options"
       data-session-options="true"
+      data-degraded-kind={modeDegraded?.kind}
       className={`session-options ${className ?? ""}`}
     >
       {/* UI-3：所有宽度只有**一个**触发器——实际会话配置摘要。宽/窄字段入口
@@ -1804,6 +1694,17 @@ function terminalOutcomeNotice(outcomes: readonly SessionOptionWriteOutcome[]): 
     return i18n.t("mobile.sessionOptions.writeAccepted");
   }
   return null;
+}
+
+/** 显式核对时冻结的身份与目标（T13 复审轮 2）：请求、响应验收、字段核验与解锁
+ *  共用同一份快照；同 SID 换工具/换 PID/换宿主时迟到响应不得落视图、不得解锁。 */
+interface RecheckFrozen {
+  identity: SessionModeTargetIdentity;
+  targetKey: string;
+  revision: number | undefined;
+  fields: readonly string[];
+  targets: Readonly<Record<string, string>>;
+  relativeFrom: Readonly<Record<string, string | null>>;
 }
 
 /** 终端来源的选项槽：只读 GET /session-mode，写入只走 sessionModeSwitch。 */
@@ -1911,19 +1812,29 @@ export function TerminalSessionOptions({
   const lastIdentityRevisionRef = useRef(identityRevision);
 
   const load = useCallback(
-    async (keepOnError = false): Promise<boolean> => {
+    async (keepOnError = false, frozen?: RecheckFrozen): Promise<boolean> => {
       const seq = ++readSeqRef.current;
       const epochAtStart = currentPairingEpoch();
+      // 核对请求冻结同一份身份（工具/PID/宿主）与目标键：响应验收必须确认当前元数据
+      // 仍是这份身份，迟到响应不得落到换实例后的视图，更不得解锁旧实例的锁。
+      const identity = frozen?.identity ?? requestIdentity();
+      const targetKey = frozen?.targetKey ?? pendingTargetKey();
       const ticket = beginSessionOptionRead(session.id, TERMINAL_MODE_OPERATION_CHANNEL);
       let applied = false;
       try {
-        const next = await fetchSessionMode(session.id, requestIdentity());
+        const next = await fetchSessionMode(session.id, identity);
+        const identityStillCurrent =
+          frozen === undefined ||
+          (sessionMetaRef.current.agentType === frozen.identity.agentType &&
+            sessionMetaRef.current.pid === frozen.identity.expectedPid &&
+            currentConfirmedHostId() === frozen.identity.expectedHostId);
         if (
           aliveRef.current &&
           sessionRef.current === session.id &&
           isPairingEpochCurrent(epochAtStart) &&
           seq === readSeqRef.current &&
-          shouldAcceptSessionOptionRead(ticket)
+          shouldAcceptSessionOptionRead(ticket) &&
+          identityStillCurrent
         ) {
           setView(next);
           // F09 修复轮 4：GET 成功 ≠ 核对成功。HTTP 200 但重投影后字段 current
@@ -1932,21 +1843,21 @@ export function TerminalSessionOptions({
           const projected = projectTerminalModeOptions(next, {
             questionPending: next.questionPending,
           });
-          const requiredFields = sessionOptionRecheckFields(
-            session.id,
-            TERMINAL_MODE_OPERATION_CHANNEL,
-            pendingTargetKey()
-          );
-          const targets = sessionOptionRecheckTargets(
-            session.id,
-            TERMINAL_MODE_OPERATION_CHANNEL,
-            pendingTargetKey()
-          );
-          const relativeFrom = sessionOptionRecheckRelativeFrom(
-            session.id,
-            TERMINAL_MODE_OPERATION_CHANNEL,
-            pendingTargetKey()
-          );
+          // 冻结的待核对目标贯穿验收：不拿换实例后当前键去读字段（那会把 A 的
+          // 迟到响应当成 B 的无锁事实，误解锁 A）。
+          const requiredFields =
+            frozen?.fields ??
+            sessionOptionRecheckFields(session.id, TERMINAL_MODE_OPERATION_CHANNEL, targetKey);
+          const targets =
+            frozen?.targets ??
+            sessionOptionRecheckTargets(session.id, TERMINAL_MODE_OPERATION_CHANNEL, targetKey);
+          const relativeFrom =
+            frozen?.relativeFrom ??
+            sessionOptionRecheckRelativeFrom(
+              session.id,
+              TERMINAL_MODE_OPERATION_CHANNEL,
+              targetKey
+            );
           // **C08 / I5**：显式核对的判据必须逐字段比对**本次未决目标**，且来源
           // 只能是屏读（`memory` = 上次切换、`null` = 未知都不是本次写的证据）。
           // 只判断「读到了某个非空值」会把旧值/记忆值当成功并错误解锁。
@@ -2016,15 +1927,18 @@ export function TerminalSessionOptions({
   /** 打开面板/重新核对触发的权威重读：期间 Apply 必须不可用，防止用旧草案覆盖宿主新值。
    *  返回值 = 本轮 GET 是否真的落地（false：失败/过期响应）——重新核对据此决定
    *  是否清空既有状态提示（失败不得清空）。 */
-  const refreshOptions = useCallback(async (): Promise<boolean> => {
-    const seq = ++refreshSeqRef.current;
-    if (aliveRef.current) setRefreshing(true);
-    try {
-      return await load(true);
-    } finally {
-      if (aliveRef.current && refreshSeqRef.current === seq) setRefreshing(false);
-    }
-  }, [load]);
+  const refreshOptions = useCallback(
+    async (frozen?: RecheckFrozen): Promise<boolean> => {
+      const seq = ++refreshSeqRef.current;
+      if (aliveRef.current) setRefreshing(true);
+      try {
+        return await load(true, frozen);
+      } finally {
+        if (aliveRef.current && refreshSeqRef.current === seq) setRefreshing(false);
+      }
+    },
+    [load]
+  );
 
   // 另一入口完成写后，按 operation revision 做一次有序回读。开始写时不读；
   // owner 自己的 handleApply 已在下面直接回读并推进本 ref，故不会重复刷新。
@@ -2037,21 +1951,45 @@ export function TerminalSessionOptions({
 
   const recheckOptions = useCallback(async (): Promise<boolean> => {
     const epoch = currentPairingEpoch();
-    const targetKey = pendingTargetKey();
+    // **T13 复审轮 2**：身份、目标键、待核对字段/目标、revision 一次性冻结，
+    // 请求与响应验收共用；晚到的同 SID 换实例响应拿旧 revision 也清不了锁。
+    const frozen: RecheckFrozen = {
+      identity: requestIdentity(),
+      targetKey: pendingTargetKey(),
+      revision: sessionOptionRecheckRevision(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pendingTargetKey()
+      ),
+      fields: sessionOptionRecheckFields(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pendingTargetKey()
+      ),
+      targets: sessionOptionRecheckTargets(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pendingTargetKey()
+      ),
+      relativeFrom: sessionOptionRecheckRelativeFrom(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        pendingTargetKey()
+      ),
+    };
     if (isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL)) return false;
-    const revision = sessionOptionRecheckRevision(
-      session.id,
-      TERMINAL_MODE_OPERATION_CHANNEL,
-      targetKey
-    );
     const operationRevision = sessionOptionOperationRevision(
       session.id,
       TERMINAL_MODE_OPERATION_CHANNEL
     );
-    const confirmed = await refreshOptions();
+    const confirmed = await refreshOptions(frozen);
     if (
       confirmed &&
       isPairingEpochCurrent(epoch) &&
+      // 解锁前再次确认身份未漂移（响应在途期间可能已换 PID）。
+      sessionMetaRef.current.agentType === frozen.identity.agentType &&
+      sessionMetaRef.current.pid === frozen.identity.expectedPid &&
+      currentConfirmedHostId() === frozen.identity.expectedHostId &&
       !isSessionOptionOperationBusy(session.id, TERMINAL_MODE_OPERATION_CHANNEL) &&
       sessionOptionOperationRevision(session.id, TERMINAL_MODE_OPERATION_CHANNEL) ===
         operationRevision
@@ -2061,15 +1999,19 @@ export function TerminalSessionOptions({
         TERMINAL_MODE_OPERATION_CHANNEL,
         epoch,
         false,
-        revision,
+        frozen.revision,
         [],
         {},
-        targetKey
+        frozen.targetKey
       );
-      return !sessionOptionNeedsRecheck(session.id, TERMINAL_MODE_OPERATION_CHANNEL, targetKey);
+      return !sessionOptionNeedsRecheck(
+        session.id,
+        TERMINAL_MODE_OPERATION_CHANNEL,
+        frozen.targetKey
+      );
     }
     return false;
-  }, [refreshOptions, session.id, pendingTargetKey]);
+  }, [refreshOptions, requestIdentity, pendingTargetKey, session.id]);
 
   /** 打开 Sheet 的权威重读（结果由 Slot 的 refreshing 状态呈现，调用方不关心成败）。 */
   const handleOpen = useCallback(() => {
@@ -2147,22 +2089,8 @@ export function TerminalSessionOptions({
           ? "evidenceMissing"
           : null
       : null;
-  // 投影已空（unsupported / 全组缺证且没有任何可显示字段）→ 退化槽单独承载入口；
-  // 投影非空（未知档仍有 step/select 等真实字段）→ 保留正常 Sheet，把提示与重读
-  // 作为新的一块塞进 Sheet，不吞掉既有可编辑字段（C1 未知档相对动作必须保留）。
-  if (degradedKind !== null && options.length === 0) {
-    return (
-      <TerminalModeDegradedSlot
-        toolLabel={getAgentLabel(session.agentType ?? view?.tool ?? "")}
-        sessionLabel={session.title ?? session.projectName ?? session.id}
-        kind={degradedKind}
-        rechecking={refreshing}
-        onRecheck={() => void recheckOptions()}
-      />
-    );
-  }
-
-  if (disabled || !ready || !projectable || options.length === 0) return null;
+  if (disabled || !ready || (degradedKind === null && (!projectable || options.length === 0)))
+    return null;
 
   const sessionLabel = session.title ?? session.projectName ?? session.id;
   const toolLabel = getAgentLabel(session.agentType ?? view?.tool ?? "");
@@ -2774,15 +2702,7 @@ export function TerminalSessionOptions({
         onRecheck={recheckOptions}
         onOpen={handleOpen}
         onNoticeChange={reportNotice}
-        modeDegraded={
-          degradedKind === null
-            ? undefined
-            : {
-                kind: degradedKind,
-                onRecheck: () => void recheckOptions(),
-                rechecking: refreshing,
-              }
-        }
+        modeDegraded={degradedKind === null ? undefined : { kind: degradedKind }}
         className="composer-session-options"
       />
     </>
